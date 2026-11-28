@@ -50,6 +50,7 @@ import { BackgroundModel, type BackgroundTask } from "./background.svelte";
 import { TodosModel, type TodoList } from "./todos.svelte";
 import type { components } from "#lib/api/generated/openapi.js";
 import { RoutineReportsModel, type RoutineReport } from "#lib/routines/reports.js";
+import { turnIsLive } from "#lib/composer/sendRules.js";
 
 export interface HistoryBlock {
   kind: "block";
@@ -279,6 +280,14 @@ const ON_ITS_WAY: ReadonlySet<InputUiState> = new Set([
 /** Эти удержания принадлежат самому сообщению и не делают его ждущим чужого хода. */
 const OWN_HOLDS: ReadonlySet<string> = new Set(["attachments_pending", "run_in_progress"]);
 
+/** Ввод, который занимает место очереди, или `null`, когда место свободно. */
+function slotInput(slot: RunSlot): string | null {
+  if (typeof slot !== "object" || slot === null) return null;
+  if ("running" in slot) return slot.running.input_id;
+  if ("dispatching" in slot) return slot.dispatching.input_id;
+  return null;
+}
+
 function reasonOf(hold: unknown): string {
   return typeof hold === "object" && hold !== null
     ? String((hold as { reason?: unknown }).reason ?? "")
@@ -410,7 +419,20 @@ export class ChatStore {
       (this.phase as { phase?: string } | null)?.phase === "context_maintenance" ||
       this.timeline.entries.some((entry) => entry.kind === "compaction" && entry.compaction.ok === null),
   );
+  /** Последнее прерывание хода; после начала нового хода запись снимается, это уже прошлый ход. */
   interrupt = $state<Record<string, unknown> | null>(null);
+  // Команды прерываний, чей ход уже сменился новым. Машина закрывает прерывание вместе
+  // с концом хода, а это бывает уже следующий ход: поздний итог старой команды не должен
+  // вернуть «Прервано» под новый ход. Хранилище живёт дольше экрана, поэтому знание здесь.
+  readonly #interruptDismissed = new SvelteSet<string>();
+  // Ввод, который держал место очереди, когда пришла запись прерывания.
+  #interruptInput: string | null = null;
+  #turnLive = false;
+
+  /** Итог этой команды прерывания относится к ходу, после которого уже начался новый. */
+  interruptDismissed(commandId: string | null | undefined): boolean {
+    return !!commandId && this.#interruptDismissed.has(commandId);
+  }
   attachments = new SvelteMap<string, Record<string, unknown>>();
   unknownKinds = $state(0);
   hiddenCount = $state(0);
@@ -537,6 +559,7 @@ export class ChatStore {
       },
       applySnapshot: (data) => {
         this.#applySnapshot(data as SnapshotData);
+        this.#noteTurn();
       },
       applyEvents: (batch) => this.#applyBatch(batch),
       fetchRange: (after, limit) =>
@@ -1020,6 +1043,7 @@ export class ChatStore {
       return;
     }
     this.#dispatch(event);
+    this.#noteTurn();
   }
 
   /** Лента субагента открыта: её блоки применяются сразу, пока лента разговора оторвана от хвоста. */
@@ -1053,6 +1077,22 @@ export class ChatStore {
   #flushHeld(): void {
     const events = this.#held.splice(0);
     for (const event of events) this.#dispatch(event);
+    this.#noteTurn();
+  }
+
+  /** Начался новый ход: прерывание прошлого хода больше не его итог. */
+  #noteTurn(): void {
+    const live = turnIsLive(this.activity, this.queue.run_slot);
+    const started = live && !this.#turnLive;
+    this.#turnLive = live;
+    if (!started || !this.interrupt) return;
+    // Фаза того же хода (ожидание разрешения и обратно) новым ходом не считается.
+    const input = slotInput(this.queue.run_slot);
+    if (input !== null && input === this.#interruptInput) return;
+    const command = this.interrupt.command_id;
+    if (typeof command === "string") this.#interruptDismissed.add(command);
+    this.interrupt = null;
+    this.#interruptInput = null;
   }
 
 
@@ -1336,6 +1376,10 @@ export class ChatStore {
           // Запросы прерванного хода закрывает машина, и на каждый приходит request_closed.
           // Сами их не закрываем: одобрение запуска, предложение настройки и облачное окно
           // к ходу не привязаны, хаб их при прерывании не трогает.
+          const command = event.payload.command_id;
+          if (typeof command === "string" && this.#interruptDismissed.has(command)) return;
+          const previous = this.interrupt?.command_id;
+          if (command !== previous) this.#interruptInput = slotInput(this.queue.run_slot);
           this.interrupt = { ...event.payload };
         }
         return;

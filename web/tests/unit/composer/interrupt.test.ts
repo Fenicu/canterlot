@@ -98,35 +98,41 @@ describe("InterruptControl", () => {
 });
 
 describe("InterruptControl after the next turn", () => {
-  it("late_terminal_status_of_an_interrupt_reset_by_a_newer_turn_is_ignored", async () => {
-    const deps: InterruptDeps = {
-      conversationId: "conv-1",
-      api: async () => ({ requested: { interrupt_command_id: "c1", withdraw_command_id: null } }),
-    };
-    const control = new InterruptControl(deps);
-    await control.interrupt();
-    control.applyStatus("acknowledged", "c1");
+  it("reset_clears_a_finished_interrupt_but_keeps_a_pending_one", async () => {
+    const control = new InterruptControl({ conversationId: "conv-1" });
     control.applyStatus("completed", "c1");
     expect(control.label).toBe("Прервано");
-    // Следующий ход начался: итог прошлого прерывания убран.
     control.reset();
     expect(control.label).toBe(INTERRUPT_IDLE);
-    expect(control.stale("c1")).toBe(true);
-    // Машина досылает тот же итог, когда кончается уже новый ход.
-    control.applyStatus("completed", "c1");
-    expect(control.label).toBe(INTERRUPT_IDLE);
-    // Новое прерывание показывает свой итог.
-    control.applyStatus("completed", "c2");
-    expect(control.label).toBe("Прервано");
-    expect(control.stale("c2")).toBe(false);
+    expect(control.command).toBeNull();
+
+    const pending = new InterruptControl({
+      conversationId: "conv-1",
+      api: async () => ({ requested: { interrupt_command_id: "c2", withdraw_command_id: null } }),
+    });
+    await pending.interrupt();
+    pending.reset();
+    expect(pending.running).toBe(true);
+    expect(pending.command).toBe("c2");
   });
 
-  it("interrupt_known_only_from_events_is_also_dismissed_by_reset", () => {
-    const control = new InterruptControl({ conversationId: "conv-1" });
-    control.applyStatus("acknowledged", "c1");
-    control.reset();
-    control.applyStatus("completed", "c1");
-    expect(control.label).toBe(INTERRUPT_IDLE);
-    expect(control.stale("c1")).toBe(true);
+  it("drop_releases_an_interrupt_whose_turn_was_replaced", async () => {
+    vi.useFakeTimers();
+    try {
+      const control = new InterruptControl({
+        conversationId: "conv-1",
+        api: async () => ({ requested: { interrupt_command_id: "c1", withdraw_command_id: null } }),
+      });
+      await control.interrupt();
+      control.applyStatus("acknowledged", "c1");
+      control.drop();
+      expect(control.running).toBe(false);
+      expect(control.label).toBe(INTERRUPT_IDLE);
+      // Срок ожидания снят: кнопка не скажет «не подтверждено» под новым ходом.
+      vi.runAllTimers();
+      expect(control.label).toBe(INTERRUPT_IDLE);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

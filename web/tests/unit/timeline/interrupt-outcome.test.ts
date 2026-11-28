@@ -6,6 +6,7 @@ import { TimelineModel } from "#lib/stores/timeline.js";
 import type { ChatStore } from "#lib/stores/chat.svelte.js";
 import { RoutineReportsModel } from "#lib/routines/reports.js";
 import { InterruptControl } from "#lib/composer/interrupt.svelte.js";
+import { endTurn, interruptEvent, startTurn, warmChat } from "../stores/interrupt-turns.js";
 
 vi.mock("#lib/timeline/EventEntry.svelte", () => ({ default: () => undefined }));
 vi.mock("#lib/timeline/UserBubble.svelte", () => ({ default: () => undefined }));
@@ -71,23 +72,71 @@ describe("interrupt outcome row", () => {
     control.applyStatus(record.status, record.command_id);
     expect(outcome(render(idleChat(record), control))).toBe("Прервано");
   });
+});
 
-  it("outcome_of_an_old_interrupt_does_not_return_after_a_newer_turn", () => {
-    const record = { command_id: OLD_INTERRUPT, status: "completed" };
-    const control = new InterruptControl({ conversationId: "c" });
-    control.applyStatus(record.status, record.command_id);
-    // Следующий ход начался и кончился; машина и хаб досылают тот же итог прерывания.
-    control.reset();
-    control.applyStatus(record.status, record.command_id);
-    expect(outcome(render(idleChat({ ...record }), control))).toBeNull();
+describe("interrupt outcome row after re-opening a warm chat", () => {
+  let instance: ReturnType<typeof mount> | undefined;
+
+  beforeEach(() => {
+    vi.stubGlobal("ResizeObserver", Quiet);
+    vi.stubGlobal("IntersectionObserver", Quiet);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(4000);
   });
 
-  it("old_interrupt_record_kept_by_the_store_does_not_mark_a_newer_turn_as_interrupted", () => {
-    const record = { command_id: OLD_INTERRUPT, status: "completed" };
-    const control = new InterruptControl({ conversationId: "c" });
-    control.applyStatus(record.status, record.command_id);
-    control.reset();
-    // Хранилище держит последнюю запись прерывания до следующего снимка.
-    expect(outcome(render(idleChat(record), control))).toBeNull();
+  afterEach(() => {
+    if (instance) void unmount(instance);
+    instance = undefined;
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    document.body.textContent = "";
+  });
+
+  // Экран чата создаёт кнопку прерывания заново при каждом открытии и отдаёт ей запись хранилища.
+  function reopen(chat: ChatStore): HTMLElement {
+    if (instance) void unmount(instance);
+    document.body.textContent = "";
+    const control = new InterruptControl({ conversationId: chat.id });
+    const record = chat.interrupt as { status?: string; command_id?: string } | null;
+    if (record?.status) control.applyStatus(record.status, record.command_id ?? null);
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    instance = mount(Timeline, { target, props: { chat, now: NOW, interrupt: control } });
+    flushSync();
+    return target;
+  }
+
+  const outcome = (target: HTMLElement) => target.querySelector('[data-role="interrupt-outcome"]')?.textContent?.trim() ?? null;
+
+  it("outcome_of_an_interrupt_before_a_finished_turn_does_not_return_on_reopen", () => {
+    const chat = warmChat();
+    startTurn(chat, "i1");
+    interruptEvent(chat, OLD_INTERRUPT, "sent_to_agent");
+    interruptEvent(chat, OLD_INTERRUPT, "acknowledged");
+    interruptEvent(chat, OLD_INTERRUPT, "completed");
+    endTurn(chat);
+    startTurn(chat, "i2");
+    endTurn(chat);
+    expect(outcome(reopen(chat))).toBeNull();
+  });
+
+  it("late_completion_of_an_earlier_interrupt_does_not_mark_the_next_turn", () => {
+    const chat = warmChat();
+    startTurn(chat, "i1");
+    interruptEvent(chat, OLD_INTERRUPT, "acknowledged");
+    endTurn(chat);
+    startTurn(chat, "i2");
+    interruptEvent(chat, OLD_INTERRUPT, "completed");
+    endTurn(chat);
+    expect(outcome(reopen(chat))).toBeNull();
+  });
+
+  it("interrupt_of_the_last_turn_still_shows_after_reopen", () => {
+    const chat = warmChat();
+    startTurn(chat, "i1");
+    interruptEvent(chat, OLD_INTERRUPT, "acknowledged");
+    interruptEvent(chat, OLD_INTERRUPT, "completed");
+    endTurn(chat);
+    expect(outcome(reopen(chat))).toBe("Прервано");
+    expect(outcome(reopen(chat))).toBe("Прервано");
   });
 });

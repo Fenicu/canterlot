@@ -86,6 +86,10 @@
 		if (status) interrupt.applyStatus(status, commandId);
 	});
 	$effect(() => {
+		// Хранилище сняло прерывание: начался новый ход, ждать итог старой команды незачем.
+		if (interrupt.command && chat.interruptDismissed(interrupt.command)) interrupt.drop();
+	});
+	$effect(() => {
 		if (!turn) armReset = true;
 		else if (armReset && !interrupt.running) {
 			armReset = false;
