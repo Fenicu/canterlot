@@ -23,7 +23,7 @@
 	import type { ProviderLimits } from '#lib/stores/limits.js';
 	import { limitThresholds } from '#lib/stores/limitThresholds.svelte.js';
 	import { runningCount } from '#lib/stores/delegation.js';
-	import { liveNodes } from './delegationNodes';
+	import { hasMirroredSubagent, liveNodes } from './delegationNodes';
 	import { isSubagentCall } from '#lib/timeline/rows.js';
 	import { ACCEPT_LABEL, acceptView, type AcceptDetail } from './accept';
 	import { nudgeStateText } from '#lib/timeline/nudge.js';
@@ -118,7 +118,7 @@
 	} = $props();
 
 	let menuOpen = $state(false);
-	const delegated = $derived(hasChildren || pendingItems(chat.spawnQueue).length > 0 || chat.timeline.entries.some((entry) => entry.kind === 'block' && isSubagentCall(entry.block)));
+	const delegated = $derived(hasChildren || pendingItems(chat.spawnQueue).length > 0 || chat.timeline.entries.some((entry) => entry.kind === 'block' && isSubagentCall(entry.block)) || hasMirroredSubagent(chat));
 	// Есть «Делегирование» — есть что показать в панели: на широком столе она открывается сама.
 	$effect.pre(() => {
 		pane.delegated = delegated;

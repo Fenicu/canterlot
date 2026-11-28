@@ -111,4 +111,10 @@ describe('stores/delegation groups', () => {
 			['s', 'done']
 		]);
 	});
+
+	it('a_mirror_only_live_node_keeps_what_the_server_knows_about_the_subagent', () => {
+		const server = { ...node('a', 'running', 0), parent_block_id: 'p', subagent: { name: 'Explore', model: 'opus' } };
+		const live = { ...node('a', 'done', 0, 3), parent_block_id: null, subagent: null };
+		expect(mergeNodes([server], [live])).toEqual([{ ...live, parent_block_id: 'p', subagent: { name: 'Explore', model: 'opus' } }]);
+	});
 });

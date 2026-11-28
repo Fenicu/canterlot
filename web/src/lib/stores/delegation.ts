@@ -110,11 +110,20 @@ export function interruptedCount(nodes: readonly DelegationNode[]): number {
 	return nodes.filter((node) => INTERRUPTED.has(node.state)).length;
 }
 
-/** Снимок хаба дополняется живыми узлами: у одного блока побеждает живой. */
+/**
+ * Снимок хаба дополняется живыми узлами: у одного блока побеждает живой. Живой узел из зеркала
+ * фоновых задач не знает ни имени субагента, ни родителя, их оставляет снимок.
+ */
 export function mergeNodes(server: readonly DelegationNode[], live: readonly DelegationNode[]): DelegationNode[] {
 	const map = new Map<string, DelegationNode>();
 	for (const node of server) map.set(node.block_id, node);
-	for (const node of live) map.set(node.block_id, node);
+	for (const node of live) {
+		const known = map.get(node.block_id);
+		map.set(
+			node.block_id,
+			known ? { ...node, parent_block_id: node.parent_block_id ?? known.parent_block_id, subagent: node.subagent ?? known.subagent } : node
+		);
+	}
 	return [...map.values()];
 }
 

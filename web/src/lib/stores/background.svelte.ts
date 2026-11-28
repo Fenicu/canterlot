@@ -8,6 +8,9 @@ export interface BackgroundFact {
 	state: string;
 	kind: string;
 	endedAt: number | null;
+	/** Описание и начало задачи: узел субагента, чей блок вызова не загружен. */
+	description?: string;
+	startedAt?: number;
 }
 
 /** Зеркало списка хаба: по записи на задачу, `task_id` может работать снова после конца. */
@@ -36,7 +39,9 @@ export class BackgroundModel {
 			facts.set(task.block_id, {
 				kind: task.kind,
 				state: task.state === 'running' && !live ? 'stopped' : task.state,
-				endedAt: ended
+				endedAt: ended,
+				description: task.description,
+				startedAt: Date.parse(task.started_at)
 			});
 		}
 		return facts;

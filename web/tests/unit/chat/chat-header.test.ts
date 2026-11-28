@@ -5,6 +5,7 @@ import { LANE_CLOSED_KEY, pane } from "#lib/shell/pane.svelte.js";
 import { criticalLimit } from "#lib/screens/chat/criticalLimit.js";
 import { DEFAULT_LIMIT_THRESHOLDS, type ProviderLimits } from "#lib/stores/limits.js";
 import type { ChatStore } from "#lib/stores/chat.svelte.js";
+import { BlockModel } from "#lib/stores/blocks.js";
 
 vi.mock("#lib/api/client.js", async (original) => ({
   ...(await original<typeof import("#lib/api/client.js")>()),
@@ -40,6 +41,8 @@ function chatWith(patch: Record<string, unknown> = {}, detail: Record<string, un
     alarms: [],
     spawnQueue: [],
     timeline: { entries: [] },
+    blocks: new Map(),
+    backgroundFacts: new Map(),
     nudge: null,
     goal: null,
     turnRecorded: true,
@@ -229,6 +232,48 @@ describe("chat/ChatHeader", () => {
       flushSync();
       expect(pane.view).toBe("delegation");
       expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    });
+
+    /** Зеркало фоновых задач хаба по блокам вызовов, как `ChatStore.backgroundFacts`. */
+    const facts = (...items: [string, string, string][]) =>
+      new Map(items.map(([blockId, kind, state]) => [blockId, { kind, state, endedAt: null, description: blockId, startedAt: NOW - 60_000 }]));
+    const claude = { harness: { id: "claude_code", title: "Claude Code", provider: "claude" } };
+
+    it("a_running_subagent_known_only_from_the_background_mirror_shows_delegation", () => {
+      pane.width = 1440;
+      const chat = chatWith({ blocks: new Map(), backgroundFacts: facts(["00000000-0000-0000-0000-000000000001", "agent", "running"]) }, claude);
+      const target = show(chat);
+      expect(pane.delegated).toBe(true);
+      expect(plain(button(target)?.textContent)).toBe("Делегирование · 1");
+    });
+
+    it("a_loaded_call_block_of_the_same_subagent_is_counted_once", () => {
+      pane.width = 1440;
+      const id = "00000000-0000-0000-0000-000000000001";
+      const call = new BlockModel(id, "tool_call");
+      call.toolName = "Agent";
+      call.agent = "main";
+      call.state = "final";
+      call.createdSeq = "1";
+      const chat = chatWith(
+        { blocks: new Map([[id, call]]), timeline: { entries: [{ kind: "block", block: call }] }, backgroundFacts: facts([id, "agent", "running"]) },
+        claude,
+      );
+      expect(plain(button(show(chat))?.textContent)).toBe("Делегирование · 1");
+    });
+
+    it("a_finished_subagent_from_the_mirror_still_shows_delegation_without_a_count", () => {
+      pane.width = 1440;
+      const chat = chatWith({ blocks: new Map(), backgroundFacts: facts(["00000000-0000-0000-0000-000000000001", "agent", "completed"]) }, claude);
+      expect(plain(button(show(chat))?.textContent)).toBe("Делегирование");
+    });
+
+    it("a_background_bash_command_is_not_delegation", () => {
+      pane.width = 1440;
+      const chat = chatWith({ blocks: new Map(), backgroundFacts: facts(["00000000-0000-0000-0000-000000000002", "bash", "running"]) }, claude);
+      const target = show(chat);
+      expect(pane.delegated).toBe(false);
+      expect(button(target)).toBeUndefined();
     });
 
     it("leaving_the_chat_clears_the_report", () => {
