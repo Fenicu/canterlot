@@ -140,8 +140,8 @@ pub struct ProviderView {
     pub machine_credentials: Vec<MachineCredentialView>,
     /// Сбросы лимитов по машинам.
     pub machine_credits: Vec<MachineCreditsView>,
-    /// Публичный статус провайдера со страницы statuspage; `null`, пока хаб её не опрашивал
-    /// или провайдер без такой страницы (OpenCode).
+    /// Публичный статус провайдера со страницы статуса (statuspage у Claude и Codex, лента
+    /// OpenCode); `null`, пока хаб её не опрашивал или провайдер без такой страницы.
     pub status: Option<crate::provider_status::ProviderStatusView>,
 }
 impl From<limits::ProviderLimits> for ProviderView {

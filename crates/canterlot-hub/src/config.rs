@@ -678,7 +678,8 @@ impl CloudConfig {
     }
 }
 
-/// `[provider_status]`: опрос публичных страниц статуса провайдеров (statuspage).
+/// `[provider_status]`: опрос публичных страниц статуса провайдеров (statuspage у Claude
+/// и Codex, своя лента у OpenCode).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderStatusConfig {
@@ -688,6 +689,7 @@ pub struct ProviderStatusConfig {
     pub interval: Duration,
     pub claude: Option<StatusPageOverride>,
     pub codex: Option<StatusPageOverride>,
+    pub opencode: Option<StatusPageOverride>,
 }
 
 /// Замена встроенного адреса страницы или списка компонентов провайдера.
@@ -698,12 +700,22 @@ pub struct StatusPageOverride {
     pub components: Option<Vec<String>>,
 }
 
+/// Формат ответа страницы статуса. Задан для каждого провайдера, а не угадывается по ответу.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusFormat {
+    /// Atlassian statuspage: `summary.json`, компоненты по имени.
+    Statuspage,
+    /// Лента `opencode.ai/status/api/status`, компоненты по `service`.
+    OpenCode,
+}
+
 /// Страница статуса одного провайдера после подстановки умолчаний.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusPage {
     pub provider: &'static str,
     pub url: String,
     pub components: Vec<String>,
+    pub format: StatusFormat,
 }
 
 impl Default for ProviderStatusConfig {
@@ -713,6 +725,7 @@ impl Default for ProviderStatusConfig {
             interval: Duration::from_secs(180),
             claude: None,
             codex: None,
+            opencode: None,
         }
     }
 }
@@ -739,9 +752,10 @@ impl ProviderStatusConfig {
         Ok(())
     }
 
-    /// Встроенные страницы Claude и Codex с заменами из конфига.
+    /// Встроенные страницы Claude, Codex и OpenCode с заменами из конфига.
     pub fn pages(&self) -> Vec<StatusPage> {
         let page = |provider: &'static str,
+                    format: StatusFormat,
                     url: &str,
                     components: &[&str],
                     custom: &Option<StatusPageOverride>| {
@@ -752,20 +766,32 @@ impl ProviderStatusConfig {
                 components: custom
                     .components
                     .unwrap_or_else(|| components.iter().map(|name| (*name).to_owned()).collect()),
+                format,
             }
         };
         vec![
             page(
                 "claude",
+                StatusFormat::Statuspage,
                 "https://status.claude.com/api/v2/summary.json",
                 &["Claude Code", "Claude API (api.anthropic.com)"],
                 &self.claude,
             ),
             page(
                 "codex",
+                StatusFormat::Statuspage,
                 "https://status.openai.com/api/v2/summary.json",
                 &["Responses", "Login"],
                 &self.codex,
+            ),
+            // Подписке OpenCode Go важны только модели Go и шлюз; консоль и прочие службы
+            // её сессий не касаются.
+            page(
+                "opencode",
+                StatusFormat::OpenCode,
+                "https://opencode.ai/status/api/status",
+                &["go", "inference"],
+                &self.opencode,
             ),
         ]
     }

@@ -20,6 +20,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 const CLAUDE: &str = include_str!("../fixtures/provider_status/claude_summary.json");
+const OPENCODE: &str = include_str!("../fixtures/provider_status/opencode_status.json");
 const INTERVAL: std::time::Duration = std::time::Duration::from_secs(180);
 
 #[derive(Clone, Default)]
@@ -36,8 +37,12 @@ impl Fake {
 
 /// Локальная страница статуса: тело задаёт тест, `None` — ответ 503.
 async fn serve(fake: Fake) -> String {
+    serve_at(fake, "/api/v2/summary.json").await
+}
+
+async fn serve_at(fake: Fake, path: &'static str) -> String {
     let app = Router::new().route(
-        "/api/v2/summary.json",
+        path,
         get(move |headers: HeaderMap| {
             let fake = fake.clone();
             async move {
@@ -54,7 +59,7 @@ async fn serve(fake: Fake) -> String {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    format!("http://{addr}/api/v2/summary.json")
+    format!("http://{addr}{path}")
 }
 
 fn claude_page(url: &str) -> StatusPage {
@@ -227,6 +232,69 @@ async fn poller_stores_the_level_and_announces_only_changes() {
 
     let headers = fake.headers.lock().unwrap();
     assert_eq!(headers.len(), 5);
+    for request in headers.iter() {
+        assert_eq!(request["user-agent"], "canterlot-hub");
+        assert!(request.get("cookie").is_none());
+        assert!(request.get("authorization").is_none());
+    }
+}
+
+/// Лента OpenCode идёт тем же путём, что и statuspage: хранение, событие, устаревший ответ.
+#[tokio::test]
+async fn poller_reads_the_opencode_feed_and_distrusts_a_stale_one() {
+    let pool = canterlot_hub::testkit::db().await;
+    testkit::seed(&pool).await;
+    let fake = Fake::default();
+    fake.set(Some(OPENCODE));
+    let url = serve_at(fake.clone(), "/status/api/status").await;
+    let mut page = ProviderStatusConfig::default()
+        .pages()
+        .into_iter()
+        .find(|page| page.provider == "opencode")
+        .unwrap();
+    page.url = url.clone();
+    let client = provider_status::client().unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    let status = provider_status::load(&mut conn, "opencode", Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.level, ProviderStatusLevel::Degraded);
+    assert_eq!(status.components, ["Go"]);
+    assert_eq!(status.url, url.trim_end_matches("/api/status"));
+    assert_eq!(status.incidents[0].name, "Elevated error rates on Go");
+    let seen = changes(&pool).await;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0]["provider"], "opencode");
+    assert_eq!(seen[0]["status"]["level"], "degraded");
+    let validator = validator();
+    for event in event_rows(&pool).await {
+        assert!(validator.is_valid(&event), "{event}");
+    }
+
+    // `stale: true` — чтению нельзя верить: как неудачный опрос, прежние данные остаются.
+    let mut feed: Value = serde_json::from_str(OPENCODE).unwrap();
+    feed["stale"] = json!(true);
+    feed["components"] = json!([{"service": "go", "status": "outage", "reason": "errors"}]);
+    fake.set(Some(&feed.to_string()));
+    provider_status::poll_once(&pool, &client, std::slice::from_ref(&page), INTERVAL)
+        .await
+        .unwrap();
+    assert_eq!(changes(&pool).await.len(), 1);
+    let (level, failed): (String, bool) =
+        sqlx::query_as("select level,failed from provider_status where provider='opencode'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(level, "degraded");
+    assert!(failed);
+
+    let headers = fake.headers.lock().unwrap();
+    assert_eq!(headers.len(), 2);
     for request in headers.iter() {
         assert_eq!(request["user-agent"], "canterlot-hub");
         assert!(request.get("cookie").is_none());

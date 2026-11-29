@@ -24476,7 +24476,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ProviderStatusView",
-                "description": "Публичный статус провайдера со страницы statuspage; `null`, пока хаб её не опрашивал\nили провайдер без такой страницы (OpenCode)."
+                "description": "Публичный статус провайдера со страницы статуса (statuspage у Claude и Codex, лента\nOpenCode); `null`, пока хаб её не опрашивал или провайдер без такой страницы."
               },
               {
                 "type": "null"

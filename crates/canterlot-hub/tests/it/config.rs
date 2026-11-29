@@ -712,3 +712,44 @@ fn pricing_section_is_optional_and_overrides_the_price_table() {
         assert!(HubConfig::load(&path).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn provider_status_includes_opencode_with_its_own_format_and_override() {
+    use canterlot_hub::config::StatusFormat;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.toml");
+    fs::write(&path, PILOT_BASE).unwrap();
+    let pages = HubConfig::load(&path).unwrap().provider_status.pages();
+    let opencode = pages
+        .iter()
+        .find(|page| page.provider == "opencode")
+        .expect("opencode is polled by default");
+    assert_eq!(opencode.url, "https://opencode.ai/status/api/status");
+    assert_eq!(opencode.components, ["go", "inference"]);
+    assert_eq!(opencode.format, StatusFormat::OpenCode);
+    for page in pages.iter().filter(|page| page.provider != "opencode") {
+        assert_eq!(page.format, StatusFormat::Statuspage, "{}", page.provider);
+    }
+
+    fs::write(
+        &path,
+        format!(
+            "{PILOT_BASE}[provider_status.opencode]\nurl = \"https://status.example.com/api/status\"\n"
+        ),
+    )
+    .unwrap();
+    let pages = HubConfig::load(&path).unwrap().provider_status.pages();
+    let opencode = pages
+        .iter()
+        .find(|page| page.provider == "opencode")
+        .unwrap();
+    assert_eq!(opencode.url, "https://status.example.com/api/status");
+    assert_eq!(opencode.format, StatusFormat::OpenCode);
+
+    fs::write(
+        &path,
+        format!("{PILOT_BASE}[provider_status.opencode]\nurl = \"ftp://x\"\n"),
+    )
+    .unwrap();
+    assert!(HubConfig::load(&path).is_err());
+}

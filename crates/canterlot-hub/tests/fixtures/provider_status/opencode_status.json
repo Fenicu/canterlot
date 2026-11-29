@@ -1,0 +1,22 @@
+{
+  "updatedAt": 1795920272498,
+  "since": 1792028534694,
+  "stale": false,
+  "status": "degraded",
+  "components": [
+    {"service": "console", "status": "degraded", "reason": "errors", "since": 1795827212498, "models": [], "breakdown": [], "speed": {}},
+    {"service": "logs", "status": "operational", "reason": "none", "since": 1792028534694, "models": [], "breakdown": [], "speed": {}},
+    {"service": "inference", "status": "operational", "reason": "none", "since": 1792028534694, "models": [], "breakdown": [], "speed": {}},
+    {"service": "go", "status": "degraded", "reason": "errors", "since": 1795919972498, "models": [], "breakdown": [], "speed": {"ttft": 1494, "tps": 181}},
+    {"service": "payg", "status": "operational", "reason": "none", "since": 1794942332299, "models": [], "breakdown": [], "speed": {}},
+    {"service": "free", "status": "operational", "reason": "none", "since": 1792028534694, "models": [], "breakdown": [], "speed": {}}
+  ],
+  "incidents": [
+    {"id": "payg-1795919000000", "event": "payg errors", "service": "payg", "startedAt": 1795919000000, "status": "degraded", "reason": "errors", "models": ["example-model"]},
+    {"id": "inference-1794942152299", "event": "inference latency", "service": "inference", "startedAt": 1794942152299, "resolvedAt": 1794942332299, "status": "degraded", "reason": "latency", "models": []},
+    {"id": "go-1795919972498", "event": "go errors", "service": "go", "startedAt": 1795919972498, "status": "degraded", "reason": "errors", "models": ["example-model"]},
+    {"id": "inference-1795920000000", "event": "inference upstream", "service": "inference", "startedAt": 1795920000000, "resolvedAt": 1795929999999, "status": "outage", "reason": "upstream", "models": []}
+  ],
+  "notes": [],
+  "history": []
+}

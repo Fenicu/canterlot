@@ -1,5 +1,6 @@
-//! Публичный статус провайдеров: хаб сам читает страницы statuspage (Claude, OpenAI)
-//! и сводит нужные компоненты к одному уровню для полосы лимитов и маршрута.
+//! Публичный статус провайдеров: хаб сам читает страницы statuspage (Claude, OpenAI) и
+//! ленту статуса OpenCode и сводит нужные компоненты к одному уровню для полосы лимитов
+//! и маршрута.
 //! Статус только советует: ничего не запрещает и в запрос не кладёт данных владельца.
 
 use std::{collections::HashMap, time::Duration};
@@ -13,7 +14,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    config::{ProviderStatusConfig, StatusPage},
+    config::{ProviderStatusConfig, StatusFormat, StatusPage},
     events::{self, NewEvent, Scope},
 };
 
@@ -193,9 +194,35 @@ fn site_of(api_url: &str) -> String {
         .unwrap_or_else(|| api_url.to_owned())
 }
 
+/// Страница для человека, пока ответ не назвал своей: у ленты OpenCode это адрес без
+/// `/api/status`, у statuspage — корень сайта.
+fn human_url(page: &StatusPage) -> String {
+    match page.format {
+        StatusFormat::OpenCode => page
+            .url
+            .strip_suffix("/api/status")
+            .filter(|rest| http_url(Some(rest)).is_some())
+            .map_or_else(|| site_of(&page.url), str::to_owned),
+        StatusFormat::Statuspage => site_of(&page.url),
+    }
+}
+
+/// Разбирает ответ страницы в её формате. `now` отделяет текущие инциденты от закрытых
+/// там, где страница пишет время закрытия.
+pub fn read_page(
+    body: &[u8],
+    page: &StatusPage,
+    now: DateTime<Utc>,
+) -> Result<Reading, &'static str> {
+    match page.format {
+        StatusFormat::Statuspage => read_statuspage(body, page),
+        StatusFormat::OpenCode => read_opencode(body, page, now),
+    }
+}
+
 /// Сводит `summary.json` к уровню по перечисленным компонентам. Компонент, которого
 /// нет на странице, не учитывается; если нет ни одного — берётся общий индикатор.
-pub fn read_page(body: &[u8], page: &StatusPage) -> Result<Reading, &'static str> {
+fn read_statuspage(body: &[u8], page: &StatusPage) -> Result<Reading, &'static str> {
     let summary: Summary =
         serde_json::from_slice(body).map_err(|_| "provider_status_unreadable")?;
     let mut level: Option<ProviderStatusLevel> = None;
@@ -242,7 +269,140 @@ pub fn read_page(body: &[u8], page: &StatusPage) -> Result<Reading, &'static str
         components: affected,
         incidents,
         url: http_url(summary.page.as_ref().and_then(|page| page.url.as_deref()))
-            .unwrap_or_else(|| site_of(&page.url)),
+            .unwrap_or_else(|| human_url(page)),
+    })
+}
+
+/// Лента `opencode.ai/status/api/status`. Время в миллисекундах Unix.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenCodeFeed {
+    /// `true`: сама страница не доверяет своим данным.
+    #[serde(default)]
+    stale: bool,
+    /// Общий статус страницы обязателен: по нему ответ отличается от чужого формата,
+    /// но уровень по нему не считается — он охватывает и консоль, и платные модели.
+    #[allow(dead_code)]
+    status: String,
+    components: Vec<OpenCodeComponent>,
+    #[serde(default)]
+    incidents: Vec<OpenCodeIncident>,
+}
+
+#[derive(Deserialize)]
+struct OpenCodeComponent {
+    service: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OpenCodeIncident {
+    service: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    resolved_at: Option<i64>,
+}
+
+/// `operational`, `degraded`, `outage`. Прочее (`no_data` и новые слова) не даёт уровня,
+/// как незнакомый статус компонента statuspage: компонент пропускается.
+fn opencode_level(status: &str) -> Option<ProviderStatusLevel> {
+    Some(match status {
+        "operational" => ProviderStatusLevel::Ok,
+        "degraded" => ProviderStatusLevel::Degraded,
+        "outage" => ProviderStatusLevel::MajorOutage,
+        _ => return None,
+    })
+}
+
+/// Названия служб так, как их пишет страница для человека.
+fn opencode_service(service: &str) -> &str {
+    match service {
+        "go" => "Go",
+        "inference" => "Inference API",
+        other => other,
+    }
+}
+
+/// Что случилось: по причине, а без понятной причины — по статусу.
+fn opencode_trouble(status: Option<&str>, reason: Option<&str>) -> &'static str {
+    match reason {
+        Some("errors") => "Elevated error rates",
+        Some("latency") => "Slow responses",
+        Some("upstream") => "Upstream provider issues",
+        _ => match status {
+            Some("outage") => "Outage",
+            _ => "Degraded performance",
+        },
+    }
+}
+
+/// Уровень — худший из перечисленных служб (`go`, `inference`); служба без понятного
+/// статуса или отсутствующая пропускается. Без единой понятной службы уровень `unknown`:
+/// общий статус ленты к OpenCode Go не относится. `stale: true` — как неудачный опрос.
+fn read_opencode(
+    body: &[u8],
+    page: &StatusPage,
+    now: DateTime<Utc>,
+) -> Result<Reading, &'static str> {
+    let feed: OpenCodeFeed =
+        serde_json::from_slice(body).map_err(|_| "provider_status_unreadable")?;
+    if feed.stale {
+        return Err("provider_status_stale");
+    }
+    let listed = |service: &str| page.components.iter().any(|name| name == service);
+    let mut level: Option<ProviderStatusLevel> = None;
+    let mut affected: Vec<String> = Vec::new();
+    let mut troubles: Vec<&str> = Vec::new();
+    for component in feed.components.iter().filter(|c| listed(&c.service)) {
+        let Some(found) = component.status.as_deref().and_then(opencode_level) else {
+            continue;
+        };
+        level = Some(level.map_or(found, |known| known.max(found)));
+        let name = opencode_service(&component.service).to_owned();
+        if found != ProviderStatusLevel::Ok && !affected.contains(&name) {
+            affected.push(name);
+            let trouble =
+                opencode_trouble(component.status.as_deref(), component.reason.as_deref());
+            if !troubles.contains(&trouble) {
+                troubles.push(trouble);
+            }
+        }
+    }
+    let level = level.unwrap_or(ProviderStatusLevel::Unknown);
+    let description = match level {
+        ProviderStatusLevel::Ok => "All services operational".to_owned(),
+        ProviderStatusLevel::Unknown => String::new(),
+        _ => troubles.join("; "),
+    };
+    let now_ms = now.timestamp_millis();
+    let incidents = feed
+        .incidents
+        .iter()
+        .filter(|incident| listed(&incident.service))
+        .filter(|incident| incident.resolved_at.is_none_or(|at| at > now_ms))
+        .take(MAX_INCIDENTS)
+        .map(|incident| ProviderIncident {
+            name: clip(&format!(
+                "{} on {}",
+                opencode_trouble(incident.status.as_deref(), incident.reason.as_deref()),
+                opencode_service(&incident.service)
+            )),
+            url: None,
+        })
+        .collect();
+    Ok(Reading {
+        level,
+        description: clip(&description),
+        components: affected,
+        incidents,
+        url: human_url(page),
     })
 }
 
@@ -393,7 +553,7 @@ pub async fn record(
          values($1,'unknown',$2,$3,true,$3) on conflict do nothing",
     )
     .bind(page.provider)
-    .bind(site_of(&page.url))
+    .bind(human_url(page))
     .bind(now)
     .execute(&mut *tx)
     .await?;
@@ -538,7 +698,7 @@ async fn fetch(client: &reqwest::Client, page: &StatusPage) -> Result<Reading, &
         }
         body.extend_from_slice(&chunk);
     }
-    read_page(&body, page)
+    read_page(&body, page, Utc::now())
 }
 
 /// Один проход по всем страницам.
@@ -611,6 +771,16 @@ mod tests {
         include_str!("../tests/fixtures/provider_status/claude_summary_real_2026-11-12.json");
     const OPENAI_REAL: &str =
         include_str!("../tests/fixtures/provider_status/openai_summary_real_2026-11-12.json");
+    const OPENCODE: &str = include_str!("../tests/fixtures/provider_status/opencode_status.json");
+
+    /// Время чтения в тестах: `updatedAt` образца, а не часы машины.
+    fn at() -> DateTime<Utc> {
+        DateTime::from_timestamp_millis(1_795_920_272_498).unwrap()
+    }
+
+    fn read(body: &[u8], page: &StatusPage) -> Result<Reading, &'static str> {
+        read_page(body, page, at())
+    }
 
     fn page(provider: &'static str) -> StatusPage {
         ProviderStatusConfig::default()
@@ -629,7 +799,7 @@ mod tests {
 
     #[test]
     fn claude_takes_the_worst_listed_component() {
-        let reading = read_page(CLAUDE.as_bytes(), &page("claude")).unwrap();
+        let reading = read(CLAUDE.as_bytes(), &page("claude")).unwrap();
         assert_eq!(reading.level, ProviderStatusLevel::PartialOutage);
         assert_eq!(
             reading.components,
@@ -650,7 +820,7 @@ mod tests {
 
     #[test]
     fn codex_ignores_the_overall_indicator_and_unlisted_components() {
-        let reading = read_page(OPENAI.as_bytes(), &page("codex")).unwrap();
+        let reading = read(OPENAI.as_bytes(), &page("codex")).unwrap();
         assert_eq!(
             reading.level,
             ProviderStatusLevel::Degraded,
@@ -700,10 +870,10 @@ mod tests {
                     "{provider}: {name} is operational, got {statuses:?}"
                 );
                 // Страница ищет каждый компонент по имени и не откатывается к общему индикатору.
-                let reading = read_page(&alarmed, &with_components(provider, &[name])).unwrap();
+                let reading = read(&alarmed, &with_components(provider, &[name])).unwrap();
                 assert_eq!(reading.level, ProviderStatusLevel::Ok, "{provider}: {name}");
             }
-            let reading = read_page(body.as_bytes(), &page(provider)).unwrap();
+            let reading = read(body.as_bytes(), &page(provider)).unwrap();
             assert_eq!(reading.level, ProviderStatusLevel::Ok, "{provider}");
             assert!(
                 reading.components.is_empty(),
@@ -724,14 +894,14 @@ mod tests {
             .filter(|component| component["name"] == "Login")
             .count();
         assert_eq!(logins, 2, "the page lists Login twice");
-        let reading = read_page(OPENAI_REAL.as_bytes(), &page("codex")).unwrap();
+        let reading = read(OPENAI_REAL.as_bytes(), &page("codex")).unwrap();
         assert_eq!(reading.level, ProviderStatusLevel::Ok);
         assert!(reading.components.is_empty());
     }
 
     #[test]
     fn missing_components_fall_back_to_the_overall_indicator() {
-        let reading = read_page(OPENAI.as_bytes(), &with_components("codex", &["Gone"])).unwrap();
+        let reading = read(OPENAI.as_bytes(), &with_components("codex", &["Gone"])).unwrap();
         assert_eq!(reading.level, ProviderStatusLevel::Degraded, "minor");
         assert!(reading.components.is_empty());
         for (indicator, level) in [
@@ -742,7 +912,7 @@ mod tests {
             ("maintenance", ProviderStatusLevel::Maintenance),
         ] {
             let body = json!({"status": {"indicator": indicator, "description": "x"}});
-            let reading = read_page(body.to_string().as_bytes(), &page("claude")).unwrap();
+            let reading = read(body.to_string().as_bytes(), &page("claude")).unwrap();
             assert_eq!(reading.level, level, "{indicator}");
             assert_eq!(
                 reading.url, "https://status.claude.com",
@@ -760,15 +930,15 @@ mod tests {
                 {"name": "Claude API (api.anthropic.com)", "status": "something_new"}
             ]
         });
-        let reading = read_page(body.to_string().as_bytes(), &page("claude")).unwrap();
+        let reading = read(body.to_string().as_bytes(), &page("claude")).unwrap();
         assert_eq!(reading.level, ProviderStatusLevel::Ok);
     }
 
     #[test]
     fn unreadable_pages_are_errors() {
-        assert!(read_page(b"<html>", &page("claude")).is_err());
+        assert!(read(b"<html>", &page("claude")).is_err());
         let body = json!({"status": {"indicator": "purple"}});
-        assert!(read_page(body.to_string().as_bytes(), &page("claude")).is_err());
+        assert!(read(body.to_string().as_bytes(), &page("claude")).is_err());
     }
 
     #[test]
@@ -781,7 +951,7 @@ mod tests {
             })
             .collect();
         let body = json!({"status": {"indicator": "major"}, "incidents": incidents});
-        let reading = read_page(body.to_string().as_bytes(), &page("claude")).unwrap();
+        let reading = read(body.to_string().as_bytes(), &page("claude")).unwrap();
         assert_eq!(reading.incidents.len(), 3);
         assert_eq!(
             reading.incidents[0].name.chars().count(),
@@ -836,5 +1006,139 @@ mod tests {
             status.summary(),
             "partial outage (Claude Code) — Elevated errors, since 16:02 UTC"
         );
+    }
+
+    /// Ответ OpenCode с заменёнными полями компонентов: `None` убирает компонент.
+    fn opencode_with(changes: &[(&str, Option<&str>)]) -> Vec<u8> {
+        let mut feed: Value = serde_json::from_str(OPENCODE).unwrap();
+        let components = feed["components"].as_array_mut().unwrap();
+        for (service, status) in changes {
+            match status {
+                Some(status) => {
+                    let component = components
+                        .iter_mut()
+                        .find(|component| component["service"] == *service)
+                        .unwrap();
+                    component["status"] = json!(status);
+                    if *status == "operational" {
+                        component["reason"] = json!("none");
+                    }
+                }
+                None => components.retain(|component| component["service"] != *service),
+            }
+        }
+        serde_json::to_vec(&feed).unwrap()
+    }
+
+    #[test]
+    fn opencode_takes_go_and_inference_and_names_ongoing_incidents() {
+        let reading = read(OPENCODE.as_bytes(), &page("opencode")).unwrap();
+        assert_eq!(
+            reading.level,
+            ProviderStatusLevel::Degraded,
+            "console is degraded too but does not count"
+        );
+        assert_eq!(reading.components, ["Go"]);
+        assert_eq!(reading.description, "Elevated error rates");
+        assert_eq!(reading.url, "https://opencode.ai/status");
+        assert_eq!(
+            reading.incidents,
+            [
+                ProviderIncident {
+                    name: "Elevated error rates on Go".into(),
+                    url: None,
+                },
+                ProviderIncident {
+                    name: "Upstream provider issues on Inference API".into(),
+                    url: None,
+                },
+            ],
+            "payg and resolved incidents are dropped; resolvedAt in the future is ongoing"
+        );
+    }
+
+    #[test]
+    fn opencode_levels_follow_component_statuses() {
+        let opencode = page("opencode");
+        let reading = read(&opencode_with(&[("go", Some("operational"))]), &opencode).unwrap();
+        assert_eq!(reading.level, ProviderStatusLevel::Ok);
+        assert!(reading.components.is_empty());
+        assert_eq!(reading.description, "All services operational");
+
+        let reading = read(&opencode_with(&[("inference", Some("outage"))]), &opencode).unwrap();
+        assert_eq!(reading.level, ProviderStatusLevel::MajorOutage);
+        assert_eq!(reading.components, ["Inference API", "Go"], "page order");
+        assert_eq!(reading.description, "Outage; Elevated error rates");
+
+        // Незнакомый статус пропускается, как у statuspage: уровень даёт второй компонент.
+        let reading = read(
+            &opencode_with(&[("go", Some("no_data")), ("inference", Some("degraded"))]),
+            &opencode,
+        )
+        .unwrap();
+        assert_eq!(reading.level, ProviderStatusLevel::Degraded);
+        assert_eq!(reading.components, ["Inference API"]);
+
+        // Отсутствующий компонент тоже пропускается.
+        let reading = read(&opencode_with(&[("go", None)]), &opencode).unwrap();
+        assert_eq!(reading.level, ProviderStatusLevel::Ok);
+
+        // Без известного статуса у обоих компонентов уровень неизвестен; общий статус
+        // страницы охватывает и консоль, поэтому не берётся.
+        let reading = read(
+            &opencode_with(&[("go", Some("no_data")), ("inference", None)]),
+            &opencode,
+        )
+        .unwrap();
+        assert_eq!(reading.level, ProviderStatusLevel::Unknown);
+        assert!(reading.components.is_empty());
+    }
+
+    #[test]
+    fn opencode_stale_or_unreadable_feed_is_an_error() {
+        let opencode = page("opencode");
+        let mut feed: Value = serde_json::from_str(OPENCODE).unwrap();
+        feed["stale"] = json!(true);
+        assert_eq!(
+            read(&serde_json::to_vec(&feed).unwrap(), &opencode),
+            Err("provider_status_stale")
+        );
+        assert!(read(b"<html>", &opencode).is_err());
+        // Ответ statuspage не принимается за ленту OpenCode, и наоборот.
+        assert!(read(CLAUDE.as_bytes(), &opencode).is_err());
+        assert!(read(OPENCODE.as_bytes(), &page("claude")).is_err());
+    }
+
+    #[test]
+    fn opencode_incidents_are_capped_and_titled_by_reason_or_status() {
+        let incidents: Vec<Value> = ["errors", "latency", "something_new", "none", "upstream"]
+            .iter()
+            .enumerate()
+            .map(|(index, reason)| {
+                json!({"id": format!("go-{index}"), "service": "go", "startedAt": 1,
+                       "status": if *reason == "none" { "outage" } else { "degraded" },
+                       "reason": reason})
+            })
+            .collect();
+        let mut feed: Value = serde_json::from_str(OPENCODE).unwrap();
+        feed["incidents"] = json!(incidents);
+        let reading = read(&serde_json::to_vec(&feed).unwrap(), &page("opencode")).unwrap();
+        let names: Vec<&str> = reading
+            .incidents
+            .iter()
+            .map(|incident| incident.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "Elevated error rates on Go",
+                "Slow responses on Go",
+                "Degraded performance on Go"
+            ]
+        );
+        feed["incidents"] = json!([{"service": "inference", "status": "outage", "reason": "none",
+                                    "startedAt": 1}]);
+        let reading = read(&serde_json::to_vec(&feed).unwrap(), &page("opencode")).unwrap();
+        assert_eq!(reading.incidents[0].name, "Outage on Inference API");
     }
 }
