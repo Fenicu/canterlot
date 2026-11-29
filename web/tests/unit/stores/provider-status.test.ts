@@ -61,6 +61,7 @@ describe("provider status", () => {
   it("badge_words_and_tones_follow_the_level", () => {
     expect(statusBadge("claude", status("major_outage"))).toMatchObject({ text: "сбой", tone: "danger", company: "Anthropic" });
     expect(statusBadge("codex", status("partial_outage"))).toMatchObject({ text: "частичный сбой", tone: "danger", company: "OpenAI" });
+    expect(statusBadge("opencode", status("degraded"))).toMatchObject({ text: "замедление", tone: "warning", company: "OpenCode" });
     expect(statusBadge("claude", status("degraded"))).toMatchObject({ text: "замедление", tone: "warning" });
     expect(statusBadge("claude", status("maintenance"))).toMatchObject({ text: "обслуживание", tone: "warning" });
     expect(statusBadge("claude", status("ok"))).toBeNull();

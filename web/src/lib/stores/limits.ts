@@ -19,7 +19,7 @@ export interface LimitWindow {
 
 export type ProviderStatusLevel = "ok" | "degraded" | "maintenance" | "partial_outage" | "major_outage" | "unknown";
 
-/** Публичный статус провайдера со страницы statuspage, которую опрашивает хаб. */
+/** Публичный статус провайдера со страницы статуса, которую опрашивает хаб. */
 export interface ProviderStatus {
   level: ProviderStatusLevel;
   description: string;
@@ -488,7 +488,7 @@ export interface StatusBadge {
   url: string;
   /** Подсказка и подпись для чтения вслух: компания, слово и строка страницы. */
   title: string;
-  /** Компания, чья страница статуса: «Anthropic», «OpenAI». */
+  /** Компания, чья страница статуса: «Anthropic», «OpenAI», «OpenCode». */
   company: string;
   description: string;
   incidents: { name: string; url: string | null }[];
@@ -505,6 +505,7 @@ const STATUS_WORDS: Partial<Record<ProviderStatusLevel, { text: string; tone: St
 export function statusCompany(provider: string): string {
   if (provider === "claude") return "Anthropic";
   if (provider === "codex") return "OpenAI";
+  if (provider === "opencode") return "OpenCode";
   return provider;
 }
 
