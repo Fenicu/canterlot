@@ -119,7 +119,7 @@ function mcpParts(raw: string): { server: string; tool: string } | null {
 }
 
 /** Известные серверы, чьё имя OpenCode склеивает с инструментом через `_`. */
-const OPENCODE_SERVERS = ['canterlot', 'taiga', 'context7', 'forgejo', 'meeting-pipeline', 'meeting_pipeline'];
+const OPENCODE_SERVERS = ['canterlot', 'taiga', 'context7', 'forgejo', 'meeting-pipeline', 'meeting_pipeline', 'agent-f', 'agent_f'];
 
 function fromServer(server: string, tool: string): string | null {
   const name = server.toLowerCase();
@@ -128,6 +128,7 @@ function fromServer(server: string, tool: string): string | null {
   if (name === 'context7') return `context7.${tool}`;
   if (name === 'forgejo') return `forgejo.${tool}`;
   if (name === 'meeting-pipeline' || name === 'meeting_pipeline') return `meeting.${tool}`;
+  if (name === 'agent-f' || name === 'agent_f') return `browser.${tool}`;
   return null;
 }
 

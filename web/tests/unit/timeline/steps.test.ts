@@ -231,6 +231,26 @@ describe("fold by meaning", () => {
   });
 });
 
+describe("browser folding", () => {
+  const blockList = (entries: TimelineEntry[]) =>
+    entries.flatMap((entry) => (entry.kind === "block" && entry.block.kind === "tool_call" ? [entry.block] : []));
+
+  it("three_browser_reads_fold_into_one_browser_line", async () => {
+    const list = [entry("text"), ...step("mcp__agent-f__read_page"), ...step("mcp__agent-f__snapshot"), ...step("mcp__agent-f__find"), entry("text")];
+    const items = fold(list);
+    expect(shape(items)).toEqual(["text", "group:3", "text"]);
+    expect(groupOf(items[1])?.browser).toBe(true);
+    expect(groupOf(items[1])?.explore).toBe(false);
+    const { browserCounts } = await import("#lib/timeline/cards/defs/browser.js");
+    expect(browserCounts(blockList(groupOf(items[1])!.entries))).toEqual({ pages: 2, searches: 1, actions: 0 });
+  });
+
+  it("a_browser_action_between_reads_splits_the_line", () => {
+    const list = [...step("mcp__agent-f__read_page"), ...step("mcp__agent-f__read_page"), ...step("mcp__agent-f__click"), ...step("mcp__agent-f__read_page")];
+    expect(shape(fold(list))).toEqual(["group:2", "tool_call:mcp__agent-f__click", "tool_call:mcp__agent-f__read_page"]);
+  });
+});
+
 describe("cut", () => {
   const rows = (count: number, from = 0) => Array.from({ length: count }, (_, index) => ({ key: `k${from + index}` }));
 

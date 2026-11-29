@@ -1,0 +1,422 @@
+// MCP-сервер Agent F: он водит Firefox владельца. Значимые действия стоят своей строкой,
+// чтения и служебные вызовы сворачиваются семейством «Смотрит в браузере».
+import { fmt } from '#lib/format/ru.js';
+import { isObject, list, str, type Json } from '../json';
+import { clip, say } from '../copy';
+import { toolId } from '../toolId';
+import { domainOf } from './web';
+import type { CardCall, CardLogic } from '../types';
+
+/** Подряд идущие чтения и служебные вызовы браузера собираются в одну строку. */
+export const BROWSER_FOLD = 'browser';
+
+/** Действия, которые видны владельцу: каждое своей строкой. */
+export const BROWSER_ACTIONS = [
+  'open_tab',
+  'navigate',
+  'click',
+  'type',
+  'press_key',
+  'select_option',
+  'upload_file',
+  'drag',
+  'close_tab',
+  'close_window',
+  'add_bookmark',
+  'set_prefs',
+  'focus_tab',
+  'restore_closed',
+  'unload_tab',
+  'eval_page',
+  'eval_browser',
+  'screenshot'
+] as const;
+
+/** Чтения и служебные вызовы: сворачиваются в строку сводки. */
+export const BROWSER_READS = [
+  'read_page',
+  'snapshot',
+  'find',
+  'find_in_page',
+  'get_html',
+  'wait_for',
+  'list_tabs',
+  'list_browsers',
+  'list_containers',
+  'search_history',
+  'search_bookmarks',
+  'list_downloads',
+  'recently_closed',
+  'get_console',
+  'get_network',
+  'get_prefs',
+  'set_capture',
+  'set_dialog_policy',
+  'label_browser',
+  'reload_extension'
+] as const;
+
+const SEARCH_OPS = new Set(['find', 'find_in_page', 'search_history', 'search_bookmarks']);
+
+export interface BrowserTab {
+  number: string;
+  title: string;
+  url: string;
+}
+
+/** Разобранный ответ Agent F: шапка вкладки, эффекты, изменения и текст результата. */
+export interface AgentResult {
+  tab: BrowserTab | null;
+  effects: string[];
+  changes: string[];
+  result: string;
+}
+
+export interface BrowserData {
+  op: string;
+  tab: BrowserTab | null;
+  action: string;
+  /** Имя элемента или поля из строки результата; без неё — `selector`/`ref` из аргументов. */
+  name: string;
+  typed: string;
+  keys: string;
+  /** Выбранное значение или файлы — то, что действие называет своим словом. */
+  value: string;
+  files: string[];
+  code: string;
+  effects: string[];
+  changes: string[];
+  result: string;
+  error: string;
+  errorCode: string;
+  hasImage: boolean;
+  title: string;
+  url: string;
+  domain: string;
+}
+
+/** Ответ иногда приходит обёрнутым в `{"result": "…"}`; текст берём из него. */
+function unwrap(text: string): string {
+  const raw = text.trim();
+  if (!raw.startsWith('{')) return raw;
+  try {
+    const value = JSON.parse(raw) as Json;
+    if (isObject(value) && typeof value.result === 'string') return value.result.trim();
+  } catch {
+    // Не JSON: ниже прочитаем как обычный текст.
+  }
+  return raw;
+}
+
+function stripBullet(line: string): string {
+  return line.replace(/^\s*[-*]\s*/, '').trim();
+}
+
+/** Строки без служебной разметки Agent F: подписи `Result:`, маркеров страницы и токена `[since=…]`. */
+function cleanResult(lines: string[]): string {
+  return lines
+    .join('\n')
+    .replace(/^\s*<<<page-content\s*$/gm, '')
+    .replace(/^\s*page-content>>>\s*$/gm, '')
+    .replace(/<<<page-content|page-content>>>/g, '')
+    .trim();
+}
+
+/**
+ * Разбор ответа Agent F. Первая строка несёт метку браузера и шапку вкладки
+ * `tab N "title" url`; дальше идут блоки `Effects:`, `Changes since your last call:` и `Result:`.
+ */
+export function parseAgentResult(text: string): AgentResult {
+  const lines = unwrap(text).split('\n');
+  let tab: BrowserTab | null = null;
+  let rest = lines;
+  const first = (lines[0] ?? '').trim();
+  const stripped = first.replace(/^\[[^\]]*\]\s*/, '');
+  const header = /^tab\s+(\d+)\s+"([^"]*)"\s+(\S+)/.exec(stripped);
+  if (header) {
+    tab = { number: header[1]!, title: header[2]!, url: header[3]! };
+    rest = lines.slice(1);
+  } else if (stripped !== first) {
+    rest = [stripped, ...lines.slice(1)];
+  }
+
+  let section: 'result' | 'effects' | 'changes' = 'result';
+  const effects: string[] = [];
+  const changes: string[] = [];
+  const result: string[] = [];
+  for (const rawLine of rest) {
+    const line = rawLine.replace(/\s+$/, '');
+    const head = line.trim();
+    if (/^Effects:$/.test(head)) {
+      section = 'effects';
+      continue;
+    }
+    if (/^Changes since your last call:$/.test(head)) {
+      section = 'changes';
+      continue;
+    }
+    if (/^Result:$/.test(head)) {
+      section = 'result';
+      continue;
+    }
+    if (/^\[since=[^\]]*\]$/.test(head)) continue;
+    if (section === 'effects') {
+      if (head) effects.push(stripBullet(line));
+    } else if (section === 'changes') {
+      if (head) changes.push(stripBullet(line));
+    } else {
+      result.push(line);
+    }
+  }
+  return { tab, effects, changes, result: cleanResult(result) };
+}
+
+/** Ошибка Agent F: `Error (stale_ref): …` или просто `Error: …`. */
+export function agentError(text: string): { code: string; message: string } | null {
+  const line = text.split('\n').find((part) => part.trim())?.trim() ?? '';
+  const match = /^Error(?:\s*\(([^)]+)\))?:\s*(.*)$/.exec(line);
+  return match ? { code: match[1] ?? '', message: (match[2] ?? '').trim() } : null;
+}
+
+/** Имя элемента из строки `Clicked <role> "<name>" [ref=…]`. */
+export function clickedName(text: string): string {
+  return /Clicked\s+[^"\n]*?"([^"]+)"/.exec(text)?.[1]?.trim() ?? '';
+}
+
+/** Имя поля из строки `Typed into <role> "<name>"`. */
+export function typedField(text: string): string {
+  return /Typed into\s+[^"\n]*?"([^"]+)"/.exec(text)?.[1]?.trim() ?? '';
+}
+
+/** Имя перетаскиваемого элемента из строки `Dragged <role> "<name>"`. */
+export function draggedName(text: string): string {
+  return /Dragged\s+[^"\n]*?"([^"]+)"/.exec(text)?.[1]?.trim() ?? '';
+}
+
+/**
+ * Строка блока `Effects:` словами владельца: переход на домен, появившееся окно,
+ * открывшаяся вкладка. Перемещение фокуса не показывает: это не событие для владельца.
+ */
+export function shortenEffect(line: string): string {
+  const text = stripBullet(line).replace(/\s*\[ref=[^\]]*\]/g, '').trim();
+  if (!text || /^focus\s+moved/i.test(text)) return '';
+  if (/(?:dialog|alertdialog|window)\s+"([^"]+)"/i.test(text) && /appear|open/i.test(text)) {
+    return `появилось окно «${/(?:dialog|alertdialog|window)\s+"([^"]+)"/i.exec(text)![1]!}»`;
+  }
+  const nav = /navigat\w*\s+(?:tab\s+\d+\s+)?to\s+(https?:\/\/\S+)/i.exec(text);
+  if (nav) {
+    const domain = domainOf(nav[1]!);
+    if (domain) return `перешла на ${domain}`;
+  }
+  const tab = /(?:new\s+tab|tab)\s+"([^"]+)"/i.exec(text);
+  if (tab && /open|creat|appear/i.test(text)) return `открылась вкладка «${tab[1]}»`;
+  if (/new tab|opened a tab/i.test(text)) return 'открылась вкладка';
+  return clip(text.replace(/\.$/, ''), 100);
+}
+
+function baseName(path: string): string {
+  return path.split(/[\\/]/).pop() ?? path;
+}
+
+function fileNames(value: Json | undefined): string[] {
+  if (typeof value === 'string') return value ? [baseName(value)] : [];
+  return list(value).flatMap((item) => {
+    if (typeof item === 'string') return [baseName(item)];
+    if (isObject(item)) {
+      const path = str(item.path) || str(item.name);
+      return path ? [baseName(path)] : [];
+    }
+    return [];
+  });
+}
+
+function query(input: CardCall['input']): string {
+  return clip(str(input.query) || str(input.pattern) || str(input.text), 40);
+}
+
+/** Слово действия: идёт — своё, своя кончила — женское, делегат — безличное. */
+function verb(call: CardCall, running: string, done: string, neutral: string): string {
+  if (call.state === 'running') return running;
+  return say(call.voice, done, neutral);
+}
+
+function pageWord(title: string, domain: string): string {
+  return [title ? `«${clip(title, 70)}»` : '', domain].filter(Boolean).join(' · ');
+}
+
+/** Строка чтения страницы: страница, поиск или служебный вызов браузера. */
+function readLine(data: BrowserData): string {
+  const where = pageWord(data.title, data.domain);
+  const at = data.domain ? ` · ${data.domain}` : '';
+  switch (data.op) {
+    case 'read_page':
+    case 'snapshot':
+      return where ? `Страница ${where}` : 'Страница';
+    case 'get_html':
+      return where ? `HTML ${where}` : 'HTML страницы';
+    case 'find':
+    case 'find_in_page':
+      return `Поиск ${data.value ? `«${data.value}»` : 'на странице'}${at}`;
+    case 'wait_for':
+      return `Ждёт изменения страницы${at}`;
+    case 'list_tabs':
+      return 'Вкладки браузера';
+    case 'list_browsers':
+      return 'Браузеры';
+    case 'list_containers':
+      return 'Контейнеры браузера';
+    case 'search_history':
+      return `Поиск в истории${data.value ? ` «${data.value}»` : ''}`;
+    case 'search_bookmarks':
+      return `Поиск в закладках${data.value ? ` «${data.value}»` : ''}`;
+    case 'list_downloads':
+      return 'Загрузки';
+    case 'recently_closed':
+      return 'Закрытые вкладки';
+    case 'get_console':
+      return `Консоль страницы${at}`;
+    case 'get_network':
+      return `Сеть страницы${at}`;
+    case 'get_prefs':
+      return 'Настройки браузера';
+    case 'set_capture':
+      return 'Захват сети';
+    case 'set_dialog_policy':
+      return 'Политика диалогов';
+    case 'label_browser':
+      return `Имя браузера${data.value ? ` «${clip(data.value, 40)}»` : ''}`;
+    case 'reload_extension':
+      return 'Перезагрузка расширения';
+    default:
+      return `Браузер · ${data.op.replace(/_/g, ' ')}`;
+  }
+}
+
+export const browser: CardLogic<BrowserData> = {
+  label: 'Браузер',
+  link(_call, data) {
+    const page = data.op === 'open_tab' || (data.op === 'navigate' && !data.action);
+    if (!page || !/^https?:\/\//.test(data.url)) return null;
+    return { text: data.title ? clip(data.title, 70) : data.domain, href: data.url, external: true };
+  },
+  parse(call) {
+    const op = call.id.startsWith('browser.') ? call.id.slice('browser.'.length) : '';
+    const parsed = parseAgentResult(call.output);
+    const input = call.input;
+    const url = parsed.tab?.url ?? str(input.url);
+    const domain = domainOf(url);
+    const title = parsed.tab?.title ?? '';
+    const fallbackName = str(input.selector) || str(input.ref);
+    const files = fileNames(input.files);
+    const error = agentError(parsed.result);
+    return {
+      op,
+      tab: parsed.tab,
+      action: str(input.action),
+      name: clickedName(parsed.result) || draggedName(parsed.result) || typedField(parsed.result) || fallbackName,
+      typed: clip(str(input.text), 120),
+      keys: str(input.key) || list(input.keys).filter((key): key is string => typeof key === 'string').join(' + '),
+      value: str(input.value) || str(input.label) || str(input.option) || files[0] || query(input) || str(input.title) || str(input.name),
+      files,
+      code: str(input.code),
+      effects: parsed.effects.map(shortenEffect).filter(Boolean),
+      changes: parsed.changes,
+      result: parsed.result,
+      error: error?.message ?? '',
+      errorCode: error?.code ?? '',
+      hasImage: (call.result?.media.length ?? 0) > 0,
+      title,
+      url,
+      domain
+    };
+  },
+  summary(call, data) {
+    const opened = [data.title ? clip(data.title, 70) : '', data.domain].filter(Boolean).join(' · ');
+    switch (data.op) {
+      case 'open_tab':
+      case 'navigate': {
+        if (data.op === 'navigate' && data.action) {
+          if (/back/i.test(data.action)) return call.state === 'running' ? 'Возвращается назад' : 'Назад';
+          if (/forward/i.test(data.action)) return call.state === 'running' ? 'Идёт вперёд' : 'Вперёд';
+          if (/reload/i.test(data.action)) return verb(call, 'Обновляет страницу', 'Обновила страницу', 'Обновление страницы');
+        }
+        const word = verb(call, 'Открывает', 'Открыла', 'Открытие');
+        return opened ? `${word}: ${opened}` : `${word} вкладку`;
+      }
+      case 'click':
+        return `${verb(call, 'Нажимает', 'Нажала', 'Нажатие')}${data.name ? ` «${clip(data.name, 60)}»` : ' элемент'}`;
+      case 'type': {
+        const typed = data.typed ? `: ${data.typed}` : '';
+        return data.name ? `${verb(call, 'Вводит', 'Ввела', 'Ввод')} в «${clip(data.name, 60)}»${typed}` : `${verb(call, 'Вводит', 'Ввела', 'Ввод')} текст${typed}`;
+      }
+      case 'press_key':
+        return `Клавиши${data.keys ? ` ${clip(data.keys, 40)}` : ''}`;
+      case 'select_option':
+        return `${verb(call, 'Выбирает', 'Выбрала', 'Выбор')}${data.value ? ` «${clip(data.value, 40)}»` : ' вариант'}`;
+      case 'upload_file':
+        if (data.files.length > 1) return `Загрузила файлы: ${data.files.map((name) => clip(name, 30)).join(', ')}`;
+        return `${verb(call, 'Загружает файл', 'Загрузила файл', 'Загрузка файла')}${data.files[0] ? ` «${clip(data.files[0], 40)}»` : ''}`;
+      case 'drag':
+        return `${verb(call, 'Перетаскивает', 'Перетащила', 'Перетаскивание')}${data.name ? ` «${clip(data.name, 60)}»` : ' элемент'}`;
+      case 'close_tab':
+        return verb(call, 'Закрывает вкладку', 'Закрыла вкладку', 'Закрытие вкладки');
+      case 'close_window':
+        return verb(call, 'Закрывает окно', 'Закрыла окно', 'Закрытие окна');
+      case 'add_bookmark':
+        return `${verb(call, 'Добавляет закладку', 'Добавила закладку', 'Закладка')}${data.value ? ` «${clip(data.value, 40)}»` : ''}`;
+      case 'set_prefs':
+        return verb(call, 'Меняет настройки браузера', 'Изменила настройки браузера', 'Настройки браузера');
+      case 'focus_tab':
+        return `${verb(call, 'Переключается', 'Переключилась', 'Переключение')} на вкладку${data.value ? ` «${clip(data.value, 40)}»` : ''}`;
+      case 'restore_closed':
+        return verb(call, 'Восстанавливает вкладку', 'Восстановила закрытую вкладку', 'Восстановление вкладки');
+      case 'unload_tab':
+        return verb(call, 'Выгружает вкладку', 'Выгрузила вкладку из памяти', 'Выгрузка вкладки');
+      case 'eval_page':
+        return verb(call, 'Выполняет скрипт на странице', 'Выполнила скрипт на странице', 'Скрипт на странице');
+      case 'eval_browser':
+        return verb(call, 'Выполняет скрипт в браузере', 'Выполнила скрипт в браузере', 'Скрипт в браузере');
+      case 'screenshot':
+        return 'Снимок вкладки';
+      default:
+        return readLine(data);
+    }
+  }
+};
+
+/** Чтения браузера: та же строка, но шум хода и своё семейство свёртки. */
+export const browserRead: CardLogic<BrowserData> = { ...browser, noise: true, fold: BROWSER_FOLD };
+
+/** Сколько страниц, поисков и прочих действий в свёрнутой строке браузера. */export function browserCounts(blocks: { toolName: string | null }[]): { pages: number; searches: number; actions: number } {
+  let pages = 0;
+  let searches = 0;
+  let actions = 0;
+  for (const block of blocks) {
+    const id = toolId(block.toolName);
+    const op = id.startsWith('browser.') ? id.slice('browser.'.length) : '';
+    if (SEARCH_OPS.has(op)) searches += 1;
+    else if ((BROWSER_READS as readonly string[]).includes(op)) pages += 1;
+    else actions += 1;
+  }
+  return { pages, searches, actions };
+}
+
+/** Счёт свёртки: «3 страницы, 2 поиска». */
+export function browserTally(counts: { pages: number; searches: number; actions: number }): string {
+  const parts: string[] = [];
+  if (counts.pages > 0) parts.push(`${counts.pages} ${fmt.plural(counts.pages, ['страница', 'страницы', 'страниц'])}`);
+  if (counts.searches > 0) parts.push(`${counts.searches} ${fmt.plural(counts.searches, ['поиск', 'поиска', 'поисков'])}`);
+  if (counts.actions > 0) parts.push(`${counts.actions} ${fmt.plural(counts.actions, ['действие', 'действия', 'действий'])}`);
+  return parts.join(', ');
+}
+
+/** Начало строки свёртки: идёт — «Смотрит в браузере», своя кончила — «Посмотрела». */
+export function browserHead(opts: { running: boolean; voice: 'she' | 'neutral' }): string {
+  if (opts.running) return 'Смотрит в браузере';
+  return opts.voice === 'she' ? 'Посмотрела в браузере' : 'Просмотр в браузере';
+}
+
+/** Строка свёрнутой группы: «Посмотрела в браузере: 3 страницы, 2 поиска». */
+export function browserLine(counts: { pages: number; searches: number; actions: number }, opts: { running: boolean; voice: 'she' | 'neutral' }): string {
+  return `${browserHead(opts)}: ${browserTally(counts)}`;
+}

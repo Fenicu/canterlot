@@ -7,6 +7,7 @@ import type { Component } from 'svelte';
 import type { BlockModel } from '#lib/stores/blocks.js';
 import AcceptCard from './AcceptCard.svelte';
 import AlarmListCard from './AlarmListCard.svelte';
+import BrowserCard from './BrowserCard.svelte';
 import FindCard from './FindCard.svelte';
 import JobLogCard from './JobLogCard.svelte';
 import JobRunCard from './JobRunCard.svelte';
@@ -37,6 +38,7 @@ import PlanListCard from './plan/PlanListCard.svelte';
 import PlanUpdateCard from './plan/PlanUpdateCard.svelte';
 import { planHref } from './plan/livePlan';
 import { alarmCancel, alarmList, alarmSet } from './defs/alarms';
+import { BROWSER_ACTIONS, BROWSER_READS, browser, browserRead } from './defs/browser';
 import * as jobs from './defs/jobs';
 import { limits } from './defs/limits';
 import { meeting } from './defs/meeting';
@@ -117,6 +119,16 @@ function marked<D>(icon: IconName, logic: CardLogic<D>): CardLogic<D> {
   return { ...logic, icon };
 }
 
+/**
+ * Карточки MCP-сервера Agent F: у каждого значимого действия своя строка, чтения —
+ * шум одного семейства `browser`, как у чтений кода `explore`.
+ */
+function browserCards(): Record<string, AnyCard> {
+  const actions = BROWSER_ACTIONS.map((op) => [`browser.${op}`, card(marked('globe', browser), BrowserCard)] as const);
+  const reads = BROWSER_READS.map((op) => [`browser.${op}`, card(marked('globe', browserRead), BrowserCard)] as const);
+  return Object.fromEntries([...actions, ...reads]);
+}
+
 /** Ссылка на сессию по полю `session_id` входа. */
 function bySession<D>(logic: CardLogic<D>, pick: (call: CardCall, data: D) => string = (call) => String(call.input.session_id ?? '')): CardLogic<D> {
   return { ...logic, link: logic.link ?? ((call, data) => sessionLink(call, pick(call, data))) };
@@ -157,6 +169,7 @@ function jobbed(logic: CardLogic<jobs.JobCallData>): CardLogic<jobs.JobCallData>
 }
 
 const REGISTRY: Record<string, AnyCard> = {
+  ...browserCards(),
   'canterlot.memory_search': card(marked(family.memory, remembered(memory.memorySearch, (data) => (data.refusal ? null : memory.searchWord(data)))), MemorySearchCard),
   'canterlot.memory_get': card(marked(family.memory, memory.memoryGet), MemoryGetCard),
   'canterlot.memory_write': card(marked(family.memory, memory.memoryWrite), MemoryWriteCard),

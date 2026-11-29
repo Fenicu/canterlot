@@ -8,6 +8,7 @@
   import StepHead from '#lib/timeline/StepHead.svelte';
   import { stepName, type StepGroup } from '#lib/timeline/steps.js';
   import { feedCards } from '#lib/timeline/cards/context.js';
+  import { browserCounts, browserHead, browserTally } from '#lib/timeline/cards/defs/browser.js';
   import { exploreCounts, exploreHead, exploreTally } from '#lib/timeline/cards/defs/explore.js';
   import { cardLabel } from '#lib/timeline/cards/registry.js';
 
@@ -20,10 +21,11 @@
   // Свой оркестратор говорит о себе в женском роде, делегат и субагент безлично.
   const voice = $derived(feed.root && isMainAgent(blocks[0]?.agent ?? '') ? ('she' as const) : ('neutral' as const));
   const explore = $derived(group.explore ? exploreCounts(blocks) : null);
-  const name = $derived(explore ? exploreHead({ running: current !== null, voice }) : group.label);
+  const browser = $derived(group.browser ? browserCounts(blocks) : null);
+  const name = $derived(browser ? browserHead({ running: current !== null, voice }) : explore ? exploreHead({ running: current !== null, voice }) : group.label);
   // Пока вызов внутри идёт, строка называет его: имя шага и аргумент, как у его собственной строки.
   const doing = $derived(current ? [stepName(current, { label: cardLabel }), toolLabel(toolTitle(current)).text].filter(Boolean).join(' ') : '');
-  const detail = $derived(doing || (explore ? exploreTally(explore.files, explore.searches) : group.tally));
+  const detail = $derived(doing || (browser ? browserTally(browser) : explore ? exploreTally(explore.files, explore.searches) : group.tally));
   const status = $derived.by(() => {
     if (current) return fmt.duration(liveElapsed(now - (current.startedAt ?? current.createdAt)));
     if (group.failed > 0) return `Ошибка ${group.failed}`;
@@ -31,7 +33,7 @@
   });
 </script>
 
-<div class="steps" data-role="step-group" data-family={group.explore ? 'explore' : undefined} data-open={open ? '' : undefined}>
+<div class="steps" data-role="step-group" data-family={browser ? 'browser' : group.explore ? 'explore' : undefined} data-open={open ? '' : undefined}>
   <div class="surface">
     <StepHead {name} {detail} {status} state={current ? 'running' : group.failed > 0 ? 'error' : 'done'} {open} ontoggle={() => folds.toggle(group.key)}>
       {#snippet badge()}

@@ -1,6 +1,7 @@
 import { fmt } from "#lib/format/ru.js";
 import type { BlockModel } from "#lib/stores/blocks.js";
 import type { TimelineEntry } from "#lib/stores/timeline.js";
+import { BROWSER_FOLD } from "#lib/timeline/cards/defs/browser.js";
 import type { FeedFolds } from "./folds";
 import { toolError, toolTiming, toolTitle } from "./present";
 import { isSubagentCall, type BlockLinks } from "./rows";
@@ -20,6 +21,8 @@ export interface StepGroup {
   elapsed: number;
   /** Все вызовы — чтения и поиски: строка говорит «Изучает код». */
   explore: boolean;
+  /** Все вызовы — чтения браузера: строка говорит «Смотрит в браузере». */
+  browser: boolean;
   /** Идущий вызов внутри свёртки: строка называет его и крутится, отдельной строки у него нет. */
   current: BlockModel | null;
 }
@@ -113,6 +116,7 @@ function group(entries: BlockEntry[], ctx: FoldContext, taken: Set<string>): Ste
     failed,
     elapsed: Math.max(0, end - start),
     explore: tools.every(({ block }) => block.kind === "tool_call" && ctx.fold?.(block) === EXPLORE),
+    browser: tools.every(({ block }) => block.kind === "tool_call" && ctx.fold?.(block) === BROWSER_FOLD),
     current,
   };
 }

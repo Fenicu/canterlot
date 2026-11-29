@@ -99,7 +99,7 @@ describe('open state on the row', () => {
   });
 
   it('step_group_marks_itself_open_after_a_toggle', () => {
-    const group: StepGroup = { kind: 'group', key: 'group:1', entries: [], label: '2 шага', tally: 'Чтение 2', failed: 0, elapsed: 0, explore: false, current: null };
+    const group: StepGroup = { kind: 'group', key: 'group:1', entries: [], label: '2 шага', tally: 'Чтение 2', failed: 0, elapsed: 0, explore: false, browser: false, current: null };
     const row = createRawSnippet<[TimelineEntry]>(() => ({ render: () => '<span></span>' }));
     instance = mount(StepGroupRow, { target: document.body, props: { group, folds: new FeedFolds(), row } });
     flushSync();
