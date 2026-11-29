@@ -6,7 +6,7 @@
 //! стоит в тексте остальных пушей, и дата в PWA совпадает с датой напоминания.
 //! Дата оплаты считается только здесь; PWA берёт готовые `next_payment_on` и `days_left`.
 
-use chrono::{DateTime, Datelike, NaiveDate, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -23,6 +23,9 @@ pub const PROVIDERS: [(&str, &str); 3] = [
 
 /// За сколько дней до оплаты приходит первое напоминание.
 pub const REMIND_BEFORE_DAYS: i64 = 3;
+
+/// Раньше этого часа по поясу пушей напоминание не шлётся: у пушей нет тихих часов, а оплата не срочная.
+pub const REMIND_FROM_HOUR: u32 = 10;
 
 /// Вид напоминания: заранее или в сам день.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,14 +231,19 @@ pub async fn replace_in_tx(
 /// Строка прохода: владелец, провайдер, день и отметки отправленных напоминаний.
 type BillingRow = (Uuid, String, i16, Option<NaiveDate>, Option<NaiveDate>);
 
-/// Проход напоминаний: за три дня и в день оплаты, по одному пушу на дату оплаты и вид.
+/// Проход напоминаний: за три дня и в день оплаты, по одному пушу на дату оплаты и вид,
+/// не раньше `REMIND_FROM_HOUR` по местному времени.
 /// Отметка в строке настройки держит повтор и после уборки очереди пушей; уникальный
 /// ключ пуша — внутри одной транзакции прохода. Без `[notify.gotify]` отметки нет:
 /// включённые в тот же день пуши ещё скажут об оплате.
 pub async fn reminder_sweep(pool: &PgPool, now: DateTime<Utc>) -> Result<usize, sqlx::Error> {
     let mut conn = pool.acquire().await?;
     let tz = timezone(&mut conn).await?;
-    let today = now.with_timezone(&tz).date_naive();
+    let local = now.with_timezone(&tz);
+    if local.hour() < REMIND_FROM_HOUR {
+        return Ok(0);
+    }
+    let today = local.date_naive();
     let rows: Vec<BillingRow> = sqlx::query_as(
         "select owner_id,provider,pay_day,warned_before_on,warned_due_on from provider_billing
           order by owner_id,provider",

@@ -162,7 +162,7 @@ async fn three_days_before_and_on_the_day_once_each(pool: PgPool) {
         .unwrap();
     assert!(reminders(&pool, o).await.is_empty());
     // За три дня — одно напоминание, повторный проход в тот же день молчит.
-    billing::reminder_sweep(&pool, at("2026-12-02T00:30:00Z"))
+    billing::reminder_sweep(&pool, at("2026-12-02T10:30:00Z"))
         .await
         .unwrap();
     billing::reminder_sweep(&pool, at("2026-12-02T23:30:00Z"))
@@ -188,11 +188,18 @@ async fn three_days_before_and_on_the_day_once_each(pool: PgPool) {
         .await
         .unwrap();
     assert!(reminders(&pool, o).await.is_empty());
-    // В сам день — одно напоминание.
-    billing::reminder_sweep(&pool, at("2026-12-05T06:00:00Z"))
+    // В сам день: ночью и утром до 10:00 молчит, с 10:00 — одно напоминание.
+    billing::reminder_sweep(&pool, at("2026-12-05T00:30:00Z"))
         .await
         .unwrap();
-    billing::reminder_sweep(&pool, at("2026-12-05T07:00:00Z"))
+    billing::reminder_sweep(&pool, at("2026-12-05T09:59:00Z"))
+        .await
+        .unwrap();
+    assert!(reminders(&pool, o).await.is_empty());
+    billing::reminder_sweep(&pool, at("2026-12-05T10:00:00Z"))
+        .await
+        .unwrap();
+    billing::reminder_sweep(&pool, at("2026-12-05T23:00:00Z"))
         .await
         .unwrap();
     assert_eq!(
@@ -251,13 +258,25 @@ async fn owner_timezone_decides_the_day(pool: PgPool) {
     enable_pushes(&pool, "Europe/Moscow").await;
     let o = owner(&pool).await;
     set(&pool, o, "claude", Some(5)).await;
-    // 22:00 UTC 1 декабря — уже 2 декабря в Москве.
-    billing::reminder_sweep(&pool, at("2026-12-01T22:00:00Z"))
+    // 22:00 UTC 4 декабря — уже 5 декабря в Москве, но ночь: молчит.
+    billing::reminder_sweep(&pool, at("2026-12-04T22:00:00Z"))
+        .await
+        .unwrap();
+    // 06:59 UTC — 09:59 в Москве: ещё рано, хотя по UTC утро давно идёт.
+    billing::reminder_sweep(&pool, at("2026-12-05T06:59:00Z"))
+        .await
+        .unwrap();
+    assert!(reminders(&pool, o).await.is_empty());
+    // 07:00 UTC — 10:00 в Москве: напоминание в день оплаты.
+    billing::reminder_sweep(&pool, at("2026-12-05T07:00:00Z"))
+        .await
+        .unwrap();
+    billing::reminder_sweep(&pool, at("2026-12-05T15:00:00Z"))
         .await
         .unwrap();
     assert_eq!(
         reminders(&pool, o).await,
-        vec![("before".to_owned(), "2026-12-05".to_owned())]
+        vec![("due".to_owned(), "2026-12-05".to_owned())]
     );
 }
 
@@ -265,12 +284,12 @@ async fn pushes_off_leave_no_mark(pool: PgPool) {
     notify::configure(&pool, None).await.unwrap();
     let o = owner(&pool).await;
     set(&pool, o, "claude", Some(5)).await;
-    billing::reminder_sweep(&pool, at("2026-12-02T08:00:00Z"))
+    billing::reminder_sweep(&pool, at("2026-12-02T10:00:00Z"))
         .await
         .unwrap();
     // Пуши включили в тот же день: напоминание всё же уходит.
     enable_pushes(&pool, "UTC").await;
-    billing::reminder_sweep(&pool, at("2026-12-02T09:00:00Z"))
+    billing::reminder_sweep(&pool, at("2026-12-02T11:00:00Z"))
         .await
         .unwrap();
     assert_eq!(reminders(&pool, o).await.len(), 1);
