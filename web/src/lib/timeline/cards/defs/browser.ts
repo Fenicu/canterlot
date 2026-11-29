@@ -119,6 +119,7 @@ function cleanResult(lines: string[]): string {
     .replace(/^\s*<<<page-content\s*$/gm, '')
     .replace(/^\s*page-content>>>\s*$/gm, '')
     .replace(/<<<page-content|page-content>>>/g, '')
+    .replace(/\s*\[ref=e\d+\]/g, '')
     .trim();
 }
 
@@ -410,13 +411,12 @@ export function browserTally(counts: { pages: number; searches: number; actions:
   return parts.join(', ');
 }
 
-/** Начало строки свёртки: идёт — «Смотрит в браузере», своя кончила — «Посмотрела». */
-export function browserHead(opts: { running: boolean; voice: 'she' | 'neutral' }): string {
-  if (opts.running) return 'Смотрит в браузере';
-  return opts.voice === 'she' ? 'Посмотрела в браузере' : 'Просмотр в браузере';
+/** Строка свёртки: короткое имя семейства; идёт ли вызов, показывает крутилка рядом. */
+export function browserHead(): string {
+  return 'Браузер';
 }
 
-/** Строка свёрнутой группы: «Посмотрела в браузере: 3 страницы, 2 поиска». */
-export function browserLine(counts: { pages: number; searches: number; actions: number }, opts: { running: boolean; voice: 'she' | 'neutral' }): string {
-  return `${browserHead(opts)}: ${browserTally(counts)}`;
+/** Строка свёрнутой группы: «Браузер: 3 страницы, 2 поиска». */
+export function browserLine(counts: { pages: number; searches: number; actions: number }): string {
+  return `${browserHead()}: ${browserTally(counts)}`;
 }

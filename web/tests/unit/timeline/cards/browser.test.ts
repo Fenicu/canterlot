@@ -96,6 +96,11 @@ describe('agent f result parser', () => {
     expect(parsed.result).toContain('Clicked button');
   });
 
+  it('strips_element_refs_from_the_cleaned_result', () => {
+    expect(parseAgentResult(CLICK).result).toBe('Clicked button "Manage subscription".');
+    expect(parseAgentResult(TYPE).result).toBe('Typed into spinbutton "Claude Max: день месяца". Its value is now "30".');
+  });
+
   it('takes_click_and_type_names_from_the_result_line', () => {
     expect(clickedName(parseAgentResult(CLICK).result)).toBe('Manage subscription');
     expect(typedField(parseAgentResult(TYPE).result)).toBe('Claude Max: день месяца');
@@ -116,7 +121,7 @@ describe('browser cards', () => {
     expect(resolved.line).toBe('Открыла: Example Console · example.com');
     expect(resolved.link).toEqual({ text: 'Example Console', href: 'https://example.com/console/go', external: true });
     expect(resolved.icon).toBe('globe');
-    expect(resolved.data.result).toBe('Clicked button "Manage subscription" [ref=e508].');
+    expect(resolved.data.result).toBe('Clicked button "Manage subscription".');
   });
 
   it('navigate_back_forward_and_reload_say_their_word', () => {
@@ -188,11 +193,10 @@ describe('browser cards', () => {
 });
 
 describe('browser folded line', () => {
-  it('counts_pages_searches_and_actions_with_voice', () => {
+  it('counts_pages_searches_and_actions_in_a_short_line', () => {
     expect(browserTally({ pages: 3, searches: 2, actions: 0 })).toBe('3 страницы, 2 поиска');
     expect(browserTally({ pages: 1, searches: 0, actions: 1 })).toBe('1 страница, 1 действие');
-    expect(browserLine({ pages: 3, searches: 2, actions: 0 }, { running: true, voice: 'she' })).toBe('Смотрит в браузере: 3 страницы, 2 поиска');
-    expect(browserLine({ pages: 3, searches: 2, actions: 0 }, { running: false, voice: 'she' })).toBe('Посмотрела в браузере: 3 страницы, 2 поиска');
-    expect(browserLine({ pages: 1, searches: 0, actions: 0 }, { running: false, voice: 'neutral' })).toBe('Просмотр в браузере: 1 страница');
+    expect(browserLine({ pages: 3, searches: 2, actions: 0 })).toBe('Браузер: 3 страницы, 2 поиска');
+    expect(browserLine({ pages: 1, searches: 0, actions: 0 })).toBe('Браузер: 1 страница');
   });
 });

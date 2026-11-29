@@ -22,7 +22,7 @@
   const voice = $derived(feed.root && isMainAgent(blocks[0]?.agent ?? '') ? ('she' as const) : ('neutral' as const));
   const explore = $derived(group.explore ? exploreCounts(blocks) : null);
   const browser = $derived(group.browser ? browserCounts(blocks) : null);
-  const name = $derived(browser ? browserHead({ running: current !== null, voice }) : explore ? exploreHead({ running: current !== null, voice }) : group.label);
+  const name = $derived(browser ? browserHead() : explore ? exploreHead({ running: current !== null, voice }) : group.label);
   // Пока вызов внутри идёт, строка называет его: имя шага и аргумент, как у его собственной строки.
   const doing = $derived(current ? [stepName(current, { label: cardLabel }), toolLabel(toolTitle(current)).text].filter(Boolean).join(' ') : '');
   const detail = $derived(doing || (browser ? browserTally(browser) : explore ? exploreTally(explore.files, explore.searches) : group.tally));
