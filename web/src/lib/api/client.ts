@@ -189,6 +189,21 @@ export function putLimitSettings(
   return http("PUT", "/api/v1/limit-settings", body, keyed(key, opts));
 }
 
+export function getProviderBilling(
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["get__api_v1_provider_billing"]>>> {
+  return http("GET", "/api/v1/provider-billing", undefined, opts);
+}
+
+// pay_day: null очищает день оплаты провайдера.
+export function putProviderBilling(
+  body: Body<operations["put__api_v1_provider_billing"]>,
+  key: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["put__api_v1_provider_billing"]>>> {
+  return http("PUT", "/api/v1/provider-billing", body, keyed(key, opts));
+}
+
 // Команды на месте (`job_run`): список, задача с хвостом, журнал и отмена.
 export function listJobs(
   query?: Query,

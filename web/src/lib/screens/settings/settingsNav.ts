@@ -4,7 +4,7 @@ import type { LayoutMode } from '#lib/shell/layout.js';
 export const SETTINGS_CATEGORIES = [
   { id: 'appearance', title: 'Внешний вид', hint: 'Режим, тема, анимации' },
   { id: 'input', title: 'Ввод и чтение', hint: 'Enter, подсказки, рассуждения' },
-  { id: 'limits', title: 'Лимиты и делегирование', hint: 'Пороги, резерв, запуск без вопроса' },
+  { id: 'limits', title: 'Лимиты и делегирование', hint: 'Пороги, резерв, оплата, запуск без вопроса' },
   { id: 'cloud', title: 'Облако', hint: 'Бюджет, автоматический режим, профили' },
   { id: 'routing', title: 'Маршрутизация', hint: 'Кого брать для каждого типа задачи' },
   { id: 'schedules', title: 'Расписание', hint: 'Повторяющиеся запуски по cron' },

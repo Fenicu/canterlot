@@ -5,6 +5,8 @@
   import Gauge from '#lib/ui/Gauge.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
   import { LimitsRefresh } from '#lib/stores/limitsRefresh.svelte.js';
+  import { providerBilling, refreshProviderBilling } from '#lib/stores/providerBilling.svelte.js';
+  import { billingLines } from '#lib/screens/settings/providerBilling.js';
   import { limitPlaque, limitStrip } from './limitsText';
   import { fmt } from '#lib/format/ru.js';
   import { resetPhrase } from '#lib/format/countdown.js';
@@ -36,6 +38,10 @@
   const credentials = $derived(shown.flatMap((row) => row.credentials.map((line, index) => ({ row, line, key: `${row.key}:${index}` }))));
   /** Сбросы лимитов — той же тихой строкой: их приносит только Codex. В шапке чата — только провайдер сессии. */
   const credits = $derived(shown.flatMap((row) => row.creditLines.map((line, index) => ({ row, line, key: `${row.key}:${index}` }))));
+  /** Оплата подписки — той же тихой строкой, один раз на провайдера; свёрнутая полоса — только за три дня и ближе. */
+  const payments = $derived(billingLines(providerBilling.view, open, shown.map((row) => row.provider)));
+  // Дни до оплаты хаб считает на момент ответа: кэш обновляется раз в час по ходу `now`.
+  $effect(() => { void refreshProviderBilling(now); });
 
   const refresher = new LimitsRefresh();
   // Новое показание приходит событием хаба: оно и закрывает ожидание.
@@ -148,13 +154,16 @@
         {/each}
       </span>
       {/if}
-      {#if credentials.length || credits.length}
+      {#if credentials.length || credits.length || payments.length}
         <span class="credentials">
           {#each credentials as item (item.key)}
             <span class="credential" data-provider={item.row.provider} data-account={item.row.named ? item.row.account : undefined} data-tone={item.line.tone}>{item.line.text}</span>
           {/each}
           {#each credits as item (item.key)}
             <span class="credit" data-provider={item.row.provider} data-account={item.row.named ? item.row.account : undefined} data-tone={item.line.tone}>{item.line.text}</span>
+          {/each}
+          {#each payments as line (line.provider)}
+            <span class="payment" data-provider={line.provider} data-tone={line.tone} title={line.title}>{line.text}<span class="sr-only">, {line.title}</span></span>
           {/each}
         </span>
       {/if}
@@ -360,8 +369,8 @@
   .note { margin: var(--s0); min-height: var(--s0); color: var(--secondary); }
   /* Конец входа провайдера: тихая подпись, пока дата далеко; тон несут только слова тревоги. */
   .credentials { display: flex; flex-direction: column; gap: var(--s1); padding: var(--s1) var(--s6) var(--s2); }
-  .credential, .credit { color: var(--muted); font-size: var(--fs-xs); overflow-wrap: anywhere; }
-  .credential[data-tone='warning'], .credit[data-tone='warning'] { color: var(--warning); }
+  .credential, .credit, .payment { color: var(--muted); font-size: var(--fs-xs); overflow-wrap: anywhere; }
+  .credential[data-tone='warning'], .credit[data-tone='warning'], .payment[data-tone='warning'] { color: var(--warning); }
   .credential[data-tone='danger'] { color: var(--danger); }
   a { display: inline-flex; align-items: center; min-height: var(--target); color: var(--accent-link); }
 </style>

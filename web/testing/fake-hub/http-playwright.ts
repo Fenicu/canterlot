@@ -1577,6 +1577,47 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     await route.fulfill({ headers: headers(), json: agentReminders });
   });
 
+  // Дни оплаты подписок: мок считает ближайшую дату сам, хаб делает то же в billing.rs.
+  const billingLabels: Record<string, string> = { claude: 'Claude Max', codex: 'ChatGPT', opencode: 'OpenCode Go' };
+  const payDays: Record<string, number | null> = { claude: null, codex: null, opencode: null };
+  const billingView = () => {
+    const now = new Date();
+    const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
+    const iso = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+    const inMonth = (year: number, month: number, day: number) => Date.UTC(year, month, Math.min(day, new Date(Date.UTC(year, month + 1, 0)).getUTCDate()));
+    return {
+      timezone: 'UTC',
+      today: iso(today),
+      providers: Object.keys(billingLabels).map((provider) => {
+        const day = payDays[provider] ?? null;
+        if (day === null) return { provider, label: billingLabels[provider], pay_day: null, next_payment_on: null, days_left: null };
+        const d = new Date(today);
+        let next = inMonth(d.getUTCFullYear(), d.getUTCMonth(), day);
+        if (next < today) next = inMonth(d.getUTCFullYear(), d.getUTCMonth() + 1, day);
+        return { provider, label: billingLabels[provider], pay_day: day, next_payment_on: iso(next), days_left: Math.round((next - today) / 86_400_000) };
+      }),
+    };
+  };
+  await page.route('**/api/v1/provider-billing', async (route) => {
+    const method = route.request().method();
+    if (method === 'GET') {
+      await route.fulfill({ headers: headers(), json: billingView() });
+      return;
+    }
+    if (method !== 'PUT') return route.fallback();
+    if (!route.request().headers()['idempotency-key']) {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Нужен Idempotency-Key') });
+      return;
+    }
+    const body = route.request().postDataJSON() as { provider: string; pay_day: number | null };
+    if (!(body.provider in billingLabels) || (body.pay_day !== null && !(Number.isInteger(body.pay_day) && body.pay_day >= 1 && body.pay_day <= 31))) {
+      await route.fulfill({ status: 422, headers: headers(), json: errorBody('provider_billing_invalid', 'Некорректный день оплаты') });
+      return;
+    }
+    payDays[body.provider] = body.pay_day;
+    await route.fulfill({ headers: headers(), json: billingView() });
+  });
+
   await page.route('**/api/v1/claude-auto-memory-settings', async (route) => {
     const method = route.request().method();
     if (method === 'GET') {

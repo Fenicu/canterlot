@@ -30,6 +30,7 @@
   import CloudSettings from './CloudSettings.svelte';
   import PromptSuggestionSetting from './PromptSuggestionSetting.svelte';
   import AgentReminderSetting from './AgentReminderSetting.svelte';
+  import ProviderBillingSetting from './ProviderBillingSetting.svelte';
   import MemoryScreen from './MemoryScreen.svelte';
   import HibernateSetting from './HibernateSetting.svelte';
   import DictationSettings from './DictationSettings.svelte';
@@ -172,6 +173,7 @@
         {:else if category === 'limits'}
           <LimitSettings />
           <div class="setting embedded"><HibernateSetting /></div>
+          <ProviderBillingSetting />
           <a class="link-row" href={resolve('/limits')}><span>История лимитов</span><Icon name="chevron" /></a>
           <SpawnWhitelist routing={href('routing')} />
         {:else if category === 'cloud'}
