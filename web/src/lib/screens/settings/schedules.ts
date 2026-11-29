@@ -39,10 +39,25 @@ function inside(value: number, min: number, max: number): boolean {
   return Number.isInteger(value) && value >= min && value <= max;
 }
 
-/** Пятиполевый cron с минутным разрешением: `*`, шаги, числа, диапазоны и списки. */
+const WEEKDAY_NAMES = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+
+/** День недели как у хаба: `?` равен `*`, имена SUN–SAT без учёта регистра становятся числами 0–6. */
+function weekdayField(field: string): string {
+  if (field === "?") return "*";
+  return field.replace(/[a-z]+/gi, (name) => {
+    const index = WEEKDAY_NAMES.indexOf(name.toUpperCase());
+    return index < 0 ? name : String(index);
+  });
+}
+
+/**
+ * Пятиполевый cron с минутным разрешением: `*`, шаги, числа, диапазоны и списки.
+ * День недели обычный: 0 и 7 — воскресенье.
+ */
 export function parseCron(cron: string): Cron | null {
   const parts = cron.trim().split(/\s+/);
   if (parts.length !== 5) return null;
+  parts[4] = weekdayField(parts[4]!);
   const result: number[][] = [];
   for (let index = 0; index < 5; index++) {
     const [min, max] = FIELDS[index]!;
@@ -113,6 +128,12 @@ function dayText(cron: Cron): string {
   if (dow.length === 5 && dow.every((value) => value >= 1 && value <= 5)) return "По будням";
   if (dow.length === 2 && dow.includes(0) && dow.includes(6)) return "По выходным";
   if (dow.length === 1) return `По ${WEEKDAYS[dow[0]!]}`;
+  if (dow.length < 7) {
+    // Неделя в подписи начинается с понедельника, как в календаре.
+    const names = [...dow.filter((value) => value > 0), ...dow.filter((value) => value === 0)]
+      .map((value) => WEEKDAYS[value]!);
+    return `По ${names.slice(0, -1).join(", ")} и ${names.at(-1)!}`;
+  }
   if (full(cron.dom, 1, 31)) return "Каждый день";
   if (cron.dom.length === 1) return `Каждого ${cron.dom[0]}-го`;
   const domStep = stepOf(cron.dom.map((value) => value - 1), 0);

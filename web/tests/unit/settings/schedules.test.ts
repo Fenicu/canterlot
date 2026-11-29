@@ -28,8 +28,20 @@ describe("cron presets and human text", () => {
     expect(cronHuman("0 1 * * 1")).toBe("По понедельникам в 01:00");
   });
 
+  it("reads the day of week like the hub: 0 and 7 are Sunday, names and ? work", () => {
+    expect(cronHuman("0 11 * * 0")).toBe("По воскресеньям в 11:00");
+    expect(cronHuman("0 11 * * 7")).toBe("По воскресеньям в 11:00");
+    expect(cronHuman("0 11 * * sun")).toBe("По воскресеньям в 11:00");
+    expect(cronHuman("0 11 * * MON-FRI")).toBe("По будням в 11:00");
+    expect(cronHuman("0 11 * * 6,SUN")).toBe("По выходным в 11:00");
+    expect(cronHuman("0 11 * * ?")).toBe("Каждый день в 11:00");
+    expect(cronHuman("0 11 * * 5-7")).toBe("По пятницам, субботам и воскресеньям в 11:00");
+    expect(cronHuman("0 11 * * */2")).toBe("По вторникам, четвергам, субботам и воскресеньям в 11:00");
+    expect(cronHuman("0 11 * * 1-5/2")).toBe("По понедельникам, средам и пятницам в 11:00");
+  });
+
   it("refuses malformed and out-of-range expressions", () => {
-    for (const cron of ["", "0 9 * *", "60 9 * * *", "0 25 * * *", "*/0 * * * *", "0 9 * * 8", "a b c d e", "0 9 * * 5-1"]) {
+    for (const cron of ["", "0 9 * *", "60 9 * * *", "0 25 * * *", "*/0 * * * *", "0 9 * * 8", "a b c d e", "0 9 * * 5-1", "0 9 * * -1", "0 9 * * SUNDAY", "0 9 * * ? *"]) {
       expect(parseCron(cron), cron).toBeNull();
       expect(cronHuman(cron), cron).toBe("Некорректное расписание");
     }

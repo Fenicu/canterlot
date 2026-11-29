@@ -1,8 +1,9 @@
 //! Одный генератор моментов для планировщика и предпросмотра редактора.
 //!
 //! Выражение — пять полей (минута, час, день месяца, месяц, день недели) без
-//! секунд. Моменты считаются в часовом поясе владельца: несуществующий локальный
-//! день (весенний сдвиг) пропускается, повторная локальная минута (осенний сдвиг)
+//! секунд. День недели — как в обычном cron: 0 и 7 — воскресенье. Моменты
+//! считаются в часовом поясе владельца: несуществующий локальный день (весенний
+//! сдвиг) пропускается, повторная локальная минута (осенний сдвиг)
 //! fires once at the earlier UTC instant.
 
 use chrono::{DateTime, TimeDelta, TimeZone, Utc};
@@ -48,13 +49,84 @@ fn parse_tz(name: &str) -> Result<Tz, CronError> {
     name.parse::<Tz>().map_err(|_| CronError::InvalidTimezone)
 }
 
+const WEEKDAY_NAMES: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+
+/// День недели обычного cron: 0–7 (0 и 7 — воскресенье) или имя SUN–SAT.
+fn standard_weekday(value: &str) -> Result<u32, CronError> {
+    if let Some(index) = WEEKDAY_NAMES
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(value))
+    {
+        return Ok(index as u32);
+    }
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CronError::InvalidExpression);
+    }
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|day| *day <= 7)
+        .ok_or(CronError::InvalidExpression)
+}
+
+/// Переводит поле дня недели из обычного cron (0=вс … 6=сб, 7=вс) в нумерацию
+/// крейта `cron` (1=вс … 7=сб). Без перевода `1-5` крейт читает как вс–чт.
+/// Результат — явный список порядковых номеров, поэтому шаги и диапазоны
+/// разворачиваются здесь, а крейт видит только числа.
+fn crate_days_of_week(field: &str) -> Result<String, CronError> {
+    if field == "*" || field == "?" {
+        return Ok(field.to_owned());
+    }
+    let mut days = std::collections::BTreeSet::new();
+    for item in field.split(',') {
+        let (base, step) = match item.split_once('/') {
+            Some((base, step)) => {
+                if step.is_empty() || !step.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(CronError::InvalidExpression);
+                }
+                let step = step
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|step| *step > 0)
+                    .ok_or(CronError::InvalidExpression)?;
+                (base, Some(step))
+            }
+            None => (item, None),
+        };
+        let (from, to) = if base == "*" {
+            (0, 7)
+        } else if let Some((from, to)) = base.split_once('-') {
+            (standard_weekday(from)?, standard_weekday(to)?)
+        } else {
+            let day = standard_weekday(base)?;
+            // `5/2` в обычном cron — от пятницы до конца недели с шагом.
+            (day, if step.is_some() { 7 } else { day })
+        };
+        if from > to {
+            return Err(CronError::InvalidExpression);
+        }
+        for day in (from..=to).step_by(step.unwrap_or(1) as usize) {
+            days.insert(day % 7 + 1);
+        }
+    }
+    Ok(days
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
 impl CronSchedule {
     pub fn parse(expression: &str) -> Result<Self, CronError> {
         let fields: Vec<&str> = expression.split_whitespace().collect();
         if fields.len() != 5 {
             return Err(CronError::InvalidExpression);
         }
-        let expanded = format!("0 {}", expression.trim());
+        let day_of_week = crate_days_of_week(fields[4])?;
+        let expanded = format!(
+            "0 {} {} {} {} {day_of_week}",
+            fields[0], fields[1], fields[2], fields[3]
+        );
         let schedule = Schedule::from_str(&expanded).map_err(|_| CronError::InvalidExpression)?;
         Ok(Self { schedule })
     }
@@ -243,6 +315,77 @@ mod tests {
                 .validate_min_interval(utc(2026, 11, 18, 0, 0), chrono_tz::UTC)
                 .is_ok()
         );
+    }
+
+    /// Даты срабатываний по Москве начиная с воскресенья 29.11.2026, 00:00.
+    fn moscow_days(expression: &str, count: usize) -> Vec<(u32, chrono::Weekday)> {
+        use chrono::Datelike;
+        let moscow = timezone("Europe/Moscow").unwrap();
+        CronSchedule::parse(expression)
+            .unwrap()
+            .next_n_after(utc(2026, 11, 28, 21, 0), moscow, count)
+            .into_iter()
+            .map(|at| {
+                let local = at.with_timezone(&moscow);
+                (local.day(), local.weekday())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn day_of_week_follows_ordinary_cron() {
+        use chrono::Weekday::{Fri, Mon, Sat, Sun, Thu, Tue, Wed};
+        assert_eq!(
+            moscow_days("0 11 * * 1-5", 6),
+            vec![(30, Mon), (1, Tue), (2, Wed), (3, Thu), (4, Fri), (7, Mon)]
+        );
+        let first = CronSchedule::parse("0 11 * * 1-5")
+            .unwrap()
+            .next_after(utc(2026, 11, 28, 21, 0), timezone("Europe/Moscow").unwrap());
+        assert_eq!(first, Some(utc(2026, 11, 30, 8, 0)));
+        for sunday in ["0", "7", "SUN", "sun"] {
+            assert_eq!(
+                moscow_days(&format!("0 11 * * {sunday}"), 2),
+                vec![(29, Sun), (6, Sun)],
+                "{sunday}"
+            );
+        }
+        assert_eq!(
+            moscow_days("0 11 * * MON-FRI", 6),
+            moscow_days("0 11 * * 1-5", 6)
+        );
+        assert_eq!(
+            moscow_days("0 11 * * mon,Wed", 3),
+            vec![(30, Mon), (2, Wed), (7, Mon)]
+        );
+        assert_eq!(
+            moscow_days("0 11 * * 5-7", 4),
+            vec![(29, Sun), (4, Fri), (5, Sat), (6, Sun)]
+        );
+        assert_eq!(
+            moscow_days("0 11 * * */2", 5),
+            vec![(29, Sun), (1, Tue), (3, Thu), (5, Sat), (6, Sun)]
+        );
+        assert_eq!(
+            moscow_days("0 11 * * 1-5/2", 4),
+            vec![(30, Mon), (2, Wed), (4, Fri), (7, Mon)]
+        );
+        assert_eq!(moscow_days("0 11 * * 6/7", 2), vec![(5, Sat), (12, Sat)]);
+        assert_eq!(moscow_days("0 11 * * ?", 2), vec![(29, Sun), (30, Mon)]);
+        assert_eq!(moscow_days("0 11 * * *", 2), vec![(29, Sun), (30, Mon)]);
+    }
+
+    #[test]
+    fn day_of_week_out_of_range_is_rejected() {
+        for field in [
+            "8", "-1", "1-8", "5-1", "*/0", "1-", ",1", "1,,2", "SUNDAY", "MON-8", "1/x", "L",
+        ] {
+            assert_eq!(
+                CronSchedule::parse(&format!("0 11 * * {field}")).unwrap_err(),
+                CronError::InvalidExpression,
+                "{field}"
+            );
+        }
     }
 
     #[test]
