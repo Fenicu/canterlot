@@ -109,7 +109,6 @@ function onMachine(machine: string): string {
 }
 
 export const jobRun: CardLogic<JobCallData> = {
-  stays: true,
   label: 'Команда',
   parse: jobParse('run'),
   summary(call, data) {
@@ -140,7 +139,6 @@ export const jobStatus: CardLogic<JobCallData> = {
 };
 
 export const jobCancel: CardLogic<JobCallData> = {
-  stays: true,
   label: 'Команда',
   parse: jobParse('cancel'),
   summary(call, data) {

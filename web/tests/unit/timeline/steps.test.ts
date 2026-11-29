@@ -1,97 +1,230 @@
 import { describe, expect, it } from "vitest";
 import { BlockModel } from "#lib/stores/blocks.js";
+import type { RequestItem } from "#lib/stores/requests.svelte.js";
 import type { TimelineEntry } from "#lib/stores/timeline.js";
+import { cardFold, cardLabel, cardNoise } from "#lib/timeline/cards/registry.js";
 import { FeedFolds } from "#lib/timeline/folds.js";
 import { blockLinks } from "#lib/timeline/rows.js";
 import { foldSteps, type CardItem, type FoldContext } from "#lib/timeline/steps.js";
 
 let seq = 0;
 
-function entry(kind: BlockModel["kind"], opts: { tool?: string; parent?: string; state?: BlockModel["state"]; summary?: string } = {}): TimelineEntry {
+function entry(kind: BlockModel["kind"], opts: { tool?: string; parent?: string; state?: BlockModel["state"]; summary?: string; agent?: string } = {}): TimelineEntry {
   seq += 1;
   const block = new BlockModel(`b${seq}`, kind);
   block.toolName = opts.tool ?? null;
   block.parentId = opts.parent ?? null;
   block.summary = opts.summary ?? null;
   block.state = opts.state ?? "final";
+  block.agent = opts.agent ?? "";
+  block.text = kind === "reasoning" ? "мысль" : "";
   block.inputCommandId = "run";
   block.createdAt = seq * 1000;
   block.finishedAt = seq * 1000;
   return { kind: "block", key: `block:${block.id}`, seq: String(seq), block };
 }
 
-function step(tool = "Bash", failed = false): TimelineEntry[] {
-  const call = entry("tool_call", { tool });
+/** Законченный вызов с результатом. */
+function step(tool = "Bash", opts: { failed?: boolean; agent?: string } = {}): TimelineEntry[] {
+  const call = entry("tool_call", { tool, agent: opts.agent });
   const id = call.kind === "block" ? call.block.id : "";
-  return [call, entry("tool_result", { parent: id, summary: failed ? "error" : undefined })];
+  return [call, entry("tool_result", { parent: id, summary: opts.failed ? "error" : undefined, agent: opts.agent })];
+}
+
+/** Вызов без результата: пока ход идёт, он работает. */
+function running(tool: string): TimelineEntry {
+  return entry("tool_call", { tool });
+}
+
+function request(id: string): TimelineEntry {
+  const item: RequestItem = { id, conversationId: "c", kind: "permission", state: "open", payload: { tool_name: "Bash" } };
+  seq += 1;
+  return { kind: "request", key: `request:${id}`, seq: String(seq), request: item };
 }
 
 const top = (list: TimelineEntry[]) => list.filter((item) => item.kind !== "block" || item.block.parentId === null);
 
 function fold(list: TimelineEntry[], over: Partial<FoldContext> = {}, folds = new FeedFolds()): CardItem[] {
-  return foldSteps(top(list), { links: blockLinks(list), working: false, live: false, folds, ...over });
+  return foldSteps(top(list), { links: blockLinks(list), working: false, folds, noise: cardNoise, label: cardLabel, fold: cardFold, ...over });
 }
 
-const shape = (items: CardItem[]) => items.map((item) => (item.kind === "group" ? `group:${item.label}` : item.kind === "quiet" ? `quiet:${item.entries.length}` : item.entry.kind === "block" ? item.entry.block.kind : item.entry.kind));
+/** Форма списка: группа — `group:<число вызовов>`, строка — вид блока и инструмент. */
+const shape = (items: CardItem[]) =>
+  items.map((item) => {
+    if (item.kind === "group") return `group:${item.entries.filter((e) => e.kind === "block" && e.block.kind !== "reasoning").length}`;
+    if (item.entry.kind !== "block") return item.entry.kind;
+    return item.entry.block.toolName ? `${item.entry.block.kind}:${item.entry.block.toolName}` : item.entry.block.kind;
+  });
 
-describe("step groups", () => {
-  it("folds_three_steps_with_their_reasoning_and_leaves_text_outside", () => {
-    const list = [entry("text"), ...step(), entry("reasoning"), ...step("Read"), ...step(), entry("text")];
+const groupOf = (item: CardItem | undefined) => (item?.kind === "group" ? item : null);
+
+describe("noise classification", () => {
+  const call = (toolName: string) => ({ kind: "tool_call" as const, toolName });
+
+  it("reads_searches_web_docs_skills_meta_and_unknown_tools_are_noise", () => {
+    for (const name of [
+      "Read",
+      "Grep",
+      "Glob",
+      "WebSearch",
+      "WebFetch",
+      "mcp__plugin_context7_context7__query-docs",
+      "Skill",
+      "ToolSearch",
+      "Monitor",
+      "TaskStop",
+      "TodoRead",
+      "mcp__taiga__taiga_whoami",
+      "mcp__chrome__navigate_page",
+      "SomethingNew",
+    ])
+      expect(cardNoise(call(name)), name).toBe(true);
+  });
+
+  it("canterlot_cards_owner_facing_tools_edits_and_commands_are_significant", () => {
+    for (const name of [
+      "mcp__canterlot__memory_search",
+      "mcp__canterlot__memory_get",
+      "mcp__canterlot__memory_write",
+      "mcp__canterlot__session_spawn",
+      "mcp__canterlot__sessions_list",
+      "mcp__canterlot__session_wait",
+      "mcp__canterlot__alarm_set",
+      "mcp__canterlot__plan_list",
+      "mcp__canterlot__job_run",
+      "mcp__canterlot__runners_list",
+      "mcp__canterlot__canterlot_limits",
+      "mcp__canterlot__share_file",
+      "mcp__canterlot__canterlot_presets_list",
+      "mcp__canterlot__route_preview",
+      "AskUserQuestion",
+      "TodoWrite",
+      "Task",
+      "Edit",
+      "Write",
+      "apply_patch",
+      "Bash",
+      "mcp__forgejo__list_runs",
+      "mcp__meeting-pipeline__get_run",
+      "mcp__taiga__taiga_userstory_get",
+    ])
+      expect(cardNoise(call(name)), name).toBe(false);
+  });
+
+  it("a_call_with_media_is_significant", () => {
+    expect(cardNoise({ kind: "tool_call", toolName: "Read", media: [{}] })).toBe(false);
+  });
+
+  it("only_tool_calls_are_classified", () => {
+    expect(cardNoise({ kind: "text", toolName: null })).toBe(false);
+  });
+});
+
+describe("fold by meaning", () => {
+  it("consecutive_noise_folds_into_one_line_between_significant_rows", () => {
+    const list = [entry("text"), ...step("Read"), ...step("ToolSearch"), ...step("mcp__chrome__navigate_page"), ...step("Bash"), ...step("Grep"), ...step("WebFetch"), entry("text")];
     const items = fold(list);
-    expect(shape(items)).toEqual(["text", "group:3 шага", "text"]);
-    const group = items[1];
-    expect(group?.kind === "group" && group.tally).toBe("Bash 2 · Read 1");
-    expect(group?.kind === "group" && group.entries).toHaveLength(4);
+    expect(shape(items)).toEqual(["text", "group:3", "tool_call:Bash", "group:2", "text"]);
+    expect(groupOf(items[1])?.tally).toBe("Чтение 1 · ToolSearch 1 · navigate_page 1");
   });
 
-  it("keeps_short_runs_as_they_are", () => {
-    expect(shape(fold([...step(), entry("reasoning"), ...step(), entry("text")]))).toEqual(["tool_call", "reasoning", "tool_call", "text"]);
+  it("significant_cards_never_fold_even_in_a_long_run", () => {
+    const significant = ["mcp__canterlot__memory_search", "mcp__canterlot__plan_add", "mcp__canterlot__job_run", "Task", "TodoWrite", "Edit", "Bash"];
+    const list = significant.flatMap((tool) => step(tool));
+    expect(shape(fold(list))).toEqual(significant.map((tool) => `tool_call:${tool}`));
   });
 
-  it("text_and_notices_split_a_run", () => {
-    const list = [...step(), ...step(), entry("warning"), ...step(), ...step()];
-    expect(shape(fold(list))).toEqual(["tool_call", "tool_call", "warning", "tool_call", "tool_call"]);
+  it("a_single_noise_step_is_its_own_row_and_never_a_one_step_group", () => {
+    expect(shape(fold([entry("text"), ...step("ToolSearch"), entry("text")]))).toEqual(["text", "tool_call:ToolSearch", "text"]);
+    // Рассуждение с одним вызовом — тоже не группа «1 шаг».
+    expect(shape(fold([entry("reasoning"), ...step("ToolSearch"), ...step("Bash")]))).toEqual(["reasoning", "tool_call:ToolSearch", "tool_call:Bash"]);
   });
 
-  it("a_failed_step_is_counted_on_the_summary", () => {
-    const items = fold([...step(), ...step("Bash", true), ...step()]);
-    expect(items[0]?.kind === "group" && items[0].failed).toBe(1);
+  it("finished_reasoning_joins_the_noise_run_and_streaming_reasoning_stands_alone", () => {
+    const list = [...step("Read"), entry("reasoning"), ...step("Grep"), entry("reasoning", { state: "streaming" })];
+    const items = fold(list, { working: true });
+    expect(shape(items)).toEqual(["group:2", "reasoning"]);
+    expect(groupOf(items[0])?.entries).toHaveLength(3);
   });
 
-  it("a_running_step_stays_visible_and_counts_towards_the_group", () => {
-    const running = entry("tool_call", { tool: "Bash", state: "streaming" });
-    const items = fold([...step(), ...step(), running], { live: true, working: true });
-    expect(shape(items)).toEqual(["group:2 шага", "tool_call"]);
-    expect(items[1]?.key).toBe(running.key);
+  it("only_reads_and_searches_make_an_explore_line", () => {
+    const explore = fold([...step("Read"), ...step("Grep"), entry("reasoning"), ...step("Read"), entry("text")]);
+    expect(groupOf(explore[0])?.explore).toBe(true);
+    const mixed = fold([...step("Read"), ...step("ToolSearch"), entry("text")]);
+    expect(groupOf(mixed[0])?.explore).toBe(false);
+    expect(groupOf(mixed[0])?.label).toBe("2 шага");
   });
 
-  it("the_last_finished_step_stays_outside_while_the_turn_runs_and_joins_after", () => {
-    const list = [...step(), ...step(), ...step()];
-    expect(shape(fold(list, { live: true, working: true }))).toEqual(["group:2 шага", "tool_call"]);
-    expect(shape(fold(list))).toEqual(["group:3 шага"]);
+  it("a_failed_noise_step_is_counted_on_the_line", () => {
+    const items = fold([...step("Read"), ...step("Read", { failed: true }), entry("text")]);
+    expect(groupOf(items[0])?.failed).toBe(1);
+  });
+
+  it("the_running_noise_call_lives_inside_the_line_and_is_not_duplicated", () => {
+    const current = running("ToolSearch");
+    const items = fold([entry("text"), ...step("Read"), ...step("Grep"), current], { working: true });
+    expect(shape(items)).toEqual(["text", "group:3"]);
+    expect(groupOf(items[1])?.current?.id).toBe(current.kind === "block" ? current.block.id : "");
+    expect(items.filter((item) => item.key === current.key)).toHaveLength(0);
+  });
+
+  it("a_lone_running_noise_call_is_one_plain_row", () => {
+    const current = running("ToolSearch");
+    const items = fold([entry("text"), entry("reasoning"), current], { working: true });
+    expect(shape(items)).toEqual(["text", "reasoning", "tool_call:ToolSearch"]);
+  });
+
+  it("grouping_is_the_same_while_the_turn_runs_and_after_it", () => {
+    const folds = new FeedFolds();
+    const list = [entry("text"), ...step("Read"), ...step("Grep"), ...step("mcp__canterlot__memory_search"), ...step("Read"), ...step("WebSearch"), running("Read")];
+    const live = fold(list, { working: true }, folds);
+    const done = fold(list, { working: false }, folds);
+    expect(done.map((item) => item.key)).toEqual(live.map((item) => item.key));
+    expect(shape(done)).toEqual(["text", "group:2", "tool_call:mcp__canterlot__memory_search", "group:3"]);
+    expect(groupOf(live.at(-1))?.current).not.toBeNull();
+    expect(groupOf(done.at(-1))?.current).toBeNull();
+  });
+
+  it("a_call_waiting_for_the_owners_permission_keeps_its_own_row", () => {
+    const asked = running("mcp__chrome__navigate_page");
+    const items = fold([...step("Read"), ...step("Grep"), asked, request("r1")], { working: true });
+    expect(shape(items)).toEqual(["group:2", "tool_call:mcp__chrome__navigate_page", "request"]);
+    // Ход кончился, запрос решён: строка стоит там же.
+    expect(shape(fold([...step("Read"), ...step("Grep"), asked, request("r1")]))).toEqual(["group:2", "tool_call:mcp__chrome__navigate_page", "request"]);
+  });
+
+  it("noise_of_different_agents_does_not_fold_together", () => {
+    const list = [...step("Read"), ...step("Read", { agent: "subagent-1" }), ...step("Grep", { agent: "subagent-1" }), entry("text")];
+    const items = fold(list);
+    expect(shape(items)).toEqual(["tool_call:Read", "group:2", "text"]);
+  });
+
+  it("errors_text_and_significant_cards_split_a_run", () => {
+    const list = [...step("Read"), ...step("Read"), entry("warning"), ...step("Read"), ...step("Read"), entry("text"), ...step("Read"), ...step("Read"), ...step("Edit"), ...step("Read"), ...step("Read")];
+    expect(shape(fold(list))).toEqual(["group:2", "warning", "group:2", "text", "group:2", "tool_call:Edit", "group:2"]);
+  });
+
+  it("stays_keeps_a_noise_looking_row_visible", () => {
+    const [call, result] = step("Read");
+    const id = call!.kind === "block" ? call!.block.id : "";
+    const items = fold([...step("Read"), call!, result!, ...step("Read")], { stays: (block) => block.id === id });
+    expect(shape(items)).toEqual(["tool_call:Read", "tool_call:Read", "tool_call:Read"]);
   });
 
   it("group_keeps_its_name_when_it_grows_from_both_ends", () => {
     const folds = new FeedFolds();
-    const older = step();
-    const middle = [...step(), ...step(), ...step()];
-    const newer = step();
+    const older = step("Read");
+    const middle = [...step("Read"), ...step("Grep"), ...step("Read")];
+    const newer = step("Grep");
     const first = fold(middle, {}, folds)[0]?.key;
     expect(fold([...older, ...middle], {}, folds)[0]?.key).toBe(first);
     expect(fold([...older, ...middle, ...newer], {}, folds)[0]?.key).toBe(first);
   });
 
-  it("three_consecutive_quiet_calls_fold_into_one_quiet_row", () => {
-    const tools = ["ToolSearch", "Monitor", "TaskStop"];
-    const list = tools.flatMap((tool) => step(tool));
-    const items = fold(list, { quiet: (block) => tools.includes(block.toolName ?? "") });
-    expect(shape(items)).toEqual(["quiet:3"]);
-  });
-
   it("a_split_group_gets_two_names", () => {
     const folds = new FeedFolds();
-    const left = [...step(), ...step(), ...step()];
-    const right = [...step(), ...step(), ...step()];
+    const left = [...step("Read"), ...step("Read"), ...step("Read")];
+    const right = [...step("Read"), ...step("Read"), ...step("Read")];
     fold([...left, ...right], {}, folds);
     const items = fold([...left, entry("text"), ...right], {}, folds);
     expect(new Set(items.map((item) => item.key)).size).toBe(3);
@@ -125,67 +258,5 @@ describe("cut", () => {
     folds.view("card", rows(70), false);
     folds.reveal("card");
     expect(folds.view("card", rows(70), false).hidden).toBe(0);
-  });
-});
-
-describe("explore fold", () => {
-  const EXPLORING = ["Read", "Grep", "Glob", "read", "grep"];
-  const ctx = (over: Partial<FoldContext> = {}): Partial<FoldContext> => ({
-    quiet: (block) => EXPLORING.includes(block.toolName ?? ""),
-    fold: (block) => (EXPLORING.includes(block.toolName ?? "") ? "explore" : null),
-    label: (block) => (block.toolName === "Read" ? "Чтение" : block.toolName === "Grep" ? "Поиск" : null),
-    ...over
-  });
-  const quietOf = (item: CardItem | undefined) => (item?.kind === "quiet" ? item : null);
-
-  it("consecutive_reads_and_searches_fold_into_one_explore_row", () => {
-    const items = fold([...step("Read"), ...step("Grep"), ...step("Read"), ...step("Read"), entry("text")], ctx());
-    expect(shape(items)).toEqual(["quiet:4", "text"]);
-    expect(quietOf(items[0])?.family).toBe("explore");
-    expect(quietOf(items[0])?.running).toBe(false);
-  });
-
-  it("a_single_read_stays_its_own_row", () => {
-    expect(shape(fold([entry("text"), ...step("Read"), entry("text")], ctx()))).toEqual(["text", "tool_call", "text"]);
-  });
-
-  it("reads_mixed_with_other_steps_keep_the_step_group_and_count_as_steps", () => {
-    const items = fold([...step("Read"), ...step("Bash"), ...step("Read")], ctx());
-    expect(shape(items)).toEqual(["group:3 шага"]);
-    expect(items[0]?.kind === "group" && items[0].tally).toBe("Чтение 2 · Bash 1");
-  });
-
-  it("two_reads_beside_a_short_run_fold_and_the_rest_stays", () => {
-    expect(shape(fold([...step("Read"), ...step("Grep"), entry("text"), ...step("Bash")], ctx()))).toEqual(["quiet:2", "text", "tool_call"]);
-  });
-
-  it("a_running_read_stays_outside_and_the_row_says_it_is_running", () => {
-    const running = entry("tool_call", { tool: "Read", state: "streaming" });
-    const items = fold([...step("Read"), ...step("Grep"), ...step("Read"), running], ctx({ live: true, working: true }));
-    expect(shape(items)).toEqual(["quiet:3", "tool_call"]);
-    expect(quietOf(items[0])?.running).toBe(true);
-    expect(items[1]?.key).toBe(running.key);
-  });
-
-  it("a_failed_read_is_counted_on_the_row", () => {
-    const items = fold([...step("Read"), ...step("Read", true), entry("text")], ctx());
-    expect(quietOf(items[0])?.failed).toBe(1);
-  });
-
-  it("reasoning_between_reads_breaks_the_fold", () => {
-    expect(shape(fold([...step("Read"), entry("reasoning"), ...step("Read"), entry("text")], ctx()))).toEqual(["tool_call", "reasoning", "tool_call", "text"]);
-  });
-
-  it("reads_of_different_agents_do_not_fold_together", () => {
-    const [a, ar] = step("Read");
-    const [b, br] = step("Read");
-    if (b?.kind === "block") b.block.agent = "subagent-1";
-    expect(shape(fold([a!, ar!, b!, br!, entry("text")], ctx()))).toEqual(["tool_call", "tool_call", "text"]);
-  });
-
-  it("meta_quiet_calls_keep_their_own_row_next_to_reads", () => {
-    const meta = ["ToolSearch", "Monitor"];
-    const items = fold([...step("ToolSearch"), ...step("Monitor"), ...step("Read"), ...step("Grep"), entry("text")], ctx({ quiet: (block) => [...meta, ...EXPLORING].includes(block.toolName ?? "") }));
-    expect(items.map((item) => (item.kind === "quiet" ? `${item.family}:${item.entries.length}` : item.kind))).toEqual(["meta:2", "explore:2", "entry"]);
   });
 });

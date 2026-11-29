@@ -20,6 +20,7 @@ export function linkCount(text: string): number | null {
 }
 
 export const search: CardLogic<SearchData> = {
+  noise: true,
   label: 'Поиск',
   parse(call) {
     const query = str(call.input.query) || str(call.input.q) || call.argument;
@@ -59,6 +60,7 @@ export function pageTitle(text: string): string {
 }
 
 export const fetchPage: CardLogic<FetchData> = {
+  noise: true,
   label: 'Страница',
   parse(call) {
     const url = str(call.input.url) || (/^https?:\/\//.test(call.argument) ? call.argument.split(/\s/)[0]! : '');

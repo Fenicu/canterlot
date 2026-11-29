@@ -104,13 +104,22 @@ export function foundWord(data: Pick<FindData, 'count' | 'unit'>): string {
   return `${data.count} ${fmt.plural(data.count, data.unit === 'files' ? ['файл', 'файла', 'файлов'] : ['совпадение', 'совпадения', 'совпадений'])}`;
 }
 
-/** Строка свёрнутой группы: «Изучает код: 6 файлов, 2 поиска». */
-export function exploreLine(files: number, searches: number, opts: { running: boolean; voice: 'she' | 'neutral' }): string {
+/** Начало строки свёртки: идёт — «Изучает код», своя кончила — «Изучила код», чужая — «Изучение кода». */
+export function exploreHead(opts: { running: boolean; voice: 'she' | 'neutral' }): string {
+  return opts.running ? 'Изучает код' : opts.voice === 'she' ? 'Изучила код' : 'Изучение кода';
+}
+
+/** Счёт свёртки: «6 файлов, 2 поиска». */
+export function exploreTally(files: number, searches: number): string {
   const parts: string[] = [];
   if (files > 0) parts.push(`${files} ${fmt.plural(files, ['файл', 'файла', 'файлов'])}`);
   if (searches > 0) parts.push(`${searches} ${fmt.plural(searches, ['поиск', 'поиска', 'поисков'])}`);
-  const head = opts.running ? 'Изучает код' : opts.voice === 'she' ? 'Изучила код' : 'Изучение кода';
-  return `${head}: ${parts.join(', ')}`;
+  return parts.join(', ');
+}
+
+/** Строка свёрнутой группы: «Изучает код: 6 файлов, 2 поиска». */
+export function exploreLine(files: number, searches: number, opts: { running: boolean; voice: 'she' | 'neutral' }): string {
+  return `${exploreHead(opts)}: ${exploreTally(files, searches)}`;
 }
 
 /** Сколько разных файлов прочитано и сколько было поисков: один файл, прочитанный кусками, — один файл. */

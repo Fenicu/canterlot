@@ -268,7 +268,7 @@ async function feedCards(page: Page, at: 'bottom' | 'top'): Promise<void> {
   if (at === 'top') {
     // Уход вверх — жест владельца: колесо приходит раньше сдвига, иначе лента у низа вернётся к нему.
     await page.locator('.feed').evaluate((node) => { node.dispatchEvent(new WheelEvent('wheel', { deltaY: -100 })); node.scrollTop = 0; });
-    await page.locator('[data-role="quiet-group"] .head').click();
+    await page.locator('[data-role="step-group"] .head').click();
     await page.locator('.feed-card[data-card="todo.write"] .hit').first().click();
     await expect(page.locator('[data-role="card-raw"]').first()).toBeVisible();
   }

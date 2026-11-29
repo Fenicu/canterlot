@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { resolveCard, cardIds, cardStays, cardQuiet } from '../../../../src/lib/timeline/cards/registry';
+import { resolveCard, cardIds, cardNoise, cardQuiet } from '../../../../src/lib/timeline/cards/registry';
 import { spawnWord, queueLine, placeLine, type SpawnData, acceptFacts, acceptWord, type AcceptData } from '../../../../src/lib/timeline/cards/defs/sessions';
 import type { TodoData } from '../../../../src/lib/timeline/cards/defs/todo';
 import type { LimitsData } from '../../../../src/lib/timeline/cards/defs/limits';
@@ -282,7 +282,7 @@ describe('share, limits, web, tools', () => {
     expect(resolved.line).toBe('Поиск инструментов: TodoWrite');
     expect(resolved.def.quiet).toBe(true);
     for (const name of ['ToolSearch', 'Monitor', 'TaskStop', 'ListAgents', 'SendMessage', 'PushNotification']) expect(cardQuiet({ kind: 'tool_call', toolName: name })).toBe(true);
-    expect(cardStays({ kind: 'tool_call', toolName: 'mcp__canterlot__session_spawn' })).toBe(true);
+    expect(cardNoise({ kind: 'tool_call', toolName: 'mcp__canterlot__session_spawn' })).toBe(false);
   });
 });
 

@@ -4,24 +4,40 @@
   import { fmt } from '#lib/format/ru.js';
   import type { TimelineEntry } from '#lib/stores/timeline.js';
   import type { FeedFolds } from '#lib/timeline/folds.js';
+  import { isMainAgent, liveElapsed, toolLabel, toolTitle } from '#lib/timeline/present.js';
   import StepHead from '#lib/timeline/StepHead.svelte';
-  import type { StepGroup } from '#lib/timeline/steps.js';
+  import { stepName, type StepGroup } from '#lib/timeline/steps.js';
+  import { feedCards } from '#lib/timeline/cards/context.js';
+  import { exploreCounts, exploreHead, exploreTally } from '#lib/timeline/cards/defs/explore.js';
+  import { cardLabel } from '#lib/timeline/cards/registry.js';
 
-  let { group, folds, row }: { group: StepGroup; folds: FeedFolds; row: Snippet<[TimelineEntry]> } = $props();
+  let { group, folds, row, now = 0 }: { group: StepGroup; folds: FeedFolds; row: Snippet<[TimelineEntry]>; now?: number } = $props();
+  const feed = feedCards();
   const open = $derived(folds.isOpen(group.key));
   const view = $derived(open ? folds.view(group.key, group.entries, false) : null);
+  const current = $derived(group.current);
+  const blocks = $derived(group.entries.flatMap((entry) => (entry.kind === 'block' && entry.block.kind === 'tool_call' ? [entry.block] : [])));
+  // Свой оркестратор говорит о себе в женском роде, делегат и субагент безлично.
+  const voice = $derived(feed.root && isMainAgent(blocks[0]?.agent ?? '') ? ('she' as const) : ('neutral' as const));
+  const explore = $derived(group.explore ? exploreCounts(blocks) : null);
+  const name = $derived(explore ? exploreHead({ running: current !== null, voice }) : group.label);
+  // Пока вызов внутри идёт, строка называет его: имя шага и аргумент, как у его собственной строки.
+  const doing = $derived(current ? [stepName(current, { label: cardLabel }), toolLabel(toolTitle(current)).text].filter(Boolean).join(' ') : '');
+  const detail = $derived(doing || (explore ? exploreTally(explore.files, explore.searches) : group.tally));
+  const status = $derived.by(() => {
+    if (current) return fmt.duration(liveElapsed(now - (current.startedAt ?? current.createdAt)));
+    if (group.failed > 0) return `Ошибка ${group.failed}`;
+    return group.elapsed >= 1000 ? fmt.durationCoarse(group.elapsed) : '';
+  });
 </script>
 
-<div class="steps" data-open={open ? '' : undefined}>
+<div class="steps" data-role="step-group" data-family={group.explore ? 'explore' : undefined} data-open={open ? '' : undefined}>
   <div class="surface">
-    <StepHead
-      name={group.label}
-      detail={group.tally}
-      status={group.failed > 0 ? `Ошибка ${group.failed}` : group.elapsed >= 1000 ? fmt.durationCoarse(group.elapsed) : ''}
-      state={group.failed > 0 ? 'error' : 'done'}
-      {open}
-      ontoggle={() => folds.toggle(group.key)}
-    />
+    <StepHead {name} {detail} {status} state={current ? 'running' : group.failed > 0 ? 'error' : 'done'} {open} ontoggle={() => folds.toggle(group.key)}>
+      {#snippet badge()}
+        {#if current}<span class="spin" data-role="step-spin" aria-hidden="true"></span>{/if}
+      {/snippet}
+    </StepHead>
   </div>
   {#if view}
     <div class="fold" transition:blockFold>
@@ -44,10 +60,23 @@
   .rows { display: flex; flex-direction: column; gap: var(--s2); min-height: 0; min-width: 0; overflow: hidden; padding-top: var(--s2); }
   .rows > div { min-width: 0; }
   .more { align-self: flex-start; min-height: var(--target); padding-inline: var(--s6); color: var(--accent-link); font-size: var(--fs-sm); }
+  .spin {
+    flex: none;
+    width: var(--s5);
+    height: var(--s5);
+    border: var(--s1) solid var(--accent-soft);
+    border-top-color: var(--accent);
+    border-radius: var(--radius-round);
+    animation: spin var(--duration-stage-spin) var(--ease-stage-spin) infinite;
+  }
+  @keyframes spin { to { transform: rotate(1turn); } }
   /* Под мышью закрытая группа без плашки, шаги раскрытой стоят вплотную, как строки карточки. */
   @media (hover: hover) and (pointer: fine) {
     .steps:not([data-open]) .surface { background: var(--transparent); }
     .rows { gap: var(--s0); }
     .more { min-height: var(--row); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .spin { animation: none; }
   }
 </style>

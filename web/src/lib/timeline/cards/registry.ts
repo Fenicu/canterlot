@@ -66,7 +66,7 @@ import type { AnyCard, CardCall, CardLogic, CardProps, ResolvedCard, StateWord }
 export function card<D>(logic: CardLogic<D>, component: Component<CardProps<D>> = LineCard): AnyCard {
   const self: AnyCard = {
     quiet: logic.quiet === true,
-    stays: logic.stays === true,
+    noise: logic.noise === true || logic.quiet === true,
     grows: logic.grows === true,
     yieldsToRequest: logic.yieldsToRequest === true,
     label: logic.label ?? null,
@@ -267,9 +267,15 @@ function defOf(block: FoldBlock): AnyCard | null {
   return block.kind === 'tool_call' ? cardDef(toolId(block.toolName)) : null;
 }
 
-/** Строка держится на виду: свёрнутые шаги её не прячут. */
-export function cardStays(block: Pick<BlockModel, 'toolName' | 'kind'>): boolean {
-  return defOf(block)?.stays === true;
+/**
+ * Вызов — шум хода: подряд идущие сворачиваются в одну строку сводки. Шум — чтения и поиски,
+ * веб, документация, навыки, служебные вызовы и любой инструмент без карточки (чужие MCP).
+ * Карточка реестра без флага шума значимая: память, делегаты, план, задачи, команды и правки
+ * всегда стоят своей строкой. Вызов с медиа тоже: картинка не тонет в свёртке.
+ */
+export function cardNoise(block: FoldBlock): boolean {
+  if (block.kind !== 'tool_call' || (block.media && block.media.length > 0)) return false;
+  return cardDef(toolId(block.toolName))?.noise ?? true;
 }
 
 /** Служебный вызов: бледная строка, подряд идущие собираются в одну. */

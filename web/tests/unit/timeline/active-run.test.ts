@@ -94,21 +94,18 @@ describe("live turn whose run slot names the input, not its command", () => {
   const detached = (target: HTMLElement) => target.querySelector('[data-role="live-turn"]');
   const liveMode = (target: HTMLElement) => {
     const answer = card(target);
-    return {
-      window: answer?.querySelector('[data-role="live-window-head"]') !== null,
-      line: answer?.querySelector("[data-working]") !== null,
-    };
+    return { line: answer?.querySelector("[data-working]") !== null };
   };
 
   it("a_running_tool_without_a_streaming_block_keeps_the_card_live_and_no_line_detached", () => {
     const { target } = render([block("text", { text: "Проверю тесты." }), block("tool_call", { tool: "Bash" })]);
 
-    expect(liveMode(target)).toEqual({ window: true, line: true });
+    expect(liveMode(target)).toEqual({ line: true });
     expect(detached(target)).toBeNull();
     expect(target.querySelectorAll("[data-working]")).toHaveLength(1);
   });
 
-  it("streaming_then_a_bare_tool_call_then_streaming_again_never_leaves_the_live_window", () => {
+  it("streaming_then_a_bare_tool_call_then_streaming_again_never_leaves_the_live_card", () => {
     const first = block("reasoning", { text: "Смотрю код", state: "streaming" });
     const { target, timeline } = render([first]);
     const modes = [liveMode(target)];
@@ -125,7 +122,7 @@ describe("live turn whose run slot names the input, not its command", () => {
     modes.push(liveMode(target));
     lines.push(detached(target));
 
-    for (const mode of modes) expect(mode).toEqual({ window: true, line: true });
+    for (const mode of modes) expect(mode).toEqual({ line: true });
     expect(lines).toEqual([null, null, null]);
   });
 
@@ -144,7 +141,6 @@ describe("live turn whose run slot names the input, not its command", () => {
     const cards = [...target.querySelectorAll<HTMLElement>('[data-kind="answer"]')];
     expect(cards).toHaveLength(2);
     expect(cards[0]!.querySelector("[data-working]")).toBeNull();
-    expect(cards[1]!.querySelector('[data-role="live-window-head"]')).not.toBeNull();
     expect(cards[1]!.querySelector("[data-working]")).not.toBeNull();
     expect(detached(target)).toBeNull();
   });
@@ -153,7 +149,7 @@ describe("live turn whose run slot names the input, not its command", () => {
     const slot = liveSlot({ input: null, command: null, since: "2026-11-25T09:58:00.000Z" });
     const { target } = render([block("text", { text: "Сам начал." }), block("tool_call", { tool: "Bash" })], slot);
 
-    expect(liveMode(target)).toEqual({ window: true, line: true });
+    expect(liveMode(target)).toEqual({ line: true });
     expect(detached(target)).toBeNull();
   });
 
@@ -162,19 +158,19 @@ describe("live turn whose run slot names the input, not its command", () => {
     const slot = liveSlot({ input: INPUT, command: COMMAND, state: "stalled", phase: "generating" });
     const { target } = render([block("text", { text: "Думаю." }), block("tool_call", { tool: "Bash" })], slot);
 
-    expect(liveMode(target)).toEqual({ window: true, line: true });
+    expect(liveMode(target)).toEqual({ line: true });
     expect(detached(target)).toBeNull();
   });
 
   it("a_cli_turn_keeps_its_card_when_since_moves_past_the_last_block", () => {
     const slot = liveSlot({ input: null, command: null, since: "2026-11-25T09:58:00.000Z", phase: "generating" });
     const { target, timeline } = render([block("text", { text: "Сам начал." }), block("tool_call", { tool: "Bash" })], slot);
-    expect(liveMode(target)).toEqual({ window: true, line: true });
+    expect(liveMode(target)).toEqual({ line: true });
 
     // Смена фазы без нового блока: `since` уходит за последний блок хода.
     slot.shift({ since: "2026-11-25T09:59:59.000Z", phase: "running_tool" });
     flushSync();
-    expect(liveMode(target)).toEqual({ window: true, line: true });
+    expect(liveMode(target)).toEqual({ line: true });
     expect(detached(target)).toBeNull();
 
     // То же через другое состояние: ожидание владельца и возврат к работе.
@@ -182,18 +178,18 @@ describe("live turn whose run slot names the input, not its command", () => {
     flushSync();
     slot.shift({ since: "2026-11-25T10:00:01.000Z", phase: "generating" });
     flushSync();
-    expect(liveMode(target)).toEqual({ window: true, line: true });
+    expect(liveMode(target)).toEqual({ line: true });
     expect(detached(target)).toBeNull();
 
     const done = block("text", { text: "Готово", state: "streaming" });
     timeline.upsert(done);
     flushSync();
-    expect(liveMode(target)).toEqual({ window: true, line: true });
+    expect(liveMode(target)).toEqual({ line: true });
 
     if (done.kind === "block") done.block.state = "final";
     slot.stop();
     flushSync();
-    expect(liveMode(target)).toEqual({ window: false, line: false });
+    expect(liveMode(target)).toEqual({ line: false });
     expect(detached(target)).toBeNull();
   });
 

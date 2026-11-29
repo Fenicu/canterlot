@@ -130,7 +130,6 @@ export interface PlanAddData {
 }
 
 export const planAdd: CardLogic<PlanAddData> = {
-  stays: true,
   label: 'План',
   parse(call) {
     const asked = list(call.input.tasks).filter(isObject);
@@ -193,7 +192,6 @@ const EDIT_WORD: Record<PlanEdit, string> = {
 };
 
 export const planUpdate: CardLogic<PlanUpdateData> = {
-  stays: true,
   label: 'План',
   parse(call) {
     const input = call.input;
@@ -241,7 +239,6 @@ export interface PlanListData {
 }
 
 export const planList: CardLogic<PlanListData> = {
-  stays: true,
   label: 'План',
   parse(call) {
     if (call.state === 'error') return { tasks: [], error: errorOf(call) };
@@ -269,7 +266,6 @@ export interface PlanAdoptData {
 }
 
 export const planAdopt: CardLogic<PlanAdoptData> = {
-  stays: true,
   label: 'План',
   parse(call) {
     const from = str(call.input.from_session_id);

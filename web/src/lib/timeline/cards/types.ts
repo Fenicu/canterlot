@@ -123,8 +123,11 @@ export interface CardDef<D = unknown> {
    * отдельно от служебных (`explore` — чтения и поиски, «Изучает код»).
    */
   fold?: string;
-  /** Строка не прячется в свёрнутые шаги хода. */
-  stays?: boolean;
+  /**
+   * Шум хода: вызов сворачивается со своими соседями в одну строку сводки. Без флага карточка
+   * значимая и всегда стоит своей строкой; служебные (`quiet`) — шум и без флага.
+   */
+  noise?: boolean;
   /** Карточка, пришедшая на глазах, вырастает из края, как ветка делегирования. */
   grows?: boolean;
   /** Вызов уступает место карточке запроса, если она идёт сразу за ним. */
@@ -190,7 +193,7 @@ export interface ResolvedCard {
  */
 export interface AnyCard {
   readonly quiet: boolean;
-  readonly stays: boolean;
+  readonly noise: boolean;
   readonly grows: boolean;
   readonly yieldsToRequest: boolean;
   readonly label: string | null;

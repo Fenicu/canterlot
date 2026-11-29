@@ -71,7 +71,6 @@ function spawnError(output: string): string {
 }
 
 export const spawn: CardLogic<SpawnData> = {
-  stays: true,
   label: 'Запуск',
   parse(call) {
     const input = call.input;
@@ -212,7 +211,6 @@ function lastEvent(call: CardCall, sessionId: string, kind: string): HubEvent | 
 }
 
 export const accept: CardLogic<AcceptData> = {
-  stays: true,
   label: 'Приёмка',
   parse(call) {
     const sessionId = str(call.input.session_id);
@@ -269,7 +267,6 @@ export interface SendData {
 }
 
 export const send: CardLogic<SendData> = {
-  stays: true,
   label: 'Сообщение',
   parse(call) {
     const sessionId = str(call.input.session_id);

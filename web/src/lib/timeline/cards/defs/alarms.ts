@@ -89,7 +89,6 @@ export interface AlarmSetData {
 }
 
 export const alarmSet: CardLogic<AlarmSetData> = {
-  stays: true,
   label: 'Будильник',
   parse(call) {
     if (!call.hasInput && !call.answer && call.state !== 'error') return null;

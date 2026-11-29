@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
   import { blockEndLabel } from '#lib/format/labels.js';
   import { fmt } from '#lib/format/ru.js';
   import { cacheHintText, costLine } from '#lib/format/cost.js';
@@ -13,18 +12,14 @@
   import { apiErrorView } from '#lib/timeline/system.js';
   import { shownInCard, type BlockLinks } from '#lib/timeline/rows.js';
   import { foldSteps, type CardItem } from '#lib/timeline/steps.js';
-  import { liveWindow } from '#lib/timeline/liveWindow.js';
-  import LiveWindow from '#lib/timeline/LiveWindow.svelte';
   import LiveLine from '#lib/timeline/LiveLine.svelte';
-  import { rowFold, rowFoldWhen } from '#lib/ui/fold.js';
   import type { InterruptControl } from '#lib/composer/interrupt.svelte.js';
   import type { LeaseWait } from '#lib/format/lease.js';
   import NoticeBlock from '#lib/timeline/NoticeBlock.svelte';
   import ReasoningBlock from '#lib/timeline/ReasoningBlock.svelte';
   import StepGroupRow from '#lib/timeline/StepGroupRow.svelte';
-  import QuietRow from '#lib/timeline/cards/QuietRow.svelte';
   import ToolCard from '#lib/timeline/cards/ToolCard.svelte';
-  import { cardFold, cardLabel, cardQuiet, cardStays, cardYieldsToRequest } from '#lib/timeline/cards/registry.js';
+  import { cardFold, cardLabel, cardNoise, cardYieldsToRequest } from '#lib/timeline/cards/registry.js';
   import TextBlock from '#lib/timeline/TextBlock.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
   import { timeTip } from '#lib/ui/time-tip.js';
@@ -105,46 +100,9 @@
   const ownReasoning = $derived(active?.kind === 'reasoning' && shownInCard(active));
   const quietLiveLine = $derived(liveLineQuiet(phase, ownReasoning));
   const report = (block: BlockModel) => block.parentId === laneRoot && block.kind === 'tool_result' && isMainAgent(block.agent);
-  // Карточки делегирования, плана и файлов не прячутся в свёрнутые шаги: реестр говорит, какие.
-  const stays = (block: BlockModel) => report(block) || cardStays(block);
-  const items = $derived(foldSteps(blocks, { links, working, live, folds, stays, quiet: cardQuiet, label: cardLabel, fold: cardFold }));
+  // Итог ветки стоит на виду всегда; что свернуть в строку сводки, решает реестр (`cardNoise`).
+  const items = $derived(foldSteps(blocks, { links, working, folds, stays: report, noise: cardNoise, label: cardLabel, fold: cardFold }));
   const view = $derived(folds.view(cardKey, items, live));
-  // Живое окно: пока ход идёт, шаги текут хвостом, а не сворачиваются на глазах.
-  const windowState = $derived(liveWindow(blocks, { links, working, stays, label: cardLabel, harness }));
-  const windowFull = $derived(folds.isOpen(`window:${cardKey}`));
-  const windowShown = $derived(live && windowState.stream.length > 0);
-  // Вступление живёт вне ветки окна: на конце хода Svelte держит уходящую ветку до конца
-  // движения, и те же строки вставали бы дважды. Ключи те же, что у строк полного вида.
-  const introItems = $derived(windowState.before.map((entry): CardItem => ({ kind: 'entry', key: entry.key, entry })));
-  const introKeys = $derived(new Set(introItems.map((item) => item.key)));
-  const windowRest = $derived(view.shown.filter((item) => !introKeys.has(item.key)));
-  // Под окном — только запросы; в полном списке и в законченном виде — хвост ленты,
-  // где запросы стоят на своём месте. Ключи строк одни и те же, поэтому конец хода
-  // не повторяет запрос: та же строка переезжает, а не рождается заново.
-  const tailItems = $derived(
-    windowShown && !windowFull
-      ? windowState.requests.map((entry): CardItem => ({ kind: 'entry', key: entry.key, entry }))
-      : windowRest
-  );
-  // Ход кончился: окно уступает сегодняшнему виду, а лента у хвоста остаётся прижатой.
-  // Строки нового вида въезжают тем же движением, что уходит окно: высота карточки
-  // меняется в одну сторону, без горба из старого окна и нового списка сразу.
-  let wasLive = untrack(() => live);
-  let tailArrived = false;
-  const tailFold = rowFoldWhen(() => tailArrived);
-  $effect.pre(() => {
-    if (live) {
-      wasLive = true;
-      return;
-    }
-    if (!wasLive) return;
-    wasLive = false;
-    tailArrived = true;
-    folds.autoChange(true);
-  });
-  function toggleWindow(): void {
-    folds.toggle(`window:${cardKey}`, windowFull);
-  }
   const topBlocks = $derived(all.filter((block) => block.parentId === null));
   const anchor = $derived(bookmarkAnchor(topBlocks));
   // Отмеченным карточка считается по любому верхнему блоку, а снимает все такие отметки.
@@ -179,9 +137,7 @@
 {#snippet itemRow(item: CardItem)}
   <div class="entry" data-key={item.key}>
     {#if item.kind === 'group'}
-      <StepGroupRow group={item} {folds} row={entryRow} />
-    {:else if item.kind === 'quiet'}
-      <QuietRow group={item} {folds} row={entryRow} />
+      <StepGroupRow group={item} {folds} {now} row={entryRow} />
     {:else}
       {@render entryRow(item.entry)}
     {/if}
@@ -189,25 +145,14 @@
 {/snippet}
 
 <article class="card">
-  {#each introItems as item (item.key)}
+  {#each view.shown as item (item.key)}
+    {#if item.key === view.seam}
+      <button type="button" class="more" onclick={() => folds.reveal(cardKey)}>Показать ещё {view.hidden} {fmt.plural(view.hidden, ['шаг', 'шага', 'шагов'])}</button>
+    {/if}
     {@render itemRow(item)}
   {/each}
-  {#if windowShown}
-    <div class="live-fold" out:rowFold>
-      <LiveWindow view={windowState} {now} open={windowFull} onToggle={toggleWindow} />
-    </div>
-  {/if}
-  {#each tailItems as item (item.key)}
-    <div class="tail-row" in:tailFold>
-      {#if item.key === view.seam}
-        <button type="button" class="more" onclick={() => folds.reveal(cardKey)}>Показать ещё {view.hidden} {fmt.plural(view.hidden, ['шаг', 'шага', 'шагов'])}</button>
-      {/if}
-      {@render itemRow(item)}
-    </div>
-  {/each}
   {#if live && head}
-    <!-- В окне рассуждение идёт строкой без своей подписи: фазу называет строка хода. -->
-    <LiveLine {phase} tool={line.tool} startedAt={line.startedAt} {now} {interrupt} waiting={working ? leaseWait : null} quiet={windowShown && !windowFull ? false : quietLiveLine} />
+    <LiveLine {phase} tool={line.tool} startedAt={line.startedAt} {now} {interrupt} waiting={working ? leaseWait : null} quiet={quietLiveLine} />
   {/if}
   {#if head}
     <footer class="byline" data-role="answer-footer">
@@ -266,20 +211,16 @@
   .hint { display: block; max-width: 100%; margin-top: var(--s0); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .footer-actions { display: flex; align-items: center; gap: var(--s1); }
   .entry { min-width: 0; }
-  /* Окно хода складывается тем же движением, что раскрытая строка ленты. */
-  .live-fold { min-width: 0; }
-  .tail-row { min-width: 0; }
   .entry:has(> :global(.text)) { margin-block: var(--s2); }
   .report { display: flex; flex-direction: column; gap: var(--s2); margin-top: var(--s2); }
   h3 { margin: var(--s0); font-size: var(--fs-body); font-weight: var(--weight-semibold); }
   .incomplete { margin: 0; color: var(--warning); font-size: var(--fs-sm); }
   .more { align-self: flex-start; min-height: var(--target); padding-inline: var(--s6); color: var(--accent-link); font-size: var(--fs-sm); }
   /* Под мышью строки карточки стоят вплотную: без своих плашек зазор между ними не нужен.
-     Абзацы и живое окно держат свои поля, чтобы не слипаться со строками, подпись ниже цели касания. */
+     Абзацы держат свои поля, чтобы не слипаться со строками, подпись ниже цели касания. */
   @media (hover: hover) and (pointer: fine) {
     .card { gap: var(--s0); }
     .entry:has(> :global(.text)) { margin-block: var(--s3); }
-    .live-fold { margin-block: var(--s2); }
     .byline { min-height: var(--row-footer); margin-top: var(--s0); }
     .byline :global(button) { min-width: var(--row-footer); min-height: var(--row-footer); }
     .more { min-height: var(--row); }

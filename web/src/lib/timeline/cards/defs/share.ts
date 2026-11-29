@@ -19,7 +19,6 @@ function baseName(path: string): string {
 }
 
 export const share: CardLogic<ShareData> = {
-  stays: true,
   label: 'Файл',
   parse(call) {
     const answer = call.answer;

@@ -14,6 +14,7 @@ export interface SkillData {
 }
 
 export const skill: CardLogic<SkillData> = {
+  noise: true,
   label: 'Навык',
   parse(call) {
     const raw = (str(call.input.skill) || str(call.input.name) || call.argument).trim();
@@ -367,7 +368,6 @@ function linkRow(raw: JsonObject, ref: unknown, kind: string): TaigaRow | null {
 }
 
 export const taiga: CardLogic<TaigaData> = {
-  stays: true,
   label: 'Taiga',
   parse(call) {
     const op = call.id.slice('taiga.'.length);
@@ -531,6 +531,7 @@ function libraryName(id: string): string {
 }
 
 export const context7: CardLogic<DocsData> = {
+  noise: true,
   label: 'Документация',
   parse(call) {
     const input = call.input;
@@ -561,7 +562,6 @@ export function questionAnswers(text: string): Map<string, string> {
 }
 
 export const question: CardLogic<QuestionData> = {
-  stays: true,
   yieldsToRequest: true,
   label: 'Вопрос',
   parse(call) {

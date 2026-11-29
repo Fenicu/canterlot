@@ -38,8 +38,7 @@ describe('dense rows for a mouse', () => {
   // Телефон держит цель касания 44 px: плотная строка живёт только под мышью.
   it.each([
     ['src/lib/timeline/cards/CardShell.svelte', '.head'],
-    ['src/lib/timeline/StepHead.svelte', '.head'],
-    ['src/lib/timeline/cards/QuietRow.svelte', '.head']
+    ['src/lib/timeline/StepHead.svelte', '.head']
   ])('%s_row_is_a_touch_target_and_only_a_mouse_gets_the_dense_height', (path, selector) => {
     expect(decls(path, selector, 'min-height')).toEqual({ base: ['var(--target)'], mouse: ['var(--row)'] });
     style(path).walkDecls((decl) => {
@@ -55,7 +54,7 @@ describe('dense rows for a mouse', () => {
       ['src/lib/requests/RequestCard.svelte', '.applied[data-collapsed]']
     ];
     for (const [path, selector] of plates) expect(decls(path, selector, 'background'), path).toEqual({ base: [], mouse: ['var(--transparent)'] });
-    for (const path of ['src/lib/timeline/cards/CardShell.svelte', 'src/lib/timeline/StepHead.svelte', 'src/lib/timeline/cards/QuietRow.svelte']) {
+    for (const path of ['src/lib/timeline/cards/CardShell.svelte', 'src/lib/timeline/StepHead.svelte']) {
       expect(decls(path, '.head:hover', 'background'), path).toEqual({ base: [], mouse: ['var(--hover)'] });
     }
   });
@@ -100,7 +99,7 @@ describe('open state on the row', () => {
   });
 
   it('step_group_marks_itself_open_after_a_toggle', () => {
-    const group: StepGroup = { kind: 'group', key: 'group:1', entries: [], label: '2 шага', tally: 'Команда 2', failed: 0, elapsed: 0 };
+    const group: StepGroup = { kind: 'group', key: 'group:1', entries: [], label: '2 шага', tally: 'Чтение 2', failed: 0, elapsed: 0, explore: false, current: null };
     const row = createRawSnippet<[TimelineEntry]>(() => ({ render: () => '<span></span>' }));
     instance = mount(StepGroupRow, { target: document.body, props: { group, folds: new FeedFolds(), row } });
     flushSync();

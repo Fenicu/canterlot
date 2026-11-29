@@ -74,7 +74,6 @@ export function todoDiff(now: { text: string; status: TodoState }[], before: { t
 }
 
 export const todo: CardLogic<TodoData> = {
-  stays: true,
   label: 'Задачи',
   parse(call) {
     const items = todoItems(call.input);
