@@ -1617,8 +1617,15 @@ impl Scheduler {
                 first = Some(error);
             }
         }
-        // Корзина проверяется каждый час: срок меряется часами, а частичный индекс дешёв.
         let now = Utc::now();
+        // Напоминания об оплате подписок: проход каждый час, первый — при старте службы.
+        if let Err(error) = crate::billing::reminder_sweep(&self.pool, now).await {
+            log_error(&error);
+            if first.is_none() {
+                first = Some(error);
+            }
+        }
+        // Корзина проверяется каждый час: срок меряется часами, а частичный индекс дешёв.
         if !self.trash_retention.is_zero()
             && let Err(error) = self.purge_trashed(now).await
         {

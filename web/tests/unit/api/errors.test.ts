@@ -99,6 +99,7 @@ const ALL_ERROR_CODES: ErrorCode[] = [
   "stale_revision",
   "system_conversation",
   "limit_settings_invalid",
+  "provider_billing_invalid",
   "routing_policy_invalid",
   "routing_policy_conflict",
   "task_type_unknown",
@@ -154,7 +155,7 @@ describe("api/errors", () => {
   });
 
   it("error_actions_cover_every_code_in_the_api_error_table", () => {
-    expect(ALL_ERROR_CODES.length).toBe(101);
+    expect(ALL_ERROR_CODES.length).toBe(102);
 
     for (const code of ALL_ERROR_CODES) {
       const err = new ApiError(

@@ -49,6 +49,8 @@ pub const KIND_ROUTINE_REPORT: &str = "routine_report";
 /// Деньги и облачные серверы: лишний сервер удалён, сервер не удаляется, окно просрочено,
 /// лишний расход после простоя хаба. Без разговора; повторы разведены ключом с номером слота.
 pub const KIND_CLOUD_ALERT: &str = "cloud_alert";
+/// Оплата подписки провайдера: за три дня и в сам день, один пуш на дату оплаты и вид.
+pub const KIND_BILLING_REMINDER: &str = "billing_reminder";
 /// Сколько отметка отправки считается живой: дольше строка брошена погибшим хабом.
 const SENDING_GRACE_SECS: f64 = 180.0;
 /// Катящееся окно троттлинга пушей о несработавших расписаниях.
@@ -63,6 +65,8 @@ pub const PRIORITY_SIGN_IN: u8 = 8;
 /// Отказ входа требует действия на машине: важнее предупреждения о скором конце входа.
 pub const PRIORITY_CREDENTIAL_AUTH: u8 = 8;
 pub const PRIORITY_CREDENTIAL_EXPIRY: u8 = 7;
+/// Напоминание об оплате ничего не требует сейчас: обычный приоритет, как конец хода.
+pub const PRIORITY_BILLING_REMINDER: u8 = 5;
 
 /// За сколько до конца входа предупреждать владельца.
 const CREDENTIAL_WARN: TimeDelta = TimeDelta::days(7);
@@ -1022,6 +1026,15 @@ pub(crate) async fn enqueue_cloud_alert_in_tx(
     enqueue_auth_in_tx(conn, KIND_CLOUD_ALERT, dedupe_key, payload).await
 }
 
+/// Напоминание об оплате подписки в транзакции прохода: отметка и строка очереди вместе.
+pub(crate) async fn enqueue_billing_reminder_in_tx(
+    conn: &mut PgConnection,
+    dedupe_key: &str,
+    payload: &Value,
+) -> Result<bool, sqlx::Error> {
+    enqueue_auth_in_tx(conn, KIND_BILLING_REMINDER, dedupe_key, payload).await
+}
+
 /// «Без уведомлений»: ожидающие пуши сессии и всех её потомков отменяются.
 /// Деревья мелкие, рекурсия дешевле отдельного обхода по одному разговору.
 pub async fn cancel_for_conversation_tree_in_tx(
@@ -1445,6 +1458,40 @@ async fn compose_auth(
             };
             (title, body, PRIORITY_CLOUD_ALERT)
         }
+        KIND_BILLING_REMINDER => {
+            let (Some(owner_id), Some(provider), Some(stage), Some(payment_on)) = (
+                row.payload["owner_id"]
+                    .as_str()
+                    .and_then(|id| id.parse::<Uuid>().ok()),
+                row.payload["provider"].as_str(),
+                row.payload["stage"]
+                    .as_str()
+                    .and_then(crate::billing::Stage::parse),
+                row.payload["payment_on"]
+                    .as_str()
+                    .and_then(|at| at.parse::<chrono::NaiveDate>().ok()),
+            ) else {
+                return Ok(None);
+            };
+            // День очистили, пока пуш ждал отправки: напоминание больше не нужно.
+            let still: bool = sqlx::query_scalar(
+                "select exists(select 1 from provider_billing where owner_id=$1 and provider=$2)",
+            )
+            .bind(owner_id)
+            .bind(provider)
+            .fetch_one(pool)
+            .await?;
+            let Some(body) =
+                crate::billing::reminder_body(provider, stage, payment_on).filter(|_| still)
+            else {
+                return Ok(None);
+            };
+            (
+                "Оплата подписки".to_owned(),
+                body,
+                PRIORITY_BILLING_REMINDER,
+            )
+        }
         _ => return Ok(None),
     };
     let click_url = if matches!(
@@ -1454,6 +1501,8 @@ async fn compose_auth(
         format!("{app_url}/machines")
     } else if row.kind == KIND_SCHEDULE_FAILED {
         format!("{app_url}/settings")
+    } else if row.kind == KIND_BILLING_REMINDER {
+        format!("{app_url}/settings?c=limits")
     } else {
         format!("{app_url}{SIGN_IN_PATH}")
     };

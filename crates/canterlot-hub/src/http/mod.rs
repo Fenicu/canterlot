@@ -60,6 +60,7 @@ pub mod presence;
 pub mod presets;
 pub mod preview;
 pub mod prompt_suggestions;
+pub mod provider_billing;
 pub mod range;
 pub mod routing;
 pub mod scheduled;
@@ -276,6 +277,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(session_tools::routes())
         .merge(spawn_queue::routes())
         .merge(limit_settings::routes())
+        .merge(provider_billing::routes())
         .merge(prompt_suggestions::routes())
         .merge(agent_reminders::routes())
         .merge(claude_auto_memory::routes())

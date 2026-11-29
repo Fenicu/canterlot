@@ -919,6 +919,13 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         ),
         case(
             Method::PUT,
+            "/api/v1/provider-billing",
+            "/api/v1/provider-billing".into(),
+            Some(json!({"provider":"claude","pay_day":5})),
+            Some(json!({"provider":"claude","pay_day":null})),
+        ),
+        case(
+            Method::PUT,
             "/api/v1/agent-reminder-settings",
             "/api/v1/agent-reminder-settings".into(),
             Some(json!({"plan_enabled":false,"todo_enabled":true})),

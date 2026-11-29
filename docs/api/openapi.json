@@ -13332,6 +13332,120 @@
         }
       }
     },
+    "/api/v1/provider-billing": {
+      "get": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "get__api_v1_provider_billing",
+        "responses": {
+          "200": {
+            "description": "Дни оплаты подписок и ближайшие даты",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderBillingView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "put__api_v1_provider_billing",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProviderBillingBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "День оплаты сохранён",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderBillingView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/routing-policy": {
       "get": {
         "tags": [
@@ -18498,6 +18612,7 @@
           "message_snippet_invalid",
           "spawn_whitelist_invalid",
           "limit_settings_invalid",
+          "provider_billing_invalid",
           "routing_policy_invalid",
           "routing_policy_conflict",
           "task_type_unknown",
@@ -24229,6 +24344,96 @@
           }
         },
         "additionalProperties": false
+      },
+      "ProviderBilling": {
+        "type": "object",
+        "required": [
+          "provider",
+          "label"
+        ],
+        "properties": {
+          "days_left": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Дней до оплаты: `0` — сегодня."
+          },
+          "label": {
+            "type": "string",
+            "description": "Имя подписки: «Claude Max», «ChatGPT», «OpenCode Go»."
+          },
+          "next_payment_on": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "Ближайшая дата оплаты в поясе `timezone`, начиная с сегодняшней."
+          },
+          "pay_day": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "День месяца 1..31; `null` — не задан. 29–31 в коротком месяце — последний день.",
+            "minimum": 0
+          },
+          "provider": {
+            "type": "string",
+            "description": "`claude`, `codex` или `opencode`."
+          }
+        }
+      },
+      "ProviderBillingBody": {
+        "type": "object",
+        "required": [
+          "provider",
+          "pay_day"
+        ],
+        "properties": {
+          "pay_day": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "День месяца 1..31; `null` очищает. Поле обязательно, чтобы пустое тело не стирало день."
+          },
+          "provider": {
+            "type": "string",
+            "description": "`claude`, `codex` или `opencode`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProviderBillingView": {
+        "type": "object",
+        "required": [
+          "timezone",
+          "today",
+          "providers"
+        ],
+        "properties": {
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProviderBilling"
+            },
+            "description": "Все три провайдера в постоянном порядке."
+          },
+          "timezone": {
+            "type": "string",
+            "description": "Пояс, в котором считаются дни (IANA)."
+          },
+          "today": {
+            "type": "string",
+            "format": "date",
+            "description": "Сегодняшняя дата в этом поясе."
+          }
+        }
       },
       "ProviderIncident": {
         "type": "object",

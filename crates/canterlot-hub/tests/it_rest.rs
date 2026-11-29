@@ -67,6 +67,8 @@ mod plan_board;
 mod poison_records;
 #[path = "it/probe.rs"]
 mod probe;
+#[path = "it/provider_billing.rs"]
+mod provider_billing;
 #[path = "it/queue_controls.rs"]
 mod queue_controls;
 #[path = "it/receipts.rs"]

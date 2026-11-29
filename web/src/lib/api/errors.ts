@@ -376,6 +376,10 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "none",
     message: "Некорректные пороги лимитов",
   },
+  provider_billing_invalid: {
+    action: "none",
+    message: "Некорректный день оплаты",
+  },
   routing_policy_invalid: {
     action: "none",
     message: "Некорректная политика маршрутизации",
