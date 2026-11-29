@@ -66,7 +66,8 @@ pub struct LaneParams {
 #[into_params(parameter_in = Query)]
 pub struct RangeParams {
     pub scope: String,
-    pub after: String,
+    /// Курсор журнала. Без него ответ — только голова: `events` пуст.
+    pub after: Option<String>,
     pub limit: Option<i64>,
 }
 fn invalid() -> ApiError {
@@ -303,11 +304,18 @@ async fn range(
             Scope::Conversation { id }
         }
     };
-    let after = decimal(&p.after)?;
+    let after = p.after.as_deref().map(decimal).transpose()?;
     let limit = p.limit.unwrap_or(256);
     if !(1..=256).contains(&limit) {
         return Err(invalid());
     }
+    let Some(after) = after else {
+        let head = events::boundary(&mut *s.pool.acquire().await?, &scope).await?;
+        return Ok(Json(RangeResponse::Events {
+            events: Vec::new(),
+            head: head.to_string(),
+        }));
+    };
     let range = events::range(&s.pool, &scope, after, limit).await?;
     Ok(Json(match range.result {
         ReadAfter::Events(es) => RangeResponse::Events {

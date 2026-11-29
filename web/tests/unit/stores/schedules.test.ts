@@ -35,9 +35,26 @@ function deferred<T>(): { promise: Promise<T>; resolve(value: T): void; reject(e
   return { promise, resolve, reject };
 }
 
+/**
+ * Журнал хаба по контракту `GET /api/v1/events`: `scope` обязателен, `after` нет.
+ * Без `after` хаб отдаёт только голову. Неизвестный параметр хаб отвергает.
+ */
+function journal(head: () => number): (query: Record<string, unknown>) => Promise<{ data: unknown }> {
+  return async (query) => {
+    const known = new Set(["scope", "after", "limit"]);
+    if (query.scope !== "schedules" || Object.keys(query).some((key) => !known.has(key)))
+      throw new Error("invalid_request");
+    if (query.limit !== undefined && !(Number(query.limit) >= 1 && Number(query.limit) <= 256))
+      throw new Error("invalid_request");
+    if (query.after !== undefined && !/^\d+$/.test(String(query.after))) throw new Error("invalid_request");
+    return { data: { events: [], head: String(head()) } };
+  };
+}
+
 beforeEach(() => {
   api.listSchedules.mockReset();
   api.eventsRange.mockReset();
+  api.eventsRange.mockImplementation(journal(() => 9));
 });
 
 describe("расписания: снимок области", () => {
@@ -54,10 +71,11 @@ describe("расписания: снимок области", () => {
       between();
       return { data };
     });
-    api.eventsRange.mockImplementation(async () => {
-      const data = { events: [], head: String(hub.head) };
+    const read = journal(() => hub.head);
+    api.eventsRange.mockImplementation(async (query: Record<string, unknown>) => {
+      const response = await read(query);
       between();
-      return { data };
+      return response;
     });
     const { applier } = opened();
     const snapshot = await applier.loadSnapshot();
@@ -73,6 +91,27 @@ describe("расписания: снимок области", () => {
     api.eventsRange.mockRejectedValue(new Error("network"));
     const { applier } = opened();
     await expect(applier.loadSnapshot()).rejects.toThrow("network");
+  });
+
+  it("голову журнала читает без курсора, как её отдаёт хаб", async () => {
+    api.listSchedules.mockResolvedValue({ data: [schedule("a")] });
+    const { applier } = opened();
+    const snapshot = await applier.loadSnapshot();
+    expect(snapshot.cursor).toBe("9");
+    expect(api.eventsRange).toHaveBeenCalledWith({ scope: "schedules", limit: 1 });
+  });
+
+  it("неудачный снимок показывает ошибку, а не пустой список", async () => {
+    api.eventsRange.mockRejectedValue(new Error("invalid_request"));
+    const { store, applier } = opened();
+    await expect(applier.loadSnapshot()).rejects.toThrow("invalid_request");
+    expect(store.error).toContain("Не удалось загрузить расписания");
+    api.eventsRange.mockImplementation(journal(() => 9));
+    api.listSchedules.mockResolvedValue({ data: [schedule("a")] });
+    const snapshot = await applier.loadSnapshot();
+    applier.applySnapshot(snapshot.data, snapshot.cursor);
+    expect(store.error).toBe("");
+    expect(store.items.map((item) => item.id)).toEqual(["a"]);
   });
 });
 
@@ -97,7 +136,6 @@ describe("расписания: перечитывание списка по с�
   it("поздний ответ чтения, начатого до снимка, снимок не затирает", async () => {
     const stale = deferred<{ data: unknown[] }>();
     api.listSchedules.mockReturnValueOnce(stale.promise).mockResolvedValueOnce({ data: [schedule("snapshot")] });
-    api.eventsRange.mockResolvedValue({ data: { events: [], head: "9" } });
     const { store, applier } = opened();
     void store.load();
     const snapshot = await applier.loadSnapshot();

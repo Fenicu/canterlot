@@ -16,7 +16,8 @@ vi.mock('#lib/app/browser.js', () => ({
     list: { items: new Map() },
     connection: {
       subscribe: (_scope: string, applier: { loadSnapshot(): Promise<{ data: unknown }>; applySnapshot(data: unknown): void }) => {
-        void applier.loadSnapshot().then(({ data }) => applier.applySnapshot(data));
+        // Отказ снимка область повторяет сама; здесь он только не должен остаться необработанным.
+        void applier.loadSnapshot().then(({ data }) => applier.applySnapshot(data), () => {});
         return { release() {} };
       }
     }
@@ -63,6 +64,14 @@ describe('settings/schedule switch', () => {
     input.click();
     flushSync();
   }
+
+  it('a failing journal head shows the error, not the empty list', async () => {
+    api.eventsRange.mockRejectedValueOnce(new Error('invalid_request'));
+    instance = mount(SchedulesScreen, { target: document.body });
+    flushSync();
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain('Не удалось загрузить расписания'));
+    expect(document.body.textContent).not.toContain('Расписаний пока нет');
+  });
 
   it('shows the real state again when the request fails', async () => {
     const pause = deferred<never>();

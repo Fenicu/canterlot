@@ -392,6 +392,68 @@ async fn events_range_endpoint_returns_gap_range_or_resync(pool: PgPool) {
         );
     }
 }
+/// Без `after` — только голова журнала: так PWA читает её перед снимком списка.
+async fn events_range_without_after_reads_only_the_head(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    for _ in 0..3 {
+        f.emit("queue_state_changed", empty()).await;
+    }
+    let scope = format!("conversation:{}", f.seed.conversation_id);
+    let head = f
+        .get(&format!("/api/v1/events?scope={scope}&limit=1"))
+        .await;
+    assert_eq!(head, json!({"events": [], "head": "3"}));
+    assert_eq!(f.get(&format!("/api/v1/events?scope={scope}")).await, head);
+    assert_eq!(range(&f, 0, 256).await["head"], head["head"]);
+    assert_eq!(range(&f, 1, 1).await["events"][0]["scope_seq"], "2");
+    emit(
+        &f.pool,
+        Scope::Schedules {
+            owner_id: f.seed.owner_id,
+        },
+        "queue_state_changed",
+        empty(),
+    )
+    .await;
+    assert_eq!(
+        f.get("/api/v1/events?scope=schedules&limit=1").await,
+        json!({"events": [], "head": "1"})
+    );
+    assert_eq!(
+        f.get("/api/v1/events?scope=schedules&after=0").await["head"],
+        "1"
+    );
+    for q in [
+        "scope=nope",
+        "scope=schedules&limit=0",
+        "scope=schedules&limit=257",
+        "scope=schedules&after=",
+    ] {
+        assert_eq!(
+            f.client
+                .send(Method::GET, &format!("/api/v1/events?{q}"), None, None)
+                .await
+                .status
+                .as_u16(),
+            400,
+            "{q}"
+        );
+    }
+    let foreign = Uuid::now_v7();
+    assert_eq!(
+        f.client
+            .send(
+                Method::GET,
+                &format!("/api/v1/events?scope=conversation:{foreign}"),
+                None,
+                None
+            )
+            .await
+            .status
+            .as_u16(),
+        404
+    );
+}
 async fn range_endpoint_never_skips_a_seq(pool: PgPool) {
     let f = Fixture::new(pool).await;
     f.emit("queue_state_changed", empty()).await;
@@ -680,6 +742,7 @@ async fn range_and_list_snapshot_cases() {
     Snapshot::take(&pool).await;
     run_cases!(pool.clone(), before = restore;
         events_range_endpoint_returns_gap_range_or_resync,
+        events_range_without_after_reads_only_the_head,
         range_endpoint_never_skips_a_seq,
         list_snapshot_then_tail_folds_to_the_database_state,
         snapshot_cursor_and_seq_fields_are_decimal_strings_with_wire_aliases,

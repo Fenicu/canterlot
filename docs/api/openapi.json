@@ -9177,7 +9177,8 @@
           {
             "name": "after",
             "in": "query",
-            "required": true,
+            "description": "Курсор журнала. Без него ответ — только голова: `events` пуст.",
+            "required": false,
             "schema": {
               "type": "string"
             }

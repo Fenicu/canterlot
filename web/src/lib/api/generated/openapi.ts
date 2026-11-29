@@ -11686,7 +11686,8 @@ export interface operations {
         parameters: {
             query: {
                 scope: string;
-                after: string;
+                /** @description Курсор журнала. Без него ответ — только голова: `events` пуст. */
+                after?: string;
                 limit?: number;
             };
             header?: never;
