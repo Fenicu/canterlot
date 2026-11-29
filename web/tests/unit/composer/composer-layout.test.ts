@@ -47,7 +47,7 @@ const liveTurn = {
 	queue: { pause_reasons: [], hold_reasons: [], run_slot: { running: { input_id: 'in-1' } }, queued: 0 }
 };
 
-describe('composer/idle row', () => {
+describe('composer/layout', () => {
 	let instance: ReturnType<typeof mount> | undefined;
 
 	beforeEach(() => {
@@ -81,6 +81,13 @@ describe('composer/idle row', () => {
 	const field = (target: HTMLElement) => target.querySelector<HTMLTextAreaElement>('textarea')!;
 	const button = (target: HTMLElement, label: string) => target.querySelector(`[aria-label="${label}"]`);
 
+	/** Набор органов управления без учёта их состояния: раскладка не должна зависеть от фокуса и текста. */
+	function controls(target: HTMLElement): string[] {
+		return [...capsule(target).querySelectorAll('button')].map(
+			(node) => node.getAttribute('aria-label') ?? node.textContent?.trim() ?? ''
+		);
+	}
+
 	function type(target: HTMLElement, text: string): void {
 		const node = field(target);
 		node.value = text;
@@ -88,64 +95,57 @@ describe('composer/idle row', () => {
 		flushSync();
 	}
 
-	it('idle_field_is_one_row_with_attach_context_mic_and_send_only', () => {
-		const target = show(chatWith(liveTurn));
-		expect(capsule(target).hasAttribute('data-idle')).toBe(true);
+	it('empty_unfocused_field_keeps_the_full_toolbar', () => {
+		const target = show(chatWith({ detail: { harness: { id: 'codex', goals: true }, machine: { id: 'm1', name: 'workstation' } } }));
+		expect(capsule(target).hasAttribute('data-idle')).toBe(false);
 		expect(button(target, 'Прикрепить файл')).not.toBeNull();
 		expect(button(target, 'Диктовка')).not.toBeNull();
-		expect(button(target, 'В очередь')).not.toBeNull();
+		expect(button(target, 'Отправить')).not.toBeNull();
+		expect(button(target, 'Заготовки')).not.toBeNull();
+		expect(button(target, 'Отправить позже')).not.toBeNull();
+		expect(button(target, 'Отправить как цель')).not.toBeNull();
 		expect(target.querySelector('.ctx')).not.toBeNull();
-		// Заготовки, «Влить в ход», «Отправить позже» и подсказка клавиш ждут раскрытого поля.
-		expect(button(target, 'Заготовки')).toBeNull();
-		expect(button(target, 'Влить в ход')).toBeNull();
-		expect(button(target, 'Отправить позже')).toBeNull();
-		expect(target.querySelector('.hint')).toBeNull();
+		expect(target.querySelector('.hint')).not.toBeNull();
+		// Пустое поле не прячет кнопки: нечего отправлять — они приглушены.
+		expect(button(target, 'Отправить')!.className).toContain('off');
+		expect(button(target, 'Отправить как цель')!.className).toContain('off');
+		expect(document.activeElement).not.toBe(field(target));
 	});
 
-	it('focus_opens_the_full_toolbar_on_the_same_field_and_blur_folds_it', async () => {
+	it('focus_and_blur_do_not_change_the_controls', async () => {
 		const target = show();
+		const before = controls(target);
 		const node = field(target);
 		node.focus();
 		flushSync();
-		expect(capsule(target).hasAttribute('data-idle')).toBe(false);
-		expect(button(target, 'Заготовки')).not.toBeNull();
-		expect(button(target, 'Отправить позже')).not.toBeNull();
-		// Раскладка меняется, а поле то же самое и в фокусе.
+		expect(controls(target)).toEqual(before);
 		expect(field(target)).toBe(node);
 		expect(document.activeElement).toBe(node);
 
-		// Фокус ушёл на кнопку того же поля: строка не сворачивается.
-		(button(target, 'Заготовки') as HTMLElement).focus();
-		flushSync();
-		expect(capsule(target).hasAttribute('data-idle')).toBe(false);
-
-		(document.activeElement as HTMLElement).blur();
+		node.blur();
 		await tick();
 		flushSync();
-		expect(capsule(target).hasAttribute('data-idle')).toBe(true);
+		expect(controls(target)).toEqual(before);
+		expect(target.querySelector('.hint')).not.toBeNull();
 	});
 
-	it('text_keeps_the_full_toolbar_without_focus', () => {
+	it('typing_keeps_the_same_controls_as_an_empty_unfocused_field', () => {
 		const target = show();
+		const empty = controls(target);
 		type(target, 'Проверь манифест');
-		expect(capsule(target).hasAttribute('data-idle')).toBe(false);
+		expect(controls(target)).toEqual(empty);
 		expect(button(target, 'Заготовки')).not.toBeNull();
+		expect(target.querySelector('.hint')).not.toBeNull();
 	});
 
-	it('steer_is_offered_with_text_during_a_live_turn', () => {
+	it('steer_stays_in_place_on_an_empty_field_during_a_live_turn', () => {
 		const target = show(chatWith(liveTurn));
-		expect(button(target, 'Влить в ход')).toBeNull();
-		type(target, 'Добавь ещё один случай');
 		const steer = button(target, 'Влить в ход') as HTMLButtonElement;
 		expect(steer).not.toBeNull();
-		steer.click();
-		flushSync();
-		expect(capsule(target).hasAttribute('data-idle')).toBe(false);
-	});
-
-	it('attachments_keep_the_full_layout', () => {
-		uploadItems = [{ id: 'u1', name: 'снимок.png', size: 2048, sent: 2048, phase: 'ready', attachmentId: 'a1' } as { phase: string }];
-		const target = show();
-		expect(capsule(target).hasAttribute('data-idle')).toBe(false);
+		expect(steer.getAttribute('aria-disabled')).toBe('true');
+		const empty = controls(target);
+		type(target, 'Добавь ещё один случай');
+		expect(controls(target)).toEqual(empty);
+		expect((button(target, 'Влить в ход') as HTMLButtonElement).getAttribute('aria-disabled')).toBe('false');
 	});
 });
