@@ -37,8 +37,10 @@
   });
 </script>
 <a class="skip-link" href="#main">К содержимому</a>
-<div id="app-shell"><AppShell>{@render children()}</AppShell></div>
-{#if $whatsNew.open && WhatsNewDialog}
-  <WhatsNewDialog entries={$whatsNew.entries} onclose={() => whatsNew.dismiss()} />
-{/if}
+{#snippet whatsNewSheet()}
+  {#if $whatsNew.open && WhatsNewDialog}
+    <WhatsNewDialog entries={$whatsNew.entries} onclose={() => whatsNew.dismiss()} />
+  {/if}
+{/snippet}
+<div id="app-shell"><AppShell overlay={whatsNewSheet}>{@render children()}</AppShell></div>
 <div class="sr-only" aria-live="polite" aria-atomic="true" use:mountAnnouncements></div>

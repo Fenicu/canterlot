@@ -31,7 +31,7 @@
   import { hitHref, type SearchHit } from '#lib/search/model.js';
   import { cloudBannerText } from '#lib/requests/cloudWindowView.js';
 
-  let { children }: { children: Snippet } = $props();
+  let { children, overlay }: { children: Snippet; overlay?: Snippet } = $props();
   let runtime = $state<Runtime | null>(null);
   let width = $state(0);
   let height = $state(0);
@@ -402,6 +402,7 @@
     {#if phone && !onChat && !standalonePage}
       <Nav current={nav} create={onSessions || onNew} {createHref} />
     {/if}
+    {#if overlay}{@render overlay()}{/if}
   {:else}
     {@render banner()}
   {/if}
