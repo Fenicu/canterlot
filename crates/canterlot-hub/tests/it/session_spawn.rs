@@ -3,6 +3,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use axum::http::Method;
 use canterlot_hub::{
     config::{LimitsConfig, SchedulerConfig, SessionToolsConfig},
+    conversations::{self, CrunchSetting},
     dispatcher::Dispatcher,
     executions, http,
     model::ExecutionState,
@@ -1022,6 +1023,71 @@ async fn child_inherits_parent_mode(pool: PgPool) {
     );
 }
 
+async fn set_crunch(f: &Fx, id: Uuid, enabled: bool, text: Option<&str>) {
+    conversations::set_crunch(
+        &f.pool,
+        f.owner,
+        id,
+        &Uuid::now_v7().to_string(),
+        CrunchSetting {
+            enabled,
+            resume_text: text.map(str::to_owned),
+        },
+        &LimitsConfig::default(),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn crunch(f: &Fx, id: Uuid) -> (bool, Option<String>) {
+    sqlx::query_as("select crunch_enabled,crunch_resume_text from conversations where id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+async fn a_child_inherits_the_parent_crunch_with_its_text(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    set_crunch(&f, f.parent, true, Some("Текст родителя")).await;
+    let (child, _) = f.started(inside()).await;
+    assert_eq!(
+        crunch(&f, child).await,
+        (true, Some("Текст родителя".to_owned()))
+    );
+}
+
+async fn a_child_of_a_parent_without_crunch_has_it_off(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let (child, _) = f.started(inside()).await;
+    assert_eq!(crunch(&f, child).await, (false, None));
+}
+
+async fn a_child_crunch_is_its_own_after_the_spawn(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    set_crunch(&f, f.parent, true, Some("Текст родителя")).await;
+    let (child, _) = f.started(inside()).await;
+
+    // Поздняя правка родителя уже созданного ребёнка не переписывает.
+    set_crunch(&f, f.parent, false, Some("Новый текст родителя")).await;
+    assert_eq!(
+        crunch(&f, child).await,
+        (true, Some("Текст родителя".to_owned()))
+    );
+
+    // Собственный «кранч» ребёнка меняется тем же API отдельно.
+    set_crunch(&f, child, false, Some("Текст ребёнка")).await;
+    assert_eq!(
+        crunch(&f, child).await,
+        (false, Some("Текст ребёнка".to_owned()))
+    );
+    assert_eq!(
+        crunch(&f, f.parent).await,
+        (false, Some("Новый текст родителя".to_owned()))
+    );
+}
+
 async fn requested_wider_mode_is_refused(pool: PgPool) {
     let f = Fx::new(pool).await;
     f.set_modes(f.parent, "ask", json!({})).await;
@@ -2010,6 +2076,19 @@ async fn mode_model_and_limit_cases() {
         spawn_limits_count_children_and_cards,
         spawn_brief_stops_a_deep_chain,
         transport_retry_starts_nothing_twice,
+    );
+}
+
+/// Наследование «кранча» ребёнком и его собственная настройка.
+/// Перед каждым случаем база возвращается к снимку пустой базы.
+#[tokio::test]
+async fn crunch_inheritance_cases() {
+    let pool = canterlot_hub::testkit::db().await;
+    Snapshot::take(&pool).await;
+    run_cases!(pool.clone(), before = restore;
+        a_child_inherits_the_parent_crunch_with_its_text,
+        a_child_of_a_parent_without_crunch_has_it_off,
+        a_child_crunch_is_its_own_after_the_spawn,
     );
 }
 

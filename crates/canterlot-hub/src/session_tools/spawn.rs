@@ -1113,6 +1113,13 @@ pub(crate) async fn start_child(
     let brief = vec![ContentBlock::Text {
         text: spec.brief.clone(),
     }];
+    // Делегат наследует «кранч» родителя на момент создания, а не постановки в очередь:
+    // правка родителя, пока запуск ждал, должна дойти до ребёнка.
+    let (crunch_enabled, crunch_resume_text): (bool, Option<String>) =
+        sqlx::query_as("select crunch_enabled,crunch_resume_text from conversations where id=$1")
+            .bind(parent.id)
+            .fetch_one(&mut *conn)
+            .await?;
     let created = conversations::create_in_tx(
         conn,
         NewConversation {
@@ -1127,7 +1134,10 @@ pub(crate) async fn start_child(
             title: spec.title.clone(),
             color: None,
             group_ids: Vec::new(),
-            crunch: CrunchSetting::default(),
+            crunch: CrunchSetting {
+                enabled: crunch_enabled,
+                resume_text: crunch_resume_text,
+            },
             start: true,
             resume_native_id: None,
             parent: Some(ParentLink {

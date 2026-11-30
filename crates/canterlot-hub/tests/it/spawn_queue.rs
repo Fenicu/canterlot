@@ -496,6 +496,57 @@ async fn eleventh_spawn_queues_and_the_job_starts_it_with_one_note() {
     assert_eq!(second["position"], 1);
 }
 
+/// «Кранч» родителя читается при создании ребёнка, а не при постановке в очередь.
+#[tokio::test]
+async fn a_queued_spawn_takes_the_parent_crunch_at_creation_not_at_enqueue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    sqlx::query(
+        "update conversations set crunch_enabled=true,crunch_resume_text='Текст при постановке'
+          where id=$1",
+    )
+    .bind(f.parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    fill_rate(&f.pool, f.parent).await;
+    let answer = f.spawn_direct().await.unwrap();
+    assert_eq!(answer["status"], "queued", "{answer}");
+    let queue_id: Uuid = serde_json::from_value(answer["queue_id"].clone()).unwrap();
+
+    // Родитель меняет «кранч», пока элемент ждёт.
+    sqlx::query(
+        "update conversations set crunch_enabled=true,crunch_resume_text='Текст к моменту старта'
+          where id=$1",
+    )
+    .bind(f.parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update conversations set created_at=now()-interval '61 minutes'
+          where parent_conversation_id=$1",
+    )
+    .bind(f.parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    make_due(&f.pool, queue_id).await;
+    let outcome = f.run_dequeue(queue_id, Utc::now()).await;
+    assert!(matches!(outcome, JobOutcome::Done(_)), "{outcome:?}");
+    let (state, _reason, _detail, child, _not_before) = queue_row(&f.pool, queue_id).await;
+    assert_eq!(state, "started");
+    let child = child.expect("child id");
+    let (enabled, text): (bool, Option<String>) =
+        sqlx::query_as("select crunch_enabled,crunch_resume_text from conversations where id=$1")
+            .bind(child)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(enabled);
+    assert_eq!(text.as_deref(), Some("Текст к моменту старта"));
+}
+
 #[tokio::test]
 async fn spawn_cancel_answers_three_ways_and_refuses_another_parent() {
     let pool = canterlot_hub::testkit::db().await;
