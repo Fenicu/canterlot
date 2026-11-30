@@ -5,12 +5,23 @@
  * Это только показ: копируется исходная строка. Разбор намеренно свой, без библиотеки:
  * ему нужны лишь кавычки, `$(…)` и верхние операторы, а на оборванной команде он обязан работать.
  */
-import { SHELL_WRAP, splitCommand, type ShellOp, type ShellPiece } from './shell';
+import { splitCommand, type ShellOp, type ShellPiece } from './shell';
 
 export interface ShellRow {
   text: string;
   /** Язык подсветки строки: `bash`, `python`, `javascript`…; `plain` — без подсветки. */
   lang: string;
+}
+
+/** Ширина, когда карточка не смогла измерить себя: SSR, jsdom, скрытая лента. */
+export const DEFAULT_COLUMNS = 40;
+/** Уже этого строки не переносятся: на такой ширине перенос только мешает чтению. */
+export const MIN_COLUMNS = 24;
+
+/** Колонки моноширинного текста в блоке кода; без измерений — 40, уже 24 не бывает. */
+export function columnsFor(contentWidth: number, charWidth: number): number {
+  if (!(contentWidth > 0) || !(charWidth > 0) || !Number.isFinite(contentWidth) || !Number.isFinite(charWidth)) return DEFAULT_COLUMNS;
+  return Math.max(MIN_COLUMNS, Math.floor(contentWidth / charWidth));
 }
 
 /** Сколько обёрток раскрывается друг в друге: ssh → docker → sh -c → скрипт. */
@@ -425,8 +436,9 @@ export function layoutScript(script: string, width: number, depth: number): Shel
  * Строки команды для показа. `null` — раскладка ничего не улучшила или не удалась:
  * карточка рисует прежний вид.
  */
-export function layoutCommand(command: string, width = SHELL_WRAP): ShellRow[] | null {
+export function layoutCommand(command: string, columns = DEFAULT_COLUMNS): ShellRow[] | null {
   try {
+    const width = Number.isFinite(columns) ? Math.max(MIN_COLUMNS, Math.floor(columns)) : DEFAULT_COLUMNS;
     const rows = layoutScript(command.trim(), width, 0);
     return rows.length > 0 ? rows : null;
   } catch {
