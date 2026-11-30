@@ -3,6 +3,8 @@
   export interface CodeLine {
     text: string;
     kind?: 'add' | 'del' | 'ctx' | 'hunk';
+    /** Свой язык строки (тело `python3 -c` внутри команды оболочки); без него — язык блока. */
+    lang?: string;
   }
 </script>
 
@@ -32,19 +34,31 @@
   let painted = $state<(CodeToken[] | null)[] | null>(null);
   // Карточки пересобираются каждый тик часов, но массив строк при этом тот же по содержимому.
   // Эффект зависит от подписи кода, а не от личности массива: подсветка не дрожит и не обрывается.
-  const signature = $derived(`${lang ?? ''}\n${lines.map((line) => `${line.kind ?? ''}:${line.text}`).join('\n')}`);
+  const signature = $derived(`${lang ?? ''}\n${lines.map((line) => `${line.kind ?? ''}:${line.lang ?? ''}:${line.text}`).join('\n')}`);
 
   $effect(() => {
-    const language = signature.slice(0, signature.indexOf('\n'));
+    void signature;
     const source = untrack(() => lines);
+    const base = untrack(() => lang);
     painted = null;
-    if (!language) return;
-    const code = source.filter((line) => line.kind !== 'hunk');
+    // Соседние строки одного языка красятся вместе: строка Python, оборванная посреди блока, не ломает соседей.
+    const runs: { language: string; at: number[] }[] = [];
+    source.forEach((line, index) => {
+      if (line.kind === 'hunk') return;
+      const language = line.lang ?? base ?? '';
+      const last = runs[runs.length - 1];
+      if (last && last.language === language && last.at[last.at.length - 1] === index - 1) last.at.push(index);
+      else runs.push({ language, at: [index] });
+    });
+    if (runs.every((run) => !run.language)) return;
     let alive = true;
-    void highlightLines(code.map((line) => line.text).join('\n'), language).then((rows) => {
-      if (!alive || !rows) return;
-      let at = 0;
-      painted = source.map((line) => (line.kind === 'hunk' ? null : (rows[at++] ?? null)));
+    void Promise.all(runs.map((run) => (run.language ? highlightLines(run.at.map((index) => source[index]!.text).join('\n'), run.language) : Promise.resolve(null)))).then((done) => {
+      if (!alive) return;
+      const next: (CodeToken[] | null)[] = source.map(() => null);
+      done.forEach((rows, r) => {
+        if (rows) runs[r]!.at.forEach((index, k) => (next[index] = rows[k] ?? null));
+      });
+      painted = next;
     });
     return () => {
       alive = false;

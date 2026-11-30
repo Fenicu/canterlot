@@ -14,7 +14,7 @@
   const SHOWN = 8;
   const key = $derived(`shell:${call.block.id}`);
   const all = $derived(env.folds.isOpen(key));
-  const lines = $derived(data.formatted.split('\n'));
+  const lines = $derived(data.rows);
   const shown = $derived((all ? lines : lines.slice(0, SHOWN)).map((text) => ({ text })));
   const timing = $derived(toolTiming(call.block, call.result, env.working, env.background));
   const took = $derived(toolPillText({ running: timing.running, error: false, startedAt: timing.startedAt, finishedAt: timing.finishedAt, now: env.now }));

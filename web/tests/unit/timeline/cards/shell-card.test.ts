@@ -100,4 +100,13 @@ describe('skill card', () => {
     const call = cardCall(callBlock('Skill', { skill: 'x:y' }), null, { root: true, working: true });
     expect(resolveCard(call, NOW)!.word).toMatchObject({ word: 'идёт', live: true });
   });
+
+  it('copies_the_original_command_while_showing_the_unwrapped_script', () => {
+    const command = `/bin/bash -lc "sed -n '1,173p' tests/a.py; rg -n 'build_context' tests/test_webhooks.py tests/test_channels.py app/worker/{channel,webhook,group}.py"`;
+    const card = shell(made('Bash', { command }, 'ok'))!;
+    expect(card.data.command).toBe(command);
+    expect(card.data.rows[0]).toEqual({ text: '/bin/bash -lc', lang: 'bash' });
+    expect(card.data.rows.length).toBeGreaterThan(2);
+  });
 });
+

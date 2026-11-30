@@ -27,9 +27,9 @@ const WORD_END = /[\s;&|()<>]/;
 
 /**
  * Части команды на верхнем уровне. `null` — кавычка или скобка не закрыта: такую строку
- * лента не трогает. Комментарий и heredoc обрывают разбор: дальше всё идёт одной частью.
+ * лента не трогает (в мягком режиме разрезы до незакрытой кавычки всё равно возвращаются). Комментарий и heredoc обрывают разбор: дальше всё идёт одной частью.
  */
-export function splitCommand(command: string): ShellPiece[] | null {
+export function splitCommand(command: string, lenient = false): ShellPiece[] | null {
   const stack: Context[] = [];
   /** Глубина арифметики: свои скобки внутри `$((…))`. */
   const parens: number[] = [];
@@ -251,7 +251,8 @@ export function splitCommand(command: string): ShellPiece[] | null {
     i = end;
   }
 
-  if (!stopped && stack.length > 0) return null;
+  // Мягкий режим: команда оборвана посреди кавычки (вход инструмента приходит кусками), разрезы до неё верны.
+  if (!stopped && stack.length > 0 && !lenient) return null;
   const pieces: ShellPiece[] = [];
   let from = 0;
   let op: ShellOp = '';

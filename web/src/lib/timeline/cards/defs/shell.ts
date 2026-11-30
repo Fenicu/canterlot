@@ -3,6 +3,7 @@ import { list, str } from '../json';
 import { clip, firstLine } from '../copy';
 import { bareArgument, callOutcome, type Outcome } from '../outcome';
 import { formatCommand } from '../shell';
+import { layoutCommand, type ShellRow } from '../shellLayout';
 import type { CardCall, CardLogic } from '../types';
 
 export interface ShellData {
@@ -10,6 +11,8 @@ export interface ShellData {
   command: string;
   /** Команда для показа: длинная строка разложена по операторам. */
   formatted: string;
+  /** Строки для показа с языком каждой: обёртки раскрыты, тела интерпретаторов размечены. */
+  rows: ShellRow[];
   /** Пояснение агента к команде (Claude Code). */
   description: string;
   cwd: string;
@@ -46,6 +49,7 @@ export const shell: CardLogic<ShellData> = {
     return {
       command,
       formatted: formatCommand(command),
+      rows: layoutCommand(command) ?? formatCommand(command).split('\n').map((text) => ({ text, lang: 'bash' })),
       description: str(input.description).trim(),
       cwd: str(input.cwd) || str(input.workdir) || str(input.workingDirectory),
       background: input.run_in_background === true,
