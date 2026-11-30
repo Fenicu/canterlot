@@ -1,7 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
 import { resolveCard } from '../../../../src/lib/timeline/cards/registry';
 import { cardCall } from '../../../../src/lib/timeline/cards/call';
+import { FeedFolds } from '../../../../src/lib/timeline/folds';
+import ShellCard from '../../../../src/lib/timeline/cards/ShellCard.svelte';
 import type { ShellData } from '../../../../src/lib/timeline/cards/defs/shell';
+import type { CardEnv } from '../../../../src/lib/timeline/cards/types';
 import { callBlock, made, resultBlock } from './helpers';
 
 const NOW = Date.parse('2026-11-07T10:05:00Z');
@@ -107,6 +111,56 @@ describe('skill card', () => {
     expect(card.data.command).toBe(command);
     expect(card.data.rows[0]).toEqual({ text: '/bin/bash -lc', lang: 'bash' });
     expect(card.data.rows.length).toBeGreaterThan(2);
+  });
+});
+
+describe('shell card row cap', () => {
+  let instance: ReturnType<typeof mount> | undefined;
+
+  afterEach(() => {
+    if (instance) void unmount(instance);
+    instance = undefined;
+    document.body.textContent = '';
+  });
+
+  function render(command: string): HTMLElement {
+    const call = made('Bash', { command }, 'ok');
+    const card = shell(call)!;
+    const env: CardEnv = {
+      open: false,
+      onToggle: () => undefined,
+      load: async () => ({ text: '', offset: 0, total: 0 }) as never,
+      now: NOW,
+      working: false,
+      links: new Map() as never,
+      background: null,
+      conversationId: 'conv-1',
+      folds: new FeedFolds(),
+      icon: null
+    };
+    instance = mount(ShellCard, { target: document.body, props: { call, data: card.data, line: card.line, link: card.link, word: card.word, grows: false, quiet: false, env } });
+    flushSync();
+    return document.body;
+  }
+
+  function command(rows: number): string {
+    return Array.from({ length: rows }, (_, index) => `echo ${index}`).join(' && ');
+  }
+
+  it('shows_15_rows_with_the_toggle_when_the_command_has_more_than_18_rows', () => {
+    const target = render(command(19));
+    expect(target.querySelectorAll('pre.code .row')).toHaveLength(15);
+    const more = target.querySelector<HTMLButtonElement>('.more')!;
+    expect(more.textContent).toContain('Вся команда · 19 строк');
+    more.click();
+    flushSync();
+    expect(target.querySelectorAll('pre.code .row')).toHaveLength(19);
+  });
+
+  it('shows_all_rows_without_the_toggle_at_18_or_fewer', () => {
+    const target = render(command(18));
+    expect(target.querySelectorAll('pre.code .row')).toHaveLength(18);
+    expect(target.querySelector('.more')).toBeNull();
   });
 });
 
