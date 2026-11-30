@@ -33,6 +33,7 @@
   import {
     HeightIndex,
     captureAnchor,
+    liveTailKey,
     restoreAnchor,
     rowEstimate,
     viewAnchor,
@@ -122,6 +123,23 @@
   );
   const windowRows = $derived(rows.slice(range.start, range.end));
   const lastInput = $derived(rows.findLast((row) => row.kind === 'input')?.key);
+  /** В строке есть живой блок: она ещё растёт. */
+  function isLiveRow(row: Row): boolean {
+    return row.entries.some(
+      (entry) => entry.kind === 'block' && (entry.block.state === 'streaming' || entry.block.state === 'stale')
+    );
+  }
+  /**
+   * Идущий хвост вне окна: его высота растёт без замеров, и низ ленты занижается.
+   * Отдельный скрытый замер держит высоту честной, пока владелец читает выше.
+   */
+  const measuredTail = $derived.by((): Row | null => {
+    const tail = rows.at(-1);
+    if (!tail || !isLiveRow(tail)) return null;
+    // liveTailKey смотрит только хвост: окно сдвигается на его место.
+    const at = rows.length - 1;
+    return liveTailKey([{ key: tail.key, live: true }], range.start - at, range.end - at) ? tail : null;
+  });
   // Своё сообщение возвращает ленту к хвосту: плашка «К новым сообщениям» нужна только для чужих.
   let seenSends = untrack(() => chat.ownSends);
   $effect(() => {
@@ -649,7 +667,9 @@
   }
 
   function rowNode(el: HTMLElement, key: string): HTMLElement | undefined {
-    return [...el.querySelectorAll<HTMLElement>('[data-key]')].find((item) => item.dataset.key === key);
+    return [...el.querySelectorAll<HTMLElement>('[data-key]')].find(
+      (item) => item.dataset.key === key && !item.closest('.tail-measure')
+    );
   }
 
   async function settle(): Promise<void> {
@@ -783,46 +803,7 @@
     <div class="sentinel" use:sentinel></div>
     <div class="pad" style:height={`${range.padTop}px`} use:spacer></div>
     {#each windowRows as row (row.key)}
-      {@const first = row.entries[0]}
-      <div class="row" data-row data-kind={row.kind} data-key={row.key} data-jump={(row.kind === 'answer' || row.kind === 'event' || row.kind === 'report') && row.key === highlightKey ? '' : undefined} use:measure>
-        {#if row.kind === 'day'}
-          <p class="day">{row.label}</p>
-        {:else if row.kind === 'input' && row.entries[0]?.kind === 'input'}
-          {#if row.entries[0].input.origin?.kind === 'message' || row.entries[0].input.origin?.kind === 'spawn'}
-            <SessionMessageBubble input={row.entries[0].input} {bookmarks} />
-          {:else}
-            <UserBubble input={row.entries[0].input} {chat} agentWorking={streaming && row.key === lastInput} highlight={row.key === highlightKey} {bookmarks} {markable} />
-          {/if}
-        {:else if row.kind === 'event' && row.entries[0]?.kind === 'input'}
-          <EventEntry input={row.entries[0].input} conversationId={chat.id} open={folds.isOpen(row.key)} onToggle={() => folds.toggle(row.key)} />
-        {:else if row.kind === 'system' && row.entries[0]?.kind === 'block'}
-          <ApiErrorBubble
-            block={row.entries[0].block}
-            {harness}
-            {bookmarks}
-            open={folds.isOpen(row.key)}
-            onToggle={() => folds.toggle(row.key)}
-          />
-        {:else if row.kind === 'request' && first?.kind === 'secret_request'}
-          <SecretRequestCard
-            view={first.view}
-            onAnswer={async (body) => {
-              await chat.answerSecretRequest(first.view.id, body);
-            }}
-            onRevoke={async () => {
-              await chat.revokeSecretRequest(first.view.id);
-            }}
-          />
-        {:else if row.kind === 'request' && first?.kind === 'request'}
-          <RequestCard request={first.request} onDecision={async () => undefined} {harnessId} {permissionMode} {now} open={folds.isOpen(row.key)} onToggle={() => folds.toggle(row.key)} />
-        {:else if row.kind === 'answer'}
-          <AnswerCard cardKey={row.key} {laneRoot} entries={row.entries} {folds} {links} {harness} {activeRun} {turnLine} settled={settledCards.has(row.key)} notLast={earlierCards.has(row.key)} conversationId={chat.id} {now} {onInfo} costs={laneRoot ? null : chat.runCosts} load={loadBlock} interrupt={feed || laneRoot ? null : interrupt} {leaseWait} {bookmarks} {markable} />
-        {:else if row.kind === 'report' && row.report}
-          <RoutineReportCard report={row.report} onDismissed={(id) => chat.routineReports.dismiss(id)} />
-        {:else if row.kind === 'compaction' && row.entries[0]?.kind === 'compaction'}
-          <CompactionRow compaction={row.entries[0].compaction} />
-        {/if}
-      </div>
+      {@render feedRow(row)}
     {/each}
     <div class="pad" style:height={`${range.padBottom}px`} use:spacer></div>
     {#if earlyLive}
@@ -840,6 +821,10 @@
         <p class="aborted">{abortText}</p>
       </div>
     {/if}
+    {#if measuredTail}
+      <!-- Идущий хвост вне окна: скрытый замер держит высоту низа честной. -->
+      <div class="tail-measure" aria-hidden="true" inert>{@render feedRow(measuredTail)}</div>
+    {/if}
     {#if rows.length === 0 && !navigator.onLine}<p class="day">История недоступна без связи</p>
     {:else if rows.length === 0 && !feed && !chat.detail}
       <!-- Пока снимок не пришёл, лента показывает заготовку, как шапка, а не пустоту. -->
@@ -853,6 +838,48 @@
   {:else if controller?.showJump}
     <button type="button" class="jump" onclick={() => controller?.jumpToBottom()}>К новым сообщениям</button>
   {/if}
+  {#snippet feedRow(row: Row)}
+    {@const first = row.entries[0]}
+    <div class="row" data-row data-kind={row.kind} data-key={row.key} data-jump={(row.kind === 'answer' || row.kind === 'event' || row.kind === 'report') && row.key === highlightKey ? '' : undefined} use:measure>
+      {#if row.kind === 'day'}
+        <p class="day">{row.label}</p>
+      {:else if row.kind === 'input' && row.entries[0]?.kind === 'input'}
+        {#if row.entries[0].input.origin?.kind === 'message' || row.entries[0].input.origin?.kind === 'spawn'}
+          <SessionMessageBubble input={row.entries[0].input} {bookmarks} />
+        {:else}
+          <UserBubble input={row.entries[0].input} {chat} agentWorking={streaming && row.key === lastInput} highlight={row.key === highlightKey} {bookmarks} {markable} />
+        {/if}
+      {:else if row.kind === 'event' && row.entries[0]?.kind === 'input'}
+        <EventEntry input={row.entries[0].input} conversationId={chat.id} open={folds.isOpen(row.key)} onToggle={() => folds.toggle(row.key)} />
+      {:else if row.kind === 'system' && row.entries[0]?.kind === 'block'}
+        <ApiErrorBubble
+          block={row.entries[0].block}
+          {harness}
+          {bookmarks}
+          open={folds.isOpen(row.key)}
+          onToggle={() => folds.toggle(row.key)}
+        />
+      {:else if row.kind === 'request' && first?.kind === 'secret_request'}
+        <SecretRequestCard
+          view={first.view}
+          onAnswer={async (body) => {
+            await chat.answerSecretRequest(first.view.id, body);
+          }}
+          onRevoke={async () => {
+            await chat.revokeSecretRequest(first.view.id);
+          }}
+        />
+      {:else if row.kind === 'request' && first?.kind === 'request'}
+        <RequestCard request={first.request} onDecision={async () => undefined} {harnessId} {permissionMode} {now} open={folds.isOpen(row.key)} onToggle={() => folds.toggle(row.key)} />
+      {:else if row.kind === 'answer'}
+        <AnswerCard cardKey={row.key} {laneRoot} entries={row.entries} {folds} {links} {harness} {activeRun} {turnLine} settled={settledCards.has(row.key)} notLast={earlierCards.has(row.key)} conversationId={chat.id} {now} {onInfo} costs={laneRoot ? null : chat.runCosts} load={loadBlock} interrupt={feed || laneRoot ? null : interrupt} {leaseWait} {bookmarks} {markable} />
+      {:else if row.kind === 'report' && row.report}
+        <RoutineReportCard report={row.report} onDismissed={(id) => chat.routineReports.dismiss(id)} />
+      {:else if row.kind === 'compaction' && row.entries[0]?.kind === 'compaction'}
+        <CompactionRow compaction={row.entries[0].compaction} />
+      {/if}
+    </div>
+  {/snippet}
 </div>
 
 <style>
@@ -876,6 +903,9 @@
   @media (prefers-reduced-motion: reduce) { .row[data-jump] { animation: none; background-color: var(--accent-soft); } }
   :global(:root[data-motion='off']) .row[data-jump] { animation: none; background-color: var(--accent-soft); }
   .row:first-of-type { padding-top: var(--s0); }
+  /* Скрытый замер идущего хвоста: места не занимает, но ширина и раскладка как у строк. */
+  .tail-measure { height: 0; overflow: hidden; visibility: hidden; }
+  .tail-measure .row { padding-top: var(--s3); }
   .day { margin: 0; padding-block: var(--s4) var(--s0); color: var(--muted); font-size: var(--fs-sm); text-align: center; }
   .aborted { margin: 0; padding-block: var(--s4) var(--s0); color: var(--warning); font-size: var(--fs-sm); text-align: center; }
   .jump { position: absolute; bottom: var(--s4); left: 50%; translate: -50%; min-height: var(--target); padding-inline: var(--s8); border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-ink); font-size: var(--fs-meta); white-space: nowrap; }

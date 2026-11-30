@@ -116,11 +116,32 @@ export interface ViewAnchor {
   top: number;
 }
 
+/**
+ * Идущий хвост, который окно не показывает: последняя строка с живым блоком.
+ * Пока владелец читает выше, её высота растёт, а замеров нет: без отдельного
+ * замера низ ленты занижается и отъезжает при каждом приезде к нему.
+ * Возвращает ключ строки, которую нужно мерить отдельно, или null.
+ */
+export function liveTailKey(
+  rows: ReadonlyArray<{ key: string; live: boolean }>,
+  start: number,
+  end: number
+): string | null {
+  if (rows.length === 0) return null;
+  const tail = rows[rows.length - 1]!;
+  if (!tail.live) return null;
+  const at = rows.length - 1;
+  if (at >= start && at < end) return null;
+  return tail.key;
+}
+
 export function viewAnchor(el: HTMLElement): ViewAnchor | null {
   const edge = el.getBoundingClientRect().top;
   let best: HTMLElement | null = null;
   let row: HTMLElement | null = null;
   for (const node of el.querySelectorAll<HTMLElement>('[data-key]')) {
+    // Скрытый замер идущего хвоста не держит читаемую строку: он не на экране.
+    if (node.closest('.tail-measure')) continue;
     if (best && !best.contains(node)) break;
     // Подпись дня стоит над старшей страницей, а не держит то, что под ней.
     if (node.dataset.key?.startsWith('day:') || node.getBoundingClientRect().bottom <= edge) continue;
