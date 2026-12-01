@@ -695,7 +695,12 @@ async fn filter_stderr(stderr: tokio::process::ChildStderr) {
     while let Ok(Some(line)) = lines.next_line().await {
         if stderr_line_allowed(&line) {
             let cut: String = line.chars().take(STDERR_MAX).collect();
-            tracing::warn!(kind = "engine_stderr", line = %cut, "engine native diagnostics");
+            // Строки ложного движка нужны тестам, но это не диагностика сбоя.
+            if line.starts_with("transcribe: fake_") {
+                tracing::info!(kind = "engine_stderr", line = %cut, "engine test diagnostics");
+            } else {
+                tracing::warn!(kind = "engine_stderr", line = %cut, "engine native diagnostics");
+            }
         } else {
             dropped += 1;
         }

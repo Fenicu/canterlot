@@ -279,7 +279,7 @@ pub async fn run(
             error: None,
         },
     };
-    let (outcome, sink) = d.run(rx).await;
+    let (outcome, sink) = d.run(rx, std::collections::VecDeque::new()).await;
     feeder.await.map_err(|e| e.to_string())?;
 
     let mut lags_t = Vec::new();

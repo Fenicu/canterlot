@@ -30,6 +30,13 @@ pub struct FakeSpec {
     pub exit_on_feed: Option<u64>,
     /// Задержка ложного потока перед ответом на шаг, мс.
     pub stream_delay_ms: u64,
+    /// Номер шага ложного потока, на котором он отвечает ошибкой.
+    pub stream_fail_at: Option<u64>,
+    /// Задержка подтверждения открытия потока, мс: проверяется отмена
+    /// с ещё не подтверждённым потоком.
+    pub stream_open_delay_ms: u64,
+    /// Загрузка висит и не возвращается: проверяется срок общей загрузки.
+    pub hang_load: bool,
 }
 
 impl FakeSpec {
@@ -45,9 +52,16 @@ impl FakeSpec {
                 Some(("stream_delay", v)) => {
                     spec.stream_delay_ms = v.parse().map_err(|_| part.to_owned())?
                 }
+                Some(("stream_fail_at", v)) => {
+                    spec.stream_fail_at = Some(v.parse().map_err(|_| part.to_owned())?)
+                }
+                Some(("stream_open_delay", v)) => {
+                    spec.stream_open_delay_ms = v.parse().map_err(|_| part.to_owned())?
+                }
                 None if part == "stall" => spec.stall = true,
                 None if part == "cpu" => spec.cpu = true,
                 None if part == "fail_load" => spec.fail_load = true,
+                None if part == "hang_load" => spec.hang_load = true,
                 None if part == "fail_decode" => spec.fail_decode = true,
                 None if part == "atexit_abort" => spec.atexit_abort = true,
                 _ => return Err(format!("неизвестная настройка ложного движка: {part}")),
@@ -62,6 +76,11 @@ pub struct FakeLoader(pub FakeSpec);
 impl Loader for FakeLoader {
     fn load(self: Box<Self>) -> LoadResult {
         let spec = self.0;
+        if spec.hang_load {
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
         std::thread::sleep(Duration::from_millis(spec.load_ms));
         if spec.fail_load {
             return Err("load_failed".into());
@@ -204,6 +223,7 @@ struct FakeState {
     rest: Vec<i16>,
     words: Vec<Word>,
     steps: u64,
+    feeds: u64,
 }
 
 impl FakeStream {
@@ -218,6 +238,10 @@ impl FakeStream {
 
 impl Streamer for FakeStream {
     fn open(&mut self, generation: u64) -> u64 {
+        eprintln!("transcribe: fake_stream_opening");
+        if self.spec.stream_open_delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(self.spec.stream_open_delay_ms));
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.streams.insert(
@@ -227,14 +251,27 @@ impl Streamer for FakeStream {
                 rest: Vec::new(),
                 words: Vec::new(),
                 steps: 0,
+                feeds: 0,
             },
+        );
+        eprintln!(
+            "transcribe: fake_stream_opened id={id} open={}",
+            self.streams.len()
         );
         id
     }
 
     fn feed(&mut self, id: u64, pcm: &[i16]) -> Result<Vec<Word>, &'static str> {
         let delay = self.spec.stream_delay_ms;
+        let fail_at = self.spec.stream_fail_at;
         let state = self.streams.get_mut(&id).ok_or("stream_unknown")?;
+        state.feeds += 1;
+        if fail_at == Some(state.feeds) {
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+            return Err("stream_failed");
+        }
         state.rest.extend_from_slice(pcm);
         let mut emitted = false;
         while state.rest.len() >= STREAM_STEP {
@@ -259,6 +296,10 @@ impl Streamer for FakeStream {
 
     fn close(&mut self, id: u64) {
         self.streams.remove(&id);
+        eprintln!(
+            "transcribe: fake_stream_closed id={id} open={}",
+            self.streams.len()
+        );
     }
 }
 

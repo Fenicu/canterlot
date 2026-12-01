@@ -10,7 +10,7 @@ use canterlot_speech::fake::{FakeLoader, FakeSpec};
 use canterlot_speech::gigaam::{GigaLoader, verified_models};
 use canterlot_speech::native::init_native_logging;
 use canterlot_speech::probe::{self, ProbeOptions};
-use canterlot_speech::server::{Server, query_health};
+use canterlot_speech::server::{Server, prepare_cache_dir, query_health};
 
 #[derive(Parser)]
 #[command(
@@ -186,6 +186,15 @@ fn serve(path: PathBuf, fake: Option<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Старый юнит создавал graphs/ с 0660 (без бита исполнения): чиним до загрузки.
+    if let Err(e) = prepare_cache_dir(&config.cache_dir) {
+        tracing::warn!(
+            kind = "cache_dir_unavailable",
+            dir = %config.cache_dir.display(),
+            error = %e,
+            "graph cache directory is not usable"
+        );
+    }
     // Ложному движку пакет не нужен: имя модели берётся из каталога.
     let (verified, model_id): (Vec<String>, String) = if fake.is_some() {
         (Vec::new(), config.asr.model_name())
@@ -288,6 +297,10 @@ fn engine(path: PathBuf, fake: Option<String>, verified: Vec<String>) -> ExitCod
             return ExitCode::FAILURE;
         }
     };
+    // Старый юнит создавал graphs/ с 0660 (без бита исполнения): чиним до загрузки.
+    if let Err(e) = prepare_cache_dir(&config.cache_dir) {
+        eprintln!("transcribe: cache dir {}: {e}", config.cache_dir.display());
+    }
     if fake.is_none() {
         init_native_logging();
     }

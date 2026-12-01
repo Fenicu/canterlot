@@ -48,7 +48,9 @@ impl Default for Timers {
             first_message: Duration::from_secs(5),
             speech_connect: Duration::from_secs(2),
             idle: Duration::from_secs(15),
-            start_deadline: Duration::from_secs(30),
+            // Служба может собирать кэш графов около 50 с, а её собственный
+            // срок загрузки — 120 с; хаб ждёт чуть дольше.
+            start_deadline: Duration::from_secs(130),
             lifetime: Duration::from_secs(11 * 60),
             finish_final: Duration::from_secs(60),
             write_stall: Duration::from_secs(5),

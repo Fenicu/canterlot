@@ -852,7 +852,7 @@ canterlot-hub machine rotate-token --config ~/.config/canterlot/hub.toml --machi
 `canterlot-speech serve --config /etc/canterlot/speech.toml` — служба диктовки на хосте хаба: хаб пересылает ей звук из PWA по unix-сокету, она возвращает текст (устройство и протокол — [docs/design/dictation.md](design/dictation.md)). Распознаёт GigaAM-Multilingual-v2 через ONNX Runtime, детектор речи — Silero VAD. Заранее готовятся: пакет модели `gigaam-ml2-s320` (его собирает `scripts/speech/export-gigaam.py`, состав — в [dictation.md §3.4](design/dictation.md#34-пакет-модели)), библиотека ONNX Runtime 1.23.2 для CUDA 12 и Silero VAD из `handy-computer/silero-vad-v6.2-gguf`. Неизвестные ключи — ошибка запуска; несовпадение `manifest_sha256` или sha256 файла пакета — отказ запуска (и отказ загрузки движком).
 
 ```toml
-socket = "/run/canterlot-speech/speech.sock" # права сокета задаёт UMask=0117 юнита (0660)
+socket = "/run/canterlot-speech/speech.sock" # UMask=0077 юнита; служба ставит сокету 0660 canterlot-speech:canterlot после bind
 device = "auto"      # auto: CUDA, при сбое CUDA или прогрева — CPU; gpu: только CUDA; cpu: только CPU
 threads = 4          # потоки CPU для распознавания (режим CPU)
 idle_unload = "30m"  # движок без диктовок выгружается: процесс завершается, VRAM свободна
@@ -871,7 +871,8 @@ sha256 = "<64 шестнадцатеричных символа>"
 [limits]
 max_audio = "10m"       # звук одной диктовки; дальше итог с reason = too_long
 lifetime = "11m"        # жизнь диктовки от start, больше max_audio
-start_deadline = "30s"  # от start до готовности движка, с холодной загрузкой
+start_deadline = "120s" # от start до готовности движка, включая холодную загрузку
+load_deadline = "120s"  # общая загрузка движка, включая первую сборку кэша графов (около 50 с)
 idle = "15s"            # без звука до finish
 max_lead = "5s"         # насколько звук может опережать реальное время
 queue_wait = "5s"       # ожидание занятого движка второй диктовкой

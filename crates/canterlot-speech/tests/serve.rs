@@ -42,8 +42,9 @@ impl Service {
         std::fs::write(
             &config,
             format!(
-                "socket = \"{}\"\n{extra}\n[asr]\nmodel_dir = \"model\"\nmanifest_sha256 = \"{}\"\nonnxruntime = \"libonnxruntime.so\"\n[vad]\npath = \"v.gguf\"\nsha256 = \"{sv}\"\n[limits]\n{limits}\n",
+                "socket = \"{}\"\ncache_dir = \"{}\"\n{extra}\n[asr]\nmodel_dir = \"model\"\nmanifest_sha256 = \"{}\"\nonnxruntime = \"libonnxruntime.so\"\n[vad]\npath = \"v.gguf\"\nsha256 = \"{sv}\"\n[limits]\n{limits}\n",
                 socket.display(),
+                dir.path().join("cache").display(),
                 "0".repeat(64)
             ),
         )
@@ -307,11 +308,14 @@ async fn cancel_closes_without_reply_and_engine_stays_warm() {
     svc.wait_log("outcome=\"cancel\"", 1).await;
 
     let mut s = svc.start().await;
-    assert_eq!(
-        read_one(&mut s).await["state"],
-        "listening",
-        "тёплый движок сразу слушает"
-    );
+    let first = read_one(&mut s).await;
+    // Отмена во время загрузки не ждёт её: следующий start может застать
+    // ещё идущую загрузку и присоединиться к ней.
+    if first["state"] == "loading" {
+        assert_eq!(read_one(&mut s).await["state"], "listening");
+    } else {
+        assert_eq!(first["state"], "listening", "тёплый движок сразу слушает");
+    }
     drop(s);
     svc.wait_log("kind=\"dictation_finished\"", 2).await;
     assert_eq!(spawned_pids(&svc.logs()).len(), 1);
@@ -681,4 +685,140 @@ async fn warm_on_warm_engine_rearms_timer() {
     svc.wait_log("kind=\"engine_unloaded\"", 1).await;
     assert!(svc.logs().contains("reason=\"idle\""));
     assert_eq!(svc.health().await["engine"], "cold");
+}
+
+#[tokio::test]
+async fn hung_shared_load_times_out_and_the_next_start_retries() {
+    let svc = Service::launch("hang_load", "", "load_deadline = \"300ms\"");
+    let reply = svc.warm().await;
+    assert_eq!(reply["engine"], "cold");
+    svc.wait_log("kind=\"engine_load_failed\"", 1).await;
+    let h = svc.health().await;
+    assert_eq!(h["ok"], false, "{h}");
+    assert_eq!(h["engine"], "cold");
+
+    // Следующий warm снова грузит движок; start, пришедший на эту загрузку,
+    // получает engine_unavailable, а не висит до своего срока.
+    let _ = svc.warm().await;
+    let mut s = svc.start().await;
+    let t = types(&read_all(&mut s).await);
+    assert_eq!(t.last().unwrap(), "error:engine_unavailable", "{t:?}");
+    svc.wait_log("kind=\"engine_load_failed\"", 2).await;
+    assert_eq!(spawned_pids(&svc.logs()).len(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_warm_and_start_spawn_one_engine() {
+    let svc = Service::launch("load=800", "", "");
+    let reply = svc.warm().await;
+    assert_eq!(reply["engine"], "cold");
+    let mut s = svc.start().await;
+    assert_eq!(read_one(&mut s).await["state"], "loading");
+    assert_eq!(read_one(&mut s).await["state"], "listening");
+    assert_eq!(
+        spawned_pids(&svc.logs()).len(),
+        1,
+        "start присоединился к загрузке warm"
+    );
+    drop(s);
+    svc.wait_log("outcome=\"cancel\"", 1).await;
+}
+
+#[tokio::test]
+async fn direct_cold_start_uses_the_load_deadline() {
+    let svc = Service::launch(
+        "load=1200",
+        "",
+        "start_deadline = \"400ms\"\nload_deadline = \"2s\"",
+    );
+    let mut s = svc.start().await;
+    assert_eq!(read_one(&mut s).await["state"], "loading");
+    assert_eq!(read_one(&mut s).await["state"], "listening");
+    send_json(&mut s, r#"{"type":"finish"}"#).await;
+    assert_eq!(read_all(&mut s).await.last().unwrap()["type"], "final");
+    let logs = svc.logs();
+    assert_eq!(spawned_pids(&logs).len(), 1);
+    assert!(!logs.contains("reason=\"start_timeout\""), "{logs}");
+}
+
+#[tokio::test]
+async fn joined_cold_start_reads_audio_during_a_long_load() {
+    let svc = Service::launch(
+        "load=1200",
+        "",
+        "start_deadline = \"400ms\"\nload_deadline = \"2s\"",
+    );
+    let reply = svc.warm().await;
+    assert_eq!(reply["engine"], "cold");
+    let mut s = svc.start().await;
+    assert_eq!(read_one(&mut s).await["state"], "loading");
+    // Звук идёт, пока движок ещё грузится: он не должен упереться в канал.
+    send_audio(&mut s, SPEECH_PAUSE_SPEECH).await;
+    send_json(&mut s, r#"{"type":"finish"}"#).await;
+    assert_eq!(read_one(&mut s).await["state"], "listening");
+    let msgs = read_all(&mut s).await;
+    let fin = msgs.last().unwrap();
+    assert_eq!(fin["type"], "final", "{msgs:?}");
+    assert_eq!(
+        fin["text"].as_str().unwrap().split(' ').count(),
+        2,
+        "звук, прочитанный во время загрузки, не потерян: {fin}"
+    );
+    let logs = svc.logs();
+    assert_eq!(spawned_pids(&logs).len(), 1);
+    assert!(!logs.contains("reason=\"start_timeout\""), "{logs}");
+}
+
+#[tokio::test]
+async fn current_stream_error_still_commits_the_full_pass() {
+    let svc = Service::launch("decode=10,stream_fail_at=1", "", "");
+    let mut s = svc.start().await;
+    send_audio(&mut s, &[(true, 10)]).await;
+    send_json(&mut s, r#"{"type":"finish"}"#).await;
+    let msgs = read_all(&mut s).await;
+    let fin = msgs.last().unwrap();
+    assert_eq!(fin["type"], "final", "{msgs:?}");
+    assert_eq!(fin["text"], "s1000", "полный проход состоялся: {msgs:?}");
+    assert!(
+        !svc.logs().contains("reason=\"stream_failed\""),
+        "ошибка потока не убивает движок"
+    );
+}
+
+#[tokio::test]
+async fn stale_stream_error_does_not_discard_the_queued_commit() {
+    let svc = Service::launch("decode=10,stream_fail_at=1,stream_delay=2000", "", "");
+    let mut s = svc.start().await;
+    send_audio(&mut s, &[(true, 10)]).await;
+    send_json(&mut s, r#"{"type":"finish"}"#).await;
+    let msgs = read_all(&mut s).await;
+    let fin = msgs.last().unwrap();
+    assert_eq!(fin["type"], "final", "{msgs:?}");
+    assert_eq!(
+        fin["text"], "s1000",
+        "поздняя ошибка не отменила итог: {msgs:?}"
+    );
+    assert!(
+        !svc.logs().contains("reason=\"stream_failed\""),
+        "поздняя ошибка закрытого потока не убивает движок"
+    );
+}
+
+#[tokio::test]
+async fn cancel_closes_a_stream_whose_open_is_not_acknowledged() {
+    let svc = Service::launch("stream_open_delay=1000", "", "cancel_grace = \"3s\"");
+    let mut s = svc.start().await;
+    send_audio(&mut s, &[(true, 2)]).await;
+    // Поток открывается в движке, но его id ещё не пришёл надзирателю.
+    svc.wait_log("fake_stream_opening", 1).await;
+    send_json(&mut s, r#"{"type":"cancel"}"#).await;
+    let _ = read_all(&mut s).await;
+    svc.wait_log("outcome=\"cancel\"", 1).await;
+    svc.wait_log("fake_stream_closed", 1).await;
+    let logs = svc.logs();
+    assert!(
+        logs.lines()
+            .any(|l| l.contains("fake_stream_closed") && l.contains("open=0")),
+        "после отмены в движке не осталось открытых потоков:\n{logs}"
+    );
 }

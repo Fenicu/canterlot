@@ -93,6 +93,10 @@ pub struct Limits {
     pub lifetime: Duration,
     #[serde(with = "humantime_serde")]
     pub start_deadline: Duration,
+    /// Срок общей загрузки движка: первая сборка кэша графов идёт около 50 с,
+    /// поэтому срок длиннее обычного старта.
+    #[serde(with = "humantime_serde")]
+    pub load_deadline: Duration,
     #[serde(with = "humantime_serde")]
     pub idle: Duration,
     #[serde(with = "humantime_serde")]
@@ -112,7 +116,8 @@ impl Default for Limits {
         Limits {
             max_audio: Duration::from_secs(600),
             lifetime: Duration::from_secs(660),
-            start_deadline: Duration::from_secs(30),
+            start_deadline: Duration::from_secs(120),
+            load_deadline: Duration::from_secs(120),
             idle: Duration::from_secs(15),
             max_lead: Duration::from_secs(5),
             queue_wait: Duration::from_secs(5),
@@ -258,6 +263,7 @@ impl Config {
         }
         for (name, d) in [
             ("start_deadline", l.start_deadline),
+            ("load_deadline", l.load_deadline),
             ("idle", l.idle),
             ("max_lead", l.max_lead),
             ("cancel_grace", l.cancel_grace),
@@ -368,6 +374,8 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
         assert_eq!(c.live.overlap, Duration::from_millis(300));
         assert_eq!(c.limits.max_audio, Duration::from_secs(600));
         assert_eq!(c.limits.lifetime, Duration::from_secs(660));
+        assert_eq!(c.limits.start_deadline, Duration::from_secs(120));
+        assert_eq!(c.limits.load_deadline, Duration::from_secs(120));
     }
 
     #[test]
