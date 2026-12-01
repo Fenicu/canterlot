@@ -278,16 +278,10 @@ impl RealBackend {
         let guard = core
             .lock()
             .map_err(|_| "cache_invalid: engine state is poisoned".to_string())?;
-        let frontend = guard
+        let (frontend, step) = guard
             .graphs
-            .stream_frontend
-            .as_ref()
-            .ok_or_else(|| "cache_invalid: no stream_frontend session".to_string())?;
-        let step = guard
-            .graphs
-            .stream_step
-            .as_ref()
-            .ok_or_else(|| "cache_invalid: no stream_step session".to_string())?;
+            .stream()
+            .ok_or_else(|| "cache_invalid: streaming graphs are missing".to_string())?;
         let (frontend_inputs, frontend_outputs) = session_meta(frontend);
         let (step_inputs, step_outputs) = session_meta(step);
         validate_stream(
@@ -370,13 +364,8 @@ impl RealSession {
         let blank = core.blank;
         let max_symbols = core.max_symbols;
         let graphs = &mut core.graphs;
-        let frontend = graphs
-            .stream_frontend
-            .as_mut()
-            .ok_or_else(|| "stream graphs are missing".to_string())?;
-        let step_graph = graphs
-            .stream_step
-            .as_mut()
+        let (frontend, step_graph) = graphs
+            .stream_mut()
             .ok_or_else(|| "stream graphs are missing".to_string())?;
 
         // Фронтенд ждёт [1, 64, frames]: сначала частотные бины, внутри — кадры.
@@ -482,13 +471,14 @@ impl RealSession {
         let frames = encoded_to_frames(&encoded)?;
         let frames = &frames[..valid.min(frames.len())];
         let shared = Arc::clone(&self.prediction);
+        let (decoder, joint_graph) = graphs.head_mut();
         let mut predictor = GigaPredictor {
-            decoder: &mut graphs.decoder,
+            decoder,
             shared: Arc::clone(&shared),
             blank: self.blank,
         };
         let mut joint = GigaJoint {
-            joint: &mut graphs.joint,
+            joint: joint_graph,
             shared,
         };
         let tokens = rnnt::greedy(frames, 0, blank, max_symbols, &mut predictor, &mut joint)?;

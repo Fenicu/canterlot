@@ -24,4 +24,3 @@ pub use rnnt::Token;
 pub use sessions::{DeviceKind, GraphSet, LoadError, build_graphs};
 pub use stream::GigaStream;
 pub use vocab::Vocab;
-pub use weights::SharedWeights;

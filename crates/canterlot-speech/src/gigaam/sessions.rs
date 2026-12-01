@@ -84,19 +84,42 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-/// Загруженные графы. Сессии объявлены раньше весов и умирают первыми.
+/// Загруженные графы: единственный владелец сессий и их общих весов.
+///
+/// Поля закрыты, а наружу отдаются только заимствования. Так сессию нельзя
+/// отделить от весов, чьи CUDA-буферы она читает, и освободить веса раньше
+/// сессии: порядок полей задаёт порядок освобождения — сессии, значения,
+/// буферы, Runtime.
 pub struct GraphSet {
-    pub whole: Session,
-    pub decoder: Session,
-    pub joint: Session,
+    whole: Session,
+    decoder: Session,
+    joint: Session,
     /// Потоковые графы есть только на GPU.
-    pub stream_frontend: Option<Session>,
-    pub stream_step: Option<Session>,
+    stream_frontend: Option<Session>,
+    stream_step: Option<Session>,
+    /// Общие веса: держатся ровно столько же, сколько сессии, и умирают после
+    /// них. Наружу не отдаются: буферы весов читают все сессии набора.
+    #[allow(dead_code, reason = "владение: сессии не должны пережить свои веса")]
     weights: Option<SharedWeights>,
     cache: Option<CacheEntry>,
 }
 
 impl GraphSet {
+    /// Сессия полного прохода.
+    pub fn whole(&self) -> &Session {
+        &self.whole
+    }
+
+    /// Сессия полного прохода для запуска вывода.
+    pub fn whole_mut(&mut self) -> &mut Session {
+        &mut self.whole
+    }
+
+    /// Сессии предиктора и головы: их запускает жадный разбор.
+    pub fn head_mut(&mut self) -> (&mut Session, &mut Session) {
+        (&mut self.decoder, &mut self.joint)
+    }
+
     /// Пара потоковых графов, если путь GPU.
     pub fn stream(&self) -> Option<(&Session, &Session)> {
         match (&self.stream_frontend, &self.stream_step) {
@@ -105,9 +128,12 @@ impl GraphSet {
         }
     }
 
-    /// Общие веса: есть только на GPU.
-    pub fn weights(&self) -> Option<&SharedWeights> {
-        self.weights.as_ref()
+    /// Пара потоковых графов для запуска вывода.
+    pub fn stream_mut(&mut self) -> Option<(&mut Session, &mut Session)> {
+        match (&mut self.stream_frontend, &mut self.stream_step) {
+            (Some(frontend), Some(step)) => Some((frontend, step)),
+            _ => None,
+        }
     }
 
     /// Каталог кэша, из которого загружены графы.
@@ -341,21 +367,25 @@ fn build_and_publish(
         }
     };
     let shared = upload_weights(env, manifest, dir, device)?;
-    let sessions = {
-        let build = GraphBuild {
+    let created = create_sessions(&staging, staging_ok, |optimized| {
+        GraphBuild {
             env,
             manifest,
             dir,
             weights: shared.as_ref(),
-            optimized: staging_ok.then_some(staging.as_path()),
+            optimized,
             device,
             threads,
-        };
-        build.create(graphs_for(device))?
-    };
-    if !staging_ok {
-        return Ok((assemble(sessions, shared, None), CacheOutcome::WriteFailed));
+        }
+        .create(graphs_for(device))
+    })?;
+    if !created.saved {
+        return Ok((
+            assemble(created.sessions, shared, None),
+            CacheOutcome::WriteFailed,
+        ));
     }
+    let sessions = created.sessions;
     let outcome = match cache::build_map(manifest, dir, &staging, graphs_for(device)) {
         Ok(_) => match cache::publish_atomic(&staging, &dest) {
             Ok(()) => CacheOutcome::Built,
@@ -406,6 +436,49 @@ fn build_and_publish(
         outcome
     };
     Ok((assemble(sessions, shared, None), outcome))
+}
+
+/// Результат создания сессий.
+#[derive(Debug)]
+struct Created<S> {
+    sessions: Vec<(&'static str, S)>,
+    /// Сессии созданы с сохранением оптимизированных графов.
+    saved: bool,
+}
+
+/// Создать сессии, откатываясь от сохранения оптимизированных графов.
+///
+/// `staging_ok` — удалось ли подготовить каталог кэша. Если сохранение
+/// оптимизированного графа сорвалось (например, кончилось место), временный
+/// каталог удаляется, и сессии строятся из исходных графов без сохранения:
+/// движок получает рабочие сессии и `WriteFailed`, а не отказ загрузки и не
+/// принудительный CPU-путь.
+fn create_sessions<S>(
+    staging: &Path,
+    staging_ok: bool,
+    create: impl Fn(Option<&Path>) -> Result<Vec<(&'static str, S)>, LoadError>,
+) -> Result<Created<S>, LoadError> {
+    match create(staging_ok.then_some(staging)) {
+        Ok(sessions) => Ok(Created {
+            sessions,
+            saved: staging_ok,
+        }),
+        Err(failure) if staging_ok => {
+            tracing::warn!(
+                kind = "cache_write_failed",
+                path = %staging.display(),
+                error = %failure,
+                "saving an optimized graph failed, building from the source graphs"
+            );
+            let _ = std::fs::remove_dir_all(staging);
+            let sessions = create(None)?;
+            Ok(Created {
+                sessions,
+                saved: false,
+            })
+        }
+        Err(failure) => Err(failure),
+    }
 }
 
 /// Общие веса для сессий: на GPU загружаются один раз, на CPU их нет.
@@ -488,8 +561,9 @@ fn assemble(
 
 /// Создать одну сессию графа с общими весами (или без них).
 ///
-/// Нужна тестам владения и будущей загрузке отдельных графов.
-pub fn open_session(
+/// Наружу не отдаётся: сессия читает CUDA-буферы весов, поэтому её можно
+/// создавать только внутри набора, который держит веса живыми.
+fn open_session(
     env: &Environment,
     path: &Path,
     device: DeviceKind,
@@ -631,7 +705,7 @@ mod tests {
 
     fn identity_output(graphs: &mut GraphSet) -> Vec<f32> {
         let value = ort::value::Tensor::from_array(([1usize], vec![2.5f32])).unwrap();
-        let outputs = graphs.whole.run(ort::inputs!["x" => value]).unwrap();
+        let outputs = graphs.whole_mut().run(ort::inputs!["x" => value]).unwrap();
         let tensor = outputs["y"].try_extract_tensor::<f32>().unwrap();
         tensor.1.to_vec()
     }
@@ -760,5 +834,105 @@ mod tests {
             .to_path_buf();
         assert!(entry.join(super::super::cache::INITIALIZERS_FILE).is_file());
         assert!(entry.join(manifest::WEIGHTS_FILE).exists());
+    }
+
+    /// Сбой сохранения оптимизированного графа: каталог кэша убирается, а
+    /// сессии собираются из исходных графов, без второго шанса на запись.
+    #[test]
+    fn failed_graph_save_retries_from_the_source_graphs() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("whole.onnx"), b"half saved").unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let created = create_sessions::<u8>(&staging, true, |optimized| {
+            calls
+                .borrow_mut()
+                .push(optimized.map(std::path::Path::to_path_buf));
+            match optimized {
+                Some(_) => Err(LoadError::new("graph_failed", "No space left on device")),
+                None => Ok(vec![("whole", 1u8), ("decoder", 2u8)]),
+            }
+        })
+        .unwrap();
+        assert!(!created.saved, "the cache write must be reported as failed");
+        assert_eq!(created.sessions, vec![("whole", 1u8), ("decoder", 2u8)]);
+        assert!(!staging.exists(), "staging survived the rollback");
+        let calls = calls.into_inner();
+        assert_eq!(calls.len(), 2, "one failed save and one plain retry");
+        assert_eq!(calls[0].as_deref(), Some(staging.as_path()));
+        assert!(calls[1].is_none(), "the retry must not save graphs");
+    }
+
+    /// Без подготовленного каталога кэша сбой создания сессии — настоящий
+    /// сбой загрузки, повторять его с другими опциями нечем.
+    #[test]
+    fn graph_failure_without_staging_is_fatal() {
+        let root = tempfile::tempdir().unwrap();
+        let staging = root.path().join("staging");
+        let calls = std::cell::Cell::new(0);
+        let error = create_sessions::<u8>(&staging, false, |optimized| {
+            calls.set(calls.get() + 1);
+            assert!(optimized.is_none(), "nothing may be saved without staging");
+            Err(LoadError::new("cuda_oom", "out of memory"))
+        })
+        .unwrap_err();
+        assert_eq!(error.code, "cuda_oom");
+        assert_eq!(calls.get(), 1, "a failure without staging is not retried");
+    }
+
+    /// T1: значения, добавленные в сессию, живут, пока живы веса, а соседняя
+    /// сессия переживает удаление первой.
+    #[test]
+    fn shared_initializer_survives_session_drop_order() {
+        let (Some(dir), Some(library)) = (
+            std::env::var_os("CANTERLOT_SPEECH_MODEL_DIR").map(std::path::PathBuf::from),
+            ort_library(),
+        ) else {
+            eprintln!(
+                "skip: CANTERLOT_SPEECH_MODEL_DIR or CANTERLOT_SPEECH_ORT is not set, no real model"
+            );
+            return;
+        };
+        let env = init_runtime(&library).unwrap();
+        let bytes = std::fs::read(dir.join(manifest::MANIFEST_FILE)).unwrap();
+        let manifest = Manifest::load(&dir, &manifest::sha256_hex(&bytes)).unwrap();
+        let memory_info = cuda_memory_info(&env, &manifest, &dir).unwrap();
+        let weights = SharedWeights::upload(&manifest, &dir, &memory_info).unwrap();
+        assert!(!weights.for_graph("e2e_decoder").is_empty());
+        let graph = manifest.graph("e2e_decoder").unwrap();
+        let path = dir.join(&graph.file);
+        let first = open_session(
+            &env,
+            &path,
+            DeviceKind::Cuda,
+            Some(&weights),
+            None,
+            "e2e_decoder",
+            1,
+        )
+        .expect("first decoder");
+        let mut second = open_session(
+            &env,
+            &path,
+            DeviceKind::Cuda,
+            Some(&weights),
+            None,
+            "e2e_decoder",
+            1,
+        )
+        .expect("second decoder");
+        drop(first);
+        let labels = ort::value::Tensor::from_array(([1usize, 1], vec![0i64])).expect("labels");
+        let hidden =
+            ort::value::Tensor::from_array(([1usize, 1, 320], vec![0f32; 320].into_boxed_slice()))
+                .expect("hidden");
+        let cell =
+            ort::value::Tensor::from_array(([1usize, 1, 320], vec![0f32; 320].into_boxed_slice()))
+                .expect("cell");
+        let outputs = second
+            .run(ort::inputs!["x" => labels, "hi" => hidden, "ci" => cell])
+            .expect("the decoder runs after its sibling is dropped");
+        assert!(outputs["dec"].try_extract_tensor::<f32>().is_ok());
     }
 }

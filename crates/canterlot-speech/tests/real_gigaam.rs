@@ -16,9 +16,8 @@ use std::time::{Duration, Instant};
 use canterlot_speech::gigaam::cache::CacheOutcome;
 use canterlot_speech::gigaam::manifest::{self, Manifest};
 use canterlot_speech::gigaam::sessions::{
-    DeviceKind, GraphSet, build_graphs, cuda_memory_info, init_runtime, open_session,
+    DeviceKind, GraphSet, build_graphs, cuda_memory_info, init_runtime,
 };
-use canterlot_speech::gigaam::weights::SharedWeights;
 use half::f16;
 
 fn model_dir() -> Option<PathBuf> {
@@ -72,7 +71,7 @@ fn run_whole(graphs: &mut GraphSet, mel: &[f32], frames: usize) -> (Vec<f16>, i6
     let language = ort::value::Tensor::from_array(([1usize, 32], language.into_boxed_slice()))
         .expect("language_vector");
     let outputs = graphs
-        .whole
+        .whole_mut()
         .run(ort::inputs![
             "audio_signal" => audio,
             "length" => length,
@@ -221,63 +220,6 @@ fn init_logs() {
                 .from_env_lossy(),
         )
         .try_init();
-}
-
-#[test]
-fn shared_initializer_survives_session_drop_order() {
-    let (Some(dir), Some(library)) = (model_dir(), ort_library()) else {
-        skip("CANTERLOT_SPEECH_MODEL_DIR or CANTERLOT_SPEECH_ORT is not set");
-        return;
-    };
-    init_logs();
-    let env = match init_runtime(&library) {
-        Ok(env) => env,
-        Err(e) => {
-            panic!("runtime: {e}");
-        }
-    };
-    let manifest = load_manifest(&dir);
-    let memory_info = cuda_memory_info(&env, &manifest, &dir).expect("cuda memory info");
-    let weights = SharedWeights::upload(&manifest, &dir, &memory_info).expect("shared weights");
-    assert!(!weights.for_graph("e2e_decoder").is_empty());
-    let graph = manifest.graph("e2e_decoder").expect("decoder");
-    let first = open_session(
-        &env,
-        &dir.join(&graph.file),
-        DeviceKind::Cuda,
-        Some(&weights),
-        None,
-        "e2e_decoder",
-        1,
-    )
-    .expect("first decoder");
-    let mut second = open_session(
-        &env,
-        &dir.join(&graph.file),
-        DeviceKind::Cuda,
-        Some(&weights),
-        None,
-        "e2e_decoder",
-        1,
-    )
-    .expect("second decoder");
-    drop(first);
-    let labels = ort::value::Tensor::from_array(([1usize, 1], vec![0i64])).expect("labels");
-    let hidden =
-        ort::value::Tensor::from_array(([1usize, 1, 320], vec![0f32; 320].into_boxed_slice()))
-            .expect("hidden");
-    let cell =
-        ort::value::Tensor::from_array(([1usize, 1, 320], vec![0f32; 320].into_boxed_slice()))
-            .expect("cell");
-    let outputs = second
-        .run(ort::inputs!["x" => labels, "hi" => hidden, "ci" => cell])
-        .expect("decoder runs after the sibling is dropped");
-    assert!(outputs["dec"].try_extract_tensor::<f32>().is_ok());
-    eprintln!(
-        "shared initializer survived: {} tensors, {} MiB",
-        weights.count(),
-        weights.bytes() / (1 << 20)
-    );
 }
 
 #[test]

@@ -262,7 +262,7 @@ impl Drop for MappedFile {
 /// Веса, разделённые всеми сессиями одного набора графов.
 ///
 /// Не отдаются наружу и не отделяются от сессий: набор строит `GraphSet`.
-pub struct SharedWeights {
+pub(crate) struct SharedWeights {
     /// Значения идут первыми: они должны умереть раньше буферов.
     values: Vec<Arc<DynValue>>,
     names: HashMap<String, Vec<(String, usize)>>,
@@ -283,7 +283,7 @@ impl SharedWeights {
     /// `memory_info` — запись о памяти CUDA-аллокатора сессии: ONNX Runtime
     /// сравнивает её при добавлении инициализатора и не делит тензоры между
     /// «разными устройствами».
-    pub fn upload(
+    pub(crate) fn upload(
         manifest: &Manifest,
         dir: &Path,
         memory_info: &MemoryInfo<'_>,
@@ -324,7 +324,7 @@ impl SharedWeights {
 
     /// Загрузить веса по таблице кэша: общие тензоры из `weights.bin` пакета и
     /// добавленные оптимизатором из `extra.bin` кэша.
-    pub fn upload_cached(
+    pub(crate) fn upload_cached(
         dir: &Path,
         entry: &CacheEntry,
         memory_info: &MemoryInfo<'_>,
@@ -360,7 +360,7 @@ impl SharedWeights {
     ///
     /// Вызывается только при построении сессий внутри набора: значение нельзя
     /// отдать наружу, иначе оно переживёт свои буферы.
-    pub fn for_graph(&self, graph: &str) -> Vec<(String, Arc<DynValue>)> {
+    pub(crate) fn for_graph(&self, graph: &str) -> Vec<(String, Arc<DynValue>)> {
         match self.names.get(graph) {
             Some(items) => items
                 .iter()
@@ -370,11 +370,11 @@ impl SharedWeights {
         }
     }
 
-    pub fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.values.len()
     }
 
-    pub fn bytes(&self) -> u64 {
+    pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
 }

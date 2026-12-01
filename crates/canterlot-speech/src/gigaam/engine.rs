@@ -270,7 +270,7 @@ fn warm_up(
     let started = Instant::now();
     let mut mel = MelFrontend::new(filterbank.to_vec());
     let frames = mel.push(&vec![0i16; manifest.sample_rate as usize]);
-    run_whole(&mut graphs.whole, &frames, language).map_err(|e| {
+    run_whole(graphs.whole_mut(), &frames, language).map_err(|e| {
         let text = e.to_string();
         LoadError::new(
             sessions::error_code(device, &text),
@@ -480,18 +480,16 @@ impl Core {
         if mel.is_empty() {
             return Ok(Vec::new());
         }
-        let (encoded, valid) = run_whole(&mut self.graphs.whole, &mel, &self.language)?;
+        let (encoded, valid) = run_whole(self.graphs.whole_mut(), &mel, &self.language)?;
         let encoded = &encoded[..valid];
         let shared = Arc::new(Mutex::new(Prediction::default()));
+        let (decoder, joint) = self.graphs.head_mut();
         let mut predictor = GigaPredictor {
-            decoder: &mut self.graphs.decoder,
+            decoder,
             shared: Arc::clone(&shared),
             blank: self.blank,
         };
-        let mut joint = GigaJoint {
-            joint: &mut self.graphs.joint,
-            shared,
-        };
+        let mut joint = GigaJoint { joint, shared };
         rnnt::greedy(
             encoded,
             0,
