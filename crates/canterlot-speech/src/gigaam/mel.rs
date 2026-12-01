@@ -3,12 +3,17 @@
 //! логарифм.
 //!
 //! Фронтенд держит хвост, которому не хватило целого окна: пакеты звука можно
-//! подавать любыми, границы кадров от этого не меняются. Считает во float32 —
-//! как эталон `scripts/speech/gigaam_ref.py`.
+//! подавать любыми, границы кадров от этого не меняются.
+//!
+//! Считает как эталон `scripts/speech/gigaam_ref.py`: окно Ханна и FFT — во
+//! float64, спектр перед мощностью округляется до float32 (numpy делает то же
+//! самое), мощность и логарифм — во float32. Разница с numpy в мощности до
+//! 5e-7 вместо 5e-5: у потокового энкодера мел идёт во fp16, и лишний шум на
+//! границе округления сдвигал кадры выдачи токенов на два бина.
 
 use std::sync::Arc;
 
-use realfft::num_complex::Complex32;
+use realfft::num_complex::Complex64;
 use realfft::{RealFftPlanner, RealToComplex};
 
 /// Частота звука пакета; мел и графы ждут именно её.
@@ -28,10 +33,11 @@ pub const FLOOR: f32 = 1e-9;
 pub struct MelFrontend {
     /// [BINS, N_MELS], строки — частотные бины.
     filterbank: Vec<f32>,
+    /// Окно Ханна: фаза и косинус во float64, значения — float32, как у numpy.
     window: Vec<f32>,
-    fft: Arc<dyn RealToComplex<f32>>,
-    spectrum: Vec<Complex32>,
-    scratch: Vec<f32>,
+    fft: Arc<dyn RealToComplex<f64>>,
+    spectrum: Vec<Complex64>,
+    scratch: Vec<f64>,
     rest: Vec<i16>,
 }
 
@@ -45,17 +51,17 @@ impl MelFrontend {
         );
         let window = (0..N_FFT)
             .map(|i| {
-                let phase = 2.0 * std::f32::consts::PI * i as f32 / N_FFT as f32;
-                0.5 - 0.5 * phase.cos()
+                let phase = 2.0 * std::f64::consts::PI * i as f64 / N_FFT as f64;
+                (0.5 - 0.5 * phase.cos()) as f32
             })
             .collect();
-        let mut planner = RealFftPlanner::<f32>::new();
+        let mut planner = RealFftPlanner::<f64>::new();
         let fft = planner.plan_fft_forward(N_FFT);
         MelFrontend {
             filterbank,
             window,
             fft,
-            spectrum: vec![Complex32::new(0.0, 0.0); BINS],
+            spectrum: vec![Complex64::new(0.0, 0.0); BINS],
             scratch: vec![0.0; N_FFT],
             rest: Vec::new(),
         }
@@ -92,17 +98,21 @@ impl MelFrontend {
                     .iter()
                     .zip(self.window.iter()),
             ) {
-                *slot = (*sample as f32 / 32768.0) * window;
+                // Произведение — во float32, как у numpy; FFT — уже во float64.
+                *slot = f64::from((*sample as f32 / 32768.0) * window);
             }
             self.fft
                 .process(&mut self.scratch, &mut self.spectrum)
                 .expect("FFT buffers are sized for the plan");
-            // Сумма по 161 бину копится во f64: последовательное сложение во
-            // f32 уводит мел от numpy на 5e-5, а это уже переставляет округление
-            // fp16 у границы и сдвигает кадр эмиссии.
+            // Спектр округляется до float32 до возведения в квадрат: эталон
+            // делает то же самое. Сумма по 161 бину копится во f64: разница с
+            // f32-накоплением BLAS — 5e-7, а не 5e-5, как у f32-накопления по
+            // порядку, и fp16-граница почти не переставляется.
             let mut mel = [0f64; N_MELS];
             for (bin, value) in self.spectrum.iter().enumerate() {
-                let power = value.re * value.re + value.im * value.im;
+                let re = value.re as f32;
+                let im = value.im as f32;
+                let power = re * re + im * im;
                 let row = &self.filterbank[bin * N_MELS..(bin + 1) * N_MELS];
                 for (channel, weight) in mel.iter_mut().zip(row) {
                     *channel += f64::from(power) * f64::from(*weight);
@@ -129,6 +139,11 @@ mod tests {
     const PCM: &[u8] = include_bytes!("../../tests/fixtures/gigaam/synthetic.pcm");
     const MEL: &[u8] = include_bytes!("../../tests/fixtures/gigaam/synthetic.mel.f32");
     const META: &[u8] = include_bytes!("../../tests/fixtures/gigaam/synthetic.json");
+    /// Фильтрбанк пакета модели: [161, 64] float32 LE.
+    ///
+    /// Лежит в фикстурах, а не в пакете: это детерминированная HTK-матрица,
+    /// не веса, и без неё проверки мела молча пропускались бы.
+    const FILTERBANK: &[u8] = include_bytes!("../../tests/fixtures/gigaam/mel_filterbank.f32");
 
     fn pcm() -> Vec<i16> {
         PCM.as_chunks::<2>()
@@ -138,22 +153,13 @@ mod tests {
             .collect()
     }
 
-    /// Фильтрбанк пакета модели: [161, 64] float32 LE.
-    ///
-    /// В репозитории лежит только синтетический мел; сам фильтрбанк — часть
-    /// пакета, поэтому тест идёт лишь при заданном каталоге пакета.
-    fn filterbank() -> Option<Vec<f32>> {
-        let dir = std::env::var_os("CANTERLOT_SPEECH_MODEL_DIR")?;
-        let path = std::path::PathBuf::from(dir).join("mel_filterbank.f32");
-        let bytes = std::fs::read(&path).expect("mel_filterbank.f32");
-        Some(
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|chunk| f32::from_le_bytes(*chunk))
-                .collect(),
-        )
+    fn filterbank() -> Vec<f32> {
+        FILTERBANK
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect()
     }
 
     #[test]
@@ -168,10 +174,7 @@ mod tests {
 
     #[test]
     fn mel_matches_fixture() {
-        let Some(filterbank) = filterbank() else {
-            eprintln!("skip: CANTERLOT_SPEECH_MODEL_DIR is not set, no filterbank");
-            return;
-        };
+        let filterbank = filterbank();
         let expected: Vec<f32> = MEL
             .as_chunks::<4>()
             .0
@@ -197,10 +200,7 @@ mod tests {
 
     #[test]
     fn mel_is_packetization_invariant() {
-        let Some(filterbank) = filterbank() else {
-            eprintln!("skip: CANTERLOT_SPEECH_MODEL_DIR is not set, no filterbank");
-            return;
-        };
+        let filterbank = filterbank();
         let pcm = pcm();
         let whole = MelFrontend::new(filterbank.clone()).push(&pcm);
         for packet in [1usize, 160, 5_279, 5_280] {

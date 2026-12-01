@@ -22,6 +22,19 @@ pub struct ProbeOptions {
 pub fn read_wav(path: &Path) -> Result<Vec<i16>, String> {
     let reader = hound::WavReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let spec = reader.spec();
+    // Обычный случай — 16 кГц моно PCM16 — отдаётся как есть. Пересчёт через
+    // float терял младший бит, а на тихих кадрах это сдвигало мел и кадры
+    // выдачи потокового энкодера.
+    if spec.channels == 1
+        && spec.sample_rate == RATE as u32
+        && spec.bits_per_sample == 16
+        && spec.sample_format == hound::SampleFormat::Int
+    {
+        return reader
+            .into_samples::<i16>()
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string());
+    }
     let channels = spec.channels.max(1) as usize;
     let samples: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader
