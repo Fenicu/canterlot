@@ -112,6 +112,16 @@ impl Service {
             .await
             .unwrap()
     }
+
+    /// Прогрев: служба отвечает `health` и закрывает соединение, не дожидаясь загрузки.
+    async fn warm(&self) -> Value {
+        let mut s = self.connect().await;
+        send_json(&mut s, r#"{"type":"warm"}"#).await;
+        let msgs = read_all(&mut s).await;
+        assert_eq!(msgs.len(), 1, "{msgs:?}");
+        assert_eq!(msgs[0]["type"], "health", "{msgs:?}");
+        msgs[0].clone()
+    }
 }
 
 async fn send_json(s: &mut UnixStream, text: &str) {
@@ -514,4 +524,103 @@ async fn idle_unload_is_a_clean_exit_without_running_atexit_handlers() {
     );
     drop(s);
     svc.wait_log("kind=\"engine_spawned\"", 2).await;
+}
+
+#[tokio::test]
+async fn warm_loads_and_unloads_after_idle() {
+    let svc = Service::launch("load=500", "idle_unload = \"300ms\"", "");
+    let reply = svc.warm().await;
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["engine"], "cold", "warm не ждёт загрузки: {reply}");
+
+    svc.wait_log("kind=\"engine_loaded\"", 1).await;
+    let h = svc.health().await;
+    assert_eq!(h["engine"], "warm");
+    assert_eq!(h["mode"], "gpu");
+
+    svc.wait_log("kind=\"engine_unloaded\"", 1).await;
+    assert!(svc.logs().contains("reason=\"idle\""));
+    assert_eq!(svc.health().await["engine"], "cold");
+    assert_eq!(spawned_pids(&svc.logs()).len(), 1);
+}
+
+#[tokio::test]
+async fn start_during_warm_load_joins_it() {
+    let svc = Service::launch("load=500", "", "");
+    let reply = svc.warm().await;
+    assert_eq!(reply["engine"], "cold");
+
+    let mut s = svc.start().await;
+    assert_eq!(read_one(&mut s).await["state"], "loading");
+    let listening = read_one(&mut s).await;
+    assert_eq!(listening["state"], "listening");
+    assert_eq!(listening["mode"], "gpu");
+    assert_eq!(svc.health().await["busy"], true);
+    assert_eq!(
+        spawned_pids(&svc.logs()).len(),
+        1,
+        "start присоединился к загрузке warm, а не запустил вторую"
+    );
+
+    drop(s);
+    svc.wait_log("outcome=\"cancel\"", 1).await;
+}
+
+#[tokio::test]
+async fn failed_warm_load_is_reported_and_retried() {
+    let svc = Service::launch("fail_load", "", "");
+    let _ = svc.warm().await;
+    svc.wait_log("kind=\"engine_load_failed\"", 1).await;
+    let h = svc.health().await;
+    assert_eq!(h["ok"], false, "{h}");
+    assert_eq!(h["engine"], "cold");
+
+    let _ = svc.warm().await;
+    svc.wait_log("kind=\"engine_load_failed\"", 2).await;
+    assert_eq!(
+        spawned_pids(&svc.logs()).len(),
+        2,
+        "следующий warm снова грузит движок"
+    );
+    assert_eq!(svc.health().await["ok"], false);
+}
+
+#[tokio::test]
+async fn stale_expiry_does_not_unload_new_recording() {
+    let svc = Service::launch("", "idle_unload = \"300ms\"", "");
+    let _ = svc.warm().await;
+    svc.wait_log("kind=\"engine_loaded\"", 1).await;
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let mut s = svc.start().await;
+    assert_eq!(read_one(&mut s).await["state"], "listening");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let h = svc.health().await;
+    assert_eq!(h["engine"], "warm", "старый срок не выгрузил новую запись");
+    assert_eq!(h["busy"], true);
+
+    drop(s);
+    svc.wait_log("outcome=\"cancel\"", 1).await;
+}
+
+#[tokio::test]
+async fn warm_on_warm_engine_rearms_timer() {
+    let svc = Service::launch("", "idle_unload = \"300ms\"", "");
+    let _ = svc.warm().await;
+    svc.wait_log("kind=\"engine_loaded\"", 1).await;
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let reply = svc.warm().await;
+    assert_eq!(reply["engine"], "warm");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        svc.health().await["engine"],
+        "warm",
+        "повторный warm отодвинул срок выгрузки"
+    );
+    assert_eq!(spawned_pids(&svc.logs()).len(), 1);
+
+    svc.wait_log("kind=\"engine_unloaded\"", 1).await;
+    assert!(svc.logs().contains("reason=\"idle\""));
+    assert_eq!(svc.health().await["engine"], "cold");
 }

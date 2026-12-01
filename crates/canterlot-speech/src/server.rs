@@ -16,7 +16,7 @@ use tokio::time::Instant;
 
 use crate::config::Config;
 use crate::dictation::{ClientMsg, Dictation, EngineFate, FinalReason, Sink, percentile};
-use crate::engine::{ChildEngine, ChildSpec, Loaded, Mode, Request};
+use crate::engine::{ChildEngine, ChildSpec, Event, Loaded, Mode, Request};
 use crate::frame::{self, Frame, FrameError, KIND_JSON, ReadLimits};
 use crate::live::{Params, Update};
 
@@ -38,10 +38,15 @@ struct Slot {
     loaded: Option<Loaded>,
 }
 
+/// Сигнал конца фоновой загрузки: `false` — ещё грузится, `true` — кончилась.
+type LoadWait = watch::Receiver<bool>;
+
 pub struct Server {
     config: Config,
     spec: ChildSpec,
     slot: tokio::sync::Mutex<Slot>,
+    /// Загрузка, идущая по `warm`: получатель сигнала её конца.
+    load: Mutex<Option<LoadWait>>,
     waiting: AtomicUsize,
     status: Mutex<Status>,
     epoch: AtomicU64,
@@ -55,6 +60,7 @@ impl Server {
             config,
             spec,
             slot: tokio::sync::Mutex::new(Slot::default()),
+            load: Mutex::new(None),
             waiting: AtomicUsize::new(0),
             status: Mutex::new(Status::default()),
             epoch: AtomicU64::new(0),
@@ -114,6 +120,128 @@ impl Server {
         })
     }
 
+    /// `warm`: запустить загрузку холодного движка и не ждать её. Идущая диктовка
+    /// сама взведёт срок выгрузки, а идущая загрузка уже одна.
+    fn warm(self: &Arc<Self>) {
+        let loaded = match self.slot.try_lock() {
+            Ok(slot) => slot.loaded.is_some(),
+            Err(_) => return,
+        };
+        if loaded {
+            self.arm_unload();
+        } else {
+            let _ = self.start_load();
+        }
+    }
+
+    /// Единственная загрузка: повторный вызов присоединяется к уже идущей.
+    fn start_load(self: &Arc<Self>) -> LoadWait {
+        let mut current = self.load.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rx) = current.as_ref()
+            && !*rx.borrow()
+        {
+            return rx.clone();
+        }
+        let (tx, rx) = watch::channel(false);
+        *current = Some(rx.clone());
+        let me = self.clone();
+        tokio::spawn(async move { me.load_task(tx).await });
+        rx
+    }
+
+    /// Загрузка, к которой можно присоединиться: `Some`, пока она идёт.
+    fn waiting_load(&self) -> Option<LoadWait> {
+        let current = self.load.lock().unwrap_or_else(|e| e.into_inner());
+        let rx = current.as_ref()?;
+        (!*rx.borrow()).then(|| rx.clone())
+    }
+
+    async fn load_task(self: Arc<Self>, done: watch::Sender<bool>) {
+        let mut slot = self.slot.lock().await;
+        if slot.engine.as_mut().is_some_and(|e| e.try_exited()) {
+            slot.engine = None;
+            slot.loaded = None;
+            self.set_status(|s| {
+                s.warm = false;
+                s.mode = None;
+            });
+        }
+        if slot.loaded.is_some() {
+            drop(slot);
+            self.arm_unload();
+            let _ = done.send(true);
+            return;
+        }
+        if slot.engine.is_none() {
+            match ChildEngine::spawn(&self.spec) {
+                Ok(engine) => {
+                    tracing::info!(
+                        kind = "engine_spawned",
+                        pid = engine.pid,
+                        "engine process started"
+                    );
+                    let _ = engine.link.tx.send(Request::Load);
+                    slot.engine = Some(engine);
+                }
+                Err(e) => {
+                    tracing::warn!(kind = "engine_spawn_failed", error = %e, "engine process failed to start");
+                    drop(slot);
+                    self.set_status(|s| s.load_error = Some("spawn_failed".to_owned()));
+                    let _ = done.send(true);
+                    return;
+                }
+            }
+        }
+        // Движок уходит из слота на время загрузки: `start` ждёт её, а не занимает слот.
+        let mut engine = slot.engine.take().expect("движок только что запущен");
+        slot.loaded = None;
+        drop(slot);
+        match wait_loaded(&mut engine).await {
+            Ok(loaded) => {
+                let mut slot = self.slot.lock().await;
+                slot.engine = Some(engine);
+                slot.loaded = Some(loaded.clone());
+                drop(slot);
+                let mode = loaded.mode;
+                self.set_status(|s| {
+                    s.warm = true;
+                    s.mode = Some(mode);
+                    s.load_error = None;
+                });
+                tracing::info!(
+                    kind = "engine_loaded",
+                    reason = "warm",
+                    mode = mode.as_str(),
+                    load_ms = loaded.load_ms,
+                    hash_ms = loaded.hash_ms,
+                    "engine loaded for warm-up"
+                );
+                self.arm_unload();
+                let _ = done.send(true);
+            }
+            Err(code) => {
+                engine.kill().await;
+                let mut slot = self.slot.lock().await;
+                slot.loaded = None;
+                drop(slot);
+                self.set_status(|s| {
+                    s.warm = false;
+                    s.mode = None;
+                    s.load_error = Some("load_failed".to_owned());
+                });
+                tracing::warn!(kind = "engine_load_failed", code = %code, "warm-up load failed");
+                let _ = done.send(true);
+            }
+        }
+    }
+
+    /// Взвести срок выгрузки: новый номер поколения отменяет прежний таймер.
+    fn arm_unload(self: &Arc<Self>) {
+        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        let me = self.clone();
+        tokio::spawn(async move { me.unload_after_idle(epoch).await });
+    }
+
     async fn handle(self: Arc<Self>, stream: UnixStream) {
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let uid = stream.peer_cred().map(|c| c.uid()).unwrap_or(u32::MAX);
@@ -125,6 +253,11 @@ impl Server {
         };
         let start = match start {
             Some(First::Health) => {
+                let _ = frame::write_json(&mut wr, &self.health()).await;
+                return;
+            }
+            Some(First::Warm) => {
+                self.warm();
                 let _ = frame::write_json(&mut wr, &self.health()).await;
                 return;
             }
@@ -169,6 +302,27 @@ impl Server {
         };
         let (client_tx, client_rx) = mpsc::channel(CLIENT_QUEUE);
         let reader = tokio::spawn(reader_task(rd, client_tx));
+
+        // `start` во время прогрева присоединяется к его загрузке, а не встаёт в очередь.
+        if let Some(mut load) = self.waiting_load() {
+            sink.loading();
+            let deadline = self.config.limits.start_deadline;
+            if tokio::time::timeout(deadline, load.changed())
+                .await
+                .is_err()
+            {
+                tracing::info!(
+                    kind = "dictation_start_timeout",
+                    conn,
+                    "warm-up load did not finish"
+                );
+                sink.error("start_timeout");
+                outbox.close();
+                reader.abort();
+                let _ = writer.await;
+                return;
+            }
+        }
 
         let guard = match self.slot.try_lock() {
             Ok(g) => Some(g),
@@ -305,11 +459,9 @@ impl Server {
                 .unwrap_or(0),
             "dictation finished"
         );
-        let epoch = self.epoch.fetch_add(1, Ordering::SeqCst) + 1;
         drop(slot);
         if warm {
-            let me = self.clone();
-            tokio::spawn(async move { me.unload_after_idle(epoch).await });
+            self.arm_unload();
         }
         let _ = writer.await;
     }
@@ -366,6 +518,19 @@ fn log_unload(reason: &'static str, (how, code): (&'static str, Option<i32>)) {
 enum First {
     Start(Start),
     Health,
+    Warm,
+}
+
+/// Ждёт итог загрузки движка; всё, что пришло до неё, к диктовке не относится.
+async fn wait_loaded(engine: &mut ChildEngine) -> Result<Loaded, String> {
+    loop {
+        match engine.link.rx.recv().await {
+            Some(Event::Loaded(loaded)) => return Ok(loaded),
+            Some(Event::LoadFailed(code)) => return Err(code),
+            Some(Event::Exited) | None => return Err("engine_exited".to_owned()),
+            Some(_) => {}
+        }
+    }
 }
 
 #[derive(Deserialize)]

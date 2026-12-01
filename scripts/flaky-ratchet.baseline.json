@@ -28,6 +28,12 @@
         "reason": "перенесены тесты одиночек из final_wave.rs и rereview.rs: ожидание замка и состояния опросом, окна паузы захвата"
       }
     },
+    "crates/canterlot-speech/tests/serve.rs": {
+      "rust_sleep": {
+        "count": 8,
+        "reason": "проверки срока выгрузки: ждём истечения idle_unload и повторного прогрева"
+      }
+    },
     "crates/canterlot-worker/tests/it/carrier.rs": {
       "rust_clock": {
         "count": 1,
@@ -188,7 +194,7 @@
     },
     "crates/canterlot-speech/tests/serve.rs": {
       "rust_clock": 6,
-      "rust_sleep": 4
+      "rust_sleep": 8
     },
     "crates/canterlot-worker/src/containment.rs": {
       "rust_clock": 2,

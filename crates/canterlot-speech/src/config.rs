@@ -124,7 +124,7 @@ fn default_threads() -> u32 {
     4
 }
 fn default_idle_unload() -> Duration {
-    Duration::from_secs(300)
+    Duration::from_secs(30 * 60)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -340,7 +340,7 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
         assert_eq!(c.socket, PathBuf::from(DEFAULT_SOCKET));
         assert_eq!(c.device, Device::Auto);
         assert_eq!(c.threads, 4);
-        assert_eq!(c.idle_unload, Duration::from_secs(300));
+        assert_eq!(c.idle_unload, Duration::from_secs(30 * 60));
         assert_eq!(c.live.tentative_interval, Duration::from_millis(500));
         assert_eq!(c.live.pause, Duration::from_millis(500));
         assert_eq!(c.live.max_segment, Duration::from_secs(20));
