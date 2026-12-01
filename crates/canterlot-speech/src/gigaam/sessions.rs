@@ -386,7 +386,7 @@ fn build_and_publish(
         ));
     }
     let sessions = created.sessions;
-    let outcome = match cache::build_map(manifest, dir, &staging, graphs_for(device)) {
+    let outcome = match cache::build_map(manifest, dir, &staging, graphs_for(device), key) {
         Ok(_) => match cache::publish_atomic(&staging, &dest) {
             Ok(()) => CacheOutcome::Built,
             Err(e) => {

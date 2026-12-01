@@ -7,8 +7,14 @@
 //! модели) и `extra.bin`, поэтому при попадании в кэш каждая сессия берёт
 //! веса из общих CUDA-буферов, а не загружает свою копию.
 //!
+//! `cache.json` хранит ключ кэша и sha256 всех файлов пакета. При открытии они
+//! сверяются: подменённая карта инициализаторов или граф дают
+//! `cache_invalid`, а не другое распознавание. Сам `weights.bin` не хэшируется:
+//! это пакет модели, уже проверенный манифестом.
+//!
 //! Каталог собирается во временной папке рядом и публикуется одним
-//! `rename`, так что сбой не оставляет половину кэша.
+//! `rename`; при замене старого кэша — обменом `RENAME_EXCHANGE`, так что
+//! читатель никогда не видит каталог отсутствующим.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -19,8 +25,9 @@ use serde::{Deserialize, Serialize};
 
 use super::manifest::{self, Manifest};
 
-pub const CACHE_FORMAT: u32 = 1;
+pub const CACHE_FORMAT: u32 = 2;
 pub const INITIALIZERS_FILE: &str = "initializers.json";
+pub const CACHE_MANIFEST_FILE: &str = "cache.json";
 pub const EXTRA_FILE: &str = "extra.bin";
 pub const WEIGHTS_LINK: &str = "weights.bin";
 
@@ -98,6 +105,20 @@ impl CachedInitializers {
     pub fn refs(&self, graph: &str) -> Option<&[InitializerRef]> {
         self.graphs.get(graph).map(Vec::as_slice)
     }
+}
+
+/// `cache.json`: ключ кэша и sha256 файлов пакета.
+///
+/// Сверяется при открытии до загрузки весов. Смещение инициализатора,
+/// переписанное на другой тензор того же размера, или испорченный `extra.bin`
+/// проходят проверку границ, но не проверку отпечатка.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CacheManifest {
+    pub format: u32,
+    /// Имя каталога кэша, то есть sha256 канонического ключа.
+    pub key: String,
+    /// Имя файла пакета → sha256.
+    pub files: BTreeMap<String, String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -186,6 +207,7 @@ pub fn open(
             }
         }
     }
+    verify_cache_manifest(&dir, key, graphs)?;
     Ok(Some(CacheEntry { dir, initializers }))
 }
 
@@ -196,35 +218,101 @@ pub fn staging_dir(cache_dir: &Path, key: &CacheKey) -> PathBuf {
         .join(format!(".tmp-{}-{}", std::process::id(), key.dir_name()))
 }
 
-/// Опубликовать готовый каталог одним `rename`; старый заменяется.
+/// Опубликовать готовый каталог одним `rename`; старый заменяется обменом.
+///
+/// `RENAME_EXCHANGE` не оставляет окна, в котором целевого каталога нет:
+/// параллельный читатель видит либо старый кэш, либо новый, а сбой до обмена
+/// оставляет старый. После обмена старый каталог лежит по пути `tmp` и
+/// удаляется. Первая публикация — обычный `rename`.
 pub fn publish_atomic(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     let parent = dest.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "cache path has no parent")
     })?;
     fs::create_dir_all(parent)?;
-    let trash = dest.with_extension(format!("old-{}", std::process::id()));
-    let had_dest = fs::symlink_metadata(dest).is_ok();
-    if had_dest {
-        if fs::symlink_metadata(&trash).is_ok() {
-            fs::remove_dir_all(&trash)?;
-        }
-        fs::rename(dest, &trash)?;
+    if fs::symlink_metadata(dest).is_ok() {
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            tmp,
+            rustix::fs::CWD,
+            dest,
+            rustix::fs::RenameFlags::EXCHANGE,
+        )?;
+        let _ = fs::remove_dir_all(tmp);
+    } else {
+        fs::rename(tmp, dest)?;
     }
-    match fs::rename(tmp, dest) {
-        Ok(()) => {
-            if had_dest {
-                let _ = fs::remove_dir_all(&trash);
-            }
-            sync_dir(parent);
-            Ok(())
-        }
-        Err(e) => {
-            if had_dest {
-                let _ = fs::rename(&trash, dest);
-            }
-            Err(e)
+    sync_dir(parent);
+    Ok(())
+}
+
+/// Файлы пакета кэша, отпечатки которых пишутся в `cache.json`.
+fn manifest_files(graphs: &[&'static str]) -> Vec<String> {
+    let mut files: Vec<String> = graphs.iter().map(|graph| format!("{graph}.onnx")).collect();
+    files.push(INITIALIZERS_FILE.to_string());
+    files.push(EXTRA_FILE.to_string());
+    files
+}
+
+fn file_digest(path: &Path) -> Result<String, CacheError> {
+    crate::config::file_sha256(path)
+        .map_err(|e| CacheError::Layout(format!("{}: {e}", path.display())))
+}
+
+/// Записать `cache.json` перед публикацией каталога.
+fn write_cache_manifest(
+    dir: &Path,
+    key: &CacheKey,
+    graphs: &[&'static str],
+) -> Result<(), CacheError> {
+    let mut files = BTreeMap::new();
+    for name in manifest_files(graphs) {
+        let digest = file_digest(&dir.join(&name))?;
+        files.insert(name, digest);
+    }
+    let manifest = CacheManifest {
+        format: CACHE_FORMAT,
+        key: key.dir_name(),
+        files,
+    };
+    write_file(
+        &dir.join(CACHE_MANIFEST_FILE),
+        &serde_json::to_vec_pretty(&manifest).expect("cache manifest is serializable"),
+    )?;
+    Ok(())
+}
+
+/// Сверить отпечатки файлов пакета с `cache.json` до загрузки весов.
+fn verify_cache_manifest(
+    dir: &Path,
+    key: &CacheKey,
+    graphs: &[&'static str],
+) -> Result<(), CacheError> {
+    let path = dir.join(CACHE_MANIFEST_FILE);
+    let bytes =
+        fs::read(&path).map_err(|e| CacheError::Layout(format!("{CACHE_MANIFEST_FILE}: {e}")))?;
+    let manifest: CacheManifest = serde_json::from_slice(&bytes)
+        .map_err(|e| CacheError::Layout(format!("{CACHE_MANIFEST_FILE}: {e}")))?;
+    if manifest.format != CACHE_FORMAT {
+        return Err(CacheError::Layout(format!(
+            "{CACHE_MANIFEST_FILE} format {}",
+            manifest.format
+        )));
+    }
+    if manifest.key != key.dir_name() {
+        return Err(CacheError::Layout(format!(
+            "{CACHE_MANIFEST_FILE} belongs to another key"
+        )));
+    }
+    for name in manifest_files(graphs) {
+        let expected = manifest.files.get(&name).ok_or_else(|| {
+            CacheError::Layout(format!("{CACHE_MANIFEST_FILE} has no digest for {name}"))
+        })?;
+        let actual = file_digest(&dir.join(&name))?;
+        if actual != *expected {
+            return Err(CacheError::Layout(format!("{name}: sha256 mismatch")));
         }
     }
+    Ok(())
 }
 
 fn sync_dir(dir: &Path) {
@@ -258,6 +346,7 @@ pub fn build_map(
     model_dir: &Path,
     staging: &Path,
     graphs: &[&'static str],
+    key: &CacheKey,
 ) -> Result<CachedInitializers, CacheError> {
     let source = SourceIndex::load(manifest, model_dir)?;
     let mut extra = ExtraPool::create(&staging.join(EXTRA_FILE))?;
@@ -308,6 +397,7 @@ pub fn build_map(
         let name = name.to_string_lossy();
         let keep = graphs.iter().any(|g| name == format!("{g}.onnx"))
             || name == INITIALIZERS_FILE
+            || name == CACHE_MANIFEST_FILE
             || name == EXTRA_FILE;
         if !keep && entry.file_type()?.is_file() {
             fs::remove_file(entry.path())?;
@@ -321,6 +411,7 @@ pub fn build_map(
         &staging.join(INITIALIZERS_FILE),
         &serde_json::to_vec_pretty(&map).expect("map is serializable"),
     )?;
+    write_cache_manifest(staging, key, graphs)?;
     Ok(map)
 }
 
@@ -1089,5 +1180,115 @@ mod tests {
         .unwrap();
         let err = open(root.path(), &key(), &manifest::REQUIRED_GRAPHS).unwrap_err();
         assert!(err.to_string().contains("elsewhere.bin"), "{err}");
+    }
+
+    /// Собранный кэш с корректным `cache.json`.
+    fn valid_cache(root: &Path) -> PathBuf {
+        let dir = root.join("graphs").join(key().dir_name());
+        std::fs::create_dir_all(&dir).unwrap();
+        for graph in manifest::REQUIRED_GRAPHS {
+            std::fs::write(dir.join(format!("{graph}.onnx")), format!("graph {graph}")).unwrap();
+        }
+        std::fs::write(dir.join(EXTRA_FILE), b"extra data 0123456789").unwrap();
+        std::fs::write(dir.join(WEIGHTS_LINK), vec![0u8; 64]).unwrap();
+        let refs = vec![InitializerRef {
+            name: "w".into(),
+            file: EXTRA_FILE.into(),
+            offset: 0,
+            length: 10,
+            dtype: "float16".into(),
+            shape: vec![5],
+        }];
+        let map = CachedInitializers {
+            format: CACHE_FORMAT,
+            graphs: manifest::REQUIRED_GRAPHS
+                .iter()
+                .map(|graph| (graph.to_string(), refs.clone()))
+                .collect(),
+        };
+        std::fs::write(
+            dir.join(INITIALIZERS_FILE),
+            serde_json::to_vec_pretty(&map).unwrap(),
+        )
+        .unwrap();
+        write_cache_manifest(&dir, &key(), &manifest::REQUIRED_GRAPHS).unwrap();
+        dir
+    }
+
+    #[test]
+    fn cache_open_accepts_a_consistent_package() {
+        let root = tempfile::tempdir().unwrap();
+        valid_cache(root.path());
+        let entry = open(root.path(), &key(), &manifest::REQUIRED_GRAPHS)
+            .unwrap()
+            .expect("the package opens");
+        assert!(entry.graph("whole").is_some());
+    }
+
+    /// Смещение инициализатора переписано на другой тензор того же размера:
+    /// границы целы, граф на месте, но веса уже другие.
+    #[test]
+    fn cache_open_rejects_a_tampered_initializer_map() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = valid_cache(root.path());
+        let mut map: CachedInitializers =
+            serde_json::from_slice(&std::fs::read(dir.join(INITIALIZERS_FILE)).unwrap()).unwrap();
+        for refs in map.graphs.values_mut() {
+            refs[0].offset = 10;
+        }
+        std::fs::write(
+            dir.join(INITIALIZERS_FILE),
+            serde_json::to_vec_pretty(&map).unwrap(),
+        )
+        .unwrap();
+        let err = open(root.path(), &key(), &manifest::REQUIRED_GRAPHS).unwrap_err();
+        assert!(err.to_string().contains("sha256"), "{err}");
+    }
+
+    #[test]
+    fn cache_open_rejects_a_tampered_graph() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = valid_cache(root.path());
+        let path = dir.join("whole.onnx");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.push(0);
+        std::fs::write(&path, bytes).unwrap();
+        let err = open(root.path(), &key(), &manifest::REQUIRED_GRAPHS).unwrap_err();
+        assert!(err.to_string().contains("whole.onnx: sha256"), "{err}");
+    }
+
+    #[test]
+    fn cache_open_rejects_a_tampered_extra_bin() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = valid_cache(root.path());
+        let path = dir.join(EXTRA_FILE);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 0xff;
+        std::fs::write(&path, bytes).unwrap();
+        let err = open(root.path(), &key(), &manifest::REQUIRED_GRAPHS).unwrap_err();
+        assert!(err.to_string().contains("extra.bin: sha256"), "{err}");
+    }
+
+    /// Без `cache.json` отпечатков нет, и пакету нельзя верить.
+    #[test]
+    fn cache_open_rejects_a_package_without_digests() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = valid_cache(root.path());
+        std::fs::remove_file(dir.join(CACHE_MANIFEST_FILE)).unwrap();
+        let err = open(root.path(), &key(), &manifest::REQUIRED_GRAPHS).unwrap_err();
+        assert!(err.to_string().contains(CACHE_MANIFEST_FILE), "{err}");
+    }
+
+    /// Сбой обмена оставляет прежний кэш на месте: окна без каталога нет.
+    #[test]
+    fn failed_exchange_keeps_the_old_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("graphs").join("entry");
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("old"), b"old").unwrap();
+        let missing = root.path().join("missing");
+        let err = publish_atomic(&missing, &dest).unwrap_err();
+        assert!(err.raw_os_error().is_some(), "{err}");
+        assert!(dest.join("old").is_file(), "the old cache was disturbed");
     }
 }
