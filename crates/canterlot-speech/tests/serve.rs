@@ -587,14 +587,16 @@ async fn failed_warm_load_is_reported_and_retried() {
 
 #[tokio::test]
 async fn stale_expiry_does_not_unload_new_recording() {
-    let svc = Service::launch("", "idle_unload = \"300ms\"", "");
+    let svc = Service::launch("", "idle_unload = \"3s\"", "");
     let _ = svc.warm().await;
     svc.wait_log("kind=\"engine_loaded\"", 1).await;
 
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    // Запись начинается задолго до срока и идёт, когда старый срок уже прошёл:
+    // под нагрузкой запас в секунды, а не в сотню миллисекунд.
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let mut s = svc.start().await;
     assert_eq!(read_one(&mut s).await["state"], "listening");
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
     let h = svc.health().await;
     assert_eq!(h["engine"], "warm", "старый срок не выгрузил новую запись");
     assert_eq!(h["busy"], true);
@@ -605,14 +607,16 @@ async fn stale_expiry_does_not_unload_new_recording() {
 
 #[tokio::test]
 async fn warm_on_warm_engine_rearms_timer() {
-    let svc = Service::launch("", "idle_unload = \"300ms\"", "");
+    let svc = Service::launch("", "idle_unload = \"3s\"", "");
     let _ = svc.warm().await;
     svc.wait_log("kind=\"engine_loaded\"", 1).await;
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Повторный warm приходит задолго до срока; проверка — уже после старого срока
+    // и заметно раньше нового, поэтому запас в секунды.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let reply = svc.warm().await;
     assert_eq!(reply["engine"], "warm");
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(
         svc.health().await["engine"],
         "warm",
