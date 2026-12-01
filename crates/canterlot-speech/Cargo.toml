@@ -9,10 +9,6 @@ license.workspace = true
 [lints]
 workspace = true
 
-[features]
-# Сборка выпуска: CUDA 12.x, sm_70 (см. scripts/release-build/in-container.sh).
-cuda = ["transcribe-cpp/cuda"]
-
 [dependencies]
 clap = { version = "4.6.7", features = ["derive"] }
 half = "2.7.1"
