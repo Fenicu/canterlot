@@ -1392,7 +1392,7 @@ sha256sum silero-vad-v6.2.gguf
 chown canterlot-speech:canterlot silero-vad-v6.2.gguf && chmod 0640 silero-vad-v6.2.gguf
 ```
 
-`/etc/canterlot/speech.toml.gigaam` (`root:canterlot`, `0640`) — пример из [configuration.md](../configuration.md#служба-распознавания-речи-speechtoml); значения ниже подставляются из проверок выше. Живой `/etc/canterlot/speech.toml` здесь не трогается: замену ставит §12.5, а рядом с ним до перехода лежит прежний файл Parakeet.
+`/etc/canterlot/speech.toml.gigaam` (`root:canterlot`, `0640`) — пример из [configuration.md](../configuration.md#служба-распознавания-речи-speechtoml); значения ниже подставляются из проверок выше. Живой `/etc/canterlot/speech.toml` здесь не трогается: замену ставит §12.5, а прежний файл Parakeet до перехода лежит в `/etc/canterlot/rollback/`.
 
 ```bash
 ( umask 027
@@ -1442,10 +1442,11 @@ systemd-analyze verify /etc/canterlot/staged/canterlot-speech.service
 **Переход с Parakeet.**
 
 1. **Подготовить хост.** §12.3 (библиотеки), §12.4 (пользователь, пакет модели, `speech.toml.gigaam`, staged-юнит). Пакет Parakeet остаётся на месте: он входит в набор отката.
-2. **Сохранить живое до любой записи.** Копии кладутся рядом с оригиналами:
+2. **Сохранить живое до любой записи.** Копии кладутся в отдельный каталог, который systemd не сканирует:
    ```bash
-   install -m 0640 -o root -g canterlot /etc/canterlot/speech.toml /etc/canterlot/speech.toml.parakeet
-   install -m 0644 /etc/systemd/system/canterlot-speech.service /etc/systemd/system/canterlot-speech.service.parakeet
+   install -d -m 0750 /etc/canterlot/rollback
+   install -m 0640 -o root -g canterlot /etc/canterlot/speech.toml /etc/canterlot/rollback/speech.toml.parakeet
+   install -m 0644 /etc/systemd/system/canterlot-speech.service /etc/canterlot/rollback/canterlot-speech.service.parakeet
    ```
 3. **Поставить замену и проверить её.** Только теперь живые файлы перезаписываются подготовленными:
    ```bash
@@ -1495,14 +1496,14 @@ systemd-analyze verify /etc/canterlot/staged/canterlot-speech.service
    - Холодная загрузка: пять раз с пустым кэшем (`systemctl stop canterlot-speech; rm -rf /var/cache/canterlot-speech/*; systemctl start canterlot-speech`) и пять раз с готовым. Каждая загрузка — строка `engine_loaded` с `cache=build|hit` и `load_ms`; цель после установки — около 50 с с пустым кэшем и около 10,4 с с готовым, что и принято владельцем.
 6. **Набор отката** хранится, пока владелец не подтвердит новую диктовку:
    - каталог предыдущего релиза с бинарём Parakeet (`/opt/canterlot/releases/<sha>/bin/canterlot-speech`);
-   - `/etc/canterlot/speech.toml.parakeet`;
-   - `/etc/systemd/system/canterlot-speech.service.parakeet`;
+   - `/etc/canterlot/rollback/speech.toml.parakeet`;
+   - `/etc/canterlot/rollback/canterlot-speech.service.parakeet`;
    - файлы модели Parakeet в `/var/lib/canterlot-speech/models` (`parakeet-tdt-0.6b-v3-Q8_0.gguf` и `silero-vad-v6.2.gguf` — общий VAD не удалять).
 
    Откат выполняется в этом порядке; `<sha>` — sha предыдущего релиза из набора:
    ```bash
-   install -m 0640 -o root -g canterlot /etc/canterlot/speech.toml.parakeet /etc/canterlot/speech.toml
-   install -m 0644 /etc/systemd/system/canterlot-speech.service.parakeet /etc/systemd/system/canterlot-speech.service
+   install -m 0640 -o root -g canterlot /etc/canterlot/rollback/speech.toml.parakeet /etc/canterlot/speech.toml
+   install -m 0644 /etc/canterlot/rollback/canterlot-speech.service.parakeet /etc/systemd/system/canterlot-speech.service
    sed -i 's#^ExecStart=.*#ExecStart=/opt/canterlot/releases/<sha>/bin/canterlot-speech serve --config /etc/canterlot/speech.toml#' \
        /etc/systemd/system/canterlot-speech.service
    systemctl daemon-reload && systemctl restart canterlot-speech
