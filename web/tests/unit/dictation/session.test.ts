@@ -259,6 +259,21 @@ describe("DictationSession finish", () => {
     expect(harness.session.view.phase).toBe("review");
   });
 
+  it("covers_the_hub_start_deadline_when_finishing_before_listening", async () => {
+    const harness = setup();
+    await harness.session.start();
+    harness.socket.handlers.open();
+    // Режим ещё неизвестен: движок собирает кэш на первой загрузке.
+    harness.session.finish();
+    await harness.clock.advanceAsync(0);
+    await harness.clock.advanceAsync(30_000);
+    expect(harness.session.view).toMatchObject({ phase: "finishing", timedOut: false });
+    await harness.clock.advanceAsync(129_999);
+    expect(harness.session.view.phase).toBe("finishing");
+    await harness.clock.advanceAsync(1);
+    expect(harness.session.view).toMatchObject({ phase: "failed", timedOut: true });
+  });
+
   it("offers_no_partial_insert_when_nothing_was_recognised", async () => {
     const harness = await listening();
     harness.session.finish();

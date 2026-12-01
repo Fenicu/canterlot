@@ -89,6 +89,13 @@ const SLOW_LINK_CHECK_MS = 500;
 const SLOW_LINK_CHECKS = 2;
 const GPU_DEADLINE_MS = 5_000;
 const CPU_DEADLINE_MS = 30_000;
+/**
+ * Срок хаба от `start` до `listening` (`Timers::start_deadline` в
+ * `crates/canterlot-hub/src/dictation/mod.rs`). Пока режим неизвестен, движок
+ * может ещё собирать кэш графов, поэтому «Готово» ждёт остаток этого срока
+ * плюс обычный срок окончательного распознавания.
+ */
+const HUB_START_DEADLINE_MS = 130_000;
 /** До открытия сокета копим не больше 4 с звука: хаб уже через 5 с зовёт опережение bad_audio. */
 const MAX_QUEUED_FRAMES = 40;
 
@@ -167,7 +174,13 @@ export class DictationSession {
     if (this.#settled || this.#finishing) return;
     this.#finishing = true;
     this.#refreshPhase();
-    const delay = this.#view.mode === "gpu" ? GPU_DEADLINE_MS : CPU_DEADLINE_MS;
+    const elapsed = this.#deps.now() - this.#view.startedAt;
+    const delay =
+      this.#view.mode === "gpu"
+        ? GPU_DEADLINE_MS
+        : this.#view.mode === "cpu"
+          ? CPU_DEADLINE_MS
+          : Math.max(0, HUB_START_DEADLINE_MS - elapsed) + CPU_DEADLINE_MS;
     void this.#stopCapture().then(() => {
       if (this.#settled) return;
       if (!this.#open) {
