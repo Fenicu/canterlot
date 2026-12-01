@@ -81,7 +81,7 @@
 Проверки идут через `cargo-nextest` (`scripts/install-tools.sh` ставит готовый бинарник; `check.sh` делает это сам). Три уровня:
 
 - `scripts/check.sh --fast` — для небольшой правки и для помощников по ходу задачи: fmt, clippy со всеми фичами, тесты изменённых крейтов и тех, кто от них зависит (для изменённого файла `tests/it/x.rs` только модуль `x` в бинарнике-группе `it_<group>`, корень группы и `support/` — все группы), первая же ошибка останавливает прогон; в вебе svelte-check, eslint, токены и vitest по изменённым файлам. Сгенерированные типы API сверяются только когда менялся контракт или сами типы.
-- `scripts/check.sh` — полная, перед слиянием в main: сравнивает с main и пропускает Rust, если менялись только web или документы, и web, если менялся только Rust; файлы `docs/api/*` (сгенерированные контракты), `scripts/*` и `.config/*` включают обе половины. `--all` отключает выбор по путям, `--base REF` меняет основу сравнения. Один clippy `--all-targets --all-features` идёт в отдельном каталоге `${CARGO_TARGET_DIR:-target}/lint` одновременно с тестами (внешний `CARGO_TARGET_DIR` не оставляет `target` в рабочей копии); сборка без фич только проверяется `cargo check`, и из её тестов запускается единственный собственный: синтетический адаптер отключён. `canterlot-speech` исключён из прогонов `--all-features` (его фича `cuda` требует CUDA): его clippy и тесты идут отдельно, `-p canterlot-speech` без фич (transcribe.cpp на CPU, нужны `cmake` и C++), в `--fast` — только когда менялся крейт, `Cargo.lock` или `scripts/check.sh`. Тест с настоящими моделями помечен `#[ignore]`: `CANTERLOT_SPEECH_TEST_MODEL=<Parakeet GGUF> CANTERLOT_SPEECH_TEST_VAD=<Silero GGUF> [CANTERLOT_SPEECH_TEST_WAV=<запись>] cargo test -p canterlot-speech --release --test real_model -- --ignored --nocapture`.
+- `scripts/check.sh` — полная, перед слиянием в main: сравнивает с main и пропускает Rust, если менялись только web или документы, и web, если менялся только Rust; файлы `docs/api/*` (сгенерированные контракты), `scripts/*` и `.config/*` включают обе половины. `--all` отключает выбор по путям, `--base REF` меняет основу сравнения. Один clippy `--all-targets --all-features` идёт в отдельном каталоге `${CARGO_TARGET_DIR:-target}/lint` одновременно с тестами (внешний `CARGO_TARGET_DIR` не оставляет `target` в рабочей копии); сборка без фич только проверяется `cargo check`, и из её тестов запускается единственный собственный: синтетический адаптер отключён. `canterlot-speech` идёт отдельно от прогонов `--all-features`: он собирает transcribe.cpp (нужны `cmake` и C++), а ONNX Runtime грузит в рантайме; его clippy и тесты запускаются `-p canterlot-speech`, в `--fast` — только когда менялся крейт, `Cargo.lock` или `scripts/check.sh`. Тест с настоящим пакетом GigaAM без переменных пропускается: `CANTERLOT_SPEECH_MODEL_DIR=<каталог gigaam-ml2-s320> CANTERLOT_SPEECH_ORT=<libonnxruntime.so.1.23.2> CANTERLOT_SPEECH_REFERENCE=<reference.json> [CANTERLOT_SPEECH_CLIPS_DIR=<клипы>] [CANTERLOT_SPEECH_DEVICE=cpu] cargo test -p canterlot-speech --release --test real_model -- --nocapture`.
 - `scripts/check-web.sh` — сверка сгенерированных типов API, svelte-check, eslint, token lint, vitest и проверки собранных артефактов. Браузерные и сквозные тесты удалены 22.11.2026 по решению владельца; `--stack` принимается как no-op.
 
 ### Разовая проверка экрана в браузере
@@ -320,14 +320,14 @@ scripts/build-release.sh v1.24.0 --local    # та же сборка на мес
 
 - изменился `docker/release-build/Dockerfile` (база, Rust),
   `rust-toolchain.toml` или digest базы — у нового образа другой id, другой
-  `<ключ>`, и нативная часть собирается заново один раз (5–9 минут на 36
-  ядрах); каталог прежнего ключа удаляется после успешной сборки;
+  `<ключ>`, и нативная часть собирается заново один раз (около минуты на 24
+  ядрах сборки); каталог прежнего ключа удаляется после успешной сборки;
 - изменились флаги CMake (переменная `CANTERLOT_TRANSCRIBE_CMAKE_ARGS`) — другой
   `<ключ>` и тоже полная пересборка нативной части;
 - изменился только код Canterlot или `Cargo.lock` — `<ключ>` прежний, cargo
   пересобирает изменившееся, а объекты `transcribe.cpp`/ggml остаются;
 - `canterlot-speech` не менялся вовсе — шаг службы речи занимает секунды вместо
-  5–9 минут.
+  холодной нативной сборки.
 
 Готовый бинарник из кэша не копируется: каждый шаг — это `cargo build --release
 --locked`, и cargo сам решает, что пересобрать.

@@ -85,8 +85,8 @@ if ((!unknown)); then
         esac
     done <<<"$changed"
 fi
-# canterlot-speech собирает transcribe.cpp; его фича cuda требует CUDA, поэтому крейт
-# идёт отдельно от прогонов --all-features и без cuda. В --fast — только если он менялся.
+# canterlot-speech собирает transcribe.cpp и грузит ONNX Runtime в рантайме, поэтому
+# идёт отдельно от прогонов --all-features. В --fast — только если он менялся.
 want_speech=$want_rust
 if ((!unknown)) && [[ "$mode" == fast ]]; then
     want_speech=0
