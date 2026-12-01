@@ -1493,7 +1493,7 @@ systemd-analyze verify /etc/canterlot/staged/canterlot-speech.service
      done | tee /var/tmp/vram.log     # Ctrl-C после последней диктовки
      ```
      В контейнере LXC `nvidia-smi` показывает PID хоста, а не контейнера: процесс движка ищите по строке `canterlot-spee`/`engine`, а прирост считайте от базовой линии. Цель — не больше 3050 МиБ на процесс.
-   - Холодная загрузка: пять раз с пустым кэшем (`systemctl stop canterlot-speech; rm -rf /var/cache/canterlot-speech/*; systemctl start canterlot-speech`) и пять раз с готовым. Каждая загрузка — строка `engine_loaded` с `cache=build|hit` и `load_ms`; цель после установки — около 50 с с пустым кэшем и около 10,4 с с готовым, что и принято владельцем.
+   - Холодная загрузка: пять раз с пустым кэшем (`systemctl stop canterlot-speech; rm -rf /var/cache/canterlot-speech/*; systemctl start canterlot-speech`) и пять раз с готовым. Каждая загрузка — строка `engine_loaded` с `cache=built|hit` и `load_ms`; цель после установки — около 50 с с пустым кэшем и около 10,4 с с готовым, что и принято владельцем. Юнит пускает не больше пяти запусков за 5 минут (`StartLimitBurst=5`), и шестой `systemctl start` подряд кончается `start-limit-hit`: между сериями ждите 5 минут или выполняйте `systemctl reset-failed canterlot-speech` перед запуском.
 6. **Набор отката** хранится, пока владелец не подтвердит новую диктовку:
    - каталог предыдущего релиза с бинарём Parakeet (`/opt/canterlot/releases/<sha>/bin/canterlot-speech`);
    - `/etc/canterlot/rollback/speech.toml.parakeet`;
