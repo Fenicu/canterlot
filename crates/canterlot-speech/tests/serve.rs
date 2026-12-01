@@ -822,3 +822,46 @@ async fn cancel_closes_a_stream_whose_open_is_not_acknowledged() {
         "после отмены в движке не осталось открытых потоков:\n{logs}"
     );
 }
+
+#[tokio::test]
+async fn dead_warm_engine_is_replaced_on_next_start() {
+    let svc = Service::launch("decode=10", "", "");
+    let _ = svc.warm().await;
+    svc.wait_log("kind=\"engine_loaded\"", 1).await;
+    let pid = spawned_pids(&svc.logs())[0];
+    let killed = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success(), "не удалось убить движок {pid}");
+    // Дожидаемся зомби: kill только доставляет сигнал, процесс может умереть чуть позже.
+    // Ошибку чтения /proc не считаем смертью: она бывает и у живого процесса.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+            if stat.is_ok_and(|s| s.contains(") Z ")) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("движок не умер");
+    // До следующего запроса служба ещё считает движок тёплым.
+    assert_eq!(svc.health().await["engine"], "warm");
+
+    let mut s = svc.start().await;
+    assert_eq!(read_one(&mut s).await["state"], "loading");
+    assert_eq!(read_one(&mut s).await["state"], "listening");
+    send_audio(&mut s, &[(true, 10)]).await;
+    send_json(&mut s, r#"{"type":"finish"}"#).await;
+    let msgs = read_all(&mut s).await;
+    assert_eq!(msgs.last().unwrap()["type"], "final", "{msgs:?}");
+    svc.wait_log("kind=\"engine_spawned\"", 2).await;
+    assert_eq!(spawned_pids(&svc.logs()).len(), 2);
+    let logs = svc.logs();
+    assert!(
+        logs.contains("kind=\"engine_exited\"") && logs.contains("reason=\"dead\""),
+        "мёртвый тёплый движок замечен:\n{logs}"
+    );
+}

@@ -672,8 +672,15 @@ impl ChildEngine {
         }
     }
 
-    pub fn try_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+    pub fn try_exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
+    /// Дочерний процесс уже зомби, даже если `try_wait` в редкой гонке ещё
+    /// вернул `None`: `/proc` видит состояние `Z` раньше.
+    pub fn zombie(&self) -> bool {
+        std::fs::read_to_string(format!("/proc/{}/stat", self.pid))
+            .is_ok_and(|stat| stat.contains(") Z "))
     }
 }
 

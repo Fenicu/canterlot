@@ -163,12 +163,41 @@ impl Server {
         let Ok(mut slot) = self.slot.try_lock() else {
             return;
         };
+        self.reap_dead_ready(&mut slot);
         if matches!(slot.state, EngineState::Ready { .. }) {
             drop(slot);
             self.arm_unload();
         } else if matches!(slot.state, EngineState::Cold) {
             self.reserve_load(&mut slot);
         }
+    }
+
+    /// Готовый движок мог умереть без запроса (OOM, падение). Замечаем это до
+    /// диктовки: мёртвого ребёнка убираем, следующая загрузка создаст нового.
+    fn reap_dead_ready(&self, slot: &mut Slot) {
+        let (dead, status) = match &mut slot.state {
+            EngineState::Ready { engine, .. } => {
+                let status = engine.try_exit_status();
+                (status.is_some() || engine.zombie(), status)
+            }
+            _ => (false, None),
+        };
+        if !dead {
+            return;
+        }
+        match status {
+            Some(status) => log_unload("dead", exit_how(status)),
+            None => tracing::warn!(
+                kind = "engine_exited",
+                reason = "dead",
+                "engine process exited"
+            ),
+        }
+        slot.state = EngineState::Cold;
+        self.set_status(|s| {
+            s.warm = false;
+            s.mode = None;
+        });
     }
 
     /// Зарезервировать единственную загрузку под уже взятым замком слота.
@@ -537,6 +566,7 @@ impl Server {
                     }
                 },
             };
+            self.reap_dead_ready(&mut slot);
             let wait = match &slot.state {
                 EngineState::Ready { .. } => return Ok(slot),
                 EngineState::Loading { wait } => wait.clone(),
@@ -710,6 +740,16 @@ fn ensure_owner_search(dir: &Path) -> io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
     }
     Ok(())
+}
+
+/// Как завершился дочерний процесс: сигнал или обычный код выхода.
+fn exit_how(status: std::process::ExitStatus) -> (&'static str, Option<i32>) {
+    use std::os::unix::process::ExitStatusExt;
+    if status.signal().is_some() {
+        ("killed", None)
+    } else {
+        ("exited", status.code())
+    }
 }
 
 /// Чистый выход движка — INFO; код не ноль, сигнал или SIGKILL — WARN.
