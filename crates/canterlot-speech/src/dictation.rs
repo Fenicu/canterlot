@@ -22,6 +22,8 @@ pub enum ClientMsg {
 pub enum FinalReason {
     Finish,
     TooLong,
+    /// Движок умер посреди диктовки: отдаём то, что уже подтверждено.
+    Error,
 }
 
 impl FinalReason {
@@ -29,6 +31,7 @@ impl FinalReason {
         match self {
             FinalReason::Finish => "finish",
             FinalReason::TooLong => "too_long",
+            FinalReason::Error => "error",
         }
     }
 }
@@ -91,6 +94,8 @@ struct State {
     reason: FinalReason,
     last_audio: Instant,
     listening_at: Option<Instant>,
+    /// Последний подтверждённый текст: с ним диктовка заканчивается, если движок умер.
+    committed: String,
 }
 
 #[derive(PartialEq, Eq)]
@@ -120,6 +125,7 @@ impl<S: Sink> Dictation<'_, S> {
             reason: FinalReason::Finish,
             last_audio: Instant::now(),
             listening_at: None,
+            committed: String::new(),
         };
         if let Some(l) = self.loaded.clone() {
             self.on_loaded(&mut st, l);
@@ -257,7 +263,7 @@ impl<S: Sink> Dictation<'_, S> {
 
     fn on_event(&mut self, st: &mut State, ev: Option<Event>) -> Step {
         let Some(ev) = ev else {
-            return Step::Done("engine_failed", EngineFate::Kill("engine_exited"));
+            return self.engine_exited(st);
         };
         match ev {
             Event::Loaded(l) => {
@@ -268,7 +274,10 @@ impl<S: Sink> Dictation<'_, S> {
                 tracing::warn!(kind = "engine_load_failed", code = %code, "engine failed to load");
                 Step::Done("engine_unavailable", EngineFate::Kill("load_failed"))
             }
-            Event::Exited => Step::Done("engine_failed", EngineFate::Kill("engine_exited")),
+            Event::Exited => self.engine_exited(st),
+            // Потоковые события подключает живой алгоритм: до него их некому
+            // заказать, но протокол уже существует.
+            Event::StreamOpened { .. } | Event::Streamed { .. } => Step::Continue,
             Event::Vad(Err(_)) => Step::Done("engine_failed", EngineFate::Kill("vad_failed")),
             Event::Vad(Ok(probs)) => {
                 st.vad_inflight = false;
@@ -299,6 +308,15 @@ impl<S: Sink> Dictation<'_, S> {
         }
     }
 
+    /// Движок закрыл канал: клиент получает итог, а не висящее соединение.
+    fn engine_exited(&mut self, st: &mut State) -> Step {
+        if st.live.is_some() {
+            self.sink
+                .final_text(st.committed.clone(), FinalReason::Error);
+        }
+        Step::Done("engine_failed", EngineFate::Kill("engine_exited"))
+    }
+
     fn handle_outs(&mut self, st: &mut State, outs: Vec<Out>) -> Step {
         for out in outs {
             match out {
@@ -309,8 +327,12 @@ impl<S: Sink> Dictation<'_, S> {
                         pcm: job.pcm,
                     });
                 }
-                Out::Text(u) => self.sink.text(u),
+                Out::Text(u) => {
+                    st.committed = u.committed.clone();
+                    self.sink.text(u);
+                }
                 Out::Final(text) => {
+                    st.committed = text.clone();
                     self.sink.final_text(text, st.reason);
                     return Step::Done(st.reason.as_str(), EngineFate::Keep);
                 }

@@ -24,6 +24,10 @@ pub struct Token {
 /// запоминает выход для соединения.
 pub trait Predictor {
     fn step(&mut self, label: Option<u32>) -> Result<(), String>;
+
+    /// Жадный разбор выдал метку. Потоковому предиктору это нужно, чтобы на
+    /// границе шага не переиспользовать предсказание, посчитанное до метки.
+    fn emitted(&mut self, _label: u32) {}
 }
 
 /// Соединение RNN-T: логиты `[кадр][словарь]` для текущего выхода предиктора.
@@ -100,6 +104,7 @@ pub fn greedy_with_window(
             id: label,
             frame: frame_offset + position as u32,
         });
+        pred.emitted(label);
         prev = Some(label);
         have_pred = false;
         if repeats >= max_symbols {
@@ -141,12 +146,17 @@ mod tests {
     #[derive(Default)]
     struct FakePredictor {
         labels: Vec<Option<u32>>,
+        emitted: Vec<u32>,
     }
 
     impl Predictor for FakePredictor {
         fn step(&mut self, label: Option<u32>) -> Result<(), String> {
             self.labels.push(label);
             Ok(())
+        }
+
+        fn emitted(&mut self, label: u32) {
+            self.emitted.push(label);
         }
     }
 
@@ -256,6 +266,19 @@ mod tests {
         // Первый шаг — с начала (без метки), второй — с уже выданной меткой.
         assert_eq!(pred.labels.first(), Some(&None));
         assert_eq!(pred.labels.get(1), Some(&Some(5)));
+    }
+
+    #[test]
+    fn greedy_tells_the_predictor_about_every_token() {
+        let enc = frames(3);
+        let mut pred = FakePredictor::default();
+        let mut joint = FakeJoint::new(false, |index| if index == 1 { 6 } else { BLANK });
+        let tokens = greedy(&enc, 0, BLANK, 3, &mut pred, &mut joint).unwrap();
+        let ids: Vec<u32> = tokens.iter().map(|token| token.id).collect();
+        assert_eq!(
+            pred.emitted, ids,
+            "каждый выданный токен доходит до предиктора"
+        );
     }
 
     #[test]

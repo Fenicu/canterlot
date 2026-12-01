@@ -2,6 +2,7 @@
 //! распознавание) за диспетчером; надзиратель говорит с ним через дочерний процесс
 //! (`canterlot-speech engine`) теми же запросами и событиями, закодированными кадрами.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -64,6 +65,9 @@ pub enum Request {
     VadFlush,
     Decode { id: u64, pcm: Vec<i16> },
     Cancel { id: u64 },
+    StreamOpen { generation: u64 },
+    StreamFeed { id: u64, pcm: Vec<i16> },
+    StreamClose { id: u64 },
 }
 
 impl std::fmt::Debug for Request {
@@ -75,6 +79,11 @@ impl std::fmt::Debug for Request {
             Request::VadFlush => write!(f, "VadFlush"),
             Request::Decode { id, pcm } => write!(f, "Decode({id}, {} samples)", pcm.len()),
             Request::Cancel { id } => write!(f, "Cancel({id})"),
+            Request::StreamOpen { generation } => write!(f, "StreamOpen({generation})"),
+            Request::StreamFeed { id, pcm } => {
+                write!(f, "StreamFeed({id}, {} samples)", pcm.len())
+            }
+            Request::StreamClose { id } => write!(f, "StreamClose({id})"),
         }
     }
 }
@@ -87,6 +96,15 @@ pub enum Event {
     Decoded {
         id: u64,
         result: Result<Decoded, String>,
+    },
+    StreamOpened {
+        generation: u64,
+        id: u64,
+    },
+    Streamed {
+        generation: u64,
+        id: u64,
+        result: Result<Vec<Word>, String>,
     },
     Exited,
 }
@@ -105,7 +123,26 @@ pub trait Asr: Send {
     fn decode(&mut self, pcm: &[i16]) -> Result<Decoded, &'static str>;
 }
 
-pub type LoadResult = Result<(Loaded, Box<dyn Vad>, Box<dyn Asr>), String>;
+/// Потоковое распознавание: состояние у каждого потока своё.
+///
+/// `feed` отдаёт **все** слова потока с начала: поток только дописывается, а
+/// сегмент живёт не дольше 20 с, поэтому список остаётся коротким. Время слов —
+/// миллисекунды от начала потока; последнее слово может ещё дорасти кусками.
+pub trait Streamer: Send {
+    fn open(&mut self, generation: u64) -> u64;
+    fn feed(&mut self, id: u64, pcm: &[i16]) -> Result<Vec<Word>, &'static str>;
+    fn close(&mut self, id: u64);
+}
+
+pub type LoadResult = Result<
+    (
+        Loaded,
+        Box<dyn Vad>,
+        Box<dyn Asr>,
+        Option<Box<dyn Streamer>>,
+    ),
+    String,
+>;
 
 pub trait Loader: Send + 'static {
     fn load(self: Box<Self>) -> LoadResult;
@@ -126,7 +163,7 @@ pub fn spawn_inprocess(loader: Box<dyn Loader>) -> EngineLink {
         .spawn(move || {
             let mut loader = Some(loader);
             let mut vad_tx: Option<std::sync::mpsc::Sender<Request>> = None;
-            let mut asr_tx: Option<std::sync::mpsc::Sender<(u64, Vec<i16>)>> = None;
+            let mut asr_tx: Option<std::sync::mpsc::Sender<AsrJob>> = None;
             let mut cancel: Option<Arc<dyn Fn() + Send + Sync>> = None;
             let current = Arc::new(AtomicU64::new(0));
             while let Some(req) = req_rx.blocking_recv() {
@@ -134,10 +171,11 @@ pub fn spawn_inprocess(loader: Box<dyn Loader>) -> EngineLink {
                     Request::Load => {
                         let Some(l) = loader.take() else { continue };
                         match l.load() {
-                            Ok((loaded, vad, asr)) => {
+                            Ok((loaded, vad, asr, stream)) => {
                                 cancel = Some(asr.canceller());
                                 vad_tx = Some(spawn_vad(vad, ev_tx.clone()));
-                                asr_tx = Some(spawn_asr(asr, ev_tx.clone(), current.clone()));
+                                asr_tx =
+                                    Some(spawn_asr(asr, stream, ev_tx.clone(), current.clone()));
                                 let _ = ev_tx.send(Event::Loaded(loaded));
                             }
                             Err(code) => {
@@ -152,7 +190,22 @@ pub fn spawn_inprocess(loader: Box<dyn Loader>) -> EngineLink {
                     }
                     Request::Decode { id, pcm } => {
                         if let Some(tx) = &asr_tx {
-                            let _ = tx.send((id, pcm));
+                            let _ = tx.send(AsrJob::Decode { id, pcm });
+                        }
+                    }
+                    Request::StreamOpen { generation } => {
+                        if let Some(tx) = &asr_tx {
+                            let _ = tx.send(AsrJob::StreamOpen { generation });
+                        }
+                    }
+                    Request::StreamFeed { id, pcm } => {
+                        if let Some(tx) = &asr_tx {
+                            let _ = tx.send(AsrJob::StreamFeed { id, pcm });
+                        }
+                    }
+                    Request::StreamClose { id } => {
+                        if let Some(tx) = &asr_tx {
+                            let _ = tx.send(AsrJob::StreamClose { id });
                         }
                     }
                     Request::Cancel { id } => {
@@ -197,21 +250,69 @@ fn spawn_vad(
     tx
 }
 
+/// Задание рабочему потоку распознавания: полный проход и поток идут по
+/// очереди, чтобы окончательный текст не ждал за шагом потока.
+enum AsrJob {
+    Decode { id: u64, pcm: Vec<i16> },
+    StreamOpen { generation: u64 },
+    StreamFeed { id: u64, pcm: Vec<i16> },
+    StreamClose { id: u64 },
+}
+
 fn spawn_asr(
     mut asr: Box<dyn Asr>,
+    mut stream: Option<Box<dyn Streamer>>,
     ev: mpsc::UnboundedSender<Event>,
     current: Arc<AtomicU64>,
-) -> std::sync::mpsc::Sender<(u64, Vec<i16>)> {
-    let (tx, rx) = std::sync::mpsc::channel::<(u64, Vec<i16>)>();
+) -> std::sync::mpsc::Sender<AsrJob> {
+    let (tx, rx) = std::sync::mpsc::channel::<AsrJob>();
     std::thread::Builder::new()
         .name("engine-asr".into())
         .spawn(move || {
-            while let Ok((id, pcm)) = rx.recv() {
-                asr.reset_cancel();
-                current.store(id, Ordering::SeqCst);
-                let result = asr.decode(&pcm).map_err(str::to_owned);
-                current.store(0, Ordering::SeqCst);
-                let _ = ev.send(Event::Decoded { id, result });
+            // Поколение нужно событию потока: живой алгоритм отбрасывает
+            // результат сегмента, который уже закрыт.
+            let mut generations: HashMap<u64, u64> = HashMap::new();
+            while let Ok(job) = rx.recv() {
+                match job {
+                    AsrJob::Decode { id, pcm } => {
+                        asr.reset_cancel();
+                        current.store(id, Ordering::SeqCst);
+                        let result = asr.decode(&pcm).map_err(str::to_owned);
+                        current.store(0, Ordering::SeqCst);
+                        let _ = ev.send(Event::Decoded { id, result });
+                    }
+                    AsrJob::StreamOpen { generation } => match stream.as_mut() {
+                        Some(stream) => {
+                            let id = stream.open(generation);
+                            generations.insert(id, generation);
+                            let _ = ev.send(Event::StreamOpened { generation, id });
+                        }
+                        None => {
+                            tracing::warn!(
+                                kind = "stream_unsupported",
+                                "stream requested without a streaming engine"
+                            );
+                        }
+                    },
+                    AsrJob::StreamFeed { id, pcm } => {
+                        let generation = generations.get(&id).copied().unwrap_or(0);
+                        let result = match stream.as_mut() {
+                            Some(stream) => stream.feed(id, &pcm).map_err(str::to_owned),
+                            None => Err("stream_unsupported".to_owned()),
+                        };
+                        let _ = ev.send(Event::Streamed {
+                            generation,
+                            id,
+                            result,
+                        });
+                    }
+                    AsrJob::StreamClose { id } => {
+                        if let Some(stream) = stream.as_mut() {
+                            stream.close(id);
+                        }
+                        generations.remove(&id);
+                    }
+                }
             }
         })
         .expect("поток распознавания");
@@ -231,6 +332,16 @@ enum ToChild {
         id: u64,
     },
     Cancel {
+        id: u64,
+    },
+    StreamOpen {
+        generation: u64,
+    },
+    /// Следом идёт звуковой кадр с PCM шага.
+    StreamFeed {
+        id: u64,
+    },
+    StreamClose {
         id: u64,
     },
 }
@@ -255,6 +366,20 @@ enum FromChild {
         ms: u32,
     },
     DecodeFailed {
+        id: u64,
+        code: String,
+    },
+    StreamOpened {
+        generation: u64,
+        id: u64,
+    },
+    Streamed {
+        generation: u64,
+        id: u64,
+        words: Vec<(i64, i64, String)>,
+    },
+    StreamFailed {
+        generation: u64,
         id: u64,
         code: String,
     },
@@ -293,6 +418,30 @@ where
                     id,
                     result: Err(code),
                 } => FromChild::DecodeFailed { id, code },
+                Event::StreamOpened { generation, id } => {
+                    FromChild::StreamOpened { generation, id }
+                }
+                Event::Streamed {
+                    generation,
+                    id,
+                    result: Ok(words),
+                } => FromChild::Streamed {
+                    generation,
+                    id,
+                    words: words
+                        .into_iter()
+                        .map(|w| (w.t0_ms, w.t1_ms, w.text))
+                        .collect(),
+                },
+                Event::Streamed {
+                    generation,
+                    id,
+                    result: Err(code),
+                } => FromChild::StreamFailed {
+                    generation,
+                    id,
+                    code,
+                },
                 Event::Exited => break,
             };
             if frame::write_frame(&mut output, KIND_JSON, &json(&msg))
@@ -304,6 +453,7 @@ where
         }
     });
     let mut pending_decode: Option<u64> = None;
+    let mut pending_stream: Option<u64> = None;
     while let Ok(f) = frame::read_frame(&mut input, ReadLimits::ENGINE).await {
         let req = match f {
             Frame::Json(bytes) => match serde_json::from_slice::<ToChild>(&bytes) {
@@ -315,13 +465,20 @@ where
                     continue;
                 }
                 Ok(ToChild::Cancel { id }) => Request::Cancel { id },
+                Ok(ToChild::StreamOpen { generation }) => Request::StreamOpen { generation },
+                Ok(ToChild::StreamFeed { id }) => {
+                    pending_stream = Some(id);
+                    continue;
+                }
+                Ok(ToChild::StreamClose { id }) => Request::StreamClose { id },
                 Err(_) => break,
             },
             Frame::Audio(bytes) => {
                 let pcm = frame::pcm_from_bytes(&bytes);
-                match pending_decode.take() {
-                    Some(id) => Request::Decode { id, pcm },
-                    None => Request::VadFeed(pcm),
+                match (pending_decode.take(), pending_stream.take()) {
+                    (Some(id), _) => Request::Decode { id, pcm },
+                    (None, Some(id)) => Request::StreamFeed { id, pcm },
+                    (None, None) => Request::VadFeed(pcm),
                 }
             }
         };
@@ -397,6 +554,25 @@ impl ChildEngine {
                             Err(e) => Err(e),
                         }
                     }
+                    Request::StreamOpen { generation } => {
+                        write_ctl(&mut stdin, &ToChild::StreamOpen { generation }).await
+                    }
+                    Request::StreamFeed { id, pcm } => {
+                        match write_ctl(&mut stdin, &ToChild::StreamFeed { id }).await {
+                            Ok(()) => {
+                                frame::write_frame(
+                                    &mut stdin,
+                                    KIND_AUDIO,
+                                    &frame::pcm_to_bytes(&pcm),
+                                )
+                                .await
+                            }
+                            Err(e) => Err(e),
+                        }
+                    }
+                    Request::StreamClose { id } => {
+                        write_ctl(&mut stdin, &ToChild::StreamClose { id }).await
+                    }
                 };
                 if r.is_err() {
                     break;
@@ -431,6 +607,30 @@ impl ChildEngine {
                         }),
                     },
                     FromChild::DecodeFailed { id, code } => Event::Decoded {
+                        id,
+                        result: Err(code),
+                    },
+                    FromChild::StreamOpened { generation, id } => {
+                        Event::StreamOpened { generation, id }
+                    }
+                    FromChild::Streamed {
+                        generation,
+                        id,
+                        words,
+                    } => Event::Streamed {
+                        generation,
+                        id,
+                        result: Ok(words
+                            .into_iter()
+                            .map(|(t0_ms, t1_ms, text)| Word { t0_ms, t1_ms, text })
+                            .collect()),
+                    },
+                    FromChild::StreamFailed {
+                        generation,
+                        id,
+                        code,
+                    } => Event::Streamed {
+                        generation,
                         id,
                         result: Err(code),
                     },

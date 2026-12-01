@@ -73,7 +73,7 @@ impl std::fmt::Debug for Job {
     }
 }
 
-#[derive(Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Word {
     pub t0_ms: i64,
     pub t1_ms: i64,

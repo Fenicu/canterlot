@@ -12,6 +12,10 @@
 //! Мел, жадный разбор и детокенизация — в Rust; графы дают только энкодер и
 //! голову. Каждый `decode` — свой мел и свой предиктор: остатки окон и
 //! состояние RNN-T между сегментами не переносятся.
+//!
+//! Потоковый проход ([`GigaStream`]) делит с полным те же сессии и общие веса:
+//! оба работают на одном рабочем потоке движка, поэтому состояние
+//! синхронизируется мьютексом, а не копией графов.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -28,6 +32,7 @@ use crate::gigaam::manifest::{self, Manifest, ManifestError};
 use crate::gigaam::mel::{BINS, MelFrontend, N_MELS};
 use crate::gigaam::rnnt::{self, Joint, Predictor, Token};
 use crate::gigaam::sessions::{self, DeviceKind, GraphSet, LoadError, build_graphs, init_runtime};
+use crate::gigaam::stream::GigaStream;
 use crate::gigaam::vocab::Vocab;
 use crate::live::Decoded;
 use crate::native;
@@ -81,11 +86,16 @@ impl GigaLoader {
         let vad_frame = vad.frame_samples;
         let vad_ms = elapsed_ms(vad_started);
 
-        let (asr, mut loaded) = GigaAsr::open(&cfg, &self.verified)?;
+        let (asr, stream, mut loaded) = GigaAsr::open_with_stream(&cfg, &self.verified)?;
         loaded.parse_ms += vad_ms;
         loaded.load_ms = elapsed_ms(started);
         loaded.vad_frame = vad_frame;
-        Ok((loaded, Box::new(vad.session), Box::new(asr)))
+        Ok((
+            loaded,
+            Box::new(vad.session),
+            Box::new(asr),
+            stream.map(|s| Box::new(s) as Box<dyn crate::engine::Streamer>),
+        ))
     }
 }
 
@@ -94,8 +104,18 @@ impl GigaAsr {
     /// собрать сессии и прогреть выбранное устройство.
     ///
     /// VAD сюда не входит: он нужен службе, а эталонному тесту достаточно
-    /// распознавания.
+    /// распознавания. Потоковая способность создаётся тоже, но наружу не
+    /// отдаётся: эталонному полному проходу она не нужна.
     pub fn open(config: &Config, verified: &[String]) -> Result<(GigaAsr, Loaded), String> {
+        let (asr, _stream, loaded) = GigaAsr::open_with_stream(config, verified)?;
+        Ok((asr, loaded))
+    }
+
+    /// Полный проход и, на GPU, потоковый проход поверх тех же сессий.
+    pub fn open_with_stream(
+        config: &Config,
+        verified: &[String],
+    ) -> Result<(GigaAsr, Option<GigaStream>, Loaded), String> {
         let started = Instant::now();
         let asr = &config.asr;
         let dir = &asr.model_dir;
@@ -170,17 +190,35 @@ impl GigaAsr {
             cache: Some(cache_name(outcome).to_owned()),
             vram_mib,
         };
-        let asr = GigaAsr {
+        let core = Arc::new(Mutex::new(Core {
             graphs,
             vocab,
-            mel: MelFrontend::new(filterbank),
+            mel: MelFrontend::new(filterbank.clone()),
+            filterbank,
             language,
             blank: manifest.blank_id,
             max_symbols: manifest.max_symbols,
             frame_ms: manifest.encoder_frame_ms as i64,
+        }));
+        let stream = if mode == Mode::Gpu {
+            Some(GigaStream::new(Arc::clone(&core), &manifest)?)
+        } else {
+            None
         };
-        Ok((asr, loaded))
+        Ok((GigaAsr { core }, stream, loaded))
     }
+}
+
+/// Всё, что делят полный и потоковый проходы: сессии, словарь и параметры.
+pub(crate) struct Core {
+    pub(crate) graphs: GraphSet,
+    pub(crate) vocab: Vocab,
+    pub(crate) mel: MelFrontend,
+    pub(crate) filterbank: Vec<f32>,
+    pub(crate) language: Vec<f32>,
+    pub(crate) blank: u32,
+    pub(crate) max_symbols: u32,
+    pub(crate) frame_ms: i64,
 }
 
 /// Результат удачной попытки устройства.
@@ -310,7 +348,7 @@ fn run_whole(
 ///
 /// Экспорт отдаёт `[1, frames, 1024]`; обратный порядок принимается на случай
 /// другой ревизии пакета, как это делает эталон.
-fn encoded_frames(shape: &[i64], data: &[f16]) -> Result<Vec<Vec<f32>>, String> {
+pub(crate) fn encoded_frames(shape: &[i64], data: &[f16]) -> Result<Vec<Vec<f32>>, String> {
     let dims: Vec<usize> = shape.iter().map(|d| (*d).max(0) as usize).collect();
     match dims.as_slice() {
         [1, _, ENC_DIM] => Ok(data
@@ -388,13 +426,7 @@ fn vram_used_mib() -> Option<u64> {
 /// Полный проход по сегменту.
 pub struct GigaAsr {
     /// Графы держат сессии и общие веса вместе: сессии умирают первыми.
-    graphs: GraphSet,
-    vocab: Vocab,
-    mel: MelFrontend,
-    language: Vec<f32>,
-    blank: u32,
-    max_symbols: u32,
-    frame_ms: i64,
+    pub(crate) core: Arc<Mutex<Core>>,
 }
 
 impl Asr for GigaAsr {
@@ -409,10 +441,14 @@ impl Asr for GigaAsr {
 
     fn decode(&mut self, pcm: &[i16]) -> Result<Decoded, &'static str> {
         let started = Instant::now();
-        let tokens = self.tokens(pcm).map_err(|_| "inference_failed")?;
+        let mut core = self
+            .core
+            .lock()
+            .map_err(|_| "inference_failed" as &'static str)?;
+        let tokens = core.tokens(pcm).map_err(|_| "inference_failed")?;
         Ok(Decoded {
-            text: self.vocab.text(&tokens),
-            words: self.vocab.words(&tokens, self.frame_ms),
+            text: core.vocab.text(&tokens),
+            words: core.vocab.words(&tokens, core.frame_ms),
             decode_ms: elapsed_ms(started),
         })
     }
@@ -421,6 +457,24 @@ impl Asr for GigaAsr {
 impl GigaAsr {
     /// Полный проход с токенами и кадрами: эталонный тест сравнивает их.
     pub fn tokens(&mut self, pcm: &[i16]) -> Result<Vec<Token>, String> {
+        self.core
+            .lock()
+            .map_err(|_| "engine state is poisoned".to_string())?
+            .tokens(pcm)
+    }
+
+    /// Текст токенов — для отчётов и эталонной сверки.
+    pub fn text(&self, tokens: &[Token]) -> String {
+        match self.core.lock() {
+            Ok(core) => core.vocab.text(tokens),
+            Err(_) => String::new(),
+        }
+    }
+}
+
+impl Core {
+    /// Полный проход: мел, `whole`, жадная голова.
+    pub(crate) fn tokens(&mut self, pcm: &[i16]) -> Result<Vec<Token>, String> {
         self.mel.reset();
         let mel = self.mel.push(pcm);
         if mel.is_empty() {
@@ -447,25 +501,28 @@ impl GigaAsr {
             &mut joint,
         )
     }
-
-    /// Текст токенов — для отчётов и эталонной сверки.
-    pub fn text(&self, tokens: &[Token]) -> String {
-        self.vocab.text(tokens)
-    }
 }
 
 /// Состояние предиктора, общее для двух половин головы.
+///
+/// `prev` живёт между вызовами жадного разбора: поток продолжает шаг с метки,
+/// выданной на прошлом шаге, а готовое предсказание переиспользует, пока оно
+/// не израсходовано меткой (как эталон `gigaam_ref.py`).
 #[derive(Default)]
-struct Prediction {
+pub(crate) struct Prediction {
     pred: Option<Vec<f32>>,
     h: Vec<f32>,
     c: Vec<f32>,
+    prev: Option<u32>,
+    /// Метка выдана, но предиктор ещё не шагнул с ней: на границе шага
+    /// предсказание пересчитывается, а не переиспользуется.
+    needs_step: bool,
 }
 
-struct GigaPredictor<'a> {
-    decoder: &'a mut Session,
-    shared: Arc<Mutex<Prediction>>,
-    blank: u32,
+pub(crate) struct GigaPredictor<'a> {
+    pub(crate) decoder: &'a mut Session,
+    pub(crate) shared: Arc<Mutex<Prediction>>,
+    pub(crate) blank: u32,
 }
 
 impl GigaPredictor<'_> {
@@ -480,11 +537,19 @@ impl GigaPredictor<'_> {
 
 impl Predictor for GigaPredictor<'_> {
     fn step(&mut self, label: Option<u32>) -> Result<(), String> {
-        let label = label.unwrap_or(self.blank);
         let mut state = self
             .shared
             .lock()
             .map_err(|_| "predictor state is poisoned".to_string())?;
+        // Поток начинает шаг без метки: готовое предсказание прошлого шага
+        // переиспользуется, если последним действием была пустая метка. После
+        // выданного токена предсказание относится к прошлой метке — его надо
+        // пересчитать, как это делает эталон.
+        if label.is_none() && state.pred.is_some() && !state.needs_step {
+            return Ok(());
+        }
+        let given = label;
+        let label = given.or(state.prev).unwrap_or(self.blank);
         let x = Tensor::from_array(([1usize, 1], vec![i64::from(label)]))
             .map_err(|e| format!("labels: {e}"))?;
         let hi = Tensor::from_array((
@@ -519,13 +584,26 @@ impl Predictor for GigaPredictor<'_> {
         state.pred = Some(dec);
         state.h = ho;
         state.c = co;
+        state.needs_step = false;
+        // Метка, с которой шагнул предиктор, становится предыдущей для
+        // следующего вызова; пустая метка в начале потока её не заводит.
+        if let Some(given) = given {
+            state.prev = Some(given);
+        }
         Ok(())
+    }
+
+    fn emitted(&mut self, label: u32) {
+        if let Ok(mut state) = self.shared.lock() {
+            state.prev = Some(label);
+            state.needs_step = true;
+        }
     }
 }
 
-struct GigaJoint<'a> {
-    joint: &'a mut Session,
-    shared: Arc<Mutex<Prediction>>,
+pub(crate) struct GigaJoint<'a> {
+    pub(crate) joint: &'a mut Session,
+    pub(crate) shared: Arc<Mutex<Prediction>>,
 }
 
 impl Joint for GigaJoint<'_> {

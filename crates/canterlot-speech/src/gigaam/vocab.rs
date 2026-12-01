@@ -13,6 +13,7 @@ use super::rnnt::Token;
 /// Маркер начала слова у SentencePiece.
 pub const WORD_MARK: char = '▁';
 
+#[derive(Clone)]
 pub struct Vocab {
     pieces: Vec<String>,
 }

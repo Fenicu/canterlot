@@ -38,6 +38,12 @@
         "reason": "прибор измерения видеопамяти: опрос nvidia-smi каждые 100 мс и ожидание освобождения памяти после выгрузки"
       }
     },
+    "crates/canterlot-speech/tests/real_model.rs": {
+      "rust_clock": {
+        "count": 1,
+        "reason": "Потоковый эталонный прогон печатает p50/p90 шага для приёмки на GPU; тест запускается вручную по env и не гоняется в check.sh"
+      }
+    },
     "crates/canterlot-speech/tests/serve.rs": {
       "rust_sleep": {
         "count": 8,
@@ -205,6 +211,9 @@
     "crates/canterlot-speech/tests/real_gigaam.rs": {
       "rust_clock": 3,
       "rust_sleep": 3
+    },
+    "crates/canterlot-speech/tests/real_model.rs": {
+      "rust_clock": 1
     },
     "crates/canterlot-speech/tests/serve.rs": {
       "rust_clock": 6,

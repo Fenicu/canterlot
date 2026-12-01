@@ -452,6 +452,29 @@ async fn decode_failure_is_engine_failed() {
 }
 
 #[tokio::test]
+async fn child_exit_during_stream_feed_ends_dictation() {
+    // Движок умирает на втором поданном звуке: клиент не должен висеть.
+    let svc = Service::launch("exit_on_feed=2", "", "");
+    let mut s = svc.start().await;
+    send_audio(&mut s, SPEECH_PAUSE_SPEECH).await;
+    let msgs = tokio::time::timeout(Duration::from_secs(5), read_all(&mut s))
+        .await
+        .expect("диктовка не закончилась за 5 с");
+    let fin = msgs.last().expect("итог диктовки");
+    assert_eq!(fin["type"], "final", "{msgs:?}");
+    assert_eq!(fin["reason"], "error", "{msgs:?}");
+    svc.wait_log("kind=\"engine_killed\"", 1).await;
+
+    // Следующая диктовка запускает новый движок и снова слушает.
+    let mut s = svc.start().await;
+    assert_eq!(read_one(&mut s).await["state"], "loading");
+    assert_eq!(read_one(&mut s).await["state"], "listening");
+    drop(s);
+    svc.wait_log("outcome=\"cancel\"", 1).await;
+    assert_eq!(spawned_pids(&svc.logs()).len(), 2);
+}
+
+#[tokio::test]
 async fn cpu_mode_sends_only_committed_text() {
     let svc = Service::launch("cpu", "", "");
     let mut s = svc.start().await;
