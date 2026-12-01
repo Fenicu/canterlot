@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import Button from '#lib/ui/Button.svelte';
   import { ticker } from '#lib/ticker.svelte.js';
   import type { DictationView } from '#lib/dictation/session.js';
+  import { diffWords, type DiffWord } from '#lib/dictation/wordDiff.js';
 
   let {
     view,
@@ -19,6 +21,31 @@
   );
   const bars = $derived(view.level <= 0.01 ? 0 : Math.min(5, Math.ceil(view.level * 5)));
   const hasText = $derived(Boolean(view.committed || view.tentative));
+
+  let words = $state<DiffWord[]>([]);
+  // Отметка ставится один раз на новый id: следующее обновление текста не перезапускает анимацию.
+  let marks = $state<Record<number, { kind: 'new' | 'revised'; order: number }>>({});
+  let nextWordId = 1;
+  $effect(() => {
+    void view.committed;
+    void view.tentative;
+    untrack(() => {
+      const known = new Set(words.map((word) => word.id));
+      const nextMarks: typeof marks = {};
+      let order = 0;
+      const next = diffWords(words, view.committed, view.tentative, () => nextWordId++);
+      for (const word of next) {
+        const mark = known.has(word.id)
+          ? marks[word.id]
+          : word.state === 'revised'
+            ? { kind: 'revised' as const, order: 0 }
+            : { kind: 'new' as const, order: order++ };
+        if (mark) nextMarks[word.id] = mark;
+      }
+      words = next;
+      marks = nextMarks;
+    });
+  });
   const placeholder = $derived(
     view.phase === 'starting'
       ? 'Разрешите доступ к микрофону'
@@ -59,8 +86,7 @@
   </div>
   <div class="transcript" data-dictation-transcript aria-label="Распознанный текст" bind:this={transcript} onscroll={trackFollow}>
     {#if hasText}
-      {#if view.committed}<span class="committed" data-dictation-committed>{view.committed}</span>{/if}
-      {#if view.tentative}<span class="tentative" data-dictation-tentative>{view.tentative}</span>{/if}
+      <span class="text">{#each words as word, index (word.id)}<span class="word" class:new={marks[word.id]?.kind === 'new'} class:revised={marks[word.id]?.kind === 'revised'} class:tentative={!word.committed} data-word-state={marks[word.id]?.kind ?? 'same'} style:--word-index={marks[word.id]?.order ?? 0}>{word.text}</span>{index < words.length - 1 ? ' ' : ''}{/each}</span>
     {:else}
       <span class="placeholder">{placeholder}</span>
     {/if}
@@ -113,8 +139,19 @@
     overflow-wrap: anywhere;
     white-space: pre-wrap;
   }
-  .committed { color: var(--text); }
-  .tentative { color: var(--muted); }
+  .text { color: var(--text); }
+  /* Новое слово один раз вспыхивает акцентом и гаснет до своего цвета; правка только теплится. */
+  .word { --word-ink: var(--text); --word-index: 0; color: var(--word-ink); }
+  .word.tentative { --word-ink: var(--secondary); }
+  .word.new {
+    animation:
+      dictation-word-fade var(--duration-dictation-word) var(--ease) both,
+      dictation-word-tint var(--duration-dictation-tint) var(--ease) both;
+    animation-delay: calc(var(--word-index) * var(--duration-dictation-stagger));
+  }
+  .word.revised { animation: dictation-word-tint var(--duration-dictation-tint) var(--ease) both; }
+  @keyframes dictation-word-fade { from { opacity: 0; } }
+  @keyframes dictation-word-tint { from { color: var(--accent); } to { color: var(--word-ink); } }
   .placeholder { color: var(--muted); }
   .note { margin: var(--s0) var(--s5); color: var(--muted); font-size: var(--fs-sm); }
   .actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--s4); }

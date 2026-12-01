@@ -1657,6 +1657,13 @@
   --motion-base-branch-grow: 440ms;
   --duration-branch-grow: calc(var(--motion-base-branch-grow) * var(--motion-scale));
   --ease-branch-grow: cubic-bezier(.22, 1, .36, 1);
+  /* Диктовка: новое слово проявляется с шагом, исправленное коротко теплится акцентом. */
+  --motion-base-dictation-word: 360ms;
+  --duration-dictation-word: calc(var(--motion-base-dictation-word) * var(--motion-scale));
+  --motion-base-dictation-stagger: 45ms;
+  --duration-dictation-stagger: calc(var(--motion-base-dictation-stagger) * var(--motion-scale));
+  --motion-base-dictation-tint: 1900ms;
+  --duration-dictation-tint: calc(var(--motion-base-dictation-tint) * var(--motion-scale));
   /* Смена темы: новая палитра раскрывается кругом от нажатой кнопки или карточки. */
   --motion-base-theme-reveal: 420ms;
   --duration-theme-reveal: calc(var(--motion-base-theme-reveal) * var(--motion-scale));
@@ -1703,6 +1710,9 @@
     --duration-row-fold: 0ms;
     --duration-gauge: 0ms;
     --duration-branch-grow: 0ms;
+    --duration-dictation-word: 0ms;
+    --duration-dictation-stagger: 0ms;
+    --duration-dictation-tint: 0ms;
     --duration-theme-reveal: 0ms;
     --duration-viewer-open: 0ms;
     --duration-viewer-fade: 0ms;
