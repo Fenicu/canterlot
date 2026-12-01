@@ -1,0 +1,662 @@
+//! Сессии ONNX Runtime для графов GigaAM.
+//!
+//! Графы GPU-пути строятся с общими весами из [`SharedWeights`] и полной
+//! оптимизацией; готовые оптимизированные графы складываются в кэш. Загрузка
+//! из кэша идёт с выключенной оптимизацией. CPU-путь грузит только полный
+//! проход и голову: потоковая сессия на CPU непригодна по скорости.
+//!
+//! Ошибки загрузки названы кодами, чтобы движок мог отличить отсутствующую
+//! библиотеку от нехватки видеопамяти и повторить загрузку на CPU. Битый или
+//! чужой кэш загрузку не валит: он попадает в журнал как `cache_invalid`, а
+//! графы собираются из исходных.
+
+use std::path::Path;
+
+use ort::environment::Environment;
+use ort::ep::{self, ArenaExtendStrategy, cuda::ConvAlgorithmSearch};
+use ort::memory::{AllocationDevice, Allocator, AllocatorType, MemoryInfo, MemoryType};
+use ort::session::Session;
+use ort::session::builder::GraphOptimizationLevel;
+
+use super::cache::{self, CacheEntry, CacheOutcome};
+use super::manifest::{self, Manifest};
+use super::weights::{self, SharedWeights};
+
+/// На чём строить сессии.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    Cuda,
+    Cpu,
+}
+
+impl DeviceKind {
+    pub fn ep(self) -> &'static str {
+        match self {
+            DeviceKind::Cuda => "CUDAExecutionProvider",
+            DeviceKind::Cpu => "CPUExecutionProvider",
+        }
+    }
+}
+
+/// Графы CPU-пути: полный проход и голова.
+const CPU_GRAPHS: [&str; 3] = ["whole", "e2e_decoder", "e2e_joint"];
+
+fn graphs_for(device: DeviceKind) -> &'static [&'static str] {
+    match device {
+        DeviceKind::Cuda => &manifest::REQUIRED_GRAPHS,
+        DeviceKind::Cpu => &CPU_GRAPHS,
+    }
+}
+
+/// Опции CUDA, которые входят в ключ кэша и в наблюдаемость.
+pub const EP_OPTIONS: &str =
+    "cudnn_conv_algo_search=HEURISTIC;arena_extend_strategy=kSameAsRequested;intra_op_threads=1";
+
+/// Сбой загрузки с именованным кодом.
+#[derive(Debug, Clone)]
+pub struct LoadError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl LoadError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> LoadError {
+        LoadError {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for LoadError {}
+
+/// Загруженные графы. Сессии объявлены раньше весов и умирают первыми.
+pub struct GraphSet {
+    pub whole: Session,
+    pub decoder: Session,
+    pub joint: Session,
+    /// Потоковые графы есть только на GPU.
+    pub stream_frontend: Option<Session>,
+    pub stream_step: Option<Session>,
+    weights: Option<SharedWeights>,
+    cache: Option<CacheEntry>,
+}
+
+impl GraphSet {
+    /// Пара потоковых графов, если путь GPU.
+    pub fn stream(&self) -> Option<(&Session, &Session)> {
+        match (&self.stream_frontend, &self.stream_step) {
+            (Some(frontend), Some(step)) => Some((frontend, step)),
+            _ => None,
+        }
+    }
+
+    /// Общие веса: есть только на GPU.
+    pub fn weights(&self) -> Option<&SharedWeights> {
+        self.weights.as_ref()
+    }
+
+    /// Каталог кэша, из которого загружены графы.
+    pub fn cache_dir(&self) -> Option<&Path> {
+        self.cache.as_ref().map(|entry| entry.dir.as_path())
+    }
+}
+
+/// Создать окружение ONNX Runtime из указанной библиотеки.
+pub fn init_runtime(library: &Path) -> Result<Environment, LoadError> {
+    let builder = ort::init_from(library).map_err(|e| {
+        let code = match e {
+            ort::LoadDynamicError::Dlopen { .. } | ort::LoadDynamicError::MissingApi { .. } => {
+                "ort_core_missing"
+            }
+            _ => "ort_abi",
+        };
+        LoadError::new(code, e.to_string())
+    })?;
+    builder
+        .build()
+        .map_err(|e| LoadError::new("ort_abi", format!("environment: {e}")))
+}
+
+/// Ключ кэша по текущему окружению.
+pub fn cache_key(
+    manifest: &Manifest,
+    library: &Path,
+    device: DeviceKind,
+) -> Result<cache::CacheKey, LoadError> {
+    let version = weights::runtime_version(library)
+        .ok_or_else(|| LoadError::new("ort_abi", "ONNX Runtime reports no version"))?;
+    let sha = crate::config::file_sha256(library)
+        .map_err(|e| LoadError::new("ort_core_missing", format!("{}: {e}", library.display())))?;
+    Ok(cache::CacheKey {
+        ort_version: version,
+        ort_lib_sha256: sha,
+        ep: device.ep(),
+        ep_options: EP_OPTIONS.to_string(),
+        compute_capability: compute_capability(),
+        manifest_sha256: manifest.sha256.clone(),
+    })
+}
+
+/// Вычислительная способность первой видеокарты, например `7.0`.
+pub fn compute_capability() -> String {
+    let output = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .output();
+    match output {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .unwrap_or("unknown")
+            .to_string(),
+        _ => "unknown".to_string(),
+    }
+}
+
+/// Построить графы и, на GPU, кэш оптимизированных графов.
+pub fn build_graphs(
+    env: &Environment,
+    manifest: &Manifest,
+    dir: &Path,
+    library: &Path,
+    cache_dir: &Path,
+    device: DeviceKind,
+) -> Result<(GraphSet, CacheOutcome), LoadError> {
+    let key = cache_key(manifest, library, device)?;
+    let dest = cache_path(cache_dir, &key);
+    if let Some(graphs) = load_cache(env, manifest, dir, &key, cache_dir, device)? {
+        return Ok((graphs, CacheOutcome::Hit));
+    }
+    build_and_publish(env, manifest, dir, cache_dir, &dest, &key, device)
+}
+
+fn load_cache(
+    env: &Environment,
+    manifest: &Manifest,
+    dir: &Path,
+    key: &cache::CacheKey,
+    cache_dir: &Path,
+    device: DeviceKind,
+) -> Result<Option<GraphSet>, LoadError> {
+    let graphs = graphs_for(device);
+    let entry = match cache::open(cache_dir, key, graphs) {
+        Ok(Some(entry)) => entry,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            tracing::warn!("cache_invalid: {e}");
+            return Ok(None);
+        }
+    };
+    // Ссылка на веса пакета могла пропасть при копировании каталога.
+    if let Err(e) = cache::link_weights(&entry.dir, &dir.join(manifest::WEIGHTS_FILE)) {
+        tracing::warn!("cache_invalid: weights link: {e}");
+        return Ok(None);
+    }
+    let shared = match device {
+        DeviceKind::Cuda => match cuda_memory_info(env, manifest, dir).and_then(|memory_info| {
+            SharedWeights::upload_cached(dir, &entry, &memory_info)
+                .map_err(|e| LoadError::new("cuda_ep_failed", format!("shared weights: {e}")))
+        }) {
+            Ok(weights) => Some(weights),
+            Err(e) => {
+                tracing::warn!("cache_invalid: shared weights: {e}");
+                return Ok(None);
+            }
+        },
+        DeviceKind::Cpu => None,
+    };
+    match create(
+        env,
+        manifest,
+        &entry.dir,
+        device,
+        shared.as_ref(),
+        None,
+        graphs,
+    ) {
+        Ok(sessions) => {
+            if let Some(weights) = &shared {
+                tracing::info!(
+                    "graph cache hit: {}, {} shared tensors, {} MiB",
+                    entry.dir.display(),
+                    weights.count(),
+                    weights.bytes() / (1 << 20)
+                );
+            } else {
+                tracing::info!("graph cache hit: {}", entry.dir.display());
+            }
+            Ok(Some(assemble(sessions, shared, Some(entry))))
+        }
+        Err(e) => {
+            tracing::warn!("cache_invalid: {e}");
+            Ok(None)
+        }
+    }
+}
+
+fn build_and_publish(
+    env: &Environment,
+    manifest: &Manifest,
+    dir: &Path,
+    cache_dir: &Path,
+    dest: &Path,
+    key: &cache::CacheKey,
+    device: DeviceKind,
+) -> Result<(GraphSet, CacheOutcome), LoadError> {
+    let staging = cache::staging_dir(cache_dir, key);
+    let _ = std::fs::remove_dir_all(&staging);
+    let prepared = std::fs::create_dir_all(&staging)
+        .and_then(|()| cache::link_weights(&staging, &dir.join(manifest::WEIGHTS_FILE)));
+    let staging_ok = match prepared {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("cache_write_failed: {}: {e}", staging.display());
+            false
+        }
+    };
+    let shared = match device {
+        DeviceKind::Cuda => {
+            let memory_info = cuda_memory_info(env, manifest, dir)?;
+            Some(
+                SharedWeights::upload(manifest, dir, &memory_info).map_err(|e| {
+                    LoadError::new("cuda_ep_failed", format!("shared weights: {e}"))
+                })?,
+            )
+        }
+        DeviceKind::Cpu => None,
+    };
+    let sessions = create(
+        env,
+        manifest,
+        dir,
+        device,
+        shared.as_ref(),
+        staging_ok.then_some(staging.as_path()),
+        graphs_for(device),
+    )?;
+    let graphs = assemble(sessions, shared, None);
+    if !staging_ok {
+        return Ok((graphs, CacheOutcome::WriteFailed));
+    }
+    let outcome = match cache::build_map(manifest, dir, &staging, graphs_for(device)) {
+        Ok(_) => match cache::publish_atomic(&staging, dest) {
+            Ok(()) => CacheOutcome::Built,
+            Err(e) => {
+                tracing::warn!("cache_write_failed: publish {}: {e}", dest.display());
+                CacheOutcome::WriteFailed
+            }
+        },
+        Err(e) => {
+            tracing::warn!("cache_write_failed: {}: {e}", staging.display());
+            CacheOutcome::WriteFailed
+        }
+    };
+    if outcome == CacheOutcome::WriteFailed {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    Ok((graphs, outcome))
+}
+
+/// Запись о памяти CUDA-аллокатора сессии.
+///
+/// ONNX Runtime сравнивает её с записью тензора при добавлении инициализатора
+/// и не делит тензоры между разными устройствами, поэтому берём её у
+/// CUDA-провайдера, а не собираем вручную.
+pub fn cuda_memory_info(
+    env: &Environment,
+    manifest: &Manifest,
+    dir: &Path,
+) -> Result<MemoryInfo<'static>, LoadError> {
+    let path = dir.join(
+        &manifest
+            .graph("e2e_decoder")
+            .expect("manifest is validated")
+            .file,
+    );
+    let bootstrap = open_session(env, &path, DeviceKind::Cuda, None, None, "e2e_decoder")?;
+    let wanted = MemoryInfo::new(
+        AllocationDevice::CUDA,
+        0,
+        AllocatorType::Device,
+        MemoryType::Default,
+    )
+    .map_err(|e| LoadError::new("cuda_ep_failed", format!("memory info: {e}")))?;
+    let allocator = Allocator::new(&bootstrap, wanted)
+        .map_err(|e| LoadError::new("cuda_ep_failed", format!("allocator: {e}")))?;
+    let info = allocator.memory_info().to_owned();
+    drop(allocator);
+    drop(bootstrap);
+    Ok(info)
+}
+
+/// Создать сессии в порядке `graphs`.
+fn create(
+    env: &Environment,
+    manifest: &Manifest,
+    dir: &Path,
+    device: DeviceKind,
+    weights: Option<&SharedWeights>,
+    optimized: Option<&Path>,
+    graphs: &[&'static str],
+) -> Result<Vec<(&'static str, Session)>, LoadError> {
+    let mut sessions = Vec::with_capacity(graphs.len());
+    for graph in graphs {
+        let path = dir.join(&manifest.graph(graph).expect("manifest is validated").file);
+        let target = optimized.map(|staging| staging.join(format!("{graph}.onnx")));
+        let started = std::time::Instant::now();
+        let session = open_session(
+            env,
+            path.as_path(),
+            device,
+            weights,
+            target.as_deref(),
+            graph,
+        )?;
+        tracing::info!("session {graph}: {:?}", started.elapsed());
+        sessions.push((*graph, session));
+    }
+    Ok(sessions)
+}
+
+/// Собрать набор из созданных сессий.
+fn assemble(
+    sessions: Vec<(&'static str, Session)>,
+    weights: Option<SharedWeights>,
+    cache: Option<CacheEntry>,
+) -> GraphSet {
+    let mut slots: [Option<Session>; 5] = [None, None, None, None, None];
+    for (name, session) in sessions {
+        let index = manifest::REQUIRED_GRAPHS
+            .iter()
+            .position(|graph| *graph == name)
+            .expect("graph names come from the manifest constants");
+        slots[index] = Some(session);
+    }
+    let [whole, frontend, step, decoder, joint] = slots;
+    GraphSet {
+        whole: whole.expect("whole is always built"),
+        decoder: decoder.expect("decoder is always built"),
+        joint: joint.expect("joint is always built"),
+        stream_frontend: frontend,
+        stream_step: step,
+        weights,
+        cache,
+    }
+}
+
+/// Создать одну сессию графа с общими весами (или без них).
+///
+/// Нужна тестам владения и будущей загрузке отдельных графов.
+pub fn open_session(
+    env: &Environment,
+    path: &Path,
+    device: DeviceKind,
+    weights: Option<&SharedWeights>,
+    optimized: Option<&Path>,
+    graph: &str,
+) -> Result<Session, LoadError> {
+    let mut builder = Session::builder(env).map_err(|e| wrap(device, graph, e))?;
+    builder = builder
+        .with_optimization_level(match optimized {
+            Some(_) => GraphOptimizationLevel::All,
+            None => GraphOptimizationLevel::Disable,
+        })
+        .map_err(|e| wrap(device, graph, e))?;
+    // Один поток на время создания: так быстрее готовится граф, а тяжёлая
+    // работа всё равно на видеокарте.
+    builder = builder
+        .with_intra_threads(1)
+        .map_err(|e| wrap(device, graph, e))?;
+    builder = match device {
+        DeviceKind::Cuda => builder.with_execution_providers([ep::CUDA::default()
+            .with_conv_algorithm_search(ConvAlgorithmSearch::Heuristic)
+            .with_arena_extend_strategy(ArenaExtendStrategy::SameAsRequested)
+            .build()]),
+        DeviceKind::Cpu => builder.with_execution_providers([ep::CPU::default().build()]),
+    }
+    .map_err(|e| wrap(device, graph, e))?;
+    if let Some(weights) = weights {
+        for (name, value) in weights.for_graph(graph) {
+            builder = builder
+                .with_initializer(name.clone(), value)
+                .map_err(|e| wrap(device, graph, e))?;
+        }
+    }
+    if let Some(path) = optimized {
+        builder = builder
+            .with_optimized_model_path(path)
+            .map_err(|e| wrap(device, graph, e))?;
+    }
+    builder
+        .commit_from_file(path)
+        .map_err(|e| wrap(device, graph, e))
+}
+
+fn wrap(device: DeviceKind, graph: &str, error: impl std::fmt::Display) -> LoadError {
+    let text = error.to_string();
+    LoadError::new(error_code(device, &text), format!("{graph}: {text}"))
+}
+
+/// Нехватка памяти отличается от прочих сбоев провайдера.
+fn error_code(device: DeviceKind, message: &str) -> &'static str {
+    let text = message.to_ascii_lowercase();
+    if text.contains("out of memory")
+        || text.contains("cuda failure 2")
+        || text.contains("cudaerrormemoryallocation")
+        || text.contains("cublas_status_alloc_failed")
+        || text.contains("cudnn_status_alloc_failed")
+    {
+        return "cuda_oom";
+    }
+    match device {
+        DeviceKind::Cuda => "cuda_ep_failed",
+        DeviceKind::Cpu => "graph_failed",
+    }
+}
+
+/// Каталог кэша конкретного ключа.
+pub fn cache_path(cache_dir: &Path, key: &cache::CacheKey) -> std::path::PathBuf {
+    cache_dir.join("graphs").join(key.dir_name())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+    use crate::gigaam::cache::testutil::tiny_model;
+
+    /// Синтетический пакет: пять одинаковых Identity-графов.
+    fn package() -> (tempfile::TempDir, Manifest) {
+        let dir = tempfile::tempdir().unwrap();
+        let graph = tiny_model();
+        let mut files = serde_json::Map::new();
+        let mut graphs = serde_json::Map::new();
+        for name in manifest::REQUIRED_GRAPHS {
+            let file = format!("{name}.onnx");
+            std::fs::write(dir.path().join(&file), &graph).unwrap();
+            files.insert(
+                file.clone(),
+                serde_json::Value::String(manifest::sha256_hex(&graph)),
+            );
+            graphs.insert(
+                name.to_string(),
+                serde_json::json!({"file": file, "inputs": ["x"], "outputs": ["y"]}),
+            );
+        }
+        let weights = vec![0u8; 64];
+        std::fs::write(dir.path().join(manifest::WEIGHTS_FILE), &weights).unwrap();
+        files.insert(
+            manifest::WEIGHTS_FILE.to_string(),
+            serde_json::Value::String(manifest::sha256_hex(&weights)),
+        );
+        let json = serde_json::json!({
+            "format": 1,
+            "model_id": "test",
+            "source": {"checkpoint_sha256": "0".repeat(64), "gigaam_commit": "test"},
+            "sample_rate": 16000,
+            "mel": {"n_fft": 320, "win": 320, "hop": 160, "n_mels": 64, "floor": 1e-9},
+            "chunk_ms": 320,
+            "step_mel_frames": 32,
+            "encoder_frame_ms": 40,
+            "first_step_samples": 5280,
+            "step_samples": 5120,
+            "vocab_size": 4,
+            "blank_id": 4,
+            "max_symbols": 3,
+            "languages": {"auto": 0, "ru": 1},
+            "graphs": graphs,
+            "initializers": [],
+            "stream_frontend_caches": [],
+            "stream_caches": [],
+            "files": files,
+        });
+        let bytes = serde_json::to_vec(&json).unwrap();
+        std::fs::write(dir.path().join(manifest::MANIFEST_FILE), &bytes).unwrap();
+        let manifest = Manifest::load(dir.path(), &manifest::sha256_hex(&bytes)).unwrap();
+        (dir, manifest)
+    }
+
+    fn ort_library() -> Option<std::path::PathBuf> {
+        let path = std::env::var_os("CANTERLOT_SPEECH_ORT")?;
+        Some(std::path::PathBuf::from(path))
+    }
+
+    fn identity_output(graphs: &mut GraphSet) -> Vec<f32> {
+        let value = ort::value::Tensor::from_array(([1usize], vec![2.5f32])).unwrap();
+        let outputs = graphs.whole.run(ort::inputs!["x" => value]).unwrap();
+        let tensor = outputs["y"].try_extract_tensor::<f32>().unwrap();
+        tensor.1.to_vec()
+    }
+
+    /// Каталог, в который нельзя писать: права 0o500, а под root — путь под
+    /// обычным файлом.
+    fn unwritable(root: &Path) -> std::path::PathBuf {
+        if unsafe { libc::geteuid() } == 0 {
+            let file = root.join("not-a-dir");
+            std::fs::write(&file, b"x").unwrap();
+            file.join("cache")
+        } else {
+            let dir = root.join("read-only");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            dir
+        }
+    }
+
+    #[test]
+    fn initializer_overrides_the_model_copy() {
+        let Some(library) = ort_library() else {
+            eprintln!("skip: CANTERLOT_SPEECH_ORT is not set, no ONNX Runtime");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiny.onnx");
+        std::fs::write(
+            &path,
+            crate::gigaam::cache::testutil::external_initializer_model(),
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("w.bin"), 1.0f32.to_le_bytes()).unwrap();
+        let env = init_runtime(&library).unwrap();
+        let value = std::sync::Arc::new(
+            ort::value::Tensor::from_array(([1usize], vec![2.0f32]))
+                .unwrap()
+                .into_dyn(),
+        );
+        let mut session = Session::builder(&env)
+            .unwrap()
+            .with_optimization_level(GraphOptimizationLevel::Disable)
+            .unwrap()
+            .with_initializer("w", value)
+            .unwrap()
+            .commit_from_file(&path)
+            .unwrap();
+        let inputs: Vec<(
+            std::borrow::Cow<'_, str>,
+            ort::session::SessionInputValue<'_>,
+        )> = Vec::new();
+        let outputs = session.run(inputs).unwrap();
+        let y = outputs["y"].try_extract_tensor::<f32>().unwrap().1.to_vec();
+        assert_eq!(
+            y,
+            vec![2.0],
+            "the model copy won over the added initializer"
+        );
+    }
+
+    #[test]
+    fn unwritable_cache_dir_gives_write_failed() {
+        let Some(library) = ort_library() else {
+            eprintln!(
+                "skip: CANTERLOT_SPEECH_ORT is not set, no ONNX Runtime for the CPU cache test"
+            );
+            return;
+        };
+        let (model, manifest) = package();
+        let env = init_runtime(&library).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cache = unwritable(root.path());
+        let (mut graphs, outcome) = build_graphs(
+            &env,
+            &manifest,
+            model.path(),
+            &library,
+            &cache,
+            DeviceKind::Cpu,
+        )
+        .unwrap();
+        assert_eq!(outcome, CacheOutcome::WriteFailed);
+        assert_eq!(identity_output(&mut graphs), vec![2.5]);
+        let _ = std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o700));
+    }
+
+    #[test]
+    fn cache_is_built_then_hit() {
+        let Some(library) = ort_library() else {
+            eprintln!("skip: CANTERLOT_SPEECH_ORT is not set, no ONNX Runtime for the cache test");
+            return;
+        };
+        let (model, manifest) = package();
+        let env = init_runtime(&library).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        let (mut first, outcome) = build_graphs(
+            &env,
+            &manifest,
+            model.path(),
+            &library,
+            &cache,
+            DeviceKind::Cpu,
+        )
+        .unwrap();
+        assert_eq!(outcome, CacheOutcome::Built);
+        let output = identity_output(&mut first);
+        drop(first);
+        let (mut second, outcome) = build_graphs(
+            &env,
+            &manifest,
+            model.path(),
+            &library,
+            &cache,
+            DeviceKind::Cpu,
+        )
+        .unwrap();
+        assert_eq!(outcome, CacheOutcome::Hit);
+        assert_eq!(identity_output(&mut second), output);
+        let entry = second
+            .cache_dir()
+            .expect("hit has a cache dir")
+            .to_path_buf();
+        assert!(entry.join(super::super::cache::INITIALIZERS_FILE).is_file());
+        assert!(entry.join(manifest::WEIGHTS_FILE).exists());
+    }
+}

@@ -28,6 +28,16 @@
         "reason": "перенесены тесты одиночек из final_wave.rs и rereview.rs: ожидание замка и состояния опросом, окна паузы захвата"
       }
     },
+    "crates/canterlot-speech/tests/real_gigaam.rs": {
+      "rust_clock": {
+        "count": 3,
+        "reason": "прибор измерения загрузки на GPU: секундомер вокруг разбора манифеста и создания сессий"
+      },
+      "rust_sleep": {
+        "count": 3,
+        "reason": "прибор измерения видеопамяти: опрос nvidia-smi каждые 100 мс и ожидание освобождения памяти после выгрузки"
+      }
+    },
     "crates/canterlot-speech/tests/serve.rs": {
       "rust_sleep": {
         "count": 8,
@@ -192,6 +202,10 @@
       "rust_clock": 7,
       "rust_sleep": 7
     },
+    "crates/canterlot-speech/tests/real_gigaam.rs": {
+      "rust_clock": 3,
+      "rust_sleep": 3
+    },
     "crates/canterlot-speech/tests/serve.rs": {
       "rust_clock": 6,
       "rust_sleep": 8
@@ -325,7 +339,7 @@
       "rust_sleep": 3
     },
     "crates/canterlot-worker/tests/it/opencode_adapter.rs": {
-      "rust_clock": 12,
+      "rust_clock": 11,
       "rust_sleep": 8
     },
     "crates/canterlot-worker/tests/it/opencode_e2e.rs": {
