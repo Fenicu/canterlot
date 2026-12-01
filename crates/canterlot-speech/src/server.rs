@@ -459,6 +459,8 @@ impl Server {
             commits = st.commits,
             tentatives = st.tentatives,
             stale = st.stale,
+            stale_stream_events = st.stale_stream_events,
+            stream_lag_max_ms = st.stream_lag_max_ms,
             tentative_p50_ms = percentile(&st.tentative_ms, 50),
             tentative_p90_ms = percentile(&st.tentative_ms, 90),
             commit_p50_ms = percentile(&st.commit_ms, 50),

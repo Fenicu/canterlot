@@ -3,6 +3,7 @@ import { FakeClock } from "../../../testing/fake-hub/state.js";
 import {
   DictationSession,
   dictationErrorText,
+  finalNotice,
   type DictationCapture,
   type DictationDeps,
   type DictationSocket,
@@ -287,6 +288,21 @@ describe("DictationSession finish", () => {
       JSON.stringify({ type: "final", text: "Долгая речь", reason: "too_long" }),
     );
     expect(harness.inserts).toEqual([{ text: "Долгая речь", notice: "Достигнут предел 10 минут" }]);
+    expect(harness.capture.stopped).toBe(true);
+    expect(harness.session.view.phase).toBe("closed");
+  });
+
+  it("inserts_an_error_final_with_a_notice", async () => {
+    expect(finalNotice("error")).toBe("Распознавание прервалось, текст сохранён до сбоя");
+    expect(finalNotice("finish")).toBe("");
+    const harness = await listening();
+    harness.text("Привет", " это", 1);
+    harness.socket.handlers.message(
+      JSON.stringify({ type: "final", text: "Привет это", reason: "error" }),
+    );
+    expect(harness.inserts).toEqual([
+      { text: "Привет это", notice: "Распознавание прервалось, текст сохранён до сбоя" },
+    ]);
     expect(harness.capture.stopped).toBe(true);
     expect(harness.session.view.phase).toBe("closed");
   });

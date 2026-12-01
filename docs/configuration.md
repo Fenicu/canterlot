@@ -879,8 +879,7 @@ cancel_grace = "2s"     # нативный прогон не вернулся п
 write_timeout = "5s"    # запись кадра хабу
 finish_timeout = "60s"  # от finish до итога
 
-[live]
-tentative_interval = "500ms" # промежуточный хвост каждые 500 мс нового звука (только GPU)
+[live]                       # промежуточный хвост идёт потоком движка на каждый сегмент (только GPU)
 pause = "500ms"              # пауза, на которой режется сегмент
 max_segment = "20s"          # принудительный разрез длинного сегмента
 forced_window = "5s"         # где искать самый тихий кадр для принудительного разреза
@@ -890,6 +889,6 @@ vad_threshold = 0.5
 vad_neg_threshold = 0.35
 ```
 
-`canterlot-speech health --socket PATH` печатает `{"ok":…,"engine":"cold"|"warm","mode":…,"model":…}` и выходит с кодом 0 только при `ok`; недоступный сокет — код 1 и строка `speech_unavailable` уровня INFO в stderr. `canterlot-speech probe --config FILE --wav FILE [--realtime] [--json] [--text]` прогоняет живой алгоритм на записи в одном процессе и печатает время загрузки, задержки обновлений, длительности распознавания, пик RSS и память GPU.
+`canterlot-speech health --socket PATH` печатает `{"ok":…,"engine":"cold"|"warm","mode":…,"model":…}` и выходит с кодом 0 только при `ok`; недоступный сокет — код 1 и строка `speech_unavailable` уровня INFO в stderr. `canterlot-speech probe --config FILE --wav FILE [--realtime] [--json] [--text]` прогоняет живой алгоритм на записи в одном процессе и печатает время загрузки, длительности шагов потока и окончательного распознавания, задержку слова по часам полного прохода и задержку итога, пик RSS и память GPU.
 
 Служба не компонуется с CUDA: transcribe.cpp собирается без неё (там только Silero VAD на CPU), а ONNX Runtime загружается из `[asr].onnxruntime` при старте движка. Поэтому ONNX Runtime 1.23.2 (CUDA 12, cuDNN 9), библиотеки CUDA 12 и cuDNN 9 — предварительные условия хоста, а не содержимое выпуска. Отсутствие ONNX Runtime — фатальная ошибка загрузки `ort_core_missing`; сбой CUDA-провайдера или прогрева при `device = "auto"` уводит движок на CPU (режим `cpu`, только окончательный текст). Порядок установки и проверки — в [pilot.md](deploy/pilot.md).

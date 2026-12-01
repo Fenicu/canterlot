@@ -127,8 +127,6 @@ impl Default for Limits {
 #[serde(deny_unknown_fields, default)]
 pub struct LiveConfig {
     #[serde(with = "humantime_serde")]
-    pub tentative_interval: Duration,
-    #[serde(with = "humantime_serde")]
     pub pause: Duration,
     #[serde(with = "humantime_serde")]
     pub max_segment: Duration,
@@ -145,7 +143,6 @@ pub struct LiveConfig {
 impl Default for LiveConfig {
     fn default() -> Self {
         LiveConfig {
-            tentative_interval: Duration::from_millis(500),
             pause: Duration::from_millis(500),
             max_segment: Duration::from_secs(20),
             forced_window: Duration::from_secs(5),
@@ -242,9 +239,6 @@ impl Config {
             || !(0.0..=live.vad_threshold).contains(&live.vad_neg_threshold)
         {
             return bad("live: 0 <= vad_neg_threshold <= vad_threshold <= 1");
-        }
-        if live.tentative_interval < std::time::Duration::from_millis(100) {
-            return bad("live.tentative_interval: не меньше 100ms");
         }
         if live.pause < std::time::Duration::from_millis(100) {
             return bad("live.pause: не меньше 100ms");
@@ -368,7 +362,6 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
         assert_eq!(c.cache_dir, PathBuf::from(DEFAULT_CACHE_DIR));
         assert_eq!(c.asr.language, "auto");
         assert_eq!(c.asr.model_name(), "gigaam-ml2-s320");
-        assert_eq!(c.live.tentative_interval, Duration::from_millis(500));
         assert_eq!(c.live.pause, Duration::from_millis(500));
         assert_eq!(c.live.max_segment, Duration::from_secs(20));
         assert_eq!(c.live.preroll, Duration::from_millis(200));

@@ -741,6 +741,9 @@ impl Relay {
                         .apply(value["text"].as_str().unwrap_or_default());
                     let reason = match value["reason"].as_str() {
                         Some("too_long") => "too_long",
+                        // Движок умер посреди диктовки: клиент показывает текст
+                        // и короткую пометку о сбое, а не выдаёт это за конец.
+                        Some("error") => "error",
                         _ => "finish",
                     };
                     let frame = json!({"type": "final", "text": &text, "reason": reason});

@@ -263,6 +263,37 @@ async fn dictation_buffers_while_loading_and_finishes_with_final() {
 }
 
 #[tokio::test]
+async fn stream_grows_tentative_text_and_final_comes_from_commits() {
+    let svc = Service::launch("decode=10", "", "");
+    let mut s = svc.start().await;
+    send_audio(&mut s, &[(true, 20)]).await;
+    // Хвост растёт из шагов потока, а не из полного прохода.
+    let live = loop {
+        let m = read_one(&mut s).await;
+        if m["type"] == "text" && !m["tentative"].as_str().unwrap_or_default().is_empty() {
+            break m;
+        }
+        assert_ne!(m["type"], "final", "итог без хвоста: {m}");
+    };
+    assert_eq!(live["committed"], "");
+    send_json(&mut s, r#"{"type":"finish"}"#).await;
+    let msgs = read_all(&mut s).await;
+    let fin = msgs.last().expect("итог");
+    assert_eq!(fin["type"], "final", "{msgs:?}");
+    assert_eq!(fin["reason"], "finish");
+    assert_eq!(
+        fin["text"], "s2000",
+        "окончательный текст — из полного прохода"
+    );
+    svc.wait_log("kind=\"dictation_finished\"", 1).await;
+    let logs = svc.logs();
+    assert!(
+        logs.contains("stale_stream_events=") && logs.contains("stream_lag_max_ms="),
+        "{logs}"
+    );
+}
+
+#[tokio::test]
 async fn cancel_closes_without_reply_and_engine_stays_warm() {
     let svc = Service::launch("decode=20", "", "");
     let mut s = svc.start().await;

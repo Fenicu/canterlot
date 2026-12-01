@@ -74,6 +74,14 @@ const ERROR_TEXT: Record<string, string> = {
 };
 
 export const TOO_LONG_NOTICE = "Достигнут предел 10 минут";
+export const ENGINE_ERROR_NOTICE = "Распознавание прервалось, текст сохранён до сбоя";
+
+/** Пометка к итогу: нормальный конец — без пометки. */
+export function finalNotice(reason: unknown): string {
+  if (reason === "too_long") return TOO_LONG_NOTICE;
+  if (reason === "error") return ENGINE_ERROR_NOTICE;
+  return "";
+}
 export const TIMEOUT_MESSAGE = "Не дождались итога распознавания";
 export const CONNECTION_LOST_MESSAGE = "Связь прервалась";
 export const SLOW_LINK_BYTES = 64 * 1024;
@@ -265,7 +273,6 @@ export class DictationSession {
 
   #finalMessage(payload: Record<string, unknown>): void {
     const text = typeof payload.text === "string" ? payload.text : this.#snapshot();
-    const tooLong = payload.reason === "too_long";
     this.#acceptFrames = false;
     this.#settled = true;
     this.#clearTimers();
@@ -273,7 +280,7 @@ export class DictationSession {
     this.#closeSocket();
     this.#view = { ...this.#view, phase: "closed", message: "", canInsert: false };
     this.#emit();
-    this.#deps.oninsert(text, tooLong ? TOO_LONG_NOTICE : "");
+    this.#deps.oninsert(text, finalNotice(payload.reason));
   }
 
   #errorMessage(code: string): void {

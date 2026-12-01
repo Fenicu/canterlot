@@ -9,8 +9,8 @@ use tokio::time::Instant;
 
 use crate::config::Config;
 use crate::dictation::{ClientMsg, Dictation, FinalReason, Sink, percentile};
-use crate::engine::{Event, Loader, Mode, Request, spawn_inprocess};
-use crate::live::{JobKind, Params, RATE, Update};
+use crate::engine::{EngineLink, Event, Loader, Mode, Request, spawn_inprocess};
+use crate::live::{Params, RATE, Update, UpdateKind};
 
 pub struct ProbeOptions {
     pub realtime: bool,
@@ -80,7 +80,7 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
 
 struct Record {
     wall_ms: u64,
-    kind: JobKind,
+    kind: UpdateKind,
     decode_ms: u32,
     word_end_ms: Option<u64>,
     committed_chars: usize,
@@ -117,6 +117,58 @@ impl Sink for ProbeSink {
     }
 }
 
+/// Часы слов: полный проход по всему клипу, конец каждого слова в мс от начала.
+async fn word_clock(link: &mut EngineLink, pcm: &[i16]) -> Result<Vec<u64>, String> {
+    let _ = link.tx.send(Request::Decode {
+        id: 0,
+        pcm: pcm.to_vec(),
+    });
+    loop {
+        match link.rx.recv().await {
+            Some(Event::Decoded { id: 0, result }) => {
+                let decoded = result.map_err(|e| format!("эталонный проход не удался: {e}"))?;
+                return Ok(decoded
+                    .words
+                    .iter()
+                    .map(|w| w.t1_ms.max(0) as u64)
+                    .collect());
+            }
+            Some(Event::Exited) | None => return Err("движок завершился".into()),
+            Some(_) => {}
+        }
+    }
+}
+
+/// Кадр выдачи потокового энкодера: конец слова в полном проходе и в сегменте может
+/// разойтись на один бин, и это не пропуск.
+const WORD_TOLERANCE_MS: u64 = 40;
+
+/// Задержка слова: от его конца по полному проходу до первого обновления, где оно
+/// целиком видно (последнее слово обновления дошло до его конца). Пропущенные слова
+/// возвращаются с номером и концом.
+fn word_delays(clock: &[u64], records: &[Record]) -> (Vec<u32>, Vec<(usize, u64)>) {
+    let mut seen = vec![false; clock.len()];
+    let mut delays = Vec::new();
+    for r in records {
+        let Some(newest) = r.word_end_ms else {
+            continue;
+        };
+        for (i, end) in clock.iter().enumerate() {
+            if !seen[i] && *end <= newest + WORD_TOLERANCE_MS {
+                seen[i] = true;
+                delays.push(r.wall_ms.saturating_sub(*end) as u32);
+            }
+        }
+    }
+    let missed = clock
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !seen[*i])
+        .map(|(i, end)| (i, *end))
+        .collect();
+    (delays, missed)
+}
+
 pub async fn run(
     config: Config,
     loader: Box<dyn Loader>,
@@ -151,6 +203,8 @@ pub async fn run(
         }
     };
     let cold_ms = load_started.elapsed().as_millis() as u64;
+    // Часы слов для задержки хвоста: полный контекст всего клипа.
+    let clock = word_clock(&mut link, &pcm).await?;
     let gpu_after_load = tokio::task::spawn_blocking(gpu_used_mib)
         .await
         .ok()
@@ -161,7 +215,8 @@ pub async fn run(
                "parse_ms":loaded.parse_ms,"sessions_ms":loaded.sessions_ms,
                "warmup_ms":loaded.warmup_ms,"cache":loaded.cache,"vram_mib":loaded.vram_mib,
                "gpu_error":loaded.gpu_error,"gpu_used_base_mib":gpu_base,
-               "gpu_used_after_load_mib":gpu_after_load,"audio_ms":audio_ms}),
+               "gpu_used_after_load_mib":gpu_after_load,"audio_ms":audio_ms,
+               "clock_words":clock.len()}),
         format!(
             "загрузка: режим {}, холодная {} мс (sha256 {} мс, разбор {} мс, сессии {} мс, прогрев {} мс, кэш {}){}, GPU занято {} → {} МиБ, звук {} мс",
             loaded.mode.as_str(),
@@ -225,7 +280,7 @@ pub async fn run(
         },
     };
     let (outcome, sink) = d.run(rx).await;
-    let audio_end = feeder.await.map_err(|e| e.to_string())?;
+    feeder.await.map_err(|e| e.to_string())?;
 
     let mut lags_t = Vec::new();
     let mut lags_c = Vec::new();
@@ -235,15 +290,11 @@ pub async fn run(
             && l >= 0
         {
             match r.kind {
-                JobKind::Tentative => lags_t.push(l as u32),
+                UpdateKind::Stream => lags_t.push(l as u32),
                 _ => lags_c.push(l as u32),
             }
         }
-        let kind = match r.kind {
-            JobKind::Tentative => "tentative",
-            JobKind::Commit => "commit",
-            JobKind::Final => "final",
-        };
+        let kind = r.kind.as_str();
         emit(
             json!({"event":"update","kind":kind,"wall_ms":r.wall_ms,"word_end_ms":r.word_end_ms,
                    "lag_ms":lag,"decode_ms":r.decode_ms,"committed_chars":r.committed_chars,
@@ -260,9 +311,8 @@ pub async fn run(
             ),
         );
     }
-    let final_ms = sink
-        .final_at
-        .map(|f| f.saturating_duration_since(audio_end).as_millis() as u64);
+    let final_ms = outcome.final_after_audio.map(|d| d.as_millis() as u64);
+    let (delays, missed) = word_delays(&clock, &sink.records);
     let st = &outcome.stats;
     let rss = peak_rss_kib();
     let gpu_peak = gpu.stop().await;
@@ -274,6 +324,8 @@ pub async fn run(
         "mode": loaded.mode.as_str(),
         "realtime": opts.realtime,
         "audio_ms": audio_ms,
+        "received_ms": outcome.audio_samples * 1000 / RATE,
+        "wall_ms": audio_start.elapsed().as_millis() as u64,
         "segments": st.segments,
         "forced_cuts": st.forced_cuts,
         "tentatives": st.tentatives,
@@ -281,9 +333,16 @@ pub async fn run(
         "stale": st.stale,
         "tentative_decode_ms": {"p50": percentile(&st.tentative_ms, 50), "p90": percentile(&st.tentative_ms, 90), "max": st.tentative_ms.iter().max()},
         "commit_decode_ms": {"p50": percentile(&st.commit_ms, 50), "p90": percentile(&st.commit_ms, 90), "max": st.commit_ms.iter().max()},
+        "stream_step_ms": {"p50": percentile(&st.tentative_ms, 50), "p90": percentile(&st.tentative_ms, 90), "n": st.tentative_ms.len()},
+        "stream_lag_max_ms": st.stream_lag_max_ms,
+        "stale_stream_events": st.stale_stream_events,
         "tentative_lag_ms": {"p50": percentile(&lags_t, 50), "p90": percentile(&lags_t, 90), "n": lags_t.len()},
         "commit_lag_ms": {"p50": percentile(&lags_c, 50), "p90": percentile(&lags_c, 90), "n": lags_c.len()},
-        "final_after_audio_ms": final_ms,
+        "tentative_delay_ms": {"p50": percentile(&delays, 50), "p90": percentile(&delays, 90), "n": delays.len()},
+        "tentative_delays_ms": delays,
+        "missed_words": missed.len(),
+        "missed": missed.iter().map(|(i, end)| json!({"word": i, "end_ms": end})).collect::<Vec<_>>(),
+        "final_latency_ms": final_ms,
         "peak_rss_mib": rss.map(|k| k / 1024),
         "gpu_used_base_mib": gpu_base,
         "gpu_used_peak_mib": gpu_peak,
@@ -298,11 +357,21 @@ pub async fn run(
             outcome.result, st.segments, st.forced_cuts, st.tentatives, st.commits, st.stale
         );
         println!(
-            "распознавание: хвост p50 {} / p90 {} мс, окончательное p50 {} / p90 {} мс",
+            "распознавание: шаг потока p50 {} / p90 {} мс, окончательное p50 {} / p90 {} мс",
             percentile(&st.tentative_ms, 50),
             percentile(&st.tentative_ms, 90),
             percentile(&st.commit_ms, 50),
             percentile(&st.commit_ms, 90)
+        );
+        println!(
+            "задержка слова по полному проходу: p50 {} / p90 {} мс, пропущено {}",
+            percentile(&delays, 50),
+            percentile(&delays, 90),
+            missed.len()
+        );
+        println!(
+            "отставание потока не больше {} мс, поздних событий потока {}",
+            st.stream_lag_max_ms, st.stale_stream_events
         );
         println!(
             "отставание от слова: хвост p50 {} / p90 {} мс, окончательный p50 {} / p90 {} мс",
@@ -312,7 +381,7 @@ pub async fn run(
             percentile(&lags_c, 90)
         );
         println!(
-            "итог после конца звука: {} мс, пик RSS {} МиБ, GPU занято {} → пик {} МиБ (+{})",
+            "итог после конца звука (final latency): {} мс, пик RSS {} МиБ, GPU занято {} → пик {} МиБ (+{})",
             final_ms.map_or("-".into(), |m| m.to_string()),
             rss.map_or("?".into(), |k| (k / 1024).to_string()),
             gpu_base.map_or("?".into(), |m| m.to_string()),
@@ -398,6 +467,29 @@ mod tests {
         assert_eq!(parse_used(" 7825 \n100\n"), Some(7825));
         assert_eq!(parse_used("[N/A]\n"), None);
         assert_eq!(parse_used(""), None);
+    }
+
+    #[test]
+    fn word_delays_follow_the_word_clock() {
+        let clock = [200, 600, 1000];
+        let rec = |wall_ms, newest| Record {
+            wall_ms,
+            kind: UpdateKind::Stream,
+            decode_ms: 0,
+            word_end_ms: newest,
+            committed_chars: 0,
+            tentative_chars: 0,
+        };
+        // Первое обновление дошло до 600, второе — до 1000.
+        let records = [rec(700, Some(600)), rec(1200, Some(1000))];
+        let (delays, missed) = word_delays(&clock, &records);
+        assert_eq!(delays, vec![500, 100, 200]);
+        assert!(missed.is_empty());
+        // Обновление без слов не закрывает ни одного слова.
+        let records = [rec(500, None)];
+        let (delays, missed) = word_delays(&clock, &records);
+        assert!(delays.is_empty());
+        assert_eq!(missed, vec![(0, 200), (1, 600), (2, 1000)]);
     }
 
     #[test]

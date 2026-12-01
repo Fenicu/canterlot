@@ -1,5 +1,6 @@
 //! Одна диктовка: звук от клиента, события движка, живой алгоритм, пределы и отмена.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -64,6 +65,8 @@ pub struct Outcome {
     pub stats: crate::live::Stats,
     pub listening_after: Option<Duration>,
     pub final_after_finish: Option<Duration>,
+    /// От последнего звукового кадра до `final` включительно.
+    pub final_after_audio: Option<Duration>,
 }
 
 pub struct Dictation<'a, S: Sink> {
@@ -96,6 +99,13 @@ struct State {
     listening_at: Option<Instant>,
     /// Последний подтверждённый текст: с ним диктовка заканчивается, если движок умер.
     committed: String,
+    final_after_audio: Option<Duration>,
+    /// Открытые потоки движка: поколение сегмента → идентификатор потока.
+    streams: HashMap<u64, u64>,
+    /// Начало шага потока в полёте: время шага идёт в статистику.
+    stream_started: Option<(u64, Instant)>,
+    /// Сколько слов потока уже пришло: шаг засчитывается, когда слов стало больше.
+    stream_words: HashMap<u64, usize>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -126,6 +136,10 @@ impl<S: Sink> Dictation<'_, S> {
             last_audio: Instant::now(),
             listening_at: None,
             committed: String::new(),
+            final_after_audio: None,
+            streams: HashMap::new(),
+            stream_started: None,
+            stream_words: HashMap::new(),
         };
         if let Some(l) = self.loaded.clone() {
             self.on_loaded(&mut st, l);
@@ -198,6 +212,7 @@ impl<S: Sink> Dictation<'_, S> {
                 .unwrap_or_default(),
             listening_after: st.listening_at.map(|t| t - self.started),
             final_after_finish: None,
+            final_after_audio: st.final_after_audio,
         };
         let mut outcome = outcome;
         if matches!(result, "finish" | "too_long") {
@@ -275,9 +290,51 @@ impl<S: Sink> Dictation<'_, S> {
                 Step::Done("engine_unavailable", EngineFate::Kill("load_failed"))
             }
             Event::Exited => self.engine_exited(st),
-            // Потоковые события подключает живой алгоритм: до него их некому
-            // заказать, но протокол уже существует.
-            Event::StreamOpened { .. } | Event::Streamed { .. } => Step::Continue,
+            Event::StreamOpened { generation, id } => {
+                st.streams.insert(generation, id);
+                let Some(live) = &mut st.live else {
+                    return Step::Continue;
+                };
+                let outs = live.on_stream_opened(generation, id);
+                self.handle_outs(st, outs)
+            }
+            Event::Streamed {
+                generation, result, ..
+            } => {
+                let Some(live) = &mut st.live else {
+                    return Step::Continue;
+                };
+                let words = match result {
+                    Ok(words) => words,
+                    Err(code) => {
+                        tracing::warn!(
+                            kind = "engine_failed",
+                            error = %code,
+                            "stream step failed"
+                        );
+                        return Step::Done("engine_failed", EngineFate::Kill("stream_failed"));
+                    }
+                };
+                // Шаг — это запрос, который довёл поток до новых слов: остальные несут
+                // меньше 320 мс и возвращаются, не дойдя до шага энкодера. Поздний ответ
+                // закрытого потока в счёт не идёт.
+                if st.streams.contains_key(&generation)
+                    && words.len() > st.stream_words.get(&generation).copied().unwrap_or(0)
+                {
+                    st.stream_words.insert(generation, words.len());
+                    if let Some((sent, started)) = st.stream_started
+                        && sent == generation
+                    {
+                        st.stream_started = None;
+                        live.stats_mut().tentatives += 1;
+                        live.stats_mut()
+                            .tentative_ms
+                            .push(started.elapsed().as_millis() as u32);
+                    }
+                }
+                let outs = live.on_streamed(generation, words);
+                self.handle_outs(st, outs)
+            }
             Event::Vad(Err(_)) => Step::Done("engine_failed", EngineFate::Kill("vad_failed")),
             Event::Vad(Ok(probs)) => {
                 st.vad_inflight = false;
@@ -331,8 +388,26 @@ impl<S: Sink> Dictation<'_, S> {
                     st.committed = u.committed.clone();
                     self.sink.text(u);
                 }
+                Out::StreamOpen { generation, .. } => {
+                    let _ = self.link.tx.send(Request::StreamOpen { generation });
+                }
+                Out::StreamFeed { generation, pcm } => {
+                    let Some(id) = st.streams.get(&generation).copied() else {
+                        continue;
+                    };
+                    st.stream_started = Some((generation, Instant::now()));
+                    let _ = self.link.tx.send(Request::StreamFeed { id, pcm });
+                }
+                Out::StreamClose { generation } => {
+                    st.stream_words.remove(&generation);
+                    if let Some(id) = st.streams.remove(&generation) {
+                        let _ = self.link.tx.send(Request::StreamClose { id });
+                    }
+                }
                 Out::Final(text) => {
                     st.committed = text.clone();
+                    st.final_after_audio =
+                        Some(Instant::now().saturating_duration_since(st.last_audio));
                     self.sink.final_text(text, st.reason);
                     return Step::Done(st.reason.as_str(), EngineFate::Keep);
                 }
@@ -369,6 +444,10 @@ impl<S: Sink> Dictation<'_, S> {
         }
         if let Some(id) = st.decode {
             let _ = self.link.tx.send(Request::Cancel { id });
+        }
+        // Потоки отменённой диктовки в движке больше не нужны.
+        for (_, id) in st.streams.drain() {
+            let _ = self.link.tx.send(Request::StreamClose { id });
         }
         let grace = tokio::time::sleep(self.limits.cancel_grace);
         tokio::pin!(grace);

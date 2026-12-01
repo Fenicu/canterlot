@@ -447,3 +447,48 @@ async fn live_text_and_final_carry_the_dictionary() {
     assert_eq!(socket.next(TIMEOUT).await, None);
     assert_eq!(socket.close_code, Some(1000));
 }
+
+#[tokio::test]
+async fn final_after_engine_failure_keeps_text_and_reason() {
+    let pool = canterlot_hub::testkit::db().await;
+    let speech = fake::start(|mut conn| async move {
+        let Some(start) = conn.next().await else {
+            return;
+        };
+        assert_eq!(start["type"], "start");
+        conn.send(json!({"type":"state","state":"listening","mode":"gpu"}))
+            .await;
+        loop {
+            match conn.next_frame().await {
+                Some(canterlot_hub::dictation::frame::Frame::Audio(_)) => {}
+                Some(canterlot_hub::dictation::frame::Frame::Json(bytes)) => {
+                    let value: Value = serde_json::from_slice(&bytes).unwrap();
+                    if value["type"] == "finish" {
+                        break;
+                    }
+                }
+                None => return,
+            }
+        }
+        // Движок умер посреди диктовки: служба отдаёт подтверждённый текст.
+        conn.send(json!({"type":"final","text":"Привет, это прове","reason":"error"}))
+            .await;
+    })
+    .await;
+    let hub = spawn_hub(pool, speech.socket.clone(), fast_timers()).await;
+
+    let mut socket = open(&hub).await;
+    socket.start().await;
+    assert_eq!(
+        socket.expect(TIMEOUT).await,
+        json!({"type": "state", "state": "listening", "mode": "gpu"})
+    );
+    socket.audio(&vec![0u8; 3200]).await;
+    socket.send(json!({"type": "finish"})).await;
+    let final_frame = socket.expect(TIMEOUT).await;
+    assert_eq!(final_frame["type"], "final", "{final_frame}");
+    assert_eq!(final_frame["reason"], "error", "сбой движка виден клиенту");
+    assert_eq!(final_frame["text"], "Привет, это прове");
+    assert_eq!(socket.next(TIMEOUT).await, None);
+    assert_eq!(socket.close_code, Some(1000));
+}
