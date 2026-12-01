@@ -222,7 +222,7 @@ use std::{path::PathBuf, time::Duration};
 use canterlot_hub::{
     config::DictationConfig,
     dictation::Timers,
-    testkit::{self, TestHub, TestHubOptions},
+    testkit::{self, TestClient, TestHub, TestHubOptions},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -284,6 +284,75 @@ async fn seed_term(
     .execute(pool)
     .await
     .expect("seed term");
+}
+
+fn in_process(hub: &TestHub) -> TestClient {
+    TestClient::in_process(canterlot_hub::http::router(hub.app().clone()))
+}
+
+#[tokio::test]
+async fn warm_requires_owner_session() {
+    let pool = canterlot_hub::testkit::db().await;
+    let speech = fake::start(|_conn| async {}).await;
+    let hub = spawn_hub(pool, speech.socket.clone(), fast_timers()).await;
+    // Без cookie сеанса, но с разрешённым источником: отказ должен быть 401, не 403.
+    let anonymous = in_process(&hub)
+        .with_header("Origin", testkit::TEST_ORIGIN)
+        .with_header("X-Canterlot-Client", "1");
+    let response = anonymous
+        .send(Method::POST, "/api/v1/dictation/warm", None, None)
+        .await;
+    assert_eq!(response.status, 401);
+}
+
+#[tokio::test]
+async fn warm_concurrent_calls_forward_once() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let speech = fake::start(move |mut conn| {
+        let tx = tx.clone();
+        async move {
+            while let Some(value) = conn.next().await {
+                if tx.send(value).is_err() {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    let hub = spawn_hub(pool, speech.socket.clone(), fast_timers()).await;
+    let client = in_process(&hub).as_owner();
+
+    let (first, second) = tokio::join!(
+        client.send(Method::POST, "/api/v1/dictation/warm", None, None),
+        client.send(Method::POST, "/api/v1/dictation/warm", None, None),
+    );
+    assert_eq!(first.status, 204);
+    assert_eq!(second.status, 204);
+    let frame = tokio::time::timeout(TIMEOUT, rx.recv())
+        .await
+        .expect("кадр прогрева")
+        .expect("соединение со службой");
+    assert_eq!(frame, json!({"type": "warm"}));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .is_err(),
+        "второй одновременный вызов не пересылается"
+    );
+}
+
+#[tokio::test]
+async fn warm_with_service_down_is_204() {
+    let pool = canterlot_hub::testkit::db().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let socket = dir.path().join("missing.sock");
+    let hub = spawn_hub(pool, socket, fast_timers()).await;
+    let response = in_process(&hub)
+        .as_owner()
+        .send(Method::POST, "/api/v1/dictation/warm", None, None)
+        .await;
+    assert_eq!(response.status, 204);
 }
 
 #[tokio::test]

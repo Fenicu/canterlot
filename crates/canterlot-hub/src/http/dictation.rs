@@ -6,6 +6,7 @@ use axum::{
         State,
         ws::{WebSocketUpgrade, rejection::WebSocketUpgradeRejection},
     },
+    http::StatusCode,
     response::Response,
 };
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -15,7 +16,7 @@ use utoipa::ToSchema;
 
 use crate::{
     dictation::{
-        HealthState,
+        HealthState, client,
         dictionary::{self, TermError, TermsBody},
         terms,
     },
@@ -33,6 +34,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(socket))
         .routes(routes!(status))
+        .routes(routes!(warm))
         .routes(routes!(read_terms, replace_terms))
 }
 
@@ -93,6 +95,26 @@ async fn status(State(s): State<AppState>, _o: Owner) -> Result<Json<DictationSt
             engine: health.engine,
         },
     }))
+}
+
+/// Прогрев движка перед первой записью. Ответ не ждёт загрузки и не зависит от
+/// службы: её состояние показывает `GET /api/v1/dictation/status`.
+#[utoipa::path(post,path="/api/v1/dictation/warm",tag="dictation",responses((status=204,description="Прогрев запущен или уже идёт; недоступная служба тоже даёт 204"),(status=401,description="Нет сеанса владельца")))]
+async fn warm(State(s): State<AppState>, o: Owner) -> StatusCode {
+    if s.dictation.enabled && s.dictation_state.take_warm(o.owner_id) {
+        let socket = s.dictation.socket.clone();
+        let timeout = s.dictation_timers.speech_connect;
+        tokio::spawn(async move {
+            if client::warm(&socket, timeout).await.is_err() {
+                tracing::info!(
+                    kind = "speech_unavailable",
+                    socket = %socket.display(),
+                    "speech service is not reachable for warm-up"
+                );
+            }
+        });
+    }
+    StatusCode::NO_CONTENT
 }
 
 impl From<TermError> for ApiError {

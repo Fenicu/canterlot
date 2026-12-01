@@ -36,6 +36,18 @@ pub async fn connect(socket: &Path, timeout: Duration) -> Result<UnixStream, NoS
         .map_err(|_| NoService)
 }
 
+/// Прогрев: шлём `warm` и не ждём загрузки. Служба ответит `health` в сокет,
+/// который мы уже закрыли; для неё это тот же конец прогрева.
+pub async fn warm(socket: &Path, timeout: Duration) -> Result<(), NoService> {
+    let mut stream = connect(socket, timeout).await?;
+    let request = serde_json::json!({"type": "warm"});
+    tokio::time::timeout(timeout, frame::write_json(&mut stream, &request))
+        .await
+        .map_err(|_| NoService)?
+        .map_err(|_| NoService)?;
+    Ok(())
+}
+
 pub async fn health(socket: &Path, timeout: Duration) -> Result<Health, NoService> {
     let mut stream = connect(socket, timeout).await?;
     let request = serde_json::json!({"type": "health"});

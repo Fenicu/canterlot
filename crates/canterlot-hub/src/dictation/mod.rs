@@ -60,6 +60,8 @@ impl Default for Timers {
 
 /// Звук не может опережать время с `start` больше чем на столько.
 pub const MAX_LEAD: Duration = Duration::from_secs(5);
+/// Прогрев диктовки не пересылается чаще раза в столько на владельца.
+pub const WARM_THROTTLE: Duration = Duration::from_secs(30);
 /// Пределы WS-сообщений диктовки: текст и звук проверяются вручную.
 pub const MAX_TEXT_BYTES: usize = 4096;
 pub const MAX_AUDIO_BYTES: usize = 8192;
@@ -90,6 +92,7 @@ pub struct State {
     pub(crate) active: Mutex<Option<Active>>,
     generation: AtomicU64,
     health: tokio::sync::Mutex<Option<(Instant, HealthState)>>,
+    warm: Mutex<Option<(uuid::Uuid, Instant)>>,
 }
 
 impl Default for State {
@@ -98,6 +101,7 @@ impl Default for State {
             active: Mutex::new(None),
             generation: AtomicU64::new(0),
             health: tokio::sync::Mutex::new(None),
+            warm: Mutex::new(None),
         }
     }
 }
@@ -129,6 +133,21 @@ impl State {
         };
         *cached = Some((Instant::now(), state.clone()));
         state
+    }
+
+    /// Занять слот прогрева: `true` — можно пересылать. Слот занимается до отправки,
+    /// поэтому одновременные вкладки дают один запрос.
+    pub(crate) fn take_warm(&self, owner_id: uuid::Uuid) -> bool {
+        let mut last = self.warm.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if let Some((owner, at)) = *last
+            && owner == owner_id
+            && now.duration_since(at) < WARM_THROTTLE
+        {
+            return false;
+        }
+        *last = Some((owner_id, now));
+        true
     }
 
     /// Занять слот владельца. `Some(true)` — прежняя диктовка того же сеанса

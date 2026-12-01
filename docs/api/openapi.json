@@ -9159,6 +9159,60 @@
         }
       }
     },
+    "/api/v1/dictation/warm": {
+      "post": {
+        "tags": [
+          "dictation"
+        ],
+        "summary": "Прогрев движка перед первой записью. Ответ не ждёт загрузки и не зависит от\nслужбы: её состояние показывает `GET /api/v1/dictation/status`.",
+        "operationId": "post__api_v1_dictation_warm",
+        "responses": {
+          "204": {
+            "description": "Прогрев запущен или уже идёт; недоступная служба тоже даёт 204",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "401": {
+            "description": "Нет сеанса владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/events": {
       "get": {
         "tags": [
