@@ -8,6 +8,14 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const DEFAULT_SOCKET: &str = "/run/canterlot-speech/speech.sock";
+pub const DEFAULT_CACHE_DIR: &str = "/var/cache/canterlot-speech";
+/// Языки пакета ML2 (поле `languages` манифеста): `auto` и 21 язык, `kz` —
+/// псевдоним `kk`. Список проверяется при разборе конфигурации, чтобы опечатка
+/// не превращалась в молчаливый `auto`.
+pub const LANGUAGE_CODES: [&str; 23] = [
+    "auto", "ru", "en", "kk", "kz", "ky", "uz", "be", "fr", "es", "ba", "ka", "hy", "ro", "tk",
+    "az", "tg", "de", "it", "nl", "pl", "pt", "tt",
+];
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,7 +28,9 @@ pub struct Config {
     pub threads: u32,
     #[serde(default = "default_idle_unload", with = "humantime_serde")]
     pub idle_unload: Duration,
-    pub model: ModelFile,
+    #[serde(default = "default_cache_dir")]
+    pub cache_dir: PathBuf,
+    pub asr: AsrConfig,
     pub vad: ModelFile,
     #[serde(default)]
     pub limits: Limits,
@@ -35,6 +45,36 @@ pub enum Device {
     Auto,
     Gpu,
     Cpu,
+}
+
+/// Распознавание: пакет модели, библиотека ONNX Runtime и язык.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AsrConfig {
+    pub model_dir: PathBuf,
+    pub manifest_sha256: String,
+    pub onnxruntime: PathBuf,
+    #[serde(default = "default_language")]
+    pub language: String,
+}
+
+impl AsrConfig {
+    /// Код языка для манифеста: `kz` — псевдоним `kk`.
+    pub fn language_code(&self) -> &str {
+        if self.language == "kz" {
+            "kk"
+        } else {
+            &self.language
+        }
+    }
+
+    /// Имя каталога модели: `health` в режиме ложного движка.
+    pub fn model_name(&self) -> String {
+        self.model_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -120,11 +160,17 @@ impl Default for LiveConfig {
 fn default_socket() -> PathBuf {
     PathBuf::from(DEFAULT_SOCKET)
 }
+fn default_cache_dir() -> PathBuf {
+    PathBuf::from(DEFAULT_CACHE_DIR)
+}
 fn default_threads() -> u32 {
     4
 }
 fn default_idle_unload() -> Duration {
     Duration::from_secs(30 * 60)
+}
+fn default_language() -> String {
+    "auto".to_owned()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -154,7 +200,8 @@ impl Config {
             other => other,
         })?;
         let base = path.parent().unwrap_or(Path::new("."));
-        config.model.path = base.join(&config.model.path);
+        config.asr.model_dir = base.join(&config.asr.model_dir);
+        config.asr.onnxruntime = base.join(&config.asr.onnxruntime);
         config.vad.path = base.join(&config.vad.path);
         Ok(config)
     }
@@ -170,13 +217,22 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigError> {
         let bad = |m: &str| Err(ConfigError::Invalid(m.to_owned()));
-        for (name, file) in [("model", &self.model), ("vad", &self.vad)] {
-            let hex = &file.sha256;
+        for (name, hex) in [
+            ("asr.manifest_sha256", &self.asr.manifest_sha256),
+            ("vad.sha256", &self.vad.sha256),
+        ] {
             if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(ConfigError::Invalid(format!(
-                    "{name}.sha256: нужны 64 шестнадцатеричных символа"
+                    "{name}: нужны 64 шестнадцатеричных символа"
                 )));
             }
+        }
+        if !LANGUAGE_CODES.contains(&self.asr.language.as_str()) {
+            return Err(ConfigError::Invalid(format!(
+                "asr.language: неизвестный язык {:?}, допустимы: {}",
+                self.asr.language,
+                LANGUAGE_CODES.join(", ")
+            )));
         }
         if self.threads == 0 || self.threads > 256 {
             return bad("threads: от 1 до 256");
@@ -220,17 +276,6 @@ impl Config {
         }
         Ok(())
     }
-
-    /// Имя модели для `health`: имя файла без `.gguf`.
-    pub fn model_name(&self) -> String {
-        let name = self
-            .model
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        name.trim_suffix(".gguf").to_owned()
-    }
 }
 
 /// sha256 файла в нижнем регистре.
@@ -264,34 +309,27 @@ pub fn fingerprint(path: &Path) -> std::io::Result<String> {
     ))
 }
 
-/// Отпечатки моделей после проверки sha256: `serve` передаёт их движку, и тот не
-/// пересчитывает sha256 неизменённых файлов (740 МБ — секунды без SHA-NI).
-pub fn verified_fingerprints(config: &Config) -> Result<Vec<String>, String> {
-    verify_models(config)?;
-    [&config.model, &config.vad]
-        .iter()
-        .map(|f| fingerprint(&f.path).map_err(|e| format!("{}: {e}", f.path.display())))
-        .collect()
+/// Проверить sha256 VAD и вернуть отпечаток проверенного файла.
+pub fn verify_vad(config: &Config) -> Result<String, String> {
+    verify_one("vad", &config.vad)?;
+    fingerprint(&config.vad.path).map_err(|e| {
+        format!(
+            "vad: не удалось прочитать {}: {e}",
+            config.vad.path.display()
+        )
+    })
 }
 
-/// Сверяет sha256 файлов, чей отпечаток не совпадает с уже проверенным.
-/// Возвращает число пересчитанных файлов.
-pub fn verify_models_known(config: &Config, known: &[String]) -> Result<usize, String> {
-    let mut hashed = 0;
-    for (i, (name, file)) in [("model", &config.model), ("vad", &config.vad)]
-        .into_iter()
-        .enumerate()
+/// Сверить VAD с отпечатками, уже проверенными при запуске службы: неизменённый
+/// файл не хешируется. Возвращает `true`, если sha256 пришлось пересчитать.
+pub fn verify_vad_known(config: &Config, known: &[String]) -> Result<bool, String> {
+    if let Ok(current) = fingerprint(&config.vad.path)
+        && known.iter().any(|k| k == &current)
     {
-        if known
-            .get(i)
-            .is_some_and(|k| fingerprint(&file.path).is_ok_and(|f| &f == k))
-        {
-            continue;
-        }
-        hashed += 1;
-        verify_one(name, file)?;
+        return Ok(false);
     }
-    Ok(hashed)
+    verify_one("vad", &config.vad)?;
+    Ok(true)
 }
 
 fn verify_one(name: &str, file: &ModelFile) -> Result<(), String> {
@@ -306,29 +344,15 @@ fn verify_one(name: &str, file: &ModelFile) -> Result<(), String> {
     Ok(())
 }
 
-/// Сверяет sha256 обоих файлов моделей; ошибка называет файл, но не содержимое.
-pub fn verify_models(config: &Config) -> Result<(), String> {
-    for (name, file) in [("model", &config.model), ("vad", &config.vad)] {
-        let got = file_sha256(&file.path)
-            .map_err(|e| format!("{name}: не удалось прочитать {}: {e}", file.path.display()))?;
-        if !got.eq_ignore_ascii_case(&file.sha256) {
-            return Err(format!(
-                "{name}: sha256 {} не совпадает с конфигурацией",
-                file.path.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MIN: &str = r#"
-[model]
-path = "m.gguf"
-sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+[asr]
+model_dir = "gigaam-ml2-s320"
+manifest_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+onnxruntime = "libonnxruntime.so.1.23.2"
 [vad]
 path = "v.gguf"
 sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
@@ -341,6 +365,9 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
         assert_eq!(c.device, Device::Auto);
         assert_eq!(c.threads, 4);
         assert_eq!(c.idle_unload, Duration::from_secs(30 * 60));
+        assert_eq!(c.cache_dir, PathBuf::from(DEFAULT_CACHE_DIR));
+        assert_eq!(c.asr.language, "auto");
+        assert_eq!(c.asr.model_name(), "gigaam-ml2-s320");
         assert_eq!(c.live.tentative_interval, Duration::from_millis(500));
         assert_eq!(c.live.pause, Duration::from_millis(500));
         assert_eq!(c.live.max_segment, Duration::from_secs(20));
@@ -348,7 +375,6 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
         assert_eq!(c.live.overlap, Duration::from_millis(300));
         assert_eq!(c.limits.max_audio, Duration::from_secs(600));
         assert_eq!(c.limits.lifetime, Duration::from_secs(660));
-        assert_eq!(c.model_name(), "m");
     }
 
     #[test]
@@ -357,6 +383,8 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
         assert!(Config::parse(&text).is_err());
         let text = format!("extra = 1\n{MIN}");
         assert!(Config::parse(&text).is_err());
+        let text = format!("{MIN}\n[model]\npath = \"m.gguf\"\n");
+        assert!(Config::parse(&text).is_err(), "старая секция [model]");
     }
 
     #[test]
@@ -368,60 +396,91 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
     }
 
     #[test]
-    fn verify_models_refuses_mismatch() {
+    fn config_rejects_unknown_language() {
+        // Секция [asr] уже есть: вставляем ключ в неё, а не заводим вторую.
+        let text = MIN.replace(
+            "onnxruntime = \"libonnxruntime.so.1.23.2\"",
+            "onnxruntime = \"libonnxruntime.so.1.23.2\"\nlanguage = \"xx\"",
+        );
+        assert!(text.contains("language = \"xx\""), "{text}");
+        let err = Config::parse(&text).unwrap_err().to_string();
+        assert!(err.contains("xx"), "ошибка называет значение: {err}");
+        assert!(err.contains("auto"), "ошибка называет допустимые: {err}");
+        assert!(err.contains("ru"), "{err}");
+    }
+
+    #[test]
+    fn config_kz_aliases_kk() {
+        let text = MIN.replace(
+            "onnxruntime = \"libonnxruntime.so.1.23.2\"",
+            "onnxruntime = \"libonnxruntime.so.1.23.2\"\nlanguage = \"kz\"",
+        );
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.asr.language, "kz");
+        assert_eq!(c.asr.language_code(), "kk");
+        let c = Config::parse(MIN).unwrap();
+        assert_eq!(c.asr.language_code(), "auto");
+    }
+
+    #[test]
+    fn load_joins_relative_paths_to_the_config_dir() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("m.gguf"), b"model").unwrap();
-        std::fs::write(dir.path().join("v.gguf"), b"vad").unwrap();
         let cfg_path = dir.path().join("speech.toml");
-        let good_m = file_sha256(&dir.path().join("m.gguf")).unwrap();
+        std::fs::write(&cfg_path, MIN).unwrap();
+        let c = Config::load(&cfg_path).unwrap();
+        assert_eq!(c.asr.model_dir, dir.path().join("gigaam-ml2-s320"));
+        assert_eq!(
+            c.asr.onnxruntime,
+            dir.path().join("libonnxruntime.so.1.23.2")
+        );
+        assert_eq!(c.vad.path, dir.path().join("v.gguf"));
+    }
+
+    #[test]
+    fn verify_vad_refuses_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("v.gguf"), b"vad").unwrap();
         let good_v = file_sha256(&dir.path().join("v.gguf")).unwrap();
-        let text = MIN
-            .replace(
-                "0000000000000000000000000000000000000000000000000000000000000000",
-                &good_m,
-            )
-            .replace(
-                "1111111111111111111111111111111111111111111111111111111111111111",
-                &good_v,
-            );
+        let text = MIN.replace(
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            &good_v,
+        );
+        let cfg_path = dir.path().join("speech.toml");
         std::fs::write(&cfg_path, &text).unwrap();
         let c = Config::load(&cfg_path).unwrap();
-        verify_models(&c).unwrap();
-        std::fs::write(&cfg_path, text.replace(&good_v, &good_m)).unwrap();
+        let fingerprint = verify_vad(&c).unwrap();
+        verify_vad(&c).unwrap();
+        assert!(!verify_vad_known(&c, &[fingerprint]).unwrap());
+        assert!(verify_vad_known(&c, &[]).unwrap());
+        std::fs::write(&cfg_path, text.replace(&good_v, &"0".repeat(64))).unwrap();
         let c = Config::load(&cfg_path).unwrap();
-        let err = verify_models(&c).unwrap_err();
+        let err = verify_vad(&c).unwrap_err();
         assert!(err.starts_with("vad:"), "{err}");
     }
 
     #[test]
     fn known_fingerprint_skips_hash_until_file_changes() {
         let dir = tempfile::tempdir().unwrap();
-        let (m, v) = (dir.path().join("m.gguf"), dir.path().join("v.gguf"));
-        std::fs::write(&m, b"model").unwrap();
+        let v = dir.path().join("v.gguf");
         std::fs::write(&v, b"vad").unwrap();
-        let text = MIN
-            .replace(
-                "0000000000000000000000000000000000000000000000000000000000000000",
-                &file_sha256(&m).unwrap(),
-            )
-            .replace(
-                "1111111111111111111111111111111111111111111111111111111111111111",
-                &file_sha256(&v).unwrap(),
-            );
+        let text = MIN.replace(
+            "1111111111111111111111111111111111111111111111111111111111111111",
+            &file_sha256(&v).unwrap(),
+        );
         let cfg_path = dir.path().join("speech.toml");
         std::fs::write(&cfg_path, text).unwrap();
         let c = Config::load(&cfg_path).unwrap();
-        let known = verified_fingerprints(&c).unwrap();
-        assert_eq!(verify_models_known(&c, &known).unwrap(), 0);
-        assert_eq!(verify_models_known(&c, &[]).unwrap(), 2);
+        let known = vec![verify_vad(&c).unwrap()];
+        assert!(!verify_vad_known(&c, &known).unwrap());
+        assert!(verify_vad_known(&c, &[]).unwrap());
         // Подмена файла переименованием: другой inode, sha256 считается заново.
-        let tmp = dir.path().join("m.new");
+        let tmp = dir.path().join("v.new");
         std::fs::write(&tmp, b"other").unwrap();
-        std::fs::rename(&tmp, &m).unwrap();
+        std::fs::rename(&tmp, &v).unwrap();
         assert!(
-            verify_models_known(&c, &known)
+            verify_vad_known(&c, &known)
                 .unwrap_err()
-                .starts_with("model:")
+                .starts_with("vad:")
         );
     }
 }

@@ -44,6 +44,8 @@ type LoadWait = watch::Receiver<bool>;
 pub struct Server {
     config: Config,
     spec: ChildSpec,
+    /// Идентификатор модели из манифеста: `health.model`.
+    model_id: String,
     slot: tokio::sync::Mutex<Slot>,
     /// Загрузка, идущая по `warm`: получатель сигнала её конца.
     load: Mutex<Option<LoadWait>>,
@@ -55,10 +57,11 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(config: Config, spec: ChildSpec) -> Arc<Server> {
+    pub fn new(config: Config, spec: ChildSpec, model_id: String) -> Arc<Server> {
         Arc::new(Server {
             config,
             spec,
+            model_id,
             slot: tokio::sync::Mutex::new(Slot::default()),
             load: Mutex::new(None),
             waiting: AtomicUsize::new(0),
@@ -115,7 +118,7 @@ impl Server {
             "ok": st.load_error.is_none(),
             "engine": if st.warm { "warm" } else { "cold" },
             "mode": st.mode.map(Mode::as_str),
-            "model": self.config.model_name(),
+            "model": self.model_id,
             "busy": st.busy,
         })
     }
@@ -214,6 +217,12 @@ impl Server {
                     mode = mode.as_str(),
                     load_ms = loaded.load_ms,
                     hash_ms = loaded.hash_ms,
+                    parse_ms = loaded.parse_ms,
+                    sessions_ms = loaded.sessions_ms,
+                    warmup_ms = loaded.warmup_ms,
+                    cache = loaded.cache.as_deref().unwrap_or(""),
+                    vram_mib = loaded.vram_mib.unwrap_or(0),
+                    gpu_error = loaded.gpu_error.as_deref().unwrap_or(""),
                     "engine loaded for warm-up"
                 );
                 self.arm_unload();
@@ -407,6 +416,11 @@ impl Server {
                 mode = l.mode.as_str(),
                 load_ms = l.load_ms,
                 hash_ms = l.hash_ms,
+                parse_ms = l.parse_ms,
+                sessions_ms = l.sessions_ms,
+                warmup_ms = l.warmup_ms,
+                cache = l.cache.as_deref().unwrap_or(""),
+                vram_mib = l.vram_mib.unwrap_or(0),
                 gpu_error = l.gpu_error.as_deref().unwrap_or(""),
                 "engine loaded"
             );

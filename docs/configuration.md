@@ -849,17 +849,20 @@ canterlot-hub machine rotate-token --config ~/.config/canterlot/hub.toml --machi
 
 ## Служба распознавания речи (speech.toml)
 
-`canterlot-speech serve --config /etc/canterlot/speech.toml` — служба диктовки на хосте хаба: хаб пересылает ей звук из PWA по unix-сокету, она возвращает текст (устройство и протокол — [docs/design/dictation.md](design/dictation.md)). Модели скачиваются заранее: `parakeet-tdt-0.6b-v3` Q8_0 из `handy-computer/parakeet-tdt-0.6b-v3-gguf` и Silero VAD из `handy-computer/silero-vad-v6.2-gguf`. Неизвестные ключи — ошибка запуска; несовпадение sha256 модели — отказ запуска (и отказ загрузки движком).
+`canterlot-speech serve --config /etc/canterlot/speech.toml` — служба диктовки на хосте хаба: хаб пересылает ей звук из PWA по unix-сокету, она возвращает текст (устройство и протокол — [docs/design/dictation.md](design/dictation.md)). Распознаёт GigaAM-Multilingual-v2 через ONNX Runtime, детектор речи — Silero VAD. Заранее готовятся: пакет модели `gigaam-ml2-s320` (его собирает `scripts/speech/export-gigaam.py`, состав — в [dictation.md §3.4](design/dictation.md#34-пакет-модели)), библиотека ONNX Runtime 1.23.2 для CUDA 12 и Silero VAD из `handy-computer/silero-vad-v6.2-gguf`. Неизвестные ключи — ошибка запуска; несовпадение `manifest_sha256` или sha256 файла пакета — отказ запуска (и отказ загрузки движком).
 
 ```toml
 socket = "/run/canterlot-speech/speech.sock" # права сокета задаёт UMask=0117 юнита (0660)
-device = "auto"      # auto: CUDA, при сбое инициализации или нехватке памяти GPU — CPU; gpu: только CUDA; cpu: только CPU
-threads = 4          # потоки CPU для распознавания (режим CPU и операции на CPU)
-idle_unload = "5m"   # движок без диктовок выгружается: процесс завершается, VRAM свободна
+device = "auto"      # auto: CUDA, при сбое CUDA или прогрева — CPU; gpu: только CUDA; cpu: только CPU
+threads = 4          # потоки CPU для распознавания (режим CPU)
+idle_unload = "30m"  # движок без диктовок выгружается: процесс завершается, VRAM свободна
+cache_dir = "/var/cache/canterlot-speech" # кэш оптимизированных графов (CacheDirectory юнита)
 
-[model]              # пути относительные к каталогу этого файла или абсолютные
-path = "/var/lib/canterlot-speech/models/parakeet-tdt-0.6b-v3-Q8_0.gguf"
-sha256 = "<64 шестнадцатеричных символа>"
+[asr]                # пути относительные к каталогу этого файла или абсолютные
+model_dir = "/var/lib/canterlot-speech/models/gigaam-ml2-s320"
+manifest_sha256 = "<64 шестнадцатеричных символа>" # sha256 файла manifest.json
+onnxruntime = "/opt/onnxruntime-1.23.2/lib/libonnxruntime.so.1.23.2"
+language = "auto"    # auto, ru, en, kk (kz — псевдоним), ky, uz, be, fr, es, ba, ka, hy, ro, tk, az, tg, de, it, nl, pl, pt, tt
 
 [vad]
 path = "/var/lib/canterlot-speech/models/silero-vad-v6.2.gguf"
@@ -889,4 +892,4 @@ vad_neg_threshold = 0.35
 
 `canterlot-speech health --socket PATH` печатает `{"ok":…,"engine":"cold"|"warm","mode":…,"model":…}` и выходит с кодом 0 только при `ok`; недоступный сокет — код 1 и строка `speech_unavailable` уровня INFO в stderr. `canterlot-speech probe --config FILE --wav FILE [--realtime] [--json] [--text]` прогоняет живой алгоритм на записи в одном процессе и печатает время загрузки, задержки обновлений, длительности распознавания, пик RSS и память GPU.
 
-Сборка выпуска (`--features cuda`) динамически зависит от `libcuda.so.1` (драйвер), `libcudart.so.12`, `libcublas.so.12` и `libcublasLt.so.12` (CUDA 12.x, CUDA 13 не поддерживает V100); без них бинарник не запускается. Сборка без фич — только CPU.
+Служба не компонуется с CUDA: transcribe.cpp собирается без неё (там только Silero VAD на CPU), а ONNX Runtime загружается из `[asr].onnxruntime` при старте движка. Поэтому ONNX Runtime 1.23.2 (CUDA 12, cuDNN 9), библиотеки CUDA 12 и cuDNN 9 — предварительные условия хоста, а не содержимое выпуска. Отсутствие ONNX Runtime — фатальная ошибка загрузки `ort_core_missing`; сбой CUDA-провайдера или прогрева при `device = "auto"` уводит движок на CPU (режим `cpu`, только окончательный текст). Порядок установки и проверки — в [pilot.md](deploy/pilot.md).

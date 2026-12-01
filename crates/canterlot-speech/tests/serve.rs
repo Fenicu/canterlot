@@ -34,17 +34,17 @@ impl Service {
             .prefix("cs")
             .tempdir_in("/tmp")
             .unwrap();
-        std::fs::write(dir.path().join("m.gguf"), b"model").unwrap();
         std::fs::write(dir.path().join("v.gguf"), b"vad").unwrap();
-        let sm = file_sha256(&dir.path().join("m.gguf")).unwrap();
         let sv = file_sha256(&dir.path().join("v.gguf")).unwrap();
         let socket = dir.path().join("s.sock");
         let config = dir.path().join("speech.toml");
+        // Ложному движку пакет модели не нужен: только форма секции [asr].
         std::fs::write(
             &config,
             format!(
-                "socket = \"{}\"\n{extra}\n[model]\npath = \"m.gguf\"\nsha256 = \"{sm}\"\n[vad]\npath = \"v.gguf\"\nsha256 = \"{sv}\"\n[limits]\n{limits}\n",
-                socket.display()
+                "socket = \"{}\"\n{extra}\n[asr]\nmodel_dir = \"model\"\nmanifest_sha256 = \"{}\"\nonnxruntime = \"libonnxruntime.so\"\n[vad]\npath = \"v.gguf\"\nsha256 = \"{sv}\"\n[limits]\n{limits}\n",
+                socket.display(),
+                "0".repeat(64)
             ),
         )
         .unwrap();
@@ -222,7 +222,7 @@ async fn dictation_buffers_while_loading_and_finishes_with_final() {
     assert_eq!(h["ok"], true);
     assert_eq!(h["engine"], "cold");
     assert_eq!(h["mode"], Value::Null);
-    assert_eq!(h["model"], "m");
+    assert_eq!(h["model"], "model");
 
     let mut s = svc.start().await;
     send_audio(&mut s, SPEECH_PAUSE_SPEECH).await;

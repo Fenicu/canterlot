@@ -49,8 +49,16 @@ fn graphs_for(device: DeviceKind) -> &'static [&'static str] {
 }
 
 /// Опции CUDA, которые входят в ключ кэша и в наблюдаемость.
-pub const EP_OPTIONS: &str =
+pub const CUDA_EP_OPTIONS: &str =
     "cudnn_conv_algo_search=HEURISTIC;arena_extend_strategy=kSameAsRequested;intra_op_threads=1";
+
+/// Опции провайдера: на CUDA — свои, на CPU — только число потоков.
+pub fn ep_options(device: DeviceKind, threads: u32) -> String {
+    match device {
+        DeviceKind::Cuda => CUDA_EP_OPTIONS.to_owned(),
+        DeviceKind::Cpu => format!("intra_op_threads={}", threads.max(1)),
+    }
+}
 
 /// Сбой загрузки с именованным кодом.
 #[derive(Debug, Clone)]
@@ -129,6 +137,7 @@ pub fn cache_key(
     manifest: &Manifest,
     library: &Path,
     device: DeviceKind,
+    threads: u32,
 ) -> Result<cache::CacheKey, LoadError> {
     let version = weights::runtime_version(library)
         .ok_or_else(|| LoadError::new("ort_abi", "ONNX Runtime reports no version"))?;
@@ -138,7 +147,7 @@ pub fn cache_key(
         ort_version: version,
         ort_lib_sha256: sha,
         ep: device.ep(),
-        ep_options: EP_OPTIONS.to_string(),
+        ep_options: ep_options(device, threads),
         compute_capability: compute_capability(),
         manifest_sha256: manifest.sha256.clone(),
     })
@@ -169,13 +178,76 @@ pub fn build_graphs(
     library: &Path,
     cache_dir: &Path,
     device: DeviceKind,
+    threads: u32,
 ) -> Result<(GraphSet, CacheOutcome), LoadError> {
-    let key = cache_key(manifest, library, device)?;
-    let dest = cache_path(cache_dir, &key);
-    if let Some(graphs) = load_cache(env, manifest, dir, &key, cache_dir, device)? {
+    // CPU-путь идёт без кэша графов: оптимизатор ONNX Runtime не умеет
+    // сериализовать граф, чьи большие тензоры лежат во внешнем `weights.bin`
+    // («Protobuf serialization failed»), а делить веса на CPU незачем.
+    if device == DeviceKind::Cpu {
+        let build = GraphBuild {
+            env,
+            manifest,
+            dir,
+            weights: None,
+            optimized: None,
+            device,
+            threads,
+        };
+        let sessions = build.create(graphs_for(device))?;
+        return Ok((assemble(sessions, None, None), CacheOutcome::Disabled));
+    }
+    let key = cache_key(manifest, library, device, threads)?;
+    if let Some(graphs) = load_cache(env, manifest, dir, &key, cache_dir, device, threads)? {
         return Ok((graphs, CacheOutcome::Hit));
     }
-    build_and_publish(env, manifest, dir, cache_dir, &dest, &key, device)
+    build_and_publish(env, manifest, dir, cache_dir, &key, device, threads)
+}
+
+/// Всё общее для создания сессий одного набора графов.
+struct GraphBuild<'a> {
+    env: &'a Environment,
+    manifest: &'a Manifest,
+    dir: &'a Path,
+    weights: Option<&'a SharedWeights>,
+    optimized: Option<&'a Path>,
+    device: DeviceKind,
+    threads: u32,
+}
+
+impl GraphBuild<'_> {
+    /// Создать сессии в порядке `graphs`.
+    ///
+    /// Сессии создаются по одной: замер T3 показал, что два потока (полный
+    /// проход отдельно от потоковых графов) дают не выигрыш, а +0,8 с к
+    /// загрузке из кэша, и видеопамяти не экономят.
+    fn create(&self, graphs: &[&'static str]) -> Result<Vec<(&'static str, Session)>, LoadError> {
+        let mut sessions = Vec::with_capacity(graphs.len());
+        for graph in graphs {
+            let path = self.dir.join(
+                &self
+                    .manifest
+                    .graph(graph)
+                    .expect("manifest is validated")
+                    .file,
+            );
+            let target = self
+                .optimized
+                .map(|staging| staging.join(format!("{graph}.onnx")));
+            let started = std::time::Instant::now();
+            let session = open_session(
+                self.env,
+                path.as_path(),
+                self.device,
+                self.weights,
+                target.as_deref(),
+                graph,
+                self.threads,
+            )?;
+            tracing::info!("session {graph}: {:?}", started.elapsed());
+            sessions.push((*graph, session));
+        }
+        Ok(sessions)
+    }
 }
 
 fn load_cache(
@@ -185,6 +257,7 @@ fn load_cache(
     key: &cache::CacheKey,
     cache_dir: &Path,
     device: DeviceKind,
+    threads: u32,
 ) -> Result<Option<GraphSet>, LoadError> {
     let graphs = graphs_for(device);
     let entry = match cache::open(cache_dir, key, graphs) {
@@ -213,15 +286,19 @@ fn load_cache(
         },
         DeviceKind::Cpu => None,
     };
-    match create(
-        env,
-        manifest,
-        &entry.dir,
-        device,
-        shared.as_ref(),
-        None,
-        graphs,
-    ) {
+    let created = {
+        let build = GraphBuild {
+            env,
+            manifest,
+            dir: &entry.dir,
+            weights: shared.as_ref(),
+            optimized: None,
+            device,
+            threads,
+        };
+        build.create(graphs)
+    };
+    match created {
         Ok(sessions) => {
             if let Some(weights) = &shared {
                 tracing::info!(
@@ -247,10 +324,11 @@ fn build_and_publish(
     manifest: &Manifest,
     dir: &Path,
     cache_dir: &Path,
-    dest: &Path,
     key: &cache::CacheKey,
     device: DeviceKind,
+    threads: u32,
 ) -> Result<(GraphSet, CacheOutcome), LoadError> {
+    let dest = cache_path(cache_dir, key);
     let staging = cache::staging_dir(cache_dir, key);
     let _ = std::fs::remove_dir_all(&staging);
     let prepared = std::fs::create_dir_all(&staging)
@@ -273,21 +351,24 @@ fn build_and_publish(
         }
         DeviceKind::Cpu => None,
     };
-    let sessions = create(
-        env,
-        manifest,
-        dir,
-        device,
-        shared.as_ref(),
-        staging_ok.then_some(staging.as_path()),
-        graphs_for(device),
-    )?;
+    let sessions = {
+        let build = GraphBuild {
+            env,
+            manifest,
+            dir,
+            weights: shared.as_ref(),
+            optimized: staging_ok.then_some(staging.as_path()),
+            device,
+            threads,
+        };
+        build.create(graphs_for(device))?
+    };
     let graphs = assemble(sessions, shared, None);
     if !staging_ok {
         return Ok((graphs, CacheOutcome::WriteFailed));
     }
     let outcome = match cache::build_map(manifest, dir, &staging, graphs_for(device)) {
-        Ok(_) => match cache::publish_atomic(&staging, dest) {
+        Ok(_) => match cache::publish_atomic(&staging, &dest) {
             Ok(()) => CacheOutcome::Built,
             Err(e) => {
                 tracing::warn!("cache_write_failed: publish {}: {e}", dest.display());
@@ -321,7 +402,7 @@ pub fn cuda_memory_info(
             .expect("manifest is validated")
             .file,
     );
-    let bootstrap = open_session(env, &path, DeviceKind::Cuda, None, None, "e2e_decoder")?;
+    let bootstrap = open_session(env, &path, DeviceKind::Cuda, None, None, "e2e_decoder", 1)?;
     let wanted = MemoryInfo::new(
         AllocationDevice::CUDA,
         0,
@@ -335,35 +416,6 @@ pub fn cuda_memory_info(
     drop(allocator);
     drop(bootstrap);
     Ok(info)
-}
-
-/// Создать сессии в порядке `graphs`.
-fn create(
-    env: &Environment,
-    manifest: &Manifest,
-    dir: &Path,
-    device: DeviceKind,
-    weights: Option<&SharedWeights>,
-    optimized: Option<&Path>,
-    graphs: &[&'static str],
-) -> Result<Vec<(&'static str, Session)>, LoadError> {
-    let mut sessions = Vec::with_capacity(graphs.len());
-    for graph in graphs {
-        let path = dir.join(&manifest.graph(graph).expect("manifest is validated").file);
-        let target = optimized.map(|staging| staging.join(format!("{graph}.onnx")));
-        let started = std::time::Instant::now();
-        let session = open_session(
-            env,
-            path.as_path(),
-            device,
-            weights,
-            target.as_deref(),
-            graph,
-        )?;
-        tracing::info!("session {graph}: {:?}", started.elapsed());
-        sessions.push((*graph, session));
-    }
-    Ok(sessions)
 }
 
 /// Собрать набор из созданных сессий.
@@ -402,6 +454,7 @@ pub fn open_session(
     weights: Option<&SharedWeights>,
     optimized: Option<&Path>,
     graph: &str,
+    threads: u32,
 ) -> Result<Session, LoadError> {
     let mut builder = Session::builder(env).map_err(|e| wrap(device, graph, e))?;
     builder = builder
@@ -411,9 +464,13 @@ pub fn open_session(
         })
         .map_err(|e| wrap(device, graph, e))?;
     // Один поток на время создания: так быстрее готовится граф, а тяжёлая
-    // работа всё равно на видеокарте.
+    // работа всё равно на видеокарте. На CPU потоков столько, сколько задано
+    // в конфигурации: там же идёт и вывод.
     builder = builder
-        .with_intra_threads(1)
+        .with_intra_threads(match device {
+            DeviceKind::Cuda => 1,
+            DeviceKind::Cpu => threads.max(1) as usize,
+        })
         .map_err(|e| wrap(device, graph, e))?;
     builder = match device {
         DeviceKind::Cuda => builder.with_execution_providers([ep::CUDA::default()
@@ -446,7 +503,7 @@ fn wrap(device: DeviceKind, graph: &str, error: impl std::fmt::Display) -> LoadE
 }
 
 /// Нехватка памяти отличается от прочих сбоев провайдера.
-fn error_code(device: DeviceKind, message: &str) -> &'static str {
+pub fn error_code(device: DeviceKind, message: &str) -> &'static str {
     let text = message.to_ascii_lowercase();
     if text.contains("out of memory")
         || text.contains("cuda failure 2")
@@ -612,6 +669,7 @@ mod tests {
             &library,
             &cache,
             DeviceKind::Cpu,
+            1,
         )
         .unwrap();
         assert_eq!(outcome, CacheOutcome::WriteFailed);
@@ -636,6 +694,7 @@ mod tests {
             &library,
             &cache,
             DeviceKind::Cpu,
+            1,
         )
         .unwrap();
         assert_eq!(outcome, CacheOutcome::Built);
@@ -648,6 +707,7 @@ mod tests {
             &library,
             &cache,
             DeviceKind::Cpu,
+            1,
         )
         .unwrap();
         assert_eq!(outcome, CacheOutcome::Hit);

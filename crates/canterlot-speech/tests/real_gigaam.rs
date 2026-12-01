@@ -248,6 +248,7 @@ fn shared_initializer_survives_session_drop_order() {
         Some(&weights),
         None,
         "e2e_decoder",
+        1,
     )
     .expect("first decoder");
     let mut second = open_session(
@@ -257,6 +258,7 @@ fn shared_initializer_survives_session_drop_order() {
         Some(&weights),
         None,
         "e2e_decoder",
+        1,
     )
     .expect("second decoder");
     drop(first);
@@ -320,6 +322,7 @@ fn real_gigaam_loads_shared_and_cached() {
         &library,
         &cache_root,
         DeviceKind::Cuda,
+        1,
     )
     .expect("cold load");
     let cold = load.elapsed();
@@ -342,6 +345,7 @@ fn real_gigaam_loads_shared_and_cached() {
         &library,
         &cache_root,
         DeviceKind::Cuda,
+        1,
     )
     .expect("cached load");
     let warm = load.elapsed();

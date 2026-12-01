@@ -4,10 +4,11 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 
-use canterlot_speech::config::{Config, DEFAULT_SOCKET, verified_fingerprints};
+use canterlot_speech::config::{Config, DEFAULT_SOCKET};
 use canterlot_speech::engine::{ChildSpec, Loader, serve_child, spawn_inprocess};
 use canterlot_speech::fake::{FakeLoader, FakeSpec};
-use canterlot_speech::native::{NativeLoader, init_native_logging};
+use canterlot_speech::gigaam::{GigaLoader, verified_models};
+use canterlot_speech::native::init_native_logging;
 use canterlot_speech::probe::{self, ProbeOptions};
 use canterlot_speech::server::{Server, query_health};
 
@@ -102,7 +103,7 @@ fn loader(
 ) -> Result<Box<dyn Loader>, String> {
     Ok(match fake {
         Some(spec) => Box::new(FakeLoader(FakeSpec::parse(spec)?)),
-        None => Box::new(NativeLoader {
+        None => Box::new(GigaLoader {
             config: config.clone(),
             verified,
         }),
@@ -137,8 +138,8 @@ fn main() -> ExitCode {
             };
             // Как serve: sha256 при запуске, движок сверяет только отпечатки.
             let hashed = std::time::Instant::now();
-            let verified = match verified_fingerprints(&cfg) {
-                Ok(v) => v,
+            let verified = match verified_models(&cfg) {
+                Ok((_, v)) => v,
                 Err(e) => {
                     eprintln!("{e}");
                     return ExitCode::FAILURE;
@@ -149,7 +150,7 @@ fn main() -> ExitCode {
                 hashed.elapsed().as_millis()
             );
             init_native_logging();
-            let l = Box::new(NativeLoader {
+            let l = Box::new(GigaLoader {
                 config: cfg.clone(),
                 verified,
             });
@@ -185,11 +186,16 @@ fn serve(path: PathBuf, fake: Option<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let verified = match verified_fingerprints(&config) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!(kind = "model_mismatch", error = %e, "model files rejected");
-            return ExitCode::FAILURE;
+    // Ложному движку пакет не нужен: имя модели берётся из каталога.
+    let (verified, model_id): (Vec<String>, String) = if fake.is_some() {
+        (Vec::new(), config.asr.model_name())
+    } else {
+        match verified_models(&config) {
+            Ok((model_id, verified)) => (verified, model_id),
+            Err(e) => {
+                tracing::error!(kind = "model_mismatch", error = %e, "model files rejected");
+                return ExitCode::FAILURE;
+            }
         }
     };
     let program = match std::env::current_exe() {
@@ -223,12 +229,12 @@ fn serve(path: PathBuf, fake: Option<String>) -> ExitCode {
             kind = "speech_started",
             socket = %config.socket.display(),
             device = ?config.device,
-            model = %config.model_name(),
+            model = %model_id,
             idle_unload_s = config.idle_unload.as_secs(),
             version = env!("CARGO_PKG_VERSION"),
             "speech service listening"
         );
-        let server = Server::new(config, spec);
+        let server = Server::new(config, spec, model_id);
         let run = tokio::spawn(server.clone().run(listener));
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();

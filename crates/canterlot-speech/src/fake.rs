@@ -62,6 +62,11 @@ impl Loader for FakeLoader {
             hash_ms: 0,
             vad_frame: FRAME as u32,
             gpu_error: None,
+            parse_ms: 0,
+            sessions_ms: 0,
+            warmup_ms: 0,
+            cache: None,
+            vram_mib: None,
         };
         Ok((
             loaded,

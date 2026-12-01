@@ -40,6 +40,21 @@ pub struct Loaded {
     /// Причина, по которой GPU не подошёл (код), если режим CPU при `device = "auto"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_error: Option<String>,
+    /// Разбор пакета модели и VAD, мс.
+    #[serde(default)]
+    pub parse_ms: u32,
+    /// Создание сессий и кэша графов, мс.
+    #[serde(default)]
+    pub sessions_ms: u32,
+    /// Прогрев на выбранном устройстве, мс.
+    #[serde(default)]
+    pub warmup_ms: u32,
+    /// Кэш оптимизированных графов: `hit`, `built` или `write_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<String>,
+    /// Занятая видеопамять устройства после загрузки, МиБ.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vram_mib: Option<u64>,
 }
 
 pub enum Request {

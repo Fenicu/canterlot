@@ -145,13 +145,19 @@ pub async fn run(
     emit(
         json!({"event":"load","mode":loaded.mode.as_str(),"cold_load_ms":cold_ms,
                "engine_load_ms":loaded.load_ms,"hash_ms":loaded.hash_ms,
+               "parse_ms":loaded.parse_ms,"sessions_ms":loaded.sessions_ms,
+               "warmup_ms":loaded.warmup_ms,"cache":loaded.cache,"vram_mib":loaded.vram_mib,
                "gpu_error":loaded.gpu_error,"gpu_used_base_mib":gpu_base,
                "gpu_used_after_load_mib":gpu_after_load,"audio_ms":audio_ms}),
         format!(
-            "загрузка: режим {}, холодная {} мс (sha256 {} мс){}, GPU занято {} → {} МиБ, звук {} мс",
+            "загрузка: режим {}, холодная {} мс (sha256 {} мс, разбор {} мс, сессии {} мс, прогрев {} мс, кэш {}){}, GPU занято {} → {} МиБ, звук {} мс",
             loaded.mode.as_str(),
             cold_ms,
             loaded.hash_ms,
+            loaded.parse_ms,
+            loaded.sessions_ms,
+            loaded.warmup_ms,
+            loaded.cache.as_deref().unwrap_or("-"),
             loaded
                 .gpu_error
                 .as_ref()
