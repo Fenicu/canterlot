@@ -22,6 +22,7 @@
   import { createDictationSession } from '#lib/dictation/live.js';
   import type { DictationSession, DictationView } from '#lib/dictation/session.js';
   import { dictationStatus } from '#lib/dictation/status.svelte.js';
+  import { warmDictationIfAvailable } from '#lib/dictation/warm.js';
   import { dictationEnabled } from '#lib/screens/settings/preferences.js';
   import { bindComposerRestore } from '#lib/composer/restore.js';
   import { bindReturned } from '#lib/composer/returned.js';
@@ -337,7 +338,7 @@
       })
       .catch(() => undefined);
     const releaseTicker = ticker.retain();
-    void dictationStatus.refresh();
+    void dictationStatus.refresh().then(() => warmDictationIfAvailable());
     // Уход в фон заканчивает запись через обычный путь «Готово»: итог не теряется.
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
@@ -689,6 +690,7 @@
         bind:value={model.text}
         use:keepCaret
         oninput={() => model.typed()}
+        onfocus={() => warmDictationIfAvailable()}
         onblur={() => void model.flushDraft()}
         rows="1"
         enterkeyhint="enter"

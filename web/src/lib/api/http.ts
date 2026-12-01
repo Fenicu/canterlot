@@ -254,6 +254,8 @@ const HISTORY_SEARCH = /^\/api\/v1\/search$/;
 // Закладка ставится и снимается по самой цели: повтор того же запроса даёт тот же итог.
 const BOOKMARK_WRITE =
   /^\/api\/v1\/conversations\/[^/]+\/bookmarks\/(?:input|block)\/[^/]+$/;
+// Прогрев идемпотентен сам и ограничен слотом на владельца: ключ повтора не нужен.
+const DICTATION_WARM = /^\/api\/v1\/dictation\/warm$/;
 
 export function requestPathname(path: string): string {
   const bare = path.split("#")[0]?.split("?")[0] ?? path;
@@ -278,6 +280,7 @@ function isMutationExempt(method: HttpMethod, path: string): boolean {
   // Полная замена черновика идемпотентна: повтор того же тела даёт тот же текст.
   if (method === "PUT" && DRAFT_PUT.test(pathname)) return true;
   if ((method === "PUT" || method === "DELETE") && BOOKMARK_WRITE.test(pathname)) return true;
+  if (method === "POST" && DICTATION_WARM.test(pathname)) return true;
   return false;
 }
 

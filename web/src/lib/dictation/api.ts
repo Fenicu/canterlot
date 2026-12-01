@@ -10,6 +10,11 @@ export function getDictationStatus(): Promise<HttpResponse<DictationStatusView>>
   return http("GET", "/api/v1/dictation/status");
 }
 
+// Прогрев движка: хаб отвечает 204, не дожидаясь загрузки; тело не нужно.
+export async function warmDictation(): Promise<void> {
+  await http("POST", "/api/v1/dictation/warm");
+}
+
 export function getDictationTerms(): Promise<HttpResponse<DictationTermsView>> {
   return http("GET", "/api/v1/dictation/terms");
 }
