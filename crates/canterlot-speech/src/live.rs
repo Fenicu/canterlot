@@ -471,6 +471,30 @@ impl Live {
         self.take()
     }
 
+    /// Поток сегмента сломался: хвост больше не показываем, сегмент ждёт
+    /// окончательного прохода. Поздняя ошибка закрытого потока — stale.
+    pub fn on_stream_failed(&mut self, generation: u64) -> Vec<Out> {
+        let open = matches!(&self.stream, Some(s) if s.generation == generation);
+        if !open {
+            self.count_stale();
+            return self.take();
+        }
+        let s = self.stream.take().expect("поток только что проверен");
+        self.open_text.clear();
+        // Хвост сегмента больше не показываем; окончательный проход его заменит.
+        self.push_text(UpdateInfo {
+            kind: UpdateKind::Stream,
+            decode_ms: 0,
+            newest_word_end: None,
+        });
+        // Закрываем поток в движке: состояние сегмента там больше не нужно.
+        self.out.push(Out::StreamClose {
+            generation: s.generation,
+        });
+        self.dispatch();
+        self.take()
+    }
+
     fn count_stale(&mut self) {
         self.stats.stale += 1;
         self.stats.stale_stream_events += 1;

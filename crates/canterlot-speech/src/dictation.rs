@@ -1,6 +1,6 @@
 //! Одна диктовка: звук от клиента, события движка, живой алгоритм, пределы и отмена.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -106,6 +106,9 @@ struct State {
     stream_started: Option<(u64, Instant)>,
     /// Сколько слов потока уже пришло: шаг засчитывается, когда слов стало больше.
     stream_words: HashMap<u64, usize>,
+    /// Поколения с запросом открытия в движке, но ещё без подтверждения с id.
+    /// При отмене такой поток нужно закрыть, как только придёт его id.
+    pending_opens: HashSet<u64>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -121,7 +124,11 @@ enum Step {
 }
 
 impl<S: Sink> Dictation<'_, S> {
-    pub async fn run(mut self, mut client: mpsc::Receiver<ClientMsg>) -> (Outcome, S) {
+    pub async fn run(
+        mut self,
+        mut client: mpsc::Receiver<ClientMsg>,
+        mut prefetched: VecDeque<ClientMsg>,
+    ) -> (Outcome, S) {
         let mut st = State {
             live: None,
             pending: Vec::new(),
@@ -140,6 +147,7 @@ impl<S: Sink> Dictation<'_, S> {
             streams: HashMap::new(),
             stream_started: None,
             stream_words: HashMap::new(),
+            pending_opens: HashSet::new(),
         };
         if let Some(l) = self.loaded.clone() {
             self.on_loaded(&mut st, l);
@@ -147,10 +155,25 @@ impl<S: Sink> Dictation<'_, S> {
             self.sink.loading();
         }
         let lifetime_end = self.started + self.limits.lifetime;
-        let start_end = self.started + self.limits.start_deadline;
+        // Холодная загрузка (в том числе первая сборка кэша) идёт по своему сроку.
+        let start_end = self.started + self.limits.start_deadline.max(self.limits.load_deadline);
         let mut writer_failed = self.writer_failed.take();
         let mut stop = self.stop.take();
-        let (result, fate) = loop {
+        let (result, fate) = 'run: loop {
+            // Звук, прочитанный службой за время загрузки, обрабатывается тем же путём:
+            // пределы, сегменты и поток работают как обычно.
+            while let Some(msg) = prefetched.pop_front() {
+                match self.on_client(&mut st, Some(msg)) {
+                    Step::Continue => {}
+                    Step::Done(result, fate) => break 'run (result, fate),
+                }
+                if let Some(step) = self.pump(&mut st) {
+                    match step {
+                        Step::Continue => {}
+                        Step::Done(result, fate) => break 'run (result, fate),
+                    }
+                }
+            }
             let mut deadline = lifetime_end;
             if st.live.is_none() {
                 deadline = deadline.min(start_end);
@@ -291,6 +314,7 @@ impl<S: Sink> Dictation<'_, S> {
             }
             Event::Exited => self.engine_exited(st),
             Event::StreamOpened { generation, id } => {
+                st.pending_opens.remove(&generation);
                 st.streams.insert(generation, id);
                 let Some(live) = &mut st.live else {
                     return Step::Continue;
@@ -299,7 +323,9 @@ impl<S: Sink> Dictation<'_, S> {
                 self.handle_outs(st, outs)
             }
             Event::Streamed {
-                generation, result, ..
+                generation,
+                id,
+                result,
             } => {
                 let Some(live) = &mut st.live else {
                     return Step::Continue;
@@ -307,12 +333,18 @@ impl<S: Sink> Dictation<'_, S> {
                 let words = match result {
                     Ok(words) => words,
                     Err(code) => {
-                        tracing::warn!(
-                            kind = "engine_failed",
-                            error = %code,
-                            "stream step failed"
-                        );
-                        return Step::Done("engine_failed", EngineFate::Kill("stream_failed"));
+                        if st.streams.get(&generation).copied() != Some(id) {
+                            // Поздняя ошибка закрытого или чужого потока: полный проход
+                            // этого сегмента уже в очереди или прошёл, терять его нельзя.
+                            live.stats_mut().stale += 1;
+                            live.stats_mut().stale_stream_events += 1;
+                            return Step::Continue;
+                        }
+                        // Текущий поток сломался: хвост сегмента больше не показываем,
+                        // но окончательный проход сегмента должен состояться.
+                        tracing::warn!(kind = "stream_failed", error = %code, "stream step failed");
+                        let outs = live.on_stream_failed(generation);
+                        return self.handle_outs(st, outs);
                     }
                 };
                 // Шаг — это запрос, который довёл поток до новых слов: остальные несут
@@ -389,6 +421,7 @@ impl<S: Sink> Dictation<'_, S> {
                     self.sink.text(u);
                 }
                 Out::StreamOpen { generation, .. } => {
+                    st.pending_opens.insert(generation);
                     let _ = self.link.tx.send(Request::StreamOpen { generation });
                 }
                 Out::StreamFeed { generation, pcm } => {
@@ -451,7 +484,10 @@ impl<S: Sink> Dictation<'_, S> {
         }
         let grace = tokio::time::sleep(self.limits.cancel_grace);
         tokio::pin!(grace);
-        while st.decode.is_some() || st.vad_inflight || (st.live.is_none() && self.loaded.is_none())
+        while st.decode.is_some()
+            || st.vad_inflight
+            || !st.pending_opens.is_empty()
+            || (st.live.is_none() && self.loaded.is_none())
         {
             tokio::select! {
                 _ = &mut grace => return EngineFate::Kill("cancel_grace"),
@@ -459,6 +495,12 @@ impl<S: Sink> Dictation<'_, S> {
                     None | Some(Event::Exited) => return EngineFate::Kill("engine_exited"),
                     Some(Event::Decoded { id, .. }) if st.decode == Some(id) => st.decode = None,
                     Some(Event::Vad(_)) => st.vad_inflight = false,
+                    // Подтверждение открытия, пришедшее после отмены: закрываем
+                    // поток по его id, чтобы он не остался в переиспользуемом движке.
+                    Some(Event::StreamOpened { generation, id }) => {
+                        st.pending_opens.remove(&generation);
+                        let _ = self.link.tx.send(Request::StreamClose { id });
+                    }
                     Some(Event::Loaded(l)) => self.loaded = Some(l),
                     Some(Event::LoadFailed(_)) => return EngineFate::Kill("load_failed"),
                     Some(_) => {}
