@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { diffWords, type DiffWord } from "#lib/dictation/wordDiff.js";
+import {
+  candidates,
+  committedPrefix,
+  diffWords,
+  type DiffWord,
+} from "#lib/dictation/wordDiff.js";
 
 /** Свежий счётчик на каждый случай: идентичность слов проверяется внутри одного сценария. */
 function differ() {
@@ -94,18 +99,20 @@ describe("diffWords", () => {
     expect(next).toBe(prev);
   });
 
-  it("2000 committed words with a changed tail stay fast", () => {
+  it("2000 committed words with a changed tail keep LCS on the tail", () => {
     const diff = differ();
     const words = Array.from({ length: 2000 }, (_, index) => `w${index}`);
     const prev = diff([], words.join(" "));
+    const text = `${words.join(" ")} tail1 tail2`;
 
-    const started = performance.now();
-    const next = diff(prev, `${words.join(" ")} tail1 tail2`);
-    const elapsed = performance.now() - started;
+    // LCS получает только хвост: префикс переиспользован целиком.
+    const snapshot = candidates(text, "");
+    const prefix = committedPrefix(prev, snapshot);
+    expect(prefix).toBe(2000);
+    expect(prev.length - prefix).toBe(0);
+    expect(snapshot.length - prefix).toBe(2);
 
-    // Префикс переиспользуется, LCS считается только по хвосту: порог грубый,
-    // он ловит возврат квадратичного diff на всём тексте.
-    expect(elapsed).toBeLessThan(20);
+    const next = diff(prev, text);
     expect(next.length).toBe(2002);
     expect(next[0]!.id).toBe(prev[0]!.id);
     expect(next[1999]!.id).toBe(prev[1999]!.id);

@@ -6,9 +6,36 @@ export type DiffWord = {
   committed: boolean;
 };
 
-interface Candidate {
+export interface Candidate {
   text: string;
   committed: boolean;
+}
+
+/** Слова снимка: сначала окончательные, затем хвост. */
+export function candidates(committed: string, tentative: string): Candidate[] {
+  return [
+    ...splitWords(committed).map((text) => ({ text, committed: true })),
+    ...splitWords(tentative).map((text) => ({ text, committed: false })),
+  ];
+}
+
+/**
+ * Длина общего окончательного префикса. Всё, что после него, — хвост, по
+ * которому только и считается LCS; отдельная функция позволяет проверить это
+ * без замеров времени.
+ */
+export function committedPrefix(prev: DiffWord[], next: readonly Candidate[]): number {
+  let prefix = 0;
+  while (
+    prefix < prev.length &&
+    prefix < next.length &&
+    prev[prefix]!.committed &&
+    next[prefix]!.committed &&
+    prev[prefix]!.text === next[prefix]!.text
+  ) {
+    prefix += 1;
+  }
+  return prefix;
 }
 
 /**
@@ -24,10 +51,7 @@ export function diffWords(
   tentative: string,
   nextId: () => number,
 ): DiffWord[] {
-  const next: Candidate[] = [
-    ...splitWords(committed).map((text) => ({ text, committed: true })),
-    ...splitWords(tentative).map((text) => ({ text, committed: false })),
-  ];
+  const next = candidates(committed, tentative);
   // Снимок не изменился: живой уровень звука приходит каждый кадр, и LCS на
   // 2000 словах тут не нужен. Возвращаем прежний массив, чтобы не перезапускать
   // разметку слов в панели.
@@ -43,16 +67,7 @@ export function diffWords(
 
   // Общий окончательный префикс переиспользуем как есть: LCS считается только
   // по изменившемуся хвосту, а не по всему накопленному тексту.
-  let prefix = 0;
-  while (
-    prefix < prev.length &&
-    prefix < next.length &&
-    prev[prefix]!.committed &&
-    next[prefix]!.committed &&
-    prev[prefix]!.text === next[prefix]!.text
-  ) {
-    prefix += 1;
-  }
+  const prefix = committedPrefix(prev, next);
   const result: DiffWord[] = prev.slice(0, prefix).map((word) => ({
     id: word.id,
     text: word.text,
