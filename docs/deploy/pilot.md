@@ -1392,11 +1392,11 @@ sha256sum silero-vad-v6.2.gguf
 chown canterlot-speech:canterlot silero-vad-v6.2.gguf && chmod 0640 silero-vad-v6.2.gguf
 ```
 
-`/etc/canterlot/speech.toml` (`root:canterlot`, `0640`) — пример из [configuration.md](../configuration.md#служба-распознавания-речи-speechtoml); значения ниже подставляются из проверок выше:
+`/etc/canterlot/speech.toml.gigaam` (`root:canterlot`, `0640`) — пример из [configuration.md](../configuration.md#служба-распознавания-речи-speechtoml); значения ниже подставляются из проверок выше. Живой `/etc/canterlot/speech.toml` здесь не трогается: замену ставит §12.5, а рядом с ним до перехода лежит прежний файл Parakeet.
 
 ```bash
 ( umask 027
-  cat > /etc/canterlot/speech.toml <<'EOF'
+  cat > /etc/canterlot/speech.toml.gigaam <<'EOF'
 socket = "/run/canterlot-speech/speech.sock"
 device = "auto"
 threads = 4
@@ -1414,49 +1414,61 @@ path = "/var/lib/canterlot-speech/models/silero-vad-v6.2.gguf"
 sha256 = "<sha256 VAD из sha256sum выше>"
 EOF
 )
-chown root:canterlot /etc/canterlot/speech.toml && chmod 0640 /etc/canterlot/speech.toml
+chown root:canterlot /etc/canterlot/speech.toml.gigaam && chmod 0640 /etc/canterlot/speech.toml.gigaam
 ```
 
-Юнит — файл [`docs/deploy/canterlot-speech.service`](canterlot-speech.service) из репозитория, без правок: `User=canterlot-speech`, `Group=canterlot`, `SupplementaryGroups=video`; `Environment=LD_LIBRARY_PATH` на три каталога §12.3; `ExecStart` из `/opt/canterlot/current`; `RuntimeDirectory=canterlot-speech` с режимом `0750` и `UMask=0117` (сокет `0660 canterlot-speech:canterlot`); `CacheDirectory=canterlot-speech` (`/var/cache/canterlot-speech`, хозяин службы, переживает перезапуски); `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes` (кроме сокета и кэша службе писать некуда, `ReadWritePaths` нет); та же песочница, что у хаба (§2.7), где она не мешает CUDA: `SyslogIdentifier`, пустые `CapabilityBoundingSet=` и `AmbientCapabilities=`, `ProtectKernel*`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `RemoveIPC`, `SystemCallArchitectures=native` и `RestrictAddressFamilies=AF_UNIX` (сети у службы нет); `DevicePolicy=closed` и явные `DeviceAllow` для пяти устройств NVIDIA; без `MemoryDenyWriteExecute` (драйвер CUDA отображает память с записью и исполнением), без `PrivateDevices` и без `SystemCallFilter` (набор вызовов драйвера NVIDIA не проверен на живой карте); `MemoryMax=4352M`, `MemorySwapMax=0`, `LimitCORE=0`; `Restart=on-failure`, `RestartSec=5s`, `TimeoutStopSec=15s`, не больше пяти неудачных запусков за 5 минут. Предел памяти: пик RSS на GPU — 2,1 ГиБ, запасной режим CPU держит в памяти процесса веса пакета (1,5 ГБ), промежуточные тензоры и до 10 минут звука одной диктовки — пик 3,4 ГиБ; 4352M — это пик CPU × 1,25, округлённый до 256 МиБ, и он остаётся внутри 6 ГиБ контейнера. Своп и дамп памяти выключены, чтобы звук и текст не попали на диск.
+Юнит — файл [`docs/deploy/canterlot-speech.service`](canterlot-speech.service) из репозитория, без правок, ставится под отдельным именем: `User=canterlot-speech`, `Group=canterlot`, `SupplementaryGroups=video`; `Environment=LD_LIBRARY_PATH` на три каталога §12.3; `ExecStart` из `/opt/canterlot/current`; `RuntimeDirectory=canterlot-speech` с режимом `0750`, `UMask=0077` (каталог кэша и `graphs/` — 0700, сокет служба явно ставит `0660 canterlot-speech:canterlot` после bind); `CacheDirectory=canterlot-speech` (`/var/cache/canterlot-speech`, режим `0700`, хозяин службы, переживает перезапуски); `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes` (кроме сокета и кэша службе писать некуда, `ReadWritePaths` нет); та же песочница, что у хаба (§2.7), где она не мешает CUDA: `SyslogIdentifier`, пустые `CapabilityBoundingSet=` и `AmbientCapabilities=`, `ProtectKernel*`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `RemoveIPC`, `SystemCallArchitectures=native` и `RestrictAddressFamilies=AF_UNIX` (сети у службы нет); `DevicePolicy=closed` и явные `DeviceAllow` для пяти устройств NVIDIA; без `MemoryDenyWriteExecute` (драйвер CUDA отображает память с записью и исполнением), без `PrivateDevices` и без `SystemCallFilter` (набор вызовов драйвера NVIDIA не проверен на живой карте); `MemoryMax=4352M`, `MemorySwapMax=0`, `LimitCORE=0`; `Restart=on-failure`, `RestartSec=5s`, `TimeoutStopSec=15s`, не больше пяти неудачных запусков за 5 минут. Предел памяти: пик RSS на GPU — 2,1 ГиБ, запасной режим CPU держит в памяти процесса веса пакета (1,5 ГБ), промежуточные тензоры и до 10 минут звука одной диктовки — пик 3,4 ГиБ; 4352M — это пик CPU × 1,25, округлённый до 256 МиБ, и он остаётся внутри 6 ГиБ контейнера. Своп и дамп памяти выключены, чтобы звук и текст не попали на диск.
 
 ```bash
+# на hub-host: каталог для замен, которые ещё не установлены
+install -d -m 0750 /etc/canterlot/staged
+
 # с машины воркера, из чекаута
-scp docs/deploy/canterlot-speech.service hub-host:/etc/systemd/system/canterlot-speech.service
+scp docs/deploy/canterlot-speech.service hub-host:/etc/canterlot/staged/canterlot-speech.service
 
 # на hub-host
-chmod 0644 /etc/systemd/system/canterlot-speech.service
-systemd-analyze verify /etc/systemd/system/canterlot-speech.service
-systemctl daemon-reload
-systemctl enable --now canterlot-speech
-systemctl status canterlot-speech --no-pager    # active (running); в журнале speech_started
-ls -ld /run/canterlot-speech /run/canterlot-speech/speech.sock /var/cache/canterlot-speech
-# drwxr-x--- canterlot-speech canterlot /run/canterlot-speech
-# srw-rw---- canterlot-speech canterlot /run/canterlot-speech/speech.sock
-# drwxr-xr-x canterlot-speech canterlot /var/cache/canterlot-speech
-
-# хаб подключается, посторонний — нет
-runuser -u canterlot -- /opt/canterlot/current/bin/canterlot-speech health --socket /run/canterlot-speech/speech.sock
-# {"ok":true,"engine":"cold","mode":null,"model":"gigaam-ml2-e2e-s320"}, код 0
-runuser -u nobody -- /opt/canterlot/current/bin/canterlot-speech health --socket /run/canterlot-speech/speech.sock
-# INFO kind="speech_unavailable" ... Permission denied, код 1
+chmod 0644 /etc/canterlot/staged/canterlot-speech.service
+systemd-analyze verify /etc/canterlot/staged/canterlot-speech.service
 ```
 
 `LimitCORE=0` хаба (§2.7) ставится в тот же заход, если его ещё нет. Таблица `[dictation]` в `hub.toml` (`enabled`, `socket`) добавляется только после выката хаба, который её знает: старый хаб с ней не стартует (`deny_unknown_fields`).
 
 ### 12.5. Переход, откат и приёмка
 
-Переход делается один раз, в окно без выката. Работающая служба Parakeet не трогается до шага 3: конфигурацию она читает только при старте, а новый юнит применится при следующем запуске.
+Переход делается один раз, в окно без выката. Работающая служба Parakeet не трогается до шага 4: конфигурацию она читает только при старте, а новый юнит применится при следующем запуске. §12.4 готовит замены под именами `/etc/canterlot/speech.toml.gigaam` и `/etc/canterlot/staged/canterlot-speech.service`; живые `speech.toml` и юнит не меняются, пока не сделана резервная копия.
 
-1. **Подготовить хост.** §12.3 (библиотеки), §12.4 (пользователь, пакет модели, `speech.toml`, юнит). `systemctl daemon-reload` без рестарта службы. Пакет Parakeet остаётся на месте: он входит в набор отката.
-2. **Поставить новый `speech.toml` и проверить его.** Старый файл сохраняется как `speech.toml.parakeet`:
+**Свежая установка.** Живых `speech.toml` и юнита нет: шаг 2 пропускается, шаг 3 ставит подготовленные `.gigaam`-файлы и включает юнит без запуска (`systemctl enable canterlot-speech`): бинарь придёт с релизом на шаге 4. Шаг 6 (набор отката Parakeet) не нужен.
+
+**Переход с Parakeet.**
+
+1. **Подготовить хост.** §12.3 (библиотеки), §12.4 (пользователь, пакет модели, `speech.toml.gigaam`, staged-юнит). Пакет Parakeet остаётся на месте: он входит в набор отката.
+2. **Сохранить живое до любой записи.** Копии кладутся рядом с оригиналами:
    ```bash
-   cp -p /etc/canterlot/speech.toml /etc/canterlot/speech.toml.parakeet
-   # ... записать новый /etc/canterlot/speech.toml из §12.4 ...
+   install -m 0640 -o root -g canterlot /etc/canterlot/speech.toml /etc/canterlot/speech.toml.parakeet
+   install -m 0644 /etc/systemd/system/canterlot-speech.service /etc/systemd/system/canterlot-speech.service.parakeet
+   ```
+3. **Поставить замену и проверить её.** Только теперь живые файлы перезаписываются подготовленными:
+   ```bash
+   install -m 0640 -o root -g canterlot /etc/canterlot/speech.toml.gigaam /etc/canterlot/speech.toml
+   install -m 0644 /etc/canterlot/staged/canterlot-speech.service /etc/systemd/system/canterlot-speech.service
+   systemctl daemon-reload          # без рестарта: Parakeet дочитывает свой конфиг при старте
    scripts/deploy/preflight.sh "$SHA" --source "$SRC" --dist "$DIST"
    ```
-   Ворота 3 `preflight.sh` сверяют `speech.toml` со строгой структурой `Config` нового `crates/canterlot-speech/src/config.rs` (неизвестные ключи, 64-шестнадцатеричные sha256). Строка `SPEECH-SOFT` — стоп и разбор до выката: служба с таким файлом не стартует.
-3. **Выпустить релиз.** `scripts/release.sh ship X.Y.Z`; cutover (`cutover.sh`) кладёт новый бинарь и перезапускает `canterlot-speech` (§11.4, шаг 7). Первый запуск движка собирает кэш графов в `/var/cache/canterlot-speech`: около 50 с вместо обычных 10,4 с; прогрев в PWA это скрывает.
-4. **Приёмка на хосте, руками.** Диктовка в выкате мягкая, поэтому успешный `cutover done` её не доказывает.
+   Ворота 3 `preflight.sh` сверяют `speech.toml` со строгой структурой `Config` нового `crates/canterlot-speech/src/config.rs` (неизвестные ключи, 64-шестнадцатеричные sha256). Строка `SPEECH-SOFT` — стоп и разбор до выката: служба с таким файлом не стартует. Для свежей установки живых файлов нет: шаг 2 пропускается, шаг 3 сразу ставит `.gigaam` и включает юнит без запуска.
+4. **Выпустить релиз.** `scripts/release.sh ship X.Y.Z`; cutover (`cutover.sh`) кладёт новый бинарь и перезапускает `canterlot-speech` (§11.4, шаг 7). Первый запуск движка собирает кэш графов в `/var/cache/canterlot-speech`: около 50 с вместо обычных 10,4 с; прогрев в PWA это скрывает.
+5. **Приёмка на хосте, руками.** Диктовка в выкате мягкая, поэтому успешный `cutover done` её не доказывает.
+   - Служба запущена, сокет и кэш доступны только своим:
+     ```bash
+     systemctl status canterlot-speech --no-pager    # active (running); в журнале speech_started
+     ls -ld /run/canterlot-speech /run/canterlot-speech/speech.sock /var/cache/canterlot-speech
+     # drwxr-x--- canterlot-speech canterlot /run/canterlot-speech
+     # srw-rw---- canterlot-speech canterlot /run/canterlot-speech/speech.sock
+     # drwx------ canterlot-speech canterlot /var/cache/canterlot-speech
+     runuser -u canterlot -- /opt/canterlot/current/bin/canterlot-speech health --socket /run/canterlot-speech/speech.sock
+     # {"ok":true,"engine":"cold","mode":null,"model":"gigaam-ml2-e2e-s320"}, код 0
+     runuser -u nobody -- /opt/canterlot/current/bin/canterlot-speech health --socket /run/canterlot-speech/speech.sock
+     # INFO kind="speech_unavailable" ... Permission denied, код 1
+     ```
    - Прогреть движок: открыть поле ввода в PWA (фокус шлёт `warm`) или начать короткую диктовку. Затем `health` должен показать `engine: "warm"`, `mode: "gpu"`:
      ```bash
      runuser -u canterlot -- /opt/canterlot/current/bin/canterlot-speech health \
@@ -1481,12 +1493,21 @@ runuser -u nobody -- /opt/canterlot/current/bin/canterlot-speech health --socket
      ```
      В контейнере LXC `nvidia-smi` показывает PID хоста, а не контейнера: процесс движка ищите по строке `canterlot-spee`/`engine`, а прирост считайте от базовой линии. Цель — не больше 3050 МиБ на процесс.
    - Холодная загрузка: пять раз с пустым кэшем (`systemctl stop canterlot-speech; rm -rf /var/cache/canterlot-speech/*; systemctl start canterlot-speech`) и пять раз с готовым. Каждая загрузка — строка `engine_loaded` с `cache=build|hit` и `load_ms`; цель после установки — около 50 с с пустым кэшем и около 10,4 с с готовым, что и принято владельцем.
-5. **Набор отката** хранится, пока владелец не подтвердит новую диктовку:
+6. **Набор отката** хранится, пока владелец не подтвердит новую диктовку:
    - каталог предыдущего релиза с бинарём Parakeet (`/opt/canterlot/releases/<sha>/bin/canterlot-speech`);
    - `/etc/canterlot/speech.toml.parakeet`;
+   - `/etc/systemd/system/canterlot-speech.service.parakeet`;
    - файлы модели Parakeet в `/var/lib/canterlot-speech/models` (`parakeet-tdt-0.6b-v3-Q8_0.gguf` и `silero-vad-v6.2.gguf` — общий VAD не удалять).
 
-   Откат: вернуть `speech.toml.parakeet` на место `speech.toml` и направить юнит на бинарь предыдущего релиза (`ExecStart=/opt/canterlot/releases/<sha>/bin/canterlot-speech`), затем `systemctl daemon-reload && systemctl restart canterlot-speech`. Это существующий проверенный путь восстановления (§11.4, «Откат хаба ниже релиза с диктовкой»), обвязку выката он не меняет.
+   Откат выполняется в этом порядке; `<sha>` — sha предыдущего релиза из набора:
+   ```bash
+   install -m 0640 -o root -g canterlot /etc/canterlot/speech.toml.parakeet /etc/canterlot/speech.toml
+   install -m 0644 /etc/systemd/system/canterlot-speech.service.parakeet /etc/systemd/system/canterlot-speech.service
+   sed -i 's#^ExecStart=.*#ExecStart=/opt/canterlot/releases/<sha>/bin/canterlot-speech serve --config /etc/canterlot/speech.toml#' \
+       /etc/systemd/system/canterlot-speech.service
+   systemctl daemon-reload && systemctl restart canterlot-speech
+   ```
+   Это существующий проверенный путь восстановления (§11.4, «Откат хаба ниже релиза с диктовкой»), обвязку выката он не меняет.
 
 ### 12.6. Выключение диктовки
 
