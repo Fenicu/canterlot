@@ -340,17 +340,7 @@ fn build_and_publish(
             false
         }
     };
-    let shared = match device {
-        DeviceKind::Cuda => {
-            let memory_info = cuda_memory_info(env, manifest, dir)?;
-            Some(
-                SharedWeights::upload(manifest, dir, &memory_info).map_err(|e| {
-                    LoadError::new("cuda_ep_failed", format!("shared weights: {e}"))
-                })?,
-            )
-        }
-        DeviceKind::Cpu => None,
-    };
+    let shared = upload_weights(env, manifest, dir, device)?;
     let sessions = {
         let build = GraphBuild {
             env,
@@ -363,9 +353,8 @@ fn build_and_publish(
         };
         build.create(graphs_for(device))?
     };
-    let graphs = assemble(sessions, shared, None);
     if !staging_ok {
-        return Ok((graphs, CacheOutcome::WriteFailed));
+        return Ok((assemble(sessions, shared, None), CacheOutcome::WriteFailed));
     }
     let outcome = match cache::build_map(manifest, dir, &staging, graphs_for(device)) {
         Ok(_) => match cache::publish_atomic(&staging, &dest) {
@@ -383,7 +372,60 @@ fn build_and_publish(
     if outcome == CacheOutcome::WriteFailed {
         let _ = std::fs::remove_dir_all(&staging);
     }
-    Ok((graphs, outcome))
+    // Сессии с полной оптимизацией для потоковых графов ORT 1.23.2 отдают
+    // неверную раскладку (Mul на conv_module), а сохранённый граф с картой
+    // инициализаторов работает. Поэтому холодная загрузка сразу читает
+    // опубликованный кэш так же, как попадание в него: первый и последующие
+    // прогоны идут по одному и тому же графу.
+    drop(sessions);
+    drop(shared);
+    if outcome == CacheOutcome::Built
+        && let Some(graphs) = load_cache(env, manifest, dir, key, cache_dir, device, threads)?
+    {
+        return Ok((graphs, outcome));
+    }
+    if outcome == CacheOutcome::Built {
+        tracing::warn!("cache_invalid: published graphs did not load, using the source graphs");
+    }
+    // Кэш не записался или не прочитался: источник без оптимизации — он верен
+    // для потока, хотя и грузится дольше.
+    let shared = upload_weights(env, manifest, dir, device)?;
+    let sessions = GraphBuild {
+        env,
+        manifest,
+        dir,
+        weights: shared.as_ref(),
+        optimized: None,
+        device,
+        threads,
+    }
+    .create(graphs_for(device))?;
+    let outcome = if outcome == CacheOutcome::Built {
+        CacheOutcome::WriteFailed
+    } else {
+        outcome
+    };
+    Ok((assemble(sessions, shared, None), outcome))
+}
+
+/// Общие веса для сессий: на GPU загружаются один раз, на CPU их нет.
+fn upload_weights(
+    env: &Environment,
+    manifest: &Manifest,
+    dir: &Path,
+    device: DeviceKind,
+) -> Result<Option<SharedWeights>, LoadError> {
+    match device {
+        DeviceKind::Cuda => {
+            let memory_info = cuda_memory_info(env, manifest, dir)?;
+            Ok(Some(
+                SharedWeights::upload(manifest, dir, &memory_info).map_err(|e| {
+                    LoadError::new("cuda_ep_failed", format!("shared weights: {e}"))
+                })?,
+            ))
+        }
+        DeviceKind::Cpu => Ok(None),
+    }
 }
 
 /// Запись о памяти CUDA-аллокатора сессии.
