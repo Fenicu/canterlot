@@ -6,9 +6,11 @@
 //! оборачивается в `OrtValue` с информацией о памяти CUDA и добавляется в
 //! сессии под локальным именем графа.
 //!
-//! Владение: `SharedWeights` держит и буферы, и значения. Сессии получают
-//! `Arc<DynValue>` и живут меньше — при уничтожении набора графов сначала
-//! освобождаются значения, затем буферы.
+//! Владение: `SharedWeights` держит значения, буферы и саму библиотеку CUDA
+//! Runtime. Каждый буфер тоже держит `Arc` на Runtime, поэтому `dlclose` не
+//! может опередить `cudaFree`. Наружу ни значения, ни сессии не отдаются:
+//! сессии строит `GraphSet`, который держит их вместе с весами, и сессия не
+//! переживает свои веса.
 //!
 //! Здесь единственное место с сырым `ort::sys`: `CreateTensorWithDataAsOrtValue`
 //! не имеет безопасной обёртки, потому что буфер принадлежит приложению.
@@ -29,10 +31,26 @@ use ort::value::{DynValue, Value};
 use super::cache::{self, CacheEntry, InitializerRef};
 use super::manifest::{self, DTYPE_FLOAT16, DTYPE_FLOAT32, Manifest};
 
-/// CUDA-буфер приложения. Освобождается после значений.
+/// Операции CUDA Runtime, которые нужны весам.
+///
+/// Отдельный типаж — шов для тестов: порядок освобождения буферов и
+/// библиотеки проверяется без видеокарты.
+trait Cuda: Send + Sync {
+    /// `cudaMalloc`
+    fn malloc(&self, bytes: usize) -> Result<*mut c_void, String>;
+    /// `cudaMemcpy` host→device
+    fn copy_host_to_device(&self, dst: *mut c_void, src: &[u8]) -> Result<(), String>;
+    /// `cudaFree`
+    fn free(&self, ptr: *mut c_void);
+    /// Текст ошибки по коду `cudaError_t`.
+    fn error(&self, code: c_int) -> String;
+}
+
+/// CUDA-буфер приложения. Освобождается после значений, но раньше Runtime:
+/// буфер держит `Arc` на библиотеку, из которой взят `cudaFree`.
 struct DeviceBuffer {
     ptr: *mut c_void,
-    free: unsafe extern "C" fn(*mut c_void) -> c_int,
+    runtime: Arc<dyn Cuda>,
 }
 
 unsafe impl Send for DeviceBuffer {}
@@ -40,18 +58,23 @@ unsafe impl Sync for DeviceBuffer {}
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        // Буфер освобождается раньше RT: поле `runtime` объявлено последним.
-        unsafe { (self.free)(self.ptr) };
+        self.runtime.free(self.ptr);
     }
 }
 
 /// CUDA Runtime, загруженный при первом обращении.
 struct Cudart {
     handle: *mut c_void,
+    // Сигнатуры — из `cuda_runtime_api.h` CUDA 12:
+    // cudaError_t cudaMalloc(void **devPtr, size_t size);
     malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
+    // cudaError_t cudaMemcpy(void *dst, const void *src, size_t count,
+    //                        enum cudaMemcpyKind kind);
     memcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int,
+    // cudaError_t cudaFree(void *devPtr);
     free: unsafe extern "C" fn(*mut c_void) -> c_int,
-    last_error: unsafe extern "C" fn() -> *const c_char,
+    // const char *cudaGetErrorString(cudaError_t error);
+    last_error: unsafe extern "C" fn(c_int) -> *const c_char,
 }
 
 // Указатели на функции CUDA Runtime потокобезопасны; состояние буферов
@@ -92,7 +115,7 @@ impl Cudart {
                 }
             };
             let ok = (|| -> Result<Cudart, String> {
-                // SAFETY: сигнатуры совпадают с cuda_runtime_api.h.
+                // SAFETY: сигнатуры совпадают с cuda_runtime_api.h CUDA 12.
                 Ok(Cudart {
                     handle,
                     malloc: unsafe {
@@ -113,9 +136,10 @@ impl Cudart {
                         )
                     },
                     last_error: unsafe {
-                        std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> *const c_char>(
-                            resolve("cudaGetErrorString")?,
-                        )
+                        std::mem::transmute::<
+                            *mut c_void,
+                            unsafe extern "C" fn(c_int) -> *const c_char,
+                        >(resolve("cudaGetErrorString")?)
                     },
                 })
             })();
@@ -126,9 +150,49 @@ impl Cudart {
         }
         Err(format!("CUDA Runtime is not available: {last}"))
     }
+}
+
+impl Cuda for Cudart {
+    fn malloc(&self, bytes: usize) -> Result<*mut c_void, String> {
+        let mut ptr = ptr::null_mut();
+        let status = unsafe { (self.malloc)(&mut ptr, bytes) };
+        if status != 0 {
+            return Err(self.error(status));
+        }
+        Ok(ptr)
+    }
+
+    fn copy_host_to_device(&self, dst: *mut c_void, src: &[u8]) -> Result<(), String> {
+        let status = unsafe {
+            (self.memcpy)(
+                dst,
+                src.as_ptr().cast(),
+                src.len(),
+                CUDA_MEMCPY_HOST_TO_DEVICE,
+            )
+        };
+        if status != 0 {
+            return Err(self.error(status));
+        }
+        Ok(())
+    }
+
+    fn free(&self, ptr: *mut c_void) {
+        let status = unsafe { (self.free)(ptr) };
+        if status != 0 {
+            // Освобождение идёт из `Drop`: вернуть ошибку некуда, только в журнал.
+            let message = self.error(status);
+            tracing::warn!(
+                kind = "cuda_free_failed",
+                error = %message,
+                "a CUDA buffer was not freed"
+            );
+        }
+    }
 
     fn error(&self, code: c_int) -> String {
-        let message = unsafe { (self.last_error)() };
+        // `cudaGetErrorString` принимает код ошибки, а не читает последнюю.
+        let message = unsafe { (self.last_error)(code) };
         if message.is_null() {
             format!("cuda error {code}")
         } else {
@@ -195,15 +259,20 @@ impl Drop for MappedFile {
     }
 }
 
-/// Веса, разделённые всеми сессиями.
+/// Веса, разделённые всеми сессиями одного набора графов.
+///
+/// Не отдаются наружу и не отделяются от сессий: набор строит `GraphSet`.
 pub struct SharedWeights {
     /// Значения идут первыми: они должны умереть раньше буферов.
     values: Vec<Arc<DynValue>>,
     names: HashMap<String, Vec<(String, usize)>>,
-    #[allow(dead_code, reason = "владение: освобождается после значений")]
+    #[allow(
+        dead_code,
+        reason = "владение: освобождаются после значений, до Runtime"
+    )]
     buffers: Vec<DeviceBuffer>,
     #[allow(dead_code, reason = "владение: CUDA Runtime живёт дольше буферов")]
-    runtime: Cudart,
+    runtime: Arc<dyn Cuda>,
     bytes: u64,
 }
 
@@ -221,8 +290,8 @@ impl SharedWeights {
     ) -> Result<SharedWeights, String> {
         let weights = dir.join(manifest::WEIGHTS_FILE);
         let mapped = MappedFile::open(&weights)?;
-        let runtime = Cudart::load()?;
-        let mut uploader = Uploader::new(runtime, mapped, memory_info);
+        let runtime: Arc<dyn Cuda> = Arc::new(Cudart::load()?);
+        let mut uploader = Uploader::new(runtime, mapped, OrtValueFactory { memory_info });
         let mut loaded: HashMap<(u64, u64), usize> = HashMap::new();
         let mut by_index = Vec::with_capacity(manifest.initializers.len());
         for init in &manifest.initializers {
@@ -242,7 +311,7 @@ impl SharedWeights {
             by_index.push(index);
         }
         let mut names: HashMap<String, Vec<(String, usize)>> = HashMap::new();
-        for (init, index) in manifest.initializers.iter().zip(by_index.clone()) {
+        for (init, index) in manifest.initializers.iter().zip(by_index) {
             for (graph, local) in &init.names {
                 names
                     .entry(graph.clone())
@@ -262,8 +331,8 @@ impl SharedWeights {
     ) -> Result<SharedWeights, String> {
         let weights = MappedFile::open(&dir.join(manifest::WEIGHTS_FILE))?;
         let extra = MappedFile::open(&entry.extra_path())?;
-        let runtime = Cudart::load()?;
-        let mut uploader = Uploader::new(runtime, weights, memory_info);
+        let runtime: Arc<dyn Cuda> = Arc::new(Cudart::load()?);
+        let mut uploader = Uploader::new(runtime, weights, OrtValueFactory { memory_info });
         uploader.extra = Some(extra);
         let mut slots: HashMap<(String, u64, u64), usize> = HashMap::new();
         let mut names: HashMap<String, Vec<(String, usize)>> = HashMap::new();
@@ -288,6 +357,9 @@ impl SharedWeights {
     }
 
     /// Пары «локальное имя графа, значение» для добавления в сессию.
+    ///
+    /// Вызывается только при построении сессий внутри набора: значение нельзя
+    /// отдать наружу, иначе оно переживёт свои буферы.
     pub fn for_graph(&self, graph: &str) -> Vec<(String, Arc<DynValue>)> {
         match self.names.get(graph) {
             Some(items) => items
@@ -307,27 +379,64 @@ impl SharedWeights {
     }
 }
 
-/// Накопитель загруженных значений.
-struct Uploader<'m> {
-    runtime: Cudart,
-    weights: MappedFile,
-    memory_info: &'m MemoryInfo<'m>,
-    extra: Option<MappedFile>,
-    values: Vec<Arc<DynValue>>,
-    buffers: Vec<DeviceBuffer>,
-    bytes: u64,
+/// Упаковка CUDA-буфера в значение. В тестах подменяется, чтобы проверять
+/// порядок освобождения без ONNX Runtime.
+trait ValueFactory {
+    type Value;
+
+    fn wrap(
+        &self,
+        ptr: *mut c_void,
+        len: usize,
+        dtype: &str,
+        shape: &[i64],
+    ) -> Result<Self::Value, String>;
 }
 
-impl<'m> Uploader<'m> {
-    fn new(runtime: Cudart, weights: MappedFile, memory_info: &'m MemoryInfo<'m>) -> Uploader<'m> {
+/// Настоящее значение ONNX Runtime поверх буфера приложения.
+struct OrtValueFactory<'m> {
+    memory_info: &'m MemoryInfo<'m>,
+}
+
+impl ValueFactory for OrtValueFactory<'_> {
+    type Value = DynValue;
+
+    fn wrap(
+        &self,
+        ptr: *mut c_void,
+        len: usize,
+        dtype: &str,
+        shape: &[i64],
+    ) -> Result<DynValue, String> {
+        device_value(ptr, len, shape, dtype, self.memory_info)
+    }
+}
+
+/// Накопитель загруженных буферов и значений.
+///
+/// Поля объявлены в порядке освобождения: значения, буферы, Runtime. Буферы
+/// дополнительно держат `Arc` на Runtime, поэтому порядок соблюдается, даже
+/// если поля когда-нибудь переставят.
+struct Uploader<F: ValueFactory> {
+    values: Vec<Arc<F::Value>>,
+    buffers: Vec<DeviceBuffer>,
+    bytes: u64,
+    runtime: Arc<dyn Cuda>,
+    weights: MappedFile,
+    extra: Option<MappedFile>,
+    factory: F,
+}
+
+impl<F: ValueFactory> Uploader<F> {
+    fn new(runtime: Arc<dyn Cuda>, weights: MappedFile, factory: F) -> Uploader<F> {
         Uploader {
-            runtime,
-            weights,
-            memory_info,
-            extra: None,
             values: Vec::new(),
             buffers: Vec::new(),
             bytes: 0,
+            runtime,
+            weights,
+            extra: None,
+            factory,
         }
     }
 
@@ -343,7 +452,7 @@ impl<'m> Uploader<'m> {
             .filter(|end| *end <= self.weights.len)
             .ok_or_else(|| format!("tensor at {offset}+{len} is outside weights.bin"))?;
         let bytes = &self.weights.bytes()[offset..end];
-        let (buffer, value) = upload_one(&self.runtime, self.memory_info, dtype, shape, bytes)?;
+        let (buffer, value) = upload_one(&self.runtime, &self.factory, dtype, shape, bytes)?;
         self.values.push(Arc::new(value));
         self.buffers.push(buffer);
         self.bytes += len as u64;
@@ -368,7 +477,7 @@ impl<'m> Uploader<'m> {
         let bytes = &source.bytes()[offset..end];
         let (buffer, value) = upload_one(
             &self.runtime,
-            self.memory_info,
+            &self.factory,
             &item.dtype,
             &item.shape,
             bytes,
@@ -379,7 +488,11 @@ impl<'m> Uploader<'m> {
         Ok(self.values.len() - 1)
     }
 
-    fn finish(self, names: HashMap<String, Vec<(String, usize)>>) -> SharedWeights {
+    /// Собрать веса; вызывается только с настоящей фабрикой значений.
+    fn finish(self, names: HashMap<String, Vec<(String, usize)>>) -> SharedWeights
+    where
+        F: ValueFactory<Value = DynValue>,
+    {
         SharedWeights {
             values: self.values,
             names,
@@ -390,14 +503,14 @@ impl<'m> Uploader<'m> {
     }
 }
 
-/// Скопировать тензор в новый CUDA-буфер и обернуть его в `OrtValue`.
-fn upload_one(
-    runtime: &Cudart,
-    memory_info: &MemoryInfo<'_>,
+/// Скопировать тензор в новый CUDA-буфер и обернуть его в значение.
+fn upload_one<F: ValueFactory>(
+    runtime: &Arc<dyn Cuda>,
+    factory: &F,
     dtype: &str,
     shape: &[i64],
     bytes: &[u8],
-) -> Result<(DeviceBuffer, DynValue), String> {
+) -> Result<(DeviceBuffer, F::Value), String> {
     let element =
         manifest::element_size(dtype).ok_or_else(|| format!("unsupported dtype {dtype}"))?;
     let count: u64 = shape
@@ -414,34 +527,22 @@ fn upload_one(
             bytes.len()
         ));
     }
-    let mut ptr = ptr::null_mut();
-    let status = unsafe { (runtime.malloc)(&mut ptr, bytes.len()) };
-    if status != 0 {
-        return Err(runtime.error(status));
+    let ptr = runtime.malloc(bytes.len())?;
+    if let Err(e) = runtime.copy_host_to_device(ptr, bytes) {
+        runtime.free(ptr);
+        return Err(e);
     }
-    let status = unsafe {
-        (runtime.memcpy)(
-            ptr,
-            bytes.as_ptr().cast(),
-            bytes.len(),
-            CUDA_MEMCPY_HOST_TO_DEVICE,
-        )
-    };
-    if status != 0 {
-        unsafe { (runtime.free)(ptr) };
-        return Err(runtime.error(status));
-    }
-    let value = match device_value(ptr, bytes.len(), shape, dtype, memory_info) {
+    let value = match factory.wrap(ptr, bytes.len(), dtype, shape) {
         Ok(value) => value,
         Err(e) => {
-            unsafe { (runtime.free)(ptr) };
+            runtime.free(ptr);
             return Err(e);
         }
     };
     Ok((
         DeviceBuffer {
             ptr,
-            free: runtime.free,
+            runtime: Arc::clone(runtime),
         },
         value,
     ))
@@ -530,4 +631,147 @@ pub fn runtime_version(library: &Path) -> Option<String> {
             .to_string_lossy()
             .into_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// Журнал освобождения в порядке событий.
+    #[derive(Default)]
+    struct Log(Mutex<Vec<&'static str>>);
+
+    impl Log {
+        fn push(&self, event: &'static str) {
+            self.0.lock().unwrap().push(event);
+        }
+
+        fn entries(&self) -> Vec<&'static str> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// CUDA Runtime без видеокарты: только журнал вызовов.
+    struct FakeCuda {
+        log: Arc<Log>,
+    }
+
+    impl Cuda for FakeCuda {
+        fn malloc(&self, _bytes: usize) -> Result<*mut c_void, String> {
+            self.log.push("malloc");
+            Ok(NonNull::<c_void>::dangling().as_ptr())
+        }
+
+        fn copy_host_to_device(&self, _dst: *mut c_void, _src: &[u8]) -> Result<(), String> {
+            self.log.push("copy");
+            Ok(())
+        }
+
+        fn free(&self, _ptr: *mut c_void) {
+            self.log.push("free");
+        }
+
+        fn error(&self, code: c_int) -> String {
+            format!("cuda error {code}")
+        }
+    }
+
+    impl Drop for FakeCuda {
+        fn drop(&mut self) {
+            self.log.push("runtime_drop");
+        }
+    }
+
+    /// Значение, которое отмечает своё освобождение.
+    struct TrackedValue(Arc<Log>);
+
+    impl Drop for TrackedValue {
+        fn drop(&mut self) {
+            self.0.push("value_drop");
+        }
+    }
+
+    struct TrackedFactory(Arc<Log>);
+
+    impl ValueFactory for TrackedFactory {
+        type Value = TrackedValue;
+
+        fn wrap(
+            &self,
+            _ptr: *mut c_void,
+            _len: usize,
+            _dtype: &str,
+            _shape: &[i64],
+        ) -> Result<TrackedValue, String> {
+            Ok(TrackedValue(Arc::clone(&self.0)))
+        }
+    }
+
+    static SEEN_CODE: AtomicI32 = AtomicI32::new(0);
+    static ERROR_TEXT: &[u8] = b"invalid argument\0";
+
+    unsafe extern "C" fn record_error(code: c_int) -> *const c_char {
+        SEEN_CODE.store(code, Ordering::SeqCst);
+        ERROR_TEXT.as_ptr().cast()
+    }
+
+    unsafe extern "C" fn unused_malloc(_: *mut *mut c_void, _: usize) -> c_int {
+        unreachable!("the fake never allocates")
+    }
+
+    unsafe extern "C" fn unused_memcpy(
+        _: *mut c_void,
+        _: *const c_void,
+        _: usize,
+        _: c_int,
+    ) -> c_int {
+        unreachable!("the fake never copies")
+    }
+
+    unsafe extern "C" fn unused_free(_: *mut c_void) -> c_int {
+        unreachable!("the fake never frees")
+    }
+
+    /// `cudaGetErrorString` принимает `cudaError_t`; без аргумента это UB.
+    #[test]
+    fn cuda_error_string_takes_the_error_code() {
+        let runtime = Cudart {
+            handle: ptr::null_mut(),
+            malloc: unused_malloc,
+            memcpy: unused_memcpy,
+            free: unused_free,
+            last_error: record_error,
+        };
+        let text = Cuda::error(&runtime, 1);
+        assert_eq!(SEEN_CODE.load(Ordering::SeqCst), 1, "code was not passed");
+        assert!(text.contains("cuda error 1"), "{text}");
+        assert!(text.contains("invalid argument"), "{text}");
+    }
+
+    /// Сбой после удачной загрузки: буферы освобождаются до `dlclose`.
+    #[test]
+    fn failed_upload_frees_buffers_before_the_runtime() {
+        let log = Arc::new(Log::default());
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), vec![0u8; 64]).unwrap();
+        let mapped = MappedFile::open(file.path()).unwrap();
+        let runtime: Arc<dyn Cuda> = Arc::new(FakeCuda {
+            log: Arc::clone(&log),
+        });
+        let mut uploader = Uploader::new(runtime, mapped, TrackedFactory(Arc::clone(&log)));
+        uploader
+            .upload(DTYPE_FLOAT32, &[4], 0, 16)
+            .expect("the first upload succeeds");
+        // Второй тензор выходит за конец файла: загрузка срывается уже после
+        // того, как первый буфер и значение заняли память.
+        assert!(uploader.upload(DTYPE_FLOAT32, &[4], 48, 32).is_err());
+        drop(uploader);
+        assert_eq!(
+            log.entries(),
+            ["malloc", "copy", "value_drop", "free", "runtime_drop"],
+        );
+    }
 }
