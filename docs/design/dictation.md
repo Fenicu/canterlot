@@ -143,6 +143,22 @@ Parakeet v3 не потоковая модель, поэтому живой те
 - Сборка `--features cuda` динамически зависит от `libcuda.so.1`, `libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12`. Без них бинарник не запускается вовсе (ошибка запуска юнита), запасной режим CPU покрывает только сбои инициализации и выделения памяти GPU.
 - transcribe.cpp (`transcribe-cpp =0.4.2`) собирается статически, ggml-cuda только для sm_70 (`CMAKE_CUDA_ARCHITECTURES=70` через `TRANSCRIBE_CMAKE_ARGS`), CPU-часть без подстройки под сборочную машину (`GGML_NATIVE=OFF`, AVX2/FMA/F16C). Манифест компоновки transcribe-cpp-sys 0.4.2 в статической сборке не называет библиотеки CUDA, их добавляет `build.rs` крейта. Режим `dynamic-backends` (бэкенды отдельными модулями, CUDA подгружается только при наличии) не выбран: он требует класть `libtranscribe.so` и модули рядом с бинарником и менять раскладку выпуска; один статический бинарник проще выкатывать.
 
+### 3.4 Пакет модели
+
+Пакет `gigaam-ml2-s320` собирает `scripts/speech/export-gigaam.py` из чекпойнта ML2 и токенизатора `e2e`. В каталоге лежат:
+
+- `whole.onnx` — полный контекст: входы `audio_signal`, `length`, `context_frames` (0 — вся последовательность) и `language_vector`, выходы `encoded` `[1, 1024, frames]` и `encoded_len`;
+- `stream_frontend.onnx` и `stream_step.onnx` — потоковый энкодер на шаг 320 мс;
+- `e2e_decoder.onnx` и `e2e_joint.onnx` — голова `e2e`;
+- `weights.bin` — крупные тензоры всех пяти графов, выровнены по 64 байта и дедуплицированы;
+- `e2e_vocab.txt` — по куску SentencePiece на строку в порядке id;
+- `mel_filterbank.f32` — фильтрбанк `[161, 64]` во float32;
+- `manifest.json`.
+
+В манифесте: `format`, `model_id`, `source` (sha256 чекпойнта и коммит gigaam), `sample_rate`, параметры `mel`, `chunk_ms` 320, `step_mel_frames`, `encoder_frame_ms`, `first_step_samples`, `step_samples`, `vocab_size`, `blank_id`, `max_symbols`, таблица `languages`, имена входов и выходов каждого графа в `graphs`, общие веса в `initializers`, кэши `stream_frontend_caches` и `stream_caches`, sha256 файлов в `files`. Каждая запись `initializers` несёт `offset`, `length`, `dtype`, `shape`, список `graphs` и `names` — локальное имя тензора в каждом графе. `manifest.json` не хэширует себя: его sha256 хранится в `speech.toml`.
+
+`export-gigaam.py --check` прогоняет эталонный декодер `scripts/speech/gigaam_ref.py` на наборе клипов и пишет `reference.json` (`clip`, `full`, `stream` с токенами `[id, frame]` и текстом), сверяя текст с эталоном спайка.
+
 ## 4. Ограничения службы
 
 Служба соблюдает их сама, независимо от хаба:
