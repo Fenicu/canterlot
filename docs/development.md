@@ -301,7 +301,7 @@ scripts/build-release.sh v1.24.0 --local    # та же сборка на мес
 5. переносит готовый каталог по ssh tar-потоком в `.superpowers/deploy/dist/<sha12>` этой рабочей копии (`CANTERLOT_DIST_ROOT`), проверяет SHA256SUMS, `RELEASE`, `--version` и состав файлов; существующий каталог не перезаписывается;
 6. убирает рабочую копию на сборочной машине через `git worktree remove --force`.
 
-Внутри контейнера `scripts/release-build/in-container.sh` собирает хаб, воркер, синтетический воркер, `canterlot-speech` с CUDA 12.9 для sm_70 (`hub/bin/canterlot-speech`; образ содержит nvcc, cudart, cublas и cccl из архивов redist NVIDIA с проверкой sha256), утилиту `canterlot` (`ctl/bin/canterlot`) и PWA (`npm ci`, `PWA_VERSION=<sha12> npm run build`) и проверяет то же, что выкат: отсутствие libssl и CUDA у хаба, прямые зависимости `canterlot-speech` (только glibc, libstdc++ и `libcuda.so.1`, `libcudart.so.12`, `libcublas*.so.12`), `hub openapi` против `docs/api/openapi.json`, CSP, `_app/version.json`, `synthetic-cli` только в синтетическом воркере, SHA256SUMS и максимальную версию GLIBC не выше 2.41. Тестов здесь нет: полный гейт уже прошёл на этом коммите. Сборочный инструмент берётся из этой рабочей копии, а не из тега.
+Внутри контейнера `scripts/release-build/in-container.sh` собирает хаб, воркер, синтетический воркер, `canterlot-speech` без CUDA (`hub/bin/canterlot-speech`; transcribe.cpp собирает только Silero VAD на CPU, nvcc не нужен), утилиту `canterlot` (`ctl/bin/canterlot`) и PWA (`npm ci`, `PWA_VERSION=<sha12> npm run build`) и проверяет то же, что выкат: отсутствие libssl и CUDA у хаба, прямые зависимости `canterlot-speech` (только `ld-linux`, `libc`, `libm`, `libgcc_s` и `libstdc++`; libcuda, libcudart, libcublas, cuDNN и ONNX Runtime приходят на хост отдельно и грузятся в рантайме), `hub openapi` против `docs/api/openapi.json`, CSP, `_app/version.json`, `synthetic-cli` только в синтетическом воркере, SHA256SUMS и максимальную версию GLIBC не выше 2.41. Тестов здесь нет: полный гейт уже прошёл на этом коммите. Сборочный инструмент берётся из этой рабочей копии, а не из тега.
 
 Публикуемые файлы лежат в `publish/`: `canterlot-hub-X-x86_64-linux-gnu.tar.gz`, `canterlot-worker-X-x86_64-linux-gnu.tar.gz`, `canterlot-web-X.tar.gz`, `canterlot-csp-X.txt`, `canterlot-X-x86_64-linux.tar.gz`, `install.sh` и `SHA256SUMS` на первые шесть файлов. Распакованные деревья `hub/bin`, `worker/bin`, `web/`, `csp.txt`, `EXPECT` и `RELEASE` остаются рядом: пока их читает `scripts/deploy`, укладка dist меняется только добавочно. `scripts/publish-release.sh` загружает `publish/*` как есть и не упаковывает заново. Утилита собрана под glibc 2.41 (Debian 13), поэтому `install.sh` проверяет `getconf GNU_LIBC_VERSION` до запуска и на более старой системе предлагает собрать её из исходников. Локальную проверку `install.sh` (`scripts/test-install-sh.sh`, без сети) гоняет `scripts/check.sh`, когда изменился скрипт или его тест.
 
@@ -312,14 +312,13 @@ scripts/build-release.sh v1.24.0 --local    # та же сборка на мес
 | --- | --- | --- |
 | `cargo/` | реестр crates.io и распакованные исходники зависимостей из `Cargo.lock` | при новых зависимостях |
 | `npm/` | кэш `npm ci` для PWA | при новых зависимостях веба |
-| `target/<ключ>/` | весь `CARGO_TARGET_DIR`: объекты Rust и нативные объекты `transcribe.cpp`/ggml (CMake и nvcc) | `cargo build --locked` идёт каждый раз и пересобирает изменившееся; нативные объекты переиспользуются, пока не менялись ключ и код |
+| `target/<ключ>/` | весь `CARGO_TARGET_DIR`: объекты Rust и нативные объекты `transcribe.cpp`/ggml (CMake) | `cargo build --locked` идёт каждый раз и пересобирает изменившееся; нативные объекты переиспользуются, пока не менялись ключ и код |
 
 `<ключ>` — 16 шестнадцатеричных символов sha256 от версии схемы, **id сборочного
 образа** (`docker image inspect --format '{{.Id}}'`) и строки `TRANSCRIBE_CMAKE_ARGS`
-(`-DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_NATIVE=OFF -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF`).
-Поэтому:
+(`-DGGML_NATIVE=OFF -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF`). Поэтому:
 
-- изменился `docker/release-build/Dockerfile` (база, CUDA, nvcc, Rust),
+- изменился `docker/release-build/Dockerfile` (база, Rust),
   `rust-toolchain.toml` или digest базы — у нового образа другой id, другой
   `<ключ>`, и нативная часть собирается заново один раз (5–9 минут на 36
   ядрах); каталог прежнего ключа удаляется после успешной сборки;

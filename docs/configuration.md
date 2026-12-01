@@ -856,7 +856,7 @@ socket = "/run/canterlot-speech/speech.sock" # права сокета зада�
 device = "auto"      # auto: CUDA, при сбое CUDA или прогрева — CPU; gpu: только CUDA; cpu: только CPU
 threads = 4          # потоки CPU для распознавания (режим CPU)
 idle_unload = "30m"  # движок без диктовок выгружается: процесс завершается, VRAM свободна
-cache_dir = "/var/cache/canterlot-speech" # кэш оптимизированных графов (CacheDirectory юнита)
+cache_dir = "/var/cache/canterlot-speech" # кэш оптимизированных графов (CacheDirectory юнита): первая загрузка собирает его около 50 с, дальше загрузка около 10 с
 
 [asr]                # пути относительные к каталогу этого файла или абсолютные
 model_dir = "/var/lib/canterlot-speech/models/gigaam-ml2-s320"
@@ -891,4 +891,4 @@ vad_neg_threshold = 0.35
 
 `canterlot-speech health --socket PATH` печатает `{"ok":…,"engine":"cold"|"warm","mode":…,"model":…}` и выходит с кодом 0 только при `ok`; недоступный сокет — код 1 и строка `speech_unavailable` уровня INFO в stderr. `canterlot-speech probe --config FILE --wav FILE [--realtime] [--json] [--text]` прогоняет живой алгоритм на записи в одном процессе и печатает время загрузки, длительности шагов потока и окончательного распознавания, задержку слова по часам полного прохода и задержку итога, пик RSS и память GPU.
 
-Служба не компонуется с CUDA: transcribe.cpp собирается без неё (там только Silero VAD на CPU), а ONNX Runtime загружается из `[asr].onnxruntime` при старте движка. Поэтому ONNX Runtime 1.23.2 (CUDA 12, cuDNN 9), библиотеки CUDA 12 и cuDNN 9 — предварительные условия хоста, а не содержимое выпуска. Отсутствие ONNX Runtime — фатальная ошибка загрузки `ort_core_missing`; сбой CUDA-провайдера или прогрева при `device = "auto"` уводит движок на CPU (режим `cpu`, только окончательный текст). Порядок установки и проверки — в [pilot.md](deploy/pilot.md).
+Служба не компонуется с CUDA: transcribe.cpp собирается без неё (там только Silero VAD на CPU), а ONNX Runtime загружается из `[asr].onnxruntime` при старте движка. Поэтому ONNX Runtime 1.23.2 (CUDA 12, cuDNN 9), библиотеки CUDA 12 и cuDNN 9 — предварительные условия хоста, а не содержимое выпуска. Отсутствие ONNX Runtime — фатальная ошибка загрузки `ort_core_missing`; сбой CUDA-провайдера или прогрева при `device = "auto"` уводит движок на CPU (режим `cpu`, только окончательный текст). Кэш графов в `cache_dir` привязан к сборке ONNX Runtime и устройству: после обновления библиотеки или смены устройства он собирается заново, около 50 с; загрузка с готовым кэшем занимает около 10 с. Порядок установки и проверки — в [pilot.md](deploy/pilot.md).

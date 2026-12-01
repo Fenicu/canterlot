@@ -1030,7 +1030,7 @@ scripts/deploy/cutover.sh "$SHA" --dry-run  --source "$SRC" --dist "$DIST"
 - залитые каталоги на хабе, веб-хосте и воркере совпадают с dist по каждому файлу; после слияния старых immutable-чанков допустимы только лишние файлы под `_app/immutable/`;
 - миграции цели против базы: база не должна быть впереди, число ожидающих миграций печатается.
 
-`stage.sh` кладёт на хаб весь `hub/bin` dist, вместе с `canterlot-speech` (сборка с CUDA). Есть ли он в релизе, печатается отдельной строкой: `bin/canterlot-speech staged (dictation)` или `WARNING: release … has no hub/bin/canterlot-speech: dictation will be unavailable on this release (not an error)`; релиз без службы законен. `preflight.sh` (ворота 3) сверяет `/etc/canterlot/speech.toml`, если он есть, со структурой `Config` нового `crates/canterlot-speech/src/config.rs` так же строго, как служба при запуске: неизвестные таблицы и ключи, обязательные ключи (`[model]` и `[vad]` с `path` и `sha256`), `sha256` ровно из 64 шестнадцатеричных символов. Нет файла — диктовка выключена, это не ошибка; несовпадение — строка `SPEECH-SOFT`, выкат идёт дальше. Таблицу `[dictation]` в `hub.toml` ворота 3 принимают сами, как только она появится в `HubConfig` выкатываемого исходника.
+`stage.sh` кладёт на хаб весь `hub/bin` dist, вместе с `canterlot-speech` (сборка без CUDA). Есть ли он в релизе, печатается отдельной строкой: `bin/canterlot-speech staged (dictation)` или `WARNING: release … has no hub/bin/canterlot-speech: dictation will be unavailable on this release (not an error)`; релиз без службы законен. `preflight.sh` (ворота 3) сверяет `/etc/canterlot/speech.toml`, если он есть, со структурой `Config` нового `crates/canterlot-speech/src/config.rs` так же строго, как служба при запуске: неизвестные таблицы и ключи, обязательные ключи (`[asr]` с `model_dir` и `manifest_sha256`, `[vad]` с `path` и `sha256`), `sha256` ровно из 64 шестнадцатеричных символов. Нет файла — диктовка выключена, это не ошибка; несовпадение — строка `SPEECH-SOFT`, выкат идёт дальше. Таблицу `[dictation]` в `hub.toml` ворота 3 принимают сами, как только она появится в `HubConfig` выкатываемого исходника.
 
 **Что релиз ждёт от воркера, объявляет сам релиз.** `scripts/release-build/in-container.sh` пишет в dist файл `EXPECT` (входит в `SHA256SUMS`) из вывода `canterlot-worker capabilities`: `format=1`, `capabilities=` (список `OPTIONAL_CAPABILITIES` из `crates/canterlot-worker/src/session.rs`) и `harnesses=` (харнессы этой сборки). `verify.sh` требует от машины в хабе все объявленные возможности и те объявленные харнессы, что включены в `worker.toml` (таблица есть и `enabled` не `false`; читаются только имена таблиц и ключ `enabled`). Релиз, который намеренно убирает харнесс или возможность, правки toolkit не требует. Dist без `EXPECT` (релизы до 1.20) — прежний список (`claude_histories_v1`, `path_probe_v1`; `claude_code`, `codex`, `opencode`) с предупреждением `WARNING: no …/EXPECT`. Условные возможности `runners_v1` и `claude_histories_v1` `verify.sh` исключает из обязательных, когда в `worker.toml` соответственно нет непустого `[[runners.ssh]]` или таблицы `[claude_code]` — то же правило, что в `advertised_capabilities` воркера; имя каждой исключённой возможности печатается с причиной, без значений конфигурации, а все прочие возможности из `EXPECT` остаются строго обязательными.
 
@@ -1192,7 +1192,7 @@ scripts/deploy/cutover.sh "$SHA" --dry-run  --source "$SRC" --dist "$DIST"
 
 1. **Dist.** `cd "$DIST/$SHA" && sha256sum --quiet -c SHA256SUMS && cat RELEASE EXPECT` — все строки OK, `source=` начинается с `SHA`, `EXPECT` содержит `format=1`. В журнал: число файлов и строку `capabilities=`.
 2. **Stage.** `scripts/deploy/stage.sh "$SHA" --source "$SRC" --dist "$DIST" 2>&1 | tee .superpowers/deploy/stage-$VER.log` — конец `staged <SHA> everywhere; current/build untouched`.
-3. **Dry-run — необязательно**, в штатный порядок не входит: репетиция (шаг 4) выполняет все его проверки, включая `target-check`. Если нужен ручной осмотр: `scripts/deploy/cutover.sh "$SHA" --dry-run --source "$SRC" --dist "$DIST" 2>&1 | tee .superpowers/deploy/dryrun-$VER.log` — конец `dry-run PASS`; проверить в логе `target check PASS`, `preflight PASS`, `verify PASS`, строки `maintenance:` и `chunk merge preview:`. Любой `SOFT-FAIL`/`HARD-FAIL` — стоп, разобраться, повторить. Строки `SPEECH-SOFT` (диктовка) выкат не останавливают: записать в журнал и разобраться отдельно (§12.6).
+3. **Dry-run — необязательно**, в штатный порядок не входит: репетиция (шаг 4) выполняет все его проверки, включая `target-check`. Если нужен ручной осмотр: `scripts/deploy/cutover.sh "$SHA" --dry-run --source "$SRC" --dist "$DIST" 2>&1 | tee .superpowers/deploy/dryrun-$VER.log` — конец `dry-run PASS`; проверить в логе `target check PASS`, `preflight PASS`, `verify PASS`, строки `maintenance:` и `chunk merge preview:`. Любой `SOFT-FAIL`/`HARD-FAIL` — стоп, разобраться, повторить. Строки `SPEECH-SOFT` (диктовка) выкат не останавливают: записать в журнал и разобраться отдельно (§12.7).
 4. **Репетиция.** `scripts/deploy/cutover.sh "$SHA" --rehearse --source "$SRC" --dist "$DIST" --result .superpowers/deploy/rehearsal-$VER.result 2>&1 | tee .superpowers/deploy/rehearsal-$VER.log` — конец `rehearsal PASS: … N writes printed as WOULD-WRITE, none executed`, в файле результата `status=pass`. Любой `SOFT-FAIL`/`HARD-FAIL`, в том числе в выводе `verify.sh` или `preflight.sh`, — провал без токена: стоп, разобраться, повторить; `SPEECH-SOFT` выкат не останавливает. Проверить: `target check PASS`, `preflight PASS`, строку `order: vzdump (everything runs) -> …` и порядок `WOULD-WRITE` (vzdump, стоп воркера, стоп хаба, pg_dump, flip и рестарт хаба, flip и старт воркера, затем PWA), строки `start-wait scenario` (пять штук и `real exec transitions`), `the control-worker scan finds exactly the live unit process`, `dump fully readable`, `verify PASS`; `current`/`build` на всех хостах не изменились.
 5. **Боевой прогон** — в течение 2 часов после шага 4, без правок dist и toolkit между ними: скопировать строку `real run:` из конца лога и выполнить, добавив `--result .superpowers/deploy/cutover-$VER.result 2>&1 | tee .superpowers/deploy/cutover-$VER.log`. Если токен отвергнут (`expired` или `plan changed`, файл результата `status=refused`) — повторить шаг 4. Конец: `downtime: worker N s (stop -> state=live), hub N s (stop before the dump -> readyz ok)` (простой хаба считается от его стопа перед дампом, а не от рестарта) и `cutover done: hub=SHA, worker=SHA, web=SHA, down N s (worker stop -> live), hub interruption N s, soft failures 0, speech: … (speech soft issues N)`; в файле результата `status=done`. С первой остановки (стоп воркера) прогон игнорирует SIGPIPE и пишет каждую строку лога ещё и напрямую в `<результат без .result>.recovery.log`: если `tee` или терминал пропали, прогон и его восстановление идут дальше, а итог, блок STOP и файл результата остаются на диске.
 6. **Если `STOP-AND-REPORT`** (`status=stop_and_report`, блок лежит в файле `stop_block`) — ничего не делать сверх напечатанного: вставить блок отчёта в журнал и позвать владельца. Если в блоке стоит «forward-only» (новый воркер уже жив), обычный шаг в нём один — возврат PWA; откат хаба или базы — только решением владельца после разбора (§11.4, «Блок STOP строится по фактам»). При `status=failed_before_flip` база не тронута и flip хаба не было. Если хаб уже остановили под дамп, скрипт сам поднимает его на прежнем релизе (сверив ссылку под замком хоста), затем воркер; не остановили — воркер восстановлен на прежнем релизе или вовсе не останавливался (`recovery=`). `recovery=needs_owner` — позвать владельца: хаб может стоять, и тогда в блоке `STOP BEFORE THE HUB FLIP` есть команда его старта, которая сама сверяет ссылку (`test "$(readlink current)" = "releases/<прежний>" && systemctl start …` под замком). Если воркер уже проверен живым на новом релизе, он, хаб и PWA остаются работать: остановка воркера заглушила бы доклады, которые идут с этой же машины, поэтому руками его не гасить. Ручные команды восстановления в отчёте берут те же host lock; откат базы — только `rollback-db.sh`.
@@ -1239,9 +1239,9 @@ scripts/deploy/cutover.sh "$SHA" --dry-run  --source "$SRC" --dist "$DIST"
 
 ## 12. Служба распознавания речи
 
-Диктовка в поле ввода PWA распознаётся службой `canterlot-speech` на хосте хаба ([docs/design/dictation.md](../design/dictation.md)): хаб принимает звук от PWA и пересылает его службе по unix-сокету `/run/canterlot-speech/speech.sock`. Служба работает в отдельном юните: песочница хаба (`PrivateDevices=yes`, `MemoryDenyWriteExecute=yes`, `ProtectSystem=strict`, `SystemCallFilter=@system-service`) не пускает к устройствам NVIDIA и запрещает память с записью и исполнением, без которых не работает драйвер CUDA. Бинарь едет в релизе хаба (`bin/canterlot-speech`, сборка с CUDA только для sm_70) и запускается из `current`, поэтому выкат и откат перезапускают юнит сами (§11.4, шаг 7). Сам юнит, драйвер, библиотеки CUDA, модели и `speech.toml` ставятся один раз руками, по шагам ниже (первая установка — 2026-11-13).
+Диктовка в поле ввода PWA распознаётся службой `canterlot-speech` на хосте хаба ([docs/design/dictation.md](../design/dictation.md)): хаб принимает звук от PWA и пересылает его службе по unix-сокету `/run/canterlot-speech/speech.sock`. Распознаётся GigaAM-Multilingual-v2 через ONNX Runtime, детектор речи — Silero VAD. Служба работает в отдельном юните: песочница хаба (`PrivateDevices=yes`, `MemoryDenyWriteExecute=yes`, `ProtectSystem=strict`, `SystemCallFilter=@system-service`) не пускает к устройствам NVIDIA и запрещает память с записью и исполнением, без которых не работает драйвер CUDA. Бинарь едет в релизе хаба (`bin/canterlot-speech`, собран без CUDA — в нём только Silero VAD на CPU) и запускается из `current`, поэтому выкат и откат перезапускают юнит сами (§11.4, шаг 7). Сам юнит, драйвер, библиотеки ONNX Runtime, CUDA и cuDNN, пакет модели и `speech.toml` ставятся один раз руками, по шагам ниже.
 
-Заполнители: `<CTID>` — номер контейнера хаба (`HUB_CTID` в `site.env`), `<HUB_SSH>` — алиас SSH хоста хаба (`HUB_SSH`), `<VER>` — версия драйвера NVIDIA на гипервизоре. Настоящие значения живут в `.superpowers/site.env` и в репозиторий не попадают.
+Заполнители: `hub-host` — SSH-алиас хоста хаба, `gpu-host` — SSH-алиас машины с V100, где экспортировали пакет модели и снимали замеры, `<CTID>` — номер контейнера хаба (`HUB_CTID` в `site.env`), `<VER>` — версия драйвера NVIDIA на гипервизоре. Настоящие значения живут в `.superpowers/site.env` и в репозиторий не попадают.
 
 ### 12.1. Гипервизор: устройства GPU и ресурсы контейнера
 
@@ -1249,7 +1249,7 @@ scripts/deploy/cutover.sh "$SHA" --dry-run  --source "$SRC" --dist "$DIST"
 
 ```bash
 # 1. Копия конфигурации контейнера
-cp -p /etc/pve/lxc/<CTID>.conf /root/lxc-<CTID>.conf.bak-$(date -u +%Y%m%dT%H%M%SZ)
+cp -p /etc/pve/lxc/<CTID>.conf /var/tmp/lxc-<CTID>.conf.bak-$(date -u +%Y%m%dT%H%M%SZ)
 
 # 2. Узлы устройств есть на гипервизоре (nvidia-uvm появляется после загрузки модуля uvm)
 ls -l /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia-modeset
@@ -1258,7 +1258,7 @@ ls -l /dev/nvidia0 /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvi
 pct set <CTID> -dev0 /dev/nvidia0,gid=44 -dev1 /dev/nvidiactl,gid=44 -dev2 /dev/nvidia-uvm,gid=44 \
     -dev3 /dev/nvidia-uvm-tools,gid=44 -dev4 /dev/nvidia-modeset,gid=44
 
-# 4. Ресурсы: хаб, PostgreSQL и служба речи (её предел MemoryMax=2G)
+# 4. Ресурсы: хаб, PostgreSQL и служба речи (её предел MemoryMax=4352M)
 pct set <CTID> -cores 4 -memory 6144
 
 # 5. Перезапуск контейнера и проверка
@@ -1278,7 +1278,7 @@ nvidia-smi --query-gpu=driver_version --format=csv,noheader
 
 # в контейнере
 VER=<VER>
-cd /root
+cd /var/tmp
 curl -fLO "https://download.nvidia.com/XFree86/Linux-x86_64/${VER}/NVIDIA-Linux-x86_64-${VER}.run"
 sha256sum "NVIDIA-Linux-x86_64-${VER}.run"   # равен sha256 того же файла, которым ставился гипервизор
 sh "NVIDIA-Linux-x86_64-${VER}.run" --no-kernel-module --silent
@@ -1287,32 +1287,71 @@ nvidia-smi                                    # видна Tesla V100, верс�
 
 После обновления драйвера на гипервизоре пользовательская часть в контейнере обновляется той же командой с новой версией, иначе `nvidia-smi` и служба получают `Driver/library version mismatch`, а движок уходит в режим CPU.
 
-### 12.3. Библиотеки CUDA 12.9.1
+### 12.3. Библиотеки ONNX Runtime 1.23.2, CUDA 12 и cuDNN 9
 
-Нужны только библиотеки рантайма: `libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12` (`libcuda.so.1` даёт драйвер из §12.2). Они берутся из архивов redist NVIDIA, а не из apt: ключ репозитория NVIDIA для debian12 `sqv` в Debian 13 отвергает (привязка подписи на SHA1). Версия — 12.x: CUDA 13 больше не поддерживает Volta (sm_70), то есть V100. Версии и sha256 архивов берутся из `redistrib_12.9.1.json` (на 2026-11-13: `cuda_cudart` 12.9.79, `libcublas` 12.9.1.4).
+Служба не несёт эти библиотеки в выпуске: они ставятся на хост один раз и подключаются юнитом через `LD_LIBRARY_PATH`. Раскладка:
+
+| Каталог | Что лежит |
+| --- | --- |
+| `/opt/onnxruntime-1.23.2/lib` | `libonnxruntime.so.1.23.2`, `libonnxruntime_providers_cuda.so`, `libonnxruntime_providers_shared.so` |
+| `/opt/cuda-12/lib` | `libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12`, `libcufft.so.11`, `libcurand.so.10` |
+| `/opt/cudnn-9/lib` | `libcudnn.so.9` и его подбиблиотеки (`adv`, `cnn`, `engines_*`, `graph`, `heuristic`, `ops`) |
+
+`libcuda.so.1` даёт драйвер из §12.2. Глобальный `ldconfig` не нужен: `LD_LIBRARY_PATH` задан в юните, а ручные команды ниже передают его сами.
+
+Версии жёсткие: ONNX Runtime 1.23.2 собран под CUDA 12 и cuDNN 9; сборки 1.31 и новее идут под CUDA 13, а CUDA 13 не поддерживает Volta (sm_70), то есть V100. Библиотеки берутся из колёс PyPI, а не с GitHub: GPU-хост не достаёт GitHub, и прод использует тот же источник. Колёса NVIDIA — `nvidia-cublas-cu12` 12.9.1.4, `nvidia-cudnn-cu12` 9.10.2.21, `nvidia-cufft-cu12` 11.4.1.4, `nvidia-curand-cu12` 10.3.10.19, `nvidia-cuda-runtime-cu12` 12.9.79; ONNX Runtime — `onnxruntime-gpu` 1.23.2, колесо cp312.
+
+Место: распакованные библиотеки занимают около 2,3 ГБ, пакет модели — около 1,5 ГБ, колёса во временном каталоге — ещё около 1,9 ГБ. Перед началом `df -h /` должен показать не меньше 6 ГБ свободных.
 
 ```bash
-REDIST=https://developer.download.nvidia.com/compute/cuda/redist
-work="$(mktemp -d)" && cd "${work}"
-curl -fsSLO "${REDIST}/redistrib_12.9.1.json"
-for comp in cuda_cudart libcublas; do
-    path="$(jq -r --arg c "${comp}" '.[$c]["linux-x86_64"].relative_path' redistrib_12.9.1.json)"
-    sum="$(jq -r --arg c "${comp}" '.[$c]["linux-x86_64"].sha256' redistrib_12.9.1.json)"
-    curl -fsSLo "${path##*/}" "${REDIST}/${path}"
-    printf '%s  %s\n' "${sum}" "${path##*/}" | sha256sum -c -     # обязано напечатать OK
-    tar -xJf "${path##*/}"
+# на hub-host
+apt-get install -y python3-pip
+work=$(mktemp -d) && cd "${work}"
+python3 -m pip download --no-deps --only-binary=:all: --dest wheels \
+    --implementation cp --python-version 3.12 --abi cp312 \
+    onnxruntime-gpu==1.23.2 \
+    nvidia-cuda-runtime-cu12==12.9.79 \
+    nvidia-cublas-cu12==12.9.1.4 \
+    nvidia-cufft-cu12==11.4.1.4 \
+    nvidia-curand-cu12==10.3.10.19 \
+    nvidia-cudnn-cu12==9.10.2.21
+cat >wheels/SHA256SUMS <<'EOF'
+4f2d1f720685d729b5258ec1b36dee1de381b8898189908c98cbeecdb2f2b5c2  onnxruntime_gpu-1.23.2-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+25bba2dfb01d48a9b59ca474a1ac43c6ebf7011f1b0b8cc44f54eb6ac48a96c3  nvidia_cuda_runtime_cu12-12.9.79-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+453611eb21a7c1f2c2156ed9f3a45b691deda0440ec550860290dc901af5b4c2  nvidia_cublas_cu12-12.9.1.4-py3-none-manylinux_2_27_x86_64.whl
+c67884f2a7d276b4b80eb56a79322a95df592ae5e765cf1243693365ccab4e28  nvidia_cufft_cu12-11.4.1.4-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+49b274db4780d421bd2ccd362e1415c13887c53c214f0d4b761752b8f9f6aa1e  nvidia_curand_cu12-10.3.10.19-py3-none-manylinux_2_27_x86_64.whl
+949452be657fa16687d0930933f032835951ef0892b37d2d53824d1a84dc97a8  nvidia_cudnn_cu12-9.10.2.21-py3-none-manylinux_2_27_x86_64.whl
+EOF
+(cd wheels && sha256sum -c SHA256SUMS)      # каждая строка обязана напечатать OK
+
+mkdir ort nv
+python3 -m zipfile -e wheels/onnxruntime_gpu-1.23.2-*.whl ort
+install -d -m 0755 /opt/onnxruntime-1.23.2/lib /opt/cuda-12/lib /opt/cudnn-9/lib
+cp -a ort/onnxruntime/capi/libonnxruntime.so.1.23.2 \
+    ort/onnxruntime/capi/libonnxruntime_providers_cuda.so \
+    ort/onnxruntime/capi/libonnxruntime_providers_shared.so /opt/onnxruntime-1.23.2/lib/
+for w in wheels/nvidia_cuda_runtime_cu12-*.whl wheels/nvidia_cublas_cu12-*.whl \
+    wheels/nvidia_cufft_cu12-*.whl wheels/nvidia_curand_cu12-*.whl; do
+    python3 -m zipfile -e "$w" nv
 done
-install -d -m 0755 /opt/cuda-12.9/lib
-cp -P ./*/lib/libcudart.so.12* ./*/lib/libcublas.so.12* ./*/lib/libcublasLt.so.12* /opt/cuda-12.9/lib/
-echo /opt/cuda-12.9/lib > /etc/ld.so.conf.d/cuda-12.9.conf
-ldconfig
-ldconfig -p | grep -E 'libcudart\.so\.12|libcublas(Lt)?\.so\.12'
+cp -a nv/nvidia/*/lib/*.so* /opt/cuda-12/lib/
+python3 -m zipfile -e wheels/nvidia_cudnn_cu12-*.whl nv
+cp -a nv/nvidia/cudnn/lib/*.so* /opt/cudnn-9/lib/
+chown -R root:root /opt/onnxruntime-1.23.2 /opt/cuda-12 /opt/cudnn-9
+chmod -R u=rwX,go=rX /opt/onnxruntime-1.23.2 /opt/cuda-12 /opt/cudnn-9
 cd / && rm -rf "${work}"
 ```
 
-Проверка после первого выката релиза со службой: `ldd /opt/canterlot/current/bin/canterlot-speech | grep 'not found'` ничего не печатает. Без любой из библиотек бинарь не запускается вовсе (юнит падает при старте), запасной режим CPU этого не покрывает.
+Проверка: провайдер CUDA находит все библиотеки, ни одного `not found`.
 
-### 12.4. Пользователь, модели, `speech.toml` и юнит
+```bash
+LD_LIBRARY_PATH=/opt/cuda-12/lib:/opt/cudnn-9/lib \
+    ldd /opt/onnxruntime-1.23.2/lib/libonnxruntime_providers_cuda.so | grep 'not found'
+# пусто
+```
+
+### 12.4. Пользователь, модель, `speech.toml` и юнит
 
 Служба работает от своего пользователя с основной группой `canterlot` (группа сокета, через неё к нему подключается хаб) и дополнительной `video` (устройства GPU):
 
@@ -1323,22 +1362,37 @@ install -d -o canterlot-speech -g canterlot -m 0750 /var/lib/canterlot-speech /v
 runuser -u canterlot-speech -- nvidia-smi    # GPU виден от имени службы
 ```
 
-Модели: Parakeet TDT 0.6B v3 в квантовании Q8_0 из `handy-computer/parakeet-tdt-0.6b-v3-gguf` и Silero VAD v6.2 (F32) из `handy-computer/silero-vad-v6.2-gguf`. Локальные имена — как в примере [configuration.md](../configuration.md#служба-распознавания-речи-speechtoml). sha256 сверяется с хэшем файла на странице репозитория (Hugging Face показывает его для файлов LFS; на 2026-11-13 — значения в комментариях) и вписывается в `speech.toml`: служба сверяет его при каждом запуске и с другим файлом не стартует.
+Пакет модели `gigaam-ml2-s320` собирает `scripts/speech/export-gigaam.py` на `gpu-host`; состав пакета и поля манифеста — в [dictation.md §3.4](../design/dictation.md#34-пакет-модели). На хосте экспорта он лежит в `/srv/models/gigaam-ml2-s320`. Каталог копируется целиком и сверяется с `manifest.json`: служба проверяет sha256 каждого файла из `files` при запуске и отказывается стартовать при расхождении.
+
+```bash
+# на hub-host: места хватает (2,3 ГБ библиотек + 1,5 ГБ модели)
+df -h /var/lib/canterlot-speech /opt
+
+install -d -o canterlot-speech -g canterlot -m 0750 /var/lib/canterlot-speech/models
+ssh gpu-host 'tar -C /srv/models -cf - gigaam-ml2-s320' \
+    | tar -C /var/lib/canterlot-speech/models -xf -
+chown -R canterlot-speech:canterlot /var/lib/canterlot-speech/models/gigaam-ml2-s320
+find /var/lib/canterlot-speech/models/gigaam-ml2-s320 -type d -exec chmod 0750 {} +
+find /var/lib/canterlot-speech/models/gigaam-ml2-s320 -type f -exec chmod 0640 {} +
+
+cd /var/lib/canterlot-speech/models/gigaam-ml2-s320
+sha256sum manifest.json                     # значение для asr.manifest_sha256
+jq -r '.files | to_entries[] | "\(.value)  \(.key)"' manifest.json | sha256sum -c -
+# каждый файл пакета: OK
+```
+
+Silero VAD v6.2 (F32) остаётся тем же, что был у Parakeet, — он распаковывается из `handy-computer/silero-vad-v6.2-gguf` и нужен новой службе без изменений. Если файла ещё нет:
 
 ```bash
 cd /var/lib/canterlot-speech/models
-HF=https://huggingface.co
-curl -fL -o parakeet-tdt-0.6b-v3-Q8_0.gguf \
-    "${HF}/handy-computer/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf"
 curl -fL -o silero-vad-v6.2.gguf \
-    "${HF}/handy-computer/silero-vad-v6.2-gguf/resolve/main/silero-vad-v6.2-F32.gguf"
-sha256sum parakeet-tdt-0.6b-v3-Q8_0.gguf silero-vad-v6.2.gguf
-# 5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7  parakeet-tdt-0.6b-v3-Q8_0.gguf (739508576 байт)
+    "https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/main/silero-vad-v6.2-F32.gguf"
+sha256sum silero-vad-v6.2.gguf
 # 0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6  silero-vad-v6.2.gguf (1241056 байт)
-chown canterlot-speech:canterlot ./*.gguf && chmod 0640 ./*.gguf
+chown canterlot-speech:canterlot silero-vad-v6.2.gguf && chmod 0640 silero-vad-v6.2.gguf
 ```
 
-`/etc/canterlot/speech.toml` (`root:canterlot`, `0640`) — пример из [configuration.md](../configuration.md#служба-распознавания-речи-speechtoml); обязательны только модели, остальное имеет умолчания:
+`/etc/canterlot/speech.toml` (`root:canterlot`, `0640`) — пример из [configuration.md](../configuration.md#служба-распознавания-речи-speechtoml); значения ниже подставляются из проверок выше:
 
 ```bash
 ( umask 027
@@ -1346,11 +1400,14 @@ chown canterlot-speech:canterlot ./*.gguf && chmod 0640 ./*.gguf
 socket = "/run/canterlot-speech/speech.sock"
 device = "auto"
 threads = 4
-idle_unload = "5m"
+idle_unload = "30m"
+cache_dir = "/var/cache/canterlot-speech"
 
-[model]
-path = "/var/lib/canterlot-speech/models/parakeet-tdt-0.6b-v3-Q8_0.gguf"
-sha256 = "<sha256 модели из sha256sum выше>"
+[asr]
+model_dir = "/var/lib/canterlot-speech/models/gigaam-ml2-s320"
+manifest_sha256 = "<sha256 manifest.json из sha256sum выше>"
+onnxruntime = "/opt/onnxruntime-1.23.2/lib/libonnxruntime.so.1.23.2"
+language = "auto"
 
 [vad]
 path = "/var/lib/canterlot-speech/models/silero-vad-v6.2.gguf"
@@ -1360,42 +1417,88 @@ EOF
 chown root:canterlot /etc/canterlot/speech.toml && chmod 0640 /etc/canterlot/speech.toml
 ```
 
-Юнит — файл [`docs/deploy/canterlot-speech.service`](canterlot-speech.service) из репозитория, без правок: `User=canterlot-speech`, `Group=canterlot`, `SupplementaryGroups=video`; `ExecStart` из `/opt/canterlot/current`; `RuntimeDirectory=canterlot-speech` с режимом `0750` и `UMask=0117` (сокет `0660 canterlot-speech:canterlot`); `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes` (служба только читает модели и конфигурацию, `ReadWritePaths` нет); та же песочница, что у хаба (§2.7), где она не мешает CUDA: `SyslogIdentifier`, пустые `CapabilityBoundingSet=` и `AmbientCapabilities=`, `ProtectKernel*`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `RemoveIPC`, `SystemCallArchitectures=native` и `RestrictAddressFamilies=AF_UNIX` (сети у службы нет); `DevicePolicy=closed` и явные `DeviceAllow` для пяти устройств NVIDIA; без `MemoryDenyWriteExecute` (драйвер CUDA отображает память с записью и исполнением), без `PrivateDevices` и без `SystemCallFilter` (набор вызовов драйвера NVIDIA не проверен на живой карте); `MemoryMax=2G`, `MemorySwapMax=0`, `LimitCORE=0`; `Restart=on-failure`, `RestartSec=5s`, `TimeoutStopSec=15s`, не больше пяти неудачных запусков за 5 минут. Предел памяти: пик RSS на GPU — 506 МиБ, а запасной режим CPU держит в памяти процесса модель (740 МБ), промежуточные тензоры и до 10 минут звука одной диктовки; 2 ГиБ оставляют запас над этим и ограничивают службу внутри 6 ГиБ контейнера. Своп и дамп памяти выключены, чтобы звук и текст не попали на диск.
+Юнит — файл [`docs/deploy/canterlot-speech.service`](canterlot-speech.service) из репозитория, без правок: `User=canterlot-speech`, `Group=canterlot`, `SupplementaryGroups=video`; `Environment=LD_LIBRARY_PATH` на три каталога §12.3; `ExecStart` из `/opt/canterlot/current`; `RuntimeDirectory=canterlot-speech` с режимом `0750` и `UMask=0117` (сокет `0660 canterlot-speech:canterlot`); `CacheDirectory=canterlot-speech` (`/var/cache/canterlot-speech`, хозяин службы, переживает перезапуски); `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes` (кроме сокета и кэша службе писать некуда, `ReadWritePaths` нет); та же песочница, что у хаба (§2.7), где она не мешает CUDA: `SyslogIdentifier`, пустые `CapabilityBoundingSet=` и `AmbientCapabilities=`, `ProtectKernel*`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `RemoveIPC`, `SystemCallArchitectures=native` и `RestrictAddressFamilies=AF_UNIX` (сети у службы нет); `DevicePolicy=closed` и явные `DeviceAllow` для пяти устройств NVIDIA; без `MemoryDenyWriteExecute` (драйвер CUDA отображает память с записью и исполнением), без `PrivateDevices` и без `SystemCallFilter` (набор вызовов драйвера NVIDIA не проверен на живой карте); `MemoryMax=4352M`, `MemorySwapMax=0`, `LimitCORE=0`; `Restart=on-failure`, `RestartSec=5s`, `TimeoutStopSec=15s`, не больше пяти неудачных запусков за 5 минут. Предел памяти: пик RSS на GPU — 2,1 ГиБ, запасной режим CPU держит в памяти процесса веса пакета (1,5 ГБ), промежуточные тензоры и до 10 минут звука одной диктовки — пик 3,4 ГиБ; 4352M — это пик CPU × 1,25, округлённый до 256 МиБ, и он остаётся внутри 6 ГиБ контейнера. Своп и дамп памяти выключены, чтобы звук и текст не попали на диск.
 
 ```bash
 # с машины воркера, из чекаута
-scp docs/deploy/canterlot-speech.service <HUB_SSH>:/etc/systemd/system/canterlot-speech.service
+scp docs/deploy/canterlot-speech.service hub-host:/etc/systemd/system/canterlot-speech.service
 
-# на хосте хаба
+# на hub-host
 chmod 0644 /etc/systemd/system/canterlot-speech.service
 systemd-analyze verify /etc/systemd/system/canterlot-speech.service
 systemctl daemon-reload
 systemctl enable --now canterlot-speech
 systemctl status canterlot-speech --no-pager    # active (running); в журнале speech_started
-ls -ld /run/canterlot-speech /run/canterlot-speech/speech.sock
+ls -ld /run/canterlot-speech /run/canterlot-speech/speech.sock /var/cache/canterlot-speech
 # drwxr-x--- canterlot-speech canterlot /run/canterlot-speech
 # srw-rw---- canterlot-speech canterlot /run/canterlot-speech/speech.sock
+# drwxr-xr-x canterlot-speech canterlot /var/cache/canterlot-speech
 
 # хаб подключается, посторонний — нет
 runuser -u canterlot -- /opt/canterlot/current/bin/canterlot-speech health --socket /run/canterlot-speech/speech.sock
-# {"ok":true,"engine":"cold","mode":null,"model":"parakeet-tdt-0.6b-v3-Q8_0"}, код 0
+# {"ok":true,"engine":"cold","mode":null,"model":"gigaam-ml2-e2e-s320"}, код 0
 runuser -u nobody -- /opt/canterlot/current/bin/canterlot-speech health --socket /run/canterlot-speech/speech.sock
 # INFO kind="speech_unavailable" ... Permission denied, код 1
 ```
 
-`LimitCORE=0` хаба (§2.7) ставится в тот же заход, если его ещё нет. Таблица `[dictation]` в `hub.toml` (`enabled`, `socket`) добавляется только после выката хаба, который её знает: старый хаб с ней не стартует (`deny_unknown_fields`). Первая диктовка после установки пишет в журнал `engine_loaded` с `mode=gpu`; `mode=cpu` при свободной карте значит, что CUDA не поднялась (версия драйвера, `DeviceAllow`, библиотеки), причина — в строках `ggml`/`CUDA` журнала службы.
+`LimitCORE=0` хаба (§2.7) ставится в тот же заход, если его ещё нет. Таблица `[dictation]` в `hub.toml` (`enabled`, `socket`) добавляется только после выката хаба, который её знает: старый хаб с ней не стартует (`deny_unknown_fields`).
 
-### 12.5. Выключение диктовки
+### 12.5. Переход, откат и приёмка
+
+Переход делается один раз, в окно без выката. Работающая служба Parakeet не трогается до шага 3: конфигурацию она читает только при старте, а новый юнит применится при следующем запуске.
+
+1. **Подготовить хост.** §12.3 (библиотеки), §12.4 (пользователь, пакет модели, `speech.toml`, юнит). `systemctl daemon-reload` без рестарта службы. Пакет Parakeet остаётся на месте: он входит в набор отката.
+2. **Поставить новый `speech.toml` и проверить его.** Старый файл сохраняется как `speech.toml.parakeet`:
+   ```bash
+   cp -p /etc/canterlot/speech.toml /etc/canterlot/speech.toml.parakeet
+   # ... записать новый /etc/canterlot/speech.toml из §12.4 ...
+   scripts/deploy/preflight.sh "$SHA" --source "$SRC" --dist "$DIST"
+   ```
+   Ворота 3 `preflight.sh` сверяют `speech.toml` со строгой структурой `Config` нового `crates/canterlot-speech/src/config.rs` (неизвестные ключи, 64-шестнадцатеричные sha256). Строка `SPEECH-SOFT` — стоп и разбор до выката: служба с таким файлом не стартует.
+3. **Выпустить релиз.** `scripts/release.sh ship X.Y.Z`; cutover (`cutover.sh`) кладёт новый бинарь и перезапускает `canterlot-speech` (§11.4, шаг 7). Первый запуск движка собирает кэш графов в `/var/cache/canterlot-speech`: около 50 с вместо обычных 10,4 с; прогрев в PWA это скрывает.
+4. **Приёмка на хосте, руками.** Диктовка в выкате мягкая, поэтому успешный `cutover done` её не доказывает.
+   - Прогреть движок: открыть поле ввода в PWA (фокус шлёт `warm`) или начать короткую диктовку. Затем `health` должен показать `engine: "warm"`, `mode: "gpu"`:
+     ```bash
+     runuser -u canterlot -- /opt/canterlot/current/bin/canterlot-speech health \
+         --socket /run/canterlot-speech/speech.sock
+     # {"ok":true,"engine":"warm","mode":"gpu","model":"gigaam-ml2-e2e-s320","busy":false}
+     ```
+     `mode: "cpu"` при свободной карте значит, что CUDA-провайдер не поднялся; причина — в журнале (`gpu_error`, строки `CUDA`).
+   - Прогнать запись живым алгоритмом (путь к WAV — свой, 16 кГц моно; результат — в журнал выката):
+     ```bash
+     runuser -u canterlot-speech -- env LD_LIBRARY_PATH=/opt/onnxruntime-1.23.2/lib:/opt/cuda-12/lib:/opt/cudnn-9/lib \
+         /opt/canterlot/current/bin/canterlot-speech probe --config /etc/canterlot/speech.toml \
+         --wav /var/lib/canterlot-speech/acceptance/clip.wav --realtime --json
+     ```
+     В выводе: `load_ms`, длительности шагов потока, задержка слова p50/p90, задержка `final`, пик RSS и VRAM.
+   - Снять пик VRAM во время диктовок 1, 5, 15, 20 и 30 с. Опрос раз в 100 мс:
+     ```bash
+     nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits   # базовая линия
+     while true; do
+         nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader
+         sleep 0.1
+     done | tee /var/tmp/vram.log     # Ctrl-C после последней диктовки
+     ```
+     В контейнере LXC `nvidia-smi` показывает PID хоста, а не контейнера: процесс движка ищите по строке `canterlot-spee`/`engine`, а прирост считайте от базовой линии. Цель — не больше 3050 МиБ на процесс.
+   - Холодная загрузка: пять раз с пустым кэшем (`systemctl stop canterlot-speech; rm -rf /var/cache/canterlot-speech/*; systemctl start canterlot-speech`) и пять раз с готовым. Каждая загрузка — строка `engine_loaded` с `cache=build|hit` и `load_ms`; цель после установки — около 50 с с пустым кэшем и около 10,4 с с готовым, что и принято владельцем.
+5. **Набор отката** хранится, пока владелец не подтвердит новую диктовку:
+   - каталог предыдущего релиза с бинарём Parakeet (`/opt/canterlot/releases/<sha>/bin/canterlot-speech`);
+   - `/etc/canterlot/speech.toml.parakeet`;
+   - файлы модели Parakeet в `/var/lib/canterlot-speech/models` (`parakeet-tdt-0.6b-v3-Q8_0.gguf` и `silero-vad-v6.2.gguf` — общий VAD не удалять).
+
+   Откат: вернуть `speech.toml.parakeet` на место `speech.toml` и направить юнит на бинарь предыдущего релиза (`ExecStart=/opt/canterlot/releases/<sha>/bin/canterlot-speech`), затем `systemctl daemon-reload && systemctl restart canterlot-speech`. Это существующий проверенный путь восстановления (§11.4, «Откат хаба ниже релиза с диктовкой»), обвязку выката он не меняет.
+
+### 12.6. Выключение диктовки
 
 - Служба: `systemctl disable --now canterlot-speech`. Хаб видит недоступный сокет (`speech_unavailable`, INFO) и отвечает PWA, что диктовка недоступна. Выкат выключенный юнит не включает и не перезапускает (`dictation switched off by hand`). Включить обратно: `systemctl enable --now canterlot-speech`.
 - Хаб: `[dictation] enabled = false` в `hub.toml`; действует после рестарта хаба (конфиг читается при старте), поэтому для быстрого выключения удобнее остановить службу.
 
-### 12.6. Память GPU, журналы, сбои
+### 12.7. Память GPU, журналы, сбои
 
-- **VRAM.** Движок — дочерний процесс службы: загружается на первую диктовку (холодный старт около 0,6 с плюс сверка sha256 при запуске службы) и через `idle_unload` (5 минут без диктовок) завершается целиком, освобождая память карты для других контейнеров. Пока движок загружен, он держит около 1,1 ГиБ VRAM. Если память карты занята другим пользователем GPU, при `device = "auto"` движок загружается на CPU (`mode=cpu`: медленнее, без промежуточного текста, только окончательный по паузам); следующая диктовка после выгрузки снова пробует GPU.
-- **Журнал**: `journalctl -u canterlot-speech`. Строки `kind=…` уровня INFO: `speech_started`, `engine_spawned`, `engine_loaded` (режим, время загрузки), `engine_unloaded`, `engine_killed` (причина), `dictation_started`, `dictation_finished` (длительность, задержки, режим, исход). WARN: `engine_load_failed`, `engine_failed`, `engine_exited` — сбои движка, следующая диктовка запускает его заново. Звук и распознанный текст в журнал не пишутся никогда.
-- **Выкат и проверка**: `cutover.sh` перезапускает службу после старта воркера (§11.4, шаг 7), `verify.sh` спрашивает `health` и читает её журнал. Всё это мягко: строки `SPEECH-SOFT` и итог `speech: …` в строке `cutover done` выкат, токен и откат не останавливают, их разбирают отдельно. Типичные причины: юнит в `failed` после пяти неудачных запусков (sha256 модели не сходится с `speech.toml`, нет библиотек CUDA — `systemctl status` и журнал), `health` с `"ok":false` (последняя загрузка движка не удалась), `speech_unavailable` у `health` (служба не слушает или у пользователя нет доступа к сокету).
-- **Откат**: правило §11.4 «Откат хаба ниже релиза с диктовкой» — `[dictation]` убирается из `hub.toml`, миграция `0091_dictation_terms` идёт по строке 2 (восстановление базы), юнит на релизе без бинаря останавливается и выключается (`rollback-db.sh` делает это сам).
+- **VRAM.** Движок — дочерний процесс службы: загружается на первую диктовку или `warm` (10,4 с с готовым кэшем графов, около 50 с на первую сборку кэша, около 20 с для CPU-пути) и через `idle_unload` (30 минут без диктовок) завершается целиком, освобождая память карты для других контейнеров. Пока движок загружен, он держит около 2,2 ГиБ VRAM. Если память карты занята другим пользователем GPU, при `device = "auto"` движок загружается на CPU (`mode=cpu`: медленнее, без промежуточного текста, только окончательный по паузам); следующая диктовка после выгрузки снова пробует GPU.
+- **Журнал**: `journalctl -u canterlot-speech`. Строки `kind=…` уровня INFO: `speech_started`, `engine_spawned`, `engine_loaded` (режим, время загрузки и его части, состояние кэша, VRAM), `engine_unloaded`, `engine_killed` (причина), `dictation_started`, `dictation_finished` (длительность, задержки, число шагов потока, режим, исход). WARN: `engine_load_failed`, `engine_failed`, `engine_exited`, `cache_write_failed` (кэш графов не пишется, диктовка работает) — сбои движка, следующая диктовка запускает его заново. Звук и распознанный текст в журнал не пишутся никогда.
+- **Выкат и проверка**: `cutover.sh` перезапускает службу после старта воркера (§11.4, шаг 7), `verify.sh` спрашивает `health` и читает её журнал. Всё это мягко: строки `SPEECH-SOFT` и итог `speech: …` в строке `cutover done` выкат, токен и откат не останавливают, их разбирают отдельно. Типичные причины: юнит в `failed` после пяти неудачных запусков (sha256 модели не сходится с `speech.toml`, нет ONNX Runtime или его библиотек — `systemctl status` и журнал), `health` с `"ok":false` (последняя загрузка движка не удалась), `speech_unavailable` у `health` (служба не слушает или у пользователя нет доступа к сокету).
+- **Откат**: правило §11.4 «Откат хаба ниже релиза с диктовкой» — `[dictation]` убирается из `hub.toml`, миграция `0091_dictation_terms` идёт по строке 2 (восстановление базы), юнит на релизе без бинаря останавливается и выключается (`rollback-db.sh` делает это сам). Набор отката и ручные шаги — §12.5.
 
 ## 13. Общая память: разовый импорт файлов памяти Claude
 
