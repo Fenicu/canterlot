@@ -85,4 +85,33 @@ describe("diffWords", () => {
       { text: "растёт", state: "same", committed: true },
     ]);
   });
+
+  it("unchanged text keeps the previous snapshot", () => {
+    const diff = differ();
+    const prev = diff([], "one two", "three");
+    const next = diff(prev, "one two", "three");
+
+    expect(next).toBe(prev);
+  });
+
+  it("2000 committed words with a changed tail stay fast", () => {
+    const diff = differ();
+    const words = Array.from({ length: 2000 }, (_, index) => `w${index}`);
+    const prev = diff([], words.join(" "));
+
+    const started = performance.now();
+    const next = diff(prev, `${words.join(" ")} tail1 tail2`);
+    const elapsed = performance.now() - started;
+
+    // Префикс переиспользуется, LCS считается только по хвосту: порог грубый,
+    // он ловит возврат квадратичного diff на всём тексте.
+    expect(elapsed).toBeLessThan(20);
+    expect(next.length).toBe(2002);
+    expect(next[0]!.id).toBe(prev[0]!.id);
+    expect(next[1999]!.id).toBe(prev[1999]!.id);
+    expect(shape(next.slice(2000))).toEqual([
+      { text: "tail1", state: "new", committed: true },
+      { text: "tail2", state: "new", committed: true },
+    ]);
+  });
 });

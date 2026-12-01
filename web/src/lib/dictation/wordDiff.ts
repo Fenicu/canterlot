@@ -28,10 +28,43 @@ export function diffWords(
     ...splitWords(committed).map((text) => ({ text, committed: true })),
     ...splitWords(tentative).map((text) => ({ text, committed: false })),
   ];
-  const matches = longestCommon(prev.map((word) => word.text), next.map((word) => word.text));
-  const result: DiffWord[] = [];
-  let prevAt = 0;
-  let nextAt = 0;
+  // Снимок не изменился: живой уровень звука приходит каждый кадр, и LCS на
+  // 2000 словах тут не нужен. Возвращаем прежний массив, чтобы не перезапускать
+  // разметку слов в панели.
+  if (
+    prev.length === next.length &&
+    prev.every(
+      (word, index) =>
+        word.text === next[index]!.text && word.committed === next[index]!.committed,
+    )
+  ) {
+    return prev;
+  }
+
+  // Общий окончательный префикс переиспользуем как есть: LCS считается только
+  // по изменившемуся хвосту, а не по всему накопленному тексту.
+  let prefix = 0;
+  while (
+    prefix < prev.length &&
+    prefix < next.length &&
+    prev[prefix]!.committed &&
+    next[prefix]!.committed &&
+    prev[prefix]!.text === next[prefix]!.text
+  ) {
+    prefix += 1;
+  }
+  const result: DiffWord[] = prev.slice(0, prefix).map((word) => ({
+    id: word.id,
+    text: word.text,
+    state: "same",
+    committed: true,
+  }));
+  const matches = longestCommon(
+    prev.slice(prefix).map((word) => word.text),
+    next.slice(prefix).map((word) => word.text),
+  );
+  let prevAt = prefix;
+  let nextAt = prefix;
 
   const fillGap = (prevEnd: number, nextEnd: number): void => {
     const replaced = prevEnd - prevAt;
@@ -48,15 +81,17 @@ export function diffWords(
   };
 
   for (const [prevIndex, nextIndex] of matches) {
-    fillGap(prevIndex, nextIndex);
+    const prevFull = prevIndex + prefix;
+    const nextFull = nextIndex + prefix;
+    fillGap(prevFull, nextFull);
     result.push({
-      id: prev[prevIndex]!.id,
-      text: next[nextIndex]!.text,
+      id: prev[prevFull]!.id,
+      text: next[nextFull]!.text,
       state: "same",
-      committed: next[nextIndex]!.committed,
+      committed: next[nextFull]!.committed,
     });
-    prevAt = prevIndex + 1;
-    nextAt = nextIndex + 1;
+    prevAt = prevFull + 1;
+    nextAt = nextFull + 1;
   }
   fillGap(prev.length, next.length);
   return result;

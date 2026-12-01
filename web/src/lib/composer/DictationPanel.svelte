@@ -26,14 +26,18 @@
   // Отметка ставится один раз на новый id: следующее обновление текста не перезапускает анимацию.
   let marks = $state<Record<number, { kind: 'new' | 'revised'; order: number }>>({});
   let nextWordId = 1;
+  // Уровень звука приходит каждый кадр: при том же тексте панель не пересобирает слова.
+  let lastSnapshot = '';
   $effect(() => {
-    void view.committed;
-    void view.tentative;
+    const snapshot = `${view.startedAt}\u0000${view.committed}\u0000${view.tentative}`;
+    if (snapshot === lastSnapshot) return;
+    lastSnapshot = snapshot;
     untrack(() => {
+      const next = diffWords(words, view.committed, view.tentative, () => nextWordId++);
+      if (next === words) return;
       const known = new Set(words.map((word) => word.id));
       const nextMarks: typeof marks = {};
       let order = 0;
-      const next = diffWords(words, view.committed, view.tentative, () => nextWordId++);
       for (const word of next) {
         const mark = known.has(word.id)
           ? marks[word.id]
