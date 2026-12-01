@@ -4,7 +4,7 @@
 # выкат (scripts/deploy/cutover.sh) перезапускает юнит после flip хаба.
 [Unit]
 Description=canterlot speech recognition (dictation)
-# Падение при запуске (нет модели, sha256 не сходится, нет библиотек CUDA) не
+# Падение при запуске (нет модели, sha256 не сходится, нет ONNX Runtime) не
 # крутится вечно: после пяти неудач за 5 минут юнит остаётся в failed.
 StartLimitIntervalSec=300
 StartLimitBurst=5
@@ -14,6 +14,9 @@ Type=simple
 User=canterlot-speech
 Group=canterlot
 SupplementaryGroups=video
+# ONNX Runtime, CUDA 12 и cuDNN 9 стоят на хосте отдельно от выпуска: так их
+# обновляют, не пересобирая службу. Раскладка и установка — pilot.md §12.3.
+Environment=LD_LIBRARY_PATH=/opt/onnxruntime-1.23.2/lib:/opt/cuda-12/lib:/opt/cudnn-9/lib
 ExecStart=/opt/canterlot/current/bin/canterlot-speech serve --config /etc/canterlot/speech.toml
 Restart=on-failure
 RestartSec=5s
@@ -26,6 +29,10 @@ SyslogIdentifier=canterlot-speech
 # canterlot-speech:canterlot. Хаб (группа canterlot) подключается, остальные — нет.
 RuntimeDirectory=canterlot-speech
 RuntimeDirectoryMode=0750
+# Кэш оптимизированных графов ONNX Runtime: /var/cache/canterlot-speech, хозяин —
+# служба, каталог живёт между перезапусками. Первая загрузка собирает кэш около
+# 50 с, дальше загрузка занимает около 10 с.
+CacheDirectory=canterlot-speech
 # 0117 снимает у файлов права others и group execute: 0666 становится 0660.
 # Служба не создаёт каталогов и исполняемых файлов, ей хватает этого.
 UMask=0117
@@ -33,13 +40,14 @@ UMask=0117
 # Звук и текст не должны попасть ни в дамп памяти, ни в своп.
 LimitCORE=0
 MemorySwapMax=0
-# Пик RSS на GPU — 506 МиБ. Запасной режим CPU держит модель (740 МБ) в памяти
-# процесса вместе с промежуточными тензорами и до 10 минут звука одной диктовки;
-# 2 ГиБ — запас над этим и предел внутри 6 ГиБ контейнера (хаб, PostgreSQL, речь).
-MemoryMax=2G
+# Пик RSS на GPU — 2,1 ГиБ. Запасной режим CPU держит в памяти процесса веса
+# пакета (1,5 ГБ) вместе с промежуточными тензорами и до 10 минут звука одной
+# диктовки: пик 3,4 ГиБ. 4352M — это пик CPU × 1,25, округлённый до 256 МиБ;
+# предел остаётся внутри 6 ГиБ контейнера (хаб, PostgreSQL, речь).
+MemoryMax=4352M
 
 # Файловая система только на чтение: модели и конфигурация читаются, писать
-# службе некуда, кроме RuntimeDirectory. ReadWritePaths не нужен.
+# службе некуда, кроме RuntimeDirectory и CacheDirectory. ReadWritePaths не нужен.
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes

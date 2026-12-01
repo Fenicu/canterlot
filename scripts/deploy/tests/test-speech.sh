@@ -255,7 +255,7 @@ assert_contains "${FAKE_ROOT}/stage.log" "WARNING: release ${SHA_NEW} has no hub
 teardown_case
 # speech.toml: пример из docs/configuration.md принят, плохие файлы отвергнуты строгостью службы.
 setup_speech nobinary
-CHECK=(python3 "${DEPLOY_DIR}/config-check.py" --require --hex64 model.sha256 --hex64 vad.sha256
+CHECK=(python3 "${DEPLOY_DIR}/config-check.py" --require --hex64 asr.manifest_sha256 --hex64 vad.sha256
     "${REPO_ROOT}/crates/canterlot-speech/src/config.rs" Config)
 HEX="$(printf 'a%.0s' $(seq 64))"
 awk '/^## Служба распознавания речи \(speech.toml\)/ { s = 1 } s && /^```toml/ { f = 1; next } f && /^```/ { exit } f' \
@@ -263,14 +263,14 @@ awk '/^## Служба распознавания речи \(speech.toml\)/ { s 
 grep -q '^\[limits\]' "${FAKE_ROOT}/good.toml" && grep -q '^\[live\]' "${FAKE_ROOT}/good.toml" \
     && case_ok "doc example extracted" || case_fail "doc example not found"
 if "${CHECK[@]}" "${FAKE_ROOT}/good.toml" >"${FAKE_ROOT}/good.log" 2>&1; then case_ok "doc example accepted"; else case_fail "doc example rejected"; cat "${FAKE_ROOT}/good.log"; fi
-printf '[model]\npath = "m.gguf"\nsha256 = "%s"\n[vad]\npath = "v.gguf"\nsha256 = "%s"\n' "${HEX}" "${HEX}" >"${FAKE_ROOT}/minimal.toml"
+printf '[asr]\nmodel_dir = "m"\nmanifest_sha256 = "%s"\nonnxruntime = "libonnxruntime.so"\n[vad]\npath = "v.gguf"\nsha256 = "%s"\n' "${HEX}" "${HEX}" >"${FAKE_ROOT}/minimal.toml"
 "${CHECK[@]}" "${FAKE_ROOT}/minimal.toml" >/dev/null 2>&1 && case_ok "minimal config (defaults) accepted" || case_fail "minimal config rejected"
 sed 's/^threads = 4 .*/thread = 4/' "${FAKE_ROOT}/good.toml" >"${FAKE_ROOT}/unknown.toml"
 sed '/^\[vad\]/,/^$/{/^sha256/d}' "${FAKE_ROOT}/good.toml" >"${FAKE_ROOT}/nosha.toml"
-sed "0,/^sha256 = \"${HEX}\"/s//sha256 = \"abc\"/" "${FAKE_ROOT}/good.toml" >"${FAKE_ROOT}/shortsha.toml"
-printf '[model]\npath = "m.gguf"\nsha256 = "%s"\n' "${HEX}" >"${FAKE_ROOT}/novad.toml"
+sed "0,/^manifest_sha256 = \"${HEX}\"/s//manifest_sha256 = \"abc\"/" "${FAKE_ROOT}/good.toml" >"${FAKE_ROOT}/shortsha.toml"
+printf '[asr]\nmodel_dir = "m"\nmanifest_sha256 = "%s"\nonnxruntime = "libonnxruntime.so"\n' "${HEX}" >"${FAKE_ROOT}/novad.toml"
 for bad in "unknown:unknown key 'thread'" "nosha:missing required key 'vad.sha256'" \
-        "shortsha:key 'model.sha256' must be 64 hexadecimal characters" "novad:missing required key 'vad'"; do
+        "shortsha:key 'asr.manifest_sha256' must be 64 hexadecimal characters" "novad:missing required key 'vad'"; do
     name="${bad%%:*}"; want="${bad#*:}"
     if "${CHECK[@]}" "${FAKE_ROOT}/${name}.toml" >"${FAKE_ROOT}/${name}.log" 2>&1; then
         case_fail "${name}.toml accepted"
@@ -286,7 +286,7 @@ preflight_speech() {
 }
 if preflight_speech; then case_ok "preflight PASS without speech.toml"; else case_fail "preflight failed"; tail -5 "${FAKE_ROOT}/pf.log"; fi
 assert_contains "${FAKE_ROOT}/pf.log" "speech.toml: no ${SPEECH_CONFIG} on the hub, dictation off (fine)" "absence is fine"
-printf 'socket = "/run/x.sock"\nbogus = 1\n[model]\npath = "m.gguf"\nsha256 = "zz"\n' >"${SPEECH_CONFIG}"
+printf 'socket = "/run/x.sock"\nbogus = 1\n[asr]\nmodel_dir = "m"\nmanifest_sha256 = "zz"\n' >"${SPEECH_CONFIG}"
 if preflight_speech; then case_ok "preflight PASS with a bad speech.toml (soft)"; else case_fail "preflight failed on speech.toml"; tail -5 "${FAKE_ROOT}/pf.log"; fi
 assert_contains "${FAKE_ROOT}/pf.log" "unknown key 'bogus'" "unknown key named"
 assert_contains "${FAKE_ROOT}/pf.log" "missing required key 'vad'" "missing table named"

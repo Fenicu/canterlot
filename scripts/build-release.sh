@@ -50,11 +50,12 @@ log() { printf '[%s] %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { printf '[%s] FATAL: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; exit 1; }
 q() { printf '%q' "$1"; }
 
-# Флаги CMake для transcribe.cpp: только sm_70 (Tesla V100), без подстройки под
-# сборочную машину и без системного BLAS. Входят в ключ кэша нативной сборки,
+# Флаги CMake для transcribe.cpp: без подстройки под сборочную машину и без
+# системного BLAS. CUDA не включается: служба речи собирается без неё, а ONNX
+# Runtime грузится на хосте в рантайме. Флаги входят в ключ кэша нативной сборки,
 # поэтому смена флагов не переиспользует старые объекты; целиком строку можно
 # перекрыть CANTERLOT_TRANSCRIBE_CMAKE_ARGS (проверка инвалидации, отладка).
-default_native_settings="-DCMAKE_CUDA_ARCHITECTURES=70 -DGGML_NATIVE=OFF -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF"
+default_native_settings="-DGGML_NATIVE=OFF -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF"
 
 phase "проверка предусловий"
 [[ -n "$tag" ]] || { usage; exit 2; }
@@ -199,7 +200,7 @@ fi
 phase_done "образ"
 
 # --- кэши ---
-# Нативные объекты transcribe.cpp/ggml (CMake и nvcc) зависят от образа и флагов,
+# Нативные объекты transcribe.cpp/ggml (CMake) зависят от образа и флагов,
 # а не от версии Canterlot: у каждого их набора свой каталог target/<ключ>. Смена
 # образа или флагов начинает нативную часть заново, а не подмешивает чужие .o.
 phase "кэш сборки"

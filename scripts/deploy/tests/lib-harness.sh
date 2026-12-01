@@ -277,8 +277,8 @@ set -euo pipefail
 [ "${1:-}" = "health" ] || exit 0
 echo "canterlot-speech $* user=${FAKE_RUNUSER:-none}" >>"${FAKE_ROOT}/state/calls.log"
 case "$(cat "${FAKE_ROOT}/state/speech-health" 2>/dev/null || echo ok)" in
-    ok) echo '{"ok":true,"engine":"cold","mode":null,"model":"parakeet-tdt-0.6b-v3-Q8_0"}' ;;
-    fail) echo '{"ok":false,"engine":"cold","mode":null,"model":"parakeet-tdt-0.6b-v3-Q8_0"}'; exit 1 ;;
+    ok) echo '{"ok":true,"engine":"cold","mode":null,"model":"gigaam-ml2-e2e-s320"}' ;;
+    fail) echo '{"ok":false,"engine":"cold","mode":null,"model":"gigaam-ml2-e2e-s320"}'; exit 1 ;;
     *) echo "INFO kind=\"speech_unavailable\" socket=\"${3:-}\" error=\"No such file or directory\"" >&2; exit 1 ;;
 esac
 EOF
@@ -291,7 +291,7 @@ install_speech_unit() {
     echo 1 >"${st}.active"
     local hex
     hex="$(printf 'c%.0s' $(seq 64))"
-    printf '[model]\npath = "m.gguf"\nsha256 = "%s"\n[vad]\npath = "v.gguf"\nsha256 = "%s"\n' "${hex}" "${hex}" >"${SPEECH_CONFIG}"
+    printf '[asr]\nmodel_dir = "m"\nmanifest_sha256 = "%s"\nonnxruntime = "libonnxruntime.so"\n[vad]\npath = "v.gguf"\nsha256 = "%s"\n' "${hex}" "${hex}" >"${SPEECH_CONFIG}"
 }
 speech_state_is() {
     FAKE_HOST=fakehub "${FAKE_ROOT}/fake-bin/systemctl" show canterlot-speech -p ActiveState,UnitFileState \
