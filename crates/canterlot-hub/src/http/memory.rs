@@ -32,10 +32,20 @@ const MAX_PAGE: u32 = 100;
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list, create))
+        .routes(routes!(usage))
         .routes(routes!(get_one, update, hard_delete))
         .routes(routes!(archive))
         .routes(routes!(restore))
         .routes(routes!(revisions))
+}
+
+/// Использование записи агентами: чтения и попадания в выдачу поиска.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MemoryEntryUsageView {
+    pub reads: i32,
+    pub last_read_at: Option<DateTime<Utc>>,
+    pub hits: i32,
+    pub last_hit_at: Option<DateTime<Utc>>,
 }
 
 /// Запись памяти для экрана владельца.
@@ -63,6 +73,8 @@ pub struct MemoryEntryView {
     /// Кто менял запись последним, в той же форме.
     pub updated_by: Value,
     pub updated_at: DateTime<Utc>,
+    /// Чтения агентом и попадания в выдачу поиска; нули и `null`, пока записи не касались.
+    pub usage: MemoryEntryUsageView,
 }
 
 impl From<Entry> for MemoryEntryView {
@@ -84,6 +96,12 @@ impl From<Entry> for MemoryEntryView {
             created_at: entry.created_at,
             updated_by: entry.updated_by,
             updated_at: entry.updated_at,
+            usage: MemoryEntryUsageView {
+                reads: entry.reads,
+                last_read_at: entry.last_read_at,
+                hits: entry.hits,
+                last_hit_at: entry.last_hit_at,
+            },
         }
     }
 }
@@ -190,6 +208,56 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+/// Недавний запрос, не давший ни одной записи.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MemoryUsageRecentEmpty {
+    pub query: String,
+    /// Последний компонент проекта; `None` у запроса всего домена.
+    pub project_label: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+/// Как агенты пользуются памятью домена. Считается только по вызовам инструментов.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct MemoryUsageView {
+    /// Время самой старой оставшейся строки журнала; `None`, если журнал пуст.
+    pub since: Option<DateTime<Utc>>,
+    pub searches_7d: i64,
+    pub empty_7d: i64,
+    pub any_word_7d: i64,
+    /// Новейшие 20 пустых запросов за 90 дней с сохранённым текстом.
+    pub recent_empty: Vec<MemoryUsageRecentEmpty>,
+    /// Активные записи старше 30 дней без чтения агентом за последние 30 дней.
+    pub unread_30d: i64,
+}
+
+#[utoipa::path(get,path="/api/v1/memory/usage",tag="memory",params(DomainQuery),responses((status=200,description="Журнал использования памяти домена",body=MemoryUsageView)))]
+async fn usage(
+    State(s): State<AppState>,
+    _o: Owner,
+    ApiQuery(q): ApiQuery<DomainQuery>,
+) -> Result<Json<MemoryUsageView>, ApiError> {
+    let domain = domain_of(q.domain.as_deref())?;
+    let mut conn = s.pool.acquire().await?;
+    let summary = store::usage_summary(&mut conn, domain).await?;
+    Ok(Json(MemoryUsageView {
+        since: summary.since,
+        searches_7d: summary.searches_7d,
+        empty_7d: summary.empty_7d,
+        any_word_7d: summary.any_word_7d,
+        recent_empty: summary
+            .recent_empty
+            .into_iter()
+            .map(|row| MemoryUsageRecentEmpty {
+                query: row.query,
+                project_label: row.project_label,
+                at: row.at,
+            })
+            .collect(),
+        unread_30d: summary.unread_30d,
+    }))
+}
+
 #[derive(Debug, Deserialize, IntoParams)]
 #[serde(deny_unknown_fields)]
 #[into_params(parameter_in = Query)]
@@ -203,6 +271,8 @@ pub struct ListQuery {
     pub q: Option<String>,
     /// `active` (по умолчанию) или `archived`.
     pub status: Option<String>,
+    /// Только активные записи старше 30 дней, которые агенты не читали последние 30 дней.
+    pub unread: Option<bool>,
     pub cursor: Option<String>,
     /// До 100, по умолчанию 50.
     pub limit: Option<u32>,
@@ -236,6 +306,7 @@ async fn list(
         kind,
         project: q.project.filter(|project| !project.is_empty()),
         query: q.q.unwrap_or_default(),
+        unread: q.unread.unwrap_or(false),
         after,
         limit: limit + 1,
     };

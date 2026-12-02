@@ -396,9 +396,15 @@ mod tests {
             }
             let source = std::fs::read_to_string(&path).unwrap();
             for (index, line) in source.lines().enumerate() {
-                if ["memory_entries", "memory_revisions", "memory_events"]
-                    .iter()
-                    .any(|table| line.contains(table))
+                if [
+                    "memory_entries",
+                    "memory_revisions",
+                    "memory_events",
+                    "memory_searches",
+                    "memory_entry_usage",
+                ]
+                .iter()
+                .any(|table| line.contains(table))
                 {
                     offenders.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
                 }

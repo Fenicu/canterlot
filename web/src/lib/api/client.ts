@@ -1853,6 +1853,13 @@ export function getMemory(
   );
 }
 
+export function getMemoryUsage(
+  domain: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["get__api_v1_memory_usage"]>>> {
+  return http("GET", withQuery("/api/v1/memory/usage", { domain }), undefined, opts);
+}
+
 export function createMemory(
   body: Body<operations["post__api_v1_memory"]>,
   key: string,

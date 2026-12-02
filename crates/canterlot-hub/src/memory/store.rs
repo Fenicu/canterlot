@@ -360,6 +360,11 @@ pub struct Entry {
     pub updated_at: DateTime<Utc>,
     pub import_source: Option<Value>,
     pub expired: bool,
+    /// Использование агентом: чтения и попадания в выдачу поиска.
+    pub reads: i32,
+    pub last_read_at: Option<DateTime<Utc>>,
+    pub hits: i32,
+    pub last_hit_at: Option<DateTime<Utc>>,
 }
 
 impl Entry {
@@ -418,9 +423,16 @@ fn label_of(project: &str) -> String {
 }
 
 /// `$1` id, `$2` домен, `$3` проект, `$4` шире ли проекта, `$5` с архивными.
+/// Использование записи агентом читается подзапросами, а не join: `LOCK_SQL` блокирует
+/// строку и не может соединяться с таблицей использования.
+/// `$1` id, `$2` домен, `$3` проект, `$4` шире ли проекта, `$5` с архивными.
 const GET_SQL: &str = "select id, domain, project, kind, subject, body, status, valid_until, \
     version, created_by, created_at, updated_by, updated_at, import_source, \
-    (valid_until is not null and valid_until < now()) as expired \
+    (valid_until is not null and valid_until < now()) as expired, \
+    coalesce((select u.reads from memory_entry_usage u where u.entry_id = memory_entries.id), 0) as reads, \
+    (select u.last_read_at from memory_entry_usage u where u.entry_id = memory_entries.id) as last_read_at, \
+    coalesce((select u.hits from memory_entry_usage u where u.entry_id = memory_entries.id), 0) as hits, \
+    (select u.last_hit_at from memory_entry_usage u where u.entry_id = memory_entries.id) as last_hit_at \
     from memory_entries \
     where id = $1 and domain = $2 \
     and ($4 or project is null or project is not distinct from $3) \
@@ -429,7 +441,11 @@ const GET_SQL: &str = "select id, domain, project, kind, subject, body, status, 
 /// Тот же отбор с блокировкой строки.
 const LOCK_SQL: &str = "select id, domain, project, kind, subject, body, status, valid_until, \
     version, created_by, created_at, updated_by, updated_at, import_source, \
-    (valid_until is not null and valid_until < now()) as expired \
+    (valid_until is not null and valid_until < now()) as expired, \
+    coalesce((select u.reads from memory_entry_usage u where u.entry_id = memory_entries.id), 0) as reads, \
+    (select u.last_read_at from memory_entry_usage u where u.entry_id = memory_entries.id) as last_read_at, \
+    coalesce((select u.hits from memory_entry_usage u where u.entry_id = memory_entries.id), 0) as hits, \
+    (select u.last_hit_at from memory_entry_usage u where u.entry_id = memory_entries.id) as last_hit_at \
     from memory_entries \
     where id = $1 and domain = $2 \
     and ($4 or project is null or project is not distinct from $3) \
@@ -777,6 +793,8 @@ pub struct OwnerList {
     pub kind: Option<Kind>,
     pub project: Option<String>,
     pub query: String,
+    /// Только активные записи старше 30 дней, которые агенты не читали последние 30 дней.
+    pub unread: bool,
     pub after: Option<(DateTime<Utc>, Uuid)>,
     pub limit: u32,
 }
@@ -799,13 +817,21 @@ pub async fn list(
          )
          select e.id, e.domain, e.project, e.kind, e.subject, e.body, e.status, e.valid_until,
                 e.version, e.created_by, e.created_at, e.updated_by, e.updated_at, e.import_source,
-                (e.valid_until is not null and e.valid_until < now()) as expired
+                (e.valid_until is not null and e.valid_until < now()) as expired,
+                coalesce((select u.reads from memory_entry_usage u where u.entry_id = e.id), 0) as reads,
+                (select u.last_read_at from memory_entry_usage u where u.entry_id = e.id) as last_read_at,
+                coalesce((select u.hits from memory_entry_usage u where u.entry_id = e.id), 0) as hits,
+                (select u.last_hit_at from memory_entry_usage u where u.entry_id = e.id) as last_hit_at
          from memory_entries e, q
          where e.domain = $1 and e.status = $2
            and ($3::text is null or e.kind = $3)
            and ($4::text is null or e.project = $4)
            and ($5 = '' or e.tsv @@ q.ru or e.tsv @@ q.si)
            and ($6::timestamptz is null or (e.updated_at, e.id) < ($6, $7))
+           and (not $9 or (e.created_at < now() - interval '30 days'
+                and not exists (select 1 from memory_entry_usage u
+                                 where u.entry_id = e.id
+                                   and u.last_read_at >= now() - interval '30 days')))
          order by e.updated_at desc, e.id desc
          limit $8",
     )
@@ -817,9 +843,174 @@ pub async fn list(
     .bind(filter.after.map(|(at, _)| at))
     .bind(filter.after.map_or_else(Uuid::nil, |(_, id)| id))
     .bind(i64::from(filter.limit.max(1)))
+    .bind(filter.unread)
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows)
+}
+
+/// Запрос как его искали: обрезка до 200 символов одна и для поиска, и для журнала.
+pub fn normalize_query(query: &str) -> String {
+    query.trim().chars().take(200).collect()
+}
+
+/// Сколько дней держим журнал поиска. Владелец видит `since` самой старой оставшейся строки.
+pub const SEARCHES_KEPT_DAYS: i64 = 90;
+
+/// Один поиск агента: кто, что и чем закончилось. Пишется после основной работы, чтобы
+/// сбой журнала не отменял ответ.
+pub struct SearchRecord<'a> {
+    pub conversation_id: Uuid,
+    pub query: &'a str,
+    pub kind: Option<Kind>,
+    pub widened: bool,
+    pub matched: SearchMatch,
+    pub result_count: i64,
+}
+
+pub async fn record_search(
+    conn: &mut PgConnection,
+    scope: &MemoryScope,
+    record: &SearchRecord<'_>,
+) -> Result<(), sqlx::Error> {
+    // Запрос с секретом в журнал не попадает текстом: как и в записях, храним только факт.
+    let query = if secrets::scan(record.query).is_some() {
+        None
+    } else {
+        Some(record.query)
+    };
+    sqlx::query(
+        "insert into memory_searches
+           (domain, project, conversation_id, query, kind, widened, match, result_count)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(scope.domain.as_str())
+    .bind(&scope.project)
+    .bind(record.conversation_id)
+    .bind(query)
+    .bind(record.kind.map(Kind::as_str))
+    .bind(record.widened)
+    .bind(record.matched.as_str())
+    .bind(record.result_count)
+    .execute(&mut *conn)
+    .await?;
+    // Чистка той же транзакцией: отдельный планировщик журналу не нужен.
+    sqlx::query(
+        "delete from memory_searches
+         where domain = $1 and at < now() - make_interval(days => $2::int)",
+    )
+    .bind(scope.domain.as_str())
+    .bind(SEARCHES_KEPT_DAYS)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Агент прочитал запись целиком.
+pub async fn record_read(conn: &mut PgConnection, entry_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into memory_entry_usage (entry_id, reads, last_read_at)
+         values ($1, 1, now())
+         on conflict (entry_id) do update
+           set reads = memory_entry_usage.reads + 1, last_read_at = now()",
+    )
+    .bind(entry_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Записи попали в выдачу поиска: одно попадание каждой, одной вставкой.
+pub async fn record_hits(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "insert into memory_entry_usage (entry_id, hits, last_hit_at)
+         select unnest($1::uuid[]), 1, now()
+         on conflict (entry_id) do update
+           set hits = memory_entry_usage.hits + 1, last_hit_at = now()",
+    )
+    .bind(ids)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Строка недавнего пустого запроса для экрана владельца.
+pub struct RecentEmpty {
+    pub query: String,
+    pub project_label: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+pub struct UsageSummary {
+    pub since: Option<DateTime<Utc>>,
+    pub searches_7d: i64,
+    pub empty_7d: i64,
+    pub any_word_7d: i64,
+    pub recent_empty: Vec<RecentEmpty>,
+    pub unread_30d: i64,
+}
+
+/// Числа журнала одного домена. Всё считается по домену: чужой домен сюда не попадает.
+pub async fn usage_summary(
+    conn: &mut PgConnection,
+    domain: MemoryDomain,
+) -> Result<UsageSummary, sqlx::Error> {
+    let since: Option<Option<DateTime<Utc>>> =
+        sqlx::query_scalar("select min(at) from memory_searches where domain = $1")
+            .bind(domain.as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+    let (searches_7d, empty_7d, any_word_7d): (i64, i64, i64) = sqlx::query_as(
+        "select count(*),
+                count(*) filter (where result_count = 0),
+                count(*) filter (where match = 'any_word')
+         from memory_searches
+         where domain = $1 and at >= now() - interval '7 days'",
+    )
+    .bind(domain.as_str())
+    .fetch_one(&mut *conn)
+    .await?;
+    let recent: Vec<(String, Option<String>, DateTime<Utc>)> = sqlx::query_as(
+        "select query, project, at
+         from memory_searches
+         where domain = $1 and result_count = 0 and query is not null
+           and at >= now() - make_interval(days => $2::int)
+         order by at desc limit 20",
+    )
+    .bind(domain.as_str())
+    .bind(SEARCHES_KEPT_DAYS)
+    .fetch_all(&mut *conn)
+    .await?;
+    let unread_30d: i64 = sqlx::query_scalar(
+        "select count(*)
+         from memory_entries e
+         where e.domain = $1 and e.status = 'active'
+           and e.created_at < now() - interval '30 days'
+           and not exists (select 1 from memory_entry_usage u
+                            where u.entry_id = e.id
+                              and u.last_read_at >= now() - interval '30 days')",
+    )
+    .bind(domain.as_str())
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(UsageSummary {
+        since: since.flatten(),
+        searches_7d,
+        empty_7d,
+        any_word_7d,
+        recent_empty: recent
+            .into_iter()
+            .map(|(query, project, at)| RecentEmpty {
+                query,
+                project_label: project.as_deref().map(label_of),
+                at,
+            })
+            .collect(),
+        unread_30d,
+    })
 }
 
 /// Запись по идентификатору. Агент видит только активные записи своего домена; с `widen`

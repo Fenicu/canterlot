@@ -11803,6 +11803,15 @@
             }
           },
           {
+            "name": "unread",
+            "in": "query",
+            "description": "Только активные записи старше 30 дней, которые агенты не читали последние 30 дней.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "cursor",
             "in": "query",
             "required": false,
@@ -11894,6 +11903,65 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/MemoryEntryView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/memory/usage": {
+      "get": {
+        "tags": [
+          "memory"
+        ],
+        "operationId": "get__api_v1_memory_usage",
+        "parameters": [
+          {
+            "name": "domain",
+            "in": "query",
+            "description": "Обязателен: `work` или `personal`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Журнал использования памяти домена",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryUsageView"
                 }
               }
             }
@@ -22093,6 +22161,38 @@
           }
         }
       },
+      "MemoryEntryUsageView": {
+        "type": "object",
+        "description": "Использование записи агентами: чтения и попадания в выдачу поиска.",
+        "required": [
+          "reads",
+          "hits"
+        ],
+        "properties": {
+          "hits": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "last_hit_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "last_read_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "reads": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
       "MemoryEntryView": {
         "type": "object",
         "description": "Запись памяти для экрана владельца.",
@@ -22109,7 +22209,8 @@
           "created_by",
           "created_at",
           "updated_by",
-          "updated_at"
+          "updated_at",
+          "usage"
         ],
         "properties": {
           "body": {
@@ -22166,6 +22267,10 @@
           },
           "updated_by": {
             "description": "Кто менял запись последним, в той же форме."
+          },
+          "usage": {
+            "$ref": "#/components/schemas/MemoryEntryUsageView",
+            "description": "Чтения агентом и попадания в выдачу поиска; нули и `null`, пока записи не касались."
           },
           "valid_until": {
             "type": [
@@ -22260,6 +22365,75 @@
           "version": {
             "type": "integer",
             "format": "int32"
+          }
+        }
+      },
+      "MemoryUsageRecentEmpty": {
+        "type": "object",
+        "description": "Недавний запрос, не давший ни одной записи.",
+        "required": [
+          "query",
+          "at"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "project_label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Последний компонент проекта; `None` у запроса всего домена."
+          },
+          "query": {
+            "type": "string"
+          }
+        }
+      },
+      "MemoryUsageView": {
+        "type": "object",
+        "description": "Как агенты пользуются памятью домена. Считается только по вызовам инструментов.",
+        "required": [
+          "searches_7d",
+          "empty_7d",
+          "any_word_7d",
+          "recent_empty",
+          "unread_30d"
+        ],
+        "properties": {
+          "any_word_7d": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "empty_7d": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "recent_empty": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MemoryUsageRecentEmpty"
+            },
+            "description": "Новейшие 20 пустых запросов за 90 дней с сохранённым текстом."
+          },
+          "searches_7d": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Время самой старой оставшейся строки журнала; `None`, если журнал пуст."
+          },
+          "unread_30d": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Активные записи старше 30 дней без чтения агентом за последние 30 дней."
           }
         }
       },

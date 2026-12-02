@@ -1237,6 +1237,150 @@ async fn fallback_respects_domain_isolation_and_other_projects(pool: PgPool) {
     assert!(!ids.contains(&personal_id.to_string().as_str()), "{wide}");
 }
 
+async fn get_and_search_record_usage_without_touching_the_entry(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let work = fx.session(Some("work"), Some(WORK_A)).await;
+    let id = fx
+        .write(
+            &work,
+            "Нагрузка на гейте",
+            "тесты падают под нагрузкой",
+            "domain",
+        )
+        .await;
+    let before_meta: (i32, String) =
+        sqlx::query_as("select version, updated_at::text from memory_entries where id = $1")
+            .bind(id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    let before = fx
+        .call(&work, "memory.get", json!({"id": id}))
+        .await
+        .unwrap();
+    let read = fx
+        .call(&work, "memory.get", json!({"id": id}))
+        .await
+        .unwrap();
+    assert_eq!(read["version"], before["version"]);
+    let found = fx
+        .call(&work, "memory.search", json!({"query": "тесты нагрузкой"}))
+        .await
+        .unwrap();
+    assert_eq!(found["results"][0]["id"], json!(id));
+    let usage: Value = sqlx::query_scalar(
+        "select jsonb_build_object('entry_id', entry_id, 'reads', reads,
+                                   'hits', hits, 'last_read_at', last_read_at,
+                                   'last_hit_at', last_hit_at)
+         from memory_entry_usage",
+    )
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(usage["reads"], json!(2), "{usage}");
+    assert_eq!(usage["hits"], json!(1), "{usage}");
+    assert!(usage["last_read_at"].is_string(), "{usage}");
+    assert!(usage["last_hit_at"].is_string(), "{usage}");
+    // Журнал использования не меняет саму запись: версия и время правки прежние.
+    let after_meta: (i32, String) =
+        sqlx::query_as("select version, updated_at::text from memory_entries where id = $1")
+            .bind(id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(after_meta, before_meta);
+    assert_eq!(before["version"], json!(before_meta.0));
+    // Поиск задет только вернувшиеся записи.
+    fx.write(&work, "Другое", "ничего", "domain").await;
+    let second = fx
+        .call(&work, "memory.search", json!({"query": "нагрузкой"}))
+        .await
+        .unwrap();
+    assert_eq!(second["count"], json!(1));
+    let total_hits: i64 =
+        sqlx::query_scalar("select coalesce(sum(hits), 0) from memory_entry_usage")
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(total_hits, 2);
+}
+
+async fn search_journal_keeps_query_match_and_count(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let work = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.write(&work, "Гейт валит тесты", "нагрузка", "domain")
+        .await;
+    fx.call(
+        &work,
+        "memory.search",
+        json!({"query": "почему тесты падают", "include_other_projects": true}),
+    )
+    .await
+    .unwrap();
+    let row: (
+        Option<String>,
+        Option<String>,
+        bool,
+        String,
+        i32,
+        Option<String>,
+    ) = sqlx::query_as(
+        "select query, kind, widened, match, result_count, project
+         from memory_searches order by id desc limit 1",
+    )
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0.as_deref(), Some("почему тесты падают"));
+    assert_eq!(row.1, None);
+    assert!(row.2);
+    assert_eq!(row.3, "any_word");
+    assert_eq!(row.4, 1);
+    assert_eq!(row.5.as_deref(), Some(WORK_A));
+}
+
+async fn secret_looking_query_is_journaled_without_text(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let work = fx.session(Some("work"), Some(WORK_A)).await;
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123";
+    fx.call(&work, "memory.search", json!({"query": token}))
+        .await
+        .unwrap();
+    let stored: (Option<String>, i32) =
+        sqlx::query_as("select query, result_count from memory_searches order by id desc limit 1")
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, (None, 0));
+    let dump: String =
+        sqlx::query_scalar("select coalesce(string_agg(m::text, ' '), '') from memory_searches m")
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert!(!dump.contains(token), "{dump}");
+}
+
+async fn search_journal_drops_rows_older_than_90_days(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let work = fx.session(Some("work"), Some(WORK_A)).await;
+    sqlx::query(
+        "insert into memory_searches (domain, query, kind, widened, match, result_count, at)
+         values ('work', 'старое', null, false, 'any_word', 0, now() - interval '91 days')",
+    )
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    fx.call(&work, "memory.search", json!({"query": "свежий"}))
+        .await
+        .unwrap();
+    let old: i64 =
+        sqlx::query_scalar("select count(*) from memory_searches where query = 'старое'")
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(old, 0);
+}
+
 /// Инструменты памяти: домены и проекты не пересекаются, сессия без домена, запись,
 /// тот же предмет, конфликт версии.
 /// Перед каждым случаем база возвращается к снимку пустой базы.
@@ -1272,6 +1416,20 @@ async fn memory_search_match_cases() {
         empty_query_answers_newest,
         hostile_query_characters_never_fail_the_fallback,
         fallback_respects_domain_isolation_and_other_projects,
+    );
+}
+
+/// Журнал использования памяти: чтения и попадания в поиск, текст запроса и его срок.
+/// Перед каждым случаем база возвращается к снимку пустой базы.
+#[tokio::test]
+async fn memory_usage_cases() {
+    let pool = canterlot_hub::testkit::db().await;
+    Snapshot::take(&pool).await;
+    run_cases!(pool.clone(), before = restore;
+        get_and_search_record_usage_without_touching_the_entry,
+        search_journal_keeps_query_match_and_count,
+        secret_looking_query_is_journaled_without_text,
+        search_journal_drops_rows_older_than_90_days,
     );
 }
 
