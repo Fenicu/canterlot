@@ -267,6 +267,166 @@ fn gated_translator() -> Translator {
     translator
 }
 
+fn user_message(text: &str) -> Value {
+    json!({
+        "type": "message_start",
+        "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+    })
+}
+
+fn accepted(events: &[AdapterEvent]) -> Vec<Uuid> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::InputAccepted { command_id } => Some(*command_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn steered_user_messages_prove_queued_steers_in_order() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let first = Uuid::now_v7();
+    let second = Uuid::now_v7();
+    translator.steer_queued(first, "First");
+    translator.steer_queued(second, "Second");
+
+    // Собственное сообщение хода доказательством не считается и очередь не трогает.
+    assert!(accepted(&translator.on_frame(&user_message("Prompt"))).is_empty());
+    assert_eq!(
+        accepted(&translator.on_frame(&user_message("First"))),
+        vec![first]
+    );
+    assert_eq!(
+        accepted(&translator.on_frame(&user_message("Second"))),
+        vec![second]
+    );
+}
+
+#[test]
+fn steered_text_mismatch_reports_a_diagnostic_and_proves_nothing() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let command = Uuid::now_v7();
+    translator.steer_queued(command, "Expected");
+    translator.on_frame(&user_message("Prompt"));
+
+    let events = translator.on_frame(&user_message("Other"));
+    assert!(accepted(&events).is_empty());
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::Diagnostic {
+            kind: "steer_proof_mismatch",
+            ..
+        }
+    )));
+    // Очередь не сдвинулась: следующее совпадение всё ещё доказывает именно её.
+    assert_eq!(
+        accepted(&translator.on_frame(&user_message("Expected"))),
+        vec![command]
+    );
+}
+
+#[test]
+fn cleared_queue_drops_matching_steers_without_proof() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let command = Uuid::now_v7();
+    translator.steer_queued(command, "Queued");
+    assert_eq!(translator.steer_cleared(&["Queued".to_owned()]), 1);
+    translator.on_frame(&user_message("Prompt"));
+    assert!(accepted(&translator.on_frame(&user_message("Queued"))).is_empty());
+}
+
+#[test]
+fn compaction_fixture_yields_started_and_finished_manual() {
+    let frames = fixture_frames("compaction");
+    let start = frames
+        .iter()
+        .position(|frame| frame["type"] == "compaction_start")
+        .expect("compaction_start");
+    let end = frames
+        .iter()
+        .position(|frame| frame["type"] == "compaction_end")
+        .expect("compaction_end");
+    let events = translate_frames(frames[start..=end].to_vec());
+    assert!(matches!(
+        events.as_slice(),
+        [
+            AdapterEvent::Phase {
+                phase: canterlot_worker::adapter::Phase::ContextMaintenance,
+                ..
+            },
+            AdapterEvent::CompactionStarted { manual: true },
+            AdapterEvent::Phase {
+                phase: canterlot_worker::adapter::Phase::Generating,
+                ..
+            },
+            AdapterEvent::CompactionFinished {
+                manual: true,
+                ok: true,
+                pre_tokens: 120,
+                ..
+            },
+        ]
+    ));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RunFinished { .. }))
+    );
+}
+
+#[test]
+fn compaction_without_a_result_is_not_ok() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let events = translator.on_frame(&json!({
+        "type": "compaction_end",
+        "reason": "threshold",
+        "aborted": false,
+        "willRetry": false,
+        "errorMessage": "summarization failed",
+    }));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::CompactionFinished {
+            manual: false,
+            ok: false,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn assistant_image_content_becomes_media() {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    translator.on_frame(&json!({
+        "type": "message_start",
+        "message": {"role": "assistant", "content": []},
+    }));
+    let events = translator.on_frame(&json!({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "image", "data": "aW1hZ2U="}],
+            "stopReason": "stop",
+        },
+    }));
+    assert!(matches!(
+        events
+            .iter()
+            .find(|event| matches!(event, AdapterEvent::Media { .. })),
+        Some(AdapterEvent::Media {
+            source: canterlot_worker::adapter::MediaSource::Base64(data),
+            ..
+        }) if data == "aW1hZ2U="
+    ));
+}
+
 #[test]
 fn a_blocked_end_does_not_consume_the_notice_of_a_later_call_with_the_same_id() {
     let mut translator = gated_translator();

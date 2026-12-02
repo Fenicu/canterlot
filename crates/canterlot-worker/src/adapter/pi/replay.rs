@@ -83,6 +83,9 @@ struct Options {
     exit_on: Option<String>,
     queued_prompt: bool,
     model_mismatch: bool,
+    clear_steer: Option<String>,
+    compact_refused: bool,
+    prompt_refused: bool,
 }
 
 fn parse_options(args: &[String]) -> Options {
@@ -100,6 +103,9 @@ fn parse_options(args: &[String]) -> Options {
             "--exit-on-delta" => options.exit_on_delta = true,
             "--queued-prompt" => options.queued_prompt = true,
             "--model-mismatch" => options.model_mismatch = true,
+            "--clear-steer" => options.clear_steer = Some(value(index)),
+            "--compact-refused" => options.compact_refused = true,
+            "--prompt-refused" => options.prompt_refused = true,
             // Значения аргументов загрузчика пропускаем вместе с флагом.
             "--agent-dir" | "--fork" | "--append-system-prompt" => index += 1,
             _ => {}
@@ -246,6 +252,17 @@ impl Fake {
         }
     }
 
+    async fn refuse(&mut self, id: &str, command: &str, error: &str) {
+        let frame = json!({
+            "id": id,
+            "type": "response",
+            "command": command,
+            "success": false,
+            "error": error,
+        });
+        self.send(frame).await;
+    }
+
     async fn respond(&mut self, id: &str, command: &str, data: Value) {
         let frame = json!({
             "id": id,
@@ -273,6 +290,15 @@ impl Fake {
         }
         match kind.as_str() {
             "prompt" => {
+                if self.options.prompt_refused {
+                    self.refuse(
+                        &id,
+                        "prompt",
+                        "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.",
+                    )
+                    .await;
+                    return true;
+                }
                 if self.options.queued_prompt {
                     self.respond(&id, "prompt", json!({"disposition": "queued"}))
                         .await;
@@ -291,7 +317,17 @@ impl Fake {
                         .await;
                 }
             }
-            "abort" | "steer" | "compact" | "new_session" | "switch_session" | "fork" => {
+            "compact" => {
+                if self.options.compact_refused {
+                    self.refuse(&id, "compact", "Nothing to compact (session too small)")
+                        .await;
+                } else if let Some(step) = self.scenario.take("compact") {
+                    self.emit_step(step, &id).await;
+                } else {
+                    self.respond(&id, "compact", Value::Null).await;
+                }
+            }
+            "abort" | "steer" | "new_session" | "switch_session" | "fork" => {
                 if let Some(step) = self.scenario.take(&kind) {
                     self.emit_step(step, &id).await;
                 } else {
@@ -306,8 +342,18 @@ impl Fake {
                 }
             }
             "clear_queue" => {
-                self.respond(&id, "clear_queue", json!({"steering": [], "followUp": []}))
-                    .await;
+                let steering = self
+                    .options
+                    .clear_steer
+                    .clone()
+                    .map(|text| json!([text]))
+                    .unwrap_or_else(|| json!([]));
+                self.respond(
+                    &id,
+                    "clear_queue",
+                    json!({"steering": steering, "followUp": []}),
+                )
+                .await;
             }
             "get_state" => {
                 let state = self.session_state();

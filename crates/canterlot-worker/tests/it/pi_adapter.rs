@@ -7,9 +7,9 @@
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use canterlot_worker::{
     adapter::{
-        Adapter, AdapterError, AdapterEvent, CloseMode, DecisionOutcome, InstructionMode,
-        InstructionSpec, InterruptOutcome, RunEnd, SettingsChange, StartSpec, Started,
-        Transmission, TransmitOutcome,
+        Adapter, AdapterError, AdapterEvent, CloseMode, CompactOutcome, DecisionOutcome,
+        InstructionMode, InstructionSpec, InterruptOutcome, RunEnd, SettingsChange, StartSpec,
+        Started, SteerOutcome, Transmission, TransmitOutcome,
         pi::{PiAdapter, events::evidence_path},
     },
     config::PiConfig,
@@ -51,6 +51,18 @@ struct Bench {
 impl Bench {
     fn new(script: &Path, flags: &[&str]) -> Self {
         let root = TempDir::new().unwrap();
+        Self::with_root(root, script, flags)
+    }
+
+    /// Сценарий, собранный тестом: двойник читает его как записанную фикстуру.
+    fn scripted(script: &str, flags: &[&str]) -> Self {
+        let root = TempDir::new().unwrap();
+        let path = root.path().join("script.jsonl");
+        fs::write(&path, script).unwrap();
+        Self::with_root(root, &path, flags)
+    }
+
+    fn with_root(root: TempDir, script: &Path, flags: &[&str]) -> Self {
         let data = root.path().join("data");
         let exec = data.join("executions/one");
         let work = root.path().join("work");
@@ -588,5 +600,268 @@ async fn prompt_without_models_ends_run_failed() {
         other => panic!("{other:?}"),
     }
     // Хода не было: следующий кадр — не зависший RunFinished, а ошибка уже в отказе.
+    bench.close().await;
+}
+
+fn steer_script(first: &str, second: &str) -> String {
+    format!(
+        r#"> {{"id":"c0","message":"Prompt","type":"prompt"}}
+{{"id":"c0","type":"response","command":"prompt","success":true,"data":{{"disposition":"started"}}}}
+{{"type":"agent_start"}}
+{{"type":"turn_start"}}
+{{"type":"message_start","message":{{"role":"user","content":[{{"type":"text","text":"Prompt"}}]}}}}
+> {{"id":"s1","message":"First","type":"steer"}}
+{{"type":"queue_update","steering":["First"],"followUp":[]}}
+{{"id":"s1","type":"response","command":"steer","success":true,"data":{{"disposition":"queued"}}}}
+{{"type":"message_start","message":{{"role":"user","content":[{{"type":"text","text":"{first}"}}]}}}}
+> {{"id":"s2","message":"Second","type":"steer"}}
+{{"type":"queue_update","steering":["Second"],"followUp":[]}}
+{{"id":"s2","type":"response","command":"steer","success":true,"data":{{"disposition":"queued"}}}}
+{{"type":"message_start","message":{{"role":"user","content":[{{"type":"text","text":"{second}"}}]}}}}
+{{"type":"agent_settled","aborted":false}}
+"#
+    )
+}
+
+#[tokio::test]
+async fn steer_during_a_turn_proves_on_the_delivered_user_message() {
+    let mut bench = Bench::fixture("steer");
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Stream")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let steer = bench.input("STEERED_TEXT");
+    assert!(matches!(
+        bench.adapter.steer(&steer).await,
+        SteerOutcome::Transmitting
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::InputAccepted { command_id } if *command_id == steer.command_id
+    )));
+    let steer_frame = bench
+        .requests()
+        .into_iter()
+        .find(|frame| frame.get("type").and_then(Value::as_str) == Some("steer"))
+        .expect("steer frame");
+    assert_eq!(steer_frame["message"], "STEERED_TEXT");
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn two_steers_are_proven_in_order() {
+    let mut bench = Bench::scripted(&steer_script("First", "Second"), &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Prompt")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let first = bench.input("First");
+    let second = bench.input("Second");
+    assert!(matches!(
+        bench.adapter.steer(&first).await,
+        SteerOutcome::Transmitting
+    ));
+    assert!(matches!(
+        bench.adapter.steer(&second).await,
+        SteerOutcome::Transmitting
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let proven: Vec<Uuid> = events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::InputAccepted { command_id } => Some(*command_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(proven, vec![first.command_id, second.command_id]);
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn steer_text_mismatch_proves_nothing_and_reports_a_diagnostic() {
+    let mut bench = Bench::scripted(&steer_script("Other", "Second"), &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Prompt")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let first = bench.input("First");
+    let second = bench.input("Other");
+    assert!(matches!(
+        bench.adapter.steer(&first).await,
+        SteerOutcome::Transmitting
+    ));
+    assert!(matches!(
+        bench.adapter.steer(&second).await,
+        SteerOutcome::Transmitting
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::InputAccepted { .. }))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::Diagnostic {
+            kind: "steer_proof_mismatch",
+            ..
+        }
+    )));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn clear_queue_drops_queued_steers_and_reports_how_many() {
+    let script = r#"> {"id":"c0","message":"Prompt","type":"prompt"}
+{"id":"c0","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"Prompt"}]}}
+> {"id":"s1","message":"QUEUED_TEXT","type":"steer"}
+{"id":"s1","type":"response","command":"steer","success":true,"data":{"disposition":"queued"}}
+> {"id":"a1","type":"abort"}
+{"type":"agent_settled","aborted":true}
+{"id":"a1","type":"response","command":"abort","success":true}
+"#;
+    let mut bench = Bench::scripted(script, &["--clear-steer", "QUEUED_TEXT"]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Prompt")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let steer = bench.input("QUEUED_TEXT");
+    assert!(matches!(
+        bench.adapter.steer(&steer).await,
+        SteerOutcome::Transmitting
+    ));
+    assert!(matches!(
+        bench.adapter.interrupt().await,
+        InterruptOutcome::Acknowledged
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Interrupted);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::InputAccepted { .. }))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::Diagnostic {
+            kind: "steer_cleared",
+            event_type,
+            ..
+        } if event_type == "steer_cleared:1"
+    )));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn steer_when_idle_is_not_applicable() {
+    let mut bench = Bench::fixture("turn");
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.adapter.steer(&bench.input("Too late")).await,
+        SteerOutcome::NotApplicable(reason) if reason == "no_turn"
+    ));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn compact_accepts_when_idle_and_emits_the_episode() {
+    let mut bench = Bench::fixture("compaction");
+    bench.start_ok().await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    let mut events = Vec::new();
+    loop {
+        let event = bench.event().await;
+        let done = matches!(event, AdapterEvent::Compacted { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::CompactionStarted { manual: true }))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::CompactionFinished {
+            manual: true,
+            ok: true,
+            ..
+        }
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: true })
+    ));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn compact_nothing_to_compact_is_failed() {
+    let mut bench = Bench::new(&evidence_path("compaction"), &["--compact-refused"]);
+    bench.start_ok().await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Failed
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn prompt_refused_while_compacting_is_rejected_with_pi_text() {
+    let mut bench = Bench::new(&evidence_path("compaction"), &["--prompt-refused"]);
+    bench.start_ok().await;
+    match bench.transmit(&bench.input("While compacting")).await {
+        TransmitOutcome::Rejected(reason) => {
+            assert!(reason.contains("compaction is in progress"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    }
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn image_in_a_tool_result_becomes_media() {
+    let script = r#"> {"id":"c0","message":"Show it","type":"prompt"}
+{"id":"c0","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_start","message":{"role":"user","content":[{"type":"text","text":"Show it"}]}}
+{"type":"tool_execution_start","toolCallId":"call_1","toolName":"read","args":{"path":"/srv/pi-test/pixel.png"}}
+{"type":"tool_execution_end","toolCallId":"call_1","toolName":"read","result":{"content":[{"type":"image","data":"aW1hZ2U="}]},"isError":false,"durationMs":1}
+{"type":"agent_settled","aborted":false}
+"#;
+    let mut bench = Bench::scripted(script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Show it")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(matches!(
+        events
+            .iter()
+            .find(|event| matches!(event, AdapterEvent::Media { .. })),
+        Some(AdapterEvent::Media {
+            source: canterlot_worker::adapter::MediaSource::Base64(data),
+            ..
+        }) if data == "aW1hZ2U="
+    ));
     bench.close().await;
 }

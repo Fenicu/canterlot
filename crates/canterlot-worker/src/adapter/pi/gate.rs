@@ -306,6 +306,11 @@ impl Gate {
         self.aborting
     }
 
+    /// Есть открытое подтверждение: вливать в ход сейчас нельзя.
+    pub fn has_open(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub fn set_policy(&mut self, mode: RunMode, generation: u64) {
         self.mode = mode;
         self.generation = generation;
