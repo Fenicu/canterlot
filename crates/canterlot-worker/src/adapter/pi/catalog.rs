@@ -304,6 +304,7 @@ fn assemble_probe_agent(owner: &Path, work: &Path) -> std::io::Result<PathBuf> {
             title: String::new(),
         },
         settings_allowlist: agentdir::SETTINGS_ALLOWLIST,
+        mcp: None,
     };
     agentdir::assemble(owner, &layout, &plan)?;
     let settings = probe_settings(owner)?;

@@ -14,6 +14,7 @@ use std::{
     time::Duration,
 };
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
 use uuid::Uuid;
 
 const START_WAIT: Duration = Duration::from_millis(50);
@@ -87,6 +88,7 @@ struct Options {
     compact_refused: bool,
     prompt_refused: bool,
     text_only_model: bool,
+    no_relay: bool,
 }
 
 fn parse_options(args: &[String]) -> Options {
@@ -108,6 +110,7 @@ fn parse_options(args: &[String]) -> Options {
             "--compact-refused" => options.compact_refused = true,
             "--prompt-refused" => options.prompt_refused = true,
             "--text-only-model" => options.text_only_model = true,
+            "--no-relay" => options.no_relay = true,
             // Значения аргументов загрузчика пропускаем вместе с флагом.
             "--agent-dir" | "--fork" | "--append-system-prompt" => index += 1,
             _ => {}
@@ -128,6 +131,8 @@ struct Fake {
     thinking: String,
     out: tokio::io::Stdout,
     stop: bool,
+    /// Соединение relay, как у настоящего Pi: готовность старта ждёт его.
+    _relay: Option<UnixStream>,
 }
 
 impl Fake {
@@ -436,6 +441,31 @@ fn new_session_file(dir: &Path) -> (PathBuf, String) {
     (path, id)
 }
 
+/// Двойник relay: читает сгенерированный `mcp.json` и открывает сокет исполнения,
+/// как это сделал бы настоящий MCP-клиент Pi. Без этого старт не докажет готовность.
+async fn connect_relay(args: &[String]) -> Option<UnixStream> {
+    let agent = args
+        .windows(2)
+        .find(|pair| pair[0] == "--agent-dir")
+        .map(|pair| PathBuf::from(&pair[1]))?;
+    let bytes = std::fs::read(agent.join("mcp.json")).ok()?;
+    let config: Value = serde_json::from_slice(&bytes).ok()?;
+    let server = &config["mcpServers"]["canterlot"];
+    let secret = server.pointer("/env/CANTERLOT_MCP_SECRET")?.as_str()?;
+    let socket = server["args"]
+        .as_array()?
+        .windows(2)
+        .find(|pair| pair[0] == "--socket")
+        .map(|pair| pair[1].as_str())??;
+    let mut stream = UnixStream::connect(socket).await.ok()?;
+    stream
+        .write_all(format!("canterlot-relay {secret}\n").as_bytes())
+        .await
+        .ok()?;
+    stream.flush().await.ok()?;
+    Some(stream)
+}
+
 pub async fn main(args: Vec<String>) -> ExitCode {
     let options = parse_options(&args);
     let Some(script) = options.script.clone() else {
@@ -491,7 +521,11 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         thinking: "low".into(),
         out: tokio::io::stdout(),
         stop: false,
+        _relay: None,
     };
+    if !fake.options.no_relay {
+        fake._relay = connect_relay(&args).await;
+    }
     fake.send(json!({
         "type": "extension_ui_request",
         "id": Uuid::now_v7().to_string(),

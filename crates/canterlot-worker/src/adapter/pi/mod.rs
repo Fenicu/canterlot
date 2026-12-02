@@ -13,6 +13,7 @@ pub mod failure;
 pub mod gate;
 pub mod input;
 pub mod install;
+pub mod mcp;
 pub mod process;
 #[cfg(feature = "synthetic-adapter")]
 pub mod replay;
@@ -30,17 +31,18 @@ use self::{
     process::{ExecLayout, PiProcess},
     sessions::{ResumeError, check_resume},
 };
+use crate::adapter::canterlot_mcp::{Broker, BrokerEvent, ToolSet};
 use crate::adapter::{
-    Adapter, AdapterError, AdapterEvent, BlockKind, Capabilities, CloseMode, CompactOutcome,
-    DecisionOutcome, DecisionProof, InterruptOutcome, Phase, Proof, SettingsChange, StartSpec,
-    Started, SteerOutcome, Support, Transmission, TransmitOutcome,
+    Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, Capabilities, CloseMode,
+    CompactOutcome, DecisionOutcome, DecisionProof, InterruptOutcome, Phase, Proof, SettingsChange,
+    StartSpec, Started, SteerOutcome, Support, Transmission, TransmitOutcome,
 };
 use crate::config::PiConfig;
 use crate::containment::Containment;
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ffi::OsString,
     fs, io,
     os::unix::fs::PermissionsExt as _,
@@ -55,6 +57,9 @@ use uuid::Uuid;
 
 const READY_WAIT: Duration = Duration::from_secs(20);
 const STOP_GRACE: Duration = Duration::from_secs(5);
+/// Срок подключения relay к сокету исполнения: под нагрузкой Pi поднимает MCP дольше гейта.
+const MCP_READY_WAIT: Duration = Duration::from_secs(90);
+const POLL_EVERY: Duration = Duration::from_millis(100);
 const CONTROL_FILE: &str = "pi-control.json";
 /// Сколько ждать подтверждение владельца после ответа на диалог Pi.
 const DECISION_WAIT: Duration = Duration::from_secs(10);
@@ -103,6 +108,16 @@ pub struct PiAdapter {
     compacting: bool,
     /// Текущая модель принимает картинки; `None` — Pi не назвал вход модели.
     model_images: Option<bool>,
+    /// Брокер MCP этого исполнения: сокет, секрет и вызовы инструментов canterlot.
+    broker: Option<Broker>,
+    /// Чем запускать relay; по умолчанию — текущий бинарник воркера.
+    relay_executable: Option<PathBuf>,
+    /// `[execution].delegate_mcp_servers`: серверы владельца, разрешённые делегату.
+    delegate_mcp: Vec<String>,
+    /// Срок ожидания подключения relay; в тестах короче, чтобы не ждать 90 с.
+    mcp_wait: Duration,
+    /// Вызовы `canterlot_limits`, чей ответ ждёт замена местным снимком.
+    limits_calls: HashMap<Uuid, String>,
 }
 
 impl PiAdapter {
@@ -137,6 +152,11 @@ impl PiAdapter {
             compact_pending: false,
             compacting: false,
             model_images: None,
+            broker: None,
+            relay_executable: None,
+            delegate_mcp: Vec::new(),
+            mcp_wait: MCP_READY_WAIT,
+            limits_calls: HashMap::new(),
         }
     }
 
@@ -154,6 +174,22 @@ impl PiAdapter {
 
     pub fn with_ready_wait(mut self, wait: Duration) -> Self {
         self.ready_wait = wait;
+        self
+    }
+
+    /// Срок ожидания relay; тест укорачивает его, чтобы отказ не ждал 90 с.
+    pub fn with_mcp_wait(mut self, wait: Duration) -> Self {
+        self.mcp_wait = wait;
+        self
+    }
+
+    pub fn with_delegate_mcp_servers(mut self, names: &[String]) -> Self {
+        self.delegate_mcp = crate::adapter::delegate_mcp_names(names);
+        self
+    }
+
+    pub fn with_relay_executable(mut self, executable: PathBuf) -> Self {
+        self.relay_executable = Some(executable);
         self
     }
 
@@ -244,18 +280,11 @@ impl PiAdapter {
         Ok(generation)
     }
 
-    /// Список свободных вызовов режима: только встроенные инструменты чтения Pi 1.7.0.
-    /// Имя без источника ничего не значит: гейт сверяет его с `sourceInfo`.
-    ///
-    /// Инструменты MCP сюда не входят: встроенное расширение Pi отдаёт всем серверам
-    /// один `sourceInfo.path = "builtin:mcp"`, поэтому сервер, названный `canterlot`,
-    /// неотличим от нашего. До фазы C, где вызовы привяжутся к нашему relay, они
-    /// спрашивают в `ask` и закрываются в `read_only`.
+    /// Список свободных вызовов режима: встроенные инструменты чтения Pi 1.7.0 и
+    /// инструменты canterlot из списка, общего для всех харнессов. Имя без источника
+    /// ничего не значит: гейт сверяет его с `sourceInfo`, а у MCP ещё и с `namespace`.
     fn free_tools() -> Vec<Value> {
-        ["read", "ls", "grep", "find"]
-            .into_iter()
-            .map(|name| json!({"name": name, "source": format!("builtin:{name}")}))
-            .collect()
+        mcp::free_tools()
     }
 
     fn canonical(path: &Path) -> PathBuf {
@@ -422,6 +451,48 @@ impl PiAdapter {
             .map(str::to_owned)
     }
 
+    /// Дождаться relay нашего сервера: сокет исполнения был принят брокером.
+    /// Без этого старт молча шёл бы без инструментов canterlot (например, если
+    /// доверенный проект подменил сервер `canterlot` своим).
+    async fn wait_relay(&mut self) -> Result<(), AdapterError> {
+        let limit = Instant::now() + self.mcp_wait;
+        loop {
+            if self.broker.as_ref().is_some_and(Broker::connected) {
+                return Ok(());
+            }
+            if Instant::now() >= limit {
+                return Err(AdapterError::StartFailed("pi_relay_unavailable"));
+            }
+            tokio::time::sleep(POLL_EVERY).await;
+        }
+    }
+
+    /// Событие брокера в ленту адаптера: тот же путь, что у OpenCode и Codex.
+    fn on_broker(&mut self, event: BrokerEvent) {
+        match event {
+            BrokerEvent::AgentTool {
+                call_id,
+                tool,
+                arguments,
+                ..
+            } => self.events.push_back(AdapterEvent::AgentCall {
+                call_id,
+                tool: tool.to_owned(),
+                arguments,
+            }),
+            BrokerEvent::ShareFile { call_id, arguments } => {
+                self.events
+                    .push_back(AdapterEvent::ShareFile { call_id, arguments });
+            }
+            BrokerEvent::LimitsQuery { call_id } => {
+                let text = "no limit data yet in this session".to_owned();
+                self.limits_calls.insert(call_id, text);
+                self.events.push_back(AdapterEvent::Limits { call_id });
+            }
+            _ => {}
+        }
+    }
+
     async fn spawn_process(
         &mut self,
         spec: &StartSpec,
@@ -443,18 +514,71 @@ impl PiAdapter {
         let assets = write_assets(&self.exec_dir)
             .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
         self.assets = Some(assets);
+        // Боковой чат тоже изолирован, даже если хаб забыл флаг: он не должен
+        // видеть серверы владельца и не грузит проектный `.pi/`.
+        let isolated = spec.isolate_mcp || spec.fork.as_ref().is_some_and(|fork| fork.side_mcp);
         let owner_trust =
-            spec.instructions.mode == crate::adapter::InstructionMode::Owner && !spec.isolate_mcp;
-        agentdir::assemble(
+            spec.instructions.mode == crate::adapter::InstructionMode::Owner && !isolated;
+        let broker = Broker::bind_with(
+            &self.exec_dir,
+            ToolSet::for_side(spec.fork.as_ref(), ToolSet::LimitsOnly),
+            "pi",
+        )
+        .await
+        .map_err(|_| AdapterError::StartFailed("mcp_broker_failed"))?;
+        let relay = self
+            .relay_executable
+            .clone()
+            .unwrap_or_else(|| std::env::current_exe().unwrap_or_default());
+        let mcp_plan = mcp::McpPlan {
+            relay,
+            exec_dir: self.exec_dir.clone(),
+            secret: broker.relay_secret().to_owned(),
+            isolate: isolated,
+            delegate: self.delegate_mcp.clone(),
+        };
+        self.broker = Some(broker);
+        let report = agentdir::assemble(
             &owner,
             &layout,
             &agentdir::AgentDirPlan {
                 owner_trust,
                 instructions: spec.instructions.clone(),
                 settings_allowlist: agentdir::SETTINGS_ALLOWLIST,
+                mcp: Some(mcp_plan),
             },
         )
         .map_err(|_| AdapterError::StartFailed("agent_dir_failed"))?;
+        if report.invalid_owner {
+            self.diagnostic("mcp_config_invalid", false);
+        }
+        for server in report.renamed {
+            tracing::info!(
+                kind = "mcp_server_renamed",
+                server = %server,
+                "owner MCP server uses the reserved canterlot name"
+            );
+            self.events.push_back(AdapterEvent::Diagnostic {
+                kind: "mcp_server_renamed",
+                event_type: "mcp_server_renamed".into(),
+                required: false,
+                field_names: vec![server],
+            });
+        }
+        for server in report.missing {
+            // Одно сообщение на имя за исполнение: перезапуск снова готовит каталог.
+            tracing::info!(
+                kind = "delegate_mcp_missing",
+                server = %server,
+                "allowed MCP server is absent from the owner's Pi config"
+            );
+            self.events.push_back(AdapterEvent::Diagnostic {
+                kind: "delegate_mcp_missing",
+                event_type: "delegate_mcp_missing".into(),
+                required: false,
+                field_names: vec![server],
+            });
+        }
         // Каталоги уже существуют: realpath защищённых путей совпадёт с тем, что
         // увидит гейт, разрешая путь аргумента.
         self.free_tools = Self::free_tools();
@@ -549,6 +673,7 @@ impl PiAdapter {
             .await
             .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
         self.handshake(&nonce).await?;
+        self.wait_relay().await?;
         let state = self.apply_start_settings(spec, state).await?;
         let state = if state.get("sessionFile").is_none() {
             self.get_state()
@@ -1085,7 +1210,7 @@ impl Adapter for PiAdapter {
     }
 
     fn isolates_mcp(&self) -> bool {
-        false
+        true
     }
 
     fn validate_transmission(&self, input: &Transmission) -> Result<(), &'static str> {
@@ -1276,6 +1401,14 @@ impl Adapter for PiAdapter {
 
     /// Сжать контекст. Pi не принимает ввод во время сжатия, поэтому `NotApplicable`
     /// только для идущего хода и уже начатого сжатия.
+    /// Ответ хаба на вызов инструмента canterlot уходит в relay; чужой итог брокер отбросит.
+    async fn agent_call_result(&mut self, call_id: Uuid, result: AgentCallResult) {
+        let result = crate::adapter::limits_fallback(&mut self.limits_calls, call_id, result);
+        if let Some(broker) = self.broker.as_mut() {
+            broker.answer_agent_tool(call_id, &result).await;
+        }
+    }
+
     async fn compact(&mut self, _command: Uuid) -> CompactOutcome {
         if self.proc.is_none() || self.exited {
             return CompactOutcome::Failed;
@@ -1315,13 +1448,30 @@ impl Adapter for PiAdapter {
                 self.handle_frame(frame).await;
                 continue;
             }
-            let frame = match self.proc.as_mut() {
-                Some(proc) => proc.channel().next_event().await,
-                None => None,
+            let broker_event = async {
+                match self.broker.as_mut() {
+                    Some(broker) => Some(broker.next().await),
+                    None => std::future::pending().await,
+                }
             };
-            match frame {
-                Some(frame) => self.handle_frame(frame).await,
-                None => {
+            let next_frame = async {
+                match self.proc.as_mut() {
+                    Some(proc) => proc.channel().next_event().await,
+                    None => None,
+                }
+            };
+            enum Wake {
+                Broker(BrokerEvent),
+                Frame(Option<Value>),
+            }
+            let wake = tokio::select! {
+                event = broker_event => Wake::Broker(event.expect("broker event")),
+                frame = next_frame => Wake::Frame(frame),
+            };
+            match wake {
+                Wake::Broker(event) => self.on_broker(event),
+                Wake::Frame(Some(frame)) => self.handle_frame(frame).await,
+                Wake::Frame(None) => {
                     if self.exited {
                         self.events.push_back(AdapterEvent::ProcessExited {
                             code: None,
@@ -1368,6 +1518,9 @@ impl Adapter for PiAdapter {
             return Ok(());
         };
         proc.close(mode, self.stop_grace).await;
+        if let Some(mut broker) = self.broker.take() {
+            broker.shutdown().await;
+        }
         self.exited = true;
         Ok(())
     }
@@ -1378,19 +1531,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn free_tools_are_only_builtin_read_tools() {
+    fn free_tools_are_builtin_read_tools_and_canterlot_mcp_tools() {
         let tools = PiAdapter::free_tools();
         let names: Vec<&str> = tools
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names, ["read", "ls", "grep", "find"]);
+        assert!(names.starts_with(&["read", "ls", "grep", "find"]));
+        assert!(names.contains(&"mcp__canterlot__memory_write"));
         assert!(tools.iter().all(|tool| {
             tool.get("source")
                 .and_then(Value::as_str)
                 .is_some_and(|source| source.starts_with("builtin:"))
         }));
-        // MCP не входит: встроенное расширение Pi не отличает наш сервер от чужого.
-        assert!(names.iter().all(|name| !name.starts_with("mcp__")));
+        // У MCP-инструментов источник один на все серверы: сервер называет `namespace`.
+        for tool in tools.iter().filter(|tool| {
+            tool.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| name.starts_with("mcp__"))
+        }) {
+            assert_eq!(tool["namespace"], "mcp__canterlot");
+            assert_eq!(tool["source"], "builtin:mcp");
+        }
     }
 }

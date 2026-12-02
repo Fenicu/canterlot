@@ -476,6 +476,12 @@ impl Broker {
         self.gate.lock().expect("mcp gate").armed = true;
     }
 
+    /// Соединение relay уже принято: родство, секрет и допуск пройдены.
+    /// Флаг не снимается при обрыве: готовность запуска доказывается один раз.
+    pub fn connected(&self) -> bool {
+        self.gate.lock().expect("mcp gate").live.is_some()
+    }
+
     pub async fn next(&mut self) -> BrokerEvent {
         loop {
             match self.events.recv().await {

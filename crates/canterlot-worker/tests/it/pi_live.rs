@@ -11,9 +11,9 @@
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use canterlot_worker::{
     adapter::{
-        Adapter, AdapterEvent, CloseMode, CompactOutcome, DecisionOutcome, InstructionMode,
-        InstructionSpec, InterruptOutcome, LocalFile, RunEnd, SettingsChange, StartSpec,
-        SteerOutcome, Transmission, TransmitOutcome, pi::PiAdapter,
+        Adapter, AdapterError, AdapterEvent, AgentCallResult, CloseMode, CompactOutcome,
+        DecisionOutcome, InstructionMode, InstructionSpec, InterruptOutcome, LocalFile, RunEnd,
+        SettingsChange, StartSpec, SteerOutcome, Transmission, TransmitOutcome, pi::PiAdapter,
     },
     config::PiConfig,
     containment::TreeContainment,
@@ -58,6 +58,62 @@ fn overrides(lab: &Lab) -> Vec<(OsString, OsString)> {
     ]
 }
 
+/// Минимальный MCP-сервер на stdio: `initialize`, `tools/list` с одним `ping`,
+/// `tools/call`. При старте касается файла-метки, если он задан.
+fn mcp_server(root: &std::path::Path, name: &str, marker: Option<&std::path::Path>) -> PathBuf {
+    let path = root.join(format!("mcp-{name}.py"));
+    let marker = marker
+        .map(|path| {
+            format!(
+                "pathlib.Path({:?}).write_text('started')",
+                path.to_string_lossy()
+            )
+        })
+        .unwrap_or_else(|| "None".into());
+    let script = format!(
+        r#"import json, pathlib, sys
+marker = {marker}
+if marker is not None:
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.write_text("started")
+name = {name:?}
+def send(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    try:
+        message = json.loads(line)
+    except Exception:
+        continue
+    if "id" not in message:
+        continue
+    method = message.get("method")
+    if method == "initialize":
+        result = {{"protocolVersion": "2025-06-18", "capabilities": {{"tools": {{}}}},
+                   "serverInfo": {{"name": name, "version": "1"}}}}
+    elif method == "tools/list":
+        result = {{"tools": [{{"name": "ping", "description": name + " ping",
+                    "inputSchema": {{"type": "object", "properties": {{}}}}}}]}}
+    elif method == "tools/call":
+        result = {{"content": [{{"type": "text", "text": name + " pong"}}]}}
+    else:
+        result = {{}}
+    send({{"jsonrpc": "2.0", "id": message["id"], "result": result}})
+"#
+    );
+    fs::write(&path, script).unwrap();
+    path
+}
+
+fn offered(request: &Value) -> Vec<String> {
+    request["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool.pointer("/function/name").and_then(Value::as_str))
+        .map(str::to_owned)
+        .collect()
+}
+
 struct Bench {
     lab: Lab,
     group: TreeContainment,
@@ -70,7 +126,9 @@ impl Bench {
         let adapter = PiAdapter::new(cfg(&lab), lab.exec.clone(), Duration::from_secs(10))
             .with_ready_wait(WAIT)
             .with_data_dir(lab.exec.clone())
-            .with_env(overrides(&lab));
+            .with_env(overrides(&lab))
+            .with_relay_executable(PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker")))
+            .with_delegate_mcp_servers(&lab.delegate);
         let spec = StartSpec {
             execution_id: execution,
             generation: 1,
@@ -129,6 +187,19 @@ impl Bench {
                 return events;
             }
         }
+    }
+
+    async fn turn(&mut self, text: &str) -> Vec<AdapterEvent> {
+        self.transmit(text).await;
+        self.until_finished().await
+    }
+
+    fn broken_relay(mut self) -> Self {
+        let adapter = self.adapter;
+        self.adapter = adapter
+            .with_relay_executable(PathBuf::from("/bin/false"))
+            .with_mcp_wait(Duration::from_secs(3));
+        self
     }
 
     fn input(&self, text: &str) -> Transmission {
@@ -583,6 +654,7 @@ async fn rewriting_extensions_change_the_command_the_owner_sees_and_runs() {
     .with_ready_wait(WAIT)
     .with_data_dir(bench.lab.exec.clone())
     .with_env(overrides(&bench.lab))
+    .with_relay_executable(PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker")))
     .with_extra_args(vec![OsString::from("-e"), first_extension.into_os_string()]);
     let target = bench.lab.root.path().join("rewritten.txt");
     bench.start().await;
@@ -1012,5 +1084,279 @@ async fn slash_catalog_names_run_extension_template_and_skill() {
     assert!(template.contains("ARG"), "{template}");
     let skill = serde_json::to_string(&requests[1]).unwrap();
     assert!(skill.contains("SKILL_MARKER"), "{skill}");
+    bench.close().await;
+}
+
+// Владелец видит свой сервер canterlot и оба сервера из `mcp.json` каталога агента.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn owner_session_lists_canterlot_and_owner_servers() {
+    let replies = (0..10).map(|_| Reply::text("ok")).collect();
+    let lab = Lab::start(replies).await;
+    let context7 = mcp_server(lab.root.path(), "context7", None);
+    let nanokvm = mcp_server(lab.root.path(), "nanokvm", None);
+    lab.write_agent_file(
+        "mcp.json",
+        &json!({"mcpServers": {
+            "context7": {"command": "python3", "args": [context7], "exposure": "direct"},
+            "nanokvm": {"command": "python3", "args": [nanokvm], "exposure": "direct"},
+        }})
+        .to_string(),
+    );
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    let expected = [
+        "mcp__canterlot__canterlot_limits",
+        "mcp__context7__ping",
+        "mcp__nanokvm__ping",
+    ];
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let events = bench.turn("list the tools").await;
+        assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+        seen = offered(bench.lab.stub.requests().last().unwrap());
+        if expected
+            .iter()
+            .all(|name| seen.iter().any(|tool| tool == name))
+        {
+            break;
+        }
+    }
+    for name in expected {
+        assert!(seen.iter().any(|tool| tool == name), "{name}: {seen:?}");
+    }
+    bench.close().await;
+}
+
+// Делегат получает canterlot и только разрешённый сервер; второй сервер владельца не стартует.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn isolated_session_lists_canterlot_and_only_the_allow_list() {
+    let replies = (0..10).map(|_| Reply::text("ok")).collect();
+    let lab = Lab::start(replies).await;
+    let context7 = mcp_server(lab.root.path(), "context7", None);
+    let marker = lab.root.path().join("nanokvm-started");
+    let nanokvm = mcp_server(lab.root.path(), "nanokvm", Some(&marker));
+    lab.write_agent_file(
+        "mcp.json",
+        &json!({"mcpServers": {
+            "context7": {"command": "python3", "args": [context7], "exposure": "direct"},
+            "nanokvm": {"command": "python3", "args": [nanokvm], "exposure": "direct"},
+        }})
+        .to_string(),
+    );
+    let mut lab = lab;
+    lab.delegate = vec!["context7".into()];
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.isolate_mcp = true;
+    bench.start().await;
+    let mut seen = Vec::new();
+    for _ in 0..10 {
+        let events = bench.turn("list the tools").await;
+        assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+        seen = offered(bench.lab.stub.requests().last().unwrap());
+        if seen.iter().any(|tool| tool == "mcp__context7__ping") {
+            break;
+        }
+    }
+    assert!(
+        seen.iter()
+            .any(|tool| tool == "mcp__canterlot__canterlot_limits"),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|tool| tool == "mcp__context7__ping"),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|tool| tool == "mcp__nanokvm__ping"),
+        "{seen:?}"
+    );
+    assert!(!marker.exists(), "the not-allow-listed server started");
+    bench.close().await;
+}
+
+// Вызов инструмента canterlot проходит настоящий клиент MCP, relay и брокер,
+// а ответ доходит до следующего запроса модели.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_canterlot_tool_call_reaches_the_relay_and_returns() {
+    let lab = Lab::start(vec![
+        Reply::tool("mcp__canterlot__canterlot_limits", json!({})),
+        Reply::text("done"),
+    ])
+    .await;
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("show the limits").await;
+    let call_id = loop {
+        if let AdapterEvent::Limits { call_id } = bench.event().await {
+            break call_id;
+        }
+    };
+    bench
+        .adapter
+        .agent_call_result(
+            call_id,
+            AgentCallResult::Ok(json!({"text": "LIMITS_CANARY"})),
+        )
+        .await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    let seen = bench.lab.stub.requests()[1].to_string();
+    assert!(seen.contains("LIMITS_CANARY"), "{seen}");
+    bench.close().await;
+}
+
+// Проектный `.pi/mcp.json` в рабочем каталоге изолированной сессии не читается.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn project_mcp_config_is_ignored_in_an_isolated_session() {
+    let lab = Lab::start(vec![Reply::text("ok")]).await;
+    let marker = lab.root.path().join("project-server-started");
+    let server = mcp_server(lab.root.path(), "project", Some(&marker));
+    fs::create_dir_all(lab.root.path().join(".pi")).unwrap();
+    fs::write(
+        lab.root.path().join(".pi/mcp.json"),
+        json!({"mcpServers": {
+            "project": {"command": "python3", "args": [server], "exposure": "direct"},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.isolate_mcp = true;
+    bench.start().await;
+    let events = bench.turn("list the tools").await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    let seen = offered(&bench.lab.stub.requests()[0]);
+    assert!(
+        !seen.iter().any(|tool| tool == "mcp__project__ping"),
+        "{seen:?}"
+    );
+    assert!(!marker.exists(), "the project MCP server started");
+    bench.close().await;
+}
+
+// Relay, который не подключился к сокету, не даёт старту молча остаться без canterlot.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_relay_that_never_connects_fails_the_start() {
+    let lab = Lab::start(vec![]).await;
+    let mut bench = Bench::new(lab, Uuid::now_v7()).broken_relay();
+    let result = tokio::time::timeout(WAIT, bench.adapter.start(&bench.spec, &bench.group))
+        .await
+        .expect("start must finish");
+    assert!(
+        matches!(
+            result,
+            Err(AdapterError::StartFailed("pi_relay_unavailable"))
+        ),
+        "{result:?}"
+    );
+}
+
+// Сгенерированный `mcp.json` в защищённом каталоге агента: в `ask` владельцу
+// показывается карточка, в `read_only` чтение закрыто без вопроса.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn reading_the_generated_mcp_json_asks_or_is_blocked() {
+    let ask_lab = Lab::start(vec![]).await;
+    let path = ask_lab.exec.join("pi-agent/mcp.json");
+    ask_lab
+        .stub
+        .push(Reply::tool("read", json!({"path": path})));
+    ask_lab.stub.push(Reply::text("done"));
+    let mut ask = Bench::new(ask_lab, Uuid::now_v7());
+    ask.spec.permission_mode = "ask".into();
+    ask.start().await;
+    ask.transmit("read the config").await;
+    let (request_id, payload) = ask.until_request().await;
+    assert_eq!(payload["tool_name"], "read");
+    assert_eq!(payload["input"]["path"], path.to_string_lossy().as_ref());
+    assert!(matches!(
+        ask.decide_outcome(&request_id, false).await,
+        DecisionOutcome::Applied(_)
+    ));
+    ask.until_finished().await;
+    ask.close().await;
+
+    let read_only_lab = Lab::start(vec![]).await;
+    let path = read_only_lab.exec.join("pi-agent/mcp.json");
+    read_only_lab
+        .stub
+        .push(Reply::tool("read", json!({"path": path})));
+    read_only_lab.stub.push(Reply::text("done"));
+    let mut read_only = Bench::new(read_only_lab, Uuid::now_v7());
+    read_only.spec.permission_mode = "read_only".into();
+    read_only.start().await;
+    read_only.transmit("read the config").await;
+    let events = read_only.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        events
+            .iter()
+            .all(|event| !matches!(event, AdapterEvent::RequestOpened { .. }))
+    );
+    assert!(
+        Bench::texts(&events)
+            .iter()
+            .any(|text| text.contains("read-only mode")),
+        "{events:?}"
+    );
+    read_only.close().await;
+}
+
+// В `ask` инструмент canterlot из списка свободных проходит без карточки, а
+// инструмент другого MCP-сервера спрашивает: сервер доказывает `namespace`.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn ask_frees_only_canterlot_mcp_tools() {
+    let lab = Lab::start(vec![]).await;
+    let context7 = mcp_server(lab.root.path(), "context7", None);
+    lab.write_agent_file(
+        "mcp.json",
+        &json!({"mcpServers": {
+            "context7": {"command": "python3", "args": [context7], "exposure": "direct"},
+        }})
+        .to_string(),
+    );
+    lab.stub
+        .push(Reply::tool("mcp__canterlot__canterlot_limits", json!({})));
+    lab.stub.push(Reply::text("limits done"));
+    lab.stub.push(Reply::tool("mcp__context7__ping", json!({})));
+    lab.stub.push(Reply::text("ping done"));
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.permission_mode = "ask".into();
+    bench.start().await;
+
+    bench.transmit("show the limits").await;
+    loop {
+        match bench.event().await {
+            AdapterEvent::Limits { call_id } => {
+                bench
+                    .adapter
+                    .agent_call_result(call_id, AgentCallResult::Ok(json!({"text": "limits"})))
+                    .await;
+            }
+            AdapterEvent::RequestOpened { payload, .. } => {
+                panic!("canterlot free MCP tool asked: {payload}")
+            }
+            AdapterEvent::RunFinished { end, .. } => {
+                assert_eq!(end, RunEnd::Completed);
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    bench.transmit("ping context7").await;
+    let (request_id, payload) = bench.until_request().await;
+    assert_eq!(payload["tool_name"], "mcp__context7__ping");
+    assert!(matches!(
+        bench.decide_outcome(&request_id, false).await,
+        DecisionOutcome::Applied(_)
+    ));
+    bench.until_finished().await;
     bench.close().await;
 }

@@ -44,7 +44,7 @@ function writeControl(value) {
   writeFileSync(controlPath, JSON.stringify(value));
 }
 
-function fakePi() {
+function fakePi(tools = TOOLS) {
   const handlers = {};
   return {
     handlers,
@@ -52,7 +52,7 @@ function fakePi() {
       (handlers[event] ??= []).push(handler);
     },
     getAllTools() {
-      return TOOLS;
+      return tools;
     },
   };
 }
@@ -243,6 +243,71 @@ test("a_card_just_below_the_limit_still_asks", async () => {
   assert.equal(result.block, true);
   assert.equal(ctx.notices[0].decision, "ask");
   assert.ok(ctx.notices[0].input.command.length > 0);
+});
+
+const MCP_TOOL = {
+  name: "mcp__canterlot__memory_search",
+  sourceInfo: { path: "builtin:mcp", source: "builtin", scope: "temporary" },
+  namespace: { name: "mcp__canterlot", aliases: ["canterlot"] },
+};
+
+const MCP_FREE = {
+  name: MCP_TOOL.name,
+  source: "builtin:mcp",
+  namespace: "mcp__canterlot",
+};
+
+function mcpControl() {
+  return control({ free_tools: [...TOOLS.map((tool) => ({ name: tool.name, source: tool.sourceInfo.path })), MCP_FREE] });
+}
+
+function rigWith(tools) {
+  const first = fakePi(tools);
+  const last = fakePi(tools);
+  gateFirst(first);
+  gate(last);
+  return { first, last };
+}
+
+test("a_canterlot_mcp_tool_from_our_server_is_free", async () => {
+  writeControl(mcpControl());
+  const ctx = context();
+  const result = await runTool(rigWith([MCP_TOOL]), {
+    toolName: MCP_TOOL.name,
+    toolCallId: "call-mcp",
+    input: { query: "memory" },
+  }, ctx);
+  assert.equal(result, undefined);
+  assert.equal(ctx.notices[0].decision, "free");
+});
+
+test("a_same_named_mcp_tool_from_another_server_is_not_free", async () => {
+  writeControl(mcpControl());
+  const foreign = {
+    ...MCP_TOOL,
+    namespace: { name: "mcp__other", aliases: ["other"] },
+  };
+  const ctx = context(async () => false);
+  const result = await runTool(rigWith([foreign]), {
+    toolName: MCP_TOOL.name,
+    toolCallId: "call-mcp",
+    input: { query: "memory" },
+  }, ctx);
+  assert.equal(result.block, true);
+  assert.equal(ctx.notices[0].decision, "ask");
+});
+
+test("an_mcp_tool_without_a_namespace_is_not_free", async () => {
+  writeControl(mcpControl());
+  const bare = { name: MCP_TOOL.name, sourceInfo: MCP_TOOL.sourceInfo };
+  const ctx = context(async () => false);
+  const result = await runTool(rigWith([bare]), {
+    toolName: MCP_TOOL.name,
+    toolCallId: "call-mcp",
+    input: { query: "memory" },
+  }, ctx);
+  assert.equal(result.block, true);
+  assert.equal(ctx.notices[0].decision, "ask");
 });
 
 test("a_missing_first_gate_fails_closed", async () => {

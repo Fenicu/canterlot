@@ -37,6 +37,10 @@ function validateControl(raw) {
     if (!isObject(entry)) return null;
     if (typeof entry.name !== "string" || entry.name.length === 0) return null;
     if (typeof entry.source !== "string" || entry.source.length === 0) return null;
+    // MCP-инструменты: у всех серверов один `sourceInfo`, сервер доказывает `namespace`.
+    if (entry.namespace !== undefined && (typeof entry.namespace !== "string" || entry.namespace.length === 0)) {
+      return null;
+    }
   }
   if (!Array.isArray(raw.protected_paths)) return null;
   if (!raw.protected_paths.every((path) => typeof path === "string" && path.length > 0)) {
@@ -61,6 +65,16 @@ function sourceOf(pi, name) {
   const tool = tools.find((candidate) => candidate && candidate.name === name);
   const source = tool && tool.sourceInfo && tool.sourceInfo.path;
   return typeof source === "string" && source ? source : null;
+}
+
+/// Сервер MCP-инструмента: инструменты всех серверов несут один `sourceInfo.path`,
+/// а имя сервера есть только в `namespace` (`mcp__<сервер>`, алиас — само имя).
+function namespaceOf(pi, name) {
+  const tools = pi.getAllTools();
+  if (!Array.isArray(tools)) return null;
+  const tool = tools.find((candidate) => candidate && candidate.name === name);
+  const namespace = tool && tool.namespace && tool.namespace.name;
+  return typeof namespace === "string" && namespace ? namespace : null;
 }
 
 /// `~` раскрывается как в Pi (`normalizePath`), относительный путь считается от cwd.
@@ -124,6 +138,7 @@ function isFree(pi, control, toolName, input, cwd) {
   const entry = control.free_tools.find((candidate) => candidate.name === toolName);
   if (!entry) return false;
   if (sourceOf(pi, toolName) !== entry.source) return false;
+  if (entry.namespace !== undefined && namespaceOf(pi, toolName) !== entry.namespace) return false;
   return scopeIsFree(toolName, input, control, cwd);
 }
 

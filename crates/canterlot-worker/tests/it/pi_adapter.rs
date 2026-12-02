@@ -17,6 +17,7 @@ use canterlot_worker::{
 };
 use serde_json::{Value, json};
 use std::{
+    ffi::OsString,
     fs,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
@@ -361,6 +362,97 @@ async fn start_new_session_reports_session_file_as_native_id() {
     assert!(path.starts_with(bench.data.join("pi-sessions")));
     assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("jsonl"));
     bench.close().await;
+}
+
+fn start_args(bench: &Bench) -> String {
+    fs::read_to_string(&bench.log)
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())
+        .and_then(|frame| frame.pointer("/fake_pi_start/args").cloned())
+        .map(|args| args.to_string())
+        .expect("fake_pi_start with args")
+}
+
+#[tokio::test]
+async fn isolated_start_always_passes_no_approve_and_writes_our_server_only() {
+    let mut bench = Bench::fixture("turn");
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.spec.isolate_mcp = true;
+    bench.start_ok().await;
+    let args = start_args(&bench);
+    assert!(args.contains("--no-approve"), "{args}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(bench.exec.join("pi-agent/mcp.json")).expect("mcp.json"))
+            .unwrap();
+    let servers: Vec<&str> = config["mcpServers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(servers, ["canterlot"]);
+    let secret = config["mcpServers"]["canterlot"]["env"]["CANTERLOT_MCP_SECRET"]
+        .as_str()
+        .expect("relay secret");
+    assert!(!args.contains(secret), "relay secret leaked into argv");
+    assert!(
+        !bench
+            .requests()
+            .iter()
+            .any(|frame| frame.to_string().contains(secret)),
+        "relay secret leaked into frames"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn side_chat_is_isolated_even_without_the_flag() {
+    let mut bench = Bench::fixture("turn");
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
+        parent_native_id: "/srv/pi-test/parent.jsonl".into(),
+        side_mcp: true,
+    });
+    let owner = bench.cfg.agent_dir.clone().unwrap();
+    fs::write(
+        owner.join("mcp.json"),
+        json!({"mcpServers": {"context7": {"command": "/bin/true"}}}).to_string(),
+    )
+    .unwrap();
+    bench.start_ok().await;
+    let args = start_args(&bench);
+    assert!(args.contains("--no-approve"), "{args}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(bench.exec.join("pi-agent/mcp.json")).unwrap()).unwrap();
+    let servers: Vec<&str> = config["mcpServers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(servers, ["canterlot"]);
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn owner_mode_without_isolation_keeps_project_trust() {
+    let mut bench = Bench::fixture("turn");
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.start_ok().await;
+    let args = start_args(&bench);
+    assert!(!args.contains("--no-approve"), "{args}");
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn a_relay_that_never_connects_fails_the_start() {
+    let mut bench = Bench::fixture("turn");
+    bench.adapter = bench
+        .adapter
+        .with_extra_args(vec![OsString::from("--no-relay")])
+        .with_mcp_wait(Duration::from_millis(500));
+    assert_eq!(bench.fail_reason().await, "pi_relay_unavailable");
 }
 
 #[tokio::test]
