@@ -698,37 +698,59 @@ const ALL_WORDS_SQL: &str = "with q as (
               e.updated_at desc, e.id
      limit $6";
 
-/// Запасной поиск: хотя бы одна лексема запроса. `phraseto_tsquery` получает уже
-/// нормализованную лексему и сам её экранирует, поэтому ввод не становится синтаксисом.
-const ANY_WORD_SQL: &str = "with lex as (
-       select distinct lexeme
+/// Запасной поиск: хотя бы одно слово запроса без стоп-слов. Считаются именно слова, а не
+/// лексемы: точная и косвенная форма одного слова дают одно совпадение, а `под`, `the` и
+/// прочие стоп-слова не дают его вовсе. `phraseto_tsquery` получает уже нормализованную
+/// форму и сам её экранирует, поэтому ввод не становится синтаксисом.
+const ANY_WORD_SQL: &str = "with word as (
+       select distinct w
        from unnest(
          pg_catalog.tsvector_to_array(
-           pg_catalog.to_tsvector('pg_catalog.russian'::pg_catalog.regconfig, $5))
-         || pg_catalog.tsvector_to_array(
            pg_catalog.to_tsvector('pg_catalog.simple'::pg_catalog.regconfig, $5))
-       ) as lexeme
+       ) as w
+       -- Слово, которое парсер русского или английского считает стоп-словом, не ищем:
+       -- иначе предлог находил бы сотни записей и поднимал их в выдаче.
+       where pg_catalog.to_tsvector('pg_catalog.russian'::pg_catalog.regconfig, w)
+               <> ''::pg_catalog.tsvector
+         and pg_catalog.to_tsvector('pg_catalog.english'::pg_catalog.regconfig, w)
+               <> ''::pg_catalog.tsvector
+     ), probe as (
+       select w,
+              (select pg_catalog.array_agg(distinct f)
+               from unnest(
+                 pg_catalog.tsvector_to_array(
+                   pg_catalog.to_tsvector('pg_catalog.simple'::pg_catalog.regconfig, w))
+                 || pg_catalog.tsvector_to_array(
+                   pg_catalog.to_tsvector('pg_catalog.russian'::pg_catalog.regconfig, w))
+               ) as f) as forms
+       from word
      ), hit as (
        select e.id, e.kind, e.project, e.subject,
               left(regexp_replace(e.body, '\\s+', ' ', 'g'), $7) as excerpt,
               e.updated_at,
               (e.valid_until is not null and e.valid_until < now()) as expired,
-              (select count(*) from lex l
-                where e.tsv @@ pg_catalog.phraseto_tsquery(
-                  'pg_catalog.simple'::pg_catalog.regconfig, l.lexeme)) as matched,
-              (select coalesce(sum(pg_catalog.ts_rank_cd(e.tsv,
-                  pg_catalog.phraseto_tsquery(
-                    'pg_catalog.simple'::pg_catalog.regconfig, l.lexeme), 32)), 0)
-                from lex l
-                where e.tsv @@ pg_catalog.phraseto_tsquery(
-                  'pg_catalog.simple'::pg_catalog.regconfig, l.lexeme)) as rank
+              (select count(*) from probe p
+                where exists (select 1 from unnest(p.forms) as f
+                               where e.tsv @@ pg_catalog.phraseto_tsquery(
+                                 'pg_catalog.simple'::pg_catalog.regconfig, f))) as matched,
+              -- Ранг тоже по словам: у слова берём лучшую из его форм, иначе точная
+              -- форма весила бы больше косвенной при равном числе слов.
+              (select coalesce(sum(r.rank), 0)
+                from (select (select max(pg_catalog.ts_rank_cd(e.tsv,
+                               pg_catalog.phraseto_tsquery(
+                                 'pg_catalog.simple'::pg_catalog.regconfig, f), 32))
+                              from unnest(p.forms) as f
+                              where e.tsv @@ pg_catalog.phraseto_tsquery(
+                                'pg_catalog.simple'::pg_catalog.regconfig, f)) as rank
+                      from probe p) as r) as rank
        from memory_entries e
        where e.domain = $1 and e.status = 'active'
          and ($3 or e.project is null or e.project is not distinct from $2)
          and ($4::text is null or e.kind = $4)
-         and exists (select 1 from lex l
-                      where e.tsv @@ pg_catalog.phraseto_tsquery(
-                        'pg_catalog.simple'::pg_catalog.regconfig, l.lexeme))
+         and exists (select 1 from probe p
+                      where exists (select 1 from unnest(p.forms) as f
+                                     where e.tsv @@ pg_catalog.phraseto_tsquery(
+                                       'pg_catalog.simple'::pg_catalog.regconfig, f)))
      )
      select id, kind, project, subject, excerpt, updated_at, expired
      from hit

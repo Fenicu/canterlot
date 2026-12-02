@@ -1164,6 +1164,72 @@ async fn empty_query_answers_newest(pool: PgPool) {
     assert_eq!(found["count"], json!(2));
 }
 
+async fn stop_word_overlap_does_not_qualify_an_entry(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let work = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.write(&work, "Под столом", "посторонний текст", "domain")
+        .await;
+    let found = fx
+        .call(
+            &work,
+            "memory.search",
+            json!({"query": "почему тесты падают под нагрузкой"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found["match"], json!("any_word"), "{found}");
+    assert_eq!(found["count"], json!(0), "{found}");
+    // Английский предлог ведёт себя так же: сам по себе он не совпадение.
+    fx.write(&work, "The weather", "to and fro", "domain").await;
+    let english = fx
+        .call(&work, "memory.search", json!({"query": "the quantum flux"}))
+        .await
+        .unwrap();
+    assert_eq!(english["match"], json!("any_word"), "{english}");
+    assert_eq!(english["count"], json!(0), "{english}");
+}
+
+async fn more_content_words_rank_above_one_content_word_plus_a_stop_word(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let work = fx.session(Some("work"), Some(WORK_A)).await;
+    // Старое счётное правило поднимало запись с предлогом «под» выше: он давал лишнее
+    // совпадение. Теперь считаются только слова запроса без стоп-слов.
+    fx.write(&work, "Тесты под столом", "посторонний текст", "domain")
+        .await;
+    let both = fx
+        .write(&work, "Тесты нагрузка", "оба слова запроса", "domain")
+        .await;
+    let found = fx
+        .call(
+            &work,
+            "memory.search",
+            json!({"query": "тесты падают под нагрузкой"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found["match"], json!("any_word"), "{found}");
+    assert_eq!(found["results"][0]["id"], json!(both), "{found}");
+}
+
+async fn exact_and_inflected_forms_of_a_word_score_the_same(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let work = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.write(&work, "Тесты яблоки", "точная форма", "domain")
+        .await;
+    let inflected = fx
+        .write(&work, "Тестом яблоки", "другая форма", "domain")
+        .await;
+    // Второе слово «гейт» не встречается нигде: иначе сработал бы поиск по всем словам.
+    let found = fx
+        .call(&work, "memory.search", json!({"query": "тесты гейт"}))
+        .await
+        .unwrap();
+    assert_eq!(found["match"], json!("any_word"), "{found}");
+    assert_eq!(found["count"], json!(2), "{found}");
+    // Оба слова дают одно совпадение, поэтому решает новизна: вторая запись выше.
+    assert_eq!(found["results"][0]["id"], json!(inflected), "{found}");
+}
+
 async fn hostile_query_characters_never_fail_the_fallback(pool: PgPool) {
     let fx = Fx::new(pool).await;
     let work = fx.session(Some("work"), Some(WORK_A)).await;
@@ -1414,6 +1480,9 @@ async fn memory_search_match_cases() {
         fallback_matches_any_word_and_ranks_more_words_first,
         all_words_hit_keeps_the_all_words_answer,
         empty_query_answers_newest,
+        stop_word_overlap_does_not_qualify_an_entry,
+        more_content_words_rank_above_one_content_word_plus_a_stop_word,
+        exact_and_inflected_forms_of_a_word_score_the_same,
         hostile_query_characters_never_fail_the_fallback,
         fallback_respects_domain_isolation_and_other_projects,
     );
