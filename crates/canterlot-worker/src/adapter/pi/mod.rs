@@ -735,8 +735,16 @@ impl PiAdapter {
                     }
                     "handled" => {
                         self.running = false;
-                        if let Some(translator) = self.translator.as_mut() {
-                            self.events.extend(translator.handled(input.command_id));
+                        let events = match self.translator.as_mut() {
+                            Some(translator) => translator.handled(input.command_id),
+                            None => Vec::new(),
+                        };
+                        for event in events {
+                            if matches!(event, AdapterEvent::RunFinished { .. }) {
+                                self.push_run_finished(event, true);
+                            } else {
+                                self.events.push_back(event);
+                            }
                         }
                         TransmitOutcome::Accepted(Proof {
                             command_id: input.command_id,
@@ -813,7 +821,7 @@ impl PiAdapter {
     fn begin_finishing(&mut self, input_command_id: Uuid, usage: Vec<ModelUsage>, end: RunEnd) {
         // Незакрытый прошлый конец не должен зависнуть: отдаём его без чисел.
         if self.finishing.is_some() {
-            self.finish_run(0, 0);
+            self.finish_run(0, 0, true);
         }
         let stats_id = format!("canterlot_stats_{}", self.stats_seq);
         self.stats_seq += 1;
@@ -828,23 +836,42 @@ impl PiAdapter {
             .write_request(&stats_id, "get_session_stats", json!({}))
             .is_err()
         {
-            self.finish_run(0, 0);
+            // Канал в Pi закрыт: следом придёт выход процесса, готовности нет.
+            self.finish_run(0, 0, false);
         }
     }
 
     /// Отдать ждущий `RunFinished` ровно один раз; `tokens`/`window` — числа
-    /// контекста из ответа или нули, если ответа нет.
-    fn finish_run(&mut self, context_tokens: u64, context_window_tokens: u64) {
+    /// контекста из ответа или нули, если ответа нет. `ready` ложно, когда
+    /// процесс уходит: готовность к вводу тогда не наступает.
+    fn finish_run(&mut self, context_tokens: u64, context_window_tokens: u64, ready: bool) {
         let Some(finishing) = self.finishing.take() else {
             return;
         };
-        self.events.push_back(AdapterEvent::RunFinished {
-            input_command_id: finishing.input_command_id,
-            usage: finishing.usage,
-            context_tokens,
-            context_window_tokens,
-            end: finishing.end,
-        });
+        self.push_run_finished(
+            AdapterEvent::RunFinished {
+                input_command_id: finishing.input_command_id,
+                usage: finishing.usage,
+                context_tokens,
+                context_window_tokens,
+                end: finishing.end,
+            },
+            ready,
+        );
+    }
+
+    /// Конец хода и готовность к вводу кладутся в очередь вместе и без ожиданий:
+    /// супервизор передаёт следующий ввод только после `AwaitingInput`, и без
+    /// неё второй ввод навсегда остаётся на машине.
+    fn push_run_finished(&mut self, finished: AdapterEvent, ready: bool) {
+        self.events.push_back(finished);
+        if ready {
+            self.events.push_back(AdapterEvent::Phase {
+                phase: Phase::AwaitingInput,
+                tool_name: None,
+                summary: None,
+            });
+        }
     }
 
     /// Разобрать кадр целиком синхронно: всё, что нужно пережить отмену
@@ -949,7 +976,7 @@ impl PiAdapter {
         } else {
             (0, 0)
         };
-        self.finish_run(tokens, window);
+        self.finish_run(tokens, window, true);
     }
 
     /// Разложить события перевода по очереди и закрыть ход, если он кончился.
@@ -1489,7 +1516,7 @@ impl Adapter for PiAdapter {
                 .map(|finishing| finishing.deadline.saturating_duration_since(Instant::now()));
             if remaining.is_some_and(|remaining| remaining.is_zero()) {
                 // Ответа нет: конец хода важнее чисел контекста.
-                self.finish_run(0, 0);
+                self.finish_run(0, 0, true);
                 continue;
             }
             let frame = match (self.proc.as_mut(), remaining) {
@@ -1497,7 +1524,7 @@ impl Adapter for PiAdapter {
                     match tokio::time::timeout(remaining, proc.channel().next_event()).await {
                         Ok(frame) => frame,
                         Err(_) => {
-                            self.finish_run(0, 0);
+                            self.finish_run(0, 0, true);
                             continue;
                         }
                     }
@@ -1507,8 +1534,9 @@ impl Adapter for PiAdapter {
             };
             let Some(frame) = frame else {
                 // stdout закрыт: сначала отдаём ждущий конец хода, потом выход.
+                // Готовности нет: ввод в умерший процесс ушёл бы в никуда.
                 if self.finishing.is_some() {
-                    self.finish_run(0, 0);
+                    self.finish_run(0, 0, false);
                     continue;
                 }
                 if !self.exited {
