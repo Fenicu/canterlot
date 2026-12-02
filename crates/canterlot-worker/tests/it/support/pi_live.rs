@@ -99,6 +99,8 @@ pub struct Lab {
     pub install: PiInstall,
     pub assets: PiAssets,
     pub stub: Stub,
+    /// `[execution].delegate_mcp_servers` стенда.
+    pub delegate: Vec<String>,
 }
 
 impl Lab {
@@ -151,6 +153,8 @@ impl Lab {
                 "generation": 1,
                 "nonce": "0123456789abcdef0123456789abcdef",
                 "mode": "owner",
+                "isolated": false,
+                "mcp_allowed": [],
                 "free_tools": [],
                 "protected_paths": [],
             })
@@ -168,6 +172,7 @@ impl Lab {
             install,
             assets,
             stub,
+            delegate: Vec::new(),
         }
     }
 

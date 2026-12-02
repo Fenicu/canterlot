@@ -146,6 +146,7 @@ fn budget_label(provider: &str) -> &'static str {
     match provider {
         "codex" => "Codex API budget",
         "opencode" => "OpenCode API budget",
+        "pi" => "Pi API budget",
         _ => "Claude API budget",
     }
 }

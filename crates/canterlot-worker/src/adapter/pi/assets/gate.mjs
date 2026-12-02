@@ -20,6 +20,8 @@ const PERMISSION_PAYLOAD_LIMIT = 240_000;
 const MODES = new Set(["owner", "ask", "bypass", "read_only"]);
 const PATH_TOOLS = new Set(["read", "ls", "grep", "find"]);
 const RECURSIVE_TOOLS = new Set(["grep", "find"]);
+/// Пробелы, которые Pi приводит к обычному перед разбором пути.
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -37,7 +39,16 @@ function validateControl(raw) {
     if (!isObject(entry)) return null;
     if (typeof entry.name !== "string" || entry.name.length === 0) return null;
     if (typeof entry.source !== "string" || entry.source.length === 0) return null;
+    // MCP-инструменты: у всех серверов один `sourceInfo`, сервер доказывает `namespace`.
+    if (entry.namespace !== undefined && (typeof entry.namespace !== "string" || entry.namespace.length === 0)) {
+      return null;
+    }
   }
+  if (!Array.isArray(raw.mcp_allowed)) return null;
+  if (!raw.mcp_allowed.every((namespace) => typeof namespace === "string" && namespace.length > 0)) {
+    return null;
+  }
+  if (typeof raw.isolated !== "boolean") return null;
   if (!Array.isArray(raw.protected_paths)) return null;
   if (!raw.protected_paths.every((path) => typeof path === "string" && path.length > 0)) {
     return null;
@@ -63,9 +74,22 @@ function sourceOf(pi, name) {
   return typeof source === "string" && source ? source : null;
 }
 
-/// `~` раскрывается как в Pi (`normalizePath`), относительный путь считается от cwd.
+/// Сервер MCP-инструмента: инструменты всех серверов несут один `sourceInfo.path`,
+/// а имя сервера есть только в `namespace` (`mcp__<сервер>`, алиас — само имя).
+function namespaceOf(pi, name) {
+  const tools = pi.getAllTools();
+  if (!Array.isArray(tools)) return null;
+  const tool = tools.find((candidate) => candidate && candidate.name === name);
+  const namespace = tool && tool.namespace && tool.namespace.name;
+  return typeof namespace === "string" && namespace ? namespace : null;
+}
+
+/// Путь разрешается как `dist/core/tools/path-utils.js`: снять `@`, привести
+/// Unicode-пробелы к обычным, раскрыть `~`, затем разрешить от cwd.
 function resolveArg(raw, cwd) {
   let path = typeof raw === "string" && raw.length > 0 ? raw : ".";
+  path = path.replace(UNICODE_SPACES, " ");
+  if (path.startsWith("@")) path = path.slice(1);
   if (path === "~") path = homedir();
   else if (path.startsWith("~/")) path = join(homedir(), path.slice(2));
   return resolve(cwd, path);
@@ -123,8 +147,56 @@ function scopeIsFree(toolName, input, control, cwd) {
 function isFree(pi, control, toolName, input, cwd) {
   const entry = control.free_tools.find((candidate) => candidate.name === toolName);
   if (!entry) return false;
+  if (entry.namespace !== undefined && !control.isolated) return false;
   if (sourceOf(pi, toolName) !== entry.source) return false;
+  if (entry.namespace !== undefined && namespaceOf(pi, toolName) !== entry.namespace) return false;
   return scopeIsFree(toolName, input, control, cwd);
+}
+
+/// MCP-инструмент чужого сервера в изолированном исполнении. Имя проверяем
+/// только как запасной признак: сервер берём из `namespace`, иначе сервер
+/// без namespace нельзя отличить от нашего.
+function foreignMcp(pi, control, toolName) {
+  if (!control.isolated) return null;
+  const namespace = namespaceOf(pi, toolName);
+  if (namespace && namespace.startsWith("mcp__")) {
+    return control.mcp_allowed.includes(namespace) ? null : namespace;
+  }
+  return toolName.startsWith("mcp__") ? "without namespace" : null;
+}
+
+/// Namespace всех MCP-инструментов, которые видит Pi.
+function mcpNamespaces(pi) {
+  const tools = pi.getAllTools();
+  if (!Array.isArray(tools)) return [];
+  const out = new Set();
+  for (const tool of tools) {
+    const namespace = tool && tool.namespace && tool.namespace.name;
+    if (typeof namespace === "string" && namespace.startsWith("mcp__")) {
+      out.add(namespace);
+    }
+  }
+  return [...out].sort();
+}
+
+/// Готовность canterlot: он зарегистрировал хотя бы один инструмент. Отчёт
+/// отправляется через двести миллисекунд после этого, чтобы собрать и серверы,
+/// которые подключаются рядом; до него старт не знает, что сервер жив.
+function reportMcp(pi, ctx, control) {
+  let stable = 0;
+  const timer = setInterval(() => {
+    const namespaces = mcpNamespaces(pi);
+    if (!namespaces.includes("mcp__canterlot")) return;
+    stable += 1;
+    if (stable < 2) return;
+    clearInterval(timer);
+    ctx.ui.setStatus(
+      "canterlot-mcp",
+      "mcp-ready:" + control.nonce + ":" + JSON.stringify(namespaces),
+    );
+  }, 100);
+  // Таймер готовности не должен держать процесс Pi после EOF.
+  timer.unref?.();
 }
 
 function noticeBase(control, event) {
@@ -172,6 +244,7 @@ export default function gate(pi) {
     const control = readControl();
     if (!control) return;
     ctx.ui.setStatus("canterlot", "gate-ready:" + control.nonce);
+    reportMcp(pi, ctx, control);
   });
 
   pi.on("tool_call", async (event, ctx) => {
@@ -179,6 +252,10 @@ export default function gate(pi) {
     // Без валидной политики режим неизвестен: закрываем всё.
     if (!control) {
       return blocked("canterlot gate: control file unavailable");
+    }
+    const foreign = foreignMcp(pi, control, event.toolName);
+    if (foreign) {
+      return blocked(`MCP server ${foreign} is not allowed in this execution`);
     }
     if (control.mode === "owner" || control.mode === "bypass") {
       globalThis[FIRST_INPUTS]?.delete(event.toolCallId);

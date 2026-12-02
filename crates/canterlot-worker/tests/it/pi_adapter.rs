@@ -5,11 +5,12 @@
 //! временном каталоге, провайдер не нужен.
 
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
+use canterlot_worker::adapter::canterlot_mcp::relay_hello;
 use canterlot_worker::{
     adapter::{
-        Adapter, AdapterError, AdapterEvent, CloseMode, CompactOutcome, DecisionOutcome,
-        InstructionMode, InstructionSpec, InterruptOutcome, Phase, RunEnd, SettingsChange,
-        StartSpec, Started, SteerOutcome, Transmission, TransmitOutcome,
+        Adapter, AdapterError, AdapterEvent, AgentCallResult, CloseMode, CompactOutcome,
+        DecisionOutcome, InstructionMode, InstructionSpec, InterruptOutcome, Phase, RunEnd,
+        SettingsChange, StartSpec, Started, SteerOutcome, Transmission, TransmitOutcome,
         pi::{PiAdapter, events::evidence_path},
     },
     config::PiConfig,
@@ -17,12 +18,17 @@ use canterlot_worker::{
 };
 use serde_json::{Value, json};
 use std::{
+    ffi::OsString,
     fs,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     time::Duration,
 };
 use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
 use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -248,6 +254,23 @@ async fn poll_once(adapter: &mut PiAdapter) -> Option<AdapterEvent> {
     }
 }
 
+async fn write_line(writer: &mut (impl AsyncWriteExt + Unpin), value: &Value) {
+    let mut line = value.to_string();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await.expect("write");
+    writer.flush().await.expect("flush");
+}
+
+async fn read_json(reader: &mut BufReader<impl tokio::io::AsyncReadExt + Unpin>) -> Value {
+    let mut line = String::new();
+    let bytes = tokio::time::timeout(WAIT, reader.read_line(&mut line))
+        .await
+        .expect("read timeout")
+        .expect("read");
+    assert!(bytes > 0, "unexpected EOF");
+    serde_json::from_str(&line).expect("json line")
+}
+
 fn allow() -> DecisionPayload {
     DecisionPayload::Permission {
         behavior: PermissionBehavior::Allow,
@@ -383,6 +406,116 @@ async fn start_new_session_reports_session_file_as_native_id() {
     assert!(path.starts_with(bench.data.join("pi-sessions")));
     assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("jsonl"));
     bench.close().await;
+}
+
+fn start_args(bench: &Bench) -> String {
+    fs::read_to_string(&bench.log)
+        .unwrap_or_default()
+        .lines()
+        .find_map(|line| serde_json::from_str::<Value>(line).ok())
+        .and_then(|frame| frame.pointer("/fake_pi_start/args").cloned())
+        .map(|args| args.to_string())
+        .expect("fake_pi_start with args")
+}
+
+#[tokio::test]
+async fn isolated_start_always_passes_no_approve_and_writes_our_server_only() {
+    let mut bench = Bench::fixture("turn");
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.spec.isolate_mcp = true;
+    bench.start_ok().await;
+    let args = start_args(&bench);
+    assert!(args.contains("--no-approve"), "{args}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(bench.exec.join("pi-agent/mcp.json")).expect("mcp.json"))
+            .unwrap();
+    let servers: Vec<&str> = config["mcpServers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(servers, ["canterlot"]);
+    let secret = config["mcpServers"]["canterlot"]["env"]["CANTERLOT_MCP_SECRET"]
+        .as_str()
+        .expect("relay secret");
+    assert!(!args.contains(secret), "relay secret leaked into argv");
+    assert!(
+        !bench
+            .requests()
+            .iter()
+            .any(|frame| frame.to_string().contains(secret)),
+        "relay secret leaked into frames"
+    );
+    let control: Value =
+        serde_json::from_slice(&fs::read(bench.exec.join("pi-control.json")).unwrap()).unwrap();
+    assert_eq!(control["isolated"], true);
+    assert_eq!(control["mcp_allowed"], json!(["mcp__canterlot"]));
+    assert!(
+        control["free_tools"]
+            .to_string()
+            .contains("mcp__canterlot__")
+    );
+    let executions = fs::canonicalize(bench.data.join("executions")).unwrap();
+    assert!(
+        control["protected_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path.as_str().map(PathBuf::from).as_ref() == Some(&executions)),
+        "{}",
+        control["protected_paths"]
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn side_chat_is_isolated_even_without_the_flag() {
+    let mut bench = Bench::fixture("turn");
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
+        parent_native_id: "/srv/pi-test/parent.jsonl".into(),
+        side_mcp: true,
+    });
+    let owner = bench.cfg.agent_dir.clone().unwrap();
+    fs::write(
+        owner.join("mcp.json"),
+        json!({"mcpServers": {"context7": {"command": "/bin/true"}}}).to_string(),
+    )
+    .unwrap();
+    bench.start_ok().await;
+    let args = start_args(&bench);
+    assert!(args.contains("--no-approve"), "{args}");
+    let config: Value =
+        serde_json::from_slice(&fs::read(bench.exec.join("pi-agent/mcp.json")).unwrap()).unwrap();
+    let servers: Vec<&str> = config["mcpServers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(servers, ["canterlot"]);
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn owner_mode_without_isolation_keeps_project_trust() {
+    let mut bench = Bench::fixture("turn");
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.start_ok().await;
+    let args = start_args(&bench);
+    assert!(!args.contains("--no-approve"), "{args}");
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn a_relay_that_never_connects_fails_the_start() {
+    let mut bench = Bench::fixture("turn");
+    bench.adapter = bench
+        .adapter
+        .with_extra_args(vec![OsString::from("--no-relay")])
+        .with_mcp_wait(Duration::from_millis(500));
+    assert_eq!(bench.fail_reason().await, "pi_relay_unavailable");
 }
 
 #[tokio::test]
@@ -976,6 +1109,167 @@ async fn run_finish_survives_a_dropped_next_event_while_stats_are_awaited() {
                         }
                 ),
                 "RunFinished and AwaitingInput must arrive exactly once: {event:?}"
+            );
+        }
+    }
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn broker_call_during_the_stats_wait_is_served_and_nothing_is_lost() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::new(&evidence_path("turn"), &["--stats-gate", gate.as_str()]);
+    bench.start_ok().await;
+    // Второй клиент relay, как MCP-хост Pi: вызов идёт по сокету исполнения.
+    let config: Value =
+        serde_json::from_slice(&fs::read(bench.exec.join("pi-agent/mcp.json")).expect("mcp.json"))
+            .unwrap();
+    let secret = config["mcpServers"]["canterlot"]["env"]["CANTERLOT_MCP_SECRET"]
+        .as_str()
+        .expect("relay secret")
+        .to_owned();
+    let socket = config["mcpServers"]["canterlot"]["args"]
+        .as_array()
+        .expect("args")
+        .windows(2)
+        .find(|pair| pair[0] == "--socket")
+        .map(|pair| pair[1].as_str().expect("socket").to_owned())
+        .expect("socket arg");
+    let stream = UnixStream::connect(&socket).await.expect("connect relay");
+    let (read, mut sink) = stream.into_split();
+    sink.write_all(relay_hello(&secret).as_bytes())
+        .await
+        .unwrap();
+    sink.flush().await.unwrap();
+    let mut reader = BufReader::new(read);
+
+    let input = bench.input("Say hi");
+    let command_id = input.command_id;
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    // Двойник получил get_session_stats и держит ответ: RunFinished ждёт его.
+    let requested = hold.path().join("stats-requested");
+    let mut seen: Vec<AdapterEvent> = Vec::new();
+    let mut attempts = 0;
+    while !requested.exists() {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            seen.push(event);
+        }
+        attempts += 1;
+        assert!(
+            attempts < 100_000,
+            "the fake never received get_session_stats"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RunFinished { .. })),
+        "RunFinished must wait for the stats reply"
+    );
+    attempts = 0;
+
+    // Вызов canterlot по relay приходит, пока ждём статистику: брокер не стоит.
+    write_line(
+        &mut sink,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "memory_search", "arguments": {"query": "broker"}},
+        }),
+    )
+    .await;
+    let call_id = loop {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            let call_id = if let AdapterEvent::AgentCall {
+                call_id,
+                tool,
+                arguments,
+            } = &event
+            {
+                assert_eq!(tool, "memory.search");
+                assert_eq!(arguments["query"], "broker");
+                Some(*call_id)
+            } else {
+                None
+            };
+            seen.push(event);
+            if let Some(call_id) = call_id {
+                break call_id;
+            }
+        }
+        attempts += 1;
+        assert!(
+            attempts < 100_000,
+            "the MCP call did not reach the adapter while the stats wait was open"
+        );
+        tokio::task::yield_now().await;
+    };
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RunFinished { .. })),
+        "the broker call must be served before the stats deadline"
+    );
+    bench
+        .adapter
+        .agent_call_result(call_id, AgentCallResult::Ok(json!({"text": "found"})))
+        .await;
+    let reply = read_json(&mut reader).await;
+    assert_eq!(reply["id"], json!(7));
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("found")),
+        "{reply}"
+    );
+
+    // Ответ статистики приходит уже после отмены будущего; конец хода один.
+    fs::write(hold.path().join("stats-release"), b"").unwrap();
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let mut all = seen;
+    all.extend(events);
+    let finished: Vec<_> = all
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::RunFinished {
+                input_command_id,
+                context_tokens,
+                context_window_tokens,
+                ..
+            } => Some((*input_command_id, *context_tokens, *context_window_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished, vec![(command_id, 42, 32000)]);
+    assert_eq!(
+        all.iter()
+            .filter(|event| matches!(event, AdapterEvent::AgentCall { .. }))
+            .count(),
+        1,
+        "the broker event must arrive exactly once"
+    );
+    bench.expect_awaiting_input().await;
+    // Повторного конца хода, готовности и вызова нет.
+    for _ in 0..4 {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            assert!(
+                !matches!(
+                    event,
+                    AdapterEvent::RunFinished { .. }
+                        | AdapterEvent::Phase {
+                            phase: Phase::AwaitingInput,
+                            ..
+                        }
+                        | AdapterEvent::AgentCall { .. }
+                ),
+                "RunFinished, AwaitingInput and the broker call must arrive exactly once: {event:?}"
             );
         }
     }

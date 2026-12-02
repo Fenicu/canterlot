@@ -1208,7 +1208,8 @@ pub fn registry_with(profile: &str, ctx: &AdapterContext) -> Option<Box<dyn Adap
         return ctx.pi.clone().map(|cfg| {
             Box::new(
                 pi::PiAdapter::new(cfg, ctx.exec_dir.clone(), ctx.transmit_deadline)
-                    .with_ready_wait(ctx.ready_deadline),
+                    .with_ready_wait(ctx.ready_deadline)
+                    .with_delegate_mcp_servers(&ctx.delegate_mcp_servers),
             ) as Box<dyn Adapter>
         });
     }
@@ -1217,7 +1218,8 @@ pub fn registry_with(profile: &str, ctx: &AdapterContext) -> Option<Box<dyn Adap
         let cfg = ctx.pi.clone().unwrap_or_default();
         return Some(Box::new(
             pi::PiAdapter::new(cfg, ctx.exec_dir.clone(), ctx.transmit_deadline)
-                .with_ready_wait(ctx.ready_deadline),
+                .with_ready_wait(ctx.ready_deadline)
+                .with_delegate_mcp_servers(&ctx.delegate_mcp_servers),
         ));
     }
     #[cfg(feature = "synthetic-adapter")]

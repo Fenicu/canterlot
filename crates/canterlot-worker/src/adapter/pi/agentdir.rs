@@ -68,6 +68,7 @@ const MANAGED: &[&str] = &[
     "SYSTEM.md",
     "APPEND_SYSTEM.md",
     "trust.json",
+    "mcp.json",
     "extensions",
     "skills",
     "prompts",
@@ -87,6 +88,8 @@ pub struct AgentDirPlan {
     pub owner_trust: bool,
     pub instructions: InstructionSpec,
     pub settings_allowlist: &'static [&'static str],
+    /// Серверы MCP: `None` — файл не нужен (тесты сборки каталога).
+    pub mcp: Option<super::mcp::McpPlan>,
 }
 
 impl AgentDirPlan {
@@ -96,6 +99,7 @@ impl AgentDirPlan {
             owner_trust: true,
             instructions,
             settings_allowlist: SETTINGS_ALLOWLIST,
+            mcp: None,
         }
     }
 }
@@ -191,7 +195,7 @@ pub fn assemble(
     owner: &Path,
     layout: &super::process::ExecLayout,
     plan: &AgentDirPlan,
-) -> io::Result<()> {
+) -> io::Result<super::mcp::McpReport> {
     for dir in [&layout.agent_dir, &layout.tmp] {
         DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
@@ -240,7 +244,11 @@ pub fn assemble(
     let settings = filter_settings(owner_settings.as_ref(), plan.settings_allowlist);
     let text = serde_json::to_vec(&settings).map_err(io::Error::other)?;
     write_private(&layout.agent_dir.join("settings.json"), &text)?;
-    Ok(())
+    let report = match &plan.mcp {
+        Some(mcp) => super::mcp::write(owner, &layout.agent_dir, mcp)?,
+        None => Default::default(),
+    };
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -270,6 +278,7 @@ mod tests {
             owner_trust,
             instructions: instructions(InstructionMode::Owner),
             settings_allowlist: SETTINGS_ALLOWLIST,
+            mcp: None,
         }
     }
 

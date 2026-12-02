@@ -37,6 +37,8 @@ pub fn write_assets(exec_dir: &Path) -> io::Result<PiAssets> {
         "generation": 0,
         "nonce": nonce,
         "mode": "owner",
+        "isolated": false,
+        "mcp_allowed": [],
         "free_tools": [],
         "protected_paths": [],
     });
