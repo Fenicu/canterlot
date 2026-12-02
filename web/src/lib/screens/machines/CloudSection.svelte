@@ -52,6 +52,7 @@
   let pendingDelete = $state<CloudWindow | null>(null);
   let deleting = $state(false);
   let historyOpen = $state(false);
+  let formOpen = $state(false);
   let hours = $state('2');
   let reason = $state('');
   let proposing = $state(false);
@@ -132,6 +133,27 @@
   }
 </script>
 
+{#snippet proposalFields()}
+  <p class="note">Форма создаёт карточку, а не окно: сервер запустится только после вашего решения в карточке</p>
+  <div class="field">
+    <span class="label">Сколько часов</span>
+    <Segmented name="cloud-hours" label="Сколько часов" options={HOURS} bind:value={hours} />
+  </div>
+  <label class="field">
+    <span class="label">Причина</span>
+    <textarea rows="3" bind:value={reason} placeholder="Например: прогнать гейт на облачном раннере"></textarea>
+  </label>
+  <div class="actions">
+    {#if proposing}
+      <Button variant="primary" disabled reason="Создаю карточку…">Создать карточку</Button>
+    {:else if reason.trim()}
+      <Button variant="primary" onclick={propose}>Создать карточку</Button>
+    {:else}
+      <Button variant="primary" disabled reason="Напишите причину: её увидите вы и агент">Создать карточку</Button>
+    {/if}
+  </div>
+{/snippet}
+
 <section class="cloud" aria-labelledby="cloud-title" data-cloud-section>
   <h2 id="cloud-title">Облако</h2>
   {#if error && !list}
@@ -181,8 +203,6 @@
             </div>
           {/if}
         </div>
-      {:else}
-        <p class="note" data-cloud-empty>Живого облачного окна нет</p>
       {/if}
 
       {#each openCards as card (card.id)}
@@ -211,27 +231,22 @@
       {/if}
 
       {#if !block}
-        <div class="form" data-cloud-form>
-          <h3>Запустить облачный раннер</h3>
-          <p class="note">Форма создаёт карточку, а не окно: сервер запустится только после вашего решения в карточке</p>
-          <div class="field">
-            <span class="label">Сколько часов</span>
-            <Segmented name="cloud-hours" label="Сколько часов" options={HOURS} bind:value={hours} />
+        {#if split.live}
+          <div class="form" data-cloud-form>
+            <h3>Запустить облачный раннер</h3>
+            {@render proposalFields()}
           </div>
-          <label class="field">
-            <span class="label">Причина</span>
-            <textarea rows="3" bind:value={reason} placeholder="Например: прогнать гейт на облачном раннере"></textarea>
-          </label>
-          <div class="actions">
-            {#if proposing}
-              <Button variant="primary" disabled reason="Создаю карточку…">Создать карточку</Button>
-            {:else if reason.trim()}
-              <Button variant="primary" onclick={propose}>Создать карточку</Button>
-            {:else}
-              <Button variant="primary" disabled reason="Напишите причину: её увидите вы и агент">Создать карточку</Button>
-            {/if}
-          </div>
-        </div>
+        {:else}
+          <details class="launch" data-cloud-launch bind:open={formOpen}>
+            <summary>
+              <span>Запустить облачный раннер</span>
+              <span class="chevron" aria-hidden="true"><Icon name="chevron" /></span>
+            </summary>
+            <div class="form-body" data-cloud-form>
+              {@render proposalFields()}
+            </div>
+          </details>
+        {/if}
       {/if}
 
       {#if notice}
@@ -256,12 +271,30 @@
   .cloud { margin-block: var(--s4) var(--s10); }
   .window,
   .form,
+  .launch,
   .history {
     padding: var(--s6) var(--s8);
     margin-block: var(--s4);
     border-radius: var(--radius-card);
     background: var(--surface);
   }
+  /* Без живого окна форма свёрнута в одну строку: карточку раскрывает касание. */
+  .launch { padding: var(--s2) var(--s6); }
+  .launch summary {
+    display: flex;
+    align-items: center;
+    gap: var(--s6);
+    min-height: var(--target);
+    list-style: none;
+    cursor: pointer;
+  }
+  .launch summary::-webkit-details-marker { display: none; }
+  .launch summary::marker { content: ''; }
+  .launch summary > span:first-child { flex: 1; min-width: 0; }
+  .launch .chevron { display: inline-flex; color: var(--muted); transition: transform var(--duration-fast) var(--ease); }
+  .launch .chevron :global(svg) { width: var(--icon-small); height: var(--icon-small); }
+  .launch[open] .chevron { transform: rotate(90deg); }
+  .form-body { padding-block: var(--s2) var(--s4); }
   .window-head {
     display: flex;
     flex-wrap: wrap;
@@ -276,7 +309,8 @@
   .warning { color: var(--warning); font-size: var(--fs-meta); }
   .error { color: var(--danger); }
   .form h3 { margin: var(--s0) var(--s2) var(--s2); font-size: var(--fs-body); font-weight: var(--weight-semibold); }
-  .form .note { margin: var(--s0) var(--s2) var(--s4); }
+  .form .note,
+  .form-body .note { margin: var(--s0) var(--s2) var(--s4); }
   .field { display: grid; gap: var(--s2); margin-block: var(--s4); }
   .label { color: var(--secondary); font-size: var(--fs-meta); }
   textarea {
