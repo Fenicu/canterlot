@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
+  SHORT_REASONING_WORDS,
   liveLineQuiet,
   reasoningDuration,
   reasoningPresentation,
   reasoningPreview,
   reasoningTail,
+  reasoningWordCount,
   type ReasoningChoice,
   type ReasoningPref,
   type ReasoningPresentation,
@@ -12,28 +14,56 @@ import {
 
 describe("reasoning presentation", () => {
   it("lets_the_device_preference_choose_until_the_owner_taps", () => {
-    const table: [ReasoningPref, boolean, ReasoningChoice, ReasoningPresentation][] = [
+    const table: [ReasoningPref, boolean, ReasoningChoice, number, ReasoningPresentation][] = [
       // Настройка без выбора владельца.
-      ["live", true, null, "live"],
-      ["live", false, null, "collapsed"],
-      ["line", true, null, "collapsed"],
-      ["line", false, null, "collapsed"],
-      ["expanded", true, null, "expanded"],
-      ["expanded", false, null, "expanded"],
+      ["live", true, null, 10, "live"],
+      ["live", false, null, 0, "collapsed"],
+      ["live", false, null, 41, "collapsed"],
+      ["line", true, null, 10, "collapsed"],
+      ["line", false, null, 0, "collapsed"],
+      ["line", false, null, 41, "collapsed"],
+      ["expanded", true, null, 10, "expanded"],
+      ["expanded", false, null, 500, "expanded"],
       // Тап сильнее настройки в обе стороны.
-      ["live", true, "open", "expanded"],
-      ["live", false, "open", "expanded"],
-      ["line", true, "open", "expanded"],
-      ["line", false, "open", "expanded"],
-      ["expanded", true, "closed", "collapsed"],
-      ["expanded", false, "closed", "collapsed"],
-      ["live", true, "closed", "collapsed"],
-      ["live", false, "closed", "collapsed"],
-      ["line", false, "closed", "collapsed"],
+      ["live", true, "open", 10, "expanded"],
+      ["live", false, "open", 0, "expanded"],
+      ["line", true, "open", 10, "expanded"],
+      ["line", false, "open", 500, "expanded"],
+      ["expanded", true, "closed", 10, "collapsed"],
+      ["expanded", false, "closed", 500, "collapsed"],
+      ["live", true, "closed", 10, "collapsed"],
+      ["live", false, "closed", 10, "collapsed"],
+      ["line", false, "closed", 10, "collapsed"],
     ];
-    for (const [pref, streaming, choice, expected] of table) {
-      expect(reasoningPresentation(pref, streaming, choice), `${pref}/${streaming}/${choice}`).toBe(expected);
+    for (const [pref, streaming, choice, words, expected] of table) {
+      expect(reasoningPresentation(pref, streaming, choice, words), `${pref}/${streaming}/${choice}/${words}`).toBe(expected);
     }
+  });
+
+  it("keeps_a_short_finished_reasoning_expanded", () => {
+    expect(reasoningPresentation("live", false, null, SHORT_REASONING_WORDS)).toBe("expanded");
+    expect(reasoningPresentation("live", false, null, SHORT_REASONING_WORDS + 1)).toBe("collapsed");
+    expect(reasoningPresentation("line", false, null, 12)).toBe("expanded");
+    expect(reasoningPresentation("live", false, null, 0)).toBe("collapsed");
+  });
+
+  it("does_not_expand_a_short_reasoning_while_it_streams", () => {
+    expect(reasoningPresentation("line", true, null, 10)).toBe("collapsed");
+    expect(reasoningPresentation("live", true, null, 10)).toBe("live");
+  });
+
+  it("lets_the_owner_tap_win_over_the_word_count", () => {
+    expect(reasoningPresentation("live", false, "closed", 10)).toBe("collapsed");
+    expect(reasoningPresentation("line", false, "open", 500)).toBe("expanded");
+    expect(reasoningPresentation("expanded", false, null, 500)).toBe("expanded");
+  });
+});
+
+describe("reasoning word count", () => {
+  it("counts_words_separated_by_any_whitespace", () => {
+    expect(reasoningWordCount("")).toBe(0);
+    expect(reasoningWordCount("  \n ")).toBe(0);
+    expect(reasoningWordCount("one two\nthree\tfour")).toBe(4);
   });
 });
 

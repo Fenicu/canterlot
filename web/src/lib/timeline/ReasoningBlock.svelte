@@ -11,6 +11,7 @@
     reasoningPresentation,
     reasoningPreview,
     reasoningTail,
+    reasoningWordCount,
     type ReasoningChoice,
     type ReasoningPresentation
   } from '#lib/timeline/reasoning.js';
@@ -29,7 +30,9 @@
     return value === undefined ? null : value ? 'open' : 'closed';
   });
   const preference = $derived(reasoningPref());
-  const base = $derived(reasoningPresentation(preference, streaming, choice));
+  const base = $derived(
+    reasoningPresentation(preference, streaming, choice, reasoningWordCount(block.text))
+  );
 
   // Живое окно уже свёрнуто: блок, пришедший готовым, не раскрывается задним числом.
   let settled = $state(untrack(() => !streaming));

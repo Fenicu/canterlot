@@ -168,7 +168,7 @@
           <SnippetsSettings />
           <h3 class="group-title">Лента</h3>
           <div class="group">
-            <section class="setting"><h3>Рассуждения</h3><p class="note">Вживую показывает хвост мысли, пока агент думает, и складывает его в строку после ответа. Строкой оставляет начало мысли, Раскрыты показывает рассуждение целиком</p><Segmented name="reasoning" label="Рассуждения" options={[{ value: 'line', label: 'Строкой' }, { value: 'live', label: 'Вживую' }, { value: 'expanded', label: 'Раскрыты' }]} bind:value={() => reasoning, setReasoning} /></section>
+            <section class="setting"><h3>Рассуждения</h3><p class="note">Вживую показывает хвост мысли, пока агент думает. Короткое рассуждение до 40 слов после ответа остаётся раскрытым, длинное складывается в строку. Строкой оставляет начало длинной мысли, Раскрыты показывает рассуждение целиком</p><Segmented name="reasoning" label="Рассуждения" options={[{ value: 'line', label: 'Строкой' }, { value: 'live', label: 'Вживую' }, { value: 'expanded', label: 'Раскрыты' }]} bind:value={() => reasoning, setReasoning} /></section>
           </div>
         {:else if category === 'limits'}
           <LimitSettings />

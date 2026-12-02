@@ -7,26 +7,37 @@ export type ReasoningPresentation = "collapsed" | "live" | "expanded";
 /** Явный выбор владельца для одного блока; `null` — блока не касались. */
 export type ReasoningChoice = "open" | "closed" | null;
 
+/** Короткое рассуждение после ответа остаётся раскрытым: до сорока слов его видно целиком. */
+export const SHORT_REASONING_WORDS = 40;
+
 const PREVIEW_CHARS = 120;
 const TAIL_CHARS = 2000;
 const LIST_MARKER = /^(?:#{1,6}\s+|>\s?|[-*+]\s+|\d+\.\s*)+/;
 const FENCE = /^(?:`{3,}|~{3,})/;
 const RULE = /^(?:[-*_]\s*){3,}$/;
 
+/** Число слов в рассуждении: пустой текст считается нулём слов. */
+export function reasoningWordCount(text: string): number {
+  const trimmed = text.trim();
+  return trimmed ? trimmed.split(/\s+/).length : 0;
+}
+
 /**
  * Тап владельца сильнее настройки: раскрытый блок остаётся раскрытым, закрытый —
- * закрытым, чем бы ни кончился поток. Без выбора решает настройка устройства.
+ * закрытым, чем бы ни кончился поток. Без выбора решает настройка устройства, а
+ * законченное короткое рассуждение остаётся раскрытым даже в строке и вживую.
  */
 export function reasoningPresentation(
   preference: ReasoningPref,
   streaming: boolean,
   choice: ReasoningChoice,
+  words: number,
 ): ReasoningPresentation {
   if (choice === "open") return "expanded";
   if (choice === "closed") return "collapsed";
   if (preference === "expanded") return "expanded";
-  if (preference === "live" && streaming) return "live";
-  return "collapsed";
+  if (streaming) return preference === "live" ? "live" : "collapsed";
+  return words >= 1 && words <= SHORT_REASONING_WORDS ? "expanded" : "collapsed";
 }
 
 /** Строка рассуждения без служебных знаков Markdown: в строке ленты это мысль, а не разметка. */
