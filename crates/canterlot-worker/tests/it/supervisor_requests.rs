@@ -215,8 +215,10 @@ impl Harness {
             .map(|s| serde_json::from_str(s.trim_end()).unwrap())
             .collect()
     }
+    // Считаем по полученным пакетам, а не по журналу на диске: подтверждённые сегменты
+    // с закрытым запросом сопровождение сжимает, и чтение с диска их уже не видит.
     fn closed_count(&self, request: &str) -> usize {
-        self.sj()
+        self.bodies
             .iter()
             .filter(|body| matches!(body, Body::RequestClosed(f) if f.request_id == request))
             .count()
