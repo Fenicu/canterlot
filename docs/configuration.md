@@ -719,6 +719,11 @@ CANTERLOT_CLAUDE_CODE_SMOKE=1 cargo test -p canterlot-worker --all-features --te
   (`http_headers` и прочими).
 - OpenCode — `mcp.servers.<имя>` (вид 2.x) или `mcp.<имя>` (вид 1.x) из `opencode.json` и
   `opencode.jsonc` владельца.
+- Pi — `mcpServers.<имя>` из `mcp.json` каталога агента владельца: `agent_dir` из `[pi]`,
+  затем `$PI_CODING_AGENT_DIR`, иначе `~/.pi/agent` (`~/.pi/agent/mcp.json`).
+
+Сервер, скопированный для Pi без `exposure` и `toolExposure`, получает `"exposure": "direct"`:
+по умолчанию Pi прячет инструменты MCP в codemode, а слабая модель делегата их там не находит.
 
 Сервер, которого нет в конфигурации харнесса, для него пропускается: запуск идёт как обычно, а
 в журнал исполнения уходит одна необязательная диагностика `delegate_mcp_missing` с именем

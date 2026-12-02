@@ -125,6 +125,19 @@ fn unused_name(out: &Map<String, Value>, taken: &HashSet<String>, base: &str) ->
     }
 }
 
+/// Сервер владельца для делегата. Pi по умолчанию прячет инструменты MCP в
+/// codemode, где слабая модель их не находит; если владелец не выбрал выдачу
+/// сам, объявляем инструменты модели сразу.
+fn delegate_server(mut config: Value) -> Value {
+    if let Some(object) = config.as_object_mut()
+        && !object.contains_key("exposure")
+        && !object.contains_key("toolExposure")
+    {
+        object.insert("exposure".to_owned(), Value::String("direct".to_owned()));
+    }
+    config
+}
+
 /// Собрать серверы: наш всегда первый, дальше владельца по правилам изоляции.
 fn servers(owner: &Path, plan: &McpPlan) -> (Map<String, Value>, Option<bool>, McpReport) {
     let mut report = McpReport::default();
@@ -158,7 +171,14 @@ fn servers(owner: &Path, plan: &McpPlan) -> (Map<String, Value>, Option<bool>, M
             out.insert(renamed, config);
             continue;
         }
-        out.insert(name, config);
+        out.insert(
+            name,
+            if plan.isolate {
+                delegate_server(config)
+            } else {
+                config
+            },
+        );
     }
     if plan.isolate {
         report.missing = plan
@@ -364,6 +384,70 @@ mod tests {
         assert_eq!(names(&config), ["canterlot", "context7"]);
         assert!(report.renamed.is_empty());
         assert!(report.missing.is_empty());
+    }
+
+    #[test]
+    fn an_allowed_server_without_exposure_is_direct_for_a_delegate() {
+        let root = TempDir::new().unwrap();
+        let owner = owner(
+            root.path(),
+            json!({
+                "context7": {
+                    "url": "https://example.invalid/mcp",
+                    "headers": {"Authorization": "Bearer example"},
+                },
+            }),
+        );
+        let exec = root.path().join("exec");
+        let (config, _) = written(root.path(), &owner, &plan(&exec, true, &["context7"]));
+        let server = &config["mcpServers"]["context7"];
+        assert_eq!(server["exposure"], "direct");
+        assert_eq!(server["url"], "https://example.invalid/mcp");
+        assert_eq!(server["headers"]["Authorization"], "Bearer example");
+    }
+
+    #[test]
+    fn an_allowed_server_with_exposure_keeps_the_owner_choice() {
+        let root = TempDir::new().unwrap();
+        let owner = owner(
+            root.path(),
+            json!({"context7": {"url": "u", "exposure": "codemode"}}),
+        );
+        let exec = root.path().join("exec");
+        let (config, _) = written(root.path(), &owner, &plan(&exec, true, &["context7"]));
+        assert_eq!(config["mcpServers"]["context7"]["exposure"], "codemode");
+    }
+
+    #[test]
+    fn an_allowed_server_with_only_tool_exposure_is_copied_unchanged() {
+        let root = TempDir::new().unwrap();
+        let owner = owner(
+            root.path(),
+            json!({"context7": {
+                "command": "python3",
+                "args": ["-m", "server"],
+                "toolExposure": {"ping": "direct"},
+            }}),
+        );
+        let exec = root.path().join("exec");
+        let (config, _) = written(root.path(), &owner, &plan(&exec, true, &["context7"]));
+        let server = &config["mcpServers"]["context7"];
+        assert!(server.get("exposure").is_none());
+        assert_eq!(server["toolExposure"], json!({"ping": "direct"}));
+        assert_eq!(server["command"], "python3");
+        assert_eq!(server["args"], json!(["-m", "server"]));
+    }
+
+    #[test]
+    fn an_owner_session_does_not_add_exposure_to_owner_servers() {
+        let root = TempDir::new().unwrap();
+        let owner = owner(
+            root.path(),
+            json!({"context7": {"url": "https://example.invalid/mcp"}}),
+        );
+        let exec = root.path().join("exec");
+        let (config, _) = written(root.path(), &owner, &plan(&exec, false, &[]));
+        assert!(config["mcpServers"]["context7"].get("exposure").is_none());
     }
 
     #[test]

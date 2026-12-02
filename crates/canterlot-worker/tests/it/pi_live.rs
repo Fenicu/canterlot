@@ -1137,10 +1137,11 @@ async fn isolated_session_lists_canterlot_and_only_the_allow_list() {
     let context7 = mcp_server(lab.root.path(), "context7", None);
     let marker = lab.root.path().join("nanokvm-started");
     let nanokvm = mcp_server(lab.root.path(), "nanokvm", Some(&marker));
+    // У context7 владелец exposure не задаёт: делегат должен получить direct сам.
     lab.write_agent_file(
         "mcp.json",
         &json!({"mcpServers": {
-            "context7": {"command": "python3", "args": [context7], "exposure": "direct"},
+            "context7": {"command": "python3", "args": [context7]},
             "nanokvm": {"command": "python3", "args": [nanokvm], "exposure": "direct"},
         }})
         .to_string(),
