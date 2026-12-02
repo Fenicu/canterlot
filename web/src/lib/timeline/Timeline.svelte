@@ -4,6 +4,7 @@
   import { announce } from '#lib/a11y/announce.js';
   import RequestCard from '#lib/requests/RequestCard.svelte';
   import SecretRequestCard from '#lib/requests/SecretRequestCard.svelte';
+  import { openPermissionCommands } from '#lib/requests/pending.js';
   import { clock } from '#lib/clock.js';
   import { durationMs } from '#lib/motion.js';
   import { probe } from '#lib/perf/probe.js';
@@ -108,6 +109,8 @@
 
   const today = $derived(dayStart(now));
   const entries = $derived(feed ? feed.entries : chat.timeline.entries);
+  // Карточка разрешения живёт только в основной ленте: в ветке субагента команда остаётся.
+  const requestedCommands = $derived(feed || laneRoot ? new Set<string>() : openPermissionCommands(chat.requests.items.values()));
   const hasOlder = $derived(feed ? feed.hasOlder : chat.timeline.hasOlder);
   const harness = $derived(chat.detail?.harness as { id?: string; title?: string; provider?: string } | undefined);
   const rowsCache = new RowsCache();
@@ -182,6 +185,7 @@
     previous: (block) => previousCall(entries, block),
     session: listSession,
     events: (sessionId) => feedEvents(entries, sessionId),
+    requestedCommands: () => requestedCommands,
     planBefore: (block, number) => planBefore(entries, block, number),
     memorySubject: (block, id) => memorySubject(entries, block, id),
     openPlan: (orchestratorId) => onOpenPlan?.(orchestratorId) ?? false

@@ -20,6 +20,8 @@ export interface FeedCards {
   session(id: string): SessionFacts | null;
   /** События хаба о сессии в этой ленте; пустой id — все события. */
   events(sessionId: string): HubEvent[];
+  /** Команды открытых запросов разрешения: строка вызова их не повторяет. */
+  requestedCommands(): ReadonlySet<string>;
   /** Задача плана с номером до этого вызова: по ответам прошлых вызовов плана в ленте. */
   planBefore?(block: BlockModel, number: number): PlanSnapshot | null;
   /** Тема записи памяти по прошлым вызовам памяти в ленте. */
@@ -54,7 +56,7 @@ export function listSession(id: string): SessionFacts | null {
   };
 }
 
-const NONE: FeedCards = { root: false, harness: '', previous: () => null, session: listSession, events: () => [] };
+const NONE: FeedCards = { root: false, harness: '', previous: () => null, session: listSession, events: () => [], requestedCommands: () => new Set() };
 
 export function setFeedCards(value: FeedCards): void {
   setContext(KEY, value);

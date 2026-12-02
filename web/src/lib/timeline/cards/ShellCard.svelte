@@ -65,19 +65,21 @@
   {#snippet badge()}
     {#if env.background || data.background}<StatusPill state="background" text="Фоном" />{:else if launched}<StatusPill state="background" text="В фоне" />{/if}
   {/snippet}
-  <div class="code-box" bind:this={codeBox}>
-    <span class="probe" aria-hidden="true" data-char-probe>{PROBE}</span>
-    <CodeLines lines={shown} lang="bash" label="Команда" />
-  </div>
+  {#if !env.requested}
+    <div class="code-box" bind:this={codeBox}>
+      <span class="probe" aria-hidden="true" data-char-probe>{PROBE}</span>
+      <CodeLines lines={shown} lang="bash" label="Команда" />
+    </div>
+  {/if}
   <div class="meta" data-role="shell-meta">
-    {#if lines.length > WHOLE}
+    {#if !env.requested && lines.length > WHOLE}
       <button type="button" class="more" aria-expanded={all} onclick={() => env.folds.toggle(key)}>{all ? 'Свернуть команду' : `Вся команда · ${lines.length} ${fmt.plural(lines.length, ['строка', 'строки', 'строк'])}`}</button>
     {/if}
     {#if data.cwd}<span class="cwd" data-role="shell-cwd">{data.cwd}</span>{/if}
     {#if data.outcome.exit === 0}<span>код 0</span>{/if}
     {#if took}<span data-role="shell-took">{took}</span>{/if}
     {#if outputLines > 0}<span>вывод · {outputLines} {fmt.plural(outputLines, ['строка', 'строки', 'строк'])}</span>{/if}
-    <CopyButton text={data.command} label="Скопировать команду" />
+    {#if !env.requested}<CopyButton text={data.command} label="Скопировать команду" />{/if}
   </div>
   {#snippet fold()}
     {#if call.result}

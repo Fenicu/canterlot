@@ -10,6 +10,7 @@
   import { feedCards } from './context';
   import { resolveCard } from './registry';
   import type { CardEnv } from './types';
+  import { str } from './json';
 
   let {
     block,
@@ -55,9 +56,11 @@
   );
   // Блок с медиа показывает обычный инструмент: картинка не должна тонуть в бледной строке свёртки.
   const card = $derived(block.kind === 'tool_call' && !block.media.length ? resolveCard(call, now) : null);
+  // Команду этого вызова показывает открытая карточка разрешения: строка остаётся, команда уходит.
+  const requested = $derived(block.kind === 'tool_call' && feed.requestedCommands().has(str(call.input.command).trim()));
   // Растёт только карточка, пришедшая на глазах; прочитанная история стоит сразу.
   const grows = untrack(() => (card?.def.grows ? arrivedNow(`card:${block.id}`, block.createdAt) : false));
-  const env: CardEnv = $derived({ open, onToggle, load, now, working, links, background, conversationId, folds, icon: card?.icon ?? null });
+  const env: CardEnv = $derived({ open, onToggle, load, now, working, links, background, conversationId, folds, icon: card?.icon ?? null, requested });
 </script>
 
 {#if card}

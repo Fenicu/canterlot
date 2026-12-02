@@ -1,6 +1,6 @@
 import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 import type { HubEvent } from '#lib/sync/wire.js';
-import type { Op, OpJournal } from '#lib/ops/journal.js';
+import { unconfirmed, type Op, type OpJournal } from '#lib/ops/journal.js';
 import type { DecisionBody } from '#lib/api/client.js';
 import { ApiError } from '#lib/api/http.js';
 import { describeError } from '#lib/api/errors.js';
@@ -16,6 +16,9 @@ export type RequestClientState =
   | 'closed';
 
 export type RequestKind = 'permission' | 'question' | 'spawn_approval' | 'settings_change' | 'cloud_window';
+
+/** Почему решение повторяется: нет связи или хаб не ответил на запрос. */
+export type RequestRetryReason = 'network' | 'hub';
 
 /** Неизвестный вид запроса остаётся вопросом, одобрение запуска, настройки и облако имеют свои карточки. */
 export function requestKind(raw: unknown): RequestKind {
@@ -33,6 +36,10 @@ export interface RequestItem {
   winnerDecision?: unknown;
   closedReason?: string;
   error?: string;
+  /** Ключ операции решения: «Повторить сейчас» будит её в журнале. */
+  opKey?: string;
+  /** Решение отправлено, но не подтверждено и повторяется; причина видна словами на карточке. */
+  retry?: RequestRetryReason;
 }
 
 function asRecord(val: unknown): Record<string, unknown> {
@@ -49,7 +56,9 @@ export function createRequestItem(init: RequestItem): RequestItem {
     createdAt: init.createdAt,
     winnerDecision: init.winnerDecision,
     closedReason: init.closedReason,
-    error: init.error
+    error: init.error,
+    opKey: init.opKey,
+    retry: init.retry
   });
   return item;
 }
@@ -148,6 +157,10 @@ export class RequestsModel {
         existing.kind = kind;
         existing.state = state;
         existing.payload = payload;
+        if (state !== 'sending') {
+          existing.retry = undefined;
+          existing.opKey = undefined;
+        }
         if (createdAt !== undefined) existing.createdAt = createdAt;
         if (winnerDecision !== undefined) existing.winnerDecision = winnerDecision;
         if (closedReason !== undefined) existing.closedReason = closedReason;
@@ -231,6 +244,8 @@ export class RequestsModel {
     if (item) {
       item.state = 'saved';
       item.winnerDecision = decision;
+      item.retry = undefined;
+      item.opKey = undefined;
     } else {
       const conversationId = String(ev.conversation_id ?? payload.conversation_id ?? this.conversationId ?? '');
       this.items.set(id, createRequestItem({
@@ -252,6 +267,8 @@ export class RequestsModel {
     if (item) {
       if (item.state === 'saved' || item.state === 'sending' || item.state === 'open') {
         item.state = 'transmitting';
+        item.retry = undefined;
+        item.opKey = undefined;
       }
     }
   }
@@ -263,6 +280,8 @@ export class RequestsModel {
     const item = this.items.get(id);
     const reason = typeof payload.reason === 'string' ? payload.reason : undefined;
     if (item) {
+      item.retry = undefined;
+      item.opKey = undefined;
       // У решения, не дошедшего до агента, хаб передаёт причину работника, а не `not_applied`.
       const decided = item.state === 'saved' || item.state === 'transmitting';
       item.closedReason = reason;
@@ -323,8 +342,16 @@ export class RequestsModel {
       return;
     }
 
+    if (item) item.opKey = op.key;
+
+    // Пока операция повторяется после неудачи, карточка называет причину и не теряет ответ.
+    const progress = (current: Op): void => {
+      if (!item) return;
+      item.retry = unconfirmed(current) ? current.lastFailure : undefined;
+    };
+
     try {
-      await journal.run(op);
+      await journal.run(op, progress);
       if (item && item.state === 'sending' && op.state === 'committed') {
         item.state = 'saved';
         if (op.result && typeof op.result === 'object') {
@@ -369,6 +396,10 @@ export class RequestsModel {
       }
     } finally {
       // Решение доставлено или отклонено: строка журнала с ответом больше не нужна.
+      if (item) {
+        item.retry = undefined;
+        item.opKey = undefined;
+      }
       journal.settle(op.key);
     }
   }

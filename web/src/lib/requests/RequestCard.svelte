@@ -12,12 +12,14 @@
   import CloudWindowCard from './CloudWindowCard.svelte';
   import { cloudOutcome, cloudWindowView } from './cloudWindowView';
   import { firstArrival } from './arrival';
+  import Button from '#lib/ui/Button.svelte';
   import type { RequestItem } from '#lib/stores/requests.svelte.js';
   import type { DecisionBody } from '#lib/api/client.js';
 
   let {
     request,
     onDecision,
+    onRetry,
     open,
     onToggle,
     harnessId = '',
@@ -27,6 +29,8 @@
   }: {
     request: RequestItem;
     onDecision: (d: DecisionBody) => Promise<void>;
+    /** Разбудить операцию решения в журнале: карточка повторяет отправку после сбоя. */
+    onRetry?: (key: string) => void;
     /** Лента хранит раскрытое сама: строка снимается с экрана и возвращается. */
     open?: boolean;
     onToggle?: () => void;
@@ -37,6 +41,16 @@
     /** Общие часы приложения: возраст ожидания меняется без своего таймера. */
     now?: number;
   } = $props();
+
+  const uid = $props.id();
+  const headingId = `${uid}-request-heading`;
+  const heading = $derived.by(() => {
+    if (request.kind === 'permission') return 'Запрос разрешения';
+    if (request.kind === 'spawn_approval') return 'Одобрение запуска сессии';
+    if (request.kind === 'settings_change') return 'Изменение настройки';
+    if (request.kind === 'cloud_window') return 'Облачное окно';
+    return 'Вопрос агента';
+  });
 
   // Решается один раз при создании: смена состояния карточки не запускает вход заново.
   const entering = untrack(() => arrive && firstArrival(request.id));
@@ -207,7 +221,8 @@
 </script>
 
 {#if request.state === 'applied'}
-  <div class="applied" data-collapsed={shown ? undefined : 'true'} data-expanded={shown ? 'true' : undefined} data-outcome={request.kind === 'settings_change' ? answerText : undefined} data-tone={settingsResult?.tone}>
+  <div class="applied" role="region" aria-labelledby={headingId} data-collapsed={shown ? undefined : 'true'} data-expanded={shown ? 'true' : undefined} data-outcome={request.kind === 'settings_change' ? answerText : undefined} data-tone={settingsResult?.tone}>
+    <h2 class="sr-only" id={headingId}>{heading}</h2>
     <StepHead name={request.kind === 'permission' ? 'Разрешение' : request.kind === 'spawn_approval' ? 'Запуск сессии' : request.kind === 'settings_change' ? 'Изменение настройки' : request.kind === 'cloud_window' ? 'Облачное окно' : 'Вопрос'} detail={subject} status={answerText} state="answer" open={shown} ontoggle={toggle} />
     {#if shown}
       <div class="applied-body">
@@ -226,7 +241,8 @@
     {/if}
   </div>
 {:else}
-  <div class="card-root" data-state={request.state} data-arrive={entering ? '' : undefined}>
+  <div class="card-root" role="region" aria-labelledby={headingId} data-state={request.state} data-arrive={entering ? '' : undefined}>
+    <h2 class="sr-only" id={headingId}>{heading}</h2>
     {#if showTrack}
       <div class="track-wrapper">
         <StageTrack
@@ -248,6 +264,15 @@
     {:else if request.error}
       <div class="error-notice" role="alert" data-decision-error>
         {request.error}
+      </div>
+    {/if}
+
+    {#if request.retry}
+      <div class="retry-notice" role="status" data-decision-retry={request.retry}>
+        <p class="retry-line">{request.retry === 'network' ? 'Нет связи, повторяю' : 'Хаб не ответил, повторяю'}</p>
+        {#if request.opKey && onRetry}
+          <Button onclick={() => onRetry(request.opKey!)}>Повторить сейчас</Button>
+        {/if}
       </div>
     {/if}
 
@@ -331,6 +356,19 @@
     border-radius: var(--radius-sm);
     background: var(--danger-soft);
     color: var(--text);
+    font-size: var(--fs-meta);
+  }
+
+  .retry-notice {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--s3);
+  }
+
+  .retry-line {
+    margin: var(--s0);
+    color: var(--muted);
     font-size: var(--fs-meta);
   }
 

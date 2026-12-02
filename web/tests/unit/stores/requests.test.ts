@@ -217,6 +217,98 @@ describe('RequestsModel', () => {
     expect(model.items.get('req-retry')!.state).toBe('saved');
   });
 
+  it('a_retryable_failure_shows_the_decision_retry_state_with_its_reason', async () => {
+    const db = await openDb('owner-1');
+    const env = new TestEnv();
+    let attempts = 0;
+    const send = vi.fn(async (op: Op) => {
+      attempts += 1;
+      if (attempts === 1) throw new NetworkError('Connection failed');
+      return { state: 'decision_saved', decision: (op.body as { decision: unknown }).decision };
+    });
+    const journal = new OpJournal(db, send, env);
+    const model = new RequestsModel('conv-1');
+    model.items.set('req-retry-state', {
+      id: 'req-retry-state',
+      conversationId: 'conv-1',
+      kind: 'permission',
+      state: 'open',
+      payload: { command: 'git pull' }
+    });
+
+    const submit = model.submitDecision('req-retry-state', { kind: 'permission', behavior: 'allow' }, journal);
+
+    await vi.waitFor(() => expect(model.items.get('req-retry-state')!.retry).toBe('network'));
+    const item = model.items.get('req-retry-state')!;
+    expect(item.state).toBe('sending');
+    expect(item.opKey).toBeTruthy();
+
+    await env.advance(1100);
+    await submit;
+
+    expect(item.state).toBe('saved');
+    expect(item.retry).toBeUndefined();
+  });
+
+  it('a_retryable_hub_error_is_named_as_the_hub_not_answering', async () => {
+    const db = await openDb('owner-1');
+    const env = new TestEnv();
+    let attempts = 0;
+    const send = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) {
+        throw new ApiError(503, 'hub_unavailable' as ErrorCode, 'Hub is unavailable', 'transport' as ErrorScope, 'safe_same_key', 'c-hub');
+      }
+      return { state: 'decision_saved' };
+    });
+    const journal = new OpJournal(db, send, env);
+    const model = new RequestsModel('conv-1');
+    model.items.set('req-hub-retry', {
+      id: 'req-hub-retry',
+      conversationId: 'conv-1',
+      kind: 'permission',
+      state: 'open',
+      payload: { command: 'cargo test' }
+    });
+
+    const submit = model.submitDecision('req-hub-retry', { kind: 'permission', behavior: 'deny' }, journal);
+
+    await vi.waitFor(() => expect(model.items.get('req-hub-retry')!.retry).toBe('hub'));
+    await env.advance(1100);
+    await submit;
+    expect(model.items.get('req-hub-retry')!.state).toBe('saved');
+  });
+
+  it('retry_now_attempts_again_without_waiting_for_the_backoff', async () => {
+    const db = await openDb('owner-1');
+    const env = new TestEnv();
+    let attempts = 0;
+    const send = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) throw new NetworkError('Connection failed');
+      return { state: 'decision_saved' };
+    });
+    const journal = new OpJournal(db, send, env);
+    const model = new RequestsModel('conv-1');
+    model.items.set('req-retry-now', {
+      id: 'req-retry-now',
+      conversationId: 'conv-1',
+      kind: 'permission',
+      state: 'open',
+      payload: { command: 'git status' }
+    });
+
+    const submit = model.submitDecision('req-retry-now', { kind: 'permission', behavior: 'allow' }, journal);
+
+    await vi.waitFor(() => expect(model.items.get('req-retry-now')!.retry).toBe('network'));
+    const item = model.items.get('req-retry-now')!;
+    journal.retryNow(item.opKey!);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    await submit;
+
+    expect(item.state).toBe('saved');
+  });
+
   it('decision_conflict_409_updates_store_to_winner_and_disables_controls', async () => {
     const db = await openDb('owner-1');
     const env = new TestEnv();
