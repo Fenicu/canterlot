@@ -271,7 +271,18 @@
 
   let creating = $state(false);
   let mounted = true;
-  onMount(() => () => { mounted = false; });
+  let deskHeading = $state<HTMLHeadingElement | null>(null);
+  onMount(() => {
+    if (!touch) deskHeading?.focus({ preventScroll: true });
+    return () => { mounted = false; };
+  });
+
+  // Немодальный диалог стола: Escape закрывает его так же, как «Отмена», возвращая список.
+  function deskKeydown(event: KeyboardEvent) {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    void goto(resolve('sessions'));
+  }
 
   // Создание, которое ещё не дошло до хаба: своё или оставшееся в журнале от закрытой формы и от перезагрузки.
   // Пока оно есть, «Создать» занята: второе нажатие завело бы вторую сессию, когда связь вернётся.
@@ -401,6 +412,7 @@
   </div>
 {/snippet}
 
+<h1 class="sr-only">Новая сессия</h1>
 {#if touch}
   <Sheet
     open
@@ -408,8 +420,8 @@
     onclose={() => goto(resolve('sessions'))}
   >{@render fields()}</Sheet>
 {:else}
-  <dialog open aria-label="Новая сессия">
-    <h2>Новая сессия</h2>
+  <dialog open aria-label="Новая сессия" onkeydown={deskKeydown}>
+    <h2 bind:this={deskHeading} tabindex="-1">Новая сессия</h2>
     {@render fields()}
   </dialog>
 {/if}
@@ -426,6 +438,7 @@
     color: var(--text);
     padding: var(--s6) var(--s8) var(--s8);
   }
+  h2:focus { outline: none; }
   .fields { display: flex; flex-direction: column; gap: var(--s6); }
   .summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); }
   .summary-line { flex: 1 1 0; min-width: 0; margin: 0; color: var(--muted); font-size: var(--fs-sm); overflow-wrap: anywhere; }
