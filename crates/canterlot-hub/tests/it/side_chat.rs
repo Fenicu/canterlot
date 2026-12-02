@@ -6,7 +6,7 @@ use canterlot_hub::{
     side,
     testkit::{self, TestClient},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -204,4 +204,93 @@ async fn side_start_payload_forks_from_parent_and_repeats_instruction() {
         .await
         .unwrap();
     assert!(boundary.get("seq").is_some());
+}
+
+#[tokio::test]
+async fn side_endpoint_refuses_pi_mid_turn_and_releases_on_idle() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("pi").await;
+    sqlx::query(
+        "update conversation_derived set activity_state='working' where conversation_id=$1",
+    )
+    .bind(parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let response = f
+        .client
+        .send(
+            Method::POST,
+            &format!("/api/v1/conversations/{parent}/side"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(response.status.as_u16(), 409);
+    assert_eq!(
+        response.json::<Value>()["error"]["details"]["reason"],
+        "side_parent_busy"
+    );
+    sqlx::query("update conversation_derived set activity_state='idle' where conversation_id=$1")
+        .bind(parent)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.create_side(parent).await.0, 201);
+}
+
+#[tokio::test]
+async fn side_input_holds_while_pi_parent_is_busy_and_releases_on_idle() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("pi").await;
+    let side_id = f.side(parent).await;
+    sqlx::query(
+        "update conversation_derived set activity_state='working' where conversation_id=$1",
+    )
+    .bind(parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let response = f
+        .client
+        .send(
+            Method::POST,
+            &format!("/api/v1/conversations/{side_id}/inputs"),
+            Some("side-hold"),
+            Some(json!({"content":[{"type":"text","text":"вопрос"}]})),
+        )
+        .await;
+    assert_eq!(response.status.as_u16(), 201);
+    let holds: Value =
+        sqlx::query_scalar("select hold_reasons from queue_state where conversation_id=$1")
+            .bind(side_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(holds.to_string().contains("side_parent_busy"));
+    let live: bool = sqlx::query_scalar(
+        "select exists(select 1 from executions where conversation_id=$1 and state not in ('stopped','failed'))",
+    )
+    .bind(side_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(!live, "копия не стартует при активном родителе");
+
+    sqlx::query("update conversation_derived set activity_state='idle' where conversation_id=$1")
+        .bind(parent)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    side::sweep(&f.pool, chrono::Utc::now()).await.unwrap();
+    let live: bool = sqlx::query_scalar(
+        "select exists(select 1 from executions where conversation_id=$1 and state not in ('stopped','failed'))",
+    )
+    .bind(side_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(live, "ввод отпускает копию, когда родитель освободился");
 }
