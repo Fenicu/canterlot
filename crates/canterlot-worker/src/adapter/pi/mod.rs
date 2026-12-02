@@ -510,27 +510,45 @@ impl PiAdapter {
     /// Дождаться, пока гейт увидит инструменты canterlot в `pi.getAllTools()`,
     /// а брокер подтвердит соединение relay. Флаг брокера сам по себе не значит
     /// готовности: relay мог подключиться и выйти до `tools/list`.
-    async fn wait_relay(&mut self, started_at: Instant, nonce: &str) -> Result<(), AdapterError> {
+    ///
+    /// У бокового чата боковой набор инструментов пуст намеренно (мост разрешений
+    /// нужен только Claude), поэтому отчёт гейта о `mcp__canterlot` не придёт:
+    /// там достаточно допущенного соединения relay.
+    async fn wait_relay(
+        &mut self,
+        started_at: Instant,
+        nonce: &str,
+        expect_canterlot: bool,
+    ) -> Result<(), AdapterError> {
         let budget = self.ready_wait.saturating_sub(START_MARGIN);
         let remaining = budget.saturating_sub(started_at.elapsed());
         let limit = Instant::now() + self.mcp_wait.min(remaining);
         loop {
-            if self.broker.as_ref().is_some_and(Broker::connected) && self.mcp_namespaces.is_some()
-            {
+            let connected = self.broker.as_ref().is_some_and(Broker::connected);
+            if connected && (self.mcp_namespaces.is_some() || !expect_canterlot) {
+                if self.mcp_namespaces.is_none() {
+                    self.mcp_namespaces = Some(Vec::new());
+                }
                 self.report_foreign_mcp();
                 return Ok(());
             }
-            if Instant::now() >= limit {
+            let now = Instant::now();
+            if now >= limit {
                 return Err(AdapterError::StartFailed("pi_relay_unavailable"));
             }
-            let wait = limit.saturating_duration_since(Instant::now());
+            // Боковому чату отчёт гейта не придёт, а соединение relay не шлёт
+            // кадров: опрашиваем его короткими шагами, иначе старт ждал бы весь срок.
+            let mut wait = limit.saturating_duration_since(now);
+            if !expect_canterlot {
+                wait = wait.min(Duration::from_millis(100));
+            }
             let frame = {
                 let Some(proc) = self.proc.as_mut() else {
                     return Err(AdapterError::StartFailed("pi_relay_unavailable"));
                 };
                 match tokio::time::timeout(wait, proc.channel().next_event()).await {
                     Ok(frame) => frame,
-                    Err(_) => break,
+                    Err(_) => continue,
                 }
             };
             let Some(frame) = frame else {
@@ -629,7 +647,8 @@ impl PiAdapter {
         self.assets = Some(assets);
         // Боковой чат тоже изолирован, даже если хаб забыл флаг: он не должен
         // видеть серверы владельца и не грузит проектный `.pi/`.
-        let isolated = spec.isolate_mcp || spec.fork.as_ref().is_some_and(|fork| fork.side_mcp);
+        let side = spec.fork.as_ref().is_some_and(|fork| fork.side_mcp);
+        let isolated = spec.isolate_mcp || side;
         let owner_trust =
             spec.instructions.mode == crate::adapter::InstructionMode::Owner && !isolated;
         let broker = Broker::bind_with(
@@ -741,24 +760,35 @@ impl PiAdapter {
         if !owner_trust {
             args.push(OsString::from("--no-approve"));
         }
-        let fresh_fork = match &spec.fork {
-            Some(fork) => {
+        let fresh_fork = match (&spec.native_conversation_id, &spec.fork) {
+            // Свой файл бокового чата уже есть: продолжение, а не новый форк.
+            (Some(native), Some(_)) if check_resume(Path::new(native)).is_ok() => {
+                args.push(OsString::from("--session"));
+                args.push(native.clone().into());
+                false
+            }
+            // Файл потерян: форкаем заново от родителя.
+            (Some(_), Some(fork)) => {
                 args.push(OsString::from("--fork"));
                 args.push(fork.parent_native_id.clone().into());
                 true
             }
-            None => {
-                if let Some(native) = &spec.native_conversation_id {
-                    check_resume(Path::new(native)).map_err(|error| match error {
-                        ResumeError::Missing | ResumeError::Empty | ResumeError::HeaderMismatch => {
-                            AdapterError::StartFailed("native_session_missing")
-                        }
-                    })?;
-                    args.push(OsString::from("--session"));
-                    args.push(native.clone().into());
-                }
+            (Some(native), None) => {
+                check_resume(Path::new(native)).map_err(|error| match error {
+                    ResumeError::Missing | ResumeError::Empty | ResumeError::HeaderMismatch => {
+                        AdapterError::StartFailed("native_session_missing")
+                    }
+                })?;
+                args.push(OsString::from("--session"));
+                args.push(native.clone().into());
                 false
             }
+            (None, Some(fork)) => {
+                args.push(OsString::from("--fork"));
+                args.push(fork.parent_native_id.clone().into());
+                true
+            }
+            (None, None) => false,
         };
         args.extend(self.extra_args.iter().cloned());
         let proc = PiProcess::spawn_contained(
@@ -806,7 +836,7 @@ impl PiAdapter {
             .await
             .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
         self.handshake(&nonce).await?;
-        self.wait_relay(started_at, &nonce).await?;
+        self.wait_relay(started_at, &nonce, !side).await?;
         let state = self.apply_start_settings(spec, state).await?;
         let state = if state.get("sessionFile").is_none() {
             self.get_state()
@@ -833,9 +863,87 @@ impl PiAdapter {
         })
     }
 
+    /// Остановить процесс перед перезапуском: EOF stdin, срок, TERM, KILL; брокер
+    /// этого процесса больше не нужен, сокет освобождается для нового.
+    async fn stop_for_restart(&mut self) {
+        self.running = false;
+        if let Some(proc) = self.proc.take() {
+            let _ = proc.close(CloseMode::Graceful, self.stop_grace).await;
+        }
+        if let Some(mut broker) = self.broker.take() {
+            broker.shutdown().await;
+        }
+        self.translator = None;
+        self.pending_frames.clear();
+        self.exited = false;
+    }
+
+    /// Перезапуск между ходами со сменой инструкций: новый процесс продолжает тот
+    /// же файл сессии с новым каталогом агента и действующими моделью и уровнем.
+    /// Ошибка — запасной запуск с прежними инструкциями; его провал останавливает
+    /// исполнение. Ввод пишется только в поднятый процесс.
+    async fn restart_for_instructions(
+        &mut self,
+        change: &SettingsChange,
+        group: &dyn Containment,
+    ) -> Result<(), &'static str> {
+        let next = change
+            .instructions
+            .clone()
+            .ok_or("instructions_change_failed")?;
+        let mut spec = self.spec.clone().ok_or("instructions_change_failed")?;
+        let session = self
+            .translator
+            .as_ref()
+            .map(|translator| translator.session().to_owned())
+            .ok_or("instructions_change_failed")?;
+        spec.native_conversation_id = Some(session);
+        spec.instructions = next;
+        spec.model = change.model.clone().unwrap_or_else(|| self.model.clone());
+        spec.effort = change.effort.clone().unwrap_or_else(|| self.effort.clone());
+        spec.permission_mode = self.mode.as_str().to_owned();
+        let previous = self
+            .spec
+            .as_ref()
+            .map(|spec| spec.instructions.clone())
+            .ok_or("instructions_change_failed")?;
+
+        self.stop_for_restart().await;
+        match self.spawn_process(&spec, group).await {
+            Ok(started) => {
+                self.events.push_back(AdapterEvent::CliRestarted {
+                    cli_pid: started.cli_pid,
+                    cli_start_ticks: started.cli_start_ticks,
+                });
+                Ok(())
+            }
+            Err(_) => {
+                self.stop_for_restart().await;
+                let mut fallback = spec;
+                fallback.instructions = previous;
+                match self.spawn_process(&fallback, group).await {
+                    Ok(started) => {
+                        self.events.push_back(AdapterEvent::CliRestarted {
+                            cli_pid: started.cli_pid,
+                            cli_start_ticks: started.cli_start_ticks,
+                        });
+                        Err("instructions_change_failed")
+                    }
+                    Err(_) => {
+                        self.stop_for_restart().await;
+                        self.exited = true;
+                        self.diagnostic("restart_failed", true);
+                        Err("instructions_change_failed")
+                    }
+                }
+            }
+        }
+    }
+
     async fn apply_settings(
         &mut self,
         change: Option<&SettingsChange>,
+        group: &dyn Containment,
     ) -> Result<(), &'static str> {
         let Some(change) = change else {
             return Ok(());
@@ -875,7 +983,7 @@ impl PiAdapter {
                 .map(|spec| &spec.instructions)
                 .is_some_and(|current| current.same_effect(change_instructions));
             if !applied {
-                return Err("instructions_change_failed");
+                self.restart_for_instructions(change, group).await?;
             }
         }
         let model = change.model.clone().unwrap_or_else(|| self.model.clone());
@@ -945,8 +1053,12 @@ impl PiAdapter {
         });
     }
 
-    async fn transmit_inner(&mut self, input: &Transmission) -> TransmitOutcome {
-        if let Err(reason) = self.apply_settings(input.settings.as_ref()).await {
+    async fn transmit_inner(
+        &mut self,
+        input: &Transmission,
+        group: &dyn Containment,
+    ) -> TransmitOutcome {
+        if let Err(reason) = self.apply_settings(input.settings.as_ref(), group).await {
             return TransmitOutcome::Rejected(reason.into());
         }
         let body = match input::prompt_frame(input, self.attach_images()) {
@@ -1529,15 +1641,11 @@ impl Adapter for PiAdapter {
         self.spawn_process(spec, group).await
     }
 
-    async fn transmit(
-        &mut self,
-        input: &Transmission,
-        _group: &dyn Containment,
-    ) -> TransmitOutcome {
+    async fn transmit(&mut self, input: &Transmission, group: &dyn Containment) -> TransmitOutcome {
         if self.proc.is_none() || self.exited {
             return TransmitOutcome::Undetermined;
         }
-        self.transmit_inner(input).await
+        self.transmit_inner(input, group).await
     }
 
     async fn deliver_decision(

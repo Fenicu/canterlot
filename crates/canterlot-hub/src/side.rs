@@ -25,6 +25,23 @@ const SIDE_PRESET_ID: &str = "00000000-0000-4000-8000-00000000a1de";
 const PREFACE_LIMIT: usize = 2000;
 const PREFACE_ENTRY_LIMIT: usize = 600;
 
+/// Харнессы, чей форк читает живой файл родителя. OpenCode открывает второй сервер
+/// на общей базе, Pi читает файл сессии, пока родитель может в него писать:
+/// копия стартует только на простое. Один список на проверку и на уборку очереди.
+const LIVE_FORK_HARNESSES: &[&str] = &["opencode", "pi"];
+
+fn live_fork_harness(harness: &str) -> bool {
+    LIVE_FORK_HARNESSES.contains(&harness)
+}
+
+fn live_fork_harness_sql() -> String {
+    LIVE_FORK_HARNESSES
+        .iter()
+        .map(|harness| format!("'{harness}'"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 #[derive(Debug, Error)]
 pub enum SideError {
     #[error("conversation not found")]
@@ -70,6 +87,7 @@ pub async fn current_native(
 
 /// Родитель занят ходом. OpenCode форкают только на простое: второй сервер на общей
 /// базе при активном ходе не проверен и может запустить восстановление чужого хода.
+/// Pi читает файл родителя через `--fork`, пока родитель может в него писать.
 pub async fn parent_busy(conn: &mut PgConnection, parent_id: Uuid) -> Result<bool, sqlx::Error> {
     let row: Option<(String, String)> = sqlx::query_as(
         "select c.harness, coalesce(d.activity_state,'idle')
@@ -80,7 +98,7 @@ pub async fn parent_busy(conn: &mut PgConnection, parent_id: Uuid) -> Result<boo
     .bind(parent_id)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(row.is_some_and(|(harness, state)| harness == "opencode" && state != "idle"))
+    Ok(row.is_some_and(|(harness, state)| live_fork_harness(&harness) && state != "idle"))
 }
 
 fn assemble_instruction(text: String) -> String {
@@ -572,18 +590,21 @@ pub async fn sweep(pool: &PgPool, now: DateTime<Utc>) -> Result<(), sqlx::Error>
 }
 
 async fn release_waiting(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let rows: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+    // Список харнессов один на проверку `parent_busy` и на эту уборку.
+    let sql = format!(
         "select c.id, c.owner_id, c.side_of
            from conversations c
            join conversations p on p.id=c.side_of
            join queue_state q on q.conversation_id=c.id
            left join conversation_derived d on d.conversation_id=p.id
-          where q.hold_reasons @> '[{\"reason\":\"side_parent_busy\"}]'::jsonb
+          where q.hold_reasons @> '[{{\"reason\":\"side_parent_busy\"}}]'::jsonb
             and exists(select 1 from inputs i where i.conversation_id=c.id and i.state='queued')
-            and (p.harness<>'opencode' or coalesce(d.activity_state,'idle')='idle')",
-    )
-    .fetch_all(pool)
-    .await?;
+            and (p.harness not in ({}) or coalesce(d.activity_state,'idle')='idle')",
+        live_fork_harness_sql()
+    );
+    let rows: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+        .fetch_all(pool)
+        .await?;
     let had_rows = !rows.is_empty();
     for (id, owner_id, _parent) in rows {
         if let Err(error) = release_one(pool, id, owner_id).await {

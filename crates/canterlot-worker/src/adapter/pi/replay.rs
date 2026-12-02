@@ -89,6 +89,9 @@ struct Options {
     prompt_refused: bool,
     text_only_model: bool,
     no_relay: bool,
+    /// Файл-метка: если существует, двойник удаляет его и выходит до готовности.
+    /// Нужен, чтобы проверить провал перезапуска и запасной запуск.
+    fail_once: Option<PathBuf>,
     /// Каталог ручного пропуска ответа `get_session_stats`: двойник пишет
     /// `stats-requested` и ждёт `stats-release`, чтобы тест успел бросить
     /// `next_event` на ожидании ответа.
@@ -115,6 +118,7 @@ fn parse_options(args: &[String]) -> Options {
             "--prompt-refused" => options.prompt_refused = true,
             "--text-only-model" => options.text_only_model = true,
             "--no-relay" => options.no_relay = true,
+            "--fail-once" => options.fail_once = Some(value(index).into()),
             "--stats-gate" => options.stats_gate = Some(value(index).into()),
             // Значения аргументов загрузчика пропускаем вместе с флагом.
             "--agent-dir" | "--fork" | "--append-system-prompt" => index += 1,
@@ -548,6 +552,12 @@ pub async fn main(args: Vec<String>) -> ExitCode {
             .open(path)
     {
         let _ = writeln!(file, "{}", json!({"fake_pi_start": {"args": args}}));
+    }
+    if let Some(path) = &options.fail_once
+        && path.exists()
+    {
+        let _ = std::fs::remove_file(path);
+        return ExitCode::from(1);
     }
     let mut fake = Fake {
         options,
