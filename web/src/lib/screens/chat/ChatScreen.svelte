@@ -349,6 +349,7 @@
 					onDecision={async (decision) => {
 						await chat.requests.submitDecision(req.id, decision, chat.ops);
 					}}
+					onRetry={(key) => chat.ops.retryNow(key)}
 				/>
 			{/each}
 			{#each dockedSecrets as secret (secret.id)}

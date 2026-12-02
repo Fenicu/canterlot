@@ -1060,6 +1060,56 @@ describe('PWA Request Cards', () => {
     unmount(instance);
   });
 
+  it('an_unconfirmed_decision_names_the_reason_and_offers_an_immediate_retry', () => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const onRetry = vi.fn();
+    const request = createRequestItem({
+      id: 'req-retry',
+      conversationId: 'conv-1',
+      kind: 'permission',
+      state: 'sending',
+      payload: { tool_name: 'Bash', command: 'git pull' },
+      retry: 'network',
+      opKey: 'op-retry'
+    });
+    const instance = mount(RequestCard, { target, props: { request, onDecision: vi.fn(), onRetry } });
+    flushSync();
+
+    expect(target.textContent).toContain('Нет связи, повторяю');
+    const retry = [...target.querySelectorAll('button')].find((button) => button.textContent === 'Повторить сейчас');
+    expect(retry).toBeDefined();
+    // Решение уже выбрано и идемпотентно: кнопки ответа остаются недоступными.
+    expect(target.querySelector<HTMLButtonElement>('button[data-action="allow"]')!.disabled).toBe(true);
+    expect(target.querySelector<HTMLButtonElement>('button[data-action="deny"]')!.disabled).toBe(true);
+
+    retry!.click();
+    expect(onRetry).toHaveBeenCalledWith('op-retry');
+    void unmount(instance);
+  });
+
+  it('request_card_is_a_named_region_with_a_heading', () => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const request = createRequestItem({
+      id: 'req-region',
+      conversationId: 'conv-1',
+      kind: 'permission',
+      state: 'open',
+      payload: { tool_name: 'Bash', command: 'git pull' }
+    });
+    const instance = mount(RequestCard, { target, props: { request, onDecision: vi.fn() } });
+    flushSync();
+
+    const region = target.querySelector('[role="region"]');
+    expect(region).not.toBeNull();
+    const labelledBy = region!.getAttribute('aria-labelledby');
+    expect(labelledBy).toBeTruthy();
+    expect(document.getElementById(labelledBy!)?.textContent).toContain('Запрос разрешения');
+    expect(document.activeElement).not.toBe(target.querySelector('button[data-action="allow"]'));
+    void unmount(instance);
+  });
+
   it('request_card_translates_closed_reasons_to_human_labels', async () => {
     const cases: Array<[string | undefined, string, string[]]> = [
       ['execution_ended', 'Исполнение завершилось', []],

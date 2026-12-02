@@ -144,7 +144,7 @@
   {/if}
 
   {#if view.command}
-    <pre class="command-block"><code>{view.command}</code></pre>
+    <pre class="command-block detail"><code>{view.command}</code></pre>
   {/if}
 
   {#each view.facts as fact (fact.label)}
@@ -169,7 +169,7 @@
 
   <TruncatedNote payload={request.payload} />
 
-  <div class="actions">
+  <div class="actions" data-sticky={request.state === 'open' || request.state === 'sending' ? 'true' : undefined}>
     <button
       type="button"
       class="btn btn-allow"
@@ -326,6 +326,36 @@
     flex-wrap: wrap;
     gap: var(--s3);
     margin-top: var(--s2);
+  }
+
+  /* Кнопки ответа закреплены у нижнего края прокручиваемой карточки, как у вопроса:
+     длинная команда не уводит их за экран. Фон берётся у карточки, чтобы полоса не
+     выбивалась квадратом, пока она входит тоном акцента. */
+  .actions[data-sticky] {
+    --fade: var(--card-bg);
+    --under: var(--card-pad-block, var(--s0));
+    position: sticky;
+    bottom: calc(-1 * var(--under));
+    z-index: 1;
+    margin-bottom: calc(-1 * var(--under));
+    padding-block: var(--s4) var(--under);
+    background: var(--fade);
+  }
+
+  .actions[data-sticky]::before {
+    content: '';
+    position: absolute;
+    inset: auto 0 100%;
+    height: var(--s8);
+    background: linear-gradient(to bottom, var(--transparent), var(--fade));
+    pointer-events: none;
+  }
+
+  /* Короткий экран: полоса кнопок жмётся к команде. */
+  @media (max-height: 30rem) {
+    .actions[data-sticky] {
+      padding-block: var(--s2) var(--under);
+    }
   }
 
   .btn {

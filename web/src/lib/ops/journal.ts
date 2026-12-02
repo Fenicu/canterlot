@@ -22,6 +22,8 @@ export interface Op<B = unknown> {
   result?: unknown;
   /** Первая попытка ещё в пути: ответа нет, но и неудачи не было. В базу не пишется. */
   trying?: boolean;
+  /** Последняя неудача, после которой операция повторяется: нет связи или хаб не ответил. */
+  lastFailure?: "network" | "hub";
 }
 
 /** Хаб не подтвердил операцию после неудачной попытки или без связи; первая попытка в пути не в счёт. */
@@ -127,9 +129,11 @@ export class OpJournal {
     return op;
   }
 
-  async run(op: Op): Promise<void> {
+  /** `onChange` зовётся на каждой смене состояния: карточка решения показывает повтор, пока он идёт. */
+  async run(op: Op, onChange?: (op: Op) => void): Promise<void> {
     if (this.#running.has(op.key) || this.#stopped.has(op.key)) return;
     this.#running.add(op.key);
+    const notify = () => onChange?.(op);
     try {
       while (
         !this.#stopped.has(op.key) &&
@@ -137,7 +141,9 @@ export class OpJournal {
       ) {
         if (this.#authBlocked()) {
           op.state = "unknown";
+          op.lastFailure = undefined;
           await this.#persist(op);
+          notify();
           if (this.#stopped.has(op.key)) return;
           await this.#wait(op.key, () => !this.#authBlocked());
           if (this.#stopped.has(op.key)) return;
@@ -146,6 +152,7 @@ export class OpJournal {
         if (!this.#env.online()) {
           op.state = "unknown";
           await this.#persist(op);
+          notify();
           if (this.#stopped.has(op.key)) return;
           await this.#wait(op.key, () => this.#env.online());
           if (this.#stopped.has(op.key)) return;
@@ -157,6 +164,7 @@ export class OpJournal {
         // транзакция пометки создана до запроса, и IndexedDB выполнит её раньше следующих записей.
         void this.#persist(op).catch(() => undefined);
         op.trying = true;
+        notify();
         try {
           const result = await this.#send(op);
           op.trying = false;
@@ -164,6 +172,7 @@ export class OpJournal {
           op.result = result;
           op.state = "committed";
           await this.#persist(op);
+          notify();
           if (this.#stopped.has(op.key)) return;
           return;
         } catch (err) {
@@ -190,7 +199,9 @@ export class OpJournal {
           }
           if (this.#retryable(err)) {
             op.state = "unknown";
+            op.lastFailure = this.#failureKind(err);
             await this.#persist(op);
+            notify();
             if (this.#stopped.has(op.key)) return;
             await this.#backoff(op);
             if (this.#stopped.has(op.key)) return;
@@ -283,14 +294,21 @@ export class OpJournal {
   }
 
   #retryable(err: unknown): boolean {
-    if (err instanceof NetworkError) return true;
+    return this.#failureKind(err) !== undefined;
+  }
+
+  /** Причина повтора: обрыв связи или отказ хаба, который разрешено повторить тем же ключом. */
+  #failureKind(err: unknown): "network" | "hub" | undefined {
+    if (err instanceof NetworkError) return "network";
     if (
       err !== null &&
       typeof err === "object" &&
       (err as { name?: string }).name === "AbortError"
     )
-      return true;
-    return err instanceof ApiError && err.retry === "safe_same_key";
+      return "network";
+    return err instanceof ApiError && err.retry === "safe_same_key"
+      ? "hub"
+      : undefined;
   }
 
   async #persist(op: Op): Promise<void> {

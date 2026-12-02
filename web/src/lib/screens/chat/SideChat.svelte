@@ -158,6 +158,10 @@
 						const store = chat;
 						if (store) await store.requests.submitDecision(req.id, decision, store.ops);
 					}}
+					onRetry={(key) => {
+						const store = chat;
+						if (store) store.ops.retryNow(key);
+					}}
 				/>
 			{/each}
 			<Composer {chat} hint="Вопрос в стороне…" />
