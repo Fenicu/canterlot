@@ -66,7 +66,7 @@
       {#if input.createdAt !== null || (input.id && bookmarks)}
         <div class="meta">
           {#if input.createdAt !== null}
-            <time datetime={new Date(input.createdAt).toISOString()} use:timeTip={input.createdAt}>{fmt.clock(input.createdAt)}</time>
+            <time class="tap-target" datetime={new Date(input.createdAt).toISOString()} use:timeTip={input.createdAt}>{fmt.clock(input.createdAt)}</time>
           {/if}
           {#if input.id && bookmarks}
             <div class="actions" data-role="bubble-actions">

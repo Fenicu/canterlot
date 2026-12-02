@@ -113,7 +113,7 @@
     {/if}
     {#if input.createdAt !== null}
       <footer class="stamp" data-role="event-footer">
-        <time datetime={new Date(input.createdAt).toISOString()} use:timeTip={input.createdAt}>{fmt.clock(input.createdAt)}</time>
+        <time class="tap-target" datetime={new Date(input.createdAt).toISOString()} use:timeTip={input.createdAt}>{fmt.clock(input.createdAt)}</time>
       </footer>
     {/if}
   </article>

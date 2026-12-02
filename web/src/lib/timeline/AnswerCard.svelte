@@ -156,7 +156,7 @@
   {/if}
   {#if head}
     <footer class="byline" data-role="answer-footer">
-      <p><strong>{agent}</strong><time datetime={new Date(head.createdAt).toISOString()} use:timeTip={head.createdAt}>{fmt.clock(head.createdAt)}</time></p>
+      <p><strong>{agent}</strong><time class="tap-target" datetime={new Date(head.createdAt).toISOString()} use:timeTip={head.createdAt}>{fmt.clock(head.createdAt)}</time></p>
       <div class="footer-actions">
         {#if anchor && markable}
           <IconButton
