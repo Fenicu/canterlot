@@ -865,3 +865,41 @@ async fn image_in_a_tool_result_becomes_media() {
     ));
     bench.close().await;
 }
+
+#[tokio::test]
+async fn text_only_model_gets_the_picture_path_without_a_native_block() {
+    let dir = TempDir::new().unwrap();
+    let picture = dir.path().join("pixel.png");
+    fs::write(&picture, b"png").unwrap();
+    let mut bench = Bench::new(&evidence_path("turn"), &["--text-only-model"]);
+    bench.start_ok().await;
+    let mut input = bench.input("look at the picture");
+    input.files = vec![canterlot_worker::adapter::LocalFile {
+        path: picture.clone(),
+        name: "pixel.png".into(),
+        mime: "image/png".into(),
+        size: 3,
+        image: true,
+    }];
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    bench.until_finished().await;
+    let prompt = bench
+        .requests()
+        .into_iter()
+        .find(|frame| frame.get("type").and_then(Value::as_str) == Some("prompt"))
+        .expect("prompt frame");
+    assert!(prompt.get("images").is_none(), "{prompt}");
+    let message = prompt["message"].as_str().unwrap();
+    assert!(
+        message.contains("pixel.png (image/png, 3 bytes):"),
+        "{message}"
+    );
+    assert!(
+        message.contains(picture.to_string_lossy().as_ref()),
+        "{message}"
+    );
+    bench.close().await;
+}

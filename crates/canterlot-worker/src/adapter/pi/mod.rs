@@ -101,6 +101,8 @@ pub struct PiAdapter {
     compact_pending: bool,
     /// `compaction_start` получен, `compaction_end` ещё нет: вливать некуда.
     compacting: bool,
+    /// Текущая модель принимает картинки; `None` — Pi не назвал вход модели.
+    model_images: Option<bool>,
 }
 
 impl PiAdapter {
@@ -134,7 +136,20 @@ impl PiAdapter {
             extra_args: Vec::new(),
             compact_pending: false,
             compacting: false,
+            model_images: None,
         }
+    }
+
+    /// Вход модели из её описания Pi: `input: ["text","image"]`.
+    fn images_of_model(model: &Value) -> Option<bool> {
+        model
+            .get("input")
+            .and_then(Value::as_array)
+            .map(|inputs| inputs.iter().any(|input| input.as_str() == Some("image")))
+    }
+
+    fn attach_images(&self) -> bool {
+        self.model_images.unwrap_or(true)
     }
 
     pub fn with_ready_wait(mut self, wait: Duration) -> Self {
@@ -359,6 +374,7 @@ impl PiAdapter {
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         );
+        let mut model_moved = false;
         if !spec.model.is_empty() && current != spec.model {
             let Some((provider, model_id)) = Self::split_model(&spec.model) else {
                 return Err(AdapterError::StartFailed("settings_not_applied"));
@@ -369,6 +385,7 @@ impl PiAdapter {
             )
             .await
             .map_err(|_| AdapterError::StartFailed("settings_not_applied"))?;
+            model_moved = true;
         }
         if !spec.effort.is_empty()
             && state.get("thinkingLevel").and_then(Value::as_str) != Some(spec.effort.as_str())
@@ -381,7 +398,14 @@ impl PiAdapter {
                 .await
                 .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
         }
+        if model_moved {
+            state = self
+                .get_state()
+                .await
+                .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
+        }
         self.model = spec.model.clone();
+        self.model_images = Self::images_of_model(state.get("model").unwrap_or(&Value::Null));
         self.effort = state
             .get("thinkingLevel")
             .and_then(Value::as_str)
@@ -619,6 +643,7 @@ impl PiAdapter {
                 return Err("settings_not_applied");
             }
             self.model = model.clone();
+            self.model_images = Self::images_of_model(&reply);
             if let Some(translator) = self.translator.as_mut() {
                 translator.set_model(&model);
             }
@@ -666,7 +691,7 @@ impl PiAdapter {
         if let Err(reason) = self.apply_settings(input.settings.as_ref()).await {
             return TransmitOutcome::Rejected(reason.into());
         }
-        let body = match input::prompt_frame(input) {
+        let body = match input::prompt_frame(input, self.attach_images()) {
             Ok(body) => body,
             Err(reason) => return TransmitOutcome::Rejected(reason.into()),
         };
@@ -1064,7 +1089,7 @@ impl Adapter for PiAdapter {
     }
 
     fn validate_transmission(&self, input: &Transmission) -> Result<(), &'static str> {
-        input::prompt_frame(input).map(|_| ())
+        input::prompt_frame(input, self.attach_images()).map(|_| ())
     }
 
     async fn start(
@@ -1203,14 +1228,15 @@ impl Adapter for PiAdapter {
         if self.gate.has_open() {
             return SteerOutcome::NotApplicable("request_open".into());
         }
-        let body = match input::steer_frame(input) {
+        let body = match input::steer_frame(input, self.attach_images()) {
             Ok(body) => body,
             Err(reason) => return SteerOutcome::Rejected(reason.into()),
         };
+        let message = input::visible_text(&body);
         let id = input::steer_id(input.command_id, input.attempt);
         if let Some(translator) = self.translator.as_mut() {
             // До записи: пользовательское сообщение могло обогнать ответ.
-            translator.steer_queued(input.command_id, &input.text);
+            translator.steer_queued(input.command_id, &message);
         }
         match self.request_with_id(&id, "steer", body).await {
             Ok(reply) => {

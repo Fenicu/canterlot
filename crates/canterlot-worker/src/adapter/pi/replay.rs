@@ -86,6 +86,7 @@ struct Options {
     clear_steer: Option<String>,
     compact_refused: bool,
     prompt_refused: bool,
+    text_only_model: bool,
 }
 
 fn parse_options(args: &[String]) -> Options {
@@ -106,6 +107,7 @@ fn parse_options(args: &[String]) -> Options {
             "--clear-steer" => options.clear_steer = Some(value(index)),
             "--compact-refused" => options.compact_refused = true,
             "--prompt-refused" => options.prompt_refused = true,
+            "--text-only-model" => options.text_only_model = true,
             // Значения аргументов загрузчика пропускаем вместе с флагом.
             "--agent-dir" | "--fork" | "--append-system-prompt" => index += 1,
             _ => {}
@@ -157,7 +159,11 @@ impl Fake {
                 "api": "openai-completions",
                 "provider": self.model_provider,
                 "reasoning": true,
-                "input": ["text", "image"],
+                "input": if self.options.text_only_model {
+                    json!(["text"])
+                } else {
+                    json!(["text", "image"])
+                },
                 "contextWindow": 32000,
                 "maxTokens": 100,
             },
@@ -380,7 +386,11 @@ impl Fake {
                     "name": "Shared",
                     "api": "openai-completions",
                     "reasoning": true,
-                    "input": ["text", "image"],
+                    "input": if self.options.text_only_model {
+                        json!(["text"])
+                    } else {
+                        json!(["text", "image"])
+                    },
                     "contextWindow": 32000,
                 });
                 self.respond(&id, "set_model", model).await;
