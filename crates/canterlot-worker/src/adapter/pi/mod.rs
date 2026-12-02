@@ -5,6 +5,7 @@
 
 pub mod agentdir;
 pub mod assets;
+pub mod catalog;
 pub mod install;
 pub mod process;
 pub mod rpc;
@@ -12,4 +13,5 @@ pub mod sessions;
 pub mod version;
 
 pub use assets::{PiAssets, launch_command, write_assets};
+pub use catalog::{PiCatalog, PiModel, PiProbeError};
 pub use install::{PiInstall, PiInstallError, owner_agent_dir, resolve};

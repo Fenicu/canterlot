@@ -20,8 +20,9 @@ use crate::{
         cli_version,
         codex::{self, CodexCatalog},
         opencode::{self, OpenCodeCatalog},
+        pi::{self, PiCatalog},
     },
-    config::{ClaudeCodeConfig, CodexConfig, OpenCodeConfig, WorkerConfig},
+    config::{ClaudeCodeConfig, CodexConfig, OpenCodeConfig, PiConfig, WorkerConfig},
     machine::{
         cli_versions::{self, HarnessVersion, LatestVersions, NPM_REGISTRY},
         slash_catalog::{self, CatalogCache, CatalogEntry, Source},
@@ -44,6 +45,7 @@ pub(super) struct CatalogState {
     claude_version: Option<CliVersion>,
     codex: Option<CodexCatalog>,
     opencode: Option<OpenCodeCatalog>,
+    pi: Option<PiCatalog>,
     latest: BTreeMap<&'static str, String>,
     catalogs: BTreeMap<String, Vec<CatalogEntry>>,
 }
@@ -63,6 +65,10 @@ impl CatalogState {
                 self.latest.insert("opencode", latest);
                 self.opencode = Some(catalog);
             }
+            Slot::Pi { catalog, latest } => {
+                self.latest.insert("pi", latest);
+                self.pi = Some(catalog);
+            }
         }
     }
 
@@ -72,6 +78,7 @@ impl CatalogState {
             self.claude_version.as_ref(),
             self.codex.as_ref(),
             self.opencode.as_ref(),
+            self.pi.as_ref(),
         )
     }
 
@@ -117,6 +124,13 @@ impl CatalogState {
                 self.opencode.as_ref().map(|c| c.version.label()),
             );
         }
+        if let Some(cfg) = &config.pi {
+            add(
+                "pi",
+                &cfg.executable,
+                self.pi.as_ref().map(|c| c.version.label()),
+            );
+        }
         versions
     }
 }
@@ -135,6 +149,10 @@ pub(super) enum Slot {
         catalog: OpenCodeCatalog,
         latest: String,
     },
+    Pi {
+        catalog: PiCatalog,
+        latest: String,
+    },
 }
 
 impl Slot {
@@ -143,6 +161,7 @@ impl Slot {
             Self::Claude { version, .. } => version.label(),
             Self::Codex { catalog, .. } => catalog.version.label(),
             Self::OpenCode { catalog, .. } => catalog.version.label(),
+            Self::Pi { catalog, .. } => catalog.version.label(),
         }
     }
 }
@@ -154,6 +173,7 @@ pub(super) enum Probe {
     Claude(ClaudeCodeConfig),
     Codex(CodexConfig),
     OpenCode(OpenCodeConfig),
+    Pi(PiConfig),
 }
 
 impl Probe {
@@ -167,6 +187,9 @@ impl Probe {
         }
         if let Some(cfg) = &config.opencode {
             probes.push(Self::OpenCode(cfg.clone()));
+        }
+        if let Some(cfg) = &config.pi {
+            probes.push(Self::Pi(cfg.clone()));
         }
         probes
     }
@@ -230,6 +253,30 @@ impl Probe {
                     Err(reason) => Err(format!("{reason:?}")),
                 }
             }
+            Self::Pi(cfg) => {
+                let home = std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_default();
+                let env = |name: &str| std::env::var_os(name);
+                let install = pi::resolve(cfg, &home, &env).map_err(|error| error.to_string())?;
+                let work = data_dir.join(format!("pi-probe-{}", uuid::Uuid::now_v7().simple()));
+                let result = pi::catalog::probe(cfg, &install, &work).await;
+                let _ = std::fs::remove_dir_all(&work);
+                match result {
+                    Ok(catalog) => Ok(Slot::Pi {
+                        latest: npm
+                            .fetch(
+                                cli_versions::npm_package("pi"),
+                                NPM_REGISTRY,
+                                &npm_cache,
+                                now,
+                            )
+                            .await,
+                        catalog,
+                    }),
+                    Err(reason) => Err(reason.to_string()),
+                }
+            }
         }
     }
 
@@ -238,6 +285,7 @@ impl Probe {
             Self::Claude(_) => "claude_code_unavailable",
             Self::Codex(_) => "codex_unavailable",
             Self::OpenCode(_) => "opencode_unavailable",
+            Self::Pi(_) => "pi_unavailable",
         }
     }
 
@@ -246,6 +294,7 @@ impl Probe {
             Self::Claude(_) => "claude_code_discovered",
             Self::Codex(_) => "codex_discovered",
             Self::OpenCode(_) => "opencode_discovered",
+            Self::Pi(_) => "pi_discovered",
         }
     }
 
@@ -254,6 +303,7 @@ impl Probe {
             Self::Claude(_) => "Claude Code omitted from catalog",
             Self::Codex(_) => "Codex omitted from catalog",
             Self::OpenCode(_) => "OpenCode omitted from catalog",
+            Self::Pi(_) => "Pi omitted from catalog",
         }
     }
 
@@ -262,6 +312,7 @@ impl Probe {
             Self::Claude(_) => "Claude Code",
             Self::Codex(_) => "Codex",
             Self::OpenCode(_) => "OpenCode",
+            Self::Pi(_) => "Pi",
         }
     }
 
@@ -274,6 +325,10 @@ impl Probe {
                 executable: cfg.executable.clone(),
             },
             Self::OpenCode(cfg) => Source::OpenCode {
+                cfg: cfg.clone(),
+                data_dir: data_dir.to_owned(),
+            },
+            Self::Pi(cfg) => Source::Pi {
                 cfg: cfg.clone(),
                 data_dir: data_dir.to_owned(),
             },
@@ -443,6 +498,9 @@ pub(super) fn log_no_models(probe: &Probe, slot: &Slot) {
     let (kind, message) = match (probe, slot) {
         (Probe::OpenCode(_), Slot::OpenCode { catalog, .. }) if catalog.models.is_empty() => {
             ("opencode_no_models", "OpenCode has no available models")
+        }
+        (Probe::Pi(_), Slot::Pi { catalog, .. }) if catalog.models.is_empty() => {
+            ("pi_no_models", "Pi has no available models")
         }
         _ => return,
     };

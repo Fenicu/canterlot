@@ -887,10 +887,10 @@ const CLAUDE_MODELS: &[(&str, &str, u64)] = &[
 
 /// Харнессы боевой сборки в порядке каталога: те же строки хаб хранит в
 /// `machine_harnesses.harness`. Синтетические сюда не входят.
-pub const HARNESSES: &[&str] = &["claude_code", "codex", "opencode"];
+pub const HARNESSES: &[&str] = &["claude_code", "codex", "opencode", "pi"];
 
 pub fn catalog() -> Vec<HarnessCatalog> {
-    catalog_with(None, None, None, None)
+    catalog_with(None, None, None, None, None)
 }
 
 pub fn catalog_with(
@@ -898,6 +898,7 @@ pub fn catalog_with(
     cli: Option<&claude_code::version::CliVersion>,
     codex: Option<&codex::CodexCatalog>,
     opencode: Option<&opencode::OpenCodeCatalog>,
+    pi: Option<&pi::catalog::PiCatalog>,
 ) -> Vec<HarnessCatalog> {
     let mut entries = Vec::new();
     if cfg.is_some() && cli.is_some() {
@@ -940,6 +941,29 @@ pub fn catalog_with(
     }
     if let Some(catalog) = opencode {
         entries.push(catalog.harness());
+    }
+    if let Some(catalog) = pi {
+        entries.push(HarnessCatalog {
+            harness: "pi",
+            provider: "pi",
+            title: "Pi",
+            images: catalog.models.iter().any(|model| model.images),
+            settings_midsession: true,
+            settings_midsession_effort: true,
+            goals: false,
+            permission_modes: vec!["owner", "bypass"],
+            models: catalog
+                .models
+                .iter()
+                .map(|model| ModelCatalog {
+                    id: model.id.clone(),
+                    title: model.title.clone(),
+                    efforts: model.efforts.clone(),
+                    images: Some(model.images),
+                    context_window: model.context_window,
+                })
+                .collect(),
+        });
     }
     #[cfg(feature = "synthetic-adapter")]
     entries.extend(
@@ -1212,11 +1236,24 @@ mod harness_list_tests {
             version: version(),
             models: vec![],
         };
+        let pi = pi::catalog::PiCatalog {
+            version: version(),
+            install: pi::PiInstall {
+                package_dir: PathBuf::from("/srv/pi-test/pi-coding-agent"),
+                node: PathBuf::from("/usr/bin/node"),
+                version: (1, 7, 0),
+                version_label: "1.7.0".into(),
+                method: crate::machine::cli_versions::InstallMethod::Native,
+            },
+            models: vec![],
+            commands: vec![],
+        };
         let listed: Vec<&str> = catalog_with(
             Some(&claude),
             Some(&claude_cli),
             Some(&codex),
             Some(&opencode),
+            Some(&pi),
         )
         .iter()
         .map(|entry| entry.harness)
@@ -1227,8 +1264,6 @@ mod harness_list_tests {
             .iter()
             .map(|&(harness, _)| harness)
             .filter(real)
-            // Pi приходит в протокол раньше каталога; HARNESSES догонит его в следующей задаче.
-            .filter(|harness| *harness != "pi")
             .collect();
         assert_eq!(proto, HARNESSES);
         assert!(HARNESSES.iter().all(|harness| known_harness(harness)));

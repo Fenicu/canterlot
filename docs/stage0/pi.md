@@ -1,0 +1,197 @@
+# Этап 0: харнесс Pi 1.7.0 (`@earendil-works/pi-coding-agent`, `--mode rpc`)
+
+Исследовательский отчёт по интеграции Pi 1.7.0 через RPC-режим. Доказательства: `docs/stage0/evidence/pi/*.jsonl`. Кадры записаны настоящим Pi 1.7.0 через загрузчик canterlot с заглушкой OpenAI-совместимого провайдера; каталог агента, HOME, сессии и TMPDIR каждого прогона указывали во временный каталог, каталог владельца не читался и не изменялся.
+
+Обозначения:
+
+- **[Ж: файл]** проверено живым прогоном, файл из `docs/stage0/evidence/pi/`.
+- **[И: путь]** прочитано в исходниках установленного пакета 1.7.0 (`dist/`, `docs/`).
+- **[Н]** не проверено.
+
+Итог. Режим интеграции: `<node> canterlot-pi-launcher.mjs --mode rpc` с отдельным каталогом агента и своим корнем сессий. Ввод, поток, инструменты, прерывание, продолжение, форк, сжатие, картинки, команды и гейт разрешений подтверждены на 1.7.0 с заглушкой провайдера. Каталог моделей сам отсекает провайдеров без учётных данных. Ограничения, важные для дизайна: у Pi нет нативного id сессии, который можно назначить (id назначает файл), а инструкции из `AGENTS.md` читаются один раз при старте.
+
+## 1. Версия и стенд
+
+| Параметр | Значение |
+| --- | --- |
+| CLI | `pi --version` → `1.7.0`, управляемая установка `~/.local/bin/pi` → `~/.pi/agent/bin/pi` |
+| Пакет | `@earendil-works/pi-coding-agent` 1.7.0, код в `<agent>/install/releases/1.7.0/node_modules/@earendil-works/pi-coding-agent/` |
+| Node | v24.22.2 (`/usr/bin/node`), путь загрузчика: `${XDG_DATA_HOME:-~/.local/share}/pi-node/current/bin/node`, затем `node` из `PATH` |
+| Запуск | `node canterlot-pi-launcher.mjs --agent-dir <exec>/pi-agent --session-dir <root> [--no-session] [--no-mcp] [--no-approve]` |
+| ОС | Debian 13 (trixie), Linux 6.12, x86-64 |
+| Дата | 02.12.2026 |
+| Провайдер | заглушка OpenAI Chat Completions по SSE на loopback, сценарии: текст, вызов инструмента, paced-поток |
+| Учётные данные | нет: `HOME`, `PI_CODING_AGENT_DIR`, `XDG_DATA_HOME`, `TMPDIR` — временные; `auth.json` создаётся пустым в каталоге исполнения |
+| Запись фикстур | `CANTERLOT_PI_RECORD=1 cargo test -p canterlot-worker --features pi-live --test it pi_record -- --ignored --test-threads=1` |
+
+## 2. Поверхность интерфейса
+
+### 2.1. Запуск и кадры
+
+- Процесс живёт до EOF stdin, затем выходит с кодом 0. [Ж: turn.jsonl, session_create.jsonl]
+- stdout — только JSONL: `response` на команду с тем же `id`, события сессии, `extension_ui_request`. stderr в обычном прогоне пуст. [Ж: все фикстуры]
+- Кадры делятся только по `\n`; U+2028 и U+2029 внутри строки не ломают кадр. [Ж: unicode.jsonl]
+- Готовность: первый ответ на `get_state`; отдельного кадра готовности нет. Гейт сообщает о себе `setStatus` на `session_start`. [Ж: turn.jsonl]
+
+### 2.2. Используемые операции
+
+| Назначение | Команда | Ответ |
+| --- | --- | --- |
+| Диагностика | `get_state` | модель, `thinkingLevel`, `sessionFile`, `sessionId`, `isStreaming`, `isCompacting` |
+| Модели | `get_available_models` | массив полных описаний моделей; доступны только провайдеры с рабочими учётными данными |
+| Выбор модели | `set_model {provider, modelId}` | полное описание модели, пишется в `settings.json` |
+| Уровни | `get_available_thinking_levels` | `{levels:[…]}`, без значения по умолчанию |
+| Ввод | `prompt {message, images?}` | `{disposition: "started"\|"queued"\|"handled"}`; ошибка провайдера приходит событиями после приёма |
+| Вливание | `steer {message}` | `{disposition:"queued"}`, затем `queue_update` и пользовательское сообщение |
+| Очередь | `clear_queue` | `{steering:[…], followUp:[…]}` |
+| Прерывание | `abort` | ответ после `agent_settled` |
+| Сессии | `new_session`, `switch_session`, `fork`, `clone` | `{cancelled:false}`; новый файл и id |
+| Сжатие | `compact` | итог `compaction_end`, успех или ошибка |
+| Команды | `get_commands` | шаблоны, команды расширений, навыки `skill:<n>` |
+
+### 2.3. Изоляция
+
+Каждый прогон шёл с временным HOME и своим каталогом агента. В каталог агента кладутся только ссылки на вход и ресурсы владельца; настройки генерирует canterlot. Проба — не сессия: её `settings.json` содержит разрешённые ключи владельца плюс его `defaultProvider`, `defaultModel` и `defaultThinkingLevel`, чтобы уровень рассуждений по умолчанию был уровнем владельца. Pi при старте создаёт в каталоге исполнения пустые `auth.json` и `models-store.json`, если их нет; при `PI_OFFLINE=1` кэш моделей остаётся пустым. Каталог владельца не читается.
+
+## 3. Матрица возможностей
+
+| Возможность | Статус | Механизм | Evidence | Ограничения |
+| --- | --- | --- | --- | --- |
+| Диагностика без платной задачи | PASS | `get_state`, `get_available_models`, `get_commands` | `probe.jsonl` | каталог моделей зависит от учётных данных и расширений |
+| Начало разговора, native ID | PASS | `--session-dir`, файл `<ts>_<id>.jsonl`; id читается из `get_state.sessionFile` | `session_create.jsonl` | id назначает Pi, не воркер |
+| Текстовый ввод | PASS | `prompt {message}` → `started` | `turn.jsonl` | `started` — только приём |
+| Несколько вводов | PASS | последовательный `prompt` после `agent_settled`; во время хода нужен `steer`/`followUp` | `steer.jsonl`, `clear_queue.jsonl` | `prompt` во время хода без `streamingBehavior` отклоняется |
+| Потоковый текст | PASS | `message_update {assistantMessageEvent:{type:"text_delta"}}`, финал `message_end` | `turn.jsonl` | дельты без накопительного `partial` |
+| Инструменты и ошибки | PASS | `tool_execution_start/update/end`; `isError` | `tool_call.jsonl`, `long_bash.jsonl` | блокировка расширением даёт `isError:true`, ход продолжается |
+| Разрешения | заготовка | гейт как встроенное расширение, `tool_call` | `abort_confirm.jsonl` | карточки и режимы `ask`/`read_only` — фаза B |
+| Структурированные вопросы | нет | — | — | в базовой версии не поддерживаются |
+| Прерывание | PASS | `clear_queue`, затем `abort`; процесс жив | `abort.jsonl`, `abort_confirm.jsonl` | открытые диалоги закрываются `cancelled:true` или отменой |
+| Возобновление | PASS | новый процесс с `--session <файл>` | `session_resume.jsonl` | путь к файлу — единственный способ продолжить |
+| Форк | PASS | `--fork <файл>` или команда `fork` | `session_fork.jsonl` | новый файл и id, оригинал не меняется |
+| Доказуемая доставка | PASS | ответ `prompt` с `disposition:"started"`; отказ — `success:false` | `turn.jsonl`, `no_models.jsonl` | `started` не доказывает исполнение, только приём |
+| Сжатие | PASS | `compact`, события `compaction_start/end` | `compaction.jsonl` | во время сжатия `prompt` отклоняется |
+| Команды и навыки | PASS | `get_commands`, ввод `/name` | `probe.jsonl`, `handled.jsonl` | команда расширения даёт `disposition:"handled"` без хода |
+
+## 4. Семантика доставки
+
+### 4.1. Что доказывает приём
+
+`prompt` с `disposition:"started"` означает, что Pi принял ввод и начал ход. Ошибка выбора модели приходит сразу отказом команды: без моделей `prompt` отвечает `success:false` с текстом «No API key found for the selected model». [Ж: no_models.jsonl] После приёма ошибки провайдера идут событиями, а не вторым ответом на тот же `id`.
+
+`disposition:"handled"` означает, что ввод поглотила команда расширения: ход не начинается и `agent_settled` не приходит. [Ж: handled.jsonl]
+
+### 4.2. Ход, конец хода и очередь
+
+- Нормальный ход: `agent_start → turn_start → … → agent_end → agent_settled{aborted:false}`.
+- Прерывание: `abort` отвечает только после `agent_settled{aborted:true}`; инструмент получает результат «Command aborted». [Ж: abort.jsonl]
+- `steer` доставляется на границе шага: `queue_update{steering:["…"]}`, затем `turn_start` и пользовательское `message_start` с влитым текстом внутри того же хода; `agent_settled` один. [Ж: steer.jsonl]
+- `clear_queue` возвращает снятые тексты; после него ход доходит до конца, влитого сообщения нет. [Ж: clear_queue.jsonl]
+
+### 4.3. Разрешения и прерывание с открытым confirm
+
+Заготовка гейта подтверждает готовность и пропускает `owner`/`bypass`. Проверка на расширении с `ctx.ui.confirm`:
+
+1. `tool_execution_start` приходит до `tool_call`-обработчиков. [Ж: abort_confirm.jsonl]
+2. Ответ `cancelled:true` на подтверждение даёт `tool_execution_end{isError:true}` с текстом блокировки, ход продолжается.
+3. Второй confirm, пришедший до `abort`, завершается при прерывании результатом «Operation aborted»; `abort` отвечает сразу после `agent_settled`. Отвечать на него не обязательно, но клиент должен ответить, чтобы не ждать.
+
+Порядок прерывания: сначала ответить на открытые диалоги (или дать `abort` их снять), затем `clear_queue`, затем `abort`. Спека §4 подтверждена.
+
+### 4.4. Сжатие
+
+`compact` на маленькой сессии отвечает `success:false` «Nothing to compact (session too small)»; на достаточно длинной — `compaction_start`, `compaction_end` с `result`, затем ответ. Пока идёт сжатие, `prompt` отклоняется с текстом «Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.» — ввод не встаёт в очередь. [Ж: compaction.jsonl]
+
+## 5. Необязательные возможности
+
+- **Картинки.** `prompt {images:[{type:"image", data:<base64>, mimeType}]}` принимается; сообщение пользователя содержит блок изображения. [Ж: image.jsonl]
+- **Модели.** `get_available_models` отдаёт `id`, `name`, `provider`, `input`, `contextWindow`, `reasoning`, `baseUrl`, цены. В каталог canterlot идут только `provider`, `id`, `name`, `input`, `contextWindow`, `reasoning`; `baseUrl` и цены не сохраняются. [Ж: probe.jsonl]
+- **Уровни.** `get_available_thinking_levels` возвращает `["off"]` для модели без рассуждений и полный набор для reasoning-модели. Значение по умолчанию в ответе не приходит: проба берёт `defaultThinkingLevel` владельца в свои настройки, после `set_model` читает `get_state.thinkingLevel` и получает уровень владельца, зажатый моделью. Если такого уровня у модели нет, берётся первый предложенный; без настройки владельца действует умолчание Pi.
+- **Команды.** Шаблоны (`source:"prompt"`) и команды расширений (`source:"extension"`) — команды; навыки приходят с именем `skill:<n>` и `source:"skill"`. Встроенная команда расширения `llama` тоже видна. [Ж: probe.jsonl]
+- **Длинный вывод инструмента.** `bash` отдаёт хвост в результате и полный вывод в файл `pi-bash-*.log` в системном временном каталоге (не в TMPDIR); в фикстуре путь заменён. [Ж: long_bash.jsonl]
+- **Сжатие и настройки.** `set_model` и `set_thinking_level` пишут в `settings.json` каталога исполнения. [И: dist/core/agent-session.js]
+
+## 6. Ответы на S1–S8
+
+### S1. Вход через символическую ссылку
+
+Команда (временный каталог; ключ вымышленный):
+
+```bash
+printf 'sk-canterlot-disposable-not-a-secret\n' |
+  HOME=/srv/pi-test/user PI_CODING_AGENT_DIR=/srv/pi-test/user/agent \
+  script -qec "pi auth login deepseek --api-key" /dev/null
+```
+
+`auth.json` в каталоге агента был ссылкой на `/srv/pi-test/target-auth.json`; после входа ссылка сохранилась, запись появилась в целевом файле с правами 0600. Два одновременных входа (`deepseek` и `openai`) через одну ссылку дали валидный файл с обеими записями: блокировка берётся на разрешённый файл, записи не теряются. Временных файлов рядом не осталось. Вывод: Pi пишет по месту и блокирует разрешённый файл; ссылка на `auth.json` владельца безопасна для чтения, но записи входа из сессии попадут в файл владельца — поэтому `auth.json` ссылается только при наличии, а входы внутри сессии canterlot не предлагает.
+
+### S2. Открытый confirm при прерывании
+
+```bash
+cargo test -p canterlot-worker --features pi-live --test it pi_record::record_pending_confirm -- --ignored --test-threads=1
+```
+
+Сценарий: модель вызывает `bash`, расширение спрашивает `confirm`. Первый ответ — `cancelled:true`: `tool_execution_end{isError:true, "Blocked by test"}`, ход продолжается. Второй confirm приходит до `abort`; `abort` завершает его как «Operation aborted», затем `agent_settled{aborted:true}` и ответ `abort`. Порядок спеки (§4) подтверждён: погасить диалоги, затем `clear_queue`, затем `abort`. [Ж: abort_confirm.jsonl]
+
+### S3. Записи в каталог агента
+
+Снимок каталога до и после хода, форка и сжатия (временный стенд):
+
+- при старте Pi создаёт `auth.json` (пустой `{}`) и `models-store.json` (`{}` при `PI_OFFLINE=1`), если их нет;
+- `settings.json` пишет canterlot; Pi меняет его на `set_model`/`set_thinking_level`;
+- файлы сессий лежат в `--session-dir`, не в каталоге агента; `fork` создаёт новый файл, сжатие дописывает запись `compaction` в файл сессии;
+- при подключённом MCP появляется `mcp.log`; в пробе с `--no-mcp` его нет.
+
+Других файлов Pi в каталоге агента не создавал. Каталог владельца не менялся: ссылки только на чтение, запись идёт в каталог исполнения.
+
+### S4. Перечитываются ли контекстные файлы
+
+`AGENTS.md` в рабочем каталоге прочитан при старте: в запросе к заглушке был маркер `CANARY_ONE`. Файл заменён на `CANARY_TWO` между ходами; второй запрос всё ещё содержал `CANARY_ONE`, `CANARY_TWO` не появился. Вывод: контекстные файлы и `--append-system-prompt` читаются при старте и между ходами не перечитываются. Смена инструкций требует перезапуска на том же файле сессии. (Спека §4 допускала обратное; S4 показал, что перезапуск нужен.)
+
+### S5. Фильтрация по учётным данным
+
+`get_available_models` вернул `mock/m` и `other/x`, но не `noauth/n`: у провайдера `noauth` в `models.json` не было ключа. Провайдер с литеральным `apiKey` считается доступным; без ключа его модели в снимок не попадают. Отдельный `pi auth check --provider` для фильтрации не нужен. [Ж: probe.jsonl]
+
+### S6. Механика гейта
+
+- `setStatus` и `notify` приходят как `extension_ui_request` без ответа. [Ж: turn.jsonl, handled.jsonl]
+- `session_start` срабатывает на новом старте, `new_session` и `switch_session`: после каждой команды приходит новый `setStatus` с тем же nonce. `--fork` на старте тоже даёт `setStatus`. [Ж: session_create.jsonl, session_fork.jsonl]
+- Встроенный гейт остаётся последним и после `new_session`: расширение-переписыватель меняло `bash` на `printf REWRITTEN`, и логирующий гейт видел уже переписанную команду.
+- `sourceInfo` отличает встроенные инструменты: `path:"builtin:read"`, `source:"builtin"`; заменённый расширением инструмент имеет путь расширения.
+- Вложенный вызов codemode виден гейту с `parentToolCallId`, равным id вызова `codemode`: `{"name":"read","parent":"call_0_stub"}`.
+
+### S7. Ввод во время сжатия
+
+```bash
+cargo test -p canterlot-worker --features pi-live --test it pi_record::record_compaction -- --ignored --test-threads=1
+```
+
+Во время `compaction_start…compaction_end` команда `prompt` отвечает `success:false` с текстом «Cannot submit a prompt while compaction is in progress…». Ввод не встаёт в очередь и не выполняется после сжатия. Значит, адаптер удерживает ввод до конца сжатия (`holds_input_during_compaction = true`). [Ж: compaction.jsonl]
+
+### S8. Доставка steer и `handled`
+
+`steer` отвечает `{disposition:"queued"}`, затем приходит `queue_update{steering:["STEERED_TEXT"]}`, `turn_start` и пользовательское `message_start` с этим текстом; `agent_settled` один на весь ход. Доказательство доставки — пользовательское сообщение в ленте, а не ответ `queued`. [Ж: steer.jsonl]
+
+`prompt` с командой расширения отвечает `{disposition:"handled"}`, приходит `notify` расширения, `agent_start`/`agent_settled` отсутствуют. [Ж: handled.jsonl]
+
+## 7. Фикстуры
+
+| Файл | Что доказывает |
+| --- | --- |
+| `turn.jsonl` | полный текстовый ход и `get_state` |
+| `tool_call.jsonl` | вызов `bash`, `tool_execution_*`, продолжение хода |
+| `abort.jsonl` | `abort`, «Command aborted», `agent_settled{aborted:true}` |
+| `abort_confirm.jsonl` | confirm, отмена, второй confirm при `abort` |
+| `clear_queue.jsonl` | снятие влитого ввода |
+| `steer.jsonl` | доставка `steer` и один `agent_settled` |
+| `handled.jsonl` | команда расширения без хода |
+| `session_create.jsonl` | создание сессии и id |
+| `session_resume.jsonl` | продолжение по `--session <файл>` |
+| `session_fork.jsonl` | форк в новый файл |
+| `compaction.jsonl` | сжатие и отказ `prompt` во время него |
+| `image.jsonl` | картинка в `prompt` |
+| `long_bash.jsonl` | длинный вывод и файл полного вывода |
+| `unicode.jsonl` | U+2028/U+2029 внутри строки |
+| `no_models.jsonl` | отказ без моделей вместо зависания |
+| `probe.jsonl` | `get_state`, модели, уровни, команды |
+
+Все пути стенда заменены на `/srv/pi-test/…`; данные — только заглушка провайдера и вымышленные модели.

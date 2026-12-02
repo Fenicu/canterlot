@@ -230,6 +230,13 @@ pub fn install_method(resolved: &Path) -> InstallMethod {
 /// Команда обновления для способа установки. Codex распространяется через npm
 /// и его собственный установщик тоже ставит пакет npm, поэтому команда одна.
 pub fn update_command(harness: &str, method: InstallMethod) -> String {
+    // У Pi своя команда управляемой установки и полная форма npm install.
+    if harness == "pi" {
+        return match method {
+            InstallMethod::Native => "pi update".into(),
+            InstallMethod::NpmGlobal => "npm install -g @earendil-works/pi-coding-agent".into(),
+        };
+    }
     let package = npm_package(harness);
     if !package.is_empty() && method == InstallMethod::NpmGlobal {
         return format!("npm i -g {package}@latest");
@@ -248,6 +255,7 @@ pub fn npm_package(harness: &str) -> &'static str {
         "claude_code" => "@anthropic-ai/claude-code",
         "codex" => "@openai/codex",
         "opencode" => "opencode-ai",
+        "pi" => "@earendil-works/pi-coding-agent",
         _ => "",
     }
 }
@@ -258,6 +266,7 @@ pub fn minimum(harness: &str) -> String {
         "claude_code" => crate::adapter::claude_code::version::MIN_SUPPORTED_VERSION,
         "codex" => crate::adapter::codex::version::MIN_SUPPORTED_VERSION,
         "opencode" => crate::adapter::opencode::version::MIN_SUPPORTED_VERSION,
+        "pi" => crate::adapter::pi::version::MIN_SUPPORTED_VERSION,
         _ => return String::new(),
     };
     format!("{}.{}.{}", triple.0, triple.1, triple.2)
@@ -344,9 +353,16 @@ mod tests {
         assert_eq!(npm_package("claude_code"), "@anthropic-ai/claude-code");
         assert_eq!(npm_package("codex"), "@openai/codex");
         assert_eq!(npm_package("opencode"), "opencode-ai");
+        assert_eq!(update_command("pi", InstallMethod::Native), "pi update");
+        assert_eq!(
+            update_command("pi", InstallMethod::NpmGlobal),
+            "npm install -g @earendil-works/pi-coding-agent"
+        );
+        assert_eq!(npm_package("pi"), "@earendil-works/pi-coding-agent");
         assert_eq!(minimum("claude_code"), "2.1.311");
         assert_eq!(minimum("codex"), "0.164.0");
         assert_eq!(minimum("opencode"), "2.1.4");
+        assert_eq!(minimum("pi"), "1.7.0");
         assert_eq!(minimum("synthetic"), "");
     }
 
