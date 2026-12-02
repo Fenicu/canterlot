@@ -27,7 +27,7 @@ pub fn write_assets(exec_dir: &Path) -> io::Result<PiAssets> {
     let control = exec_dir.join("pi-control.json");
     write_private(&launcher, LAUNCHER.as_bytes())?;
     write_private(&gate, GATE.as_bytes())?;
-    let nonce = uuid::Uuid::now_v7().simple().to_string();
+    let nonce = uuid::Uuid::new_v4().simple().to_string();
     let control_json = serde_json::json!({
         "version": 1,
         "nonce": nonce,

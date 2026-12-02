@@ -9,6 +9,7 @@ pub mod assets;
 pub mod catalog;
 pub mod events;
 pub mod failure;
+pub mod gate;
 pub mod input;
 pub mod install;
 pub mod process;

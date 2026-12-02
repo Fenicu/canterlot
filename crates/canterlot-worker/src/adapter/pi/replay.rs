@@ -114,6 +114,7 @@ struct Fake {
     scenario: Scenario,
     session: PathBuf,
     session_id: String,
+    nonce: String,
     model_provider: String,
     model_id: String,
     thinking: String,
@@ -187,7 +188,50 @@ impl Fake {
         {
             *path = json!(self.session.to_string_lossy());
         }
+        self.rewrite_gate_nonce(&mut frame);
         frame
+    }
+
+    /// Фикстура записана с nonce стенда, а адаптер пишет свой: подменяем его в
+    /// уведомлениях гейта и заголовке подтверждения, иначе кадры станут чужими.
+    fn rewrite_gate_nonce(&self, frame: &mut Value) {
+        if frame.get("type").and_then(Value::as_str) != Some("extension_ui_request") {
+            return;
+        }
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        let rewrite_message = |message: &mut Value| {
+            let Some(text) = message.as_str() else {
+                return;
+            };
+            let Ok(mut value) = serde_json::from_str::<Value>(text) else {
+                return;
+            };
+            if value.get("marker").is_none() {
+                return;
+            }
+            value["nonce"] = json!(self.nonce);
+            *message = json!(value.to_string());
+        };
+        match method {
+            "notify" => {
+                if let Some(message) = frame.get_mut("message") {
+                    rewrite_message(message);
+                }
+            }
+            "confirm" => {
+                let titled = frame
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .is_some_and(|title| title.starts_with("canterlot.permission:"));
+                if titled {
+                    frame["title"] = json!(format!("canterlot.permission:{}", self.nonce));
+                }
+                if let Some(message) = frame.get_mut("message") {
+                    rewrite_message(message);
+                }
+            }
+            _ => {}
+        }
     }
 
     async fn emit_step(&mut self, step: Step, id: &str) {
@@ -252,6 +296,13 @@ impl Fake {
                     self.emit_step(step, &id).await;
                 } else {
                     self.respond(&id, &kind, Value::Null).await;
+                }
+            }
+            // Ответ на диалог гейта не имеет своего `id` команды: проигрываем
+            // записанные следом кадры.
+            "extension_ui_response" => {
+                if let Some(step) = self.scenario.take("extension_ui_response") {
+                    self.emit_step(step, "").await;
                 }
             }
             "clear_queue" => {
@@ -378,6 +429,7 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         scenario,
         session,
         session_id,
+        nonce: nonce.clone(),
         model_provider: "mock".into(),
         model_id: "m".into(),
         thinking: "low".into(),
