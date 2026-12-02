@@ -19,7 +19,7 @@
   import type { ChatStore } from '#lib/stores/chat.svelte.js';
   import type { ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
   import type { InputView } from '#lib/stores/inputs.js';
-  import { STEER_RETURNED_LABEL, retryAsNew, returnToDraft, sendNow, sendNowCaption } from '#lib/timeline/QueueActions.js';
+  import { STEER_RETURNED_LABEL, retryAsNew, returnToDraft, sendNow, sendNowCaption, steerSupported } from '#lib/timeline/QueueActions.js';
   import { editInput, editInputCaption } from '#lib/timeline/QueueActions.js';
   import { deliveryIndex, deliveryLabel } from '#lib/timeline/present.js';
   import { turnIsLive } from '#lib/composer/sendRules.js';
@@ -104,7 +104,6 @@
   const stampSeparator = ' · ';
   const stampAt = $derived(input.state === 'accepted' && input.createdAt !== null ? input.createdAt : null);
   const harnessId = $derived((chat.detail?.harness as { id?: string } | undefined)?.id ?? '');
-  const steerSupported = $derived(harnessId === 'claude_code' || harnessId === 'codex' || harnessId === 'opencode');
   const turnLive = $derived(turnIsLive(chat.activity, chat.queue.run_slot));
   // Кнопка видна, пока сообщение ждёт в очереди, а ход идёт: по умолчанию оно
   // ушло бы следующим ходом, «Отправить сейчас» вливает его в текущий.

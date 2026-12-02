@@ -1309,7 +1309,10 @@ pub(crate) async fn request_send_now_in_tx(
                 .bind(conversation_id)
                 .fetch_one(&mut *conn)
                 .await?;
-        if !matches!(harness.as_str(), "claude_code" | "codex" | "opencode") {
+        if !matches!(
+            harness.as_str(),
+            "claude_code" | "codex" | "opencode" | "pi"
+        ) {
             return Err(ControlError::InvalidRequest {
                 reason: "unsupported_harness",
             });
