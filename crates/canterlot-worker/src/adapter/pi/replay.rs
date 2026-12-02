@@ -87,6 +87,10 @@ struct Options {
     compact_refused: bool,
     prompt_refused: bool,
     text_only_model: bool,
+    /// Каталог ручного пропуска ответа `get_session_stats`: двойник пишет
+    /// `stats-requested` и ждёт `stats-release`, чтобы тест успел бросить
+    /// `next_event` на ожидании ответа.
+    stats_gate: Option<PathBuf>,
 }
 
 fn parse_options(args: &[String]) -> Options {
@@ -108,6 +112,7 @@ fn parse_options(args: &[String]) -> Options {
             "--compact-refused" => options.compact_refused = true,
             "--prompt-refused" => options.prompt_refused = true,
             "--text-only-model" => options.text_only_model = true,
+            "--stats-gate" => options.stats_gate = Some(value(index).into()),
             // Значения аргументов загрузчика пропускаем вместе с флагом.
             "--agent-dir" | "--fork" | "--append-system-prompt" => index += 1,
             _ => {}
@@ -402,6 +407,13 @@ impl Fake {
                 self.respond(&id, "set_thinking_level", Value::Null).await;
             }
             "get_session_stats" => {
+                if let Some(dir) = self.options.stats_gate.clone() {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(dir.join("stats-requested"), b"");
+                    while !dir.join("stats-release").exists() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
                 let stats = self.stats();
                 self.respond(&id, "get_session_stats", stats).await;
             }

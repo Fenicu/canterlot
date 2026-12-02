@@ -226,6 +226,16 @@ impl Bench {
     }
 }
 
+/// Опросить `next_event` один раз и бросить будущее, если оно ещё не готово:
+/// так `ready_adapter_event` проверяет готовые события в сопровождении.
+async fn poll_once(adapter: &mut PiAdapter) -> Option<AdapterEvent> {
+    tokio::select! {
+        biased;
+        event = adapter.next_event() => Some(event),
+        () = std::future::ready(()) => None,
+    }
+}
+
 fn allow() -> DecisionPayload {
     DecisionPayload::Permission {
         behavior: PermissionBehavior::Allow,
@@ -863,6 +873,68 @@ async fn image_in_a_tool_result_becomes_media() {
             ..
         }) if data == "aW1hZ2U="
     ));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn run_finish_survives_a_dropped_next_event_while_stats_are_awaited() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::new(&evidence_path("turn"), &["--stats-gate", gate.as_str()]);
+    bench.start_ok().await;
+    let input = bench.input("Say hi");
+    let command_id = input.command_id;
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    // Сопровождение опрашивает события по одному и бросает будущее, если оно
+    // не готово. Ждём, пока двойник получит get_session_stats: значит, кадр
+    // agent_settled уже переведён, а RunFinished ждёт ответа.
+    let requested = hold.path().join("stats-requested");
+    let mut seen = Vec::new();
+    let mut attempts = 0;
+    loop {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            seen.push(event);
+        } else if requested.exists() {
+            break;
+        } else {
+            attempts += 1;
+            assert!(
+                attempts < 100_000,
+                "the fake never received get_session_stats"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+    // Ответ приходит уже после отмены будущего.
+    fs::write(hold.path().join("stats-release"), b"").unwrap();
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let finished: Vec<_> = seen
+        .iter()
+        .chain(events.iter())
+        .filter_map(|event| match event {
+            AdapterEvent::RunFinished {
+                input_command_id,
+                context_tokens,
+                context_window_tokens,
+                ..
+            } => Some((*input_command_id, *context_tokens, *context_window_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished, vec![(command_id, 42, 32000)]);
+    // Повторного конца хода нет.
+    for _ in 0..4 {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            assert!(
+                !matches!(event, AdapterEvent::RunFinished { .. }),
+                "RunFinished must arrive exactly once"
+            );
+        }
+    }
     bench.close().await;
 }
 
