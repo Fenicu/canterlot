@@ -1,0 +1,136 @@
+//! Встроенные файлы загрузчика и гейта Pi, которые пишутся в каталог исполнения.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use tokio::process::Command;
+
+use crate::adapter::pi::install::PiInstall;
+
+const LAUNCHER: &str = include_str!("assets/launcher.mjs");
+const GATE: &str = include_str!("assets/gate.mjs");
+
+pub struct PiAssets {
+    pub launcher: PathBuf,
+    pub gate: PathBuf,
+    pub control: PathBuf,
+}
+
+pub fn write_assets(exec_dir: &Path) -> io::Result<PiAssets> {
+    fs::create_dir_all(exec_dir)?;
+    let launcher = exec_dir.join("canterlot-pi-launcher.mjs");
+    let gate = exec_dir.join("canterlot-pi-gate.mjs");
+    let control = exec_dir.join("pi-control.json");
+    write_private(&launcher, LAUNCHER.as_bytes())?;
+    write_private(&gate, GATE.as_bytes())?;
+    let nonce = uuid::Uuid::now_v7().simple().to_string();
+    let control_json = serde_json::json!({
+        "version": 1,
+        "nonce": nonce,
+        "mode": "owner",
+    });
+    write_private(&control, control_json.to_string().as_bytes())?;
+    Ok(PiAssets {
+        launcher,
+        gate,
+        control,
+    })
+}
+
+pub fn launch_command(install: &PiInstall, assets: &PiAssets, args: &[OsString]) -> Command {
+    let mut command = Command::new(&install.node);
+    command
+        .arg(&assets.launcher)
+        .args(args)
+        .env("CANTERLOT_PI_PACKAGE_DIR", &install.package_dir)
+        .env("CANTERLOT_PI_CONTROL", &assets.control)
+        .env("PI_OFFLINE", "1");
+    command
+}
+
+fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    fs::write(path, contents)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::cli_versions::InstallMethod;
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    fn install() -> PiInstall {
+        PiInstall {
+            package_dir: PathBuf::from("/opt/pi"),
+            node: PathBuf::from("/usr/bin/node"),
+            version: (1, 7, 0),
+            version_label: "1.7.0".into(),
+            method: InstallMethod::Native,
+        }
+    }
+
+    #[test]
+    fn assets_are_written_0600_with_owner_control() {
+        let dir = TempDir::new().unwrap();
+        let assets = write_assets(dir.path()).unwrap();
+
+        for path in [&assets.launcher, &assets.gate, &assets.control] {
+            let mode = fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        }
+        let control: Value = serde_json::from_slice(&fs::read(&assets.control).unwrap()).unwrap();
+        assert_eq!(control["version"], 1);
+        assert_eq!(control["mode"], "owner");
+        let nonce = control["nonce"].as_str().unwrap();
+        assert_eq!(nonce.len(), 32);
+        assert!(nonce.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn launch_command_runs_node_with_launcher_and_env() {
+        let dir = TempDir::new().unwrap();
+        let assets = PiAssets {
+            launcher: dir.path().join("launcher.mjs"),
+            gate: dir.path().join("gate.mjs"),
+            control: dir.path().join("pi-control.json"),
+        };
+        let install = install();
+        let args = vec![
+            OsString::from("--agent-dir"),
+            OsString::from("/srv/agent"),
+            OsString::from("--session-dir"),
+            OsString::from("/srv/sessions"),
+        ];
+
+        let command = launch_command(&install, &assets, &args);
+
+        let std = command.as_std();
+        assert_eq!(std.get_program(), OsStr::new("/usr/bin/node"));
+        let got: Vec<&OsStr> = std.get_args().collect();
+        assert_eq!(got.first().copied(), Some(assets.launcher.as_os_str()));
+        assert_eq!(
+            &got[1..],
+            args.iter().map(OsString::as_os_str).collect::<Vec<_>>()
+        );
+        let env: HashMap<&OsStr, Option<&OsStr>> = std.get_envs().collect();
+        assert_eq!(
+            env.get(OsStr::new("CANTERLOT_PI_PACKAGE_DIR")),
+            Some(&Some(install.package_dir.as_os_str()))
+        );
+        assert_eq!(
+            env.get(OsStr::new("CANTERLOT_PI_CONTROL")),
+            Some(&Some(assets.control.as_os_str()))
+        );
+        assert_eq!(
+            env.get(OsStr::new("PI_OFFLINE")),
+            Some(&Some(OsStr::new("1")))
+        );
+    }
+}

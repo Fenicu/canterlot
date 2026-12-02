@@ -15,6 +15,7 @@ pub mod jsonrpc;
 pub mod labels;
 pub mod limit_note;
 pub mod opencode;
+pub mod pi;
 pub mod retry;
 #[cfg(feature = "synthetic-adapter")]
 pub mod synthetic;
