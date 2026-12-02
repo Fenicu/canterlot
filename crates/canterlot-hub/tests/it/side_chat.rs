@@ -192,6 +192,7 @@ async fn side_start_payload_forks_from_parent_and_repeats_instruction() {
     assert_eq!(payload["isolate_mcp"], true);
     assert_eq!(payload["permission_mode"], "read_only");
     assert!(!payload.to_string().contains("delegate_mcp_servers"));
+    assert_eq!(payload["instructions"]["mode"], "preset");
     assert!(
         payload["instructions"]["text"]
             .as_str()

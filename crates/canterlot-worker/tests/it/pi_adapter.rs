@@ -1547,7 +1547,7 @@ async fn side_restart_resumes_the_side_file_and_a_missing_one_is_reforked() {
 async fn side_chat_start_is_read_only_isolated_and_no_approve() {
     let mut bench = Bench::fixture("turn");
     bench.spec.permission_mode = "read_only".into();
-    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.spec.instructions = preset("SIDE_CANARY");
     bench.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
         parent_native_id: "/srv/pi-test/parent.jsonl".into(),
         side_mcp: true,
@@ -1555,6 +1555,10 @@ async fn side_chat_start_is_read_only_isolated_and_no_approve() {
     bench.start_ok().await;
     let args = bench.starts().pop().unwrap();
     assert!(arg_value(&args, "--no-approve").is_some());
+    assert_eq!(
+        fs::read_to_string(bench.exec.join("pi-agent/AGENTS.md")).unwrap(),
+        "SIDE_CANARY"
+    );
     let control: Value =
         serde_json::from_slice(&fs::read(bench.exec.join("pi-control.json")).unwrap()).unwrap();
     assert_eq!(control["mode"], "read_only");
