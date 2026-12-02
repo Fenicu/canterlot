@@ -199,4 +199,11 @@
   .row.child .activity { font-size: var(--fs-sm); }
   :global([data-layout='phone']) .row.child .title { font-size: var(--fs-body); }
   :global([data-layout='phone']) .row.child .activity { font-size: var(--fs-meta); }
+  /* На узком телефоне причина ожидания переносится, а не теряет возраст в многоточии. */
+  @media (max-width: 22rem) {
+    :global([data-layout='phone']) .l2 { align-items: flex-start; }
+    :global([data-layout='phone']) .activity { flex-wrap: wrap; white-space: normal; row-gap: var(--s1); }
+    :global([data-layout='phone']) .activity .text { overflow: visible; text-overflow: clip; white-space: normal; }
+    :global([data-layout='phone']) .who { white-space: nowrap; }
+  }
 </style>

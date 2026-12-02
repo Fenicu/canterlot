@@ -222,13 +222,15 @@
 	const aliasNote = $derived(modelAliasNote(requestedModel, resolvedModel));
 	const pendingModel = $derived(settings?.pending?.model && modelLabel(settings.pending.model));
 
-	const subtitle = $derived(
+	const subtitleHarness = $derived(`${harnessTitle} · `);
+	const subtitleTail = $derived(
 		systemChat
-			? `${harnessTitle} · ${machineName}`
+			? machineName
 			: pendingModel
-				? `${harnessTitle} · ${effectiveModel} → ${pendingModel} со следующего хода · ${machineName}`
-				: `${harnessTitle} · ${effectiveModel} · ${machineName}`
+				? `${effectiveModel} → ${pendingModel} со следующего хода · ${machineName}`
+				: `${effectiveModel} · ${machineName}`
 	);
+	const subtitle = $derived(`${subtitleHarness}${subtitleTail}`);
 
 	const metaTitle = $derived(
 		[stateLine.quiet ? '' : stateLine.text, subtitle, aliasNote].filter(Boolean).join('\n')
@@ -341,7 +343,7 @@
 						{pending}
 						short
 					/>
-					<span class="subtitle">{#if !stateLine.quiet}<span class="meta-sep" aria-hidden="true">&nbsp;·&nbsp;</span>{/if}{subtitle}</span>
+					<span class="subtitle">{#if !stateLine.quiet}<span class="meta-sep" aria-hidden="true">&nbsp;·&nbsp;</span>{/if}<span class="harness-part">{subtitleHarness}</span>{subtitleTail}</span>
 				{:else}
 					<span class="skeleton" style:width="var(--bar-74)"></span>
 				{/if}
@@ -680,6 +682,12 @@
 		color: var(--muted);
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+	/* На телефоне харнесс не помещается рядом с моделью и машиной: модель уже называет его. */
+	@media (max-width: 43.9375rem) {
+		.harness-part {
+			display: none;
+		}
 	}
 	/* Лимит на исходе — одна строка тревоги; касание ведёт на экран лимитов. */
 	.limit-line {
