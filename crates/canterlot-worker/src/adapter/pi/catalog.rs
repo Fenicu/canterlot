@@ -8,7 +8,6 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     fmt, fs,
-    os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -22,10 +21,12 @@ use tokio::{
 
 use crate::{
     adapter::{
+        InstructionMode, InstructionSpec,
         cli_version::CliVersion,
         opencode::catalog::pattern_parts,
         pi::{
-            PiAssets, PiInstall, launch_command, owner_agent_dir, resolve, version, write_assets,
+            PiAssets, PiInstall, agentdir, launch_command, owner_agent_dir, process::ExecLayout,
+            resolve, version, write_assets,
         },
     },
     config::PiConfig,
@@ -262,30 +263,53 @@ pub fn parse_commands(reply: &Value) -> Vec<SlashCommand> {
     out
 }
 
-/// Ссылки на вход владельца и его ресурсы; настройки и сессии — свои.
-fn assemble_probe_agent(owner: &Path, work: &Path) -> std::io::Result<PathBuf> {
-    let agent = work.join("agent");
-    fs::create_dir_all(&agent)?;
-    for name in [
-        "auth.json",
-        "models.json",
-        "extensions",
-        "skills",
-        "prompts",
-        "themes",
-    ] {
-        let source = owner.join(name);
-        let target = agent.join(name);
-        if source.exists() {
-            symlink(&source, &target)?;
+/// Настройки владельца, разрешённые для каталога агента, плюс выбор модели и уровень
+/// рассуждений по умолчанию: пробе нужен именно уровень владельца, а не сессии.
+fn probe_settings(owner: &Path) -> std::io::Result<Value> {
+    let owner_settings = match fs::read(owner.join("settings.json")) {
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let mut settings =
+        agentdir::filter_settings(owner_settings.as_ref(), agentdir::SETTINGS_ALLOWLIST);
+    if let (Some(target), Some(source)) = (
+        settings.as_object_mut(),
+        owner_settings.as_ref().and_then(Value::as_object),
+    ) {
+        for key in ["defaultProvider", "defaultModel", "defaultThinkingLevel"] {
+            if let Some(value) = source.get(key) {
+                target.insert(key.to_owned(), value.clone());
+            }
         }
     }
-    let store = owner.join("models-store.json");
-    if store.is_file() {
-        fs::copy(&store, agent.join("models-store.json"))?;
-    }
-    fs::write(agent.join("settings.json"), "{}")?;
-    Ok(agent)
+    Ok(settings)
+}
+
+/// Ссылки на вход владельца и его ресурсы; настройки и сессии — свои.
+fn assemble_probe_agent(owner: &Path, work: &Path) -> std::io::Result<PathBuf> {
+    let layout = ExecLayout {
+        exec_dir: work.to_owned(),
+        agent_dir: work.join("agent"),
+        tmp: work.join("tmp"),
+        workdir: work.to_owned(),
+    };
+    let plan = agentdir::AgentDirPlan {
+        owner_trust: false,
+        instructions: InstructionSpec {
+            mode: InstructionMode::Clean,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        },
+        settings_allowlist: agentdir::SETTINGS_ALLOWLIST,
+    };
+    agentdir::assemble(owner, &layout, &plan)?;
+    let settings = probe_settings(owner)?;
+    let bytes = serde_json::to_vec(&settings).map_err(std::io::Error::other)?;
+    fs::write(layout.agent_dir.join("settings.json"), bytes)?;
+    Ok(layout.agent_dir)
 }
 
 struct ProbeSession {
@@ -594,6 +618,52 @@ mod tests {
         let parsed = parse_commands(&reply);
         let names: Vec<&str> = parsed.iter().map(|command| command.name.as_str()).collect();
         assert_eq!(names, ["extone", "skill:plain"]);
+    }
+
+    #[test]
+    fn probe_settings_carry_the_owner_thinking_default() {
+        let owner = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            owner.path().join("settings.json"),
+            json!({
+                "defaultProvider": "mock",
+                "defaultModel": "m",
+                "defaultThinkingLevel": "off",
+                "steeringMode": "all",
+                "secretKey": "not copied",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let settings = probe_settings(owner.path()).unwrap();
+        assert_eq!(settings["defaultThinkingLevel"], "off");
+        assert_eq!(settings["defaultProvider"], "mock");
+        assert_eq!(settings["defaultModel"], "m");
+        assert_eq!(settings["steeringMode"], "all");
+        assert!(settings.get("secretKey").is_none());
+
+        let models = vec![json!({
+            "provider": "mock",
+            "id": "m",
+            "name": "Mock",
+            "input": ["text"],
+            "contextWindow": 1000,
+        })];
+        let levels = HashMap::from([(
+            "mock/m".to_owned(),
+            vec!["off".to_owned(), "low".to_owned()],
+        )]);
+        let parsed = parse_models(
+            &models,
+            &levels,
+            settings["defaultThinkingLevel"].as_str(),
+            &[],
+            None,
+        );
+        assert_eq!(parsed[0].default_effort, "off");
+
+        let empty = tempfile::TempDir::new().unwrap();
+        assert_eq!(probe_settings(empty.path()).unwrap(), json!({}));
     }
 
     #[test]

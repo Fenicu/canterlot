@@ -409,7 +409,16 @@ async fn record_probe() {
         probe_agent.join("models.json"),
     )
     .unwrap();
-    fs::write(probe_agent.join("settings.json"), "{}").unwrap();
+    fs::write(
+        probe_agent.join("settings.json"),
+        json!({
+            "defaultProvider": "mock",
+            "defaultModel": "m",
+            "defaultThinkingLevel": "low",
+        })
+        .to_string(),
+    )
+    .unwrap();
     fs::create_dir_all(probe_agent.join("prompts")).unwrap();
     fs::write(
         probe_agent.join("prompts/labping.md"),
@@ -491,7 +500,8 @@ async fn live_probe_reads_models_levels_and_commands() {
         catalog.models[0].efforts.first().map(String::as_str),
         Some("off")
     );
-    assert_eq!(catalog.models[0].default_effort, "medium");
+    assert_eq!(catalog.models[0].default_effort, "low");
+    assert_eq!(catalog.models[1].default_effort, "off");
     assert!(catalog.models[0].images);
     assert!(!catalog.models[1].images);
     assert!(
