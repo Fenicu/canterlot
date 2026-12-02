@@ -68,29 +68,28 @@ impl From<io::Error> for PiStartError {
     }
 }
 
-/// Имена, которые не наследуются: секреты провайдеров, служебные переменные
-/// canterlot и Pi, а также переменные, которые canterlot задаёт сам.
+/// Имена, которые не наследуются: переменные canterlot, служебные переменные
+/// Claude Code и переменные Pi/canterlot, которые это исполнение задаёт само.
+/// Ключи провайдеров, токены инструментов и прочие `PI_*` остаются: Pi умеет
+/// авторизоваться из окружения, а его `bash` пользуется токенами вроде `GH_TOKEN`
+/// так же, как в терминале владельца.
 fn dropped(name: &str) -> bool {
     matches!(
         name,
-        "TMPDIR"
-            | "RUST_LOG"
-            | "CLAUDECODE"
-            | "OPENAI_BASE_URL"
-            | "DATABASE_URL"
+        "DATABASE_URL"
+            | "TMPDIR"
             | "PI_OFFLINE"
             | "PI_CODING_AGENT_DIR"
             | "PI_CODING_AGENT_SESSION_DIR"
     ) || name.starts_with("CLAUDE_CODE_")
         || name.starts_with("CANTERLOT_")
-        || name.starts_with("PI_")
-        || name.ends_with("_API_KEY")
-        || name.ends_with("_TOKEN")
-        || name.ends_with("_SECRET")
 }
 
-/// Окружение процесса Pi: всё, что нужно инструментам (`PATH`, `HOME`, локаль),
-/// плюс `TMPDIR` исполнения и `PI_OFFLINE=1`. Секреты отбрасываются.
+/// Окружение процесса Pi: наследуется всё, кроме переменных canterlot, служебных
+/// Claude Code и переменных, которые canterlot перекрывает сам. Ключи провайдеров
+/// и токены инструментов не отбрасываются: Pi берёт из них логины, а его `bash`
+/// видит то же окружение, что и терминал владельца. `TMPDIR` и `PI_OFFLINE`
+/// ставятся свои.
 pub fn build_env(
     parent: impl Iterator<Item = (OsString, OsString)>,
     tmp: &Path,
@@ -265,15 +264,19 @@ mod tests {
     }
 
     #[test]
-    fn env_inherits_all_but_secrets_and_uses_the_execution_tmp() {
+    fn env_passes_provider_and_tool_keys_and_overrides_only_canterlot_variables() {
         let parent = env(&[
             ("PATH", "/usr/bin:/bin"),
             ("HOME", "/srv/home"),
             ("LANG", "C.UTF-8"),
             ("OPENAI_API_KEY", "not-a-real-key"),
-            ("GITHUB_TOKEN", "not-a-real-token"),
+            ("GH_TOKEN", "not-a-real-token"),
+            ("PI_CACHE_RETENTION", "4h"),
             ("CANTERLOT_RELAY_SECRET", "not-a-real-secret"),
+            ("DATABASE_URL", "postgres://user:pass@db.example/canterlot"),
+            ("CLAUDE_CODE_ENTRYPOINT", "cli"),
             ("PI_CODING_AGENT_DIR", "/srv/owner/agent"),
+            ("PI_CODING_AGENT_SESSION_DIR", "/srv/owner/sessions"),
             ("PI_OFFLINE", "0"),
             ("TMPDIR", "/tmp"),
         ]);
@@ -281,13 +284,19 @@ mod tests {
         assert_eq!(get(&built, "PATH"), Some("/usr/bin:/bin".into()));
         assert_eq!(get(&built, "HOME"), Some("/srv/home".into()));
         assert_eq!(get(&built, "LANG"), Some("C.UTF-8".into()));
+        // Логины провайдеров и токены инструментов Pi видит как в терминале.
+        assert_eq!(get(&built, "OPENAI_API_KEY"), Some("not-a-real-key".into()));
+        assert_eq!(get(&built, "GH_TOKEN"), Some("not-a-real-token".into()));
+        assert_eq!(get(&built, "PI_CACHE_RETENTION"), Some("4h".into()));
+        // Своё и служебное не наследуется; TMPDIR и PI_OFFLINE ставит canterlot.
         assert_eq!(get(&built, "TMPDIR"), Some("/srv/exec/tmp".into()));
         assert_eq!(get(&built, "PI_OFFLINE"), Some("1".into()));
         for dropped in [
-            "OPENAI_API_KEY",
-            "GITHUB_TOKEN",
             "CANTERLOT_RELAY_SECRET",
+            "DATABASE_URL",
+            "CLAUDE_CODE_ENTRYPOINT",
             "PI_CODING_AGENT_DIR",
+            "PI_CODING_AGENT_SESSION_DIR",
         ] {
             assert_eq!(get(&built, dropped), None, "{dropped} leaked");
         }
