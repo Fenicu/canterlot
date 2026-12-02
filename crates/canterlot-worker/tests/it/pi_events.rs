@@ -225,9 +225,14 @@ fn auto_retry_maps_to_retry_and_extension_error_to_diagnostic() {
 }
 
 #[test]
-fn owner_and_bypass_share_the_cli_policy_mark() {
-    for mode in ["owner", "bypass"] {
-        assert!(RunMode::parse(mode).is_some());
+fn every_permission_mode_parses_and_gated_modes_hold_cards() {
+    for mode in ["owner", "ask", "bypass", "read_only"] {
+        assert!(RunMode::parse(mode).is_some(), "{mode}");
     }
-    assert!(RunMode::parse("ask").is_none());
+    assert!(RunMode::parse("plan").is_none());
+    assert!(!RunMode::Owner.is_gated() && !RunMode::Bypass.is_gated());
+    assert!(RunMode::Ask.is_gated() && RunMode::ReadOnly.is_gated());
+    assert!(RunMode::Ask.tightens_to(RunMode::ReadOnly));
+    assert!(RunMode::Bypass.tightens_to(RunMode::Ask));
+    assert!(!RunMode::Ask.tightens_to(RunMode::Bypass));
 }
