@@ -42,7 +42,7 @@
 | Выбор модели | `set_model {provider, modelId}` | полное описание модели, пишется в `settings.json` |
 | Уровни | `get_available_thinking_levels` | `{levels:[…]}`, без значения по умолчанию |
 | Ввод | `prompt {message, images?}` | `{disposition: "started"\|"queued"\|"handled"}`; ошибка провайдера приходит событиями после приёма |
-| Вливание | `steer {message}` | `{disposition:"queued"}`, затем `queue_update` и пользовательское сообщение |
+| Вливание | `steer {message, images?}` | `{disposition:"queued"}`, затем `queue_update` и пользовательское сообщение |
 | Очередь | `clear_queue` | `{steering:[…], followUp:[…]}` |
 | Прерывание | `abort` | ответ после `agent_settled` |
 | Сессии | `new_session`, `switch_session`, `fork`, `clone` | `{cancelled:false}`; новый файл и id |
@@ -86,6 +86,7 @@
 - Прерывание: `abort` отвечает только после `agent_settled{aborted:true}`; инструмент получает результат «Command aborted». [Ж: abort.jsonl]
 - `steer` доставляется на границе шага: `queue_update{steering:["…"]}`, затем `turn_start` и пользовательское `message_start` с влитым текстом внутри того же хода; `agent_settled` один. [Ж: steer.jsonl]
 - `clear_queue` возвращает снятые тексты; после него ход доходит до конца, влитого сообщения нет. [Ж: clear_queue.jsonl]
+- Адаптер считает доказательством вливания пользовательское `message_start` после собственного сообщения хода и сверяет текст с очередью вливаний по порядку. Несовпадение даёт диагностику и не доказывает ни эту запись, ни следующую. Тексты из `clear_queue` снимаются без доказательства; остаток очереди забывается на `agent_settled` и при выходе процесса.
 
 ### 4.3. Разрешения и прерывание с открытым confirm
 
@@ -101,12 +102,15 @@
 
 `compact` на маленькой сессии отвечает `success:false` «Nothing to compact (session too small)»; на достаточно длинной — `compaction_start`, `compaction_end` с `result`, затем ответ. Пока идёт сжатие, `prompt` отклоняется с текстом «Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.» — ввод не встаёт в очередь. [Ж: compaction.jsonl]
 
+Адаптер переводит `compaction_start` в `CompactionStarted{manual}`, а `compaction_end` — в `CompactionFinished{manual, ok, pre_tokens: tokensBefore}`; `Compacted` закрывает только ручную команду хаба. Автосжатие (`reason: "threshold"|"overflow"`, в том числе внутри хода) даёт те же события с `manual: false` и ход не обрывает. После сжатия `contextUsage` равен null, поэтому итог хода не сообщает расход контекста (`0` в протоколе означает «неизвестно»).
+
 ## 5. Необязательные возможности
 
-- **Картинки.** `prompt {images:[{type:"image", data:<base64>, mimeType}]}` принимается; сообщение пользователя содержит блок изображения. [Ж: image.jsonl]
+- **Картинки.** `prompt` и `steer` принимают `images:[{type:"image", data:<base64>, mimeType}]`; сообщение пользователя содержит блок изображения. Адаптер отклоняет до отправки файл, который не является PNG/JPEG/WebP/GIF или больше 20 МиБ. [Ж: image.jsonl]
+- **Картинки в выводе.** Блок `image` в результате инструмента (`tool_execution_update.partialResult`, `tool_execution_end.result`) и в сообщении ассистента становится `Media` с base64-данными.
 - **Модели.** `get_available_models` отдаёт `id`, `name`, `provider`, `input`, `contextWindow`, `reasoning`, `baseUrl`, цены. В каталог canterlot идут только `provider`, `id`, `name`, `input`, `contextWindow`, `reasoning`; `baseUrl` и цены не сохраняются. [Ж: probe.jsonl]
 - **Уровни.** `get_available_thinking_levels` возвращает `["off"]` для модели без рассуждений и полный набор для reasoning-модели. Значение по умолчанию в ответе не приходит: проба берёт `defaultThinkingLevel` владельца в свои настройки, после `set_model` читает `get_state.thinkingLevel` и получает уровень владельца, зажатый моделью. Если такого уровня у модели нет, берётся первый предложенный; без настройки владельца действует умолчание Pi.
-- **Команды.** Шаблоны (`source:"prompt"`) и команды расширений (`source:"extension"`) — команды; навыки приходят с именем `skill:<n>` и `source:"skill"`. Встроенная команда расширения `llama` тоже видна. [Ж: probe.jsonl]
+- **Команды.** Шаблоны (`source:"prompt"`) и команды расширений (`source:"extension"`) — команды; навыки приходят с именем `skill:<n>` и `source:"skill"`. Встроенная команда расширения `llama` тоже видна. Имя шаблона — имя файла без `.md`, команда расширения — имя из `registerCommand`, навык вызывается как `/skill:<n>`; ровно эти имена публикует каталог. [Ж: probe.jsonl]
 - **Длинный вывод инструмента.** `bash` отдаёт хвост в результате и полный вывод в файл `pi-bash-*.log` в системном временном каталоге (не в TMPDIR); в фикстуре путь заменён. [Ж: long_bash.jsonl]
 - **Сжатие и настройки.** `set_model` и `set_thinking_level` пишут в `settings.json` каталога исполнения. [И: dist/core/agent-session.js]
 
