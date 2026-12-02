@@ -157,6 +157,9 @@ pub fn permission_payload(notice: &GateNotice) -> Value {
         "tool_use_id": notice.tool_call_id,
         "agent": "orchestrator",
         "deny_also_interrupts": false,
+        // `input` ниже — полный вход инструмента, а не повтор сводки. PWA
+        // показывает его остальные поля; у Codex флага нет.
+        "input_full": true,
         "input": notice.input.clone(),
     });
     match notice.tool_name.as_str() {

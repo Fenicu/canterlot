@@ -150,6 +150,7 @@ function permissionPayload(toolName, toolCallId, input) {
     tool_use_id: toolCallId,
     agent: "orchestrator",
     deny_also_interrupts: false,
+    input_full: true,
     input,
   };
   if (toolName === "bash") {

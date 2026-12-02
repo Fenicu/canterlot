@@ -45,6 +45,7 @@ describe("requests/permission view of Pi", () => {
   it("an_unknown_tool_shows_its_extra_arguments", () => {
     const view = permissionView({
       tool_name: "custom_tool",
+      input_full: true,
       input: { pattern: "SENTINEL", limit: 7 },
     });
     expect(view.fields).toEqual([
@@ -56,6 +57,7 @@ describe("requests/permission view of Pi", () => {
   it("a_write_keeps_the_content_next_to_the_file", () => {
     const view = permissionView({
       tool_name: "write",
+      input_full: true,
       input: {
         path: "/srv/one.txt",
         content: "hello",
@@ -67,5 +69,33 @@ describe("requests/permission view of Pi", () => {
       { label: "path", value: "/srv/one.txt" },
       { label: "content", value: "hello" },
     ]);
+  });
+});
+
+describe("requests/permission view of Codex", () => {
+  it("a_command_card_does_not_repeat_the_whole_input_as_fields", () => {
+    const input = {
+      command: "cargo test",
+      cwd: "/srv/project",
+      reason: "run the tests",
+      commandActions: [{ type: "unknown", command: "cargo test" }],
+      availableDecisions: ["accept", "decline"],
+    };
+    const view = permissionView({
+      tool_name: "shell",
+      command: "cargo test",
+      cwd: "/srv/project",
+      reason: "run the tests",
+      command_actions: input.commandActions,
+      available_decisions: input.availableDecisions,
+      network: null,
+      input,
+      tool_use_id: "call_1",
+      agent: "orchestrator",
+      deny_also_interrupts: true,
+    });
+    expect(view.command).toBe("cargo test");
+    expect(view.facts).toEqual([{ label: "Папка", value: "/srv/project" }]);
+    expect(view.fields).toEqual([]);
   });
 });
