@@ -120,10 +120,12 @@ export function waitFactsFromActivity(activity: {
   return null;
 }
 
-/** Возраст запроса словами длительности: «12 мин», «1 ч 5 мин». */
+/** Возраст запроса словами длительности: «только что», «12 мин», «1 ч 5 мин». */
 export function waitAge(facts: WaitFacts, now: number): string | null {
   if (facts.createdAt === null || facts.createdAt === undefined) return null;
-  return fmt.durationCoarse(Math.max(0, now - facts.createdAt));
+  const elapsed = Math.max(0, now - facts.createdAt);
+  if (elapsed < 1000) return 'только что';
+  return fmt.durationCoarse(elapsed);
 }
 
 /** Строка ожидания для списка и шапки: вид, подробность и возраст. */
@@ -172,7 +174,8 @@ export function waitHeadText(facts: WaitFacts, now: number): string {
             ? 'Запрос разрешения'
             : 'Запрос';
   const age = waitAge(facts, now);
-  return age ? `${label} · ${age} назад` : label;
+  if (!age) return label;
+  return age === 'только что' ? `${label} · ${age}` : `${label} · ${age} назад`;
 }
 
 /** Долгое ожидание: карточка переходит в предупреждающий тон. */

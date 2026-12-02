@@ -41,6 +41,13 @@ describe('requests/waitCopy', () => {
     expect(waitStatusText(waitFactsFromRequest('question', {}, ago(60_000)), NOW)).toBe('Вопрос · 1 мин');
   });
 
+  it('reads_a_wait_under_a_second_as_just_now', () => {
+    const facts = waitFactsFromRequest('permission', { tool_name: 'Bash' }, ago(999));
+    expect(waitStatusText(facts, NOW)).toBe('Ждёт разрешения · Bash · только что');
+    expect(waitHeadText(facts, NOW)).toBe('Запрос разрешения · только что');
+    expect(waitStatusText(waitFactsFromRequest('question', {}, ago(0)), NOW)).toBe('Вопрос · только что');
+  });
+
   it('card_head_names_the_kind_and_the_wait_in_words', () => {
     expect(waitHeadText(waitFactsFromRequest('permission', { tool_name: 'Bash' }, ago(12 * 60_000)), NOW)).toBe('Запрос разрешения · 12 мин назад');
     expect(waitHeadText(waitFactsFromRequest('question', {}, ago(3 * 60_000)), NOW)).toBe('Вопрос · 3 мин назад');

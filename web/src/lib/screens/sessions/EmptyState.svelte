@@ -5,7 +5,8 @@
 </script>
 
 {#if kind === 'machines'}
-  <p>Нет подключённых машин. Добавьте машину командой <code>canterlot machine add</code></p>
+  <p>Нет подключённых машин. Добавьте машину на экране «Машины».</p>
+  <a href={resolve('machines')}>Перейти к машинам</a>
 {:else if kind === 'sessions'}
   <div class="mark"><EmptyMark name="chats" /></div>
   <p>Сессий пока нет.</p>
@@ -21,6 +22,5 @@
   p, a { margin: var(--s4) var(--s6); }
   .mark { margin: var(--s4) var(--s6) var(--s0); }
   a { display: inline-flex; align-items: center; min-height: var(--target); color: var(--accent-link); }
-  code { font-family: var(--font-mono); font-size: var(--fs-meta); overflow-wrap: anywhere; }
   .quiet { color: var(--muted); font-size: var(--fs-meta); text-align: center; }
 </style>

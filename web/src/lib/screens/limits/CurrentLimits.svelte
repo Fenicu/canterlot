@@ -71,7 +71,9 @@
   .pace { font-variant-numeric: tabular-nums; white-space: nowrap; }
   .label, .reset { color: var(--muted); font-size: var(--fs-sm); white-space: nowrap; }
   .value { font-size: var(--fs-meta); font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; white-space: nowrap; }
-  .reset { font-variant-numeric: tabular-nums; }
+  /* Сброс — цель касания 44 px без роста строки: видимый текст остаётся прежним. */
+  .reset { position: relative; font-variant-numeric: tabular-nums; }
+  .reset::before { content: ''; position: absolute; inset: calc((min(100%, var(--target)) - var(--target)) / 2) 0; }
   .row[data-tone='warning'] .value { color: var(--warning); }
   .row[data-tone='danger'] .value { color: var(--danger); }
   .row[data-stale] .value { color: var(--muted); font-weight: var(--weight-normal); }

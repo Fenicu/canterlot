@@ -127,7 +127,7 @@
 			<p class="meta" data-role="plan-executor">
 				{#if who.row}
 					<!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
-					<a href={chatHref(who.row.id)} onclick={() => onnavigate?.()}>{who.row.title}</a>
+					<a class="tap-target" href={chatHref(who.row.id)} onclick={() => onnavigate?.()}>{who.row.title}</a>
 					<span class="sep">· {modelLabel(who.row.model)}</span>
 				{:else if who.word}
 					<span>{who.word}</span>

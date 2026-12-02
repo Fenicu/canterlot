@@ -221,7 +221,7 @@
   {#if editClosedNote && !editing && input.state === 'queued'}<p class="reason">{editClosedNote}</p>{/if}
   {#if settled}
     <div class="status-row" data-role="status-row">
-      <p class="status">{label}{#if stampAt !== null}{stampSeparator}<time datetime={new Date(stampAt).toISOString()} use:timeTip={stampAt}>{fmt.clock(stampAt)}</time>{/if}</p>
+      <p class="status">{label}{#if stampAt !== null}{stampSeparator}<time class="tap-target" datetime={new Date(stampAt).toISOString()} use:timeTip={stampAt}>{fmt.clock(stampAt)}</time>{/if}</p>
       {#if canBookmark}
         <div class="actions message-actions" data-role="bubble-actions">
           <IconButton

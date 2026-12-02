@@ -245,7 +245,7 @@
   .cat { display: flex; align-items: center; gap: var(--s5); min-height: var(--target); padding: var(--s4) var(--s6); border-radius: var(--radius-sm); color: var(--text); text-decoration: none; }
   .cat-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--s1); }
   .cat-title { font-weight: var(--weight-semibold); }
-  .cat-hint { overflow: hidden; color: var(--muted); font-size: var(--fs-sm); text-overflow: ellipsis; white-space: nowrap; }
+  .cat-hint { display: -webkit-box; overflow: hidden; color: var(--muted); font-size: var(--fs-sm); -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
   .chevron { display: inline-flex; color: var(--muted); }
   .cat[aria-current='page'] { background: var(--selected); }
   .cat[aria-current='page'] .cat-title { color: var(--accent-link); }
