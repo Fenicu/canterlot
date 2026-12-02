@@ -8,7 +8,7 @@
   import Sheet from '#lib/ui/Sheet.svelte';
   import Textarea from '#lib/ui/Textarea.svelte';
   import {
-    KINDS, RESTORE_NOTE, actorLabel, conflictVersion, revisionSnapshot, dateToValidUntil, entryStatus, kindLabel, levelLabel, secretClass, validUntilToDate,
+    KINDS, RESTORE_NOTE, actorLabel, conflictVersion, revisionSnapshot, dateToValidUntil, entryStatus, entryUsageLine, kindLabel, levelLabel, secretClass, validUntilToDate,
     type MemoryDomain, type MemoryEntry, type MemoryRevision
   } from './memory.js';
 
@@ -152,6 +152,7 @@
         <span data-role="memory-version">Версия {current.version}</span>
         <span>Изменена {new Date(current.updated_at).toLocaleString('ru-RU')}</span>
       </p>
+      <p class="meta usage" data-role="memory-usage">{entryUsageLine(current.usage)}</p>
     {/if}
     {#if notice}<p class="notice" role="status" data-role="memory-notice">{notice}</p>{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
@@ -247,6 +248,7 @@
   .entry { display: grid; gap: var(--s6); }
   form { display: grid; gap: var(--s6); }
   .meta { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s6); margin: var(--s0); color: var(--secondary); font-size: var(--fs-sm); }
+  .usage { color: var(--muted); }
   .status { font-weight: var(--weight-medium); color: var(--muted); }
   .status[data-tone='ok'] { color: var(--success); }
   .status[data-tone='warn'] { color: var(--warning); }

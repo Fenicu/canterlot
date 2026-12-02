@@ -1649,6 +1649,11 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
       } else return route.fallback();
     } catch (error) { await memoryFail(route, error); }
   });
+  await page.route(/\/api\/v1\/memory\/usage(?:\?.*)?$/, async (route) => {
+    const request = route.request();
+    try { await route.fulfill({ headers: headers(), json: api.memoryUsage(new URL(request.url()).searchParams) }); }
+    catch (error) { await memoryFail(route, error); }
+  });
   await page.route(/\/api\/v1\/memory\/[^/?]+(?:\?.*)?$/, async (route) => {
     const request = route.request();
     const url = new URL(request.url());

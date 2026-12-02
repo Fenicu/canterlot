@@ -37,6 +37,7 @@ type ScheduleRun = components['schemas']['ScheduleRun'];
 type NewSchedule = components['schemas']['NewSchedule'];
 type PatchSchedule = components['schemas']['PatchSchedule'];
 type MemoryEntryView = components['schemas']['MemoryEntryView'];
+type MemoryUsageView = components['schemas']['MemoryUsageView'];
 type MemoryRevisionView = components['schemas']['MemoryRevisionView'];
 
 /** Отказ памяти в форме ответа хаба: статус, код и детали. */
@@ -556,10 +557,18 @@ export class FakeHubApi {
 			level: 'domain', project: null, project_label: null, kind: 'reference', body: `Текст записи «${entry.subject}»`,
 			status: 'active', valid_until: null, expired: false, version: 1,
 			created_by: { kind: 'owner' }, created_at: at, updated_by: { kind: 'owner' }, updated_at: at,
+			usage: { reads: 0, last_read_at: null, hits: 0, last_hit_at: null },
 			...entry
 		};
 		this.memoryEntries.set(row.id, row);
 		return row;
+	}
+
+	memoryUsage(query: URLSearchParams): MemoryUsageView {
+		const domain = query.get('domain');
+		if (domain !== 'work' && domain !== 'personal') throw new FakeMemoryError(400, 'invalid_request', 'Некорректный запрос', { field: 'domain' });
+		this.memoryCalls.push({ method: 'GET', domain, id: null });
+		return { since: null, searches_7d: 0, empty_7d: 0, any_word_7d: 0, recent_empty: [], unread_30d: 0 };
 	}
 
 	private memoryRow(id: string, domain: string | null): MemoryEntryView {

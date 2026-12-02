@@ -2,9 +2,11 @@
 // Никаких обращений к API и Svelte: всё доступно юнит-тестам.
 import type { components } from "#lib/api/generated/openapi.js";
 import { ApiError } from "#lib/api/http.js";
+import { fmt } from "#lib/format/ru.js";
 
 export type MemoryEntry = components["schemas"]["MemoryEntryView"];
 export type MemoryRevision = components["schemas"]["MemoryRevisionView"];
+export type MemoryUsage = components["schemas"]["MemoryUsageView"];
 export type MemoryDomain = "work" | "personal";
 export type Tone = "ok" | "warn" | "danger" | "neutral";
 
@@ -158,4 +160,43 @@ export function dateToValidUntil(date: string): string | null {
 
 export function validUntilToDate(stamp: string | null | undefined): string {
   return stamp ? stamp.slice(0, 10) : "";
+}
+
+/* ------------------------------------------------------------------ журнал использования */
+
+/** Блок журнала нужен, когда у домена уже есть поиски; пустой журнал не занимает место. */
+export function usageVisible(usage: Pick<MemoryUsage, "since" | "searches_7d">): boolean {
+  return usage.since != null || usage.searches_7d > 0;
+}
+
+/** «Поиск агентов за 7 дней: 42, без результата 5, по части слов 8». */
+export function usageLine(usage: Pick<MemoryUsage, "searches_7d" | "empty_7d" | "any_word_7d">): string {
+  return `Поиск агентов за 7 дней: ${usage.searches_7d}, без результата ${usage.empty_7d}, по части слов ${usage.any_word_7d}`;
+}
+
+/** «Учёт с 02.12.2026»: с самой старой оставшейся строки журнала. */
+export function usageSince(since: string): string {
+  return `Учёт с ${fmt.numericDate(Date.parse(since))}`;
+}
+
+/** Проект пустого запроса: подпись проекта или «весь домен». */
+export function emptyQueryProject(label: string | null | undefined): string {
+  return label ?? "весь домен";
+}
+
+/**
+ * Строка листа записи: чтения и попадания в поиск. Когда агент не касался записи вовсе,
+ * строка короткая: нули не стоит перечислять.
+ */
+export function entryUsageLine(usage: MemoryEntry["usage"]): string {
+  if (usage.reads === 0 && usage.hits === 0) return "Агенты ещё не читали";
+  const parts: string[] = [];
+  if (usage.reads > 0) {
+    const last = usage.last_read_at ? `, последний ${fmt.shortDate(Date.parse(usage.last_read_at))}` : "";
+    parts.push(`Агенты прочитали ${usage.reads} ${fmt.plural(usage.reads, ["раз", "раза", "раз"])}${last}`);
+  } else {
+    parts.push("Агенты ещё не читали");
+  }
+  if (usage.hits > 0) parts.push(`в выдаче поиска ${usage.hits} ${fmt.plural(usage.hits, ["раз", "раза", "раз"])}`);
+  return parts.join("; ");
 }
