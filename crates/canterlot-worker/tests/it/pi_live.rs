@@ -12,8 +12,9 @@ use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, CloseMode, CompactOutcome,
-        DecisionOutcome, InstructionMode, InstructionSpec, InterruptOutcome, LocalFile, RunEnd,
-        SettingsChange, StartSpec, SteerOutcome, Transmission, TransmitOutcome, pi::PiAdapter,
+        DecisionOutcome, ForkSpec, InstructionMode, InstructionSpec, InterruptOutcome, LocalFile,
+        RunEnd, SettingsChange, StartSpec, SteerOutcome, Transmission, TransmitOutcome,
+        pi::PiAdapter,
     },
     config::PiConfig,
     containment::TreeContainment,
@@ -34,6 +35,28 @@ fn instructions() -> InstructionSpec {
         preset_id: None,
         revision: 0,
         title: String::new(),
+    }
+}
+
+fn preset(text: &str) -> InstructionSpec {
+    InstructionSpec {
+        mode: InstructionMode::Preset,
+        text: text.into(),
+        preset_id: Some(Uuid::nil()),
+        revision: 1,
+        title: "Пресет".into(),
+    }
+}
+
+/// Другой пресет, а не новая версия того же: смена текста при том же id и
+/// версии по контракту `same_effect` не меняет инструкции.
+fn preset_b(text: &str) -> InstructionSpec {
+    InstructionSpec {
+        mode: InstructionMode::Preset,
+        text: text.into(),
+        preset_id: Some(Uuid::from_u128(1)),
+        revision: 1,
+        title: "Пресет B".into(),
     }
 }
 
@@ -1477,4 +1500,119 @@ stream.close()
         ),
         "{result:?}"
     );
+}
+
+// S4: контекстные файлы читаются только при старте, поэтому смена пресета
+// перезапускает Pi на том же файле сессии, и второй запрос несёт текст нового.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn instruction_change_restarts_and_reloads_the_preset() {
+    let lab = Lab::start(vec![
+        Reply::text("first answer"),
+        Reply::text("second answer"),
+    ])
+    .await;
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.instructions = preset("CANARY_ALPHA");
+    let started = bench.start().await;
+    let session = started.native_conversation_id.clone();
+
+    bench.transmit("First question").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+
+    bench
+        .transmit_with(
+            "Second question",
+            Some(SettingsChange {
+                instructions: Some(preset_b("CANARY_BETA")),
+                ..SettingsChange::default()
+            }),
+        )
+        .await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::CliRestarted { .. })),
+        "{events:?}"
+    );
+    assert!(PathBuf::from(&session).is_file(), "{session}");
+
+    let requests = bench.lab.stub.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let first = serde_json::to_string(&requests[0]).unwrap();
+    assert!(first.contains("CANARY_ALPHA"), "{first}");
+    let second = serde_json::to_string(&requests[1]).unwrap();
+    assert!(second.contains("CANARY_BETA"), "{second}");
+    assert!(!second.contains("CANARY_ALPHA"), "{second}");
+    bench.close().await;
+}
+
+// Боковой чат форкается от файла родителя и видит его прошлый ход; новое
+// исполнение продолжает свой файл, а не форкается заново.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn side_chat_forks_the_parent_and_resumes_its_own_file() {
+    let parent_lab = Lab::start(vec![Reply::text("PARENT_ANSWER")]).await;
+    let mut parent = Bench::new(parent_lab, Uuid::now_v7());
+    let parent_started = parent.start().await;
+    let parent_session = parent_started.native_conversation_id.clone();
+    parent.transmit("PARENT_QUESTION").await;
+    let events = parent.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    parent.close().await;
+
+    let side_lab = Lab::start(vec![
+        Reply::text("SIDE_ANSWER"),
+        Reply::text("SIDE_RESUMED"),
+    ])
+    .await;
+    let mut side = Bench::new(side_lab, Uuid::now_v7());
+    side.spec.fork = Some(ForkSpec {
+        parent_native_id: parent_session.clone(),
+        side_mcp: true,
+    });
+    side.spec.isolate_mcp = true;
+    side.spec.permission_mode = "read_only".into();
+    let started = side.start().await;
+    assert!(started.fresh_fork);
+    let side_session = started.native_conversation_id.clone();
+    assert_ne!(side_session, parent_session);
+    side.transmit("SIDE_QUESTION").await;
+    let events = side.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+
+    let requests = side.lab.stub.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let forked = serde_json::to_string(&requests[0]).unwrap();
+    assert!(
+        forked.contains("PARENT_QUESTION") && forked.contains("PARENT_ANSWER"),
+        "{forked}"
+    );
+    assert!(forked.contains("SIDE_QUESTION"), "{forked}");
+    side.close().await;
+
+    let mut resume = Bench::new(side.lab, Uuid::now_v7());
+    resume.spec.fork = Some(ForkSpec {
+        parent_native_id: parent_session,
+        side_mcp: true,
+    });
+    resume.spec.isolate_mcp = true;
+    resume.spec.permission_mode = "read_only".into();
+    resume.spec.native_conversation_id = Some(side_session.clone());
+    let resumed = resume.start().await;
+    assert!(!resumed.fresh_fork);
+    assert_eq!(resumed.native_conversation_id, side_session);
+    resume.transmit("SIDE_FOLLOW_UP").await;
+    let events = resume.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+
+    let requests = resume.lab.stub.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let continued = serde_json::to_string(&requests[1]).unwrap();
+    assert!(continued.contains("SIDE_QUESTION"), "{continued}");
+    assert!(continued.contains("SIDE_ANSWER"), "{continued}");
+    resume.close().await;
 }

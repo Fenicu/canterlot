@@ -196,6 +196,11 @@ impl Translator {
         }
     }
 
+    /// Файл сессии этого процесса: перезапуск продолжает его же.
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
     pub fn set_model(&mut self, model: &str) {
         self.model = model.to_owned();
     }

@@ -43,6 +43,16 @@ fn instructions() -> InstructionSpec {
     }
 }
 
+fn preset(text: &str) -> InstructionSpec {
+    InstructionSpec {
+        mode: InstructionMode::Preset,
+        text: text.into(),
+        preset_id: Some(Uuid::nil()),
+        revision: 1,
+        title: "Пресет".into(),
+    }
+}
+
 struct Bench {
     _root: TempDir,
     data: PathBuf,
@@ -240,6 +250,27 @@ impl Bench {
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
             .filter(|frame| frame.get("fake_pi_start").is_none())
+            .collect()
+    }
+
+    /// Все записи журнала двойника по порядку: запуски процессов и кадры RPC.
+    fn log_frames(&self) -> Vec<Value> {
+        fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .collect()
+    }
+
+    fn starts(&self) -> Vec<Vec<Value>> {
+        self.log_frames()
+            .into_iter()
+            .filter_map(|frame| {
+                frame
+                    .pointer("/fake_pi_start/args")
+                    .and_then(Value::as_array)
+                    .cloned()
+            })
             .collect()
     }
 }
@@ -1310,6 +1341,231 @@ async fn text_only_model_gets_the_picture_path_without_a_native_block() {
     assert!(
         message.contains(picture.to_string_lossy().as_ref()),
         "{message}"
+    );
+    bench.close().await;
+}
+
+fn arg_value(args: &[Value], flag: &str) -> Option<String> {
+    let index = args.iter().position(|value| value.as_str() == Some(flag))?;
+    args.get(index + 1)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn start_positions(frames: &[Value]) -> Vec<usize> {
+    frames
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| frame.get("fake_pi_start").is_some())
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn prompt_position(frames: &[Value], text: &str) -> Option<usize> {
+    frames.iter().position(|frame| {
+        frame.get("type").and_then(Value::as_str) == Some("prompt")
+            && frame.get("message").and_then(Value::as_str) == Some(text)
+    })
+}
+
+#[tokio::test]
+async fn instruction_change_restarts_on_the_same_session_file() {
+    let mut bench = Bench::fixture("turn");
+    let first = bench.start_ok().await;
+    let session = first.native_conversation_id.clone();
+    assert!(matches!(
+        bench.transmit(&bench.input("First")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    bench.until_finished().await;
+    bench.expect_awaiting_input().await;
+
+    let mut input = bench.input("Second");
+    input.settings = Some(SettingsChange {
+        instructions: Some(preset("CANARY_B")),
+        ..SettingsChange::default()
+    });
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    assert!(matches!(
+        bench.event().await,
+        AdapterEvent::CliRestarted { cli_pid, .. } if cli_pid != first.cli_pid
+    ));
+    assert_eq!(
+        fs::read_to_string(bench.exec.join("pi-agent/AGENTS.md")).unwrap(),
+        "CANARY_B"
+    );
+
+    let frames = bench.log_frames();
+    let starts = start_positions(&frames);
+    assert_eq!(starts.len(), 2, "one start and one restart");
+    let args = frames[starts[1]]["fake_pi_start"]["args"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        arg_value(args, "--session").as_deref(),
+        Some(session.as_str())
+    );
+    assert!(arg_value(args, "--fork").is_none());
+    let prompt = prompt_position(&frames, "Second").expect("second prompt");
+    assert!(
+        prompt > starts[1],
+        "the input must go to the new process, not the old one"
+    );
+
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn failed_instruction_restart_falls_back_to_the_previous_instructions() {
+    let root = TempDir::new().unwrap();
+    let marker = root.path().join("fail-next-start");
+    let mut bench = Bench::with_root(
+        root,
+        &evidence_path("turn"),
+        &["--fail-once", marker.to_str().unwrap()],
+    );
+    let first = bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("First")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    bench.until_finished().await;
+    bench.expect_awaiting_input().await;
+    fs::write(&marker, b"").unwrap();
+
+    let mut input = bench.input("Second");
+    input.settings = Some(SettingsChange {
+        instructions: Some(preset("CANARY_B")),
+        ..SettingsChange::default()
+    });
+    match bench.transmit(&input).await {
+        TransmitOutcome::Rejected(reason) => assert_eq!(reason, "instructions_change_failed"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        bench.event().await,
+        AdapterEvent::CliRestarted { cli_pid, .. } if cli_pid != first.cli_pid
+    ));
+    assert!(
+        !bench.exec.join("pi-agent/AGENTS.md").exists(),
+        "the fallback process must start with the previous (clean) instructions"
+    );
+
+    let frames = bench.log_frames();
+    let starts = start_positions(&frames);
+    assert_eq!(starts.len(), 3, "start, failed restart and fallback");
+    let fallback = frames[starts[2]]["fake_pi_start"]["args"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        arg_value(fallback, "--session").as_deref(),
+        Some(first.native_conversation_id.as_str())
+    );
+    assert!(
+        prompt_position(&frames, "Second").is_none(),
+        "the rejected input must not be written to either process"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn side_restart_resumes_the_side_file_and_a_missing_one_is_reforked() {
+    let parent = "/srv/pi-test/parent.jsonl".to_owned();
+    let mut bench = Bench::fixture("turn");
+    bench.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
+        parent_native_id: parent.clone(),
+        side_mcp: true,
+    });
+    let first = bench.start_ok().await;
+    assert!(first.fresh_fork);
+    let side = first.native_conversation_id.clone();
+    let args = bench.starts().pop().unwrap();
+    assert_eq!(arg_value(&args, "--fork").as_deref(), Some(parent.as_str()));
+    bench.close().await;
+
+    let mut resume = Bench::fixture("turn");
+    resume.data = bench.data.clone();
+    resume.exec = bench.exec.clone();
+    resume.cfg = bench.cfg.clone();
+    resume.adapter = PiAdapter::new(
+        bench.cfg.clone(),
+        bench.exec.clone(),
+        Duration::from_secs(10),
+    )
+    .with_ready_wait(WAIT)
+    .with_data_dir(bench.data.clone());
+    resume.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
+        parent_native_id: parent.clone(),
+        side_mcp: true,
+    });
+    resume.spec.native_conversation_id = Some(side.clone());
+    let started = resume.start_ok().await;
+    assert!(!started.fresh_fork);
+    assert_eq!(started.native_conversation_id, side);
+    let args = bench.starts().pop().unwrap();
+    assert_eq!(
+        arg_value(&args, "--session").as_deref(),
+        Some(side.as_str())
+    );
+    assert!(arg_value(&args, "--fork").is_none());
+    resume.close().await;
+
+    let mut refork = Bench::fixture("turn");
+    refork.data = bench.data.clone();
+    refork.exec = bench.exec.clone();
+    refork.cfg = bench.cfg.clone();
+    refork.adapter = PiAdapter::new(
+        bench.cfg.clone(),
+        bench.exec.clone(),
+        Duration::from_secs(10),
+    )
+    .with_ready_wait(WAIT)
+    .with_data_dir(bench.data.clone());
+    refork.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
+        parent_native_id: parent.clone(),
+        side_mcp: true,
+    });
+    refork.spec.native_conversation_id = Some("/srv/pi-test/missing-side.jsonl".into());
+    let started = refork.start_ok().await;
+    assert!(started.fresh_fork);
+    assert_ne!(
+        started.native_conversation_id,
+        "/srv/pi-test/missing-side.jsonl"
+    );
+    let args = bench.starts().pop().unwrap();
+    assert_eq!(arg_value(&args, "--fork").as_deref(), Some(parent.as_str()));
+    assert!(arg_value(&args, "--session").is_none());
+    refork.close().await;
+}
+
+#[tokio::test]
+async fn side_chat_start_is_read_only_isolated_and_no_approve() {
+    let mut bench = Bench::fixture("turn");
+    bench.spec.permission_mode = "read_only".into();
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
+        parent_native_id: "/srv/pi-test/parent.jsonl".into(),
+        side_mcp: true,
+    });
+    bench.start_ok().await;
+    let args = bench.starts().pop().unwrap();
+    assert!(arg_value(&args, "--no-approve").is_some());
+    let control: Value =
+        serde_json::from_slice(&fs::read(bench.exec.join("pi-control.json")).unwrap()).unwrap();
+    assert_eq!(control["mode"], "read_only");
+    assert_eq!(control["isolated"], true);
+    assert_eq!(control["mcp_allowed"], json!(["mcp__canterlot"]));
+    assert!(
+        control["free_tools"]
+            .to_string()
+            .contains("mcp__canterlot__"),
+        "{}",
+        control["free_tools"]
     );
     bench.close().await;
 }
