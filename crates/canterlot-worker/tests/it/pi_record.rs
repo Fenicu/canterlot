@@ -293,7 +293,13 @@ fn set_control_mode(lab: &Lab, mode: &str) {
     let mut control: Value =
         serde_json::from_slice(&fs::read(&lab.assets.control).unwrap()).unwrap();
     control["mode"] = json!(mode);
-    control["free_tools"] = json!([]);
+    control["generation"] = json!(1);
+    control["free_tools"] = json!([
+        {"name": "read", "source": "builtin:read"},
+        {"name": "ls", "source": "builtin:ls"},
+        {"name": "grep", "source": "builtin:grep"},
+        {"name": "find", "source": "builtin:find"},
+    ]);
     control["protected_paths"] = json!([]);
     fs::write(&lab.assets.control, control.to_string()).unwrap();
 }

@@ -236,3 +236,59 @@ fn every_permission_mode_parses_and_gated_modes_hold_cards() {
     assert!(RunMode::Bypass.tightens_to(RunMode::Ask));
     assert!(!RunMode::Ask.tightens_to(RunMode::Bypass));
 }
+
+fn call_start(id: &str) -> Value {
+    json!({
+        "type": "tool_execution_start",
+        "toolCallId": id,
+        "toolName": "bash",
+        "args": {"command": "printf hi"},
+    })
+}
+
+fn call_end(id: &str, executed: bool) -> Value {
+    let mut frame = json!({
+        "type": "tool_execution_end",
+        "toolCallId": id,
+        "toolName": "bash",
+        "result": {"content": []},
+        "isError": !executed,
+    });
+    if executed {
+        frame["durationMs"] = json!(1);
+    }
+    frame
+}
+
+fn gated_translator() -> Translator {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    translator.set_mode(RunMode::Ask);
+    translator.begin_run(Uuid::now_v7());
+    translator
+}
+
+#[test]
+fn a_blocked_end_does_not_consume_the_notice_of_a_later_call_with_the_same_id() {
+    let mut translator = gated_translator();
+    translator.on_frame(&call_start("call_1"));
+    translator.on_frame(&call_end("call_1", false));
+    assert_eq!(translator.take_protocol_violation(), None);
+
+    translator.on_frame(&call_start("call_1"));
+    translator.on_frame(&call_end("call_1", true));
+    assert_eq!(
+        translator.take_protocol_violation(),
+        Some("gate_notice_missing")
+    );
+}
+
+#[test]
+fn a_second_active_call_with_the_same_id_is_a_violation() {
+    let mut translator = gated_translator();
+    translator.on_frame(&call_start("call_1"));
+    translator.on_frame(&call_start("call_1"));
+    assert_eq!(
+        translator.take_protocol_violation(),
+        Some("tool_call_id_reused")
+    );
+}

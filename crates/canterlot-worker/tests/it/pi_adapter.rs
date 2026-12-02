@@ -312,7 +312,7 @@ async fn read_only_blocks_without_a_request() {
 }
 
 #[tokio::test]
-async fn interrupt_closes_a_pending_permission_request() {
+async fn interrupt_drops_a_pending_permission_request_without_closing_it_twice() {
     let mut bench = Bench::fixture("gate_interrupt");
     bench.spec.permission_mode = "ask".into();
     bench.start_ok().await;
@@ -327,10 +327,16 @@ async fn interrupt_closes_a_pending_permission_request() {
     ));
     let (end, events) = bench.until_finished().await;
     assert_eq!(end, RunEnd::Interrupted);
-    assert!(events.iter().any(|event| matches!(
-        event,
-        AdapterEvent::RequestClosed { request_id: closed, reason } if closed == &request_id && reason == "interrupted"
-    )));
+    // Карточку закрывает супервизор: адаптер второй `RequestClosed` не шлёт.
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestClosed { .. }))
+    );
+    assert!(matches!(
+        decide(&mut bench, &request_id, allow()).await,
+        DecisionOutcome::NotApplied(reason) if reason == "request_not_pending"
+    ));
     bench.close().await;
 }
 
