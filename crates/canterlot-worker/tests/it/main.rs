@@ -128,6 +128,8 @@ mod opencode_worker;
 mod owner_jobs;
 #[cfg(feature = "pi-live")]
 mod pi_launcher;
+#[cfg(feature = "pi-live")]
+mod pi_process;
 #[cfg(all(feature = "fault-injection", feature = "synthetic-adapter"))]
 mod pilot_e2e;
 mod precheck;
