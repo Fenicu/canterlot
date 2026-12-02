@@ -112,7 +112,12 @@
 </div>
 
 <style>
-  .reasoning { display: flex; flex-direction: column; min-width: 0; margin-block: calc(var(--s2) * -1); color: var(--secondary); }
+  .reasoning { display: flex; flex-direction: column; min-width: 0; margin-block: calc(var(--s2) * -1); color: var(--secondary); transition: margin-block-end var(--duration-expand) var(--ease-expand); }
+  /* Отрицательные поля ставят строку вровень с соседями, но у раскрытого блока нижнее из них
+     отнимает место у последней строки: тело и живое окно заканчиваются под шапкой следующей
+     карточки. Раскрытый блок возвращает поле за тот же срок, что идёт складка, поэтому сосед
+     едет вместе с ней, а не прыгает в конце. */
+  .reasoning[data-open] { margin-block-end: 0; }
   .toggle { white-space: nowrap; display: flex; align-items: center; gap: var(--s3); width: 100%; min-width: 0; min-height: var(--target); padding: var(--s0) var(--s4); border-radius: var(--radius-pill); background: var(--transparent); color: var(--secondary); font-size: var(--fs-sm); text-align: start; }
   .chevron { flex: none; color: var(--muted); transition: transform var(--duration-expand) var(--ease-expand); }
   .chevron :global(svg) { width: var(--icon-small); height: var(--icon-small); }
