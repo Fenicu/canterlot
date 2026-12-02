@@ -148,8 +148,11 @@ impl Lab {
             &assets.control,
             json!({
                 "version": 1,
+                "generation": 1,
                 "nonce": "0123456789abcdef0123456789abcdef",
                 "mode": "owner",
+                "free_tools": [],
+                "protected_paths": [],
             })
             .to_string(),
         )
@@ -185,6 +188,8 @@ impl Lab {
             self.sessions.clone().into_os_string(),
             OsString::from("--no-approve"),
             OsString::from("--no-mcp"),
+            OsString::from("-e"),
+            self.assets.first_gate.clone().into_os_string(),
         ];
         args.extend(extra.iter().cloned());
         self.spawn_with_args(args)

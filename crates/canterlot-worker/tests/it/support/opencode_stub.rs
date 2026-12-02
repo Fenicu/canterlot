@@ -231,6 +231,11 @@ impl Stub {
         Self { port, shared, task }
     }
 
+    /// Добавить ответ после старта: живые тесты узнают путь стенда только после него.
+    pub fn push(&self, reply: Reply) {
+        self.shared.lock().unwrap().replies.push_back(reply);
+    }
+
     pub fn requests(&self) -> Vec<Value> {
         self.shared.lock().unwrap().requests.clone()
     }

@@ -289,6 +289,125 @@ async fn record_unicode_image_long_bash() {
     assert!(session.finish().await.success());
 }
 
+fn set_control_mode(lab: &Lab, mode: &str) {
+    let mut control: Value =
+        serde_json::from_slice(&fs::read(&lab.assets.control).unwrap()).unwrap();
+    control["mode"] = json!(mode);
+    control["generation"] = json!(1);
+    control["free_tools"] = json!([
+        {"name": "read", "source": "builtin:read"},
+        {"name": "ls", "source": "builtin:ls"},
+        {"name": "grep", "source": "builtin:grep"},
+        {"name": "find", "source": "builtin:find"},
+    ]);
+    control["protected_paths"] = json!([]);
+    fs::write(&lab.assets.control, control.to_string()).unwrap();
+}
+
+async fn prompt(session: &mut crate::pi_lab::Session, text: &str) {
+    session
+        .request(json!({"type":"prompt","message":text}))
+        .await;
+}
+
+fn confirm_id(frame: &Value) -> String {
+    frame["id"].as_str().expect("confirm id").to_owned()
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn record_gate_asks_and_blocks() {
+    if !recording() {
+        return;
+    }
+    // Разрешение владельца: карточка, подтверждение, исполнение команды.
+    let lab = Lab::start(vec![
+        tool("bash", json!({"command":"printf GATE_ALLOW"})),
+        text("Done."),
+    ])
+    .await;
+    set_control_mode(&lab, "ask");
+    let mut session = lab.spawn_forwarding_confirms(&[]);
+    prompt(&mut session, "Run the gated tool").await;
+    let confirm = session
+        .wait_for(
+            |frame| frame["type"] == "extension_ui_request" && frame["method"] == "confirm",
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("gate confirm");
+    let id = confirm_id(&confirm);
+    session
+        .write(&json!({"type":"extension_ui_response","id":id,"confirmed":true}))
+        .await;
+    session.wait_settled().await.expect("settle");
+    session.write_fixture("gate_ask_allow", &lab.replacements());
+    assert!(session.finish().await.success());
+
+    // Отказ владельца: вызов закрыт, ход продолжается.
+    let lab = Lab::start(vec![
+        tool("bash", json!({"command":"printf GATE_DENY"})),
+        text("Done."),
+    ])
+    .await;
+    set_control_mode(&lab, "ask");
+    let mut session = lab.spawn_forwarding_confirms(&[]);
+    prompt(&mut session, "Run the gated tool").await;
+    let confirm = session
+        .wait_for(
+            |frame| frame["type"] == "extension_ui_request" && frame["method"] == "confirm",
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("gate confirm");
+    let id = confirm_id(&confirm);
+    session
+        .write(&json!({"type":"extension_ui_response","id":id,"confirmed":false}))
+        .await;
+    session.wait_settled().await.expect("settle");
+    session.write_fixture("gate_ask_deny", &lab.replacements());
+    assert!(session.finish().await.success());
+
+    // read_only: без вопроса, сразу отказ.
+    let lab = Lab::start(vec![
+        tool("bash", json!({"command":"printf GATE_READ_ONLY"})),
+        text("Done."),
+    ])
+    .await;
+    set_control_mode(&lab, "read_only");
+    let mut session = lab.spawn(&[]);
+    prompt(&mut session, "Run the gated tool").await;
+    session.wait_settled().await.expect("settle");
+    session.write_fixture("gate_read_only", &lab.replacements());
+    assert!(session.finish().await.success());
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn record_gate_interrupt_with_pending_confirm() {
+    if !recording() {
+        return;
+    }
+    let lab = Lab::start(vec![
+        tool("bash", json!({"command":"printf GATE_INTERRUPT"})),
+        text("Done."),
+    ])
+    .await;
+    set_control_mode(&lab, "ask");
+    let mut session = lab.spawn_forwarding_confirms(&[]);
+    prompt(&mut session, "Run the gated tool").await;
+    session
+        .wait_for(
+            |frame| frame["type"] == "extension_ui_request" && frame["method"] == "confirm",
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("gate confirm");
+    session.request(json!({"type":"abort"})).await;
+    session.write_fixture("gate_interrupt", &lab.replacements());
+    assert!(session.finish().await.success());
+}
+
 #[tokio::test]
 #[ignore = "L2: настоящий pi, см. заголовок файла"]
 async fn record_compaction() {

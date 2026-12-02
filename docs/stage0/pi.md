@@ -63,7 +63,7 @@
 | Несколько вводов | PASS | последовательный `prompt` после `agent_settled`; во время хода нужен `steer`/`followUp` | `steer.jsonl`, `clear_queue.jsonl` | `prompt` во время хода без `streamingBehavior` отклоняется |
 | Потоковый текст | PASS | `message_update {assistantMessageEvent:{type:"text_delta"}}`, финал `message_end` | `turn.jsonl` | дельты без накопительного `partial` |
 | Инструменты и ошибки | PASS | `tool_execution_start/update/end`; `isError` | `tool_call.jsonl`, `long_bash.jsonl` | блокировка расширением даёт `isError:true`, ход продолжается |
-| Разрешения | заготовка | гейт как встроенное расширение, `tool_call` | `abort_confirm.jsonl` | карточки и режимы `ask`/`read_only` — фаза B |
+| Разрешения | PASS | гейт как встроенное расширение, `tool_call`, `ctx.ui.notify`/`confirm` | `gate_ask_allow.jsonl`, `gate_ask_deny.jsonl`, `gate_read_only.jsonl`, `gate_interrupt.jsonl` | вопросы владельца — фаза C |
 | Структурированные вопросы | нет | — | — | в базовой версии не поддерживаются |
 | Прерывание | PASS | `clear_queue`, затем `abort`; процесс жив | `abort.jsonl`, `abort_confirm.jsonl` | открытые диалоги закрываются `cancelled:true` или отменой |
 | Возобновление | PASS | новый процесс с `--session <файл>` | `session_resume.jsonl` | путь к файлу — единственный способ продолжить |
@@ -158,6 +158,12 @@ cargo test -p canterlot-worker --features pi-live --test it pi_record::record_pe
 - Встроенный гейт остаётся последним и после `new_session`: расширение-переписыватель меняло `bash` на `printf REWRITTEN`, и логирующий гейт видел уже переписанную команду.
 - `sourceInfo` отличает встроенные инструменты: `path:"builtin:read"`, `source:"builtin"`; заменённый расширением инструмент имеет путь расширения.
 - Вложенный вызов codemode виден гейту с `parentToolCallId`, равным id вызова `codemode`: `{"name":"read","parent":"call_0_stub"}`.
+- Инструменты MCP-сервера `canterlot` приходят с `sourceInfo.path:"builtin:mcp"`, `source:"builtin"`, `scope:"temporary"`. Живая проба: `mcp.json` с сервером `canterlot` и инструментом `plan_list` даёт `pi.getAllTools()` запись `{"name":"mcp__canterlot__plan_list","sourceInfo":{"path":"builtin:mcp","source":"builtin","scope":"temporary","origin":"top-level"}}`. Поэтому в `free_tools` источник таких вызовов — `builtin:mcp`, а не имя сервера.
+- `ctx.ui.confirm` без `timeout`, но с `signal` из `ctx` снимается прерыванием: `abort` разрешает вопрос значением `false`, и ход доходит до `agent_settled`. Без `signal` и без `timeout` вопрос не снимается прерыванием и `abort` не отвечает.
+- Первый гейт — отдельное расширение, переданное путём через `-e`. Загрузчик ставит его до обнаруженных расширений, поэтому он запоминает исходный объект `event.input` по `toolCallId`, а последний встроенный гейт сверяет ссылку и снимок `JSON.stringify`. Замена `event.input` целиком блокируется, изменение вложенного аргумента во время ожидания подтверждения — тоже. Оба гейта сообщают готовность: `canterlot-first` → `ready:<nonce>`, `canterlot` → `gate-ready:<nonce>`.
+- Диалог, открытый в `session_start`, клиент ответить не может: Pi привязывает stdin только после этого обработчика. Первый гейт на один оборот цикла подменяет `ctx.ui.confirm/select/input/editor` отменой, поэтому старт не зависает; после привязки ввода восстанавливает их.
+- Контрольный файл несёт `generation`, растущее на каждой перезаписи. Уведомления, подтверждения и квитанции несут его же. После ответа владельца гейт перечитывает файл: если поколение сменилось и новая политика не разрешает вызов, вызов блокируется. Ответ на подтверждение из старого поколения при ужесточившейся политике — `confirmed:false`.
+- Инструменты MCP не входят в `free_tools`: встроенное расширение Pi отдаёт всем серверам один `sourceInfo.path = "builtin:mcp"`, поэтому сервер, названный `canterlot`, неотличим от нашего. В `ask` они спрашивают, в `read_only` закрываются до фазы C, где вызовы привяжутся к нашему relay.
 
 ### S7. Ввод во время сжатия
 
@@ -193,5 +199,9 @@ cargo test -p canterlot-worker --features pi-live --test it pi_record::record_co
 | `unicode.jsonl` | U+2028/U+2029 внутри строки |
 | `no_models.jsonl` | отказ без моделей вместо зависания |
 | `probe.jsonl` | `get_state`, модели, уровни, команды |
+| `gate_ask_allow.jsonl` | `ask`: уведомление гейта, подтверждение владельца, исполнение `bash` |
+| `gate_ask_deny.jsonl` | `ask`: отказ владельца, заблокированный вызов, ход продолжается |
+| `gate_read_only.jsonl` | `read_only`: отказ без вопроса |
+| `gate_interrupt.jsonl` | прерывание с открытым подтверждением гейта |
 
 Все пути стенда заменены на `/srv/pi-test/…`; данные — только заглушка провайдера и вымышленные модели.

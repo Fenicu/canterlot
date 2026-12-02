@@ -43,21 +43,50 @@ const KNOWN: &[&str] = &[
 const BLOCK_NAMESPACE: Uuid = Uuid::from_u128(0x0f8d_65a1_4c3e_5b97_a2d4_61c8_0e37_9b52);
 const ERROR_TEXT_BYTES: usize = 4096;
 
-/// Режим разрешений, который влияет на карточки вызовов. В фазе A достижимы
-/// только `owner` и `bypass`; остальные режимы гейт не пропускает.
+/// Режим разрешений. В `ask` и `read_only` карточка вызова ждёт уведомления
+/// гейта; в `owner` и `bypass` она выходит сразу с пометкой политики CLI.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunMode {
     Owner,
+    Ask,
     Bypass,
+    ReadOnly,
 }
 
 impl RunMode {
     pub fn parse(mode: &str) -> Option<Self> {
         match mode {
             "owner" => Some(Self::Owner),
+            "ask" => Some(Self::Ask),
             "bypass" => Some(Self::Bypass),
+            "read_only" => Some(Self::ReadOnly),
             _ => None,
         }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Ask => "ask",
+            Self::Bypass => "bypass",
+            Self::ReadOnly => "read_only",
+        }
+    }
+
+    /// Режим, в котором гейт спрашивает или отказывает.
+    pub fn is_gated(self) -> bool {
+        matches!(self, Self::Ask | Self::ReadOnly)
+    }
+
+    /// Сужение: переход от более широкого режима к `ask`/`read_only`.
+    /// `owner` и `bypass` одинаково широкие для гейта: в обоих он молчит.
+    pub fn tightens_to(self, next: Self) -> bool {
+        let rank = |mode: Self| match mode {
+            Self::ReadOnly => 0,
+            Self::Ask => 1,
+            Self::Owner | Self::Bypass => 2,
+        };
+        next.is_gated() && rank(next) < rank(self)
     }
 }
 
@@ -106,11 +135,15 @@ struct ToolState {
     result_block: Option<Uuid>,
     result_text: String,
     result_started: bool,
+    /// Режим на момент начала вызова: сужение посреди хода не превращает
+    /// уже пропущенный вызов в нарушение протокола.
+    gated: bool,
 }
 
 pub struct Translator {
     session: String,
     model: String,
+    mode: RunMode,
     command: Option<Uuid>,
     /// Номер сообщения ассистента в сессии; не сбрасывается между ходами, иначе
     /// идентификаторы блоков двух ходов совпали бы.
@@ -119,6 +152,12 @@ pub struct Translator {
     blocks: HashMap<(u64, u32), BlockState>,
     tools: HashMap<String, ToolState>,
     held: HeldTools,
+    /// Уведомления гейта, пришедшие по вызовам текущего хода.
+    noticed: HashSet<String>,
+    /// Вызовы, которые уже начали исполняться: повторный `tool_execution_start`
+    /// с тем же id — нарушение протокола.
+    started_calls: HashSet<String>,
+    violation: Option<&'static str>,
     usage: BTreeMap<String, Tally>,
     last_error: Option<String>,
     last_stop: Option<String>,
@@ -130,12 +169,16 @@ impl Translator {
         Self {
             session: session.to_owned(),
             model: model.to_owned(),
+            mode: RunMode::Owner,
             command: None,
             message_index: 0,
             current: None,
             blocks: HashMap::new(),
             tools: HashMap::new(),
             held: HeldTools::default(),
+            noticed: HashSet::new(),
+            started_calls: HashSet::new(),
+            violation: None,
             usage: BTreeMap::new(),
             last_error: None,
             last_stop: None,
@@ -147,6 +190,37 @@ impl Translator {
         self.model = model.to_owned();
     }
 
+    pub fn set_mode(&mut self, mode: RunMode) {
+        self.mode = mode;
+    }
+
+    /// Нарушение протокола гейта: вызов исполнился без уведомления.
+    pub fn take_protocol_violation(&mut self) -> Option<&'static str> {
+        self.violation.take()
+    }
+
+    /// Уведомление гейта: снять карточку вызова или оставить её ждать владельца.
+    pub fn on_gate_notice(&mut self, notice: &super::gate::GateNotice) -> Vec<AdapterEvent> {
+        let mut out = VecDeque::new();
+        self.noticed.insert(notice.tool_call_id.clone());
+        if let Some(tool) = self.tools.get_mut(&notice.tool_call_id) {
+            // Карточка показывает окончательный вход: расширения могли изменить его
+            // после `tool_execution_start`.
+            tool.args = notice.input.clone();
+        }
+        match notice.decision {
+            super::gate::GateDecision::Free => {
+                self.held
+                    .release(&notice.tool_call_id, Some("cli_policy"), &mut out);
+            }
+            super::gate::GateDecision::Deny => {
+                self.held.release(&notice.tool_call_id, None, &mut out);
+            }
+            super::gate::GateDecision::Ask => {}
+        }
+        out.into()
+    }
+
     /// Ввод принят: события блока приписываются этой команде.
     pub fn begin_run(&mut self, command: Uuid) {
         self.command = Some(command);
@@ -156,6 +230,9 @@ impl Translator {
         self.held = HeldTools::default();
         self.blocks.clear();
         self.tools.clear();
+        self.noticed.clear();
+        self.started_calls.clear();
+        self.violation = None;
         self.current = None;
     }
 
@@ -165,6 +242,9 @@ impl Translator {
         self.held = HeldTools::default();
         self.blocks.clear();
         self.tools.clear();
+        self.noticed.clear();
+        self.started_calls.clear();
+        self.violation = None;
         self.current = None;
     }
 
@@ -310,6 +390,7 @@ impl Translator {
                     result_block: None,
                     result_text: String::new(),
                     result_started: false,
+                    gated: self.mode.is_gated(),
                 },
             );
             self.held.hold(
@@ -583,20 +664,39 @@ impl Translator {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        if !self.started_calls.insert(id.to_owned()) {
+            if self.violation.is_none() {
+                self.violation = Some("tool_call_id_reused");
+            }
+            out.push_back(self.diagnostic(
+                "tool_call_id_reused",
+                "tool_execution_start",
+                false,
+                frame,
+            ));
+            return;
+        }
         let args = frame.get("args").cloned().unwrap_or(Value::Null);
-        let call_block = match self.tools.get_mut(id) {
+        match self.tools.get_mut(id) {
             Some(tool) => {
                 tool.args = args;
                 if !name.is_empty() {
                     tool.name = name;
                 }
-                tool.call_block
             }
             None => {
                 let block = Uuid::new_v5(
                     &BLOCK_NAMESPACE,
                     format!("{}\0tool\0{}", self.session, id).as_bytes(),
                 );
+                // Вложенный вызов codemode приходит без `toolcall_end`: родитель
+                // известен только по `parentToolCallId`.
+                let parent = frame
+                    .get("parentToolCallId")
+                    .and_then(Value::as_str)
+                    .and_then(|parent| self.tools.get(parent))
+                    .map(|tool| tool.call_block);
+                let gated = self.mode.is_gated();
                 self.tools.insert(
                     id.to_owned(),
                     ToolState {
@@ -606,13 +706,19 @@ impl Translator {
                         result_block: None,
                         result_text: String::new(),
                         result_started: false,
+                        gated,
                     },
                 );
-                out.push_back(self.started_event(block, BlockKind::ToolCall, Some(name), None));
-                block
+                self.held.hold(
+                    id.to_owned(),
+                    block,
+                    self.started_event(block, BlockKind::ToolCall, Some(name), parent),
+                );
             }
         };
-        self.held.release(id, Some("cli_policy"), out);
+        if !self.mode.is_gated() {
+            self.held.release(id, Some("cli_policy"), out);
+        }
         out.push_back(AdapterEvent::Phase {
             phase: Phase::RunningTool,
             tool_name: Some(
@@ -623,7 +729,6 @@ impl Translator {
             ),
             summary: None,
         });
-        let _ = call_block;
     }
 
     fn content_text(content: &Value) -> String {
@@ -727,6 +832,23 @@ impl Translator {
         let Some(mut tool) = self.tools.remove(&id) else {
             return;
         };
+        // Карточка, которую гейт не снял (вызов закрыт раньше или уведомления не
+        // было), выходит без пометки разрешения.
+        self.held.release(&id, None, out);
+        self.started_calls.remove(&id);
+        let noticed = self.noticed.remove(&id);
+        let executed = frame.get("durationMs").is_some();
+        if tool.gated && executed && !noticed {
+            if self.violation.is_none() {
+                self.violation = Some("gate_notice_missing");
+            }
+            out.push_back(self.diagnostic(
+                "gate_notice_missing",
+                "tool_execution_end",
+                false,
+                frame,
+            ));
+        }
         let result = frame.get("result").cloned().unwrap_or(Value::Null);
         let text = Self::content_text(&result);
         let block = self.result_block(&id, &mut tool, out);
@@ -900,6 +1022,8 @@ impl Translator {
         });
         self.current = None;
         self.blocks.clear();
+        self.noticed.clear();
+        self.started_calls.clear();
         self.last_error = None;
         self.last_stop = None;
     }

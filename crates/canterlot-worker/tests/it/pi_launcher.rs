@@ -142,7 +142,12 @@ async fn launcher_starts_rpc_and_gate_reports_ready() {
     drop(stdin);
     let _ = close(&mut child).await;
     let stderr = stderr_task.await.unwrap();
-    assert!(read.is_ok(), "pi did not answer in time; stderr: {stderr}");
+    assert!(
+        read.is_ok(),
+        "pi did not answer in time; response={} status={} stderr: {stderr}",
+        response.is_some(),
+        status.is_some()
+    );
     let response = response.expect("get_state response");
     assert_eq!(response["command"], "get_state");
     assert_eq!(response["success"], true);

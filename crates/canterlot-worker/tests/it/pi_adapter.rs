@@ -4,11 +4,12 @@
 //! и записанные кадры этапа 0. Сценарии герметичны: каталог агента и сессии во
 //! временном каталоге, провайдер не нужен.
 
+use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use canterlot_worker::{
     adapter::{
-        Adapter, AdapterError, AdapterEvent, CloseMode, InstructionMode, InstructionSpec,
-        InterruptOutcome, RunEnd, SettingsChange, StartSpec, Started, Transmission,
-        TransmitOutcome,
+        Adapter, AdapterError, AdapterEvent, CloseMode, DecisionOutcome, InstructionMode,
+        InstructionSpec, InterruptOutcome, RunEnd, SettingsChange, StartSpec, Started,
+        Transmission, TransmitOutcome,
         pi::{PiAdapter, events::evidence_path},
     },
     config::PiConfig,
@@ -165,6 +166,25 @@ impl Bench {
             .expect("transmit must finish")
     }
 
+    async fn until_request(&mut self) -> (String, Value, Vec<AdapterEvent>) {
+        let mut events = Vec::new();
+        loop {
+            let event = self.event().await;
+            if let AdapterEvent::RequestOpened {
+                request_id,
+                kind,
+                payload,
+            } = &event
+            {
+                assert_eq!(kind, "permission");
+                let (request_id, payload) = (request_id.clone(), payload.clone());
+                events.push(event);
+                return (request_id, payload, events);
+            }
+            events.push(event);
+        }
+    }
+
     async fn until_finished(&mut self) -> (RunEnd, Vec<AdapterEvent>) {
         let mut events = Vec::new();
         loop {
@@ -192,6 +212,132 @@ impl Bench {
             .filter(|frame| frame.get("fake_pi_start").is_none())
             .collect()
     }
+}
+
+fn allow() -> DecisionPayload {
+    DecisionPayload::Permission {
+        behavior: PermissionBehavior::Allow,
+        message: None,
+    }
+}
+
+fn deny() -> DecisionPayload {
+    DecisionPayload::Permission {
+        behavior: PermissionBehavior::Deny,
+        message: None,
+    }
+}
+
+async fn decide(bench: &mut Bench, request_id: &str, decision: DecisionPayload) -> DecisionOutcome {
+    tokio::time::timeout(WAIT, bench.adapter.deliver_decision(request_id, &decision))
+        .await
+        .expect("decision must finish")
+}
+
+#[tokio::test]
+async fn ask_allow_opens_a_card_and_applies_the_decision() {
+    let mut bench = Bench::fixture("gate_ask_allow");
+    bench.spec.permission_mode = "ask".into();
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Run the gated tool")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (request_id, payload, _) = bench.until_request().await;
+    assert_eq!(payload["tool_name"], "bash");
+    assert_eq!(payload["command"], "printf GATE_ALLOW");
+    assert!(matches!(
+        decide(&mut bench, &request_id, allow()).await,
+        DecisionOutcome::Applied(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { text, .. } if text == "GATE_ALLOW"
+    )));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn ask_deny_shows_a_blocked_card_and_the_turn_goes_on() {
+    let mut bench = Bench::fixture("gate_ask_deny");
+    bench.spec.permission_mode = "ask".into();
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Run the gated tool")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (request_id, payload, _) = bench.until_request().await;
+    assert_eq!(payload["command"], "printf GATE_DENY");
+    assert!(matches!(
+        decide(&mut bench, &request_id, deny()).await,
+        DecisionOutcome::Applied(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { text, .. } if text == "denied by the owner"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { summary: Some(summary), .. } if summary == "bash: failed"
+    )));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn read_only_blocks_without_a_request() {
+    let mut bench = Bench::fixture("gate_read_only");
+    bench.spec.permission_mode = "read_only".into();
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Run the gated tool")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. }))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { text, .. }
+            if text == "read-only mode: bash is not allowed"
+    )));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn interrupt_drops_a_pending_permission_request_without_closing_it_twice() {
+    let mut bench = Bench::fixture("gate_interrupt");
+    bench.spec.permission_mode = "ask".into();
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Run the gated tool")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (request_id, _, _) = bench.until_request().await;
+    assert!(matches!(
+        bench.adapter.interrupt().await,
+        InterruptOutcome::Acknowledged
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Interrupted);
+    // Карточку закрывает супервизор: адаптер второй `RequestClosed` не шлёт.
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestClosed { .. }))
+    );
+    assert!(matches!(
+        decide(&mut bench, &request_id, allow()).await,
+        DecisionOutcome::NotApplied(reason) if reason == "request_not_pending"
+    ));
+    bench.close().await;
 }
 
 #[tokio::test]

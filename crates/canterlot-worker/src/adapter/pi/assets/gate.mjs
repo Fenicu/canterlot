@@ -1,33 +1,309 @@
-// Гейт canterlot как встроенное расширение Pi. Заготовка: подтверждает готовность
-// и пропускает режимы владельца, остальные режимы закрывает до появления карточек.
+// Гейт canterlot как встроенное расширение Pi. Загружается последним, поэтому
+// видит вход после всех расширений владельца. Политику не держит: каждый вызов
+// читает pi-control.json, который воркер переписывает атомарно.
+//
+// Согласованный вход. Первый гейт (canterlot-pi-gate-first.mjs, путь в `-e`)
+// запоминает исходный объект `event.input` по `toolCallId`. Этот гейт сверяет
+// ссылку и снимок: расширение не может показать владельцу один вход, а исполнить
+// другой. В `owner`/`bypass` оба гейта молчат.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, resolve, sep } from "node:path";
+
+const GATE_MARKER = "canterlot.gate";
+const DECISION_MARKER = "canterlot.decision";
+const PERMISSION_TITLE = "canterlot.permission:";
+const FIRST_INPUTS = "__canterlotGateFirstInputs";
+/// Потолок полной карточки разрешения: запрос владельцу должен влезть в пакет хаба.
+const PERMISSION_PAYLOAD_LIMIT = 240_000;
+const MODES = new Set(["owner", "ask", "bypass", "read_only"]);
+const PATH_TOOLS = new Set(["read", "ls", "grep", "find"]);
+const RECURSIVE_TOOLS = new Set(["grep", "find"]);
+
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/// Строгая схема: любое расхождение делает политику неизвестной, а значит закрытой.
+function validateControl(raw) {
+  if (!isObject(raw)) return null;
+  if (raw.version !== 1) return null;
+  if (!Number.isInteger(raw.generation) || raw.generation < 0) return null;
+  if (typeof raw.nonce !== "string" || raw.nonce.length === 0) return null;
+  if (typeof raw.mode !== "string" || !MODES.has(raw.mode)) return null;
+  if (!Array.isArray(raw.free_tools)) return null;
+  for (const entry of raw.free_tools) {
+    if (!isObject(entry)) return null;
+    if (typeof entry.name !== "string" || entry.name.length === 0) return null;
+    if (typeof entry.source !== "string" || entry.source.length === 0) return null;
+  }
+  if (!Array.isArray(raw.protected_paths)) return null;
+  if (!raw.protected_paths.every((path) => typeof path === "string" && path.length > 0)) {
+    return null;
+  }
+  return raw;
+}
 
 function readControl() {
   const path = process.env.CANTERLOT_PI_CONTROL;
   if (!path) return null;
   try {
-    return JSON.parse(readFileSync(path, "utf8"));
+    return validateControl(JSON.parse(readFileSync(path, "utf8")));
   } catch {
     return null;
   }
 }
 
+function sourceOf(pi, name) {
+  const tools = pi.getAllTools();
+  if (!Array.isArray(tools)) return null;
+  const tool = tools.find((candidate) => candidate && candidate.name === name);
+  const source = tool && tool.sourceInfo && tool.sourceInfo.path;
+  return typeof source === "string" && source ? source : null;
+}
+
+/// `~` раскрывается как в Pi (`normalizePath`), относительный путь считается от cwd.
+function resolveArg(raw, cwd) {
+  let path = typeof raw === "string" && raw.length > 0 ? raw : ".";
+  if (path === "~") path = homedir();
+  else if (path.startsWith("~/")) path = join(homedir(), path.slice(2));
+  return resolve(cwd, path);
+}
+
+function real(path) {
+  try {
+    statSync(path);
+    return realpathSync(path);
+  } catch {
+    return null;
+  }
+}
+
+function protectedReal(path) {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
+function inside(path, root) {
+  if (!path || !root) return false;
+  const prefix = root.endsWith(sep) ? root : root + sep;
+  return path === root || path.startsWith(prefix);
+}
+
+function protectedRoots(control) {
+  return control.protected_paths.map(protectedReal);
+}
+
+/// `read` и `ls` смотрят ровно свой путь; `grep`/`find` обходят каталог, поэтому
+/// их корень не должен ни лежать в защищённом каталоге, ни быть его предком.
+function scopeIsFree(toolName, input, control, cwd) {
+  if (!PATH_TOOLS.has(toolName)) return true;
+  const root = real(resolveArg(input && input.path, cwd));
+  if (!root) return false;
+  const roots = protectedRoots(control);
+  if (roots.some((protectedRoot) => inside(root, protectedRoot))) return false;
+  if (RECURSIVE_TOOLS.has(toolName)) {
+    let isDirectory = false;
+    try {
+      isDirectory = statSync(root).isDirectory();
+    } catch {
+      return false;
+    }
+    if (isDirectory && roots.some((protectedRoot) => inside(protectedRoot, root))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isFree(pi, control, toolName, input, cwd) {
+  const entry = control.free_tools.find((candidate) => candidate.name === toolName);
+  if (!entry) return false;
+  if (sourceOf(pi, toolName) !== entry.source) return false;
+  return scopeIsFree(toolName, input, control, cwd);
+}
+
+function noticeBase(control, event) {
+  return {
+    marker: GATE_MARKER,
+    nonce: control.nonce,
+    generation: control.generation,
+    mode: control.mode,
+    toolCallId: event.toolCallId,
+    parentToolCallId: event.parentToolCallId ?? null,
+    toolName: event.toolName,
+  };
+}
+
+function notice(control, event, decision, input) {
+  return JSON.stringify({ ...noticeBase(control, event), input, decision });
+}
+
+/// Тот же вид, что собирает воркер для карточки: по нему считается потолок.
+function permissionPayload(toolName, toolCallId, input) {
+  const payload = {
+    tool_name: toolName,
+    tool_use_id: toolCallId,
+    agent: "orchestrator",
+    deny_also_interrupts: false,
+    input_full: true,
+    input,
+  };
+  if (toolName === "bash") {
+    payload.command =
+      typeof input.command === "string" ? input.command : JSON.stringify(input.command ?? input);
+  }
+  if (toolName === "edit" || toolName === "write") {
+    payload.input = { ...input, file_path: input.path ?? null };
+  }
+  return payload;
+}
+
+function blocked(reason) {
+  return { block: true, reason };
+}
+
 export default function gate(pi) {
   pi.on("session_start", async (_event, ctx) => {
     const control = readControl();
-    if (!control || typeof control.nonce !== "string") return;
+    if (!control) return;
     ctx.ui.setStatus("canterlot", "gate-ready:" + control.nonce);
   });
 
-  pi.on("tool_call", async () => {
+  pi.on("tool_call", async (event, ctx) => {
     const control = readControl();
+    // Без валидной политики режим неизвестен: закрываем всё.
     if (!control) {
-      return { block: true, reason: "canterlot gate: control file unavailable" };
+      return blocked("canterlot gate: control file unavailable");
     }
     if (control.mode === "owner" || control.mode === "bypass") {
+      globalThis[FIRST_INPUTS]?.delete(event.toolCallId);
       return undefined;
     }
-    return { block: true, reason: "canterlot gate: mode not supported yet" };
+
+    const inputs = globalThis[FIRST_INPUTS];
+    const original = inputs && inputs.get(event.toolCallId);
+    try {
+      if (!original) {
+        // Первый гейт не загрузился или не увидел вызов: доказывать нечего.
+        return blocked("canterlot gate: first gate did not see this call");
+      }
+      if (event.input !== original) {
+        return blocked("arguments were replaced by an extension; cannot approve");
+      }
+      let snapshot;
+      try {
+        snapshot = JSON.stringify(original);
+      } catch {
+        return blocked("arguments cannot be serialized; cannot approve");
+      }
+      const input = JSON.parse(snapshot);
+      const cwd = process.cwd();
+      const free = isFree(pi, control, event.toolName, original, cwd);
+
+      if (free) {
+        ctx.ui.notify(notice(control, event, "free", input), "info");
+        return undefined;
+      }
+      if (control.mode === "read_only") {
+        ctx.ui.notify(notice(control, event, "deny", input), "info");
+        return blocked(`read-only mode: ${event.toolName} is not allowed`);
+      }
+      if (control.mode !== "ask") {
+        ctx.ui.notify(notice(control, event, "deny", input), "info");
+        return blocked("canterlot gate: unknown mode");
+      }
+
+      const payload = permissionPayload(event.toolName, event.toolCallId, input);
+      const bytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
+      if (bytes > PERMISSION_PAYLOAD_LIMIT) {
+        // В отказе нет входа: иначе он сам не влезет в карточку.
+        ctx.ui.notify(
+          JSON.stringify({
+            marker: GATE_MARKER,
+            nonce: control.nonce,
+            generation: control.generation,
+            mode: control.mode,
+            toolCallId: event.toolCallId,
+            toolName: event.toolName,
+            decision: "deny",
+            bytes,
+          }),
+          "info",
+        );
+        return blocked("arguments too large to approve in ask mode");
+      }
+
+      const dialogId = crypto.randomUUID();
+      const message = JSON.stringify({
+        ...noticeBase(control, event),
+        input,
+        decision: "ask",
+        dialogId,
+      });
+      ctx.ui.notify(message, "info");
+      let allowed = false;
+      try {
+        // Без срока: владелец отвечает с телефона сколько нужно. Сигнал хода
+        // нужен, чтобы прерывание сняло вопрос, а не оставило его висеть.
+        allowed = await ctx.ui.confirm(PERMISSION_TITLE + control.nonce, message, {
+          signal: ctx.signal,
+        });
+      } catch {
+        allowed = false;
+      }
+
+      // Между показом карточки и ответом политика могла сузиться, а вход —
+      // измениться. Сверяем и то, и другое до исполнения.
+      if (JSON.stringify(original) !== snapshot) {
+        ack(control, event, ctx, dialogId, false);
+        return blocked("arguments changed while waiting for approval");
+      }
+      if (event.input !== original) {
+        ack(control, event, ctx, dialogId, false);
+        return blocked("arguments were replaced by an extension; cannot approve");
+      }
+      const after = readControl();
+      if (!after) {
+        ack(control, event, ctx, dialogId, false);
+        return blocked("canterlot gate: control file unavailable");
+      }
+      if (after.generation !== control.generation) {
+        const stillFree = isFree(pi, after, event.toolName, original, cwd);
+        const allows =
+          after.mode === "owner" || after.mode === "bypass" || stillFree;
+        if (after.mode === "read_only" && !stillFree) {
+          ack(after, event, ctx, dialogId, false);
+          return blocked(`read-only mode: ${event.toolName} is not allowed`);
+        }
+        if (!allows && after.mode !== "ask") {
+          ack(after, event, ctx, dialogId, false);
+          return blocked("permission policy changed while waiting for approval");
+        }
+      }
+      ack(after, event, ctx, dialogId, allowed === true);
+      if (allowed === true) return undefined;
+      return blocked("denied by the owner");
+    } finally {
+      inputs?.delete(event.toolCallId);
+    }
   });
+}
+
+function ack(control, event, ctx, dialogId, allowed) {
+  ctx.ui.notify(
+    JSON.stringify({
+      marker: DECISION_MARKER,
+      nonce: control.nonce,
+      generation: control.generation,
+      dialogId,
+      toolCallId: event.toolCallId,
+      allowed: allowed === true,
+    }),
+    "info",
+  );
 }

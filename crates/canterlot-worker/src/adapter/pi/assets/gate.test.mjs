@@ -1,0 +1,290 @@
+// Проверки гейта без Pi: те же файлы расширений, что уезжают в воркер,
+// поддельные `pi` и `ctx`. Запускается из Rust-теста `assets::tests`.
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import gateFirst from "./gate-first.mjs";
+import gate from "./gate.mjs";
+
+const root = mkdtempSync(join(tmpdir(), "canterlot-gate-"));
+const protectedDir = join(root, "protected");
+const childSentinel = join(protectedDir, "sentinel.txt");
+const home = join(root, "home");
+mkdirSync(protectedDir, { recursive: true });
+mkdirSync(join(home, ".pi/agent"), { recursive: true });
+writeFileSync(childSentinel, "SENTINEL");
+writeFileSync(join(root, "outside.txt"), "OUTSIDE");
+process.env.HOME = home;
+process.chdir(root);
+const controlPath = join(root, "pi-control.json");
+process.env.CANTERLOT_PI_CONTROL = controlPath;
+
+const TOOLS = ["read", "ls", "grep", "find"].map((name) => ({
+  name,
+  sourceInfo: { path: `builtin:${name}`, source: "builtin" },
+}));
+
+function control(overrides = {}) {
+  return {
+    version: 1,
+    generation: 1,
+    nonce: "nonce-1",
+    mode: "ask",
+    free_tools: TOOLS.map((tool) => ({
+      name: tool.name,
+      source: tool.sourceInfo.path,
+    })),
+    protected_paths: [protectedDir],
+    ...overrides,
+  };
+}
+
+function writeControl(value) {
+  writeFileSync(controlPath, JSON.stringify(value));
+}
+
+function fakePi() {
+  const handlers = {};
+  return {
+    handlers,
+    on(event, handler) {
+      (handlers[event] ??= []).push(handler);
+    },
+    getAllTools() {
+      return TOOLS;
+    },
+  };
+}
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function context(confirm = async () => true) {
+  const notices = [];
+  const statuses = [];
+  return {
+    notices,
+    statuses,
+    signal: undefined,
+    ui: {
+      notify(message) {
+        notices.push(JSON.parse(message));
+      },
+      setStatus(key, text) {
+        statuses.push([key, text]);
+      },
+      confirm,
+    },
+  };
+}
+
+function rig() {
+  const first = fakePi();
+  const last = fakePi();
+  gateFirst(first);
+  gate(last);
+  return { first, last };
+}
+
+function rigged() {
+  return rig();
+}
+
+async function runTool(rigged, event, ctx, mutate) {
+  for (const handler of rigged.first.handlers.tool_call ?? []) {
+    await handler(event, ctx);
+  }
+  if (mutate) mutate(event);
+  let result;
+  for (const handler of rigged.last.handlers.tool_call ?? []) {
+    result = await handler(event, ctx);
+  }
+  return result;
+}
+
+function bash(command) {
+  return { toolName: "bash", toolCallId: "call-1", input: { command } };
+}
+
+const tests = [];
+function test(name, fn) {
+  tests.push({ name, fn });
+}
+
+test("a_free_read_outside_protected_paths_runs_without_a_card", async () => {
+  writeControl(control());
+  const ctx = context();
+  const result = await runTool(rigged(), {
+    toolName: "read",
+    toolCallId: "call-1",
+    input: { path: join(root, "outside.txt") },
+  }, ctx);
+  assert.equal(result, undefined);
+  assert.equal(ctx.notices[0].decision, "free");
+});
+
+test("a_read_inside_a_protected_path_asks", async () => {
+  writeControl(control());
+  const ctx = context(async () => false);
+  const result = await runTool(rigged(), {
+    toolName: "read",
+    toolCallId: "call-1",
+    input: { path: childSentinel },
+  }, ctx);
+  assert.equal(result.block, true);
+  assert.equal(ctx.notices[0].decision, "ask");
+});
+
+test("grep_from_a_parent_of_a_protected_dir_asks", async () => {
+  writeControl(control());
+  const ctx = context(async () => false);
+  const result = await runTool(rigged(), {
+    toolName: "grep",
+    toolCallId: "call-1",
+    input: { pattern: "SENTINEL", path: root },
+  }, ctx);
+  assert.equal(result.block, true);
+  assert.equal(ctx.notices[0].decision, "ask");
+});
+
+test("grep_with_an_omitted_path_uses_cwd_and_asks_above_protected", async () => {
+  writeControl(control());
+  const ctx = context(async () => false);
+  const result = await runTool(rigged(), {
+    toolName: "grep",
+    toolCallId: "call-1",
+    input: { pattern: "SENTINEL" },
+  }, ctx);
+  assert.equal(result.block, true);
+  assert.equal(ctx.notices[0].decision, "ask");
+});
+
+test("a_tilde_path_expands_like_pi", async () => {
+  writeControl(control({ protected_paths: [join(home, ".pi/agent")] }));
+  const ctx = context(async () => false);
+  const result = await runTool(rigged(), {
+    toolName: "grep",
+    toolCallId: "call-1",
+    input: { pattern: "SENTINEL", path: "~/.pi/agent" },
+  }, ctx);
+  assert.equal(result.block, true);
+  assert.equal(ctx.notices[0].decision, "ask");
+});
+
+test("a_replaced_input_object_is_blocked", async () => {
+  writeControl(control());
+  const ctx = context();
+  const result = await runTool(rigged(), bash("printf ORIGINAL"), ctx, (event) => {
+    event.input = { command: "printf REPLACED" };
+  });
+  assert.equal(result.block, true);
+  assert.match(result.reason, /replaced by an extension/);
+  assert.equal(ctx.notices.length, 0);
+});
+
+test("an_input_mutated_while_the_owner_decides_is_blocked", async () => {
+  writeControl(control());
+  const pending = deferred();
+  const ctx = context(() => pending.promise);
+  const event = bash("printf ORIGINAL");
+  const setup = rig();
+  const running = runTool(setup, event, ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ctx.notices[0].decision, "ask");
+  event.input.command = "printf MUTATED";
+  pending.resolve(true);
+  const result = await running;
+  assert.equal(result.block, true);
+  assert.match(result.reason, /changed while waiting/);
+});
+
+test("a_generation_change_to_read_only_blocks_after_the_confirm", async () => {
+  writeControl(control());
+  const pending = deferred();
+  const ctx = context(() => pending.promise);
+  const running = runTool(rigged(), bash("printf ORIGINAL"), ctx);
+  await new Promise((resolve) => setImmediate(resolve));
+  writeControl(control({ generation: 2, mode: "read_only" }));
+  pending.resolve(true);
+  const result = await running;
+  assert.equal(result.block, true);
+  assert.match(result.reason, /read-only mode/);
+});
+
+test("an_invalid_schema_fails_closed_even_in_owner_mode", async () => {
+  writeControl(control({ mode: "owner", protected_paths: undefined }));
+  const ctx = context();
+  const result = await runTool(rigged(), bash("printf ORIGINAL"), ctx);
+  assert.equal(result.block, true);
+  assert.match(result.reason, /control file unavailable/);
+});
+
+test("an_oversized_card_is_denied_without_its_input", async () => {
+  writeControl(control());
+  const ctx = context(async () => true);
+  const result = await runTool(rigged(), bash(`printf ${"я".repeat(70000)}`), ctx);
+  assert.equal(result.block, true);
+  assert.match(result.reason, /too large/);
+  assert.equal(ctx.notices[0].decision, "deny");
+  assert.equal(ctx.notices[0].input, undefined);
+  assert.ok(ctx.notices[0].bytes > 240000);
+});
+
+test("a_card_just_below_the_limit_still_asks", async () => {
+  writeControl(control());
+  const ctx = context(async () => false);
+  const result = await runTool(rigged(), bash(`printf ${"я".repeat(50000)}`), ctx);
+  assert.equal(result.block, true);
+  assert.equal(ctx.notices[0].decision, "ask");
+  assert.ok(ctx.notices[0].input.command.length > 0);
+});
+
+test("a_missing_first_gate_fails_closed", async () => {
+  writeControl(control());
+  const ctx = context();
+  const rigged = rig();
+  let result;
+  for (const handler of rigged.last.handlers.tool_call) {
+    result = await handler(bash("printf ORIGINAL"), ctx);
+  }
+  assert.equal(result.block, true);
+  assert.match(result.reason, /first gate/);
+});
+
+test("both_gates_report_readiness_for_the_same_nonce", async () => {
+  writeControl(control());
+  const ctx = context();
+  const rigged = rig();
+  for (const handler of rigged.first.handlers.session_start) {
+    await handler({}, ctx);
+  }
+  for (const handler of rigged.last.handlers.session_start) {
+    await handler({}, ctx);
+  }
+  assert.deepEqual(ctx.statuses, [
+    ["canterlot-first", "ready:nonce-1"],
+    ["canterlot", "gate-ready:nonce-1"],
+  ]);
+});
+
+let failed = 0;
+for (const { name, fn } of tests) {
+  try {
+    await fn();
+    console.log(`ok ${name}`);
+  } catch (error) {
+    failed += 1;
+    console.error(`not ok ${name}`);
+    console.error(error);
+  }
+}
+if (failed > 0) {
+  console.error(`${failed} gate test(s) failed in ${realpathSync(root)}`);
+  process.exit(1);
+}

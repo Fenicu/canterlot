@@ -215,6 +215,12 @@ impl Harness {
             .map(|s| serde_json::from_str(s.trim_end()).unwrap())
             .collect()
     }
+    fn closed_count(&self, request: &str) -> usize {
+        self.sj()
+            .iter()
+            .filter(|body| matches!(body, Body::RequestClosed(f) if f.request_id == request))
+            .count()
+    }
     fn sj(&self) -> Vec<Body> {
         let sj = Journal::open_read_only(&self.dir.join("sj")).unwrap();
         sj.read_from(sj.first_seq(), usize::MAX)
@@ -321,6 +327,31 @@ async fn turn_interrupt_while_request_pending_records_request_closed() {
     h.wait(|b| matches!(b, Body::DecisionNotApplied(f) if f.reason == "request_closed"))
         .await;
     assert!(!h.stdin().iter().any(|f| f["type"] == "decision"));
+    assert_eq!(h.closed_count(&request), 1);
+}
+
+#[tokio::test]
+async fn interrupt_does_not_close_an_already_answered_request_again() {
+    let mut h = Harness::new(None).await;
+    let request = h.start(permission()).await;
+    h.send(down::Msg::DeliverDecision(Harness::decision(
+        &request,
+        7,
+        DecisionPayload::Permission {
+            behavior: PermissionBehavior::Deny,
+            message: Some("No execution".into()),
+        },
+    )))
+    .await;
+    h.wait(|b| matches!(b, Body::DecisionApplied(_))).await;
+    h.send(down::Msg::Interrupt(InterruptRequest {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        ..Default::default()
+    }))
+    .await;
+    h.wait(|b| matches!(b, Body::RunFinished(_))).await;
+    assert_eq!(h.closed_count(&request), 0);
 }
 
 #[tokio::test]
