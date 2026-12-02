@@ -422,6 +422,8 @@
   }
 
   function onKey(event: KeyboardEvent) {
+    // Выбор варианта ввода принадлежит IME, даже если открыто меню команд.
+    if (composing || event.isComposing || event.keyCode === 229) return;
     if (slashOpen) {
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         event.preventDefault();
@@ -446,14 +448,7 @@
         return;
       }
     }
-    if (suggestion && !touch && acceptsWithTab({
-      key: event.key,
-      shiftKey: event.shiftKey,
-      ctrlKey: event.ctrlKey,
-      metaKey: event.metaKey,
-      altKey: event.altKey,
-      isComposing: event.isComposing || composing
-    })) {
+    if (suggestion && !touch && acceptsWithTab(event)) {
       event.preventDefault();
       acceptSuggestion();
       return;
@@ -464,7 +459,7 @@
       ctrlKey: event.ctrlKey,
       metaKey: event.metaKey,
       altKey: event.altKey,
-      isComposing: event.isComposing || composing,
+      isComposing: event.isComposing,
       keyCode: event.keyCode,
       pointer: isTouchPrimary() ? 'touch' : 'mouse',
       pref: getEnterPref()

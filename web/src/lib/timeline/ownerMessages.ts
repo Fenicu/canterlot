@@ -20,7 +20,7 @@ export function messagePreview(text: string, attachments = 0): string {
 
 /** Страницы хаба приходят от новых к старым: в списке порядок всегда хронологический. */
 export function sortOwnerMessages<T extends { seq: string }>(items: T[]): T[] {
-	return [...items].sort((a, b) => {
+	return items.toSorted((a, b) => {
 		const left = BigInt(a.seq);
 		const right = BigInt(b.seq);
 		return left < right ? -1 : left > right ? 1 : 0;

@@ -76,7 +76,7 @@ export function buildDelegation(blocks: Iterable<BlockModel>, facts?: SubagentFa
 		)
 		.sort(order)
 		.map((block) => {
-			const own = [...(children.get(block.id) ?? [])].sort(order);
+			const own = (children.get(block.id) ?? []).toSorted(order);
 			// Первым идёт результат запуска основного агента: субагента называют его собственные блоки.
 			const first = own.find((child) => child.agent !== block.agent);
 			const result = own.findLast((child) => child.kind === 'tool_result' && child.summary !== TOOL_LAUNCHED);

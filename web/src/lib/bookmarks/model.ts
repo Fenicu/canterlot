@@ -90,7 +90,7 @@ export function normalizeBookmark(entry: BookmarkEventView | BookmarkView): Book
 
 /** Закладки разговора в порядке ленты. */
 export function timelineOrder(items: readonly BookmarkView[]): BookmarkView[] {
-	return [...items].sort((a, b) => a.seq - b.seq || a.target_id.localeCompare(b.target_id));
+	return items.toSorted((a, b) => a.seq - b.seq || a.target_id.localeCompare(b.target_id));
 }
 
 export function upsertBookmark(
@@ -114,7 +114,7 @@ export function removeBookmark(
 
 /** Избранное всех разговоров: новые закладки первыми. */
 export function newestFirst(items: readonly BookmarkView[]): BookmarkView[] {
-	return [...items].sort(
+	return items.toSorted(
 		(a, b) =>
 			Date.parse(b.created_at) - Date.parse(a.created_at) ||
 			b.id.localeCompare(a.id),

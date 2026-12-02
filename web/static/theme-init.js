@@ -10,6 +10,7 @@
   } catch { /* Хранилище может быть недоступно. */ }
   if (!['dark', 'light', 'system'].includes(pref)) pref = 'dark';
   if (!palettes.includes(palette)) palette = fallback;
+  document.querySelector('meta[name="color-scheme"]')?.setAttribute('content', pref === 'system' ? 'dark light' : pref);
   document.documentElement.dataset.palette = palette;
   document.documentElement.dataset.theme = pref === 'system' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : pref;
 })();

@@ -16,7 +16,7 @@ export const PRESET_NUDGE_TEXT_LIMIT = 4_096;
 export function sortPresets(items: PresetSummaryLike[]): PresetSummaryLike[] {
   const rank = (item: PresetSummaryLike): number =>
     item.kind === "clean" ? 0 : item.kind === "owner" ? 1 : 2;
-  return [...items].sort((a, b) => {
+  return items.toSorted((a, b) => {
     const order = rank(a) - rank(b);
     if (order !== 0) return order;
     return a.title.localeCompare(b.title, "ru");

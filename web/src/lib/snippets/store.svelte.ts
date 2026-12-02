@@ -48,7 +48,7 @@ export class SnippetsStore {
 
   /** Проектные заготовки текущей сессии идут перед глобальными. */
   ordered(): Snippet[] {
-    return [...this.items].sort((a, b) => {
+    return this.items.toSorted((a, b) => {
       const rank = (item: Snippet) => (item.scope === 'project' ? 0 : 1);
       return rank(a) - rank(b) || a.position - b.position || a.title.localeCompare(b.title);
     });

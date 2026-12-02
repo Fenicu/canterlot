@@ -27,7 +27,7 @@
   // Сетка значков раскрыта у одной группы или у новой (`new`).
   let picking = $state('');
   const iconLabel = (value: string | null | undefined) => GROUP_ICONS.find((entry) => entry.id === groupIcon(value))?.label ?? 'Папка';
-  const ordered = $derived([...groups].sort((a, b) => a.position - b.position));
+  const ordered = $derived(groups.toSorted((a, b) => a.position - b.position));
   const sessions = (id: string) => {
     const count = counts[id] ?? 0;
     return `${count} ${fmt.plural(count, ['сессия', 'сессии', 'сессий'])}`;

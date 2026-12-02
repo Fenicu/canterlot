@@ -116,7 +116,7 @@ export function historyCharts(series: Series[], days: string[], zone: string, ac
     .map(item => {
       // Снимок дня — последнее показание за этот день.
       const last = new Map<string, number>();
-      for (const point of [...item.weekly].sort((a, b) => Date.parse(a.observed_at) - Date.parse(b.observed_at))) last.set(localDay(new Date(point.observed_at), zone), point.used_permille);
+      for (const point of item.weekly.toSorted((a, b) => Date.parse(a.observed_at) - Date.parse(b.observed_at))) last.set(localDay(new Date(point.observed_at), zone), point.used_permille);
       const points = days.map(day => {
         const used = last.get(day);
         return { day, mark: String(Number(day.slice(-2))), weekday: shortWeekday(new Date(`${day}T12:00:00`).getTime()), value: used === undefined ? null : remainingPct(used), text: used === undefined ? '' : remainingText(used) };

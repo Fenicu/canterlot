@@ -54,9 +54,7 @@ export function mountAnnouncements(node: HTMLElement): { destroy: () => void } {
       }
       removalTimers.clear();
       if (host) {
-        while (host.firstChild) {
-          host.removeChild(host.firstChild);
-        }
+        host.replaceChildren();
         host = undefined;
       }
       recent.clear();

@@ -11,6 +11,10 @@ const media = new Map<string, ReturnType<typeof match>>();
 
 function setup() {
   media.clear();
+  const scheme = document.createElement('meta');
+  scheme.name = 'color-scheme';
+  scheme.content = 'dark light';
+  document.head.append(scheme);
   vi.stubGlobal('matchMedia', (query: string) => {
     if (!media.has(query)) media.set(query, match(query));
     return media.get(query)!;
@@ -33,6 +37,7 @@ afterEach(() => {
   document.documentElement.removeAttribute('data-palette');
   document.documentElement.removeAttribute('data-theme-switching');
   document.documentElement.removeAttribute('data-theme-reveal');
+  document.querySelector('meta[name="color-scheme"]')?.remove();
   Reflect.deleteProperty(document, 'startViewTransition');
 });
 
@@ -79,6 +84,7 @@ test('system_mode_follows_match_media_inside_the_chosen_palette', async () => {
   const { theme, release } = await load();
   theme.setPalette('vscode');
   theme.set('system');
+  expect(document.querySelector('meta[name="color-scheme"]')?.getAttribute('content')).toBe('dark light');
   expect(theme.effective).toBe('dark');
   expect(document.documentElement.dataset.palette).toBe('vscode');
   expect(document.documentElement.dataset.theme).toBe('dark');
@@ -88,6 +94,7 @@ test('system_mode_follows_match_media_inside_the_chosen_palette', async () => {
   listener();
   expect(theme.effective).toBe('light');
   expect(document.documentElement.dataset.theme).toBe('light');
+  expect(document.querySelector('meta[name="color-scheme"]')?.getAttribute('content')).toBe('dark light');
   expect(document.documentElement.dataset.palette).toBe('vscode');
   release();
 });
@@ -118,6 +125,7 @@ test('storage_events_sync_both_mode_and_palette', async () => {
   expect(theme.effective).toBe('light');
   expect(document.documentElement.dataset.theme).toBe('light');
   expect(document.documentElement.dataset.palette).toBe('vscode');
+  expect(document.querySelector('meta[name="color-scheme"]')?.getAttribute('content')).toBe('light');
   window.dispatchEvent(new StorageEvent('storage', { key: 'canterlot.palette', newValue: 'unknown' }));
   expect(theme.palette).toBe('standard');
   expect(document.documentElement.dataset.palette).toBe('standard');
@@ -145,15 +153,27 @@ test('every_palette_is_accepted_and_the_default_is_standard', async () => {
   release();
 });
 
-function prepaint(stored: Record<string, string>) {
+function prepaint(stored: Record<string, string>, scheme = { content: 'dark light' }) {
   const html = { dataset: {} as Record<string, string> };
   runInNewContext(readFileSync('static/theme-init.js', 'utf8'), {
     localStorage: { getItem: (key: string) => stored[key] ?? null },
     matchMedia: () => ({ matches: false }),
-    document: { documentElement: html }
+    document: { documentElement: html, querySelector: () => ({
+      setAttribute: (_name: string, value: string) => { scheme.content = value; }
+    }) }
   });
   return html.dataset;
 }
+
+test('prepaint_applies_the_stored_color_scheme_before_styles_load', () => {
+  const scheme = { content: 'dark light' };
+  prepaint({ 'canterlot.theme': 'light' }, scheme);
+  expect(scheme.content).toBe('light');
+  prepaint({}, scheme);
+  expect(scheme.content).toBe('dark');
+  prepaint({ 'canterlot.theme': 'system' }, scheme);
+  expect(scheme.content).toBe('dark light');
+});
 
 test('prepaint_script_knows_every_palette_and_the_same_default', () => {
   const source = readFileSync('static/theme-init.js', 'utf8');

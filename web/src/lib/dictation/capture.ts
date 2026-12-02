@@ -105,10 +105,7 @@ export class MicrophoneCapture implements DictationCapture {
     const node = this.#node;
     this.#node = null;
     if (node) {
-      let done: () => void = () => undefined;
-      const flushed = new Promise<void>((resolve) => {
-        done = resolve;
-      });
+      const { promise: flushed, resolve: done } = Promise.withResolvers<void>();
       this.#finishFlush = done;
       const timeout = setTimeout(done, FLUSH_TIMEOUT_MS);
       try {
