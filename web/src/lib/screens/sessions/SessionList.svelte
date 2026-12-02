@@ -419,6 +419,7 @@
     />
   {/if}
   <div class="column">
+  <h1 class="sr-only">Сессии</h1>
   <div class="bar" data-top-chrome>
     {#if rail && searchOpen}
       <SearchBar bind:value={query} onreset={resetSearch} inline onclose={() => { resetSearch(); searchOpen = false; }} />
@@ -500,7 +501,7 @@
     {#if searchError}<p class="search-error" role="alert">{searchError}</p>{/if}
     {#if results && results.length === 0}
       <EmptyState kind="search" />
-    {:else if ready && rows.length === 0 && !results}
+    {:else if ready && rows.length === 0 && !results && (runtime?.machines.items.size ?? 0) > 0}
       <EmptyState kind="sessions" />
     {:else if !ready}
       <div class="placeholder" aria-hidden="true">
