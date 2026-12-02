@@ -110,6 +110,8 @@ export interface MemoryRow {
 export interface MemorySearchData {
   query: string;
   results: MemoryRow[];
+  /** `newest`, `all_words` или `any_word`; у старых ответов поля нет. */
+  match: string;
   refusal: MemoryRefusal | null;
 }
 
@@ -136,7 +138,7 @@ export const memorySearch: CardLogic<MemorySearchData> = {
     const refusal = refusalOf(call);
     if (!call.answer && !refusal && !running(call)) return null;
     const results = refusal ? [] : list(call.answer?.results).map(rowOf).filter((row): row is MemoryRow => row !== null);
-    return { query: str(call.input.query).trim(), results, refusal };
+    return { query: str(call.input.query).trim(), results, match: str(call.answer?.match), refusal };
   },
   summary(call, data) {
     if (data.refusal) return refusalLine(data.refusal);
@@ -148,7 +150,10 @@ export const memorySearch: CardLogic<MemorySearchData> = {
 /** Итог поиска справа: сколько записей нашлось. */
 export function searchWord(data: MemorySearchData): StateWord {
   const count = data.results.length;
-  return { word: count === 0 ? 'ничего' : `${count} ${fmt.plural(count, ['запись', 'записи', 'записей'])}`, tone: 'muted' };
+  const rows = `${count} ${fmt.plural(count, ['запись', 'записи', 'записей'])}`;
+  // Запасной поиск нашёл только часть слов: итог говорит это прямо, чтобы агент не
+  // принял частичное совпадение за точное.
+  return { word: count === 0 ? 'ничего' : data.match === 'any_word' ? `${rows}, по части слов` : rows, tone: 'muted' };
 }
 
 /* ------------------------------------------------------------------ чтение */

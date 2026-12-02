@@ -113,7 +113,7 @@ pub async fn search(
     let kind = args.kind.as_deref().map(parse_kind).transpose()?;
     let mut tx = db::begin(&context.pool).await?;
     let scope = scope_of(&mut tx, caller).await?;
-    let rows = store::search(
+    let found = store::search(
         &mut tx,
         &scope,
         &args.query,
@@ -125,8 +125,9 @@ pub async fn search(
     .await?;
     tx.commit().await?;
     Ok(json!({
-        "count": rows.len(),
-        "results": rows.iter().map(store::SearchRow::to_json).collect::<Vec<_>>(),
+        "count": found.rows.len(),
+        "match": found.matched.as_str(),
+        "results": found.rows.iter().map(store::SearchRow::to_json).collect::<Vec<_>>(),
     }))
 }
 

@@ -291,6 +291,31 @@ impl Written {
     }
 }
 
+/// Чем ответил поиск: пустым запросом, полным совпадением слов или запасным поиском
+/// по любому слову. Агент видит это поле и не принимает частичное совпадение за точное.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchMatch {
+    Newest,
+    AllWords,
+    AnyWord,
+}
+
+impl SearchMatch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Newest => "newest",
+            Self::AllWords => "all_words",
+            Self::AnyWord => "any_word",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    pub rows: Vec<SearchRow>,
+    pub matched: SearchMatch,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchRow {
     pub id: Uuid,
@@ -593,60 +618,130 @@ pub async fn search(
     include_other_projects: bool,
     limit: u32,
     config: &MemoryConfig,
-) -> Result<Vec<SearchRow>, MemoryError> {
+) -> Result<SearchResult, MemoryError> {
     let query: String = query.trim().chars().take(200).collect();
     let limit = i64::from(limit.clamp(1, config.search_limit.max(1)));
+    let widened = include_other_projects || scope.widen_everywhere();
+    let kind = kind.map(Kind::as_str);
     // Сначала не истёкшие; среди них грубый ранг двух конфигураций, затем свой проект,
     // записи домена и чужие проекты, затем новизна. Пустой запрос даёт самые новые.
-    let rows: Vec<SearchRaw> =
-        sqlx::query_as(
-            "with q as (
-               select pg_catalog.websearch_to_tsquery('pg_catalog.russian'::pg_catalog.regconfig, $5) as ru,
-                      pg_catalog.websearch_to_tsquery('pg_catalog.simple'::pg_catalog.regconfig, $5) as si
-             )
-             select e.id, e.kind, e.project, e.subject,
-                    left(regexp_replace(e.body, '\\s+', ' ', 'g'), $7) as excerpt,
-                    e.updated_at,
-                    (e.valid_until is not null and e.valid_until < now()) as expired
-             from memory_entries e, q
-             where e.domain = $1 and e.status = 'active'
-               and ($3 or e.project is null or e.project is not distinct from $2)
-               and ($4::text is null or e.kind = $4)
-               and ($5 = '' or e.tsv @@ q.ru or e.tsv @@ q.si)
-             order by (e.valid_until is not null and e.valid_until < now()),
-                      case when $5 = '' then 0
-                           else round((pg_catalog.ts_rank_cd(e.tsv, q.ru, 32)
-                                     + pg_catalog.ts_rank_cd(e.tsv, q.si, 32))::numeric, 1)
-                      end desc,
-                      case when $5 = '' then 0
-                           when e.project is not null and e.project is not distinct from $2 then 0
-                           when e.project is null then 1
-                           else 2 end,
-                      e.updated_at desc, e.id
-             limit $6",
-        )
+    let rows = search_rows(conn, scope, &query, kind, widened, limit, ALL_WORDS_SQL)
+        .await?
+        .into_iter()
+        .map(SearchRow::from)
+        .collect::<Vec<_>>();
+    if query.is_empty() {
+        return Ok(SearchResult {
+            rows,
+            matched: SearchMatch::Newest,
+        });
+    }
+    if !rows.is_empty() {
+        return Ok(SearchResult {
+            rows,
+            matched: SearchMatch::AllWords,
+        });
+    }
+    // Все слова сразу не нашлись — это обычный естественный запрос. Ищем по любому слову
+    // запроса и ставим выше те записи, где совпало больше разных слов; порядок остального
+    // прежний. Лексемы берём из самого запроса, а не склеиваем `tsquery` из ввода: кавычки,
+    // `-`, `|` и прочие знаки тогда не могут сломать запрос.
+    let rows = search_rows(conn, scope, &query, kind, widened, limit, ANY_WORD_SQL)
+        .await?
+        .into_iter()
+        .map(SearchRow::from)
+        .collect();
+    Ok(SearchResult {
+        rows,
+        matched: SearchMatch::AnyWord,
+    })
+}
+
+const ALL_WORDS_SQL: &str = "with q as (
+       select pg_catalog.websearch_to_tsquery('pg_catalog.russian'::pg_catalog.regconfig, $5) as ru,
+              pg_catalog.websearch_to_tsquery('pg_catalog.simple'::pg_catalog.regconfig, $5) as si
+     )
+     select e.id, e.kind, e.project, e.subject,
+            left(regexp_replace(e.body, '\\s+', ' ', 'g'), $7) as excerpt,
+            e.updated_at,
+            (e.valid_until is not null and e.valid_until < now()) as expired
+     from memory_entries e, q
+     where e.domain = $1 and e.status = 'active'
+       and ($3 or e.project is null or e.project is not distinct from $2)
+       and ($4::text is null or e.kind = $4)
+       and ($5 = '' or e.tsv @@ q.ru or e.tsv @@ q.si)
+     order by (e.valid_until is not null and e.valid_until < now()),
+              case when $5 = '' then 0
+                   else round((pg_catalog.ts_rank_cd(e.tsv, q.ru, 32)
+                             + pg_catalog.ts_rank_cd(e.tsv, q.si, 32))::numeric, 1)
+              end desc,
+              case when $5 = '' then 0
+                   when e.project is not null and e.project is not distinct from $2 then 0
+                   when e.project is null then 1
+                   else 2 end,
+              e.updated_at desc, e.id
+     limit $6";
+
+/// Запасной поиск: хотя бы одна лексема запроса. `phraseto_tsquery` получает уже
+/// нормализованную лексему и сам её экранирует, поэтому ввод не становится синтаксисом.
+const ANY_WORD_SQL: &str = "with lex as (
+       select distinct lexeme
+       from unnest(
+         pg_catalog.tsvector_to_array(
+           pg_catalog.to_tsvector('pg_catalog.russian'::pg_catalog.regconfig, $5))
+         || pg_catalog.tsvector_to_array(
+           pg_catalog.to_tsvector('pg_catalog.simple'::pg_catalog.regconfig, $5))
+       ) as lexeme
+     ), hit as (
+       select e.id, e.kind, e.project, e.subject,
+              left(regexp_replace(e.body, '\\s+', ' ', 'g'), $7) as excerpt,
+              e.updated_at,
+              (e.valid_until is not null and e.valid_until < now()) as expired,
+              (select count(*) from lex l
+                where e.tsv @@ pg_catalog.phraseto_tsquery(
+                  'pg_catalog.simple'::pg_catalog.regconfig, l.lexeme)) as matched,
+              (select coalesce(sum(pg_catalog.ts_rank_cd(e.tsv,
+                  pg_catalog.phraseto_tsquery(
+                    'pg_catalog.simple'::pg_catalog.regconfig, l.lexeme), 32)), 0)
+                from lex l
+                where e.tsv @@ pg_catalog.phraseto_tsquery(
+                  'pg_catalog.simple'::pg_catalog.regconfig, l.lexeme)) as rank
+       from memory_entries e
+       where e.domain = $1 and e.status = 'active'
+         and ($3 or e.project is null or e.project is not distinct from $2)
+         and ($4::text is null or e.kind = $4)
+         and exists (select 1 from lex l
+                      where e.tsv @@ pg_catalog.phraseto_tsquery(
+                        'pg_catalog.simple'::pg_catalog.regconfig, l.lexeme))
+     )
+     select id, kind, project, subject, excerpt, updated_at, expired
+     from hit
+     order by expired, matched desc,
+              case when project is not null and project is not distinct from $2 then 0
+                   when project is null then 1
+                   else 2 end,
+              rank desc, updated_at desc, id
+     limit $6";
+
+async fn search_rows(
+    conn: &mut PgConnection,
+    scope: &MemoryScope,
+    query: &str,
+    kind: Option<&str>,
+    widened: bool,
+    limit: i64,
+    sql: &'static str,
+) -> Result<Vec<SearchRaw>, MemoryError> {
+    Ok(sqlx::query_as(sql)
         .bind(scope.domain.as_str())
         .bind(&scope.project)
-        .bind(include_other_projects || scope.widen_everywhere())
-        .bind(kind.map(Kind::as_str))
-        .bind(&query)
+        .bind(widened)
+        .bind(kind)
+        .bind(query)
         .bind(limit)
         .bind(EXCERPT_CHARS)
         .fetch_all(&mut *conn)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| SearchRow {
-            id: row.id,
-            kind: row.kind,
-            level: Level::of(row.project.as_deref()),
-            project_label: row.project.as_deref().map(label_of),
-            subject: row.subject,
-            excerpt: row.excerpt,
-            updated_at: row.updated_at,
-            expired: row.expired,
-        })
-        .collect())
+        .await?)
 }
 
 #[derive(sqlx::FromRow)]
@@ -658,6 +753,21 @@ struct SearchRaw {
     excerpt: String,
     updated_at: DateTime<Utc>,
     expired: bool,
+}
+
+impl From<SearchRaw> for SearchRow {
+    fn from(row: SearchRaw) -> Self {
+        Self {
+            id: row.id,
+            kind: row.kind,
+            level: Level::of(row.project.as_deref()),
+            project_label: row.project.as_deref().map(label_of),
+            subject: row.subject,
+            excerpt: row.excerpt,
+            updated_at: row.updated_at,
+            expired: row.expired,
+        }
+    }
 }
 
 /// Отбор списка владельца. Курсор: время и идентификатор последней записи прошлой страницы.

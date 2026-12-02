@@ -76,6 +76,12 @@ describe('memory_search', () => {
     const she = card<MemorySearchData>(made('mcp__canterlot__memory_search', input, answer))!;
     expect(she.line).toBe('Искала в памяти: «тестовая база»');
     expect(she.word).toEqual({ word: '2 записи', tone: 'muted' });
+    // Ответ без `match` (старый хаб) и полное совпадение говорят как раньше.
+    expect(card<MemorySearchData>(made('mcp__canterlot__memory_search', input, hub({ count: 2, match: 'all_words', results: [row()] })))!.word).toEqual({ word: '1 запись', tone: 'muted' });
+    // Запасной поиск по части слов помечает итог.
+    expect(card<MemorySearchData>(made('mcp__canterlot__memory_search', input, hub({ count: 3, match: 'any_word', results: [row(), row({ id: OTHER }), row()] })))!.word).toEqual({ word: '3 записи, по части слов', tone: 'muted' });
+    // Пустая выдача не обрастает пометкой.
+    expect(card<MemorySearchData>(made('mcp__canterlot__memory_search', input, hub({ count: 0, match: 'any_word', results: [] })))!.word).toEqual({ word: 'ничего', tone: 'muted' });
     expect(she.data.results.map((item) => [item.kind, item.level, item.projectLabel, item.expired])).toEqual([
       ['gotcha', 'project', 'canterlot', false],
       ['decision', 'domain', '', true]

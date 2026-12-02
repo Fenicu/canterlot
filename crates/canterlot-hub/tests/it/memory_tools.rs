@@ -1098,6 +1098,145 @@ async fn owner_scope_writes_skip_the_detector_but_agents_cannot(pool: PgPool) {
     ));
 }
 
+async fn fallback_matches_any_word_and_ranks_more_words_first(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let work = fx.session(Some("work"), Some(WORK_A)).await;
+    let a = fx
+        .write(
+            &work,
+            "Гейт валит тайминговые тесты под нагрузкой",
+            "сборка падает, когда машин много",
+            "domain",
+        )
+        .await;
+    let b = fx
+        .write(&work, "Тесты веба", "браузерные проверки", "domain")
+        .await;
+    fx.write(&work, "Рецепт борща", "свёкла и капуста", "domain")
+        .await;
+    let found = fx
+        .call(
+            &work,
+            "memory.search",
+            json!({"query": "почему тесты падают под нагрузкой"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found["match"], json!("any_word"), "{found}");
+    let ids: Vec<&str> = found["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [a.to_string(), b.to_string()], "{found}");
+    assert_eq!(found["count"], json!(2));
+}
+
+async fn all_words_hit_keeps_the_all_words_answer(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let work = fx.session(Some("work"), Some(WORK_A)).await;
+    let id = fx
+        .write(&work, "Гейт валит тесты", "только про гейт", "domain")
+        .await;
+    // Совпадает одним словом: при найденном полном совпадении в выдачу не попадает.
+    fx.write(&work, "Другие тесты", "ничего общего", "domain")
+        .await;
+    let found = fx
+        .call(&work, "memory.search", json!({"query": "тесты гейт"}))
+        .await
+        .unwrap();
+    assert_eq!(found["match"], json!("all_words"), "{found}");
+    assert_eq!(found["count"], json!(1), "{found}");
+    assert_eq!(found["results"][0]["id"], json!(id));
+}
+
+async fn empty_query_answers_newest(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let work = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.write(&work, "Одна", "b", "domain").await;
+    fx.write(&work, "Две", "b", "domain").await;
+    let found = fx
+        .call(&work, "memory.search", json!({"query": "   "}))
+        .await
+        .unwrap();
+    assert_eq!(found["match"], json!("newest"), "{found}");
+    assert_eq!(found["count"], json!(2));
+}
+
+async fn hostile_query_characters_never_fail_the_fallback(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let work = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.write(&work, "Гейт валит тесты", "под нагрузкой", "domain")
+        .await;
+    for query in [
+        "\"тесты нагрузкой\"",
+        "тесты'нагрузкой",
+        "тесты -нагрузкой",
+        "тесты or нагрузкой",
+        "тесты:нагрузкой",
+        "тесты & нагрузкой",
+        "тесты | нагрузкой",
+        "!тесты",
+        "(тесты)",
+        "\\тесты",
+        "12345",
+        "я",
+        "и в на",
+        "'",
+        "&&&",
+    ] {
+        let found = fx
+            .call(&work, "memory.search", json!({"query": query}))
+            .await
+            .unwrap_or_else(|error| panic!("{query:?} must not fail: {error:?}"));
+        assert!(
+            found["match"] == json!("all_words") || found["match"] == json!("any_word"),
+            "{query:?}: {found}"
+        );
+    }
+}
+
+async fn fallback_respects_domain_isolation_and_other_projects(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let alpha = fx.session(Some("work"), Some(WORK_A)).await;
+    let beta = fx.session(Some("work"), Some(WORK_B)).await;
+    let personal = fx.session(Some("personal"), Some(HOME_A)).await;
+    let beta_id = fx
+        .write(&beta, "Нагрузка на гейте", "чужой проект", "project")
+        .await;
+    let personal_id = fx
+        .write(&personal, "Нагрузка дома", "личное", "domain")
+        .await;
+    let narrow = fx
+        .call(
+            &alpha,
+            "memory.search",
+            json!({"query": "почему падает нагрузка"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(narrow["match"], json!("any_word"), "{narrow}");
+    assert_eq!(narrow["count"], json!(0), "{narrow}");
+    let wide = fx
+        .call(
+            &alpha,
+            "memory.search",
+            json!({"query": "почему падает нагрузка", "include_other_projects": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wide["match"], json!("any_word"), "{wide}");
+    let ids: Vec<&str> = wide["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, [beta_id.to_string()], "{wide}");
+    assert!(!ids.contains(&personal_id.to_string().as_str()), "{wide}");
+}
+
 /// Инструменты памяти: домены и проекты не пересекаются, сессия без домена, запись,
 /// тот же предмет, конфликт версии.
 /// Перед каждым случаем база возвращается к снимку пустой базы.
@@ -1121,6 +1260,21 @@ async fn memory_tool_access_cases() {
 /// Удаление без содержимого, лимит записей в час, полный домен, уровни, порядок
 /// выдачи, поиск по коду, секреты.
 /// Перед каждым случаем база возвращается к снимку пустой базы.
+/// Поиск агента: когда все слова не нашлись, ищет по любому слову и называет это в `match`.
+/// Перед каждым случаем база возвращается к снимку пустой базы.
+#[tokio::test]
+async fn memory_search_match_cases() {
+    let pool = canterlot_hub::testkit::db().await;
+    Snapshot::take(&pool).await;
+    run_cases!(pool.clone(), before = restore;
+        fallback_matches_any_word_and_ranks_more_words_first,
+        all_words_hit_keeps_the_all_words_answer,
+        empty_query_answers_newest,
+        hostile_query_characters_never_fail_the_fallback,
+        fallback_respects_domain_isolation_and_other_projects,
+    );
+}
+
 #[tokio::test]
 async fn memory_tool_limits_cases() {
     let pool = canterlot_hub::testkit::db().await;
