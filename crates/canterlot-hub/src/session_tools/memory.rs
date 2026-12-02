@@ -113,7 +113,7 @@ pub async fn search(
     let kind = args.kind.as_deref().map(parse_kind).transpose()?;
     let mut tx = db::begin(&context.pool).await?;
     let scope = scope_of(&mut tx, caller).await?;
-    let rows = store::search(
+    let found = store::search(
         &mut tx,
         &scope,
         &args.query,
@@ -124,9 +124,35 @@ pub async fn search(
     )
     .await?;
     tx.commit().await?;
+    let ids: Vec<Uuid> = found.rows.iter().map(|row| row.id).collect();
+    let query = store::normalize_query(&args.query);
+    if let Err(error) = async {
+        let mut log = db::begin(&context.pool).await?;
+        store::record_hits(&mut log, &ids).await?;
+        store::record_search(
+            &mut log,
+            &scope,
+            &store::SearchRecord {
+                conversation_id: caller.conversation_id,
+                query: &query,
+                kind,
+                widened: args.include_other_projects,
+                matched: found.matched,
+                result_count: found.rows.len() as i64,
+            },
+        )
+        .await?;
+        log.commit().await?;
+        Ok::<(), sqlx::Error>(())
+    }
+    .await
+    {
+        tracing::warn!(kind = "memory_usage_record", %error, "memory usage was not recorded");
+    }
     Ok(json!({
-        "count": rows.len(),
-        "results": rows.iter().map(store::SearchRow::to_json).collect::<Vec<_>>(),
+        "count": found.rows.len(),
+        "match": found.matched.as_str(),
+        "results": found.rows.iter().map(store::SearchRow::to_json).collect::<Vec<_>>(),
     }))
 }
 
@@ -148,6 +174,17 @@ pub async fn get(
     // Запись, найденная поиском по всем проектам домена, читается целиком.
     let entry = store::get(&mut tx, &scope, id, true).await?;
     tx.commit().await?;
+    if entry.is_some()
+        && let Err(error) = async {
+            let mut log = db::begin(&context.pool).await?;
+            store::record_read(&mut log, id).await?;
+            log.commit().await?;
+            Ok::<(), sqlx::Error>(())
+        }
+        .await
+    {
+        tracing::warn!(kind = "memory_usage_record", %error, "memory read was not recorded");
+    }
     entry
         .map(|entry| entry.to_json())
         .ok_or_else(|| fail(MemoryError::NotFound))

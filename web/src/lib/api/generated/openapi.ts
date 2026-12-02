@@ -2022,6 +2022,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/memory/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_memory_usage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/memory/{id}": {
         parameters: {
             query?: never;
@@ -4495,6 +4511,17 @@ export interface components {
             /** Format: int32 */
             width?: number | null;
         };
+        /** @description Использование записи агентами: чтения и попадания в выдачу поиска. */
+        MemoryEntryUsageView: {
+            /** Format: int32 */
+            hits: number;
+            /** Format: date-time */
+            last_hit_at?: string | null;
+            /** Format: date-time */
+            last_read_at?: string | null;
+            /** Format: int32 */
+            reads: number;
+        };
         /** @description Запись памяти для экрана владельца. */
         MemoryEntryView: {
             body: string;
@@ -4520,6 +4547,8 @@ export interface components {
             updated_at: string;
             /** @description Кто менял запись последним, в той же форме. */
             updated_by: unknown;
+            /** @description Чтения агентом и попадания в выдачу поиска; нули и `null`, пока записи не касались. */
+            usage: components["schemas"]["MemoryEntryUsageView"];
             /** Format: date-time */
             valid_until?: string | null;
             /** Format: int32 */
@@ -4550,6 +4579,35 @@ export interface components {
             valid_until?: string | null;
             /** Format: int32 */
             version: number;
+        };
+        /** @description Недавний запрос, не давший ни одной записи. */
+        MemoryUsageRecentEmpty: {
+            /** Format: date-time */
+            at: string;
+            /** @description Последний компонент проекта; `None` у запроса всего домена. */
+            project_label?: string | null;
+            query: string;
+        };
+        /** @description Как агенты пользуются памятью домена. Считается только по вызовам инструментов. */
+        MemoryUsageView: {
+            /** Format: int64 */
+            any_word_7d: number;
+            /** Format: int64 */
+            empty_7d: number;
+            /** @description Новейшие 20 пустых запросов за 90 дней с сохранённым текстом. */
+            recent_empty: components["schemas"]["MemoryUsageRecentEmpty"][];
+            /** Format: int64 */
+            searches_7d: number;
+            /**
+             * Format: date-time
+             * @description Время самой старой оставшейся строки журнала; `None`, если журнал пуст.
+             */
+            since?: string | null;
+            /**
+             * Format: int64
+             * @description Активные записи старше 30 дней без чтения агентом за последние 30 дней.
+             */
+            unread_30d: number;
         };
         MessageSnippet: {
             body: string;
@@ -13197,6 +13255,8 @@ export interface operations {
                 q?: string;
                 /** @description `active` (по умолчанию) или `archived`. */
                 status?: string;
+                /** @description Только активные записи старше 30 дней, которые агенты не читали последние 30 дней. */
+                unread?: boolean;
                 cursor?: string;
                 /** @description До 100, по умолчанию 50. */
                 limit?: number;
@@ -13253,6 +13313,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MemoryEntryView"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_memory_usage: {
+        parameters: {
+            query?: {
+                /** @description Обязателен: `work` или `personal`. */
+                domain?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Журнал использования памяти домена */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MemoryUsageView"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */

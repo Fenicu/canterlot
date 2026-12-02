@@ -482,6 +482,144 @@ async fn owner_put_can_move_an_entry_between_projects(pool: PgPool) {
     assert_eq!(kept["project"], "/h/work/beta");
 }
 
+async fn owner_usage_endpoint_counts_searches_and_unread(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let old = fx.create("work", "Старая запись", "давно не читали").await;
+    fx.create("work", "Новая запись", "только что").await;
+    fx.create("personal", "Личная запись", "дома").await;
+    sqlx::query("update memory_entries set created_at = now() - interval '40 days' where id = $1")
+        .bind(old["id"].as_str().unwrap().parse::<Uuid>().unwrap())
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    for (domain, query, result_count, matched, project, days) in [
+        (
+            "work",
+            Some("тесты нагрузка"),
+            0,
+            "any_word",
+            Some("/h/work/alpha"),
+            1,
+        ),
+        ("work", None, 3, "all_words", None, 8),
+        ("personal", Some("дома"), 0, "any_word", None, 1),
+    ] {
+        sqlx::query(
+            "insert into memory_searches
+               (domain, project, query, kind, widened, match, result_count, at)
+             values ($1, $2, $3, null, false, $4, $5, now() - make_interval(days => $6))",
+        )
+        .bind(domain)
+        .bind(project)
+        .bind(query)
+        .bind(matched)
+        .bind(result_count)
+        .bind(days)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    }
+    let work = fx
+        .call(Method::GET, "/api/v1/memory/usage?domain=work", None)
+        .await
+        .json::<Value>();
+    assert_eq!(work["searches_7d"], json!(1), "{work}");
+    assert_eq!(work["empty_7d"], json!(1), "{work}");
+    assert_eq!(work["any_word_7d"], json!(1), "{work}");
+    assert_eq!(work["unread_30d"], json!(1), "{work}");
+    assert!(work["since"].is_string(), "{work}");
+    let recent = work["recent_empty"].as_array().unwrap();
+    assert_eq!(recent.len(), 1, "{work}");
+    assert_eq!(recent[0]["query"], json!("тесты нагрузка"));
+    assert_eq!(recent[0]["project_label"], json!("alpha"));
+    assert!(recent[0]["at"].is_string());
+    let personal = fx
+        .call(Method::GET, "/api/v1/memory/usage?domain=personal", None)
+        .await
+        .json::<Value>();
+    assert_eq!(personal["searches_7d"], json!(1), "{personal}");
+    assert_eq!(personal["empty_7d"], json!(1), "{personal}");
+    assert_eq!(personal["unread_30d"], json!(0), "{personal}");
+    assert!(
+        !serde_json::to_string(&personal)
+            .unwrap()
+            .contains("нагрузка"),
+        "домены не смешиваются: {personal}"
+    );
+    for path in ["/api/v1/memory/usage", "/api/v1/memory/usage?domain=other"] {
+        let response = fx.call(Method::GET, path, None).await;
+        assert_eq!(response.status.as_u16(), 400, "{path}");
+    }
+}
+
+async fn owner_reads_do_not_count_and_unread_filter_paginates(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let unread = fx.create("work", "Не читали", "старая").await;
+    let unread_2 = fx.create("work", "Тоже не читали", "старая").await;
+    let read = fx.create("work", "Читали", "старая, но недавно").await;
+    fx.create("work", "Свежая", "новая").await;
+    let id = |entry: &Value| entry["id"].as_str().unwrap().parse::<Uuid>().unwrap();
+    for entry in [&unread, &unread_2, &read] {
+        sqlx::query(
+            "update memory_entries set created_at = now() - interval '40 days' where id = $1",
+        )
+        .bind(id(entry))
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "insert into memory_entry_usage (entry_id, reads, last_read_at) values ($1, 1, now())",
+    )
+    .bind(id(&read))
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    // Владелец читает запись и список: это не usage агента.
+    let one = fx
+        .call(
+            Method::GET,
+            &format!("/api/v1/memory/{}?domain=work", id(&unread)),
+            None,
+        )
+        .await
+        .json::<Value>();
+    assert_eq!(
+        one["usage"],
+        json!({"reads": 0, "last_read_at": null, "hits": 0, "last_hit_at": null}),
+        "{one}"
+    );
+    fx.call(Method::GET, "/api/v1/memory?domain=work", None)
+        .await;
+    let rows: i64 = sqlx::query_scalar("select count(*) from memory_entry_usage")
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    let first = fx
+        .call(
+            Method::GET,
+            "/api/v1/memory?domain=work&unread=true&limit=1",
+            None,
+        )
+        .await
+        .json::<Value>();
+    assert_eq!(subjects(&first), ["Тоже не читали"], "{first}");
+    assert!(first["next_cursor"].is_string(), "{first}");
+    let second = fx
+        .call(
+            Method::GET,
+            &format!(
+                "/api/v1/memory?domain=work&unread=true&limit=1&cursor={}",
+                first["next_cursor"].as_str().unwrap()
+            ),
+            None,
+        )
+        .await
+        .json::<Value>();
+    assert_eq!(subjects(&second), ["Не читали"], "{second}");
+}
+
 /// API памяти владельца: домен и карточка сессии, удаление, список по домену,
 /// перенос между проектами, версия, предупреждение о секрете.
 /// Перед каждым случаем база возвращается к снимку пустой базы.
@@ -496,5 +634,7 @@ async fn memory_http_cases() {
         hard_delete_404_after,
         conversation_info_carries_memory_domain_and_conflict,
         owner_put_can_move_an_entry_between_projects,
+        owner_usage_endpoint_counts_searches_and_unread,
+        owner_reads_do_not_count_and_unread_filter_paginates,
     );
 }

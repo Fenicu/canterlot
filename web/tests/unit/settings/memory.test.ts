@@ -18,7 +18,13 @@ import {
   levelLabel,
   secretClass,
   sessionMemoryLabel,
-  validUntilToDate
+  usageLine,
+  usageSince,
+  usageVisible,
+  entryUsageLine,
+  emptyQueryProject,
+  validUntilToDate,
+  type MemoryUsage
 } from '#lib/screens/settings/memory.js';
 import { SETTINGS_CATEGORIES } from '#lib/screens/settings/settingsNav.js';
 
@@ -147,6 +153,35 @@ describe('project filter options', () => {
     const options = kindOptions();
     expect(options[0]).toEqual({ value: '', label: 'Все виды' });
     expect(options).toHaveLength(9);
+  });
+});
+
+describe('memory usage copy', () => {
+  const usage: MemoryUsage = { since: '2026-11-02T10:00:00Z', searches_7d: 42, empty_7d: 5, any_word_7d: 8, recent_empty: [], unread_30d: 3 };
+
+  it('counts a week of agent searches in one line', () => {
+    expect(usageLine(usage)).toBe('Поиск агентов за 7 дней: 42, без результата 5, по части слов 8');
+    expect(usageSince(usage.since!)).toBe('Учёт с 02.11.2026');
+  });
+
+  it('hides the block while nobody searched', () => {
+    expect(usageVisible(usage)).toBe(true);
+    expect(usageVisible({ ...usage, since: null, searches_7d: 0 })).toBe(false);
+    // Пустой запрос тоже поиск: журнал уже есть, а `since` ещё нет только без строк.
+    expect(usageVisible({ ...usage, since: null, searches_7d: 1 })).toBe(true);
+  });
+
+  it('speaks about reads and search hits with plurals', () => {
+    expect(entryUsageLine({ reads: 5, last_read_at: '2026-12-01T09:00:00Z', hits: 12, last_hit_at: '2026-12-01T09:00:00Z' })).toBe('Агенты прочитали 5 раз, последний 01.12; в выдаче поиска 12 раз');
+    expect(entryUsageLine({ reads: 2, last_read_at: '2026-12-01T09:00:00Z', hits: 2, last_hit_at: null })).toBe('Агенты прочитали 2 раза, последний 01.12; в выдаче поиска 2 раза');
+    expect(entryUsageLine({ reads: 1, last_read_at: '2026-12-01T09:00:00Z', hits: 0, last_hit_at: null })).toBe('Агенты прочитали 1 раз, последний 01.12');
+    expect(entryUsageLine({ reads: 0, last_read_at: null, hits: 0, last_hit_at: null })).toBe('Агенты ещё не читали');
+    expect(entryUsageLine({ reads: 0, last_read_at: null, hits: 4, last_hit_at: null })).toBe('Агенты ещё не читали; в выдаче поиска 4 раза');
+  });
+
+  it('names the project of an empty query or the whole domain', () => {
+    expect(emptyQueryProject(null)).toBe('весь домен');
+    expect(emptyQueryProject('alpha')).toBe('alpha');
   });
 });
 

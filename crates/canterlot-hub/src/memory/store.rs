@@ -291,6 +291,31 @@ impl Written {
     }
 }
 
+/// Чем ответил поиск: пустым запросом, полным совпадением слов или запасным поиском
+/// по любому слову. Агент видит это поле и не принимает частичное совпадение за точное.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchMatch {
+    Newest,
+    AllWords,
+    AnyWord,
+}
+
+impl SearchMatch {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Newest => "newest",
+            Self::AllWords => "all_words",
+            Self::AnyWord => "any_word",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    pub rows: Vec<SearchRow>,
+    pub matched: SearchMatch,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchRow {
     pub id: Uuid,
@@ -335,6 +360,11 @@ pub struct Entry {
     pub updated_at: DateTime<Utc>,
     pub import_source: Option<Value>,
     pub expired: bool,
+    /// Использование агентом: чтения и попадания в выдачу поиска.
+    pub reads: i32,
+    pub last_read_at: Option<DateTime<Utc>>,
+    pub hits: i32,
+    pub last_hit_at: Option<DateTime<Utc>>,
 }
 
 impl Entry {
@@ -393,9 +423,16 @@ fn label_of(project: &str) -> String {
 }
 
 /// `$1` id, `$2` домен, `$3` проект, `$4` шире ли проекта, `$5` с архивными.
+/// Использование записи агентом читается подзапросами, а не join: `LOCK_SQL` блокирует
+/// строку и не может соединяться с таблицей использования.
+/// `$1` id, `$2` домен, `$3` проект, `$4` шире ли проекта, `$5` с архивными.
 const GET_SQL: &str = "select id, domain, project, kind, subject, body, status, valid_until, \
     version, created_by, created_at, updated_by, updated_at, import_source, \
-    (valid_until is not null and valid_until < now()) as expired \
+    (valid_until is not null and valid_until < now()) as expired, \
+    coalesce((select u.reads from memory_entry_usage u where u.entry_id = memory_entries.id), 0) as reads, \
+    (select u.last_read_at from memory_entry_usage u where u.entry_id = memory_entries.id) as last_read_at, \
+    coalesce((select u.hits from memory_entry_usage u where u.entry_id = memory_entries.id), 0) as hits, \
+    (select u.last_hit_at from memory_entry_usage u where u.entry_id = memory_entries.id) as last_hit_at \
     from memory_entries \
     where id = $1 and domain = $2 \
     and ($4 or project is null or project is not distinct from $3) \
@@ -404,7 +441,11 @@ const GET_SQL: &str = "select id, domain, project, kind, subject, body, status, 
 /// Тот же отбор с блокировкой строки.
 const LOCK_SQL: &str = "select id, domain, project, kind, subject, body, status, valid_until, \
     version, created_by, created_at, updated_by, updated_at, import_source, \
-    (valid_until is not null and valid_until < now()) as expired \
+    (valid_until is not null and valid_until < now()) as expired, \
+    coalesce((select u.reads from memory_entry_usage u where u.entry_id = memory_entries.id), 0) as reads, \
+    (select u.last_read_at from memory_entry_usage u where u.entry_id = memory_entries.id) as last_read_at, \
+    coalesce((select u.hits from memory_entry_usage u where u.entry_id = memory_entries.id), 0) as hits, \
+    (select u.last_hit_at from memory_entry_usage u where u.entry_id = memory_entries.id) as last_hit_at \
     from memory_entries \
     where id = $1 and domain = $2 \
     and ($4 or project is null or project is not distinct from $3) \
@@ -593,60 +634,152 @@ pub async fn search(
     include_other_projects: bool,
     limit: u32,
     config: &MemoryConfig,
-) -> Result<Vec<SearchRow>, MemoryError> {
+) -> Result<SearchResult, MemoryError> {
     let query: String = query.trim().chars().take(200).collect();
     let limit = i64::from(limit.clamp(1, config.search_limit.max(1)));
+    let widened = include_other_projects || scope.widen_everywhere();
+    let kind = kind.map(Kind::as_str);
     // Сначала не истёкшие; среди них грубый ранг двух конфигураций, затем свой проект,
     // записи домена и чужие проекты, затем новизна. Пустой запрос даёт самые новые.
-    let rows: Vec<SearchRaw> =
-        sqlx::query_as(
-            "with q as (
-               select pg_catalog.websearch_to_tsquery('pg_catalog.russian'::pg_catalog.regconfig, $5) as ru,
-                      pg_catalog.websearch_to_tsquery('pg_catalog.simple'::pg_catalog.regconfig, $5) as si
-             )
-             select e.id, e.kind, e.project, e.subject,
-                    left(regexp_replace(e.body, '\\s+', ' ', 'g'), $7) as excerpt,
-                    e.updated_at,
-                    (e.valid_until is not null and e.valid_until < now()) as expired
-             from memory_entries e, q
-             where e.domain = $1 and e.status = 'active'
-               and ($3 or e.project is null or e.project is not distinct from $2)
-               and ($4::text is null or e.kind = $4)
-               and ($5 = '' or e.tsv @@ q.ru or e.tsv @@ q.si)
-             order by (e.valid_until is not null and e.valid_until < now()),
-                      case when $5 = '' then 0
-                           else round((pg_catalog.ts_rank_cd(e.tsv, q.ru, 32)
-                                     + pg_catalog.ts_rank_cd(e.tsv, q.si, 32))::numeric, 1)
-                      end desc,
-                      case when $5 = '' then 0
-                           when e.project is not null and e.project is not distinct from $2 then 0
-                           when e.project is null then 1
-                           else 2 end,
-                      e.updated_at desc, e.id
-             limit $6",
-        )
+    let rows = search_rows(conn, scope, &query, kind, widened, limit, ALL_WORDS_SQL)
+        .await?
+        .into_iter()
+        .map(SearchRow::from)
+        .collect::<Vec<_>>();
+    if query.is_empty() {
+        return Ok(SearchResult {
+            rows,
+            matched: SearchMatch::Newest,
+        });
+    }
+    if !rows.is_empty() {
+        return Ok(SearchResult {
+            rows,
+            matched: SearchMatch::AllWords,
+        });
+    }
+    // Все слова сразу не нашлись — это обычный естественный запрос. Ищем по любому слову
+    // запроса и ставим выше те записи, где совпало больше разных слов; порядок остального
+    // прежний. Лексемы берём из самого запроса, а не склеиваем `tsquery` из ввода: кавычки,
+    // `-`, `|` и прочие знаки тогда не могут сломать запрос.
+    let rows = search_rows(conn, scope, &query, kind, widened, limit, ANY_WORD_SQL)
+        .await?
+        .into_iter()
+        .map(SearchRow::from)
+        .collect();
+    Ok(SearchResult {
+        rows,
+        matched: SearchMatch::AnyWord,
+    })
+}
+
+const ALL_WORDS_SQL: &str = "with q as (
+       select pg_catalog.websearch_to_tsquery('pg_catalog.russian'::pg_catalog.regconfig, $5) as ru,
+              pg_catalog.websearch_to_tsquery('pg_catalog.simple'::pg_catalog.regconfig, $5) as si
+     )
+     select e.id, e.kind, e.project, e.subject,
+            left(regexp_replace(e.body, '\\s+', ' ', 'g'), $7) as excerpt,
+            e.updated_at,
+            (e.valid_until is not null and e.valid_until < now()) as expired
+     from memory_entries e, q
+     where e.domain = $1 and e.status = 'active'
+       and ($3 or e.project is null or e.project is not distinct from $2)
+       and ($4::text is null or e.kind = $4)
+       and ($5 = '' or e.tsv @@ q.ru or e.tsv @@ q.si)
+     order by (e.valid_until is not null and e.valid_until < now()),
+              case when $5 = '' then 0
+                   else round((pg_catalog.ts_rank_cd(e.tsv, q.ru, 32)
+                             + pg_catalog.ts_rank_cd(e.tsv, q.si, 32))::numeric, 1)
+              end desc,
+              case when $5 = '' then 0
+                   when e.project is not null and e.project is not distinct from $2 then 0
+                   when e.project is null then 1
+                   else 2 end,
+              e.updated_at desc, e.id
+     limit $6";
+
+/// Запасной поиск: хотя бы одно слово запроса без стоп-слов. Считаются именно слова, а не
+/// лексемы: точная и косвенная форма одного слова дают одно совпадение, а `под`, `the` и
+/// прочие стоп-слова не дают его вовсе. `phraseto_tsquery` получает уже нормализованную
+/// форму и сам её экранирует, поэтому ввод не становится синтаксисом.
+const ANY_WORD_SQL: &str = "with word as (
+       select distinct w
+       from unnest(
+         pg_catalog.tsvector_to_array(
+           pg_catalog.to_tsvector('pg_catalog.simple'::pg_catalog.regconfig, $5))
+       ) as w
+       -- Слово, которое парсер русского или английского считает стоп-словом, не ищем:
+       -- иначе предлог находил бы сотни записей и поднимал их в выдаче.
+       where pg_catalog.to_tsvector('pg_catalog.russian'::pg_catalog.regconfig, w)
+               <> ''::pg_catalog.tsvector
+         and pg_catalog.to_tsvector('pg_catalog.english'::pg_catalog.regconfig, w)
+               <> ''::pg_catalog.tsvector
+     ), probe as (
+       select w,
+              (select pg_catalog.array_agg(distinct f)
+               from unnest(
+                 pg_catalog.tsvector_to_array(
+                   pg_catalog.to_tsvector('pg_catalog.simple'::pg_catalog.regconfig, w))
+                 || pg_catalog.tsvector_to_array(
+                   pg_catalog.to_tsvector('pg_catalog.russian'::pg_catalog.regconfig, w))
+               ) as f) as forms
+       from word
+     ), hit as (
+       select e.id, e.kind, e.project, e.subject,
+              left(regexp_replace(e.body, '\\s+', ' ', 'g'), $7) as excerpt,
+              e.updated_at,
+              (e.valid_until is not null and e.valid_until < now()) as expired,
+              (select count(*) from probe p
+                where exists (select 1 from unnest(p.forms) as f
+                               where e.tsv @@ pg_catalog.phraseto_tsquery(
+                                 'pg_catalog.simple'::pg_catalog.regconfig, f))) as matched,
+              -- Ранг тоже по словам: у слова берём лучшую из его форм, иначе точная
+              -- форма весила бы больше косвенной при равном числе слов.
+              (select coalesce(sum(r.rank), 0)
+                from (select (select max(pg_catalog.ts_rank_cd(e.tsv,
+                               pg_catalog.phraseto_tsquery(
+                                 'pg_catalog.simple'::pg_catalog.regconfig, f), 32))
+                              from unnest(p.forms) as f
+                              where e.tsv @@ pg_catalog.phraseto_tsquery(
+                                'pg_catalog.simple'::pg_catalog.regconfig, f)) as rank
+                      from probe p) as r) as rank
+       from memory_entries e
+       where e.domain = $1 and e.status = 'active'
+         and ($3 or e.project is null or e.project is not distinct from $2)
+         and ($4::text is null or e.kind = $4)
+         and exists (select 1 from probe p
+                      where exists (select 1 from unnest(p.forms) as f
+                                     where e.tsv @@ pg_catalog.phraseto_tsquery(
+                                       'pg_catalog.simple'::pg_catalog.regconfig, f)))
+     )
+     select id, kind, project, subject, excerpt, updated_at, expired
+     from hit
+     order by expired, matched desc,
+              case when project is not null and project is not distinct from $2 then 0
+                   when project is null then 1
+                   else 2 end,
+              rank desc, updated_at desc, id
+     limit $6";
+
+async fn search_rows(
+    conn: &mut PgConnection,
+    scope: &MemoryScope,
+    query: &str,
+    kind: Option<&str>,
+    widened: bool,
+    limit: i64,
+    sql: &'static str,
+) -> Result<Vec<SearchRaw>, MemoryError> {
+    Ok(sqlx::query_as(sql)
         .bind(scope.domain.as_str())
         .bind(&scope.project)
-        .bind(include_other_projects || scope.widen_everywhere())
-        .bind(kind.map(Kind::as_str))
-        .bind(&query)
+        .bind(widened)
+        .bind(kind)
+        .bind(query)
         .bind(limit)
         .bind(EXCERPT_CHARS)
         .fetch_all(&mut *conn)
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| SearchRow {
-            id: row.id,
-            kind: row.kind,
-            level: Level::of(row.project.as_deref()),
-            project_label: row.project.as_deref().map(label_of),
-            subject: row.subject,
-            excerpt: row.excerpt,
-            updated_at: row.updated_at,
-            expired: row.expired,
-        })
-        .collect())
+        .await?)
 }
 
 #[derive(sqlx::FromRow)]
@@ -660,6 +793,21 @@ struct SearchRaw {
     expired: bool,
 }
 
+impl From<SearchRaw> for SearchRow {
+    fn from(row: SearchRaw) -> Self {
+        Self {
+            id: row.id,
+            kind: row.kind,
+            level: Level::of(row.project.as_deref()),
+            project_label: row.project.as_deref().map(label_of),
+            subject: row.subject,
+            excerpt: row.excerpt,
+            updated_at: row.updated_at,
+            expired: row.expired,
+        }
+    }
+}
+
 /// Отбор списка владельца. Курсор: время и идентификатор последней записи прошлой страницы.
 #[derive(Debug, Clone, Default)]
 pub struct OwnerList {
@@ -667,6 +815,8 @@ pub struct OwnerList {
     pub kind: Option<Kind>,
     pub project: Option<String>,
     pub query: String,
+    /// Только активные записи старше 30 дней, которые агенты не читали последние 30 дней.
+    pub unread: bool,
     pub after: Option<(DateTime<Utc>, Uuid)>,
     pub limit: u32,
 }
@@ -689,13 +839,21 @@ pub async fn list(
          )
          select e.id, e.domain, e.project, e.kind, e.subject, e.body, e.status, e.valid_until,
                 e.version, e.created_by, e.created_at, e.updated_by, e.updated_at, e.import_source,
-                (e.valid_until is not null and e.valid_until < now()) as expired
+                (e.valid_until is not null and e.valid_until < now()) as expired,
+                coalesce((select u.reads from memory_entry_usage u where u.entry_id = e.id), 0) as reads,
+                (select u.last_read_at from memory_entry_usage u where u.entry_id = e.id) as last_read_at,
+                coalesce((select u.hits from memory_entry_usage u where u.entry_id = e.id), 0) as hits,
+                (select u.last_hit_at from memory_entry_usage u where u.entry_id = e.id) as last_hit_at
          from memory_entries e, q
          where e.domain = $1 and e.status = $2
            and ($3::text is null or e.kind = $3)
            and ($4::text is null or e.project = $4)
            and ($5 = '' or e.tsv @@ q.ru or e.tsv @@ q.si)
            and ($6::timestamptz is null or (e.updated_at, e.id) < ($6, $7))
+           and (not $9 or (e.created_at < now() - interval '30 days'
+                and not exists (select 1 from memory_entry_usage u
+                                 where u.entry_id = e.id
+                                   and u.last_read_at >= now() - interval '30 days')))
          order by e.updated_at desc, e.id desc
          limit $8",
     )
@@ -707,9 +865,174 @@ pub async fn list(
     .bind(filter.after.map(|(at, _)| at))
     .bind(filter.after.map_or_else(Uuid::nil, |(_, id)| id))
     .bind(i64::from(filter.limit.max(1)))
+    .bind(filter.unread)
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows)
+}
+
+/// Запрос как его искали: обрезка до 200 символов одна и для поиска, и для журнала.
+pub fn normalize_query(query: &str) -> String {
+    query.trim().chars().take(200).collect()
+}
+
+/// Сколько дней держим журнал поиска. Владелец видит `since` самой старой оставшейся строки.
+pub const SEARCHES_KEPT_DAYS: i64 = 90;
+
+/// Один поиск агента: кто, что и чем закончилось. Пишется после основной работы, чтобы
+/// сбой журнала не отменял ответ.
+pub struct SearchRecord<'a> {
+    pub conversation_id: Uuid,
+    pub query: &'a str,
+    pub kind: Option<Kind>,
+    pub widened: bool,
+    pub matched: SearchMatch,
+    pub result_count: i64,
+}
+
+pub async fn record_search(
+    conn: &mut PgConnection,
+    scope: &MemoryScope,
+    record: &SearchRecord<'_>,
+) -> Result<(), sqlx::Error> {
+    // Запрос с секретом в журнал не попадает текстом: как и в записях, храним только факт.
+    let query = if secrets::scan(record.query).is_some() {
+        None
+    } else {
+        Some(record.query)
+    };
+    sqlx::query(
+        "insert into memory_searches
+           (domain, project, conversation_id, query, kind, widened, match, result_count)
+         values ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(scope.domain.as_str())
+    .bind(&scope.project)
+    .bind(record.conversation_id)
+    .bind(query)
+    .bind(record.kind.map(Kind::as_str))
+    .bind(record.widened)
+    .bind(record.matched.as_str())
+    .bind(record.result_count)
+    .execute(&mut *conn)
+    .await?;
+    // Чистка той же транзакцией: отдельный планировщик журналу не нужен.
+    sqlx::query(
+        "delete from memory_searches
+         where domain = $1 and at < now() - make_interval(days => $2::int)",
+    )
+    .bind(scope.domain.as_str())
+    .bind(SEARCHES_KEPT_DAYS)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Агент прочитал запись целиком.
+pub async fn record_read(conn: &mut PgConnection, entry_id: Uuid) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into memory_entry_usage (entry_id, reads, last_read_at)
+         values ($1, 1, now())
+         on conflict (entry_id) do update
+           set reads = memory_entry_usage.reads + 1, last_read_at = now()",
+    )
+    .bind(entry_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Записи попали в выдачу поиска: одно попадание каждой, одной вставкой.
+pub async fn record_hits(conn: &mut PgConnection, ids: &[Uuid]) -> Result<(), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "insert into memory_entry_usage (entry_id, hits, last_hit_at)
+         select unnest($1::uuid[]), 1, now()
+         on conflict (entry_id) do update
+           set hits = memory_entry_usage.hits + 1, last_hit_at = now()",
+    )
+    .bind(ids)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Строка недавнего пустого запроса для экрана владельца.
+pub struct RecentEmpty {
+    pub query: String,
+    pub project_label: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+pub struct UsageSummary {
+    pub since: Option<DateTime<Utc>>,
+    pub searches_7d: i64,
+    pub empty_7d: i64,
+    pub any_word_7d: i64,
+    pub recent_empty: Vec<RecentEmpty>,
+    pub unread_30d: i64,
+}
+
+/// Числа журнала одного домена. Всё считается по домену: чужой домен сюда не попадает.
+pub async fn usage_summary(
+    conn: &mut PgConnection,
+    domain: MemoryDomain,
+) -> Result<UsageSummary, sqlx::Error> {
+    let since: Option<Option<DateTime<Utc>>> =
+        sqlx::query_scalar("select min(at) from memory_searches where domain = $1")
+            .bind(domain.as_str())
+            .fetch_one(&mut *conn)
+            .await?;
+    let (searches_7d, empty_7d, any_word_7d): (i64, i64, i64) = sqlx::query_as(
+        "select count(*),
+                count(*) filter (where result_count = 0),
+                count(*) filter (where match = 'any_word')
+         from memory_searches
+         where domain = $1 and at >= now() - interval '7 days'",
+    )
+    .bind(domain.as_str())
+    .fetch_one(&mut *conn)
+    .await?;
+    let recent: Vec<(String, Option<String>, DateTime<Utc>)> = sqlx::query_as(
+        "select query, project, at
+         from memory_searches
+         where domain = $1 and result_count = 0 and query is not null
+           and at >= now() - make_interval(days => $2::int)
+         order by at desc limit 20",
+    )
+    .bind(domain.as_str())
+    .bind(SEARCHES_KEPT_DAYS)
+    .fetch_all(&mut *conn)
+    .await?;
+    let unread_30d: i64 = sqlx::query_scalar(
+        "select count(*)
+         from memory_entries e
+         where e.domain = $1 and e.status = 'active'
+           and e.created_at < now() - interval '30 days'
+           and not exists (select 1 from memory_entry_usage u
+                            where u.entry_id = e.id
+                              and u.last_read_at >= now() - interval '30 days')",
+    )
+    .bind(domain.as_str())
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(UsageSummary {
+        since: since.flatten(),
+        searches_7d,
+        empty_7d,
+        any_word_7d,
+        recent_empty: recent
+            .into_iter()
+            .map(|(query, project, at)| RecentEmpty {
+                query,
+                project_label: project.as_deref().map(label_of),
+                at,
+            })
+            .collect(),
+        unread_30d,
+    })
 }
 
 /// Запись по идентификатору. Агент видит только активные записи своего домена; с `widen`
