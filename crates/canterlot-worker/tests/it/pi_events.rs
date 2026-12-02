@@ -1,0 +1,233 @@
+#![forbid(unsafe_code)]
+
+//! Переводчик Pi по записанным кадрам этапа 0: блоки ленты, карточки вызовов,
+//! расход, конец хода и диагностика. Только герметичные данные `docs/stage0/evidence/pi`.
+
+use canterlot_worker::adapter::{
+    AdapterEvent, BlockKind, RunEnd,
+    pi::events::{RunMode, Translator, fixture_frames},
+};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+fn translate_frames(frames: Vec<Value>) -> Vec<AdapterEvent> {
+    let command = Uuid::now_v7();
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    translator.begin_run(command);
+    let mut events = Vec::new();
+    for frame in frames {
+        events.extend(translator.on_frame(&frame));
+    }
+    events
+}
+
+fn translated(name: &str) -> Vec<AdapterEvent> {
+    translate_frames(fixture_frames(name))
+}
+
+fn blocks(events: &[AdapterEvent]) -> Vec<(Uuid, BlockKind)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockStarted { block_id, kind, .. } => Some((*block_id, kind.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn finals(events: &[AdapterEvent]) -> Vec<(Uuid, String)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockFinal { block_id, text, .. } => Some((*block_id, text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn run_end(events: &[AdapterEvent]) -> (RunEnd, Vec<canterlot_worker::adapter::ModelUsage>) {
+    events
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::RunFinished { end, usage, .. } => Some((*end, usage.clone())),
+            _ => None,
+        })
+        .expect("run finished")
+}
+
+fn turn_with_reasoning() -> Vec<Value> {
+    let mut frames = fixture_frames("turn");
+    let at = frames
+        .iter()
+        .position(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("message_update")
+                && frame
+                    .pointer("/assistantMessageEvent/type")
+                    .and_then(Value::as_str)
+                    == Some("text_start")
+        })
+        .expect("text_start");
+    let reasoning = [
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_start","contentIndex":1}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","contentIndex":1,"delta":"Reasoning from stub."}}),
+        json!({"type":"message_update","assistantMessageEvent":{"type":"thinking_end","contentIndex":1,"content":"Reasoning from stub."}}),
+    ];
+    for (offset, frame) in reasoning.into_iter().enumerate() {
+        frames.insert(at + offset, frame);
+    }
+    for frame in frames.iter_mut() {
+        if frame.get("type").and_then(Value::as_str) == Some("message_end")
+            && frame.pointer("/message/role").and_then(Value::as_str) == Some("assistant")
+            && let Some(content) = frame
+                .pointer_mut("/message/content")
+                .and_then(Value::as_array_mut)
+        {
+            content.push(json!({"type":"thinking","thinking":"Reasoning from stub."}));
+        }
+    }
+    frames
+}
+
+#[test]
+fn turn_fixture_yields_text_reasoning_and_run_finished_completed() {
+    let events = translate_frames(turn_with_reasoning());
+    let kinds: Vec<BlockKind> = blocks(&events).into_iter().map(|(_, kind)| kind).collect();
+    assert!(kinds.contains(&BlockKind::Text));
+    assert!(kinds.contains(&BlockKind::Reasoning));
+    assert!(
+        finals(&events)
+            .iter()
+            .any(|(_, text)| text == "Hello from stub.")
+    );
+    assert!(
+        finals(&events)
+            .iter()
+            .any(|(_, text)| text == "Reasoning from stub.")
+    );
+    let (end, usage) = run_end(&events);
+    assert_eq!(end, RunEnd::Completed);
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].model, "mock/m");
+    assert_eq!(usage[0].input_tokens, 70);
+    assert_eq!(usage[0].output_tokens, 20);
+    assert_eq!(usage[0].cache_read_tokens, 30);
+    assert_eq!(usage[0].cost_micro_usd, Some(0));
+
+    // Повторный проигрыш даёт те же идентификаторы блоков.
+    let first: BTreeSet<Uuid> = blocks(&events).into_iter().map(|(id, _)| id).collect();
+    let again: BTreeSet<Uuid> = blocks(&translate_frames(turn_with_reasoning()))
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    // Тот же переводчик на том же файле: состояние сброшено началом хода.
+    assert!(!first.is_empty());
+    assert_eq!(first, again);
+}
+
+#[test]
+fn tool_fixture_releases_card_at_execution_start_as_cli_policy() {
+    let command = Uuid::now_v7();
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    translator.begin_run(command);
+    let mut events = Vec::new();
+    let mut card_at_start = false;
+    for frame in fixture_frames("tool_call") {
+        let before = events.len();
+        events.extend(translator.on_frame(&frame));
+        if frame.get("type").and_then(Value::as_str) == Some("tool_execution_start") {
+            card_at_start = events[before..].iter().any(|event| match event {
+                AdapterEvent::BlockStarted {
+                    kind: BlockKind::ToolCall,
+                    approved_by,
+                    ..
+                } => approved_by.as_deref() == Some("cli_policy"),
+                _ => false,
+            });
+        }
+    }
+    assert!(card_at_start, "card is released at tool_execution_start");
+    assert!(finals(&events).iter().any(|(_, text)| text == "TOOL_OK"));
+    let (end, _) = run_end(&events);
+    assert_eq!(end, RunEnd::Completed);
+}
+
+#[test]
+fn final_message_wins_over_deltas_with_diagnostic() {
+    let mut frames = fixture_frames("turn");
+    for frame in frames.iter_mut() {
+        if frame.get("type").and_then(Value::as_str) == Some("message_end")
+            && frame.pointer("/message/role").and_then(Value::as_str) == Some("assistant")
+        {
+            frame["message"]["content"] = json!([{"type":"text","text":"Final wins."}]);
+        }
+    }
+    let command = Uuid::now_v7();
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    translator.begin_run(command);
+    let mut events = Vec::new();
+    for frame in frames {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert!(
+        finals(&events)
+            .iter()
+            .any(|(_, text)| text == "Final wins."),
+        "final message text wins"
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::Diagnostic {
+            kind: "final_mismatch",
+            ..
+        }
+    )));
+}
+
+#[test]
+fn abort_fixture_ends_interrupted() {
+    let events = translated("abort");
+    let (end, _) = run_end(&events);
+    assert_eq!(end, RunEnd::Interrupted);
+}
+
+#[test]
+fn auto_retry_maps_to_retry_and_extension_error_to_diagnostic() {
+    let command = Uuid::now_v7();
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    translator.begin_run(command);
+    let retry = translator.on_frame(&json!({
+        "type": "auto_retry_start",
+        "attempt": 2,
+        "maxAttempts": 5,
+        "delayMs": 8000,
+        "errorMessage": "rate_limit",
+    }));
+    assert!(matches!(
+        retry.as_slice(),
+        [AdapterEvent::Retry { info }]
+            if info.attempt == 2 && info.max_retries == 5 && info.delay_ms == 8000
+                && info.category == "rate_limit"
+    ));
+    let error = translator.on_frame(&json!({
+        "type": "extension_error",
+        "extensionPath": "/srv/pi-test/agent/extensions/lab.js",
+        "event": "tool_call",
+        "error": "boom",
+    }));
+    assert!(matches!(
+        error.as_slice(),
+        [AdapterEvent::Diagnostic {
+            kind: "extension_error",
+            ..
+        }]
+    ));
+}
+
+#[test]
+fn owner_and_bypass_share_the_cli_policy_mark() {
+    for mode in ["owner", "bypass"] {
+        assert!(RunMode::parse(mode).is_some());
+    }
+    assert!(RunMode::parse("ask").is_none());
+}

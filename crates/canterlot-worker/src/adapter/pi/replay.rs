@@ -1,0 +1,423 @@
+//! Двойник Pi `--mode rpc` для герметичных тестов: проигрывает записанные кадры
+//! этапа 0 и отвечает на служебные команды адаптера. Только тесты и ручной прогон
+//! (feature `synthetic-adapter`).
+//!
+//! Сценарий — JSONL фикстура: строки `> {…}` — записанный ввод, остальные строки —
+//! ответы и события между вводами. Ответы переписываются на id текущего запроса,
+//! путь сессии — на файл, созданный двойником.
+
+use serde_json::{Value, json};
+use std::{
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use uuid::Uuid;
+
+const START_WAIT: Duration = Duration::from_millis(50);
+
+#[derive(Debug)]
+pub struct Step {
+    pub input: Value,
+    pub outputs: Vec<Value>,
+}
+
+#[derive(Debug, Default)]
+pub struct Scenario {
+    pub steps: Vec<Step>,
+}
+
+impl Scenario {
+    pub fn load(path: &Path) -> std::io::Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        Ok(Self::parse(&text))
+    }
+
+    pub fn parse(text: &str) -> Self {
+        let mut steps = Vec::new();
+        let mut current: Option<Step> = None;
+        for line in text.lines() {
+            if let Some(input) = line.strip_prefix("> ") {
+                if let Some(step) = current.take() {
+                    steps.push(step);
+                }
+                if let Ok(input) = serde_json::from_str(input) {
+                    current = Some(Step {
+                        input,
+                        outputs: Vec::new(),
+                    });
+                }
+                continue;
+            }
+            if let Some(step) = current.as_mut()
+                && let Ok(frame) = serde_json::from_str(line)
+            {
+                step.outputs.push(frame);
+            }
+        }
+        if let Some(step) = current {
+            steps.push(step);
+        }
+        Self { steps }
+    }
+
+    fn take(&mut self, kind: &str) -> Option<Step> {
+        let position = self
+            .steps
+            .iter()
+            .position(|step| step.input.get("type").and_then(Value::as_str) == Some(kind))?;
+        Some(self.steps.remove(position))
+    }
+}
+
+#[derive(Default)]
+struct Options {
+    script: Option<PathBuf>,
+    log: Option<PathBuf>,
+    session: Option<PathBuf>,
+    session_dir: Option<PathBuf>,
+    control: Option<PathBuf>,
+    exit_on_delta: bool,
+    exit_on: Option<String>,
+    queued_prompt: bool,
+    model_mismatch: bool,
+}
+
+fn parse_options(args: &[String]) -> Options {
+    let mut options = Options::default();
+    let mut index = 0;
+    while index < args.len() {
+        let value = |index: usize| args.get(index + 1).cloned().unwrap_or_default();
+        match args[index].as_str() {
+            "--script" => options.script = Some(value(index).into()),
+            "--log" => options.log = Some(value(index).into()),
+            "--session" => options.session = Some(value(index).into()),
+            "--session-dir" => options.session_dir = Some(value(index).into()),
+            "--control" => options.control = Some(value(index).into()),
+            "--exit-on" => options.exit_on = Some(value(index)),
+            "--exit-on-delta" => options.exit_on_delta = true,
+            "--queued-prompt" => options.queued_prompt = true,
+            "--model-mismatch" => options.model_mismatch = true,
+            // Значения аргументов загрузчика пропускаем вместе с флагом.
+            "--agent-dir" | "--fork" | "--append-system-prompt" => index += 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    options
+}
+
+struct Fake {
+    options: Options,
+    scenario: Scenario,
+    session: PathBuf,
+    session_id: String,
+    model_provider: String,
+    model_id: String,
+    thinking: String,
+    out: tokio::io::Stdout,
+    stop: bool,
+}
+
+impl Fake {
+    async fn send(&mut self, frame: Value) -> bool {
+        self.write(frame).await
+    }
+
+    async fn write(&mut self, frame: Value) -> bool {
+        let delta = frame.get("type").and_then(Value::as_str) == Some("message_update")
+            && frame
+                .pointer("/assistantMessageEvent/type")
+                .and_then(Value::as_str)
+                == Some("text_delta");
+        let line = frame.to_string();
+        let ok = self.out.write_all(line.as_bytes()).await.is_ok()
+            && self.out.write_all(b"\n").await.is_ok()
+            && self.out.flush().await.is_ok();
+        if ok && delta && self.options.exit_on_delta {
+            self.stop = true;
+        }
+        ok
+    }
+
+    fn session_state(&self) -> Value {
+        json!({
+            "model": {
+                "id": self.model_id,
+                "name": "Shared",
+                "api": "openai-completions",
+                "provider": self.model_provider,
+                "reasoning": true,
+                "input": ["text", "image"],
+                "contextWindow": 32000,
+                "maxTokens": 100,
+            },
+            "thinkingLevel": self.thinking,
+            "isStreaming": false,
+            "isCompacting": false,
+            "steeringMode": "one-at-a-time",
+            "followUpMode": "one-at-a-time",
+            "sessionFile": self.session.to_string_lossy(),
+            "sessionId": self.session_id,
+            "autoCompactionEnabled": true,
+            "messageCount": 1,
+            "pendingMessageCount": 0,
+        })
+    }
+
+    fn stats(&self) -> Value {
+        json!({
+            "sessionFile": self.session.to_string_lossy(),
+            "sessionId": self.session_id,
+            "tokens": {"input": 70, "output": 20, "cacheRead": 30, "cacheWrite": 0, "total": 120},
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+            "contextUsage": {"tokens": 42, "contextWindow": 32000, "percent": 0.13},
+        })
+    }
+
+    fn rewrite(&self, mut frame: Value, id: &str) -> Value {
+        if frame.get("type").and_then(Value::as_str) == Some("response") {
+            frame["id"] = json!(id);
+        }
+        if let Some(path) = frame
+            .pointer_mut("/data/sessionFile")
+            .filter(|value| value.is_string())
+        {
+            *path = json!(self.session.to_string_lossy());
+        }
+        frame
+    }
+
+    async fn emit_step(&mut self, step: Step, id: &str) {
+        for frame in step.outputs {
+            if self.stop {
+                return;
+            }
+            let frame = self.rewrite(frame, id);
+            if !self.send(frame).await {
+                return;
+            }
+        }
+    }
+
+    async fn respond(&mut self, id: &str, command: &str, data: Value) {
+        let frame = json!({
+            "id": id,
+            "type": "response",
+            "command": command,
+            "success": true,
+            "data": data,
+        });
+        self.send(frame).await;
+    }
+
+    async fn handle(&mut self, frame: &Value) -> bool {
+        let kind = frame
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let id = frame
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if self.options.exit_on.as_deref() == Some(kind.as_str()) {
+            return false;
+        }
+        match kind.as_str() {
+            "prompt" => {
+                if self.options.queued_prompt {
+                    self.respond(&id, "prompt", json!({"disposition": "queued"}))
+                        .await;
+                    self.send(json!({"type": "agent_start"})).await;
+                    self.send(json!({"type": "agent_settled", "aborted": false}))
+                        .await;
+                    return true;
+                }
+                if let Some(step) = self.scenario.take("prompt") {
+                    self.emit_step(step, &id).await;
+                } else {
+                    self.respond(&id, "prompt", json!({"disposition": "started"}))
+                        .await;
+                    self.send(json!({"type": "agent_start"})).await;
+                    self.send(json!({"type": "agent_settled", "aborted": false}))
+                        .await;
+                }
+            }
+            "abort" | "steer" | "compact" | "new_session" | "switch_session" | "fork" => {
+                if let Some(step) = self.scenario.take(&kind) {
+                    self.emit_step(step, &id).await;
+                } else {
+                    self.respond(&id, &kind, Value::Null).await;
+                }
+            }
+            "clear_queue" => {
+                self.respond(&id, "clear_queue", json!({"steering": [], "followUp": []}))
+                    .await;
+            }
+            "get_state" => {
+                let state = self.session_state();
+                self.respond(&id, "get_state", state).await;
+            }
+            "set_model" => {
+                let provider = frame
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("mock")
+                    .to_owned();
+                let model_id = frame
+                    .get("modelId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("m")
+                    .to_owned();
+                if !self.options.model_mismatch {
+                    self.model_provider = provider.clone();
+                    self.model_id = model_id.clone();
+                }
+                let model = json!({
+                    "provider": self.model_provider,
+                    "id": self.model_id,
+                    "name": "Shared",
+                    "api": "openai-completions",
+                    "reasoning": true,
+                    "input": ["text", "image"],
+                    "contextWindow": 32000,
+                });
+                self.respond(&id, "set_model", model).await;
+            }
+            "set_thinking_level" => {
+                if let Some(level) = frame.get("level").and_then(Value::as_str) {
+                    self.thinking = level.to_owned();
+                }
+                self.respond(&id, "set_thinking_level", Value::Null).await;
+            }
+            "get_session_stats" => {
+                let stats = self.stats();
+                self.respond(&id, "get_session_stats", stats).await;
+            }
+            "get_available_thinking_levels" => {
+                self.respond(
+                    &id,
+                    "get_available_thinking_levels",
+                    json!({"levels": ["off", "low", "high"]}),
+                )
+                .await;
+            }
+            _ => {
+                self.respond(&id, &kind, Value::Null).await;
+            }
+        }
+        true
+    }
+}
+
+fn new_session_file(dir: &Path) -> (PathBuf, String) {
+    let id = Uuid::now_v7().to_string();
+    let stamp = "2026-12-02T05-47-05-674Z";
+    let path = dir.join(format!("{stamp}_{id}.jsonl"));
+    let header = json!({
+        "type": "session",
+        "version": 3,
+        "id": id,
+        "timestamp": "2026-12-02T05:47:05.674Z",
+        "cwd": "/srv/pi-test/project",
+    });
+    let _ = std::fs::write(&path, format!("{header}\n"));
+    (path, id)
+}
+
+pub async fn main(args: Vec<String>) -> ExitCode {
+    let options = parse_options(&args);
+    let Some(script) = options.script.clone() else {
+        return ExitCode::from(2);
+    };
+    let scenario = match Scenario::load(&script) {
+        Ok(scenario) => scenario,
+        Err(_) => return ExitCode::from(2),
+    };
+    let (session, session_id) = match &options.session {
+        Some(path) => (
+            path.clone(),
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .and_then(|stem| stem.rsplit_once('_').map(|(_, id)| id.to_owned()))
+                .unwrap_or_else(|| Uuid::now_v7().to_string()),
+        ),
+        None => {
+            let dir = options
+                .session_dir
+                .clone()
+                .unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            new_session_file(&dir)
+        }
+    };
+    let control = options
+        .control
+        .clone()
+        .or_else(|| std::env::var_os("CANTERLOT_PI_CONTROL").map(PathBuf::from));
+    let nonce = control
+        .as_deref()
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|control| control["nonce"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "0123456789abcdef0123456789abcdef".into());
+    if let Some(path) = &options.log
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = writeln!(file, "{}", json!({"fake_pi_start": {"args": args}}));
+    }
+    let mut fake = Fake {
+        options,
+        scenario,
+        session,
+        session_id,
+        model_provider: "mock".into(),
+        model_id: "m".into(),
+        thinking: "low".into(),
+        out: tokio::io::stdout(),
+        stop: false,
+    };
+    fake.send(json!({
+        "type": "extension_ui_request",
+        "id": Uuid::now_v7().to_string(),
+        "method": "setStatus",
+        "statusKey": "canterlot",
+        "statusText": format!("gate-ready:{nonce}"),
+    }))
+    .await;
+    // Дать адаптеру возможность прочитать стартовые кадры до первого запроса.
+    tokio::time::sleep(START_WAIT).await;
+    let stdin = tokio::io::stdin();
+    let mut lines = BufReader::new(stdin).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(path) = &fake.options.log
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+        {
+            let _ = writeln!(file, "{}", frame);
+        }
+        let kind = frame.get("type").and_then(Value::as_str).unwrap_or("");
+        if fake.options.exit_on.as_deref() == Some(kind) {
+            return ExitCode::from(1);
+        }
+        if !fake.handle(&frame).await {
+            return ExitCode::from(1);
+        }
+        if fake.stop {
+            return ExitCode::SUCCESS;
+        }
+    }
+    ExitCode::SUCCESS
+}

@@ -221,11 +221,24 @@ impl RpcChannel {
         body: Value,
         deadline: Duration,
     ) -> Result<Value, RpcError> {
+        self.counter += 1;
+        let id = format!("{}_{}", self.prefix, self.counter);
+        self.request_with_id(&id, kind, body, deadline).await
+    }
+
+    /// Запрос с заранее заданным id: `prompt` доказывает приём только ответом на
+    /// идентификатор команды `c_<command_id>_<attempt>`.
+    pub async fn request_with_id(
+        &mut self,
+        id: &str,
+        kind: &str,
+        body: Value,
+        deadline: Duration,
+    ) -> Result<Value, RpcError> {
         let Value::Object(mut fields) = body else {
             return Err(RpcError::Invalid("body must be an object"));
         };
-        self.counter += 1;
-        let id = format!("{}_{}", self.prefix, self.counter);
+        let id = id.to_owned();
         fields.insert("id".into(), Value::String(id.clone()));
         fields.insert("type".into(), Value::String(kind.to_owned()));
         self.write_raw(&Value::Object(fields))?;

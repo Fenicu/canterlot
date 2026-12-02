@@ -1088,6 +1088,7 @@ impl Worker {
             self.config.claude_code.clone(),
             self.config.codex.clone(),
             self.config.opencode.clone(),
+            self.config.pi.clone(),
         );
         // Файлы секретов: конфигурация ставится до проверки владения, потому что
         // startup_verify заново проигрывает сохранённые отзывы, а без неё отзыв

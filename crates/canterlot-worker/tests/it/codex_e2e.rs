@@ -249,6 +249,7 @@ impl Fake {
                     claude_code: None,
                     codex: Some(codex),
                     opencode: None,
+                    pi: None,
                     delegate_mcp_servers: Vec::new(),
                 };
                 adapter::registry_with("codex", &context).expect("Codex registered")
@@ -474,6 +475,7 @@ fn registry_builds_codex_adapter_from_context() {
         claude_code: None,
         codex: Some(CodexConfig::default()),
         opencode: None,
+        pi: None,
         delegate_mcp_servers: Vec::new(),
     };
     let adapter = adapter::registry_with("codex", &context).expect("Codex registered");
@@ -512,6 +514,7 @@ fn registry_builds_codex_adapter_from_context() {
                 claude_code: None,
                 codex: None,
                 opencode: None,
+                pi: None,
                 delegate_mcp_servers: Vec::new(),
             }
         )
@@ -2127,6 +2130,7 @@ async fn start_refused_when_cli_missing_or_old_or_broken() {
                 ..Default::default()
             }),
             opencode: None,
+            pi: None,
             delegate_mcp_servers: Vec::new(),
         };
         let mut adapter = adapter::registry_with("codex", &context).expect("Codex registered");
@@ -2184,6 +2188,7 @@ async fn start_fails_when_app_server_exits_at_once() {
             ..Default::default()
         }),
         opencode: None,
+        pi: None,
         delegate_mcp_servers: Vec::new(),
     };
     let mut adapter = adapter::registry_with("codex", &context).expect("Codex registered");
@@ -3018,6 +3023,7 @@ async fn live_probe() {
         claude_code: None,
         codex: Some(config),
         opencode: None,
+        pi: None,
         delegate_mcp_servers: Vec::new(),
     };
     let mut adapter = adapter::registry_with("codex", &context).expect("Codex registered");
@@ -3244,6 +3250,7 @@ async fn live_smoke() {
         claude_code: None,
         codex: Some(config),
         opencode: None,
+        pi: None,
         delegate_mcp_servers: Vec::new(),
     };
     let mut adapter = adapter::registry_with("codex", &context).expect("Codex registered");
@@ -3505,6 +3512,7 @@ async fn live_smoke() {
         claude_code: None,
         codex: Some(smoke_config()),
         opencode: None,
+        pi: None,
         delegate_mcp_servers: Vec::new(),
     };
     let mut adapter = adapter::registry_with("codex", &context).expect("Codex registered");
@@ -3588,6 +3596,7 @@ async fn live_smoke() {
             claude_code: None,
             codex: Some(home_config()),
             opencode: None,
+            pi: None,
             delegate_mcp_servers: Vec::new(),
         },
     )
@@ -3634,6 +3643,7 @@ async fn live_smoke() {
             claude_code: None,
             codex: Some(home_config()),
             opencode: None,
+            pi: None,
             delegate_mcp_servers: Vec::new(),
         },
     )
@@ -3673,6 +3683,7 @@ async fn live_smoke() {
             claude_code: None,
             codex: Some(home_config()),
             opencode: None,
+            pi: None,
             delegate_mcp_servers: Vec::new(),
         },
     )

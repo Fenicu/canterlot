@@ -41,6 +41,7 @@ fn context(opencode: Option<OpenCodeConfig>) -> AdapterContext {
         claude_code: None,
         codex: None,
         opencode,
+        pi: None,
         delegate_mcp_servers: Vec::new(),
     }
 }

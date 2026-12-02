@@ -10,7 +10,7 @@
 //!
 //! Фикстуры пишутся в `docs/stage0/evidence/pi/`; пути стенда заменяются на `/srv/pi-test/…`.
 
-use crate::pi_live::{Lab, only_session};
+use crate::pi_lab::{Lab, only_session};
 use serde_json::{Value, json};
 use std::{ffi::OsString, fs, os::unix::fs::symlink, path::PathBuf, time::Duration};
 

@@ -13,6 +13,7 @@ use crate::adapter::pi::install::PiInstall;
 const LAUNCHER: &str = include_str!("assets/launcher.mjs");
 const GATE: &str = include_str!("assets/gate.mjs");
 
+#[derive(Clone)]
 pub struct PiAssets {
     pub launcher: PathBuf,
     pub gate: PathBuf,

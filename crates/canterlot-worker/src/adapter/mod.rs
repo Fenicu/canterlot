@@ -971,6 +971,7 @@ pub fn catalog_with(
             "synthetic",
             "synthetic-exit-on-interrupt",
             "synthetic-codex",
+            "synthetic-pi",
         ]
         .into_iter()
         .map(|harness| HarnessCatalog {
@@ -978,6 +979,7 @@ pub fn catalog_with(
             provider: canterlot_proto::harness::provider_of(harness).expect("known harness"),
             title: match harness {
                 "synthetic-codex" => "Синтетический Codex",
+                "synthetic-pi" => "Синтетический Pi",
                 "synthetic-exit-on-interrupt" => "Синтетический с выходом при прерывании",
                 _ => "Синтетический",
             },
@@ -1122,6 +1124,7 @@ pub fn registry_with_deadline(
             claude_code: None,
             codex: None,
             opencode: None,
+            pi: None,
             delegate_mcp_servers: Vec::new(),
         },
     )
@@ -1135,6 +1138,7 @@ pub struct AdapterContext {
     pub claude_code: Option<crate::config::ClaudeCodeConfig>,
     pub codex: Option<crate::config::CodexConfig>,
     pub opencode: Option<crate::config::OpenCodeConfig>,
+    pub pi: Option<crate::config::PiConfig>,
     /// Серверы MCP владельца, разрешённые делегированной сессии рядом с canterlot (D24).
     pub delegate_mcp_servers: Vec<String>,
 }
@@ -1157,7 +1161,7 @@ pub fn known_harness(profile: &str) -> bool {
     #[cfg(feature = "synthetic-adapter")]
     if matches!(
         profile,
-        "synthetic" | "synthetic-exit-on-interrupt" | "synthetic-codex"
+        "synthetic" | "synthetic-exit-on-interrupt" | "synthetic-codex" | "synthetic-pi"
     ) {
         return true;
     }
@@ -1193,6 +1197,22 @@ pub fn registry_with(profile: &str, ctx: &AdapterContext) -> Option<Box<dyn Adap
                     .with_delegate_mcp_servers(&ctx.delegate_mcp_servers),
             ) as Box<dyn Adapter>
         });
+    }
+    if profile == "pi" {
+        return ctx.pi.clone().map(|cfg| {
+            Box::new(
+                pi::PiAdapter::new(cfg, ctx.exec_dir.clone(), ctx.transmit_deadline)
+                    .with_ready_wait(ctx.ready_deadline),
+            ) as Box<dyn Adapter>
+        });
+    }
+    #[cfg(feature = "synthetic-adapter")]
+    if profile == "synthetic-pi" {
+        let cfg = ctx.pi.clone().unwrap_or_default();
+        return Some(Box::new(
+            pi::PiAdapter::new(cfg, ctx.exec_dir.clone(), ctx.transmit_deadline)
+                .with_ready_wait(ctx.ready_deadline),
+        ));
     }
     #[cfg(feature = "synthetic-adapter")]
     if matches!(

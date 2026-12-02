@@ -1,0 +1,446 @@
+#![forbid(unsafe_code)]
+
+//! Адаптер Pi на двойнике `fake-pi` (L1): настоящий процесс, RPC по stdin/stdout
+//! и записанные кадры этапа 0. Сценарии герметичны: каталог агента и сессии во
+//! временном каталоге, провайдер не нужен.
+
+use canterlot_worker::{
+    adapter::{
+        Adapter, AdapterError, AdapterEvent, CloseMode, InstructionMode, InstructionSpec,
+        InterruptOutcome, RunEnd, SettingsChange, StartSpec, Started, Transmission,
+        TransmitOutcome,
+        pi::{PiAdapter, events::evidence_path},
+    },
+    config::PiConfig,
+    containment::TreeContainment,
+};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tempfile::TempDir;
+use uuid::Uuid;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+fn instructions() -> InstructionSpec {
+    InstructionSpec {
+        mode: InstructionMode::Clean,
+        text: String::new(),
+        preset_id: None,
+        revision: 0,
+        title: String::new(),
+    }
+}
+
+struct Bench {
+    _root: TempDir,
+    data: PathBuf,
+    exec: PathBuf,
+    cfg: PiConfig,
+    adapter: PiAdapter,
+    group: TreeContainment,
+    spec: StartSpec,
+    log: PathBuf,
+}
+
+impl Bench {
+    fn new(script: &Path, flags: &[&str]) -> Self {
+        let root = TempDir::new().unwrap();
+        let data = root.path().join("data");
+        let exec = data.join("executions/one");
+        let work = root.path().join("work");
+        let owner = root.path().join("owner");
+        let package = root.path().join("pi-package");
+        for dir in [&exec, &work, &owner, &package] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(
+            package.join("package.json"),
+            json!({"name":"@earendil-works/pi-coding-agent","version":"1.7.0"}).to_string(),
+        )
+        .unwrap();
+        let log = root.path().join("fake.log");
+        let wrapper = root.path().join("node");
+        let fake = env!("CARGO_BIN_EXE_fake-pi");
+        let script = script.to_string_lossy();
+        let log_text = log.to_string_lossy();
+        let mut extra = String::new();
+        for flag in flags {
+            extra.push(' ');
+            extra.push_str(flag);
+        }
+        let body = format!(
+            "#!/bin/sh\nexec '{fake}' --script '{script}' --log '{log_text}'{extra} \"$@\"\n"
+        );
+        fs::write(&wrapper, body).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = PiConfig {
+            executable: PathBuf::from(fake),
+            agent_dir: Some(owner),
+            package_dir: Some(package),
+            node: Some(wrapper),
+            ..PiConfig::default()
+        };
+        let adapter = PiAdapter::new(cfg.clone(), exec.clone(), Duration::from_secs(10))
+            .with_ready_wait(WAIT)
+            .with_data_dir(data.clone());
+        let spec = StartSpec {
+            execution_id: Uuid::now_v7(),
+            generation: 1,
+            workdir: work.clone(),
+            native_conversation_id: None,
+            profile: "pi".into(),
+            model: "mock/m".into(),
+            effort: "low".into(),
+            permission_mode: "owner".into(),
+            instructions: instructions(),
+            isolate_mcp: false,
+            prompt_suggestions: false,
+            disable_claude_auto_memory: false,
+            fork: None,
+        };
+        Self {
+            _root: root,
+            data,
+            exec,
+            cfg,
+            adapter,
+            group: TreeContainment::new().unwrap(),
+            spec,
+            log,
+        }
+    }
+
+    fn fixture(name: &str) -> Self {
+        Self::new(&evidence_path(name), &[])
+    }
+
+    async fn start(&mut self) -> Result<Started, AdapterError> {
+        tokio::time::timeout(WAIT, self.adapter.start(&self.spec, &self.group))
+            .await
+            .expect("start must finish")
+    }
+
+    async fn start_ok(&mut self) -> Started {
+        self.start().await.expect("start")
+    }
+
+    async fn fail_reason(&mut self) -> &'static str {
+        match self.start().await {
+            Err(AdapterError::StartFailed(reason)) => reason,
+            other => panic!("start must fail: {other:?}"),
+        }
+    }
+
+    async fn event(&mut self) -> AdapterEvent {
+        tokio::time::timeout(WAIT, self.adapter.next_event())
+            .await
+            .expect("adapter event")
+    }
+
+    async fn close(&mut self) {
+        tokio::time::timeout(WAIT, self.adapter.close(CloseMode::Graceful, &self.group))
+            .await
+            .expect("close must finish")
+            .expect("close");
+    }
+
+    fn input(&self, text: &str) -> Transmission {
+        Transmission {
+            command_id: Uuid::now_v7(),
+            attempt: 1,
+            text: text.into(),
+            files: vec![],
+            settings: None,
+        }
+    }
+
+    async fn transmit(&mut self, input: &Transmission) -> TransmitOutcome {
+        tokio::time::timeout(WAIT, self.adapter.transmit(input, &self.group))
+            .await
+            .expect("transmit must finish")
+    }
+
+    async fn until_finished(&mut self) -> (RunEnd, Vec<AdapterEvent>) {
+        let mut events = Vec::new();
+        loop {
+            let event = self.event().await;
+            let done = matches!(event, AdapterEvent::RunFinished { .. });
+            events.push(event);
+            if done {
+                let end = events
+                    .iter()
+                    .find_map(|event| match event {
+                        AdapterEvent::RunFinished { end, .. } => Some(*end),
+                        _ => None,
+                    })
+                    .unwrap();
+                return (end, events);
+            }
+        }
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        fs::read_to_string(&self.log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|frame| frame.get("fake_pi_start").is_none())
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn start_new_session_reports_session_file_as_native_id() {
+    let mut bench = Bench::fixture("turn");
+    let started = bench.start_ok().await;
+    let path = PathBuf::from(&started.native_conversation_id);
+    assert!(path.is_file(), "{}", path.display());
+    assert!(path.starts_with(bench.data.join("pi-sessions")));
+    assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("jsonl"));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn transmit_started_is_accepted_with_live_proof() {
+    let mut bench = Bench::fixture("turn");
+    bench.start_ok().await;
+    let input = bench.input("Say hi");
+    match bench.transmit(&input).await {
+        TransmitOutcome::Accepted(proof) => {
+            assert_eq!(proof.command_id, input.command_id);
+            assert_eq!(proof.kind, "pi_prompt_started");
+        }
+        other => panic!("{other:?}"),
+    }
+    let expected = format!("c_{}_{}", input.command_id, input.attempt);
+    let prompt = bench
+        .requests()
+        .into_iter()
+        .find(|frame| frame.get("type").and_then(Value::as_str) == Some("prompt"))
+        .expect("prompt frame");
+    assert_eq!(prompt["id"], expected);
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { text, .. } if text == "Hello from stub."
+    )));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn transmit_refused_is_rejected_with_error_text() {
+    let mut bench = Bench::fixture("no_models");
+    bench.start_ok().await;
+    let outcome = bench.transmit(&bench.input("hello")).await;
+    match outcome {
+        TransmitOutcome::Rejected(reason) => {
+            assert!(reason.contains("No API key"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn transmit_process_exit_before_response_is_undetermined() {
+    let mut bench = Bench::new(&evidence_path("turn"), &["--exit-on", "prompt"]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Say hi")).await,
+        TransmitOutcome::Undetermined
+    ));
+}
+
+#[tokio::test]
+async fn handled_prompt_is_accepted_and_closes_turn() {
+    let mut bench = Bench::fixture("handled");
+    bench.start_ok().await;
+    let outcome = bench.transmit(&bench.input("/labhandled")).await;
+    match outcome {
+        TransmitOutcome::Accepted(proof) => assert_eq!(proof.kind, "pi_prompt_handled"),
+        other => panic!("{other:?}"),
+    }
+    match bench.event().await {
+        AdapterEvent::RunFinished { end, .. } => assert_eq!(end, RunEnd::Completed),
+        other => panic!("expected RunFinished, got {other:?}"),
+    }
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn queued_prompt_when_idle_is_accepted_with_diagnostic() {
+    let mut bench = Bench::new(&evidence_path("turn"), &["--queued-prompt"]);
+    bench.start_ok().await;
+    match bench.transmit(&bench.input("Say hi")).await {
+        TransmitOutcome::Accepted(proof) => assert_eq!(proof.kind, "pi_prompt_queued"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        bench.event().await,
+        AdapterEvent::Diagnostic {
+            kind: "prompt_queued",
+            ..
+        }
+    ));
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn interrupt_idle_is_not_applicable() {
+    let mut bench = Bench::fixture("turn");
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.adapter.interrupt().await,
+        InterruptOutcome::NotApplicable
+    ));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn interrupt_running_sends_clear_queue_then_abort() {
+    let mut bench = Bench::fixture("abort");
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Stream")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    assert!(matches!(
+        bench.adapter.interrupt().await,
+        InterruptOutcome::Acknowledged
+    ));
+    let kinds: Vec<String> = bench
+        .requests()
+        .into_iter()
+        .filter_map(|frame| frame.get("type").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    let clear = kinds.iter().position(|kind| kind == "clear_queue").unwrap();
+    let abort = kinds.iter().position(|kind| kind == "abort").unwrap();
+    assert!(clear < abort, "{kinds:?}");
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Interrupted);
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn resume_with_missing_file_of_established_conversation_fails_native_session_missing() {
+    let mut bench = Bench::fixture("turn");
+    bench.spec.native_conversation_id = Some("/srv/pi-test/sessions/missing.jsonl".into());
+    assert_eq!(bench.fail_reason().await, "native_session_missing");
+}
+
+#[tokio::test]
+async fn resume_with_missing_file_of_first_start_starts_fresh() {
+    let mut bench = Bench::fixture("turn");
+    // У прерванного первого старта хаб не получил нативного id: файл не проверяется.
+    let empty = bench
+        .data
+        .join("pi-sessions")
+        .join(bench.spec.execution_id.to_string())
+        .join("2026-12-02T05-47-05-674Z_a.jsonl");
+    fs::create_dir_all(empty.parent().unwrap()).unwrap();
+    fs::write(&empty, "").unwrap();
+    let started = bench.start_ok().await;
+    let path = PathBuf::from(&started.native_conversation_id);
+    assert_ne!(path, empty);
+    assert!(path.is_file());
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn crash_mid_turn_then_resume_same_file() {
+    let mut bench = Bench::new(&evidence_path("abort"), &["--exit-on-delta"]);
+    let first = bench.start_ok().await;
+    let session = first.native_conversation_id.clone();
+    assert!(matches!(
+        bench.transmit(&bench.input("Stream")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    loop {
+        if matches!(bench.event().await, AdapterEvent::ProcessExited { .. }) {
+            break;
+        }
+    }
+    bench.close().await;
+
+    let mut restart = Bench::fixture("turn");
+    // Тот же каталог данных и тот же файл: продолжение проверяет заголовок.
+    restart.data = bench.data.clone();
+    restart.exec = bench.exec.clone();
+    restart.cfg = bench.cfg.clone();
+    restart.adapter = PiAdapter::new(
+        bench.cfg.clone(),
+        bench.exec.clone(),
+        Duration::from_secs(10),
+    )
+    .with_ready_wait(WAIT)
+    .with_data_dir(bench.data.clone());
+    restart.spec.native_conversation_id = Some(session.clone());
+    let started = restart.start_ok().await;
+    assert_eq!(started.native_conversation_id, session);
+    restart.close().await;
+}
+
+#[tokio::test]
+async fn settings_model_mismatch_rejects_input_settings_not_applied() {
+    let mut bench = Bench::new(&evidence_path("turn"), &["--model-mismatch"]);
+    bench.start_ok().await;
+    let mut input = bench.input("Say hi");
+    input.settings = Some(SettingsChange {
+        model: Some("other/x".into()),
+        ..SettingsChange::default()
+    });
+    match bench.transmit(&input).await {
+        TransmitOutcome::Rejected(reason) => assert_eq!(reason, "settings_not_applied"),
+        other => panic!("{other:?}"),
+    }
+    let kinds: Vec<String> = bench
+        .requests()
+        .into_iter()
+        .filter_map(|frame| frame.get("type").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    assert!(kinds.iter().any(|kind| kind == "set_model"));
+    assert!(!kinds.iter().any(|kind| kind == "prompt"));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn permission_mode_change_writes_control_file() {
+    let mut bench = Bench::fixture("turn");
+    bench.start_ok().await;
+    let mut input = bench.input("Say hi");
+    input.settings = Some(SettingsChange {
+        permission_mode: Some("bypass".into()),
+        ..SettingsChange::default()
+    });
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let control: Value = serde_json::from_slice(
+        &fs::read(bench.exec.join("pi-control.json")).expect("control file"),
+    )
+    .unwrap();
+    assert_eq!(control["mode"], "bypass");
+    bench.until_finished().await;
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn prompt_without_models_ends_run_failed() {
+    let mut bench = Bench::fixture("no_models");
+    bench.start_ok().await;
+    match bench.transmit(&bench.input("hello")).await {
+        TransmitOutcome::Rejected(reason) => assert!(reason.contains("No API key"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    // Хода не было: следующий кадр — не зависший RunFinished, а ошибка уже в отказе.
+    bench.close().await;
+}

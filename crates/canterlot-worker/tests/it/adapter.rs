@@ -128,7 +128,7 @@ fn debug_redacts_payloads() {
 fn catalog_lists_synthetic_harnesses_with_models_and_efforts() {
     use canterlot_worker::adapter::catalog;
     let entries = catalog();
-    assert_eq!(entries.len(), 3);
+    assert_eq!(entries.len(), 4);
     for entry in entries {
         assert!(!entry.title.is_empty());
         assert!(entry.images && entry.settings_midsession);

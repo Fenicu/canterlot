@@ -57,6 +57,7 @@ fn matches_a_fixture(
         runtime_dir: None,
         claude_code,
         codex,
+        pi: None,
         opencode,
         delegate_mcp_servers,
     })

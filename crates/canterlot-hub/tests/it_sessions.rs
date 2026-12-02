@@ -24,6 +24,8 @@ mod conversation_delete;
 mod conversation_trash;
 #[path = "it/conversations_api.rs"]
 mod conversations_api;
+#[path = "it/conversations_pi.rs"]
+mod conversations_pi;
 #[path = "it/derived.rs"]
 mod derived;
 #[path = "it/edit_input.rs"]

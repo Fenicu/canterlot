@@ -144,6 +144,7 @@ fn session_limit_facts_of_the_supervisor_carry_the_account_of_the_spec() {
             claude_code: None,
             codex: None,
             opencode: Some(opencode),
+            pi: None,
             delegate_mcp_servers: &[],
         })
         .unwrap()
@@ -176,6 +177,7 @@ fn spec_for_the_supervisor_is_unchanged_for_owner_and_carries_other_accounts() {
             claude_code: None,
             codex: None,
             opencode: Some(opencode),
+            pi: None,
             delegate_mcp_servers: &[],
         })
         .unwrap()

@@ -59,6 +59,7 @@ pub struct SupervisorSpecParams<'a> {
     pub claude_code: Option<ClaudeCodeConfig>,
     pub codex: Option<CodexConfig>,
     pub opencode: Option<OpenCodeConfig>,
+    pub pi: Option<crate::config::PiConfig>,
     pub delegate_mcp_servers: &'a [String],
 }
 
@@ -83,6 +84,7 @@ pub fn supervisor_spec_toml(params: &SupervisorSpecParams<'_>) -> Result<String,
         claude_code: params.claude_code.clone(),
         codex: params.codex.clone(),
         opencode: params.opencode.clone(),
+        pi: params.pi.clone(),
     };
     manager::insert_spec_tables(&mut spec, &adapters, params.delegate_mcp_servers)?;
     toml::to_string(&spec).map_err(|_| ExecError::Verify("spec"))
@@ -302,6 +304,7 @@ pub(crate) struct AdapterConfig {
     pub claude_code: Option<crate::config::ClaudeCodeConfig>,
     pub codex: Option<crate::config::CodexConfig>,
     pub opencode: Option<crate::config::OpenCodeConfig>,
+    pub pi: Option<crate::config::PiConfig>,
 }
 
 pub(crate) struct Shared {
@@ -944,11 +947,13 @@ impl ExecutionManager {
         claude_code: Option<crate::config::ClaudeCodeConfig>,
         codex: Option<crate::config::CodexConfig>,
         opencode: Option<crate::config::OpenCodeConfig>,
+        pi: Option<crate::config::PiConfig>,
     ) {
         *self.shared.adapters.lock().expect("adapter config lock") = AdapterConfig {
             claude_code,
             codex,
             opencode,
+            pi,
         };
     }
 
