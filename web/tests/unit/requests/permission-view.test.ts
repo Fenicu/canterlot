@@ -40,3 +40,32 @@ describe("requests/permission view of OpenCode", () => {
     expect(view.facts).toEqual([{ label: "Доступ к папке", value: "/etc/*" }]);
   });
 });
+
+describe("requests/permission view of Pi", () => {
+  it("an_unknown_tool_shows_its_extra_arguments", () => {
+    const view = permissionView({
+      tool_name: "custom_tool",
+      input: { pattern: "SENTINEL", limit: 7 },
+    });
+    expect(view.fields).toEqual([
+      { label: "pattern", value: "SENTINEL" },
+      { label: "limit", value: "7" },
+    ]);
+  });
+
+  it("a_write_keeps_the_content_next_to_the_file", () => {
+    const view = permissionView({
+      tool_name: "write",
+      input: {
+        path: "/srv/one.txt",
+        content: "hello",
+        file_path: "/srv/one.txt",
+      },
+    });
+    expect(view.facts).toEqual([{ label: "Файл", value: "/srv/one.txt" }]);
+    expect(view.fields).toEqual([
+      { label: "path", value: "/srv/one.txt" },
+      { label: "content", value: "hello" },
+    ]);
+  });
+});

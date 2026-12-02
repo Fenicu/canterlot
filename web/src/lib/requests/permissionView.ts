@@ -58,11 +58,11 @@ export function permissionView(payload: unknown): PermissionView {
     { label: "Доступ к папке", value: text(top.grant_root) },
     { label: "Сеть", value: text(top.network) },
   ].filter((fact) => fact.value);
-  // Codex повторяет в `input` тот же запрос, что и на верхнем уровне.
-  const rest =
-    top.command === undefined || top.command === null
-      ? Object.entries(input).filter(([key]) => !SHOWN_INPUT.has(key))
-      : [];
+  // Полный вход показываем и тогда, когда верхний уровень уже даёт сводку:
+  // у Pi `command` повторяет `input.command`, но остальные аргументы важны.
+  const rest = Object.entries(input).filter(
+    ([key]) => !SHOWN_INPUT.has(key) && key !== "command",
+  );
   const fields = rest.map(([label, value]) => ({ label, value: text(value) }));
   if (top.permissions !== undefined && top.permissions !== null)
     fields.unshift({ label: "Права", value: text(top.permissions) });
