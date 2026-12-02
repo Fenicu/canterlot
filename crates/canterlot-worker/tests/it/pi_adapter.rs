@@ -8,8 +8,8 @@ use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, CloseMode, CompactOutcome, DecisionOutcome,
-        InstructionMode, InstructionSpec, InterruptOutcome, RunEnd, SettingsChange, StartSpec,
-        Started, SteerOutcome, Transmission, TransmitOutcome,
+        InstructionMode, InstructionSpec, InterruptOutcome, Phase, RunEnd, SettingsChange,
+        StartSpec, Started, SteerOutcome, Transmission, TransmitOutcome,
         pi::{PiAdapter, events::evidence_path},
     },
     config::PiConfig,
@@ -216,6 +216,18 @@ impl Bench {
         }
     }
 
+    /// Сразу за `RunFinished` адаптер отдаёт готовность к вводу: без неё
+    /// супервизор не передаст следующий ввод.
+    async fn expect_awaiting_input(&mut self) {
+        match self.event().await {
+            AdapterEvent::Phase {
+                phase: Phase::AwaitingInput,
+                ..
+            } => {}
+            other => panic!("expected Phase::AwaitingInput after RunFinished, got {other:?}"),
+        }
+    }
+
     fn requests(&self) -> Vec<Value> {
         fs::read_to_string(&self.log)
             .unwrap_or_default()
@@ -398,6 +410,7 @@ async fn transmit_started_is_accepted_with_live_proof() {
         event,
         AdapterEvent::BlockFinal { text, .. } if text == "Hello from stub."
     )));
+    bench.expect_awaiting_input().await;
     bench.close().await;
 }
 
@@ -438,6 +451,7 @@ async fn handled_prompt_is_accepted_and_closes_turn() {
         AdapterEvent::RunFinished { end, .. } => assert_eq!(end, RunEnd::Completed),
         other => panic!("expected RunFinished, got {other:?}"),
     }
+    bench.expect_awaiting_input().await;
     bench.close().await;
 }
 
@@ -494,6 +508,7 @@ async fn interrupt_running_sends_clear_queue_then_abort() {
     assert!(clear < abort, "{kinds:?}");
     let (end, _) = bench.until_finished().await;
     assert_eq!(end, RunEnd::Interrupted);
+    bench.expect_awaiting_input().await;
     bench.close().await;
 }
 
@@ -610,6 +625,27 @@ async fn prompt_without_models_ends_run_failed() {
         other => panic!("{other:?}"),
     }
     // Хода не было: следующий кадр — не зависший RunFinished, а ошибка уже в отказе.
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn failed_turn_finishes_then_awaits_input() {
+    let script = r#"> {"id":"c0","message":"Fail","type":"prompt"}
+{"id":"c0","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"message_start","message":{"role":"assistant","content":[],"provider":"mock","model":"m"}}
+{"type":"message_end","message":{"role":"assistant","content":[],"provider":"mock","model":"m","stopReason":"error","errorMessage":"boom"}}
+{"type":"agent_settled","aborted":false}
+"#;
+    let mut bench = Bench::scripted(script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Fail")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Failed);
+    bench.expect_awaiting_input().await;
     bench.close().await;
 }
 
@@ -926,12 +962,20 @@ async fn run_finish_survives_a_dropped_next_event_while_stats_are_awaited() {
         })
         .collect();
     assert_eq!(finished, vec![(command_id, 42, 32000)]);
-    // Повторного конца хода нет.
+    bench.expect_awaiting_input().await;
+    // Повторного конца хода и второй готовности нет.
     for _ in 0..4 {
         if let Some(event) = poll_once(&mut bench.adapter).await {
             assert!(
-                !matches!(event, AdapterEvent::RunFinished { .. }),
-                "RunFinished must arrive exactly once"
+                !matches!(
+                    event,
+                    AdapterEvent::RunFinished { .. }
+                        | AdapterEvent::Phase {
+                            phase: Phase::AwaitingInput,
+                            ..
+                        }
+                ),
+                "RunFinished and AwaitingInput must arrive exactly once: {event:?}"
             );
         }
     }

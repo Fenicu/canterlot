@@ -729,6 +729,86 @@ async fn second_input_waits_for_awaiting_input_after_first_turn() {
     harness.shutdown().await;
 }
 
+/// Pi на двойнике `fake-pi` через настоящий супервизор: после конца первого
+/// хода адаптер должен сообщить о готовности, иначе второй ввод остаётся на
+/// машине и не уходит в CLI.
+#[tokio::test]
+async fn pi_second_input_is_transmitted_after_the_first_turn() {
+    let pi = TempDir::new().unwrap();
+    let owner = pi.path().join("owner");
+    let package = pi.path().join("pi-package");
+    fs::create_dir_all(&owner).unwrap();
+    fs::create_dir_all(&package).unwrap();
+    fs::write(
+        package.join("package.json"),
+        r#"{"name":"@earendil-works/pi-coding-agent","version":"1.7.0"}"#,
+    )
+    .unwrap();
+    let fake = env!("CARGO_BIN_EXE_fake-pi");
+    let script = canterlot_worker::adapter::pi::events::evidence_path("turn");
+    let node = pi.path().join("node");
+    fs::write(
+        &node,
+        format!(
+            "#!/bin/sh\nexec '{fake}' --script '{}' \"$@\"\n",
+            script.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+    let extra = format!(
+        "[pi]\nexecutable = \"{fake}\"\nagent_dir = \"{}\"\npackage_dir = \"{}\"\nnode = \"{}\"\n",
+        owner.display(),
+        package.display(),
+        node.display()
+    );
+    let mut harness = Harness::start_with(&[], "1s", &extra).await;
+    harness.attach_and_ship(0).await;
+    let workdir = harness._root.path().to_string_lossy().into_owned();
+    harness
+        .send(down::Msg::StartCli(StartCli {
+            profile: "synthetic-pi".into(),
+            workdir,
+            model: "mock/m".into(),
+            effort: "low".into(),
+            permission_mode: "owner".into(),
+            instructions: Some(Instructions {
+                mode: "clean".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+        .await;
+    harness
+        .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
+        .await;
+    let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    harness.deliver(first, 1, "Say hi").await;
+    harness.deliver(second, 1, "Again").await;
+    let bodies = harness
+        .wait_records("second run finished", |b| run_finished(b, second))
+        .await;
+    let accepted = |id: Uuid| {
+        index(
+            &bodies,
+            |b| matches!(b, Body::InputAccepted(f) if f.command_id == id.to_string()),
+        )
+    };
+    let finished = |id: Uuid| {
+        index(
+            &bodies,
+            |b| matches!(b, Body::RunFinished(f) if f.input_command_id == id.to_string()),
+        )
+    };
+    let first_done = finished(first).expect("first run finished");
+    let second_accepted = accepted(second).expect("second input accepted");
+    assert!(accepted(first).is_some_and(|i| i < first_done));
+    assert!(first_done < second_accepted);
+    assert!(second_accepted < finished(second).unwrap());
+    assert_eq!(transmissions(&bodies, second), 1);
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn cancel_before_transmission_wins_and_after_loses() {
     use canterlot_proto::worker::v1::CancelInput;
