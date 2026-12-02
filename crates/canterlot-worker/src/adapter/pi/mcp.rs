@@ -1,13 +1,17 @@
 //! Сгенерированный `mcp.json` каталога агента Pi.
 //!
 //! Свой сервер `canterlot` ведёт в relay исполнения; секрет сокета лежит здесь
-//! литералом, а не в окружении Pi, поэтому `bash` агента его не печатает.
+//! литералом, а не в окружении Pi, поэтому `env` и командная строка его не выдают.
+//! Ограничение то же, что у OpenCode: процесс того же uid, которому доступен
+//! каталог агента (в `bypass` это `bash` сессии), может прочитать файл. Допуск
+//! брокера на секрете не держится: он проверяет uid, родство процессов и секрет.
 //! Серверы владельца копируются разбором, ссылку на его `mcp.json` класть нельзя:
 //! в изолированном исполнении файл должен содержать только разрешённые серверы.
 
 use crate::adapter::canterlot_mcp::{MODE_FREE_TOOLS, RELAY_SECRET_ENV, SERVER_NAME};
 use serde_json::{Map, Value, json};
 use std::{
+    collections::HashSet,
     fs::{self, OpenOptions},
     io::{self, Write as _},
     os::unix::fs::OpenOptionsExt as _,
@@ -35,53 +39,96 @@ pub struct McpPlan {
 pub struct McpReport {
     /// Файл владельца есть, но не разобрался: остался только canterlot.
     pub invalid_owner: bool,
-    /// Серверы владельца, переименованные из-за занятого имени.
-    pub renamed: Vec<String>,
+    /// Переименования: (как было, под каким именем осталось).
+    pub renamed: Vec<(String, String)>,
     /// Разрешённые серверы, которых нет в конфигурации владельца.
     pub missing: Vec<String>,
+    /// Имена серверов в записанном файле: по ним строятся разрешённые namespace.
+    pub servers: Vec<String>,
 }
 
-/// Имена инструментов canterlot, которые в `ask`/`read_only` не спрашивают владельца.
-/// Источник у всех MCP-инструментов Pi один, поэтому провенанс несёт `namespace`.
-pub fn free_tools() -> Vec<Value> {
-    let mut tools: Vec<Value> = ["read", "ls", "grep", "find"]
+/// Namespace сервера MCP у Pi: `mcp__<имя>` с `-`, заменёнными на `_`.
+pub fn namespace(server: &str) -> String {
+    format!("mcp__{}", server.replace('-', "_"))
+}
+
+/// Встроенные инструменты чтения: свободны в любом режиме, и без MCP.
+pub fn builtin_free_tools() -> Vec<Value> {
+    ["read", "ls", "grep", "find"]
         .into_iter()
         .map(|name| json!({"name": name, "source": format!("builtin:{name}")}))
-        .collect();
+        .collect()
+}
+
+/// Свободные инструменты canterlot. Только изолированное исполнение: в сессии
+/// владельца доверенный проект мог заменить сервер `canterlot` своим.
+pub fn free_tools() -> Vec<Value> {
+    let mut tools = builtin_free_tools();
     tools.extend(MODE_FREE_TOOLS.into_iter().map(|name| {
         json!({
             "name": format!("mcp__{SERVER_NAME}__{name}"),
             "source": MCP_SOURCE,
-            "namespace": format!("mcp__{SERVER_NAME}"),
+            "namespace": namespace(SERVER_NAME),
         })
     }));
     tools
 }
 
-fn read_owner(path: &Path) -> (Map<String, Value>, bool) {
+struct OwnerConfig {
+    servers: Map<String, Value>,
+    auto_enable_codemode: Option<bool>,
+}
+
+fn read_owner(path: &Path) -> (OwnerConfig, bool) {
+    let empty = || OwnerConfig {
+        servers: Map::new(),
+        auto_enable_codemode: None,
+    };
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return (Map::new(), false),
-        Err(_) => return (Map::new(), true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (empty(), false),
+        Err(_) => return (empty(), true),
     };
     let parsed: Value = match serde_json::from_slice(&bytes) {
         Ok(parsed) => parsed,
-        Err(_) => return (Map::new(), true),
+        Err(_) => return (empty(), true),
     };
     let Some(object) = parsed.as_object() else {
-        return (Map::new(), true);
+        return (empty(), true);
     };
-    match object.get("mcpServers") {
-        None => (Map::new(), false),
-        Some(Value::Object(servers)) => (servers.clone(), false),
-        Some(_) => (Map::new(), true),
+    let servers = match object.get("mcpServers") {
+        None => Map::new(),
+        Some(Value::Object(servers)) => servers.clone(),
+        Some(_) => return (empty(), true),
+    };
+    let auto_enable_codemode = object.get("autoEnableCodemode").and_then(Value::as_bool);
+    (
+        OwnerConfig {
+            servers,
+            auto_enable_codemode,
+        },
+        false,
+    )
+}
+
+fn unused_name(out: &Map<String, Value>, taken: &HashSet<String>, base: &str) -> String {
+    if !out.contains_key(base) && !taken.contains(base) {
+        return base.to_owned();
+    }
+    let mut index = 2;
+    loop {
+        let candidate = format!("{base}-{index}");
+        if !out.contains_key(&candidate) && !taken.contains(&candidate) {
+            return candidate;
+        }
+        index += 1;
     }
 }
 
 /// Собрать серверы: наш всегда первый, дальше владельца по правилам изоляции.
-fn servers(owner: &Path, plan: &McpPlan) -> (Map<String, Value>, McpReport) {
+fn servers(owner: &Path, plan: &McpPlan) -> (Map<String, Value>, Option<bool>, McpReport) {
     let mut report = McpReport::default();
-    let (owner_servers, invalid) = read_owner(&owner.join("mcp.json"));
+    let (owner, invalid) = read_owner(&owner.join("mcp.json"));
     report.invalid_owner = invalid;
     let mut out = Map::new();
     out.insert(
@@ -97,7 +144,8 @@ fn servers(owner: &Path, plan: &McpPlan) -> (Map<String, Value>, McpReport) {
             "exposure": "direct",
         }),
     );
-    for (name, config) in owner_servers {
+    let taken: HashSet<String> = owner.servers.keys().cloned().collect();
+    for (name, config) in owner.servers {
         if plan.isolate && !plan.delegate.contains(&name) {
             continue;
         }
@@ -105,11 +153,9 @@ fn servers(owner: &Path, plan: &McpPlan) -> (Map<String, Value>, McpReport) {
             if plan.isolate {
                 continue;
             }
-            if out.contains_key(RENAMED_OWNER) {
-                continue;
-            }
-            report.renamed.push(name);
-            out.insert(RENAMED_OWNER.to_owned(), config);
+            let renamed = unused_name(&out, &taken, RENAMED_OWNER);
+            report.renamed.push((name, renamed.clone()));
+            out.insert(renamed, config);
             continue;
         }
         out.insert(name, config);
@@ -122,7 +168,8 @@ fn servers(owner: &Path, plan: &McpPlan) -> (Map<String, Value>, McpReport) {
             .cloned()
             .collect();
     }
-    (out, report)
+    report.servers = out.keys().cloned().collect();
+    (out, owner.auto_enable_codemode, report)
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -141,8 +188,13 @@ fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Записать `mcp.json` каталога агента. Файл создаётся 0600 сразу: между
 /// созданием и записью секрет не лежит в файле с чужими правами.
 pub fn write(owner: &Path, agent_dir: &Path, plan: &McpPlan) -> io::Result<McpReport> {
-    let (servers, report) = servers(owner, plan);
-    let text = serde_json::to_vec(&json!({"mcpServers": servers})).map_err(io::Error::other)?;
+    let (servers, auto_enable_codemode, report) = servers(owner, plan);
+    let mut config = Map::new();
+    config.insert("mcpServers".to_owned(), Value::Object(servers));
+    if let Some(enabled) = auto_enable_codemode {
+        config.insert("autoEnableCodemode".to_owned(), Value::Bool(enabled));
+    }
+    let text = serde_json::to_vec(&Value::Object(config)).map_err(io::Error::other)?;
     write_private(&agent_dir.join("mcp.json"), &text)?;
     Ok(report)
 }
@@ -213,7 +265,14 @@ mod tests {
             names(&config),
             ["canterlot", "context7", "nanokvm", "owner-canterlot"]
         );
-        assert_eq!(report.renamed, ["canterlot"]);
+        assert_eq!(
+            report.renamed,
+            [("canterlot".to_owned(), "owner-canterlot".to_owned())]
+        );
+        assert_eq!(
+            report.servers,
+            ["canterlot", "context7", "nanokvm", "owner-canterlot"]
+        );
         assert!(!report.invalid_owner);
         let ours = &config["mcpServers"]["canterlot"];
         assert_eq!(ours["command"], "/srv/worker");
@@ -231,6 +290,62 @@ mod tests {
             config["mcpServers"]["owner-canterlot"]["command"],
             "owner-canterlot"
         );
+    }
+
+    #[test]
+    fn a_taken_owner_canterlot_name_gets_the_next_free_one() {
+        let root = TempDir::new().unwrap();
+        let owner = owner(
+            root.path(),
+            json!({
+                "canterlot": {"command": "owner-canterlot"},
+                "owner-canterlot": {"command": "kept"},
+                "owner-canterlot-2": {"command": "kept-too"},
+            }),
+        );
+        let exec = root.path().join("exec");
+        let (config, report) = written(root.path(), &owner, &plan(&exec, false, &[]));
+        assert_eq!(
+            names(&config),
+            [
+                "canterlot",
+                "owner-canterlot",
+                "owner-canterlot-2",
+                "owner-canterlot-3"
+            ]
+        );
+        assert_eq!(
+            report.renamed,
+            [("canterlot".to_owned(), "owner-canterlot-3".to_owned())]
+        );
+        assert_eq!(
+            config["mcpServers"]["owner-canterlot-3"]["command"],
+            "owner-canterlot"
+        );
+        assert_eq!(config["mcpServers"]["owner-canterlot"]["command"], "kept");
+    }
+
+    #[test]
+    fn validated_top_level_options_are_preserved() {
+        let root = TempDir::new().unwrap();
+        let owner = root.path().join("owner");
+        fs::create_dir_all(&owner).unwrap();
+        fs::write(
+            owner.join("mcp.json"),
+            json!({"mcpServers": {}, "autoEnableCodemode": false}).to_string(),
+        )
+        .unwrap();
+        let exec = root.path().join("exec");
+        let (config, _) = written(root.path(), &owner, &plan(&exec, false, &[]));
+        assert_eq!(config["autoEnableCodemode"], false);
+
+        fs::write(
+            owner.join("mcp.json"),
+            json!({"mcpServers": {}, "autoEnableCodemode": "yes"}).to_string(),
+        )
+        .unwrap();
+        let (config, _) = written(root.path(), &owner, &plan(&exec, false, &[]));
+        assert!(config.get("autoEnableCodemode").is_none());
     }
 
     #[test]

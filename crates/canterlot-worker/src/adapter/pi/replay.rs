@@ -466,6 +466,33 @@ async fn connect_relay(args: &[String]) -> Option<UnixStream> {
     Some(stream)
 }
 
+/// Namespace серверов из сгенерированного `mcp.json`: двойник публикует их
+/// отчётом готовности так же, как настоящий гейт после регистрации инструментов.
+fn relay_namespaces(args: &[String]) -> Vec<String> {
+    let Some(agent) = args
+        .windows(2)
+        .find(|pair| pair[0] == "--agent-dir")
+        .map(|pair| PathBuf::from(&pair[1]))
+    else {
+        return Vec::new();
+    };
+    let Ok(bytes) = std::fs::read(agent.join("mcp.json")) else {
+        return Vec::new();
+    };
+    let Ok(config) = serde_json::from_slice::<Value>(&bytes) else {
+        return Vec::new();
+    };
+    config["mcpServers"]
+        .as_object()
+        .map(|servers| {
+            servers
+                .keys()
+                .map(|name| format!("mcp__{}", name.replace('-', "_")))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub async fn main(args: Vec<String>) -> ExitCode {
     let options = parse_options(&args);
     let Some(script) = options.script.clone() else {
@@ -542,6 +569,19 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         "statusText": format!("gate-ready:{nonce}"),
     }))
     .await;
+    if fake._relay.is_some() {
+        fake.send(json!({
+            "type": "extension_ui_request",
+            "id": Uuid::now_v7().to_string(),
+            "method": "setStatus",
+            "statusKey": "canterlot-mcp",
+            "statusText": format!(
+                "mcp-ready:{nonce}:{}",
+                serde_json::to_string(&relay_namespaces(&args)).unwrap_or_else(|_| "[]".into())
+            ),
+        }))
+        .await;
+    }
     // Дать адаптеру возможность прочитать стартовые кадры до первого запроса.
     tokio::time::sleep(START_WAIT).await;
     let stdin = tokio::io::stdin();

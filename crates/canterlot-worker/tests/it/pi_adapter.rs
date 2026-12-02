@@ -403,6 +403,25 @@ async fn isolated_start_always_passes_no_approve_and_writes_our_server_only() {
             .any(|frame| frame.to_string().contains(secret)),
         "relay secret leaked into frames"
     );
+    let control: Value =
+        serde_json::from_slice(&fs::read(bench.exec.join("pi-control.json")).unwrap()).unwrap();
+    assert_eq!(control["isolated"], true);
+    assert_eq!(control["mcp_allowed"], json!(["mcp__canterlot"]));
+    assert!(
+        control["free_tools"]
+            .to_string()
+            .contains("mcp__canterlot__")
+    );
+    let executions = fs::canonicalize(bench.data.join("executions")).unwrap();
+    assert!(
+        control["protected_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path.as_str().map(PathBuf::from).as_ref() == Some(&executions)),
+        "{}",
+        control["protected_paths"]
+    );
     bench.close().await;
 }
 

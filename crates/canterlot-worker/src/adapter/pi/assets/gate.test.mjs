@@ -15,6 +15,7 @@ mkdirSync(protectedDir, { recursive: true });
 mkdirSync(join(home, ".pi/agent"), { recursive: true });
 writeFileSync(childSentinel, "SENTINEL");
 writeFileSync(join(root, "outside.txt"), "OUTSIDE");
+writeFileSync(join(root, "unicode space.txt"), "UNICODE_SPACE");
 process.env.HOME = home;
 process.chdir(root);
 const controlPath = join(root, "pi-control.json");
@@ -31,6 +32,8 @@ function control(overrides = {}) {
     generation: 1,
     nonce: "nonce-1",
     mode: "ask",
+    isolated: false,
+    mcp_allowed: [],
     free_tools: TOOLS.map((tool) => ({
       name: tool.name,
       source: tool.sourceInfo.path,
@@ -165,6 +168,20 @@ test("grep_with_an_omitted_path_uses_cwd_and_asks_above_protected", async () => 
   assert.equal(ctx.notices[0].decision, "ask");
 });
 
+test("a_leading_at_and_unicode_spaces_resolve_like_pi", async () => {
+  writeControl(control());
+  for (const path of ["@outside.txt", "unicode\u00A0space.txt"]) {
+    const ctx = context();
+    const result = await runTool(rigged(), {
+      toolName: "read",
+      toolCallId: "call-1",
+      input: { path },
+    }, ctx);
+    assert.equal(result, undefined, path);
+    assert.equal(ctx.notices[0].decision, "free", path);
+  }
+});
+
 test("a_tilde_path_expands_like_pi", async () => {
   writeControl(control({ protected_paths: [join(home, ".pi/agent")] }));
   const ctx = context(async () => false);
@@ -258,7 +275,11 @@ const MCP_FREE = {
 };
 
 function mcpControl() {
-  return control({ free_tools: [...TOOLS.map((tool) => ({ name: tool.name, source: tool.sourceInfo.path })), MCP_FREE] });
+  return control({
+    isolated: true,
+    mcp_allowed: ["mcp__canterlot"],
+    free_tools: [...TOOLS.map((tool) => ({ name: tool.name, source: tool.sourceInfo.path })), MCP_FREE],
+  });
 }
 
 function rigWith(tools) {
@@ -281,7 +302,7 @@ test("a_canterlot_mcp_tool_from_our_server_is_free", async () => {
   assert.equal(ctx.notices[0].decision, "free");
 });
 
-test("a_same_named_mcp_tool_from_another_server_is_not_free", async () => {
+test("a_same_named_mcp_tool_from_another_server_is_blocked_in_an_isolated_session", async () => {
   writeControl(mcpControl());
   const foreign = {
     ...MCP_TOOL,
@@ -294,14 +315,31 @@ test("a_same_named_mcp_tool_from_another_server_is_not_free", async () => {
     input: { query: "memory" },
   }, ctx);
   assert.equal(result.block, true);
-  assert.equal(ctx.notices[0].decision, "ask");
+  assert.match(result.reason, /not allowed/);
+  assert.equal(ctx.notices.length, 0);
 });
 
-test("an_mcp_tool_without_a_namespace_is_not_free", async () => {
+test("an_mcp_tool_without_a_namespace_is_blocked_in_an_isolated_session", async () => {
   writeControl(mcpControl());
   const bare = { name: MCP_TOOL.name, sourceInfo: MCP_TOOL.sourceInfo };
   const ctx = context(async () => false);
   const result = await runTool(rigWith([bare]), {
+    toolName: MCP_TOOL.name,
+    toolCallId: "call-mcp",
+    input: { query: "memory" },
+  }, ctx);
+  assert.equal(result.block, true);
+  assert.match(result.reason, /without namespace/);
+  assert.equal(ctx.notices.length, 0);
+});
+
+test("a_canterlot_mcp_tool_is_not_free_in_a_trusted_owner_session", async () => {
+  writeControl(control({
+    isolated: false,
+    free_tools: [...TOOLS.map((tool) => ({ name: tool.name, source: tool.sourceInfo.path })), MCP_FREE],
+  }));
+  const ctx = context(async () => false);
+  const result = await runTool(rigWith([MCP_TOOL]), {
     toolName: MCP_TOOL.name,
     toolCallId: "call-mcp",
     input: { query: "memory" },

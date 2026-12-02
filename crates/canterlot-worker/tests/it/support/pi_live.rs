@@ -153,6 +153,8 @@ impl Lab {
                 "generation": 1,
                 "nonce": "0123456789abcdef0123456789abcdef",
                 "mode": "owner",
+                "isolated": false,
+                "mcp_allowed": [],
                 "free_tools": [],
                 "protected_paths": [],
             })

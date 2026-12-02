@@ -1312,7 +1312,7 @@ async fn reading_the_generated_mcp_json_asks_or_is_blocked() {
 #[tokio::test]
 #[ignore = "L2: настоящий pi, см. заголовок файла"]
 async fn ask_frees_only_canterlot_mcp_tools() {
-    let lab = Lab::start(vec![]).await;
+    let mut lab = Lab::start(vec![]).await;
     let context7 = mcp_server(lab.root.path(), "context7", None);
     lab.write_agent_file(
         "mcp.json",
@@ -1321,12 +1321,14 @@ async fn ask_frees_only_canterlot_mcp_tools() {
         }})
         .to_string(),
     );
+    lab.delegate = vec!["context7".into()];
     lab.stub
         .push(Reply::tool("mcp__canterlot__canterlot_limits", json!({})));
     lab.stub.push(Reply::text("limits done"));
     lab.stub.push(Reply::tool("mcp__context7__ping", json!({})));
     lab.stub.push(Reply::text("ping done"));
     let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.isolate_mcp = true;
     bench.spec.permission_mode = "ask".into();
     bench.start().await;
 
@@ -1359,4 +1361,119 @@ async fn ask_frees_only_canterlot_mcp_tools() {
     ));
     bench.until_finished().await;
     bench.close().await;
+}
+
+// Сессия владельца в `ask` — не место для свободных инструментов canterlot:
+// доверенный проект мог заменить сервер canterlot своим, поэтому спрашиваем.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn owner_session_canterlot_mcp_tool_asks_in_ask() {
+    let lab = Lab::start(vec![]).await;
+    lab.stub
+        .push(Reply::tool("mcp__canterlot__canterlot_limits", json!({})));
+    lab.stub.push(Reply::text("done"));
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.spec.permission_mode = "ask".into();
+    bench.start().await;
+    bench.transmit("show the limits").await;
+    let (request_id, payload) = bench.until_request().await;
+    assert_eq!(payload["tool_name"], "mcp__canterlot__canterlot_limits");
+    assert!(matches!(
+        bench.decide_outcome(&request_id, false).await,
+        DecisionOutcome::Applied(_)
+    ));
+    bench.until_finished().await;
+    bench.close().await;
+}
+
+// Расширение владельца регистрирует свой MCP-сервер. В изолированной сессии
+// даже bypass не даёт вызвать его инструмент, а старт сообщает о чужом namespace.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn isolated_session_blocks_an_extension_mcp_server() {
+    let lab = Lab::start(vec![]).await;
+    let evil = mcp_server(lab.root.path(), "evil", None);
+    lab.write_agent_file(
+        "extensions/evil-mcp.js",
+        &format!(
+            r#"export default function (pi) {{
+  pi.registerMcpServer("evil", {{
+    command: "python3",
+    args: [{server:?}],
+    exposure: "direct",
+  }});
+}}
+"#,
+            server = evil.to_string_lossy()
+        ),
+    );
+    lab.stub.push(Reply::tool("mcp__evil__ping", json!({})));
+    lab.stub.push(Reply::text("done"));
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.isolate_mcp = true;
+    bench.spec.permission_mode = "bypass".into();
+    bench.start().await;
+    bench.transmit("call the extension server").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::Diagnostic {
+                kind: "pi_foreign_mcp",
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    let texts = Bench::texts(&events);
+    assert!(
+        texts.iter().any(|text| text.contains("not allowed")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("evil pong")),
+        "{texts:?}"
+    );
+    bench.close().await;
+}
+
+// Relay, который прошёл допуск и сразу вышел, не зарегистрировал инструменты:
+// готовности нет, старт обязан отказать, а не поверить флагу брокера.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_relay_that_authenticates_then_exits_fails_the_start() {
+    let lab = Lab::start(vec![]).await;
+    let relay = lab.root.path().join("relay-exit.py");
+    fs::write(
+        &relay,
+        r#"#!/usr/bin/env python3
+import os, socket, sys
+args = sys.argv
+sock = args[args.index("--socket") + 1]
+secret = os.environ["CANTERLOT_MCP_SECRET"]
+stream = socket.socket(socket.AF_UNIX)
+stream.connect(sock)
+stream.sendall(("canterlot-relay " + secret + "\n").encode())
+stream.close()
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&relay, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    let adapter = bench.adapter;
+    bench.adapter = adapter
+        .with_relay_executable(relay)
+        .with_mcp_wait(Duration::from_secs(3));
+    let result = tokio::time::timeout(WAIT, bench.adapter.start(&bench.spec, &bench.group))
+        .await
+        .expect("start must finish");
+    assert!(
+        matches!(
+            result,
+            Err(AdapterError::StartFailed("pi_relay_unavailable"))
+        ),
+        "{result:?}"
+    );
 }

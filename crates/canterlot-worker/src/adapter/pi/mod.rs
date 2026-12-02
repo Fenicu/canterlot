@@ -57,9 +57,10 @@ use uuid::Uuid;
 
 const READY_WAIT: Duration = Duration::from_secs(20);
 const STOP_GRACE: Duration = Duration::from_secs(5);
-/// Срок подключения relay к сокету исполнения: под нагрузкой Pi поднимает MCP дольше гейта.
-const MCP_READY_WAIT: Duration = Duration::from_secs(90);
-const POLL_EVERY: Duration = Duration::from_millis(100);
+/// Срок подключения relay к сокету исполнения: заметно меньше бюджета старта 90 с.
+const MCP_READY_WAIT: Duration = Duration::from_secs(30);
+/// Запас бюджета старта: отказ должен прийти раньше, чем сопровождение отменит запуск.
+const START_MARGIN: Duration = Duration::from_secs(5);
 const CONTROL_FILE: &str = "pi-control.json";
 /// Сколько ждать подтверждение владельца после ответа на диалог Pi.
 const DECISION_WAIT: Duration = Duration::from_secs(10);
@@ -116,6 +117,12 @@ pub struct PiAdapter {
     delegate_mcp: Vec<String>,
     /// Срок ожидания подключения relay; в тестах короче, чтобы не ждать 90 с.
     mcp_wait: Duration,
+    /// Изолированное исполнение: гейт закрывает чужие MCP namespace.
+    isolated: bool,
+    /// Разрешённые MCP namespace этого исполнения.
+    mcp_allowed: Vec<String>,
+    /// Что гейт увидел в `pi.getAllTools()`: доказательство готовности canterlot.
+    mcp_namespaces: Option<Vec<String>>,
     /// Вызовы `canterlot_limits`, чей ответ ждёт замена местным снимком.
     limits_calls: HashMap<Uuid, String>,
 }
@@ -156,6 +163,9 @@ impl PiAdapter {
             relay_executable: None,
             delegate_mcp: Vec::new(),
             mcp_wait: MCP_READY_WAIT,
+            isolated: false,
+            mcp_allowed: Vec::new(),
+            mcp_namespaces: None,
             limits_calls: HashMap::new(),
         }
     }
@@ -266,6 +276,8 @@ impl PiAdapter {
         control["version"] = json!(1);
         control["generation"] = json!(generation);
         control["mode"] = json!(mode.as_str());
+        control["isolated"] = json!(self.isolated);
+        control["mcp_allowed"] = json!(self.mcp_allowed);
         control["free_tools"] = Value::Array(self.free_tools.clone());
         control["protected_paths"] = json!(
             self.protected_paths
@@ -280,11 +292,15 @@ impl PiAdapter {
         Ok(generation)
     }
 
-    /// Список свободных вызовов режима: встроенные инструменты чтения Pi 1.7.0 и
-    /// инструменты canterlot из списка, общего для всех харнессов. Имя без источника
-    /// ничего не значит: гейт сверяет его с `sourceInfo`, а у MCP ещё и с `namespace`.
-    fn free_tools() -> Vec<Value> {
-        mcp::free_tools()
+    /// Свободные вызовы режима. Инструменты canterlot свободны только в
+    /// изолированном исполнении: в сессии владельца доверенный проект мог
+    /// заменить сервер `canterlot` своим.
+    fn free_tools(isolated: bool) -> Vec<Value> {
+        if isolated {
+            mcp::free_tools()
+        } else {
+            mcp::builtin_free_tools()
+        }
     }
 
     fn canonical(path: &Path) -> PathBuf {
@@ -357,6 +373,10 @@ impl PiAdapter {
                     .get("statusText")
                     .and_then(Value::as_str)
                     .unwrap_or("");
+                if let Some(namespaces) = Self::parse_mcp_status(&frame, nonce) {
+                    self.mcp_namespaces = Some(namespaces);
+                    continue;
+                }
                 if key == "canterlot-first" && text == wanted_first {
                     first = true;
                 } else if key == "canterlot" && text == wanted_last {
@@ -451,20 +471,91 @@ impl PiAdapter {
             .map(str::to_owned)
     }
 
-    /// Дождаться relay нашего сервера: сокет исполнения был принят брокером.
-    /// Без этого старт молча шёл бы без инструментов canterlot (например, если
-    /// доверенный проект подменил сервер `canterlot` своим).
-    async fn wait_relay(&mut self) -> Result<(), AdapterError> {
-        let limit = Instant::now() + self.mcp_wait;
+    /// Разбор отчёта гейта о MCP namespace: `mcp-ready:<nonce>:<json>`.
+    fn parse_mcp_status(frame: &Value, nonce: &str) -> Option<Vec<String>> {
+        if frame.get("statusKey").and_then(Value::as_str) != Some("canterlot-mcp") {
+            return None;
+        }
+        let text = frame.get("statusText").and_then(Value::as_str)?;
+        let rest = text.strip_prefix("mcp-ready:")?;
+        let rest = rest.strip_prefix(nonce)?.strip_prefix(':')?;
+        let parsed: Vec<String> = serde_json::from_str(rest).ok()?;
+        parsed
+            .iter()
+            .all(|namespace| namespace.starts_with("mcp__"))
+            .then_some(parsed)
+    }
+
+    /// Дождаться, пока гейт увидит инструменты canterlot в `pi.getAllTools()`,
+    /// а брокер подтвердит соединение relay. Флаг брокера сам по себе не значит
+    /// готовности: relay мог подключиться и выйти до `tools/list`.
+    async fn wait_relay(&mut self, started_at: Instant, nonce: &str) -> Result<(), AdapterError> {
+        let budget = self.ready_wait.saturating_sub(START_MARGIN);
+        let remaining = budget.saturating_sub(started_at.elapsed());
+        let limit = Instant::now() + self.mcp_wait.min(remaining);
         loop {
-            if self.broker.as_ref().is_some_and(Broker::connected) {
+            if self.broker.as_ref().is_some_and(Broker::connected) && self.mcp_namespaces.is_some()
+            {
+                self.report_foreign_mcp();
                 return Ok(());
             }
             if Instant::now() >= limit {
                 return Err(AdapterError::StartFailed("pi_relay_unavailable"));
             }
-            tokio::time::sleep(POLL_EVERY).await;
+            let wait = limit.saturating_duration_since(Instant::now());
+            let frame = {
+                let Some(proc) = self.proc.as_mut() else {
+                    return Err(AdapterError::StartFailed("pi_relay_unavailable"));
+                };
+                match tokio::time::timeout(wait, proc.channel().next_event()).await {
+                    Ok(frame) => frame,
+                    Err(_) => break,
+                }
+            };
+            let Some(frame) = frame else {
+                break;
+            };
+            if let Some(namespaces) = Self::parse_mcp_status(&frame, nonce) {
+                self.mcp_namespaces = Some(namespaces);
+                continue;
+            }
+            self.pending_frames.push_back(frame);
         }
+        Err(AdapterError::StartFailed("pi_relay_unavailable"))
+    }
+
+    /// В изолированном исполнении чужой MCP namespace — диагностика, не отказ:
+    /// гейт всё равно закрывает его вызовы. Имена серверов секретов не несут.
+    fn report_foreign_mcp(&mut self) {
+        if !self.isolated {
+            return;
+        }
+        let Some(seen) = self.mcp_namespaces.as_deref() else {
+            return;
+        };
+        let mut foreign: Vec<String> = seen
+            .iter()
+            .filter(|namespace| {
+                namespace.starts_with("mcp__") && !self.mcp_allowed.contains(namespace)
+            })
+            .cloned()
+            .collect();
+        foreign.sort();
+        foreign.dedup();
+        if foreign.is_empty() {
+            return;
+        }
+        tracing::warn!(
+            kind = "pi_foreign_mcp",
+            namespaces = ?foreign,
+            "isolated Pi execution sees MCP servers outside the allow-list"
+        );
+        self.events.push_back(AdapterEvent::Diagnostic {
+            kind: "pi_foreign_mcp",
+            event_type: "pi_foreign_mcp".into(),
+            required: false,
+            field_names: foreign,
+        });
     }
 
     /// Событие брокера в ленту адаптера: тот же путь, что у OpenCode и Codex.
@@ -498,6 +589,7 @@ impl PiAdapter {
         spec: &StartSpec,
         group: &dyn Containment,
     ) -> Result<Started, AdapterError> {
+        let started_at = Instant::now();
         let home = self
             .env("HOME")
             .map(PathBuf::from)
@@ -552,17 +644,18 @@ impl PiAdapter {
         if report.invalid_owner {
             self.diagnostic("mcp_config_invalid", false);
         }
-        for server in report.renamed {
+        for (from, to) in report.renamed {
             tracing::info!(
                 kind = "mcp_server_renamed",
-                server = %server,
+                server = %from,
+                renamed = %to,
                 "owner MCP server uses the reserved canterlot name"
             );
             self.events.push_back(AdapterEvent::Diagnostic {
                 kind: "mcp_server_renamed",
                 event_type: "mcp_server_renamed".into(),
                 required: false,
-                field_names: vec![server],
+                field_names: vec![to],
             });
         }
         for server in report.missing {
@@ -579,10 +672,29 @@ impl PiAdapter {
                 field_names: vec![server],
             });
         }
+        self.isolated = isolated;
+        self.mcp_allowed = report
+            .servers
+            .iter()
+            .map(|name| mcp::namespace(name))
+            .collect();
+        self.mcp_namespaces = None;
+        self.free_tools = Self::free_tools(isolated);
         // Каталоги уже существуют: realpath защищённых путей совпадёт с тем, что
-        // увидит гейт, разрешая путь аргумента.
-        self.free_tools = Self::free_tools();
-        self.protected_paths = vec![Self::canonical(&layout.agent_dir), Self::canonical(&owner)];
+        // увидит гейт, разрешая путь аргумента. Корень всех исполнений закрывает
+        // каталоги агента соседних сессий, а не только этой.
+        let mut protected = vec![Self::canonical(&layout.agent_dir), Self::canonical(&owner)];
+        if let Some(root) = self
+            .exec_dir
+            .parent()
+            .filter(|parent| parent.file_name().is_some_and(|name| name == "executions"))
+        {
+            let root = Self::canonical(root);
+            if !protected.contains(&root) {
+                protected.push(root);
+            }
+        }
+        self.protected_paths = protected;
         let generation = self
             .write_control(self.mode)
             .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
@@ -673,7 +785,7 @@ impl PiAdapter {
             .await
             .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
         self.handshake(&nonce).await?;
-        self.wait_relay().await?;
+        self.wait_relay(started_at, &nonce).await?;
         let state = self.apply_start_settings(spec, state).await?;
         let state = if state.get("sessionFile").is_none() {
             self.get_state()
@@ -1531,21 +1643,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn free_tools_are_builtin_read_tools_and_canterlot_mcp_tools() {
-        let tools = PiAdapter::free_tools();
-        let names: Vec<&str> = tools
+    fn free_tools_are_builtin_reads_and_in_isolated_sessions_canterlot() {
+        let isolated = PiAdapter::free_tools(true);
+        let names: Vec<&str> = isolated
             .iter()
             .filter_map(|tool| tool.get("name").and_then(Value::as_str))
             .collect();
         assert!(names.starts_with(&["read", "ls", "grep", "find"]));
         assert!(names.contains(&"mcp__canterlot__memory_write"));
-        assert!(tools.iter().all(|tool| {
-            tool.get("source")
-                .and_then(Value::as_str)
-                .is_some_and(|source| source.starts_with("builtin:"))
-        }));
         // У MCP-инструментов источник один на все серверы: сервер называет `namespace`.
-        for tool in tools.iter().filter(|tool| {
+        for tool in isolated.iter().filter(|tool| {
             tool.get("name")
                 .and_then(Value::as_str)
                 .is_some_and(|name| name.starts_with("mcp__"))
@@ -1553,5 +1660,19 @@ mod tests {
             assert_eq!(tool["namespace"], "mcp__canterlot");
             assert_eq!(tool["source"], "builtin:mcp");
         }
+        // В сессии владельца сервер canterlot мог подменить доверенный проект.
+        let owner = PiAdapter::free_tools(false);
+        assert!(owner.iter().all(|tool| {
+            !tool["name"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("mcp__")
+        }));
+    }
+
+    #[test]
+    fn relay_wait_fits_inside_the_default_start_budget() {
+        let ready = crate::config::SupervisorTimers::default().ready_deadline;
+        assert!(MCP_READY_WAIT + START_MARGIN < ready, "{ready:?}");
     }
 }
