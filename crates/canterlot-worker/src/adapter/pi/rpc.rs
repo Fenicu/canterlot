@@ -291,21 +291,16 @@ impl RpcChannel {
         }
     }
 
-    /// Следующий кадр, не являющийся ответом на запрос. Пропущенная строка
-    /// приходит синтетическим кадром [`DIAGNOSTIC_TYPE`], испорченная — тоже.
+    /// Следующий кадр, включая ответ на запрос. Ответ без ожидающего его
+    /// `request` доходит до адаптера: он сам решает, чей это id и не истёк ли
+    /// срок. Пропущенная строка приходит синтетическим кадром
+    /// [`DIAGNOSTIC_TYPE`], испорченная — тоже.
     pub async fn next_event(&mut self) -> Option<Value> {
         let _ = self.flush().await;
         if let Some(frame) = self.pending.pop_front() {
             return Some(frame);
         }
-        loop {
-            let frame = self.recv().await?;
-            if frame.get("type").and_then(Value::as_str) == Some("response") {
-                // Ответ без ожидающего запроса: запрос уже истёк по сроку.
-                continue;
-            }
-            return Some(frame);
-        }
+        self.recv().await
     }
 
     async fn recv(&mut self) -> Option<Value> {
