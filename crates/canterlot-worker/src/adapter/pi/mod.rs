@@ -1,8 +1,9 @@
 //! Адаптер Pi: RPC-процесс через загрузчик canterlot, перевод ленты, ввод с живым
 //! доказательством, прерывание и продолжение по файлу сессии.
 //!
-//! Гейт разрешений в фазе A — заготовка: он подтверждает готовность и пропускает
-//! `owner`/`bypass`. Карточки и режимы `ask`/`read_only` появятся в фазе B.
+//! Гейт разрешений — расширение Pi, загружаемое последним: в `ask` он спрашивает
+//! владельца, в `read_only` закрывает несвободные вызовы. Адаптер сопоставляет
+//! уведомления гейта с карточками, ведёт подтверждения и гасит их при прерывании.
 
 pub mod agentdir;
 pub mod assets;
@@ -25,17 +26,18 @@ pub use install::{PiInstall, PiInstallError, owner_agent_dir, resolve};
 
 use self::{
     events::{RunMode, Translator},
+    gate::{ConfirmAction, Gate, NoticeAction, UiFrame},
     process::{ExecLayout, PiProcess},
     sessions::{ResumeError, check_resume},
 };
 use crate::adapter::{
     Adapter, AdapterError, AdapterEvent, BlockKind, Capabilities, CloseMode, CompactOutcome,
-    DecisionOutcome, InterruptOutcome, Proof, SettingsChange, StartSpec, Started, SteerOutcome,
-    Support, Transmission, TransmitOutcome,
+    DecisionOutcome, DecisionProof, InterruptOutcome, Phase, Proof, SettingsChange, StartSpec,
+    Started, SteerOutcome, Support, Transmission, TransmitOutcome, canterlot_mcp::MODE_FREE_TOOLS,
 };
 use crate::config::PiConfig;
 use crate::containment::Containment;
-use canterlot_proto::requests::DecisionPayload;
+use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -50,6 +52,10 @@ use uuid::Uuid;
 const READY_WAIT: Duration = Duration::from_secs(20);
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const CONTROL_FILE: &str = "pi-control.json";
+/// Сколько ждать подтверждение владельца после ответа на диалог Pi.
+const DECISION_WAIT: Duration = Duration::from_secs(10);
+/// Сколько ждать, пока Pi пришлёт кадр подтверждения для уже открытой карточки.
+const CONFIRM_WAIT: Duration = Duration::from_secs(5);
 
 pub struct PiAdapter {
     cfg: PiConfig,
@@ -71,8 +77,14 @@ pub struct PiAdapter {
     model: String,
     effort: String,
     running: bool,
-    dialogs: Vec<String>,
     exited: bool,
+    /// Свободные вызовы режима: список пишет воркер, политику держит он, не гейт.
+    free_tools: Vec<Value>,
+    /// Каталоги, чтение из которых свободный вызов не делает свободным.
+    protected_paths: Vec<PathBuf>,
+    gate: Gate,
+    /// Дополнительные аргументы загрузчика: живые тесты подключают расширения через `-e`.
+    extra_args: Vec<OsString>,
 }
 
 impl PiAdapter {
@@ -95,8 +107,11 @@ impl PiAdapter {
             model: String::new(),
             effort: String::new(),
             running: false,
-            dialogs: Vec::new(),
             exited: false,
+            free_tools: Vec::new(),
+            protected_paths: Vec::new(),
+            gate: Gate::new("", RunMode::Owner),
+            extra_args: Vec::new(),
         }
     }
 
@@ -114,6 +129,12 @@ impl PiAdapter {
     /// Замены окружения процесса: живые тесты не должны касаться настоящего HOME.
     pub fn with_env(mut self, env: Vec<(OsString, OsString)>) -> Self {
         self.env_overrides = env;
+        self
+    }
+
+    /// Дополнительные аргументы загрузчика: только для живых тестов с `-e`.
+    pub fn with_extra_args(mut self, args: Vec<OsString>) -> Self {
+        self.extra_args = args;
         self
     }
 
@@ -157,15 +178,41 @@ impl PiAdapter {
         let mut control: Value = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_else(|| json!({"version": 1, "nonce": Uuid::now_v7().simple().to_string()}));
-        control["mode"] = json!(match mode {
-            RunMode::Owner => "owner",
-            RunMode::Bypass => "bypass",
-        });
+            .unwrap_or_else(|| json!({"version": 1, "nonce": Uuid::new_v4().simple().to_string()}));
+        control["version"] = json!(1);
+        control["mode"] = json!(mode.as_str());
+        control["free_tools"] = Value::Array(self.free_tools.clone());
+        control["protected_paths"] = json!(
+            self.protected_paths
+                .iter()
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        );
         let temporary = path.with_file_name(format!(".{CONTROL_FILE}.tmp-{}", std::process::id()));
         fs::write(&temporary, control.to_string())?;
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
         fs::rename(&temporary, &path)
+    }
+
+    /// Список свободных вызовов режима: встроенные инструменты чтения Pi 1.7.0 и
+    /// инструменты canterlot без вопроса. Имя без источника ничего не значит:
+    /// гейт сверяет его с `sourceInfo` из `pi.getAllTools()`.
+    fn free_tools() -> Vec<Value> {
+        let mut tools: Vec<Value> = ["read", "ls", "grep", "find"]
+            .into_iter()
+            .map(|name| json!({"name": name, "source": format!("builtin:{name}")}))
+            .collect();
+        for tool in MODE_FREE_TOOLS {
+            tools.push(json!({
+                "name": format!("mcp__canterlot__{tool}"),
+                "source": "builtin:mcp",
+            }));
+        }
+        tools
+    }
+
+    fn canonical(path: &Path) -> PathBuf {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
     fn control_nonce(&self) -> String {
@@ -309,8 +356,6 @@ impl PiAdapter {
         let layout = ExecLayout::new(self.exec_dir.clone(), spec.workdir.clone());
         let assets = write_assets(&self.exec_dir)
             .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
-        self.write_control(self.mode)
-            .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
         self.assets = Some(assets);
         let owner_trust =
             spec.instructions.mode == crate::adapter::InstructionMode::Owner && !spec.isolate_mcp;
@@ -324,6 +369,14 @@ impl PiAdapter {
             },
         )
         .map_err(|_| AdapterError::StartFailed("agent_dir_failed"))?;
+        // Каталоги уже существуют: realpath защищённых путей совпадёт с тем, что
+        // увидит гейт, разрешая путь аргумента.
+        self.free_tools = Self::free_tools();
+        self.protected_paths = vec![Self::canonical(&layout.agent_dir), Self::canonical(&owner)];
+        self.write_control(self.mode)
+            .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
+        let nonce = self.control_nonce();
+        self.gate = Gate::new(nonce.clone(), self.mode);
         let root = sessions::session_root(&self.data_root(), &spec.execution_id.to_string());
         fs::create_dir_all(&root).map_err(|_| AdapterError::StartFailed("session_root_failed"))?;
         let mut args: Vec<OsString> = vec![
@@ -354,6 +407,7 @@ impl PiAdapter {
                 false
             }
         };
+        args.extend(self.extra_args.iter().cloned());
         let assets = self
             .assets
             .clone()
@@ -375,7 +429,6 @@ impl PiAdapter {
             .get_state()
             .await
             .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
-        let nonce = self.control_nonce();
         self.handshake(&nonce).await?;
         let state = self.apply_start_settings(spec, state).await?;
         let state = if state.get("sessionFile").is_none() {
@@ -391,7 +444,9 @@ impl PiAdapter {
             check_resume(Path::new(&session))
                 .map_err(|_| AdapterError::StartFailed("native_session_missing"))?;
         }
-        self.translator = Some(Translator::new(&session, &self.model));
+        let mut translator = Translator::new(&session, &self.model);
+        translator.set_mode(self.mode);
+        self.translator = Some(translator);
         self.spec = Some(spec.clone());
         Ok(Started {
             native_conversation_id: session,
@@ -410,9 +465,18 @@ impl PiAdapter {
         };
         if let Some(mode) = change.permission_mode.as_deref() {
             let parsed = RunMode::parse(mode).ok_or("settings_not_applied")?;
+            if self.mode.tightens_to(parsed) {
+                // Сначала отказ открытым подтверждениям, только потом новый режим:
+                // иначе владелец мог бы разрешить вызов уже по новым правилам.
+                self.invalidate_open(false).await;
+            }
             self.write_control(parsed)
                 .map_err(|_| "settings_not_applied")?;
             self.mode = parsed;
+            self.gate.commit_mode(parsed);
+            if let Some(translator) = self.translator.as_mut() {
+                translator.set_mode(parsed);
+            }
         }
         if let Some(change_instructions) = change.instructions.as_ref() {
             let applied = self
@@ -579,25 +643,65 @@ impl PiAdapter {
 
     async fn handle_frame(&mut self, frame: Value) {
         if frame.get("type").and_then(Value::as_str) == Some("extension_ui_request") {
-            let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
-            match method {
-                "setStatus" => return,
-                "confirm" | "select" | "input" => {
-                    // Диалог чужого расширения: в фазе A отвечаем отменой и не ждём.
-                    if let Some(id) = frame.get("id").and_then(Value::as_str) {
-                        self.dialogs.push(id.to_owned());
-                        self.answer_dialog(id, true).await;
+            let nonce = self.gate.nonce().to_owned();
+            match gate::classify(&frame, &nonce) {
+                UiFrame::Notice(notice) => {
+                    let events = match self.translator.as_mut() {
+                        Some(translator) => translator.on_gate_notice(&notice),
+                        None => Vec::new(),
+                    };
+                    let action = self.gate.on_notice(&notice);
+                    self.absorb(events).await;
+                    if let NoticeAction::Open(request_id) = action {
+                        let payload = gate::permission_payload(&notice);
+                        self.events.push_back(AdapterEvent::RequestOpened {
+                            request_id,
+                            kind: "permission".into(),
+                            payload,
+                        });
+                        self.events.push_back(AdapterEvent::Phase {
+                            phase: Phase::AwaitingPermission,
+                            tool_name: None,
+                            summary: None,
+                        });
                     }
+                    return;
+                }
+                UiFrame::Decision(ack) => {
+                    self.gate.on_decision(ack);
+                    return;
+                }
+                UiFrame::Confirm { ui_id, notice } => {
+                    match self.gate.on_confirm(&notice.tool_call_id, &ui_id) {
+                        ConfirmAction::Attach(_) => {}
+                        ConfirmAction::RefuseCancelled => {
+                            self.answer_confirm(&ui_id, None).await;
+                        }
+                        ConfirmAction::Unmatched => {
+                            self.answer_confirm(&ui_id, Some(false)).await;
+                            self.diagnostic("gate_confirm_unmatched", false);
+                        }
+                    }
+                    return;
+                }
+                UiFrame::ForeignDialog { ui_id, .. } => {
+                    // Диалог чужого расширения в фазах A–B: отменяем, чтобы не завис.
+                    self.answer_confirm(&ui_id, None).await;
                     self.diagnostic("foreign_dialog", false);
                     return;
                 }
-                _ => {}
+                UiFrame::Other => {}
             }
         }
         let events = match self.translator.as_mut() {
             Some(translator) => translator.on_frame(&frame),
             None => Vec::new(),
         };
+        self.absorb(events).await;
+    }
+
+    /// Разложить события перевода по очереди и закрыть ход, если он кончился.
+    async fn absorb(&mut self, events: Vec<AdapterEvent>) {
         for event in events {
             match event {
                 AdapterEvent::RunFinished {
@@ -608,6 +712,7 @@ impl PiAdapter {
                 } => {
                     let (context_tokens, context_window_tokens) = self.session_stats().await;
                     self.running = false;
+                    self.gate.end_abort();
                     self.events.push_back(AdapterEvent::RunFinished {
                         input_command_id,
                         usage,
@@ -619,19 +724,91 @@ impl PiAdapter {
                 other => self.events.push_back(other),
             }
         }
+        // Вызов исполнился без решения гейта: останавливаем ход. Карточка уже
+        // вышла без пометки разрешения.
+        if self
+            .translator
+            .as_mut()
+            .and_then(Translator::take_protocol_violation)
+            .is_some()
+            && !self.gate.aborting()
+        {
+            let _ = self.interrupt().await;
+        }
     }
 
-    async fn answer_dialog(&mut self, id: &str, cancelled: bool) {
+    /// Ответ на диалог Pi. `None` в `confirmed` — отмена; иначе явное да/нет.
+    async fn answer_confirm(&mut self, id: &str, confirmed: Option<bool>) {
+        let frame = match confirmed {
+            Some(confirmed) => json!({
+                "type": "extension_ui_response",
+                "id": id,
+                "confirmed": confirmed,
+            }),
+            None => json!({
+                "type": "extension_ui_response",
+                "id": id,
+                "cancelled": true,
+            }),
+        };
         let Some(proc) = self.proc.as_mut() else {
             return;
         };
-        let frame = json!({
-            "type": "extension_ui_response",
-            "id": id,
-            "cancelled": cancelled,
-        });
         let _ = proc.channel().write_raw(&frame);
+        // `write_raw` только буферизует: без сброса Pi не увидит ответ.
         let _ = proc.channel().flush().await;
+    }
+
+    /// Отказ от открытых подтверждений и закрытие их карточек.
+    async fn invalidate_open(&mut self, cancelled: bool) {
+        let out = if cancelled {
+            self.gate.begin_abort()
+        } else {
+            self.gate.tighten()
+        };
+        for frame in &out.frames {
+            let Some(proc) = self.proc.as_mut() else {
+                break;
+            };
+            let _ = proc.channel().write_raw(frame);
+        }
+        if let Some(proc) = self.proc.as_mut() {
+            let _ = proc.channel().flush().await;
+        }
+        for request_id in out.closed {
+            self.events.push_back(AdapterEvent::RequestClosed {
+                request_id,
+                reason: if cancelled {
+                    "interrupted".into()
+                } else {
+                    "mode_changed".into()
+                },
+            });
+        }
+    }
+
+    /// Дождаться кадра подтверждения для уже открытой карточки.
+    async fn wait_confirm(&mut self, request_id: &str) -> Option<String> {
+        let deadline = Instant::now() + CONFIRM_WAIT;
+        loop {
+            if let Some(ui_id) = self.gate.ui_of(request_id) {
+                return Some(ui_id);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let frame = match self.proc.as_mut() {
+                Some(proc) => {
+                    match tokio::time::timeout(remaining, proc.channel().next_event()).await {
+                        Ok(frame) => frame,
+                        Err(_) => return None,
+                    }
+                }
+                None => return None,
+            };
+            self.handle_frame(frame?).await;
+        }
     }
 
     fn is_idle(&self) -> bool {
@@ -688,21 +865,85 @@ impl Adapter for PiAdapter {
 
     async fn deliver_decision(
         &mut self,
-        _request_id: &str,
-        _decision: &DecisionPayload,
+        request_id: &str,
+        decision: &DecisionPayload,
     ) -> DecisionOutcome {
-        DecisionOutcome::NotApplied("permission_not_supported".into())
+        if self.proc.is_none() || self.exited {
+            return DecisionOutcome::NotApplied("request_not_pending".into());
+        }
+        let allowed = match decision {
+            DecisionPayload::Permission {
+                behavior: PermissionBehavior::Allow,
+                ..
+            } => true,
+            DecisionPayload::Permission { .. } => false,
+            DecisionPayload::Question { .. } => {
+                return DecisionOutcome::NotApplied("permission_not_supported".into());
+            }
+        };
+        let Ok((tool_call_id, ui_id)) = self.gate.target(request_id) else {
+            return DecisionOutcome::NotApplied("request_not_pending".into());
+        };
+        let ui_id = match ui_id {
+            Some(ui_id) => ui_id,
+            None => match self.wait_confirm(request_id).await {
+                Some(ui_id) => ui_id,
+                None => return DecisionOutcome::Undetermined,
+            },
+        };
+        self.gate.mark_answered(request_id);
+        self.answer_confirm(&ui_id, Some(allowed)).await;
+        // Доказательство — подтверждение гейта по тому же `toolCallId`, а не
+        // запись в stdin: она лишь буферизуется и может потеряться.
+        let deadline = Instant::now() + DECISION_WAIT;
+        loop {
+            if let Some(ack_allowed) = self.gate.take_ack(&tool_call_id) {
+                self.events.push_back(AdapterEvent::Phase {
+                    phase: if allowed && ack_allowed {
+                        Phase::RunningTool
+                    } else {
+                        Phase::Generating
+                    },
+                    tool_name: None,
+                    summary: None,
+                });
+                return DecisionOutcome::Applied(DecisionProof {
+                    proof_kind: "pi_permission_ack".into(),
+                    payload: json!({
+                        "request_id": request_id,
+                        "tool_call_id": tool_call_id,
+                        "decision_kind": if allowed { "allow" } else { "deny" },
+                    }),
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return DecisionOutcome::Undetermined;
+            }
+            let frame = match self.proc.as_mut() {
+                Some(proc) => {
+                    match tokio::time::timeout(remaining, proc.channel().next_event()).await {
+                        Ok(frame) => frame,
+                        Err(_) => return DecisionOutcome::Undetermined,
+                    }
+                }
+                None => return DecisionOutcome::Undetermined,
+            };
+            let Some(frame) = frame else {
+                return DecisionOutcome::Undetermined;
+            };
+            self.handle_frame(frame).await;
+        }
     }
 
     async fn interrupt(&mut self) -> InterruptOutcome {
         if self.is_idle() || self.proc.is_none() || self.exited {
             return InterruptOutcome::NotApplicable;
         }
-        // Открытые диалоги гасим до `abort`: Pi разрешает confirm отменой.
-        let dialogs = std::mem::take(&mut self.dialogs);
-        for id in dialogs {
-            self.answer_dialog(&id, true).await;
-        }
+        // Сначала отказ открытым и будущим подтверждениям гейта, затем `abort`:
+        // Pi разрешает confirm отменой, а новый confirm до `agent_settled` тоже
+        // должен получить отмену, а не ждать владельца.
+        self.invalidate_open(true).await;
         if self.request("clear_queue", json!({})).await.is_err() {
             return InterruptOutcome::Undetermined;
         }

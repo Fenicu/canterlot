@@ -951,7 +951,7 @@ pub fn catalog_with(
             settings_midsession: true,
             settings_midsession_effort: true,
             goals: false,
-            permission_modes: vec!["owner", "bypass"],
+            permission_modes: vec!["owner", "ask", "bypass", "read_only"],
             models: catalog
                 .models
                 .iter()
