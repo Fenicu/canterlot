@@ -1,0 +1,4 @@
+> {"id":"c0","message":"/labhandled","type":"prompt"}
+{"type":"extension_ui_request","id":"53b7d62e-c7a5-4fd4-8390-603d62bbafce","method":"setStatus","statusKey":"canterlot","statusText":"gate-ready:0123456789abcdef0123456789abcdef"}
+{"type":"extension_ui_request","id":"95ce91a6-4d62-4ce0-b4e9-cf4c0ebb4051","method":"notify","message":"HANDLED_OK","notifyType":"info"}
+{"id":"c0","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}

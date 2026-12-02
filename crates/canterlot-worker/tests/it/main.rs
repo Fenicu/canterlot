@@ -129,7 +129,12 @@ mod owner_jobs;
 #[cfg(feature = "pi-live")]
 mod pi_launcher;
 #[cfg(feature = "pi-live")]
+#[path = "support/pi_live.rs"]
+mod pi_live;
+#[cfg(feature = "pi-live")]
 mod pi_process;
+#[cfg(feature = "pi-live")]
+mod pi_record;
 #[cfg(all(feature = "fault-injection", feature = "synthetic-adapter"))]
 mod pilot_e2e;
 mod precheck;
