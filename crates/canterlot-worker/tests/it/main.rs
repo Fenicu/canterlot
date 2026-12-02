@@ -127,6 +127,8 @@ mod opencode_review_findings;
 mod opencode_worker;
 mod owner_jobs;
 #[cfg(feature = "synthetic-adapter")]
+mod pi_adapter;
+#[cfg(feature = "synthetic-adapter")]
 mod pi_events;
 #[cfg(feature = "pi-live")]
 #[path = "support/pi_live.rs"]

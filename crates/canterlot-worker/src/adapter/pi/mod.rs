@@ -12,6 +12,8 @@ pub mod failure;
 pub mod input;
 pub mod install;
 pub mod process;
+#[cfg(feature = "synthetic-adapter")]
+pub mod replay;
 pub mod rpc;
 pub mod sessions;
 pub mod version;
