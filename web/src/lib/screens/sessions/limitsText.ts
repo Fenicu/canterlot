@@ -69,7 +69,7 @@ export function limitStrip(
 ): LimitStrip {
   const multi = multiAccountProviders(providers);
   // Записи одного провайдера идут подряд: сначала `owner`, затем остальные по имени.
-  const ordered = [...providers].sort(
+  const ordered = providers.toSorted(
     (a, b) =>
       providerRank(a.provider, opts.prefer) - providerRank(b.provider, opts.prefer) ||
       accountRank(a).localeCompare(accountRank(b)),

@@ -660,7 +660,7 @@ export class ChatStore {
     const items = await fetchList.call(this.deps.api, this.id);
     const applied = this.secretRequests.ingest(items);
     // Сверху список новых первыми, а в ленте старые должны встать раньше.
-    for (const view of [...applied].sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id)))
+    for (const view of applied.toSorted((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id)))
       this.#placeSecretRequest(view);
   }
 
@@ -1760,7 +1760,7 @@ export class ChatStore {
       this.alarms = data.alarms;
     if (data.nudge !== undefined) this.nudge = data.nudge ?? null;
     if (data.spawn_queue) {
-      const next = [...data.spawn_queue].sort(queueOrder);
+      const next = data.spawn_queue.toSorted(queueOrder);
       if (!sameAlarms(this.spawnQueue, next)) this.spawnQueue = next;
     }
     if (data.nudge_events) this.nudgeEvents = data.nudge_events;
@@ -1778,7 +1778,7 @@ export class ChatStore {
       this.timeline.hasOlder = Boolean(data.history.next_before);
     this.#takeRunCosts(data.history?.runs);
     const items = data.history?.items ?? [];
-    const oldest = [...items].sort((a, b) => cmpSeq(seqOf(a), seqOf(b)))[0];
+    const oldest = items.toSorted((a, b) => cmpSeq(seqOf(a), seqOf(b)))[0];
     const floor = oldest ? seqOf(oldest) : null;
     const older = floor
       ? this.timeline.entries.filter(

@@ -208,7 +208,7 @@ export class ScopeSync {
         if (!this.started || epoch !== this.epoch) return;
         if ('resync' in result) { this.resync(); return; }
         const before = this.cursor;
-        for (const event of [...result.events].sort((a, b) => seq.cmp(a.scope_seq_from, b.scope_seq_from))) {
+        for (const event of result.events.toSorted((a, b) => seq.cmp(a.scope_seq_from, b.scope_seq_from))) {
           if (event.v !== PROTOCOL_VERSION) { this.incompatible(); this.env.onIncompatible?.(); return; }
           if (!this.valid(event) || seq.cmp(event.scope_seq, this.cursor) <= 0) continue;
           if (event.kind === 'oversized' || seq.cmp(event.scope_seq_from, seq.inc(this.cursor)) > 0) break;

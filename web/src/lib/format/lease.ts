@@ -64,8 +64,8 @@ export function leaseRows(
   };
   return {
     holders: lease.holders.map((entry) => row(entry, held(entry))),
-    waiters: [...lease.waiters]
-      .sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
+    waiters: lease.waiters
+      .toSorted((a, b) => (a.position ?? 0) - (b.position ?? 0))
       .map((entry) => row(entry, `${entry.position ?? 1}-й`))
   };
 }

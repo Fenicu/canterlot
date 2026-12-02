@@ -13,7 +13,7 @@
   const all = $derived(env.folds.isOpen(key));
   // Порядок экрана плана: что требует внимания, выше; внутри состояния — по номеру.
   const rank = (state: string | null) => (state ? STATE_ORDER.indexOf(state as never) : STATE_ORDER.length);
-  const rows = $derived([...data.tasks].sort((a, b) => rank(a.state) - rank(b.state) || a.number - b.number));
+  const rows = $derived(data.tasks.toSorted((a, b) => rank(a.state) - rank(b.state) || a.number - b.number));
 </script>
 
 <CardShell {call} {env} {line} status={word?.word ?? ''} tone={word?.tone ?? 'muted'} live={word?.live}>

@@ -74,7 +74,7 @@ export function placeReports(
 ): Row[] {
   if (reports.length === 0) return rows;
   const result = rows.slice();
-  const ordered = [...reports].sort((a, b) => createdAt(a) - createdAt(b) || a.id.localeCompare(b.id));
+  const ordered = reports.toSorted((a, b) => createdAt(a) - createdAt(b) || a.id.localeCompare(b.id));
   const stamps = (list: Row[]): number[] => list.map((row) => (row.kind === 'report' ? createdAtOf(row) : (row.entries[0] ? stampOf(row.entries[0]) : 0)));
   for (const report of ordered) {
     const when = createdAt(report);

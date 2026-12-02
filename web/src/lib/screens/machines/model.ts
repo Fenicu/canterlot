@@ -153,8 +153,8 @@ function incrementalShown(spot: HotspotView): boolean {
 }
 
 export function hotspotRows(hotspots: HotspotView[], now: number, limit = 5): HotspotRow[] {
-  return [...hotspots]
-    .sort((a, b) => b.bytes - a.bytes)
+  return hotspots
+    .toSorted((a, b) => b.bytes - a.bytes)
     .slice(0, limit)
     .map(spot => {
       const newest = spot.newest_at ? Date.parse(spot.newest_at) : Number.NaN;
@@ -196,7 +196,7 @@ export function leakedSummary(leaked: LeakedView[]): LeakedSummary | null {
   const byComm = [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([comm, count]) => `${comm} ${count}`).join(', ');
   const rss = leaked.reduce((sum, item) => sum + item.rss_bytes, 0);
   const runs = new Map<string, LeakedView[]>();
-  for (const item of [...leaked].sort((a, b) => b.age_s - a.age_s)) runs.set(item.execution_id, [...(runs.get(item.execution_id) ?? []), item]);
+  for (const item of leaked.toSorted((a, b) => b.age_s - a.age_s)) runs.set(item.execution_id, [...(runs.get(item.execution_id) ?? []), item]);
   const n = leaked.length;
   return {
     title: n === 1 ? '1 процесс пережил свою сессию' : `${n} ${fmt.plural(n, ['процесс', 'процесса', 'процессов'])} пережили свои сессии`,

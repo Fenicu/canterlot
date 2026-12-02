@@ -71,7 +71,7 @@ export function buildSections(
   kids: KidsChoice = noKids,
   now = Date.now(),
 ): Section[] {
-  const ordered = [...groups].sort(
+  const ordered = groups.toSorted(
     (a, b) => a.position - b.position || a.name.localeCompare(b.name, "ru"),
   );
   const visible = items.filter((item) => !item.archived && !item.trashed_at);
@@ -231,7 +231,7 @@ function nest(
     });
   }
   const roots: TreeNode[] = [];
-  const order = [...pool].sort(
+  const order = pool.toSorted(
     (a, b) =>
       a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id),
   );
