@@ -126,10 +126,14 @@ mod opencode_review_findings;
 #[cfg(all(feature = "fault-injection", feature = "synthetic-adapter"))]
 mod opencode_worker;
 mod owner_jobs;
+#[cfg(feature = "synthetic-adapter")]
+mod pi_events;
+#[cfg(feature = "pi-live")]
+#[path = "support/pi_live.rs"]
+mod pi_lab;
 #[cfg(feature = "pi-live")]
 mod pi_launcher;
 #[cfg(feature = "pi-live")]
-#[path = "support/pi_live.rs"]
 mod pi_live;
 #[cfg(feature = "pi-live")]
 mod pi_process;

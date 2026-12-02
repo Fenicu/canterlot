@@ -130,6 +130,7 @@ impl Env {
             config.claude_code.clone(),
             config.codex.clone(),
             config.opencode.clone(),
+            config.pi.clone(),
         );
         Self {
             guard: ProcessGuard::new(root.path()),
@@ -165,6 +166,7 @@ impl Env {
             self.config.claude_code.clone(),
             self.config.codex.clone(),
             self.config.opencode.clone(),
+            self.config.pi.clone(),
         );
         assert_eq!(
             manager.startup_verify().await.unwrap(),
@@ -196,6 +198,7 @@ impl Env {
             self.config.claude_code.clone(),
             self.config.codex.clone(),
             self.config.opencode.clone(),
+            self.config.pi.clone(),
         );
         self.thread = Some(thread);
         self.manager = Some(manager);

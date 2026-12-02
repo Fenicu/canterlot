@@ -7,6 +7,7 @@ use super::assets::{PiAssets, launch_command};
 use super::install::PiInstall;
 use super::rpc::RpcChannel;
 use crate::adapter::{CloseMode, spawn_with_retry_io};
+use crate::containment::Containment;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
@@ -106,6 +107,8 @@ pub fn build_env(
 /// останавливает Pi, пока адаптер занят другим.
 pub struct PiProcess {
     pub pid: u32,
+    /// Время старта прямого CLI для сдерживания; 0 — процесс не зарегистрирован.
+    pub start_ticks: u64,
     child: Child,
     channel: RpcChannel,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -119,28 +122,87 @@ impl PiProcess {
         args: Vec<OsString>,
         exec: &ExecLayout,
     ) -> Result<Self, PiStartError> {
+        Self::spawn_with(install, assets, args, exec, None, &[]).await
+    }
+
+    /// Запуск внутри сдерживания сопровождения: приоритет задаёт `Containment`,
+    /// прямой CLI запоминается, чтобы `Started` нёс его pid и время старта.
+    /// `overrides` заменяют переменные окружения (временный HOME в живых тестах).
+    pub async fn spawn_contained(
+        install: &PiInstall,
+        assets: &PiAssets,
+        args: Vec<OsString>,
+        exec: &ExecLayout,
+        group: &dyn Containment,
+        overrides: &[(OsString, OsString)],
+    ) -> Result<Self, PiStartError> {
+        Self::spawn_with(install, assets, args, exec, Some(group), overrides).await
+    }
+
+    async fn spawn_with(
+        install: &PiInstall,
+        assets: &PiAssets,
+        args: Vec<OsString>,
+        exec: &ExecLayout,
+        group: Option<&dyn Containment>,
+        overrides: &[(OsString, OsString)],
+    ) -> Result<Self, PiStartError> {
         std::fs::create_dir_all(&exec.tmp)?;
-        let envs = build_env(std::env::vars_os(), &exec.tmp);
+        let mut envs = build_env(std::env::vars_os(), &exec.tmp);
+        for (name, value) in overrides {
+            envs.retain(|(key, _)| key != name);
+            envs.push((name.clone(), value.clone()));
+        }
         let child = spawn_with_retry_io(|| {
-            let mut command: Command = launch_command(install, assets, &args);
+            let mut command: Command = match group {
+                Some(group) => {
+                    let mut command = group.command(&install.node);
+                    command
+                        .arg(&assets.launcher)
+                        .args(&args)
+                        .env("CANTERLOT_PI_PACKAGE_DIR", &install.package_dir)
+                        .env("CANTERLOT_PI_CONTROL", &assets.control)
+                        .env("PI_OFFLINE", "1");
+                    command
+                }
+                None => launch_command(install, assets, &args),
+            };
             command.env_clear();
             for (name, value) in &envs {
                 command.env(name, value);
             }
-            // launch_command ставит свои переменные до env_clear.
+            // После env_clear: загрузчику нужны свои переменные, сдерживанию — метка.
             command
                 .env("CANTERLOT_PI_PACKAGE_DIR", &install.package_dir)
                 .env("CANTERLOT_PI_CONTROL", &assets.control)
+                .env("PI_OFFLINE", "1");
+            if let Some(group) = group {
+                group.prepare_command(&mut command);
+            }
+            command
                 .current_dir(&exec.workdir)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .kill_on_drop(false)
-                .process_group(0);
+                .kill_on_drop(false);
+            if group.is_none() {
+                command.process_group(0);
+            }
             async move { command.spawn() }
         })
         .await?;
         let pid = child.id().ok_or(PiStartError::NoPid)?;
+        let mut start_ticks = 0;
+        if let Some(group) = group {
+            let member = group.direct_member(pid).or_else(|_| {
+                crate::containment::start_ticks(pid)
+                    .map(|start_ticks| crate::containment::Member { pid, start_ticks })
+            });
+            if let Ok(member) = member {
+                group.register_cli(&member);
+                start_ticks = member.start_ticks;
+            }
+        }
         let mut child = child;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -176,6 +238,7 @@ impl PiProcess {
         };
         Ok(Self {
             pid,
+            start_ticks,
             child,
             channel,
             stderr: ring,

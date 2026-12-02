@@ -102,6 +102,7 @@ impl Fake {
             }),
             codex: None,
             opencode: None,
+            pi: None,
             delegate_mcp_servers: Vec::new(),
         };
         let mut context = context;

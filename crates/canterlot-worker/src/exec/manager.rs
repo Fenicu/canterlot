@@ -1416,6 +1416,10 @@ pub(crate) fn insert_spec_tables(
         let cfg = toml::Value::try_from(cfg).map_err(|_| ExecError::Verify("opencode"))?;
         table.insert("opencode".into(), cfg);
     }
+    if let Some(cfg) = &adapters.pi {
+        let cfg = toml::Value::try_from(cfg).map_err(|_| ExecError::Verify("pi"))?;
+        table.insert("pi".into(), cfg);
+    }
     if !delegate_mcp_servers.is_empty() {
         table.insert(
             "delegate_mcp_servers".into(),
@@ -1849,6 +1853,7 @@ impl Actor {
                 claude_code: adapters.claude_code,
                 codex: adapters.codex,
                 opencode: adapters.opencode,
+                pi: adapters.pi,
                 delegate_mcp_servers: &delegate_mcp_servers,
             })?;
             let prepared = spawn::prepare(&data_dir, id, runtime_dir.as_deref(), &spec)?;

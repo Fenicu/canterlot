@@ -1,0 +1,970 @@
+//! Перевод кадров Pi `--mode rpc` в события адаптера.
+//!
+//! Перевод синхронен и не паникует: неизвестный тип даёт одну диагностику, чужие
+//! служебные кадры пропускаются. Блоки текста и рассуждений получают стабильный
+//! UUIDv5 из (сессии, номера сообщения, вида, contentIndex), поэтому повторный
+//! проигрыш фикстуры даёт те же идентификаторы.
+
+use super::rpc::DIAGNOSTIC_TYPE;
+use crate::adapter::frame_names::object_field_names;
+use crate::adapter::held_tool::HeldTools;
+use crate::adapter::{AdapterEvent, BlockKind, MediaSource, ModelUsage, Phase, RunEnd, retry};
+use canterlot_proto::limits::BLOCK_FINAL_INLINE_MAX_BYTES;
+use canterlot_proto::worker::v1::RetryInfo;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use uuid::Uuid;
+
+/// Агент ленты: у Pi нет подагентов, вся работа идёт от оркестратора.
+const AGENT: &str = "orchestrator";
+/// Служебные кадры, которые переводчик знает и намеренно не превращает в события.
+const KNOWN: &[&str] = &[
+    "agent_end",
+    "agent_start",
+    "auto_retry_end",
+    "auto_retry_start",
+    "compaction_delta",
+    "compaction_end",
+    "compaction_start",
+    "extension_error",
+    "message_end",
+    "message_start",
+    "message_update",
+    "queue_update",
+    "session_shutdown",
+    "session_start",
+    "thinking_level_changed",
+    "tool_execution_end",
+    "tool_execution_start",
+    "tool_execution_update",
+    "turn_end",
+    "turn_start",
+];
+const BLOCK_NAMESPACE: Uuid = Uuid::from_u128(0x0f8d_65a1_4c3e_5b97_a2d4_61c8_0e37_9b52);
+const ERROR_TEXT_BYTES: usize = 4096;
+
+/// Режим разрешений, который влияет на карточки вызовов. В фазе A достижимы
+/// только `owner` и `bypass`; остальные режимы гейт не пропускает.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunMode {
+    Owner,
+    Bypass,
+}
+
+impl RunMode {
+    pub fn parse(mode: &str) -> Option<Self> {
+        match mode {
+            "owner" => Some(Self::Owner),
+            "bypass" => Some(Self::Bypass),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    input: u64,
+    output: u64,
+    cache_read: u64,
+    cache_write: u64,
+    cost_micro_usd: Option<u64>,
+    unpriced_steps: u32,
+}
+
+impl Tally {
+    fn add_usage(&mut self, usage: &Value) {
+        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        self.input = self.input.saturating_add(count("input"));
+        // `reasoning` входит в `output`: так его считает Pi.
+        self.output = self.output.saturating_add(count("output"));
+        self.cache_read = self.cache_read.saturating_add(count("cacheRead"));
+        self.cache_write = self.cache_write.saturating_add(count("cacheWrite"));
+        if let Some(usd) = usage
+            .get("cost")
+            .and_then(|cost| cost.get("total"))
+            .and_then(Value::as_f64)
+            .filter(|usd| usd.is_finite() && *usd >= 0.0)
+        {
+            let micro = (usd * 1_000_000.0).round() as u64;
+            self.cost_micro_usd = Some(self.cost_micro_usd.unwrap_or(0).saturating_add(micro));
+        } else {
+            self.unpriced_steps = self.unpriced_steps.saturating_add(1);
+        }
+    }
+}
+
+struct BlockState {
+    id: Uuid,
+    text: String,
+    finished: bool,
+}
+
+struct ToolState {
+    call_block: Uuid,
+    name: String,
+    args: Value,
+    result_block: Option<Uuid>,
+    result_text: String,
+    result_started: bool,
+}
+
+pub struct Translator {
+    session: String,
+    model: String,
+    command: Option<Uuid>,
+    /// Номер сообщения ассистента в сессии; не сбрасывается между ходами, иначе
+    /// идентификаторы блоков двух ходов совпали бы.
+    message_index: u64,
+    current: Option<u64>,
+    blocks: HashMap<(u64, u32), BlockState>,
+    tools: HashMap<String, ToolState>,
+    held: HeldTools,
+    usage: BTreeMap<String, Tally>,
+    last_error: Option<String>,
+    last_stop: Option<String>,
+    unknown: HashSet<String>,
+}
+
+impl Translator {
+    pub fn new(session: &str, model: &str) -> Self {
+        Self {
+            session: session.to_owned(),
+            model: model.to_owned(),
+            command: None,
+            message_index: 0,
+            current: None,
+            blocks: HashMap::new(),
+            tools: HashMap::new(),
+            held: HeldTools::default(),
+            usage: BTreeMap::new(),
+            last_error: None,
+            last_stop: None,
+            unknown: HashSet::new(),
+        }
+    }
+
+    pub fn set_model(&mut self, model: &str) {
+        self.model = model.to_owned();
+    }
+
+    /// Ввод принят: события блока приписываются этой команде.
+    pub fn begin_run(&mut self, command: Uuid) {
+        self.command = Some(command);
+        self.usage.clear();
+        self.last_error = None;
+        self.last_stop = None;
+        self.held = HeldTools::default();
+        self.blocks.clear();
+        self.tools.clear();
+        self.current = None;
+    }
+
+    /// Ввод не принят: ход не открывался, расход прошлых ходов не трогаем.
+    pub fn abandon_run(&mut self) {
+        self.command = None;
+        self.held = HeldTools::default();
+        self.blocks.clear();
+        self.tools.clear();
+        self.current = None;
+    }
+
+    /// `handled`: команда расширения поглотила ввод, хода и `agent_settled` не будет.
+    pub fn handled(&mut self, command: Uuid) -> Vec<AdapterEvent> {
+        self.command = Some(command);
+        let mut out = VecDeque::new();
+        self.finish_run(&mut out, RunEnd::Completed);
+        out.into()
+    }
+
+    pub fn on_frame(&mut self, frame: &Value) -> Vec<AdapterEvent> {
+        let mut out = VecDeque::new();
+        let kind = frame.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            DIAGNOSTIC_TYPE => {
+                out.push_back(AdapterEvent::Diagnostic {
+                    kind: "pi_rpc_diagnostic",
+                    event_type: DIAGNOSTIC_TYPE.into(),
+                    required: false,
+                    field_names: Vec::new(),
+                });
+            }
+            "message_start" => self.on_message_start(frame),
+            "message_update" => self.on_message_update(frame, &mut out),
+            "message_end" => self.on_message_end(frame, &mut out),
+            "tool_execution_start" => self.on_tool_start(frame, &mut out),
+            "tool_execution_update" => self.on_tool_update(frame, &mut out),
+            "tool_execution_end" => self.on_tool_end(frame, &mut out),
+            "agent_settled" => self.on_settled(frame, &mut out),
+            "auto_retry_start" => self.on_retry(frame, &mut out),
+            "extension_error" => {
+                out.push_back(self.diagnostic("extension_error", "extension_error", false, frame))
+            }
+            "extension_ui_request" => self.on_ui_request(frame, &mut out),
+            other if KNOWN.contains(&other) => {}
+            other => {
+                if self.unknown.insert(other.to_owned()) {
+                    out.push_back(self.diagnostic("unknown_event", other, false, frame));
+                }
+            }
+        }
+        out.into()
+    }
+
+    fn diagnostic(
+        &self,
+        kind: &'static str,
+        event_type: &str,
+        required: bool,
+        frame: &Value,
+    ) -> AdapterEvent {
+        AdapterEvent::Diagnostic {
+            kind,
+            event_type: event_type.to_owned(),
+            required,
+            field_names: object_field_names(frame),
+        }
+    }
+
+    fn on_message_start(&mut self, frame: &Value) {
+        let role = frame
+            .pointer("/message/role")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if role == "assistant" {
+            self.current = Some(self.message_index);
+            self.message_index += 1;
+        }
+    }
+
+    fn block_id(&self, message: u64, kind: &str, index: u32) -> Uuid {
+        Uuid::new_v5(
+            &BLOCK_NAMESPACE,
+            format!("{}\0{}\0{}\0{}", self.session, message, kind, index).as_bytes(),
+        )
+    }
+
+    fn emit(&mut self, out: &mut VecDeque<AdapterEvent>, event: AdapterEvent) {
+        if let Some(event) = self.held.capture(event) {
+            out.push_back(event);
+        }
+    }
+
+    fn command(&self) -> Option<Uuid> {
+        self.command
+    }
+
+    fn started_event(
+        &self,
+        block_id: Uuid,
+        kind: BlockKind,
+        tool_name: Option<String>,
+        parent: Option<Uuid>,
+    ) -> AdapterEvent {
+        AdapterEvent::BlockStarted {
+            block_id,
+            kind,
+            input_command_id: self.command(),
+            parent,
+            agent: AGENT.into(),
+            model: self.model.clone(),
+            tool_name,
+            summary: None,
+            approved_by: None,
+        }
+    }
+
+    /// Начать блок, если его ещё нет. `None` — блок уже был.
+    #[allow(clippy::too_many_arguments)]
+    fn ensure_block(
+        &mut self,
+        message: u64,
+        index: u32,
+        kind_name: &str,
+        kind: BlockKind,
+        tool_name: Option<String>,
+        call_id: Option<&str>,
+        out: &mut VecDeque<AdapterEvent>,
+    ) -> Option<Uuid> {
+        let key = (message, index);
+        if self.blocks.contains_key(&key) {
+            return None;
+        }
+        let id = self.block_id(message, kind_name, index);
+        self.blocks.insert(
+            key,
+            BlockState {
+                id,
+                text: String::new(),
+                finished: false,
+            },
+        );
+        if kind == BlockKind::ToolCall
+            && let Some(call_id) = call_id
+        {
+            self.tools.insert(
+                call_id.to_owned(),
+                ToolState {
+                    call_block: id,
+                    name: tool_name.clone().unwrap_or_default(),
+                    args: Value::Null,
+                    result_block: None,
+                    result_text: String::new(),
+                    result_started: false,
+                },
+            );
+            self.held.hold(
+                call_id.to_owned(),
+                id,
+                self.started_event(id, kind, tool_name, None),
+            );
+            return Some(id);
+        }
+        out.push_back(self.started_event(id, kind, tool_name, None));
+        Some(id)
+    }
+
+    fn on_message_update(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
+        let Some(message) = self.current else {
+            return;
+        };
+        let Some(event) = frame.get("assistantMessageEvent") else {
+            return;
+        };
+        let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+        let index = event
+            .get("contentIndex")
+            .and_then(Value::as_u64)
+            .and_then(|index| u32::try_from(index).ok())
+            .unwrap_or(0);
+        let (kind_name, block_kind) = match kind {
+            "text_start" | "text_delta" | "text_end" => ("text", BlockKind::Text),
+            "thinking_start" | "thinking_delta" | "thinking_end" => {
+                ("reasoning", BlockKind::Reasoning)
+            }
+            "toolcall_start" | "toolcall_delta" | "toolcall_end" => {
+                ("toolcall", BlockKind::ToolCall)
+            }
+            _ => return,
+        };
+        if !kind.ends_with("_start") && !kind.ends_with("_delta") && !kind.ends_with("_end") {
+            return;
+        }
+        let tool_name = event
+            .get("toolName")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let call_id = event.get("id").and_then(Value::as_str).map(str::to_owned);
+        if kind.ends_with("_start") {
+            self.ensure_block(
+                message,
+                index,
+                kind_name,
+                block_kind,
+                tool_name,
+                call_id.as_deref(),
+                out,
+            );
+            return;
+        }
+        let id = self.block_id(message, kind_name, index);
+        if !self.blocks.contains_key(&(message, index)) {
+            self.ensure_block(
+                message,
+                index,
+                kind_name,
+                block_kind,
+                tool_name.clone(),
+                call_id.as_deref(),
+                out,
+            );
+        }
+        match kind {
+            "text_delta" | "thinking_delta" | "toolcall_delta" => {
+                let delta = event
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if let Some(block) = self.blocks.get_mut(&(message, index)) {
+                    block.text.push_str(&delta);
+                }
+                if !delta.is_empty() {
+                    self.emit(
+                        out,
+                        AdapterEvent::BlockDelta {
+                            block_id: id,
+                            append: delta,
+                        },
+                    );
+                }
+            }
+            "toolcall_end" => {
+                if let Some(call) = event.get("toolCall") {
+                    self.remember_tool_call(call);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remember_tool_call(&mut self, call: &Value) {
+        let Some(id) = call.get("id").and_then(Value::as_str) else {
+            return;
+        };
+        let args = call.get("arguments").cloned().unwrap_or(Value::Null);
+        if let Some(tool) = self.tools.get_mut(id) {
+            tool.args = args;
+            if let Some(name) = call.get("name").and_then(Value::as_str) {
+                tool.name = name.to_owned();
+            }
+        }
+    }
+
+    fn on_message_end(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
+        let Some(message) = frame.get("message") else {
+            return;
+        };
+        let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "assistant" {
+            return;
+        }
+        let index = self
+            .current
+            .take()
+            .unwrap_or_else(|| self.message_index.saturating_sub(1));
+        if let Some(usage) = message.get("usage") {
+            let model = format!(
+                "{}/{}",
+                message
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+                message
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"),
+            );
+            self.usage.entry(model).or_default().add_usage(usage);
+        }
+        let stop = message
+            .get("stopReason")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        self.last_stop = Some(stop.clone());
+        if stop == "error" {
+            self.last_error = Some(
+                message
+                    .get("errorMessage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown error")
+                    .to_owned(),
+            );
+        }
+        let content = message
+            .get("content")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut seen = HashSet::new();
+        for (position, part) in content.iter().enumerate() {
+            let position = u32::try_from(position).unwrap_or(u32::MAX);
+            let (kind_name, block_kind, final_text) =
+                match part.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "text" => (
+                        "text",
+                        BlockKind::Text,
+                        part.get("text").and_then(Value::as_str),
+                    ),
+                    "thinking" => (
+                        "reasoning",
+                        BlockKind::Reasoning,
+                        part.get("thinking").and_then(Value::as_str),
+                    ),
+                    "toolCall" => ("toolcall", BlockKind::ToolCall, None),
+                    _ => continue,
+                };
+            seen.insert((index, position));
+            let tool_name = if block_kind == BlockKind::ToolCall {
+                part.get("name").and_then(Value::as_str).map(str::to_owned)
+            } else {
+                None
+            };
+            self.ensure_block(
+                index,
+                position,
+                kind_name,
+                block_kind,
+                tool_name,
+                part.get("id").and_then(Value::as_str),
+                out,
+            );
+            if let Some(call) =
+                (part.get("type").and_then(Value::as_str) == Some("toolCall")).then_some(part)
+            {
+                self.remember_tool_call(call);
+            }
+            let Some(final_text) = final_text else {
+                continue;
+            };
+            self.finish_text_block(index, position, final_text, out);
+        }
+        // Части, которых не было в живых дельтах, закрываем накопленным текстом.
+        let leftovers: Vec<(u64, u32)> = self
+            .blocks
+            .keys()
+            .filter(|key| key.0 == index && !seen.contains(*key))
+            .copied()
+            .collect();
+        for key in leftovers {
+            if let Some(block) = self.blocks.get_mut(&key)
+                && !block.finished
+            {
+                finish_block(block.id, block.text.clone(), None, out);
+                block.finished = true;
+            }
+        }
+    }
+
+    fn finish_text_block(
+        &mut self,
+        message: u64,
+        index: u32,
+        final_text: &str,
+        out: &mut VecDeque<AdapterEvent>,
+    ) {
+        let Some(block) = self.blocks.get_mut(&(message, index)) else {
+            return;
+        };
+        if block.finished {
+            return;
+        }
+        let id = block.id;
+        let seen = block.text.clone();
+        block.finished = true;
+        if seen != final_text {
+            if let Some(rest) = final_text.strip_prefix(&seen)
+                && !rest.is_empty()
+            {
+                let append = rest.to_owned();
+                self.emit(
+                    out,
+                    AdapterEvent::BlockDelta {
+                        block_id: id,
+                        append,
+                    },
+                );
+            } else if !seen.is_empty() {
+                out.push_back(self.diagnostic(
+                    "final_mismatch",
+                    "message_end",
+                    false,
+                    &Value::Null,
+                ));
+            }
+        }
+        let text = final_text.to_owned();
+        self.emit(
+            out,
+            AdapterEvent::BlockFinal {
+                block_id: id,
+                text,
+                summary: None,
+            },
+        );
+    }
+
+    fn on_tool_start(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
+        let Some(id) = frame.get("toolCallId").and_then(Value::as_str) else {
+            return;
+        };
+        let name = frame
+            .get("toolName")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let args = frame.get("args").cloned().unwrap_or(Value::Null);
+        let call_block = match self.tools.get_mut(id) {
+            Some(tool) => {
+                tool.args = args;
+                if !name.is_empty() {
+                    tool.name = name;
+                }
+                tool.call_block
+            }
+            None => {
+                let block = Uuid::new_v5(
+                    &BLOCK_NAMESPACE,
+                    format!("{}\0tool\0{}", self.session, id).as_bytes(),
+                );
+                self.tools.insert(
+                    id.to_owned(),
+                    ToolState {
+                        call_block: block,
+                        name: name.clone(),
+                        args,
+                        result_block: None,
+                        result_text: String::new(),
+                        result_started: false,
+                    },
+                );
+                out.push_back(self.started_event(block, BlockKind::ToolCall, Some(name), None));
+                block
+            }
+        };
+        self.held.release(id, Some("cli_policy"), out);
+        out.push_back(AdapterEvent::Phase {
+            phase: Phase::RunningTool,
+            tool_name: Some(
+                self.tools
+                    .get(id)
+                    .map(|tool| tool.name.clone())
+                    .unwrap_or_default(),
+            ),
+            summary: None,
+        });
+        let _ = call_block;
+    }
+
+    fn content_text(content: &Value) -> String {
+        content
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn content_images(content: &Value) -> Vec<String> {
+        content
+            .get("content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("image"))
+            .filter_map(|part| part.get("data").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn result_block(
+        &mut self,
+        id: &str,
+        tool: &mut ToolState,
+        out: &mut VecDeque<AdapterEvent>,
+    ) -> Uuid {
+        if let Some(block) = tool.result_block {
+            return block;
+        }
+        let block = Uuid::new_v5(
+            &BLOCK_NAMESPACE,
+            format!("{}\0tool_result\0{}", self.session, id).as_bytes(),
+        );
+        tool.result_block = Some(block);
+        tool.result_started = true;
+        let parent = tool.call_block;
+        let command = self.command();
+        let model = self.model.clone();
+        out.push_back(AdapterEvent::BlockStarted {
+            block_id: block,
+            kind: BlockKind::ToolResult,
+            input_command_id: command,
+            parent: Some(parent),
+            agent: AGENT.into(),
+            model,
+            tool_name: None,
+            summary: None,
+            approved_by: None,
+        });
+        block
+    }
+
+    fn on_tool_update(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
+        let Some(id) = frame
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(partial) = frame.get("partialResult") else {
+            return;
+        };
+        let Some(mut tool) = self.tools.remove(&id) else {
+            return;
+        };
+        let block = self.result_block(&id, &mut tool, out);
+        let text = Self::content_text(partial);
+        if let Some(rest) = text.strip_prefix(&tool.result_text)
+            && !rest.is_empty()
+        {
+            out.push_back(AdapterEvent::BlockDelta {
+                block_id: block,
+                append: rest.to_owned(),
+            });
+            tool.result_text = text;
+        }
+        for encoded in Self::content_images(partial) {
+            out.push_back(AdapterEvent::Media {
+                block_id: block,
+                source: MediaSource::Base64(encoded),
+            });
+        }
+        self.tools.insert(id, tool);
+    }
+
+    fn on_tool_end(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
+        let Some(id) = frame
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let Some(mut tool) = self.tools.remove(&id) else {
+            return;
+        };
+        let result = frame.get("result").cloned().unwrap_or(Value::Null);
+        let text = Self::content_text(&result);
+        let block = self.result_block(&id, &mut tool, out);
+        if let Some(rest) = text.strip_prefix(&tool.result_text)
+            && !rest.is_empty()
+        {
+            out.push_back(AdapterEvent::BlockDelta {
+                block_id: block,
+                append: rest.to_owned(),
+            });
+        }
+        for encoded in Self::content_images(&result) {
+            out.push_back(AdapterEvent::Media {
+                block_id: block,
+                source: MediaSource::Base64(encoded),
+            });
+        }
+        let failed = frame.get("isError").and_then(Value::as_bool) == Some(true);
+        let status = if failed {
+            "failed".to_owned()
+        } else {
+            match result
+                .get("structuredContent")
+                .and_then(|value| value.get("exit_code").or_else(|| value.get("exitCode")))
+                .and_then(Value::as_i64)
+            {
+                Some(code) => format!("exit {code}"),
+                None => "completed".to_owned(),
+            }
+        };
+        finish_block(block, text, Some(status.clone()), out);
+        let call_text = if tool.args.is_null() {
+            String::new()
+        } else {
+            tool.args.to_string()
+        };
+        let summary = if tool.name.is_empty() {
+            status
+        } else {
+            format!("{}: {status}", tool.name)
+        };
+        let key = self
+            .blocks
+            .iter()
+            .find(|(_, block)| block.id == tool.call_block)
+            .map(|(key, _)| *key);
+        if let Some(key) = key
+            && let Some(block) = self.blocks.get_mut(&key)
+        {
+            block.finished = true;
+        }
+        finish_block(tool.call_block, call_text, Some(summary), out);
+        out.push_back(AdapterEvent::Phase {
+            phase: Phase::Generating,
+            tool_name: None,
+            summary: None,
+        });
+    }
+
+    fn on_retry(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
+        let count = |key: &str| {
+            frame
+                .get(key)
+                .and_then(Value::as_u64)
+                .map_or(0, |value| value.min(u64::from(u32::MAX)) as u32)
+        };
+        let info = RetryInfo {
+            attempt: count("attempt"),
+            max_retries: count("maxAttempts"),
+            delay_ms: frame.get("delayMs").and_then(Value::as_u64).unwrap_or(0),
+            http_status: 0,
+            category: retry::category(frame.get("errorMessage").and_then(Value::as_str)).into(),
+            no_response_waited_ms: 0,
+        };
+        out.push_back(AdapterEvent::Retry { info });
+    }
+
+    fn on_ui_request(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
+        let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
+        if method != "notify" {
+            return;
+        }
+        let level = frame
+            .get("notifyType")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !matches!(level, "warning" | "error") {
+            return;
+        }
+        let text = frame
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.warning(text, out);
+    }
+
+    fn warning(&mut self, text: String, out: &mut VecDeque<AdapterEvent>) {
+        let id = Uuid::now_v7();
+        out.push_back(self.started_event(id, BlockKind::Warning, None, None));
+        out.push_back(AdapterEvent::BlockFinal {
+            block_id: id,
+            text,
+            summary: None,
+        });
+    }
+
+    fn on_settled(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
+        let aborted = frame.get("aborted").and_then(Value::as_bool) == Some(true)
+            || self.last_stop.as_deref() == Some("aborted");
+        let end = if aborted {
+            RunEnd::Interrupted
+        } else if self.last_stop.as_deref() == Some("error") {
+            RunEnd::Failed
+        } else {
+            RunEnd::Completed
+        };
+        if end == RunEnd::Failed {
+            let message = self
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "unknown error".to_owned());
+            let mut text = format!("Ошибка Pi: {message}");
+            text.truncate(text.floor_char_boundary(ERROR_TEXT_BYTES));
+            self.warning(text, out);
+        }
+        self.finish_run(out, end);
+    }
+
+    fn finish_run(&mut self, out: &mut VecDeque<AdapterEvent>, end: RunEnd) {
+        self.held.release_all(out);
+        let tools: Vec<(String, ToolState)> = self.tools.drain().collect();
+        for (id, mut tool) in tools {
+            let block = if tool.result_started {
+                tool.result_block
+            } else {
+                Some(self.result_block(&id, &mut tool, out))
+            };
+            if let Some(block) = block {
+                finish_block(
+                    block,
+                    tool.result_text.clone(),
+                    Some("interrupted".into()),
+                    out,
+                );
+            }
+            let text = if tool.args.is_null() {
+                String::new()
+            } else {
+                tool.args.to_string()
+            };
+            let finished = self
+                .blocks
+                .values()
+                .any(|block| block.id == tool.call_block && block.finished);
+            if !finished {
+                finish_block(tool.call_block, text, Some("interrupted".into()), out);
+            }
+        }
+        let usage = self.take_usage();
+        let command = self.command.take().unwrap_or_else(Uuid::nil);
+        out.push_back(AdapterEvent::RunFinished {
+            input_command_id: command,
+            usage,
+            context_tokens: 0,
+            context_window_tokens: 0,
+            end,
+        });
+        self.current = None;
+        self.blocks.clear();
+        self.last_error = None;
+        self.last_stop = None;
+    }
+
+    fn take_usage(&mut self) -> Vec<ModelUsage> {
+        std::mem::take(&mut self.usage)
+            .into_iter()
+            .map(|(model, tally)| ModelUsage {
+                model,
+                agent: AGENT.into(),
+                input_tokens: tally.input,
+                output_tokens: tally.output,
+                cache_read_tokens: tally.cache_read,
+                cache_write_tokens: tally.cache_write,
+                cost_micro_usd: tally.cost_micro_usd,
+                cost_partial: tally.cost_micro_usd.is_some() && tally.unpriced_steps > 0,
+            })
+            .collect()
+    }
+}
+
+/// Финал крупнее порога хаб собирает только из дельт: без них блок останется пустым.
+fn finish_block(
+    block_id: Uuid,
+    text: String,
+    summary: Option<String>,
+    out: &mut VecDeque<AdapterEvent>,
+) {
+    if text.len() > BLOCK_FINAL_INLINE_MAX_BYTES {
+        out.push_back(AdapterEvent::BlockDelta {
+            block_id,
+            append: text.clone(),
+        });
+    }
+    out.push_back(AdapterEvent::BlockFinal {
+        block_id,
+        text,
+        summary,
+    });
+}
+
+/// Путь записи этапа 0: её проигрывают тесты и двойник `fake-pi`.
+pub fn evidence_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/stage0/evidence/pi")
+        .join(format!("{name}.jsonl"))
+}
+
+/// Кадры фикстуры без строк ввода (`> `): только то, что Pi писал в stdout.
+pub fn fixture_frames(name: &str) -> Vec<Value> {
+    let path = evidence_path(name);
+    let text = std::fs::read_to_string(path).expect("evidence file");
+    text.lines()
+        .filter(|line| !line.starts_with("> "))
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Заголовок сессии из фикстуры: нужен тестам продолжения.
+pub fn session_header(id: &str) -> Value {
+    json!({
+        "type": "session",
+        "version": 3,
+        "id": id,
+        "timestamp": "2026-12-02T05:47:05.674Z",
+        "cwd": "/srv/pi-test/project",
+    })
+}
