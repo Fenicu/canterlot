@@ -37,6 +37,8 @@ pub struct WorkerConfig {
     pub codex: Option<CodexConfig>,
     #[serde(default)]
     pub opencode: Option<OpenCodeConfig>,
+    #[serde(default)]
+    pub pi: Option<PiConfig>,
     /// Устаревший раздел: принимается и игнорируется для старых worker.toml.
     #[serde(rename = "antigravity", default)]
     pub legacy_ignored: Option<toml::Value>,
@@ -179,6 +181,7 @@ impl WorkerConfig {
             "claude" => self.claude_code.as_ref().map(|c| c.account.as_str()),
             "codex" => self.codex.as_ref().map(|c| c.account.as_str()),
             "opencode" => self.opencode.as_ref().map(|c| c.account.as_str()),
+            "pi" => self.pi.as_ref().map(|c| c.account.as_str()),
             _ => None,
         };
         account.unwrap_or(canterlot_proto::limits::OWNER_ACCOUNT)
@@ -566,6 +569,7 @@ pub fn load(path: &Path) -> Result<WorkerConfig, ConfigError> {
             "opencode",
             config.opencode.as_ref().map(|c| c.account.as_str()),
         ),
+        ("pi", config.pi.as_ref().map(|c| c.account.as_str())),
     ] {
         if account.is_some_and(|account| !canterlot_proto::limits::valid_account(account)) {
             return Err(ConfigError::new(
@@ -893,6 +897,41 @@ impl Default for OpenCodeConfig {
     }
 }
 
+/// Таблица `[pi]`: без неё харнесс не показывается и не запускается.
+#[derive(Clone, Debug, serde::Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PiConfig {
+    /// Бинарник `pi` на PATH или путь к нему; установку ищет `adapter::pi::resolve`.
+    pub executable: PathBuf,
+    /// Каталог агента владельца; по умолчанию `$PI_CODING_AGENT_DIR` или `~/.pi/agent`.
+    pub agent_dir: Option<PathBuf>,
+    /// Явный каталог пакета `@earendil-works/pi-coding-agent`; перекрывает поиск установки.
+    pub package_dir: Option<PathBuf>,
+    /// Явный Node; перекрывает `pi-node` и PATH.
+    pub node: Option<PathBuf>,
+    /// Фильтр моделей по `provider/id`; пустой список — все.
+    pub models: Vec<String>,
+    /// Модель, которая идёт первой в выборе; без неё порядок задаёт Pi.
+    pub default_model: Option<String>,
+    /// Учётная запись, которой принадлежат лимиты харнесса.
+    #[serde(skip_serializing_if = "is_owner_account")]
+    pub account: String,
+}
+
+impl Default for PiConfig {
+    fn default() -> Self {
+        Self {
+            executable: PathBuf::from("pi"),
+            agent_dir: None,
+            package_dir: None,
+            node: None,
+            models: Vec::new(),
+            default_model: None,
+            account: default_account(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerAttachmentsConfig {
@@ -1071,6 +1110,46 @@ data_dir = "/tmp/store"
         assert_eq!(wild.jobs.log_max_bytes(), 64 * 1024 * 1024);
         assert!(
             toml::from_str::<WorkerConfig>(&format!("{base}\n[jobs]\nlost_grace = 1\n")).is_err()
+        );
+    }
+
+    #[test]
+    fn pi_section_reads_keys_and_rejects_unknown() {
+        let base = r#"
+hub_url = "https://localhost:1"
+ca_cert = "/tmp/ca.pem"
+token_file = "/tmp/token"
+machine_id = "00000000-0000-0000-0000-000000000001"
+installation_id = "00000000-0000-0000-0000-000000000002"
+restore_generation = "00000000-0000-0000-0000-000000000003"
+data_dir = "/tmp/store"
+"#;
+        let config: WorkerConfig = toml::from_str(&format!(
+            r#"{base}
+[pi]
+executable = "/opt/pi"
+agent_dir = "/srv/pi-agent"
+package_dir = "/srv/pi-package"
+node = "/usr/bin/node"
+models = ["mock/*"]
+default_model = "mock/one"
+account = "work"
+"#
+        ))
+        .unwrap();
+        let pi = config.pi.as_ref().unwrap();
+        assert_eq!(pi.executable, PathBuf::from("/opt/pi"));
+        assert_eq!(pi.agent_dir.as_deref(), Some(Path::new("/srv/pi-agent")));
+        assert_eq!(
+            pi.package_dir.as_deref(),
+            Some(Path::new("/srv/pi-package"))
+        );
+        assert_eq!(pi.node.as_deref(), Some(Path::new("/usr/bin/node")));
+        assert_eq!(pi.models, ["mock/*"]);
+        assert_eq!(pi.default_model.as_deref(), Some("mock/one"));
+        assert_eq!(config.account_for_harness("pi"), "work");
+        assert!(
+            toml::from_str::<WorkerConfig>(&format!("{base}\n[pi]\npassword = \"x\"\n")).is_err()
         );
     }
 

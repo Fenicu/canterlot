@@ -415,6 +415,7 @@ impl Fixture {
                 delegate_mcp_servers: Vec::new(),
             },
             opencode,
+            pi: None,
             legacy_ignored: None,
             hub_dial: None,
             runners: Default::default(),

@@ -602,6 +602,7 @@ impl ProtocolHub {
             },
             execution: Default::default(),
             opencode: None,
+            pi: None,
             legacy_ignored: None,
         };
         let store = WorkerStore::open(&config.data_dir).unwrap();

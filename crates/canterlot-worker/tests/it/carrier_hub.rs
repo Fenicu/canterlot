@@ -116,6 +116,7 @@ async fn carrier_worker_brings_a_runner_online_through_the_real_hub() {
         },
         execution: Default::default(),
         opencode: None,
+        pi: None,
         legacy_ignored: None,
         runners: RunnersConfig {
             ssh_key: None,
@@ -294,6 +295,7 @@ async fn an_owner_job_with_source_and_outputs_runs_on_the_runner_end_to_end() {
             ..Default::default()
         },
         opencode: None,
+        pi: None,
         legacy_ignored: None,
         runners: RunnersConfig {
             ssh_key: None,

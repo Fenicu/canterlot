@@ -41,7 +41,7 @@ mod frozen_clock;
 #[cfg(feature = "synthetic-adapter")]
 #[path = "support/opencode.rs"]
 mod opencode;
-#[cfg(feature = "opencode-live")]
+#[cfg(any(feature = "opencode-live", feature = "pi-live"))]
 #[path = "support/opencode_stub.rs"]
 mod opencode_stub;
 #[path = "support/sshd.rs"]
@@ -126,6 +126,8 @@ mod opencode_review_findings;
 #[cfg(all(feature = "fault-injection", feature = "synthetic-adapter"))]
 mod opencode_worker;
 mod owner_jobs;
+#[cfg(feature = "pi-live")]
+mod pi_launcher;
 #[cfg(all(feature = "fault-injection", feature = "synthetic-adapter"))]
 mod pilot_e2e;
 mod precheck;

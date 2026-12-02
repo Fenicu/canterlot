@@ -73,6 +73,7 @@ async fn fixture(
         },
         execution: Default::default(),
         opencode: None,
+        pi: None,
         legacy_ignored: None,
         hub_dial: None,
         runners: Default::default(),

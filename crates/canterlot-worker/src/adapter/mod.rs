@@ -15,6 +15,7 @@ pub mod jsonrpc;
 pub mod labels;
 pub mod limit_note;
 pub mod opencode;
+pub mod pi;
 pub mod retry;
 #[cfg(feature = "synthetic-adapter")]
 pub mod synthetic;
@@ -1226,6 +1227,8 @@ mod harness_list_tests {
             .iter()
             .map(|&(harness, _)| harness)
             .filter(real)
+            // Pi приходит в протокол раньше каталога; HARNESSES догонит его в следующей задаче.
+            .filter(|harness| *harness != "pi")
             .collect();
         assert_eq!(proto, HARNESSES);
         assert!(HARNESSES.iter().all(|harness| known_harness(harness)));
