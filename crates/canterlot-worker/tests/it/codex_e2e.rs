@@ -436,12 +436,12 @@ fn model_list_catalog() -> CodexCatalog {
 #[test]
 fn catalog_lists_codex_models_from_model_list_when_configured() {
     assert!(
-        adapter::catalog_with(None, None, None, None)
+        adapter::catalog_with(None, None, None, None, None)
             .iter()
             .all(|entry| entry.harness != "codex")
     );
     let catalog = model_list_catalog();
-    let entries = adapter::catalog_with(None, None, Some(&catalog), None);
+    let entries = adapter::catalog_with(None, None, Some(&catalog), None, None);
     let entry = entries
         .iter()
         .find(|entry| entry.harness == "codex")
@@ -2062,7 +2062,7 @@ async fn restart_resumes_thread_by_id() {
 #[test]
 fn catalog_strings_are_owned_and_synthetic_catalog_unchanged() {
     let catalog = model_list_catalog();
-    let entries = adapter::catalog_with(None, None, Some(&catalog), None);
+    let entries = adapter::catalog_with(None, None, Some(&catalog), None, None);
     let codex = entries
         .iter()
         .find(|entry| entry.harness == "codex")

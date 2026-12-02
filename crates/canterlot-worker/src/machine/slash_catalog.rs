@@ -143,6 +143,19 @@ pub fn parse_opencode_skills(reply: &Value) -> Vec<CatalogEntry> {
     parse_opencode(reply, EntryKind::Skill)
 }
 
+/// Pi `get_commands`: шаблоны и команды расширений, навыки уже с префиксом `skill:`.
+pub fn parse_pi_commands(reply: &Value) -> Vec<CatalogEntry> {
+    crate::adapter::pi::catalog::parse_commands(reply)
+        .into_iter()
+        .map(|command| CatalogEntry {
+            name: command.name,
+            description: command.description,
+            kind: command.kind,
+            argument_hint: command.argument_hint,
+        })
+        .collect()
+}
+
 /// Ключ кэша: канонический путь бинарника и его версия.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CacheKey {
@@ -262,6 +275,10 @@ pub enum Source {
         cfg: crate::config::OpenCodeConfig,
         data_dir: PathBuf,
     },
+    Pi {
+        cfg: crate::config::PiConfig,
+        data_dir: PathBuf,
+    },
 }
 
 impl Source {
@@ -270,6 +287,7 @@ impl Source {
             Self::Claude { .. } => "claude_code",
             Self::Codex { .. } => "codex",
             Self::OpenCode { .. } => "opencode",
+            Self::Pi { .. } => "pi",
         }
     }
 
@@ -277,6 +295,7 @@ impl Source {
         match self {
             Self::Claude { executable } | Self::Codex { executable } => executable,
             Self::OpenCode { cfg, .. } => &cfg.executable,
+            Self::Pi { cfg, .. } => &cfg.executable,
         }
     }
 
@@ -301,6 +320,9 @@ impl Source {
                     .await
                     .ok_or_else(|| "opencode_catalog".to_owned())
             }
+            Self::Pi { cfg, data_dir } => crate::adapter::pi::catalog::catalog_probe(cfg, data_dir)
+                .await
+                .ok_or_else(|| "pi_catalog".to_owned()),
         }
     }
 }
@@ -388,6 +410,26 @@ mod tests {
         ]}]});
         let names: Vec<_> = parse_codex(&disabled).into_iter().map(|e| e.name).collect();
         assert_eq!(names, ["on", "default"]);
+    }
+
+    #[test]
+    fn pi_parses_recorded_commands_and_skips_the_gate() {
+        let frames = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/stage0/evidence/pi/probe.jsonl"
+        ));
+        let command = frames
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|frame| frame["type"] == "response" && frame["command"] == "get_commands")
+            .expect("get_commands response");
+        let entries = parse_pi_commands(&command);
+        assert!(entries.iter().any(|entry| entry.name == "labping"));
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.name == "skill:labskill" && entry.kind == EntryKind::Skill)
+        );
     }
 
     #[test]
