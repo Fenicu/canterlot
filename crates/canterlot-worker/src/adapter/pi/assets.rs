@@ -11,11 +11,13 @@ use tokio::process::Command;
 use crate::adapter::pi::install::PiInstall;
 
 const LAUNCHER: &str = include_str!("assets/launcher.mjs");
+const GATE_FIRST: &str = include_str!("assets/gate-first.mjs");
 const GATE: &str = include_str!("assets/gate.mjs");
 
 #[derive(Clone)]
 pub struct PiAssets {
     pub launcher: PathBuf,
+    pub first_gate: PathBuf,
     pub gate: PathBuf,
     pub control: PathBuf,
 }
@@ -23,19 +25,25 @@ pub struct PiAssets {
 pub fn write_assets(exec_dir: &Path) -> io::Result<PiAssets> {
     fs::create_dir_all(exec_dir)?;
     let launcher = exec_dir.join("canterlot-pi-launcher.mjs");
+    let first_gate = exec_dir.join("canterlot-pi-gate-first.mjs");
     let gate = exec_dir.join("canterlot-pi-gate.mjs");
     let control = exec_dir.join("pi-control.json");
     write_private(&launcher, LAUNCHER.as_bytes())?;
+    write_private(&first_gate, GATE_FIRST.as_bytes())?;
     write_private(&gate, GATE.as_bytes())?;
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let control_json = serde_json::json!({
         "version": 1,
+        "generation": 0,
         "nonce": nonce,
         "mode": "owner",
+        "free_tools": [],
+        "protected_paths": [],
     });
     write_private(&control, control_json.to_string().as_bytes())?;
     Ok(PiAssets {
         launcher,
+        first_gate,
         gate,
         control,
     })
@@ -65,6 +73,7 @@ mod tests {
     use std::collections::HashMap;
     use std::ffi::OsStr;
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
     use tempfile::TempDir;
 
     fn install() -> PiInstall {
@@ -82,12 +91,18 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let assets = write_assets(dir.path()).unwrap();
 
-        for path in [&assets.launcher, &assets.gate, &assets.control] {
+        for path in [
+            &assets.launcher,
+            &assets.first_gate,
+            &assets.gate,
+            &assets.control,
+        ] {
             let mode = fs::metadata(path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "{}", path.display());
         }
         let control: Value = serde_json::from_slice(&fs::read(&assets.control).unwrap()).unwrap();
         assert_eq!(control["version"], 1);
+        assert_eq!(control["generation"], 0);
         assert_eq!(control["mode"], "owner");
         let nonce = control["nonce"].as_str().unwrap();
         assert_eq!(nonce.len(), 32);
@@ -95,10 +110,22 @@ mod tests {
     }
 
     #[test]
+    fn gate_javascript_policy_tests_pass() {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/adapter/pi/assets/gate.test.mjs");
+        let status = Command::new("node")
+            .arg(script)
+            .status()
+            .expect("node must be installed for the Pi gate tests");
+        assert!(status.success());
+    }
+
+    #[test]
     fn launch_command_runs_node_with_launcher_and_env() {
         let dir = TempDir::new().unwrap();
         let assets = PiAssets {
             launcher: dir.path().join("launcher.mjs"),
+            first_gate: dir.path().join("gate-first.mjs"),
             gate: dir.path().join("gate.mjs"),
             control: dir.path().join("pi-control.json"),
         };

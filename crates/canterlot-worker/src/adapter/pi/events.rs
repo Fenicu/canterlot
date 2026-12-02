@@ -154,6 +154,9 @@ pub struct Translator {
     held: HeldTools,
     /// Уведомления гейта, пришедшие по вызовам текущего хода.
     noticed: HashSet<String>,
+    /// Вызовы, которые уже начали исполняться: повторный `tool_execution_start`
+    /// с тем же id — нарушение протокола.
+    started_calls: HashSet<String>,
     violation: Option<&'static str>,
     usage: BTreeMap<String, Tally>,
     last_error: Option<String>,
@@ -174,6 +177,7 @@ impl Translator {
             tools: HashMap::new(),
             held: HeldTools::default(),
             noticed: HashSet::new(),
+            started_calls: HashSet::new(),
             violation: None,
             usage: BTreeMap::new(),
             last_error: None,
@@ -227,6 +231,7 @@ impl Translator {
         self.blocks.clear();
         self.tools.clear();
         self.noticed.clear();
+        self.started_calls.clear();
         self.violation = None;
         self.current = None;
     }
@@ -238,6 +243,7 @@ impl Translator {
         self.blocks.clear();
         self.tools.clear();
         self.noticed.clear();
+        self.started_calls.clear();
         self.violation = None;
         self.current = None;
     }
@@ -658,6 +664,18 @@ impl Translator {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
+        if !self.started_calls.insert(id.to_owned()) {
+            if self.violation.is_none() {
+                self.violation = Some("tool_call_id_reused");
+            }
+            out.push_back(self.diagnostic(
+                "tool_call_id_reused",
+                "tool_execution_start",
+                false,
+                frame,
+            ));
+            return;
+        }
         let args = frame.get("args").cloned().unwrap_or(Value::Null);
         match self.tools.get_mut(id) {
             Some(tool) => {
@@ -817,8 +835,10 @@ impl Translator {
         // Карточка, которую гейт не снял (вызов закрыт раньше или уведомления не
         // было), выходит без пометки разрешения.
         self.held.release(&id, None, out);
+        self.started_calls.remove(&id);
+        let noticed = self.noticed.remove(&id);
         let executed = frame.get("durationMs").is_some();
-        if tool.gated && executed && !self.noticed.remove(&id) {
+        if tool.gated && executed && !noticed {
             if self.violation.is_none() {
                 self.violation = Some("gate_notice_missing");
             }
@@ -1003,6 +1023,7 @@ impl Translator {
         self.current = None;
         self.blocks.clear();
         self.noticed.clear();
+        self.started_calls.clear();
         self.last_error = None;
         self.last_stop = None;
     }

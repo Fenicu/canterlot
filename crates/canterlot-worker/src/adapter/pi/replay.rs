@@ -440,6 +440,14 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         "type": "extension_ui_request",
         "id": Uuid::now_v7().to_string(),
         "method": "setStatus",
+        "statusKey": "canterlot-first",
+        "statusText": format!("ready:{nonce}"),
+    }))
+    .await;
+    fake.send(json!({
+        "type": "extension_ui_request",
+        "id": Uuid::now_v7().to_string(),
+        "method": "setStatus",
         "statusKey": "canterlot",
         "statusText": format!("gate-ready:{nonce}"),
     }))

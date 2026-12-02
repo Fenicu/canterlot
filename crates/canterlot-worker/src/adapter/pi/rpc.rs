@@ -10,6 +10,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+/// Обработчик кадров во время ожидания ответа: чужой диалог надо погасить сразу,
+/// иначе Pi не ответит на команду. `Some` — кадр ответа, который нужно записать.
+pub type FrameService = Box<dyn FnMut(&Value) -> Option<Value> + Send>;
+
 /// Предел одной строки stdout. Много мегабайт даёт большой результат инструмента
 /// или картинка в base64; всё, что длиннее, — уже не кадр протокола.
 pub const MAX_LINE: usize = 64 * 1024 * 1024;
@@ -149,6 +153,7 @@ pub struct RpcChannel {
     pending: VecDeque<Value>,
     prefix: String,
     counter: u64,
+    service: Option<FrameService>,
 }
 
 impl RpcChannel {
@@ -168,7 +173,14 @@ impl RpcChannel {
             pending: VecDeque::new(),
             prefix: prefix.into(),
             counter: 0,
+            service: None,
         }
+    }
+
+    /// Обработчик кадров, приходящих во время запроса. Ошибка записи ответа
+    /// возвращается из запроса: процесс, которому не удалось ответить, сломан.
+    pub fn set_frame_service(&mut self, service: Option<FrameService>) {
+        self.service = service;
     }
 
     /// Поставить кадр в буфер. Ошибку ввода-вывода видит ближайший `flush`.
@@ -249,7 +261,13 @@ impl RpcChannel {
                     return Err(RpcError::Closed);
                 };
                 if frame.get("type").and_then(Value::as_str) != Some("response") {
-                    self.pending.push_back(frame);
+                    let response = self.service.as_mut().and_then(|service| service(&frame));
+                    if let Some(response) = response {
+                        self.write_raw(&response)?;
+                        self.flush().await?;
+                    } else {
+                        self.pending.push_back(frame);
+                    }
                     continue;
                 }
                 if frame.get("id").and_then(Value::as_str) != Some(id.as_str()) {
