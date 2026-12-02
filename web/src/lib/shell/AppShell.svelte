@@ -400,7 +400,7 @@
     </div>
     {/if}
     {#if phone && !onChat && !standalonePage}
-      <Nav current={nav} create={onSessions || onNew} {createHref} />
+      <Nav current={nav} create={(onSessions || onNew) && (runtime?.machines.items.size ?? 0) > 0} {createHref} />
     {/if}
     {#if overlay}{@render overlay()}{/if}
   {:else}
