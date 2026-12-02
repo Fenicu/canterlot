@@ -140,7 +140,7 @@ async function cloudMachines(page: Page, state: 'live' | 'empty' | 'off'): Promi
   });
   await expect(page.locator('[data-cloud-section]')).toBeVisible({ timeout: 15_000 });
   if (state === 'live') await expect(page.locator('[data-cloud-window-card]')).toBeVisible();
-  if (state === 'empty') await expect(page.locator('[data-cloud-empty]')).toBeVisible();
+  if (state === 'empty') await expect(page.locator('[data-cloud-launch] summary')).toBeVisible();
   if (state === 'off') await expect(page.locator('[data-cloud-off]')).toBeVisible();
 }
 
