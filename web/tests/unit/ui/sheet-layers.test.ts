@@ -79,6 +79,21 @@ describe('ui/sheet layers', () => {
     expect(shell.inert).toBe(false);
   });
 
+  it('lets a focused control consume Escape before the dialog handles a cancel request', async () => {
+    await openDetails();
+    const dialog = openDialogs()[0]!;
+    const control = button('Закрыть');
+    control.addEventListener('keydown', (event) => event.preventDefault(), { once: true });
+    control.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    expect(dialog.open).toBe(true);
+
+    const cancel = new Event('cancel', { cancelable: true });
+    dialog.dispatchEvent(cancel);
+    expect(cancel.defaultPrevented).toBe(true);
+    expect(dialog.open).toBe(false);
+    await vi.waitFor(() => expect(page.state.sheet).toBeUndefined());
+  });
+
   it('unlocks the shell when both layers go at once', async () => {
     await openDetails();
     await openConfirm();

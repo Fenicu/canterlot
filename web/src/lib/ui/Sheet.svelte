@@ -63,7 +63,6 @@
     onclose(release());
   }
   function keydown(event: KeyboardEvent) {
-    if (event.key === 'Escape') { event.preventDefault(); close(); }
     if (event.key !== 'Tab') return;
 
     const items = [
@@ -128,7 +127,7 @@
   // но это шаг вперёд: накрытый лист остаётся под ним, как лист без своего ключа.
   $effect(() => { if (mounted && entry && routeKey && page.state.sheet !== routeKey && untrack(() => isTopLayer(layer))) close(); });
 </script>
-<dialog bind:this={dialog} class:feed-sheet={feed} aria-labelledby={id} aria-modal="true" out:leave|global={{ before: leaving, revive }} onkeydown={keydown} onpointerdown={(event) => { pressedBackdrop = overBackdrop(event); }} onclick={backdropClick} oncancel={(event) => { event.preventDefault(); close(); }}>
+<dialog bind:this={dialog} class:feed-sheet={feed} aria-labelledby={id} out:leave|global={{ before: leaving, revive }} onkeydown={keydown} onpointerdown={(event) => { pressedBackdrop = overBackdrop(event); }} onclick={backdropClick} oncancel={(event) => { event.preventDefault(); close(); }}>
   <div class="handle" aria-hidden="true"></div>
   <header><div class="titles"><h2 id={id} bind:this={heading} tabindex="-1" class:line={marker}>{#if marker}<span class="name">{title}</span> <span class="marker">· {marker}</span>{:else}{title}{/if}</h2>{#if subtitle}<p>{subtitle}</p>{/if}</div><div class="sheet-actions">{#if actions}{@render actions()}{/if}<IconButton icon="close" label="Закрыть" onclick={close} /></div></header>
   <div class="body">{@render children()}</div>
@@ -138,12 +137,15 @@
   /* Раскладка столбцом не привязана к `[open]`: уходящий лист уже закрыт, но ещё виден и стоит так же. */
   dialog { flex-direction: column; }
   dialog[open] { display: flex; }
+  dialog:modal { overscroll-behavior: contain; }
+  dialog:modal::backdrop { overflow: hidden; overscroll-behavior: contain; }
   dialog::backdrop { background: var(--scrim-soft); }
   dialog[open] { animation: sheet-enter var(--duration-expand) var(--ease-sheet); }
   .handle { width: var(--handle-width); height: var(--handle-height); border-radius: var(--radius-pill); background: var(--control-line); margin: var(--s4) auto; }
   header { flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--s4); }
   .sheet-actions { flex: none; display: flex; align-items: center; gap: var(--s4); }
   .titles { min-width: 0; }
+  h2:not(.line) { text-wrap: balance; }
   h2:focus { outline: none; }
   p { margin: var(--s1) var(--s0) var(--s0); color: var(--muted); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   /* Запас по бокам вмещает кольцо фокуса полей во всю ширину: прокрутка обрезала бы его. */

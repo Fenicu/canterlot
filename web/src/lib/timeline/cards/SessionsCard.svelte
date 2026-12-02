@@ -9,7 +9,7 @@
   const SHOWN = 4;
   // Сначала занятые и требующие внимания: ждущие сообщения сессии в конце.
   const order = ['waiting_for_user', 'stalled', 'failed', 'quota_paused', 'working', 'idle', 'stopped'];
-  const rows = $derived([...data.sessions].sort((a, b) => order.indexOf(a.state) - order.indexOf(b.state)));
+  const rows = $derived(data.sessions.toSorted((a, b) => order.indexOf(a.state) - order.indexOf(b.state)));
   const shown = $derived(rows.slice(0, SHOWN));
 </script>
 

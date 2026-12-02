@@ -34,7 +34,7 @@ export function codeHint(
 
 /** Хаб отдаёт ожидающие машины старыми первыми; владельцу удобнее видеть свежие сверху. */
 export function sortPending(items: readonly PendingMachine[]): PendingMachine[] {
-  return [...items].sort((left, right) => {
+  return items.toSorted((left, right) => {
     return Date.parse(right.created_at) - Date.parse(left.created_at);
   });
 }

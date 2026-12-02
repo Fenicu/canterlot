@@ -63,9 +63,9 @@
 
 	function confirm(message: string): Promise<boolean> {
 		ask = message;
-		return new Promise((resolve) => {
-			decided = resolve;
-		});
+		const { promise, resolve } = Promise.withResolvers<boolean>();
+		decided = resolve;
+		return promise;
 	}
 
 	function answer(ok: boolean) {

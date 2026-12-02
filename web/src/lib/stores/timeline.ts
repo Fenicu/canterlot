@@ -124,7 +124,7 @@ export class TimelineModel {
 
 	#applyPage(items: TimelineEntry[], dir: 'older' | 'newer' | 'tail'): void {
 		this.#entries.set(this.entries.filter((entry) => !isLocalEntry(entry)));
-		const incoming = [...items].sort((a, b) => cmpSeq(a.seq, b.seq));
+		const incoming = items.toSorted((a, b) => cmpSeq(a.seq, b.seq));
 		if (dir === 'tail') {
 			const oldest = incoming[0]?.seq;
 			const kept = oldest ? this.entries.filter((entry) => cmpSeq(entry.seq, oldest) < 0) : [];
@@ -168,7 +168,7 @@ export class TimelineModel {
 		this.#window += 1;
 		const locals = this.entries.filter(isLocalEntry);
 		const secrets = this.entries.filter((entry) => entry.kind === 'secret_request');
-		const incoming = dedupe([...items].sort((a, b) => cmpSeq(a.seq, b.seq)));
+		const incoming = dedupe(items.toSorted((a, b) => cmpSeq(a.seq, b.seq)));
 		const present = new Set(incoming.map((entry) => entry.key));
 		const keptSecrets = secrets.filter((entry) => !present.has(entry.key));
 		const keptLocals = locals.filter((entry) => !present.has(entry.key));

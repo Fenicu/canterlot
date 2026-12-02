@@ -34,8 +34,9 @@ use self::{
 use crate::adapter::canterlot_mcp::{Broker, BrokerEvent, ToolSet};
 use crate::adapter::{
     Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, Capabilities, CloseMode,
-    CompactOutcome, DecisionOutcome, DecisionProof, InterruptOutcome, Phase, Proof, SettingsChange,
-    StartSpec, Started, SteerOutcome, Support, Transmission, TransmitOutcome,
+    CompactOutcome, DecisionOutcome, DecisionProof, InterruptOutcome, ModelUsage, Phase, Proof,
+    RunEnd, SettingsChange, StartSpec, Started, SteerOutcome, Support, Transmission,
+    TransmitOutcome,
 };
 use crate::config::PiConfig;
 use crate::containment::Containment;
@@ -66,6 +67,17 @@ const CONTROL_FILE: &str = "pi-control.json";
 const DECISION_WAIT: Duration = Duration::from_secs(10);
 /// Сколько ждать, пока Pi пришлёт кадр подтверждения для уже открытой карточки.
 const CONFIRM_WAIT: Duration = Duration::from_secs(5);
+
+/// Переведённый конец хода, ждущий ответа `get_session_stats`. Живёт в адаптере,
+/// а не в будущем `next_event`: отмена будущего не должна терять конец хода.
+struct Finishing {
+    input_command_id: Uuid,
+    usage: Vec<ModelUsage>,
+    end: RunEnd,
+    /// id запроса статистики: ответ приходит обычным кадром и сверяется с ним.
+    stats_id: String,
+    deadline: Instant,
+}
 
 pub struct PiAdapter {
     cfg: PiConfig,
@@ -125,6 +137,12 @@ pub struct PiAdapter {
     mcp_namespaces: Option<Vec<String>>,
     /// Вызовы `canterlot_limits`, чей ответ ждёт замена местным снимком.
     limits_calls: HashMap<Uuid, String>,
+    /// Конец хода ждёт статистику контекста; переживает отмену `next_event`.
+    finishing: Option<Finishing>,
+    /// Номер запроса статистики: ответ сверяется по id, как и через `request`.
+    stats_seq: u64,
+    /// Статус вышедшего процесса: ждём один раз и не теряем при отмене ожидания.
+    exit_status: Option<Option<std::process::ExitStatus>>,
 }
 
 impl PiAdapter {
@@ -167,6 +185,9 @@ impl PiAdapter {
             mcp_allowed: Vec::new(),
             mcp_namespaces: None,
             limits_calls: HashMap::new(),
+            finishing: None,
+            stats_seq: 0,
+            exit_status: None,
         }
     }
 
@@ -952,8 +973,16 @@ impl PiAdapter {
                     }
                     "handled" => {
                         self.running = false;
-                        if let Some(translator) = self.translator.as_mut() {
-                            self.events.extend(translator.handled(input.command_id));
+                        let events = match self.translator.as_mut() {
+                            Some(translator) => translator.handled(input.command_id),
+                            None => Vec::new(),
+                        };
+                        for event in events {
+                            if matches!(event, AdapterEvent::RunFinished { .. }) {
+                                self.push_run_finished(event, true);
+                            } else {
+                                self.events.push_back(event);
+                            }
                         }
                         TransmitOutcome::Accepted(Proof {
                             command_id: input.command_id,
@@ -996,10 +1025,9 @@ impl PiAdapter {
         }
     }
 
-    async fn session_stats(&mut self) -> (u64, u64) {
-        let Ok(data) = self.request("get_session_stats", json!({})).await else {
-            return (0, 0);
-        };
+    /// Числа контекста из ответа `get_session_stats`; нет полей — нули, как и
+    /// при отказе или сроке.
+    fn stats_of(data: &Value) -> (u64, u64) {
         let tokens = data
             .pointer("/contextUsage/tokens")
             .and_then(Value::as_u64)
@@ -1011,8 +1039,90 @@ impl PiAdapter {
         (tokens, window)
     }
 
-    async fn handle_frame(&mut self, frame: Value) {
-        if frame.get("type").and_then(Value::as_str) == Some("extension_ui_request") {
+    /// Запрос без ожидания ответа: кадр ложится в буфер канала, ответ придёт
+    /// обычным кадром. Нужен там, где ждать нельзя — отмена будущего не должна
+    /// уносить отправленный запрос вместе с его смыслом.
+    fn write_request(&mut self, id: &str, kind: &str, body: Value) -> io::Result<()> {
+        let Value::Object(mut fields) = body else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        fields.insert("id".into(), Value::String(id.to_owned()));
+        fields.insert("type".into(), Value::String(kind.to_owned()));
+        let Some(proc) = self.proc.as_mut() else {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        };
+        proc.channel().write_raw(&Value::Object(fields))
+    }
+
+    /// Начать конец хода: запросить статистику и запомнить, что `RunFinished`
+    /// ещё не отдан. Ответ придёт кадром в `next_event`; срок обрывает ожидание.
+    fn begin_finishing(&mut self, input_command_id: Uuid, usage: Vec<ModelUsage>, end: RunEnd) {
+        // Незакрытый прошлый конец не должен зависнуть: отдаём его без чисел.
+        if self.finishing.is_some() {
+            self.finish_run(0, 0, true);
+        }
+        let stats_id = format!("canterlot_stats_{}", self.stats_seq);
+        self.stats_seq += 1;
+        self.finishing = Some(Finishing {
+            input_command_id,
+            usage,
+            end,
+            stats_id: stats_id.clone(),
+            deadline: Instant::now() + self.deadline,
+        });
+        if self
+            .write_request(&stats_id, "get_session_stats", json!({}))
+            .is_err()
+        {
+            // Канал в Pi закрыт: следом придёт выход процесса, готовности нет.
+            self.finish_run(0, 0, false);
+        }
+    }
+
+    /// Отдать ждущий `RunFinished` ровно один раз; `tokens`/`window` — числа
+    /// контекста из ответа или нули, если ответа нет. `ready` ложно, когда
+    /// процесс уходит: готовность к вводу тогда не наступает.
+    fn finish_run(&mut self, context_tokens: u64, context_window_tokens: u64, ready: bool) {
+        let Some(finishing) = self.finishing.take() else {
+            return;
+        };
+        self.push_run_finished(
+            AdapterEvent::RunFinished {
+                input_command_id: finishing.input_command_id,
+                usage: finishing.usage,
+                context_tokens,
+                context_window_tokens,
+                end: finishing.end,
+            },
+            ready,
+        );
+    }
+
+    /// Конец хода и готовность к вводу кладутся в очередь вместе и без ожиданий:
+    /// супервизор передаёт следующий ввод только после `AwaitingInput`, и без
+    /// неё второй ввод навсегда остаётся на машине.
+    fn push_run_finished(&mut self, finished: AdapterEvent, ready: bool) {
+        self.events.push_back(finished);
+        if ready {
+            self.events.push_back(AdapterEvent::Phase {
+                phase: Phase::AwaitingInput,
+                tool_name: None,
+                summary: None,
+            });
+        }
+    }
+
+    /// Разобрать кадр целиком синхронно: всё, что нужно пережить отмену
+    /// `next_event`, лежит в `self` или в буфере канала, а не в локальных
+    /// переменных будущего. Ответы на диалоги только буферизуются: ближайший
+    /// `flush`/`next_event` отправит их, и отмена ничего не потеряет.
+    fn handle_frame(&mut self, frame: Value) {
+        let kind = frame.get("type").and_then(Value::as_str);
+        if kind == Some("response") {
+            self.on_response(frame);
+            return;
+        }
+        if kind == Some("extension_ui_request") {
             let nonce = self.gate.nonce().to_owned();
             match gate::classify(&frame, &nonce) {
                 UiFrame::Notice(notice) => {
@@ -1021,7 +1131,7 @@ impl PiAdapter {
                         None => Vec::new(),
                     };
                     let action = self.gate.on_notice(&notice);
-                    self.absorb(events).await;
+                    self.absorb(events);
                     if let NoticeAction::Open(request_id) = action {
                         let payload = gate::permission_payload(&notice);
                         self.events.push_back(AdapterEvent::RequestOpened {
@@ -1045,12 +1155,12 @@ impl PiAdapter {
                     match self.gate.on_confirm(&notice.tool_call_id, &ui_id, &notice) {
                         ConfirmAction::Attach(_) => {}
                         ConfirmAction::RefuseCancelled => {
-                            if !self.cancel_dialog(&ui_id).await {
+                            if !self.queue_dialog_answer(&ui_id, None) {
                                 return;
                             }
                         }
                         ConfirmAction::RefuseStale => {
-                            if !self.answer_dialog(&ui_id, Some(false)).await {
+                            if !self.queue_dialog_answer(&ui_id, Some(false)) {
                                 return;
                             }
                             if let Some(request_id) =
@@ -1064,7 +1174,7 @@ impl PiAdapter {
                             }
                         }
                         ConfirmAction::Unmatched => {
-                            if !self.answer_dialog(&ui_id, Some(false)).await {
+                            if !self.queue_dialog_answer(&ui_id, Some(false)) {
                                 return;
                             }
                             self.diagnostic("gate_confirm_unmatched", false);
@@ -1074,7 +1184,7 @@ impl PiAdapter {
                 }
                 UiFrame::ForeignDialog { ui_id, .. } => {
                     // Диалог чужого расширения в фазах A–B: отменяем, чтобы не завис.
-                    if !self.cancel_dialog(&ui_id).await {
+                    if !self.queue_dialog_answer(&ui_id, None) {
                         return;
                     }
                     self.diagnostic("foreign_dialog", false);
@@ -1087,11 +1197,28 @@ impl PiAdapter {
             Some(translator) => translator.on_frame(&frame),
             None => Vec::new(),
         };
-        self.absorb(events).await;
+        self.absorb(events);
+    }
+
+    /// Ответ на запрос, пришедший без ожидающего `request`: так приходит
+    /// статистика конца хода. Остальные ответы (просроченные) отбрасываются.
+    fn on_response(&mut self, frame: Value) {
+        let Some(finishing) = self.finishing.as_ref() else {
+            return;
+        };
+        if frame.get("id").and_then(Value::as_str) != Some(finishing.stats_id.as_str()) {
+            return;
+        }
+        let (tokens, window) = if frame.get("success").and_then(Value::as_bool) == Some(true) {
+            Self::stats_of(frame.get("data").unwrap_or(&Value::Null))
+        } else {
+            (0, 0)
+        };
+        self.finish_run(tokens, window, true);
     }
 
     /// Разложить события перевода по очереди и закрыть ход, если он кончился.
-    async fn absorb(&mut self, events: Vec<AdapterEvent>) {
+    fn absorb(&mut self, events: Vec<AdapterEvent>) {
         for event in events {
             match event {
                 AdapterEvent::RunFinished {
@@ -1100,18 +1227,13 @@ impl PiAdapter {
                     end,
                     ..
                 } => {
-                    let (context_tokens, context_window_tokens) = self.session_stats().await;
                     self.running = false;
                     self.compacting = false;
                     self.gate.end_abort();
                     self.aborting.store(false, Ordering::Relaxed);
-                    self.events.push_back(AdapterEvent::RunFinished {
-                        input_command_id,
-                        usage,
-                        context_tokens,
-                        context_window_tokens,
-                        end,
-                    });
+                    // Числа контекста спросим без ожидания: RunFinished выйдет,
+                    // когда ответ придёт кадром, либо по сроку с нулями.
+                    self.begin_finishing(input_command_id, usage, end);
                     if self.compact_pending {
                         // Ход кончился, не закрыв сжатие: команда не должна ждать вечно.
                         self.compact_pending = false;
@@ -1147,7 +1269,8 @@ impl PiAdapter {
             }
         }
         // Вызов исполнился без решения гейта: останавливаем ход. Карточка уже
-        // вышла без пометки разрешения.
+        // вышла без пометки разрешения. Итог внутреннего прерывания не читает
+        // никто, поэтому его кадры только буферизуются.
         if self
             .translator
             .as_mut()
@@ -1155,12 +1278,12 @@ impl PiAdapter {
             .is_some()
             && !self.gate.aborting()
         {
-            let _ = self.interrupt().await;
+            self.interrupt_now();
         }
     }
 
-    /// Ответ на диалог Pi. `None` в `confirmed` — отмена; иначе явное да/нет.
-    async fn answer_confirm(&mut self, id: &str, confirmed: Option<bool>) -> io::Result<()> {
+    /// Кадр ответа на диалог; `None` в `confirmed` — отмена, иначе явное да/нет.
+    fn write_dialog_answer(&mut self, id: &str, confirmed: Option<bool>) -> io::Result<()> {
         let frame = match confirmed {
             Some(confirmed) => json!({
                 "type": "extension_ui_response",
@@ -1176,17 +1299,32 @@ impl PiAdapter {
         let Some(proc) = self.proc.as_mut() else {
             return Err(io::Error::from(io::ErrorKind::BrokenPipe));
         };
-        proc.channel().write_raw(&frame)?;
+        proc.channel().write_raw(&frame)
+    }
+
+    /// Ответ на диалог Pi со сбросом: для вызовов вне `next_event`, где можно ждать.
+    async fn answer_confirm(&mut self, id: &str, confirmed: Option<bool>) -> io::Result<()> {
+        self.write_dialog_answer(id, confirmed)?;
         // `write_raw` только буферизует: без сброса Pi не увидит ответ.
+        let Some(proc) = self.proc.as_mut() else {
+            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+        };
         proc.channel().flush().await
     }
 
-    /// Погасить диалог отменой. `false` — ответ не доставлен, процесс остановлен.
-    async fn cancel_dialog(&mut self, id: &str) -> bool {
-        self.answer_dialog(id, None).await
+    /// Ответ на диалог с обработкой ошибки записи. Сброс делает `next_event`.
+    fn queue_dialog_answer(&mut self, id: &str, confirmed: Option<bool>) -> bool {
+        match self.write_dialog_answer(id, confirmed) {
+            Ok(()) => true,
+            Err(_) => {
+                self.diagnostic("gate_reply_failed", false);
+                self.stop_process();
+                false
+            }
+        }
     }
 
-    /// Ответ на диалог с обработкой ошибки доставки.
+    /// Ответ на диалог с обработкой ошибки доставки; для вызовов вне `next_event`.
     async fn answer_dialog(&mut self, id: &str, confirmed: Option<bool>) -> bool {
         match self.answer_confirm(id, confirmed).await {
             Ok(()) => true,
@@ -1205,9 +1343,9 @@ impl PiAdapter {
         }
     }
 
-    /// Отказ от открытых подтверждений и закрытие их карточек. Для сужения режима
-    /// закрытие остаётся за адаптером: супервизор об этом изменении не знает.
-    async fn invalidate_open(&mut self, cancelled: bool) -> io::Result<Vec<String>> {
+    /// Кадры отказа открытым подтверждениям. Сброс отдельно: он безопасен к
+    /// отмене, а кадры остаются в буфере канала.
+    fn write_invalidate(&mut self, cancelled: bool) -> io::Result<Vec<String>> {
         let out = if cancelled {
             self.gate.begin_abort()
         } else {
@@ -1219,10 +1357,58 @@ impl PiAdapter {
             };
             proc.channel().write_raw(frame)?;
         }
+        Ok(out.closed)
+    }
+
+    /// Отказ от открытых подтверждений и закрытие их карточек. Для сужения режима
+    /// закрытие остаётся за адаптером: супервизор об этом изменении не знает.
+    async fn invalidate_open(&mut self, cancelled: bool) -> io::Result<Vec<String>> {
+        let closed = self.write_invalidate(cancelled)?;
         if let Some(proc) = self.proc.as_mut() {
             proc.channel().flush().await?;
         }
-        Ok(out.closed)
+        Ok(closed)
+    }
+
+    /// Прерывание по нарушению протокола: итог никто не читает, поэтому кадры
+    /// только буферизуются и не появляется ожидания, которое можно отменить.
+    fn interrupt_now(&mut self) {
+        self.aborting.store(true, Ordering::Relaxed);
+        if self.write_invalidate(true).is_err() {
+            self.stop_process();
+            return;
+        }
+        let seq = self.stats_seq;
+        self.stats_seq += 1;
+        let _ = self.write_request(
+            &format!("canterlot_clear_queue_{seq}"),
+            "clear_queue",
+            json!({}),
+        );
+        let _ = self.write_request(&format!("canterlot_abort_{seq}"), "abort", json!({}));
+    }
+
+    /// Пока ждём статистику, чужой диалог и подтверждение во время прерывания
+    /// гасим, как обработчик кадров `request`: иначе Pi не ответит на запрос.
+    /// Остальные кадры откладываются до конца хода.
+    fn cancel_transient(&mut self, frame: &Value) -> bool {
+        if frame.get("type").and_then(Value::as_str) != Some("extension_ui_request") {
+            return false;
+        }
+        let nonce = self.gate.nonce().to_owned();
+        let ui_id = match gate::classify(frame, &nonce) {
+            UiFrame::ForeignDialog { ui_id, .. } => {
+                self.foreign_seen.store(true, Ordering::Relaxed);
+                Some(ui_id)
+            }
+            UiFrame::Confirm { ui_id, .. } if self.aborting.load(Ordering::Relaxed) => Some(ui_id),
+            _ => None,
+        };
+        let Some(ui_id) = ui_id else {
+            return false;
+        };
+        let _ = self.write_dialog_answer(&ui_id, None);
+        true
     }
 
     /// Дождаться кадра подтверждения для уже открытой карточки.
@@ -1245,7 +1431,7 @@ impl PiAdapter {
                 }
                 None => return None,
             };
-            self.handle_frame(frame?).await;
+            self.handle_frame(frame?);
         }
     }
 
@@ -1302,7 +1488,7 @@ impl PiAdapter {
             let Some(frame) = frame else {
                 return DecisionOutcome::Undetermined;
             };
-            self.handle_frame(frame).await;
+            self.handle_frame(frame);
         }
     }
 }
@@ -1511,8 +1697,6 @@ impl Adapter for PiAdapter {
         }
     }
 
-    /// Сжать контекст. Pi не принимает ввод во время сжатия, поэтому `NotApplicable`
-    /// только для идущего хода и уже начатого сжатия.
     /// Ответ хаба на вызов инструмента canterlot уходит в relay; чужой итог брокер отбросит.
     async fn agent_call_result(&mut self, call_id: Uuid, result: AgentCallResult) {
         let result = crate::adapter::limits_fallback(&mut self.limits_calls, call_id, result);
@@ -1521,6 +1705,8 @@ impl Adapter for PiAdapter {
         }
     }
 
+    /// Сжать контекст. Pi не принимает ввод во время сжатия, поэтому `NotApplicable`
+    /// только для идущего хода и уже начатого сжатия.
     async fn compact(&mut self, _command: Uuid) -> CompactOutcome {
         if self.proc.is_none() || self.exited {
             return CompactOutcome::Failed;
@@ -1546,6 +1732,11 @@ impl Adapter for PiAdapter {
 
     async fn next_event(&mut self) -> AdapterEvent {
         loop {
+            // Ответ на диалог и запрос лежит в буфере канала: сбрасываем его
+            // до любого ожидания, чтобы отмена не оставила кадр неотправленным.
+            if let Some(proc) = self.proc.as_mut() {
+                let _ = proc.channel().flush().await;
+            }
             if let Some(event) = self.events.pop_front() {
                 if matches!(event, AdapterEvent::RunFinished { .. }) {
                     self.running = false;
@@ -1556,41 +1747,81 @@ impl Adapter for PiAdapter {
                 self.diagnostic("foreign_dialog", false);
                 continue;
             }
-            if let Some(frame) = self.pending_frames.pop_front() {
-                self.handle_frame(frame).await;
+            // Отложенные во время ожидания статистики кадры идут только после
+            // `RunFinished`: иначе события после `agent_settled` обгонят конец
+            // хода, как было, пока ждали ответ внутри `absorb`.
+            if self.finishing.is_none()
+                && let Some(frame) = self.pending_frames.pop_front()
+            {
+                self.handle_frame(frame);
                 continue;
             }
-            let broker_event = async {
-                match self.broker.as_mut() {
-                    Some(broker) => Some(broker.next().await),
-                    None => std::future::pending().await,
-                }
-            };
-            let next_frame = async {
-                match self.proc.as_mut() {
-                    Some(proc) => proc.channel().next_event().await,
-                    None => None,
-                }
-            };
+            let remaining = self
+                .finishing
+                .as_ref()
+                .map(|finishing| finishing.deadline.saturating_duration_since(Instant::now()));
+            if remaining.is_some_and(|remaining| remaining.is_zero()) {
+                // Ответа нет: конец хода важнее чисел контекста.
+                self.finish_run(0, 0, true);
+                continue;
+            }
+            // Брокер ждём вместе с кадром: вызов MCP во время конца хода не должен
+            // стоять до срока статистики. Оба ожидания переносят отмену: событие
+            // брокера остаётся в очереди канала, кадр — в буфере канала.
             enum Wake {
                 Broker(BrokerEvent),
                 Frame(Option<Value>),
+                StatsTimeout,
             }
-            let wake = tokio::select! {
-                event = broker_event => Wake::Broker(event.expect("broker event")),
-                frame = next_frame => Wake::Frame(frame),
-            };
-            match wake {
-                Wake::Broker(event) => self.on_broker(event),
-                Wake::Frame(Some(frame)) => self.handle_frame(frame).await,
-                Wake::Frame(None) => {
-                    if self.exited {
-                        self.events.push_back(AdapterEvent::ProcessExited {
-                            code: None,
-                            signal: None,
-                        });
-                        continue;
+            let wake = {
+                let broker_event = async {
+                    match self.broker.as_mut() {
+                        Some(broker) => Some(broker.next().await),
+                        None => std::future::pending().await,
                     }
+                };
+                let next_frame = async {
+                    match (self.proc.as_mut(), remaining) {
+                        (Some(proc), Some(remaining)) => {
+                            match tokio::time::timeout(remaining, proc.channel().next_event()).await
+                            {
+                                Ok(frame) => Wake::Frame(frame),
+                                Err(_) => Wake::StatsTimeout,
+                            }
+                        }
+                        (Some(proc), None) => Wake::Frame(proc.channel().next_event().await),
+                        (None, _) => Wake::Frame(None),
+                    }
+                };
+                tokio::select! {
+                    event = broker_event => match event {
+                        Some(event) => Wake::Broker(event),
+                        None => Wake::Frame(None),
+                    },
+                    wake = next_frame => wake,
+                }
+            };
+            let frame = match wake {
+                Wake::Broker(event) => {
+                    // Событие уже в `self`: отмена `next_event` его не теряет.
+                    self.on_broker(event);
+                    continue;
+                }
+                Wake::StatsTimeout => {
+                    // Ответа нет: конец хода важнее чисел контекста.
+                    self.finish_run(0, 0, true);
+                    continue;
+                }
+                Wake::Frame(frame) => frame,
+            };
+            let Some(frame) = frame else {
+                // stdout закрыт: сначала отдаём ждущий конец хода, потом выход.
+                // Готовности нет: ввод в умерший процесс ушёл бы в никуда.
+                if self.finishing.is_some() {
+                    self.finish_run(0, 0, false);
+                    continue;
+                }
+                if !self.exited {
                     self.exited = true;
                     let stderr = self
                         .proc
@@ -1603,17 +1834,34 @@ impl Adapter for PiAdapter {
                     if let Some(translator) = self.translator.as_mut() {
                         translator.drop_steers();
                     }
+                }
+                // Статус запоминаем в `self`: отмена ожидания его не теряет.
+                if self.exit_status.is_none() {
                     let status = match self.proc.as_mut() {
                         Some(proc) => proc.wait().await,
                         None => None,
                     };
-                    use std::os::unix::process::ExitStatusExt as _;
-                    self.events.push_back(AdapterEvent::ProcessExited {
-                        code: status.and_then(|status| status.code()),
-                        signal: status.and_then(|status| status.signal()),
-                    });
+                    self.exit_status = Some(status);
                 }
+                use std::os::unix::process::ExitStatusExt as _;
+                let status = self.exit_status.flatten();
+                self.events.push_back(AdapterEvent::ProcessExited {
+                    code: status.and_then(|status| status.code()),
+                    signal: status.and_then(|status| status.signal()),
+                });
+                continue;
+            };
+            if self.finishing.is_some() {
+                if frame.get("type").and_then(Value::as_str) == Some("response") {
+                    // Единственный кадр, который можно разобрать сейчас: ответ на
+                    // статистику. Просроченные ответы `on_response` отбросит.
+                    self.handle_frame(frame);
+                } else if !self.cancel_transient(&frame) {
+                    self.pending_frames.push_back(frame);
+                }
+                continue;
             }
+            self.handle_frame(frame);
         }
     }
 

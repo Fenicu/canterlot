@@ -5,11 +5,12 @@
 //! временном каталоге, провайдер не нужен.
 
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
+use canterlot_worker::adapter::canterlot_mcp::relay_hello;
 use canterlot_worker::{
     adapter::{
-        Adapter, AdapterError, AdapterEvent, CloseMode, CompactOutcome, DecisionOutcome,
-        InstructionMode, InstructionSpec, InterruptOutcome, RunEnd, SettingsChange, StartSpec,
-        Started, SteerOutcome, Transmission, TransmitOutcome,
+        Adapter, AdapterError, AdapterEvent, AgentCallResult, CloseMode, CompactOutcome,
+        DecisionOutcome, InstructionMode, InstructionSpec, InterruptOutcome, Phase, RunEnd,
+        SettingsChange, StartSpec, Started, SteerOutcome, Transmission, TransmitOutcome,
         pi::{PiAdapter, events::evidence_path},
     },
     config::PiConfig,
@@ -24,6 +25,10 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+};
 use uuid::Uuid;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -217,6 +222,18 @@ impl Bench {
         }
     }
 
+    /// Сразу за `RunFinished` адаптер отдаёт готовность к вводу: без неё
+    /// супервизор не передаст следующий ввод.
+    async fn expect_awaiting_input(&mut self) {
+        match self.event().await {
+            AdapterEvent::Phase {
+                phase: Phase::AwaitingInput,
+                ..
+            } => {}
+            other => panic!("expected Phase::AwaitingInput after RunFinished, got {other:?}"),
+        }
+    }
+
     fn requests(&self) -> Vec<Value> {
         fs::read_to_string(&self.log)
             .unwrap_or_default()
@@ -225,6 +242,33 @@ impl Bench {
             .filter(|frame| frame.get("fake_pi_start").is_none())
             .collect()
     }
+}
+
+/// Опросить `next_event` один раз и бросить будущее, если оно ещё не готово:
+/// так `ready_adapter_event` проверяет готовые события в сопровождении.
+async fn poll_once(adapter: &mut PiAdapter) -> Option<AdapterEvent> {
+    tokio::select! {
+        biased;
+        event = adapter.next_event() => Some(event),
+        () = std::future::ready(()) => None,
+    }
+}
+
+async fn write_line(writer: &mut (impl AsyncWriteExt + Unpin), value: &Value) {
+    let mut line = value.to_string();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await.expect("write");
+    writer.flush().await.expect("flush");
+}
+
+async fn read_json(reader: &mut BufReader<impl tokio::io::AsyncReadExt + Unpin>) -> Value {
+    let mut line = String::new();
+    let bytes = tokio::time::timeout(WAIT, reader.read_line(&mut line))
+        .await
+        .expect("read timeout")
+        .expect("read");
+    assert!(bytes > 0, "unexpected EOF");
+    serde_json::from_str(&line).expect("json line")
 }
 
 fn allow() -> DecisionPayload {
@@ -499,6 +543,7 @@ async fn transmit_started_is_accepted_with_live_proof() {
         event,
         AdapterEvent::BlockFinal { text, .. } if text == "Hello from stub."
     )));
+    bench.expect_awaiting_input().await;
     bench.close().await;
 }
 
@@ -539,6 +584,7 @@ async fn handled_prompt_is_accepted_and_closes_turn() {
         AdapterEvent::RunFinished { end, .. } => assert_eq!(end, RunEnd::Completed),
         other => panic!("expected RunFinished, got {other:?}"),
     }
+    bench.expect_awaiting_input().await;
     bench.close().await;
 }
 
@@ -595,6 +641,7 @@ async fn interrupt_running_sends_clear_queue_then_abort() {
     assert!(clear < abort, "{kinds:?}");
     let (end, _) = bench.until_finished().await;
     assert_eq!(end, RunEnd::Interrupted);
+    bench.expect_awaiting_input().await;
     bench.close().await;
 }
 
@@ -711,6 +758,27 @@ async fn prompt_without_models_ends_run_failed() {
         other => panic!("{other:?}"),
     }
     // Хода не было: следующий кадр — не зависший RunFinished, а ошибка уже в отказе.
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn failed_turn_finishes_then_awaits_input() {
+    let script = r#"> {"id":"c0","message":"Fail","type":"prompt"}
+{"id":"c0","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"message_start","message":{"role":"assistant","content":[],"provider":"mock","model":"m"}}
+{"type":"message_end","message":{"role":"assistant","content":[],"provider":"mock","model":"m","stopReason":"error","errorMessage":"boom"}}
+{"type":"agent_settled","aborted":false}
+"#;
+    let mut bench = Bench::scripted(script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Fail")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Failed);
+    bench.expect_awaiting_input().await;
     bench.close().await;
 }
 
@@ -974,6 +1042,237 @@ async fn image_in_a_tool_result_becomes_media() {
             ..
         }) if data == "aW1hZ2U="
     ));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn run_finish_survives_a_dropped_next_event_while_stats_are_awaited() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::new(&evidence_path("turn"), &["--stats-gate", gate.as_str()]);
+    bench.start_ok().await;
+    let input = bench.input("Say hi");
+    let command_id = input.command_id;
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    // Сопровождение опрашивает события по одному и бросает будущее, если оно
+    // не готово. Ждём, пока двойник получит get_session_stats: значит, кадр
+    // agent_settled уже переведён, а RunFinished ждёт ответа.
+    let requested = hold.path().join("stats-requested");
+    let mut seen = Vec::new();
+    let mut attempts = 0;
+    loop {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            seen.push(event);
+        } else if requested.exists() {
+            break;
+        } else {
+            attempts += 1;
+            assert!(
+                attempts < 100_000,
+                "the fake never received get_session_stats"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+    // Ответ приходит уже после отмены будущего.
+    fs::write(hold.path().join("stats-release"), b"").unwrap();
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let finished: Vec<_> = seen
+        .iter()
+        .chain(events.iter())
+        .filter_map(|event| match event {
+            AdapterEvent::RunFinished {
+                input_command_id,
+                context_tokens,
+                context_window_tokens,
+                ..
+            } => Some((*input_command_id, *context_tokens, *context_window_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished, vec![(command_id, 42, 32000)]);
+    bench.expect_awaiting_input().await;
+    // Повторного конца хода и второй готовности нет.
+    for _ in 0..4 {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            assert!(
+                !matches!(
+                    event,
+                    AdapterEvent::RunFinished { .. }
+                        | AdapterEvent::Phase {
+                            phase: Phase::AwaitingInput,
+                            ..
+                        }
+                ),
+                "RunFinished and AwaitingInput must arrive exactly once: {event:?}"
+            );
+        }
+    }
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn broker_call_during_the_stats_wait_is_served_and_nothing_is_lost() {
+    let hold = TempDir::new().unwrap();
+    let gate = hold.path().to_string_lossy().into_owned();
+    let mut bench = Bench::new(&evidence_path("turn"), &["--stats-gate", gate.as_str()]);
+    bench.start_ok().await;
+    // Второй клиент relay, как MCP-хост Pi: вызов идёт по сокету исполнения.
+    let config: Value =
+        serde_json::from_slice(&fs::read(bench.exec.join("pi-agent/mcp.json")).expect("mcp.json"))
+            .unwrap();
+    let secret = config["mcpServers"]["canterlot"]["env"]["CANTERLOT_MCP_SECRET"]
+        .as_str()
+        .expect("relay secret")
+        .to_owned();
+    let socket = config["mcpServers"]["canterlot"]["args"]
+        .as_array()
+        .expect("args")
+        .windows(2)
+        .find(|pair| pair[0] == "--socket")
+        .map(|pair| pair[1].as_str().expect("socket").to_owned())
+        .expect("socket arg");
+    let stream = UnixStream::connect(&socket).await.expect("connect relay");
+    let (read, mut sink) = stream.into_split();
+    sink.write_all(relay_hello(&secret).as_bytes())
+        .await
+        .unwrap();
+    sink.flush().await.unwrap();
+    let mut reader = BufReader::new(read);
+
+    let input = bench.input("Say hi");
+    let command_id = input.command_id;
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    // Двойник получил get_session_stats и держит ответ: RunFinished ждёт его.
+    let requested = hold.path().join("stats-requested");
+    let mut seen: Vec<AdapterEvent> = Vec::new();
+    let mut attempts = 0;
+    while !requested.exists() {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            seen.push(event);
+        }
+        attempts += 1;
+        assert!(
+            attempts < 100_000,
+            "the fake never received get_session_stats"
+        );
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RunFinished { .. })),
+        "RunFinished must wait for the stats reply"
+    );
+    attempts = 0;
+
+    // Вызов canterlot по relay приходит, пока ждём статистику: брокер не стоит.
+    write_line(
+        &mut sink,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "memory_search", "arguments": {"query": "broker"}},
+        }),
+    )
+    .await;
+    let call_id = loop {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            let call_id = if let AdapterEvent::AgentCall {
+                call_id,
+                tool,
+                arguments,
+            } = &event
+            {
+                assert_eq!(tool, "memory.search");
+                assert_eq!(arguments["query"], "broker");
+                Some(*call_id)
+            } else {
+                None
+            };
+            seen.push(event);
+            if let Some(call_id) = call_id {
+                break call_id;
+            }
+        }
+        attempts += 1;
+        assert!(
+            attempts < 100_000,
+            "the MCP call did not reach the adapter while the stats wait was open"
+        );
+        tokio::task::yield_now().await;
+    };
+    assert!(
+        !seen
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RunFinished { .. })),
+        "the broker call must be served before the stats deadline"
+    );
+    bench
+        .adapter
+        .agent_call_result(call_id, AgentCallResult::Ok(json!({"text": "found"})))
+        .await;
+    let reply = read_json(&mut reader).await;
+    assert_eq!(reply["id"], json!(7));
+    assert!(
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("found")),
+        "{reply}"
+    );
+
+    // Ответ статистики приходит уже после отмены будущего; конец хода один.
+    fs::write(hold.path().join("stats-release"), b"").unwrap();
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let mut all = seen;
+    all.extend(events);
+    let finished: Vec<_> = all
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::RunFinished {
+                input_command_id,
+                context_tokens,
+                context_window_tokens,
+                ..
+            } => Some((*input_command_id, *context_tokens, *context_window_tokens)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(finished, vec![(command_id, 42, 32000)]);
+    assert_eq!(
+        all.iter()
+            .filter(|event| matches!(event, AdapterEvent::AgentCall { .. }))
+            .count(),
+        1,
+        "the broker event must arrive exactly once"
+    );
+    bench.expect_awaiting_input().await;
+    // Повторного конца хода, готовности и вызова нет.
+    for _ in 0..4 {
+        if let Some(event) = poll_once(&mut bench.adapter).await {
+            assert!(
+                !matches!(
+                    event,
+                    AdapterEvent::RunFinished { .. }
+                        | AdapterEvent::Phase {
+                            phase: Phase::AwaitingInput,
+                            ..
+                        }
+                        | AdapterEvent::AgentCall { .. }
+                ),
+                "RunFinished, AwaitingInput and the broker call must arrive exactly once: {event:?}"
+            );
+        }
+    }
     bench.close().await;
 }
 

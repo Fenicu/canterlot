@@ -11,7 +11,10 @@ vi.mock('#lib/app/runtime.js', () => ({
 		drafts: {},
 		deviceId: 'device-1',
 		connection: { status: { phase: 'live' } },
-		machines: { items: new Map() }
+		machines: { items: new Map([['m1', { harnesses: [{
+			id: 'codex',
+			catalog: [{ name: 'review', description: '', kind: 'command', argument_hint: '' }]
+		}] }]]) }
 	})
 }));
 vi.mock('#lib/screens/chat/open.js', () => ({
@@ -136,6 +139,23 @@ describe('composer/layout', () => {
 		expect(controls(target)).toEqual(empty);
 		expect(button(target, 'Заготовки')).not.toBeNull();
 		expect(target.querySelector('.hint')).not.toBeNull();
+	});
+
+	it.each([{ isComposing: true }, { keyCode: 229 }])('lets the IME handle Enter while the command picker is open (%j)', (ime) => {
+		const target = show();
+		type(target, '/rev');
+		const node = field(target);
+		expect(node.getAttribute('aria-activedescendant')).toBeTruthy();
+
+		const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...ime });
+		node.dispatchEvent(enter);
+		flushSync();
+		expect(enter.defaultPrevented).toBe(false);
+		expect(node.value).toBe('/rev');
+
+		node.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+		flushSync();
+		expect(node.value).toBe('/review ');
 	});
 
 	it('steer_stays_in_place_on_an_empty_field_during_a_live_turn', () => {
