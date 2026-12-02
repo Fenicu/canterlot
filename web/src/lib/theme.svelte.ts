@@ -16,6 +16,7 @@ function commit(): void {
   const root = document.documentElement;
   root.dataset.palette = palette;
   root.dataset.theme = effective;
+  document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.setAttribute('content', pref === 'system' ? 'dark light' : pref);
   document.querySelector('meta[name="theme-color"]')?.setAttribute('content', getComputedStyle(root).getPropertyValue('--bg').trim());
 }
 /** Точка, из которой раскрывается новая тема: место нажатия, иначе центр элемента в фокусе, иначе середина окна. */
