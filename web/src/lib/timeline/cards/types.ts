@@ -88,6 +88,8 @@ export interface CardEnv {
   folds: FeedFolds;
   /** Значок семейства из описания карточки: шапка ставит его на место шеврона. `null` — у инструментов харнесса. */
   icon: IconName | null;
+  /** Команду этого вызова сейчас показывает открытая карточка разрешения: строка её не повторяет. */
+  requested: boolean;
 }
 
 export interface CardProps<D> {

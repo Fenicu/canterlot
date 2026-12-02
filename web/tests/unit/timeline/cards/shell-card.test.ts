@@ -123,7 +123,7 @@ describe('shell card row cap', () => {
     document.body.textContent = '';
   });
 
-  function render(command: string): HTMLElement {
+  function render(command: string, requested = false): HTMLElement {
     const call = made('Bash', { command }, 'ok');
     const card = shell(call)!;
     const env: CardEnv = {
@@ -136,7 +136,8 @@ describe('shell card row cap', () => {
       background: null,
       conversationId: 'conv-1',
       folds: new FeedFolds(),
-      icon: null
+      icon: null,
+      requested
     };
     instance = mount(ShellCard, { target: document.body, props: { call, data: card.data, line: card.line, link: card.link, word: card.word, grows: false, quiet: false, env } });
     flushSync();
@@ -161,6 +162,13 @@ describe('shell card row cap', () => {
     const target = render(command(18));
     expect(target.querySelectorAll('pre.code .row')).toHaveLength(18);
     expect(target.querySelector('.more')).toBeNull();
+  });
+
+  it('keeps_the_row_but_hides_its_command_while_the_request_card_shows_it', () => {
+    const target = render(command(3), true);
+    expect(target.textContent).toContain('Команда');
+    expect(target.querySelector('pre.code')).toBeNull();
+    expect(target.querySelector('[aria-label="Скопировать команду"]')).toBeNull();
   });
 });
 

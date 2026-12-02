@@ -84,7 +84,8 @@ describe('open state on the row', () => {
     background: null,
     conversationId: 'c1',
     folds: new FeedFolds(),
-    icon: null
+    icon: null,
+    requested: false
   });
 
   it('card_shell_marks_an_expanded_card', () => {
