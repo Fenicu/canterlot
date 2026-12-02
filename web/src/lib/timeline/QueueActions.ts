@@ -181,7 +181,7 @@ export interface SendNowDeps {
 
 export type SendNowResult = "requested" | "noop" | { reason: string };
 
-const STEER_HARNESSES = new Set(["claude_code", "codex", "opencode"]);
+const STEER_HARNESSES = new Set(["claude_code", "codex", "opencode", "pi"]);
 
 /** Хаб умеет вливать ввод в идущий ход для этих исполнителей. */
 export function steerSupported(harnessId: string | null | undefined): boolean {

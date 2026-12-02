@@ -285,6 +285,19 @@ async fn send_now_valid_only_while_queued_and_running() -> TestResult {
             reason: "unsupported_harness"
         })
     ));
+
+    // Pi вливает в ход без прерывания шага и входит в список разрешённых.
+    let pi = testkit::seed(&pool).await;
+    harness(&pool, &pi, "pi").await;
+    running(&pool, &pi).await;
+    let (_, pi_first_command) = input(&pool, &pi, "first").await;
+    let (pi_second_id, _) = input(&pool, &pi, "second").await;
+    gate_dispatch(&pool, pi.conversation_id).await;
+    accept_turn(&pool, pi_first_command).await;
+    assert!(matches!(
+        send_now(&pool, &pi, pi_second_id, "k", &caps()).await,
+        Ok(SendNowOutcome::Requested { .. })
+    ));
     Ok(())
 }
 

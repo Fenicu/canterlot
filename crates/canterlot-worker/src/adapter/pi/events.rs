@@ -24,8 +24,6 @@ const KNOWN: &[&str] = &[
     "auto_retry_end",
     "auto_retry_start",
     "compaction_delta",
-    "compaction_end",
-    "compaction_start",
     "extension_error",
     "message_end",
     "message_start",
@@ -128,6 +126,12 @@ struct BlockState {
     finished: bool,
 }
 
+/// Вливание, ждущее пользовательского сообщения на границе шага.
+struct PendingSteer {
+    command: Uuid,
+    text: String,
+}
+
 struct ToolState {
     call_block: Uuid,
     name: String,
@@ -162,6 +166,10 @@ pub struct Translator {
     last_error: Option<String>,
     last_stop: Option<String>,
     unknown: HashSet<String>,
+    /// Собственное сообщение хода уже видели: следующее пользовательское — влитое.
+    prompt_message_seen: bool,
+    /// Вливания этого процесса в порядке постановки в очередь.
+    steers: VecDeque<PendingSteer>,
 }
 
 impl Translator {
@@ -183,6 +191,8 @@ impl Translator {
             last_error: None,
             last_stop: None,
             unknown: HashSet::new(),
+            prompt_message_seen: false,
+            steers: VecDeque::new(),
         }
     }
 
@@ -224,6 +234,8 @@ impl Translator {
     /// Ввод принят: события блока приписываются этой команде.
     pub fn begin_run(&mut self, command: Uuid) {
         self.command = Some(command);
+        self.prompt_message_seen = false;
+        self.steers.clear();
         self.usage.clear();
         self.last_error = None;
         self.last_stop = None;
@@ -239,6 +251,8 @@ impl Translator {
     /// Ввод не принят: ход не открывался, расход прошлых ходов не трогаем.
     pub fn abandon_run(&mut self) {
         self.command = None;
+        self.prompt_message_seen = false;
+        self.steers.clear();
         self.held = HeldTools::default();
         self.blocks.clear();
         self.tools.clear();
@@ -246,6 +260,38 @@ impl Translator {
         self.started_calls.clear();
         self.violation = None;
         self.current = None;
+    }
+
+    /// Вливание поставлено в очередь. Доказательство придёт пользовательским
+    /// сообщением; порядок очереди — порядок постановки.
+    pub fn steer_queued(&mut self, command: Uuid, text: &str) {
+        self.steers.push_back(PendingSteer {
+            command,
+            text: text.to_owned(),
+        });
+    }
+
+    /// Кадр вливания не принят: запись из очереди убирается без доказательства.
+    pub fn steer_dropped(&mut self, command: Uuid) {
+        self.steers.retain(|steer| steer.command != command);
+    }
+
+    /// `clear_queue` вернул тексты, которые Pi не доставит: убрать совпавшие
+    /// записи. Возвращает число снятых из очереди, а не число возвращённых Pi.
+    pub fn steer_cleared(&mut self, returned: &[String]) -> usize {
+        let mut dropped = 0;
+        for text in returned {
+            if let Some(position) = self.steers.iter().position(|steer| steer.text == *text) {
+                self.steers.remove(position);
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    /// Процесс больше не пришлёт доказательств: очередь вливаний забывается.
+    pub fn drop_steers(&mut self) {
+        self.steers.clear();
     }
 
     /// `handled`: команда расширения поглотила ввод, хода и `agent_settled` не будет.
@@ -268,12 +314,14 @@ impl Translator {
                     field_names: Vec::new(),
                 });
             }
-            "message_start" => self.on_message_start(frame),
+            "message_start" => self.on_message_start(frame, &mut out),
             "message_update" => self.on_message_update(frame, &mut out),
             "message_end" => self.on_message_end(frame, &mut out),
             "tool_execution_start" => self.on_tool_start(frame, &mut out),
             "tool_execution_update" => self.on_tool_update(frame, &mut out),
             "tool_execution_end" => self.on_tool_end(frame, &mut out),
+            "compaction_start" => self.on_compaction_start(frame, &mut out),
+            "compaction_end" => self.on_compaction_end(frame, &mut out),
             "agent_settled" => self.on_settled(frame, &mut out),
             "auto_retry_start" => self.on_retry(frame, &mut out),
             "extension_error" => {
@@ -305,7 +353,7 @@ impl Translator {
         }
     }
 
-    fn on_message_start(&mut self, frame: &Value) {
+    fn on_message_start(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
         let role = frame
             .pointer("/message/role")
             .and_then(Value::as_str)
@@ -313,7 +361,63 @@ impl Translator {
         if role == "assistant" {
             self.current = Some(self.message_index);
             self.message_index += 1;
+            return;
         }
+        if role != "user" {
+            return;
+        }
+        // Первое пользовательское сообщение хода — собственный ввод. Всё
+        // следующее в том же ходе — вливания на границах шагов.
+        if !self.prompt_message_seen {
+            self.prompt_message_seen = true;
+            return;
+        }
+        let text = user_text(frame.get("message").unwrap_or(&Value::Null));
+        let Some(front) = self.steers.front() else {
+            return;
+        };
+        if front.text == text {
+            let command = front.command;
+            self.steers.pop_front();
+            out.push_back(AdapterEvent::InputAccepted {
+                command_id: command,
+            });
+        } else {
+            // Не сдвигать очередь: иначе чужой текст доказал бы следующее вливание.
+            out.push_back(self.diagnostic("steer_proof_mismatch", "message_start", false, frame));
+        }
+    }
+
+    fn on_compaction_start(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
+        let manual = frame.get("reason").and_then(Value::as_str) == Some("manual");
+        out.push_back(AdapterEvent::Phase {
+            phase: Phase::ContextMaintenance,
+            tool_name: None,
+            summary: None,
+        });
+        out.push_back(AdapterEvent::CompactionStarted { manual });
+    }
+
+    fn on_compaction_end(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
+        let manual = frame.get("reason").and_then(Value::as_str) == Some("manual");
+        let aborted = frame.get("aborted").and_then(Value::as_bool) == Some(true);
+        let result = frame.get("result").filter(|result| !result.is_null());
+        let ok = result.is_some() && !aborted && frame.get("errorMessage").is_none();
+        let pre_tokens = result
+            .and_then(|result| result.get("tokensBefore"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        out.push_back(AdapterEvent::Phase {
+            phase: Phase::Generating,
+            tool_name: None,
+            summary: None,
+        });
+        out.push_back(AdapterEvent::CompactionFinished {
+            manual,
+            ok,
+            pre_tokens,
+            post_tokens: 0,
+        });
     }
 
     fn block_id(&self, message: u64, kind: &str, index: u32) -> Uuid {
@@ -550,6 +654,18 @@ impl Translator {
         let mut seen = HashSet::new();
         for (position, part) in content.iter().enumerate() {
             let position = u32::try_from(position).unwrap_or(u32::MAX);
+            // Картинка ассистента сама по себе: ей нужен блок, к которому
+            // сопровождение привяжет загруженное вложение.
+            if part.get("type").and_then(Value::as_str) == Some("image") {
+                self.ensure_block(index, position, "image", BlockKind::Text, None, None, out);
+                if let Some(data) = part.get("data").and_then(Value::as_str) {
+                    out.push_back(AdapterEvent::Media {
+                        block_id: self.block_id(index, "image", position),
+                        source: MediaSource::Base64(data.to_owned()),
+                    });
+                }
+                continue;
+            }
             let (kind_name, block_kind, final_text) =
                 match part.get("type").and_then(Value::as_str).unwrap_or("") {
                     "text" => (
@@ -1024,6 +1140,8 @@ impl Translator {
         self.blocks.clear();
         self.noticed.clear();
         self.started_calls.clear();
+        self.steers.clear();
+        self.prompt_message_seen = false;
         self.last_error = None;
         self.last_stop = None;
     }
@@ -1042,6 +1160,20 @@ impl Translator {
                 cost_partial: tally.cost_micro_usd.is_some() && tally.unpriced_steps > 0,
             })
             .collect()
+    }
+}
+
+/// Текст пользовательского сообщения: строка или блоки `text` через перевод строки.
+fn user_text(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
     }
 }
 

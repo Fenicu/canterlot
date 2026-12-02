@@ -11,9 +11,9 @@
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use canterlot_worker::{
     adapter::{
-        Adapter, AdapterEvent, CloseMode, DecisionOutcome, InstructionMode, InstructionSpec,
-        InterruptOutcome, RunEnd, SettingsChange, StartSpec, Transmission, TransmitOutcome,
-        pi::PiAdapter,
+        Adapter, AdapterEvent, CloseMode, CompactOutcome, DecisionOutcome, InstructionMode,
+        InstructionSpec, InterruptOutcome, LocalFile, RunEnd, SettingsChange, StartSpec,
+        SteerOutcome, Transmission, TransmitOutcome, pi::PiAdapter,
     },
     config::PiConfig,
     containment::TreeContainment,
@@ -105,6 +105,18 @@ impl Bench {
         tokio::time::timeout(WAIT, self.adapter.next_event())
             .await
             .expect("adapter event")
+    }
+
+    async fn until_compacted(&mut self) -> Vec<AdapterEvent> {
+        let mut events = Vec::new();
+        loop {
+            let event = self.event().await;
+            let done = matches!(event, AdapterEvent::Compacted { .. });
+            events.push(event);
+            if done {
+                return events;
+            }
+        }
     }
 
     async fn until_finished(&mut self) -> Vec<AdapterEvent> {
@@ -778,4 +790,227 @@ async fn first_turn_tool_interrupt_and_resume_after_restart() {
         AdapterEvent::BlockFinal { text, .. } if text == "resumed"
     )));
     restart.close().await;
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn steer_during_a_long_turn_is_delivered_and_proven_once() {
+    let lab = Lab::start(vec![
+        Reply::Paced {
+            chunks: vec![
+                "alpha ".into(),
+                "beta ".into(),
+                "gamma ".into(),
+                "delta".into(),
+            ],
+            pause_ms: 600,
+        },
+        Reply::text("out of script"),
+    ])
+    .await;
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("Stream").await;
+    loop {
+        if matches!(bench.event().await, AdapterEvent::BlockDelta { .. }) {
+            break;
+        }
+    }
+    let steer = bench.input("STEERED_TEXT");
+    assert!(matches!(
+        bench.adapter.steer(&steer).await,
+        SteerOutcome::Transmitting
+    ));
+    let events = bench.until_finished().await;
+    let proven: Vec<Uuid> = events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::InputAccepted { command_id } => Some(*command_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(proven, vec![steer.command_id]);
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        Bench::texts(&events)
+            .iter()
+            .any(|text| text == "out of script"),
+        "{:?}",
+        Bench::texts(&events)
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn compact_a_long_session_and_continue_after_it() {
+    let lab = Lab::start(vec![
+        Reply::text("first answer"),
+        Reply::text("second answer"),
+        Reply::text("third answer"),
+        Reply::text("fourth answer"),
+        Reply::text("summary"),
+        Reply::text("after compaction"),
+    ])
+    .await;
+    let mut settings = crate::pi_lab::settings_json();
+    settings["compaction"] = json!({
+        "enabled": false,
+        "reserveTokens": 0,
+        "keepRecentTokens": 10,
+    });
+    fs::write(lab.agent.join("settings.json"), settings.to_string()).unwrap();
+    let mut models: Value =
+        serde_json::from_slice(&fs::read(lab.agent.join("models.json")).unwrap()).unwrap();
+    models["providers"]["mock"]["models"][0]["contextWindow"] = json!(4000);
+    fs::write(lab.agent.join("models.json"), models.to_string()).unwrap();
+
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    for prompt in ["one", "two"] {
+        bench.transmit(prompt).await;
+        let events = bench.until_finished().await;
+        assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    }
+    for _ in 0..2 {
+        bench.transmit(&"word ".repeat(400)).await;
+        let events = bench.until_finished().await;
+        assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    }
+
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    let events = bench.until_compacted().await;
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::CompactionStarted { manual: true }))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::CompactionFinished {
+            manual: true,
+            ok: true,
+            ..
+        }
+    )));
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: true })
+    ));
+
+    bench.transmit("Continue after compaction").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        Bench::texts(&events)
+            .iter()
+            .any(|text| text == "after compaction"),
+        "{:?}",
+        Bench::texts(&events)
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn image_attachment_reaches_the_provider() {
+    let lab = Lab::start(vec![Reply::text("red")]).await;
+    let file = lab.root.path().join("pixel.png");
+    {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAF0lEQVR4nGP4z8BAEiJN9aiGUQ1DSgMAkPn/Afnh+ngAAAAASUVORK5CYII=")
+            .unwrap();
+        fs::write(&file, bytes).unwrap();
+    }
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    let mut input = bench.input("What colour is the image?");
+    input.files = vec![LocalFile {
+        path: file.clone(),
+        name: "pixel.png".into(),
+        mime: "image/png".into(),
+        size: fs::metadata(&file).unwrap().len(),
+        image: true,
+    }];
+    match tokio::time::timeout(WAIT, bench.adapter.transmit(&input, &bench.group))
+        .await
+        .expect("transmit")
+    {
+        TransmitOutcome::Accepted(_) => {}
+        other => panic!("transmit: {other:?}"),
+    }
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    let requests = bench.lab.stub.requests();
+    let first = serde_json::to_string(&requests[0]).unwrap();
+    assert!(first.contains("image_url"), "{first}");
+    assert!(first.contains("image/png"), "{first}");
+    assert!(first.contains("iVBORw0KGgo"), "{first}");
+    bench.close().await;
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn slash_catalog_names_run_extension_template_and_skill() {
+    let lab = Lab::start(vec![
+        Reply::text("template turn"),
+        Reply::text("skill turn"),
+    ])
+    .await;
+    lab.write_agent_file(
+        "extensions/lab-ext.js",
+        r#"export default function (pi) {
+  pi.registerCommand("labext", {
+    description: "Extension command for the live slash test",
+    handler: async (_args, ctx) => { ctx.ui.notify("LABEXT_OK", "info"); },
+  });
+}
+"#,
+    );
+    lab.write_agent_file(
+        "prompts/lab-template.md",
+        "---\ndescription: Template for the live slash test\n---\nTEMPLATE_MARKER $1\n",
+    );
+    lab.write_agent_file(
+        "skills/lab-skill/SKILL.md",
+        "---\nname: lab-skill\ndescription: Skill for the live slash test\n---\nSKILL_MARKER\n",
+    );
+    let work = lab.root.path().join("catalog-work");
+    let catalog = canterlot_worker::adapter::pi::catalog::probe(&cfg(&lab), &lab.install, &work)
+        .await
+        .expect("catalog probe");
+    let names: Vec<&str> = catalog
+        .commands
+        .iter()
+        .map(|command| command.name.as_str())
+        .collect();
+    assert!(names.contains(&"labext"), "{names:?}");
+    assert!(names.contains(&"lab-template"), "{names:?}");
+    assert!(names.contains(&"skill:lab-skill"), "{names:?}");
+
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("/labext ARG").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+
+    bench.transmit("/lab-template ARG").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    bench.transmit("/skill:lab-skill do the thing").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+
+    let requests = bench.lab.stub.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let template = serde_json::to_string(&requests[0]).unwrap();
+    assert!(template.contains("TEMPLATE_MARKER"), "{template}");
+    assert!(template.contains("ARG"), "{template}");
+    let skill = serde_json::to_string(&requests[1]).unwrap();
+    assert!(skill.contains("SKILL_MARKER"), "{skill}");
+    bench.close().await;
 }

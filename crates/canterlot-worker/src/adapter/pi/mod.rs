@@ -97,6 +97,12 @@ pub struct PiAdapter {
     aborting: Arc<AtomicBool>,
     /// Дополнительные аргументы загрузчика: живые тесты подключают расширения через `-e`.
     extra_args: Vec<OsString>,
+    /// Запрос сжатия принят, но эпизод ещё не закрыт: `Compacted` ждёт `compaction_end`.
+    compact_pending: bool,
+    /// `compaction_start` получен, `compaction_end` ещё нет: вливать некуда.
+    compacting: bool,
+    /// Текущая модель принимает картинки; `None` — Pi не назвал вход модели.
+    model_images: Option<bool>,
 }
 
 impl PiAdapter {
@@ -128,7 +134,22 @@ impl PiAdapter {
             foreign_seen: Arc::new(AtomicBool::new(false)),
             aborting: Arc::new(AtomicBool::new(false)),
             extra_args: Vec::new(),
+            compact_pending: false,
+            compacting: false,
+            model_images: None,
         }
+    }
+
+    /// Вход модели из её описания Pi: `input: ["text","image"]`.
+    fn images_of_model(model: &Value) -> Option<bool> {
+        model
+            .get("input")
+            .and_then(Value::as_array)
+            .map(|inputs| inputs.iter().any(|input| input.as_str() == Some("image")))
+    }
+
+    fn attach_images(&self) -> bool {
+        self.model_images.unwrap_or(true)
     }
 
     pub fn with_ready_wait(mut self, wait: Duration) -> Self {
@@ -353,6 +374,7 @@ impl PiAdapter {
                 .and_then(Value::as_str)
                 .unwrap_or(""),
         );
+        let mut model_moved = false;
         if !spec.model.is_empty() && current != spec.model {
             let Some((provider, model_id)) = Self::split_model(&spec.model) else {
                 return Err(AdapterError::StartFailed("settings_not_applied"));
@@ -363,6 +385,7 @@ impl PiAdapter {
             )
             .await
             .map_err(|_| AdapterError::StartFailed("settings_not_applied"))?;
+            model_moved = true;
         }
         if !spec.effort.is_empty()
             && state.get("thinkingLevel").and_then(Value::as_str) != Some(spec.effort.as_str())
@@ -375,7 +398,14 @@ impl PiAdapter {
                 .await
                 .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
         }
+        if model_moved {
+            state = self
+                .get_state()
+                .await
+                .map_err(|_| AdapterError::StartFailed("pi_not_ready"))?;
+        }
         self.model = spec.model.clone();
+        self.model_images = Self::images_of_model(state.get("model").unwrap_or(&Value::Null));
         self.effort = state
             .get("thinkingLevel")
             .and_then(Value::as_str)
@@ -613,6 +643,7 @@ impl PiAdapter {
                 return Err("settings_not_applied");
             }
             self.model = model.clone();
+            self.model_images = Self::images_of_model(&reply);
             if let Some(translator) = self.translator.as_mut() {
                 translator.set_model(&model);
             }
@@ -660,7 +691,7 @@ impl PiAdapter {
         if let Err(reason) = self.apply_settings(input.settings.as_ref()).await {
             return TransmitOutcome::Rejected(reason.into());
         }
-        let body = match input::prompt_frame(input) {
+        let body = match input::prompt_frame(input, self.attach_images()) {
             Ok(body) => body,
             Err(reason) => return TransmitOutcome::Rejected(reason.into()),
         };
@@ -834,6 +865,7 @@ impl PiAdapter {
                 } => {
                     let (context_tokens, context_window_tokens) = self.session_stats().await;
                     self.running = false;
+                    self.compacting = false;
                     self.gate.end_abort();
                     self.aborting.store(false, Ordering::Relaxed);
                     self.events.push_back(AdapterEvent::RunFinished {
@@ -843,6 +875,36 @@ impl PiAdapter {
                         context_window_tokens,
                         end,
                     });
+                    if self.compact_pending {
+                        // Ход кончился, не закрыв сжатие: команда не должна ждать вечно.
+                        self.compact_pending = false;
+                        self.events.push_back(AdapterEvent::Compacted { ok: false });
+                    }
+                }
+                AdapterEvent::CompactionStarted { manual } => {
+                    self.compacting = true;
+                    self.events
+                        .push_back(AdapterEvent::CompactionStarted { manual });
+                }
+                AdapterEvent::CompactionFinished {
+                    manual,
+                    ok,
+                    pre_tokens,
+                    post_tokens,
+                } => {
+                    self.compacting = false;
+                    self.events.push_back(AdapterEvent::CompactionFinished {
+                        manual,
+                        ok,
+                        pre_tokens,
+                        post_tokens,
+                    });
+                    // `Compacted` закрывает команду хаба только у ручного сжатия:
+                    // автосжатие приходит без неё.
+                    if manual && self.compact_pending {
+                        self.compact_pending = false;
+                        self.events.push_back(AdapterEvent::Compacted { ok });
+                    }
                 }
                 other => self.events.push_back(other),
             }
@@ -1027,7 +1089,7 @@ impl Adapter for PiAdapter {
     }
 
     fn validate_transmission(&self, input: &Transmission) -> Result<(), &'static str> {
-        input::prompt_frame(input).map(|_| ())
+        input::prompt_frame(input, self.attach_images()).map(|_| ())
     }
 
     async fn start(
@@ -1115,8 +1177,32 @@ impl Adapter for PiAdapter {
             self.stop_process();
             return InterruptOutcome::Undetermined;
         }
-        if self.request("clear_queue", json!({})).await.is_err() {
-            return InterruptOutcome::Undetermined;
+        let cleared = match self.request("clear_queue", json!({})).await {
+            Ok(data) => data,
+            Err(_) => return InterruptOutcome::Undetermined,
+        };
+        let returned: Vec<String> = cleared
+            .get("steering")
+            .and_then(Value::as_array)
+            .map(|texts| {
+                texts
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(translator) = self.translator.as_mut() {
+            translator.steer_cleared(&returned);
+        }
+        if !returned.is_empty() {
+            // Владелец должен увидеть, что вливание не доехало, а не ждать молча.
+            self.events.push_back(AdapterEvent::Diagnostic {
+                kind: "steer_cleared",
+                event_type: format!("steer_cleared:{}", returned.len()),
+                required: false,
+                field_names: Vec::new(),
+            });
         }
         match self.request("abort", json!({})).await {
             Ok(_) => InterruptOutcome::Acknowledged,
@@ -1124,12 +1210,93 @@ impl Adapter for PiAdapter {
         }
     }
 
-    async fn steer(&mut self, _input: &Transmission) -> SteerOutcome {
-        SteerOutcome::NotApplicable("steer_not_supported".into())
+    /// Влить ввод в идущий ход. Pi ставит его в очередь и отдаёт на границе
+    /// шага; ответ `queued` доказывает только запись, не доставку.
+    async fn steer(&mut self, input: &Transmission) -> SteerOutcome {
+        if self.proc.is_none() || self.exited {
+            return SteerOutcome::Undetermined;
+        }
+        if self.is_idle() {
+            return SteerOutcome::NotApplicable("no_turn".into());
+        }
+        if self.aborting.load(Ordering::Relaxed) {
+            return SteerOutcome::NotApplicable("aborting".into());
+        }
+        if self.compacting {
+            return SteerOutcome::NotApplicable("compacting".into());
+        }
+        if self.gate.has_open() {
+            return SteerOutcome::NotApplicable("request_open".into());
+        }
+        let body = match input::steer_frame(input, self.attach_images()) {
+            Ok(body) => body,
+            Err(reason) => return SteerOutcome::Rejected(reason.into()),
+        };
+        let message = input::visible_text(&body);
+        let id = input::steer_id(input.command_id, input.attempt);
+        if let Some(translator) = self.translator.as_mut() {
+            // До записи: пользовательское сообщение могло обогнать ответ.
+            translator.steer_queued(input.command_id, &message);
+        }
+        match self.request_with_id(&id, "steer", body).await {
+            Ok(reply) => {
+                let disposition = reply
+                    .get("disposition")
+                    .and_then(Value::as_str)
+                    .unwrap_or("queued");
+                match disposition {
+                    "queued" => SteerOutcome::Transmitting,
+                    "handled" => {
+                        // Обработчик расширения поглотил ввод: сообщения не будет.
+                        if let Some(translator) = self.translator.as_mut() {
+                            translator.steer_dropped(input.command_id);
+                        }
+                        SteerOutcome::Accepted(Proof {
+                            command_id: input.command_id,
+                            kind: "pi_steer_handled",
+                        })
+                    }
+                    _ => {
+                        if let Some(translator) = self.translator.as_mut() {
+                            translator.steer_dropped(input.command_id);
+                        }
+                        SteerOutcome::Undetermined
+                    }
+                }
+            }
+            Err(rpc::RpcError::Refused(text)) => {
+                if let Some(translator) = self.translator.as_mut() {
+                    translator.steer_dropped(input.command_id);
+                }
+                SteerOutcome::Rejected(text)
+            }
+            Err(_) => SteerOutcome::Undetermined,
+        }
     }
 
+    /// Сжать контекст. Pi не принимает ввод во время сжатия, поэтому `NotApplicable`
+    /// только для идущего хода и уже начатого сжатия.
     async fn compact(&mut self, _command: Uuid) -> CompactOutcome {
-        CompactOutcome::NotApplicable
+        if self.proc.is_none() || self.exited {
+            return CompactOutcome::Failed;
+        }
+        if self.running || self.compacting {
+            return CompactOutcome::NotApplicable;
+        }
+        self.compact_pending = true;
+        match self.request("compact", json!({})).await {
+            Ok(_) => CompactOutcome::Accepted,
+            Err(_) => {
+                self.compact_pending = false;
+                CompactOutcome::Failed
+            }
+        }
+    }
+
+    /// Pi отвечает на `prompt` во время сжатия отказом, а не очередью: ввод
+    /// держит сопровождение, иначе он потерялся бы.
+    fn holds_input_during_compaction(&self) -> bool {
+        true
     }
 
     async fn next_event(&mut self) -> AdapterEvent {
@@ -1170,6 +1337,9 @@ impl Adapter for PiAdapter {
                         .unwrap_or_default();
                     if let Some(kind) = failure::exit_cause(&stderr) {
                         self.diagnostic(kind, false);
+                    }
+                    if let Some(translator) = self.translator.as_mut() {
+                        translator.drop_steers();
                     }
                     let status = match self.proc.as_mut() {
                         Some(proc) => proc.wait().await,
