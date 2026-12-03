@@ -2230,6 +2230,7 @@ async fn live_smoke() {
         adapter::LimitWindow::FiveHour => "five-hour",
         adapter::LimitWindow::Weekly => "weekly",
         adapter::LimitWindow::WeeklyFable => "weekly fable",
+        adapter::LimitWindow::Monthly => "monthly",
     };
     eprintln!("CONFIRMED: rate_limit_event observed {window_name} {used}‰, resets_at_ms={reset}");
 

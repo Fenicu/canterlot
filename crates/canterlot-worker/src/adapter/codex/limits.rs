@@ -53,6 +53,8 @@ fn slot(tracker: &mut LimitTracker, window: LimitWindow) -> &mut WindowState {
     match window {
         LimitWindow::FiveHour => &mut tracker.five_hour,
         LimitWindow::Weekly | LimitWindow::WeeklyFable => &mut tracker.weekly,
+        // Codex не сообщает месячное окно: оно есть только у Pi на Kimi.
+        LimitWindow::Monthly => unreachable!("codex has no monthly window"),
     }
 }
 
