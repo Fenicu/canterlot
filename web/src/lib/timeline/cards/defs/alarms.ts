@@ -16,9 +16,9 @@ const SETTLE_VERBS: Record<string, [string, string]> = {
   deleted: ['удалится', 'удалятся']
 };
 
-function moment(value: string | null | undefined): string {
+function moment(value: string | null | undefined, now: number): string {
   const ts = value ? Date.parse(value) : Number.NaN;
-  return Number.isFinite(ts) ? fmt.clock(ts) : '';
+  return Number.isFinite(ts) ? fmt.whenTime(ts, now) : '';
 }
 
 /** Вид будильника из входа вызова и ответа хаба: те же поля, что у плашки над вводом. */
@@ -66,14 +66,14 @@ function joinRu(items: string[]): string {
  * Строка будильника на сессии с их заголовками: «Будильник · когда закончат «T5» и «T6» · до 18:00».
  * Остальные условия говорит плашка над вводом, `alarmChip`.
  */
-export function alarmLine(alarm: AlarmView, title: (id: string) => string): string {
-  if (alarm.session_ids.length === 0 || alarm.only_on_timeout || alarm.state === 'failed') return alarmChip(alarm);
+export function alarmLine(alarm: AlarmView, title: (id: string) => string, now: number = Date.now()): string {
+  if (alarm.session_ids.length === 0 || alarm.only_on_timeout || alarm.state === 'failed') return alarmChip(alarm, now);
   const many = alarm.session_ids.length > 1;
   const verbs = [...new Set(alarm.states.map((state) => SETTLE_VERBS[state]?.[many ? 1 : 0]).filter(Boolean))];
   const verb = verbs.length > 0 ? verbs.slice(0, 2).join(' или ') : many ? 'изменятся' : 'изменится';
   const who = joinRu(alarm.session_ids.map((id) => `«${title(id)}»`));
   const name = alarm.key ? `«${alarm.key}» · ` : '';
-  const until = moment(alarm.deadline_at);
+  const until = moment(alarm.deadline_at, now);
   return `Будильник · ${name}когда ${who} ${verb}${until ? ` · до ${until}` : ''}`;
 }
 
@@ -96,9 +96,9 @@ export const alarmSet: CardLogic<AlarmSetData> = {
     const alarm = alarmFromCall(call.input, call.answer, now);
     return { alarm, satisfied: alarm.state === 'satisfied', error: call.state === 'error' ? hubError(call.output) : '' };
   },
-  summary(call, data) {
+  summary(call, data, now) {
     if (data.error) return `Будильник не взведён: ${data.error}`;
-    return alarmLine(data.alarm, titleOf(call));
+    return alarmLine(data.alarm, titleOf(call), now);
   }
 };
 
@@ -144,14 +144,14 @@ export const alarmList: CardLogic<AlarmListData> = {
       .filter(Number.isFinite);
     return { alarms, next: times.length > 0 ? Math.min(...times) : null };
   },
-  summary(_call, data) {
+  summary(_call, data, now) {
     const armed = data.alarms.filter((alarm) => alarm.state === 'armed').length;
     if (data.alarms.length === 0) return 'Будильники: ни одного';
-    const next = data.next !== null ? ` · ближайший в ${fmt.clock(data.next)}` : '';
+    const next = data.next !== null ? ` · ближайший ${fmt.whenAt(data.next, now)}` : '';
     return `Будильники: ${armed} ${fmt.plural(armed, ['взведён', 'взведены', 'взведено'])}${next}`;
   }
 };
 
-export function alarmListLine(call: CardCall, alarm: AlarmView): string {
-  return alarmLine(alarm, titleOf(call));
+export function alarmListLine(call: CardCall, alarm: AlarmView, now: number): string {
+  return alarmLine(alarm, titleOf(call), now);
 }

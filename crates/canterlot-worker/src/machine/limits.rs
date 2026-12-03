@@ -1,5 +1,5 @@
 use canterlot_proto::worker::v1::{
-    LimitAbsence, LimitObservation, ProviderCredential, ProviderCredits,
+    LimitAbsence, LimitObservation, ProviderCredential, ProviderCredits, ProviderPlan,
 };
 use std::{
     collections::HashMap,
@@ -11,8 +11,11 @@ use std::{
 use tokio::time::Instant;
 
 use super::codexbar::CodexBarLimitsSource;
+use crate::adapter::claude_code::catalog::plan_probe;
 use crate::adapter::codex::{
-    limits::{credits_from_read_response, observations_from_read_response},
+    limits::{
+        credits_from_read_response, observations_from_read_response, plan_from_read_response,
+    },
     probe,
 };
 use crate::adapter::pi::{self, PiProbeError, usage::UsageWindow};
@@ -34,20 +37,48 @@ pub struct LimitsFetch {
     pub credentials: Vec<ProviderCredential>,
     /// Сбросы лимитов провайдера: их знает опрос Codex, сессии о них не сообщают.
     pub provider_credits: Vec<ProviderCredits>,
+    /// Названия тарифов подписок, если источник их назвал.
+    pub plans: Vec<ProviderPlan>,
 }
 
-/// Проставляет каждому показанию и отчёту об отсутствии окна учётную запись харнесса
-/// провайдера из `worker.toml`. Хаб при приёме её не угадывает.
+const PLAN_MAX_CHARS: usize = 48;
+
+/// Название тарифа, годное для отчёта. Значение с чем-то сверх букв, цифр, пробела и `+.-_()`
+/// отбрасывается целиком, а не чистится: так в отчёт не попадёт почта или посторонний текст.
+pub(crate) fn plan_name(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    let allowed = |c: char| c.is_alphabetic() || c.is_ascii_digit() || " +.-_()".contains(c);
+    (!name.is_empty() && name.chars().count() <= PLAN_MAX_CHARS && name.chars().all(allowed))
+        .then(|| name.to_owned())
+}
+
+/// Строка отчёта о тарифе; `name` уже прошло [`plan_name`].
+pub(crate) fn provider_plan(provider: &str, name: String, observed_ms: u64) -> ProviderPlan {
+    ProviderPlan {
+        provider: provider.to_owned(),
+        // Учётную запись ставит `stamp_report`, как и показаниям.
+        account: String::new(),
+        plan: name,
+        observed_machine_ms: observed_ms,
+    }
+}
+
+/// Проставляет каждому показанию, отчёту об отсутствии окна и названию тарифа учётную запись
+/// харнесса провайдера из `worker.toml`. Хаб при приёме её не угадывает.
 pub fn stamp_report(
     config: &crate::config::WorkerConfig,
     observations: &mut [LimitObservation],
     absent: &mut [LimitAbsence],
+    plans: &mut [ProviderPlan],
 ) {
     for observation in observations {
         observation.account = config.account_for_provider(&observation.provider).into();
     }
     for absence in absent {
         absence.account = config.account_for_provider(&absence.provider).into();
+    }
+    for plan in plans {
+        plan.account = config.account_for_provider(&plan.provider).into();
     }
 }
 
@@ -70,6 +101,7 @@ pub trait LimitsSource: Send + Sync {
             absent: Vec::new(),
             credentials: Vec::new(),
             provider_credits: Vec::new(),
+            plans: Vec::new(),
         }
     }
     /// Просьба владельца обновить сейчас (`PollLimits.owner_refresh`).
@@ -346,6 +378,10 @@ impl CodexRateLimitsSource {
             provider_credits: credits_from_read_response(&response, at)
                 .into_iter()
                 .collect(),
+            plans: plan_from_read_response(&response)
+                .map(|name| provider_plan("codex", name, at))
+                .into_iter()
+                .collect(),
         })
     }
 
@@ -537,6 +573,122 @@ pub fn codex_limits_route_with_clock(
             .with_shared_clock(clock),
         probe,
         credits_interval: limits_interval,
+    })
+}
+
+/// Тариф из CLI перечитывается редко: подписку меняют нечасто, а каждое чтение запускает `claude`.
+const CLAUDE_PLAN_TTL: Duration = Duration::from_secs(6 * 3600);
+/// Повтор, пока CLI тариф не назвал.
+const CLAUDE_PLAN_RETRY: Duration = Duration::from_secs(3600);
+
+#[derive(Default)]
+struct ClaudePlanState {
+    codexbar_named: bool,
+    read_at: Option<Instant>,
+    plan: Option<ProviderPlan>,
+}
+
+/// Маршрут Claude: окна и тариф даёт CodexBar. Пока он тариф не назвал, его называет
+/// `initialize` самого CLI (`subscriptionType`, без хода модели).
+struct ClaudeLimitsSource {
+    codexbar: CodexBarLimitsSource,
+    executable: PathBuf,
+    clock: Clock,
+    state: Mutex<ClaudePlanState>,
+}
+
+impl ClaudeLimitsSource {
+    async fn complete(&self, provider: &str, mut fetched: LimitsFetch) -> LimitsFetch {
+        if provider != "claude" {
+            return fetched;
+        }
+        let now = (self.clock)();
+        {
+            let mut state = self.state.lock().expect("claude plan state");
+            state.codexbar_named |= !fetched.plans.is_empty();
+            // Название CodexBar подробнее («Claude Max 20x» против «Claude Max»): после него
+            // запас молчит, чтобы сбой или пауза CodexBar не подменяли тариф.
+            if state.codexbar_named {
+                return fetched;
+            }
+            let keep = if state.plan.is_some() {
+                CLAUDE_PLAN_TTL
+            } else {
+                CLAUDE_PLAN_RETRY
+            };
+            if state
+                .read_at
+                .is_some_and(|at| now.saturating_duration_since(at) < keep)
+            {
+                fetched.plans.extend(state.plan.clone());
+                return fetched;
+            }
+        }
+        let read = plan_probe(&self.executable).await;
+        let mut state = self.state.lock().expect("claude plan state");
+        state.read_at = Some(now);
+        match read {
+            Ok(name) => {
+                state.plan = name.map(|name| provider_plan(provider, name, super::now_ms()));
+            }
+            // Прежнее название остаётся: сбой запуска не значит, что подписка кончилась.
+            Err(reason) => {
+                tracing::debug!(kind = "claude_plan_probe_failed", reason = %reason, "claude plan probe failed");
+            }
+        }
+        fetched.plans.extend(state.plan.clone());
+        fetched
+    }
+}
+
+#[async_trait::async_trait]
+impl LimitsSource for ClaudeLimitsSource {
+    async fn poll(&self, provider: &str) -> Vec<LimitObservation> {
+        self.codexbar.poll(provider).await
+    }
+
+    async fn poll_idle(&self, provider: &str) -> Vec<LimitObservation> {
+        self.codexbar.poll_idle(provider).await
+    }
+
+    async fn poll_report(&self, provider: &str, idle: bool) -> LimitsFetch {
+        self.complete(provider, self.codexbar.poll_report(provider, idle).await)
+            .await
+    }
+
+    async fn poll_refresh(&self, provider: &str) -> LimitsFetch {
+        self.complete(provider, self.codexbar.poll_refresh(provider).await)
+            .await
+    }
+
+    fn retry_in(&self, provider: &str) -> Option<Duration> {
+        self.codexbar.retry_in(provider)
+    }
+}
+
+/// Сборка маршрута Claude, общая для воркера и тестов.
+pub fn claude_limits_route(
+    executable: PathBuf,
+    codexbar_path: Option<PathBuf>,
+    limits_interval: Duration,
+) -> Arc<dyn LimitsSource> {
+    claude_limits_route_with_clock(executable, codexbar_path, limits_interval, Instant::now)
+}
+
+/// Тот же маршрут с подставными часами.
+pub fn claude_limits_route_with_clock(
+    executable: PathBuf,
+    codexbar_path: Option<PathBuf>,
+    limits_interval: Duration,
+    clock: impl Fn() -> Instant + Send + Sync + 'static,
+) -> Arc<dyn LimitsSource> {
+    let clock: Clock = Arc::new(clock);
+    Arc::new(ClaudeLimitsSource {
+        codexbar: CodexBarLimitsSource::new(codexbar_path, limits_interval, None)
+            .with_shared_clock(clock.clone()),
+        executable,
+        clock,
+        state: Mutex::default(),
     })
 }
 
@@ -890,7 +1042,12 @@ account = "second"
         )
         .unwrap();
         let mut fetched = rig().source.poll_report("kimi", false).await;
-        stamp_report(&config, &mut fetched.observations, &mut fetched.absent);
+        stamp_report(
+            &config,
+            &mut fetched.observations,
+            &mut fetched.absent,
+            &mut fetched.plans,
+        );
         let rows: Vec<_> = fetched
             .observations
             .iter()

@@ -371,7 +371,7 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
       }
 
       case "quota_exhausted": {
-        const time = fmt.clock(Date.parse(h.wake_at));
+        const time = fmt.whenTime(Date.parse(h.wake_at), ctx.now);
         cards.push({
           key: "hold:quota_exhausted",
           tone: "warning",

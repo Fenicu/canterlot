@@ -9,6 +9,7 @@
     type SecretRequestAnswer,
     type SecretRequestView
   } from '#lib/requests/secretRequest.js';
+  import { ticker } from '#lib/ticker.svelte.js';
 
   let {
     view,
@@ -22,6 +23,7 @@
     disabled?: boolean;
   } = $props();
 
+  const today = $derived(ticker.day);
   let value = $state('');
   let multiline = $state(false);
   let inputEl: HTMLInputElement | HTMLTextAreaElement | undefined = $state();
@@ -33,7 +35,7 @@
       ? 'Передаю на машину…'
       : busy === 'revoking'
         ? 'Отзываю…'
-        : secretRequestLine(view)
+        : secretRequestLine(view, today)
   );
   const showsInput = $derived(
     (secretRequestShowsField(view) || view.state === 'sending') && busy !== 'declining'

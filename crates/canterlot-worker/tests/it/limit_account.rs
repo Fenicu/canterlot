@@ -74,7 +74,7 @@ fn invalid_account_stops_the_worker_at_load() {
 
 #[test]
 fn poll_reports_are_stamped_with_the_account_of_their_provider() {
-    use canterlot_proto::worker::v1::{LimitAbsence, LimitObservation};
+    use canterlot_proto::worker::v1::{LimitAbsence, LimitObservation, ProviderPlan};
     let config = load("[claude_code]\n[opencode]\naccount = \"b-opencode\"\n").unwrap();
     let observation = |provider: &str| LimitObservation {
         provider: provider.into(),
@@ -91,7 +91,19 @@ fn poll_reports_are_stamped_with_the_account_of_their_provider() {
             ..Default::default()
         },
     ];
-    canterlot_worker::machine::limits::stamp_report(&config, &mut observations, &mut absent);
+    let plan = |provider: &str| ProviderPlan {
+        provider: provider.into(),
+        ..Default::default()
+    };
+    let mut plans = vec![plan("opencode"), plan("claude")];
+    canterlot_worker::machine::limits::stamp_report(
+        &config,
+        &mut observations,
+        &mut absent,
+        &mut plans,
+    );
+    assert_eq!(plans[0].account, "b-opencode");
+    assert_eq!(plans[1].account, "owner");
     assert_eq!(observations[0].account, "b-opencode");
     assert_eq!(observations[1].account, "owner");
     assert_eq!(absent[0].account, "b-opencode");

@@ -31,6 +31,7 @@ describe('timeline/system alarm', () => {
         }
       }),
       'полный текст',
+      CREATED,
       CREATED
     );
     expect(view).toMatchObject({
@@ -338,7 +339,8 @@ describe('timeline/system limits', () => {
           resets_at: '2026-11-10T04:00:00.000Z'
         }
       }),
-      'текст'
+      'текст',
+      NOW
     );
     expect(view).toMatchObject({
       kind: 'limit_resumed',
@@ -359,7 +361,8 @@ describe('timeline/system limits', () => {
         title: 'Сборка',
         event: { kind: 'quota_paused', session_id: 's1', provider: 'claude', window: 'weekly', resets_at: '2026-11-10T04:00:00.000Z' }
       }),
-      'текст'
+      'текст',
+      NOW
     );
     expect(view).toMatchObject({
       kind: 'quota_paused',

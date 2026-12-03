@@ -1,6 +1,7 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
   import { fmt } from '#lib/format/ru.js';
+  import { ticker } from '#lib/ticker.svelte.js';
   import type { InputView } from '#lib/stores/inputs.js';
   import TextBlock from '#lib/timeline/TextBlock.svelte';
   import SystemBubble from '#lib/timeline/SystemBubble.svelte';
@@ -30,6 +31,7 @@
     open,
     onToggle
   }: { input: InputView; conversationId: string; open: boolean; onToggle: () => void } = $props();
+  const today = $derived(ticker.day);
 
   const origin = $derived(input.origin);
   const event = $derived(origin?.event ?? null);
@@ -41,10 +43,10 @@
   const alarm = $derived(origin?.kind === 'alarm' ? alarmEntryLine(origin, input.text) : null);
   const nudge = $derived(origin?.kind === 'nudge' ? nudgeEntryLine(origin) : null);
   const system = $derived(
-    alarmView(origin, input.text, input.createdAt) ??
+    alarmView(origin, input.text, input.createdAt, today) ??
       machineView(origin, input.text) ??
       contextView(origin, input.text, conversationId) ??
-      limitView(origin, input.text)
+      limitView(origin, input.text, today)
   );
   // Подпись события не зависит от строки будильника: правка плашки не пересчитывает её.
   const line = $derived(
@@ -113,7 +115,7 @@
     {/if}
     {#if input.createdAt !== null}
       <footer class="stamp" data-role="event-footer">
-        <time class="tap-target" datetime={new Date(input.createdAt).toISOString()} use:timeTip={input.createdAt}>{fmt.clock(input.createdAt)}</time>
+        <time class="tap-target" datetime={new Date(input.createdAt).toISOString()} use:timeTip={input.createdAt}>{fmt.messageTime(input.createdAt, today)}</time>
       </footer>
     {/if}
   </article>

@@ -167,7 +167,7 @@ export function spawnWord(call: CardCall, data: SpawnData, now: number): Session
           : { word: 'ждёт владельца', tone: 'warning', live: false };
     case 'queued': {
       const next = data.queue?.notBefore ?? null;
-      return { word: next !== null && next > now ? `следующий в ${fmt.clock(next)}` : 'в очереди', tone: 'warning', live: false };
+      return { word: next !== null && next > now ? `следующий ${fmt.whenAt(next, now)}` : 'в очереди', tone: 'warning', live: false };
     }
     case 'cancelled':
       return { word: 'отменён', tone: 'muted', live: false };

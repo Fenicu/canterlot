@@ -1271,14 +1271,6 @@ message LimitAbsence {
   string account = 4;
 }
 
-message LimitsReport {
-  repeated LimitObservation observations = 1;
-  repeated LimitAbsence absent = 2;
-  repeated ProviderCredential credentials = 3;
-  repeated ProviderCredits provider_credits = 4;
-  repeated ProviderPlan plans = 5;
-}
-
 // Название тарифа подписки, как его назвал источник (CodexBar, CLI). Только название:
 // без почты, организации и других полей учётной записи.
 message ProviderPlan {
@@ -1286,6 +1278,14 @@ message ProviderPlan {
   string account = 2;  // пусто: хаб ставит учётную запись по правилам показаний
   string plan = 3;
   uint64 observed_machine_ms = 4;
+}
+
+message LimitsReport {
+  repeated LimitObservation observations = 1;
+  repeated LimitAbsence absent = 2;
+  repeated ProviderCredential credentials = 3;
+  repeated ProviderCredits provider_credits = 4;
+  repeated ProviderPlan plans = 5;
 }
 
 // Конец входа провайдера на машине: то, что `result` Claude Code называет

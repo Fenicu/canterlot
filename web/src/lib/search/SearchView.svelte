@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
 	import { fmt } from '#lib/format/ru.js';
+	import { ticker } from '#lib/ticker.svelte.js';
 	import { modelLabel } from '#lib/format/labels.js';
 	import Segmented from '#lib/ui/Segmented.svelte';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -23,7 +24,7 @@
 	} = $props();
 
 	const DEBOUNCE_MS = 300;
-	const now = Date.now();
+	const now = $derived(ticker.day);
 	let field = $state<HTMLInputElement | null>(null);
 	let scroller = $state<HTMLElement | null>(null);
 	let sentinel = $state<HTMLElement | null>(null);

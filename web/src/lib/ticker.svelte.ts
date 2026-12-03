@@ -30,6 +30,17 @@ export class SharedTicker {
     return this.#second;
   }
 
+  /**
+   * Начало местных суток для подписей с датой. Читается через `$derived`: тогда
+   * подпись пересчитывается только на смене дня, а не каждую секунду.
+   */
+  get day(): number {
+    void this.#second;
+    // Дата одноразовая, состоянием не становится: реактивность даёт чтение секунды выше.
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity
+    return new Date().setHours(0, 0, 0, 0);
+  }
+
   retain(): () => void {
     this.#users += 1;
     if (this.#users === 1) {

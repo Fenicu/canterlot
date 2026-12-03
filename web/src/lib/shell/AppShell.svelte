@@ -13,6 +13,7 @@
   import type { Snippet, Component } from 'svelte';
   import { onMount } from 'svelte';
   import ConnectionBanner from './ConnectionBanner.svelte';
+  import ConnectionToast from './ConnectionToast.svelte';
   import { dockForm, layoutMode, type LayoutMode } from './layout';
   import { pane } from './pane.svelte';
   import Nav from './Nav.svelte';
@@ -159,7 +160,7 @@
   const onNew = $derived(path === '/new');
   const harness = $derived(path.startsWith('/__test'));
   const nav = $derived(path.startsWith('/machines') ? 'machines' : path.startsWith('/limits') ? 'limits' : path.startsWith('/presets') ? 'presets' : path.startsWith('/settings') ? 'settings' : 'sessions');
-  // Баннер говорит про связь, а не про данные: его собственные часы не замирают.
+  // Тост говорит про связь, а не про данные: его часы не замирают вместе с остальными.
   const wallNow = $derived.by(() => {
     void ticker.second;
     return clock.serverNow();
@@ -192,7 +193,7 @@
     return () => window.clearInterval(timer);
   });
 
-  // Баннер связи уже виден пять секунд — картина замирает, пока связь не вернётся.
+  // Об обрыве уже сказано пять секунд назад — картина замирает, пока связь не вернётся.
   $effect(() => {
     const status = runtime?.connection.status;
     if (!status) return;
@@ -336,8 +337,6 @@
   {#snippet banner(ownSlot = false)}
     <ConnectionBanner
       phase={runtime?.connection.status.phase ?? 'connecting'}
-      since={runtime?.connection.status.since ?? 0}
-      now={wallNow}
       scope={runtime?.list.status ?? 'idle'}
       stale={connectionStale.stale}
       lastAt={runtime?.connection.status.lastFrameAt ?? 0}
@@ -405,6 +404,15 @@
     {#if overlay}{@render overlay()}{/if}
   {:else}
     {@render banner()}
+  {/if}
+  <!-- Один на оболочку и вне веток раскладки: смена маршрута или поворот не должны забывать, о чём уже сказано. -->
+  {#if !signingIn}
+    <ConnectionToast
+      phase={runtime?.connection.status.phase ?? 'connecting'}
+      since={runtime?.connection.status.since ?? 0}
+      now={wallNow}
+      lastAt={runtime?.connection.status.lastFrameAt ?? 0}
+    />
   {/if}
 </div>
 
@@ -478,7 +486,7 @@
     flex-basis: calc(var(--sidebar-width) + var(--rail-width));
   }
 
-  /* Баннер связи лежит в панели чата поверх содержимого, не в потоке. */
+  /* Баннер лежит в панели чата поверх содержимого, не в потоке. */
   [data-pane="chat"] {
     position: relative;
     flex: 1;

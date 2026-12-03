@@ -1,6 +1,7 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
   import { fmt } from '#lib/format/ru.js';
+  import { ticker } from '#lib/ticker.svelte.js';
   import { modelAliasNote, resolvedModelLabel } from '#lib/format/labels.js';
   import Icon from '#lib/ui/Icon.svelte';
   import { inView } from '#lib/ui/in-view.js';
@@ -33,6 +34,7 @@
     copy?: boolean;
     onopen: (id: string, node?: HTMLElement | null) => void;
   } = $props();
+  const today = $derived(ticker.day);
 
   function runtime() {
     try {
@@ -57,7 +59,7 @@
     const parsed = item.last_activity_at ? Date.parse(item.last_activity_at) : Number.NaN;
     return Number.isFinite(parsed) ? parsed : null;
   });
-  const stamp = $derived(stampTs !== null ? fmt.clock(stampTs) : '');
+  const stamp = $derived(stampTs !== null ? fmt.messageTime(stampTs, today) : '');
   const queued = $derived(item.queue?.queued ?? 0);
   const snoozedAt = $derived(snoozedUntil(item, now));
   const modelNote = $derived([item.harness.title, resolvedModelLabel(item.model, item.model_resolved), item.machine.name, modelAliasNote(item.model, item.model_resolved)].filter(Boolean).join(' · '));
@@ -116,7 +118,7 @@
           <span class="plan" data-role="plan-badge"><span class="sr-only">{plan.label}</span><span aria-hidden="true">{plan.text}</span></span>
         {/if}
         {#if snoozedAt !== null}
-          <span class="snoozed" data-snoozed><span class="sr-only">Отложена</span>до {fmt.clock(snoozedAt)}</span>
+          <span class="snoozed" data-snoozed><span class="sr-only">Отложена</span>до {fmt.whenTime(snoozedAt, today)}</span>
         {/if}
         {#if item.notifications_muted}
           <span class="muted" data-notifications-muted><span class="sr-only">Без уведомлений</span><Icon name="bellOff" /></span>
