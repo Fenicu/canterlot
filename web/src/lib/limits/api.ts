@@ -1,4 +1,3 @@
-// Типы написаны руками по контракту хаба: сгенерированный клиент их пока не знает.
 import { ApiError, http } from '#lib/api/http.js';
 import { BUILTIN_SUBSCRIPTIONS, DEFAULT_DISPLAY, type LimitDisplay, type Subscription } from './registry.js';
 
