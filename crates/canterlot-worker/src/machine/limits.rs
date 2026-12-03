@@ -15,7 +15,8 @@ use crate::adapter::codex::{
     limits::{credits_from_read_response, observations_from_read_response},
     probe,
 };
-use crate::config::CodexConfig;
+use crate::adapter::pi::{self, PiProbeError, usage::UsageWindow};
+use crate::config::{CodexConfig, PiConfig};
 
 const FIRST_TICK_MAX_DELAY: Duration = Duration::from_secs(60);
 const CODEX_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -148,11 +149,30 @@ impl LimitsSource for FileLimitsSource {
 /// Время последнего показания лимитов, пришедшего от живого исполнения, по провайдеру.
 /// Воркер отмечает его, пересылая записи `LimitObserved` из SJ.
 #[derive(Clone, Default)]
-pub struct LiveLimits(Arc<Mutex<HashMap<String, Instant>>>);
+pub struct LiveLimits {
+    seen: Arc<Mutex<HashMap<String, Instant>>>,
+    kimi_turns: Arc<tokio::sync::Notify>,
+}
 
 impl LiveLimits {
+    /// Конец хода Pi на модели подписки Kimi просит свежий опрос: своих показаний
+    /// такой ход не приносит. Несколько концов до опроса сливаются в один.
+    pub fn note_run_finished(&self, finished: &canterlot_proto::worker::v1::RunFinished) {
+        if finished
+            .usage
+            .iter()
+            .any(|usage| usage.model.starts_with(KIMI_MODEL_PREFIX))
+        {
+            self.kimi_turns.notify_one();
+        }
+    }
+
+    pub async fn kimi_turn_ended(&self) {
+        self.kimi_turns.notified().await;
+    }
+
     pub fn note(&self, provider: &str, at: Instant) {
-        let mut seen = self.0.lock().expect("live limits lock");
+        let mut seen = self.seen.lock().expect("live limits lock");
         let last = seen.entry(provider.to_owned()).or_insert(at);
         *last = (*last).max(at);
     }
@@ -169,7 +189,7 @@ impl LiveLimits {
     }
 
     pub fn last(&self, provider: &str) -> Option<Instant> {
-        self.0
+        self.seen
             .lock()
             .expect("live limits lock")
             .get(provider)
@@ -520,6 +540,162 @@ pub fn codex_limits_route_with_clock(
     })
 }
 
+/// Провайдер лимитов подписки Kimi; модели Pi этой подписки — `kimi-coding/*`.
+pub const KIMI_PROVIDER: &str = "kimi";
+pub const KIMI_PI_PROVIDER: &str = "kimi-coding";
+const KIMI_MODEL_PREFIX: &str = "kimi-coding/";
+/// Обычный интервал опроса без поводов.
+pub const KIMI_POLL_INTERVAL: Duration = Duration::from_secs(300);
+/// Проба запускает процесс Pi: не чаще раза в минуту на всю машину.
+const KIMI_MIN_GAP: Duration = Duration::from_secs(60);
+const KIMI_WARN_EVERY: Duration = Duration::from_secs(30 * 60);
+
+type KimiFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<UsageWindow>, String>> + Send>>;
+/// Один опрос: окна или короткий код отказа без чужих текстов.
+type KimiProbe = Arc<dyn Fn() -> KimiFuture + Send + Sync>;
+type KimiAvailable = Arc<dyn Fn() -> bool + Send + Sync>;
+
+#[derive(Default)]
+struct KimiState {
+    last_probe: Option<Instant>,
+    /// Просьба пришла раньше минуты и ждёт повтора.
+    pending: bool,
+    warned_at: Option<Instant>,
+}
+
+/// Временный каталог пробы; убирается и тогда, когда опрос брошен посередине.
+struct ProbeDir(PathBuf);
+
+impl Drop for ProbeDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn probe_kimi(cfg: PiConfig, data_dir: PathBuf) -> Result<Vec<UsageWindow>, String> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let env = |name: &str| std::env::var_os(name);
+    let install = pi::resolve(&cfg, &home, &env).map_err(|_| "pi_not_found".to_owned())?;
+    let work = ProbeDir(data_dir.join(format!("pi-probe-{}", uuid::Uuid::now_v7().simple())));
+    let reply = pi::usage::probe(&cfg, &install, &work.0)
+        .await
+        .map_err(|error| {
+            match error {
+                PiProbeError::Spawn(_) => "pi_spawn_failed",
+                PiProbeError::Timeout => "pi_timeout",
+                PiProbeError::Closed => "pi_closed",
+                PiProbeError::Refused(_) => "pi_refused",
+                PiProbeError::Io(_) => "pi_io",
+            }
+            .to_owned()
+        })?;
+    if reply.status == "ok" {
+        Ok(reply.windows)
+    } else {
+        Err(reply.status)
+    }
+}
+
+/// Окна подписки Kimi из отдельной пробы Pi. Работает, пока в каталоге Pi есть модели
+/// `kimi-coding/*`; после сбоя молчит, и прежнее показание стареет как обычно.
+pub struct KimiUsageSource {
+    available: KimiAvailable,
+    probe: KimiProbe,
+    state: Mutex<KimiState>,
+}
+
+impl KimiUsageSource {
+    pub fn new(cfg: PiConfig, data_dir: PathBuf, available: KimiAvailable) -> Self {
+        Self::with_probe(
+            available,
+            Arc::new(move || Box::pin(probe_kimi(cfg.clone(), data_dir.clone()))),
+        )
+    }
+
+    fn with_probe(available: KimiAvailable, probe: KimiProbe) -> Self {
+        Self {
+            available,
+            probe,
+            state: Mutex::default(),
+        }
+    }
+
+    async fn fetch(&self, provider: &str) -> Vec<LimitObservation> {
+        if provider != KIMI_PROVIDER {
+            return Vec::new();
+        }
+        let available = (self.available)();
+        {
+            let mut state = self.state.lock().expect("kimi poll state");
+            let now = Instant::now();
+            if !available {
+                state.pending = false;
+                return Vec::new();
+            }
+            if state
+                .last_probe
+                .is_some_and(|at| now.duration_since(at) < KIMI_MIN_GAP)
+            {
+                state.pending = true;
+                return Vec::new();
+            }
+            state.last_probe = Some(now);
+            state.pending = false;
+        }
+        match (self.probe)().await {
+            Ok(windows) => {
+                let at = super::now_ms();
+                windows
+                    .into_iter()
+                    .map(|window| LimitObservation {
+                        provider: KIMI_PROVIDER.into(),
+                        window: window.window as i32,
+                        used_permille: window.used_permille,
+                        resets_at_ms: window.resets_at_ms,
+                        observed_machine_ms: at,
+                        ..Default::default()
+                    })
+                    .collect()
+            }
+            Err(status) => {
+                let mut state = self.state.lock().expect("kimi poll state");
+                if state
+                    .warned_at
+                    .is_none_or(|at| at.elapsed() >= KIMI_WARN_EVERY)
+                {
+                    state.warned_at = Some(Instant::now());
+                    tracing::warn!(
+                        kind = "kimi_usage_probe_failed",
+                        status = %status,
+                        "kimi usage probe failed"
+                    );
+                }
+                Vec::new()
+            }
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl LimitsSource for KimiUsageSource {
+    async fn poll(&self, provider: &str) -> Vec<LimitObservation> {
+        self.fetch(provider).await
+    }
+
+    fn retry_in(&self, provider: &str) -> Option<Duration> {
+        let state = self.state.lock().expect("kimi poll state");
+        if provider != KIMI_PROVIDER || !state.pending {
+            return None;
+        }
+        state
+            .last_probe
+            .map(|at| (at + KIMI_MIN_GAP).saturating_duration_since(Instant::now()))
+    }
+}
+
 pub struct RoutedLimitsSource {
     routes: HashMap<String, Arc<dyn LimitsSource>>,
     default: Arc<dyn LimitsSource>,
@@ -598,5 +774,175 @@ mod idle_ticker_tests {
 
         tokio::time::advance(Duration::from_secs(5)).await;
         assert_eq!(ticker.tick().await, vec!["claude".to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod kimi_tests {
+    use super::*;
+    use canterlot_proto::worker::v1::{LimitWindow, ModelUsage, RunFinished};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct Rig {
+        source: KimiUsageSource,
+        probes: Arc<AtomicUsize>,
+        models: Arc<AtomicBool>,
+        fail: Arc<AtomicBool>,
+    }
+
+    fn rig() -> Rig {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let models = Arc::new(AtomicBool::new(true));
+        let fail = Arc::new(AtomicBool::new(false));
+        let available = {
+            let models = models.clone();
+            Arc::new(move || models.load(Ordering::SeqCst))
+        };
+        let probe: KimiProbe = {
+            let (probes, fail) = (probes.clone(), fail.clone());
+            Arc::new(move || {
+                probes.fetch_add(1, Ordering::SeqCst);
+                let failed = fail.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if failed {
+                        return Err("http_500".to_owned());
+                    }
+                    Ok([(LimitWindow::FiveHour, 277), (LimitWindow::Monthly, 34)]
+                        .into_iter()
+                        .map(
+                            |(window, used_permille)| crate::adapter::pi::usage::UsageWindow {
+                                window,
+                                used_permille,
+                                resets_at_ms: 1,
+                            },
+                        )
+                        .collect())
+                })
+            })
+        };
+        Rig {
+            source: KimiUsageSource::with_probe(available, probe),
+            probes,
+            models,
+            fail,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn silent_without_kimi_models_and_for_other_providers() {
+        let rig = rig();
+        assert!(rig.source.poll("codex").await.is_empty());
+        rig.models.store(false, Ordering::SeqCst);
+        assert!(rig.source.poll("kimi").await.is_empty());
+        assert!(rig.source.poll_idle("kimi").await.is_empty());
+        assert_eq!(rig.source.retry_in("kimi"), None);
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn triggers_within_a_minute_give_one_probe_and_one_follow_up() {
+        let rig = rig();
+        assert_eq!(rig.source.poll("kimi").await.len(), 2);
+        assert_eq!(rig.source.retry_in("kimi"), None);
+        tokio::time::advance(Duration::from_secs(20)).await;
+        for _ in 0..5 {
+            assert!(rig.source.poll("kimi").await.is_empty());
+            assert!(
+                rig.source
+                    .poll_refresh("kimi")
+                    .await
+                    .observations
+                    .is_empty()
+            );
+        }
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 1);
+        // Конец хода не теряется: источник просит повтор, когда минута пройдёт.
+        assert_eq!(rig.source.retry_in("kimi"), Some(Duration::from_secs(40)));
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert_eq!(rig.source.poll_idle("kimi").await.len(), 2);
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 2);
+        assert_eq!(rig.source.retry_in("kimi"), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_probe_reports_nothing() {
+        let rig = rig();
+        rig.fail.store(true, Ordering::SeqCst);
+        let fetched = rig.source.poll_report("kimi", true).await;
+        assert_eq!(fetched, LimitsFetch::default());
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_report_is_kimi_stamped_with_the_pi_account() {
+        let config: crate::config::WorkerConfig = toml::from_str(
+            r#"
+hub_url = "https://localhost:1"
+ca_cert = "/tmp/ca.pem"
+token_file = "/tmp/token"
+machine_id = "00000000-0000-0000-0000-000000000001"
+installation_id = "00000000-0000-0000-0000-000000000002"
+restore_generation = "00000000-0000-0000-0000-000000000003"
+data_dir = "/tmp/data"
+[pi]
+account = "second"
+"#,
+        )
+        .unwrap();
+        let mut fetched = rig().source.poll_report("kimi", false).await;
+        stamp_report(&config, &mut fetched.observations, &mut fetched.absent);
+        let rows: Vec<_> = fetched
+            .observations
+            .iter()
+            .map(|o| {
+                (
+                    o.provider.as_str(),
+                    o.window,
+                    o.used_permille,
+                    o.account.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("kimi", LimitWindow::FiveHour as i32, 277, "second"),
+                ("kimi", LimitWindow::Monthly as i32, 34, "second"),
+            ]
+        );
+        assert!(fetched.observations[0].observed_machine_ms > 0);
+    }
+
+    fn finished(model: &str) -> RunFinished {
+        RunFinished {
+            usage: vec![ModelUsage {
+                model: model.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_end_of_a_kimi_turn_asks_for_a_poll() {
+        let live = LiveLimits::default();
+        live.note_run_finished(&finished("openai/gpt"));
+        let wait = Duration::from_secs(1);
+        assert!(
+            tokio::time::timeout(wait, live.kimi_turn_ended())
+                .await
+                .is_err()
+        );
+        live.note_run_finished(&finished("kimi-coding/k2"));
+        live.note_run_finished(&finished("kimi-coding/k2"));
+        tokio::time::timeout(wait, live.kimi_turn_ended())
+            .await
+            .expect("a kimi turn ended");
+        assert!(
+            tokio::time::timeout(wait, live.kimi_turn_ended())
+                .await
+                .is_err(),
+            "ends before the poll coalesce"
+        );
     }
 }

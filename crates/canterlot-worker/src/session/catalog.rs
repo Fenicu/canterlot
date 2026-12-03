@@ -387,6 +387,19 @@ impl Catalogs {
         self.report.subscribe()
     }
 
+    /// Есть ли в отфильтрованном каталоге Pi модели этого провайдера.
+    pub(super) fn has_pi_provider(&self, provider: &str) -> bool {
+        let state = self.state.lock().expect("catalog lock");
+        state.pi.as_ref().is_some_and(|catalog| {
+            catalog.models.iter().any(|model| {
+                model
+                    .id
+                    .split_once('/')
+                    .is_some_and(|(found, _)| found == provider)
+            })
+        })
+    }
+
     pub(super) fn npm(&self) -> &LatestVersions {
         &self.npm
     }
@@ -887,6 +900,18 @@ executable = "/opt/pi"
 
         task.abort();
         let _ = task.await;
+    }
+
+    #[test]
+    fn pi_providers_are_seen_only_while_their_models_are_listed() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        let catalogs = Catalogs::new();
+        assert!(!catalogs.has_pi_provider("kimi-coding"));
+        catalogs.insert(&config, pi_slot(&["kimi-coding/k2"], "1.0"));
+        assert!(catalogs.has_pi_provider("kimi-coding"));
+        catalogs.insert(&config, pi_slot(&["mock/kimi-coding"], "1.0"));
+        assert!(!catalogs.has_pi_provider("kimi-coding"));
     }
 
     /// Периодическая проба идёт без смены файлов и обновляет отчёт по сигналу.
