@@ -1729,6 +1729,26 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     return route.fallback();
   });
 
+  await page.route('**/api/v1/subscriptions', async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    await route.fulfill({ headers: headers(), json: { subscriptions: api.subscriptions } });
+  });
+
+  await page.route('**/api/v1/limit-display', async (route) => {
+    const method = route.request().method();
+    if (method === 'GET') {
+      await route.fulfill({ headers: headers(), json: api.limitDisplay });
+      return;
+    }
+    if (method !== 'PUT') return route.fallback();
+    if (!route.request().headers()['idempotency-key']) {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Нужен Idempotency-Key') });
+      return;
+    }
+    api.limitDisplay = route.request().postDataJSON() as typeof api.limitDisplay;
+    await route.fulfill({ headers: headers(), json: api.limitDisplay });
+  });
+
   await page.route('**/api/v1/limit-settings', async (route) => {
     const method = route.request().method();
     if (method === 'GET') {

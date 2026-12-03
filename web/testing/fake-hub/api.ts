@@ -4,6 +4,7 @@ import type { AlarmView, HistoryBlock, HistoryInput, HistoryItem, HistoryPage, L
 import type { DelegationNode } from '../../src/lib/stores/delegation';
 import type { Counts, ListRow, ListSnapshot } from '../../src/lib/stores/list.svelte';
 import type { ProviderLimits } from '../../src/lib/stores/limits';
+import { BUILTIN_SUBSCRIPTIONS, DEFAULT_DISPLAY, type LimitDisplay, type Subscription } from '../../src/lib/limits/registry';
 import type { MachineRecord } from '../../src/lib/stores/machines.svelte';
 import type { RunInfo } from '../../src/lib/stores/run';
 import type { TodoList } from '../../src/lib/stores/todos.svelte';
@@ -251,6 +252,9 @@ export class FakeHubApi {
 	groups: ListSnapshot['groups'] = [];
 	counts: Counts = { all: 0, pinned: 0, archived: 0, trashed: 0, groups: [] };
 	limits: ProviderLimits[] = [];
+	/** Реестр подписок и настройка показа лимитов на главном. */
+	subscriptions: Subscription[] = structuredClone(BUILTIN_SUBSCRIPTIONS);
+	limitDisplay: LimitDisplay = structuredClone(DEFAULT_DISPLAY);
 	truncated = false;
 	presets = new Map<string, FakePreset>();
 	readonly nudgeRules = new Map<string, NudgeRuleView>();

@@ -1,0 +1,311 @@
+// Одна модель лимитов для всех видов главного экрана и листа подробностей.
+import {
+  accountCreditEntries,
+  accountCreditLines,
+  accountCredentialLines,
+  accountOf,
+  accountRank,
+  dayClock,
+  limitKey,
+  limitView,
+  multiAccountProviders,
+  statusBadge,
+  type CreditEntry,
+  type CredentialLine,
+  type LimitThresholds,
+  type MeterTone,
+  type MeterView,
+  type ProviderLimits,
+  type StatusBadge
+} from '#lib/stores/limits.js';
+import { paymentDate, paymentMarker, type ProviderBillingView } from '#lib/screens/settings/providerBilling.js';
+import { fmt } from '#lib/format/ru.js';
+import type { LimitDisplay, Subscription, WindowId } from './api.js';
+import { orderedSubscriptions } from './display.js';
+
+const DAY_MS = 86_400_000;
+
+export const WINDOW_IDS: readonly WindowId[] = ['five_hour', 'weekly', 'weekly_fable', 'monthly'];
+const WINDOW_LABEL: Record<WindowId, string> = { five_hour: '5 часов', weekly: 'Неделя', weekly_fable: 'Fable, неделя', monthly: 'Месяц' };
+const WINDOW_SHORT: Record<WindowId, string> = { five_hour: '5ч', weekly: 'нед', weekly_fable: 'Fable', monthly: 'мес' };
+const METER: Record<WindowId, 'five' | 'week' | 'fable' | 'month'> = { five_hour: 'five', weekly: 'week', weekly_fable: 'fable', monthly: 'month' };
+
+export type WindowState = 'live' | 'stale' | 'absent' | 'unknown';
+
+export interface WindowView {
+  id: WindowId;
+  label: string;
+  short: string;
+  state: WindowState;
+  meter: MeterView;
+  tone: MeterTone;
+}
+
+export type NoteKind = 'forecast' | 'payment' | 'login' | 'credits';
+const NOTE_RANK: Record<NoteKind, number> = { forecast: 0, payment: 1, login: 2, credits: 3 };
+
+export interface Note {
+  kind: NoteKind;
+  subscription: string;
+  /** Ключ пары, чьи подробности открывает нажатие. */
+  key: string;
+  /** С именем подписки: «Kimi: оплата через 2 дн.». */
+  text: string;
+  /** Без имени, внутри своей карточки. */
+  brief: string;
+  tone: MeterTone;
+  /** Когда наступит событие: при равном виде срочнее то, что раньше. */
+  at: number;
+}
+
+export interface Payment {
+  /** «через 26 дн., 29 декабря». */
+  text: string;
+  tone: MeterTone;
+}
+
+export interface Pair {
+  /** Ключ пары (подписка, учётная запись), как у строк лимитов. */
+  key: string;
+  id: string;
+  account: string;
+  /** Полное имя из реестра, с учётной записью, когда их несколько. */
+  name: string;
+  shortName: string;
+  vendor: string;
+  hidden: boolean;
+  windows: WindowView[];
+  /** Есть хоть одно свежее окно. */
+  hasData: boolean;
+  /** Окна известны, но все устарели. */
+  stale: boolean;
+  /** Самое тесное свежее окно. */
+  tight: WindowView | null;
+  tone: MeterTone;
+  reserve: boolean;
+  estimated: boolean;
+  status: StatusBadge | null;
+  notes: Note[];
+  credentials: CredentialLine[];
+  credits: CreditEntry[];
+  /** Оплата стоит у одной пары подписки. */
+  payment: Payment | null;
+  /** «обновлено 13:02»; пусто — показаний нет. */
+  updated: string;
+  updatedAt: number;
+}
+
+export interface Summary {
+  text: string;
+  tone: MeterTone;
+}
+
+export interface Overview {
+  /** Все пары в порядке владельца, включая скрытые: их показывает лист. */
+  pairs: Pair[];
+  /** Пары главного экрана. */
+  main: Pair[];
+  /** Самая срочная заметка нескрытых подписок. */
+  note: Note | null;
+  /** Заметки подписок, у которых на главном нет ни одной пары. */
+  orphanNotes: Note[];
+  /** Строка вида «Строка»; `null` — показывать нечего. */
+  summary: Summary | null;
+  updated: string;
+  updatedAt: number;
+}
+
+export interface OverviewInput {
+  registry: Subscription[];
+  limits: ProviderLimits[];
+  billing: ProviderBillingView | null;
+  thresholds: LimitThresholds;
+  display: LimitDisplay;
+  now: number;
+}
+
+const urgency = (a: Note, b: Note) => NOTE_RANK[a.kind] - NOTE_RANK[b.kind] || a.at - b.at;
+
+function windowViews(subscription: Subscription, row: ProviderLimits | null, now: number, cfg: LimitThresholds): WindowView[] {
+  const view = row ? limitView(row, now, cfg) : null;
+  return WINDOW_IDS.flatMap((id) => {
+    const listed = subscription.windows.includes(id);
+    const seen = view?.[METER[id]] ?? null;
+    if (!listed && !seen?.known) return [];
+    const meter: MeterView = seen ?? {
+      absent: false, known: false, fill: 0, text: 'нет данных', tone: 'normal', stale: false,
+      reset: '', resetSpan: '', resetShort: '', resetLong: '', resetAt: Number.NaN, forecast: null, observedAt: Number.NaN
+    };
+    const state: WindowState = meter.absent ? 'absent' : !meter.known ? 'unknown' : meter.stale ? 'stale' : 'live';
+    const tone: MeterTone = state !== 'live' ? 'normal' : meter.tone === 'normal' && meter.forecast?.before ? 'warning' : meter.tone;
+    return [{ id, label: WINDOW_LABEL[id], short: WINDOW_SHORT[id], state, meter, tone }];
+  });
+}
+
+/** Наименьший остаток; при равном — тот, чей сброс ближе. */
+function tightest(windows: WindowView[]): WindowView | null {
+  const reset = (item: WindowView) => (Number.isFinite(item.meter.resetAt) ? item.meter.resetAt : Number.POSITIVE_INFINITY);
+  return windows
+    .filter((item) => item.state === 'live')
+    .toSorted((a, b) => a.meter.fill - b.meter.fill || reset(a) - reset(b))[0] ?? null;
+}
+
+function paymentOf(billing: ProviderBillingView | null, id: string) {
+  const found = billing?.providers.find((item) => item.provider === id);
+  if (!found || found.days_left == null || found.next_payment_on == null) return null;
+  return { days: found.days_left, date: paymentDate(found.next_payment_on) };
+}
+
+function paymentText(days: number, date: string): string {
+  if (days <= 0) return `сегодня, ${date}`;
+  if (days === 1) return `завтра, ${date}`;
+  return `через ${days} дн., ${date}`;
+}
+
+function logins(row: ProviderLimits): { machine?: string; at: number }[] {
+  const machines = row.machine_credentials ?? [];
+  const named = machines.length > 1;
+  const list = machines.length
+    ? machines.map((item) => ({ machine: named ? item.machine_name : undefined, expires: item.expires_at }))
+    : [{ machine: undefined, expires: row.credential_expires_at }];
+  return list.flatMap((item) => {
+    const at = item.expires ? Date.parse(item.expires) : Number.NaN;
+    return Number.isFinite(at) ? [{ machine: item.machine, at }] : [];
+  });
+}
+
+function notesOf(pair: Pair, row: ProviderLimits | null, input: OverviewInput): Note[] {
+  const { display, now } = input;
+  const base = { subscription: pair.id, key: pair.key };
+  const note = (kind: NoteKind, brief: string, tone: MeterTone, at: number): Note =>
+    ({ ...base, kind, brief, text: `${pair.shortName}: ${brief}`, tone, at });
+  const notes: Note[] = [];
+  for (const item of pair.windows) {
+    const forecast = item.meter.forecast;
+    if (item.state !== 'live' || !forecast?.before) continue;
+    const raw = row?.[item.id]?.forecast?.exhausts_at;
+    notes.push(note('forecast', forecast.text, item.tone === 'danger' ? 'danger' : 'warning', raw ? Date.parse(raw) : now));
+  }
+  if (!row) return notes.sort(urgency);
+  if (display.notes.login.enabled) {
+    for (const login of logins(row)) {
+      if (login.at - now > display.notes.login.days * DAY_MS) continue;
+      const where = login.machine ? ` (${login.machine})` : '';
+      const expired = login.at < now;
+      const brief = expired ? `вход${where} закончился` : `вход${where} заканчивается ${fmt.shortDate(login.at)}`;
+      notes.push(note('login', brief, expired ? 'danger' : 'warning', login.at));
+    }
+  }
+  if (display.notes.credits.enabled) {
+    for (const line of accountCreditLines(row, pair.shortName, now)) {
+      const brief = line.text.slice(line.text.indexOf(': ') + 2);
+      notes.push({ ...base, kind: 'credits', brief, text: line.text, tone: line.tone, at: now });
+    }
+  }
+  return notes.sort(urgency);
+}
+
+function summaryOf(main: Pair[], note: Note | null): Summary | null {
+  if (note) return { text: note.text, tone: note.tone };
+  // Сначала тревожные, затем с меньшим остатком и близким сбросом.
+  const closest = main.toSorted((a, b) =>
+    Number(b.tone !== 'normal') - Number(a.tone !== 'normal')
+    || a.tight!.meter.fill - b.tight!.meter.fill
+    || a.tight!.meter.resetAt - b.tight!.meter.resetAt)[0];
+  if (!closest) return null;
+  const { meter } = closest.tight!;
+  const reset = meter.resetShort;
+  if (closest.tone !== 'normal') {
+    return { text: `${closest.shortName}: осталось ${meter.text}${reset ? ` · сброс через ${reset}` : ''}`, tone: closest.tone };
+  }
+  return { text: `Лимиты в норме · ближе всех ${closest.shortName}${reset ? `, сброс через ${reset}` : ''}`, tone: 'normal' };
+}
+
+export function buildOverview(input: OverviewInput): Overview {
+  const { registry, limits, billing, thresholds, display, now } = input;
+  const known = new Set(registry.map((item) => item.id));
+  const rows = limits.filter((row) => known.has(row.provider));
+  const multi = multiAccountProviders(rows);
+  const subscriptions = orderedSubscriptions(registry, display);
+  const rowOf = new Map<string, ProviderLimits>();
+
+  const pairs = subscriptions.flatMap((subscription) => {
+    const payment = subscription.billing ? paymentOf(billing, subscription.id) : null;
+    const own: (ProviderLimits | null)[] = rows
+      .filter((row) => row.provider === subscription.id)
+      .toSorted((a, b) => accountRank(a).localeCompare(accountRank(b)));
+    // Подписка без строки лимитов нужна листу и заметкам, только когда о ней есть что сказать.
+    if (!own.length && payment) own.push(null);
+    const built = own.map((row): Pair => {
+      const key = limitKey(subscription.id, row?.account);
+      const account = accountOf(row ?? {});
+      const suffix = multi.has(subscription.id) ? ` · ${account}` : '';
+      const windows = windowViews(subscription, row, now, thresholds);
+      const tight = tightest(windows);
+      const seen = windows.map((item) => item.meter.observedAt).filter((stamp) => Number.isFinite(stamp));
+      const updatedAt = seen.length ? Math.max(...seen) : 0;
+      if (row) rowOf.set(key, row);
+      return {
+        key,
+        id: subscription.id,
+        account,
+        name: `${subscription.label}${suffix}`,
+        shortName: `${subscription.short_label}${suffix}`,
+        vendor: subscription.vendor,
+        hidden: display.hidden.includes(subscription.id),
+        windows,
+        hasData: tight !== null,
+        stale: tight === null && windows.some((item) => item.state === 'stale'),
+        tight,
+        tone: tight?.tone ?? 'normal',
+        reserve: row?.weekly_reserve_active ?? false,
+        estimated: row?.data_confidence === 'estimated',
+        status: statusBadge(subscription.id, row?.status),
+        notes: [],
+        credentials: row ? accountCredentialLines(row, `${subscription.short_label}${suffix}`, now) : [],
+        credits: row ? accountCreditEntries(row) : [],
+        payment: null,
+        updated: updatedAt ? `обновлено ${dayClock(updatedAt, now)}` : '',
+        updatedAt
+      };
+    });
+    for (const pair of built) pair.notes = notesOf(pair, rowOf.get(pair.key) ?? null, input);
+    const payer = built.find((pair) => pair.hasData) ?? built[0];
+    if (payer && payment) {
+      payer.payment = { text: paymentText(payment.days, payment.date), tone: payment.days <= display.notes.payment.days ? 'warning' : 'normal' };
+      if (display.notes.payment.enabled && payment.days <= display.notes.payment.days) {
+        const brief = paymentMarker(payment.days);
+        const name = subscription.short_label;
+        payer.notes = [...payer.notes, {
+          kind: 'payment' as const, subscription: subscription.id, key: payer.key, brief, text: `${name}: ${brief}`,
+          tone: 'warning' as const, at: now + payment.days * DAY_MS
+        }].sort(urgency);
+      }
+    }
+    return built;
+  });
+
+  const open = pairs.filter((pair) => !pair.hidden);
+  const main = open.filter((pair) => pair.hasData);
+  const notes = open.flatMap((pair) => pair.notes).sort(urgency);
+  const shown = new Set(main.map((pair) => pair.id));
+  const note = notes[0] ?? null;
+  const updatedAt = Math.max(0, ...pairs.map((pair) => pair.updatedAt));
+  return {
+    pairs,
+    main,
+    note,
+    orphanNotes: notes.filter((item) => !shown.has(item.subscription)),
+    summary: summaryOf(main, note),
+    updated: updatedAt ? `обновлено ${dayClock(updatedAt, now)}` : '',
+    updatedAt
+  };
+}
+
+/** Два окна карточки: первые по порядку, самое тесное среди них всегда. */
+export function cardWindows(pair: Pair): WindowView[] {
+  const present = pair.windows.filter((item) => item.state === 'live' || item.state === 'stale');
+  const picked = present.slice(0, 2);
+  if (pair.tight && !picked.some((item) => item.id === pair.tight!.id)) picked.splice(picked.length - 1, 1, pair.tight);
+  return picked;
+}

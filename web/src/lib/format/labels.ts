@@ -1,3 +1,4 @@
+import { subscriptionName } from "#lib/limits/registry.js";
 /** Подписи значений протокола: хранимые значения не меняются, сырая строка на экран не попадает. */
 
 type Value = string | null | undefined;
@@ -360,8 +361,10 @@ const PROVIDERS: Record<string, string> = {
   gemini: "Gemini",
 };
 
+/** Подписки называет реестр лимитов, остальные провайдеры — местный список. */
 export function providerLabel(value: Value): string {
-  return lookup(PROVIDERS, value?.toLowerCase()) ?? "Другой провайдер";
+  const id = value?.toLowerCase();
+  return (id ? subscriptionName(id) : undefined) ?? lookup(PROVIDERS, id) ?? "Другой провайдер";
 }
 
 function capitalize(text: string): string {

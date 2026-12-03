@@ -505,8 +505,7 @@ const STATUS_WORDS: Partial<Record<ProviderStatusLevel, { text: string; tone: St
 export function statusCompany(provider: string): string {
   if (provider === "claude") return "Anthropic";
   if (provider === "codex") return "OpenAI";
-  if (provider === "opencode") return "OpenCode";
-  return provider;
+  return providerLabel(provider);
 }
 
 /** Метка только для заметного уровня: при `ok`, `unknown` и без статуса ничего не рисуется. */
