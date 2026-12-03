@@ -601,7 +601,7 @@ fn session_input_schema(mcp_name: &str) -> Value {
                         "session_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20},
                         "states": {"type": "array", "items": {"type": "string", "enum": ["idle", "waiting_for_user", "stalled", "quota_paused", "failed", "stopped", "deleted"]}},
                         "all": {"type": "boolean", "description": "Wait until every listed session settles (default: any)."},
-                        "provider": {"type": "string", "enum": ["claude", "codex", "opencode"]},
+                        "provider": {"type": "string", "description": "Provider of the limits (limit_reset only). Known ids: claude, codex, opencode, kimi (five_hour and monthly windows). The hub validates the value."},
                         "account": {"type": "string", "pattern": "^[a-z0-9-]{1,40}$", "description": "Account of the provider's limits (limit_reset only). Default: the account of your own harness on your machine, else owner."},
                         "window": {"type": "string", "enum": ["five_hour", "weekly", "monthly", "weekly_fable"]},
                         "below_percent": {"type": "number", "minimum": 0, "maximum": 100},
@@ -1705,9 +1705,14 @@ mod tests {
         let when = &alarm("alarm_set")["inputSchema"]["properties"]["when"]["properties"];
         assert_eq!(when["session_ids"]["maxItems"], json!(20));
         assert!(when["all"].is_object());
-        assert_eq!(
-            when["provider"]["enum"],
-            json!(["claude", "codex", "opencode"])
+        // Значение проверяет хаб: список известных id только в описании.
+        assert_eq!(when["provider"]["type"], "string");
+        assert!(when["provider"].get("enum").is_none());
+        assert!(
+            when["provider"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("kimi")
         );
         assert_eq!(
             when["window"]["enum"],
