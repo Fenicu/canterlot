@@ -296,6 +296,9 @@ pub struct ConversationDetail {
     /// Конкретная модель за псевдонимом `model` (`fable[1m]` → `claude-fable-5-2`): из ходов
     /// сессии, до первого хода на этой модели — последнее наблюдение на машине; `None` — неизвестно.
     pub model_resolved: Option<String>,
+    /// Прежнее разрешение, с которым сравнивать `model_resolved`; `None` — модель не менялась
+    /// или сравнивать не с чем.
+    pub model_change: Option<crate::model_resolution::PreviousResolution>,
     pub effort: String,
     pub permission_mode: String,
     pub activity: ActivityView,
@@ -395,7 +398,7 @@ fn optional_time(row: &PgRow, col: &str) -> Result<Option<String>, sqlx::Error> 
 
 const SELECT:&str="select c.*,m.name machine_name,m.capabilities,m.availability,
  h.title harness_title,h.provider,coalesce(h.goals,false) harness_goals,
- coalesce(d.effective_model,'') effective_model,coalesce(d.effective_model_resolved,'') effective_model_resolved,coalesce(d.effective_effort,'') effective_effort,
+ coalesce(d.effective_model,'') effective_model,coalesce(d.effective_model_resolved,'') effective_model_resolved,coalesce(d.effective_model_previous,'') effective_model_previous,coalesce(d.effective_effort,'') effective_effort,
  coalesce(d.effective_permission_mode,'') effective_permission_mode,coalesce(d.crunch_enabled,false) derived_crunch,
  coalesce(d.activity_state,'idle') activity_state,coalesce(nullif(d.activity_evidence,'{}'),'{\"kind\":\"idle\",\"last_turn_at\":null,\"background_work\":null}') activity_evidence,
  coalesce(d.activity_since,c.created_at) activity_since,coalesce(d.unread_count,0) unread_count,
@@ -819,6 +822,10 @@ pub async fn detail(
     Ok(Some(ConversationDetail {
         attributes: i.attributes,
         model: i.model,
+        model_change: crate::model_resolution::compared(
+            i.model_resolved.as_deref().unwrap_or_default(),
+            row.try_get("effective_model_previous")?,
+        ),
         model_resolved: i.model_resolved,
         effort: i.effort,
         permission_mode: i.permission_mode,
