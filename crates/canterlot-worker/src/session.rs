@@ -775,8 +775,15 @@ impl Worker {
         for provider in polled_providers(&config) {
             idle_ticker.register(provider, limits_interval);
         }
-        if config.claude_code.is_some() {
-            routes.insert("claude".into(), codexbar(None));
+        if let Some(claude) = &config.claude_code {
+            routes.insert(
+                "claude".into(),
+                crate::machine::limits::claude_limits_route(
+                    claude.executable.clone(),
+                    codexbar_path.clone(),
+                    limits_interval,
+                ),
+            );
         }
         if let Some(codex) = &config.codex {
             let cache_for_hub = limits_cache.clone();
@@ -2475,12 +2482,12 @@ impl Worker {
                     }
                     // Каждое показание называет учётную запись харнесса, который его дал:
                     // хаб не угадывает её по порядку отчётов.
-                    crate::machine::limits::stamp_report(&self.config, &mut observations, &mut fetched.absent);
+                    crate::machine::limits::stamp_report(&self.config, &mut observations, &mut fetched.absent, &mut fetched.plans);
                     let mut credits = fetched.provider_credits;
                     if !provider_credits {
                         credits.clear();
                     }
-                    if !observations.is_empty() || !fetched.absent.is_empty() || !fetched.credentials.is_empty() || !credits.is_empty() {limits_outbound=Some(ControlUp{msg:Some(control_up::Msg::LimitsReport(LimitsReport{observations,absent:fetched.absent,credentials:fetched.credentials,provider_credits:credits}))});}
+                    if !observations.is_empty() || !fetched.absent.is_empty() || !fetched.credentials.is_empty() || !credits.is_empty() || !fetched.plans.is_empty() {limits_outbound=Some(ControlUp{msg:Some(control_up::Msg::LimitsReport(LimitsReport{observations,absent:fetched.absent,credentials:fetched.credentials,provider_credits:credits,plans:fetched.plans}))});}
                 }
                 reply=async{suggest_operation.as_mut().unwrap().await}, if suggest_operation.is_some()=>{
                     suggest_operation=None;suggest_outbound=Some(ControlUp{msg:Some(control_up::Msg::WorkdirSuggestions(reply))});

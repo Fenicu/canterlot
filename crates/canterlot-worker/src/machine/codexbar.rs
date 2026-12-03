@@ -199,6 +199,15 @@ pub fn reading_from_output(
         .and_then(Value::as_str)
         .and_then(super::limits::rfc3339_ms)
         .map_or(now_ms, |at| at.min(now_ms));
+    // Из `identity` берётся один ключ: рядом лежат почта и другие поля учётной записи,
+    // воркер их не читает.
+    let plans = usage
+        .pointer("/identity/loginMethod")
+        .and_then(Value::as_str)
+        .and_then(super::limits::plan_name)
+        .map(|name| super::limits::provider_plan(provider, name, seen_ms))
+        .into_iter()
+        .collect();
     let mut observations: Vec<LimitObservation> = Vec::new();
     let mut five_hour_row = false;
     for slot in ["primary", "secondary", "tertiary"] {
@@ -271,6 +280,7 @@ pub fn reading_from_output(
         absent,
         credentials: Vec::new(),
         provider_credits: Vec::new(),
+        plans,
     })
 }
 
@@ -525,7 +535,16 @@ impl CodexBarLimitsSource {
         }
         match result {
             Ok(fetched) if !fetched.observations.is_empty() => fetched,
-            _ => self.fallback(provider, request).await,
+            result => {
+                let mut fetched = self.fallback(provider, request).await;
+                // Название тарифа из разобранного чтения без окон не пропадает.
+                if let Ok(empty) = result
+                    && !empty.plans.is_empty()
+                {
+                    fetched.plans = empty.plans;
+                }
+                fetched
+            }
         }
     }
 }

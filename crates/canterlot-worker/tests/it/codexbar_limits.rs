@@ -10,16 +10,19 @@ use std::{
     time::Duration,
 };
 
-use canterlot_proto::worker::v1::{LimitDataConfidence, LimitObservation, LimitWindow};
+use canterlot_proto::worker::v1::{
+    LimitDataConfidence, LimitObservation, LimitWindow, LimitsReport,
+};
 use canterlot_worker::{
     config::MachineConfig,
     machine::{
         codexbar::{
             CodexBarError, CodexBarLimitsSource, observations_from_output, reading_from_output,
         },
-        limits::LimitsSource,
+        limits::{LimitsFetch, LimitsSource, claude_limits_route_with_clock},
     },
 };
+use prost::Message;
 use tokio::time::Instant;
 
 #[allow(dead_code)]
@@ -786,4 +789,269 @@ async fn opencode_poll_calls_codexbar_with_the_go_provider_name() {
         .poll_report("opencode", false)
         .await;
     assert!(failed.observations.is_empty() && failed.absent.is_empty());
+}
+
+/// Названия тарифов отчёта: провайдер, учётная запись, название, время.
+fn plans(fetched: &LimitsFetch) -> Vec<(&str, &str, &str, u64)> {
+    fetched
+        .plans
+        .iter()
+        .map(|p| {
+            (
+                p.provider.as_str(),
+                p.account.as_str(),
+                p.plan.as_str(),
+                p.observed_machine_ms,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_plan_comes_from_identity_login_method() {
+    let claude = reading_from_output("claude", CLAUDE_WEEKLY_ONLY.as_bytes(), NOW_MS).unwrap();
+    assert_eq!(
+        plans(&claude),
+        [("claude", "", "Claude Max 20x", 1_793_483_359_000)]
+    );
+    let codex = reading_from_output("codex", CODEX.as_bytes(), NOW_MS).unwrap();
+    assert_eq!(plans(&codex), [("codex", "", "plus", 1_793_483_361_000)]);
+    let opencode = reading_from_output("opencode", OPENCODEGO.as_bytes(), NOW_MS).unwrap();
+    assert!(opencode.plans.is_empty());
+}
+
+/// Отчёт хабу, собранный из чтения целиком: в нём и ищутся чужие поля учётной записи.
+fn assert_no_account_fields(fetched: LimitsFetch) {
+    let debug = format!("{fetched:?}");
+    let report = LimitsReport {
+        observations: fetched.observations,
+        absent: fetched.absent,
+        credentials: fetched.credentials,
+        provider_credits: fetched.provider_credits,
+        plans: fetched.plans,
+    };
+    assert!(!report.plans.is_empty(), "the check needs a plan: {debug}");
+    let wire = String::from_utf8_lossy(&report.encode_to_vec()).into_owned();
+    for text in [debug, wire] {
+        assert!(!text.to_lowercase().contains("sentinel"), "{text}");
+    }
+}
+
+#[test]
+fn identity_fields_other_than_the_plan_never_reach_the_report() {
+    for (provider, fixture) in [("claude", CLAUDE_WEEKLY_ONLY), ("codex", CODEX)] {
+        assert!(fixture.contains("sentinel-mail@"), "{provider}");
+        assert_no_account_fields(
+            reading_from_output(provider, fixture.as_bytes(), NOW_MS).unwrap(),
+        );
+    }
+}
+
+fn identity_output(identity: &str) -> String {
+    format!(
+        r#"[{{"provider":"claude","usage":{{"primary":{{"usedPercent":1,"windowMinutes":300}},"identity":{identity}}}}}]"#
+    )
+}
+
+fn plan_of(login_method: serde_json::Value) -> Option<String> {
+    let identity = serde_json::json!({ "loginMethod": login_method }).to_string();
+    let fetched =
+        reading_from_output("claude", identity_output(&identity).as_bytes(), NOW_MS).unwrap();
+    assert_eq!(fetched.observations.len(), 1, "the windows are still read");
+    fetched.plans.into_iter().next().map(|p| p.plan)
+}
+
+#[test]
+fn a_plan_name_is_trimmed_and_otherwise_kept_as_the_source_wrote_it() {
+    let longest = "ж".repeat(48);
+    for (raw, plan) in [
+        ("  Claude Max (20x)+ \n", "Claude Max (20x)+"),
+        ("Pro_v1.2-beta", "Pro_v1.2-beta"),
+        (longest.as_str(), longest.as_str()),
+    ] {
+        assert_eq!(plan_of(raw.into()).as_deref(), Some(plan), "{raw:?}");
+    }
+}
+
+#[test]
+fn unusable_plan_values_are_dropped_not_cleaned() {
+    let long = "a".repeat(49);
+    for raw in [
+        "sentinel@example.invalid",
+        "Max @ home",
+        "",
+        "   ",
+        long.as_str(),
+        "Max\u{7}",
+        "Max\n20x",
+        "Max\t20x",
+        "Max/Pro",
+        "<b>Max</b>",
+        "Max, Pro",
+        "Max\u{202e}",
+    ] {
+        assert_eq!(plan_of(raw.into()), None, "{raw:?}");
+    }
+    for raw in [serde_json::json!(20), serde_json::Value::Null] {
+        assert_eq!(plan_of(raw.clone()), None, "{raw}");
+    }
+}
+
+#[test]
+fn a_reading_without_identity_or_login_method_has_no_plan() {
+    for identity in ["null", "{}", r#"{"accountEmail":"a@example.invalid"}"#] {
+        let fetched =
+            reading_from_output("claude", identity_output(identity).as_bytes(), NOW_MS).unwrap();
+        assert!(fetched.plans.is_empty(), "{identity}");
+    }
+    let absent =
+        r#"[{"provider":"claude","usage":{"primary":{"usedPercent":1,"windowMinutes":300}}}]"#;
+    assert!(
+        reading_from_output("claude", absent.as_bytes(), NOW_MS)
+            .unwrap()
+            .plans
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_plan_from_a_reading_without_windows_is_not_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new();
+    let body = r#"[{"provider":"claude","usage":{"identity":{"loginMethod":"Claude Max 20x"}}}]"#;
+    let fetched = source(printing(dir.path(), body), &clock, None)
+        .poll_report("claude", false)
+        .await;
+    assert!(fetched.observations.is_empty());
+    assert_eq!(fetched.plans.len(), 1, "{fetched:?}");
+}
+
+const INITIALIZE: &str = r#"{"type":"control_response","response":{"subtype":"success","request_id":"canterlot-catalog","response":{"commands":[],"account":{"email":"sentinel-mail@example.invalid","organization":"SentinelOrg","subscriptionType":"Claude Max"}}}}"#;
+
+/// Двойник `claude`: считает запуски и отвечает на `initialize` заданной строкой.
+fn fake_claude(dir: &Path, answer: &str) -> PathBuf {
+    let path = dir.join("claude");
+    fs::write(dir.join("initialize.json"), format!("{answer}\n")).unwrap();
+    fake_exec::write_executable(
+        &path,
+        format!(
+            "#!/bin/sh\necho run >> '{runs}'\nread request\ncat '{answer}'\n",
+            runs = dir.join("claude_runs").display(),
+            answer = dir.join("initialize.json").display(),
+        ),
+        0o700,
+    );
+    path
+}
+
+fn claude_runs(dir: &Path) -> usize {
+    fs::read_to_string(dir.join("claude_runs"))
+        .map(|text| text.lines().count())
+        .unwrap_or_default()
+}
+
+/// Маршрут Claude как в session.rs: CodexBar основой, `initialize` запасом для тарифа.
+fn claude_route(claude: PathBuf, codexbar: PathBuf, clock: &TestClock) -> Arc<dyn LimitsSource> {
+    let time = clock.0.clone();
+    claude_limits_route_with_clock(
+        claude,
+        Some(codexbar),
+        Duration::from_secs(900),
+        move || *time.lock().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn the_cli_names_the_claude_plan_when_codexbar_gave_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new();
+    let source = claude_route(
+        fake_claude(dir.path(), INITIALIZE),
+        dir.path().join("no-codexbar"),
+        &clock,
+    );
+    let fetched = source.poll_report("claude", true).await;
+    assert!(fetched.observations.is_empty());
+    assert_eq!(fetched.plans.len(), 1, "{fetched:?}");
+    assert_eq!(fetched.plans[0].provider, "claude");
+    assert_eq!(fetched.plans[0].plan, "Claude Max");
+    assert!(fetched.plans[0].observed_machine_ms > 0);
+    assert_no_account_fields(fetched);
+}
+
+#[tokio::test]
+async fn the_codexbar_plan_wins_and_the_cli_is_not_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new();
+    let source = claude_route(
+        fake_claude(dir.path(), INITIALIZE),
+        printing(dir.path(), CLAUDE_WEEKLY_ONLY),
+        &clock,
+    );
+    let fetched = source.poll_report("claude", true).await;
+    assert_eq!(fetched.observations.len(), 2);
+    assert_eq!(fetched.plans.len(), 1);
+    assert_eq!(fetched.plans[0].plan, "Claude Max 20x");
+    assert_eq!(claude_runs(dir.path()), 0);
+}
+
+#[tokio::test]
+async fn a_codexbar_plan_is_not_replaced_by_the_cli_when_codexbar_fails_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new();
+    let codexbar = printing(dir.path(), CLAUDE_WEEKLY_ONLY);
+    let source = claude_route(
+        fake_claude(dir.path(), INITIALIZE),
+        codexbar.clone(),
+        &clock,
+    );
+    assert_eq!(source.poll_report("claude", true).await.plans.len(), 1);
+
+    fs::remove_file(&codexbar).unwrap();
+    clock.advance(Duration::from_secs(900));
+    let failed = source.poll_report("claude", true).await;
+    assert!(failed.plans.is_empty(), "{failed:?}");
+    // Внутри интервала CodexBar не запускается: это тоже не повод звать CLI.
+    clock.advance(Duration::from_secs(20));
+    assert!(source.poll_report("claude", false).await.plans.is_empty());
+    assert_eq!(claude_runs(dir.path()), 0);
+}
+
+#[tokio::test]
+async fn the_cli_plan_is_kept_for_six_hours_and_sent_with_every_poll() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new();
+    let source = claude_route(
+        fake_claude(dir.path(), INITIALIZE),
+        dir.path().join("no-codexbar"),
+        &clock,
+    );
+    let first = source.poll_report("claude", true).await.plans;
+    clock.advance(Duration::from_secs(900));
+    assert_eq!(source.poll_report("claude", true).await.plans, first);
+    assert_eq!(claude_runs(dir.path()), 1);
+    clock.advance(Duration::from_secs(6 * 3600));
+    assert_eq!(source.poll_report("claude", true).await.plans.len(), 1);
+    assert_eq!(claude_runs(dir.path()), 2);
+}
+
+#[tokio::test]
+async fn a_cli_without_a_plan_is_asked_again_only_after_an_hour() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = TestClock::new();
+    let source = claude_route(
+        fake_claude(
+            dir.path(),
+            r#"{"type":"control_response","response":{"response":{"account":{}}}}"#,
+        ),
+        dir.path().join("no-codexbar"),
+        &clock,
+    );
+    assert!(source.poll_report("claude", true).await.plans.is_empty());
+    clock.advance(Duration::from_secs(900));
+    assert!(source.poll_report("claude", true).await.plans.is_empty());
+    assert_eq!(claude_runs(dir.path()), 1);
+    clock.advance(Duration::from_secs(3600));
+    assert!(source.poll_report("claude", true).await.plans.is_empty());
+    assert_eq!(claude_runs(dir.path()), 2);
 }

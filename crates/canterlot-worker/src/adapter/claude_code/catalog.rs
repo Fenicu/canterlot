@@ -1,9 +1,13 @@
-//! Проба каталога команд Claude Code без хода модели: `control_request initialize`
-//! в stream-json. Запуск с теми же флагами изоляции, что и сессия воркера.
+//! Проба каталога команд и названия тарифа Claude Code без хода модели:
+//! `control_request initialize` в stream-json. Запуск с теми же флагами изоляции, что и сессия воркера.
 
 use super::process::build_env;
-use crate::machine::slash_catalog::{CatalogEntry, parse_claude};
+use crate::machine::{
+    limits::plan_name,
+    slash_catalog::{CatalogEntry, parse_claude},
+};
 use rustix::process::{Pid, Signal, kill_process_group};
+use serde_json::Value;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
@@ -40,8 +44,33 @@ impl Drop for GroupKill {
     }
 }
 
-/// Ответ `initialize` содержит `commands` (команды и навыки) и не запускает ход.
+/// Команды и навыки из ответа `initialize`.
 pub async fn catalog_probe(executable: &Path) -> Result<Vec<CatalogEntry>, String> {
+    Ok(parse_claude(&initialize(executable).await?))
+}
+
+/// Название тарифа тем же запросом. Сам ответ дальше не уходит: в нём почта и организация.
+pub async fn plan_probe(executable: &Path) -> Result<Option<String>, String> {
+    Ok(plan_from_initialize(&initialize(executable).await?))
+}
+
+/// Из `account` берётся только `subscriptionType`, соседние поля не читаются.
+fn plan_from_initialize(output: &str) -> Option<String> {
+    output
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+        .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("control_response"))
+        .find_map(|frame| {
+            frame
+                .pointer("/response/response/account/subscriptionType")
+                .and_then(Value::as_str)
+                .and_then(plan_name)
+        })
+}
+
+/// Строки вывода до ответа `initialize` включительно. Ответ содержит `commands` (команды и
+/// навыки) и `account`; запрос не запускает ход.
+async fn initialize(executable: &Path) -> Result<String, String> {
     let work = async {
         let mut cmd = Command::new(executable);
         cmd.args([
@@ -93,9 +122,62 @@ pub async fn catalog_probe(executable: &Path) -> Result<Vec<CatalogEntry>, Strin
         }
         group.disarm();
         let _ = child.kill().await;
-        Ok(parse_claude(&output))
+        Ok(output)
     };
     timeout(PROBE_WAIT, work)
         .await
         .map_err(|_| "timeout".to_owned())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_from_initialize;
+
+    fn answer(account: serde_json::Value) -> String {
+        serde_json::json!({"type": "control_response", "response": {
+            "subtype": "success", "request_id": "canterlot-catalog",
+            "response": {"commands": [], "account": account}
+        }})
+        .to_string()
+    }
+
+    #[test]
+    fn the_recorded_initialize_response_gives_the_subscription_type_alone() {
+        let raw = include_str!("../../machine/catalog_fixtures/claude_initialize.ndjson");
+        assert!(raw.contains("user@example.com") && raw.contains("Example Org"));
+        assert_eq!(plan_from_initialize(raw).as_deref(), Some("example"));
+    }
+
+    #[test]
+    fn email_and_organization_are_never_taken_for_the_plan() {
+        let account = serde_json::json!({
+            "email": "sentinel-mail@example.invalid",
+            "organization": "SentinelOrg",
+            "subscriptionType": "Claude Max"
+        });
+        let raw = format!("{{\"type\":\"system\"}}\n{}\n", answer(account));
+        assert_eq!(plan_from_initialize(&raw).as_deref(), Some("Claude Max"));
+        let without = serde_json::json!({
+            "email": "sentinel-mail@example.invalid",
+            "organization": "SentinelOrg"
+        });
+        assert_eq!(plan_from_initialize(&answer(without)), None);
+    }
+
+    #[test]
+    fn a_missing_or_unusable_subscription_type_gives_no_plan() {
+        for account in [
+            serde_json::Value::Null,
+            serde_json::json!({}),
+            serde_json::json!({"subscriptionType": null}),
+            serde_json::json!({"subscriptionType": "sentinel-mail@example.invalid"}),
+        ] {
+            assert_eq!(
+                plan_from_initialize(&answer(account.clone())),
+                None,
+                "{account}"
+            );
+        }
+        assert_eq!(plan_from_initialize("{\"type\":\"result\"}\n"), None);
+    }
 }

@@ -965,6 +965,12 @@ fn pilot_records_roundtrip() {
         }],
         credentials: vec![credential],
         provider_credits: vec![credits],
+        plans: vec![canterlot_proto::worker::v1::ProviderPlan {
+            provider: "claude".into(),
+            account: "b-opencode".into(),
+            plan: "Claude Max 20x".into(),
+            observed_machine_ms: 1_700_000_000_000,
+        }],
     };
     assert_roundtrip(report.clone());
     assert_roundtrip(metrics.clone());

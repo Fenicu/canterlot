@@ -36,7 +36,13 @@
         "resetsAt": "2026-11-03T01:00:00Z",
         "resetDescription": "Nov 3 at 4:00AM"
       },
-      "updatedAt": "2026-10-31T21:49:19Z"
+      "updatedAt": "2026-10-31T21:49:19Z",
+      "identity": {
+        "providerID": "claude",
+        "accountEmail": "sentinel-mail@example.invalid",
+        "accountOrganization": "SentinelOrg",
+        "loginMethod": "Claude Max 20x"
+      }
     },
     "source": "oauth",
     "rateWindowLabels": {

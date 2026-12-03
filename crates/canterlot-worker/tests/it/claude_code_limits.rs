@@ -745,8 +745,73 @@ impl LimitsSource for AbsenceOnlySource {
             }],
             credentials: Vec::new(),
             provider_credits: Vec::new(),
+            plans: Vec::new(),
         }
     }
+}
+
+/// Источник, у которого есть только название тарифа: так выглядит опрос Claude без CodexBar.
+struct PlanOnlySource;
+
+#[async_trait::async_trait]
+impl LimitsSource for PlanOnlySource {
+    async fn poll(&self, _provider: &str) -> Vec<LimitObservation> {
+        Vec::new()
+    }
+    async fn poll_report(&self, provider: &str, _idle: bool) -> LimitsFetch {
+        LimitsFetch {
+            plans: vec![canterlot_proto::worker::v1::ProviderPlan {
+                provider: provider.to_owned(),
+                account: String::new(),
+                plan: "Claude Max".into(),
+                observed_machine_ms: 7,
+            }],
+            ..Default::default()
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plan_alone_is_reported_with_the_account_of_its_provider() {
+    frozen_clock::run(async {
+        let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+            capabilities: vec!["pilot_v1".into()],
+            ..Default::default()
+        })
+        .await;
+        let worker = Worker::new(hub.config.clone(), store)
+            .with_runtime_dir(hub.config.data_dir.join("runtime"))
+            .with_limits_source(Arc::new(PlanOnlySource));
+        let mut state = worker.state();
+        let (stop, shutdown) = watch::channel(false);
+        let join = tokio::spawn(worker.run(shutdown));
+        state.wait_for(|s| *s == SessionState::Live).await.unwrap();
+        hub.send(ControlDown {
+            msg: Some(control_down::Msg::PollLimits(PollLimits {
+                provider: "claude".into(),
+                owner_refresh: false,
+                account: String::new(),
+            })),
+        })
+        .await;
+        let report = loop {
+            if let support::Observed::Control(message) = hub.event().await
+                && let Some(Msg::LimitsReport(report)) = message.msg
+            {
+                break report;
+            }
+        };
+        assert!(report.observations.is_empty());
+        let plans: Vec<_> = report
+            .plans
+            .iter()
+            .map(|p| (p.provider.as_str(), p.account.as_str(), p.plan.as_str()))
+            .collect();
+        assert_eq!(plans, [("claude", "owner", "Claude Max")]);
+        stop.send(true).unwrap();
+        join.await.unwrap().unwrap();
+    })
+    .await;
 }
 
 #[tokio::test(start_paused = true)]
