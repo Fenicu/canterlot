@@ -2,6 +2,7 @@
   import { deleteNudge, putNudge } from '#lib/api/client.js';
   import { errorText } from '#lib/api/errors.js';
   import { fmt } from '#lib/format/ru.js';
+  import { ticker } from '#lib/ticker.svelte.js';
   import type { ChatStore, NudgeRule } from '#lib/stores/chat.svelte.js';
   import { nudgeCounter, nudgeStateText, signalLabels } from '#lib/timeline/nudge.js';
   import Button from '#lib/ui/Button.svelte';
@@ -10,6 +11,7 @@
   import { timeTip } from '#lib/ui/time-tip.js';
 
   let { chat, onclose }: { chat: ChatStore; onclose: () => void } = $props();
+  const today = $derived(ticker.day);
 
   const rule = $derived(chat.nudge);
   const stateText = $derived(nudgeStateText(rule));
@@ -96,7 +98,7 @@
           {#each chat.nudgeEvents as event (event.id)}
             {@const at = stampTs(event.at)}
             <li>
-              <time datetime={event.at} use:timeTip={at}>{Number.isFinite(at) ? fmt.clock(at) : event.at}</time>
+              <time datetime={event.at} use:timeTip={at}>{Number.isFinite(at) ? fmt.messageTime(at, today) : event.at}</time>
               <span>{OUTCOME[event.outcome] ?? event.outcome}</span>
               {#if signalLabels(event.signals).length > 0}
                 <span class="signals">{signalLabels(event.signals).join(', ')}</span>

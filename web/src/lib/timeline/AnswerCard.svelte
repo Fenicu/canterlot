@@ -1,6 +1,7 @@
 <script lang="ts">
   import { blockEndLabel } from '#lib/format/labels.js';
   import { fmt } from '#lib/format/ru.js';
+  import { ticker } from '#lib/ticker.svelte.js';
   import { cacheHintText, costLine } from '#lib/format/cost.js';
   import type { RunCost } from '#lib/stores/chat.svelte.js';
   import type { BlockModel, BlockPage } from '#lib/stores/blocks.js';
@@ -73,6 +74,7 @@
     bookmarks?: ConversationBookmarks | null;
     markable?: boolean;
   } = $props();
+  const today = $derived(ticker.day);
 
   const all = $derived(entries.flatMap((entry) => (entry.kind === 'block' ? [entry.block] : [])));  // Текст рассуждения читается здесь один раз: токен меняет строку только тогда, когда пустое рассуждение обретает текст.
   const hollow = $derived(entries.filter((entry) => entry.kind === 'block' && !shownInCard(entry.block)).map((entry) => entry.key).join(' '));
@@ -156,7 +158,7 @@
   {/if}
   {#if head}
     <footer class="byline" data-role="answer-footer">
-      <p><strong>{agent}</strong><time class="tap-target" datetime={new Date(head.createdAt).toISOString()} use:timeTip={head.createdAt}>{fmt.clock(head.createdAt)}</time></p>
+      <p><strong>{agent}</strong><time class="tap-target" datetime={new Date(head.createdAt).toISOString()} use:timeTip={head.createdAt}>{fmt.messageTime(head.createdAt, today)}</time></p>
       <div class="footer-actions">
         {#if anchor && markable}
           <IconButton

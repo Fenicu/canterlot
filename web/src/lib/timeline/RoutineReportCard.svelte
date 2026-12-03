@@ -4,6 +4,7 @@
   import { ApiError } from '#lib/api/http.js';
   import { errorText } from '#lib/api/errors.js';
   import { fmt } from '#lib/format/ru.js';
+  import { ticker } from '#lib/ticker.svelte.js';
   import { intents } from '#lib/ops/intent.js';
   import { COPY_DONE, COPY_FAILED } from '#lib/render/copy.js';
   import { failureText, type RoutineReport } from '#lib/routines/reports.js';
@@ -27,7 +28,8 @@
   let copied = $state('');
   let timer: ReturnType<typeof setTimeout> | null = null;
 
-  const when = $derived(fmt.clock(Date.parse(report.created_at) || 0));
+  const today = $derived(ticker.day);
+  const when = $derived(fmt.messageTime(Date.parse(report.created_at) || 0, today));
 
   async function dismiss() {
     if (busy) return;

@@ -214,7 +214,7 @@ function quota(
       live: false,
     };
   }
-  const clock = Number.isFinite(until) ? fmt.clock(until) : "";
+  const clock = Number.isFinite(until) ? fmt.whenTime(until, now) : "";
   return {
     text: clock
       ? `Пауза: лимит на 5 часов до ${clock}`

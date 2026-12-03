@@ -10,7 +10,7 @@
 <CardShell {call} {env} {line} status={word?.word ?? ''} tone={word?.tone ?? 'muted'}>
   {#if armed.length > 0}
     <ul class="list">
-      {#each armed as alarm (alarm.alarm_id)}<li>{alarmListLine(call, alarm)}</li>{/each}
+      {#each armed as alarm (alarm.alarm_id)}<li>{alarmListLine(call, alarm, env.now)}</li>{/each}
     </ul>
   {/if}
 </CardShell>

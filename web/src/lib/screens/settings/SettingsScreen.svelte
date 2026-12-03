@@ -59,6 +59,7 @@
   const hubVersion = $derived(config?.version ?? null);
   const versionMismatch = $derived(hubVersion !== null && compareVersions(APP_VERSION, hubVersion) !== 0);
   const sync = $derived.by(() => { void ticker.second; return staleness.lastSyncAt; });
+  const today = $derived(ticker.day);
   const phase = $derived(runtime?.connection.status.phase);
   const connectionText = $derived(phase === 'live' ? 'Подключено' : phase === 'auth_required' ? 'Требуется вход' : phase === 'incompatible' ? 'Требуется обновление' : phase === 'connecting' ? 'Подключаюсь' : 'Нет связи');
   const themeLabel = $derived(theme.pref === 'dark' ? 'Тёмный' : theme.pref === 'light' ? 'Светлый' : 'Как в системе');
@@ -193,7 +194,7 @@
             <dl class="facts">
               <dt>Логин</dt><dd><strong>{login}</strong></dd>
               <dt>Связь с хабом</dt><dd data-tone={phase === 'live' ? 'ok' : 'warn'}>{connectionText}</dd>
-              <dt>Последняя синхронизация</dt><dd>{sync ? fmt.clock(sync) : 'ещё не было'}</dd>
+              <dt>Последняя синхронизация</dt><dd>{sync ? fmt.messageTime(sync, today) : 'ещё не было'}</dd>
             </dl>
           </div>
           <div class="embed"><SignInSettings embedded /></div>
@@ -218,7 +219,7 @@
               {#if update}<Button onclick={updateAction} busy={checking}>{updateState !== 'idle' ? 'Обновить приложение' : checking ? 'Проверяю…' : 'Проверить обновления'}</Button>{/if}
               {#if canInstall}<Button onclick={() => { void installation().prompt().catch(() => error = 'Не удалось установить приложение. Повторите в меню браузера'); }}>Установить приложение</Button>{/if}
             </div>
-            {#if checked && updateState === 'idle'}<p class="note" role="status">{checked.result === 'current' ? `Новой версии нет · проверено в ${fmt.clock(checked.at)}` : 'Не удалось проверить: нет связи с сервером'}</p>{/if}
+            {#if checked && updateState === 'idle'}<p class="note" role="status">{checked.result === 'current' ? `Новой версии нет · проверено ${fmt.whenAt(checked.at, today)}` : 'Не удалось проверить: нет связи с сервером'}</p>{/if}
           </div>
           <a class="link-row" href={resolve('/changes')}><span>История изменений</span><Icon name="chevron" /></a>
           <a class="link-row" href={resolve('/machines')}><span>Машины</span><Icon name="chevron" /></a>
