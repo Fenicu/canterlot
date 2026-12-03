@@ -5445,6 +5445,12 @@ export interface components {
             /** @description Сбросы лимитов по машинам. */
             machine_credits: components["schemas"]["MachineCreditsView"][];
             monthly?: components["schemas"]["WindowView"] | null;
+            /**
+             * @description Подпись тарифа подписки, например «Claude Max 20x» или «ChatGPT Plus»; `null` —
+             *     источник тарифа не называл. Имя, заданное владельцем (`names` в `limit-display`),
+             *     клиент ставит выше неё.
+             */
+            plan?: string | null;
             provider: string;
             status?: components["schemas"]["ProviderStatusView"] | null;
             weekly?: components["schemas"]["WindowView"] | null;

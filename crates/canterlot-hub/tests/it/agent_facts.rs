@@ -1543,6 +1543,7 @@ async fn reported_absence_of_the_five_hour_window_reaches_the_state_and_the_work
             }],
             credentials: Vec::new(),
             provider_credits: Vec::new(),
+            plans: Vec::new(),
         })),
     })
     .await?;

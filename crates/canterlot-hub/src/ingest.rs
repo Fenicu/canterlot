@@ -2681,6 +2681,21 @@ impl crate::grpc::Ingest for Ingest {
                 Some((c.provider, expires, at))
             })
             .collect();
+        // Названия тарифов: негодные отбрасываются сразу, предлагает ли машина провайдера,
+        // решается в транзакции.
+        let plans: Vec<(String, String, String, chrono::DateTime<chrono::Utc>)> = report
+            .plans
+            .into_iter()
+            .filter_map(|p| {
+                let name = limits::plan_name(&p.plan)?.to_owned();
+                let at = self
+                    .registry
+                    .as_ref()
+                    .and_then(|r| r.to_hub_time(machine_id, p.observed_machine_ms))
+                    .unwrap_or_else(|| self.hub_time(machine_id, p.observed_machine_ms, now));
+                Some((p.provider, p.account, name, at))
+            })
+            .collect();
         let pool = self.pool.clone();
         let limits = self.limits.clone();
         // Сбросы лимитов опрос приносит наравне с окнами: тот же отчёт.
@@ -2759,6 +2774,25 @@ impl crate::grpc::Ingest for Ingest {
                     stamped_absences.push((provider, account, at));
                 }
                 let absences = stamped_absences;
+                // Тариф принимается только за то, что машина предлагает; учётная запись — по тому
+                // же правилу, что у показаний.
+                let mut stamped_plans = Vec::with_capacity(plans.len());
+                for (provider, account, name, at) in plans {
+                    if !limits::has_readings(&provider)
+                        || !offered.iter().any(|o| o.provider == provider)
+                        || (!account.is_empty()
+                            && !canterlot_proto::limits::valid_account(&account))
+                    {
+                        continue;
+                    }
+                    let Some(account) =
+                        limits::fact_account(&mut *conn, machine_id, &provider, &account).await?
+                    else {
+                        continue;
+                    };
+                    stamped_plans.push((provider, account, name, at));
+                }
+                let plans = stamped_plans;
                 // Даты входа и сбросы машины относятся к её собственным учётным записям.
                 let mut machine_pairs: Vec<(String, String)> = Vec::new();
                 for provider in credentials
@@ -2786,6 +2820,11 @@ impl crate::grpc::Ingest for Ingest {
                         machine_pairs
                             .iter()
                             .map(|(provider, account)| (provider.as_str(), account.as_str())),
+                    )
+                    .chain(
+                        plans
+                            .iter()
+                            .map(|(provider, account, _, _)| (provider.as_str(), account.as_str())),
                     )
                     .collect();
                 for (provider, account) in providers {
@@ -2832,6 +2871,29 @@ impl crate::grpc::Ingest for Ingest {
                                     limits::Window::Weekly,
                                 ));
                             }
+                        }
+                    }
+                }
+                // Тариф пишется до событий, чтобы они несли новое название. Своего окна у него
+                // нет: о смене сообщают все окна пары, по которым есть данные.
+                for (provider, account, name, observed_at) in &plans {
+                    if limits::record_plan_in_tx(
+                        &mut *conn,
+                        provider,
+                        account,
+                        name,
+                        *observed_at,
+                        now,
+                    )
+                    .await?
+                    {
+                        for window in [
+                            limits::Window::FiveHour,
+                            limits::Window::Weekly,
+                            limits::Window::Monthly,
+                            limits::Window::WeeklyFable,
+                        ] {
+                            changed.insert((provider.clone(), account.clone(), window));
                         }
                     }
                 }

@@ -6272,6 +6272,12 @@
                 "estimated"
               ]
             },
+            "plan": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "credential_expires_at": {
               "anyOf": [
                 {

@@ -25165,6 +25165,13 @@
               }
             ]
           },
+          "plan": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Подпись тарифа подписки, например «Claude Max 20x» или «ChatGPT Plus»; `null` —\nисточник тарифа не называл. Имя, заданное владельцем (`names` в `limit-display`),\nклиент ставит выше неё."
+          },
           "provider": {
             "type": "string"
           },
