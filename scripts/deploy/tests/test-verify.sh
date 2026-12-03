@@ -569,6 +569,55 @@ unset FAKE_NO_INVOCATION_ID FAKE_JOURNAL_CALLS_LOG
 teardown_case
 case_end
 
+# Перезапуск systemd после выката: окно журнала начинается с нового запуска, поэтому
+# упавший процесс виден только по счётчику NRestarts.
+case_begin "verify fails when systemd restarted the new hub or worker"
+setup_verify restarts
+export DEPLOY_FAIL_LOG="${FAKE_ROOT}/state/fail-codes"
+if run_verify "${SHA_PREV}"; then case_ok "exit 0 with no restarts"; else case_fail "zero restarts failed verify"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+assert_contains "${FAKE_ROOT}/verify.log" "hub unit canterlot-hub: NRestarts=0" "hub count checked"
+assert_contains "${FAKE_ROOT}/verify.log" "worker unit canterlot-worker: NRestarts=0" "worker count checked"
+export FAKE_HUB_NRESTARTS=2
+if run_verify "${SHA_PREV}"; then case_fail "exit 0 despite a restarted hub"; else case_ok "exit nonzero"; fi
+unset FAKE_HUB_NRESTARTS
+assert_contains "${FAKE_ROOT}/verify.log" "hub unit canterlot-hub was restarted by systemd after its start: NRestarts=2, expected 0" "hub unit and count named"
+assert_contains "${DEPLOY_FAIL_LOG}" "verify_hub" "hub failure code"
+assert_not_contains "${DEPLOY_FAIL_LOG}" "verify_worker" "worker not blamed"
+: >"${DEPLOY_FAIL_LOG}"
+export FAKE_WORKER_NRESTARTS=3
+if run_verify "${SHA_PREV}"; then case_fail "exit 0 despite a restarted worker"; else case_ok "exit nonzero"; fi
+unset FAKE_WORKER_NRESTARTS
+assert_contains "${FAKE_ROOT}/verify.log" "worker unit canterlot-worker was restarted by systemd after its start: NRestarts=3, expected 0" "worker unit and count named"
+assert_contains "${DEPLOY_FAIL_LOG}" "verify_worker" "worker failure code"
+assert_not_contains "${DEPLOY_FAIL_LOG}" "verify_hub" "hub not blamed"
+unset DEPLOY_FAIL_LOG
+teardown_case
+case_end
+
+case_begin "verify without a restart counter says so and does not fail on it"
+setup_verify norestartcount
+export FAKE_NO_NRESTARTS=1
+if run_verify "${SHA_PREV}"; then case_ok "exit 0 without NRestarts"; else case_fail "missing NRestarts failed verify"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+unset FAKE_NO_NRESTARTS
+assert_contains "${FAKE_ROOT}/verify.log" "hub unit canterlot-hub: no restart count (NRestarts), restarts not checked" "hub gap named"
+assert_contains "${FAKE_ROOT}/verify.log" "worker unit canterlot-worker: no restart count (NRestarts), restarts not checked" "worker gap named"
+teardown_case
+case_end
+
+# Dry-run и репетиция ничего не перезапускали: счётчик развёрнутого релиза не должен
+# запирать выкат, который его и заменит.
+case_begin "verify dry-run and rehearsal only report restarts of the deployed release"
+setup_verify baselinerestarts
+export FAKE_HUB_NRESTARTS=2 FAKE_WORKER_NRESTARTS=3
+if run_verify --dry-run; then case_ok "dry-run: exit 0"; else case_fail "dry-run failed on earlier restarts"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+assert_contains "${FAKE_ROOT}/verify.log" "hub unit canterlot-hub: NRestarts=2 of the deployed release (reported only: this run restarted nothing)" "hub count reported"
+assert_contains "${FAKE_ROOT}/verify.log" "worker unit canterlot-worker: NRestarts=3 of the deployed release (reported only: this run restarted nothing)" "worker count reported"
+if DEPLOY_MODE=rehearse run_verify; then case_ok "rehearsal: exit 0"; else case_fail "rehearsal failed on earlier restarts"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+assert_contains "${FAKE_ROOT}/verify.log" "NRestarts=2 of the deployed release" "rehearsal reports the count"
+unset FAKE_HUB_NRESTARTS FAKE_WORKER_NRESTARTS
+teardown_case
+case_end
+
 # V27: транзиентные дочерние процессы инструментов (не супервизор, не CLI, не релей)
 # не входят в снимок сессии: их исчезновение не «session process gone».
 case_begin "verify ignores transient tool children of concurrent sessions"

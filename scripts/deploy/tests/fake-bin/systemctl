@@ -108,7 +108,14 @@ case "${op}" in
                         case "${fault}" in empty) value="" ;; zero) value=0 ;; esac
                     fi ;;
                 KillMode) value=process ;;
-                NRestarts) if [ "${unit}" = "canterlot-worker" ]; then value="${FAKE_WORKER_NRESTARTS:-0}"; else value=0; fi ;;
+                # FAKE_NO_NRESTARTS=1 — свойства нет (пустое значение).
+                NRestarts)
+                    case "${unit}" in
+                        canterlot-worker) value="${FAKE_WORKER_NRESTARTS:-0}" ;;
+                        canterlot-hub) value="${FAKE_HUB_NRESTARTS:-0}" ;;
+                        *) value=0 ;;
+                    esac
+                    if [ "${FAKE_NO_NRESTARTS:-0}" = "1" ]; then value=""; fi ;;
                 ActiveEnterTimestamp) value="$(cat "${stfile}.since" 2>/dev/null || true)" ;;
                 # Каждый start — новый запуск (как у systemd). FAKE_NO_INVOCATION_ID=1 — id нет.
                 InvocationID)

@@ -672,6 +672,25 @@ read_current_log() {
     esac
 }
 
+# Окно журнала берётся только от текущего запуска, поэтому процесс, упавший после выката
+# и перезапущенный systemd, виден лишь по NRestarts. cutover требует NRestarts=0 сразу после
+# своего restart/start и значения не записывает, так что и здесь ожидается 0. Dry-run и
+# репетиция ничего не перезапускали: их счётчик — история развёрнутого релиза, и отказ по
+# нему запер бы выкат, который этот релиз заменит.
+check_restarts() { # $1 сторона, $2 юнит, $3 код отказа
+    local n
+    n="$(unit_show "$1" "$2" NRestarts)" || n=""
+    if ! [[ "${n}" =~ ^[0-9]+$ ]]; then
+        log "$1 unit $2: no restart count (NRestarts), restarts not checked"
+    elif [ "${n}" = "0" ]; then
+        log "$1 unit $2: NRestarts=0"
+    elif [ "${BASELINE}" = "1" ]; then
+        log "$1 unit $2: NRestarts=${n} of the deployed release (reported only: this run restarted nothing)"
+    else
+        hard_code "$3" "$1 unit $2 was restarted by systemd after its start: NRestarts=${n}, expected 0"
+    fi
+}
+
 # WARN/ERROR хаба сравниваются с базой, а не с нулём: у прода есть собственный
 # поток WARN от старого хаба (machine_metrics_ignored execution_counter, ~1000 в
 # сутки). База — журнал хаба ДО окна проверки (за сутки перед ним, т.е. до flip);
@@ -844,6 +863,7 @@ verify_read() {
     [ "${WORKER_EXE}" = "${WORKER_RELEASES}/${WORKER_SHA}/bin/canterlot-worker" ] \
         || hard_code verify_worker "worker process exe is ${WORKER_EXE}, expected release ${WORKER_SHA}"
     log "worker unit: active, exe=${WORKER_EXE}, restarts=$(systemctl --user show "${WORKER_UNIT}" -p NRestarts --value 2>/dev/null || echo unknown)"
+    check_restarts worker "${WORKER_UNIT}" verify_worker
     check_worker_connected
     check_machine_catalog
     [ "$(ssh_hub "systemctl is-active '${HUB_UNIT}'" || echo unknown)" = "active" ] \
@@ -855,6 +875,7 @@ verify_read() {
     READYZ="$(ssh_hub "curl -fsS -m 2 'http://${HUB_IP}:8080/readyz'" 2>/dev/null || echo FAIL)"
     [ "${READYZ}" = '{"status":"ok"}' ] || hard_code verify_hub "hub readyz not ok: ${READYZ}"
     log "hub unit: active, exe=${HUB_EXE}, readyz=${READYZ}"
+    check_restarts hub "${HUB_UNIT}" verify_hub
     # Журнал читается целиком; провал самого чтения — жёстко (а не «ноль ошибок»).
     if ! read_current_log hub "${HUB_UNIT}" "${HUB_WINDOW_MIN}"; then
         hard_code verify_hub "cannot read hub journal"
