@@ -355,7 +355,7 @@ impl ToolErrorCode {
             Self::SpawnDepthExceeded => {
                 "Do the work in this session, or ask the owner to raise the nesting limit."
             }
-            Self::HarnessUnknown => "Pass harness claude_code, codex or opencode.",
+            Self::HarnessUnknown => "Pass harness claude_code, codex, opencode or pi.",
             Self::ModelUnknown => {
                 "Pass a catalog model id, or call route_preview to let the policy choose."
             }

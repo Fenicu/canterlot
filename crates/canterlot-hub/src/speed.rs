@@ -6,10 +6,11 @@
 //! с конца предыдущей пачки инструментов.
 //!
 //! Claude Code передаёт поток каждого блока, включая вход вызова инструмента: блок открывается
-//! первым кадром и закрывается последним. OpenCode передаёт поток текста и рассуждений, а
-//! вызов показывает, когда его вход уже собран; шаг без видимого первого кадра (только вызов)
-//! не даёт честного времени, и такой ход остаётся без скорости. Codex прячет рассуждения и
-//! генерацию входа инструментов, поэтому для него скорость не считается вовсе.
+//! первым кадром и закрывается последним. OpenCode и Pi передают поток текста и рассуждений, а
+//! вызов показывают, когда его вход уже собран: у Pi кадры `toolcall_*` ждут карточки разрешения
+//! или начала исполнения, поэтому хаб видит вызов готовым. Шаг без видимого первого кадра
+//! (только вызов) не даёт честного времени, и такой ход остаётся без скорости. Codex прячет
+//! рассуждения и генерацию входа инструментов, поэтому для него скорость не считается вовсе.
 
 use std::collections::HashMap;
 
@@ -74,7 +75,7 @@ enum Rules {
 fn rules(provider: Option<&str>) -> Option<Rules> {
     match provider {
         Some("claude") => Some(Rules::Streamed),
-        Some("opencode") => Some(Rules::CallReady),
+        Some("opencode" | "pi") => Some(Rules::CallReady),
         _ => None,
     }
 }
@@ -331,7 +332,7 @@ pub async fn for_runs(
     if run_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let runs = sqlx::query("select r.input_command_id,r.provider,r.started_at,r.finished_at,r.exact,exists(select 1 from compactions k where k.conversation_id=r.conversation_id and k.created_at>=r.started_at and k.created_at<=coalesce(r.finished_at,'infinity')) compacted from runs r where r.input_command_id=any($1) and r.provider in ('claude','opencode')")
+    let runs = sqlx::query("select r.input_command_id,r.provider,r.started_at,r.finished_at,r.exact,exists(select 1 from compactions k where k.conversation_id=r.conversation_id and k.created_at>=r.started_at and k.created_at<=coalesce(r.finished_at,'infinity')) compacted from runs r where r.input_command_id=any($1) and r.provider in ('claude','opencode','pi')")
         .bind(run_ids).fetch_all(&mut *conn).await?;
     if runs.is_empty() {
         return Ok(HashMap::new());
@@ -429,7 +430,7 @@ pub async fn summary(
     to: DateTime<Utc>,
     tz: &str,
 ) -> Result<Vec<ModelSpeedSummary>, sqlx::Error> {
-    let rows: Vec<(Uuid, String, NaiveDate, NaiveDate)> = sqlx::query_as("select r.input_command_id,r.provider,(r.started_at at time zone $5)::date,(($4::timestamptz - interval '1 microsecond') at time zone $5)::date from runs r join conversations c on c.id=r.conversation_id where c.owner_id=$1 and c.trashed_at is null and ($2::text is null or r.provider=$2) and r.started_at>=$3 and r.started_at<$4 and r.provider in ('claude','opencode') and r.exact and r.finished_at is not null")
+    let rows: Vec<(Uuid, String, NaiveDate, NaiveDate)> = sqlx::query_as("select r.input_command_id,r.provider,(r.started_at at time zone $5)::date,(($4::timestamptz - interval '1 microsecond') at time zone $5)::date from runs r join conversations c on c.id=r.conversation_id where c.owner_id=$1 and c.trashed_at is null and ($2::text is null or r.provider=$2) and r.started_at>=$3 and r.started_at<$4 and r.provider in ('claude','opencode','pi') and r.exact and r.finished_at is not null")
         .bind(owner_id).bind(provider).bind(from).bind(to).bind(tz).fetch_all(&mut *conn).await?;
     let ids: Vec<Uuid> = rows.iter().map(|r| r.0).collect();
     let speeds = for_runs(conn, &ids).await?;
@@ -622,6 +623,40 @@ mod tests {
         assert_eq!(speed[0].generation_ms, Some(4_000));
         assert_eq!(speed[0].tokens_per_second, Some(100.0));
         assert_eq!(speed[0].first_token_ms, Some(1_000));
+    }
+
+    #[test]
+    fn pi_generation_runs_until_the_call_is_ready() {
+        // Рассуждение 1–2 с, вход вызова собран к 3 с, инструмент до 30 с,
+        // второй запрос 31–33 с. Работа инструмента в генерацию не входит.
+        let mut b = Builder::new();
+        b.add("reasoning", 1_000, Some(2_000));
+        let call = b.add("tool_call", 3_000, Some(30_000));
+        b.result(call, 30_000);
+        b.add("text", 31_000, Some(33_000));
+        let speed = compute(&run("pi", 33_500), &b.blocks, &usage(400));
+        assert_eq!(speed[0].generation_ms, Some(4_000));
+        assert_eq!(speed[0].tokens_per_second, Some(100.0));
+        assert_eq!(speed[0].first_token_ms, Some(1_000));
+    }
+
+    #[test]
+    fn pi_call_allowed_by_a_cli_policy_has_no_honest_ready_time() {
+        let mut b = Builder::new();
+        b.add("text", 1_000, Some(2_000));
+        let call = b.add_full(
+            "tool_call",
+            20_000,
+            Some(20_100),
+            "orchestrator",
+            "m",
+            None,
+            Some("cli_policy"),
+        );
+        b.result(call, 20_100);
+        b.add("text", 21_000, Some(22_000));
+        let speed = compute(&run("pi", 22_500), &b.blocks, &usage(300));
+        assert_eq!(speed[0].tokens_per_second, None);
     }
 
     #[test]

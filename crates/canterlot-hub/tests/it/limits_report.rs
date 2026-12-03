@@ -656,6 +656,39 @@ async fn credentials_and_credits_are_listed_per_machine_and_never_mixed_across_a
     assert_eq!(payload["machine_credits"][0]["reset_count"], 1);
 }
 
+/// Pi не отдаёт окон лимитов: строка его пары, созданная запуском сессии, не печатается.
+/// Если у провайдера когда-нибудь появится окно, оно подписано его именем, а не Claude.
+async fn limits_report_omits_pi_without_windows_and_labels_it_with_data(pool: PgPool) {
+    let seed = testkit::seed(&pool).await;
+    testkit::offer_provider(&pool, seed.machine_id, "pi").await;
+    sqlx::query("insert into provider_limits(provider,account) values('pi','owner')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let report = session_tools::call(&context(&pool), &caller(&seed), "limits.report", json!({}))
+        .await
+        .unwrap();
+    assert!(report["providers"].as_array().unwrap().is_empty());
+    assert_eq!(report["text"], "no limit data yet in this session");
+
+    sqlx::query(
+        "update provider_limits set weekly_used_permille=100,weekly_resets_at=now()+interval '2 days',
+           weekly_observed_at=now() where provider='pi' and account='owner'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let report = session_tools::call(&context(&pool), &caller(&seed), "limits.report", json!({}))
+        .await
+        .unwrap();
+    let text = report["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Pi API budget: weekly window 10% used"),
+        "{text}"
+    );
+    assert!(!text.contains("Claude"), "{text}");
+}
+
 async fn limits_report_without_data_says_so(pool: PgPool) {
     let seed = testkit::seed(&pool).await;
     let caller = Caller {
@@ -688,6 +721,7 @@ async fn limits_report_cases() {
         limits_report_includes_the_countdown_and_the_forecast,
         limits_report_prints_a_line_per_account_and_names_it_only_when_there_are_several,
         credentials_and_credits_are_listed_per_machine_and_never_mixed_across_accounts,
+        limits_report_omits_pi_without_windows_and_labels_it_with_data,
         limits_report_without_data_says_so,
     );
 }

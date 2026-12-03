@@ -1858,6 +1858,13 @@ mod tests {
                     &["owner", "ask", "bypass", "read_only"],
                 ),
             ),
+            (
+                "pi".to_owned(),
+                catalog(
+                    &[("mock/pi-1", &["low", "medium", "high"])],
+                    &["owner", "ask", "bypass", "read_only"],
+                ),
+            ),
         ])
     }
 
@@ -1869,6 +1876,7 @@ mod tests {
             "claude_code/opus[1m]",
             "claude_code/fable[1m]",
             "codex/gpt-6.1-sol",
+            "pi/mock/pi-1",
         ]
         .iter()
         .map(|pair| {
@@ -1997,6 +2005,55 @@ mod tests {
         assert_eq!(decision.expected_minutes, DEFAULT_EXPECTED_MINUTES);
         assert_eq!(decision.considered.len(), 1);
         assert_eq!(decision.considered[0].verdict, "chosen");
+    }
+
+    #[test]
+    fn pi_is_a_known_provider_and_candidate() {
+        let mut policy = policy();
+        policy.providers.insert(
+            "pi".to_owned(),
+            ProviderThresholds {
+                max_weekly_percent: Some(80.0),
+                ..ProviderThresholds::default()
+            },
+        );
+        policy
+            .task_types
+            .get_mut("bugfix")
+            .unwrap()
+            .candidates
+            .insert(
+                0,
+                Candidate {
+                    harness: "pi".to_owned(),
+                    model: "mock/pi-1".to_owned(),
+                    effort: Some("high".to_owned()),
+                    levels: None,
+                    preset: None,
+                    nudge: Some(Value::Bool(false)),
+                    exclude_workdirs: Vec::new(),
+                    watchdog_minutes: None,
+                },
+            );
+        assert!(validate(&policy).is_ok(), "a pi candidate must validate");
+        let decision = route(RouteInputs {
+            policy: &policy,
+            revision: 4,
+            whitelist: &entries(),
+            catalogs: &catalogs(),
+            limits: &HashMap::new(),
+            live: &HashMap::new(),
+            stale: Duration::from_secs(1800),
+            now: now(),
+            request: &request("bugfix"),
+            bypass_limits: false,
+            schedule_rules: None,
+        })
+        .unwrap();
+        assert_eq!(decision.harness, "pi");
+        assert_eq!(decision.model, "mock/pi-1");
+        assert_eq!(decision.effort, "high");
+        assert_eq!(decision.policy_revision, 4);
     }
 
     fn provider_status(
