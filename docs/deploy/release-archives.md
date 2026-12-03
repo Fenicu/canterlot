@@ -6,7 +6,7 @@
 
 - PostgreSQL 18 с базой в UTF-8;
 - Caddy (TLS, статика PWA и обратный прокси к хабу); SSO не нужен, вход проверяет сам хаб;
-- на рабочих машинах — systemd и CLI агентов, которыми будете пользоваться: `claude`, `codex`, `opencode`.
+- на рабочих машинах — systemd и CLI агентов, которыми будете пользоваться: `claude`, `codex`, `opencode`, `pi`.
 
 Поддерживаемые версии CLI (более новая запускается, но воркер пишет диагностику `untested_cli_version`):
 
@@ -15,6 +15,7 @@
 | Claude Code | `claude` | 2.1.311 | 2.1.311, 2.1.332 |
 | Codex | `codex` | 0.164.0 | 0.164.0, 0.167.0, 0.169.0, 0.172.0 |
 | OpenCode | `opencode` | 2.1.4 | 2.1.4, 2.2.5, 2.2.6, 2.4.1 (ветка 1.x не поддерживается) |
+| Pi | `pi` (`@earendil-works/pi-coding-agent`) | 1.7.0 | 1.7.0 |
 
 Первоисточник таблицы — разделы адаптеров в [конфигурации](../configuration.md).
 
@@ -177,7 +178,7 @@ sudo -u canterlot canterlot-hub machine add --config /etc/canterlot/hub.toml --n
 sudo tar -xzf canterlot-worker-$VER-x86_64-linux-gnu.tar.gz -C /usr/local/bin
 ```
 
-`~/.config/canterlot/worker.toml` заполните по §6.2 [pilot.md](pilot.md) и [конфигурации](../configuration.md): адрес хаба `https://<хаб>:7443`, три UUID, `allowed_workdir_roots` и таблицы нужных агентов (`[claude_code]`, `[codex]`, `[opencode]`). Таблица `[machine]` задаёт ёмкость очереди тяжёлых задач (`lease_slots`) и где сторож ищет кэши сборки (`hotspot_roots`). Таблица `[memory]` задаёт рабочие корни общей памяти (`work_roots`, по умолчанию `["~/work"]`). Таблица `[jobs]` настраивает задачи на месте, команды оболочки по просьбе хаба (`jobs_inplace_v1`): `max_running` (4), `log_max_mib` (16), `state_retention` (`"3d"`). Пользовательская служба — из §6.4, в ней обязателен `KillMode=process`: с ним идущие сессии переживают перезапуск воркера.
+`~/.config/canterlot/worker.toml` заполните по §6.2 [pilot.md](pilot.md) и [конфигурации](../configuration.md): адрес хаба `https://<хаб>:7443`, три UUID, `allowed_workdir_roots` и таблицы нужных агентов (`[claude_code]`, `[codex]`, `[opencode]`, `[pi]`). Таблица `[machine]` задаёт ёмкость очереди тяжёлых задач (`lease_slots`) и где сторож ищет кэши сборки (`hotspot_roots`). Таблица `[memory]` задаёт рабочие корни общей памяти (`work_roots`, по умолчанию `["~/work"]`). Таблица `[jobs]` настраивает задачи на месте, команды оболочки по просьбе хаба (`jobs_inplace_v1`): `max_running` (4), `log_max_mib` (16), `state_retention` (`"3d"`). Пользовательская служба — из §6.4, в ней обязателен `KillMode=process`: с ним идущие сессии переживают перезапуск воркера.
 
 ```bash
 loginctl enable-linger "$USER"

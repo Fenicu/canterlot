@@ -731,7 +731,7 @@ fetch_attempts = 5
 fetch_backoff_cap = "30s"
 ```
 
-Таблицы адаптеров `[claude_code]`, `[codex]` (в том числе `[codex].home_dir`) и необязательная `[opencode]` (без неё OpenCode не показывается и не запускается; вход в отдельную базу canterlot описан в docs/configuration.md) показаны в примере `worker.toml` в [docs/configuration.md](../configuration.md). Раздел `[[instruction_profiles]]` из конфигурации воркера удалён: с ним воркер не запустится, потому что пресеты инструкций хранит хаб и редактируются они в PWA ([docs/design/pilot.md#4-создание-сессии-и-пресеты-инструкций](../design/pilot.md#4-создание-сессии-и-пресеты-инструкций)).
+Таблицы адаптеров `[claude_code]`, `[codex]` (в том числе `[codex].home_dir`), необязательная `[opencode]` (без неё OpenCode не показывается и не запускается; вход в отдельную базу canterlot описан в docs/configuration.md) и `[pi]` (без неё Pi не показывается и не запускается) показаны в примере `worker.toml` в [docs/configuration.md](../configuration.md). Раздел `[[instruction_profiles]]` из конфигурации воркера удалён: с ним воркер не запустится, потому что пресеты инструкций хранит хаб и редактируются они в PWA ([docs/design/pilot.md#4-создание-сессии-и-пресеты-инструкций](../design/pilot.md#4-создание-сессии-и-пресеты-инструкций)).
 
 ### 6.3. Права доступа к файлам и каталогам
 
@@ -778,7 +778,7 @@ WantedBy=default.target
 Директива `KillMode=process` предписывает systemd посылать сигнал SIGTERM **исключительно** основному процессу воркера (`Worker`).
 
 1. При запуске каждого агентского исполнения воркер стартует изолированный процесс сопровождения `canterlot-worker supervise` ([crates/canterlot-worker/src/supervisor/run.rs:218-223](../../crates/canterlot-worker/src/supervisor/run.rs#L218-L223)), который сразу создаёт новую сессию операционной системы через `setsid`.
-2. Внутри новой сессии процесс сопровождения запускает дочерний CLI харнесса (`claude`, `codex` или `opencode serve`).
+2. Внутри новой сессии процесс сопровождения запускает дочерний CLI харнесса (`claude`, `codex`, `opencode serve` или `pi` через node-загрузчик canterlot).
 3. При перезапуске воркера (`systemctl --user restart canterlot-worker`):
    - Главный процесс воркера корректно завершается.
    - Процессы сопровождения и CLI продолжают выполняться без сбоев.

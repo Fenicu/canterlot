@@ -6,7 +6,7 @@
 ![версия](https://img.shields.io/badge/%D0%B2%D0%B5%D1%80%D1%81%D0%B8%D1%8F-1.64.0-00f4ee)
 [![история](https://img.shields.io/badge/%D0%B8%D1%81%D1%82%D0%BE%D1%80%D0%B8%D1%8F-CHANGES.rst-6c757d)](CHANGES.rst)
 [![лицензия](https://img.shields.io/badge/%D0%BB%D0%B8%D1%86%D0%B5%D0%BD%D0%B7%D0%B8%D1%8F-MIT-blue)](LICENSE)
-![агенты](https://img.shields.io/badge/%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D1%8B-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20OpenCode-1f5457)
+![агенты](https://img.shields.io/badge/%D0%B0%D0%B3%D0%B5%D0%BD%D1%82%D1%8B-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20OpenCode%20%C2%B7%20Pi-1f5457)
 ![Rust](https://img.shields.io/badge/rust-1.100.0-orange?logo=rust)
 ![SvelteKit](https://img.shields.io/badge/SvelteKit-3-FF3E00?logo=svelte&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-4169E1?logo=postgresql&logoColor=white)
@@ -14,7 +14,7 @@
 
 </p>
 
-Canterlot — self-hosted хаб для агентов программирования. Claude Code, Codex и OpenCode работают на ваших машинах, а вы ведёте их с телефона или компьютера: читаете ленту, отвечаете на разрешения и вопросы, раздаёте задачи делегатам и следите за лимитами. Проект рассчитан на одного владельца и его машины.
+Canterlot — self-hosted хаб для агентов программирования. Claude Code, Codex, OpenCode и Pi работают на ваших машинах, а вы ведёте их с телефона или компьютера: читаете ленту, отвечаете на разрешения и вопросы, раздаёте задачи делегатам и следите за лимитами. Проект рассчитан на одного владельца и его машины.
 
 Разработка идёт в [Forgejo](https://git.fenicu.com/Fenicu/canterlot); GitHub — зеркало.
 
@@ -65,7 +65,7 @@ Canterlot — self-hosted хаб для агентов программиров�
 
 На хосте с Docker одной строкой `curl -fsSL https://github.com/Fenicu/canterlot/releases/latest/download/install.sh | bash` ставятся хаб, база, Caddy, PWA и воркер ([установка одной строкой](docs/deploy/release-archives.md#установка-одной-строкой)). Без неё — по шагам:
 
-В [выпусках на GitHub](https://github.com/Fenicu/canterlot/releases) лежат собранные хаб, воркер и PWA для x86_64 и glibc 2.41 и новее (Debian 13, Ubuntu 25.04). Понадобятся PostgreSQL 18, Caddy и CLI нужных агентов (`claude`, `codex`, `opencode`) на рабочих машинах.
+В [выпусках на GitHub](https://github.com/Fenicu/canterlot/releases) лежат собранные хаб, воркер и PWA для x86_64 и glibc 2.41 и новее (Debian 13, Ubuntu 25.04). Понадобятся PostgreSQL 18, Caddy и CLI нужных агентов (`claude`, `codex`, `opencode`, `pi`) на рабочих машинах.
 
 1. Скачайте архивы выпуска и проверьте `SHA256SUMS`.
 2. Поставьте хаб: база, `hub.toml`, `canterlot-hub init`, служба systemd. Первый вход — по одноразовой ссылке `canterlot-hub auth recovery-link`.
