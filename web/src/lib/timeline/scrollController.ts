@@ -89,6 +89,15 @@ export class ScrollController {
     return this.#showJump.get();
   }
 
+  /**
+   * Жест владельца ещё идёт: колесо, касание, клавиша или инерция после них.
+   * Пока он идёт, доводка читаемой строки ждёт: правка против движения
+   * отбирает у владельца полосу прокрутки.
+   */
+  get ownerActive(): boolean {
+    return this.#touching || this.#dragging || this.#now() < this.#intentUntil || this.#intentFrames > 0;
+  }
+
   onContentChange(
     kind: "tail-growth" | "prepend" | "height-above" | "resize",
   ): void {

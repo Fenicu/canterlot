@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { FakeHub, FakeHubApi, seedMachine } from '../../testing/fake-hub';
 import { installChatRoutes } from '../../testing/fake-hub/http-playwright';
 import { seedConversation } from '../../testing/fake-hub/seed';
@@ -278,5 +279,193 @@ test('возврат к идущему хвосту колесом: низ до�
     await returnToBottom(page, testInfo, live.feed, away, back);
   } finally {
     live.stop();
+  }
+});
+
+/** Длинное рассуждение для схлопывания: после финала остаётся одна строка. */
+const COLLAPSE_TEXT = (n: number): string =>
+  Array.from({ length: 60 }, (_, i) => `Шаг мысли ${n}.${i + 1}: проверяю модуль и выписываю, что влияет на хвост ленты при прокрутке.`).join('\n');
+
+interface CollapsingTail {
+  feed: import('@playwright/test').Locator;
+  stop: () => void;
+  finish: () => void;
+}
+
+/**
+ * Хвост хода как у владельца: живое рассуждение, длинный итог под ним и идущий
+ * вызов Bash с тикающим счётчиком. Рассуждение дописывается каждые 90 мс, итог
+ * и вызов уже на месте.
+ */
+async function bootCollapsingTail(page: import('@playwright/test').Page, viewport: { width: number; height: number }): Promise<CollapsingTail> {
+  await page.setViewportSize(viewport);
+  const hub = new FakeHub();
+  const api = new FakeHubApi(hub);
+  seedMachine(api, { id: 'workstation', name: 'workstation', harnesses: [] });
+  const id = seedConversation(api, { title: 'Длинная сессия' });
+  const feedSeeds = new Feed(api, Date.now() - 6_3600_000);
+  for (let turn = 0; turn < 60; turn += 1) {
+    const run = api.id();
+    feedSeeds.input(`Задача ${turn + 1}: разбери модуль`);
+    feedSeeds.text(run, `Смотрю модуль ${turn}.`);
+    feedSeeds.call(run, `read-${turn}`, 'Read', { file_path: `/srv/src/модуль-${turn}.ts` }, `1\tстрока модуля ${turn}`);
+    if (turn % 4 === 3) {
+      feedSeeds.text(
+        run,
+        [`Итог ${turn + 1}:`, '', ...Array.from({ length: 12 }, (_, i) => `Пункт ${i + 1}: проверено, замечаний нет, идём дальше.`), '', 'Конец итога.'].join('\n')
+      );
+    }
+    feedSeeds.text(run, `Модуль ${turn + 1} готов.`);
+  }
+  // Хвост хода одним прогоном: думающий блок сверху, длинный итог под ним
+  // и идущий вызов Bash. Порядок в карточке — по созданию блоков.
+  const runB = api.id();
+  feedSeeds.input('Прогони проверки');
+  api.histories.set(id, feedSeeds.items);
+  api.bindConversation(id);
+  api.hub.reach(`conversation:${id}`, String(feedSeeds.seq));
+
+  await installChatRoutes(page, hub, api, OWNER);
+  await page.goto(`/c/${id}`);
+  await expect(page.locator('[data-ready]').first()).toBeVisible({ timeout: 15_000 });
+  const feed = page.locator('.feed');
+  await expect(feed).toBeVisible();
+  setActivity(hub, api, id, 'working', { phase: 'running_tool', tool_name: 'Bash', summary: 'Bash', phase_since: new Date().toISOString() });
+
+  const scope = `conversation:${id}`;
+  const thinkIds = [api.id(), api.id(), api.id()];
+  for (const thinkId of thinkIds) {
+    hub.append(scope, {
+      kind: 'block_started',
+      conversation_id: id,
+      payload: { block_id: thinkId, rev: 0, kind: 'reasoning', input_command_id: runB, parent_block_id: null, agent: 'orchestrator', model: 'opus', tool_name: null, summary: null, approved_by: null }
+    });
+  }
+  // Итог встал раньше вызова: в карточке он между рассуждением и вызовом.
+  const fillerId = api.id();
+  const filler = ['Итог разбора:', '', ...Array.from({ length: 60 }, (_, i) => `Строка итога ${i + 1}: модуль проверен, замечаний нет, идём дальше.`), '', 'Конец итога.'].join('\n');
+  api.blocks.set(fillerId, { text: filler, rev: 1, state: 'final' });
+  hub.append(scope, {
+    kind: 'block_started',
+    conversation_id: id,
+    payload: { block_id: fillerId, rev: 0, kind: 'text', input_command_id: runB, parent_block_id: null, agent: 'orchestrator', model: 'opus', tool_name: null, summary: null, approved_by: null }
+  });
+  hub.append(scope, {
+    kind: 'block_final',
+    conversation_id: id,
+    payload: { block_id: fillerId, rev: 1, text: filler, checksum: createHash('sha256').update(filler).digest('hex'), text_omitted: false, summary: null }
+  });
+  hub.append(scope, {
+    kind: 'block_started',
+    conversation_id: id,
+    payload: { block_id: api.id(), rev: 0, kind: 'tool_call', input_command_id: runB, parent_block_id: null, agent: 'orchestrator', model: 'opus', tool_name: 'Bash', summary: 'Bash', approved_by: null }
+  });
+  hub.flush();
+
+  // Живой поток мыслей: без него пустое рассуждение — шум и не рисуется.
+  let rev = 0;
+  const growth = setInterval(() => {
+    try {
+      rev += 1;
+      const append = [`Поток ${rev}.1: думаю над модулем.`, `Поток ${rev}.2: смотрю связи.`].join('\n');
+      for (const thinkId of thinkIds) {
+        hub.append(scope, { kind: 'block_delta', conversation_id: id, payload: { block_id: thinkId, base_rev: rev - 1, rev, append: `${append}\n` } });
+      }
+      hub.flush();
+    } catch {
+      // Тест уже завершается.
+    }
+  }, 90);
+  return {
+    feed,
+    stop: () => clearInterval(growth),
+    finish: () => {
+      thinkIds.forEach((thinkId, n) => {
+        const text = COLLAPSE_TEXT(n);
+        hub.append(scope, {
+          kind: 'block_final',
+          conversation_id: id,
+          payload: { block_id: thinkId, rev, text, checksum: createHash('sha256').update(text).digest('hex'), text_omitted: false, summary: null }
+        });
+      });
+      hub.flush();
+    }
+  };
+}
+
+test('спуск к низу во время хода: схлопывание выше не возвращает ленту', async ({ page }, testInfo) => {
+  test.setTimeout(120_000);
+  // Владелец почти у низа спускается колесом, пока идёт ход. В середине спуска
+  // рассуждение выше окна заканчивается и складывается строкой: усадка не должна
+  // возвращать ленту к месту, откуда жест начался, — жест доводит ленту до низа.
+  const tail = await bootCollapsingTail(page, { width: 1440, height: 900 });
+  try {
+    const box = await tail.feed.boundingBox();
+    if (!box) throw new Error('Лента не видна');
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    // Владелец уходит вверх настоящим жестом, пока зазор не станет около полутора экранов.
+    for (let i = 0; i < 12; i += 1) {
+      const gap = await tail.feed.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+      if (gap >= 1400) break;
+      await page.mouse.wheel(0, -300);
+      await page.waitForTimeout(250);
+    }
+    const staged = await tail.feed.evaluate((el) => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop));
+    testInfo.attach('staged', { body: `gap=${staged}`, contentType: 'text/plain' });
+
+    await page.evaluate(() => {
+      const el = document.querySelector('.feed') as HTMLElement;
+      const events: Array<{ t: number; top: number }> = [];
+      const t0 = performance.now();
+      (window as unknown as { __events: unknown }).__events = events;
+      el.addEventListener('scroll', () => events.push({ t: Math.round(performance.now() - t0), top: el.scrollTop }), { passive: true });
+    });
+
+    // Спуск тачпадом: мелкие тики без пауз на инерцию. Когда до низа остаётся
+    // меньше 850px, рассуждение заканчивается и складывается строкой выше окна:
+    // это усадка, а не жест владельца. Дальше — ещё семь тиков к низу.
+    let finalized = false;
+    let after = -1;
+    for (let i = 0; i < 24 && after !== 0; i += 1) {
+      await page.mouse.wheel(0, 150);
+      await page.waitForTimeout(100);
+      if (!finalized) {
+        const gap = await tail.feed.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+        if (gap < 850) {
+          finalized = true;
+          after = 7;
+          tail.finish();
+        }
+      } else {
+        after -= 1;
+      }
+    }
+    await page.waitForTimeout(2000);
+    const events = await page.evaluate(() => (window as unknown as { __events: Array<{ t: number; top: number }> }).__events);
+    const end = await tail.feed.evaluate((el) => ({
+      top: Math.round(el.scrollTop),
+      gap: Math.round(el.scrollHeight - el.clientHeight - el.scrollTop),
+      pinned: el.hasAttribute('data-pinned')
+    }));
+    let against = 0;
+    let maxAgainst = 0;
+    for (let i = 1; i < events.length; i += 1) {
+      const step = events[i]!.top - events[i - 1]!.top;
+      if (step < -2) {
+        against += 1;
+        maxAgainst = Math.max(maxAgainst, -step);
+      }
+    }
+    testInfo.attach('scroll-trace', {
+      body: [`events=${events.length} against=${against} maxAgainst=${Math.round(maxAgainst)} end=${JSON.stringify(end)}`,
+        ...events.map((e) => `t=${e.t} top=${Math.round(e.top)}`)].join('\n'),
+      contentType: 'text/plain'
+    });
+    expect(against, 'схлопывание не возвращает ленту против жеста').toBe(0);
+    expect(maxAgainst, 'нет рывков против жеста').toBeLessThanOrEqual(100);
+    expect(end.gap, 'лента доходит до низа').toBeLessThanOrEqual(48);
+    expect(end.pinned, 'низ прижат').toBe(true);
+  } finally {
+    tail.stop();
   }
 });

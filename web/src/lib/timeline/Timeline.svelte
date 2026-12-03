@@ -90,6 +90,12 @@
   let held: ViewAnchor | null = null;
   let ownedTop: number | null = null;
   let settling = false;
+  // Доводка, отложенная до конца жеста владельца: один незавершённый след.
+  let trailing = false;
+  let trailingTimer: ReturnType<typeof setTimeout> | null = null;
+  // Жест владельца длится дольше кадра: доводка возвращается, когда инерция и
+  // плавная прокрутка уже не двигают ленту.
+  const SETTLE_TRAIL_MS = 500;
   let measuring = false;
   let queued: { key: string; height: number }[] = [];
   const folds = new FeedFolds(keepInPlace);
@@ -678,12 +684,22 @@
 
   async function settle(): Promise<void> {
     if (!held || !host || !controller || settling) return;
+    if (controller.ownerActive) {
+      // Жест владельца ещё идёт: доводка подождёт его конца, иначе правит
+      // против движения и возвращает ленту к месту, откуда жест начался.
+      queueTrailing();
+      return;
+    }
     settling = true;
     try {
       for (let pass = 0; pass < 8; pass++) {
         // Высоты и распорки должны попасть в DOM до следующего измерения якоря.
         await tick();
         if (!held || !host || !controller || controller.pinned) return;
+        if (controller.ownerActive) {
+          queueTrailing();
+          return;
+        }
         const node = rowNode(host, held.key);
         if (!node) {
           // Строка ушла из своей карточки: окно держится за то, что видно теперь.
@@ -698,6 +714,20 @@
     } finally {
       settling = false;
     }
+  }
+
+  /**
+   * Доводка после жеста: один след на все откладывания, иначе каждое событие
+   * прокрутки плодило бы свой таймер.
+   */
+  function queueTrailing(): void {
+    if (trailing) return;
+    trailing = true;
+    trailingTimer = setTimeout(() => {
+      trailingTimer = null;
+      trailing = false;
+      void settle();
+    }, SETTLE_TRAIL_MS);
   }
 
   function scrollTo(top: number): void {
@@ -787,6 +817,7 @@
       controller?.destroy();
       observer?.disconnect();
       if (highlightTimer) clearTimeout(highlightTimer);
+      if (trailingTimer) clearTimeout(trailingTimer);
     };
   });
 </script>

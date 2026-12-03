@@ -215,4 +215,35 @@ describe("timeline/ScrollController", () => {
     expect(view.el.scrollTop).toBe(200);
     expect(controller.pinned).toBe(false);
   });
+
+  it("owner_is_idle_without_a_gesture", () => {
+    const view = scroller(1000, 500, 500);
+    const controller = new ScrollController(view.el);
+    expect(controller.ownerActive).toBe(false);
+    // Программная прокрутка без жеста — не жест владельца.
+    view.scroll(200);
+    expect(controller.ownerActive).toBe(false);
+  });
+
+  it("a_wheel_marks_the_owner_active", () => {
+    const view = scroller(1000, 500, 500);
+    const controller = new ScrollController(view.el);
+    view.emit("wheel");
+    expect(controller.ownerActive).toBe(true);
+  });
+
+  it("a_touch_marks_the_owner_active_until_time_and_frames_pass", () => {
+    vi.useFakeTimers({ toFake: ["performance", "requestAnimationFrame"] });
+    const view = scroller(1000, 500, 500);
+    const controller = new ScrollController(view.el);
+    view.emit("touchstart");
+    expect(controller.ownerActive).toBe(true);
+    view.emit("touchend");
+    // Жест живёт дольше срока в миллисекундах и дольше нескольких кадров:
+    // плавная прокрутка едет сотни миллисекунд одним жестом.
+    vi.advanceTimersByTime(200);
+    expect(controller.ownerActive).toBe(true);
+    vi.advanceTimersByTime(500);
+    expect(controller.ownerActive).toBe(false);
+  });
 });
