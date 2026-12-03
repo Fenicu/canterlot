@@ -42,7 +42,7 @@
   import { WAITING_SECTION, takeFocusSection, waitingRows } from './waiting';
   import { readTab, resolveTab, writeTab } from './listTab';
   import { activeGroupId, setActiveGroupId } from './activeGroup.svelte';
-  import LimitsStrip from './LimitsStrip.svelte';
+  import MainLimits from '#lib/limits/MainLimits.svelte';
   import { diskLimits, lowDiskNotice, type DiskNotice } from '../machines/model.js';
   import SearchBar from './SearchBar.svelte';
   import Section from './Section.svelte';
@@ -136,7 +136,7 @@
       runtime = value;
       // Лента не опрашивается: живые записи приходят событием, а после обрыва список сверяется с API.
       void value.updates.load();
-      // Конфиг обновляет общий реактивный порог для полосы лимитов и пороги диска.
+      // Конфиг обновляет общий реактивный порог для лимитов и пороги диска.
       void loadConfig().then((config) => { diskConfig = config.machines; }).catch(() => undefined);
     }).catch(() => undefined);
     const releaseTicker = ticker.retain();
@@ -470,15 +470,9 @@
     <SearchBar bind:value={query} onreset={resetSearch} />
   {/if}
   {#if runtime}
-    <LimitsStrip
-      providers={runtime.list.limits}
-      now={now}
-      thresholds={limitThresholds}
-      prefer={openRow?.harness.provider ?? ''}
-      plaques
-    />
+    <MainLimits providers={runtime.list.limits} now={now} thresholds={limitThresholds} />
     {#if !synced && runtime.list.limits.length === 0}
-      <!-- Место полосы лимитов держится до снимка, чтобы строки не съезжали вниз, когда она придёт. -->
+      <!-- Место лимитов держится до снимка, чтобы строки не съезжали вниз, когда она придёт. -->
       <div class="strip-slot" aria-hidden="true"></div>
     {/if}
     {#if diskNotice}<p class="disk-notice" data-tone={diskNotice.tone} role="status">{diskNotice.text}</p>{/if}

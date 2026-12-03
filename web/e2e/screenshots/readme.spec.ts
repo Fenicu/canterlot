@@ -482,10 +482,10 @@ test.describe('скриншоты README для телефона', () => {
     await page.goto('/sessions');
     await expect(page.locator('[data-list-ready]')).toBeVisible({ timeout: 15_000 });
     await expect(page.locator('[data-session]')).toHaveCount(4);
-    // Раздел ожидания наверху, остаток на плашках лимитов и состояние в начале строки.
+    // Раздел ожидания наверху, остаток в кольцах лимитов и состояние в начале строки.
     await expect(page.getByRole('button', { name: 'Ждут вас · 2' })).toBeVisible();
     await expect(page.locator(`[data-waiting="${world.payments}"]`)).toContainText('Ждёт разрешения · Bash · 12 мин');
-    await expect(page.locator('[data-limit-plaques]')).toContainText('ост.');
+    await expect(page.locator('[data-limits-view="icons"] [data-pair]')).toHaveCount(2);
     await shoot(page, 'sessions-dark.png');
   });
 

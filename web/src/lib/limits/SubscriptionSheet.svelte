@@ -1,0 +1,128 @@
+<script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { resolve } from '$app/paths';
+  import Sheet from '#lib/ui/Sheet.svelte';
+  import Gauge from '#lib/ui/Gauge.svelte';
+  import IconButton from '#lib/ui/IconButton.svelte';
+  import { LimitsRefresh } from '#lib/stores/limitsRefresh.svelte.js';
+  import { resetPhrase } from '#lib/format/countdown.js';
+  import { fmt } from '#lib/format/ru.js';
+  import SubscriptionLogo from './SubscriptionLogo.svelte';
+  import type { Pair, WindowView } from './subscriptions.js';
+
+  let {
+    pairs,
+    single,
+    updated,
+    updatedAt,
+    onclose
+  }: {
+    pairs: Pair[];
+    /** Лист одной пары; иначе список всех подписок. */
+    single: boolean;
+    updated: string;
+    updatedAt: number;
+    onclose: () => void;
+  } = $props();
+
+  const only = $derived(single ? pairs[0] : undefined);
+  const refresher = new LimitsRefresh();
+  // Новое показание приходит событием хаба: оно и закрывает ожидание.
+  $effect(() => refresher.observe(updatedAt));
+  onDestroy(() => refresher.dispose());
+
+  function value(window: WindowView): string {
+    if (window.state === 'absent') return 'у провайдера нет такого окна';
+    return window.state === 'live' ? `осталось ${window.meter.text}` : window.meter.text;
+  }
+</script>
+
+<Sheet open title={only?.name ?? 'Лимиты'} subtitle={(only ? only.updated : updated) || 'данных пока нет'} routeKey="limits" {onclose}>
+  {#snippet actions()}
+    <span class="refresh" class:pending={refresher.pending}><IconButton icon="retry" label={refresher.pending ? 'Обновляю лимиты' : 'Обновить лимиты'} inert={refresher.pending} onclick={() => refresher.run(updatedAt)} /></span>
+  {/snippet}
+  <p class="refresh-note" role="status">{refresher.note}</p>
+  {#each pairs as pair (pair.key)}
+    <section class="pair" data-pair={pair.key}>
+      <!-- Лист одной пары называет её в своей шапке: здесь остаются только пометки. -->
+      {#if !single || pair.reserve || pair.estimated || pair.stale}
+        <div class="head">
+          {#if !single}
+            <SubscriptionLogo vendor={pair.vendor} name={pair.name} size="small" />
+            <h3>{pair.name}</h3>
+          {/if}
+          {#if pair.reserve}<span class="mark reserve">резерв недели</span>{/if}
+          {#if pair.estimated}<span class="mark">оценка</span>{/if}
+          {#if pair.stale}<span class="mark">устарело</span>{/if}
+        </div>
+      {/if}
+      {#if pair.status}
+        <div class="status" data-status-tone={pair.status.tone}>
+          <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- внешняя страница статуса провайдера -->
+          <a href={pair.status.url} target="_blank" rel="noopener noreferrer" title={pair.status.title}>{pair.status.company}: {pair.status.text}</a>
+          {#if pair.status.description}<span>{pair.status.description}</span>{/if}
+          {#each pair.status.incidents as incident, index (index)}
+            {#if incident.url}
+              <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- внешняя страница инцидента -->
+              <a href={incident.url} target="_blank" rel="noopener noreferrer">{incident.name}</a>
+            {:else}<span>{incident.name}</span>{/if}
+          {/each}
+        </div>
+      {/if}
+      {#each pair.windows as window (window.id)}
+        <div class="block" data-window={window.id} data-state={window.state} data-tone={window.tone}>
+          <div class="row"><span>{window.label}</span><b>{value(window)}</b></div>
+          {#if window.state === 'live' || window.state === 'stale'}
+            <span class="gauge"><Gauge value={window.meter.fill} tone={window.tone} quiet dim={window.state === 'stale'} label="{pair.name}, {window.label}" /></span>
+          {/if}
+          {#if window.meter.reset || window.meter.forecast}
+            <p class="meta">
+              {#if window.meter.reset}<span title={fmt.fullStamp(window.meter.resetAt)}>{resetPhrase(window.meter.reset)}</span>{/if}
+              {#if window.meter.forecast}<span class="forecast" data-before={window.meter.forecast.before || undefined}>{window.meter.forecast.text} · {window.meter.forecast.pace}</span>{/if}
+            </p>
+          {/if}
+        </div>
+      {/each}
+      {#each pair.credentials as line, index (index)}<p class="block line" data-credential data-tone={line.tone}>{line.text}</p>{/each}
+      {#if pair.credits.length}
+        <ul class="block" aria-label="Сбросы лимитов">
+          {#each pair.credits as credit, index (index)}
+            <li>{credit.title}{credit.machine ? ` (${credit.machine})` : ''}{credit.expiresAt === null ? '' : ` — сгорит ${fmt.numericDate(credit.expiresAt)}`}</li>
+          {/each}
+        </ul>
+      {/if}
+      {#if pair.payment}<div class="block row" data-payment data-tone={pair.payment.tone}><span>Оплата</span><span class="when">{pair.payment.text}</span></div>{/if}
+    </section>
+  {/each}
+  <a class="history" href={resolve('limits')}>История лимитов</a>
+</Sheet>
+
+<style>
+  .refresh { display: inline-flex; }
+  .refresh.pending :global(svg) { animation: spin var(--duration-stage-spin) var(--ease-stage-spin) infinite; }
+  @keyframes spin { to { transform: rotate(-360deg); } }
+  .refresh-note { margin: var(--s0); color: var(--secondary); font-size: var(--fs-sm); }
+  .refresh-note:empty { display: none; }
+  .pair + .pair { margin-top: var(--s10); }
+  .head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s4); padding-bottom: var(--s4); }
+  h3 { margin: var(--s0); font-size: var(--fs-body); font-weight: var(--weight-semibold); }
+  .mark { color: var(--muted); font-size: var(--fs-sm); }
+  .reserve { color: var(--warning); }
+  .status { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s1); padding-bottom: var(--s4); color: var(--secondary); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+  .status a { color: var(--accent-link); }
+  .status[data-status-tone='warning'] > a:first-child { color: var(--warning); }
+  .status[data-status-tone='danger'] > a:first-child { color: var(--danger); }
+  .block { margin: var(--s0); padding: var(--s5) var(--s0); border-top: var(--hairline) solid var(--line); }
+  .row { display: flex; justify-content: space-between; align-items: baseline; gap: var(--s4); }
+  b { font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; text-align: end; }
+  [data-state='stale'] b, [data-state='unknown'] b, [data-state='absent'] b { color: var(--muted); font-weight: var(--weight-normal); }
+  [data-tone='warning'] b, [data-tone='warning'] .when, .line[data-tone='warning'] { color: var(--warning); }
+  [data-tone='danger'] b, .line[data-tone='danger'] { color: var(--danger); }
+  .gauge { display: flex; margin-top: var(--s3); --gauge-width: 100%; }
+  .meta { display: flex; flex-wrap: wrap; gap: var(--s1) var(--s4); margin: var(--s3) var(--s0) var(--s0); color: var(--muted); font-size: var(--fs-sm); }
+  .forecast[data-before] { color: var(--warning); }
+  .line { color: var(--secondary); font-size: var(--fs-meta); overflow-wrap: anywhere; }
+  ul { list-style: none; color: var(--secondary); font-size: var(--fs-meta); }
+  .when { color: var(--secondary); text-align: end; }
+  .history { display: inline-flex; align-items: center; min-height: var(--target); color: var(--accent-link); }
+</style>

@@ -3,9 +3,6 @@ import type { components } from "#lib/api/generated/openapi.js";
 export type ProviderBillingView = components["schemas"]["ProviderBillingView"];
 export type ProviderBilling = components["schemas"]["ProviderBilling"];
 
-/** Свёрнутая полоса лимитов показывает оплату не раньше, чем за столько дней. */
-export const NEAR_PAYMENT_DAYS = 3;
-
 const MONTHS = [
   "января", "февраля", "марта", "апреля", "мая", "июня",
   "июля", "августа", "сентября", "октября", "ноября", "декабря",
@@ -46,39 +43,4 @@ export function checkPayDay(text: string): PayDayCheck {
   const day = Number(value);
   if (day < 1 || day > 31) return { ok: false, error: DAY_ERROR };
   return { ok: true, payDay: day };
-}
-
-export interface BillingLine {
-  provider: string;
-  text: string;
-  /** Полная дата для подсказки: в свёрнутой полосе места на неё нет. */
-  title: string;
-  tone: "normal" | "warning";
-}
-
-/**
- * Строки об оплате под полосой лимитов. Раскрытая полоса показывает все заданные дни,
- * свёрнутая — только близкие, чтобы на телефоне полоса не росла каждый день месяца.
- * `providers` ограничивает строки провайдерами, чьи лимиты видны в полосе; провайдер
- * без строки лимитов вовсе (Kimi, `limitsProviders` его не знает) показывается всегда —
- * иначе его оплате негде появиться.
- */
-export function billingLines(
-  view: ProviderBillingView | null,
-  open: boolean,
-  providers?: readonly string[],
-  limitsProviders?: readonly string[],
-): BillingLine[] {
-  if (!view) return [];
-  return view.providers.flatMap((p) => {
-    if (p.days_left == null || p.next_payment_on == null) return [];
-    if (providers && !providers.includes(p.provider) && (limitsProviders?.includes(p.provider) ?? true)) return [];
-    if (!open && p.days_left > NEAR_PAYMENT_DAYS) return [];
-    return [{
-      provider: p.provider,
-      text: `${p.label}: ${paymentMarker(p.days_left)}`,
-      title: `Оплата ${p.label} ${paymentDate(p.next_payment_on)}`,
-      tone: p.days_left <= 0 ? "warning" : "normal",
-    }];
-  });
 }
