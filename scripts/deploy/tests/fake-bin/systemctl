@@ -110,6 +110,9 @@ case "${op}" in
                 KillMode) value=process ;;
                 NRestarts) if [ "${unit}" = "canterlot-worker" ]; then value="${FAKE_WORKER_NRESTARTS:-0}"; else value=0; fi ;;
                 ActiveEnterTimestamp) value="$(cat "${stfile}.since" 2>/dev/null || true)" ;;
+                # Каждый start — новый запуск (как у systemd). FAKE_NO_INVOCATION_ID=1 — id нет.
+                InvocationID)
+                    if [ "${FAKE_NO_INVOCATION_ID:-0}" = "1" ]; then value=""; else value="$(cat "${stfile}.invocation" 2>/dev/null || true)"; fi ;;
                 ActiveState) value="${active_state}" ;;
                 # Юниты хаба и воркера установлены всегда; прочие (служба диктовки) —
                 # только если сценарий положил <файл юнита>.installed.
@@ -220,6 +223,7 @@ case "${op}" in
             printf '%s\n' ${FAKE_MAINPID_FAULTS} >"${STATE_DIR}/mainpid-faults"
         fi
         date -u '+%a %Y-%m-%d %H:%M:%S UTC' >"${stfile}.since"
+        od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"${stfile}.invocation"
         echo 1 >"${active_file}"
         # Крючок сценария «после старта воркера» (например, хаб усыпил сессию).
         if [ "${unit}" = "canterlot-worker" ] && [ -n "${FAKE_WORKER_START_HOOK:-}" ]; then
