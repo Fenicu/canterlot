@@ -4274,10 +4274,9 @@ export interface components {
             hidden: string[];
             /**
              * @description Названия подписок от владельца по id реестра: показываются вместо названия тарифа и
-             *     названия из реестра. Своё название убирает отсутствие ключа. Прежняя PWA поля не
-             *     присылает.
+             *     названия из реестра.
              */
-            names?: {
+            names: {
                 [key: string]: string;
             };
             notes: components["schemas"]["LimitDisplayNotes"];
@@ -4291,6 +4290,21 @@ export interface components {
             credits: components["schemas"]["LimitToggleNote"];
             login: components["schemas"]["LimitDaysNote"];
             payment: components["schemas"]["LimitDaysNote"];
+        };
+        /** @description Тело `PUT /api/v1/limit-display`: настройки показа целиком; названия можно не присылать. */
+        LimitDisplayUpdate: {
+            hidden: string[];
+            /**
+             * @description Названия подписок по id реестра. Без поля (прежняя PWA) сохранённые остаются; объект
+             *     заменяет их целиком, `{}` убирает все. Одно название убирает отсутствие его ключа.
+             */
+            names?: {
+                [key: string]: string;
+            } | null;
+            notes: components["schemas"]["LimitDisplayNotes"];
+            /** @description Идентификаторы подписок из `GET /api/v1/subscriptions` в порядке показа. */
+            order: string[];
+            view: components["schemas"]["LimitDisplayMode"];
         };
         LimitSettings: {
             /**
@@ -12439,7 +12453,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["LimitDisplay"];
+                "application/json": components["schemas"]["LimitDisplayUpdate"];
             };
         };
         responses: {

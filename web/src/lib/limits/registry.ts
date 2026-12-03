@@ -42,7 +42,8 @@ export const DEFAULT_DISPLAY: LimitDisplay = {
   view: 'icons',
   order: ['claude', 'codex', 'opencode', 'kimi'],
   hidden: [],
-  notes: { payment: { enabled: true, days: 3 }, login: { enabled: true, days: 7 }, credits: { enabled: false } }
+  notes: { payment: { enabled: true, days: 3 }, login: { enabled: true, days: 7 }, credits: { enabled: false } },
+  names: {}
 };
 
 let current = BUILTIN_SUBSCRIPTIONS;

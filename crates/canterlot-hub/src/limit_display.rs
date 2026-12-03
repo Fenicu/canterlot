@@ -79,10 +79,26 @@ pub struct LimitDisplay {
     pub hidden: Vec<String>,
     pub notes: LimitDisplayNotes,
     /// Названия подписок от владельца по id реестра: показываются вместо названия тарифа и
-    /// названия из реестра. Своё название убирает отсутствие ключа. Прежняя PWA поля не
-    /// присылает.
+    /// названия из реестра.
+    // `default` — для ответов, сохранённых по ключу идемпотентности без этого поля.
     #[serde(default)]
+    #[schema(required)]
     pub names: BTreeMap<String, String>,
+}
+
+/// Тело `PUT /api/v1/limit-display`: настройки показа целиком; названия можно не присылать.
+#[derive(Clone, Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LimitDisplayUpdate {
+    pub view: LimitDisplayMode,
+    /// Идентификаторы подписок из `GET /api/v1/subscriptions` в порядке показа.
+    pub order: Vec<String>,
+    pub hidden: Vec<String>,
+    pub notes: LimitDisplayNotes,
+    /// Названия подписок по id реестра. Без поля (прежняя PWA) сохранённые остаются; объект
+    /// заменяет их целиком, `{}` убирает все. Одно название убирает отсутствие его ключа.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub names: Option<BTreeMap<String, String>>,
 }
 
 impl Default for LimitDisplay {
@@ -128,7 +144,7 @@ fn distinct_known(ids: Vec<String>) -> Vec<String> {
     result
 }
 
-impl LimitDisplay {
+impl LimitDisplayUpdate {
     /// Первое поле запроса, не прошедшее проверку.
     pub fn invalid_field(&self) -> Option<&'static str> {
         if !self.order.iter().all(|id| known(id)) {
@@ -142,6 +158,7 @@ impl LimitDisplay {
         } else if !self
             .names
             .iter()
+            .flatten()
             .all(|(id, name)| known(id) && valid_name(name))
         {
             Some("names")
@@ -149,7 +166,9 @@ impl LimitDisplay {
             None
         }
     }
+}
 
+impl LimitDisplay {
     /// Состав реестра меняется между выпусками: лишнее убирается, новое встаёт в конец.
     pub fn normalised(mut self) -> Self {
         self.order = distinct_known(self.order);
@@ -225,14 +244,23 @@ pub async fn view(conn: &mut PgConnection, owner_id: Uuid) -> Result<LimitDispla
 pub async fn replace(
     conn: &mut PgConnection,
     owner_id: Uuid,
-    display: LimitDisplay,
+    update: LimitDisplayUpdate,
 ) -> Result<(), sqlx::Error> {
-    let display = display.normalised();
+    let keep_names = update.names.is_none();
+    let display = LimitDisplay {
+        view: update.view,
+        order: update.order,
+        hidden: update.hidden,
+        notes: update.notes,
+        names: update.names.unwrap_or_default(),
+    }
+    .normalised();
+    // `null` вместо названий оставляет сохранённые одним запросом, без чтения перед записью.
     sqlx::query(
         "insert into limit_display(owner_id, view, order_ids, hidden, payment_enabled,
                                    payment_days, login_enabled, login_days, credits_enabled,
                                    names, updated_at)
-         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp())
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,coalesce($10,'{}'::jsonb),clock_timestamp())
          on conflict(owner_id) do update set
            view=excluded.view,
            order_ids=excluded.order_ids,
@@ -242,7 +270,7 @@ pub async fn replace(
            login_enabled=excluded.login_enabled,
            login_days=excluded.login_days,
            credits_enabled=excluded.credits_enabled,
-           names=excluded.names,
+           names=coalesce($10,limit_display.names),
            updated_at=excluded.updated_at",
     )
     .bind(owner_id)
@@ -254,7 +282,7 @@ pub async fn replace(
     .bind(display.notes.login.enabled)
     .bind(i16::from(display.notes.login.days))
     .bind(display.notes.credits.enabled)
-    .bind(Json(&display.names))
+    .bind((!keep_names).then_some(Json(&display.names)))
     .execute(conn)
     .await?;
     Ok(())

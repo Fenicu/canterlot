@@ -47,7 +47,8 @@ describe('display settings', () => {
       view: 'icons',
       order: ['claude', 'codex', 'opencode', 'kimi'],
       hidden: [],
-      notes: { payment: { enabled: true, days: 3 }, login: { enabled: true, days: 7 }, credits: { enabled: false } }
+      notes: { payment: { enabled: true, days: 3 }, login: { enabled: true, days: 7 }, credits: { enabled: false } },
+      names: {}
     });
   });
 });

@@ -182,6 +182,17 @@ async fn owner_names_are_trimmed_validated_and_optional() {
     let pool = canterlot_hub::testkit::db().await;
     let f = Fixture::new(pool.clone()).await;
     let longest = "я".repeat(40);
+    let without_names = |view: &str| {
+        let mut body = defaults();
+        body.as_object_mut().unwrap().remove("names");
+        body["view"] = json!(view);
+        body
+    };
+    // Первое сохранение без `names`: названий ещё нет.
+    let (status, saved) = put(&f, "names-first", &without_names("line")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["names"], json!({}));
+
     let mut body = defaults();
     body["names"] = json!({"claude": "  Claude Ultra ", "codex": longest});
     let (status, saved) = put(&f, "names-save", &body).await;
@@ -216,10 +227,18 @@ async fn owner_names_are_trimmed_validated_and_optional() {
     let view: Value = f.get("/api/v1/limit-display").await;
     assert_eq!(view["names"], names);
 
-    // Прежняя PWA присылает настройки без `names`: запрос принимается.
-    let mut old = defaults();
-    old.as_object_mut().unwrap().remove("names");
-    let (status, saved) = put(&f, "names-omitted", &old).await;
+    // Прежняя PWA присылает настройки без `names`: остальное меняется, названия остаются.
+    let (status, saved) = put(&f, "names-omitted", &without_names("cards")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["view"], "cards");
+    assert_eq!(saved["names"], names);
+    let view: Value = f.get("/api/v1/limit-display").await;
+    assert_eq!(view["names"], names);
+
+    // Пустой объект убирает названия явно.
+    let (status, saved) = put(&f, "names-cleared", &defaults()).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(saved["names"], json!({}));
+    let view: Value = f.get("/api/v1/limit-display").await;
+    assert_eq!(view["names"], json!({}));
 }
