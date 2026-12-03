@@ -53,6 +53,8 @@ mod images;
 mod in_tx;
 #[path = "it/installation.rs"]
 mod installation;
+#[path = "it/limit_display.rs"]
+mod limit_display;
 #[path = "it/limit_settings.rs"]
 mod limit_settings;
 #[path = "it/limits_absent.rs"]

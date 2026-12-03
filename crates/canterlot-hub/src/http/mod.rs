@@ -47,6 +47,7 @@ pub mod hibernate;
 pub mod history;
 pub mod jobs;
 pub mod layers;
+pub mod limit_display;
 pub mod limit_settings;
 pub mod limits;
 pub mod machines;
@@ -277,6 +278,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(session_tools::routes())
         .merge(spawn_queue::routes())
         .merge(limit_settings::routes())
+        .merge(limit_display::routes())
         .merge(provider_billing::routes())
         .merge(prompt_suggestions::routes())
         .merge(agent_reminders::routes())
