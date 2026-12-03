@@ -59,13 +59,20 @@ export interface BillingLine {
 /**
  * Строки об оплате под полосой лимитов. Раскрытая полоса показывает все заданные дни,
  * свёрнутая — только близкие, чтобы на телефоне полоса не росла каждый день месяца.
- * `providers` ограничивает строки провайдерами, чьи лимиты видны в полосе.
+ * `providers` ограничивает строки провайдерами, чьи лимиты видны в полосе; провайдер
+ * без строки лимитов вовсе (Kimi, `limitsProviders` его не знает) показывается всегда —
+ * иначе его оплате негде появиться.
  */
-export function billingLines(view: ProviderBillingView | null, open: boolean, providers?: readonly string[]): BillingLine[] {
+export function billingLines(
+  view: ProviderBillingView | null,
+  open: boolean,
+  providers?: readonly string[],
+  limitsProviders?: readonly string[],
+): BillingLine[] {
   if (!view) return [];
   return view.providers.flatMap((p) => {
     if (p.days_left == null || p.next_payment_on == null) return [];
-    if (providers && !providers.includes(p.provider)) return [];
+    if (providers && !providers.includes(p.provider) && (limitsProviders?.includes(p.provider) ?? true)) return [];
     if (!open && p.days_left > NEAR_PAYMENT_DAYS) return [];
     return [{
       provider: p.provider,

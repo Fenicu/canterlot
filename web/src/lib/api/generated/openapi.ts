@@ -5269,7 +5269,7 @@ export interface components {
              * @description Дней до оплаты: `0` — сегодня.
              */
             days_left?: number | null;
-            /** @description Имя подписки: «Claude Max», «ChatGPT», «OpenCode Go». */
+            /** @description Имя подписки: «Claude Max», «ChatGPT», «OpenCode Go», «Kimi». */
             label: string;
             /**
              * Format: date
@@ -5281,7 +5281,7 @@ export interface components {
              * @description День месяца 1..31; `null` — не задан. 29–31 в коротком месяце — последний день.
              */
             pay_day?: number | null;
-            /** @description `claude`, `codex` или `opencode`. */
+            /** @description `claude`, `codex`, `opencode` или `kimi`. */
             provider: string;
         };
         ProviderBillingBody: {
@@ -5294,7 +5294,7 @@ export interface components {
             provider: string;
         };
         ProviderBillingView: {
-            /** @description Все три провайдера в постоянном порядке. */
+            /** @description Все четыре провайдера в постоянном порядке. */
             providers: components["schemas"]["ProviderBilling"][];
             /** @description Пояс, в котором считаются дни (IANA). */
             timezone: string;

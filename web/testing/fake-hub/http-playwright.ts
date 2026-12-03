@@ -1578,8 +1578,8 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
   });
 
   // Дни оплаты подписок: мок считает ближайшую дату сам, хаб делает то же в billing.rs.
-  const billingLabels: Record<string, string> = { claude: 'Claude Max', codex: 'ChatGPT', opencode: 'OpenCode Go' };
-  const payDays: Record<string, number | null> = { claude: null, codex: null, opencode: null };
+  const billingLabels: Record<string, string> = { claude: 'Claude Max', codex: 'ChatGPT', opencode: 'OpenCode Go', kimi: 'Kimi' };
+  const payDays: Record<string, number | null> = { claude: null, codex: null, opencode: null, kimi: null };
   const billingView = () => {
     const now = new Date();
     const today = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());

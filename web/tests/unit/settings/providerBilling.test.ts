@@ -9,7 +9,7 @@ import {
 } from "#lib/screens/settings/providerBilling.js";
 
 function view(days: Record<string, number | null>): ProviderBillingView {
-  const labels: Record<string, string> = { claude: "Claude Max", codex: "ChatGPT", opencode: "OpenCode Go" };
+  const labels: Record<string, string> = { claude: "Claude Max", codex: "ChatGPT", opencode: "OpenCode Go", kimi: "Kimi" };
   return {
     timezone: "UTC",
     today: "2026-12-02",
@@ -69,5 +69,16 @@ describe("provider billing", () => {
     expect(billingLines(v, true, ["claude"]).map((line) => line.provider)).toEqual(["claude"]);
     expect(billingLines(view({}), true)).toEqual([]);
     expect(billingLines(null, true)).toEqual([]);
+  });
+
+  it("a_billing_provider_without_a_limits_row_still_shows_its_line", () => {
+    // У Kimi нет строки лимитов: фильтр видимости её не прячет, действуют только правила близости.
+    const v = view({ claude: 6, kimi: 3 });
+    expect(billingLines(v, true, ["claude"], ["claude"]).map((line) => line.provider)).toEqual(["claude", "kimi"]);
+    // Свёрнутая полоса показывает такую оплату только за NEAR_PAYMENT_DAYS и ближе.
+    expect(billingLines(view({ kimi: 5 }), false, [], [])).toEqual([]);
+    expect(billingLines(view({ kimi: 3 }), false, [], []).map((line) => line.text)).toEqual(["Kimi: оплата через 3 дн."]);
+    // Провайдер, чья строка лимитов есть, но не видна, по-прежнему скрыт.
+    expect(billingLines(view({ claude: 3, codex: 3 }), true, ["claude"], ["claude", "codex"]).map((line) => line.provider)).toEqual(["claude"]);
   });
 });
