@@ -314,15 +314,11 @@ impl PiAdapter {
         Ok(generation)
     }
 
-    /// Свободные вызовы режима. Инструменты canterlot свободны только в
-    /// изолированном исполнении: в сессии владельца доверенный проект мог
-    /// заменить сервер `canterlot` своим.
-    fn free_tools(isolated: bool) -> Vec<Value> {
-        if isolated {
-            mcp::free_tools()
-        } else {
-            mcp::builtin_free_tools()
-        }
+    /// Свободные вызовы режима. Инструменты canterlot свободны и в сессии
+    /// владельца: доверенный проект мог бы заменить сервер `canterlot` своим,
+    /// но тогда наш relay не подключается и старт падает с `pi_relay_unavailable`.
+    fn free_tools(_isolated: bool) -> Vec<Value> {
+        mcp::free_tools()
     }
 
     fn canonical(path: &Path) -> PathBuf {
@@ -2304,7 +2300,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn free_tools_are_builtin_reads_and_in_isolated_sessions_canterlot() {
+    fn free_tools_are_builtin_reads_and_canterlot_in_any_session() {
         let isolated = PiAdapter::free_tools(true);
         let names: Vec<&str> = isolated
             .iter()
@@ -2321,14 +2317,10 @@ mod tests {
             assert_eq!(tool["namespace"], "mcp__canterlot");
             assert_eq!(tool["source"], "builtin:mcp");
         }
-        // В сессии владельца сервер canterlot мог подменить доверенный проект.
+        // Сессия владельца: подмена сервера проектом рвёт старт без relay,
+        // поэтому инструменты canterlot свободны и здесь.
         let owner = PiAdapter::free_tools(false);
-        assert!(owner.iter().all(|tool| {
-            !tool["name"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("mcp__")
-        }));
+        assert_eq!(owner, isolated);
     }
 
     #[test]

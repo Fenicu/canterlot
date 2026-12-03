@@ -196,7 +196,6 @@ function scopeIsFree(toolName, input, control, cwd) {
 function isFree(pi, control, toolName, input, cwd) {
   const entry = control.free_tools.find((candidate) => candidate.name === toolName);
   if (!entry) return false;
-  if (entry.namespace !== undefined && !control.isolated) return false;
   if (sourceOf(pi, toolName) !== entry.source) return false;
   if (entry.namespace !== undefined && namespaceOf(pi, toolName) !== entry.namespace) return false;
   return scopeIsFree(toolName, input, control, cwd);

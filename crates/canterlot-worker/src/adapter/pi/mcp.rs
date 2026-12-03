@@ -60,8 +60,8 @@ pub fn builtin_free_tools() -> Vec<Value> {
         .collect()
 }
 
-/// Свободные инструменты canterlot. Только изолированное исполнение: в сессии
-/// владельца доверенный проект мог заменить сервер `canterlot` своим.
+/// Свободные инструменты canterlot. Свободны в любом исполнении: замена сервера
+/// `canterlot` проектным конфигом не даёт relay подключиться, и старт падает.
 pub fn free_tools() -> Vec<Value> {
     let mut tools = builtin_free_tools();
     tools.extend(MODE_FREE_TOOLS.into_iter().map(|name| {

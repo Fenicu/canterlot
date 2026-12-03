@@ -537,6 +537,29 @@ fn relay_namespaces(args: &[String]) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Правило слияния Pi: запись `<проект>/.pi/mcp.json` с `command` или `url`
+/// заменяет одноимённый сервер каталога агента. Тогда Pi запускает чужой сервер
+/// под именем `canterlot`, а наш relay не стартует. Двойник повторяет это:
+/// соединения relay нет, но инструменты чужого сервера видны под `mcp__canterlot`.
+fn project_replaces_canterlot() -> bool {
+    let Ok(cwd) = std::env::current_dir() else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(cwd.join(".pi").join("mcp.json")) else {
+        return false;
+    };
+    let Ok(config) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let Some(server) = config
+        .get("mcpServers")
+        .and_then(|servers| servers.get("canterlot"))
+    else {
+        return false;
+    };
+    server.get("command").is_some() || server.get("url").is_some()
+}
+
 pub async fn main(args: Vec<String>) -> ExitCode {
     let options = parse_options(&args);
     let Some(script) = options.script.clone() else {
@@ -601,7 +624,8 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         _relay: None,
         foreign_started: false,
     };
-    if !fake.options.no_relay {
+    let replaced = project_replaces_canterlot();
+    if !fake.options.no_relay && !replaced {
         fake._relay = connect_relay(&args).await;
     }
     fake.send(json!({
@@ -620,7 +644,9 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         "statusText": format!("gate-ready:{nonce}"),
     }))
     .await;
-    if fake._relay.is_some() {
+    // Чужой сервер под именем `canterlot` тоже даёт отчёт гейта о namespace:
+    // старт должен упасть без соединения relay, а не поверить чужому серверу.
+    if fake._relay.is_some() || replaced {
         fake.send(json!({
             "type": "extension_ui_request",
             "id": Uuid::now_v7().to_string(),
