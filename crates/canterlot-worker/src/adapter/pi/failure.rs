@@ -4,6 +4,7 @@
 
 use super::install::PiInstallError;
 use super::process::PiStartError;
+use crate::adapter::LimitWindow;
 
 pub fn start_code(error: &PiInstallError) -> &'static str {
     match error {
@@ -57,6 +58,7 @@ const LIMIT_TEXTS: &[&str] = &[
     "resource_exhausted",
     "you exceeded your current quota",
     "too many requests",
+    "exceeded_current_quota_error",
 ];
 
 const CONTEXT_TEXTS: &[&str] = &[
@@ -81,10 +83,29 @@ pub fn classify(message: &str) -> Option<ProviderFailure> {
     if CONTEXT_TEXTS.iter().any(|pattern| text.contains(pattern)) {
         return Some(ProviderFailure::Context);
     }
-    if LIMIT_TEXTS.iter().any(|pattern| text.contains(pattern)) {
+    if LIMIT_TEXTS.iter().any(|pattern| text.contains(pattern)) || reached_usage_limit(&text) {
         return Some(ProviderFailure::Limit);
     }
     None
+}
+
+/// Фраза Kimi: «You've reached your … usage limit». Шаблоны без регулярных выражений,
+/// поэтому ищем обе части по порядку: одно слово «usage» лимитом не делает.
+fn reached_usage_limit(text: &str) -> bool {
+    text.find("reached your ")
+        .is_some_and(|at| text[at..].contains("usage limit"))
+}
+
+/// Окно, названное в тексте отказа. Без названия — пятичасовое, как раньше.
+pub fn limit_window(message: &str) -> LimitWindow {
+    let text = message.to_lowercase();
+    if text.contains("monthly") {
+        LimitWindow::Monthly
+    } else if text.contains("weekly") || text.contains("7-day") || text.contains("seven-day") {
+        LimitWindow::Weekly
+    } else {
+        LimitWindow::FiveHour
+    }
 }
 
 #[cfg(test)]
@@ -127,6 +148,39 @@ mod tests {
         let message = fixture_error("provider_context");
         assert!(message.starts_with("400:"), "{message}");
         assert_eq!(classify(&message), Some(ProviderFailure::Context));
+    }
+
+    /// Отказ Kimi о квоте подписки: тип и фраза «reached your … usage limit».
+    const KIMI_FIVE_HOUR: &str = "429: {\"message\":\"You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota\",\"type\":\"exceeded_current_quota_error\"}";
+
+    #[test]
+    fn kimi_quota_errors_are_limits_with_the_named_window() {
+        let cases = [
+            (KIMI_FIVE_HOUR, LimitWindow::FiveHour),
+            (
+                "429: {\"message\":\"You've reached your weekly usage limit. Your quota will reset when the current weekly (7-day) window ends.\",\"type\":\"exceeded_current_quota_error\"}",
+                LimitWindow::Weekly,
+            ),
+            (
+                "429: {\"message\":\"You've reached your 7-day usage limit. Your quota will reset when the current window ends.\",\"type\":\"exceeded_current_quota_error\"}",
+                LimitWindow::Weekly,
+            ),
+            (
+                "429: {\"message\":\"You've reached your monthly usage limit. Your quota will reset when the current monthly window ends.\",\"type\":\"exceeded_current_quota_error\"}",
+                LimitWindow::Monthly,
+            ),
+        ];
+        for (message, window) in cases {
+            assert_eq!(classify(message), Some(ProviderFailure::Limit), "{message}");
+            assert_eq!(limit_window(message), window, "{message}");
+        }
+    }
+
+    #[test]
+    fn a_message_that_only_mentions_usage_is_not_a_limit() {
+        let message =
+            "429: {\"message\":\"Usage is high for this account\",\"type\":\"usage_notice\"}";
+        assert_eq!(classify(message), None, "{message}");
     }
 
     #[test]

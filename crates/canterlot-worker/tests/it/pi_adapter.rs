@@ -9,8 +9,9 @@ use canterlot_worker::adapter::canterlot_mcp::relay_hello;
 use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, CloseMode, CompactOutcome,
-        DecisionOutcome, InstructionMode, InstructionSpec, InterruptOutcome, Phase, RunEnd,
-        SettingsChange, StartSpec, Started, SteerOutcome, Transmission, TransmitOutcome,
+        DecisionOutcome, InstructionMode, InstructionSpec, InterruptOutcome, LimitFact,
+        LimitWindow, Phase, RunEnd, SettingsChange, StartSpec, Started, SteerOutcome, Transmission,
+        TransmitOutcome,
         pi::{PiAdapter, events::evidence_path},
     },
     config::PiConfig,
@@ -1546,6 +1547,30 @@ async fn prompt_without_models_ends_run_failed() {
         other => panic!("{other:?}"),
     }
     // Хода не было: следующий кадр — не зависший RunFinished, а ошибка уже в отказе.
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn kimi_quota_error_ends_the_turn_with_a_five_hour_limit() {
+    let mut bench = Bench::fixture("provider_limit_kimi");
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Say hi")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Failed);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::Limit(LimitFact::Reached {
+                window: LimitWindow::FiveHour,
+                resets_at_ms: None,
+            })
+        )),
+        "{events:?}"
+    );
+    bench.expect_awaiting_input().await;
     bench.close().await;
 }
 

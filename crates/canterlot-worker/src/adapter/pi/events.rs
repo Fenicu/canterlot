@@ -10,7 +10,7 @@ use super::rpc::DIAGNOSTIC_TYPE;
 use crate::adapter::frame_names::object_field_names;
 use crate::adapter::held_tool::HeldTools;
 use crate::adapter::{
-    AdapterEvent, BlockKind, LimitFact, LimitWindow, MediaSource, ModelUsage, Phase, RunEnd, retry,
+    AdapterEvent, BlockKind, LimitFact, MediaSource, ModelUsage, Phase, RunEnd, retry,
 };
 use canterlot_proto::limits::BLOCK_FINAL_INLINE_MAX_BYTES;
 use canterlot_proto::worker::v1::RetryInfo;
@@ -1131,7 +1131,7 @@ impl Translator {
             match failure::classify(&message) {
                 Some(ProviderFailure::Limit) => {
                     out.push_back(AdapterEvent::Limit(LimitFact::Reached {
-                        window: LimitWindow::FiveHour,
+                        window: failure::limit_window(&message),
                         resets_at_ms: None,
                     }));
                     out.push_back(AdapterEvent::Diagnostic {

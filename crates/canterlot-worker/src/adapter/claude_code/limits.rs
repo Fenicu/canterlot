@@ -38,6 +38,8 @@ fn index(window: LimitWindow) -> usize {
         LimitWindow::FiveHour => 0,
         LimitWindow::Weekly => 1,
         LimitWindow::WeeklyFable => 2,
+        // Claude не сообщает месячное окно: оно есть только у Pi на Kimi.
+        LimitWindow::Monthly => unreachable!("claude has no monthly window"),
     }
 }
 
@@ -117,6 +119,9 @@ impl LimitTracker {
                     LimitWindow::FiveHour => self.snapshot.five_hour = value,
                     LimitWindow::Weekly => self.snapshot.weekly = value,
                     LimitWindow::WeeklyFable => self.snapshot.weekly_fable = value,
+                    LimitWindow::Monthly => {
+                        unreachable!("claude has no monthly window")
+                    }
                 }
                 facts.push(LimitFact::Observed {
                     window,
