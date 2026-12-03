@@ -12,7 +12,7 @@ import type {
   ScopeApplier,
   ScopeStatus,
 } from "#lib/sync/scope.js";
-import type { HubEvent, ScopeName } from "#lib/sync/wire.js";
+import { isSeq, type HubEvent, type ScopeName } from "#lib/sync/wire.js";
 import {
   BlockModel,
   BlockSync,
@@ -149,6 +149,23 @@ export type HistoryItem =
   | HistoryRequest
   | HistoryCompaction
   | HistoryModelChange;
+
+/** Виды записей истории, которые знает эта сборка; новый вид союза без строки здесь не соберётся. */
+const HISTORY_KINDS: Record<HistoryItem["kind"], true> = {
+  block: true,
+  input: true,
+  request: true,
+  compaction: true,
+  model_change: true,
+};
+
+/**
+ * Хаб бывает новее открытого приложения и присылает виды, которых нет в союзе.
+ * Такая запись пропускается: она не ввод и строки в ленте не даёт.
+ */
+function isKnownItem(item: { kind: string }): boolean {
+  return Object.hasOwn(HISTORY_KINDS, item.kind);
+}
 
 /** Расход и доля недели одного хода: строка цены под ответом приходит с историей, а не по запросу. */
 export interface RunCost {
@@ -657,12 +674,28 @@ export class ChatStore {
     pruneBlocks(this.blocks, keep);
   }
 
+  /**
+   * Страница старых или новых за краем окна. Край стоит на известной записи, поэтому страница
+   * из одних незнакомых его не сдвинет и запрашивалась бы вечно: её проходят по указателю хаба.
+   */
+  async #historyBeyond(dir: "before" | "after", edge: string | null): Promise<HistoryPage> {
+    let cursor = edge ?? undefined;
+    for (;;) {
+      const page = await this.deps.api.history(
+        this.id,
+        dir === "before" ? { before: cursor } : { after: cursor },
+      );
+      const next = (dir === "before" ? page.next_before : page.next_after) ?? undefined;
+      if (!next || next === cursor || page.items.length === 0 || page.items.some(isKnownItem))
+        return page;
+      cursor = next;
+    }
+  }
+
   async loadOlder(): Promise<void> {
     const version = this.timeline.windowVersion;
     const costClock = this.#costClock;
-    const page = await this.deps.api.history(this.id, {
-      before: this.timeline.oldestSeq() ?? undefined,
-    });
+    const page = await this.#historyBeyond("before", this.timeline.oldestSeq());
     // Прежнее окно заменили, пока страница была в пути: её место уже не здесь.
     if (version !== this.timeline.windowVersion) return;
     this.#takeRunCosts(page.runs, costClock);
@@ -763,7 +796,7 @@ export class ChatStore {
         break;
       }
       if (!found.next_before || found.items.length === 0) break;
-      before = [...found.items].map(seqOf).sort(cmpSeq)[0];
+      before = floorOf(found.items) ?? undefined;
     }
     if (seq) await this.#focusAround(seq);
   }
@@ -802,9 +835,7 @@ export class ChatStore {
     this.#holds += 1;
     try {
       const costClock = this.#costClock;
-      const page = await this.deps.api.history(this.id, {
-        after: this.timeline.newestSeq() ?? undefined,
-      });
+      const page = await this.#historyBeyond("after", this.timeline.newestSeq());
       if (epoch !== this.#epoch || version !== this.timeline.windowVersion) return;
       this.#takeRunCosts(page.runs, costClock);
       this.#ingest(page.items, "newer");
@@ -1811,8 +1842,7 @@ export class ChatStore {
       this.timeline.hasOlder = Boolean(data.history.next_before);
     this.#takeRunCosts(data.history?.runs);
     const items = data.history?.items ?? [];
-    const oldest = items.toSorted((a, b) => cmpSeq(seqOf(a), seqOf(b)))[0];
-    const floor = oldest ? seqOf(oldest) : null;
+    const floor = floorOf(items);
     const older = floor
       ? this.timeline.entries.filter(
           (entry) => BigInt(entry.seq) < BigInt(floor),
@@ -1851,8 +1881,8 @@ export class ChatStore {
    */
   #joinsTail(items: HistoryItem[], hasOlder: boolean): boolean {
     // Раньше хвоста на хабе ничего нет: пропустить нечего.
-    if (!hasOlder || items.length === 0) return true;
-    const floor = items.map(seqOf).sort(cmpSeq)[0]!;
+    const floor = floorOf(items);
+    if (!hasOlder || floor === null) return true;
     // Локальные и секретные записи в истории не лежат и о стыке ничего не говорят.
     const window = this.timeline.entries.filter(
       (entry) => entry.seq !== LOCAL_SEQ && entry.kind !== "secret_request",
@@ -1928,7 +1958,7 @@ export class ChatStore {
             finishedAt: item.finished_at ? Date.parse(item.finished_at) : null,
           },
         });
-      } else {
+      } else if (item.kind === "input") {
         const input = this.#inputFromHistory(item);
         if (input.feedSeq && input.placement === "feed") {
           entries.push({
@@ -2100,6 +2130,14 @@ function visible(): boolean {
 function seqOf(item: HistoryItem): string {
   if (item.kind === "input") return item.feed_seq || item.created_seq;
   return item.created_seq;
+}
+
+/**
+ * Начало страницы истории. Незнакомая запись с номером тоже занимает место на странице,
+ * а без номера о месте ничего не говорит и в расчёт не идёт.
+ */
+function floorOf(items: HistoryItem[]): string | null {
+  return items.map(seqOf).filter(isSeq).sort(cmpSeq)[0] ?? null;
 }
 
 /** Строка смены модели из истории и из события одинакова: у обоих есть все факты. */
