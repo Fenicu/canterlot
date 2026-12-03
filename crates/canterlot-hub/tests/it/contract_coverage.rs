@@ -879,6 +879,17 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         ),
         case(
             Method::PUT,
+            "/api/v1/limit-display",
+            "/api/v1/limit-display".into(),
+            Some(
+                json!({"view":"line","order":[],"hidden":[],"notes":{"payment":{"enabled":true,"days":3},"login":{"enabled":true,"days":7},"credits":{"enabled":false}}}),
+            ),
+            Some(
+                json!({"view":"cards","order":[],"hidden":[],"notes":{"payment":{"enabled":true,"days":3},"login":{"enabled":true,"days":7},"credits":{"enabled":false}}}),
+            ),
+        ),
+        case(
+            Method::PUT,
             "/api/v1/machines/{id}/remote-work",
             format!("/api/v1/machines/{machine}/remote-work"),
             Some(json!({"accepts_remote_work":true})),

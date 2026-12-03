@@ -6,6 +6,7 @@
 //! стоит в тексте остальных пушей, и дата в PWA совпадает с датой напоминания.
 //! Дата оплаты считается только здесь; PWA берёт готовые `next_payment_on` и `days_left`.
 
+use crate::subscription_registry::{BILLING_COUNT, billing_pairs};
 use chrono::{DateTime, Datelike, NaiveDate, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
@@ -14,13 +15,8 @@ use sqlx::{PgConnection, PgPool};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-/// Провайдеры с подпиской и имя подписки в пуше и в PWA.
-pub const PROVIDERS: [(&str, &str); 4] = [
-    ("claude", "Claude Max"),
-    ("codex", "ChatGPT"),
-    ("opencode", "OpenCode Go"),
-    ("kimi", "Kimi"),
-];
+/// Провайдеры с подпиской и имя подписки в пуше и в PWA; источник — реестр подписок.
+pub const PROVIDERS: [(&str, &str); BILLING_COUNT] = billing_pairs();
 
 /// За сколько дней до оплаты приходит первое напоминание.
 pub const REMIND_BEFORE_DAYS: i64 = 3;

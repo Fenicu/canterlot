@@ -34,8 +34,11 @@ fn clamp_to_now(observed_at: DateTime<Utc>, now: DateTime<Utc>) -> DateTime<Utc>
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord, utoipa::ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
+#[schema(as = LimitWindowKind)]
 pub enum Window {
     FiveHour,
     Weekly,

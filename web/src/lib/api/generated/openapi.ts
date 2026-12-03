@@ -1692,6 +1692,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/limit-display": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_limit_display"];
+        put: operations["put__api_v1_limit_display"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/limit-settings": {
         parameters: {
             query?: never;
@@ -2528,6 +2544,22 @@ export interface paths {
         };
         get: operations["get__api_v1_spawn_whitelist"];
         put: operations["put__api_v1_spawn_whitelist"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/subscriptions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_subscriptions"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -4232,6 +4264,26 @@ export interface components {
             position: number;
             since: string;
         };
+        /** @description Пометка, которая появляется за `days` дней до события. */
+        LimitDaysNote: {
+            /** Format: int32 */
+            days: number;
+            enabled: boolean;
+        };
+        LimitDisplay: {
+            hidden: string[];
+            notes: components["schemas"]["LimitDisplayNotes"];
+            /** @description Идентификаторы подписок из `GET /api/v1/subscriptions` в порядке показа. */
+            order: string[];
+            view: components["schemas"]["LimitDisplayMode"];
+        };
+        /** @enum {string} */
+        LimitDisplayMode: "icons" | "line" | "cards" | "hidden";
+        LimitDisplayNotes: {
+            credits: components["schemas"]["LimitToggleNote"];
+            login: components["schemas"]["LimitDaysNote"];
+            payment: components["schemas"]["LimitDaysNote"];
+        };
         LimitSettings: {
             /**
              * Format: int32
@@ -4283,6 +4335,11 @@ export interface components {
              */
             weekly_reserve_pct: number;
         };
+        LimitToggleNote: {
+            enabled: boolean;
+        };
+        /** @enum {string} */
+        LimitWindowKind: "five_hour" | "weekly" | "monthly" | "weekly_fable";
         LimitsView: {
             /** Format: int64 */
             max_attachment_bytes: number;
@@ -6237,6 +6294,19 @@ export interface components {
             /** Format: int64 */
             input_seq: number;
             state: components["schemas"]["InputState"];
+        };
+        Subscription: {
+            /** @description У подписки есть день оплаты, который вводит владелец. */
+            billing: boolean;
+            id: string;
+            label: string;
+            short_label: string;
+            /** @description Ключ логотипа PWA (`web/src/lib/vendors/logos/<vendor>.svg`). */
+            vendor: string;
+            windows: components["schemas"]["LimitWindowKind"][];
+        };
+        SubscriptionList: {
+            subscriptions: components["schemas"]["Subscription"][];
         };
         /** @enum {string} */
         TargetKind: "input" | "block";
@@ -12311,6 +12381,78 @@ export interface operations {
             };
         };
     };
+    get__api_v1_limit_display: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Настройки показа лимитов */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitDisplay"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_limit_display: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LimitDisplay"];
+            };
+        };
+        responses: {
+            /** @description Настройки показа сохранены */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LimitDisplay"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     get__api_v1_limit_settings: {
         parameters: {
             query?: never;
@@ -15395,6 +15537,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["WhitelistView"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_subscriptions: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Подписки с квотой в порядке реестра */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SubscriptionList"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
