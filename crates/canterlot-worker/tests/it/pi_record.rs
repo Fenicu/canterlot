@@ -8,7 +8,8 @@
 //! CANTERLOT_PI_RECORD=1 cargo test -p canterlot-worker --features pi-live --test it pi_record -- --ignored --test-threads=1
 //! ```
 //!
-//! Фикстуры пишутся в `docs/stage0/evidence/pi/`; пути стенда заменяются на `/srv/pi-test/…`.
+//! Фикстуры пишутся в `docs/stage0/evidence/pi/` (другой каталог задаёт
+//! `CANTERLOT_PI_FIXTURE_DIR`); пути стенда заменяются на `/srv/pi-test/…`.
 
 use crate::pi_lab::{Lab, only_session, settings_json};
 use serde_json::{Value, json};
