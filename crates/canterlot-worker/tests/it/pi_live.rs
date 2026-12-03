@@ -1402,27 +1402,67 @@ async fn ask_frees_only_canterlot_mcp_tools() {
     bench.close().await;
 }
 
-// Сессия владельца в `ask` — не место для свободных инструментов canterlot:
-// доверенный проект мог заменить сервер canterlot своим, поэтому спрашиваем.
+// Сессия владельца в `ask` спрашивает несвободный инструмент canterlot, как
+// любой MCP: в списке свободных его нет, режим решает владелец.
 #[tokio::test]
 #[ignore = "L2: настоящий pi, см. заголовок файла"]
 async fn owner_session_canterlot_mcp_tool_asks_in_ask() {
     let lab = Lab::start(vec![]).await;
-    lab.stub
-        .push(Reply::tool("mcp__canterlot__canterlot_limits", json!({})));
+    lab.stub.push(Reply::tool(
+        "mcp__canterlot__canterlot_preset_save",
+        json!({"title": "Stage0", "text": "Preset for the gate test."}),
+    ));
     lab.stub.push(Reply::text("done"));
     let mut bench = Bench::new(lab, Uuid::now_v7());
     bench.spec.instructions.mode = InstructionMode::Owner;
     bench.spec.permission_mode = "ask".into();
     bench.start().await;
-    bench.transmit("show the limits").await;
+    bench.transmit("save the preset").await;
     let (request_id, payload) = bench.until_request().await;
-    assert_eq!(payload["tool_name"], "mcp__canterlot__canterlot_limits");
+    assert_eq!(
+        payload["tool_name"],
+        "mcp__canterlot__canterlot_preset_save"
+    );
     assert!(matches!(
         bench.decide_outcome(&request_id, false).await,
         DecisionOutcome::Applied(_)
     ));
     bench.until_finished().await;
+    bench.close().await;
+}
+
+// Свободный инструмент canterlot в сессии владельца в `ask` не спрашивает:
+// список `free_tools` действует и вне изоляции, подмену сервера ловит старт.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn owner_session_free_canterlot_mcp_tool_does_not_ask_in_ask() {
+    let lab = Lab::start(vec![]).await;
+    lab.stub
+        .push(Reply::tool("mcp__canterlot__canterlot_limits", json!({})));
+    lab.stub.push(Reply::text("limits done"));
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.spec.permission_mode = "ask".into();
+    bench.start().await;
+    bench.transmit("show the limits").await;
+    loop {
+        match bench.event().await {
+            AdapterEvent::Limits { call_id } => {
+                bench
+                    .adapter
+                    .agent_call_result(call_id, AgentCallResult::Ok(json!({"text": "limits"})))
+                    .await;
+            }
+            AdapterEvent::RequestOpened { payload, .. } => {
+                panic!("free canterlot MCP tool asked in an owner session: {payload}")
+            }
+            AdapterEvent::RunFinished { end, .. } => {
+                assert_eq!(end, RunEnd::Completed);
+                break;
+            }
+            _ => {}
+        }
+    }
     bench.close().await;
 }
 
