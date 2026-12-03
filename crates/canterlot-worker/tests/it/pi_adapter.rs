@@ -8,7 +8,7 @@ use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior
 use canterlot_worker::adapter::canterlot_mcp::relay_hello;
 use canterlot_worker::{
     adapter::{
-        Adapter, AdapterError, AdapterEvent, AgentCallResult, CloseMode, CompactOutcome,
+        Adapter, AdapterError, AdapterEvent, AgentCallResult, BlockKind, CloseMode, CompactOutcome,
         DecisionOutcome, InstructionMode, InstructionSpec, InterruptOutcome, Phase, RunEnd,
         SettingsChange, StartSpec, Started, SteerOutcome, Transmission, TransmitOutcome,
         pi::{PiAdapter, events::evidence_path},
@@ -440,9 +440,20 @@ async fn ask_allow_opens_a_card_and_applies_the_decision() {
         bench.transmit(&bench.input("Run the gated tool")).await,
         TransmitOutcome::Accepted(_)
     ));
-    let (request_id, payload, _) = bench.until_request().await;
+    let (request_id, payload, before_decision) = bench.until_request().await;
     assert_eq!(payload["tool_name"], "bash");
     assert_eq!(payload["command"], "printf GATE_ALLOW");
+    assert!(
+        before_decision.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::ToolCall,
+                approved_by: None,
+                ..
+            }
+        )),
+        "готовый вызов виден до ответа владельца, иначе ожидание попадёт в генерацию"
+    );
     assert!(matches!(
         decide(&mut bench, &request_id, allow()).await,
         DecisionOutcome::Applied(_)
@@ -479,7 +490,11 @@ async fn ask_deny_shows_a_blocked_card_and_the_turn_goes_on() {
     )));
     assert!(events.iter().any(|event| matches!(
         event,
-        AdapterEvent::BlockFinal { summary: Some(summary), .. } if summary == "bash: failed"
+        AdapterEvent::BlockFinal { summary: Some(summary), .. } if summary == "bash, declined"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { summary: Some(summary), .. } if summary == "error"
     )));
     bench.close().await;
 }
@@ -504,6 +519,68 @@ async fn read_only_blocks_without_a_request() {
         event,
         AdapterEvent::BlockFinal { text, .. }
             if text == "read-only mode: bash is not allowed"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { summary: Some(summary), .. } if summary == "bash, declined"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { summary: Some(summary), .. } if summary == "error"
+    )));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn read_only_write_refusal_is_declined_with_the_gate_reason() {
+    let input = json!({"path": "draft.txt", "content": "mock"});
+    let notice = json!({
+        "marker": "canterlot.gate",
+        "nonce": "0123456789abcdef0123456789abcdef",
+        "generation": 1,
+        "mode": "read_only",
+        "toolCallId": "call-write",
+        "parentToolCallId": null,
+        "toolName": "write",
+        "input": input,
+        "decision": "deny",
+    });
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        json!({"type": "prompt", "message": "Write a file"}),
+        json!({"type": "response", "id": "c0", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        json!({"type": "tool_execution_start", "toolCallId": "call-write",
+               "toolName": "write", "args": input}),
+        json!({"type": "extension_ui_request", "id": "notice-write", "method": "notify",
+               "notifyType": "info", "message": notice.to_string()}),
+        json!({"type": "tool_execution_end", "toolCallId": "call-write", "toolName": "write",
+               "result": {"content": [{"type": "text", "text": "read-only mode: write is not allowed"}]},
+               "isError": true}),
+        json!({"type": "agent_settled", "aborted": false}),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.spec.permission_mode = "read_only".into();
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Write a file")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { text, .. }
+            if text == "read-only mode: write is not allowed"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { summary: Some(summary), .. } if summary == "write, declined"
+    )));
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::BlockFinal { summary: Some(summary), .. } if summary == "error"
     )));
     bench.close().await;
 }
