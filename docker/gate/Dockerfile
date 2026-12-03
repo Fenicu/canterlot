@@ -118,10 +118,15 @@ RUN curl -fsSLO "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-
 
 # cargo-nextest: scripts/check.sh ставит его через scripts/install-tools.sh, но в
 # образе он закреплён по версии, чтобы прогон не тянул сеть и не менялся сам.
+# Сборка из crates.io, а не готовый архив с get.nexte.st: из сети статического
+# раннера этот адрес не отвечает (таймаут без единого байта), а crates.io нужен
+# гейту в любом случае. --locked берёт версии зависимостей из пакета, суммы крейтов
+# проверяет cargo. Свои CARGO_HOME и target удаляются, чтобы не остаться в слое.
 ARG NEXTEST_VERSION=0.9.150
 RUN export PATH="/usr/local/cargo/bin:${PATH}" \
-    && curl -fsSL "https://get.nexte.st/${NEXTEST_VERSION}/linux" \
-        | tar zxf - -C /usr/local/cargo/bin \
+    && CARGO_HOME=/tmp/nextest-home CARGO_TARGET_DIR=/tmp/nextest-target \
+        cargo install --locked --version "${NEXTEST_VERSION}" --root /usr/local/cargo cargo-nextest \
+    && rm -rf /tmp/nextest-home /tmp/nextest-target \
     && test "$(cargo nextest --version | head -n1 | awk '{print $2}')" = "${NEXTEST_VERSION}" \
     && chmod -R a+rX /usr/local/cargo
 
