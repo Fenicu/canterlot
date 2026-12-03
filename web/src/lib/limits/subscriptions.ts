@@ -22,6 +22,7 @@ import { paymentDate, paymentMarker, type ProviderBillingView } from '#lib/scree
 import { fmt } from '#lib/format/ru.js';
 import type { LimitDisplay, Subscription, WindowId } from './api.js';
 import { orderedSubscriptions } from './display.js';
+import { displayName } from './names.js';
 
 const DAY_MS = 86_400_000;
 
@@ -69,9 +70,8 @@ export interface Pair {
   key: string;
   id: string;
   account: string;
-  /** Полное имя из реестра, с учётной записью, когда их несколько. */
+  /** Название для владельца (`displayName`), с учётной записью, когда их несколько. */
   name: string;
-  shortName: string;
   vendor: string;
   hidden: boolean;
   windows: WindowView[];
@@ -178,7 +178,7 @@ function notesOf(pair: Pair, row: ProviderLimits | null, input: OverviewInput): 
   const { display, now } = input;
   const base = { subscription: pair.id, key: pair.key };
   const note = (kind: NoteKind, brief: string, tone: MeterTone, at: number): Note =>
-    ({ ...base, kind, brief, text: `${pair.shortName}: ${brief}`, tone, at });
+    ({ ...base, kind, brief, text: `${pair.name}: ${brief}`, tone, at });
   const notes: Note[] = [];
   for (const item of pair.windows) {
     const forecast = item.meter.forecast;
@@ -197,8 +197,9 @@ function notesOf(pair: Pair, row: ProviderLimits | null, input: OverviewInput): 
     }
   }
   if (display.notes.credits.enabled) {
-    for (const line of accountCreditLines(row, pair.shortName, now)) {
-      const brief = line.text.slice(line.text.indexOf(': ') + 2);
+    for (const line of accountCreditLines(row, pair.name, now)) {
+      // Двоеточие может быть и в своём названии: разделитель ищется после него.
+      const brief = line.text.slice(line.text.indexOf(': ', pair.name.length) + 2);
       notes.push({ ...base, kind: 'credits', brief, text: line.text, tone: line.tone, at: now });
     }
   }
@@ -216,9 +217,9 @@ function summaryOf(main: Pair[], note: Note | null): Summary | null {
   const { meter } = closest.tight!;
   const reset = meter.resetShort;
   if (closest.tone !== 'normal') {
-    return { text: `${closest.shortName}: осталось ${meter.text}${reset ? ` · сброс через ${reset}` : ''}`, tone: closest.tone };
+    return { text: `${closest.name}: осталось ${meter.text}${reset ? ` · сброс через ${reset}` : ''}`, tone: closest.tone };
   }
-  return { text: `Лимиты в норме · ближе всех ${closest.shortName}${reset ? `, сброс через ${reset}` : ''}`, tone: 'normal' };
+  return { text: `Лимиты в норме · ближе всех ${closest.name}${reset ? `, сброс через ${reset}` : ''}`, tone: 'normal' };
 }
 
 export function buildOverview(input: OverviewInput): Overview {
@@ -240,6 +241,7 @@ export function buildOverview(input: OverviewInput): Overview {
       const key = limitKey(subscription.id, row?.account);
       const account = accountOf(row ?? {});
       const suffix = multi.has(subscription.id) ? ` · ${account}` : '';
+      const name = `${displayName(subscription, display.names, row?.plan)}${suffix}`;
       const windows = windowViews(subscription, row, now, thresholds);
       const tight = tightest(windows);
       const seen = windows.map((item) => item.meter.observedAt).filter((stamp) => Number.isFinite(stamp));
@@ -249,8 +251,7 @@ export function buildOverview(input: OverviewInput): Overview {
         key,
         id: subscription.id,
         account,
-        name: `${subscription.label}${suffix}`,
-        shortName: `${subscription.short_label}${suffix}`,
+        name,
         vendor: subscription.vendor,
         hidden: display.hidden.includes(subscription.id),
         windows,
@@ -262,7 +263,7 @@ export function buildOverview(input: OverviewInput): Overview {
         estimated: row?.data_confidence === 'estimated',
         status: statusBadge(subscription.id, row?.status),
         notes: [],
-        credentials: row ? accountCredentialLines(row, `${subscription.short_label}${suffix}`, now) : [],
+        credentials: row ? accountCredentialLines(row, name, now) : [],
         credits: row ? accountCreditEntries(row) : [],
         payment: null,
         updated: updatedAt ? `обновлено ${dayClock(updatedAt, now)}` : '',
@@ -275,7 +276,8 @@ export function buildOverview(input: OverviewInput): Overview {
       payer.payment = { text: paymentText(payment.days, payment.date), tone: payment.days <= display.notes.payment.days ? 'warning' : 'normal' };
       if (display.notes.payment.enabled && payment.days <= display.notes.payment.days) {
         const brief = paymentMarker(payment.days);
-        const name = subscription.short_label;
+        // Оплата одна на подписку: имя без учётной записи, тариф — у пары, которая её несёт.
+        const name = displayName(subscription, display.names, rowOf.get(payer.key)?.plan);
         payer.notes = [...payer.notes, {
           kind: 'payment' as const, subscription: subscription.id, key: payer.key, brief, text: `${name}: ${brief}`,
           tone: 'warning' as const, at: now + payment.days * DAY_MS

@@ -121,6 +121,7 @@ export function seedMockupSessions(api: FakeHubApi): MockupSessions {
 	const limits: ProviderLimits[] = [
 		{
 			provider: 'claude',
+			plan: 'Claude Max 20x',
 			weekly_reserve_active: false,
 			five_hour: { used_permille: 340, resets_at: new Date(Date.now() + 3_600_000).toISOString(), observed_at: observed, forecast: limitForecast({ rate: 120, exhaustsInMs: 5.5 * 3_600_000, beforeReset: false }) },
 			// Неделя кончится через 3 часа, задолго до сброса: полоса предупреждает.
@@ -128,6 +129,7 @@ export function seedMockupSessions(api: FakeHubApi): MockupSessions {
 		},
 		{
 			provider: 'codex',
+			plan: 'ChatGPT Plus',
 			weekly_reserve_active: false,
 			five_hour: { used_permille: 90, resets_at: new Date(Date.now() + 3_600_000).toISOString(), observed_at: observed },
 			weekly: { used_permille: 150, resets_at: new Date(Date.now() + 86_400_000).toISOString(), observed_at: observed, forecast: limitForecast({ rate: 4, exhaustsInMs: 212 * 3_600_000, beforeReset: false }) }

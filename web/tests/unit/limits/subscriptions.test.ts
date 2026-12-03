@@ -92,7 +92,7 @@ describe('pairs, order and visibility', () => {
       [row('opencode', { account: 'b-opencode', weekly: win(100, HOUR) }), row('opencode', { weekly: win(200, HOUR) })],
       { billing: billing({ opencode: 2 }) }
     );
-    expect(view.pairs.map((p) => [p.key, p.shortName])).toEqual([['opencode', 'OpenCode · owner'], ['opencode@b-opencode', 'OpenCode · b-opencode']]);
+    expect(view.pairs.map((p) => [p.key, p.name])).toEqual([['opencode', 'OpenCode Go · owner'], ['opencode@b-opencode', 'OpenCode Go · b-opencode']]);
     expect(view.pairs.map((p) => p.payment !== null)).toEqual([true, false]);
     expect(view.pairs.flatMap((p) => p.notes).filter((n) => n.kind === 'payment')).toHaveLength(1);
   });
@@ -123,7 +123,7 @@ describe('notes', () => {
   it('orders forecast, payment, login, credits', () => {
     const view = build([everything], { billing: billing({ codex: 2 }), display: { notes: { ...DEFAULT_DISPLAY.notes, credits: { enabled: true } } } });
     expect(view.pairs[0]!.notes.map((n) => n.kind)).toEqual(['forecast', 'payment', 'login', 'credits']);
-    expect(view.note?.text).toBe('Codex: кончится через 31 ч');
+    expect(view.note?.text).toBe('ChatGPT: кончится через 31 ч');
   });
 
   it('respects the day settings and switches', () => {
@@ -154,6 +154,40 @@ describe('notes', () => {
   });
 });
 
+describe('display names', () => {
+  const due = { billing: billing({ claude: 2 }) };
+  const claude = (extra: Partial<ProviderLimits> = {}) => row('claude', { plan: 'Claude Max 20x', weekly: win(990, 2 * HOUR), ...extra });
+
+  it('names the pair, the line and the notes after the plan, then after the owner', () => {
+    const detected = build([claude()], due);
+    expect(detected.pairs[0]!.name).toBe('Claude Max 20x');
+    expect(detected.note?.text).toBe('Claude Max 20x: оплата через 2 дн.');
+
+    const owned = build([claude()], { ...due, display: { names: { claude: 'Claude Ultra' } } });
+    expect(owned.pairs[0]!.name).toBe('Claude Ultra');
+    expect(owned.note?.text).toBe('Claude Ultra: оплата через 2 дн.');
+    expect(build([claude()], { display: { names: { claude: 'Claude Ultra' } } }).summary?.text).toBe('Claude Ultra: осталось 1% · сброс через 2ч');
+  });
+
+  it('takes the plan of each account row and keeps the account suffix', () => {
+    const view = build(
+      [row('codex', { plan: 'ChatGPT Plus', weekly: win(100, HOUR) }), row('codex', { account: 'b-codex', plan: 'ChatGPT Pro', weekly: win(100, HOUR), credential_expires_at: iso(48 * HOUR) })],
+      {}
+    );
+    expect(view.pairs.map((p) => p.name)).toEqual(['ChatGPT Plus · owner', 'ChatGPT Pro · b-codex']);
+    expect(view.pairs[1]!.credentials[0]!.text).toContain('Вход ChatGPT Pro · b-codex ');
+    expect(view.note?.text).toContain('ChatGPT Pro · b-codex: вход заканчивается');
+  });
+
+  it('keeps the credits note whole when the owner name has a colon', () => {
+    const credits = { reset_count: 1, resets: [], observed_at: iso(0) };
+    const [pair] = build([row('codex', { weekly: win(100, HOUR), credits })], {
+      display: { names: { codex: 'Работа: Codex' }, notes: { ...DEFAULT_DISPLAY.notes, credits: { enabled: true } } }
+    }).pairs;
+    expect(pair!.notes[0]).toMatchObject({ text: 'Работа: Codex: сбросы лимитов 1', brief: 'сбросы лимитов 1' });
+  });
+});
+
 describe('line and cards', () => {
   it('says all is well and names the subscription closest to its end', () => {
     const view = build([row('claude', { weekly: win(100, 90 * HOUR) }), row('kimi', { five_hour: win(280, HOUR + 40 * 60_000) })]);
@@ -162,7 +196,7 @@ describe('line and cards', () => {
 
   it('does not claim all is well while a window is low', () => {
     const view = build([row('claude', { weekly: win(990, 2 * HOUR) })]);
-    expect(view.summary).toEqual({ text: 'Claude: осталось 1% · сброс через 2ч', tone: 'danger' });
+    expect(view.summary).toEqual({ text: 'Claude Max: осталось 1% · сброс через 2ч', tone: 'danger' });
   });
 
   it('a card takes two windows and always includes the tight one', () => {

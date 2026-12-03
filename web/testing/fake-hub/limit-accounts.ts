@@ -24,6 +24,7 @@ export function seedSecondOpencodeAccount(api: FakeHubApi, opts: SecondAccount =
   const fresh = at(-90_000);
   const owner: ProviderLimits = {
     provider: 'opencode',
+    plan: null,
     weekly_reserve_active: false,
     five_hour: { used_permille: 125, resets_at: at(3 * 3_600_000), observed_at: fresh },
     weekly: { used_permille: 340, resets_at: at(3 * 86_400_000), observed_at: fresh },
@@ -32,6 +33,7 @@ export function seedSecondOpencodeAccount(api: FakeHubApi, opts: SecondAccount =
   const other: ProviderLimits = {
     provider: 'opencode',
     account,
+    plan: null,
     weekly_reserve_active: false,
     five_hour: { used_permille: 610, resets_at: at(2 * 3_600_000), observed_at: fresh },
     weekly: { used_permille: 720, resets_at: at(4 * 86_400_000), observed_at: fresh },
