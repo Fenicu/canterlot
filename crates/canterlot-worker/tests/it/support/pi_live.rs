@@ -398,7 +398,8 @@ impl Session {
         self.child.wait().await.unwrap()
     }
 
-    /// Записать кадры фикстуры с заменой путей стенда.
+    /// Записать кадры фикстуры с заменой путей стенда. Каталог можно увести
+    /// переменной `CANTERLOT_PI_FIXTURE_DIR`, чтобы не трогать закоммиченные файлы.
     pub fn write_fixture(&self, name: &str, replacements: &[(String, String)]) {
         let mut out = String::new();
         for line in &self.events {
@@ -417,7 +418,11 @@ impl Session {
             out.push_str(&line);
             out.push('\n');
         }
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/stage0/evidence/pi");
+        let dir = std::env::var_os("CANTERLOT_PI_FIXTURE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/stage0/evidence/pi")
+            });
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(format!("{name}.jsonl")), out).unwrap();
     }
