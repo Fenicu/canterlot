@@ -104,6 +104,7 @@ iso_re = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}[-:]\d{2}[-:]\d{2}[-.:]\d{3}Z")
 port_re = re.compile(r"\b(127\.0\.0\.1|localhost):\d+\b")
 bash_log_re = re.compile(r"pi-bash-[0-9a-f]+\.log\b")
 request_id_re = re.compile(r"^c\d+$")
+entry_id_re = re.compile(r"^[0-9a-f]{8}$")
 
 number_keys = {
     "timestamp",
@@ -130,12 +131,20 @@ def normalise_text(text):
     return text
 
 
-def normalise(value, key=None):
+def normalise(value, key=None, entry=False):
     if isinstance(value, dict):
-        return {name: normalise(item, name) for name, item in value.items()}
+        # Записи сессии Pi нумеруются случайным 8-hex id: он меняется от прогона
+        # к прогону, поэтому внутри `entry_appended` сравниваются только поля.
+        appended = value.get("type") == "entry_appended"
+        return {
+            name: normalise(item, name, entry or (appended and name == "entry"))
+            for name, item in value.items()
+        }
     if isinstance(value, list):
-        return [normalise(item, key) for item in value]
+        return [normalise(item, key, entry) for item in value]
     if isinstance(value, str):
+        if entry and key in ("id", "parentId", "targetId") and entry_id_re.match(value):
+            return "<entry-id>"
         if key == "id" and request_id_re.match(value):
             return "<request-id>"
         if key == "firstKeptEntryId":

@@ -1,25 +1,25 @@
-# Этап 0: харнесс Pi 1.7.0 (`@earendil-works/pi-coding-agent`, `--mode rpc`)
+# Этап 0: харнесс Pi 1.8.0 (`@earendil-works/pi-coding-agent`, `--mode rpc`)
 
-Исследовательский отчёт по интеграции Pi 1.7.0 через RPC-режим. Доказательства: `docs/stage0/evidence/pi/*.jsonl`. Кадры записаны настоящим Pi 1.7.0 через загрузчик canterlot с заглушкой OpenAI-совместимого провайдера; каталог агента, HOME, сессии и TMPDIR каждого прогона указывали во временный каталог, каталог владельца не читался и не изменялся.
+Исследовательский отчёт по интеграции Pi 1.8.0 через RPC-режим. Доказательства: `docs/stage0/evidence/pi/*.jsonl`. Кадры записаны настоящим Pi 1.8.0 через загрузчик canterlot с заглушкой OpenAI-совместимого провайдера; каталог агента, HOME, сессии и TMPDIR каждого прогона указывали во временный каталог, каталог владельца не читался и не изменялся.
 
 Обозначения:
 
 - **[Ж: файл]** проверено живым прогоном, файл из `docs/stage0/evidence/pi/`.
-- **[И: путь]** прочитано в исходниках установленного пакета 1.7.0 (`dist/`, `docs/`).
+- **[И: путь]** прочитано в исходниках установленного пакета 1.8.0 (`dist/`, `docs/`).
 - **[Н]** не проверено.
 
-Итог. Режим интеграции: `<node> canterlot-pi-launcher.mjs --mode rpc` с отдельным каталогом агента и своим корнем сессий. Ввод, поток, инструменты, прерывание, продолжение, форк, сжатие, картинки, команды и гейт разрешений подтверждены на 1.7.0 с заглушкой провайдера. Каталог моделей сам отсекает провайдеров без учётных данных. Ограничения, важные для дизайна: у Pi нет нативного id сессии, который можно назначить (id назначает файл), а инструкции из `AGENTS.md` читаются один раз при старте.
+Итог. Режим интеграции: `<node> canterlot-pi-launcher.mjs --mode rpc` с отдельным каталогом агента и своим корнем сессий. Ввод, поток, инструменты, прерывание, продолжение, форк, сжатие, картинки, команды и гейт разрешений подтверждены на 1.8.0 с заглушкой провайдера. Каталог моделей сам отсекает провайдеров без учётных данных. Ограничения, важные для дизайна: у Pi нет нативного id сессии, который можно назначить (id назначает файл), а инструкции из `AGENTS.md` читаются один раз при старте.
 
 ## 1. Версия и стенд
 
 | Параметр | Значение |
 | --- | --- |
-| CLI | `pi --version` → `1.7.0`, управляемая установка `~/.local/bin/pi` → `~/.pi/agent/bin/pi` |
-| Пакет | `@earendil-works/pi-coding-agent` 1.7.0, код в `<agent>/install/releases/1.7.0/node_modules/@earendil-works/pi-coding-agent/` |
+| CLI | `pi --version` → `1.8.0`, управляемая установка `~/.local/bin/pi` → `~/.pi/agent/bin/pi` |
+| Пакет | `@earendil-works/pi-coding-agent` 1.8.0, код в `<agent>/install/releases/1.8.0/node_modules/@earendil-works/pi-coding-agent/` |
 | Node | v24.22.2 (`/usr/bin/node`), путь загрузчика: `${XDG_DATA_HOME:-~/.local/share}/pi-node/current/bin/node`, затем `node` из `PATH` |
 | Запуск | `node canterlot-pi-launcher.mjs --agent-dir <exec>/pi-agent --session-dir <root> [--no-session] [--no-mcp] [--no-approve]` |
 | ОС | Debian 13 (trixie), Linux 6.12, x86-64 |
-| Дата | 02.12.2026 |
+| Дата | 03.12.2026 |
 | Провайдер | заглушка OpenAI Chat Completions по SSE на loopback, сценарии: текст, вызов инструмента, paced-поток |
 | Учётные данные | нет: `HOME`, `PI_CODING_AGENT_DIR`, `XDG_DATA_HOME`, `TMPDIR` — временные; `auth.json` создаётся пустым в каталоге исполнения |
 | Запись фикстур | `CANTERLOT_PI_RECORD=1 cargo test -p canterlot-worker --features pi-live --test it pi_record -- --ignored --test-threads=1` |
@@ -222,4 +222,4 @@ Canterlot не кладёт ссылку на `mcp.json` владельца: к�
 
 Готовность — это зарегистрированные инструменты canterlot, а не только открытый сокет: гейт видит `mcp__canterlot*` в `pi.getAllTools()` и присылает отчёт `canterlot-mcp`, а брокер подтверждает допущенное соединение. Ожидание ограничено 30 с и остатком бюджета старта; иначе `pi_relay_unavailable`. Relay, который прошёл допуск и сразу вышел, инструментов не регистрирует, и старт отказывает. [Ж: pi_live `a_relay_that_authenticates_then_exits_fails_the_start`]
 
-Имена инструментов — `mcp__canterlot__<инструмент>`; сервер доказывается полем `namespace.name` из `pi.getAllTools()`, потому что `sourceInfo.path` у всех MCP-серверов один (`builtin:mcp`). Свободные инструменты canterlot (общий список `MODE_FREE_TOOLS`) не спрашивают владельца только в изолированном исполнении: там не может загрузиться проектный конфиг, а файловый сервер `canterlot` перекрывает одноимённый сервер расширения. В доверенной сессии владельца `ask` спрашивает и инструменты canterlot, как любой MCP: проект мог заменить сервер своим. [Ж: pi_live `ask_frees_only_canterlot_mcp_tools`, `owner_session_canterlot_mcp_tool_asks_in_ask`]
+Имена инструментов — `mcp__canterlot__<инструмент>`; сервер доказывается полем `namespace.name` из `pi.getAllTools()`, потому что `sourceInfo.path` у всех MCP-серверов один (`builtin:mcp`). Свободные инструменты canterlot (общий список `MODE_FREE_TOOLS`) не спрашивают владельца в любом исполнении: свободен вызов только с подтверждённым namespace `mcp__canterlot`, а проектный конфиг, подменивший сервер `canterlot` своим, рвёт старт без подключения relay (`pi_relay_unavailable`), поэтому чужой сервер под этим именем свободным не становится. Несвободный инструмент canterlot в `ask` спрашивает владельца, как любой MCP. [Ж: pi_live `ask_frees_only_canterlot_mcp_tools`, `owner_session_canterlot_mcp_tool_asks_in_ask`, `owner_session_free_canterlot_mcp_tool_does_not_ask_in_ask`]

@@ -1,5 +1,5 @@
 > {"id":"c0","message":"/labhandled","type":"prompt"}
-{"type":"extension_ui_request","id":"9a18f78a-03f8-427d-9691-4244b5fbd8ff","method":"setStatus","statusKey":"canterlot-first","statusText":"ready:0123456789abcdef0123456789abcdef"}
-{"type":"extension_ui_request","id":"22ca786a-3ff1-4b79-988e-3aadc3edc513","method":"setStatus","statusKey":"canterlot","statusText":"gate-ready:0123456789abcdef0123456789abcdef"}
-{"type":"extension_ui_request","id":"7d4a1951-11b1-433e-ab81-5b4259d0b110","method":"notify","message":"HANDLED_OK","notifyType":"info"}
+{"type":"extension_ui_request","id":"09f326dc-8fe7-4366-9da2-fa8417a875cf","method":"setStatus","statusKey":"canterlot-first","statusText":"ready:0123456789abcdef0123456789abcdef"}
+{"type":"extension_ui_request","id":"fdcc381d-d888-4646-9e8d-8a6df9398cfa","method":"setStatus","statusKey":"canterlot","statusText":"gate-ready:0123456789abcdef0123456789abcdef"}
+{"type":"extension_ui_request","id":"16bbb491-6001-4b3d-af50-6bb63f744a7f","method":"notify","message":"HANDLED_OK","notifyType":"info"}
 {"id":"c0","type":"response","command":"prompt","success":true,"data":{"disposition":"handled"}}
