@@ -349,8 +349,6 @@ pub async fn start_in_tx_with_native(
             conn,
             conversation_id,
             parent_id,
-            &row.try_get::<String, _>("harness")?,
-            first_start,
             &mut side_instructions,
             &mut payload,
         )

@@ -16,7 +16,7 @@ use crate::{
     session::{CAPABILITY_SIDE_CHAT_V1, Registry},
 };
 
-/// Инструкция, которая уходит агенту при первом старте и каждом свежем форке.
+/// Инструкция, которая уходит агенту на каждом старте копии.
 pub const SIDE_INSTRUCTION: &str = "You are a read-only side assistant forked from the session described below. Answer the owner's questions about it. Do not modify files, do not run commands that change state, do not start other work.";
 
 /// Инструкция копии уходит режимом пресета: режимы `clean` и `owner` не принимают текст.
@@ -109,14 +109,16 @@ fn assemble_instruction(text: String) -> String {
     }
 }
 
-/// Общая часть старта копии: поля полезной нагрузки, граница форка и повтор инструкции.
+/// Общая часть старта копии: поля полезной нагрузки, граница форка и инструкция.
 /// Вызывается из `executions` в той же транзакции, что и вставка исполнения.
+///
+/// Пресет ставится на каждом старте: ни один харнесс не хранит его в самой беседе.
+/// Claude Code получает `--append-system-prompt-file` при каждом запуске, OpenCode и Pi
+/// собирают каталог исполнения заново, а Codex форкает эфемерную ветку без инструкций.
 pub(crate) async fn prepare_start_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     parent_id: Uuid,
-    harness: &str,
-    first_start: bool,
     instructions: &mut Value,
     payload: &mut Value,
 ) -> Result<(), sqlx::Error> {
@@ -124,25 +126,16 @@ pub(crate) async fn prepare_start_in_tx(
     payload["isolate_mcp"] = json!(true);
     payload["canterlot_mcp"] = json!("side");
     payload["fork_from_native"] = json!(parent_native);
-    let repeat: bool =
-        sqlx::query_scalar("select side_reinstruct or $2 or $3 from conversations where id=$1")
-            .bind(conversation_id)
-            .bind(harness == "codex")
-            .bind(first_start)
-            .fetch_one(&mut *conn)
-            .await?;
-    if repeat {
-        let text = instructions
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        instructions["mode"] = json!("preset");
-        instructions["preset_id"] = json!(SIDE_PRESET_ID);
-        instructions["revision"] = json!(1);
-        instructions["title"] = json!("Боковой чат");
-        instructions["text"] = json!(assemble_instruction(text));
-    }
+    let text = instructions
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    instructions["mode"] = json!("preset");
+    instructions["preset_id"] = json!(SIDE_PRESET_ID);
+    instructions["revision"] = json!(1);
+    instructions["title"] = json!("Боковой чат");
+    instructions["text"] = json!(assemble_instruction(text));
     // Граница — место родителя в его журнале и в нумерации ленты. Всё, что появится
     // после неё, попадёт в сводку; блоки, ещё стримящиеся сейчас, тоже считаются после.
     let journal: Option<i64> = sqlx::query_scalar(
@@ -162,7 +155,7 @@ pub(crate) async fn prepare_start_in_tx(
     .fetch_one(&mut *conn)
     .await?;
     let boundary = json!({"journal_seq": journal, "seq": seq.unwrap_or(0)});
-    sqlx::query("update conversations set side_boundary=$2, side_reinstruct=false where id=$1")
+    sqlx::query("update conversations set side_boundary=$2 where id=$1")
         .bind(conversation_id)
         .bind(boundary)
         .execute(&mut *conn)
