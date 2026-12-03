@@ -9,6 +9,7 @@ export type Vendor =
   | 'mimo'
   | 'zai'
   | 'moonshot'
+  | 'kimi'
   | 'qwen'
   | 'minimax'
   | 'gemini'
@@ -25,6 +26,7 @@ export const VENDOR_TITLES: Record<Vendor, string> = {
   mimo: 'Xiaomi MiMo',
   zai: 'Z.ai',
   moonshot: 'Moonshot',
+  kimi: 'Kimi',
   qwen: 'Qwen',
   minimax: 'MiniMax',
   gemini: 'Google Gemini',
@@ -41,7 +43,9 @@ const BY_MODEL: [RegExp, Vendor][] = [
   [/muse|llama|(^|\/)meta[-/]/, 'meta'],
   [/mimo|xiaomi/, 'mimo'],
   [/glm|zhipu|z-ai|(^|\/)zai\//, 'zai'],
-  [/kimi|moonshot/, 'moonshot'],
+  // Kimi — отдельный знак; только «moonshot» без упоминания Kimi остаётся Moonshot.
+  [/kimi/, 'kimi'],
+  [/moonshot/, 'moonshot'],
   [/qwen/, 'qwen'],
   [/minimax/, 'minimax'],
   [/gemini|gemma/, 'gemini'],
@@ -52,18 +56,17 @@ const BY_MODEL: [RegExp, Vendor][] = [
 
 /**
  * Вендор по харнессу и модели: Claude Code — Anthropic, Codex — OpenAI, остальные по
- * имени модели. Незнакомая модель OpenCode получает знак харнесса; `null` —
+ * имени модели. Незнакомая модель OpenCode или Pi получает знак харнесса; `null` —
  * знака нет, строка рисует букву.
  */
 export function vendorOf(provider: string, model: string): Vendor | null {
   const family = provider.toLowerCase();
   if (family === 'claude') return 'anthropic';
   if (family === 'codex') return 'openai';
-  // У Pi нет своего знака: семейство узнаётся по харнессу, аватар рисует букву.
-  if (family === 'pi') return 'pi';
   const id = model.toLowerCase();
   for (const [pattern, vendor] of BY_MODEL) if (pattern.test(id)) return vendor;
   if (family === 'opencode') return 'opencode';
+  if (family === 'pi') return 'pi';
   return null;
 }
 
