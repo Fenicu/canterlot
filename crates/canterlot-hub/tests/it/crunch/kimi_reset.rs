@@ -6,7 +6,7 @@ use crate::support::cases::{Snapshot, restore, run_cases};
 
 /// Разговор Pi на машине, которая предлагает Kimi и модель без подписки. У разговора уже
 /// идёт ход, как у сессии, которую остановил лимит.
-async fn pi_conversation(env: &Env, model: &str) -> Uuid {
+async fn pi_conversation(env: &Env, model: &str, crunch: bool) -> Uuid {
     sqlx::query(
         "insert into machine_harnesses(machine_id,harness,provider,title,account,models)
          values($1,'pi','pi','Pi','owner',$2)
@@ -20,7 +20,7 @@ async fn pi_conversation(env: &Env, model: &str) -> Uuid {
     .execute(&env.pool)
     .await
     .unwrap();
-    let id = env.conversation(true, true).await;
+    let id = env.conversation(crunch, true).await;
     sqlx::query("update conversations set harness='pi', model=$2 where id=$1")
         .bind(id)
         .bind(model)
@@ -80,7 +80,7 @@ async fn observe_other_account(
 /// Исчерпанное пятичасовое окно Kimi с будущим сбросом: пауза кончается им.
 async fn five_hour_reset_from_stored_kimi_reading(pool: PgPool) {
     let env = Env::new(&pool).await;
-    let id = pi_conversation(&env, "kimi-coding/k3").await;
+    let id = pi_conversation(&env, "kimi-coding/k3", true).await;
     let now = start();
     let reset = now + TimeDelta::hours(3);
     env.observe("kimi", Window::FiveHour, 1000, Some(reset), now - secs(60))
@@ -104,13 +104,20 @@ async fn five_hour_reset_from_stored_kimi_reading(pool: PgPool) {
         held[0]["wake_at"],
         reset.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     );
+    // Событие факта и карточка называют тот же срок, что и удержание.
+    let facts = events_of(&pool, id, "limit_reached").await;
+    assert_eq!(facts.len(), 1);
+    assert_eq!(
+        facts[0]["resets_at"],
+        reset.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    );
     assert!(resume_pending(&pool, id).await);
 }
 
 /// Исчерпано только месячное окно: берётся самый поздний сброс исчерпанных окон.
 async fn monthly_exhausted_reset_wins(pool: PgPool) {
     let env = Env::new(&pool).await;
-    let id = pi_conversation(&env, "kimi-coding/k3").await;
+    let id = pi_conversation(&env, "kimi-coding/k3", true).await;
     let now = start();
     let monthly = now + TimeDelta::days(10);
     env.observe("kimi", Window::Monthly, 1000, Some(monthly), now - secs(60))
@@ -138,7 +145,7 @@ async fn monthly_exhausted_reset_wins(pool: PgPool) {
 /// Ни одно окно не исчерпано: конец паузы — сброс окна самого факта.
 async fn fact_window_reset_without_exhaustion(pool: PgPool) {
     let env = Env::new(&pool).await;
-    let id = pi_conversation(&env, "kimi-coding/k3").await;
+    let id = pi_conversation(&env, "kimi-coding/k3", true).await;
     let now = start();
     let reset = now + TimeDelta::hours(2);
     env.observe("kimi", Window::FiveHour, 990, Some(reset), now - secs(60))
@@ -153,7 +160,7 @@ async fn fact_window_reset_without_exhaustion(pool: PgPool) {
 /// Показаний учётной записи нет: остаётся прежний запасной срок.
 async fn no_readings_keeps_the_unknown_reset_retry(pool: PgPool) {
     let env = Env::new(&pool).await;
-    let id = pi_conversation(&env, "kimi-coding/k3").await;
+    let id = pi_conversation(&env, "kimi-coding/k3", true).await;
     let now = start();
     let wake_at = held(
         env.limit_reached(id, "pi", Window::FiveHour, None, now)
@@ -165,7 +172,7 @@ async fn no_readings_keeps_the_unknown_reset_retry(pool: PgPool) {
 /// Показания есть только у чужой учётной записи: к сессии они не применяются.
 async fn other_account_readings_keep_the_unknown_reset_retry(pool: PgPool) {
     let env = Env::new(&pool).await;
-    let id = pi_conversation(&env, "kimi-coding/k3").await;
+    let id = pi_conversation(&env, "kimi-coding/k3", true).await;
     let now = start();
     observe_other_account(&env, "b-acct", now + TimeDelta::hours(3), now - secs(60)).await;
     let wake_at = held(
@@ -178,7 +185,7 @@ async fn other_account_readings_keep_the_unknown_reset_retry(pool: PgPool) {
 /// Сброс в прошлом не годится: остаётся прежний запасной срок.
 async fn past_reset_keeps_the_unknown_reset_retry(pool: PgPool) {
     let env = Env::new(&pool).await;
-    let id = pi_conversation(&env, "kimi-coding/k3").await;
+    let id = pi_conversation(&env, "kimi-coding/k3", true).await;
     let now = start();
     env.observe(
         "kimi",
@@ -198,7 +205,7 @@ async fn past_reset_keeps_the_unknown_reset_retry(pool: PgPool) {
 /// Модель Pi без подписки в реестре: показания Kimi не применяются.
 async fn model_without_subscription_keeps_the_unknown_reset_retry(pool: PgPool) {
     let env = Env::new(&pool).await;
-    let id = pi_conversation(&env, "home-gemma/27b").await;
+    let id = pi_conversation(&env, "home-gemma/27b", true).await;
     let now = start();
     env.observe(
         "kimi",
@@ -215,10 +222,63 @@ async fn model_without_subscription_keeps_the_unknown_reset_retry(pool: PgPool) 
     assert_eq!(wake_at, now + secs(1800));
 }
 
+/// Без «кранча» пауза тоже кончается сбросом Kimi, и событие называет тот же срок.
+async fn non_crunch_pause_uses_the_kimi_reset(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let id = pi_conversation(&env, "kimi-coding/k3", false).await;
+    let now = start();
+    let reset = now + TimeDelta::hours(3);
+    env.observe("kimi", Window::FiveHour, 1000, Some(reset), now - secs(60))
+        .await;
+    let effect = env
+        .limit_reached(id, "pi", Window::FiveHour, None, now)
+        .await;
+    assert_eq!(effect, LimitReachedEffect::Paused);
+    let (pauses, holds, _) = queue(&pool, id).await;
+    assert_eq!(
+        pauses,
+        vec![PauseReason::LimitReached {
+            provider: Some("pi".into()),
+            account: "owner".into(),
+            window: Some("five_hour".into()),
+            resets_at: Some(reset),
+        }]
+    );
+    assert!(!has_quota(&holds));
+    let facts = events_of(&pool, id, "limit_reached").await;
+    assert_eq!(facts.len(), 1);
+    assert_eq!(
+        facts[0]["resets_at"],
+        reset.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    );
+}
+
+/// Без «кранча» и без показаний срок паузы остаётся неизвестным, как раньше.
+async fn non_crunch_pause_without_readings_keeps_no_reset(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    let id = pi_conversation(&env, "kimi-coding/k3", false).await;
+    let now = start();
+    env.limit_reached(id, "pi", Window::FiveHour, None, now)
+        .await;
+    let (pauses, _, _) = queue(&pool, id).await;
+    assert_eq!(
+        pauses,
+        vec![PauseReason::LimitReached {
+            provider: Some("pi".into()),
+            account: "owner".into(),
+            window: Some("five_hour".into()),
+            resets_at: None,
+        }]
+    );
+    let facts = events_of(&pool, id, "limit_reached").await;
+    assert_eq!(facts.len(), 1);
+    assert!(facts[0]["resets_at"].is_null());
+}
+
 /// Время сброса в самом факте сильнее сохранённых показаний.
 async fn fact_reset_wins_over_stored_reading(pool: PgPool) {
     let env = Env::new(&pool).await;
-    let id = pi_conversation(&env, "kimi-coding/k3").await;
+    let id = pi_conversation(&env, "kimi-coding/k3", true).await;
     let now = start();
     let fact_reset = now + TimeDelta::hours(1);
     env.observe(
@@ -249,5 +309,7 @@ async fn kimi_reset_cases() {
         past_reset_keeps_the_unknown_reset_retry,
         model_without_subscription_keeps_the_unknown_reset_retry,
         fact_reset_wins_over_stored_reading,
+        non_crunch_pause_uses_the_kimi_reset,
+        non_crunch_pause_without_readings_keeps_no_reset,
     );
 }

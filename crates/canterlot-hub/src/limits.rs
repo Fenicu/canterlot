@@ -757,7 +757,13 @@ pub async fn on_limit_reached_in_tx(
     }) {
         return Ok(LimitReachedEffect::Paused);
     }
-    let resets_at = timestamp(fact.resets_at_ms)?;
+    let resets_at = match timestamp(fact.resets_at_ms)? {
+        Some(at) => Some(at),
+        None => {
+            crate::crunch::subscription_reset_in_tx(conn, run.conversation_id, account, window, now)
+                .await?
+        }
+    };
     queue.pause_reasons.0.push(PauseReason::LimitReached {
         provider: Some(fact.provider.clone()),
         account: account.to_owned(),

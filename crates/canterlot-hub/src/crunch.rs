@@ -359,7 +359,10 @@ pub async fn hold_quota_in_tx(
     limits::lock_provider(conn, provider, account).await?;
     let mut queue: LockedQueue = sqlx::query_as("select q.* from queue_state q join conversations c on c.id=q.conversation_id join executions e on e.conversation_id=c.id where e.id=$1 and c.id=$2 and c.machine_id=$3 for update of q")
         .bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_one(&mut *conn).await?;
-    let resets_at = limits::timestamp(fact.resets_at_ms)?;
+    let resets_at = match limits::timestamp(fact.resets_at_ms)? {
+        Some(at) => Some(at),
+        None => subscription_reset_in_tx(conn, run.conversation_id, account, window, now).await?,
+    };
     let input_command = if fact.input_command_id.is_empty() {
         None
     } else {
@@ -396,7 +399,7 @@ pub async fn hold_quota_in_tx(
 /// Харнесс и модель разговора называют подписку реестра, машина — её учётную запись, а
 /// `provider_limits` хранит окна. Блокировок не берёт: показания только читаются, порядок
 /// блокировок хаба не меняется.
-async fn subscription_reset_in_tx(
+pub(crate) async fn subscription_reset_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     account: &str,
@@ -551,7 +554,7 @@ async fn hold_quota_core_in_tx(
             .await?
     };
     let hold_key = quota_key(provider, account, window.as_str());
-    let mut payload = json!({"provider":provider,"window":window,"hold_key":hold_key,"resets_at":resets_at.map(wire)});
+    let mut payload = json!({"provider":provider,"window":window,"hold_key":hold_key,"resets_at":resolved.map(wire)});
     // Нагрузка `owner` прежняя, без ключа `account`.
     if account != canterlot_proto::limits::OWNER_ACCOUNT {
         payload["account"] = json!(account);
