@@ -1,4 +1,5 @@
 use crate::adapter::{LimitFact, LimitWindow};
+use crate::machine::limits::plan_name;
 use canterlot_proto::worker::v1::{LimitObservation, ProviderCredits, ResetCredit};
 use serde_json::Value;
 
@@ -157,6 +158,17 @@ pub fn observations_from_read_response(
         }
     }
     observations
+}
+
+/// Название тарифа из `planType` снимка Codex в ответе `account/rateLimits/read`.
+pub fn plan_from_read_response(response: &Value) -> Option<String> {
+    snapshots_from_read_response(response)
+        .iter()
+        .filter(|snapshot| limit_id_ok(snapshot))
+        .filter_map(|snapshot| snapshot.get("planType").and_then(Value::as_str))
+        // `unknown` значит, что провайдер тариф не определил: это не название.
+        .filter(|name| *name != "unknown")
+        .find_map(plan_name)
 }
 
 /// Сбросы лимитов из ответа `account/rateLimits/read`. Поля нет или оно null — сбросы
