@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     idempotency,
-    limit_display::{self, LimitDisplay},
+    limit_display::{self, LimitDisplay, LimitDisplayUpdate},
     subscription_registry::{SUBSCRIPTIONS, Subscription},
 };
 use axum::{Json, extract::State};
@@ -41,12 +41,12 @@ async fn read(State(s): State<AppState>, o: Owner) -> Result<Json<LimitDisplay>,
     ))
 }
 
-#[utoipa::path(put,path="/api/v1/limit-display",tag="limits",params(("Idempotency-Key"=String,Header)),request_body=LimitDisplay,responses((status=200,description="Настройки показа сохранены",body=LimitDisplay)))]
+#[utoipa::path(put,path="/api/v1/limit-display",tag="limits",params(("Idempotency-Key"=String,Header)),request_body=LimitDisplayUpdate,responses((status=200,description="Настройки показа сохранены",body=LimitDisplay)))]
 async fn replace(
     State(s): State<AppState>,
     o: Owner,
     IdempotencyKey(key): IdempotencyKey,
-    ApiJson(b): ApiJson<LimitDisplay>,
+    ApiJson(b): ApiJson<LimitDisplayUpdate>,
 ) -> Result<Json<LimitDisplay>, ApiError> {
     if let Some(field) = b.invalid_field() {
         return Err(
@@ -57,7 +57,7 @@ async fn replace(
         );
     }
     let owner = o.owner_id;
-    let display = b.clone();
+    let update = b.clone();
     let outcome = idempotency::run_in_tx(
         &s.pool,
         owner,
@@ -66,9 +66,9 @@ async fn replace(
         &b,
         None,
         move |conn| {
-            let display = display.clone();
+            let update = update.clone();
             Box::pin(async move {
-                limit_display::replace(conn, owner, display).await?;
+                limit_display::replace(conn, owner, update).await?;
                 Ok::<_, ApiError>(limit_display::view(conn, owner).await?)
             })
         },

@@ -67,6 +67,8 @@ mod limits_forecast;
 mod limits_kimi;
 #[path = "it/limits_offered.rs"]
 mod limits_offered;
+#[path = "it/limits_plan.rs"]
+mod limits_plan;
 #[path = "it/limits_refresh.rs"]
 mod limits_refresh;
 #[path = "it/limits_report.rs"]

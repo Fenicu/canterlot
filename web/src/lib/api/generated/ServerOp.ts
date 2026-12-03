@@ -1385,6 +1385,7 @@ export interface LimitsChanged {
     weekly_reserve_active: boolean;
     weekly_reserve_resets_at: Time | null;
     data_confidence?: "exact" | "estimated";
+    plan?: string | null;
     credential_expires_at?: Time | null;
     credits?: {
       reset_count: number | null;

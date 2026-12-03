@@ -121,12 +121,16 @@ fn rate_percent(permille_per_hour: f64) -> String {
 }
 
 /// Название строки: у провайдера с одной учётной записью оно прежнее, у провайдера с
-/// несколькими за названием идёт метка учётной записи.
+/// несколькими за названием идёт метка учётной записи. Известный тариф дописывается следом.
 fn row_label(row: &crate::limits::ProviderLimits, several_accounts: bool) -> String {
-    if several_accounts {
+    let name = if several_accounts {
         format!("{} ({})", label(&row.provider), row.account)
     } else {
         label(&row.provider)
+    };
+    match &row.plan {
+        Some(plan) => format!("{name}, plan {plan}"),
+        None => name,
     }
 }
 

@@ -59,6 +59,29 @@ pub fn by_id(id: &str) -> Option<&'static Subscription> {
         .find(|subscription| subscription.id == id)
 }
 
+/// Название тарифа для показа из того, что назвал источник: к короткому имени добавляется
+/// продукт подписки. Хранится исходное значение, подпись собирается при чтении.
+pub fn plan_label(provider: &str, raw: &str) -> String {
+    let capitalised = || {
+        let mut rest = raw.chars();
+        rest.next()
+            .map(|first| first.to_uppercase().chain(rest).collect::<String>())
+            .unwrap_or_default()
+    };
+    match provider {
+        "codex" => format!("ChatGPT {}", capitalised()),
+        // Источник Claude обычно называет тариф вместе с продуктом.
+        "claude"
+            if !raw
+                .get(..7)
+                .is_some_and(|head| head.eq_ignore_ascii_case("claude ")) =>
+        {
+            format!("Claude {}", capitalised())
+        }
+        _ => raw.to_owned(),
+    }
+}
+
 /// Чью квоту тратит пара харнесс + модель. `None` — подписки с квотой за парой нет, и лимиты
 /// не проверяются. Только про квоту: факты сессий по-прежнему приписываются харнессу.
 pub fn subscription_of(harness: &str, model: &str) -> Option<&'static Subscription> {
@@ -104,6 +127,22 @@ pub const fn billing_pairs() -> [(&'static str, &'static str); BILLING_COUNT] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_label_names_the_product_of_the_subscription() {
+        for (provider, raw, expected) in [
+            ("codex", "plus", "ChatGPT Plus"),
+            ("codex", "pro", "ChatGPT Pro"),
+            ("claude", "Claude Max 20x", "Claude Max 20x"),
+            ("claude", "claude Max", "claude Max"),
+            ("claude", "max", "Claude Max"),
+            ("claude", "Claudette", "Claude Claudette"),
+            ("kimi", "moderato", "moderato"),
+            ("unknown", "plan", "plan"),
+        ] {
+            assert_eq!(plan_label(provider, raw), expected, "{provider} {raw}");
+        }
+    }
 
     #[test]
     fn quota_belongs_to_the_subscription_of_the_harness_and_model() {

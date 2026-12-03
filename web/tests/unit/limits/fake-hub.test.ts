@@ -75,6 +75,22 @@ describe('fake hub: PUT /limit-display', () => {
     refusal(body({ notes: { payment: DEFAULT_DISPLAY.notes.payment, login: DEFAULT_DISPLAY.notes.login } as never }));
   });
 
+  it('keeps stored names without the field, replaces them with a map and clears them with {}', () => {
+    expect(api.putLimitDisplay(body({ names: { claude: ' Claude Ultra ' } }), 'key').names).toEqual({ claude: 'Claude Ultra' });
+    const old: Partial<LimitDisplay> = body({ view: 'cards' });
+    delete old.names;
+    expect(api.putLimitDisplay(old, 'key')).toMatchObject({ view: 'cards', names: { claude: 'Claude Ultra' } });
+    expect(api.putLimitDisplay(body({ names: {} }), 'key').names).toEqual({});
+  });
+
+  it('refuses a name of an unknown subscription, an empty, a too long or a control one', () => {
+    refusal(body({ names: { gone: 'Gone' } }), 'names');
+    refusal(body({ names: { claude: '  ' } }), 'names');
+    refusal(body({ names: { claude: 'x'.repeat(41) } }), 'names');
+    refusal(body({ names: { claude: 'Claude\u0007Ultra' } }), 'names');
+    refusal(body({ names: { claude: 1 } as never }));
+  });
+
   it('names an unknown subscription in order or hidden', () => {
     refusal(body({ order: ['claude', 'gone'] }), 'order');
     refusal(body({ hidden: ['gone'] }), 'hidden');

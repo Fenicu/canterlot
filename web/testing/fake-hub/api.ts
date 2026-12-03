@@ -864,7 +864,10 @@ export class FakeHubApi {
 		const distinct = (ids: string[]) => ids.filter((id, index) => known.has(id) && ids.indexOf(id) === index);
 		const order = distinct(display.order);
 		for (const item of this.subscriptions) if (!order.includes(item.id)) order.push(item.id);
-		return { ...display, order, hidden: distinct(display.hidden) };
+		const names = Object.fromEntries(
+			Object.entries(display.names).flatMap(([id, name]) => (known.has(id) ? [[id, name.trim()]] : []))
+		);
+		return { ...display, order, hidden: distinct(display.hidden), names };
 	}
 
 	/** `PUT /limit-display`: повторяет проверки хаба — тело целиком и те же отказы с полем. */
@@ -874,7 +877,11 @@ export class FakeHubApi {
 		const badField = (field: string) =>
 			new FakeLimitDisplayError(400, 'invalid_request', 'Некорректные настройки показа', { field });
 
-		if (!isRecord(body) || !exactKeys(body, ['view', 'order', 'hidden', 'notes'])) throw badBody();
+		if (!isRecord(body)) throw badBody();
+		// `names` необязателен: без него (или с `null`) сохранённые названия остаются.
+		const { names, ...rest } = body;
+		if (!exactKeys(rest, ['view', 'order', 'hidden', 'notes'])) throw badBody();
+		if (names != null && !(isRecord(names) && isStringList(Object.values(names)))) throw badBody();
 		const view = body.view;
 		if (view !== 'icons' && view !== 'line' && view !== 'cards' && view !== 'hidden') throw badBody();
 		const order = body.order;
@@ -902,12 +909,19 @@ export class FakeHubApi {
 		if (login.days < NOTE_DAY_RANGE.login.min || login.days > NOTE_DAY_RANGE.login.max) {
 			throw badField('notes.login.days');
 		}
+		const renamed = names as Record<string, string> | null | undefined;
+		const validName = (name: string) => {
+			const length = [...name.trim()].length;
+			return length >= 1 && length <= 40 && !/\p{Cc}/u.test(name.trim());
+		};
+		if (!Object.entries(renamed ?? {}).every(([id, name]) => known.has(id) && validName(name))) throw badField('names');
 
 		this.limitDisplay = this.normaliseLimitDisplay({
 			view: view as LimitDisplay['view'],
 			order,
 			hidden,
-			notes: notes as LimitDisplay['notes']
+			notes: notes as LimitDisplay['notes'],
+			names: renamed ?? this.limitDisplay.names
 		});
 		return this.limitDisplay;
 	}

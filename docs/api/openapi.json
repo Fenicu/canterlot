@@ -10182,7 +10182,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/LimitDisplay"
+                "$ref": "#/components/schemas/LimitDisplayUpdate"
               }
             }
           },
@@ -21539,12 +21539,23 @@
           "view",
           "order",
           "hidden",
-          "notes"
+          "notes",
+          "names"
         ],
         "properties": {
           "hidden": {
             "type": "array",
             "items": {
+              "type": "string"
+            }
+          },
+          "names": {
+            "type": "object",
+            "description": "Названия подписок от владельца по id реестра: показываются вместо названия тарифа и\nназвания из реестра.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
               "type": "string"
             }
           },
@@ -21589,6 +21600,51 @@
           },
           "payment": {
             "$ref": "#/components/schemas/LimitDaysNote"
+          }
+        },
+        "additionalProperties": false
+      },
+      "LimitDisplayUpdate": {
+        "type": "object",
+        "description": "Тело `PUT /api/v1/limit-display`: настройки показа целиком; названия можно не присылать.",
+        "required": [
+          "view",
+          "order",
+          "hidden",
+          "notes"
+        ],
+        "properties": {
+          "hidden": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "names": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Названия подписок по id реестра. Без поля (прежняя PWA) сохранённые остаются; объект\nзаменяет их целиком, `{}` убирает все. Одно название убирает отсутствие его ключа.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "notes": {
+            "$ref": "#/components/schemas/LimitDisplayNotes"
+          },
+          "order": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Идентификаторы подписок из `GET /api/v1/subscriptions` в порядке показа."
+          },
+          "view": {
+            "$ref": "#/components/schemas/LimitDisplayMode"
           }
         },
         "additionalProperties": false
@@ -25235,6 +25291,13 @@
                 "type": "null"
               }
             ]
+          },
+          "plan": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Подпись тарифа подписки, например «Claude Max 20x» или «ChatGPT Plus»; `null` —\nисточник тарифа не называл. Имя, заданное владельцем (`names` в `limit-display`),\nклиент ставит выше неё."
           },
           "provider": {
             "type": "string"

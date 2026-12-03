@@ -140,6 +140,8 @@ pub struct ProviderLimits {
     pub provider: String,
     /// Учётная запись провайдера: у одного провайдера на машинах владельца их может быть несколько.
     pub account: String,
+    /// Подпись тарифа подписки; `None` — источник тарифа не называл.
+    pub plan: Option<String>,
     pub weekly: Option<WindowState>,
     pub five_hour: Option<WindowState>,
     pub monthly: Option<WindowState>,
@@ -573,6 +575,8 @@ pub(crate) async fn emit_changed(
         let machine_credits =
             serde_json::to_value(machine_credits(&mut *conn, owner_id, provider, account).await?)
                 .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
+        // Тариф меняется без смены окна: его несёт каждое событие лимитов.
+        let plan = p.plan;
         let forecast = state
             .as_ref()
             .and_then(|s| s.forecast.as_ref())
@@ -582,10 +586,10 @@ pub(crate) async fn emit_changed(
         // Отсутствующее окно уходит клиентам событием без значения: `used_permille` и `resets_at` равны null.
         let payload = match (state, p.five_hour_absent_at) {
             (Some(s), _) => Some(
-                json!({"provider":provider,"account":account,"window":window,"used_permille":s.used_permille,"resets_at":s.resets_at.map(wire),"observed_at":wire(s.observed_at),"weekly_reserve_active":p.weekly_reserve_active,"weekly_reserve_resets_at":reserve,"data_confidence":p.data_confidence.as_str(),"forecast":forecast,"credential_expires_at":credential,"credits":credits,"machine_credentials":machine_credentials,"machine_credits":machine_credits}),
+                json!({"provider":provider,"account":account,"window":window,"used_permille":s.used_permille,"resets_at":s.resets_at.map(wire),"observed_at":wire(s.observed_at),"weekly_reserve_active":p.weekly_reserve_active,"weekly_reserve_resets_at":reserve,"data_confidence":p.data_confidence.as_str(),"forecast":forecast,"credential_expires_at":credential,"credits":credits,"machine_credentials":machine_credentials,"machine_credits":machine_credits,"plan":plan}),
             ),
             (None, Some(absent)) if window == Window::FiveHour => Some(
-                json!({"provider":provider,"account":account,"window":window,"used_permille":null,"resets_at":null,"observed_at":wire(absent),"weekly_reserve_active":p.weekly_reserve_active,"weekly_reserve_resets_at":reserve,"data_confidence":p.data_confidence.as_str(),"forecast":forecast,"credential_expires_at":credential,"credits":credits,"machine_credentials":machine_credentials,"machine_credits":machine_credits}),
+                json!({"provider":provider,"account":account,"window":window,"used_permille":null,"resets_at":null,"observed_at":wire(absent),"weekly_reserve_active":p.weekly_reserve_active,"weekly_reserve_resets_at":reserve,"data_confidence":p.data_confidence.as_str(),"forecast":forecast,"credential_expires_at":credential,"credits":credits,"machine_credentials":machine_credentials,"machine_credits":machine_credits,"plan":plan}),
             ),
             _ => None,
         };
@@ -898,6 +902,7 @@ pub async fn current_for(
                 now,
             )
             .await?,
+            plan: plan(&mut *conn, &provider, &account).await?,
             provider,
             account,
             weekly_reserve_active: row.try_get("weekly_reserve_active")?,
@@ -920,6 +925,69 @@ pub async fn current_for(
     }
     Ok(out)
 }
+async fn plan(
+    conn: &mut PgConnection,
+    provider: &str,
+    account: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let raw: Option<String> =
+        sqlx::query_scalar("select plan from provider_plans where provider=$1 and account=$2")
+            .bind(provider)
+            .bind(account)
+            .fetch_optional(conn)
+            .await?;
+    Ok(raw.map(|raw| crate::subscription_registry::plan_label(provider, &raw)))
+}
+
+/// Наибольшая длина названия тарифа, знаков.
+const MAX_PLAN_CHARS: usize = 48;
+
+/// Название тарифа из отчёта без крайних пробелов; `None` — это не название. Воркер проверяет
+/// то же самое, но хаб ему не доверяет: сюда не должны попасть почта или другие поля учётной
+/// записи.
+pub(crate) fn plan_name(raw: &str) -> Option<&str> {
+    let name = raw.trim();
+    let allowed = |c: char| c.is_alphanumeric() || " +.-_()".contains(c);
+    (!name.is_empty() && name.chars().count() <= MAX_PLAN_CHARS && name.chars().all(allowed))
+        .then_some(name)
+}
+
+/// Тариф пары: остаётся самое позднее наблюдение. Возвращает `true`, когда название сменилось
+/// и клиентам нужно событие. Вызывающий держит блокировку строки пары (`lock_provider`).
+pub(crate) async fn record_plan_in_tx(
+    conn: &mut PgConnection,
+    provider: &str,
+    account: &str,
+    name: &str,
+    observed_at: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let observed_at = DateTime::from_timestamp_micros(observed_at.timestamp_micros())
+        .ok_or_else(|| sqlx::Error::InvalidArgument("invalid plan time".into()))?;
+    let observed_at = clamp_to_now(observed_at, now);
+    let previous: Option<String> =
+        sqlx::query_scalar("select plan from provider_plans where provider=$1 and account=$2")
+            .bind(provider)
+            .bind(account)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let stored = sqlx::query(
+        "insert into provider_plans(provider,account,plan,observed_at)
+         values($1,$2,$3,$4)
+         on conflict(provider,account) do update
+           set plan=excluded.plan,observed_at=excluded.observed_at,updated_at=clock_timestamp()
+           where provider_plans.observed_at < excluded.observed_at",
+    )
+    .bind(provider)
+    .bind(account)
+    .bind(name)
+    .bind(observed_at)
+    .execute(conn)
+    .await?
+    .rows_affected();
+    Ok(stored > 0 && previous.as_deref() != Some(name))
+}
+
 /// Пара (провайдер, учётная запись), которую предлагает машина.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Offering {

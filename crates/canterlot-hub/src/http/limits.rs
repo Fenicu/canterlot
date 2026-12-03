@@ -118,6 +118,10 @@ pub struct ProviderView {
     /// Учётная запись провайдера (`account` харнесса в worker.toml); `owner` по умолчанию.
     /// У провайдера на нескольких подписках строк по одной на каждую.
     pub account: String,
+    /// Подпись тарифа подписки, например «Claude Max 20x» или «ChatGPT Plus»; `null` —
+    /// источник тарифа не называл. Имя, заданное владельцем (`names` в `limit-display`),
+    /// клиент ставит выше неё.
+    pub plan: Option<String>,
     pub weekly: Option<WindowView>,
     pub five_hour: Option<WindowView>,
     pub monthly: Option<WindowView>,
@@ -149,6 +153,7 @@ impl From<limits::ProviderLimits> for ProviderView {
         Self {
             provider: p.provider,
             account: p.account,
+            plan: p.plan,
             weekly: p.weekly.map(window),
             five_hour: p.five_hour.map(window),
             monthly: p.monthly.map(window),
