@@ -11,7 +11,16 @@ use std::collections::{BTreeMap, HashMap};
 
 pub const GATE_MARKER: &str = "canterlot.gate";
 pub const DECISION_MARKER: &str = "canterlot.decision";
+pub const QUESTION_MARKER: &str = "canterlot.question";
+pub const ANSWER_MARKER: &str = "canterlot.answer";
 pub const PERMISSION_TITLE_PREFIX: &str = "canterlot.permission:";
+pub const QUESTION_TITLE_PREFIX: &str = "canterlot.question:";
+/// Столько вопросов показывает карточка и принимает `valid_decision`.
+pub const MAX_QUESTIONS: usize = 4;
+/// Вариантов в карточке чужого `select`: больше не помещается в запрос к владельцу.
+pub const MAX_SELECT_OPTIONS: usize = 50;
+/// Потолок карточки вопроса: тот же запас, что у карточки разрешения.
+pub const QUESTION_PAYLOAD_LIMIT: usize = 240_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateDecision {
@@ -32,6 +41,19 @@ pub struct GateNotice {
     pub dialog_id: Option<String>,
 }
 
+/// Уведомление инструмента `ask_user`: вопросы, которые нужно показать владельцу.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuestionNotice {
+    pub tool_call_id: String,
+    pub questions: Vec<Value>,
+}
+
+/// Подтверждение гейта: ответы `ask_user` приняты.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionAck {
+    pub tool_call_id: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionAck {
     pub tool_call_id: String,
@@ -40,19 +62,45 @@ pub struct DecisionAck {
     pub dialog_id: String,
 }
 
+/// Метод диалога расширения владельца: от него зависит форма ответа Pi.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForeignMethod {
+    Confirm,
+    Select,
+    Input,
+    Editor,
+}
+
+/// Диалог чужого расширения в том виде, в каком Pi его прислал.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignDialog {
+    pub method: ForeignMethod,
+    pub title: String,
+    pub message: String,
+    pub options: Vec<String>,
+    /// Кадр можно показать карточкой: у `select` есть непустые варианты.
+    pub valid: bool,
+}
+
 /// Классификация кадра `extension_ui_request`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiFrame {
     Notice(GateNotice),
     Decision(DecisionAck),
+    Question(QuestionNotice),
+    QuestionAnswer(QuestionAck),
     Confirm {
         ui_id: String,
         notice: GateNotice,
     },
-    /// Диалог чужого расширения: его надо погасить отменой.
+    /// Диалог вопроса инструмента `ask_user`.
+    QuestionDialog {
+        ui_id: String,
+    },
+    /// Диалог чужого расширения: его надо превратить в карточку вопроса.
     ForeignDialog {
         ui_id: String,
-        method: String,
+        dialog: ForeignDialog,
     },
     /// Служебный кадр или чужое уведомление без диалога.
     Other,
@@ -107,6 +155,101 @@ fn parse_decision(message: &str, nonce: &str) -> Option<DecisionAck> {
     })
 }
 
+/// Список вопросов в форме `valid_decision`: непустые уникальные id, 1..=4.
+fn valid_questions(questions: &[Value]) -> bool {
+    if questions.is_empty() || questions.len() > MAX_QUESTIONS {
+        return false;
+    }
+    let mut ids = std::collections::HashSet::new();
+    questions.iter().all(|question| {
+        let Some(id) = question
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
+        ids.insert(id)
+            && question.get("text").and_then(Value::as_str).is_some()
+            && question.get("options").and_then(Value::as_array).is_some()
+    })
+}
+
+fn parse_question(message: &str, nonce: &str) -> Option<QuestionNotice> {
+    let value: Value = serde_json::from_str(message).ok()?;
+    if value.get("marker").and_then(Value::as_str) != Some(QUESTION_MARKER) {
+        return None;
+    }
+    if value.get("nonce").and_then(Value::as_str) != Some(nonce) {
+        return None;
+    }
+    let questions = value.get("questions").and_then(Value::as_array)?.clone();
+    if !valid_questions(&questions) {
+        return None;
+    }
+    Some(QuestionNotice {
+        tool_call_id: as_nonempty_str(value.get("toolCallId"))?,
+        questions,
+    })
+}
+
+fn parse_answer(message: &str, nonce: &str) -> Option<QuestionAck> {
+    let value: Value = serde_json::from_str(message).ok()?;
+    if value.get("marker").and_then(Value::as_str) != Some(ANSWER_MARKER) {
+        return None;
+    }
+    if value.get("nonce").and_then(Value::as_str) != Some(nonce) {
+        return None;
+    }
+    Some(QuestionAck {
+        tool_call_id: as_nonempty_str(value.get("toolCallId"))?,
+    })
+}
+
+fn strings(value: Option<&Value>) -> Option<Vec<String>> {
+    value?
+        .as_array()?
+        .iter()
+        .map(|item| item.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn foreign_dialog(frame: &Value, method: &str) -> ForeignDialog {
+    let title = frame
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let message = frame
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let options = strings(frame.get("options")).unwrap_or_default();
+    let method = match method {
+        "confirm" => ForeignMethod::Confirm,
+        "select" => ForeignMethod::Select,
+        "input" => ForeignMethod::Input,
+        _ => ForeignMethod::Editor,
+    };
+    let valid = match method {
+        ForeignMethod::Select => {
+            !options.is_empty()
+                && options.len() <= MAX_SELECT_OPTIONS
+                && options.iter().all(|label| !label.trim().is_empty())
+        }
+        ForeignMethod::Confirm | ForeignMethod::Input => true,
+        ForeignMethod::Editor => false,
+    };
+    ForeignDialog {
+        method,
+        title,
+        message,
+        options,
+        valid,
+    }
+}
+
 /// Разбирает кадр только со своим nonce. Остальные диалоги — чужие.
 pub fn classify(frame: &Value, nonce: &str) -> UiFrame {
     if frame.get("type").and_then(Value::as_str) != Some("extension_ui_request") {
@@ -122,6 +265,12 @@ pub fn classify(frame: &Value, nonce: &str) -> UiFrame {
             if let Some(ack) = parse_decision(message, nonce) {
                 return UiFrame::Decision(ack);
             }
+            if let Some(question) = parse_question(message, nonce) {
+                return UiFrame::Question(question);
+            }
+            if let Some(ack) = parse_answer(message, nonce) {
+                return UiFrame::QuestionAnswer(ack);
+            }
         }
         return UiFrame::Other;
     }
@@ -131,8 +280,8 @@ pub fn classify(frame: &Value, nonce: &str) -> UiFrame {
     let Some(ui_id) = as_nonempty_str(frame.get("id")) else {
         return UiFrame::Other;
     };
+    let title = frame.get("title").and_then(Value::as_str).unwrap_or("");
     if method == "confirm" {
-        let title = frame.get("title").and_then(Value::as_str).unwrap_or("");
         let wanted = format!("{PERMISSION_TITLE_PREFIX}{nonce}");
         if title == wanted
             && let Some(notice) = message.and_then(|message| parse_notice(message, nonce))
@@ -140,9 +289,12 @@ pub fn classify(frame: &Value, nonce: &str) -> UiFrame {
             return UiFrame::Confirm { ui_id, notice };
         }
     }
+    if method != "editor" && title == format!("{QUESTION_TITLE_PREFIX}{nonce}") {
+        return UiFrame::QuestionDialog { ui_id };
+    }
     UiFrame::ForeignDialog {
         ui_id,
-        method: method.to_owned(),
+        dialog: foreign_dialog(frame, method),
     }
 }
 
@@ -179,6 +331,56 @@ pub fn permission_payload(notice: &GateNotice) -> Value {
     payload
 }
 
+/// Карточка вопроса для диалога чужого расширения. `None` — кадр не показать:
+/// редактор и `select` вне пределов вопроса остаются без карточки.
+pub fn foreign_payload(dialog: &ForeignDialog) -> Option<Value> {
+    if !dialog.valid {
+        return None;
+    }
+    let question = match dialog.method {
+        ForeignMethod::Confirm => json!({
+            "id": "confirm",
+            "text": if dialog.message.trim().is_empty() {
+                dialog.title.clone()
+            } else {
+                dialog.message.clone()
+            },
+            "header": dialog.title.clone(),
+            "options": [{"label": "Да"}, {"label": "Нет"}],
+            "multi_select": false,
+            "allow_custom": false,
+        }),
+        ForeignMethod::Select => json!({
+            "id": "select",
+            "text": dialog.title.clone(),
+            "header": "",
+            "options": dialog
+                .options
+                .iter()
+                .map(|label| json!({"label": label}))
+                .collect::<Vec<_>>(),
+            "multi_select": false,
+            "allow_custom": false,
+        }),
+        ForeignMethod::Input => json!({
+            "id": "input",
+            "text": dialog.title.clone(),
+            "header": "",
+            "options": [],
+            "multi_select": false,
+            "allow_custom": true,
+        }),
+        ForeignMethod::Editor => return None,
+    };
+    let payload = json!({
+        "questions": [question],
+        "tool_use_id": Value::Null,
+        "agent": "extension",
+    });
+    let size = serde_json::to_vec(&payload).map(|bytes| bytes.len()).ok()?;
+    (size <= QUESTION_PAYLOAD_LIMIT).then_some(payload)
+}
+
 /// Итог отказа от ожидающих подтверждений: кадры для Pi и запросы к закрытию.
 #[derive(Debug, Default, PartialEq)]
 pub struct Invalidate {
@@ -195,6 +397,15 @@ impl Invalidate {
             } else {
                 json!({"type": "extension_ui_response", "id": ui_id, "confirmed": false})
             });
+        }
+    }
+
+    /// Вопрос закрывается отменой всех его диалогов; запрос закрывается один раз.
+    fn close_question(&mut self, request_id: &str, ui_ids: &[String]) {
+        self.closed.push(request_id.to_owned());
+        for ui_id in ui_ids {
+            self.frames
+                .push(json!({"type": "extension_ui_response", "id": ui_id, "cancelled": true}));
         }
     }
 }
@@ -243,6 +454,27 @@ struct PendingAsk {
     expected_allowed: Option<bool>,
 }
 
+/// Открытый вопрос: `ask_user` (несколько диалогов по порядку) или чужой диалог
+/// (один диалог, ответ зависит от метода).
+#[derive(Clone, Debug)]
+struct PendingQuestion {
+    tool_call_id: Option<String>,
+    foreign: Option<ForeignMethod>,
+    questions: Vec<Value>,
+    ui_ids: Vec<String>,
+    answered: bool,
+}
+
+/// Что нужно `deliver_decision`, чтобы ответить на вопрос.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuestionTarget {
+    pub tool_call_id: Option<String>,
+    pub foreign: Option<ForeignMethod>,
+    pub questions: Vec<Value>,
+    pub count: usize,
+    pub answered: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct StoredAck {
     generation: u64,
@@ -258,6 +490,9 @@ pub struct Gate {
     calls: HashMap<String, String>,
     acks: HashMap<String, StoredAck>,
     mismatches: HashMap<String, String>,
+    questions: BTreeMap<String, PendingQuestion>,
+    question_calls: HashMap<String, String>,
+    answer_acks: HashMap<String, ()>,
     aborting: bool,
     counter: u64,
 }
@@ -285,6 +520,9 @@ impl Gate {
             calls: HashMap::new(),
             acks: HashMap::new(),
             mismatches: HashMap::new(),
+            questions: BTreeMap::new(),
+            question_calls: HashMap::new(),
+            answer_acks: HashMap::new(),
             aborting: false,
             counter: 0,
         }
@@ -306,9 +544,9 @@ impl Gate {
         self.aborting
     }
 
-    /// Есть открытое подтверждение: вливать в ход сейчас нельзя.
+    /// Есть открытое подтверждение или вопрос: вливать в ход сейчас нельзя.
     pub fn has_open(&self) -> bool {
-        !self.pending.is_empty()
+        !self.pending.is_empty() || self.questions.values().any(|question| !question.answered)
     }
 
     pub fn set_policy(&mut self, mode: RunMode, generation: u64) {
@@ -379,6 +617,138 @@ impl Gate {
         pending.ui_id = Some(ui_id.to_owned());
         pending.dialog_id = Some(dialog_id);
         ConfirmAction::Attach(request_id)
+    }
+
+    /// Уведомление `ask_user`: открыть карточку вопроса. Повтор того же вызова
+    /// вторую карточку не открывает.
+    pub fn on_question_notice(&mut self, notice: &QuestionNotice) -> NoticeAction {
+        if self.aborting {
+            return NoticeAction::Ignore;
+        }
+        if self
+            .question_calls
+            .get(&notice.tool_call_id)
+            .is_some_and(|request_id| self.questions.contains_key(request_id))
+        {
+            return NoticeAction::Duplicate;
+        }
+        self.counter += 1;
+        let request_id = format!("pi_question_{}", self.counter);
+        self.questions.insert(
+            request_id.clone(),
+            PendingQuestion {
+                tool_call_id: Some(notice.tool_call_id.clone()),
+                foreign: None,
+                questions: notice.questions.clone(),
+                ui_ids: Vec::new(),
+                answered: false,
+            },
+        );
+        self.question_calls
+            .insert(notice.tool_call_id.clone(), request_id.clone());
+        NoticeAction::Open(request_id)
+    }
+
+    /// Диалог `ask_user`: вопросы идут по порядку, поэтому привязка — первая
+    /// открытая карточка, которой ещё не хватает диалога.
+    pub fn on_question_dialog(&mut self, ui_id: &str) -> Option<String> {
+        if self.aborting {
+            return None;
+        }
+        let (request_id, question) = self.questions.iter_mut().find(|(_, question)| {
+            question.tool_call_id.is_some() && question.ui_ids.len() < question.questions.len()
+        })?;
+        question.ui_ids.push(ui_id.to_owned());
+        Some(request_id.clone())
+    }
+
+    /// Чужой диалог уже пришёл единственным кадром: карточка открывается сразу
+    /// с привязанным ответом.
+    pub fn on_foreign_dialog(
+        &mut self,
+        dialog: &ForeignDialog,
+        payload: &Value,
+        ui_id: &str,
+    ) -> Option<String> {
+        let questions = payload.get("questions")?.as_array()?.clone();
+        self.counter += 1;
+        let request_id = format!("pi_question_{}", self.counter);
+        self.questions.insert(
+            request_id.clone(),
+            PendingQuestion {
+                tool_call_id: None,
+                foreign: Some(dialog.method),
+                questions,
+                ui_ids: vec![ui_id.to_owned()],
+                answered: false,
+            },
+        );
+        Some(request_id)
+    }
+
+    pub fn question_target(&self, request_id: &str) -> Result<QuestionTarget, &'static str> {
+        let question = self
+            .questions
+            .get(request_id)
+            .filter(|question| !question.answered)
+            .ok_or("request_not_pending")?;
+        Ok(QuestionTarget {
+            tool_call_id: question.tool_call_id.clone(),
+            foreign: question.foreign,
+            questions: question.questions.clone(),
+            count: question.questions.len(),
+            answered: question.answered,
+        })
+    }
+
+    pub fn question_ui(&self, request_id: &str, index: usize) -> Option<String> {
+        self.questions.get(request_id)?.ui_ids.get(index).cloned()
+    }
+
+    pub fn mark_question_answered(&mut self, request_id: &str) {
+        if let Some(question) = self.questions.get_mut(request_id) {
+            question.answered = true;
+        }
+    }
+
+    pub fn remove_question(&mut self, request_id: &str) {
+        if let Some(question) = self.questions.remove(request_id)
+            && let Some(tool_call_id) = question.tool_call_id
+            && self.question_calls.get(&tool_call_id).map(String::as_str) == Some(request_id)
+        {
+            self.question_calls.remove(&tool_call_id);
+            self.answer_acks.remove(&tool_call_id);
+        }
+    }
+
+    pub fn on_question_answer(&mut self, ack: QuestionAck) {
+        if self
+            .question_calls
+            .get(&ack.tool_call_id)
+            .is_some_and(|request_id| self.questions.contains_key(request_id))
+        {
+            self.answer_acks.insert(ack.tool_call_id, ());
+        }
+    }
+
+    /// Подтверждение ответов `ask_user`: карточка закрывается только по нему.
+    pub fn take_answer_ack(&mut self, request_id: &str) -> bool {
+        let Some(tool_call_id) = self
+            .questions
+            .get(request_id)
+            .and_then(|question| question.tool_call_id.clone())
+        else {
+            return false;
+        };
+        self.answer_acks.remove(&tool_call_id).is_some()
+    }
+
+    /// Диалоги закрытого вопроса: прерывание или отказ без владельца.
+    pub fn question_dialogs(&self, request_id: &str) -> Vec<String> {
+        self.questions
+            .get(request_id)
+            .map(|question| question.ui_ids.clone())
+            .unwrap_or_default()
     }
 
     /// Подтверждение принимается только для ожидающего ответа и только с тем же
@@ -478,14 +848,20 @@ impl Gate {
         }
     }
 
-    /// Прерывание: погасить все открытые подтверждения отменой.
+    /// Прерывание: погасить все открытые подтверждения и вопросы отменой.
     pub fn begin_abort(&mut self) -> Invalidate {
         self.aborting = true;
         let mut out = Invalidate::default();
         for (request_id, pending) in &self.pending {
             out.push(request_id, pending.ui_id.as_deref(), true);
         }
+        for (request_id, question) in &self.questions {
+            if !question.answered {
+                out.close_question(request_id, &question.ui_ids);
+            }
+        }
         self.forget_pending();
+        self.forget_questions();
         out
     }
 
@@ -495,6 +871,7 @@ impl Gate {
 
     /// Сужение режима: отказать открытым подтверждениям до записи нового режима.
     /// Новую политику ставит [`Gate::set_policy`], уже после отправки кадров.
+    /// Вопросы не несут смысла разрешения и остаются открытыми.
     pub fn tighten(&mut self) -> Invalidate {
         let mut out = Invalidate::default();
         for (request_id, pending) in &self.pending {
@@ -509,6 +886,12 @@ impl Gate {
         self.calls.clear();
         self.acks.clear();
         self.mismatches.clear();
+    }
+
+    fn forget_questions(&mut self) {
+        self.questions.clear();
+        self.question_calls.clear();
+        self.answer_acks.clear();
     }
 }
 
@@ -574,7 +957,7 @@ mod tests {
         let frame = confirm("call_1", "another");
         assert!(matches!(
             classify(&frame, NONCE),
-            UiFrame::ForeignDialog { method, .. } if method == "confirm"
+            UiFrame::ForeignDialog { dialog, .. } if dialog.method == ForeignMethod::Confirm
         ));
     }
 
@@ -781,5 +1164,188 @@ mod tests {
             gate.on_confirm("call_1", "ui-1", &ask_notice("call_1")),
             ConfirmAction::Unmatched
         );
+    }
+
+    fn question_value() -> Value {
+        json!({
+            "marker": QUESTION_MARKER,
+            "nonce": NONCE,
+            "toolCallId": "call_q",
+            "questions": [{
+                "id": "q0",
+                "text": "Which one?",
+                "header": "",
+                "options": [{"label": "A"}, {"label": "B"}],
+                "multi_select": false,
+                "allow_custom": false,
+            }],
+            "agent": "orchestrator",
+        })
+    }
+
+    fn question_notice() -> QuestionNotice {
+        QuestionNotice {
+            tool_call_id: "call_q".into(),
+            questions: question_value()["questions"].as_array().unwrap().clone(),
+        }
+    }
+
+    #[test]
+    fn ask_user_notice_opens_one_question_with_ordered_dialogs() {
+        let UiFrame::Question(notice) = classify(&notify(question_value()), NONCE) else {
+            panic!("question notice");
+        };
+        assert_eq!(notice.tool_call_id, "call_q");
+        let mut gate = Gate::new(NONCE, RunMode::Ask, 3);
+        let NoticeAction::Open(request_id) = gate.on_question_notice(&notice) else {
+            panic!("question must open");
+        };
+        assert!(gate.has_open());
+        assert_eq!(
+            gate.on_question_dialog("ui-q0").as_deref(),
+            Some(request_id.as_str())
+        );
+        assert!(gate.question_ui(&request_id, 0).is_some());
+        assert_eq!(gate.on_question_dialog("ui-late"), None);
+        assert_eq!(
+            gate.question_target(&request_id).unwrap().foreign,
+            None,
+            "ask_user has no foreign method"
+        );
+        gate.on_question_answer(QuestionAck {
+            tool_call_id: "call_q".into(),
+        });
+        assert!(gate.take_answer_ack(&request_id));
+        assert!(!gate.take_answer_ack(&request_id));
+    }
+
+    #[test]
+    fn a_question_notice_with_another_nonce_is_foreign() {
+        let mut value = question_value();
+        value["nonce"] = json!("another");
+        assert_eq!(classify(&notify(value), NONCE), UiFrame::Other);
+    }
+
+    #[test]
+    fn a_foreign_select_becomes_a_question_card_with_its_options() {
+        let frame = json!({
+            "type": "extension_ui_request",
+            "id": "ui-9",
+            "method": "select",
+            "title": "Pick a branch",
+            "options": ["main", "release"],
+        });
+        let UiFrame::ForeignDialog { ui_id, dialog } = classify(&frame, NONCE) else {
+            panic!("foreign select");
+        };
+        assert_eq!(ui_id, "ui-9");
+        let payload = foreign_payload(&dialog).expect("payload");
+        assert_eq!(payload["questions"][0]["text"], "Pick a branch");
+        assert_eq!(payload["questions"][0]["options"][1]["label"], "release");
+        assert_eq!(payload["questions"][0]["allow_custom"], false);
+    }
+
+    #[test]
+    fn a_foreign_confirm_is_a_yes_no_card_and_input_is_free_text() {
+        let confirm = json!({
+            "type": "extension_ui_request",
+            "id": "ui-1",
+            "method": "confirm",
+            "title": "Deploy?",
+            "message": "Push to production",
+        });
+        let UiFrame::ForeignDialog { dialog, .. } = classify(&confirm, NONCE) else {
+            panic!("foreign confirm");
+        };
+        let payload = foreign_payload(&dialog).expect("confirm payload");
+        assert_eq!(payload["questions"][0]["header"], "Deploy?");
+        assert_eq!(payload["questions"][0]["text"], "Push to production");
+        assert_eq!(payload["questions"][0]["options"][0]["label"], "Да");
+
+        let input = json!({
+            "type": "extension_ui_request",
+            "id": "ui-2",
+            "method": "input",
+            "title": "Commit message",
+            "placeholder": "message",
+        });
+        let UiFrame::ForeignDialog { dialog, .. } = classify(&input, NONCE) else {
+            panic!("foreign input");
+        };
+        assert_eq!(dialog.method, ForeignMethod::Input);
+        let payload = foreign_payload(&dialog).expect("input payload");
+        assert_eq!(payload["questions"][0]["text"], "Commit message");
+        assert_eq!(payload["questions"][0]["allow_custom"], true);
+    }
+
+    #[test]
+    fn an_oversized_or_empty_foreign_select_is_refused() {
+        let many = json!({
+            "type": "extension_ui_request",
+            "id": "ui-1",
+            "method": "select",
+            "title": "Too many",
+            "options": (0..=MAX_SELECT_OPTIONS).map(|n| format!("option {n}")).collect::<Vec<_>>(),
+        });
+        let UiFrame::ForeignDialog { dialog, .. } = classify(&many, NONCE) else {
+            panic!("foreign select");
+        };
+        assert_eq!(foreign_payload(&dialog), None);
+
+        let empty = json!({
+            "type": "extension_ui_request",
+            "id": "ui-2",
+            "method": "select",
+            "title": "Nothing",
+            "options": [],
+        });
+        let UiFrame::ForeignDialog { dialog, .. } = classify(&empty, NONCE) else {
+            panic!("foreign select");
+        };
+        assert_eq!(foreign_payload(&dialog), None);
+    }
+
+    #[test]
+    fn an_editor_is_a_foreign_dialog_without_a_payload() {
+        let frame = json!({
+            "type": "extension_ui_request",
+            "id": "ui-1",
+            "method": "editor",
+            "title": "Edit",
+            "prefill": "text",
+        });
+        let UiFrame::ForeignDialog { dialog, .. } = classify(&frame, NONCE) else {
+            panic!("foreign editor");
+        };
+        assert_eq!(foreign_payload(&dialog), None);
+    }
+
+    #[test]
+    fn aborting_cancels_every_open_question_dialog() {
+        let mut gate = Gate::new(NONCE, RunMode::Ask, 3);
+        let NoticeAction::Open(request_id) = gate.on_question_notice(&question_notice()) else {
+            panic!("question must open");
+        };
+        let _ = gate.on_question_dialog("ui-q0");
+        let out = gate.begin_abort();
+        assert_eq!(out.frames.len(), 1);
+        assert_eq!(out.frames[0]["cancelled"], true);
+        assert_eq!(gate.question_dialogs(&request_id), Vec::<String>::new());
+        assert_eq!(
+            gate.question_target(&request_id).unwrap_err(),
+            "request_not_pending"
+        );
+    }
+
+    #[test]
+    fn tightening_leaves_questions_open() {
+        let mut gate = Gate::new(NONCE, RunMode::Ask, 3);
+        let NoticeAction::Open(request_id) = gate.on_question_notice(&question_notice()) else {
+            panic!("question must open");
+        };
+        let _ = gate.on_question_dialog("ui-q0");
+        let out = gate.tighten();
+        assert!(out.frames.is_empty());
+        assert!(gate.question_target(&request_id).is_ok());
     }
 }

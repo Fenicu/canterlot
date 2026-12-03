@@ -49,10 +49,19 @@ function writeControl(value) {
 
 function fakePi(tools = TOOLS) {
   const handlers = {};
+  const registered = [];
   return {
     handlers,
+    registered,
     on(event, handler) {
       (handlers[event] ??= []).push(handler);
+    },
+    registerTool(tool) {
+      registered.push(tool);
+      tools.push({
+        name: tool.name,
+        sourceInfo: { path: `extension:${tool.name}`, source: "extension" },
+      });
     },
     getAllTools() {
       return tools;
@@ -374,6 +383,137 @@ test("both_gates_report_readiness_for_the_same_nonce", async () => {
     ["canterlot-first", "ready:nonce-1"],
     ["canterlot", "gate-ready:nonce-1"],
   ]);
+});
+
+test("ask_user_schema_stays_within_the_question_limits", () => {
+  writeControl(control());
+  const last = fakePi();
+  gate(last);
+  const tool = last.registered.find((candidate) => candidate.name === "ask_user");
+  assert.ok(tool, "ask_user must be registered");
+  const questions = tool.parameters.properties.questions;
+  assert.equal(questions.minItems, 1);
+  assert.equal(questions.maxItems, 4);
+  assert.equal(questions.items.properties.options.maxItems, 50);
+  assert.deepEqual(questions.items.required, ["question"]);
+});
+
+test("ask_user_select_and_input_titles_carry_the_nonce", async () => {
+  writeControl(control());
+  const last = fakePi();
+  gate(last);
+  const tool = last.registered.find((candidate) => candidate.name === "ask_user");
+  const titles = [];
+  const notices = [];
+  const ctx = {
+    ui: {
+      notify(message) {
+        notices.push(JSON.parse(message));
+      },
+      setStatus() {},
+      async select(title) {
+        titles.push(["select", title]);
+        return "A";
+      },
+      async input(title) {
+        titles.push(["input", title]);
+        return "typed answer";
+      },
+    },
+  };
+  const result = await tool.execute(
+    "call-q",
+    {
+      questions: [
+        { question: "Pick one", options: [{ label: "A" }, { label: "B" }] },
+        { question: "Explain" },
+      ],
+    },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.deepEqual(titles, [
+    ["select", "canterlot.question:nonce-1"],
+    ["input", "canterlot.question:nonce-1"],
+  ]);
+  assert.equal(notices[0].marker, "canterlot.question");
+  assert.equal(notices[0].questions[0].id, "q0");
+  assert.equal(notices[0].questions[1].id, "q1");
+  assert.equal(notices[1].marker, "canterlot.answer");
+  assert.match(result.content[0].text, /A/);
+  assert.match(result.content[0].text, /typed answer/);
+});
+
+test("ask_user_multi_select_returns_the_chosen_array_as_json", async () => {
+  writeControl(control());
+  const last = fakePi();
+  gate(last);
+  const tool = last.registered.find((candidate) => candidate.name === "ask_user");
+  const ctx = {
+    ui: {
+      notify() {},
+      setStatus() {},
+      async select() {
+        return JSON.stringify(["A", "B"]);
+      },
+    },
+  };
+  const result = await tool.execute(
+    "call-q",
+    {
+      questions: [
+        {
+          question: "Pick many",
+          multi_select: true,
+          options: [{ label: "A" }, { label: "B" }],
+        },
+      ],
+    },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.deepEqual(result.details.answers, [["A", "B"]]);
+});
+
+test("ask_user_is_free_in_read_only_and_never_asks", async () => {
+  writeControl(control({ mode: "read_only" }));
+  const ctx = context(async () => {
+    throw new Error("ask_user must not open a permission card");
+  });
+  const result = await runTool(
+    rigged(),
+    { toolName: "ask_user", toolCallId: "call-q", input: { questions: [] } },
+    ctx,
+  );
+  assert.equal(result, undefined);
+  assert.equal(ctx.notices[0].decision, "free");
+});
+
+test("ask_user_with_too_many_questions_is_an_error_not_a_card", async () => {
+  writeControl(control());
+  const last = fakePi();
+  gate(last);
+  const tool = last.registered.find((candidate) => candidate.name === "ask_user");
+  const notices = [];
+  const ctx = {
+    ui: {
+      notify(message) {
+        notices.push(message);
+      },
+      setStatus() {},
+    },
+  };
+  const result = await tool.execute(
+    "call-q",
+    { questions: [1, 2, 3, 4, 5].map((n) => ({ question: `Q${n}` })) },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.equal(result.details.error, true);
+  assert.equal(notices.length, 0);
 });
 
 let failed = 0;

@@ -8,7 +8,7 @@
 //! cargo test -p canterlot-worker --features pi-live --test it pi_live -- --ignored --test-threads=1
 //! ```
 
-use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
+use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
 use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, CloseMode, CompactOutcome,
@@ -20,7 +20,7 @@ use canterlot_worker::{
     containment::TreeContainment,
 };
 use serde_json::{Value, json};
-use std::{ffi::OsString, fs, path::PathBuf, time::Duration};
+use std::{collections::BTreeMap, ffi::OsString, fs, path::PathBuf, time::Duration};
 use uuid::Uuid;
 
 use crate::opencode_stub::Reply;
@@ -260,6 +260,20 @@ impl Bench {
             } = self.event().await
             {
                 assert_eq!(kind, "permission");
+                return (request_id, payload);
+            }
+        }
+    }
+
+    async fn until_question(&mut self) -> (String, Value) {
+        loop {
+            if let AdapterEvent::RequestOpened {
+                request_id,
+                kind,
+                payload,
+            } = self.event().await
+                && kind == "question"
+            {
                 return (request_id, payload);
             }
         }
@@ -1615,6 +1629,53 @@ async fn side_chat_forks_the_parent_and_resumes_its_own_file() {
     assert!(continued.contains("SIDE_QUESTION"), "{continued}");
     assert!(continued.contains("SIDE_ANSWER"), "{continued}");
     resume.close().await;
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn ask_user_round_trip_reaches_the_model() {
+    let lab = Lab::start(vec![
+        Reply::tool(
+            "ask_user",
+            json!({"questions": [{
+                "question": "Which colour?",
+                "header": "Colour",
+                "options": [{"label": "red"}, {"label": "blue"}],
+            }]}),
+        ),
+        Reply::text("Colour noted."),
+    ])
+    .await;
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("Ask me").await;
+
+    let (request_id, payload) = bench.until_question().await;
+    assert_eq!(payload["questions"][0]["text"], "Which colour?");
+    assert_eq!(payload["questions"][0]["options"][1]["label"], "blue");
+    let decision = DecisionPayload::Question {
+        answers: BTreeMap::from([("q0".to_owned(), AnswerValue::Single("blue".to_owned()))]),
+    };
+    match tokio::time::timeout(WAIT, bench.adapter.deliver_decision(&request_id, &decision))
+        .await
+        .expect("question decision")
+    {
+        DecisionOutcome::Applied(_) => {}
+        other => panic!("question decision: {other:?}"),
+    }
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    assert!(
+        Bench::texts(&events)
+            .iter()
+            .any(|text| text.contains("blue")),
+        "{events:?}"
+    );
+    let requests = bench.lab.stub.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    let second = serde_json::to_string(&requests[1]).unwrap();
+    assert!(second.contains("blue"), "{second}");
+    bench.close().await;
 }
 
 #[tokio::test]

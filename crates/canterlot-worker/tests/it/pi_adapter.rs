@@ -4,7 +4,7 @@
 //! и записанные кадры этапа 0. Сценарии герметичны: каталог агента и сессии во
 //! временном каталоге, провайдер не нужен.
 
-use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
+use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
 use canterlot_worker::adapter::canterlot_mcp::relay_hello;
 use canterlot_worker::{
     adapter::{
@@ -213,6 +213,25 @@ impl Bench {
         }
     }
 
+    async fn until_question(&mut self) -> (String, Value, Vec<AdapterEvent>) {
+        let mut events = Vec::new();
+        loop {
+            let event = self.event().await;
+            if let AdapterEvent::RequestOpened {
+                request_id,
+                kind,
+                payload,
+            } = &event
+            {
+                assert_eq!(kind, "question");
+                let (request_id, payload) = (request_id.clone(), payload.clone());
+                events.push(event);
+                return (request_id, payload, events);
+            }
+            events.push(event);
+        }
+    }
+
     async fn until_finished(&mut self) -> (RunEnd, Vec<AdapterEvent>) {
         let mut events = Vec::new();
         loop {
@@ -314,6 +333,92 @@ fn deny() -> DecisionPayload {
         behavior: PermissionBehavior::Deny,
         message: None,
     }
+}
+
+fn question(answers: Vec<(&str, AnswerValue)>) -> DecisionPayload {
+    let answers = answers
+        .into_iter()
+        .map(|(id, value)| (id.to_owned(), value))
+        .collect();
+    DecisionPayload::Question { answers }
+}
+
+fn single(value: &str) -> AnswerValue {
+    AnswerValue::Single(value.to_owned())
+}
+
+fn multiple(values: &[&str]) -> AnswerValue {
+    AnswerValue::Multiple(values.iter().map(|value| (*value).to_owned()).collect())
+}
+
+/// Кадры `extension_ui_response`, которые адаптер записал в stdin двойника.
+fn dialogs(bench: &Bench) -> Vec<Value> {
+    bench
+        .log_frames()
+        .into_iter()
+        .filter(|frame| frame.get("type").and_then(Value::as_str) == Some("extension_ui_response"))
+        .collect()
+}
+
+/// Уведомление `ask_user` в том виде, в каком его пишет гейт. Nonce и пути
+/// двойник подменяет на свои.
+fn ask_user_notice(tool_call_id: &str) -> Value {
+    json!({
+        "type": "extension_ui_request",
+        "id": "notify-1",
+        "method": "notify",
+        "notifyType": "info",
+        "message": json!({
+            "marker": "canterlot.question",
+            "nonce": "0123456789abcdef0123456789abcdef",
+            "toolCallId": tool_call_id,
+            "questions": [
+                {
+                    "id": "q0",
+                    "text": "Which branch?",
+                    "header": "",
+                    "options": [{"label": "main"}, {"label": "release"}],
+                    "multi_select": false,
+                    "allow_custom": false,
+                },
+                {
+                    "id": "q1",
+                    "text": "Why?",
+                    "header": "",
+                    "options": [],
+                    "multi_select": false,
+                    "allow_custom": true,
+                },
+            ],
+            "agent": "orchestrator",
+        })
+        .to_string(),
+    })
+}
+
+fn question_answer_notice(tool_call_id: &str) -> Value {
+    json!({
+        "type": "extension_ui_request",
+        "id": "notify-2",
+        "method": "notify",
+        "notifyType": "info",
+        "message": json!({
+            "marker": "canterlot.answer",
+            "nonce": "0123456789abcdef0123456789abcdef",
+            "toolCallId": tool_call_id,
+        })
+        .to_string(),
+    })
+}
+
+fn question_dialog(id: &str, method: &str, options: Value) -> Value {
+    json!({
+        "type": "extension_ui_request",
+        "id": id,
+        "method": method,
+        "title": "canterlot.question:0123456789abcdef0123456789abcdef",
+        "options": options,
+    })
 }
 
 async fn decide(bench: &mut Bench, request_id: &str, decision: DecisionPayload) -> DecisionOutcome {
@@ -423,6 +528,348 @@ async fn interrupt_drops_a_pending_permission_request_without_closing_it_twice()
     );
     assert!(matches!(
         decide(&mut bench, &request_id, allow()).await,
+        DecisionOutcome::NotApplied(reason) if reason == "request_not_pending"
+    ));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn ask_user_round_trip_delivers_the_answers() {
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n{}\n{}\n> {}\n> {}\n{}\n{}\n",
+        json!({"type": "prompt", "message": "Ask"}),
+        json!({"type": "response", "id": "c0", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        ask_user_notice("call-q"),
+        question_dialog("qd0", "select", json!(["main", "release"])),
+        question_dialog("qd1", "input", json!([])),
+        json!({"type": "extension_ui_response", "id": "qd0", "value": "release"}),
+        json!({"type": "extension_ui_response", "id": "qd1", "value": "because"}),
+        question_answer_notice("call-q"),
+        json!({"type": "agent_settled", "aborted": false}),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Ask")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (request_id, payload, _) = bench.until_question().await;
+    assert_eq!(payload["questions"][0]["text"], "Which branch?");
+    assert_eq!(payload["questions"][1]["allow_custom"], true);
+    let decision = question(vec![("q0", single("release")), ("q1", single("because"))]);
+    match decide(&mut bench, &request_id, decision).await {
+        DecisionOutcome::Applied(_) => {}
+        DecisionOutcome::NotApplied(reason) => panic!("not applied: {reason}"),
+        DecisionOutcome::Undetermined => panic!("undetermined"),
+    }
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let written = dialogs(&bench);
+    assert!(
+        written
+            .iter()
+            .any(|frame| frame["id"] == "qd0" && frame["value"] == "release"),
+        "{written:?}"
+    );
+    assert!(
+        written
+            .iter()
+            .any(|frame| frame["id"] == "qd1" && frame["value"] == "because"),
+        "{written:?}"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn ask_user_multi_select_sends_a_json_array() {
+    let mut notice = ask_user_notice("call-q");
+    let message: Value =
+        serde_json::from_str(notice["message"].as_str().expect("notice text")).unwrap();
+    let mut message = message;
+    message["questions"] = json!([{
+        "id": "q0",
+        "text": "Pick many",
+        "header": "",
+        "options": [{"label": "main"}, {"label": "release"}],
+        "multi_select": true,
+        "allow_custom": false,
+    }]);
+    notice["message"] = json!(message.to_string());
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n{}\n> {}\n{}\n{}\n",
+        json!({"type": "prompt", "message": "Ask"}),
+        json!({"type": "response", "id": "c0", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        notice,
+        question_dialog("qd0", "select", json!(["main", "release"])),
+        json!({"type": "extension_ui_response", "id": "qd0"}),
+        question_answer_notice("call-q"),
+        json!({"type": "agent_settled", "aborted": false}),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Ask")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (request_id, _, _) = bench.until_question().await;
+    let decision = question(vec![("q0", multiple(&["main", "release"]))]);
+    match decide(&mut bench, &request_id, decision).await {
+        DecisionOutcome::Applied(_) => {}
+        DecisionOutcome::NotApplied(reason) => panic!("not applied: {reason}"),
+        DecisionOutcome::Undetermined => panic!("undetermined"),
+    }
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let written = dialogs(&bench);
+    assert!(
+        written.iter().any(|frame| {
+            frame["value"]
+                .as_str()
+                .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                == Some(json!(["main", "release"]))
+        }),
+        "{written:?}"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn a_foreign_confirm_becomes_a_yes_no_question_and_is_answered() {
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n> {}\n{}\n",
+        json!({"type": "prompt", "message": "Deploy"}),
+        json!({"type": "response", "id": "c0", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        json!({"type": "extension_ui_request", "id": "ext-1", "method": "confirm",
+               "title": "Deploy?", "message": "Push to production"}),
+        json!({"type": "extension_ui_response", "id": "ext-1"}),
+        json!({"type": "agent_settled", "aborted": false}),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Deploy")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (request_id, payload, _) = bench.until_question().await;
+    assert_eq!(payload["questions"][0]["header"], "Deploy?");
+    assert_eq!(payload["questions"][0]["text"], "Push to production");
+    assert_eq!(payload["questions"][0]["options"][0]["label"], "Да");
+    assert!(matches!(
+        decide(
+            &mut bench,
+            &request_id,
+            question(vec![("confirm", single("Да"))])
+        )
+        .await,
+        DecisionOutcome::Applied(_)
+    ));
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let written = dialogs(&bench);
+    assert!(
+        written
+            .iter()
+            .any(|frame| frame["id"] == "ext-1" && frame["confirmed"] == true),
+        "{written:?}"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn a_foreign_select_becomes_an_options_question() {
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n> {}\n{}\n",
+        json!({"type": "prompt", "message": "Pick"}),
+        json!({"type": "response", "id": "c0", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        json!({"type": "extension_ui_request", "id": "ext-2", "method": "select",
+               "title": "Pick a branch", "options": ["main", "release"]}),
+        json!({"type": "extension_ui_response", "id": "ext-2"}),
+        json!({"type": "agent_settled", "aborted": false}),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Pick")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (request_id, payload, _) = bench.until_question().await;
+    assert_eq!(payload["questions"][0]["text"], "Pick a branch");
+    assert_eq!(payload["questions"][0]["options"][1]["label"], "release");
+    assert!(matches!(
+        decide(
+            &mut bench,
+            &request_id,
+            question(vec![("select", single("release"))])
+        )
+        .await,
+        DecisionOutcome::Applied(_)
+    ));
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let written = dialogs(&bench);
+    assert!(
+        written
+            .iter()
+            .any(|frame| frame["id"] == "ext-2" && frame["value"] == "release"),
+        "{written:?}"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn a_foreign_input_becomes_a_free_text_question() {
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n> {}\n{}\n",
+        json!({"type": "prompt", "message": "Name"}),
+        json!({"type": "response", "id": "c0", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        json!({"type": "extension_ui_request", "id": "ext-3", "method": "input",
+               "title": "Commit message", "placeholder": "message"}),
+        json!({"type": "extension_ui_response", "id": "ext-3"}),
+        json!({"type": "agent_settled", "aborted": false}),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Name")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (request_id, payload, _) = bench.until_question().await;
+    assert_eq!(payload["questions"][0]["text"], "Commit message");
+    assert_eq!(payload["questions"][0]["allow_custom"], true);
+    assert!(matches!(
+        decide(
+            &mut bench,
+            &request_id,
+            question(vec![("input", single("fix the bug"))])
+        )
+        .await,
+        DecisionOutcome::Applied(_)
+    ));
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    let written = dialogs(&bench);
+    assert!(
+        written
+            .iter()
+            .any(|frame| frame["id"] == "ext-3" && frame["value"] == "fix the bug"),
+        "{written:?}"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn an_oversized_foreign_select_is_cancelled_with_a_diagnostic() {
+    let options: Vec<String> = (0..=50).map(|index| format!("option {index}")).collect();
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n> {}\n{}\n",
+        json!({"type": "prompt", "message": "Pick"}),
+        json!({"type": "response", "id": "c0", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        json!({"type": "extension_ui_request", "id": "ext-4", "method": "select",
+               "title": "Too many", "options": options}),
+        json!({"type": "extension_ui_response", "id": "ext-4"}),
+        json!({"type": "agent_settled", "aborted": false}),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Pick")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. }))
+    );
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::Diagnostic { kind, .. } if *kind == "foreign_dialog_refused"
+    )));
+    let written = dialogs(&bench);
+    assert!(
+        written
+            .iter()
+            .any(|frame| frame["id"] == "ext-4" && frame["cancelled"] == true),
+        "{written:?}"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn a_foreign_dialog_during_the_start_rpc_wait_is_cancelled() {
+    let mut bench = Bench::new(&evidence_path("turn"), &["--foreign-during-start"]);
+    bench.start_ok().await;
+    // Квитанция об отмене пишется в журнал двойника, когда он дочитает stdin:
+    // штатное закрытие даёт этот сигнал без ожидания по часам.
+    bench.close().await;
+    let written = dialogs(&bench);
+    assert!(
+        written
+            .iter()
+            .any(|frame| frame["id"] == "start-dialog" && frame["cancelled"] == true),
+        "{written:?}"
+    );
+}
+
+#[tokio::test]
+async fn interrupt_while_a_question_is_open_cancels_it_once() {
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n{}\n> {}\n> {}\n{}\n{}\n",
+        json!({"type": "prompt", "message": "Ask"}),
+        json!({"type": "response", "id": "c0", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        ask_user_notice("call-q"),
+        question_dialog("qd0", "select", json!(["main", "release"])),
+        json!({"type": "extension_ui_response", "id": "qd0"}),
+        json!({"type": "abort"}),
+        json!({"type": "response", "command": "abort", "success": true, "data": null}),
+        json!({"type": "agent_settled", "aborted": true}),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Ask")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (request_id, _, _) = bench.until_question().await;
+    assert!(matches!(
+        bench.adapter.interrupt().await,
+        InterruptOutcome::Acknowledged
+    ));
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Interrupted);
+    let written = dialogs(&bench);
+    assert_eq!(
+        written.iter().filter(|frame| frame["id"] == "qd0").count(),
+        1,
+        "{written:?}"
+    );
+    assert!(
+        written
+            .iter()
+            .any(|frame| frame["id"] == "qd0" && frame["cancelled"] == true)
+    );
+    assert!(matches!(
+        decide(
+            &mut bench,
+            &request_id,
+            question(vec![("q0", single("main"))])
+        )
+        .await,
         DecisionOutcome::NotApplied(reason) if reason == "request_not_pending"
     ));
     bench.close().await;

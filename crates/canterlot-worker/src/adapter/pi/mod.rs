@@ -27,7 +27,7 @@ pub use install::{PiInstall, PiInstallError, owner_agent_dir, resolve};
 
 use self::{
     events::{RunMode, Translator},
-    gate::{ConfirmAction, Gate, NoticeAction, UiFrame},
+    gate::{ConfirmAction, ForeignMethod, Gate, NoticeAction, UiFrame},
     process::{ExecLayout, PiProcess},
     sessions::{ResumeError, check_resume},
 };
@@ -40,10 +40,10 @@ use crate::adapter::{
 };
 use crate::config::PiConfig;
 use crate::containment::Containment;
-use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
+use canterlot_proto::requests::{AnswerValue, DecisionPayload, PermissionBehavior};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
     fs, io,
     os::unix::fs::PermissionsExt as _,
@@ -820,6 +820,9 @@ impl PiAdapter {
                         UiFrame::Confirm { ui_id, .. } if aborting.load(Ordering::Relaxed) => {
                             Some(ui_id)
                         }
+                        UiFrame::QuestionDialog { ui_id } if aborting.load(Ordering::Relaxed) => {
+                            Some(ui_id)
+                        }
                         _ => None,
                     };
                     cancel.map(|ui_id| {
@@ -1294,12 +1297,79 @@ impl PiAdapter {
                     }
                     return;
                 }
-                UiFrame::ForeignDialog { ui_id, .. } => {
-                    // Диалог чужого расширения в фазах A–B: отменяем, чтобы не завис.
-                    if !self.queue_dialog_answer(&ui_id, None) {
+                UiFrame::Question(notice) => {
+                    let questions = notice.questions.clone();
+                    let action = self.gate.on_question_notice(&notice);
+                    if let NoticeAction::Open(request_id) = action {
+                        self.events.push_back(AdapterEvent::RequestOpened {
+                            request_id,
+                            kind: "question".into(),
+                            payload: json!({
+                                "questions": questions,
+                                "tool_use_id": notice.tool_call_id,
+                                "agent": "orchestrator",
+                            }),
+                        });
+                        self.events.push_back(AdapterEvent::Phase {
+                            phase: Phase::AwaitingAnswer,
+                            tool_name: None,
+                            summary: None,
+                        });
+                    }
+                    return;
+                }
+                UiFrame::QuestionAnswer(ack) => {
+                    self.gate.on_question_answer(ack);
+                    return;
+                }
+                UiFrame::QuestionDialog { ui_id } => {
+                    if self.aborting.load(Ordering::Relaxed) || self.gate.aborting() {
+                        if !self.queue_dialog_answer(&ui_id, None) {
+                            return;
+                        }
                         return;
                     }
-                    self.diagnostic("foreign_dialog", false);
+                    if self.gate.on_question_dialog(&ui_id).is_none() {
+                        // Вопрос закрыли раньше (отказ без владельца), а Pi уже
+                        // открыл диалог: ответить отменой, чтобы вызов не висел.
+                        if !self.queue_dialog_answer(&ui_id, None) {
+                            return;
+                        }
+                        self.diagnostic("question_dialog_unmatched", false);
+                    }
+                    return;
+                }
+                UiFrame::ForeignDialog { ui_id, dialog } => {
+                    if self.aborting.load(Ordering::Relaxed) || self.gate.aborting() {
+                        if !self.queue_dialog_answer(&ui_id, None) {
+                            return;
+                        }
+                        return;
+                    }
+                    match gate::foreign_payload(&dialog).and_then(|payload| {
+                        self.gate
+                            .on_foreign_dialog(&dialog, &payload, &ui_id)
+                            .map(|request_id| (request_id, payload))
+                    }) {
+                        Some((request_id, payload)) => {
+                            self.events.push_back(AdapterEvent::RequestOpened {
+                                request_id,
+                                kind: "question".into(),
+                                payload,
+                            });
+                            self.events.push_back(AdapterEvent::Phase {
+                                phase: Phase::AwaitingAnswer,
+                                tool_name: None,
+                                summary: None,
+                            });
+                        }
+                        None => {
+                            if !self.queue_dialog_answer(&ui_id, None) {
+                                return;
+                            }
+                            self.diagnostic("foreign_dialog_refused", false);
+                        }
+                    }
                     return;
                 }
                 UiFrame::Other => {}
@@ -1514,6 +1584,9 @@ impl PiAdapter {
                 Some(ui_id)
             }
             UiFrame::Confirm { ui_id, .. } if self.aborting.load(Ordering::Relaxed) => Some(ui_id),
+            UiFrame::QuestionDialog { ui_id } if self.aborting.load(Ordering::Relaxed) => {
+                Some(ui_id)
+            }
             _ => None,
         };
         let Some(ui_id) = ui_id else {
@@ -1545,6 +1618,94 @@ impl PiAdapter {
             };
             self.handle_frame(frame?);
         }
+    }
+
+    /// Дождаться диалога вопроса с нужным номером: гейт открывает их по порядку.
+    async fn wait_question_dialog(&mut self, request_id: &str, index: usize) -> Option<String> {
+        let deadline = Instant::now() + CONFIRM_WAIT;
+        loop {
+            if let Some(ui_id) = self.gate.question_ui(request_id, index) {
+                return Some(ui_id);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            let frame = match self.proc.as_mut() {
+                Some(proc) => {
+                    match tokio::time::timeout(remaining, proc.channel().next_event()).await {
+                        Ok(frame) => frame,
+                        Err(_) => return None,
+                    }
+                }
+                None => return None,
+            };
+            self.handle_frame(frame?);
+        }
+    }
+
+    /// Ответ на вопрос отправляется и сбрасывается сразу: без сброса Pi не увидит
+    /// значение и не откроет следующий диалог.
+    async fn answer_question(&mut self, ui_id: &str, value: &str) -> bool {
+        let frame = json!({"type": "extension_ui_response", "id": ui_id, "value": value});
+        self.answer_dialog_frame(frame).await
+    }
+
+    async fn answer_dialog_frame(&mut self, frame: Value) -> bool {
+        let written = match self.proc.as_mut() {
+            Some(proc) => proc.channel().write_raw(&frame).is_ok(),
+            None => false,
+        };
+        if !written {
+            self.diagnostic("gate_reply_failed", false);
+            return false;
+        }
+        let flushed = match self.proc.as_mut() {
+            Some(proc) => proc.channel().flush().await.is_ok(),
+            None => false,
+        };
+        if !flushed {
+            self.diagnostic("gate_reply_failed", false);
+            self.stop_process();
+            return false;
+        }
+        true
+    }
+
+    /// Подтверждение ответов `ask_user`: гейт присылает его уже после того, как
+    /// инструмент получил все значения.
+    async fn await_answer_ack(&mut self, request_id: &str) -> bool {
+        let deadline = Instant::now() + DECISION_WAIT;
+        loop {
+            if self.gate.take_answer_ack(request_id) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let frame = match self.proc.as_mut() {
+                Some(proc) => {
+                    match tokio::time::timeout(remaining, proc.channel().next_event()).await {
+                        Ok(frame) => frame,
+                        Err(_) => return false,
+                    }
+                }
+                None => return false,
+            };
+            let Some(frame) = frame else {
+                return false;
+            };
+            self.handle_frame(frame);
+        }
+    }
+
+    /// Отказ без владельца: вопрос закрывается отменой всех своих диалогов.
+    async fn cancel_question(&mut self, request_id: &str) {
+        for ui_id in self.gate.question_dialogs(request_id) {
+            let _ = self.answer_dialog(&ui_id, None).await;
+        }
+        self.gate.remove_question(request_id);
     }
 
     fn is_idle(&self) -> bool {
@@ -1603,6 +1764,112 @@ impl PiAdapter {
             self.handle_frame(frame);
         }
     }
+
+    /// Ответ владельца на вопрос. `ask_user` получает по одному значению на
+    /// вопрос, чужой диалог — одно значение нужной формы.
+    async fn deliver_question(
+        &mut self,
+        request_id: &str,
+        answers: &BTreeMap<String, AnswerValue>,
+    ) -> DecisionOutcome {
+        let Ok(target) = self.gate.question_target(request_id) else {
+            return DecisionOutcome::NotApplied("request_not_pending".into());
+        };
+        let payload = json!({"questions": target.questions});
+        let decision = DecisionPayload::Question {
+            answers: answers.clone(),
+        };
+        if !crate::adapter::valid_decision("question", &payload, &decision) {
+            return DecisionOutcome::NotApplied("decision_invalid".into());
+        }
+        self.gate.mark_question_answered(request_id);
+
+        if let Some(method) = target.foreign {
+            let Some(ui_id) = self.gate.question_ui(request_id, 0) else {
+                self.gate.remove_question(request_id);
+                return DecisionOutcome::Undetermined;
+            };
+            let Some(answer) = target
+                .questions
+                .first()
+                .and_then(|question| question_answer(question, answers))
+            else {
+                self.gate.remove_question(request_id);
+                return DecisionOutcome::NotApplied("decision_invalid".into());
+            };
+            let frame = match method {
+                ForeignMethod::Confirm => {
+                    let confirmed = if answer == "Да" {
+                        true
+                    } else if answer == "Нет" {
+                        false
+                    } else {
+                        self.gate.remove_question(request_id);
+                        return DecisionOutcome::NotApplied("decision_invalid".into());
+                    };
+                    json!({"type": "extension_ui_response", "id": ui_id, "confirmed": confirmed})
+                }
+                ForeignMethod::Select | ForeignMethod::Input => {
+                    json!({"type": "extension_ui_response", "id": ui_id, "value": answer})
+                }
+                ForeignMethod::Editor => {
+                    self.gate.remove_question(request_id);
+                    return DecisionOutcome::NotApplied("decision_invalid".into());
+                }
+            };
+            let sent = self.answer_dialog_frame(frame).await;
+            self.gate.remove_question(request_id);
+            return if sent {
+                DecisionOutcome::Applied(DecisionProof {
+                    proof_kind: "pi_question".into(),
+                    payload: json!({"request_id": request_id}),
+                })
+            } else {
+                DecisionOutcome::Undetermined
+            };
+        }
+
+        // `ask_user`: каждый вопрос — свой диалог, гейт открывает их по порядку.
+        for (index, question) in target.questions.iter().enumerate() {
+            let Some(ui_id) = self.wait_question_dialog(request_id, index).await else {
+                self.gate.remove_question(request_id);
+                return DecisionOutcome::Undetermined;
+            };
+            let Some(value) = question_answer(question, answers) else {
+                self.gate.remove_question(request_id);
+                return DecisionOutcome::NotApplied("decision_invalid".into());
+            };
+            if !self.answer_question(&ui_id, &value).await {
+                self.gate.remove_question(request_id);
+                return DecisionOutcome::Undetermined;
+            }
+        }
+        let proved = self.await_answer_ack(request_id).await;
+        let tool_call_id = target.tool_call_id.unwrap_or_default();
+        self.gate.remove_question(request_id);
+        if !proved {
+            return DecisionOutcome::Undetermined;
+        }
+        self.events.push_back(AdapterEvent::Phase {
+            phase: Phase::Generating,
+            tool_name: None,
+            summary: None,
+        });
+        DecisionOutcome::Applied(DecisionProof {
+            proof_kind: "pi_question_ack".into(),
+            payload: json!({"tool_call_id": tool_call_id}),
+        })
+    }
+}
+
+/// Значение ответа для диалога Pi: одиночное — строкой, множественное — JSON.
+/// Гейт разбирает массив сам; `select` и `input` принимают любую строку.
+fn question_answer(question: &Value, answers: &BTreeMap<String, AnswerValue>) -> Option<String> {
+    let id = question.get("id").and_then(Value::as_str)?;
+    match answers.get(id)? {
+        AnswerValue::Single(value) => Some(value.clone()),
+        AnswerValue::Multiple(values) => serde_json::to_string(values).ok(),
+    }
 }
 
 #[async_trait::async_trait]
@@ -1613,7 +1880,7 @@ impl Adapter for PiAdapter {
             resume: Support::Supported,
             interrupt: Support::Supported,
             approvals: Support::Supported,
-            questions: Support::Unsupported,
+            questions: Support::Supported,
             background_work: Support::Unsupported,
             interrupt_keeps_process: true,
         }
@@ -1662,8 +1929,8 @@ impl Adapter for PiAdapter {
                 ..
             } => true,
             DecisionPayload::Permission { .. } => false,
-            DecisionPayload::Question { .. } => {
-                return DecisionOutcome::NotApplied("permission_not_supported".into());
+            DecisionPayload::Question { answers } => {
+                return self.deliver_question(request_id, answers).await;
             }
         };
         let Ok((tool_call_id, ui_id, dialog_id)) = self.gate.target(request_id) else {
@@ -1693,6 +1960,19 @@ impl Adapter for PiAdapter {
             .await;
         self.gate.remove(request_id);
         outcome
+    }
+
+    /// Отказ без владельца: вопрос гасится отменой, разрешение — обычным отказом.
+    async fn refuse_request(&mut self, request_id: &str, message: &str) {
+        if self.gate.question_target(request_id).is_ok() {
+            self.cancel_question(request_id).await;
+            return;
+        }
+        let deny = DecisionPayload::Permission {
+            behavior: PermissionBehavior::Deny,
+            message: Some(message.to_owned()),
+        };
+        let _ = self.deliver_decision(request_id, &deny).await;
     }
 
     async fn interrupt(&mut self) -> InterruptOutcome {
