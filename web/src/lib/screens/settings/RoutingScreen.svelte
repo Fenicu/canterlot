@@ -9,6 +9,8 @@
   import { errorText } from '#lib/api/errors.js';
   import { ApiError } from '#lib/api/http.js';
   import { effortLabel } from '#lib/format/labels.js';
+  import { KIMI_DEFAULT_THRESHOLDS } from '#lib/limits/registry.js';
+  import { limitDisplay, loadLimitDisplay } from '#lib/limits/store.svelte.js';
   import { durationMs, easing } from '#lib/motion.js';
   import { catalogTitles, pairName } from '#lib/routing/decision.js';
   import Button from '#lib/ui/Button.svelte';
@@ -24,7 +26,7 @@
   import { harnessOptions, mergeCatalog, modelOptions, type CatalogHarness, type WhitelistEntry } from './spawnWhitelist.js';
   import {
     EXPECTED_MINUTES, LEVELS, MAX_CANDIDATES, MAX_TASK_TYPES, NOT_IN_WHITELIST, addCandidate, addTask, allowedByWhitelist, fromPolicy, isDirty,
-    issuesAt, moveCandidate, removeCandidate, removeTask, toPolicy, uid, validate, type Draft, type DraftCandidate, type DraftTask, type Policy
+    issuesAt, moveCandidate, removeCandidate, removeTask, toPolicy, uid, validate, visibleWindows, type Draft, type DraftCandidate, type DraftTask, type Policy
   } from './routingPolicy.js';
   import '../secondary.css';
 
@@ -52,6 +54,7 @@
   const issues = $derived(draft ? validate(draft) : []);
   const dirty = $derived(draft !== null && saved !== null && isDirty(draft, saved));
   const titles = $derived(catalogTitles(machines));
+  const registry = $derived(limitDisplay.registry);
   const harnesses = $derived(harnessOptions(catalog));
   const firstPair = $derived({ harness: catalog[0]?.id ?? 'claude_code', model: 'default' });
   const pairOptions = $derived(
@@ -70,7 +73,13 @@
   async function load() {
     loadError = '';
     try {
-      const [policy, list, machineList] = await Promise.all([getRoutingPolicy(), getSpawnWhitelist(), listMachines()]);
+      const [policy, list, machineList] = await Promise.all([
+        getRoutingPolicy(),
+        getSpawnWhitelist(),
+        listMachines(),
+        // Подписи и окна подписок — из реестра; запасной реестр тоже годится.
+        limitDisplay.loaded ? Promise.resolve() : loadLimitDisplay()
+      ]);
       catalog = mergeCatalog(machineList.data);
       machines = machineList.data;
       whitelist = list.data.entries;
@@ -313,14 +322,25 @@
         <p class="note">Кандидат пропускается, если расход окна выше порога. Пусто — без порога</p>
         <div class="providers">
           {#each draft.providers as provider (provider.provider)}
+            {@const subscription = registry.find((item) => item.id === provider.provider)}
+            {@const windows = subscription ? visibleWindows(subscription) : []}
             <fieldset data-provider={provider.provider}>
-              <legend>{pairName(provider.provider === 'claude' ? 'claude_code' : provider.provider, 'default')}</legend>
-              <label class="field small"><span>Неделя, %</span><input type="number" inputmode="numeric" min="0" max="100" value={provider.weekly ?? ''} oninput={(event) => (provider.weekly = numberOrNull(event.currentTarget.value))} /></label>
-              <label class="field small"><span>5 часов, %</span><input type="number" inputmode="numeric" min="0" max="100" value={provider.fiveHour ?? ''} oninput={(event) => (provider.fiveHour = numberOrNull(event.currentTarget.value))} /></label>
-              {#if provider.provider === 'claude'}
+              <legend>{subscription?.short_label ?? provider.provider}</legend>
+              {#if provider.defaulted && provider.fiveHour === KIMI_DEFAULT_THRESHOLDS.five_hour && provider.monthly === KIMI_DEFAULT_THRESHOLDS.monthly}
+                <p class="note defaulted" data-role="kimi-defaults">Записи о Kimi в политике нет: показаны встроенные пороги хаба — 95 % на 5 часов и 95 % на месяц. Сохранение их закрепит</p>
+              {/if}
+              {#if windows.includes('weekly')}
+                <label class="field small"><span>Неделя, %</span><input type="number" inputmode="numeric" min="0" max="100" value={provider.weekly ?? ''} oninput={(event) => (provider.weekly = numberOrNull(event.currentTarget.value))} /></label>
+              {/if}
+              {#if windows.includes('five_hour')}
+                <label class="field small"><span>5 часов, %</span><input type="number" inputmode="numeric" min="0" max="100" value={provider.fiveHour ?? ''} oninput={(event) => (provider.fiveHour = numberOrNull(event.currentTarget.value))} /></label>
+              {/if}
+              {#if windows.includes('weekly_fable')}
                 <label class="field small"><span>Fable, неделя, %</span><input type="number" inputmode="numeric" min="0" max="100" value={provider.weeklyFable ?? ''} oninput={(event) => (provider.weeklyFable = numberOrNull(event.currentTarget.value))} /></label>
               {/if}
-              <label class="field small"><span>Месяц, %</span><input type="number" inputmode="numeric" min="0" max="100" value={provider.monthly ?? ''} oninput={(event) => (provider.monthly = numberOrNull(event.currentTarget.value))} /></label>
+              {#if windows.includes('monthly')}
+                <label class="field small"><span>Месяц, %</span><input type="number" inputmode="numeric" min="0" max="100" value={provider.monthly ?? ''} oninput={(event) => (provider.monthly = numberOrNull(event.currentTarget.value))} /></label>
+              {/if}
               {#each issuesAt(issues, `provider:${provider.provider}`) as message (message)}<p class="error" role="alert">{message}</p>{/each}
             </fieldset>
           {/each}
@@ -452,6 +472,7 @@
   /* Название типа задачи задаёт владелец и может быть длинным: nowrap из secondary.css раздвигал экран. */
   .task-foot :global(button) { white-space: normal; }
   .providers { display: grid; gap: var(--s4); }
+  .defaulted { flex-basis: 100%; margin: var(--s0); }
   fieldset { display: flex; flex-wrap: wrap; gap: var(--s4); margin: var(--s0); padding: var(--s4) var(--s6) var(--s6); border: var(--s0); border-radius: var(--radius-card); background: var(--surface); }
   legend { float: left; width: 100%; padding: var(--s0); font-weight: var(--weight-medium); }
   .plain { display: grid; gap: var(--s3); margin: var(--s0) var(--s0) var(--s4); padding: var(--s0); list-style: none; }

@@ -29,6 +29,15 @@ export const BUILTIN_SUBSCRIPTIONS: Subscription[] = [
   { id: 'kimi', label: 'Kimi', short_label: 'Kimi', vendor: 'kimi', windows: ['five_hour', 'monthly'], billing: true }
 ];
 
+/**
+ * Встроенные пороги Kimi, пока сохранённая политика его не называет.
+ * Повторяют `kimi_thresholds` хаба: пустая запись `"kimi": {}` снимает проверки.
+ */
+export const KIMI_DEFAULT_THRESHOLDS: Partial<Record<WindowId, number>> = {
+  five_hour: 95,
+  monthly: 95
+};
+
 export const DEFAULT_DISPLAY: LimitDisplay = {
   view: 'icons',
   order: ['claude', 'codex', 'opencode', 'kimi'],
@@ -40,6 +49,11 @@ let current = BUILTIN_SUBSCRIPTIONS;
 
 export function setRegistry(next: Subscription[]): void {
   current = next;
+}
+
+/** Текущий реестр подписок: хабовый после загрузки, запасной до неё. */
+export function subscriptions(): Subscription[] {
+  return current;
 }
 
 /** Короткое имя подписки по реестру; `undefined` — такой подписки нет. */
