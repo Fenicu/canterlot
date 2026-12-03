@@ -1708,3 +1708,31 @@ async fn a_429_from_the_provider_becomes_a_limit_outcome() {
     );
     bench.close().await;
 }
+
+// «Без инструкций»: Pi запускается без своего поиска, а воркер сам собирает
+// файлы от корня репозитория. Личный `~/CLAUDE.md` не должен дойти до модели.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn clean_ignores_the_owner_context_file_above_the_repository() {
+    let lab = Lab::start(vec![Reply::text("answer")]).await;
+    fs::write(lab.home.join("CLAUDE.md"), "HOME_CANARY").unwrap();
+    let repo = lab.home.join("projects/repo");
+    let workdir = repo.join("sub");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    fs::create_dir_all(&workdir).unwrap();
+    fs::write(repo.join("AGENTS.md"), "REPO_CANARY").unwrap();
+
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.workdir = workdir;
+    bench.start().await;
+    bench.transmit("Say hi").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+
+    let requests = bench.lab.stub.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let seen = serde_json::to_string(&requests[0]).unwrap();
+    assert!(seen.contains("REPO_CANARY"), "{seen}");
+    assert!(!seen.contains("HOME_CANARY"), "{seen}");
+    bench.close().await;
+}

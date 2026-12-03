@@ -126,6 +126,9 @@ fn parse_options(args: &[String]) -> Options {
             "--foreign-during-start" => options.foreign_during_start = true,
             // Значения аргументов загрузчика пропускаем вместе с флагом.
             "--agent-dir" | "--fork" | "--append-system-prompt" => index += 1,
+            // Флаг выключения поиска контекстных файлов: двойнику он не нужен,
+            // но старт с ним обязан быть принят.
+            "--no-context-files" => {}
             _ => {}
         }
         index += 1;

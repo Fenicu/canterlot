@@ -57,6 +57,7 @@ struct Bench {
     _root: TempDir,
     data: PathBuf,
     exec: PathBuf,
+    home: PathBuf,
     cfg: PiConfig,
     adapter: PiAdapter,
     group: TreeContainment,
@@ -83,8 +84,9 @@ impl Bench {
         let exec = data.join("executions/one");
         let work = root.path().join("work");
         let owner = root.path().join("owner");
+        let home = root.path().join("home");
         let package = root.path().join("pi-package");
-        for dir in [&exec, &work, &owner, &package] {
+        for dir in [&exec, &work, &owner, &home, &package] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(
@@ -116,7 +118,8 @@ impl Bench {
         };
         let adapter = PiAdapter::new(cfg.clone(), exec.clone(), Duration::from_secs(10))
             .with_ready_wait(WAIT)
-            .with_data_dir(data.clone());
+            .with_data_dir(data.clone())
+            .with_env(vec![("HOME".into(), home.clone().into_os_string())]);
         let spec = StartSpec {
             execution_id: Uuid::now_v7(),
             generation: 1,
@@ -136,6 +139,7 @@ impl Bench {
             _root: root,
             data,
             exec,
+            home,
             cfg,
             adapter,
             group: TreeContainment::new().unwrap(),
@@ -983,6 +987,155 @@ async fn owner_mode_without_isolation_keeps_project_trust() {
     bench.start_ok().await;
     let args = start_args(&bench);
     assert!(!args.contains("--no-approve"), "{args}");
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn clean_start_passes_the_computed_context_through_append_system_prompt() {
+    let mut bench = Bench::fixture("turn");
+    let work = bench.spec.workdir.clone();
+    fs::create_dir_all(work.join(".git")).unwrap();
+    fs::create_dir_all(work.join("sub")).unwrap();
+    fs::write(work.join("AGENTS.md"), "ROOT_CANARY").unwrap();
+    fs::write(work.join("sub/CLAUDE.md"), "SUB_CANARY").unwrap();
+    fs::write(bench.home.join("CLAUDE.md"), "HOME_CANARY").unwrap();
+    bench.spec.workdir = work.join("sub");
+    let owner = bench.cfg.agent_dir.clone().unwrap();
+    fs::write(owner.join("AGENTS.md"), "OWNER_CANARY").unwrap();
+    bench.start_ok().await;
+
+    let args = bench.starts().pop().expect("start args");
+    assert!(
+        args.iter()
+            .any(|arg| arg.as_str() == Some("--no-context-files")),
+        "{args:?}"
+    );
+    let path = arg_value(&args, "--append-system-prompt").expect("append-system-prompt");
+    assert_eq!(
+        PathBuf::from(&path),
+        bench.exec.join("canterlot-instructions.md")
+    );
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("ROOT_CANARY"), "{text}");
+    assert!(text.contains("SUB_CANARY"), "{text}");
+    assert!(text.contains("path=\"AGENTS.md\""), "{text}");
+    assert!(text.contains("path=\"sub/CLAUDE.md\""), "{text}");
+    assert!(!text.contains("OWNER_CANARY"), "{text}");
+    assert!(!text.contains("HOME_CANARY"), "{text}");
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    assert!(
+        !bench.exec.join("pi-agent/AGENTS.md").exists(),
+        "clean must not write the preset into the agent dir"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn preset_start_appends_its_text_after_the_computed_context() {
+    let mut bench = Bench::fixture("turn");
+    let work = bench.spec.workdir.clone();
+    fs::create_dir_all(work.join(".git")).unwrap();
+    fs::write(work.join("AGENTS.md"), "ROOT_CANARY").unwrap();
+    bench.spec.instructions = preset("PRESET_CANARY");
+    bench.start_ok().await;
+
+    let args = bench.starts().pop().expect("start args");
+    assert!(
+        args.iter()
+            .any(|arg| arg.as_str() == Some("--no-context-files")),
+        "{args:?}"
+    );
+    let path = arg_value(&args, "--append-system-prompt").expect("append-system-prompt");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("ROOT_CANARY"), "{text}");
+    assert!(text.contains("PRESET_CANARY"), "{text}");
+    assert!(
+        text.find("ROOT_CANARY") < text.find("PRESET_CANARY"),
+        "{text}"
+    );
+    assert!(
+        !bench.exec.join("pi-agent/AGENTS.md").exists(),
+        "the preset must not be written as AGENTS.md"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn owner_start_keeps_pis_own_discovery_and_no_append_prompt() {
+    let mut bench = Bench::fixture("turn");
+    let owner = bench.cfg.agent_dir.clone().unwrap();
+    fs::write(owner.join("AGENTS.md"), "OWNER_CANARY").unwrap();
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.start_ok().await;
+
+    let args = bench.starts().pop().expect("start args");
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg.as_str() == Some("--no-context-files"))
+    );
+    assert!(arg_value(&args, "--append-system-prompt").is_none());
+    assert!(!bench.exec.join("canterlot-instructions.md").exists());
+    let context = bench.exec.join("pi-agent/AGENTS.md");
+    assert!(context.is_symlink(), "{}", context.display());
+    assert_eq!(fs::read_to_string(&context).unwrap(), "OWNER_CANARY");
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn instruction_change_from_owner_to_clean_restarts_with_the_new_arguments() {
+    let mut bench = Bench::fixture("turn");
+    let owner = bench.cfg.agent_dir.clone().unwrap();
+    fs::write(owner.join("AGENTS.md"), "OWNER_CANARY").unwrap();
+    let work = bench.spec.workdir.clone();
+    fs::create_dir_all(work.join(".git")).unwrap();
+    fs::write(work.join("AGENTS.md"), "ROOT_CANARY").unwrap();
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    let first = bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("First")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    bench.until_finished().await;
+    bench.expect_awaiting_input().await;
+
+    let mut input = bench.input("Second");
+    input.settings = Some(SettingsChange {
+        instructions: Some(instructions()),
+        ..SettingsChange::default()
+    });
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    assert!(matches!(
+        bench.event().await,
+        AdapterEvent::CliRestarted { cli_pid, .. } if cli_pid != first.cli_pid
+    ));
+
+    let frames = bench.log_frames();
+    let starts = start_positions(&frames);
+    assert_eq!(starts.len(), 2, "one start and one restart");
+    let args = frames[starts[1]]["fake_pi_start"]["args"]
+        .as_array()
+        .unwrap();
+    assert!(
+        args.iter()
+            .any(|arg| arg.as_str() == Some("--no-context-files")),
+        "{args:?}"
+    );
+    let path = arg_value(args, "--append-system-prompt").expect("append-system-prompt");
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains("ROOT_CANARY"), "{text}");
+    assert!(!text.contains("OWNER_CANARY"), "{text}");
+    assert!(!bench.exec.join("pi-agent/AGENTS.md").exists());
+    assert_eq!(
+        arg_value(args, "--session").as_deref(),
+        Some(first.native_conversation_id.as_str())
+    );
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
     bench.close().await;
 }
 
@@ -1840,10 +1993,9 @@ async fn instruction_change_restarts_on_the_same_session_file() {
         bench.event().await,
         AdapterEvent::CliRestarted { cli_pid, .. } if cli_pid != first.cli_pid
     ));
-    assert_eq!(
-        fs::read_to_string(bench.exec.join("pi-agent/AGENTS.md")).unwrap(),
-        "CANARY_B"
-    );
+    let instructions = fs::read_to_string(bench.exec.join("canterlot-instructions.md")).unwrap();
+    assert!(instructions.contains("CANARY_B"), "{instructions}");
+    assert!(!bench.exec.join("pi-agent/AGENTS.md").exists());
 
     let frames = bench.log_frames();
     let starts = start_positions(&frames);
@@ -1851,6 +2003,11 @@ async fn instruction_change_restarts_on_the_same_session_file() {
     let args = frames[starts[1]]["fake_pi_start"]["args"]
         .as_array()
         .unwrap();
+    assert!(
+        args.iter()
+            .any(|arg| arg.as_str() == Some("--no-context-files"))
+    );
+    assert!(arg_value(args, "--append-system-prompt").is_some());
     assert_eq!(
         arg_value(args, "--session").as_deref(),
         Some(session.as_str())
@@ -1901,6 +2058,12 @@ async fn failed_instruction_restart_falls_back_to_the_previous_instructions() {
     assert!(
         !bench.exec.join("pi-agent/AGENTS.md").exists(),
         "the fallback process must start with the previous (clean) instructions"
+    );
+    let fallback_text =
+        fs::read_to_string(bench.exec.join("canterlot-instructions.md")).unwrap_or_default();
+    assert!(
+        !fallback_text.contains("CANARY_B"),
+        "the fallback must not keep the failed preset: {fallback_text}"
     );
 
     let frames = bench.log_frames();
@@ -2002,10 +2165,9 @@ async fn side_chat_start_is_read_only_isolated_and_no_approve() {
     bench.start_ok().await;
     let args = bench.starts().pop().unwrap();
     assert!(arg_value(&args, "--no-approve").is_some());
-    assert_eq!(
-        fs::read_to_string(bench.exec.join("pi-agent/AGENTS.md")).unwrap(),
-        "SIDE_CANARY"
-    );
+    let instructions = fs::read_to_string(bench.exec.join("canterlot-instructions.md")).unwrap();
+    assert!(instructions.contains("SIDE_CANARY"), "{instructions}");
+    assert!(!bench.exec.join("pi-agent/AGENTS.md").exists());
     let control: Value =
         serde_json::from_slice(&fs::read(bench.exec.join("pi-control.json")).unwrap()).unwrap();
     assert_eq!(control["mode"], "read_only");
