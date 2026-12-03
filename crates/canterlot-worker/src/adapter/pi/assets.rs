@@ -13,6 +13,7 @@ use crate::adapter::pi::install::PiInstall;
 const LAUNCHER: &str = include_str!("assets/launcher.mjs");
 const GATE_FIRST: &str = include_str!("assets/gate-first.mjs");
 const GATE: &str = include_str!("assets/gate.mjs");
+const USAGE: &str = include_str!("assets/usage.mjs");
 
 #[derive(Clone)]
 pub struct PiAssets {
@@ -49,6 +50,13 @@ pub fn write_assets(exec_dir: &Path) -> io::Result<PiAssets> {
         gate,
         control,
     })
+}
+
+/// Расширение лимитов Kimi: пишется только для отдельной пробы, в сессии не попадает.
+pub fn write_usage_extension(exec_dir: &Path) -> io::Result<PathBuf> {
+    let path = exec_dir.join("canterlot-pi-usage.mjs");
+    write_private(&path, USAGE.as_bytes())?;
+    Ok(path)
 }
 
 pub fn launch_command(install: &PiInstall, assets: &PiAssets, args: &[OsString]) -> Command {
@@ -119,6 +127,17 @@ mod tests {
             .arg(script)
             .status()
             .expect("node must be installed for the Pi gate tests");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn usage_extension_javascript_tests_pass() {
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("src/adapter/pi/assets/usage.test.mjs");
+        let status = Command::new("node")
+            .arg(script)
+            .status()
+            .expect("node must be installed for the Pi usage tests");
         assert!(status.success());
     }
 

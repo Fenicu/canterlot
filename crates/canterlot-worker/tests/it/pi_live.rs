@@ -2,7 +2,8 @@
 
 //! L2: настоящий `pi` через загрузчик canterlot и адаптер. Временный HOME, каталог
 //! агента и сессии; провайдер — заглушка OpenAI на loopback. Каталог владельца
-//! `~/.pi/agent` не читается и не пишется. Тест не входит в check.sh:
+//! `~/.pi/agent` не читается и не пишется. Исключение — проба лимитов Kimi: ей нужен
+//! настоящий вход владельца. Тесты не входят в check.sh:
 //!
 //! ```text
 //! cargo test -p canterlot-worker --features pi-live --test it pi_live -- --ignored --test-threads=1
@@ -1735,4 +1736,24 @@ async fn clean_ignores_the_owner_context_file_above_the_repository() {
     assert!(seen.contains("REPO_CANARY"), "{seen}");
     assert!(!seen.contains("HOME_CANARY"), "{seen}");
     bench.close().await;
+}
+
+/// Лимиты Kimi настоящим Pi владельца: единственная проверка здесь, что читает его вход.
+/// Сеть и обновление входа делает сам Pi, тест видит только кадр расширения.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn kimi_usage_probe_reads_two_windows_from_the_real_pi() {
+    use canterlot_worker::adapter::pi;
+    let cfg = PiConfig::default();
+    let home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+    let env = |name: &str| std::env::var_os(name);
+    let install = pi::resolve(&cfg, &home, &env).expect("pi install");
+    let work = tempfile::tempdir().unwrap();
+
+    let reply = pi::usage::probe(&cfg, &install, work.path())
+        .await
+        .expect("probe");
+
+    assert_eq!(reply.status, "ok");
+    assert_eq!(reply.windows.len(), 2);
 }
