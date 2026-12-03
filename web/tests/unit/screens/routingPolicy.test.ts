@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'vitest';
+import { BUILTIN_SUBSCRIPTIONS, KIMI_DEFAULT_THRESHOLDS, type Subscription } from '#lib/limits/registry.js';
 import {
   MAX_CANDIDATES,
   MAX_TASK_TYPES,
@@ -13,6 +14,7 @@ import {
   removeCandidate,
   toPolicy,
   validate,
+  visibleWindows,
   type Draft,
   type Policy
 } from '#lib/screens/settings/routingPolicy.js';
@@ -40,30 +42,107 @@ function draft(): Draft {
 }
 
 describe('routing policy editor model', () => {
-  test('round trip keeps the saved policy and the draft is clean', () => {
+  test('round trip keeps the saved policy, is clean and writes the Kimi defaults', () => {
     const d = draft();
     expect(d.tasks[0]!.candidates.map((c) => c.nudge)).toEqual(['max', 'on', 'off']);
     expect(d.tasks[0]!.candidates[0]!.maxNudges).toBe(2);
-    expect(d.providers.map((p) => p.provider)).toEqual(['claude', 'codex', 'opencode', 'pi']);
+    expect(d.providers.map((p) => p.provider)).toEqual(['claude', 'codex', 'opencode', 'kimi']);
     expect(isDirty(d, policy)).toBe(false);
     const saved = toPolicy(d);
     expect(saved.task_types!.bugfix!.candidates[0]).toMatchObject({ nudge: { max_nudges: 2 }, watchdog_minutes: 90, effort: 'high' });
     expect(saved.task_types!.bugfix!.candidates[1]).toMatchObject({ nudge: true, exclude_workdirs: ['/srv/prod'] });
-    expect(saved.providers).toEqual({ codex: { max_weekly_percent: 80, max_five_hour_percent: null, max_monthly_percent: null, max_weekly_fable_percent: null } });
+    expect(saved.providers).toEqual({
+      codex: { max_weekly_percent: 80, max_five_hour_percent: null, max_monthly_percent: null, max_weekly_fable_percent: null },
+      kimi: { max_weekly_percent: null, max_five_hour_percent: 95, max_monthly_percent: 95, max_weekly_fable_percent: null }
+    });
   });
 
-  test('a pi candidate and its provider threshold round-trip and validate', () => {
-    const d = draft();
+  test('a stored pi entry is ignored and dropped, a pi candidate still validates', () => {
+    const withPi: Policy = {
+      ...policy,
+      providers: {
+        ...policy.providers,
+        pi: { max_weekly_percent: 80, max_five_hour_percent: null, max_monthly_percent: null, max_weekly_fable_percent: null }
+      }
+    };
+    const d = fromPolicy(withPi);
+    expect(d.providers.map((p) => p.provider)).toEqual(['claude', 'codex', 'opencode', 'kimi']);
+    expect(isDirty(d, withPi)).toBe(false);
     const added = addCandidate(d, d.tasks[0]!.uid, { harness: 'pi', model: 'mock/pi-1' });
     if (typeof added === 'string') throw new Error(added);
     const pi = added.tasks[0]!.candidates.at(-1)!;
     expect(pi.harness).toBe('pi');
     expect(issuesAt(validate(added), `candidate:${pi.uid}`)).toEqual([]);
-    added.providers.find((item) => item.provider === 'pi')!.weekly = 80;
     expect(validate(added)).toEqual([]);
     const saved = toPolicy(added);
     expect(saved.task_types!.bugfix!.candidates.at(-1)).toMatchObject({ harness: 'pi', model: 'mock/pi-1' });
-    expect(saved.providers.pi).toMatchObject({ max_weekly_percent: 80 });
+    expect(saved.providers.pi).toBeUndefined();
+  });
+
+  test('providers come from the registry, in its order, and never include pi', () => {
+    const registry: Subscription[] = [
+      { id: 'kimi', label: 'Kimi', short_label: 'Kimi', vendor: 'kimi', windows: ['five_hour', 'monthly'], billing: true },
+      { id: 'claude', label: 'Claude Max', short_label: 'Claude', vendor: 'anthropic', windows: ['five_hour', 'weekly', 'weekly_fable'], billing: true }
+    ];
+    const d = fromPolicy(
+      {
+        ...policy,
+        providers: {
+          claude: { max_weekly_percent: 70, max_five_hour_percent: null, max_monthly_percent: null, max_weekly_fable_percent: null },
+          pi: { max_weekly_percent: 10, max_five_hour_percent: null, max_monthly_percent: null, max_weekly_fable_percent: null }
+        }
+      },
+      registry
+    );
+    expect(d.providers.map((p) => p.provider)).toEqual(['kimi', 'claude']);
+    expect(d.providers[1]).toMatchObject({ weekly: 70, defaulted: false });
+    expect(d.providers.some((p) => p.provider === 'pi')).toBe(false);
+  });
+
+  test('only the windows of the subscription are offered: Kimi has no week', () => {
+    const subscription = (id: string) => BUILTIN_SUBSCRIPTIONS.find((item) => item.id === id)!;
+    expect(visibleWindows(subscription('kimi'))).toEqual(['five_hour', 'monthly']);
+    expect(visibleWindows(subscription('codex'))).toEqual(['weekly', 'five_hour']);
+    expect(visibleWindows(subscription('claude'))).toEqual(['weekly', 'five_hour', 'weekly_fable']);
+    expect(visibleWindows(subscription('opencode'))).toEqual(['weekly', 'five_hour', 'monthly']);
+  });
+
+  test('a policy without Kimi shows the built-in 95/95 and saves the same thresholds', () => {
+    const d = fromPolicy(policy);
+    const kimi = d.providers.find((item) => item.provider === 'kimi')!;
+    expect(kimi).toMatchObject({ fiveHour: 95, monthly: 95, weekly: null, weeklyFable: null, defaulted: true });
+    expect(isDirty(d, policy)).toBe(false);
+    const saved = toPolicy(d);
+    expect(saved.providers.kimi).toEqual({
+      max_weekly_percent: null,
+      max_five_hour_percent: KIMI_DEFAULT_THRESHOLDS.five_hour,
+      max_monthly_percent: KIMI_DEFAULT_THRESHOLDS.monthly,
+      max_weekly_fable_percent: null
+    });
+    // После сохранения запись уже своя, но значения те же и правка не нужна.
+    const reloaded = fromPolicy(saved).providers.find((item) => item.provider === 'kimi')!;
+    expect(reloaded).toMatchObject({ fiveHour: 95, monthly: 95, defaulted: false });
+    expect(isDirty(fromPolicy(saved), saved)).toBe(false);
+  });
+
+  test('clearing both Kimi thresholds saves an empty entry that switches checks off', () => {
+    const d = fromPolicy(policy);
+    const kimi = d.providers.find((item) => item.provider === 'kimi')!;
+    kimi.fiveHour = null;
+    kimi.monthly = null;
+    expect(toPolicy(d).providers.kimi).toEqual({});
+  });
+
+  test('an explicit empty Kimi entry stays off and clean', () => {
+    const off: Policy = {
+      ...policy,
+      providers: { ...policy.providers, kimi: {} as NonNullable<Policy['providers']>[string] }
+    };
+    const d = fromPolicy(off);
+    const kimi = d.providers.find((item) => item.provider === 'kimi')!;
+    expect(kimi).toMatchObject({ fiveHour: null, monthly: null, defaulted: false });
+    expect(toPolicy(d).providers.kimi).toEqual({});
+    expect(isDirty(d, off)).toBe(false);
   });
 
   test('reorder makes the draft dirty and moving back makes it clean', () => {

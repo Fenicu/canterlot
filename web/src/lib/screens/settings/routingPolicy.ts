@@ -1,6 +1,7 @@
 // Модель редактора политики маршрутизации: черновик, проверка по правилам хаба,
 // перестановка кандидатов и признак изменений. Компонент только рисует её.
 import type { components } from '#lib/api/generated/openapi.js';
+import { KIMI_DEFAULT_THRESHOLDS, subscriptions, type Subscription, type WindowId } from '#lib/limits/registry.js';
 import type { WhitelistEntry } from './spawnWhitelist.js';
 
 export type Policy = components['schemas']['Policy'];
@@ -11,8 +12,9 @@ export const MAX_TASK_TYPES = 32;
 export const MAX_CANDIDATES = 8;
 export const MAX_EXCLUDE_WORKDIRS = 16;
 export const LEVELS = ['low', 'medium', 'high', 'xhigh'] as const;
-export const PROVIDERS = ['claude', 'codex', 'opencode', 'pi'] as const;
 export const KNOWN_HARNESSES = ['claude_code', 'codex', 'opencode', 'pi'];
+/** Порядок полей порогов в редакторе; показываются только окна самой подписки. */
+const THRESHOLD_WINDOWS: WindowId[] = ['weekly', 'five_hour', 'weekly_fable', 'monthly'];
 /** Длительность задачи, по которой маршрут прогнозирует расход лимита, как у хаба. */
 export const EXPECTED_MINUTES = { min: 5, max: 1440, default: 60 } as const;
 export const NOT_IN_WHITELIST = 'Не в белом списке — маршрут их пропустит';
@@ -54,6 +56,13 @@ export interface DraftProvider {
   monthly: number | null;
   /** Недельная квота Fable у Claude; пусто — действует недельный порог. */
   weeklyFable: number | null;
+  /** Записи о подписке в политике не было: показаны встроенные пороги хаба. */
+  defaulted: boolean;
+}
+
+/** Окна порогов, которые редактор показывает для подписки, в привычном порядке. */
+export function visibleWindows(subscription: Subscription): WindowId[] {
+  return THRESHOLD_WINDOWS.filter((window) => subscription.windows.includes(window));
 }
 
 export interface DraftParallel {
@@ -108,18 +117,30 @@ export function candidateDraft(input: Partial<PolicyCandidate> & { harness: stri
   };
 }
 
-export function fromPolicy(policy: Policy): Draft {
-  const providers = new Map<string, DraftProvider>();
-  for (const name of PROVIDERS) providers.set(name, { provider: name, weekly: null, fiveHour: null, monthly: null, weeklyFable: null });
-  for (const [name, limits] of Object.entries(policy.providers ?? {})) {
-    providers.set(name, {
-      provider: name,
-      weekly: limits.max_weekly_percent ?? null,
-      fiveHour: limits.max_five_hour_percent ?? null,
-      monthly: limits.max_monthly_percent ?? null,
-      weeklyFable: limits.max_weekly_fable_percent ?? null
-    });
-  }
+export function fromPolicy(policy: Policy, registry: Subscription[] = subscriptions()): Draft {
+  const stored = policy.providers ?? {};
+  const providers: DraftProvider[] = registry.map((subscription) => {
+    const limits = stored[subscription.id];
+    const has = (window: WindowId) => subscription.windows.includes(window);
+    // Политики до Kimi его не называют: хаб берёт встроенные пороги, редактор показывает их.
+    const defaulted = subscription.id === 'kimi' && limits === undefined;
+    return {
+      provider: subscription.id,
+      weekly: has('weekly') ? (limits?.max_weekly_percent ?? null) : null,
+      fiveHour: has('five_hour')
+        ? defaulted
+          ? (KIMI_DEFAULT_THRESHOLDS.five_hour ?? null)
+          : (limits?.max_five_hour_percent ?? null)
+        : null,
+      monthly: has('monthly')
+        ? defaulted
+          ? (KIMI_DEFAULT_THRESHOLDS.monthly ?? null)
+          : (limits?.max_monthly_percent ?? null)
+        : null,
+      weeklyFable: has('weekly_fable') ? (limits?.max_weekly_fable_percent ?? null) : null,
+      defaulted
+    };
+  });
   return {
     tasks: Object.entries(policy.task_types ?? {}).map(([key, task]) => ({
       uid: uid('t'),
@@ -130,7 +151,7 @@ export function fromPolicy(policy: Policy): Draft {
       expectedMinutes: task.expected_minutes ?? null,
       candidates: task.candidates.map((candidate) => candidateDraft(candidate))
     })),
-    providers: [...providers.values()],
+    providers,
     parallel: Object.entries(policy.max_parallel ?? {}).map(([pair, limit]) => ({ uid: uid('p'), pair, limit })),
     unlimited: [...(policy.unlimited_models ?? [])],
     unknownLimits: policy.unknown_limits === 'skip' ? 'skip' : 'allow'
@@ -165,7 +186,21 @@ export function toPolicy(draft: Draft): Policy {
   }
   const providers: Policy['providers'] = {};
   for (const item of draft.providers) {
-    if (item.weekly === null && item.fiveHour === null && item.monthly === null && item.weeklyFable === null) continue;
+    const empty = item.weekly === null && item.fiveHour === null && item.monthly === null && item.weeklyFable === null;
+    // Пустая запись Kimi снимает его встроенные пороги; остальные подписки без порогов не пишутся.
+    if (item.provider === 'kimi') {
+      // Генератор типов считает поля записи обязательными, но хаб принимает и `{}`: serde подставляет `null`.
+      providers[item.provider] = empty
+        ? ({} as components['schemas']['ProviderThresholds'])
+        : {
+            max_weekly_percent: item.weekly,
+            max_five_hour_percent: item.fiveHour,
+            max_monthly_percent: item.monthly,
+            max_weekly_fable_percent: item.weeklyFable
+          };
+      continue;
+    }
+    if (empty) continue;
     providers[item.provider] = {
       max_weekly_percent: item.weekly,
       max_five_hour_percent: item.fiveHour,
