@@ -356,6 +356,7 @@ const PROVIDERS: Record<string, string> = {
   codex: "Codex",
   opencode: "OpenCode",
   pi: "Pi",
+  kimi: "Kimi",
   gemini: "Gemini",
 };
 

@@ -96,6 +96,14 @@ fn reminder_text_is_plain_russian() {
         Some("Через 3 дня оплата ChatGPT (1 мая)".to_owned())
     );
     assert_eq!(
+        billing::reminder_body("kimi", Stage::Before, date(2026, 12, 5)),
+        Some("Через 3 дня оплата Kimi (5 декабря)".to_owned())
+    );
+    assert_eq!(
+        billing::reminder_body("kimi", Stage::Due, date(2026, 12, 5)),
+        Some("Сегодня оплата Kimi".to_owned())
+    );
+    assert_eq!(
         billing::reminder_body("gemini", Stage::Due, date(2027, 5, 1)),
         None
     );
@@ -280,6 +288,29 @@ async fn owner_timezone_decides_the_day(pool: PgPool) {
     );
 }
 
+async fn kimi_reminder_is_queued_with_its_label(pool: PgPool) {
+    let o = owner(&pool).await;
+    set(&pool, o, "kimi", Some(5)).await;
+    billing::reminder_sweep(&pool, at("2026-12-02T12:00:00Z"))
+        .await
+        .unwrap();
+    billing::reminder_sweep(&pool, at("2026-12-05T12:00:00Z"))
+        .await
+        .unwrap();
+    assert_eq!(
+        reminders(&pool, o).await,
+        vec![
+            ("before".to_owned(), "2026-12-05".to_owned()),
+            ("due".to_owned(), "2026-12-05".to_owned()),
+        ]
+    );
+    // Текст пуша собирается из метки провайдера при отправке.
+    assert_eq!(
+        billing::reminder_body("kimi", Stage::Due, date(2026, 12, 5)).as_deref(),
+        Some("Сегодня оплата Kimi")
+    );
+}
+
 async fn pushes_off_leave_no_mark(pool: PgPool) {
     notify::configure(&pool, None).await.unwrap();
     let o = owner(&pool).await;
@@ -302,6 +333,7 @@ async fn reminder_sweep_cases() {
         three_days_before_and_on_the_day_once_each,
         next_month_reminds_again,
         cleared_provider_gets_nothing,
+        kimi_reminder_is_queued_with_its_label,
         owner_timezone_decides_the_day,
         pushes_off_leave_no_mark,
     );
@@ -332,6 +364,7 @@ async fn api_round_trip_and_validation() {
             {"provider": "claude", "label": "Claude Max", "pay_day": null, "next_payment_on": null, "days_left": null},
             {"provider": "codex", "label": "ChatGPT", "pay_day": null, "next_payment_on": null, "days_left": null},
             {"provider": "opencode", "label": "OpenCode Go", "pay_day": null, "next_payment_on": null, "days_left": null},
+            {"provider": "kimi", "label": "Kimi", "pay_day": null, "next_payment_on": null, "days_left": null},
         ])
     );
 
@@ -362,6 +395,16 @@ async fn api_round_trip_and_validation() {
     }
     let (status, _) = put(&f, "billing-missing", json!({"provider": "codex"})).await;
     assert!(status >= 400, "без pay_day тело не принимается");
+
+    let (status, view) = put(
+        &f,
+        "billing-kimi",
+        json!({"provider": "kimi", "pay_day": 15}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(view["providers"][3]["pay_day"], 15);
+    assert!(view["providers"][3]["next_payment_on"].is_string());
 
     let (status, view) = put(
         &f,

@@ -104,3 +104,23 @@ async fn providers_outside_the_catalog_are_hidden_but_their_rows_and_history_sta
     assert_eq!(shown(&pool, other.owner_id).await, ["codex"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn pi_without_windows_is_hidden_until_the_first_window() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let s = testkit::seed(&pool).await;
+    testkit::offer_provider(&pool, s.machine_id, "claude").await;
+    testkit::offer_provider(&pool, s.machine_id, "pi").await;
+    observe(&pool, &s, "claude", Window::Weekly, 410).await;
+    // Строка пары Pi появляется от запуска сессии (share_provider), окон у неё нет.
+    sqlx::query(
+        "insert into provider_limits(provider,account) values('pi','owner') on conflict do nothing",
+    )
+    .execute(&pool)
+    .await?;
+    assert_eq!(shown(&pool, s.owner_id).await, ["claude"]);
+    // Первое окно возвращает строку, остальные провайдеры без окон видны как раньше.
+    observe(&pool, &s, "pi", Window::Weekly, 100).await;
+    assert_eq!(shown(&pool, s.owner_id).await, ["claude", "pi"]);
+    Ok(())
+}

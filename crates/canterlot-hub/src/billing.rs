@@ -15,10 +15,11 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 /// Провайдеры с подпиской и имя подписки в пуше и в PWA.
-pub const PROVIDERS: [(&str, &str); 3] = [
+pub const PROVIDERS: [(&str, &str); 4] = [
     ("claude", "Claude Max"),
     ("codex", "ChatGPT"),
     ("opencode", "OpenCode Go"),
+    ("kimi", "Kimi"),
 ];
 
 /// За сколько дней до оплаты приходит первое напоминание.
@@ -128,9 +129,9 @@ pub async fn timezone(conn: &mut PgConnection) -> Result<Tz, sqlx::Error> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ProviderBilling {
-    /// `claude`, `codex` или `opencode`.
+    /// `claude`, `codex`, `opencode` или `kimi`.
     pub provider: String,
-    /// Имя подписки: «Claude Max», «ChatGPT», «OpenCode Go».
+    /// Имя подписки: «Claude Max», «ChatGPT», «OpenCode Go», «Kimi».
     pub label: String,
     /// День месяца 1..31; `null` — не задан. 29–31 в коротком месяце — последний день.
     pub pay_day: Option<u8>,
@@ -146,7 +147,7 @@ pub struct ProviderBillingView {
     pub timezone: String,
     /// Сегодняшняя дата в этом поясе.
     pub today: NaiveDate,
-    /// Все три провайдера в постоянном порядке.
+    /// Все четыре провайдера в постоянном порядке.
     pub providers: Vec<ProviderBilling>,
 }
 

@@ -38,8 +38,8 @@
   const credentials = $derived(shown.flatMap((row) => row.credentials.map((line, index) => ({ row, line, key: `${row.key}:${index}` }))));
   /** Сбросы лимитов — той же тихой строкой: их приносит только Codex. В шапке чата — только провайдер сессии. */
   const credits = $derived(shown.flatMap((row) => row.creditLines.map((line, index) => ({ row, line, key: `${row.key}:${index}` }))));
-  /** Оплата подписки — той же тихой строкой, один раз на провайдера; свёрнутая полоса — только за три дня и ближе. */
-  const payments = $derived(billingLines(providerBilling.view, open, shown.map((row) => row.provider)));
+  /** Оплата подписки — той же тихой строкой, один раз на провайдера; свёрнутая полоса — только за три дня и ближе. Провайдер без строки лимитов (Kimi) показывается по тем же правилам близости. */
+  const payments = $derived(billingLines(providerBilling.view, open, shown.map((row) => row.provider), view.rows.map((row) => row.provider)));
   // Дни до оплаты хаб считает на момент ответа: кэш обновляется раз в час по ходу `now`.
   $effect(() => { void refreshProviderBilling(now); });
 

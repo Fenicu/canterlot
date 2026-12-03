@@ -85,19 +85,6 @@ fn label(provider: &str) -> &str {
     }
 }
 
-/// У провайдера есть хоть одно окно лимита. Pi лимитов не отдаёт: строка пары,
-/// созданная запуском сессии, иначе печаталась бы пустой.
-fn has_windows(row: &crate::limits::ProviderLimits) -> bool {
-    [
-        row.five_hour.as_ref(),
-        row.weekly.as_ref(),
-        row.weekly_fable.as_ref(),
-        row.monthly.as_ref(),
-    ]
-    .iter()
-    .any(|window| window.is_some())
-}
-
 /// Срок до события простыми словами: `9h 30m`, `2d 4h`, `25m`.
 fn countdown(delta: chrono::TimeDelta) -> String {
     let minutes = delta.num_minutes().max(0);
@@ -257,9 +244,9 @@ pub async fn report(
 ) -> Result<Value, ToolError> {
     let args: Args = parse_arguments("canterlot_limits", arguments)?;
     let mut conn = context.pool.acquire().await?;
-    // То же правило видимости, что у полосы и экрана лимитов в PWA.
+    // То же правило видимости, что у полосы и экрана лимитов в PWA, включая
+    // сокрытие пустой строки Pi (`limits::shown`).
     let mut rows = crate::limits::shown(&mut conn, caller.owner_id).await?;
-    rows.retain(|row| row.provider != "pi" || has_windows(row));
     let stale_after = context.limits.stale_after;
     rows.sort_by(|a, b| {
         let first = args.provider.as_deref();

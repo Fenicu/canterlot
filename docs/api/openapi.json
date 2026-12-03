@@ -24591,7 +24591,7 @@
           },
           "label": {
             "type": "string",
-            "description": "Имя подписки: «Claude Max», «ChatGPT», «OpenCode Go»."
+            "description": "Имя подписки: «Claude Max», «ChatGPT», «OpenCode Go», «Kimi»."
           },
           "next_payment_on": {
             "type": [
@@ -24612,7 +24612,7 @@
           },
           "provider": {
             "type": "string",
-            "description": "`claude`, `codex` или `opencode`."
+            "description": "`claude`, `codex`, `opencode` или `kimi`."
           }
         }
       },
@@ -24651,7 +24651,7 @@
             "items": {
               "$ref": "#/components/schemas/ProviderBilling"
             },
-            "description": "Все три провайдера в постоянном порядке."
+            "description": "Все четыре провайдера в постоянном порядке."
           },
           "timezone": {
             "type": "string",
