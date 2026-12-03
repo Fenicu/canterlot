@@ -5,6 +5,7 @@
 use std::{
     ffi::{OsStr, OsString},
     fs,
+    os::unix::ffi::OsStrExt,
     path::{Component, Path, PathBuf},
     process::{Output, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -530,10 +531,16 @@ async fn remove_inner(root: &Path, source: &Path, request: &RemoveWorktree) -> R
     };
     if !present {
         forget_missing(source, &target).await;
-    } else {
-        if !is_worktree_of(&target, &common).await {
+    } else if !is_worktree_of(&target, &common).await {
+        if !remove_dead_stub(&target, &common) {
             return Removed::failed("not_a_worktree");
         }
+        tracing::warn!(
+            kind = "worktree_dead_stub",
+            "leftover of an unfinished removal is removed"
+        );
+        forget_missing(source, &target).await;
+    } else {
         let Some(overrides) = filter_overrides(&target).await else {
             return Removed::failed("git_failed");
         };
@@ -567,7 +574,14 @@ async fn remove_inner(root: &Path, source: &Path, request: &RemoveWorktree) -> R
         }
         .is_some_and(|output| output.status.success());
         if !removed {
-            return Removed::failed("git_failed");
+            // Метаданные копии git убирает, даже когда сам каталог удалить не вышло.
+            if !clear_leftover(&target, &common) {
+                return Removed::failed("git_failed");
+            }
+            tracing::warn!(
+                kind = "worktree_remove_leftover",
+                "git failed after removing the copy, its leftover is removed"
+            );
         }
     }
     Removed {
@@ -575,6 +589,71 @@ async fn remove_inner(root: &Path, source: &Path, request: &RemoveWorktree) -> R
         detail: "",
         branch_kept: settle_branch(source, &request.branch).await,
     }
+}
+
+/// Мёртвая заглушка: в каталоге один обычный файл `.git`, и он называет запись прямо в
+/// `<common>/worktrees`, которой нет. Такой каталог остаётся от удаления, оборванного после
+/// записи git; ни правок, ни HEAD в нём уже нет.
+fn is_dead_stub(target: &Path, common: &Path) -> bool {
+    let real_dir = fs::symlink_metadata(target).is_ok_and(|meta| meta.is_dir());
+    if !real_dir {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(target) else {
+        return false;
+    };
+    let mut names = entries.map(|entry| entry.map(|entry| entry.file_name()));
+    if !matches!((names.next(), names.next()), (Some(Ok(name)), None) if name == ".git") {
+        return false;
+    }
+    let pointer = target.join(".git");
+    // Размер проверяется до чтения: файл мог оставить кто угодно.
+    if !fs::symlink_metadata(&pointer).is_ok_and(|meta| meta.is_file() && meta.len() <= 8192) {
+        return false;
+    }
+    let Ok(content) = fs::read(&pointer) else {
+        return false;
+    };
+    let Some(path) = content.strip_prefix(b"gitdir: ") else {
+        return false;
+    };
+    let path = path.strip_suffix(b"\n").unwrap_or(path);
+    if path.contains(&b'\n') {
+        return false;
+    }
+    let admin = Path::new(OsStr::from_bytes(path));
+    let plain = admin.is_absolute()
+        && admin
+            .components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_)));
+    // Самого `worktrees` может не быть: git убирает его вместе с последней записью.
+    let ours = admin.file_name().is_some()
+        && admin.parent().is_some_and(|worktrees| {
+            worktrees.file_name() == Some(OsStr::new("worktrees"))
+                && worktrees
+                    .parent()
+                    .and_then(|dir| fs::canonicalize(dir).ok())
+                    .as_deref()
+                    == Some(common)
+        });
+    // Только «не найдено»: при любой другой ошибке запись может существовать.
+    plain
+        && ours
+        && fs::symlink_metadata(admin)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Убирает заглушку без рекурсии: появившийся тем временем файл остановит `rmdir`.
+fn remove_dead_stub(target: &Path, common: &Path) -> bool {
+    is_dead_stub(target, common)
+        && fs::remove_file(target.join(".git")).is_ok()
+        && fs::remove_dir(target).is_ok()
+}
+
+/// Остаток отказавшего `git worktree remove`, который можно добрать сразу: пустой каталог
+/// (не прошёл последний `rmdir`) или мёртвая заглушка.
+fn clear_leftover(target: &Path, common: &Path) -> bool {
+    remove_dead_stub(target, common) || fs::remove_dir(target).is_ok()
 }
 
 /// С каталогом копии пропало бы то, что есть только в нём: незакоммиченные правки и коммиты, до
@@ -769,6 +848,31 @@ mod tests {
         );
         assert!(staging.join("c1/src/a.txt").exists());
         assert!(branch_exists(&repo.source, &repo.spec.branch).await);
+    }
+
+    /// После отказа `git worktree remove` в том же вызове добираются только пустой каталог
+    /// и мёртвая заглушка; копия, в которой что-то осталось, не трогается.
+    #[test]
+    fn only_an_empty_directory_or_a_dead_stub_is_cleared_after_a_failed_removal() {
+        let repo = repo();
+        let common = repo.source.join(".git");
+        let pointer = format!("gitdir: {}\n", common.join("worktrees/c1").display());
+
+        fs::create_dir(&repo.target).unwrap();
+        assert!(clear_leftover(&repo.target, &common));
+        assert!(!repo.target.exists());
+
+        fs::create_dir(&repo.target).unwrap();
+        fs::write(repo.target.join(".git"), &pointer).unwrap();
+        assert!(clear_leftover(&repo.target, &common));
+        assert!(!repo.target.exists());
+
+        fs::create_dir(&repo.target).unwrap();
+        fs::write(repo.target.join(".git"), &pointer).unwrap();
+        fs::write(repo.target.join("work.txt"), "work\n").unwrap();
+        assert!(!clear_leftover(&repo.target, &common));
+        assert!(repo.target.join(".git").exists());
+        assert!(repo.target.join("work.txt").exists());
     }
 
     /// Срок вышел посреди `git worktree add`: вместе с верхним процессом уходит и его
