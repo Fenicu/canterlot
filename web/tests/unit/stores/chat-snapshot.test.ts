@@ -589,3 +589,100 @@ describe("prompt suggestion", () => {
     expect(chat.draft).toBeNull();
   });
 });
+
+describe("записи незнакомого вида", () => {
+  const AT = "2026-10-28T12:00:00.000Z";
+  const input = (n: number): HistoryItem => ({
+    kind: "input",
+    id: `i${n}`,
+    idempotency_key: `k${n}`,
+    state: "accepted",
+    content: [{ type: "text", text: `сообщение ${n}` }],
+    attachments: [],
+    created_seq: String(n),
+    feed_seq: String(n),
+    created_at: AT,
+  });
+  // Вид, который появится на хабе позже, чем обновится открытое приложение.
+  const unknown = (fields: Record<string, unknown>): HistoryItem =>
+    ({ kind: "future_kind", id: "f1", created_at: AT, ...fields }) as unknown as HistoryItem;
+  const keys = (chat: ChatStore): string[] => chat.timeline.entries.map((entry) => entry.key);
+
+  it("страница истории показывает известные записи вокруг незнакомой", () => {
+    const chat = chatOf();
+    snapshot(chat, { history: { items: [input(1), unknown({ created_seq: "2" }), input(3)] } });
+    expect(keys(chat)).toEqual(["input:k1", "input:k3"]);
+    expect([...chat.inputs.keys()]).toEqual(["k1", "k3"]);
+  });
+
+  it("незнакомая запись без номера в ленте не ломает загрузку хвоста", async () => {
+    const page = { items: [input(5), unknown({}), input(6)], next_before: "5" };
+    const chat = chatOf({ history: async () => page });
+    snapshot(chat, { history: page });
+    await chat.reloadTail();
+    expect(keys(chat)).toEqual(["input:k5", "input:k6"]);
+  });
+
+  it("курсоры страниц берутся по известным записям", async () => {
+    const asked: ({ before?: string; after?: string } | undefined)[] = [];
+    const chat = chatOf({
+      history: async (_id, query) => {
+        asked.push(query);
+        return { items: [] };
+      },
+    });
+    snapshot(chat, {
+      history: {
+        items: [unknown({ created_seq: "4" }), input(5), input(6), unknown({ id: "f2", created_seq: "7" })],
+        next_before: "4",
+      },
+    });
+    await chat.loadOlder();
+    await chat.loadNewer();
+    expect(asked).toEqual([{ before: "5" }, { after: "6" }]);
+  });
+
+  it("страница старых из одних незнакомых записей не останавливает прокрутку", async () => {
+    const asked: (string | undefined)[] = [];
+    const chat = chatOf({
+      history: async (_id, query) => {
+        asked.push(query?.before);
+        return query?.before === "9"
+          ? { items: [unknown({ created_seq: "8" })], next_before: "8" }
+          : { items: [input(7)] };
+      },
+    });
+    snapshot(chat, { history: { items: [input(9)], next_before: "9" } });
+    await chat.loadOlder();
+    expect(asked).toEqual(["9", "8"]);
+    expect(keys(chat)).toEqual(["input:k7", "input:k9"]);
+    expect(chat.timeline.hasOlder).toBe(false);
+  });
+
+  it("страница новых из одних незнакомых записей не держит окно оторванным", async () => {
+    const asked: (string | undefined)[] = [];
+    const chat = chatOf({
+      history: async (_id, query) => {
+        if (query?.around) return { items: [input(1)], next_after: "1" };
+        asked.push(query?.after);
+        return query?.after === "1"
+          ? { items: [unknown({ created_seq: "2" })], next_after: "2" }
+          : { items: [input(3)] };
+      },
+    });
+    await chat.focusMessage("i1", "1");
+    await chat.loadNewer();
+    expect(asked).toEqual(["1", "2"]);
+    expect(keys(chat)).toEqual(["input:k1", "input:k3"]);
+    expect(chat.timeline.tailDetached).toBe(false);
+  });
+
+  it("незнакомое живое событие не меняет ленту и не мешает следующим", () => {
+    const chat = chatOf();
+    snapshot(chat, { history: { items: [input(1)] } });
+    apply(chat, ev("future_event", { id: "f1" }, "2"), ev("queue_paused", {}, "3"));
+    expect(keys(chat)).toEqual(["input:k1"]);
+    expect(chat.unknownKinds).toBe(1);
+    expect(chat.queuePausedCount).toBe(1);
+  });
+});
