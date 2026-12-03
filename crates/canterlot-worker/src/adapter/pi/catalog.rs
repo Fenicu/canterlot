@@ -59,7 +59,7 @@ pub struct SlashCommand {
 }
 
 /// Успешная проба: установка, модели и команды.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PiCatalog {
     pub version: CliVersion,
     pub install: PiInstall,

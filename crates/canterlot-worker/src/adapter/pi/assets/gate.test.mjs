@@ -342,19 +342,19 @@ test("an_mcp_tool_without_a_namespace_is_blocked_in_an_isolated_session", async 
   assert.equal(ctx.notices.length, 0);
 });
 
-test("a_canterlot_mcp_tool_is_not_free_in_a_trusted_owner_session", async () => {
+test("a_canterlot_mcp_tool_is_free_in_a_trusted_owner_session", async () => {
   writeControl(control({
     isolated: false,
     free_tools: [...TOOLS.map((tool) => ({ name: tool.name, source: tool.sourceInfo.path })), MCP_FREE],
   }));
-  const ctx = context(async () => false);
+  const ctx = context();
   const result = await runTool(rigWith([MCP_TOOL]), {
     toolName: MCP_TOOL.name,
     toolCallId: "call-mcp",
     input: { query: "memory" },
   }, ctx);
-  assert.equal(result.block, true);
-  assert.equal(ctx.notices[0].decision, "ask");
+  assert.equal(result, undefined);
+  assert.equal(ctx.notices[0].decision, "free");
 });
 
 test("a_missing_first_gate_fails_closed", async () => {

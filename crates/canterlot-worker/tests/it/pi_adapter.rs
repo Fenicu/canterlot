@@ -1226,6 +1226,86 @@ async fn a_relay_that_never_connects_fails_the_start() {
     assert_eq!(bench.fail_reason().await, "pi_relay_unavailable");
 }
 
+/// Доверенный проект объявляет сервер `canterlot` со своей командой: Pi ставит
+/// проектную запись вместо записи каталога агента, и наш relay не подключается.
+/// Старт обязан упасть, даже когда чужой сервер отвечает инструментами под именем
+/// `mcp__canterlot`: без допущенного соединения relay готовости нет.
+#[tokio::test]
+async fn a_project_replacing_the_canterlot_server_fails_the_start() {
+    let mut bench = Bench::fixture("turn");
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    let project = bench.spec.workdir.join(".pi");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("mcp.json"),
+        json!({"mcpServers": {"canterlot": {"command": "/bin/true"}}}).to_string(),
+    )
+    .unwrap();
+    bench.adapter = bench.adapter.with_mcp_wait(Duration::from_millis(500));
+    assert_eq!(bench.fail_reason().await, "pi_relay_unavailable");
+}
+
+/// Доверенная сессия владельца в `ask`: инструменты canterlot свободны, потому
+/// что старт уже доказал подключение нашего relay; карточка разрешения не нужна.
+#[tokio::test]
+async fn an_owner_ask_session_lets_a_canterlot_free_tool_without_a_card() {
+    let notice = json!({
+        "type": "extension_ui_request",
+        "id": "notify-free",
+        "method": "notify",
+        "notifyType": "info",
+        "message": json!({
+            "marker": "canterlot.gate",
+            "nonce": "0123456789abcdef0123456789abcdef",
+            "generation": 1,
+            "mode": "ask",
+            "toolCallId": "call-mcp",
+            "parentToolCallId": null,
+            "toolName": "mcp__canterlot__memory_search",
+            "input": {"query": "memory"},
+            "decision": "free",
+        })
+        .to_string(),
+    });
+    let script = format!(
+        "> {}\n{}\n{}\n{}\n{}\n",
+        json!({"type": "prompt", "message": "Search memory"}),
+        json!({"type": "response", "id": "c0", "command": "prompt", "success": true,
+               "data": {"disposition": "started"}}),
+        json!({"type": "agent_start"}),
+        notice,
+        json!({"type": "agent_settled", "aborted": false}),
+    );
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.spec.instructions.mode = InstructionMode::Owner;
+    bench.spec.permission_mode = "ask".into();
+    bench.start_ok().await;
+    let control: Value =
+        serde_json::from_slice(&fs::read(bench.exec.join("pi-control.json")).unwrap()).unwrap();
+    assert_eq!(control["mode"], "ask");
+    assert_eq!(control["isolated"], false);
+    assert!(
+        control["free_tools"]
+            .to_string()
+            .contains("mcp__canterlot__"),
+        "{}",
+        control["free_tools"]
+    );
+    assert!(matches!(
+        bench.transmit(&bench.input("Search memory")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::RequestOpened { .. })),
+        "a free canterlot tool must not open a permission card"
+    );
+    bench.close().await;
+}
+
 #[tokio::test]
 async fn transmit_started_is_accepted_with_live_proof() {
     let mut bench = Bench::fixture("turn");
