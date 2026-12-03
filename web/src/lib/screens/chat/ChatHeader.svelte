@@ -9,6 +9,7 @@
 	import { chatStateLine, effectiveActivity } from './stateLine';
 	import { criticalLimit } from './criticalLimit';
 	import { modelAliasNote, modelLabel, resolvedModelLabel } from '#lib/format/labels.js';
+	import { DOWNGRADE_LABEL, downgradeTitle, type PreviousResolution } from '#lib/format/modelResolution.js';
 	import { fmt } from '#lib/format/ru.js';
 	import { ticker } from '#lib/ticker.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -45,6 +46,7 @@
 		machine?: { name?: string };
 		model?: string;
 		model_resolved?: string | null;
+		model_change?: PreviousResolution | null;
 		snoozed_until?: string | null;
 		notifications_muted?: boolean;
 	}
@@ -222,6 +224,10 @@
 	const resolvedModel = $derived(detail?.model === requestedModel ? (detail?.model_resolved ?? null) : null);
 	const effectiveModel = $derived(resolvedModelLabel(requestedModel, resolvedModel));
 	const aliasNote = $derived(modelAliasNote(requestedModel, resolvedModel));
+	// Прежнюю версию, с которой сравнивать, называет хаб; помечается только понижение.
+	const downgradedFrom = $derived(
+		resolvedModel && detail?.model_change?.direction === 'downgrade' ? detail.model_change.previous : ''
+	);
 	const pendingModel = $derived(settings?.pending?.model && modelLabel(settings.pending.model));
 
 	const subtitleHarness = $derived(`${harnessTitle} · `);
@@ -235,7 +241,9 @@
 	const subtitle = $derived(`${subtitleHarness}${subtitleTail}`);
 
 	const metaTitle = $derived(
-		[stateLine.quiet ? '' : stateLine.text, subtitle, aliasNote].filter(Boolean).join('\n')
+		[stateLine.quiet ? '' : stateLine.text, subtitle, aliasNote, downgradedFrom ? downgradeTitle(downgradedFrom) : '']
+			.filter(Boolean)
+			.join('\n')
 	);
 
 	// Тихая строка вместо погашенного состояния: сколько машина уже не на связи.
@@ -345,7 +353,7 @@
 						{pending}
 						short
 					/>
-					<span class="subtitle">{#if !stateLine.quiet}<span class="meta-sep" aria-hidden="true">&nbsp;·&nbsp;</span>{/if}<span class="harness-part">{subtitleHarness}</span>{subtitleTail}</span>
+					<span class="subtitle">{#if !stateLine.quiet}<span class="meta-sep" aria-hidden="true">&nbsp;·&nbsp;</span>{/if}<span class="harness-part">{subtitleHarness}</span>{#if downgradedFrom}<span class="model-downgrade" data-role="model-downgrade" role="img" aria-label={DOWNGRADE_LABEL}><Icon name="warning" /></span>{/if}{subtitleTail}</span>
 				{:else}
 					<span class="skeleton" style:width="var(--bar-74)"></span>
 				{/if}
@@ -684,6 +692,18 @@
 		color: var(--muted);
 		overflow: hidden;
 		text-overflow: ellipsis;
+	}
+	/* Значок стоит перед именем модели: многоточие в конце строки его не срежет. */
+	.model-downgrade {
+		display: inline-block;
+		margin-right: var(--s1);
+		color: var(--warning);
+		vertical-align: middle;
+	}
+	.model-downgrade :global(svg) {
+		display: block;
+		width: var(--icon-small);
+		height: var(--icon-small);
 	}
 	/* На телефоне харнесс не помещается рядом с моделью и машиной: модель уже называет его. */
 	@media (max-width: 43.9375rem) {

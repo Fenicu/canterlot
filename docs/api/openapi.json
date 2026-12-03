@@ -17828,6 +17828,17 @@
               "model": {
                 "type": "string"
               },
+              "model_change": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/PreviousResolution",
+                    "description": "Прежнее разрешение, с которым сравнивать `model_resolved`; `None` — модель не менялась\nили сравнивать не с чем."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "model_resolved": {
                 "type": [
                   "string",
@@ -22830,6 +22841,48 @@
           }
         }
       },
+      "ModelChangeView": {
+        "type": "object",
+        "description": "Строка ленты: конкретная модель сессии сменилась.",
+        "required": [
+          "id",
+          "previous",
+          "resolved",
+          "direction",
+          "created_seq",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "created_seq": {
+            "type": "string"
+          },
+          "direction": {
+            "$ref": "#/components/schemas/ModelDirection"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "previous": {
+            "type": "string"
+          },
+          "resolved": {
+            "type": "string"
+          }
+        }
+      },
+      "ModelDirection": {
+        "type": "string",
+        "description": "Куда сменилась конкретная модель.",
+        "enum": [
+          "upgrade",
+          "downgrade",
+          "unknown"
+        ]
+      },
       "ModelSpeed": {
         "type": "object",
         "required": [
@@ -24681,6 +24734,24 @@
         },
         "additionalProperties": false
       },
+      "PreviousResolution": {
+        "type": "object",
+        "description": "С чем сравнивать текущую конкретную модель сессии.",
+        "required": [
+          "previous",
+          "direction"
+        ],
+        "properties": {
+          "direction": {
+            "$ref": "#/components/schemas/ModelDirection",
+            "description": "Куда сменилась модель относительно него."
+          },
+          "previous": {
+            "type": "string",
+            "description": "Прежнее разрешение того же псевдонима."
+          }
+        }
+      },
       "ProbeReason": {
         "type": "string",
         "enum": [
@@ -25861,6 +25932,17 @@
               "null"
             ],
             "description": "Когда псевдоним сменил разрешение."
+          },
+          "direction": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ModelDirection",
+                "description": "Куда сменилась версия относительно прежней; пусто, пока смены не было."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "model": {
             "type": "string",
@@ -28338,6 +28420,27 @@
                     "type": "string",
                     "enum": [
                       "compaction"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ModelChangeView"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "model_change"
                     ]
                   }
                 }

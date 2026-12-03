@@ -237,6 +237,13 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
     .await;
     exec(
         pool,
+        "insert into model_changes(id,conversation_id,execution_id,previous,resolved,direction,created_seq,created_at)
+         values($1,$2,$3,'claude-opus-5-5','claude-opus-4-8','downgrade',2,now())",
+        &[Uuid::now_v7(), conversation, execution],
+    )
+    .await;
+    exec(
+        pool,
         "insert into scheduled_jobs(id,kind,owner_id,conversation_id,run_at,payload)
          values($1,'message',$2,$3,now()+interval '1 day','{}')",
         &[job, owner, conversation],

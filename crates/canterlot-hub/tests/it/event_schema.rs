@@ -418,6 +418,31 @@ async fn emitted_event_payloads_match_published_schema() {
         }),
     ])
     .await;
+    // Две версии подряд: событие смены модели и `derived_changed` с прежним разрешением.
+    for model in ["claude-opus-5-5", "claude-opus-4-8"] {
+        let mut started = worker::started(Uuid::now_v7(), "text");
+        if let Body::BlockStarted(fact) = &mut started {
+            // Заготовка блока — субагентская, а смену даёт только основной агент.
+            fact.agent = String::new();
+            fact.model = model.into();
+        }
+        run.send(vec![started]).await;
+    }
+    let run_conversation: Uuid =
+        sqlx::query_scalar("select conversation_id from executions where id=$1")
+            .bind(run.execution.execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    activity::refresh(
+        &pool,
+        run_conversation,
+        chrono::Utc::now(),
+        &thresholds(),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
     run.send(vec![Body::BlockFinal(BlockFinal {
         block_id: block.to_string(),
         rev: 3,
@@ -621,6 +646,7 @@ async fn emitted_event_payloads_match_published_schema() {
         "block_checksum_mismatch",
         "block_conflicting_final",
         "block_media_attached",
+        "session_model_changed",
         "adapter_diagnostic",
         "run_finished",
         "limits_changed",

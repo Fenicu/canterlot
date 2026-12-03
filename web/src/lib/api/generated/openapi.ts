@@ -3228,6 +3228,7 @@ export interface components {
             /** @description Проект памяти: канонический рабочий каталог запуска. */
             memory_project?: string | null;
             model: string;
+            model_change?: components["schemas"]["PreviousResolution"] | null;
             /**
              * @description Конкретная модель за псевдонимом `model` (`fable[1m]` → `claude-fable-5-2`): из ходов
              *     сессии, до первого хода на этой модели — последнее наблюдение на машине; `None` — неизвестно.
@@ -4710,6 +4711,21 @@ export interface components {
             /** Format: date-time */
             observed_at: string;
         };
+        /** @description Строка ленты: конкретная модель сессии сменилась. */
+        ModelChangeView: {
+            created_at: string;
+            created_seq: string;
+            direction: components["schemas"]["ModelDirection"];
+            /** Format: uuid */
+            id: string;
+            previous: string;
+            resolved: string;
+        };
+        /**
+         * @description Куда сменилась конкретная модель.
+         * @enum {string}
+         */
+        ModelDirection: "upgrade" | "downgrade" | "unknown";
         ModelSpeed: {
             /**
              * Format: int64
@@ -5259,6 +5275,13 @@ export interface components {
             cron: string;
             timezone?: string | null;
         };
+        /** @description С чем сравнивать текущую конкретную модель сессии. */
+        PreviousResolution: {
+            /** @description Куда сменилась модель относительно него. */
+            direction: components["schemas"]["ModelDirection"];
+            /** @description Прежнее разрешение того же псевдонима. */
+            previous: string;
+        };
         /** @enum {string} */
         ProbeReason: "database" | "service";
         /** @enum {string} */
@@ -5655,6 +5678,7 @@ export interface components {
         ResolutionView: {
             /** @description Когда псевдоним сменил разрешение. */
             changed_at?: string | null;
+            direction?: components["schemas"]["ModelDirection"] | null;
             /** @description Конкретная модель, например `claude-fable-5-2`. */
             model: string;
             observed_at: string;
@@ -6373,6 +6397,9 @@ export interface components {
         }) | (components["schemas"]["CompactionView"] & {
             /** @enum {string} */
             kind: "compaction";
+        }) | (components["schemas"]["ModelChangeView"] & {
+            /** @enum {string} */
+            kind: "model_change";
         });
         TodoItemView: {
             status: components["schemas"]["TodoStatus"];

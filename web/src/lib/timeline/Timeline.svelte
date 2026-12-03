@@ -16,6 +16,7 @@
   import ApiErrorBubble from '#lib/timeline/ApiErrorBubble.svelte';
   import { INTERRUPT_FAILED, INTERRUPT_FAILED_OUTCOME, INTERRUPT_IDLE, type InterruptControl } from '#lib/composer/interrupt.svelte.js';
   import CompactionRow from '#lib/timeline/CompactionRow.svelte';
+  import ModelChangeRow from '#lib/timeline/ModelChangeRow.svelte';
   import EventEntry from '#lib/timeline/EventEntry.svelte';
   import RoutineReportCard from '#lib/timeline/RoutineReportCard.svelte';
   import { placeReports } from '#lib/routines/reports.js';
@@ -912,6 +913,8 @@
         <RoutineReportCard report={row.report} onDismissed={(id) => chat.routineReports.dismiss(id)} />
       {:else if row.kind === 'compaction' && row.entries[0]?.kind === 'compaction'}
         <CompactionRow compaction={row.entries[0].compaction} />
+      {:else if row.kind === 'model_change' && row.entries[0]?.kind === 'model_change'}
+        <ModelChangeRow change={row.entries[0].change} />
       {/if}
     </div>
   {/snippet}
