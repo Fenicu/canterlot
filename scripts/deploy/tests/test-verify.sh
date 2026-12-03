@@ -501,6 +501,123 @@ case_end
 
 unset FAKE_HUB_JOURNAL_BASELINE_FILE FAKE_HUB_JOURNAL_FILE
 
+# Новое окно — только текущий запуск юнита: WARN старого процесса, написанные в те же
+# 30 минут до переключения, не считаются (задача: выпуски 1.55.3 и 1.59.0).
+HUB_REFUSED='Nov 03 11:54:00 canterlot-hub canterlot-hub[100]: 2026-11-03T11:54:00.000001Z  WARN runner message refused kind="runner_message_refused" code="revoked"'
+OLD_WORKER_ERROR='Nov 03 11:54:01 devvm canterlot-worker[201]: 2026-11-03T11:54:01.000001Z ERROR lost ownership'
+invocation_of() { cat "${FAKE_ROOT}/state/unit-$1.invocation" 2>/dev/null || echo NO-INVOCATION; }
+
+case_begin "verify ignores a hub WARN of the previous invocation and counts the same WARN of the current one"
+setup_verify hubinvocation
+export FAKE_JOURNAL_CALLS_LOG="${FAKE_ROOT}/state/journal-calls.log"
+HUB_INV="$(invocation_of fakehub-canterlot-hub)"
+export FAKE_HUB_JOURNAL_OLD_LINES="${HUB_REFUSED}"
+if run_verify "${SHA_PREV}"; then case_ok "exit 0 with a WARN of the old process only"; else case_fail "old process WARN failed verify"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+assert_contains "${FAKE_ROOT}/verify.log" "hub journal: current invocation ${HUB_INV} of canterlot-hub, started " "invocation and start time logged"
+assert_contains "${FAKE_ROOT}/verify.log" "hub WARN/ERROR kinds: none" "no kinds counted"
+assert_contains "${FAKE_ROOT}/state/journal-calls.log" "fakehub _SYSTEMD_INVOCATION_ID=${HUB_INV} --since -30min --no-pager" "hub window read by invocation on the hub"
+assert_contains "${FAKE_ROOT}/state/journal-calls.log" "fakehub -u canterlot-hub --since -1470min --until -30min --no-pager" "baseline window unchanged"
+export FAKE_HUB_JOURNAL_LINES="${HUB_REFUSED}"
+if run_verify "${SHA_PREV}"; then case_fail "exit 0 despite a WARN of the current process"; else case_ok "exit nonzero"; fi
+assert_contains "${FAKE_ROOT}/verify.log" "new hub WARN kind not in the baseline: runner_message_refused (1 in 30 min)" "current WARN counted once"
+unset FAKE_HUB_JOURNAL_LINES FAKE_HUB_JOURNAL_OLD_LINES FAKE_JOURNAL_CALLS_LOG
+teardown_case
+case_end
+
+case_begin "verify applies the current invocation rule to the worker window"
+setup_verify workerinvocation
+export FAKE_JOURNAL_CALLS_LOG="${FAKE_ROOT}/state/journal-calls.log"
+WORKER_INV="$(invocation_of local-canterlot-worker)"
+export FAKE_WORKER_JOURNAL_OLD_ERRORS="${OLD_WORKER_ERROR}"
+if run_verify "${SHA_PREV}"; then case_ok "exit 0 with an error of the old worker only"; else case_fail "old worker error failed verify"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+assert_contains "${FAKE_ROOT}/verify.log" "worker journal: current invocation ${WORKER_INV} of canterlot-worker, started " "invocation and start time logged"
+assert_contains "${FAKE_ROOT}/state/journal-calls.log" "local --user _SYSTEMD_INVOCATION_ID=${WORKER_INV} --since -30min --no-pager" "worker window read by invocation from the user journal"
+export FAKE_WORKER_JOURNAL_ERRORS="${OLD_WORKER_ERROR}"
+if run_verify "${SHA_PREV}"; then case_fail "exit 0 despite an error of the current worker"; else case_ok "exit nonzero"; fi
+assert_contains "${FAKE_ROOT}/verify.log" "worker journal errors: 1" "current error counted once"
+unset FAKE_WORKER_JOURNAL_ERRORS FAKE_WORKER_JOURNAL_OLD_ERRORS FAKE_JOURNAL_CALLS_LOG
+teardown_case
+case_end
+
+case_begin "verify without an invocation id reads from the unit start time and says so"
+setup_verify noinvocation
+export FAKE_NO_INVOCATION_ID=1 FAKE_JOURNAL_CALLS_LOG="${FAKE_ROOT}/state/journal-calls.log"
+HUB_SINCE="$(cat "${FAKE_ROOT}/state/unit-fakehub-canterlot-hub.since")"
+WORKER_SINCE="$(cat "${FAKE_ROOT}/state/unit-local-canterlot-worker.since")"
+export FAKE_HUB_JOURNAL_OLD_LINES="${HUB_REFUSED}" FAKE_WORKER_JOURNAL_OLD_ERRORS="${OLD_WORKER_ERROR}"
+if run_verify "${SHA_PREV}"; then case_ok "exit 0 with old process lines only"; else case_fail "old process lines failed verify"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+assert_contains "${FAKE_ROOT}/verify.log" "hub journal: no invocation id of canterlot-hub, falling back to its start time ${HUB_SINCE}" "hub fallback named"
+assert_contains "${FAKE_ROOT}/verify.log" "worker journal: no invocation id of canterlot-worker, falling back to its start time ${WORKER_SINCE}" "worker fallback named"
+assert_contains "${FAKE_ROOT}/state/journal-calls.log" "fakehub -u canterlot-hub --since ${HUB_SINCE} --no-pager" "hub window starts at the unit start"
+assert_contains "${FAKE_ROOT}/state/journal-calls.log" "local --user -u canterlot-worker --since ${WORKER_SINCE} --no-pager" "worker window starts at the unit start"
+assert_not_contains "${FAKE_ROOT}/state/journal-calls.log" "local --user -u canterlot-worker --since -30min" "no unbounded worker window for a young process"
+export FAKE_HUB_JOURNAL_LINES="${HUB_REFUSED}" FAKE_WORKER_JOURNAL_ERRORS="${OLD_WORKER_ERROR}"
+if run_verify "${SHA_PREV}"; then case_fail "exit 0 despite lines of the current process"; else case_ok "exit nonzero"; fi
+assert_contains "${FAKE_ROOT}/verify.log" "new hub WARN kind not in the baseline: runner_message_refused (1 in 30 min)" "current hub WARN counted"
+assert_contains "${FAKE_ROOT}/verify.log" "worker journal errors: 1" "current worker error counted"
+unset FAKE_HUB_JOURNAL_LINES FAKE_WORKER_JOURNAL_ERRORS FAKE_HUB_JOURNAL_OLD_LINES FAKE_WORKER_JOURNAL_OLD_ERRORS
+# Процесс старше окна: окно остаётся 30 минутами, а не растягивается до его старта.
+date -u -d '2 hours ago' '+%a %Y-%m-%d %H:%M:%S UTC' >"${FAKE_ROOT}/state/unit-fakehub-canterlot-hub.since"
+: >"${FAKE_JOURNAL_CALLS_LOG}"
+if run_verify "${SHA_PREV}"; then case_ok "exit 0 for a process older than the window"; else case_fail "old enough process failed verify"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+assert_contains "${FAKE_ROOT}/state/journal-calls.log" "fakehub -u canterlot-hub --since -30min --no-pager" "window capped at 30 min"
+# Нет ни id, ни времени старта: журнал нечем ограничить — жёстко, а не «ноль ошибок».
+: >"${FAKE_ROOT}/state/unit-fakehub-canterlot-hub.since"
+if run_verify "${SHA_PREV}"; then case_fail "exit 0 without invocation id and start time"; else case_ok "exit nonzero"; fi
+assert_contains "${FAKE_ROOT}/verify.log" "cannot read hub journal" "unbounded window refused"
+unset FAKE_NO_INVOCATION_ID FAKE_JOURNAL_CALLS_LOG
+teardown_case
+case_end
+
+# Перезапуск systemd после выката: окно журнала начинается с нового запуска, поэтому
+# упавший процесс виден только по счётчику NRestarts.
+case_begin "verify fails when systemd restarted the new hub or worker"
+setup_verify restarts
+export DEPLOY_FAIL_LOG="${FAKE_ROOT}/state/fail-codes"
+if run_verify "${SHA_PREV}"; then case_ok "exit 0 with no restarts"; else case_fail "zero restarts failed verify"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+assert_contains "${FAKE_ROOT}/verify.log" "hub unit canterlot-hub: NRestarts=0" "hub count checked"
+assert_contains "${FAKE_ROOT}/verify.log" "worker unit canterlot-worker: NRestarts=0" "worker count checked"
+export FAKE_HUB_NRESTARTS=2
+if run_verify "${SHA_PREV}"; then case_fail "exit 0 despite a restarted hub"; else case_ok "exit nonzero"; fi
+unset FAKE_HUB_NRESTARTS
+assert_contains "${FAKE_ROOT}/verify.log" "hub unit canterlot-hub was restarted by systemd after its start: NRestarts=2, expected 0" "hub unit and count named"
+assert_contains "${DEPLOY_FAIL_LOG}" "verify_hub" "hub failure code"
+assert_not_contains "${DEPLOY_FAIL_LOG}" "verify_worker" "worker not blamed"
+: >"${DEPLOY_FAIL_LOG}"
+export FAKE_WORKER_NRESTARTS=3
+if run_verify "${SHA_PREV}"; then case_fail "exit 0 despite a restarted worker"; else case_ok "exit nonzero"; fi
+unset FAKE_WORKER_NRESTARTS
+assert_contains "${FAKE_ROOT}/verify.log" "worker unit canterlot-worker was restarted by systemd after its start: NRestarts=3, expected 0" "worker unit and count named"
+assert_contains "${DEPLOY_FAIL_LOG}" "verify_worker" "worker failure code"
+assert_not_contains "${DEPLOY_FAIL_LOG}" "verify_hub" "hub not blamed"
+unset DEPLOY_FAIL_LOG
+teardown_case
+case_end
+
+case_begin "verify without a restart counter says so and does not fail on it"
+setup_verify norestartcount
+export FAKE_NO_NRESTARTS=1
+if run_verify "${SHA_PREV}"; then case_ok "exit 0 without NRestarts"; else case_fail "missing NRestarts failed verify"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+unset FAKE_NO_NRESTARTS
+assert_contains "${FAKE_ROOT}/verify.log" "hub unit canterlot-hub: no restart count (NRestarts), restarts not checked" "hub gap named"
+assert_contains "${FAKE_ROOT}/verify.log" "worker unit canterlot-worker: no restart count (NRestarts), restarts not checked" "worker gap named"
+teardown_case
+case_end
+
+# Dry-run и репетиция ничего не перезапускали: счётчик развёрнутого релиза не должен
+# запирать выкат, который его и заменит.
+case_begin "verify dry-run and rehearsal only report restarts of the deployed release"
+setup_verify baselinerestarts
+export FAKE_HUB_NRESTARTS=2 FAKE_WORKER_NRESTARTS=3
+if run_verify --dry-run; then case_ok "dry-run: exit 0"; else case_fail "dry-run failed on earlier restarts"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+assert_contains "${FAKE_ROOT}/verify.log" "hub unit canterlot-hub: NRestarts=2 of the deployed release (reported only: this run restarted nothing)" "hub count reported"
+assert_contains "${FAKE_ROOT}/verify.log" "worker unit canterlot-worker: NRestarts=3 of the deployed release (reported only: this run restarted nothing)" "worker count reported"
+if DEPLOY_MODE=rehearse run_verify; then case_ok "rehearsal: exit 0"; else case_fail "rehearsal failed on earlier restarts"; grep HARD "${FAKE_ROOT}/verify.log" | head -3; fi
+assert_contains "${FAKE_ROOT}/verify.log" "NRestarts=2 of the deployed release" "rehearsal reports the count"
+unset FAKE_HUB_NRESTARTS FAKE_WORKER_NRESTARTS
+teardown_case
+case_end
+
 # V27: транзиентные дочерние процессы инструментов (не супервизор, не CLI, не релей)
 # не входят в снимок сессии: их исчезновение не «session process gone».
 case_begin "verify ignores transient tool children of concurrent sessions"

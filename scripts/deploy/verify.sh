@@ -625,10 +625,78 @@ check_precompressed() {
     fi
 }
 
+# «Новое» окно журнала — только текущий запуск юнита, пересечённый с последними минутами:
+# журнал юнита за те же минуты содержит и прежний процесс до переключения, и его WARN
+# валили проверку нового релиза. Запуск берётся по InvocationID; без него — по времени
+# старта юнита. $1 — hub (по ssh) или worker (пользовательский юнит здесь).
+unit_show() { # $1 сторона, $2 юнит, $3 свойство
+    case "$1" in
+        hub) ssh_hub "systemctl show -p $3 --value $(shq "$2")" ;;
+        worker) systemctl --user show -p "$3" --value "$2" ;;
+    esac
+}
+unit_date() { # $1 сторона, дальше аргументы date: время сравнивается часами хоста юнита
+    local side="$1"
+    shift
+    case "${side}" in
+        hub) ssh_hub "date${1:+ -d $(shq "$1")} +%s" ;;
+        worker) date ${1:+-d "$1"} +%s ;;
+    esac
+}
+# $1 сторона, $2 юнит, $3 минуты окна. Журнал кладётся в CURRENT_LOG (stdout занят
+# строками log). Ненулевой код — окно не прочитано или его нечем ограничить.
+read_current_log() {
+    local side="$1" unit="$2" min="$3" inv started start_epoch now_epoch range
+    CURRENT_LOG=""
+    inv="$(unit_show "${side}" "${unit}" InvocationID)" || inv=""
+    started="$(unit_show "${side}" "${unit}" ActiveEnterTimestamp)" || started=""
+    # Оба значения пришли с хоста и попадают в команду: пропускается только их формат.
+    [[ "${started}" =~ ^[A-Za-z]{3}\ [0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\ [A-Za-z0-9+-]+$ ]] || started=""
+    if [[ "${inv}" =~ ^[0-9a-f]{32}$ ]]; then
+        log "${side} journal: current invocation ${inv} of ${unit}, started ${started:-unknown}; reading its lines of the last ${min} min"
+        case "${side}" in
+            hub) CURRENT_LOG="$(ssh_hub "journalctl _SYSTEMD_INVOCATION_ID=${inv} --since -${min}min --no-pager")" ;;
+            worker) CURRENT_LOG="$(journalctl --user "_SYSTEMD_INVOCATION_ID=${inv}" --since "-${min}min" --no-pager)" ;;
+        esac
+        return
+    fi
+    [ -n "${started}" ] || { log "${side} journal: no invocation id and no start time of ${unit}"; return 1; }
+    start_epoch="$(unit_date "${side}" "${started}")" || return 1
+    now_epoch="$(unit_date "${side}")" || return 1
+    # У journalctl один --since: берётся более поздняя из двух границ.
+    if [ "${start_epoch}" -gt $((now_epoch - min * 60)) ]; then range="${started}"; else range="-${min}min"; fi
+    log "${side} journal: no invocation id of ${unit}, falling back to its start time ${started}; reading since ${range}"
+    case "${side}" in
+        hub) CURRENT_LOG="$(ssh_hub "journalctl -u $(shq "${unit}") --since $(shq "${range}") --no-pager")" ;;
+        worker) CURRENT_LOG="$(journalctl --user -u "${unit}" --since "${range}" --no-pager)" ;;
+    esac
+}
+
+# Окно журнала берётся только от текущего запуска, поэтому процесс, упавший после выката
+# и перезапущенный systemd, виден лишь по NRestarts. cutover требует NRestarts=0 сразу после
+# своего restart/start и значения не записывает, так что и здесь ожидается 0. Dry-run и
+# репетиция ничего не перезапускали: их счётчик — история развёрнутого релиза, и отказ по
+# нему запер бы выкат, который этот релиз заменит.
+check_restarts() { # $1 сторона, $2 юнит, $3 код отказа
+    local n
+    n="$(unit_show "$1" "$2" NRestarts)" || n=""
+    if ! [[ "${n}" =~ ^[0-9]+$ ]]; then
+        log "$1 unit $2: no restart count (NRestarts), restarts not checked"
+    elif [ "${n}" = "0" ]; then
+        log "$1 unit $2: NRestarts=0"
+    elif [ "${BASELINE}" = "1" ]; then
+        log "$1 unit $2: NRestarts=${n} of the deployed release (reported only: this run restarted nothing)"
+    else
+        hard_code "$3" "$1 unit $2 was restarted by systemd after its start: NRestarts=${n}, expected 0"
+    fi
+}
+
 # WARN/ERROR хаба сравниваются с базой, а не с нулём: у прода есть собственный
 # поток WARN от старого хаба (machine_metrics_ignored execution_counter, ~1000 в
 # сутки). База — журнал хаба ДО окна проверки (за сутки перед ним, т.е. до flip);
-# окно проверки — последние HUB_WINDOW_MIN минут. Вид сообщения = поле kind="..."
+# окно проверки — строки текущего запуска хаба за последние HUB_WINDOW_MIN минут
+# (read_current_log); у процесса моложе окна правило скорости не пересчитывается и
+# только мягче. Вид сообщения = поле kind="..."
 # (плюс reason="..."), а без kind — текст сообщения до первого поля. Новый вид
 # или рост скорости выше базы в WARN_RATE_FACTOR раз (плюс WARN_RATE_SLACK
 # строк на всплеск) — жёстко. Известная база проходит, виды печатаются.
@@ -795,6 +863,7 @@ verify_read() {
     [ "${WORKER_EXE}" = "${WORKER_RELEASES}/${WORKER_SHA}/bin/canterlot-worker" ] \
         || hard_code verify_worker "worker process exe is ${WORKER_EXE}, expected release ${WORKER_SHA}"
     log "worker unit: active, exe=${WORKER_EXE}, restarts=$(systemctl --user show "${WORKER_UNIT}" -p NRestarts --value 2>/dev/null || echo unknown)"
+    check_restarts worker "${WORKER_UNIT}" verify_worker
     check_worker_connected
     check_machine_catalog
     [ "$(ssh_hub "systemctl is-active '${HUB_UNIT}'" || echo unknown)" = "active" ] \
@@ -806,11 +875,13 @@ verify_read() {
     READYZ="$(ssh_hub "curl -fsS -m 2 'http://${HUB_IP}:8080/readyz'" 2>/dev/null || echo FAIL)"
     [ "${READYZ}" = '{"status":"ok"}' ] || hard_code verify_hub "hub readyz not ok: ${READYZ}"
     log "hub unit: active, exe=${HUB_EXE}, readyz=${READYZ}"
+    check_restarts hub "${HUB_UNIT}" verify_hub
     # Журнал читается целиком; провал самого чтения — жёстко (а не «ноль ошибок»).
-    if ! HUB_ERRLOG="$(ssh_hub "journalctl -u '${HUB_UNIT}' --since -${HUB_WINDOW_MIN}min --no-pager")"; then
+    if ! read_current_log hub "${HUB_UNIT}" "${HUB_WINDOW_MIN}"; then
         hard_code verify_hub "cannot read hub journal"
-        HUB_ERRLOG=""
+        CURRENT_LOG=""
     fi
+    HUB_ERRLOG="${CURRENT_LOG}"
     if ! HUB_BASELOG="$(ssh_hub "journalctl -u '${HUB_UNIT}' --since -$((HUB_BASELINE_MIN + HUB_WINDOW_MIN))min --until -${HUB_WINDOW_MIN}min --no-pager")"; then
         hard_code verify_hub "cannot read the hub journal baseline (before the verification window)"
         HUB_BASELOG=""
@@ -826,10 +897,11 @@ verify_read() {
     [ "${MIGR_ERR}" = "0" ] || hard_code verify_hub "hub migration_error in journal"
     [ "${PANIC}" = "0" ] || hard_code verify_hub "hub panic in journal"
     check_hub_levels
-    if ! WORKER_ERRLOG="$(journalctl --user -u "${WORKER_UNIT}" --since -30min --no-pager)"; then
+    if ! read_current_log worker "${WORKER_UNIT}" 30; then
         hard_code verify_worker "cannot read worker journal"
-        WORKER_ERRLOG=""
+        CURRENT_LOG=""
     fi
+    WORKER_ERRLOG="${CURRENT_LOG}"
     WORKER_ERR="$(printf '%s' "${WORKER_ERRLOG}" | grep -cE 'journal_refused|journal_stopped|state_divergence|ownership not verified|lost ownership|execution_fact_rejected|journal_record_mismatch|attach_rejected|journal_withheld|auth_required|local_state_reset|supervisor_protocol_incompatible|untested_cli_version|codexbar_poll_failed|runtime sweep failed|worktree build gc failed|panic|ERROR' || true)"
     log "worker journal errors: ${WORKER_ERR}"
     [ "${WORKER_ERR}" = "0" ] || hard_code verify_worker "worker journal errors: ${WORKER_ERR}"

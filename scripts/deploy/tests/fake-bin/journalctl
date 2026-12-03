@@ -10,7 +10,34 @@ if [ "${FAKE_FAIL_JOURNALCTL:-0}" = "1" ]; then
     exit 1
 fi
 ts="2026-11-03T12:00:00.123456Z"
-if [[ "$*" == *canterlot-hub* ]]; then
+# Выбор строк как у journald: по юниту (-u) или по запуску (_SYSTEMD_INVOCATION_ID=<id>
+# из состояния фейкового systemctl этого хоста; чужой или прошлый id не даёт ничего).
+# Строки прошлого процесса (FAKE_*_JOURNAL_OLD_*) видны только запросу по юниту с
+# относительным окном (--since -Nmin): он накрывает и процесс до переключения. Запрос по
+# запуску или с абсолютного времени старта юнита их не видит.
+if [ -n "${FAKE_JOURNAL_CALLS_LOG:-}" ]; then
+    printf '%s %s\n' "${FAKE_HOST:-local}" "$*" >>"${FAKE_JOURNAL_CALLS_LOG}"
+fi
+match="$*"
+inv=""
+since=""
+prev=""
+for arg in "$@"; do
+    case "${arg}" in _SYSTEMD_INVOCATION_ID=*) inv="${arg#*=}" ;; esac
+    if [ "${prev}" = "--since" ]; then since="${arg}"; fi
+    prev="${arg}"
+done
+old_visible=0
+if [[ "${since}" == -*min ]] && [ -z "${inv}" ] && [[ "$*" != *--until* ]]; then old_visible=1; fi
+if [ -n "${inv}" ]; then
+    match=""
+    for f in "${FAKE_ROOT:?}/state/unit-${FAKE_HOST:-local}-"*.invocation; do
+        if [ -f "${f}" ] && [ "$(cat "${f}")" = "${inv}" ]; then
+            match="${f%.invocation}"
+        fi
+    done
+fi
+if [[ "${match}" == *canterlot-hub* ]]; then
     echo "Nov 03 12:00:00 canterlot-hub canterlot-hub[101]: ${ts}  INFO schema ready kind=\"migrations_applied\" version=40"
     echo "Nov 03 12:00:01 canterlot-hub canterlot-hub[101]: ${ts}  INFO listening on 192.0.2.10:8080"
     if [ "${FAKE_JOURNAL_MIGRATION_ERROR:-0}" = "1" ]; then
@@ -21,6 +48,9 @@ if [[ "$*" == *canterlot-hub* ]]; then
         if [ -n "${FAKE_HUB_JOURNAL_BASELINE_FILE:-}" ]; then cat "${FAKE_HUB_JOURNAL_BASELINE_FILE}"; fi
         if [ -n "${FAKE_HUB_JOURNAL_BASELINE_LINES:-}" ]; then printf '%s\n' "${FAKE_HUB_JOURNAL_BASELINE_LINES}"; fi
     else
+        if [ "${old_visible}" = "1" ] && [ -n "${FAKE_HUB_JOURNAL_OLD_LINES:-}" ]; then
+            printf '%s\n' "${FAKE_HUB_JOURNAL_OLD_LINES}"
+        fi
         if [ -n "${FAKE_HUB_JOURNAL_LINES:-}" ]; then
             printf '%s\n' "${FAKE_HUB_JOURNAL_LINES}"
         fi
@@ -28,10 +58,10 @@ if [[ "$*" == *canterlot-hub* ]]; then
     fi
 fi
 # Служба диктовки: строки сценария (FAKE_SPEECH_JOURNAL_LINES), формат тот же.
-if [[ "$*" == *canterlot-speech* ]] && [ -n "${FAKE_SPEECH_JOURNAL_LINES:-}" ]; then
+if [[ "${match}" == *canterlot-speech* ]] && [ -n "${FAKE_SPEECH_JOURNAL_LINES:-}" ]; then
     printf '%s\n' "${FAKE_SPEECH_JOURNAL_LINES}"
 fi
-if [[ "$*" == *canterlot-worker* ]]; then
+if [[ "${match}" == *canterlot-worker* ]]; then
     wp="Nov 03 12:00:02 devvm canterlot-worker[202]: ${ts}"
     # Сценарий ожидания live: первые N вызовов дают connecting/backoff и строку
     # time="…" без state=live; затем — голое state="live". Проверяет и парсер, и
@@ -49,6 +79,9 @@ if [[ "$*" == *canterlot-worker* ]]; then
             echo "${wp}  INFO session state state=\"live\""
         fi
         exit 0
+    fi
+    if [ "${old_visible}" = "1" ] && [ -n "${FAKE_WORKER_JOURNAL_OLD_ERRORS:-}" ]; then
+        printf '%s\n' "${FAKE_WORKER_JOURNAL_OLD_ERRORS}"
     fi
     case "${FAKE_WORKER_JOURNAL_MODE:-live}" in
         live)
