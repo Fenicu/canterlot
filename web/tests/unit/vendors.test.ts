@@ -13,7 +13,8 @@ describe('vendorOf', () => {
     ['opencode', 'meta/muse-spark', 'meta'],
     ['opencode', 'xiaomi/mimo-v2-flash', 'mimo'],
     ['opencode', 'zai/glm-4.6', 'zai'],
-    ['opencode', 'moonshotai/kimi-k2', 'moonshot'],
+    ['opencode', 'moonshotai/kimi-k2', 'kimi'],
+    ['opencode', 'moonshotai/moonshot-v1', 'moonshot'],
     ['opencode', 'qwen/qwen3-coder', 'qwen'],
     ['opencode', 'minimax/minimax-m2', 'minimax'],
     ['opencode', 'google/gemini-3-pro', 'gemini'],
@@ -22,6 +23,8 @@ describe('vendorOf', () => {
     ['opencode', 'openai/gpt-oss-120b', 'openai'],
     ['opencode', 'anthropic/claude-sonnet-5', 'anthropic'],
     ['opencode', 'local/unknown-model', 'opencode'],
+    ['pi', 'kimi-coding/k3.1-pro', 'kimi'],
+    ['pi', 'home-gemma/gemma-4-e4b', 'gemini'],
     ['pi', 'mock/pi-1', 'pi'],
     ['synthetic', 'synthetic-small', null]
   ])('%s %s → %s', (provider, model, vendor) => {
@@ -56,11 +59,6 @@ describe('modelShortName', () => {
 describe('logos', () => {
   it('bundles a parsed mark for every vendor', () => {
     for (const vendor of Object.keys(VENDOR_TITLES) as Vendor[]) {
-      // У Pi знака нет по решению владельца: аватар рисует букву в том же круге.
-      if (vendor === 'pi') {
-        expect(LOGOS[vendor], vendor).toBeUndefined();
-        continue;
-      }
       const logo = LOGOS[vendor];
       expect(logo, vendor).toBeDefined();
       expect(logo?.paths.length, vendor).toBeGreaterThan(0);
