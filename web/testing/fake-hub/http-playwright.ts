@@ -1,6 +1,6 @@
 import type { Page, Route } from '@playwright/test';
 import type { FakeHub } from './hub';
-import { FakeDraftConflict, FakeMemoryError, NUDGE_BUILTIN_TEXT, type FakeHubApi } from './api';
+import { FakeDraftConflict, FakeLimitDisplayError, FakeMemoryError, NUDGE_BUILTIN_TEXT, type FakeHubApi } from './api';
 import { APP_VERSION } from '../version';
 import { answerRange } from './range';
 import { installAuthRoutes } from './auth';
@@ -1737,16 +1737,24 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
   await page.route('**/api/v1/limit-display', async (route) => {
     const method = route.request().method();
     if (method === 'GET') {
-      await route.fulfill({ headers: headers(), json: api.limitDisplay });
+      await route.fulfill({ headers: headers(), json: api.limitDisplayView() });
       return;
     }
     if (method !== 'PUT') return route.fallback();
-    if (!route.request().headers()['idempotency-key']) {
-      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Нужен Idempotency-Key') });
+    let body: unknown;
+    try {
+      body = route.request().postDataJSON();
+    } catch {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Некорректное тело') });
       return;
     }
-    api.limitDisplay = route.request().postDataJSON() as typeof api.limitDisplay;
-    await route.fulfill({ headers: headers(), json: api.limitDisplay });
+    try {
+      const saved = api.putLimitDisplay(body, route.request().headers()['idempotency-key'] ?? null);
+      await route.fulfill({ headers: headers(), json: saved });
+    } catch (error) {
+      if (!(error instanceof FakeLimitDisplayError)) throw error;
+      await route.fulfill({ status: error.status, headers: headers(), json: errorBody(error.code, error.message, error.details) });
+    }
   });
 
   await page.route('**/api/v1/limit-settings', async (route) => {

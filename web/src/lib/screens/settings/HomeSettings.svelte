@@ -5,6 +5,7 @@
   import type { Runtime } from '#lib/app/runtime.js';
   import { putLimitDisplay, type LimitDisplay, type LimitViewKind } from '#lib/limits/api.js';
   import { moveSubscription, orderedSubscriptions, setHidden } from '#lib/limits/display.js';
+  import { NOTE_DAY_RANGE, noteDays } from '#lib/limits/registry.js';
   import { limitDisplay, loadLimitDisplay, setDisplay } from '#lib/limits/store.svelte.js';
   import { buildOverview } from '#lib/limits/subscriptions.js';
   import SubscriptionLogo from '#lib/limits/SubscriptionLogo.svelte';
@@ -15,8 +16,6 @@
   import IconButton from '#lib/ui/IconButton.svelte';
   import Segmented from '#lib/ui/Segmented.svelte';
   import Toggle from '#lib/ui/Toggle.svelte';
-
-  const MAX_DAYS = 365;
 
   let ready = $state(false);
   let error = $state('');
@@ -43,12 +42,12 @@
   });
 
   /** Хаб получает настройку целиком; пока идёт запрос, следующая правка ждёт и уходит самой свежей. */
-  let saved: LimitDisplay | null = null;
+  let confirmed: LimitDisplay | null = null;
   let queued: LimitDisplay | null = null;
   let sending = false;
 
   async function save(next: LimitDisplay) {
-    saved ??= limitDisplay.display;
+    confirmed ??= limitDisplay.display;
     setDisplay(next);
     queued = next;
     if (sending) return;
@@ -59,19 +58,20 @@
         const body: LimitDisplay = queued;
         queued = null;
         const answer = await putLimitDisplay(body, crypto.randomUUID());
-        saved = answer;
+        confirmed = answer;
         // Ответ хаба нормализован; более новую правку он не перетирает.
         if (!queued) setDisplay(answer);
       }
     } catch (err) {
       queued = null;
-      setDisplay(saved);
+      // Неудачная правка не должна оставаться на экране: возвращаем последнее сохранённое.
+      setDisplay(confirmed ?? limitDisplay.display);
       error = err instanceof ApiError && err.status === 404
         ? 'Хаб ещё не умеет сохранять эти настройки: обновите его'
         : err instanceof ApiError ? err.message : 'Не удалось сохранить настройку. Повторите при восстановлении связи';
     } finally {
       sending = false;
-      saved = null;
+      confirmed = null;
     }
   }
 
@@ -80,10 +80,11 @@
   }
 
   function days(kind: 'payment' | 'login', input: HTMLInputElement) {
-    const value = Number(input.value);
-    if (input.value.trim() === '' || !Number.isInteger(value) || value < 0 || value > MAX_DAYS) {
+    const value = noteDays(kind, Number(input.value));
+    if (input.value.trim() === '' || value === null) {
       input.value = String(display.notes[kind].days);
-      error = `Введите целое число дней от 0 до ${MAX_DAYS}`;
+      const { min, max } = NOTE_DAY_RANGE[kind];
+      error = `Введите целое число дней от ${min} до ${max}`;
       return;
     }
     if (value !== display.notes[kind].days) note(kind, { days: value });
@@ -92,7 +93,7 @@
   // Перетаскивание: порядок меняется на ходу, сохраняется один раз по отпусканию.
   function dragStart(event: PointerEvent, id: string) {
     (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-    saved ??= display;
+    confirmed ??= display;
     dragging = id;
   }
   function dragMove(event: PointerEvent) {
@@ -143,7 +144,7 @@
           {#if display.notes[row.kind].enabled}
             <label class="days">
               <span>{row.field}</span>
-              <input type="number" min="0" max={MAX_DAYS} step="1" inputmode="numeric" value={display.notes[row.kind].days} onchange={(event) => days(row.kind, event.currentTarget)} />
+              <input type="number" min={NOTE_DAY_RANGE[row.kind].min} max={NOTE_DAY_RANGE[row.kind].max} step="1" inputmode="numeric" value={display.notes[row.kind].days} onchange={(event) => days(row.kind, event.currentTarget)} />
             </label>
           {/if}
         </div>

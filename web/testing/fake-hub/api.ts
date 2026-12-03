@@ -4,7 +4,7 @@ import type { AlarmView, HistoryBlock, HistoryInput, HistoryItem, HistoryPage, L
 import type { DelegationNode } from '../../src/lib/stores/delegation';
 import type { Counts, ListRow, ListSnapshot } from '../../src/lib/stores/list.svelte';
 import type { ProviderLimits } from '../../src/lib/stores/limits';
-import { BUILTIN_SUBSCRIPTIONS, DEFAULT_DISPLAY, type LimitDisplay, type Subscription } from '../../src/lib/limits/registry';
+import { BUILTIN_SUBSCRIPTIONS, DEFAULT_DISPLAY, NOTE_DAY_RANGE, type LimitDisplay, type Subscription } from '../../src/lib/limits/registry';
 import type { MachineRecord } from '../../src/lib/stores/machines.svelte';
 import type { RunInfo } from '../../src/lib/stores/run';
 import type { TodoList } from '../../src/lib/stores/todos.svelte';
@@ -77,6 +77,38 @@ export class FakeScheduleConflict extends Error {
 		super('schedule_revision_conflict');
 		this.name = 'FakeScheduleConflict';
 	}
+}
+
+/** Отказ настроек показа лимитов в форме ответа хаба: статус, код и необязательное поле. */
+export class FakeLimitDisplayError extends Error {
+	constructor(
+		readonly status: number,
+		readonly code: string,
+		message: string,
+		readonly details?: Record<string, unknown>
+	) {
+		super(message);
+		this.name = 'FakeLimitDisplayError';
+	}
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** У тела ровно эти поля: хаб отвергает и лишнее, и недостающее. */
+function exactKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
+	const actual = Object.keys(value);
+	return actual.length === keys.length && keys.every((key) => actual.includes(key));
+}
+
+function isStringList(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === 'string');
+}
+
+/** `days` в хабе — u8: дробное, отрицательное или больше 255 не разбирается. */
+function isByte(value: unknown): value is number {
+	return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 255;
 }
 
 const SEARCH_CAP = 200;
@@ -820,6 +852,64 @@ export class FakeHubApi {
 			guard: this.routingGuard,
 			considered
 		};
+	}
+
+	/** Настройки показа в том виде, в каком их отдаёт хаб: лишние подписки убраны, новые встают в конец. */
+	limitDisplayView(): LimitDisplay {
+		return this.normaliseLimitDisplay(this.limitDisplay);
+	}
+
+	private normaliseLimitDisplay(display: LimitDisplay): LimitDisplay {
+		const known = new Set(this.subscriptions.map((item) => item.id));
+		const distinct = (ids: string[]) => ids.filter((id, index) => known.has(id) && ids.indexOf(id) === index);
+		const order = distinct(display.order);
+		for (const item of this.subscriptions) if (!order.includes(item.id)) order.push(item.id);
+		return { ...display, order, hidden: distinct(display.hidden) };
+	}
+
+	/** `PUT /limit-display`: повторяет проверки хаба — тело целиком и те же отказы с полем. */
+	putLimitDisplay(body: unknown, key: string | null): LimitDisplay {
+		if (!key) throw new FakeLimitDisplayError(400, 'invalid_request', 'Нужен Idempotency-Key');
+		const badBody = () => new FakeLimitDisplayError(400, 'invalid_request', 'Некорректные настройки показа');
+		const badField = (field: string) =>
+			new FakeLimitDisplayError(400, 'invalid_request', 'Некорректные настройки показа', { field });
+
+		if (!isRecord(body) || !exactKeys(body, ['view', 'order', 'hidden', 'notes'])) throw badBody();
+		const view = body.view;
+		if (view !== 'icons' && view !== 'line' && view !== 'cards' && view !== 'hidden') throw badBody();
+		const order = body.order;
+		const hidden = body.hidden;
+		if (!isStringList(order) || !isStringList(hidden)) throw badBody();
+
+		const notes = body.notes;
+		if (!isRecord(notes) || !exactKeys(notes, ['payment', 'login', 'credits'])) throw badBody();
+		for (const kind of ['payment', 'login'] as const) {
+			const note = notes[kind];
+			if (!isRecord(note) || !exactKeys(note, ['enabled', 'days'])) throw badBody();
+			if (typeof note.enabled !== 'boolean' || !isByte(note.days)) throw badBody();
+		}
+		const credits = notes.credits;
+		if (!isRecord(credits) || !exactKeys(credits, ['enabled']) || typeof credits.enabled !== 'boolean') throw badBody();
+
+		const known = new Set(this.subscriptions.map((item) => item.id));
+		if (!order.every((id) => known.has(id))) throw badField('order');
+		if (!hidden.every((id) => known.has(id))) throw badField('hidden');
+		const payment = notes.payment as { enabled: boolean; days: number };
+		const login = notes.login as { enabled: boolean; days: number };
+		if (payment.days < NOTE_DAY_RANGE.payment.min || payment.days > NOTE_DAY_RANGE.payment.max) {
+			throw badField('notes.payment.days');
+		}
+		if (login.days < NOTE_DAY_RANGE.login.min || login.days > NOTE_DAY_RANGE.login.max) {
+			throw badField('notes.login.days');
+		}
+
+		this.limitDisplay = this.normaliseLimitDisplay({
+			view: view as LimitDisplay['view'],
+			order,
+			hidden,
+			notes: notes as LimitDisplay['notes']
+		});
+		return this.limitDisplay;
 	}
 
 	limitSettingsView(): components['schemas']['LimitSettingsView'] {
