@@ -3,6 +3,7 @@ import type { InputView } from './inputs';
 import type { RequestItem } from './requests.svelte';
 import type { SecretRequestView } from '#lib/requests/secretRequest.js';
 import { untrack } from 'svelte';
+import type { ModelDirection } from '#lib/format/modelResolution.js';
 import { rawCell } from './cell.svelte';
 
 export interface CompactionModel {
@@ -14,12 +15,21 @@ export interface CompactionModel {
 	finishedAt: number | null;
 }
 
+export interface ModelChangeModel {
+	id: string;
+	previous: string;
+	resolved: string;
+	direction: ModelDirection;
+	createdAt: number;
+}
+
 export type TimelineEntry =
 	| { kind: 'input'; key: string; seq: string; input: InputView }
 	| { kind: 'block'; key: string; seq: string; block: BlockModel }
 	| { kind: 'request'; key: string; seq: string; request: RequestItem }
 	| { kind: 'secret_request'; key: string; seq: string; view: SecretRequestView }
-	| { kind: 'compaction'; key: string; seq: string; compaction: CompactionModel };
+	| { kind: 'compaction'; key: string; seq: string; compaction: CompactionModel }
+	| { kind: 'model_change'; key: string; seq: string; change: ModelChangeModel };
 
 /** Откуда лента берёт записи и как подгружает старые: у разговора это его окно, у субагента своя ветка. */
 export interface TimelineSource {
@@ -222,6 +232,8 @@ function sameEntry(a: TimelineEntry, b: TimelineEntry): boolean {
 	if (a.kind === 'request') return b.kind === 'request' && a.request === b.request;
 	if (a.kind === 'secret_request') return b.kind === 'secret_request' && a.view === b.view;
 	if (a.kind === 'compaction') return b.kind === 'compaction' && a.compaction === b.compaction;
+	// Строка смены не меняется: повтор события и история несут то же самое.
+	if (a.kind === 'model_change') return b.kind === 'model_change' && a.change.id === b.change.id;
 	return b.kind === 'input' && a.input === b.input;
 }
 

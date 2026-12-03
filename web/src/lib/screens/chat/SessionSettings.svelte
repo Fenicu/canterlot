@@ -34,16 +34,14 @@
 	import IconButton from '#lib/ui/IconButton.svelte';
 	import Select from '#lib/ui/Select.svelte';
 	import ModelResolutionNote from '../sessions/ModelResolutionNote.svelte';
-	import { catalogModelLabel } from '#lib/format/modelResolution.js';
+	import { catalogModelLabel, sessionResolutionNote, type PreviousResolution } from '#lib/format/modelResolution.js';
 	import Textarea from '#lib/ui/Textarea.svelte';
 	import Toggle from '#lib/ui/Toggle.svelte';
 	import {
 		PERMISSION_MODES,
 		effortLabel,
-		modelAliasNote,
 		modelLabel,
 		permissionHint,
-		resolvedModelLabel,
 		permissionLabel,
 		modelImagesNote,
 		permissionValue,
@@ -229,11 +227,12 @@
 	const locked = $derived(!midsessionSupported || saving);
 	// Версия, на которой сессия реально работает: по ходам этой сессии.
 	const sessionResolved = $derived.by(() => {
-		const detail = chat.detail as { model?: string; model_resolved?: string | null } | null;
+		const detail = chat.detail as
+			| { model?: string; model_resolved?: string | null; model_change?: PreviousResolution | null }
+			| null;
 		const model = effective.model ?? '';
 		if (!detail?.model_resolved || detail.model !== model) return '';
-		const note = modelAliasNote(model, detail.model_resolved);
-		return `В этой сессии: ${resolvedModelLabel(model, detail.model_resolved)}${note ? ` (${note})` : ''}`;
+		return sessionResolutionNote(model, detail.model_resolved, detail.model_change);
 	});
 
 	async function saveSettings(event?: SubmitEvent) {
