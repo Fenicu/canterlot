@@ -1469,9 +1469,27 @@ impl Scheduler {
                 tx.commit().await?;
                 report.retried += 1;
                 if poll && let Some(registry) = &self.registry {
-                    let interval = crunch::poll_interval(&self.limits, &provider, job.attempts);
+                    let (poll_provider, poll_account) = match (kind, job.conversation_id) {
+                        (JobKind::Wake, Some(id)) => {
+                            match crunch::poll_target(&self.pool, id, &provider, &account).await {
+                                Ok(target) => target,
+                                Err(error) => {
+                                    log_error(&error);
+                                    (provider.clone(), account.clone())
+                                }
+                            }
+                        }
+                        _ => (provider.clone(), account.clone()),
+                    };
+                    let interval =
+                        crunch::poll_interval(&self.limits, &poll_provider, job.attempts);
                     if let Err(e) = crunch::request_poll(
-                        &self.pool, registry, &provider, &account, interval, now,
+                        &self.pool,
+                        registry,
+                        &poll_provider,
+                        &poll_account,
+                        interval,
+                        now,
                     )
                     .await
                     {

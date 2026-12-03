@@ -24,6 +24,7 @@ use crate::{
     model::{ExecutionState, HoldReason, PauseReason},
     scheduler::ClaimedJob,
     session::{Availability, CAPABILITY_PILOT_V1, Registry},
+    subscription_registry,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,7 +359,10 @@ pub async fn hold_quota_in_tx(
     limits::lock_provider(conn, provider, account).await?;
     let mut queue: LockedQueue = sqlx::query_as("select q.* from queue_state q join conversations c on c.id=q.conversation_id join executions e on e.conversation_id=c.id where e.id=$1 and c.id=$2 and c.machine_id=$3 for update of q")
         .bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_one(&mut *conn).await?;
-    let resets_at = limits::timestamp(fact.resets_at_ms)?;
+    let resets_at = match limits::timestamp(fact.resets_at_ms)? {
+        Some(at) => Some(at),
+        None => subscription_reset_in_tx(conn, run.conversation_id, account, window, now).await?,
+    };
     let input_command = if fact.input_command_id.is_empty() {
         None
     } else {
@@ -391,6 +395,138 @@ pub async fn hold_quota_in_tx(
     Ok(effect)
 }
 
+/// Подписка, которую тратит разговор и которую предлагает его машина под учётной записью
+/// `account`. `None` — пары «харнесс + модель» нет в реестре или машина её не предлагает.
+async fn conversation_subscription_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    account: &str,
+) -> Result<Option<&'static subscription_registry::Subscription>, sqlx::Error> {
+    let conversation: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "select c.machine_id,c.harness,coalesce(nullif(d.effective_model,''),nullif(c.model,''))
+           from conversations c left join conversation_derived d on d.conversation_id=c.id
+          where c.id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((machine_id, harness, Some(model))) = conversation else {
+        return Ok(None);
+    };
+    let Some(subscription) = subscription_registry::subscription_of(&harness, &model) else {
+        return Ok(None);
+    };
+    // Показания чужой учётной записи не относятся к этой сессии.
+    let offered = limits::offerings(conn, None, Some(machine_id)).await?;
+    let offered = offered
+        .iter()
+        .any(|o| o.provider == subscription.id && o.account == account);
+    Ok(offered.then_some(subscription))
+}
+
+/// Провайдер, по чьим показаниям проверять сброс удержания: у Pi своей подписки нет, а
+/// сессия тратит Kimi. `None` — показания берутся у провайдера самого удержания.
+pub(crate) async fn readings_provider_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    provider: &str,
+    account: &str,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    if subscription_registry::by_id(provider).is_some() {
+        return Ok(None);
+    }
+    let Some(subscription) =
+        conversation_subscription_in_tx(conn, conversation_id, account).await?
+    else {
+        return Ok(None);
+    };
+    Ok((subscription.id != provider).then_some(subscription.id))
+}
+
+/// Пара для опроса лимитов после повтора пробуждения: опрашивается подписка, по чьим
+/// показаниям проверяется сброс, иначе сам провайдер удержания.
+pub(crate) async fn poll_target(
+    pool: &PgPool,
+    conversation_id: Uuid,
+    provider: &str,
+    account: &str,
+) -> Result<(String, String), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    Ok(
+        match readings_provider_in_tx(&mut conn, conversation_id, provider, account).await? {
+            Some(readings) => (readings.to_owned(), account.to_owned()),
+            None => (provider.to_owned(), account.to_owned()),
+        },
+    )
+}
+
+/// Конец паузы по сохранённым показаниям подписки, когда факт лимита не назвал время сброса.
+/// Харнесс и модель разговора называют подписку реестра, машина — её учётную запись, а
+/// `provider_limits` хранит окна. Блокировок не берёт: показания только читаются, порядок
+/// блокировок хаба не меняется.
+pub(crate) async fn subscription_reset_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    account: &str,
+    window: Window,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    type StoredWindows = (
+        Option<i32>,
+        Option<DateTime<Utc>>,
+        Option<i32>,
+        Option<DateTime<Utc>>,
+        Option<i32>,
+        Option<DateTime<Utc>>,
+        Option<i32>,
+        Option<DateTime<Utc>>,
+    );
+    let Some(subscription) =
+        conversation_subscription_in_tx(conn, conversation_id, account).await?
+    else {
+        return Ok(None);
+    };
+    let stored: Option<StoredWindows> = sqlx::query_as(
+        "select five_hour_used_permille,five_hour_resets_at,
+                weekly_used_permille,weekly_resets_at,
+                monthly_used_permille,monthly_resets_at,
+                weekly_fable_used_permille,weekly_fable_resets_at
+           from provider_limits where provider=$1 and account=$2",
+    )
+    .bind(subscription.id)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(stored) = stored else {
+        return Ok(None);
+    };
+    // Исчерпанное окно называет сброс точнее факта без времени; из нескольких берём самый
+    // поздний — до него квота подписки не вернётся. Если исчерпанных нет, годится сброс
+    // окна, о котором говорит сам факт.
+    let mut exhausted: Option<DateTime<Utc>> = None;
+    let mut fact_window: Option<DateTime<Utc>> = None;
+    for (kind, used, reset) in [
+        (Window::FiveHour, stored.0, stored.1),
+        (Window::Weekly, stored.2, stored.3),
+        (Window::Monthly, stored.4, stored.5),
+        (Window::WeeklyFable, stored.6, stored.7),
+    ] {
+        if !subscription.windows.contains(&kind) {
+            continue;
+        }
+        let Some(reset) = reset.filter(|at| *at > now) else {
+            continue;
+        };
+        if used.unwrap_or(0) >= 1000 {
+            exhausted = Some(exhausted.map_or(reset, |latest| latest.max(reset)));
+        }
+        if kind == window {
+            fact_window = Some(reset);
+        }
+    }
+    Ok(exhausted.or(fact_window))
+}
+
 /// Общее с «кранчем» удержание: очередь уже заблокирована вызывающим, строка провайдера — тоже.
 /// `one_shot` помечает одноразовое продолжение: пробуждение не откажется продолжить сессию
 /// с выключенным «кранчем», но следующая остановка лимитом снова будет обычной паузой.
@@ -411,7 +547,11 @@ async fn hold_quota_core_in_tx(
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<LimitReachedEffect, sqlx::Error> {
-    let candidate = millis(resets_at.unwrap_or(now + delta(config.unknown_reset_retry)?));
+    let resolved = match resets_at {
+        Some(at) => Some(at),
+        None => subscription_reset_in_tx(conn, conversation_id, account, window, now).await?,
+    };
+    let candidate = millis(resolved.unwrap_or(now + delta(config.unknown_reset_retry)?));
     let holds = &mut queue.hold_reasons.0;
     let (wake_at, moved) = match holds
         .iter()
@@ -462,7 +602,7 @@ async fn hold_quota_core_in_tx(
             .await?
     };
     let hold_key = quota_key(provider, account, window.as_str());
-    let mut payload = json!({"provider":provider,"window":window,"hold_key":hold_key,"resets_at":resets_at.map(wire)});
+    let mut payload = json!({"provider":provider,"window":window,"hold_key":hold_key,"resets_at":resolved.map(wire)});
     // Нагрузка `owner` прежняя, без ключа `account`.
     if account != canterlot_proto::limits::OWNER_ACCOUNT {
         payload["account"] = json!(account);
@@ -1217,7 +1357,16 @@ pub async fn handle_wake_in_tx(
                 poll: false,
             });
         }
-        match check_reset_confirmed(conn, provider, account, window, wake_at).await? {
+        let readings_provider = readings_provider_in_tx(conn, id, provider, account).await?;
+        match check_reset_confirmed(
+            conn,
+            readings_provider.unwrap_or(provider),
+            account,
+            window,
+            wake_at,
+        )
+        .await?
+        {
             ResetCheck::Verified => {}
             ResetCheck::NoReading if now >= wake_at + delta(config.unverified_wake_after)? => {
                 by_clock = true;
