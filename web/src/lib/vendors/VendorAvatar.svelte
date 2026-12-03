@@ -30,7 +30,8 @@
   } = $props();
 
   const logo = $derived(vendor ? LOGOS[vendor] : undefined);
-  const letter = $derived(vendorLetter(model, title));
+  // У Pi своего знака нет: в том же круге стоит буква харнесса.
+  const letter = $derived(vendor === 'pi' ? 'P' : vendorLetter(model, title));
   const breathing = $derived(breathe && !!halo && !dashed);
 </script>
 

@@ -40,6 +40,7 @@ describe("format/labels", () => {
 
   it("opencode_has_the_owner_names", () => {
     expect(providerLabel("opencode")).toBe("OpenCode");
+    expect(providerLabel("pi")).toBe("Pi");
     expect(effortLabel("default")).toBe("По умолчанию");
   });
 
@@ -48,7 +49,7 @@ describe("format/labels", () => {
   });
 
   it("every_mode_has_a_hint_for_every_harness_family", () => {
-    for (const provider of ["claude", "codex", "opencode"]) {
+    for (const provider of ["claude", "codex", "opencode", "pi"]) {
       for (const mode of PERMISSION_MODES) {
         expect(permissionHint(mode, provider)).not.toBe("");
       }
@@ -60,6 +61,9 @@ describe("format/labels", () => {
     expect(permissionHint("owner", "opencode")).toContain("opencode.json");
     expect(permissionHint("read_only", "opencode")).toContain("OpenCode");
     expect(permissionHint("owner", "codex")).toContain("sandbox_mode");
+    expect(permissionHint("ask", "pi")).toContain("Pi");
+    expect(permissionHint("ask", "pi")).not.toContain("Claude Code");
+    expect(permissionHint("read_only", "pi")).toContain("блокирует");
     expect(permissionHint("unknown_mode", "claude")).toBe("");
   });
 
@@ -147,6 +151,8 @@ describe("presetChangeNote", () => {
     expect(presetChangeNote("codex")).toContain("перезапускает агента между ходами");
     expect(presetChangeNote("opencode")).toContain("без перезапуска");
     expect(presetChangeNote("opencode")).toContain("«Как у владельца»");
+    expect(presetChangeNote("pi")).toContain("перезапускает агента между ходами");
+    expect(presetChangeNote("pi")).toContain("не ждёт");
   });
 });
 

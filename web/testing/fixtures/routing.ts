@@ -10,7 +10,8 @@ export function seedRoutingCatalog(api: FakeHubApi) {
     harnesses: [
       { id: 'opencode', title: 'OpenCode', provider: 'opencode', models: [{ id: DEEPSEEK, title: 'DeepSeek', efforts: ['low', 'medium', 'high'] }, { id: 'opencode-go/beam-free', title: 'Beam', efforts: [] }], permission_modes: ['owner'] },
       { id: 'claude_code', title: 'Claude Code', provider: 'claude', models: [{ id: 'opus[1m]', title: 'Opus 1M', efforts: ['high'] }], permission_modes: ['owner'] },
-      { id: 'codex', title: 'Codex', provider: 'codex', models: [{ id: 'gpt-6.1-sol', title: 'GPT-6.1 Sol', efforts: ['high'] }], permission_modes: ['owner'] }
+      { id: 'codex', title: 'Codex', provider: 'codex', models: [{ id: 'gpt-6.1-sol', title: 'GPT-6.1 Sol', efforts: ['high'] }], permission_modes: ['owner'] },
+      { id: 'pi', title: 'Pi', provider: 'pi', models: [{ id: 'mock/pi-1', title: 'Mock Pi', efforts: ['high'] }], permission_modes: ['owner'] }
     ]
   });
 }

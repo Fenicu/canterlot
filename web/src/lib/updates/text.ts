@@ -31,7 +31,8 @@ const HARNESS_NAMES: Record<string, string> = {
 	claude: 'Claude Code',
 	claude_code: 'Claude Code',
 	codex: 'Codex',
-	opencode: 'OpenCode'
+	opencode: 'OpenCode',
+	pi: 'Pi'
 };
 
 const VERSION_KINDS = new Set<string>(['version_available', 'below_minimum', 'cli_updated']);

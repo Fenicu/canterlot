@@ -9,7 +9,8 @@ const HARNESS_TITLES: Record<string, string> = {
   claude_code: 'Claude Code',
   claude: 'Claude Code',
   codex: 'Codex',
-  opencode: 'OpenCode'
+  opencode: 'OpenCode',
+  pi: 'Pi'
 };
 
 function text(value: unknown): string {

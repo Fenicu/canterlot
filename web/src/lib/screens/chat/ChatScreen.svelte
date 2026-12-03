@@ -32,6 +32,7 @@
 	import { fmt } from '#lib/format/ru.js';
 	import SessionSheet from '#lib/screens/sessions/SessionSheet.svelte';
 	import { childLive } from '#lib/screens/sessions/grouping.js';
+	import { sideHint as sideHintFor } from './side.js';
 	import { pane } from '#lib/shell/pane.svelte.js';
 	import type { ProviderLimits } from '#lib/stores/limits.js';
 	import type { MachineRecord } from '#lib/stores/machines.svelte.js';
@@ -202,11 +203,7 @@
 			chat.turnRecorded
 	);
 	const sideHidden = $derived(sideIsParent || !sideHasNative);
-	const sideHint = $derived(
-		sessionHarnessId === 'opencode' && chat.activity?.state !== 'idle'
-			? 'Доступно, когда сессия остановится'
-			: null
-	);
+	const sideHint = $derived(sideHintFor(sessionHarnessId, chat.activity?.state));
 	function openSide(question = '') {
 		sideQuestion = question;
 		sideSerial += 1;

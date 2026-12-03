@@ -109,6 +109,12 @@ pub fn evidence_policy(harness: &str) -> EvidencePolicy {
             gaps: "повторы провайдера и фоновые задачи дочерних сессий во время хода \
                    родителя не видны хабу, процесс сервера общий для сессий",
         },
+        "pi" => EvidencePolicy {
+            auto: false,
+            relies_on: "потоковые блоки и дельты рассуждения, фаза, CPU и потомки процесса Pi",
+            gaps: "повторы провайдера, работа расширений владельца и фоновые команды Pi \
+                   во время хода не видны хабу",
+        },
         _ => EvidencePolicy {
             auto: false,
             relies_on: "фаза, CPU и потомки процесса",
@@ -1360,6 +1366,11 @@ mod tests {
             RescueAction::Notice,
             "opencode has no reliable evidence yet"
         );
+        assert_eq!(
+            plan(HungRescue::Auto, "pi", &all, true, false, true),
+            RescueAction::Notice,
+            "pi has no reliable evidence yet"
+        );
     }
 
     #[test]
@@ -1373,7 +1384,7 @@ mod tests {
 
     #[test]
     fn the_evidence_table_names_what_each_verdict_relies_on() {
-        for harness in ["claude_code", "codex", "opencode", "unknown"] {
+        for harness in ["claude_code", "codex", "opencode", "pi", "unknown"] {
             let policy = evidence_policy(harness);
             assert!(!policy.relies_on.is_empty(), "{harness}");
             assert_eq!(policy.auto, policy.gaps.is_empty(), "{harness}");
