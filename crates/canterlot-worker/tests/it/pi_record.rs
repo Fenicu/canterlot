@@ -10,7 +10,7 @@
 //!
 //! Фикстуры пишутся в `docs/stage0/evidence/pi/`; пути стенда заменяются на `/srv/pi-test/…`.
 
-use crate::pi_lab::{Lab, only_session};
+use crate::pi_lab::{Lab, only_session, settings_json};
 use serde_json::{Value, json};
 use std::{ffi::OsString, fs, os::unix::fs::symlink, path::PathBuf, time::Duration};
 
@@ -492,6 +492,51 @@ async fn record_session_lifecycle() {
         .await;
     session.wait_settled().await.expect("settle");
     session.write_fixture("session_fork", &lab.replacements());
+    assert!(session.finish().await.success());
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn record_provider_limit_and_context() {
+    if !recording() {
+        return;
+    }
+    // Без повторов Pi отдаёт отказ хода тем же кадром, что и лимит провайдера.
+    let lab = Lab::start(vec![Reply::Limited {
+        body: json!({"error": {
+            "message": "Rate limit exceeded. Please retry after 60 seconds.",
+            "type": "rate_limit_error",
+            "code": "rate_limit_exceeded",
+        }}),
+        retry_after_s: 60,
+    }])
+    .await;
+    let mut settings = settings_json();
+    settings["retry"] = json!({"enabled": false});
+    fs::write(lab.agent.join("settings.json"), settings.to_string()).unwrap();
+    let mut session = lab.spawn(&[]);
+    session
+        .request(json!({"type":"prompt","message":"Say hi"}))
+        .await;
+    session.wait_settled().await.expect("settle");
+    session.write_fixture("provider_limit", &lab.replacements());
+    assert!(session.finish().await.success());
+
+    let lab = Lab::start(vec![Reply::Status {
+        status: 400,
+        body: json!({"error": {
+            "message": "This model's maximum context length is 128000 tokens. However, your messages resulted in 200000 tokens.",
+            "type": "invalid_request_error",
+            "code": "context_length_exceeded",
+        }}),
+    }])
+    .await;
+    let mut session = lab.spawn(&[]);
+    session
+        .request(json!({"type":"prompt","message":"Say hi"}))
+        .await;
+    session.wait_settled().await.expect("settle");
+    session.write_fixture("provider_context", &lab.replacements());
     assert!(session.finish().await.success());
 }
 

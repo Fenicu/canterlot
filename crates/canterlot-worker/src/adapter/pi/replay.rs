@@ -96,6 +96,9 @@ struct Options {
     /// `stats-requested` и ждёт `stats-release`, чтобы тест успел бросить
     /// `next_event` на ожидании ответа.
     stats_gate: Option<PathBuf>,
+    /// Чужой диалог приходит до ответа на первый `get_state`: старт обязан
+    /// погасить его отменой, иначе Pi не ответит.
+    foreign_during_start: bool,
 }
 
 fn parse_options(args: &[String]) -> Options {
@@ -120,6 +123,7 @@ fn parse_options(args: &[String]) -> Options {
             "--no-relay" => options.no_relay = true,
             "--fail-once" => options.fail_once = Some(value(index).into()),
             "--stats-gate" => options.stats_gate = Some(value(index).into()),
+            "--foreign-during-start" => options.foreign_during_start = true,
             // Значения аргументов загрузчика пропускаем вместе с флагом.
             "--agent-dir" | "--fork" | "--append-system-prompt" => index += 1,
             _ => {}
@@ -142,6 +146,7 @@ struct Fake {
     stop: bool,
     /// Соединение relay, как у настоящего Pi: готовность старта ждёт его.
     _relay: Option<UnixStream>,
+    foreign_started: bool,
 }
 
 impl Fake {
@@ -254,6 +259,15 @@ impl Fake {
                 }
                 if let Some(message) = frame.get_mut("message") {
                     rewrite_message(message);
+                }
+            }
+            "select" | "input" => {
+                let titled = frame
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .is_some_and(|title| title.starts_with("canterlot.question:"));
+                if titled {
+                    frame["title"] = json!(format!("canterlot.question:{}", self.nonce));
                 }
             }
             _ => {}
@@ -376,6 +390,17 @@ impl Fake {
                 .await;
             }
             "get_state" => {
+                if self.options.foreign_during_start && !self.foreign_started {
+                    self.foreign_started = true;
+                    self.send(json!({
+                        "type": "extension_ui_request",
+                        "id": "start-dialog",
+                        "method": "confirm",
+                        "title": "Owner extension",
+                        "message": "Approve the start?",
+                    }))
+                    .await;
+                }
                 let state = self.session_state();
                 self.respond(&id, "get_state", state).await;
             }
@@ -571,6 +596,7 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         out: tokio::io::stdout(),
         stop: false,
         _relay: None,
+        foreign_started: false,
     };
     if !fake.options.no_relay {
         fake._relay = connect_relay(&args).await;

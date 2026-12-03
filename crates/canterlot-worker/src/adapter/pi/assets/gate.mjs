@@ -13,15 +13,64 @@ import { join, resolve, sep } from "node:path";
 
 const GATE_MARKER = "canterlot.gate";
 const DECISION_MARKER = "canterlot.decision";
+const QUESTION_MARKER = "canterlot.question";
+const ANSWER_MARKER = "canterlot.answer";
 const PERMISSION_TITLE = "canterlot.permission:";
+const QUESTION_TITLE = "canterlot.question:";
 const FIRST_INPUTS = "__canterlotGateFirstInputs";
 /// Потолок полной карточки разрешения: запрос владельцу должен влезть в пакет хаба.
 const PERMISSION_PAYLOAD_LIMIT = 240_000;
+const MAX_QUESTIONS = 4;
+const MAX_QUESTION_OPTIONS = 50;
 const MODES = new Set(["owner", "ask", "bypass", "read_only"]);
 const PATH_TOOLS = new Set(["read", "ls", "grep", "find"]);
 const RECURSIVE_TOOLS = new Set(["grep", "find"]);
 /// Пробелы, которые Pi приводит к обычному перед разбором пути.
 const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+/// Схема `ask_user`: те же пределы, что проверяет воркер (`valid_decision`) и
+/// карточка PWA — от одного до четырёх вопросов, у каждого не больше пятидесяти
+/// вариантов. Схема обычным JSON: TypeBox здесь не нужен.
+const ASK_USER_PARAMETERS = {
+  type: "object",
+  additionalProperties: false,
+  properties: {
+    questions: {
+      type: "array",
+      minItems: 1,
+      maxItems: MAX_QUESTIONS,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          question: { type: "string", minLength: 1 },
+          header: { type: "string" },
+          options: {
+            type: "array",
+            maxItems: MAX_QUESTION_OPTIONS,
+            items: {
+              type: "object",
+              additionalProperties: false,
+              properties: {
+                label: { type: "string", minLength: 1 },
+                description: { type: "string" },
+              },
+              required: ["label"],
+            },
+          },
+          multi_select: { type: "boolean" },
+          allow_custom: { type: "boolean" },
+        },
+        required: ["question"],
+      },
+    },
+  },
+  required: ["questions"],
+};
+
+/// Источник зарегистрированного нами `ask_user`: чужой инструмент с тем же
+/// именем свободным не считается.
+let askUserSource = null;
 
 function isObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -239,10 +288,153 @@ function blocked(reason) {
   return { block: true, reason };
 }
 
+/// Вопросы инструмента в форме карточки: id выдаём сами, чтобы ответы были
+/// привязаны к позиции, а не к тексту.
+function normalizeQuestions(params) {
+  if (!isObject(params) || !Array.isArray(params.questions)) return null;
+  if (params.questions.length < 1 || params.questions.length > MAX_QUESTIONS) return null;
+  const out = [];
+  for (let index = 0; index < params.questions.length; index += 1) {
+    const raw = params.questions[index];
+    if (!isObject(raw)) return null;
+    const text = typeof raw.question === "string" ? raw.question.trim() : "";
+    if (!text) return null;
+    const options = [];
+    if (raw.options !== undefined) {
+      if (!Array.isArray(raw.options) || raw.options.length > MAX_QUESTION_OPTIONS) return null;
+      for (const option of raw.options) {
+        if (!isObject(option)) return null;
+        const label = typeof option.label === "string" ? option.label.trim() : "";
+        if (!label) return null;
+        const description = typeof option.description === "string" ? option.description : "";
+        options.push(description ? { label, description } : { label });
+      }
+    }
+    out.push({
+      id: `q${index}`,
+      text,
+      header: typeof raw.header === "string" ? raw.header : "",
+      options,
+      multi_select: raw.multi_select === true && options.length > 0,
+      // Без вариантов ответить можно только текстом.
+      allow_custom: raw.allow_custom === true || options.length === 0,
+    });
+  }
+  return out;
+}
+
+function questionResult(questions, answers) {
+  const lines = questions.map((question, index) => {
+    const answer = answers[index];
+    const text = Array.isArray(answer) ? answer.join(", ") : answer;
+    return `${index + 1}. ${question.text}\n${text}`;
+  });
+  return {
+    content: [{ type: "text", text: `The owner answered:\n${lines.join("\n")}` }],
+    details: { answers },
+  };
+}
+
+function cancelledResult() {
+  return {
+    content: [{ type: "text", text: "The owner cancelled the question. Continue without it." }],
+    details: { cancelled: true },
+  };
+}
+
+function errorResult(text) {
+  return { content: [{ type: "text", text }], details: { error: true } };
+}
+
+/// Вопрос владельцу через гейт: карточка открывается уведомлением, значения
+/// приходят ответами на `ctx.ui.select`/`ctx.ui.input`. Многовариантный ответ
+/// передаётся JSON-массивом: select Pi возвращает любую строку, варианты он не
+/// проверяет, а карточку собирает воркер из уведомления.
+async function askUser(ctx, toolCallId, params, signal) {
+  const control = readControl();
+  if (!control) return errorResult("canterlot gate: control file unavailable");
+  const questions = normalizeQuestions(params);
+  if (!questions) {
+    return errorResult("ask_user takes 1 to 4 questions with non-empty text and options");
+  }
+  const notice = JSON.stringify({
+    marker: QUESTION_MARKER,
+    nonce: control.nonce,
+    toolCallId,
+    questions,
+    agent: "orchestrator",
+  });
+  if (Buffer.byteLength(notice, "utf8") > PERMISSION_PAYLOAD_LIMIT) {
+    return errorResult("questions are too large to show to the owner");
+  }
+  ctx.ui.notify(notice, "info");
+
+  const title = QUESTION_TITLE + control.nonce;
+  const answers = [];
+  for (const question of questions) {
+    let value;
+    try {
+      if (question.options.length > 0) {
+        value = await ctx.ui.select(
+          title,
+          question.options.map((option) => option.label),
+          { signal },
+        );
+      } else {
+        value = await ctx.ui.input(title, question.header || "Answer", { signal });
+      }
+    } catch {
+      return cancelledResult();
+    }
+    if (value === undefined || value === null) return cancelledResult();
+    if (question.multi_select) {
+      let parsed;
+      try {
+        parsed = typeof value === "string" ? JSON.parse(value) : value;
+      } catch {
+        return cancelledResult();
+      }
+      if (!Array.isArray(parsed) || parsed.length === 0) return cancelledResult();
+      answers.push(parsed.map(String));
+    } else {
+      answers.push(String(value));
+    }
+  }
+
+  ctx.ui.notify(
+    JSON.stringify({
+      marker: ANSWER_MARKER,
+      nonce: control.nonce,
+      toolCallId,
+    }),
+    "info",
+  );
+  return questionResult(questions, answers);
+}
+
 export default function gate(pi) {
+  pi.registerTool({
+    name: "ask_user",
+    label: "Ask user",
+    description:
+      "Ask the owner one to four questions with options or free text and wait for the answers.",
+    promptSnippet: "Ask the owner a question and wait for the answer",
+    parameters: ASK_USER_PARAMETERS,
+    executionMode: "sequential",
+    async execute(toolCallId, params, signal, _onUpdate, ctx) {
+      return askUser(ctx, toolCallId, params, signal);
+    },
+  });
   pi.on("session_start", async (_event, ctx) => {
     const control = readControl();
     if (!control) return;
+    // Источник инструмента доступен только после привязки сессии. Если Pi его
+    // не показал, остаётся проверка по имени: чужих расширений после нас нет.
+    try {
+      askUserSource = sourceOf(pi, "ask_user");
+    } catch {
+      askUserSource = null;
+    }
     ctx.ui.setStatus("canterlot", "gate-ready:" + control.nonce);
     reportMcp(pi, ctx, control);
   });
@@ -259,6 +451,17 @@ export default function gate(pi) {
     }
     if (control.mode === "owner" || control.mode === "bypass") {
       globalThis[FIRST_INPUTS]?.delete(event.toolCallId);
+      return undefined;
+    }
+
+    // Свой вопрос никогда не просит разрешения и работает в read_only: он сам
+    // показывает карточку владельцу. Карточку вызова отпускаем как свободную.
+    if (
+      event.toolName === "ask_user" &&
+      (askUserSource === null || sourceOf(pi, "ask_user") === askUserSource)
+    ) {
+      globalThis[FIRST_INPUTS]?.delete(event.toolCallId);
+      ctx.ui.notify(notice(control, event, "free", event.input), "info");
       return undefined;
     }
 
