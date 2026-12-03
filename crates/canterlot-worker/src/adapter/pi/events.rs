@@ -5,10 +5,13 @@
 //! UUIDv5 из (сессии, номера сообщения, вида, contentIndex), поэтому повторный
 //! проигрыш фикстуры даёт те же идентификаторы.
 
+use super::failure::{self, ProviderFailure};
 use super::rpc::DIAGNOSTIC_TYPE;
 use crate::adapter::frame_names::object_field_names;
 use crate::adapter::held_tool::HeldTools;
-use crate::adapter::{AdapterEvent, BlockKind, MediaSource, ModelUsage, Phase, RunEnd, retry};
+use crate::adapter::{
+    AdapterEvent, BlockKind, LimitFact, LimitWindow, MediaSource, ModelUsage, Phase, RunEnd, retry,
+};
 use canterlot_proto::limits::BLOCK_FINAL_INLINE_MAX_BYTES;
 use canterlot_proto::worker::v1::RetryInfo;
 use serde_json::{Value, json};
@@ -1095,6 +1098,32 @@ impl Translator {
                 .last_error
                 .clone()
                 .unwrap_or_else(|| "unknown error".to_owned());
+            // Признак лимита или контекста нужен хабу до конца хода: по нему он
+            // ставит очередь на паузу и показывает существующие карточки.
+            match failure::classify(&message) {
+                Some(ProviderFailure::Limit) => {
+                    out.push_back(AdapterEvent::Limit(LimitFact::Reached {
+                        window: LimitWindow::FiveHour,
+                        resets_at_ms: None,
+                    }));
+                    out.push_back(AdapterEvent::Diagnostic {
+                        kind: "provider_failure",
+                        event_type: "limit".into(),
+                        required: false,
+                        field_names: Vec::new(),
+                    });
+                }
+                Some(ProviderFailure::Context) => {
+                    out.push_back(AdapterEvent::ContextExhausted);
+                    out.push_back(AdapterEvent::Diagnostic {
+                        kind: "provider_failure",
+                        event_type: "context".into(),
+                        required: false,
+                        field_names: Vec::new(),
+                    });
+                }
+                None => {}
+            }
             let mut text = format!("Ошибка Pi: {message}");
             text.truncate(text.floor_char_boundary(ERROR_TEXT_BYTES));
             self.warning(text, out);

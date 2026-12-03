@@ -452,3 +452,29 @@ fn a_second_active_call_with_the_same_id_is_a_violation() {
         Some("tool_call_id_reused")
     );
 }
+
+#[test]
+fn the_recorded_429_ends_the_run_with_a_limit() {
+    let events = translated("provider_limit");
+    let (end, _) = run_end(&events);
+    assert_eq!(end, RunEnd::Failed);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        AdapterEvent::Limit(canterlot_worker::adapter::LimitFact::Reached {
+            window: canterlot_worker::adapter::LimitWindow::FiveHour,
+            resets_at_ms: None,
+        })
+    )));
+}
+
+#[test]
+fn the_recorded_overflow_ends_the_run_with_context_exhausted() {
+    let events = translated("provider_context");
+    let (end, _) = run_end(&events);
+    assert_eq!(end, RunEnd::Failed);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::ContextExhausted))
+    );
+}

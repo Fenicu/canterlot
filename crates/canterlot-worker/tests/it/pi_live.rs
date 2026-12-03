@@ -12,8 +12,8 @@ use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use canterlot_worker::{
     adapter::{
         Adapter, AdapterError, AdapterEvent, AgentCallResult, CloseMode, CompactOutcome,
-        DecisionOutcome, ForkSpec, InstructionMode, InstructionSpec, InterruptOutcome, LocalFile,
-        RunEnd, SettingsChange, StartSpec, SteerOutcome, Transmission, TransmitOutcome,
+        DecisionOutcome, ForkSpec, InstructionMode, InstructionSpec, InterruptOutcome, LimitFact,
+        LocalFile, RunEnd, SettingsChange, StartSpec, SteerOutcome, Transmission, TransmitOutcome,
         pi::PiAdapter,
     },
     config::PiConfig,
@@ -1615,4 +1615,35 @@ async fn side_chat_forks_the_parent_and_resumes_its_own_file() {
     assert!(continued.contains("SIDE_QUESTION"), "{continued}");
     assert!(continued.contains("SIDE_ANSWER"), "{continued}");
     resume.close().await;
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn a_429_from_the_provider_becomes_a_limit_outcome() {
+    let lab = Lab::start(vec![Reply::Limited {
+        body: json!({"error": {
+            "message": "Rate limit exceeded. Please retry after 60 seconds.",
+            "type": "rate_limit_error",
+            "code": "rate_limit_exceeded",
+        }}),
+        retry_after_s: 60,
+    }])
+    .await;
+    let mut settings: Value =
+        serde_json::from_slice(&fs::read(lab.agent.join("settings.json")).unwrap()).unwrap();
+    settings["retry"] = json!({"enabled": false});
+    fs::write(lab.agent.join("settings.json"), settings.to_string()).unwrap();
+
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("Say hi").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Failed);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::Limit(LimitFact::Reached { .. }))),
+        "{events:?}"
+    );
+    bench.close().await;
 }
