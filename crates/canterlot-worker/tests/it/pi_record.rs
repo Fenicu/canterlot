@@ -543,6 +543,33 @@ async fn record_provider_limit_and_context() {
 
 #[tokio::test]
 #[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn record_provider_limit_kimi() {
+    if !recording() {
+        return;
+    }
+    // Kimi отвечает на исчерпанную квоту телом без обёртки `error`.
+    let lab = Lab::start(vec![Reply::Limited {
+        body: json!({
+            "message": "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota",
+            "type": "exceeded_current_quota_error",
+        }),
+        retry_after_s: 60,
+    }])
+    .await;
+    let mut settings = settings_json();
+    settings["retry"] = json!({"enabled": false});
+    fs::write(lab.agent.join("settings.json"), settings.to_string()).unwrap();
+    let mut session = lab.spawn(&[]);
+    session
+        .request(json!({"type":"prompt","message":"Say hi"}))
+        .await;
+    session.wait_settled().await.expect("settle");
+    session.write_fixture("provider_limit_kimi", &lab.replacements());
+    assert!(session.finish().await.success());
+}
+
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
 async fn record_no_models() {
     if !recording() {
         return;
