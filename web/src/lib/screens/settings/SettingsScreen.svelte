@@ -32,6 +32,7 @@
   import AgentReminderSetting from './AgentReminderSetting.svelte';
   import ProviderBillingSetting from './ProviderBillingSetting.svelte';
   import MemoryScreen from './MemoryScreen.svelte';
+  import HomeSettings from './HomeSettings.svelte';
   import HibernateSetting from './HibernateSetting.svelte';
   import DictationSettings from './DictationSettings.svelte';
   import SnippetsSettings from './SnippetsSettings.svelte';
@@ -157,6 +158,8 @@
             <section class="setting"><h3>Тема</h3><PalettePicker /></section>
             <section class="setting"><h3>Скорость анимаций</h3><p class="note">Появление текста, дорожки этапов и раскрытие блоков. Системное уменьшение движения имеет приоритет</p><Segmented name="motion" label="Скорость анимаций" options={[{ value: 'off', label: 'Выкл' }, { value: 'slower', label: 'Медленнее' }, { value: 'normal', label: 'Обычно' }, { value: 'faster', label: 'Быстрее' }]} bind:value={motion} /></section>
           </div>
+        {:else if category === 'home'}
+          <HomeSettings />
         {:else if category === 'input'}
           <h3 class="group-title">Поле ввода</h3>
           <div class="group">

@@ -3,6 +3,7 @@ import type { LayoutMode } from '#lib/shell/layout.js';
 /** Разделы настроек по порядку; адрес раздела — `/settings?c=<id>`. */
 export const SETTINGS_CATEGORIES = [
   { id: 'appearance', title: 'Внешний вид', hint: 'Режим, тема, анимации' },
+  { id: 'home', title: 'Главный экран', hint: 'Вид лимитов, подписки, напоминания' },
   { id: 'input', title: 'Ввод и чтение', hint: 'Enter, подсказки, рассуждения' },
   { id: 'limits', title: 'Лимиты и делегирование', hint: 'Пороги, резерв, оплата, запуск без вопроса' },
   { id: 'cloud', title: 'Облако', hint: 'Бюджет, автоматический режим, профили' },
