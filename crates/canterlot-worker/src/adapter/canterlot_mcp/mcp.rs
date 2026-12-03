@@ -539,7 +539,10 @@ fn session_input_schema(mcp_name: &str) -> Value {
                 "permission_mode": {"type": "string", "description": "Not wider than this session's mode."},
                 "subscribe": {"type": "boolean", "default": true},
                 "attachment_ids": attachments,
-                "nudge": {"description": "true, false or nudge_set fields without session_id."},
+                "nudge": {
+                    "description": "true, false or nudge_set fields without session_id.",
+                    "anyOf": [{"type": "boolean"}, {"type": "object"}],
+                },
                 "watchdog_minutes": {"type": "integer", "minimum": 5, "maximum": 1440, "description": "Wake you if the session has not settled by then."},
                 "queue": {"type": "boolean", "default": true, "description": "Queue the spawn when a limit or the machine is busy (default true); false answers an error instead."},
                 "plan_task": {"type": "integer", "minimum": 1, "description": "Number of a task in your plan (plan_list): the new session becomes its executor."},
@@ -594,13 +597,13 @@ fn session_input_schema(mcp_name: &str) -> Value {
                     "additionalProperties": false,
                     "required": ["kind"],
                     "properties": {
-                        "kind": {"enum": ["session_state", "limit_reset", "file", "machine"]},
+                        "kind": {"type": "string", "enum": ["session_state", "limit_reset", "file", "machine"]},
                         "session_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20},
-                        "states": {"type": "array", "items": {"enum": ["idle", "waiting_for_user", "stalled", "quota_paused", "failed", "stopped", "deleted"]}},
+                        "states": {"type": "array", "items": {"type": "string", "enum": ["idle", "waiting_for_user", "stalled", "quota_paused", "failed", "stopped", "deleted"]}},
                         "all": {"type": "boolean", "description": "Wait until every listed session settles (default: any)."},
-                        "provider": {"enum": ["claude", "codex", "opencode"]},
+                        "provider": {"type": "string", "enum": ["claude", "codex", "opencode"]},
                         "account": {"type": "string", "pattern": "^[a-z0-9-]{1,40}$", "description": "Account of the provider's limits (limit_reset only). Default: the account of your own harness on your machine, else owner."},
-                        "window": {"enum": ["five_hour", "weekly", "monthly", "weekly_fable"]},
+                        "window": {"type": "string", "enum": ["five_hour", "weekly", "monthly", "weekly_fable"]},
                         "below_percent": {"type": "number", "minimum": 0, "maximum": 100},
                         "path": {"type": "string", "description": "Absolute or relative to your workdir."},
                         "min_bytes": {"type": "integer", "minimum": 0},
@@ -758,7 +761,10 @@ fn session_input_schema(mcp_name: &str) -> Value {
                 "subject": {"type": "string", "minLength": 1, "maxLength": 160},
                 "body": {"type": "string", "minLength": 1},
                 "level": {"type": "string", "enum": ["project", "domain"]},
-                "valid_until": {"type": ["string", "null"], "description": "RFC 3339 time; null clears it."},
+                "valid_until": {
+                    "description": "RFC 3339 time; null clears it.",
+                    "anyOf": [{"type": "string"}, {"type": "null"}],
+                },
             },
             "required": ["id", "expected_version"],
             "additionalProperties": false,
@@ -792,7 +798,10 @@ fn session_input_schema(mcp_name: &str) -> Value {
         "settings_propose_routing" => json!({
             "type": "object",
             "properties": {
-                "policy": {"description": "Full new routing policy, or null for the built-in."},
+                "policy": {
+                    "description": "Full new routing policy, or null for the built-in.",
+                    "anyOf": [{"type": "object"}, {"type": "null"}],
+                },
                 "reason": {"type": "string", "description": "Why the change is needed."},
                 "base_revision": {"type": "integer", "description": "Revision read from canterlot_routing_policy."},
             },
@@ -2137,6 +2146,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Строгий JSON Schema Moonshot: у узла есть `type`, либо `anyOf`/`oneOf` без
+    /// `type` на родителе, где типизирован каждый вариант.
+    fn assert_typed_schema_node(tool: &str, path: &str, node: &Value) {
+        if let Some((keyword, variants)) = ["anyOf", "oneOf"]
+            .iter()
+            .find_map(|keyword| node.get(*keyword).map(|value| (*keyword, value)))
+        {
+            assert!(
+                node.get("type").is_none(),
+                "{tool}: {path}: {keyword} carries types on children, not on the parent: {node}"
+            );
+            let variants = variants
+                .as_array()
+                .unwrap_or_else(|| panic!("{tool}: {path}: {keyword} must be an array: {node}"));
+            assert!(
+                !variants.is_empty(),
+                "{tool}: {path}: empty {keyword}: {node}"
+            );
+            for (index, variant) in variants.iter().enumerate() {
+                assert_typed_schema_node(tool, &format!("{path}.{keyword}[{index}]"), variant);
+            }
+            return;
+        }
+        assert!(
+            node.get("type").is_some(),
+            "{tool}: {path}: schema node without type: {node}"
+        );
+        if let Some(properties) = node.get("properties").and_then(Value::as_object) {
+            for (key, child) in properties {
+                assert_typed_schema_node(tool, &format!("{path}.properties.{key}"), child);
+            }
+        }
+        if let Some(items) = node.get("items") {
+            assert_typed_schema_node(tool, &format!("{path}.items"), items);
+        }
+        if node
+            .get("additionalProperties")
+            .is_some_and(Value::is_object)
+        {
+            assert_typed_schema_node(
+                tool,
+                &format!("{path}.additionalProperties"),
+                &node["additionalProperties"],
+            );
+        }
+    }
+
+    #[test]
+    fn every_listed_schema_node_has_a_type() {
+        for tool_set in [
+            ToolSet::ApproveAndLimits,
+            ToolSet::LimitsOnly,
+            ToolSet::Side,
+        ] {
+            for provider in ["claude", "codex", "opencode", "pi"] {
+                let listing = tools_list(tool_set, provider);
+                let tools = listing["tools"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{tool_set:?}/{provider}: tools is not an array"));
+                for tool in tools {
+                    let name = tool["name"].as_str().expect("tool name");
+                    let schema = &tool["inputSchema"];
+                    assert_eq!(
+                        schema.get("type").and_then(Value::as_str),
+                        Some("object"),
+                        "{name}: inputSchema root must be an object: {schema}"
+                    );
+                    assert_typed_schema_node(name, "inputSchema", schema);
+                }
+            }
+        }
+    }
+
+    /// Ответ tools/list для Pi: Moonshot принимает только строгий JSON Schema.
+    /// Пишет его в файл из CANTERLOT_DUMP_MCP_TOOLS, чтобы сверить схему живым API.
+    #[test]
+    #[ignore = "запускается вручную и пишет файл по переменной окружения CANTERLOT_DUMP_MCP_TOOLS"]
+    fn dump_pi_tools_list() {
+        let path =
+            std::env::var("CANTERLOT_DUMP_MCP_TOOLS").expect("CANTERLOT_DUMP_MCP_TOOLS is not set");
+        let listing = tools_list(ToolSet::LimitsOnly, "pi");
+        let text = serde_json::to_string_pretty(&listing).expect("tools/list JSON");
+        std::fs::write(&path, text).expect("write tools/list dump");
     }
 
     #[test]
