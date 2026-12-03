@@ -33,7 +33,14 @@ describe('shell/connection toast view', () => {
   }
   const toast = () => document.querySelector<HTMLButtonElement>('[data-toast="link"]');
 
+  it('names the day when the data is older than today', () => {
+    vi.setSystemTime(new Date(2026, 0, 2, 9, 0));
+    show({ lastAt: new Date(2026, 0, 1, 14, 32).getTime() });
+    expect(toast()?.textContent).toContain('данные на вчера 14:32');
+  });
+
   it('says what happened, dates the data and reads it out', () => {
+    vi.setSystemTime(new Date(2026, 0, 1, 15, 0));
     show({ lastAt: new Date(2026, 0, 1, 14, 32).getTime() });
     expect(toast()?.textContent).toContain('Нет связи с сервером. Переподключаюсь…');
     expect(toast()?.textContent).toContain('данные на 14:32');

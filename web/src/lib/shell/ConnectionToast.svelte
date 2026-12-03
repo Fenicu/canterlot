@@ -3,6 +3,7 @@
   import { announce } from '#lib/a11y/announce.js';
   import { fmt } from '#lib/format/ru.js';
   import type { ConnectionPhase } from '#lib/sync/connection.js';
+  import { ticker } from '#lib/ticker.svelte.js';
   import { dropIn, dropOut } from '#lib/ui/arrive.js';
   import InkIcon from '#lib/ui/InkIcon.svelte';
   import { swapOn } from '#lib/ui/swap.js';
@@ -31,6 +32,7 @@
     }
   });
   onDestroy(() => model.dispose());
+  const today = $derived(ticker.day);
 
   $effect(() => {
     const status = [phase, since, now] as const;
@@ -82,7 +84,7 @@
     >
       <!-- Пока связи нет, это дышащий набросок; вернулась, и значок прописывается один раз в тоне успеха. -->
       <span class="link"><InkIcon name={shown.tone === 'success' ? 'wifi' : 'wifiOff'} size="normal" state={shown.tone === 'success' ? 'ink' : 'sketch'} /></span>
-      <span class="text"><span class="words" use:swapOn={{ text: shown.text, key: shown.kind }}></span>{#if shown.kind === 'down' && lastAt > 0}<span class="stamp">· данные на {fmt.clock(lastAt)}</span>{/if}</span>
+      <span class="text"><span class="words" use:swapOn={{ text: shown.text, key: shown.kind }}></span>{#if shown.kind === 'down' && lastAt > 0}<span class="stamp">· данные на {fmt.messageTime(lastAt, today)}</span>{/if}</span>
       <span class="sr-only">Закрыть уведомление</span>
     </button>
   {/if}
