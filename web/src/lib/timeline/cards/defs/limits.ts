@@ -23,11 +23,8 @@ export interface LimitsData {
   rows: LimitRow[];
 }
 
-const LABELS: [RegExp, string, string][] = [
-  [/^Claude API budget$/i, 'claude', 'Claude'],
-  [/^Codex API budget$/i, 'codex', 'Codex'],
-  [/^OpenCode API budget$/i, 'opencode', 'OpenCode']
-];
+// Строка отчёта хаба: «<имя из реестра> API budget», у нескольких учётных записей — с меткой.
+const HEAD = /^([^:]+?) API budget(?: \(([^):]*)\))?:\s*(.*)$/;
 
 const WINDOWS: Record<string, LimitMeter['window']> = { 'five-hour': 'five', 'Fable weekly': 'fable', weekly: 'week', monthly: 'month' };
 
@@ -43,19 +40,18 @@ export function parseLimits(text: string): LimitRow[] {
   const rows: LimitRow[] = [];
   for (const raw of text.split('\n')) {
     const line = raw.trim();
-    const head = /^([^:]+):\s*(.*)$/.exec(line);
+    const head = HEAD.exec(line);
     if (!head) continue;
-    const known = LABELS.find(([pattern]) => pattern.test(head[1]!.trim()));
-    if (!known) continue;
+    const [, name, account, body] = head;
     const meters: LimitMeter[] = [];
-    for (const part of head[2]!.split(';')) {
+    for (const part of body!.split(';')) {
       const match = /(five-hour|Fable weekly|weekly|monthly) window ([\d.]+)% used/.exec(part);
       if (!match) continue;
       const usedPermille = Math.round(Number(match[2]) * 10);
       const remaining = remainingPct(usedPermille);
       meters.push({ window: WINDOWS[match[1]!]!, usedPermille, remaining, text: remainingText(usedPermille), tone: meterTone(remaining), resetsAt: reset(part) });
     }
-    rows.push({ provider: known[1], label: known[2], meters, empty: meters.length === 0 });
+    rows.push({ provider: name!.toLowerCase(), label: account ? `${name} (${account})` : name!, meters, empty: meters.length === 0 });
   }
   return rows;
 }
