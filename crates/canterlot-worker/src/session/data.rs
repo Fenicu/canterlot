@@ -297,8 +297,10 @@ async fn ship(
                     continue;
                 }
                 for record in &records {
-                    if let Some(RecordBody { body: Some(record_body::Body::LimitObserved(observation)), .. }) = &record.body {
-                        live_limits.note_observation(observation);
+                    match record.body.as_ref().and_then(|record| record.body.as_ref()) {
+                        Some(record_body::Body::LimitObserved(observation)) => live_limits.note_observation(observation),
+                        Some(record_body::Body::RunFinished(finished)) => live_limits.note_run_finished(finished),
+                        _ => {}
                     }
                 }
                 ready = pack(journal, records, hub_records)?;

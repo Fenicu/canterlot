@@ -762,6 +762,7 @@ impl Worker {
         let mut idle_ticker = crate::machine::limits::IdleTicker::default();
         let mut routes: HashMap<String, Arc<dyn crate::machine::limits::LimitsSource>> =
             HashMap::new();
+        let catalogs = Arc::new(catalog::Catalogs::new());
         let codexbar_path = config.machine.codexbar_path.clone();
         let limits_interval = config.machine.limits_poll_interval();
         let codexbar = |fallback: Option<Arc<dyn crate::machine::limits::LimitsSource>>| {
@@ -794,6 +795,21 @@ impl Worker {
         }
         if config.opencode.is_some() {
             routes.insert("opencode".into(), codexbar(None));
+        }
+        if let Some(pi) = &config.pi {
+            use crate::machine::limits::{
+                KIMI_PI_PROVIDER, KIMI_POLL_INTERVAL, KIMI_PROVIDER, KimiUsageSource,
+            };
+            let models = catalogs.clone();
+            idle_ticker.register(KIMI_PROVIDER, KIMI_POLL_INTERVAL);
+            routes.insert(
+                KIMI_PROVIDER.into(),
+                Arc::new(KimiUsageSource::new(
+                    pi.clone(),
+                    config.data_dir.clone(),
+                    Arc::new(move || models.has_pi_provider(KIMI_PI_PROVIDER)),
+                )),
+            );
         }
         let limits_source: Arc<dyn crate::machine::limits::LimitsSource> = if routes.is_empty() {
             default_source
@@ -837,7 +853,7 @@ impl Worker {
             metrics_task: None,
             metrics_epoch: 0,
             workdirs,
-            catalogs: std::sync::Arc::new(catalog::Catalogs::new()),
+            catalogs,
             catalog_retry_delays: None,
             catalog_tasks: Vec::new(),
             sweeper: None,
@@ -1942,6 +1958,7 @@ impl Worker {
         );
         tokio::pin!(data_loop);
         let idle_ticker = &mut self.idle_ticker;
+        let live_limits = self.live_limits.clone();
         let limits_source = self.limits_source.clone();
         type StoreFuture = Pin<Box<dyn Future<Output = Result<StoreReply, WorkerError>> + Send>>;
         let mut operation: Option<StoreFuture> = None;
@@ -2440,6 +2457,10 @@ impl Worker {
                     for provider in due {
                         if polls.len() < 8 && !polls.iter().any(|(queued, _)| *queued == provider) { polls.push_back((provider, PollKind::Idle)); }
                     }
+                }
+                _ = live_limits.kimi_turn_ended(), if pilot && polls.len() < 8 => {
+                    let provider = crate::machine::limits::KIMI_PROVIDER;
+                    if !polls.iter().any(|(queued, _)| queued == provider) { polls.push_back((provider.into(), PollKind::Hub)); }
                 }
                 fetched=async{limits_operation.as_mut().unwrap().await}, if limits_operation.is_some()=>{
                     limits_operation=None;

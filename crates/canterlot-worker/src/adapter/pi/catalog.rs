@@ -287,7 +287,7 @@ fn probe_settings(owner: &Path) -> std::io::Result<Value> {
 }
 
 /// Ссылки на вход владельца и его ресурсы; настройки и сессии — свои.
-fn assemble_probe_agent(owner: &Path, work: &Path) -> std::io::Result<PathBuf> {
+pub(super) fn assemble_probe_agent(owner: &Path, work: &Path) -> std::io::Result<PathBuf> {
     let layout = ExecLayout {
         exec_dir: work.to_owned(),
         agent_dir: work.join("agent"),
@@ -313,7 +313,7 @@ fn assemble_probe_agent(owner: &Path, work: &Path) -> std::io::Result<PathBuf> {
     Ok(layout.agent_dir)
 }
 
-struct ProbeSession {
+pub(super) struct ProbeSession {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Lines<BufReader<ChildStdout>>,
@@ -321,13 +321,14 @@ struct ProbeSession {
 }
 
 impl ProbeSession {
-    async fn start(
+    pub(super) async fn start(
         install: &PiInstall,
         assets: &PiAssets,
         work: &Path,
         agent: &Path,
+        extra: &[OsString],
     ) -> Result<Self, PiProbeError> {
-        let args: Vec<OsString> = vec![
+        let mut args: Vec<OsString> = vec![
             "--agent-dir".into(),
             agent.into(),
             "--session-dir".into(),
@@ -336,6 +337,7 @@ impl ProbeSession {
             "--no-mcp".into(),
             "--no-approve".into(),
         ];
+        args.extend_from_slice(extra);
         let mut command = launch_command(install, assets, &args);
         command
             .env("HOME", work.join("home"))
@@ -399,7 +401,22 @@ impl ProbeSession {
         }
     }
 
-    async fn close(mut self) {
+    /// Следующий кадр stdout; строки не в JSON пропускаются. Срок задаёт вызывающий.
+    pub(super) async fn next_frame(&mut self) -> Result<Value, PiProbeError> {
+        loop {
+            let line = self
+                .lines
+                .next_line()
+                .await
+                .map_err(|error| PiProbeError::Io(error.to_string()))?
+                .ok_or(PiProbeError::Closed)?;
+            if let Ok(frame) = serde_json::from_str(&line) {
+                return Ok(frame);
+            }
+        }
+    }
+
+    pub(super) async fn close(mut self) {
         drop(self.stdin.take());
         if tokio::time::timeout(EXIT_GRACE, self.child.wait())
             .await
@@ -411,13 +428,13 @@ impl ProbeSession {
     }
 }
 
-fn home() -> PathBuf {
+pub(super) fn home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
 }
 
-fn env(name: &str) -> Option<OsString> {
+pub(super) fn env(name: &str) -> Option<OsString> {
     std::env::var_os(name)
 }
 
@@ -435,7 +452,7 @@ pub async fn probe(
         assemble_probe_agent(&owner, work).map_err(|error| PiProbeError::Io(error.to_string()))?;
     let assets =
         write_assets(&work.join("exec")).map_err(|error| PiProbeError::Io(error.to_string()))?;
-    let mut session = ProbeSession::start(install, &assets, work, &agent).await?;
+    let mut session = ProbeSession::start(install, &assets, work, &agent, &[]).await?;
 
     let state = session.request("get_state", Value::Null).await?;
     let owner_default = state["data"]["thinkingLevel"].as_str().map(str::to_owned);

@@ -20,9 +20,10 @@ pub mod process;
 pub mod replay;
 pub mod rpc;
 pub mod sessions;
+pub mod usage;
 pub mod version;
 
-pub use assets::{PiAssets, launch_command, write_assets};
+pub use assets::{PiAssets, launch_command, write_assets, write_usage_extension};
 pub use catalog::{PiCatalog, PiModel, PiProbeError};
 pub use install::{PiInstall, PiInstallError, owner_agent_dir, resolve};
 
