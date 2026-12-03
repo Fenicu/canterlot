@@ -162,6 +162,21 @@ pub struct ProviderLimits {
     #[serde(skip)]
     pub status: Option<crate::provider_status::Status>,
 }
+impl ProviderLimits {
+    /// У пары есть хоть одно окно лимита. Pi лимитов не отдаёт: его строка, созданная
+    /// запуском сессии, не показывается, пока ни одного окна нет.
+    pub fn has_windows(&self) -> bool {
+        [
+            self.five_hour.as_ref(),
+            self.weekly.as_ref(),
+            self.weekly_fable.as_ref(),
+            self.monthly.as_ref(),
+        ]
+        .iter()
+        .any(|window| window.is_some())
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct WindowState {
     pub used_permille: u16,
@@ -936,6 +951,9 @@ pub async fn shown(
                 .any(|(provider, account)| *provider == p.provider && *account == p.account)
         })
         .collect();
+    // У Pi нет понятия лимитов: его пустая строка только сбивает полосу и отчёт,
+    // а с первым окном строка вернётся сама.
+    rows.retain(|row| row.provider != "pi" || row.has_windows());
     for row in &mut rows {
         row.credential_expires_at =
             credential_expires_at(&mut *conn, owner_id, &row.provider, &row.account).await?;

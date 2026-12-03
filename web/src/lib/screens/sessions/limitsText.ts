@@ -61,15 +61,23 @@ export interface LimitStrip {
 
 const TONE_RANK = { default: 0, warning: 1, danger: 2, reserve: 3 } as const;
 
+/** У провайдера есть хоть одно окно лимита. */
+export function hasWindows(provider: ProviderLimits): boolean {
+  return Boolean(provider.five_hour || provider.weekly || provider.weekly_fable || provider.monthly);
+}
+
 export function limitStrip(
   providers: ProviderLimits[],
   now: number,
   cfg: LimitThresholds,
   opts: { prefer?: string } = {},
 ): LimitStrip {
-  const multi = multiAccountProviders(providers);
+  // У Pi нет понятия лимитов: его строка без единого окна не показывается, иначе она
+  // вечно говорила бы «нет данных»; с первым окном строка вернётся. То же правило у хаба.
+  const visible = providers.filter((provider) => provider.provider !== "pi" || hasWindows(provider));
+  const multi = multiAccountProviders(visible);
   // Записи одного провайдера идут подряд: сначала `owner`, затем остальные по имени.
-  const ordered = providers.toSorted(
+  const ordered = visible.toSorted(
     (a, b) =>
       providerRank(a.provider, opts.prefer) - providerRank(b.provider, opts.prefer) ||
       accountRank(a).localeCompare(accountRank(b)),
@@ -111,7 +119,7 @@ function limitRow(
     week: view.week,
     fable: view.fable,
     month: view.month,
-    empty: !provider.five_hour && !provider.weekly && !provider.weekly_fable && !provider.monthly,
+    empty: !hasWindows(provider),
     reserve: provider.weekly_reserve_active,
     estimated: provider.data_confidence === "estimated",
     status: statusBadge(provider.provider, provider.status),

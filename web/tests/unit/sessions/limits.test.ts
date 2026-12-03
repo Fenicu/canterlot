@@ -168,6 +168,19 @@ describe("sessions/limits", () => {
     expect(limitStrip([only], NOW, cfg).rows[0]).toMatchObject({ empty: true });
   });
 
+  it("a_pi_row_without_windows_is_hidden_and_returns_with_the_first_window", () => {
+    // У Pi нет понятия лимитов: строка, созданная запуском сессии, не получает «нет данных».
+    const pi: ProviderLimits = { provider: "pi", weekly_reserve_active: false, five_hour: null, weekly: null };
+    const strip = limitStrip([provider("claude", 100, 100), pi], NOW, cfg);
+    expect(strip.rows.map((row) => row.provider)).toEqual(["claude"]);
+    // Окно у Pi появится — строка вернётся сама.
+    const withWindow = limitStrip([provider("claude", 100, 100), provider("pi", null, 300)], NOW, cfg);
+    expect(withWindow.rows.map((row) => row.provider)).toEqual(["claude", "pi"]);
+    // Остальные провайдеры без окон по-прежнему говорят «нет данных».
+    const codex = limitStrip([provider("codex", null, null)], NOW, cfg);
+    expect(codex.rows[0]).toMatchObject({ provider: "codex", empty: true });
+  });
+
   it("estimated_confidence_is_kept_on_the_provider_row", () => {
     const estimated = { ...provider("claude", 100, 200), data_confidence: "estimated" as const };
     const strip = limitStrip([estimated, provider("codex", 100, 200)], NOW, cfg);
