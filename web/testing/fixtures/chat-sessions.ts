@@ -109,9 +109,9 @@ export function seedChatSessions(api: FakeHubApi, opts: { machines?: number } = 
 	};
 	const observed = ago(1);
 	const limits: ProviderLimits[] = [
-		{ provider: 'claude', weekly_reserve_active: false, five_hour: { used_permille: 120, resets_at: ahead(3), observed_at: observed }, weekly: { used_permille: 250, resets_at: ahead(100), observed_at: observed } },
-		{ provider: 'codex', weekly_reserve_active: false, five_hour: { used_permille: 0, resets_at: ahead(4), observed_at: observed }, weekly: { used_permille: 900, resets_at: ahead(80), observed_at: observed } },
-		{ provider: 'opencode', weekly_reserve_active: false, five_hour_absent: true, weekly: { used_permille: 200, resets_at: ahead(90), observed_at: observed }, monthly: { used_permille: 460, resets_at: ahead(300), observed_at: observed } }
+		{ provider: 'claude', plan: 'Claude Max 20x', weekly_reserve_active: false, five_hour: { used_permille: 120, resets_at: ahead(3), observed_at: observed }, weekly: { used_permille: 250, resets_at: ahead(100), observed_at: observed } },
+		{ provider: 'codex', plan: 'ChatGPT Plus', weekly_reserve_active: false, five_hour: { used_permille: 0, resets_at: ahead(4), observed_at: observed }, weekly: { used_permille: 900, resets_at: ahead(80), observed_at: observed } },
+		{ provider: 'opencode', plan: null, weekly_reserve_active: false, five_hour_absent: true, weekly: { used_permille: 200, resets_at: ahead(90), observed_at: observed }, monthly: { used_permille: 460, resets_at: ahead(300), observed_at: observed } }
 	];
 	api.limits = limits;
 	const record: MachineRecord = {

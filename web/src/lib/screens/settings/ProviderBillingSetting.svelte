@@ -2,15 +2,25 @@
   import { onMount } from 'svelte';
   import { getProviderBilling, putProviderBilling } from '#lib/api/client.js';
   import { ApiError } from '#lib/api/http.js';
+  import { browserRuntime } from '#lib/app/browser.js';
+  import type { Runtime } from '#lib/app/runtime.js';
+  import { displayName, subscriptionPlan } from '#lib/limits/names.js';
+  import { limitDisplay, loadLimitDisplay } from '#lib/limits/store.svelte.js';
   import Button from '#lib/ui/Button.svelte';
   import { setProviderBilling } from '#lib/stores/providerBilling.svelte.js';
-  import { checkPayDay, settingNote, type ProviderBillingView } from './providerBilling.js';
+  import { checkPayDay, settingNote, type ProviderBilling, type ProviderBillingView } from './providerBilling.js';
 
   let view = $state<ProviderBillingView | null>(null);
   let drafts = $state<Record<string, string>>({});
   let errors = $state<Record<string, string>>({});
   let error = $state('');
   let busy = $state('');
+  let runtime = $state<Runtime | null>(null);
+
+  /** `label` хаба — название из реестра: оно остаётся, когда нет ни своего, ни тарифа. */
+  function title(p: ProviderBilling): string {
+    return displayName({ id: p.provider, label: p.label }, limitDisplay.display.names, subscriptionPlan(runtime?.list.limits ?? [], p.provider));
+  }
 
   function accept(next: ProviderBillingView) {
     view = next;
@@ -23,7 +33,11 @@
     try { accept((await getProviderBilling()).data); }
     catch { error = 'Не удалось загрузить дни оплаты. Повторите при восстановлении связи'; }
   }
-  onMount(() => { void load(); });
+  onMount(() => {
+    void load();
+    void loadLimitDisplay();
+    void browserRuntime().then((value) => { runtime = value; }).catch(() => undefined);
+  });
 
   async function send(provider: string, payDay: number | null) {
     if (busy) return;
@@ -58,7 +72,7 @@
       {#each view.providers as p (p.provider)}
         <div class="row" data-provider={p.provider}>
           <label class="field">
-            <span>{p.label}: день месяца</span>
+            <span>{title(p)}: день месяца</span>
             <input type="number" min="1" max="31" step="1" inputmode="numeric" placeholder="не задан"
               value={drafts[p.provider] ?? ''} aria-invalid={errors[p.provider] ? 'true' : undefined}
               disabled={busy !== ''}

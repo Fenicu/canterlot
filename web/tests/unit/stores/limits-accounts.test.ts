@@ -192,6 +192,21 @@ describe("account label on the strip", () => {
   });
 });
 
+describe("plan label from events", () => {
+  it("replaces_clears_and_keeps_the_plan_of_one_account", () => {
+    const list = snapshot([{ ...row("claude", undefined, 100), plan: "Claude Max 5x" }]);
+    const apply = (extra: object, seq: string) => list.applier.applyEvents([limitsChanged("claude", undefined, 200, seq, extra)]);
+
+    apply({ plan: "Claude Max 20x" }, "2");
+    expect(list.limits[0]!.plan).toBe("Claude Max 20x");
+    // Старый хаб поле не присылает: прежний тариф остаётся.
+    apply({}, "3");
+    expect(list.limits[0]!.plan).toBe("Claude Max 20x");
+    apply({ plan: null }, "4");
+    expect(list.limits[0]!.plan).toBeNull();
+  });
+});
+
 describe("credentials per machine", () => {
   const expires = "2026-12-30T00:00:00.000Z";
   const base = (extra: Partial<ProviderLimits>): ProviderLimits => ({ ...row("claude", undefined, 100), ...extra });

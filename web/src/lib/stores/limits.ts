@@ -83,6 +83,8 @@ export interface ProviderLimits {
   provider: string;
   /** Учётная запись лимитов; нет поля или `owner` — запись по умолчанию. */
   account?: string;
+  /** Готовая подпись тарифа от хаба («Claude Max 20x»); `null` или нет поля — тариф неизвестен. */
+  plan?: string | null;
   five_hour?: LimitWindow | null;
   weekly?: LimitWindow | null;
   weekly_fable?: LimitWindow | null;

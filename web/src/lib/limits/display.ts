@@ -23,3 +23,12 @@ export function setHidden(display: LimitDisplay, id: string, hidden: boolean): L
   const rest = display.hidden.filter((item) => item !== id);
   return { ...display, hidden: hidden ? [...rest, id] : rest };
 }
+
+/** Своё название подписки; пустое поле убирает ключ — так хаб возвращает тариф или название из реестра. */
+export function setName(display: LimitDisplay, id: string, text: string): LimitDisplay {
+  const names = { ...display.names };
+  const name = text.trim();
+  if (name) names[id] = name;
+  else delete names[id];
+  return { ...display, names };
+}

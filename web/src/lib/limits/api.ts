@@ -25,5 +25,7 @@ export function fetchLimitDisplay(): Promise<LimitDisplay> {
 }
 
 export async function putLimitDisplay(display: LimitDisplay, key: string): Promise<LimitDisplay> {
-  return (await http<LimitDisplay>('PUT', '/api/v1/limit-display', display, { idempotencyKey: key })).data;
+  // `names` уходит всегда: на правило хаба «без поля сохранить прежние» приложение не полагается.
+  const body: LimitDisplay = { ...display, names: display.names ?? {} };
+  return (await http<LimitDisplay>('PUT', '/api/v1/limit-display', body, { idempotencyKey: key })).data;
 }
