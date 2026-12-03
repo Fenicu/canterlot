@@ -395,6 +395,71 @@ pub async fn hold_quota_in_tx(
     Ok(effect)
 }
 
+/// Подписка, которую тратит разговор и которую предлагает его машина под учётной записью
+/// `account`. `None` — пары «харнесс + модель» нет в реестре или машина её не предлагает.
+async fn conversation_subscription_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    account: &str,
+) -> Result<Option<&'static subscription_registry::Subscription>, sqlx::Error> {
+    let conversation: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
+        "select c.machine_id,c.harness,coalesce(nullif(d.effective_model,''),nullif(c.model,''))
+           from conversations c left join conversation_derived d on d.conversation_id=c.id
+          where c.id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((machine_id, harness, Some(model))) = conversation else {
+        return Ok(None);
+    };
+    let Some(subscription) = subscription_registry::subscription_of(&harness, &model) else {
+        return Ok(None);
+    };
+    // Показания чужой учётной записи не относятся к этой сессии.
+    let offered = limits::offerings(conn, None, Some(machine_id)).await?;
+    let offered = offered
+        .iter()
+        .any(|o| o.provider == subscription.id && o.account == account);
+    Ok(offered.then_some(subscription))
+}
+
+/// Провайдер, по чьим показаниям проверять сброс удержания: у Pi своей подписки нет, а
+/// сессия тратит Kimi. `None` — показания берутся у провайдера самого удержания.
+pub(crate) async fn readings_provider_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    provider: &str,
+    account: &str,
+) -> Result<Option<&'static str>, sqlx::Error> {
+    if subscription_registry::by_id(provider).is_some() {
+        return Ok(None);
+    }
+    let Some(subscription) =
+        conversation_subscription_in_tx(conn, conversation_id, account).await?
+    else {
+        return Ok(None);
+    };
+    Ok((subscription.id != provider).then_some(subscription.id))
+}
+
+/// Пара для опроса лимитов после повтора пробуждения: опрашивается подписка, по чьим
+/// показаниям проверяется сброс, иначе сам провайдер удержания.
+pub(crate) async fn poll_target(
+    pool: &PgPool,
+    conversation_id: Uuid,
+    provider: &str,
+    account: &str,
+) -> Result<(String, String), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    Ok(
+        match readings_provider_in_tx(&mut conn, conversation_id, provider, account).await? {
+            Some(readings) => (readings.to_owned(), account.to_owned()),
+            None => (provider.to_owned(), account.to_owned()),
+        },
+    )
+}
+
 /// Конец паузы по сохранённым показаниям подписки, когда факт лимита не назвал время сброса.
 /// Харнесс и модель разговора называют подписку реестра, машина — её учётную запись, а
 /// `provider_limits` хранит окна. Блокировок не берёт: показания только читаются, порядок
@@ -416,28 +481,11 @@ pub(crate) async fn subscription_reset_in_tx(
         Option<i32>,
         Option<DateTime<Utc>>,
     );
-    let conversation: Option<(Uuid, String, Option<String>)> = sqlx::query_as(
-        "select c.machine_id,c.harness,coalesce(nullif(d.effective_model,''),nullif(c.model,''))
-           from conversations c left join conversation_derived d on d.conversation_id=c.id
-          where c.id=$1",
-    )
-    .bind(conversation_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((machine_id, harness, Some(model))) = conversation else {
+    let Some(subscription) =
+        conversation_subscription_in_tx(conn, conversation_id, account).await?
+    else {
         return Ok(None);
     };
-    let Some(subscription) = subscription_registry::subscription_of(&harness, &model) else {
-        return Ok(None);
-    };
-    // Показания чужой учётной записи не относятся к этой сессии.
-    let offered = limits::offerings(conn, None, Some(machine_id)).await?;
-    if !offered
-        .iter()
-        .any(|o| o.provider == subscription.id && o.account == account)
-    {
-        return Ok(None);
-    }
     let stored: Option<StoredWindows> = sqlx::query_as(
         "select five_hour_used_permille,five_hour_resets_at,
                 weekly_used_permille,weekly_resets_at,
@@ -1309,7 +1357,16 @@ pub async fn handle_wake_in_tx(
                 poll: false,
             });
         }
-        match check_reset_confirmed(conn, provider, account, window, wake_at).await? {
+        let readings_provider = readings_provider_in_tx(conn, id, provider, account).await?;
+        match check_reset_confirmed(
+            conn,
+            readings_provider.unwrap_or(provider),
+            account,
+            window,
+            wake_at,
+        )
+        .await?
+        {
             ResetCheck::Verified => {}
             ResetCheck::NoReading if now >= wake_at + delta(config.unverified_wake_after)? => {
                 by_clock = true;

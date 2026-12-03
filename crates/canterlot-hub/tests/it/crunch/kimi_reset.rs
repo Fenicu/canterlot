@@ -275,6 +275,58 @@ async fn non_crunch_pause_without_readings_keeps_no_reset(pool: PgPool) {
     assert!(facts[0]["resets_at"].is_null());
 }
 
+/// Удержание Pi проверяется по показаниям Kimi: новый сброс выпускает ход, не дожидаясь часов.
+async fn wake_verifies_against_kimi_readings(pool: PgPool) {
+    let mut env = Env::with_config(&pool, patient_config()).await;
+    let id = pi_conversation(&env, "kimi-coding/k3", true).await;
+    let now = start();
+    let reset = now + TimeDelta::hours(3);
+    env.observe("kimi", Window::FiveHour, 1000, Some(reset), now - secs(60))
+        .await;
+    env.limit_reached(id, "pi", Window::FiveHour, None, now)
+        .await;
+    env.observe(
+        "kimi",
+        Window::FiveHour,
+        120,
+        Some(reset + TimeDelta::hours(5)),
+        reset + secs(30),
+    )
+    .await;
+    let report = env.tick(reset + secs(60)).await;
+    assert_eq!((report.fired, report.retried), (1, 0));
+    assert!(!has_quota(&holds(&pool, id).await));
+    assert_eq!(
+        wake_texts(&pool, id).await,
+        vec![LimitsConfig::default().default_resume_text]
+    );
+}
+
+/// Пока окно Kimi полно, удержание стоит, а повтор просит опрос Kimi, а не Pi.
+async fn wake_keeps_the_hold_with_a_full_kimi_reading(pool: PgPool) {
+    let mut env = Env::with_config(&pool, patient_config()).await;
+    let id = pi_conversation(&env, "kimi-coding/k3", true).await;
+    let now = start();
+    let reset = now + TimeDelta::hours(3);
+    env.observe("kimi", Window::FiveHour, 1000, Some(reset), now - secs(60))
+        .await;
+    env.limit_reached(id, "pi", Window::FiveHour, None, now)
+        .await;
+    env.observe(
+        "kimi",
+        Window::FiveHour,
+        1000,
+        Some(reset + TimeDelta::hours(5)),
+        reset + secs(30),
+    )
+    .await;
+    let report = env.tick(reset + secs(60)).await;
+    assert_eq!((report.fired, report.retried), (0, 1));
+    assert!(has_quota(&holds(&pool, id).await));
+    assert!(wake_texts(&pool, id).await.is_empty());
+    assert_eq!(env.take_polls(), vec![(env.claude, "kimi".to_owned())]);
+}
+
 /// Время сброса в самом факте сильнее сохранённых показаний.
 async fn fact_reset_wins_over_stored_reading(pool: PgPool) {
     let env = Env::new(&pool).await;
@@ -311,5 +363,7 @@ async fn kimi_reset_cases() {
         fact_reset_wins_over_stored_reading,
         non_crunch_pause_uses_the_kimi_reset,
         non_crunch_pause_without_readings_keeps_no_reset,
+        wake_verifies_against_kimi_readings,
+        wake_keeps_the_hold_with_a_full_kimi_reading,
     );
 }
