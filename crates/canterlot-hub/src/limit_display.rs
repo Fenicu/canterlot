@@ -2,8 +2,10 @@
 //! Хранится отдельно от `limit_settings`: сброс порогов удаляет их строку целиком и показ
 //! задевать не должен.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, types::Json};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -13,6 +15,8 @@ use crate::subscription_registry::SUBSCRIPTIONS;
 pub const MAX_PAYMENT_DAYS: u8 = 31;
 /// Наибольший срок пометки о входе, дней.
 pub const MAX_LOGIN_DAYS: u8 = 30;
+/// Наибольшая длина названия подписки от владельца, знаков.
+pub const MAX_NAME_CHARS: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -74,6 +78,11 @@ pub struct LimitDisplay {
     pub order: Vec<String>,
     pub hidden: Vec<String>,
     pub notes: LimitDisplayNotes,
+    /// Названия подписок от владельца по id реестра: показываются вместо названия тарифа и
+    /// названия из реестра. Своё название убирает отсутствие ключа. Прежняя PWA поля не
+    /// присылает.
+    #[serde(default)]
+    pub names: BTreeMap<String, String>,
 }
 
 impl Default for LimitDisplay {
@@ -93,12 +102,19 @@ impl Default for LimitDisplay {
                 },
                 credits: LimitToggleNote { enabled: false },
             },
+            names: BTreeMap::new(),
         }
     }
 }
 
 fn known(id: &str) -> bool {
     SUBSCRIPTIONS.iter().any(|s| s.id == id)
+}
+
+/// Название после обрезки крайних пробелов: от 1 до `MAX_NAME_CHARS` знаков без управляющих.
+fn valid_name(name: &str) -> bool {
+    let name = name.trim();
+    (1..=MAX_NAME_CHARS).contains(&name.chars().count()) && !name.chars().any(char::is_control)
 }
 
 /// Известные идентификаторы без повторов, порядок первых вхождений сохраняется.
@@ -123,6 +139,12 @@ impl LimitDisplay {
             Some("notes.payment.days")
         } else if !(1..=MAX_LOGIN_DAYS).contains(&self.notes.login.days) {
             Some("notes.login.days")
+        } else if !self
+            .names
+            .iter()
+            .all(|(id, name)| known(id) && valid_name(name))
+        {
+            Some("names")
         } else {
             None
         }
@@ -137,6 +159,12 @@ impl LimitDisplay {
             }
         }
         self.hidden = distinct_known(self.hidden);
+        self.names = self
+            .names
+            .into_iter()
+            .filter(|(id, _)| known(id))
+            .map(|(id, name)| (id, name.trim().to_owned()))
+            .collect();
         self
     }
 }
@@ -151,6 +179,7 @@ struct Row {
     login_enabled: bool,
     login_days: i16,
     credits_enabled: bool,
+    names: Json<BTreeMap<String, String>>,
 }
 
 fn decode_error() -> sqlx::Error {
@@ -161,7 +190,7 @@ fn decode_error() -> sqlx::Error {
 pub async fn view(conn: &mut PgConnection, owner_id: Uuid) -> Result<LimitDisplay, sqlx::Error> {
     let row: Option<Row> = sqlx::query_as(
         "select view, order_ids, hidden, payment_enabled, payment_days,
-                login_enabled, login_days, credits_enabled
+                login_enabled, login_days, credits_enabled, names
            from limit_display where owner_id=$1",
     )
     .bind(owner_id)
@@ -187,6 +216,7 @@ pub async fn view(conn: &mut PgConnection, owner_id: Uuid) -> Result<LimitDispla
                 enabled: row.credits_enabled,
             },
         },
+        names: row.names.0,
     }
     .normalised())
 }
@@ -201,8 +231,8 @@ pub async fn replace(
     sqlx::query(
         "insert into limit_display(owner_id, view, order_ids, hidden, payment_enabled,
                                    payment_days, login_enabled, login_days, credits_enabled,
-                                   updated_at)
-         values($1,$2,$3,$4,$5,$6,$7,$8,$9,clock_timestamp())
+                                   names, updated_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,clock_timestamp())
          on conflict(owner_id) do update set
            view=excluded.view,
            order_ids=excluded.order_ids,
@@ -212,6 +242,7 @@ pub async fn replace(
            login_enabled=excluded.login_enabled,
            login_days=excluded.login_days,
            credits_enabled=excluded.credits_enabled,
+           names=excluded.names,
            updated_at=excluded.updated_at",
     )
     .bind(owner_id)
@@ -223,6 +254,7 @@ pub async fn replace(
     .bind(display.notes.login.enabled)
     .bind(i16::from(display.notes.login.days))
     .bind(display.notes.credits.enabled)
+    .bind(Json(&display.names))
     .execute(conn)
     .await?;
     Ok(())

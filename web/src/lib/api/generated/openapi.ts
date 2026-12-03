@@ -4272,6 +4272,14 @@ export interface components {
         };
         LimitDisplay: {
             hidden: string[];
+            /**
+             * @description Названия подписок от владельца по id реестра: показываются вместо названия тарифа и
+             *     названия из реестра. Своё название убирает отсутствие ключа. Прежняя PWA поля не
+             *     присылает.
+             */
+            names?: {
+                [key: string]: string;
+            };
             notes: components["schemas"]["LimitDisplayNotes"];
             /** @description Идентификаторы подписок из `GET /api/v1/subscriptions` в порядке показа. */
             order: string[];

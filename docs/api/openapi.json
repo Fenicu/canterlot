@@ -21537,6 +21537,16 @@
               "type": "string"
             }
           },
+          "names": {
+            "type": "object",
+            "description": "Названия подписок от владельца по id реестра: показываются вместо названия тарифа и\nназвания из реестра. Своё название убирает отсутствие ключа. Прежняя PWA поля не\nприсылает.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "notes": {
             "$ref": "#/components/schemas/LimitDisplayNotes"
           },

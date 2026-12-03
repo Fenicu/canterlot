@@ -13,7 +13,8 @@ fn defaults() -> Value {
             "payment": {"enabled": true, "days": 3},
             "login": {"enabled": true, "days": 7},
             "credits": {"enabled": false}
-        }
+        },
+        "names": {}
     })
 }
 
@@ -75,7 +76,8 @@ async fn display_settings_default_save_normalise_and_survive_threshold_reset() {
             "payment": {"enabled": false, "days": 31},
             "login": {"enabled": true, "days": 30},
             "credits": {"enabled": true}
-        }
+        },
+        "names": {"claude": "Claude Ultra"}
     });
     let (status, body) = put(&f, "display-save", &saved).await;
     assert_eq!(status, StatusCode::OK);
@@ -173,4 +175,51 @@ async fn display_settings_default_save_normalise_and_survive_threshold_reset() {
     }
     let after: Value = f.get("/api/v1/limit-display").await;
     assert_eq!(after, view);
+}
+
+#[tokio::test]
+async fn owner_names_are_trimmed_validated_and_optional() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let longest = "я".repeat(40);
+    let mut body = defaults();
+    body["names"] = json!({"claude": "  Claude Ultra ", "codex": longest});
+    let (status, saved) = put(&f, "names-save", &body).await;
+    assert_eq!(status, StatusCode::OK);
+    let names = json!({"claude": "Claude Ultra", "codex": longest});
+    assert_eq!(saved["names"], names);
+    let view: Value = f.get("/api/v1/limit-display").await;
+    assert_eq!(view["names"], names);
+
+    for (case, value) in [
+        ("unknown-id", json!({"gemini": "Gemini"})),
+        ("empty", json!({"claude": ""})),
+        ("blank", json!({"claude": "   "})),
+        ("long", json!({"claude": "x".repeat(41)})),
+        ("control", json!({"claude": "Claude\u{7}Ultra"})),
+    ] {
+        let mut body = defaults();
+        body["names"] = value;
+        let (status, error) = put(&f, case, &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
+        assert_eq!(error["error"]["code"], "invalid_request", "{case}");
+        assert_eq!(error["error"]["details"]["field"], "names", "{case}");
+    }
+    let view: Value = f.get("/api/v1/limit-display").await;
+    assert_eq!(view["names"], names);
+
+    // Имя убранной из реестра подписки при чтении пропадает.
+    sqlx::query("update limit_display set names = names || '{\"gone\":\"Old\"}'::jsonb")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let view: Value = f.get("/api/v1/limit-display").await;
+    assert_eq!(view["names"], names);
+
+    // Прежняя PWA присылает настройки без `names`: запрос принимается.
+    let mut old = defaults();
+    old.as_object_mut().unwrap().remove("names");
+    let (status, saved) = put(&f, "names-omitted", &old).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(saved["names"], json!({}));
 }
