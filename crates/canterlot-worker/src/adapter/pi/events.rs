@@ -145,6 +145,8 @@ struct ToolState {
     /// Режим на момент начала вызова: сужение посреди хода не превращает
     /// уже пропущенный вызов в нарушение протокола.
     gated: bool,
+    /// Гейт или владелец отказали именно в разрешении, а не в исполнении.
+    denied: bool,
 }
 
 pub struct Translator {
@@ -232,11 +234,26 @@ impl Translator {
                     .release(&notice.tool_call_id, Some("cli_policy"), &mut out);
             }
             super::gate::GateDecision::Deny => {
+                if let Some(tool) = self.tools.get_mut(&notice.tool_call_id) {
+                    tool.denied = true;
+                }
                 self.held.release(&notice.tool_call_id, None, &mut out);
             }
-            super::gate::GateDecision::Ask => {}
+            // Вызов уже готов: ждёт решения владельца, а не генерации входа.
+            super::gate::GateDecision::Ask => {
+                self.held.release(&notice.tool_call_id, None, &mut out);
+            }
         }
         out.into()
+    }
+
+    /// Подтверждённый ответ владельца отличает отказ от ошибки исполнения.
+    pub fn on_gate_decision(&mut self, decision: &super::gate::DecisionAck) {
+        if !decision.allowed
+            && let Some(tool) = self.tools.get_mut(&decision.tool_call_id)
+        {
+            tool.denied = true;
+        }
     }
 
     /// Ввод принят: события блока приписываются этой команде.
@@ -503,6 +520,7 @@ impl Translator {
                     result_text: String::new(),
                     result_started: false,
                     gated: self.mode.is_gated(),
+                    denied: false,
                 },
             );
             self.held.hold(
@@ -831,6 +849,7 @@ impl Translator {
                         result_text: String::new(),
                         result_started: false,
                         gated,
+                        denied: false,
                     },
                 );
                 self.held.hold(
@@ -991,7 +1010,9 @@ impl Translator {
             });
         }
         let failed = frame.get("isError").and_then(Value::as_bool) == Some(true);
-        let status = if failed {
+        let status = if failed && tool.denied {
+            "declined".to_owned()
+        } else if failed {
             "failed".to_owned()
         } else {
             match result
@@ -1003,7 +1024,14 @@ impl Translator {
                 None => "completed".to_owned(),
             }
         };
-        finish_block(block, text, Some(status.clone()), out);
+        // Общая лента узнаёт ошибку по сводке результата `error`, а отказ —
+        // по статусу `declined` в сводке вызова, как у остальных адаптеров.
+        let result_status = if failed {
+            "error".to_owned()
+        } else {
+            status.clone()
+        };
+        finish_block(block, text, Some(result_status), out);
         let call_text = if tool.args.is_null() {
             String::new()
         } else {
@@ -1012,7 +1040,7 @@ impl Translator {
         let summary = if tool.name.is_empty() {
             status
         } else {
-            format!("{}: {status}", tool.name)
+            format!("{}, {status}", tool.name)
         };
         let key = self
             .blocks

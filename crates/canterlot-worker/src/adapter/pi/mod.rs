@@ -1288,6 +1288,9 @@ impl PiAdapter {
                     return;
                 }
                 UiFrame::Decision(ack) => {
+                    if let Some(translator) = self.translator.as_mut() {
+                        translator.on_gate_decision(&ack);
+                    }
                     self.gate.on_decision(ack);
                     return;
                 }

@@ -641,6 +641,20 @@ mod tests {
     }
 
     #[test]
+    fn pi_permission_wait_counts_as_tool_time() {
+        // Вызов готов к 3 с, владелец отвечал 150 с, затем инструмент завершился.
+        // Второй запрос 154–156 с; в генерацию входят только 2 + 2 с.
+        let mut b = Builder::new();
+        b.add("reasoning", 1_000, Some(2_000));
+        let call = b.add("tool_call", 3_000, Some(153_000));
+        b.result(call, 153_000);
+        b.add("text", 154_000, Some(156_000));
+        let speed = compute(&run("pi", 156_500), &b.blocks, &usage(787));
+        assert_eq!(speed[0].generation_ms, Some(4_000));
+        assert_eq!(speed[0].tokens_per_second, Some(196.8));
+    }
+
+    #[test]
     fn pi_call_allowed_by_a_cli_policy_has_no_honest_ready_time() {
         let mut b = Builder::new();
         b.add("text", 1_000, Some(2_000));
