@@ -7,13 +7,10 @@
   import { arrive } from '#lib/ui/arrive.js';
   import Button from '#lib/ui/Button.svelte';
   import Icon from '#lib/ui/Icon.svelte';
-  import InkIcon from '#lib/ui/InkIcon.svelte';
   import { swapOn } from '#lib/ui/swap.js';
 
   let {
     phase,
-    since,
-    now,
     scope,
     stale = false,
     lastAt = 0,
@@ -26,8 +23,6 @@
     onrefresh
   }: {
     phase: ConnectionPhase;
-    since: number;
-    now: number;
     scope: ScopeStatus;
     /** Снимок старше пяти секунд: подпись говорит, на какое время он снят. */
     stale?: boolean;
@@ -37,30 +32,17 @@
     update?: string;
     updateMessage?: string;
     failure?: string;
-    /** Открытая карточка облачного окна: баннер один, связь важнее. */
+    /** Открытая карточка облачного окна: самое неважное из состояний баннера. */
     cloud?: { text: string; label: string; run: () => void } | null;
     onupdate?: () => void;
     onrefresh: () => void;
   } = $props();
 
-  type Tone = 'warning' | 'danger' | 'neutral' | 'success';
+  type Tone = 'danger' | 'neutral';
   interface View { kind: string; text: string; tone: Tone; action?: { label: string; run: () => void } }
 
-  let previous = $state<ConnectionPhase | ''>('');
-  let until = $state(0);
-  let primed = false;
-
-  $effect(() => {
-    if (!primed) {
-      primed = true;
-      previous = phase;
-      return;
-    }
-    if (phase === 'live' && previous === 'reconnecting') until = now + 2000;
-    previous = phase;
-  });
-
-  // Баннер всегда один: при нескольких состояниях показывается самое важное.
+  // Баннер всегда один: при нескольких состояниях показывается самое важное. Связь сюда не входит:
+  // о ней говорит тост (ConnectionToast), который не занимает места и уходит сам.
   const view = $derived.by((): View | null => {
     if (update === 'failed') return { kind: 'update', text: updateMessage || 'Не удалось обновить приложение', tone: 'danger', action: { label: 'Повторить', run: () => onupdate?.() } };
     if (update !== 'idle') {
@@ -70,10 +52,7 @@
     }
     if (phase === 'incompatible') return { kind: 'incompatible', text: 'Доступна новая версия приложения', tone: 'neutral' };
     if (scope === 'degraded') return { kind: 'degraded', text: 'Не удаётся синхронизироваться. Повторяю попытки', tone: 'danger', action: { label: 'Обновить', run: onrefresh } };
-    if (phase === 'offline') return { kind: 'link', text: 'Нет связи с сервером. Переподключаюсь…', tone: 'warning' };
-    if (phase === 'reconnecting' && now - since >= 3000) return { kind: 'link', text: 'Нет связи. Переподключаюсь…', tone: 'warning' };
     if (failure) return { kind: 'failure', text: failure, tone: 'danger' };
-    if (phase === 'live' && now < until) return { kind: 'link', text: 'Связь восстановлена', tone: 'success' };
     if (cloud) return { kind: 'cloud', text: cloud.text, tone: 'neutral', action: { label: cloud.label, run: cloud.run } };
     return null;
   });
@@ -164,12 +143,7 @@
       data-update={shown.kind === 'update' ? '' : undefined}
       transition:arrive
     >
-      <!-- У связи свой значок: пока её нет, это дышащий набросок; вернулась, и он прописывается один раз в тоне успеха. -->
-      {#if shown.kind === 'link'}
-        <span class="link" data-restored={shown.tone === 'success' ? '' : undefined}><InkIcon name={shown.tone === 'success' ? 'wifi' : 'wifiOff'} size="normal" state={shown.tone === 'success' ? 'ink' : 'sketch'} /></span>
-      {:else}
-        <Icon name={shown.tone === 'warning' || shown.tone === 'danger' ? 'warning' : 'info'} />
-      {/if}
+      <Icon name={shown.tone === 'danger' ? 'warning' : 'info'} />
       <p><span class="words" use:swapOn={{ text: shown.text, key: `${shown.kind}:${shown.tone}` }}></span>{#if stale && lastAt > 0}<span class="stamp">· данные на {fmt.clock(lastAt)}</span>{/if}</p>
       {#if shown.action}<Button onclick={shown.action.run}>{shown.action.label}</Button>{/if}
     </div>
@@ -182,15 +156,9 @@
   /* Список: баннеру отдана своя полоса, поэтому первая секция не прячется под ним. */
   .layer.ownSlot { position: static; inset: auto; z-index: auto; padding-block: var(--s2); }
   .banner { display: flex; align-items: center; gap: var(--s4); width: 100%; max-width: var(--reading-max); min-height: var(--target); padding: var(--s3) var(--s3) var(--s3) var(--s6); border-radius: var(--radius-card); background: var(--raised); color: var(--text); font-size: var(--fs-meta); pointer-events: auto; }
-  [data-tone='warning'] { background: var(--warning-soft); }
   [data-tone='danger'] { background: var(--danger-soft); }
   .banner :global(svg) { flex: none; }
-  /* Общий значок красится тоном баннера; значок связи красят чернила через --ink-*. */
-  [data-tone='warning'] > :global(svg) { color: var(--warning); }
   [data-tone='danger'] > :global(svg) { color: var(--danger); }
-  [data-tone='success'] > :global(svg) { color: var(--success); }
-  .link { flex: none; display: inline-flex; --ink-live: var(--warning); --ink-rest: var(--warning); }
-  .link[data-restored] { --ink-live: var(--success); --ink-rest: var(--success); }
   p { flex: 1; min-width: 0; margin: 0; padding-block: var(--s2); overflow-wrap: anywhere; }
   .words { display: inline-block; max-width: 100%; vertical-align: top; }
   .stamp { margin-inline-start: var(--s2); }
