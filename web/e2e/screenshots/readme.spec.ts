@@ -26,16 +26,19 @@ const MACHINES = {
 const OPUS = 'claude-opus-5-5';
 const GPT = 'gpt-6.1-sol';
 const DEEPSEEK = 'deepseek';
+const KIMI = 'kimi-coding/k3.1-pro';
 const WORKDIR = '/srv/lighthouse';
 
 const CLAUDE = { id: 'claude_code', title: 'Claude Code', provider: 'claude' };
 const CODEX = { id: 'codex', title: 'Codex', provider: 'codex' };
 const OPENCODE = { id: 'opencode', title: 'OpenCode', provider: 'opencode' };
+const PI = { id: 'pi', title: 'Pi', provider: 'pi' };
 
 const HARNESSES = [
   { ...CLAUDE, models: [{ id: OPUS, title: 'Opus 5.5', efforts: ['low', 'medium', 'high'] }], permission_modes: ['owner', 'ask', 'bypass', 'read_only'] },
   { ...CODEX, models: [{ id: GPT, title: 'GPT-6.1 Sol', efforts: ['low', 'medium', 'high'] }], permission_modes: ['owner', 'ask', 'bypass', 'read_only'] },
-  { ...OPENCODE, models: [{ id: DEEPSEEK, title: 'Deepseek', efforts: ['low', 'medium', 'high'] }], permission_modes: ['owner', 'ask', 'bypass', 'read_only'] }
+  { ...OPENCODE, models: [{ id: DEEPSEEK, title: 'Deepseek', efforts: ['low', 'medium', 'high'] }], permission_modes: ['owner', 'ask', 'bypass', 'read_only'] },
+  { ...PI, models: [{ id: KIMI, title: 'Kimi K3.1 Pro', efforts: ['low', 'medium', 'high'] }], permission_modes: ['owner', 'ask', 'bypass', 'read_only'] }
 ];
 
 function stamp(minutes: number): string {
@@ -61,6 +64,12 @@ function seedLimits(api: FakeHubApi): void {
       weekly_reserve_active: false,
       five_hour_absent: true,
       weekly: { used_permille: 420, resets_at: stamp(4 * 24 * 60), observed_at: stamp(-1) }
+    },
+    {
+      provider: 'kimi',
+      weekly_reserve_active: false,
+      five_hour: { used_permille: 240, resets_at: stamp(2 * 60), observed_at: stamp(-1) },
+      monthly: { used_permille: 580, resets_at: stamp(18 * 24 * 60), observed_at: stamp(-1) }
     }
   ];
 }
@@ -136,8 +145,8 @@ function seedWorld(api: FakeHubApi): World {
     title: 'Ревью ветки поиска',
     color: 'neutral',
     groups: [reviews],
-    model: GPT,
-    harness: CODEX,
+    model: KIMI,
+    harness: PI,
     machine: MACHINES.mini,
     workdir: WORKDIR,
     created_at: stamp(-180),
@@ -390,7 +399,7 @@ async function seedLimitsHistory(page: Page, api: FakeHubApi, world: World): Pro
         usageRow({ conversation_id: world.exportCsv, model: OPUS, input_tokens: 126_000, output_tokens: 8_400, cache_write_tokens: 2_000, weekly_delta_permille: 32, runs: 3 }),
         usageRow({ conversation_id: world.payments, model: OPUS, input_tokens: 18_000, output_tokens: 1_200, weekly_delta_permille: 2 })
       ],
-      codex: [usageRow({ conversation_id: world.review, model: GPT, input_tokens: 98_000, output_tokens: 6_700, cache_write_tokens: 1_400, weekly_delta_permille: 18, runs: 2 })],
+      codex: [],
       opencode: [usageRow({ conversation_id: world.catalog, model: DEEPSEEK, input_tokens: 84_000, output_tokens: 5_200, cache_write_tokens: 1_800, weekly_delta_permille: 12, runs: 2 })]
     }[provider] ?? [];
     await route.fulfill({ json: { series, usage, speed } });
@@ -485,7 +494,9 @@ test.describe('скриншоты README для телефона', () => {
     // Раздел ожидания наверху, остаток в кольцах лимитов и состояние в начале строки.
     await expect(page.getByRole('button', { name: 'Ждут вас · 2' })).toBeVisible();
     await expect(page.locator(`[data-waiting="${world.payments}"]`)).toContainText('Ждёт разрешения · Bash · 12 мин');
-    await expect(page.locator('[data-limits-view="icons"] [data-pair]')).toHaveCount(2);
+    await expect(page.locator('[data-limits-view="icons"] [data-pair]')).toHaveCount(3);
+    await expect(page.locator('[data-limits-view="icons"] [data-pair="kimi"]')).toContainText('42%');
+    await expect(page.locator(`[data-session="${world.review}"]`)).toHaveAttribute('data-vendor', 'kimi');
     await shoot(page, 'sessions-dark.png');
   });
 
