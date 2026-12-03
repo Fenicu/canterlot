@@ -1,7 +1,12 @@
 use axum::http::Method;
 use canterlot_hub::{
+    delivery::{
+        dispatch::{self, DispatchOutcome, GateInputs},
+        submit::{self, ContentBlock, SubmitInput},
+    },
     executions,
     http::{self, AppState},
+    model::ExecutionState,
     session::{CAPABILITY_SIDE_CHAT_V1, Registry, TestLease},
     side,
     testkit::{self, TestClient},
@@ -123,6 +128,50 @@ impl Fixture {
         assert!(status == 201 || status == 200);
         id
     }
+
+    async fn start_payload(&self, conversation: Uuid) -> Value {
+        sqlx::query_scalar(
+            "select payload from commands where conversation_id=$1 and kind='start_execution'
+             order by execution_generation desc limit 1",
+        )
+        .bind(conversation)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn finish(&self, execution: Uuid) {
+        for state in [
+            ExecutionState::Starting,
+            ExecutionState::Running,
+            ExecutionState::Stopping,
+        ] {
+            executions::set_state(&self.pool, execution, state, None, Uuid::now_v7())
+                .await
+                .unwrap();
+        }
+        executions::set_state(
+            &self.pool,
+            execution,
+            ExecutionState::Stopped,
+            Some("normal_exit"),
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    }
+}
+
+fn assert_side_preset(payload: &Value, harness: &str) {
+    assert_eq!(payload["instructions"]["mode"], "preset", "{harness}");
+    assert_eq!(payload["instructions"]["title"], "Боковой чат", "{harness}");
+    assert!(
+        payload["instructions"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(side::SIDE_INSTRUCTION)),
+        "{harness}: {}",
+        payload["instructions"]["text"]
+    );
 }
 
 #[tokio::test]
@@ -205,6 +254,78 @@ async fn side_start_payload_forks_from_parent_and_repeats_instruction() {
         .await
         .unwrap();
     assert!(boundary.get("seq").is_some());
+}
+
+#[tokio::test]
+async fn side_every_execution_start_carries_the_side_preset() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    for harness in ["claude_code", "codex", "opencode", "pi"] {
+        let parent = f.parent(harness).await;
+        let side_id = f.side(parent).await;
+        let first = executions::start(&f.pool, f.owner, side_id, Uuid::now_v7())
+            .await
+            .unwrap();
+        assert_side_preset(&f.start_payload(side_id).await, harness);
+        f.finish(first.execution_id).await;
+        executions::start(&f.pool, f.owner, side_id, Uuid::now_v7())
+            .await
+            .unwrap();
+        assert_side_preset(&f.start_payload(side_id).await, harness);
+    }
+}
+
+#[tokio::test]
+async fn side_running_input_does_not_change_instructions() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("claude_code").await;
+    let side_id = f.side(parent).await;
+    let execution = executions::start(&f.pool, f.owner, side_id, Uuid::now_v7())
+        .await
+        .unwrap();
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        executions::set_state(&f.pool, execution.execution_id, state, None, Uuid::now_v7())
+            .await
+            .unwrap();
+    }
+    let input = submit::submit_input(
+        &f.pool,
+        SubmitInput {
+            owner_id: f.owner,
+            conversation_id: side_id,
+            idempotency_key: "side-input".into(),
+            content: vec![ContentBlock::Text {
+                text: "вопрос".into(),
+            }],
+            received_at: chrono::Utc::now(),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+    )
+    .await
+    .unwrap();
+    let gate = GateInputs {
+        machine_available: true,
+        machine_reconciled: true,
+        session_capabilities: vec!["pilot_v1".into()],
+    };
+    let outcome = dispatch::dispatch_next(&f.pool, side_id, gate, Uuid::now_v7())
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, DispatchOutcome::Dispatched { .. }),
+        "{outcome:?}"
+    );
+    let payload: Value = sqlx::query_scalar("select payload from commands where id=$1")
+        .bind(input.command_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(
+        payload.get("settings").is_none(),
+        "ввод в боковой чат не должен нести смену инструкций: {payload}"
+    );
 }
 
 #[tokio::test]
