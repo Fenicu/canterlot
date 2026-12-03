@@ -976,6 +976,18 @@ impl Worker {
                         &self.catalogs,
                         shutdown.clone(),
                     ));
+                    // Pi и OpenCode: повторные пробы каталога без перезапуска воркера.
+                    if let Some(refresh) =
+                        catalog::Refresh::for_probe(&probe, &self.config, &self.catalogs)
+                    {
+                        self.catalog_tasks.push(tokio::spawn(catalog::refresh_loop(
+                            refresh,
+                            catalog::Schedule::from_config(&self.config),
+                            self.catalogs.clone(),
+                            self.config.clone(),
+                            shutdown.clone(),
+                        )));
+                    }
                 }
                 Err(reason) => {
                     tracing::warn!(

@@ -666,6 +666,11 @@ pub struct MachineConfig {
     /// Как часто опрашивать лимиты через CodexBar, не меньше 15 минут: точка usage ограничена по частоте.
     #[serde(with = "humantime_serde")]
     pub limits_poll_interval: Duration,
+    /// Как часто повторять пробу каталогов Pi и OpenCode: новые логины и модели
+    /// доходят без перезапуска воркера. Смена `auth.json`/`models.json` Pi
+    /// запускает пробу раньше, метаданные смотрятся чаще.
+    #[serde(with = "humantime_serde")]
+    pub catalog_refresh_interval: Duration,
     /// Ёмкость очереди тяжёлых задач: `build` занимает слот, `gate` — все.
     pub lease_slots: u32,
     /// Где сторож ищет крупные каталоги сборки кроме корня рабочих копий. Нет ключа —
@@ -683,6 +688,8 @@ pub struct MachineConfig {
 
 impl MachineConfig {
     pub const MIN_LIMITS_POLL_INTERVAL: Duration = Duration::from_secs(900);
+    /// Нижняя граница повторной пробы: проба запускает CLI и не должна идти чаще минуты.
+    pub const MIN_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
     pub fn hotspot_roots(&self) -> Vec<PathBuf> {
         match &self.hotspot_roots {
@@ -699,6 +706,11 @@ impl MachineConfig {
         self.limits_poll_interval
             .max(Self::MIN_LIMITS_POLL_INTERVAL)
     }
+
+    pub fn catalog_refresh_interval(&self) -> Duration {
+        self.catalog_refresh_interval
+            .max(Self::MIN_CATALOG_REFRESH_INTERVAL)
+    }
 }
 
 impl Default for MachineConfig {
@@ -707,6 +719,7 @@ impl Default for MachineConfig {
             metrics_interval: Duration::from_secs(30),
             codexbar_path: None,
             limits_poll_interval: Self::MIN_LIMITS_POLL_INTERVAL,
+            catalog_refresh_interval: Duration::from_secs(600),
             lease_slots: 2,
             hotspot_roots: None,
             disk_warn_free_gb: 30,

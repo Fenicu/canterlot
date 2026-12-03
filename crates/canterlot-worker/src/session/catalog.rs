@@ -420,6 +420,30 @@ impl Catalogs {
         self.emit(config);
     }
 
+    /// Обновить слот после повторной пробы. Без изменений отчёт хабу не уходит:
+    /// повторная проба того же каталога не шлёт новый отчёт машины.
+    pub(super) fn insert_if_changed(&self, config: &WorkerConfig, slot: Slot) -> bool {
+        let same = {
+            let state = self.state.lock().expect("catalog lock");
+            match &slot {
+                Slot::Pi { catalog, latest } => {
+                    state.pi.as_ref() == Some(catalog) && state.latest.get("pi") == Some(latest)
+                }
+                Slot::OpenCode { catalog, latest } => {
+                    state.opencode.as_ref() == Some(catalog)
+                        && state.latest.get("opencode") == Some(latest)
+                }
+                // Claude Code и Codex не повторяются: такой слот всегда новый.
+                Slot::Claude { .. } | Slot::Codex { .. } => false,
+            }
+        };
+        if same {
+            return false;
+        }
+        self.insert(config, slot);
+        true
+    }
+
     fn emit(&self, config: &WorkerConfig) {
         let report = {
             let state = self.state.lock().expect("catalog lock");
@@ -472,6 +496,15 @@ pub(super) async fn retry_until_discovered(
                 catalogs.insert(&config, slot);
                 let _catalog_task =
                     spawn_catalog_probe(&probe, &version, &config, &catalogs, shutdown.clone());
+                if let Some(refresh) = Refresh::for_probe(&probe, &config, &catalogs) {
+                    let _refresh_task = tokio::spawn(refresh_loop(
+                        refresh,
+                        Schedule::from_config(&config),
+                        catalogs,
+                        config,
+                        shutdown,
+                    ));
+                }
                 tracing::info!(
                     kind = probe.discovered_kind(),
                     "{} discovered after retry",
@@ -505,4 +538,389 @@ pub(super) fn log_no_models(probe: &Probe, slot: &Slot) {
         _ => return,
     };
     tracing::warn!(kind, "{message}");
+}
+
+/// Как часто смотреть метаданные файлов входа и моделей Pi: два stat-вызова,
+/// содержимое файлов воркер никогда не читает.
+const WATCH_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Запуск пробы каталога: либо настоящий `Probe::discover`, либо двойник теста.
+type Discover = Box<
+    dyn FnMut() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Slot, String>> + Send>>
+        + Send,
+>;
+
+/// Повторная проба одного харнесса: периодическая и по смене метаданных файлов
+/// владельца. Цикл последовательный, поэтому двух проб одного харнесса одновременно
+/// не бывает; сбой держит прежний каталог.
+pub(super) struct Refresh {
+    probe: Probe,
+    watch: Vec<std::path::PathBuf>,
+    discover: Discover,
+}
+
+/// Периоды повторной пробы.
+pub(super) struct Schedule {
+    /// Периодическая проба: страховка на случай, когда смену файлов не заметили.
+    pub interval: Duration,
+    /// Как часто смотреть метаданные наблюдаемых файлов.
+    pub watch_interval: Duration,
+}
+
+impl Schedule {
+    pub(super) fn from_config(config: &WorkerConfig) -> Self {
+        Self {
+            interval: config.machine.catalog_refresh_interval(),
+            watch_interval: WATCH_INTERVAL,
+        }
+    }
+}
+
+impl Refresh {
+    /// Pi: `pi login` и смена моделей пишут `auth.json` и `models.json` каталога
+    /// агента владельца; их смена запускает пробу раньше периода. OpenCode
+    /// повторяется только по периоду. Claude Code и Codex не повторяются.
+    pub(super) fn for_probe(
+        probe: &Probe,
+        config: &WorkerConfig,
+        catalogs: &Arc<Catalogs>,
+    ) -> Option<Self> {
+        let watch = match probe {
+            Probe::Pi(cfg) => {
+                let home = std::env::var_os("HOME")
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or_default();
+                let env = |name: &str| std::env::var_os(name);
+                let owner = pi::owner_agent_dir(cfg, &home, &env);
+                vec![owner.join("auth.json"), owner.join("models.json")]
+            }
+            Probe::OpenCode(_) => Vec::new(),
+            Probe::Claude(_) | Probe::Codex(_) => return None,
+        };
+        let probe = probe.clone();
+        let data_dir = config.data_dir.clone();
+        let catalogs = Arc::clone(catalogs);
+        let task = probe.clone();
+        let discover = Box::new(move || {
+            let probe = task.clone();
+            let data_dir = data_dir.clone();
+            let catalogs = Arc::clone(&catalogs);
+            Box::pin(async move { probe.discover(&data_dir, catalogs.npm()).await })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = Result<Slot, String>> + Send>>
+        });
+        Some(Self {
+            probe,
+            watch,
+            discover,
+        })
+    }
+}
+
+/// Метаданные (изменение, размер) наблюдаемых файлов: содержимое не читается.
+fn metadata_snapshot(files: &[std::path::PathBuf]) -> Vec<(Option<std::time::SystemTime>, u64)> {
+    files
+        .iter()
+        .map(|file| {
+            std::fs::metadata(file)
+                .map(|meta| (meta.modified().ok(), meta.len()))
+                .unwrap_or((None, 0))
+        })
+        .collect()
+}
+
+/// Повторные пробы до остановки воркера. Смена метаданных и период дают одну
+/// пробу за раз: новая идёт только после конца прежней, поэтому быстрые серии
+/// записей сливаются в один запуск.
+pub(super) async fn refresh_loop(
+    refresh: Refresh,
+    schedule: Schedule,
+    catalogs: Arc<Catalogs>,
+    config: WorkerConfig,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let Refresh {
+        probe,
+        watch,
+        mut discover,
+    } = refresh;
+    let mut meta = metadata_snapshot(&watch);
+    let mut next_periodic = tokio::time::Instant::now() + schedule.interval;
+    let mut next_watch = tokio::time::Instant::now() + schedule.watch_interval;
+    let mut warned_at = tokio::time::Instant::now();
+    loop {
+        let fire = tokio::select! {
+            _ = super::stopped(&mut shutdown) => return,
+            _ = tokio::time::sleep_until(next_periodic) => {
+                next_periodic += schedule.interval;
+                true
+            }
+            _ = tokio::time::sleep_until(next_watch), if !watch.is_empty() => {
+                next_watch += schedule.watch_interval;
+                let now = metadata_snapshot(&watch);
+                let changed = now != meta;
+                meta = now;
+                changed
+            }
+        };
+        if !fire {
+            continue;
+        }
+        let result = tokio::select! {
+            _ = super::stopped(&mut shutdown) => return,
+            result = discover() => result,
+        };
+        match result {
+            Ok(slot) => {
+                if catalogs.insert_if_changed(&config, slot) {
+                    tracing::info!(
+                        kind = probe.discovered_kind(),
+                        "{} catalog refreshed",
+                        probe.title()
+                    );
+                }
+            }
+            Err(reason) => {
+                // Прежний каталог остаётся: сбой входа или CLI не должен
+                // скрывать харнесс до следующего успеха.
+                if warned_at.elapsed() >= FAILURE_WARN_EVERY {
+                    warned_at = tokio::time::Instant::now();
+                    tracing::warn!(
+                        kind = probe.failure_kind(),
+                        reason = %reason,
+                        "catalog re-probe failed; keeping the last catalog"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Тесты повторной пробы каталога: смена метаданных файлов владельца, только
+/// реальные изменения идут в отчёт, сбой держит прежний каталог. Время паузное,
+/// сигналы — счётчик проб и канал отчёта, без ожиданий на таймерах.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapter::{
+        cli_version::CliVersion,
+        pi::{PiCatalog, PiInstall, PiModel},
+    };
+    use crate::config::PiConfig;
+    use crate::machine::cli_versions::InstallMethod;
+    use std::{
+        collections::VecDeque,
+        path::{Path, PathBuf},
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+    use tokio::sync::Notify;
+
+    fn pi_slot(ids: &[&str], latest: &str) -> Slot {
+        Slot::Pi {
+            catalog: PiCatalog {
+                version: CliVersion::Verified("1.7.0".into()),
+                install: PiInstall {
+                    package_dir: PathBuf::from("/srv/pi-test/package"),
+                    node: PathBuf::from("/usr/bin/node"),
+                    version: (1, 7, 0),
+                    version_label: "1.7.0".into(),
+                    method: InstallMethod::Native,
+                },
+                models: ids
+                    .iter()
+                    .map(|id| PiModel {
+                        id: (*id).to_owned(),
+                        title: (*id).to_owned(),
+                        efforts: vec!["off".to_owned()],
+                        default_effort: "off".to_owned(),
+                        images: false,
+                        context_window: None,
+                    })
+                    .collect(),
+                commands: Vec::new(),
+            },
+            latest: latest.to_owned(),
+        }
+    }
+
+    fn test_config(root: &Path) -> WorkerConfig {
+        toml::from_str(&format!(
+            r#"
+hub_url = "https://localhost:1"
+ca_cert = "{0}/ca.pem"
+token_file = "{0}/token"
+machine_id = "00000000-0000-0000-0000-000000000001"
+installation_id = "00000000-0000-0000-0000-000000000002"
+restore_generation = "00000000-0000-0000-0000-000000000003"
+data_dir = "{0}/store"
+[pi]
+executable = "/opt/pi"
+"#,
+            root.display()
+        ))
+        .unwrap()
+    }
+
+    /// Проба двойника: считает вызовы, сигналит о каждом и отвечает по очереди.
+    struct Rig {
+        probes: Arc<AtomicUsize>,
+        signal: Arc<Notify>,
+        refresh: Refresh,
+    }
+
+    fn rig(watch: &[std::path::PathBuf], answers: Vec<Result<Slot, String>>) -> Rig {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let signal = Arc::new(Notify::new());
+        let answers = Arc::new(Mutex::new(VecDeque::from(answers)));
+        let discover = {
+            let probes = probes.clone();
+            let signal = signal.clone();
+            Box::new(move || {
+                let answers = answers.clone();
+                let probes = probes.clone();
+                let signal = signal.clone();
+                Box::pin(async move {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    signal.notify_one();
+                    answers
+                        .lock()
+                        .expect("answers lock")
+                        .pop_front()
+                        .expect("scripted answer")
+                })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<Slot, String>> + Send>,
+                    >
+            })
+        };
+        Rig {
+            probes,
+            signal,
+            refresh: Refresh {
+                probe: Probe::Pi(PiConfig::default()),
+                watch: watch.to_vec(),
+                discover,
+            },
+        }
+    }
+
+    fn pi_models(report: &MachineReport) -> Vec<String> {
+        report
+            .harnesses
+            .iter()
+            .find(|harness| harness.harness == "pi")
+            .map(|harness| {
+                harness
+                    .models
+                    .iter()
+                    .map(|model| model.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Смена `auth.json` даёт новую пробу и новый отчёт; неизменный каталог отчёт
+    /// не повторяет; сбой пробы держит прежний каталог.
+    #[tokio::test(start_paused = true)]
+    async fn watch_change_reprobes_and_only_real_changes_are_reported() {
+        let root = tempfile::TempDir::new().unwrap();
+        let auth = root.path().join("auth.json");
+        std::fs::write(&auth, "one").unwrap();
+        let config = test_config(root.path());
+        let catalogs = Arc::new(Catalogs::new());
+        catalogs.insert(&config, pi_slot(&["mock/a"], "1.0"));
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+
+        let rig = rig(
+            std::slice::from_ref(&auth),
+            vec![
+                Ok(pi_slot(&["mock/a", "mock/b"], "1.0")),
+                Ok(pi_slot(&["mock/a", "mock/b"], "1.0")),
+                Err("probe failed".to_owned()),
+            ],
+        );
+        let schedule = Schedule {
+            interval: Duration::from_secs(3600),
+            watch_interval: Duration::from_secs(30),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(refresh_loop(
+            rig.refresh,
+            schedule,
+            catalogs.clone(),
+            config.clone(),
+            shutdown,
+        ));
+
+        // Без смены файла проба не идёт.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 0);
+
+        // Смена `auth.json` запускает пробу: отчёт несёт новую модель.
+        std::fs::write(&auth, "two!").unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        rig.signal.notified().await;
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 1);
+        assert!(reports.has_changed().expect("report watch open"));
+        let report = reports.borrow_and_update().clone();
+        assert_eq!(pi_models(&report), ["mock/a", "mock/b"]);
+
+        // Снова смена, но каталог тот же: отчёт не повторяется.
+        std::fs::write(&auth, "three").unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        rig.signal.notified().await;
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 2);
+        assert!(!reports.has_changed().expect("report watch open"));
+        assert_eq!(pi_models(&reports.borrow()), ["mock/a", "mock/b"]);
+
+        // Сбой пробы держит прежний каталог и не шлёт отчёт.
+        std::fs::write(&auth, "four!").unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        rig.signal.notified().await;
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 3);
+        assert!(!reports.has_changed().expect("report watch open"));
+        assert_eq!(pi_models(&reports.borrow()), ["mock/a", "mock/b"]);
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Периодическая проба идёт без смены файлов и обновляет отчёт по сигналу.
+    #[tokio::test(start_paused = true)]
+    async fn periodic_reprobe_refreshes_the_report() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        let catalogs = Arc::new(Catalogs::new());
+        catalogs.insert(&config, pi_slot(&["mock/a"], "1.0"));
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+
+        let rig = rig(&[], vec![Ok(pi_slot(&["mock/a", "mock/c"], "1.0"))]);
+        let schedule = Schedule {
+            interval: Duration::from_secs(600),
+            watch_interval: Duration::from_secs(30),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(refresh_loop(
+            rig.refresh,
+            schedule,
+            catalogs.clone(),
+            config.clone(),
+            shutdown,
+        ));
+
+        tokio::time::advance(Duration::from_secs(600)).await;
+        rig.signal.notified().await;
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 1);
+        assert!(reports.has_changed().expect("report watch open"));
+        let report = reports.borrow_and_update().clone();
+        assert_eq!(pi_models(&report), ["mock/a", "mock/c"]);
+
+        task.abort();
+        let _ = task.await;
+    }
 }

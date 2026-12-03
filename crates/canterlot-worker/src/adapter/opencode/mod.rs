@@ -122,7 +122,7 @@ pub const VERIFIED_OPENAPI_SHA256: &[(Triple, &str)] = &[
 ];
 
 /// Итог проверки при старте воркера: версия CLI и каталог моделей.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OpenCodeCatalog {
     pub version: CliVersion,
     pub models: Vec<catalog::ModelEntry>,
