@@ -12,9 +12,9 @@ const STATE_VERBS: Record<string, string> = {
   deleted: 'удалится'
 };
 
-function moment(value: string | null | undefined): string {
+function moment(value: string | null | undefined, now: number): string {
   const ts = value ? Date.parse(value) : NaN;
-  return Number.isFinite(ts) ? fmt.clock(ts) : '';
+  return Number.isFinite(ts) ? fmt.whenTime(ts, now) : '';
 }
 
 function target(id: string): string {
@@ -82,37 +82,37 @@ function structured(alarm: AlarmView): string | null {
 }
 
 /** Плашка под лентой: время, условие или сторож. */
-export function alarmChip(alarm: AlarmView): string {
+export function alarmChip(alarm: AlarmView, now: number = Date.now()): string {
   if (alarm.state === 'failed') return 'Будильник · не доставлен';
   const condition = structured(alarm);
   if (alarm.only_on_timeout) {
     const watched = alarm.session_ids.length
       ? targets(alarm.session_ids)
       : condition || alarm.condition || 'условие';
-    return `Сторож · ${watched} · до ${moment(alarm.deadline_at)}`;
+    return `Сторож · ${watched} · до ${moment(alarm.deadline_at, now)}`;
   }
   if (alarm.kind === 'at') {
-    const at = moment(alarm.fires_at);
+    const at = moment(alarm.fires_at, now);
     return at ? `Будильник · ${at}` : 'Будильник';
   }
   const name = alarm.key ? `«${alarm.key}» · ` : '';
   // Условия лимита, машины и файла собираются из полей, чтобы не показывать английский текст хаба.
   if (alarm.path != null) {
-    return `Будильник · ${name}${condition} · до ${moment(alarm.deadline_at)}`;
+    return `Будильник · ${name}${condition} · до ${moment(alarm.deadline_at, now)}`;
   }
   if (condition) return `Будильник · ${name}${condition}`;
   if (!alarm.session_ids.length && alarm.condition) {
     return `Будильник · ${name}${alarm.condition}`;
   }
-  return `Будильник · ${name}когда ${targets(alarm.session_ids)} ${verbs(alarm.states)} · до ${moment(alarm.deadline_at)}`;
+  return `Будильник · ${name}когда ${targets(alarm.session_ids)} ${verbs(alarm.states)} · до ${moment(alarm.deadline_at, now)}`;
 }
 
 /** Что показывает раскрытая плашка: условие, заметку и причину сбоя. */
-export function alarmDetail(alarm: AlarmView): string[] {
+export function alarmDetail(alarm: AlarmView, now: number = Date.now()): string[] {
   const lines: string[] = [];
   const condition = structured(alarm);
   const file = fileDetail(alarm);
-  if (alarm.kind === 'at') lines.push(`Время: ${moment(alarm.fires_at)}`);
+  if (alarm.kind === 'at') lines.push(`Время: ${moment(alarm.fires_at, now)}`);
   else if (alarm.session_ids.length) lines.push(`Состояния: ${verbs(alarm.states)}`);
   else if (file) lines.push(`Условие: ${file}`);
   else if (condition) lines.push(`Условие: ${condition}`);

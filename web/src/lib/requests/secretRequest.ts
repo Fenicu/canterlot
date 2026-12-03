@@ -32,7 +32,7 @@ export function secretRequestTitle(): string {
 }
 
 /** Строка состояния под именем и назначением. У открытого запроса её заменяет заголовок. */
-export function secretRequestLine(view: SecretRequestView): string {
+export function secretRequestLine(view: SecretRequestView, now: number = Date.now()): string {
   switch (view.state) {
     case 'open':
       return '';
@@ -40,7 +40,7 @@ export function secretRequestLine(view: SecretRequestView): string {
       return 'Передаю на машину…';
     case 'delivered':
       return view.expires_at
-        ? `Передан · файл до ${fmt.clock(Date.parse(view.expires_at))}`
+        ? `Передан · файл до ${fmt.whenTime(Date.parse(view.expires_at), now)}`
         : 'Передан';
     case 'declined':
       return 'Отказано';

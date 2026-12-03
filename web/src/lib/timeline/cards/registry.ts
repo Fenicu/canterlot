@@ -78,7 +78,7 @@ export function card<D>(logic: CardLogic<D>, component: Component<CardProps<D>> 
       try {
         const data = logic.parse(call);
         if (data === null || data === undefined) return null;
-        const line = logic.summary(call, data);
+        const line = logic.summary(call, data, now);
         if (!line) return null;
         return {
           def: self,

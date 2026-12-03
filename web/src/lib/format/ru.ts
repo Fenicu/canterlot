@@ -39,6 +39,23 @@ function dayBefore(now: Date, ts: Date): boolean {
 	return sameDay(prev, ts);
 }
 
+function dayAfter(now: Date, ts: Date): boolean {
+	const next = new Date(now);
+	next.setDate(next.getDate() + 1);
+	return sameDay(next, ts);
+}
+
+/** День перед часами: сегодня пусто, соседние дни словом, остальные короткой датой с чужим годом. */
+function dayPrefix(ts: number, now: number): string {
+	const date = new Date(ts);
+	const today = new Date(now);
+	if (sameDay(date, today)) return '';
+	if (dayBefore(today, date)) return 'вчера';
+	if (dayAfter(today, date)) return 'завтра';
+	const label = shortDayFmt.format(date);
+	return date.getFullYear() === today.getFullYear() ? label : `${label} ${date.getFullYear()}`;
+}
+
 function capitalize(value: string): string {
 	return value.length === 0 ? value : value[0]!.toLocaleUpperCase('ru-RU') + value.slice(1);
 }
@@ -90,14 +107,19 @@ export const fmt = {
 		return date.getFullYear() === new Date(now).getFullYear() ? label : `${label} ${date.getFullYear()}`;
 	},
 	/**
-	 * Время сообщения в списке: сегодня только часы, вчера с подписью,
-	 * раньше — короткая дата и часы («5 нояб. 14:03»).
+	 * Время сообщения, события или строки списка: сегодня только часы, вчера с подписью,
+	 * раньше — короткая дата и часы («5 нояб. 14:03»), с годом, если он не текущий.
 	 */
 	messageTime(ts: number, now: number): string {
-		const date = new Date(ts);
-		if (sameDay(date, new Date(now))) return clockFmt.format(date);
-		if (dayBefore(new Date(now), date)) return `вчера ${clockFmt.format(date)}`;
-		return `${shortDayFmt.format(date)} ${clockFmt.format(date)}`;
+		return fmt.whenTime(ts, now);
+	},
+	/** То же для любого направления: будущий срок читается как «завтра 09:00» или «12 нояб. 09:00». */
+	whenTime(ts: number, now: number): string {
+		return [dayPrefix(ts, now), clockFmt.format(ts)].filter(Boolean).join(' ');
+	},
+	/** Для фраз с предлогом: «в 14:03», «завтра в 09:00», «12 нояб. в 09:00». */
+	whenAt(ts: number, now: number): string {
+		return [dayPrefix(ts, now), `в ${clockFmt.format(ts)}`].filter(Boolean).join(' ');
 	},
 	/** Короткая дата без года: «12.12», как в подсказках о конце входа. */
 	shortDate(ts: number): string {

@@ -57,7 +57,7 @@
   }
 
   const chosen = $derived(chosenAt());
-  const clockLabel = $derived(Number.isFinite(chosen) ? fmt.clock(chosen) : '');
+  const clockLabel = $derived(Number.isFinite(chosen) ? fmt.whenTime(chosen, base) : '');
 
   $effect(() => {
     const down = () => { lastDown = performance.now(); };
@@ -128,7 +128,7 @@
       <label class:on={selected === index}>
         <input class="sr-only" type="radio" name="when-{panelId}" checked={selected === index} onchange={() => choose(index)} />
         <span>{option.label}</span>
-        <time datetime={new Date(option.at).toISOString()}>{fmt.clock(option.at)}</time>
+        <time datetime={new Date(option.at).toISOString()}>{fmt.whenTime(option.at, base)}</time>
       </label>
     {/each}
   </div>

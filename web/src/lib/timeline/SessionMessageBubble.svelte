@@ -1,6 +1,7 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
   import { fmt } from '#lib/format/ru.js';
+  import { ticker } from '#lib/ticker.svelte.js';
   import type { ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
   import { highlightWithin } from '#lib/render/highlight.js';
   import Html from '#lib/render/Html.svelte';
@@ -17,6 +18,7 @@
     input: InputView;
     bookmarks?: ConversationBookmarks | null;
   } = $props();
+  const today = $derived(ticker.day);
 
   const view = $derived(sessionMessageView(input.origin, input.text));
   // Текст чужой сессии статичен: разбор идёт один раз, без потока и проявления.
@@ -66,7 +68,7 @@
       {#if input.createdAt !== null || (input.id && bookmarks)}
         <div class="meta">
           {#if input.createdAt !== null}
-            <time class="tap-target" datetime={new Date(input.createdAt).toISOString()} use:timeTip={input.createdAt}>{fmt.clock(input.createdAt)}</time>
+            <time class="tap-target" datetime={new Date(input.createdAt).toISOString()} use:timeTip={input.createdAt}>{fmt.messageTime(input.createdAt, today)}</time>
           {/if}
           {#if input.id && bookmarks}
             <div class="actions" data-role="bubble-actions">
