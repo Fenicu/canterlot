@@ -7,6 +7,7 @@ use crate::{
     events::{self, NewEvent, Scope},
     model::PauseReason,
     session::{CAPABILITY_PILOT_V1, Registry},
+    subscription_registry::{self, subscription_of},
 };
 use canterlot_proto::{
     limits::MAX_MESSAGE_BYTES,
@@ -273,19 +274,18 @@ pub async fn harness_account(
     Ok(account.unwrap_or_else(crate::model::owner_account))
 }
 
-/// Учётные записи харнессов провайдера на машине по её каталогу; харнесса нет — `owner`.
+/// Учётные записи, под которыми машина предлагает провайдера; не предлагает — `owner`.
 pub async fn machine_accounts(
     conn: &mut PgConnection,
     machine_id: Uuid,
     provider: &str,
 ) -> Result<Vec<String>, sqlx::Error> {
-    let mut accounts: Vec<String> = sqlx::query_scalar(
-        "select distinct account from machine_harnesses where machine_id=$1 and provider=$2 order by account",
-    )
-    .bind(machine_id)
-    .bind(provider)
-    .fetch_all(conn)
-    .await?;
+    let mut accounts: Vec<String> = offerings(conn, None, Some(machine_id))
+        .await?
+        .into_iter()
+        .filter(|o| o.provider == provider)
+        .map(|o| o.account)
+        .collect();
     if accounts.is_empty() {
         accounts.push(crate::model::owner_account());
     }
@@ -327,13 +327,10 @@ pub async fn fact_account_quiet(
     if !stamped.is_empty() {
         return Ok(canterlot_proto::limits::valid_account(stamped).then(|| stamped.to_owned()));
     }
-    let foreign: bool = sqlx::query_scalar(
-        "select exists(select 1 from machine_harnesses where machine_id=$1 and provider=$2 and account<>'owner')",
-    )
-    .bind(machine_id)
-    .bind(provider)
-    .fetch_one(conn)
-    .await?;
+    let foreign = offerings(conn, None, Some(machine_id))
+        .await?
+        .into_iter()
+        .any(|o| o.provider == provider && o.account != canterlot_proto::limits::OWNER_ACCOUNT);
     Ok((!foreign).then(crate::model::owner_account))
 }
 pub async fn record_observation_in_tx(
@@ -368,6 +365,10 @@ type StoredReading = (
 pub(crate) fn known_provider(provider: &str) -> bool {
     !canterlot_proto::harness::harnesses_of(provider).is_empty()
 }
+/// Провайдер, у которого бывают показания лимитов: подписка реестра или провайдер харнесса.
+pub(crate) fn has_readings(provider: &str) -> bool {
+    subscription_registry::by_id(provider).is_some() || known_provider(provider)
+}
 pub(crate) async fn record_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -378,7 +379,7 @@ pub(crate) async fn record_in_tx(
     correlation_id: Uuid,
 ) -> Result<Recorded, sqlx::Error> {
     if o.used_permille > 1000
-        || !known_provider(&o.provider)
+        || !has_readings(&o.provider)
         || !canterlot_proto::limits::valid_account(&o.account)
     {
         return Err(sqlx::Error::InvalidArgument(
@@ -617,7 +618,7 @@ pub async fn record_absence_in_tx(
     correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     if window != Window::FiveHour
-        || !known_provider(provider)
+        || !has_readings(provider)
         || !canterlot_proto::limits::valid_account(account)
     {
         return Err(sqlx::Error::InvalidArgument("invalid limit absence".into()));
@@ -913,30 +914,81 @@ pub async fn current_for(
     }
     Ok(out)
 }
-/// Пары (провайдер, учётная запись), чей харнесс сейчас есть в каталоге хотя бы одной
-/// машины владельца.
+/// Пара (провайдер, учётная запись), которую предлагает машина.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Offering {
+    pub provider: String,
+    pub account: String,
+    pub machine_id: Uuid,
+}
+
+/// Что предлагают машины: провайдер каждого харнесса и подписка без своего харнесса, чьи модели
+/// есть в его каталоге (`subscription_of`), всё под учётной записью харнесса. Единственное место этого правила:
+/// показ, события, снимки, опрос и история берут пары отсюда. Без `owner_id` и `machine_id`
+/// возвращаются все машины.
+pub async fn offerings(
+    conn: &mut PgConnection,
+    owner_id: Option<Uuid>,
+    machine_id: Option<Uuid>,
+) -> Result<std::collections::BTreeSet<Offering>, sqlx::Error> {
+    let rows: Vec<(Uuid, String, String, String, serde_json::Value)> = sqlx::query_as(
+        "select h.machine_id,h.harness,h.provider,h.account,h.models from machine_harnesses h
+           join machines m on m.id=h.machine_id
+          where ($1::uuid is null or m.owner_id=$1) and ($2::uuid is null or h.machine_id=$2)",
+    )
+    .bind(owner_id)
+    .bind(machine_id)
+    .fetch_all(conn)
+    .await?;
+    let mut out = std::collections::BTreeSet::new();
+    for (machine_id, harness, provider, account, models) in rows {
+        let subscriptions = models
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|model| subscription_of(&harness, model["id"].as_str()?))
+            // Подписку со своим харнессом уже предлагает строка харнесса.
+            .filter(|subscription| !known_provider(subscription.id))
+            .map(|subscription| subscription.id.to_owned());
+        for provider in subscriptions.chain([provider]) {
+            out.insert(Offering {
+                provider,
+                account: account.clone(),
+                machine_id,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Машины всех владельцев, предлагающие пару, по порядку.
+pub(crate) async fn offering_machines(
+    conn: &mut PgConnection,
+    provider: &str,
+    account: &str,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut machines: Vec<Uuid> = offerings(conn, None, None)
+        .await?
+        .into_iter()
+        .filter(|o| o.provider == provider && o.account == account)
+        .map(|o| o.machine_id)
+        .collect();
+    machines.sort_unstable();
+    Ok(machines)
+}
+
+/// Пары (провайдер, учётная запись), которые сейчас предлагает хотя бы одна машина владельца.
 pub async fn offered_accounts(
     conn: &mut PgConnection,
     owner_id: Uuid,
 ) -> Result<Vec<(String, String)>, sqlx::Error> {
-    sqlx::query_as(
-        "select distinct h.provider, h.account from machine_harnesses h join machines m on m.id=h.machine_id where m.owner_id=$1 order by h.provider, h.account",
-    )
-    .bind(owner_id)
-    .fetch_all(conn)
-    .await
-}
-/// Провайдеры, чей харнесс сейчас есть в каталоге хотя бы одной машины владельца.
-pub async fn offered_providers(
-    conn: &mut PgConnection,
-    owner_id: Uuid,
-) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(
-        "select distinct h.provider from machine_harnesses h join machines m on m.id=h.machine_id where m.owner_id=$1 order by h.provider",
-    )
-    .bind(owner_id)
-    .fetch_all(conn)
-    .await
+    let mut pairs: Vec<(String, String)> = offerings(conn, Some(owner_id), None)
+        .await?
+        .into_iter()
+        .map(|o| (o.provider, o.account))
+        .collect();
+    pairs.dedup();
+    Ok(pairs)
 }
 /// Текущие лимиты для владельца: только провайдеры из каталога его машин.
 /// Строки остальных провайдеров и их история остаются в базе и возвращаются вместе с харнессом.
@@ -1319,13 +1371,7 @@ pub async fn push_limits_snapshot(
     provider: &str,
     account: &str,
 ) -> Result<usize, sqlx::Error> {
-    let machines: Vec<Uuid> = sqlx::query_scalar(
-        "select distinct machine_id from machine_harnesses where provider=$1 and account=$2 order by machine_id",
-    )
-    .bind(provider)
-    .bind(account)
-    .fetch_all(pool)
-    .await?;
+    let machines = offering_machines(&mut *pool.acquire().await?, provider, account).await?;
     let stored = stored_provider(pool, provider, account).await?;
     let mut sent = 0;
     for machine in machines {
@@ -1362,13 +1408,11 @@ pub(crate) async fn push_machine_snapshot(
     if !registry.has_capability(machine, CAPABILITY_PILOT_V1) {
         return Ok(());
     }
-    let pairs: Vec<(String, String)> = sqlx::query_as(
-        "select distinct provider, account from machine_harnesses where machine_id=$1 order by provider, account",
-    )
-    .bind(machine)
-    .fetch_all(pool)
-    .await?;
-    for (provider, account) in pairs {
+    let pairs = offerings(&mut *pool.acquire().await?, None, Some(machine)).await?;
+    for Offering {
+        provider, account, ..
+    } in pairs
+    {
         let stored = stored_provider(pool, &provider, &account).await?;
         let message = snapshot_message(
             &provider,

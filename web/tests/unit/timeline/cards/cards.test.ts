@@ -240,6 +240,14 @@ describe('share, limits, web, tools', () => {
     expect(resolved.line).toBe('Лимиты · Claude 5ч 85%, нед 61%, Fable 95% · Codex 5ч 96%, нед 17% · OpenCode нет данных');
   });
 
+  it('limits_parse_any_header_of_the_report_without_a_list_of_names', () => {
+    const text = 'Kimi API budget: five-hour window 28% used; monthly window 3% used.\nOpenCode API budget (b-opencode): weekly window 70% used.\nOpenCode API budget (owner): weekly window 12% used.\npi API budget: no limit data yet.\nOpenCode status: minor outage; https://status.example.com\nObserved: kimi just now.';
+    const resolved = card<LimitsData>(made('mcp__canterlot__canterlot_limits', {}, text))!;
+    expect(resolved.data.rows.map((row) => [row.provider, row.label])).toEqual([['kimi', 'Kimi'], ['opencode', 'OpenCode (b-opencode)'], ['opencode', 'OpenCode (owner)'], ['pi', 'pi']]);
+    expect(resolved.data.rows[0]!.meters.map((meter) => meter.window)).toEqual(['five', 'month']);
+    expect(resolved.data.rows[3]!.empty).toBe(true);
+  });
+
   it('web_search_counts_links_and_fetch_names_the_domain', () => {
     const result = 'Web search results for query: "svelte boundary"\n\nLinks: [{"title":"Boundary","url":"https://svelte.dev/docs/svelte/svelte-boundary"},{"title":"x","url":"https://github.com/x"}]\n\nSummary';
     expect(resolveCard(made('WebSearch', { query: 'svelte boundary' }, result), NOW)!.line).toBe('Искала: svelte boundary · 2 ссылки');

@@ -12,7 +12,7 @@
   {#snippet head()}<span class="title">Лимиты</span>{#if data.rows.length === 0}<span class="none">данных пока нет</span>{/if}{/snippet}
   {#if data.rows.length > 0}
     <div class="rows">
-      {#each data.rows as row (row.provider)}
+      {#each data.rows as row (row.label)}
         <div class="row" data-provider={row.provider}>
           <span class="name">{row.label}</span>
           {#if row.empty}

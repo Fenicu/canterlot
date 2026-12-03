@@ -2031,13 +2031,8 @@ pub async fn request_poll_outcome(
     owner_refresh: bool,
     now: DateTime<Utc>,
 ) -> Result<PollRequest, sqlx::Error> {
-    let machines: Vec<Uuid> = sqlx::query_scalar(
-        "select distinct machine_id from machine_harnesses where provider=$1 and account=$2 order by machine_id",
-    )
-    .bind(provider)
-    .bind(account)
-    .fetch_all(pool)
-    .await?;
+    let machines =
+        limits::offering_machines(&mut *pool.acquire().await?, provider, account).await?;
     let Some(sender) = machines
         .into_iter()
         .filter(|m| {

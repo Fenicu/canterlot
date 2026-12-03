@@ -255,7 +255,7 @@ async fn history(
         || to - from > TimeDelta::days(366)
         || p.provider
             .as_ref()
-            .is_some_and(|p| !limits::known_provider(p))
+            .is_some_and(|p| !limits::has_readings(p))
         || p.account
             .as_deref()
             .is_some_and(|a| !canterlot_proto::limits::valid_account(a))
@@ -282,16 +282,15 @@ async fn history(
     )
     .await?;
     // Ряды по парам (провайдер, учётная запись): подписки разных учётных записей не смешиваются.
-    let pairs: Vec<(String, String)> = sqlx::query_as(
-        "select distinct h.provider, h.account from machine_harnesses h join machines m on m.id=h.machine_id
-          where m.owner_id=$1 and ($2::text is null or h.provider=$2) and ($3::text is null or h.account=$3)
-          order by h.provider, h.account",
-    )
-    .bind(o.owner_id)
-    .bind(p.provider.as_deref())
-    .bind(p.account.as_deref())
-    .fetch_all(&s.pool)
-    .await?;
+    let pairs: Vec<(String, String)> =
+        limits::offered_accounts(&mut *s.pool.acquire().await?, o.owner_id)
+            .await?
+            .into_iter()
+            .filter(|(provider, account)| {
+                p.provider.as_ref().is_none_or(|wanted| wanted == provider)
+                    && p.account.as_ref().is_none_or(|wanted| wanted == account)
+            })
+            .collect();
     let pairs = if pairs.is_empty() {
         // Запрошенный провайдер без харнесса в каталоге: ряд по `owner`, как раньше.
         p.provider
@@ -309,7 +308,12 @@ async fn history(
         pairs
     };
     let mut series = Vec::new();
-    for (provider, account) in pairs {
+    // История недельная: у подписки без недельного окна кривой нет.
+    let weekless = |provider: &str| {
+        crate::subscription_registry::by_id(provider)
+            .is_some_and(|s| !s.windows.contains(&limits::Window::Weekly))
+    };
+    for (provider, account) in pairs.into_iter().filter(|(p, _)| !weekless(p)) {
         let points = |items: Vec<(DateTime<Utc>, u16)>| {
             items
                 .into_iter()
@@ -373,11 +377,15 @@ async fn refresh(
     _o: Owner,
 ) -> Result<(StatusCode, Json<RefreshView>), ApiError> {
     use crate::crunch::{PollRequest, request_poll_outcome};
-    let pairs: Vec<(String, String)> = sqlx::query_as(
-        "select distinct provider, account from machine_harnesses where provider in ('claude','codex','opencode') order by provider, account",
-    )
-    .fetch_all(&s.pool)
-    .await?;
+    // Опрашиваются подписки реестра, которые предлагает хоть одна машина.
+    let mut pairs: Vec<(String, String)> =
+        limits::offerings(&mut *s.pool.acquire().await?, None, None)
+            .await?
+            .into_iter()
+            .filter(|o| crate::subscription_registry::by_id(&o.provider).is_some())
+            .map(|o| (o.provider, o.account))
+            .collect();
+    pairs.dedup();
     let now = Utc::now();
     let (mut requested, mut requested_accounts, mut throttled) = (Vec::new(), Vec::new(), false);
     for (provider, account) in pairs {

@@ -63,6 +63,8 @@ mod limits_absent;
 mod limits_fable;
 #[path = "it/limits_forecast.rs"]
 mod limits_forecast;
+#[path = "it/limits_kimi.rs"]
+mod limits_kimi;
 #[path = "it/limits_offered.rs"]
 mod limits_offered;
 #[path = "it/limits_refresh.rs"]
