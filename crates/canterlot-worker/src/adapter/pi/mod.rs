@@ -8,6 +8,7 @@
 pub mod agentdir;
 pub mod assets;
 pub mod catalog;
+pub mod context;
 pub mod events;
 pub mod failure;
 pub mod gate;
@@ -684,6 +685,23 @@ impl PiAdapter {
         if report.invalid_owner {
             self.diagnostic("mcp_config_invalid", false);
         }
+        // «Без инструкций» и пресет: Pi не ищет контекстные файлы сам, а получает
+        // разрешённые от корня репозитория и текст пресета одним дополнением.
+        let prepared = context::prepare(&self.exec_dir, &layout.workdir, &home, &spec.instructions)
+            .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
+        for problem in prepared.problems {
+            tracing::info!(
+                kind = problem.kind,
+                path = %problem.relative,
+                "Pi context file skipped or truncated"
+            );
+            self.events.push_back(AdapterEvent::Diagnostic {
+                kind: problem.kind,
+                event_type: problem.kind.into(),
+                required: false,
+                field_names: vec![problem.relative],
+            });
+        }
         for (from, to) in report.renamed {
             tracing::info!(
                 kind = "mcp_server_renamed",
@@ -759,6 +777,13 @@ impl PiAdapter {
         ];
         if !owner_trust {
             args.push(OsString::from("--no-approve"));
+        }
+        if spec.instructions.mode != crate::adapter::InstructionMode::Owner {
+            args.push(OsString::from("--no-context-files"));
+            if let Some(path) = prepared.path {
+                args.push(OsString::from("--append-system-prompt"));
+                args.push(path.into_os_string());
+            }
         }
         let fresh_fork = match (&spec.native_conversation_id, &spec.fork) {
             // Свой файл бокового чата уже есть: продолжение, а не новый форк.

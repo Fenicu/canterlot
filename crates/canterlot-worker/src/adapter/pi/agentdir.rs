@@ -224,13 +224,10 @@ pub fn assemble(
                 link_if_exists(owner, &layout.agent_dir, name)?;
             }
         }
-        InstructionMode::Clean => {}
-        InstructionMode::Preset => {
-            write_private(
-                &layout.agent_dir.join("AGENTS.md"),
-                plan.instructions.text.as_bytes(),
-            )?;
-        }
+        // «Без инструкций» и пресет идут с `--no-context-files`: файлы каталога
+        // агента Pi не читает, а разрешённый контекст и текст пресета воркер
+        // передаёт через `--append-system-prompt` (см. `context`).
+        InstructionMode::Clean | InstructionMode::Preset => {}
     }
     if plan.owner_trust {
         link_if_exists(owner, &layout.agent_dir, "trust.json")?;
@@ -493,6 +490,28 @@ mod tests {
 
         assemble(&owner, &exec, &plan(true)).unwrap();
         assert!(exec.agent_dir.join("trust.json").is_symlink());
+    }
+
+    #[test]
+    fn clean_and_preset_leave_no_context_file_in_the_agent_dir() {
+        let root = TempDir::new().unwrap();
+        let owner = owner_dir(root.path());
+        let exec = layout(root.path(), "exec");
+        let mut plan = plan(true);
+        plan.instructions.mode = InstructionMode::Preset;
+        plan.instructions.text = "PRESET_CANARY".into();
+        assemble(&owner, &exec, &plan).unwrap();
+        assert!(
+            fs::symlink_metadata(exec.agent_dir.join("AGENTS.md")).is_err(),
+            "the preset must travel through --append-system-prompt"
+        );
+
+        plan.instructions.mode = InstructionMode::Clean;
+        assemble(&owner, &exec, &plan).unwrap();
+        assert!(
+            fs::symlink_metadata(exec.agent_dir.join("AGENTS.md")).is_err(),
+            "clean must not link the owner's context file"
+        );
     }
 
     #[test]
