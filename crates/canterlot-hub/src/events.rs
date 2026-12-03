@@ -336,6 +336,7 @@ pub const CLIENT_KINDS: &[&str] = &[
     "compaction_started",
     "compaction_finished",
     "context_changed",
+    "session_model_changed",
     "machine_availability_changed",
     "machine_report_updated",
     "machine_metrics",

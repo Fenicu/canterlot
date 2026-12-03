@@ -1,5 +1,47 @@
-import { modelLabel } from './labels.js';
+import { modelAliasNote, modelLabel, resolvedModelLabel } from './labels.js';
 import { fmt } from './ru.js';
+
+export type ModelDirection = 'upgrade' | 'downgrade' | 'unknown';
+
+/** С чем сравнивать конкретную модель сессии (`model_change` карточки). */
+export interface PreviousResolution {
+  previous: string;
+  direction: ModelDirection;
+}
+
+export interface ModelChangeFacts {
+  previous: string;
+  resolved: string;
+  direction: ModelDirection;
+}
+
+export const DOWNGRADE_LABEL = 'Псевдоним отдал более старую версию';
+
+/** Подпись пометки понижения с прежней версией. */
+export function downgradeTitle(previous: string): string {
+  return `${DOWNGRADE_LABEL}, раньше была ${modelLabel(previous)}`;
+}
+
+/** Строка ленты о смене модели; одинаковые подписи разных имён заменяются именами. */
+export function modelChangeLine(change: ModelChangeFacts): string {
+  let from = modelLabel(change.previous);
+  let to = modelLabel(change.resolved);
+  if (from === to) [from, to] = [change.previous, change.resolved];
+  const older = change.direction === 'downgrade' ? ' (более старая версия)' : '';
+  return `Модель сессии: ${from} → ${to}${older}`;
+}
+
+/** Версия, на которой сессия работает, под выбором модели. */
+export function sessionResolutionNote(
+  model: string,
+  resolved: string,
+  change: PreviousResolution | null | undefined,
+): string {
+  const alias = modelAliasNote(model, resolved);
+  const line = `В этой сессии: ${resolvedModelLabel(model, resolved)}${alias ? ` (${alias})` : ''}`;
+  if (change?.direction !== 'downgrade') return line;
+  return `${line}. Это более старая версия, чем ${modelLabel(change.previous)}.`;
+}
 
 /** Последнее разрешение псевдонима на машине (`ModelView.resolved` хаба). */
 export interface ModelResolution {
@@ -7,6 +49,7 @@ export interface ModelResolution {
   observed_at: string;
   previous?: string | null;
   changed_at?: string | null;
+  direction?: ModelDirection | null;
 }
 
 export interface CatalogModelLike {
@@ -32,7 +75,11 @@ export function resolutionHint(entry: CatalogModelLike | null | undefined, now: 
   if (!entry || !resolution || resolution.model === entry.id) return '';
   const at = Date.parse(resolution.observed_at);
   const when = Number.isFinite(at) ? ` (по ходу ${fmt.stamp(at, now)})` : '';
-  return `${entry.id} → ${resolution.model}${when}. Псевдоним переходит на новую версию сам.`;
+  const tail =
+    resolution.direction === 'downgrade' && resolution.previous
+      ? `${downgradeTitle(resolution.previous)}.`
+      : 'Псевдоним переходит на новую версию сам.';
+  return `${entry.id} → ${resolution.model}${when}. ${tail}`;
 }
 
 export interface ResolutionChange {
@@ -46,9 +93,14 @@ export function resolutionChange(entry: CatalogModelLike | null | undefined, now
   if (!entry || !resolution?.previous || !resolution.changed_at) return null;
   const changed = Date.parse(resolution.changed_at);
   if (!Number.isFinite(changed) || now - changed > CHANGE_FRESH_MS) return null;
+  const current = modelLabel(resolution.model);
+  const before = modelLabel(resolution.previous);
   return {
     key: `${entry.id}:${resolution.model}`,
-    text: `${entry.id} теперь ${modelLabel(resolution.model)}, было ${modelLabel(resolution.previous)}`,
+    text:
+      resolution.direction === 'downgrade'
+        ? `${entry.id} теперь ${current}, это более старая версия, чем ${before}`
+        : `${entry.id} теперь ${current}, было ${before}`,
   };
 }
 

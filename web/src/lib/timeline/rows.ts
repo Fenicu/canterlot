@@ -5,7 +5,7 @@ import { isDocked } from "#lib/stores/requests.svelte.js";
 import type { RequestItem } from "#lib/stores/requests.svelte.js";
 import { isSecretRequestDocked, type SecretRequestView } from "#lib/requests/secretRequest.js";
 import type { InputView } from "#lib/stores/inputs.js";
-import type { CompactionModel, TimelineEntry } from "#lib/stores/timeline.js";
+import type { CompactionModel, ModelChangeModel, TimelineEntry } from "#lib/stores/timeline.js";
 import { providerApiError, providerOf, type ProviderId } from "./apiError";
 import { isMainAgent } from "./present";
 import { isEventOrigin } from "./hubEvent";
@@ -248,12 +248,15 @@ function requestLike(entry: TimelineEntry): boolean {
 export function stampOf(entry: TimelineEntry): number {
   if (entry.kind === "block") return entry.block.createdAt;
   if (entry.kind === "compaction") return entry.compaction.createdAt;
+  if (entry.kind === "model_change") return entry.change.createdAt;
   if (entry.kind === "secret_request") return Date.parse(entry.view.created_at) || 0;
   if (entry.kind === "request") return 0;
   return entry.input.createdAt ?? 0;
 }
 
-function modelOf(entry: TimelineEntry): BlockModel | RequestItem | SecretRequestView | InputView | CompactionModel {
+function modelOf(
+  entry: TimelineEntry,
+): BlockModel | RequestItem | SecretRequestView | InputView | CompactionModel | ModelChangeModel {
   switch (entry.kind) {
     case "block":
       return entry.block;
@@ -263,6 +266,8 @@ function modelOf(entry: TimelineEntry): BlockModel | RequestItem | SecretRequest
       return entry.view;
     case "input":
       return entry.input;
+    case "model_change":
+      return entry.change;
     default:
       return entry.compaction;
   }
@@ -306,12 +311,15 @@ function shapeOf(entry: TimelineEntry, provider: ProviderId | null = null): stri
       input.state,
     ].join("|");
   }
+  if (entry.kind === "model_change") {
+    return ["m", entry.seq, entry.change.createdAt].join("|");
+  }
   return ["c", entry.seq, entry.compaction.createdAt, entry.compaction.ok].join("|");
 }
 
 type EntryRecord = {
   entry: TimelineEntry;
-  model: BlockModel | RequestItem | SecretRequestView | InputView | CompactionModel;
+  model: ReturnType<typeof modelOf>;
   shape: string;
 };
 
@@ -376,6 +384,12 @@ class RowAccumulator {
         },
         fork,
       );
+      return true;
+    }
+    if (entry.kind === "model_change") {
+      // Ответ после смены идёт новой карточкой: строка остаётся на своём месте.
+      this.card = null;
+      this.#push({ key: entry.key, kind: "model_change", entries: [entry] }, fork);
       return true;
     }
     if (entry.kind === "compaction") {

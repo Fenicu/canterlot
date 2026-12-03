@@ -1,9 +1,10 @@
 //! Конкретная модель за псевдонимом: исполнение, проекция сессии и последнее
 //! разрешение псевдонима на машине со сменой версии.
+use crate::support::cases::run_cases;
 use canterlot_hub::{
     activity::{self, Thresholds},
     config::ActivityConfig,
-    conversations, executions,
+    conversations, executions, history,
     ingest::{Ingest, IngestOutcome, JournalKind},
     model::ExecutionState,
     model_resolution,
@@ -11,40 +12,37 @@ use canterlot_hub::{
 };
 use canterlot_proto::worker::v1::{record_body::Body, *};
 use chrono::Utc;
+use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-async fn run_execution(pool: &PgPool, seed: &Seed, blocks: &[(&str, &str)]) -> Uuid {
-    let execution = executions::start(pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
-        .await
-        .unwrap();
-    for state in [ExecutionState::Starting, ExecutionState::Running] {
-        executions::set_state(pool, execution.execution_id, state, None, Uuid::now_v7())
-            .await
-            .unwrap();
-    }
-    let mut bodies = vec![Body::JournalOpened(JournalOpened {
-        execution_id: execution.execution_id.to_string(),
-        generation: execution.generation as u64,
-        supervisor_protocol_version: 1,
-    })];
-    for (agent, model) in blocks {
-        bodies.push(Body::BlockStarted(BlockStarted {
-            block_id: Uuid::now_v7().to_string(),
-            kind: "text".into(),
-            agent: (*agent).into(),
-            model: (*model).into(),
-            ..Default::default()
-        }));
-    }
-    let count = bodies.len() as u64;
+/// Журнал одного исполнения: поздние записи досылаются в него же следующими номерами.
+struct Journal {
+    execution_id: Uuid,
+    journal_id: Uuid,
+    next_seq: u64,
+}
+
+fn block(agent: &str, model: &str) -> Body {
+    Body::BlockStarted(BlockStarted {
+        block_id: Uuid::now_v7().to_string(),
+        kind: "text".into(),
+        agent: agent.into(),
+        model: model.into(),
+        ..Default::default()
+    })
+}
+
+async fn send(pool: &PgPool, seed: &Seed, journal: &mut Journal, bodies: Vec<Body>) {
+    let first = journal.next_seq;
+    journal.next_seq += bodies.len() as u64;
     let batch = JournalRecords {
-        journal_id: Uuid::now_v7().to_string(),
+        journal_id: journal.journal_id.to_string(),
         records: bodies
             .into_iter()
             .enumerate()
             .map(|(index, body)| JournalRecord {
-                seq: index as u64 + 1,
+                seq: first + index as u64,
                 body: Some(RecordBody { body: Some(body) }),
             })
             .collect(),
@@ -59,8 +57,33 @@ async fn run_execution(pool: &PgPool, seed: &Seed, blocks: &[(&str, &str)]) -> U
             )
             .await
             .unwrap(),
-        IngestOutcome::Committed { up_to_seq: count }
+        IngestOutcome::Committed {
+            up_to_seq: journal.next_seq - 1
+        }
     );
+}
+
+async fn run_journal(pool: &PgPool, seed: &Seed, blocks: &[(&str, &str)]) -> Journal {
+    let execution = executions::start(pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
+        .await
+        .unwrap();
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        executions::set_state(pool, execution.execution_id, state, None, Uuid::now_v7())
+            .await
+            .unwrap();
+    }
+    let mut journal = Journal {
+        execution_id: execution.execution_id,
+        journal_id: Uuid::now_v7(),
+        next_seq: 1,
+    };
+    let mut bodies = vec![Body::JournalOpened(JournalOpened {
+        execution_id: execution.execution_id.to_string(),
+        generation: execution.generation as u64,
+        supervisor_protocol_version: 1,
+    })];
+    bodies.extend(blocks.iter().map(|(agent, model)| block(agent, model)));
+    send(pool, seed, &mut journal, bodies).await;
     for (state, outcome) in [
         (ExecutionState::Stopping, None),
         (ExecutionState::Stopped, Some("normal_exit")),
@@ -69,7 +92,11 @@ async fn run_execution(pool: &PgPool, seed: &Seed, blocks: &[(&str, &str)]) -> U
             .await
             .unwrap();
     }
-    execution.execution_id
+    journal
+}
+
+async fn run_execution(pool: &PgPool, seed: &Seed, blocks: &[(&str, &str)]) -> Uuid {
+    run_journal(pool, seed, blocks).await.execution_id
 }
 
 async fn set_model(pool: &PgPool, seed: &Seed, model: &str) {
@@ -197,4 +224,244 @@ async fn switched_alias_falls_back_to_machine_resolution() {
     .await
     .unwrap();
     assert_eq!(aliases, ["fable[1m]", "opus[1m]"]);
+}
+
+/// Строки ленты о смене модели в том виде, в каком их читает клиент после перезагрузки.
+async fn model_lines(pool: &PgPool, seed: &Seed) -> Vec<Value> {
+    let mut conn = pool.acquire().await.unwrap();
+    let page = history::page(
+        &mut conn,
+        seed.owner_id,
+        seed.conversation_id,
+        history::HistoryCursor::Tail,
+        200,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    serde_json::to_value(page).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["kind"] == "model_change")
+        .cloned()
+        .collect()
+}
+
+fn pair(line: &Value) -> (&str, &str, &str) {
+    (
+        line["previous"].as_str().unwrap(),
+        line["resolved"].as_str().unwrap(),
+        line["direction"].as_str().unwrap(),
+    )
+}
+
+/// `model_change` карточки сессии после пересчёта проекции.
+async fn detail_change(pool: &PgPool, seed: &Seed) -> Value {
+    resolved_detail(pool, seed).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let detail = conversations::detail(&mut conn, seed.owner_id, seed.conversation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::to_value(detail).unwrap()["model_change"].clone()
+}
+
+async fn conversation_events(pool: &PgPool, seed: &Seed, kind: &str) -> Vec<(i64, Value)> {
+    sqlx::query_as(
+        "select scope_seq, payload from events where scope=$1 and kind=$2 order by scope_seq",
+    )
+    .bind(format!("conversation:{}", seed.conversation_id))
+    .bind(kind)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn opus_session(pool: &PgPool) -> Seed {
+    let seed = testkit::seed(pool).await;
+    set_model(pool, &seed, "opus").await;
+    seed
+}
+
+async fn downgrade_leaves_one_line_in_the_feed(pool: PgPool) {
+    let seed = opus_session(&pool).await;
+    run_execution(&pool, &seed, &[("", "claude-opus-5-5")]).await;
+    assert!(model_lines(&pool, &seed).await.is_empty());
+    assert_eq!(detail_change(&pool, &seed).await, Value::Null);
+
+    // Повторный блок той же модели ничего не добавляет ни в этом ходе, ни в следующем.
+    run_execution(
+        &pool,
+        &seed,
+        &[("", "claude-opus-4-8"), ("", "claude-opus-4-8")],
+    )
+    .await;
+    run_execution(&pool, &seed, &[("", "claude-opus-4-8")]).await;
+
+    let lines = model_lines(&pool, &seed).await;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        pair(&lines[0]),
+        ("claude-opus-5-5", "claude-opus-4-8", "downgrade")
+    );
+    assert!(lines[0]["created_at"].is_string());
+
+    // Строка стоит между ответом прежней модели и первым блоком новой.
+    let events = conversation_events(&pool, &seed, "session_model_changed").await;
+    assert_eq!(events.len(), 1);
+    let (seq, payload) = &events[0];
+    assert_eq!(lines[0]["created_seq"], seq.to_string());
+    assert_eq!(payload["id"], lines[0]["id"]);
+    assert_eq!(
+        pair(payload),
+        ("claude-opus-5-5", "claude-opus-4-8", "downgrade")
+    );
+    let blocks: Vec<(i64, String)> = sqlx::query_as(
+        "select created_seq, model from blocks where conversation_id=$1 order by created_seq",
+    )
+    .bind(seed.conversation_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(blocks[0].0 < *seq && *seq < blocks[1].0);
+
+    let expected = json!({"previous": "claude-opus-5-5", "direction": "downgrade"});
+    assert_eq!(detail_change(&pool, &seed).await, expected);
+    let derived = conversation_events(&pool, &seed, "derived_changed").await;
+    assert_eq!(
+        derived.last().unwrap().1["settings"]["model_change"],
+        expected
+    );
+
+    let mut conn = pool.acquire().await.unwrap();
+    let machine = model_resolution::machine_resolutions(&mut conn, seed.machine_id)
+        .await
+        .unwrap();
+    let opus =
+        serde_json::to_value(&machine[&("synthetic".to_owned(), "opus".to_owned())]).unwrap();
+    assert_eq!(opus["previous"], "claude-opus-5-5");
+    assert_eq!(opus["direction"], "downgrade");
+}
+
+async fn change_inside_one_execution_leaves_one_line(pool: PgPool) {
+    let seed = opus_session(&pool).await;
+    run_execution(
+        &pool,
+        &seed,
+        &[
+            ("", "claude-opus-5-5"),
+            ("Explore", "claude-haiku-5-5"),
+            ("", "claude-opus-4-8"),
+            ("", "claude-opus-4-8"),
+        ],
+    )
+    .await;
+    let lines = model_lines(&pool, &seed).await;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        pair(&lines[0]),
+        ("claude-opus-5-5", "claude-opus-4-8", "downgrade")
+    );
+    assert_eq!(
+        detail_change(&pool, &seed).await["previous"],
+        "claude-opus-5-5"
+    );
+}
+
+async fn upgrade_is_not_a_downgrade(pool: PgPool) {
+    let seed = opus_session(&pool).await;
+    run_execution(&pool, &seed, &[("", "claude-opus-5-5")]).await;
+    run_execution(&pool, &seed, &[("", "claude-opus-5-6")]).await;
+    let lines = model_lines(&pool, &seed).await;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        pair(&lines[0]),
+        ("claude-opus-5-5", "claude-opus-5-6", "upgrade")
+    );
+    assert_eq!(
+        detail_change(&pool, &seed).await,
+        json!({"previous": "claude-opus-5-5", "direction": "upgrade"})
+    );
+}
+
+async fn late_block_of_an_older_execution_records_nothing(pool: PgPool) {
+    let seed = opus_session(&pool).await;
+    let mut silent = run_journal(&pool, &seed, &[]).await;
+    run_execution(&pool, &seed, &[("", "claude-opus-4-8")]).await;
+    send(
+        &pool,
+        &seed,
+        &mut silent,
+        vec![block("", "claude-opus-5-5")],
+    )
+    .await;
+
+    assert!(model_lines(&pool, &seed).await.is_empty());
+    let stored: Option<String> =
+        sqlx::query_scalar("select model_resolved from executions where id = $1")
+            .bind(silent.execution_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, None);
+    let machine: String =
+        sqlx::query_scalar("select resolved from model_resolutions where machine_id = $1")
+            .bind(seed.machine_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(machine, "claude-opus-4-8");
+}
+
+async fn owner_switch_is_not_a_downgrade_of_the_alias(pool: PgPool) {
+    let seed = opus_session(&pool).await;
+    run_execution(&pool, &seed, &[("", "claude-opus-5-5")]).await;
+    set_model(&pool, &seed, "sonnet").await;
+    // Блок прежней модели после смены ничего не записывает.
+    run_execution(&pool, &seed, &[("", "claude-opus-5-5")]).await;
+    assert!(model_lines(&pool, &seed).await.is_empty());
+
+    run_execution(&pool, &seed, &[("", "claude-sonnet-5-5")]).await;
+    let lines = model_lines(&pool, &seed).await;
+    assert_eq!(lines.len(), 1);
+    assert_eq!(
+        pair(&lines[0]),
+        ("claude-opus-5-5", "claude-sonnet-5-5", "unknown")
+    );
+    assert_eq!(detail_change(&pool, &seed).await, Value::Null);
+}
+
+/// Новая сессия сразу получила старую версию: строки в ленте нет, но карточка
+/// называет прежнее разрешение псевдонима на машине.
+async fn first_turn_is_compared_with_the_machine_alias(pool: PgPool) {
+    let seed = opus_session(&pool).await;
+    run_execution(&pool, &seed, &[("", "claude-opus-5-5")]).await;
+    let fresh = Seed {
+        owner_id: seed.owner_id,
+        machine_id: seed.machine_id,
+        conversation_id: testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await,
+    };
+    set_model(&pool, &fresh, "opus").await;
+    run_execution(&pool, &fresh, &[("", "claude-opus-4-8")]).await;
+
+    assert!(model_lines(&pool, &fresh).await.is_empty());
+    let expected = json!({"previous": "claude-opus-5-5", "direction": "downgrade"});
+    assert_eq!(detail_change(&pool, &fresh).await, expected);
+    // Следующий ход той же модели пометку не снимает.
+    run_execution(&pool, &fresh, &[("", "claude-opus-4-8")]).await;
+    assert_eq!(detail_change(&pool, &fresh).await, expected);
+}
+
+#[tokio::test]
+async fn model_change_cases() {
+    let pool = canterlot_hub::testkit::db().await;
+    run_cases!(pool.clone();
+        downgrade_leaves_one_line_in_the_feed,
+        change_inside_one_execution_leaves_one_line,
+        upgrade_is_not_a_downgrade,
+        late_block_of_an_older_execution_records_nothing,
+        owner_switch_is_not_a_downgrade_of_the_alias,
+        first_turn_is_compared_with_the_machine_alias,
+    );
 }

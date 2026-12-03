@@ -196,6 +196,9 @@
       "$ref": "#/$defs/compaction_finished"
     },
     {
+      "$ref": "#/$defs/session_model_changed"
+    },
+    {
       "$ref": "#/$defs/context_changed"
     },
     {
@@ -595,6 +598,13 @@
         }
       }
     },
+    "ModelDirection": {
+      "enum": [
+        "upgrade",
+        "downgrade",
+        "unknown"
+      ]
+    },
     "Settings": {
       "type": "object",
       "properties": {
@@ -611,6 +621,23 @@
               "type": "null"
             }
           ]
+        },
+        "model_change": {
+          "description": "С чем сравнивать model_resolved; поля нет, пока сравнивать не с чем",
+          "type": "object",
+          "properties": {
+            "previous": {
+              "type": "string"
+            },
+            "direction": {
+              "$ref": "#/$defs/ModelDirection"
+            }
+          },
+          "required": [
+            "previous",
+            "direction"
+          ],
+          "additionalProperties": false
         },
         "effort": {
           "type": "string"
@@ -8521,6 +8548,9 @@
                   "$ref": "#/$defs/compaction_finished"
                 },
                 {
+                  "$ref": "#/$defs/session_model_changed"
+                },
+                {
                   "$ref": "#/$defs/context_changed"
                 },
                 {
@@ -9658,6 +9688,97 @@
             "id",
             "trigger",
             "ok"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "scope",
+        "scope_seq",
+        "scope_seq_from",
+        "committed_at",
+        "committed_at_from",
+        "conversation_id",
+        "execution_id",
+        "correlation_id",
+        "kind",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    "session_model_changed": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "scope_seq": {
+          "$ref": "#/$defs/Seq"
+        },
+        "scope_seq_from": {
+          "$ref": "#/$defs/Seq"
+        },
+        "committed_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "committed_at_from": {
+          "$ref": "#/$defs/Time"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "kind": {
+          "const": "session_model_changed"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "previous": {
+              "type": "string"
+            },
+            "resolved": {
+              "type": "string"
+            },
+            "direction": {
+              "$ref": "#/$defs/ModelDirection"
+            }
+          },
+          "required": [
+            "id",
+            "previous",
+            "resolved",
+            "direction"
           ],
           "additionalProperties": false
         }

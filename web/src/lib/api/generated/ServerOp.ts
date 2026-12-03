@@ -78,6 +78,7 @@ export type ServerOp =
         | MessageSnippetChanged
         | CompactionStarted
         | CompactionFinished
+        | SessionModelChanged
         | ContextChanged
         | ScheduleChanged
         | ScheduleRunChanged;
@@ -128,6 +129,7 @@ export type ContentBlock =
       sha256: string;
       image: boolean;
     };
+export type ModelDirection = "upgrade" | "downgrade" | "unknown";
 export type PresetKind = "clean" | "owner" | "custom" | "nudge";
 
 export interface InputQueued {
@@ -970,6 +972,13 @@ export interface Settings {
    * Конкретная модель за псевдонимом model; null — неизвестна
    */
   model_resolved?: string | null;
+  /**
+   * С чем сравнивать model_resolved; поля нет, пока сравнивать не с чем
+   */
+  model_change?: {
+    previous: string;
+    direction: ModelDirection;
+  };
   effort: string;
   permission_mode: string;
 }
@@ -2089,6 +2098,25 @@ export interface CompactionFinished {
     id: Uuid;
     trigger: string;
     ok: boolean;
+  };
+}
+export interface SessionModelChanged {
+  v: 1;
+  id: Uuid;
+  scope: Scope;
+  scope_seq: Seq;
+  scope_seq_from: Seq;
+  committed_at: Time;
+  committed_at_from: Time;
+  conversation_id: Uuid | null;
+  execution_id: Uuid | null;
+  correlation_id: Uuid;
+  kind: "session_model_changed";
+  payload: {
+    id: Uuid;
+    previous: string;
+    resolved: string;
+    direction: ModelDirection;
   };
 }
 export interface ContextChanged {

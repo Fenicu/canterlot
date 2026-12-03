@@ -24,6 +24,7 @@ import {
 } from "./blocks";
 import { utf8Length } from "./blocks";
 import { isSubagentCall } from "#lib/timeline/rows.js";
+import type { ModelDirection } from "#lib/format/modelResolution.js";
 import {
   assignFeedSeq,
   blankAttachment,
@@ -132,7 +133,22 @@ export interface HistoryCompaction {
   finished_at?: string | null;
 }
 
-export type HistoryItem = HistoryBlock | HistoryInput | HistoryRequest | HistoryCompaction;
+export interface HistoryModelChange {
+  kind: "model_change";
+  id: string;
+  previous: string;
+  resolved: string;
+  direction: ModelDirection;
+  created_seq: string;
+  created_at: string;
+}
+
+export type HistoryItem =
+  | HistoryBlock
+  | HistoryInput
+  | HistoryRequest
+  | HistoryCompaction
+  | HistoryModelChange;
 
 /** Расход и доля недели одного хода: строка цены под ответом приходит с историей, а не по запросу. */
 export interface RunCost {
@@ -319,6 +335,7 @@ const SHAPING: ReadonlySet<string> = new Set([
   "block_media_attached",
   "compaction_started",
   "compaction_finished",
+  "session_model_changed",
   "request_opened",
   "request_closed",
   "request_decided",
@@ -1185,6 +1202,12 @@ export class ChatStore {
           });
         }
         return;
+      case "session_model_changed":
+        if (event.kind === "session_model_changed")
+          this.timeline.upsert(
+            modelChangeEntry(event.payload, event.scope_seq, event.committed_at),
+          );
+        return;
       case "queue_state_changed":
         if (event.kind === "queue_state_changed") {
           this.queue.pause_reasons = event.payload.pause_reasons;
@@ -1369,6 +1392,14 @@ export class ChatStore {
           if (this.detail && (settings.model_resolved ?? null) !== (this.detail.model_resolved ?? null)) {
             this.detail = { ...this.detail, model: settings.model, model_resolved: settings.model_resolved ?? null };
           }
+          // Прежнее разрешение меняется и без смены самой модели: поля нет — сравнивать не с чем.
+          if (this.detail) {
+            const change = settings.model_change ?? null;
+            const known = (this.detail.model_change ?? null) as typeof change;
+            if (change?.previous !== known?.previous || change?.direction !== known?.direction) {
+              this.detail = { ...this.detail, model_change: change };
+            }
+          }
         }
         return;
       case "interrupt_state_changed":
@@ -1459,7 +1490,9 @@ export class ChatStore {
           ? entry.block.createdAt
           : entry.kind === "compaction"
             ? entry.compaction.createdAt
-            : entry.kind === "input"
+            : entry.kind === "model_change"
+              ? entry.change.createdAt
+              : entry.kind === "input"
               ? entry.input.createdAt
               : Date.parse(entry.view.created_at);
       if (!stamp || stamp > at) continue;
@@ -1879,6 +1912,8 @@ export class ChatStore {
           seq: block.createdSeq,
           block,
         });
+      } else if (item.kind === "model_change") {
+        entries.push(modelChangeEntry(item, item.created_seq, item.created_at));
       } else if (item.kind === "compaction") {
         entries.push({
           kind: "compaction",
@@ -2067,6 +2102,21 @@ function seqOf(item: HistoryItem): string {
   return item.created_seq;
 }
 
+/** Строка смены модели из истории и из события одинакова: у обоих есть все факты. */
+function modelChangeEntry(
+  facts: { id: string; previous: string; resolved: string; direction: ModelDirection },
+  seq: string,
+  at: string,
+): TimelineEntry {
+  const { id, previous, resolved, direction } = facts;
+  return {
+    kind: "model_change",
+    key: `model_change:${id}`,
+    seq,
+    change: { id, previous, resolved, direction, createdAt: Date.parse(at) },
+  };
+}
+
 function compactionTerminal(entry: Extract<TimelineEntry, { kind: "compaction" }>): boolean {
   return entry.compaction.ok !== null;
 }
@@ -2076,6 +2126,7 @@ function terminalEntry(entry: TimelineEntry): boolean {
     return entry.block.state === "final" || entry.block.state === "incomplete";
   if (entry.kind === "request") return !isDocked(entry.request);
   if (entry.kind === "secret_request") return true;
+  if (entry.kind === "model_change") return true;
   if (entry.kind === "compaction") return compactionTerminal(entry);
   return (
     entry.input.state === "accepted" ||

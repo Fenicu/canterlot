@@ -17,6 +17,10 @@ pub const TIMELINE_KEYS_SQL: &str = "select * from (
   where conversation_id=$1 and created_seq is not null and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
   order by created_seq desc limit $5)
  union all
+ (select id, 'model_change' item_kind, created_seq seq from model_changes
+  where conversation_id=$1 and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
+  order by created_seq desc limit $5)
+ union all
  (select id, 'input' item_kind, feed_seq seq from inputs
   where conversation_id=$1 and feed_seq is not null and (not $3 or feed_seq>$2) and (not $4 or feed_seq<$2)
   order by feed_seq desc limit $5)
@@ -32,6 +36,10 @@ const FORWARD_KEYS_SQL: &str = "select * from (
  union all
  (select id, 'compaction' item_kind, created_seq seq from compactions
   where conversation_id=$1 and created_seq is not null and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
+  order by created_seq asc limit $5)
+ union all
+ (select id, 'model_change' item_kind, created_seq seq from model_changes
+  where conversation_id=$1 and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
   order by created_seq asc limit $5)
  union all
  (select id, 'input' item_kind, feed_seq seq from inputs
@@ -125,6 +133,7 @@ pub enum TimelineItem {
     Block(Box<BlockView>),
     Request(Box<RequestItemView>),
     Compaction(Box<crate::compactions::CompactionView>),
+    ModelChange(Box<crate::model_resolution::ModelChangeView>),
 }
 #[derive(Serialize, ToSchema)]
 pub struct HistoryPage {
@@ -381,6 +390,11 @@ pub async fn page(
     } else {
         crate::compactions::compaction_views(conn, ids("compaction")).await?
     };
+    let mut model_changes = if ids("model_change").is_empty() {
+        HashMap::new()
+    } else {
+        crate::model_resolution::change_views(conn, ids("model_change")).await?
+    };
     let mut run_ids: Vec<Uuid> = blocks
         .values()
         .filter_map(|block| block.input_command_id)
@@ -402,6 +416,11 @@ pub async fn page(
                 compactions
                     .remove(&id)
                     .ok_or_else(|| missing("compaction"))?,
+            )),
+            "model_change" => TimelineItem::ModelChange(Box::new(
+                model_changes
+                    .remove(&id)
+                    .ok_or_else(|| missing("model change"))?,
             )),
             _ => TimelineItem::Block(Box::new(
                 blocks.remove(&id).ok_or_else(|| missing("block"))?,

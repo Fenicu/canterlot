@@ -97,6 +97,28 @@ describe("chat/ChatHeader", () => {
     expect(meta.title).toContain("Codex · GPT-6.1 Sol · workstation");
   });
 
+  const aliasDetail = (direction: string) => ({
+    harness: { id: "claude_code", title: "Claude Code", provider: "claude" },
+    model: "opus",
+    model_resolved: "claude-opus-4-8",
+    model_change: { previous: "claude-opus-5-5", direction },
+  });
+
+  it("downgraded_alias_marks_the_model_in_the_header", () => {
+    const target = show(chatWith({}, aliasDetail("downgrade")));
+    const mark = target.querySelector<HTMLElement>('[data-role="header-meta"] [data-role="model-downgrade"]')!;
+    expect(mark.getAttribute("role")).toBe("img");
+    expect(mark.getAttribute("aria-label")).toBe("Псевдоним отдал более старую версию");
+    const meta = target.querySelector<HTMLElement>('[data-role="header-meta"]')!;
+    expect(meta.title).toContain("Псевдоним отдал более старую версию, раньше была Opus 5.5");
+  });
+
+  it("upgrade_leaves_the_header_unmarked", () => {
+    const target = show(chatWith({}, aliasDetail("upgrade")));
+    expect(target.querySelector('[data-role="model-downgrade"]')).toBeNull();
+    expect(plain(target.querySelector('[data-role="header-meta"]')!.textContent)).toContain("Opus 4.8");
+  });
+
   it("idle_session_meta_line_is_just_the_subtitle", () => {
     const target = show(chatWith({ activity: { state: "idle", evidence: { last_turn_at: at(-5) } }, execution: null }));
     const subtitle = target.querySelector<HTMLElement>('[data-role="header-meta"] .subtitle')!;
