@@ -47,7 +47,7 @@ use tonic::Code;
 use uuid::Uuid;
 
 use crate::opencode;
-use crate::support::TempSecrets;
+use crate::support::{TempSecrets, hold_redispatch, release_redispatch};
 #[path = "support/process_guard.rs"]
 mod process_guard;
 use opencode::fake_exec;
@@ -1536,6 +1536,7 @@ async fn withdrawn_input_is_redispatched_with_new_attempt_and_transmitted_once()
     })
     .await;
     assert!(transmissions(&fixture.sj().2, input.command_id).is_empty());
+    hold_redispatch(&pool).await;
     let (interrupt, withdraw) = fixture.interrupt().await;
     let withdraw = withdraw.expect("withdraw command required");
     until("withdraw completed", async || {
@@ -1552,6 +1553,7 @@ async fn withdrawn_input_is_redispatched_with_new_attempt_and_transmitted_once()
     // Прерывание не ставит очередь на паузу: снятый с отправки ввод уходит сам,
     // без «Продолжить очередь», новым подходом.
     assert!(!fixture.paused("user_stop").await);
+    release_redispatch(&pool).await;
     fs::write(fixture.exec_dir().join("fault_release"), []).unwrap();
     fixture.assert_answer(&input, &expected, 4).await;
     assert_eq!(fixture.attempt(input.command_id).await, 2);

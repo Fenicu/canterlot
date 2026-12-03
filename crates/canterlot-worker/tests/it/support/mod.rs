@@ -463,6 +463,33 @@ impl Drop for TempSecrets {
     }
 }
 
+/// Отозванный ввод хаб тут же отправляет заново, и состояние `queued` живёт миллисекунды:
+/// опрос такого ожидания на быстрой машине его пропускает. Пока удержание стоит, ни один
+/// ввод не уходит из `queued`, поэтому состояние сразу после отзыва можно дождаться и
+/// проверить. Триггер живёт в клоне базы этого теста.
+#[cfg(feature = "fault-injection")]
+pub async fn hold_redispatch(pool: &sqlx::PgPool) {
+    sqlx::raw_sql(
+        "create function hold_redispatch() returns trigger language plpgsql as $$
+         begin raise exception 'redispatch held by the test'; end $$;
+         create trigger hold_redispatch before update on inputs for each row
+           when (old.state = 'queued' and new.state <> 'queued')
+           execute function hold_redispatch();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Снимает удержание: следующий проход диспетчера отправит ввод сам.
+#[cfg(feature = "fault-injection")]
+pub async fn release_redispatch(pool: &sqlx::PgPool) {
+    sqlx::raw_sql("drop trigger hold_redispatch on inputs")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 /// Свежий дисковый кэш последних выпусков CLI в каталоге данных воркера: стартовый
 /// `Probe::discover` не ходит в registry.npmjs.org. Без него каждый запуск воркера с CLI
 /// ждёт ответа реестра до `FETCH_TIMEOUT` (3 с), а тесты на остановленных часах tokio —

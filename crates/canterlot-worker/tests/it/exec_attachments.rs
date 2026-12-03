@@ -507,6 +507,9 @@ async fn withdraw_while_fetching_removes_temp_and_never_transmits() {
             && f.input_state(input.input_id).await == "on_machine"
     })
     .await;
+    // Без удержания хаб отправил бы ввод заново и снова скачал бы вложение: проверки
+    // ниже относятся к состоянию сразу после отзыва.
+    support::hold_redispatch(&pool).await;
     let control::StopOutcome::Requested {
         withdraw_command_id,
         ..
