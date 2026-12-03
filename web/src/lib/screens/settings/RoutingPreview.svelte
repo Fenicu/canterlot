@@ -16,6 +16,7 @@
   import { LEVELS } from './routingPolicy.js';
 
   let { types, titles, stale = false }: { types: { key: string; title: string }[]; titles?: ModelTitles; stale?: boolean } = $props();
+  const today = $derived(ticker.day);
 
   type Machine = { free_disk_gb?: number | null; load_per_core?: number | null; mem_available_gb?: number | null; observed_at?: string | null; stale: boolean };
   type Guard = { blocked: boolean; stale: boolean; violations: string[]; detail?: string | null };
@@ -52,7 +53,7 @@
       gb(machine.mem_available_gb) && `память ${gb(machine.mem_available_gb)}`
     ].filter(Boolean);
     const at = machine.observed_at ? Date.parse(machine.observed_at) : Number.NaN;
-    const when = Number.isFinite(at) ? ` · замер ${fmt.clock(at)}` : '';
+    const when = Number.isFinite(at) ? ` · замер ${fmt.messageTime(at, today)}` : '';
     return parts.length > 0 ? `${parts.join(' · ')}${when}` : 'Метрик машины нет';
   });
 
@@ -117,7 +118,7 @@
           {/each}
         </ol>
       {/if}
-      {#if refused.reset !== null}{@const until = untilText(refused.reset - now)}<p class="note">Ближайший сброс лимита в {fmt.clock(refused.reset)}{until ? ` (${until})` : ''}: запуск встанет в очередь, если сброс не дальше 6 часов</p>{/if}
+      {#if refused.reset !== null}{@const until = untilText(refused.reset - now)}<p class="note">Ближайший сброс лимита {fmt.whenAt(refused.reset, today)}{until ? ` (${until})` : ''}: запуск встанет в очередь, если сброс не дальше 6 часов</p>{/if}
     </div>
   {/if}
 </section>

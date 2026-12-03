@@ -41,7 +41,7 @@ describe('requests/secretRequest', () => {
       cancelled: 'Отменён'
     };
     for (const [state, line] of Object.entries(lines) as [SecretRequestState, string][]) {
-      expect(secretRequestLine(view({ state, expires_at: expires }))).toBe(line);
+      expect(secretRequestLine(view({ state, expires_at: expires }), Date.parse(expires))).toBe(line);
     }
   });
 

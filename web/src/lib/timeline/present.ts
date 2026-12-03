@@ -484,6 +484,6 @@ export function subagentCopy(
   };
 }
 
-export function scheduledLabel(sendAt: number): string {
-  return `Отправится в ${fmt.clock(sendAt)}`;
+export function scheduledLabel(sendAt: number, now: number = Date.now()): string {
+  return `Отправится ${fmt.whenAt(sendAt, now)}`;
 }

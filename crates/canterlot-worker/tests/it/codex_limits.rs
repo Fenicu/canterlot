@@ -15,7 +15,8 @@ use canterlot_worker::{
         LimitFact, LimitWindow,
         codex::limits::{
             CrunchContext, LimitTracker, ReachedDecision, TurnErrorInfo,
-            credits_from_read_response, observations_from_read_response, windows_from_snapshot,
+            credits_from_read_response, observations_from_read_response, plan_from_read_response,
+            windows_from_snapshot,
         },
         codex::probe::{self, ProbeError},
     },
@@ -950,4 +951,56 @@ async fn codex_route_keeps_windows_when_credits_probe_fails() {
             .count(),
         1
     );
+}
+
+#[test]
+fn the_plan_of_a_read_response_is_the_plan_type_of_the_codex_snapshot() {
+    for (response, plan) in [
+        (json!({"rateLimits": {"planType": "plus"}}), Some("plus")),
+        (
+            json!({"rateLimits": {"limitId": "other", "planType": "pro"},
+                   "rateLimitsByLimitId": {"codex": {"limitId": "codex", "planType": "plus"}}}),
+            Some("plus"),
+        ),
+        // `unknown` — «тариф не определён», а не название.
+        (json!({"rateLimits": {"planType": "unknown"}}), None),
+        (
+            json!({"rateLimits": {"planType": "a@example.invalid"}}),
+            None,
+        ),
+        (json!({"rateLimits": {"planType": null}}), None),
+        (json!({}), None),
+    ] {
+        assert_eq!(
+            plan_from_read_response(&response).as_deref(),
+            plan,
+            "{response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn codex_route_fallback_reports_the_plan_of_the_app_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut response = credits_response();
+    response["rateLimits"]["planType"] = json!("plus");
+    let server = FakeProbeServer::new(&response, false);
+    let config = CodexConfig {
+        executable: server.executable.clone(),
+        ..CodexConfig::default()
+    };
+    let source = codex_route(
+        &config,
+        fake_codexbar(dir.path(), false),
+        Duration::from_secs(900),
+        no_hub_age(),
+    );
+    let fetched = source.poll_report("codex", false).await;
+    let plans: Vec<_> = fetched
+        .plans
+        .iter()
+        .map(|p| (p.provider.as_str(), p.plan.as_str()))
+        .collect();
+    assert_eq!(plans, [("codex", "plus")]);
+    assert!(fetched.plans[0].observed_machine_ms > 0);
 }

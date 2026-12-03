@@ -16,6 +16,7 @@
   import { CANCEL_REQUESTED_LABEL } from '#lib/stores/inputs.js';
   import type { ChatStore, ScheduledMessage } from '#lib/stores/chat.svelte.js';
   import { deliveryLabel, scheduledLabel } from '#lib/timeline/present.js';
+  import { ticker } from '#lib/ticker.svelte.js';
   import Button from '#lib/ui/Button.svelte';
   import Field from '#lib/ui/Field.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
@@ -28,6 +29,7 @@
 
   let { chat }: { chat: ChatStore } = $props();
   const items = $derived(chat.strip());
+  const today = $derived(ticker.day);
   // Хаб отдаёт и завершённые задания: снимок держит их до 30 дней.
   const scheduled = $derived(chat.scheduled.filter((item) => item.state === 'pending'));
   const failed = $derived(chat.scheduled.filter((item) => item.state === 'failed'));
@@ -57,7 +59,7 @@
 
   function atOf(item: ScheduledMessage): string {
     const parsed = Date.parse(item.run_at);
-    return Number.isFinite(parsed) ? scheduledLabel(parsed) : 'Отправится позже';
+    return Number.isFinite(parsed) ? scheduledLabel(parsed, today) : 'Отправится позже';
   }
 
   function takeBackFailed(item: ScheduledMessage) {

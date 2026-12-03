@@ -114,8 +114,8 @@ export interface CardProps<D> {
 export interface CardDef<D = unknown> {
   /** Данные карточки из вызова; `null` — форма не та, лента покажет обычный блок. */
   parse: (call: CardCall) => D | null;
-  /** Одна строка: заголовок карточки, подпись для чтения с экрана и тест. */
-  summary: (call: CardCall, data: D) => string;
+  /** Одна строка: заголовок карточки, подпись для чтения с экрана и тест. `now` нужен строкам со сроками. */
+  summary: (call: CardCall, data: D, now: number) => string;
   /** Своя разметка; без неё карточка — одна строка с раскрытием сырого вызова. */
   component?: Component<CardProps<D>>;
   /** Служебный вызов: бледная строка, подряд идущие собираются в одну. */

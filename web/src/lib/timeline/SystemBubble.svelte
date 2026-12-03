@@ -1,6 +1,7 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
   import { fmt } from '#lib/format/ru.js';
+  import { ticker } from '#lib/ticker.svelte.js';
   import type { SystemView } from '#lib/timeline/system.js';
   import TextBlock from '#lib/timeline/TextBlock.svelte';
   import Button from '#lib/ui/Button.svelte';
@@ -29,6 +30,7 @@
     /** Закладка на блок пузыря: у ошибки API своя отметка, как у карточки ответа. */
     bookmark?: { marked: boolean; label: string; onToggle: () => void } | null;
   } = $props();
+  const today = $derived(ticker.day);
 
   // Значок пузыря, пришедшего на глазах, один раз прописывается чернилами; история и строка, вернувшаяся в окно ленты, стоят сразу.
   let ink = $state<InkState>(
@@ -54,7 +56,7 @@
     {#if createdAt !== null || bookmark}
       <div class="meta">
         {#if createdAt !== null}
-          <time class="tap-target" datetime={new Date(createdAt).toISOString()} use:timeTip={createdAt}>{fmt.clock(createdAt)}</time>
+          <time class="tap-target" datetime={new Date(createdAt).toISOString()} use:timeTip={createdAt}>{fmt.messageTime(createdAt, today)}</time>
         {/if}
         {#if bookmark}
           <div class="actions" data-role="bubble-actions">

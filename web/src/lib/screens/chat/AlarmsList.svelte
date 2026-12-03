@@ -3,10 +3,12 @@
   import { errorText } from '#lib/api/errors.js';
   import type { AlarmView, ChatStore } from '#lib/stores/chat.svelte.js';
   import { alarmChip, alarmDetail } from '#lib/timeline/alarm.js';
+  import { ticker } from '#lib/ticker.svelte.js';
   import ConfirmDialog from '#lib/ui/ConfirmDialog.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
 
   let { chat }: { chat: ChatStore } = $props();
+  const today = $derived(ticker.day);
 
   const visible = $derived(
     chat.alarms.filter((alarm) => alarm.state === 'armed' || alarm.state === 'failed')
@@ -41,7 +43,7 @@
 {#if asking}
   <ConfirmDialog
     title="Отменить будильник?"
-    body={alarmChip(asking)}
+    body={alarmChip(asking, today)}
     confirmLabel="Отменить"
     danger
     onconfirm={() => void cancel(asking!)}
@@ -58,18 +60,18 @@
           class="chip"
           aria-expanded={detail === alarm.alarm_id}
           onclick={() => toggle(alarm.alarm_id)}
-        >{alarmChip(alarm)}</button>
+        >{alarmChip(alarm, today)}</button>
         {#if alarm.state === 'armed'}
           <IconButton
             icon="close"
-            label="Отменить: {alarmChip(alarm)}"
+            label="Отменить: {alarmChip(alarm, today)}"
             inert={busy === alarm.alarm_id}
             onclick={() => (asking = alarm)}
           />
         {/if}
       </div>
       {#if detail === alarm.alarm_id}
-        {#each alarmDetail(alarm) as line, index (index)}
+        {#each alarmDetail(alarm, today) as line, index (index)}
           <p class="note">{line}</p>
         {/each}
       {/if}

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { tick, untrack } from 'svelte';
 	import { fmt } from '#lib/format/ru.js';
+	import { ticker } from '#lib/ticker.svelte.js';
 	import type { ChatStore, OwnerInputView } from '#lib/stores/chat.svelte.js';
 	import { messagePreview, ownerMessageOrigin, sortOwnerMessages } from '#lib/timeline/ownerMessages.js';
 	import { timeTip } from '#lib/ui/time-tip.js';
@@ -20,7 +21,7 @@
 
 	const PAGE = 500;
 	const MAX = 5000;
-	const now = Date.now();
+	const now = $derived(ticker.day);
 	let items = $state<OwnerInputView[]>([]);
 	let loading = $state(true);
 	let error = $state<string | null>(null);

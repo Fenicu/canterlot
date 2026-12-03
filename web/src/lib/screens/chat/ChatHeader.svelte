@@ -10,6 +10,7 @@
 	import { criticalLimit } from './criticalLimit';
 	import { modelAliasNote, modelLabel, resolvedModelLabel } from '#lib/format/labels.js';
 	import { fmt } from '#lib/format/ru.js';
+	import { ticker } from '#lib/ticker.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
 	import { dismissable, type DismissReason } from '#lib/ui/dismiss.js';
 	import { pane } from '#lib/shell/pane.svelte.js';
@@ -116,6 +117,7 @@
 		/** Прерывание идущего хода; есть, только пока ход идёт. */
 		interrupt?: InterruptControl | null;
 	} = $props();
+	const today = $derived(ticker.day);
 
 	let menuOpen = $state(false);
 	const delegated = $derived(hasChildren || pendingItems(chat.spawnQueue).length > 0 || chat.timeline.entries.some((entry) => entry.kind === 'block' && isSubagentCall(entry.block)) || hasMirroredSubagent(chat));
@@ -415,7 +417,7 @@
 
 	{#if snoozedAt !== null}
 		<p class="header-status snoozed-line" role="status">
-			<span>Отложена до {fmt.clock(snoozedAt)}</span>
+			<span>Отложена до {fmt.whenTime(snoozedAt, today)}</span>
 			<button type="button" class="unsnooze" onclick={() => void handleUnsnooze()}>Вернуть</button>
 		</p>
 	{/if}

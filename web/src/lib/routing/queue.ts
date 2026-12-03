@@ -53,7 +53,7 @@ export function queueSummary(items: QueueItem[], now: number = Date.now()): stri
   const count = pendingItems(items).length;
   if (count === 0) return '';
   const next = nextStart(items);
-  const when = next === null ? '' : next <= now ? ' · следующий сейчас' : ` · следующий в ${fmt.clock(next)}`;
+  const when = next === null ? '' : next <= now ? ' · следующий сейчас' : ` · следующий ${fmt.whenAt(next, now)}`;
   return `В очереди запуска: ${count}${when}`;
 }
 
@@ -86,7 +86,7 @@ export function itemReason(item: Pick<QueueItem, 'reason' | 'detail'>, now: numb
 
 export function itemExpiry(item: QueueItem, now: number = Date.now()): string {
   const ts = at(item.expires_at);
-  return Number.isFinite(ts) ? `Ждёт до ${fmt.messageTime(ts, now)}` : '';
+  return Number.isFinite(ts) ? `Ждёт до ${fmt.whenTime(ts, now)}` : '';
 }
 
 /** Номер этапа дорожки «в очереди → запускается → создана». */

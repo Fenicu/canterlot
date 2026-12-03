@@ -5,6 +5,7 @@
   import { durationMs } from '#lib/motion.js';
   import { rejectionLabel } from '#lib/format/labels.js';
   import { fmt } from '#lib/format/ru.js';
+  import { ticker } from '#lib/ticker.svelte.js';
   import Button from '#lib/ui/Button.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
   import Textarea from '#lib/ui/Textarea.svelte';
@@ -28,6 +29,7 @@
   import { waitingForLink } from '#lib/sync/link.js';
 
   let { input, chat, agentWorking = false, highlight = false, bookmarks = null, markable = true }: { input: InputView; chat: ChatStore; agentWorking?: boolean; highlight?: boolean; bookmarks?: ConversationBookmarks | null; markable?: boolean } = $props();
+  const today = $derived(ticker.day);
   let ask = $state<string | null>(null);
   let decided = $state<((ok: boolean) => void) | null>(null);
 
@@ -220,7 +222,7 @@
   {#if editClosedNote && !editing && input.state === 'queued'}<p class="reason">{editClosedNote}</p>{/if}
   {#if settled}
     <div class="status-row" data-role="status-row">
-      <p class="status">{label}{#if stampAt !== null}{stampSeparator}<time class="tap-target" datetime={new Date(stampAt).toISOString()} use:timeTip={stampAt}>{fmt.clock(stampAt)}</time>{/if}</p>
+      <p class="status">{label}{#if stampAt !== null}{stampSeparator}<time class="tap-target" datetime={new Date(stampAt).toISOString()} use:timeTip={stampAt}>{fmt.messageTime(stampAt, today)}</time>{/if}</p>
       {#if canBookmark}
         <div class="actions message-actions" data-role="bubble-actions">
           <IconButton

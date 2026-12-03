@@ -140,7 +140,7 @@ function alarmReason(alarm: AlarmFacts): { reason: string; tone: SystemTone } {
   }
 }
 
-function alarmFacts(alarm: AlarmFacts, createdAt: number | null): SystemFact[] {
+function alarmFacts(alarm: AlarmFacts, createdAt: number | null, now: number): SystemFact[] {
   const facts: SystemFact[] = [];
   const armed = stamp(alarm.armed_at);
   if (armed !== null) {
@@ -148,7 +148,7 @@ function alarmFacts(alarm: AlarmFacts, createdAt: number | null): SystemFact[] {
       createdAt !== null && createdAt > armed
         ? ` · ждал ${fmt.durationCoarse(createdAt - armed)}`
         : '';
-    facts.push({ label: 'Поставлен', value: `${fmt.clock(armed)}${waited}` });
+    facts.push({ label: 'Поставлен', value: `${fmt.messageTime(armed, now)}${waited}` });
   }
   return facts;
 }
@@ -165,7 +165,8 @@ function alarmSessionRows(alarm: AlarmFacts): SystemRow[] {
 export function alarmView(
   origin: InputOrigin | null | undefined,
   text: string,
-  createdAt: number | null
+  createdAt: number | null,
+  now: number = Date.now()
 ): SystemView | null {
   if (origin?.kind !== 'alarm') return null;
   const event = origin.event as (InputOrigin['event'] & AlarmFacts) | null | undefined;
@@ -198,7 +199,7 @@ export function alarmView(
     title: alarmName(event.alarm_key),
     tone: reason.tone,
     reason: reason.reason,
-    facts: alarmFacts(event, createdAt),
+    facts: alarmFacts(event, createdAt, now),
     rows: alarmSessionRows(event),
     note,
     text
@@ -317,7 +318,8 @@ function providerName(value: string | null | undefined): string {
 /** Сброс лимита, пауза делегата и заметка о застрявшем делегате. */
 export function limitView(
   origin: InputOrigin | null | undefined,
-  text: string
+  text: string,
+  now: number = Date.now()
 ): SystemView | null {
   const event = origin?.event;
   if (!event) return null;
@@ -326,7 +328,7 @@ export function limitView(
     const facts: SystemFact[] = [];
     if (event.window) facts.push({ label: 'Окно', value: windowLabel(event.window) });
     const reset = stamp(event.resets_at ?? event.until);
-    if (reset !== null) facts.push({ label: 'Сброс', value: fmt.clock(reset) });
+    if (reset !== null) facts.push({ label: 'Сброс', value: fmt.whenTime(reset, now) });
     return {
       kind: 'limit_resumed',
       icon: 'hourglass',
@@ -360,7 +362,7 @@ export function limitView(
   return {
     kind: 'quota_paused',
     icon: 'hourglass',
-    title: reset !== null ? `${base} · сброс ${fmt.clock(reset)}` : base,
+    title: reset !== null ? `${base} · сброс ${fmt.whenTime(reset, now)}` : base,
     titleHref: href ?? undefined,
     tone: 'neutral',
     facts: [],
