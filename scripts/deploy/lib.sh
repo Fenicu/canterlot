@@ -1266,13 +1266,14 @@ hub_exec_states() {
 
 # Сверка супервизоров /proc со строками хаба с коротким ожиданием переходных
 # строк. Ставит:
-#   SETTLED_LIVE    — id строк running (последнее чтение);
+#   SETTLED_LIVE    — id строк running (последнее чтение), включая строку,
+#                     ставшую running между чтением running и чтением состояний;
 #   SETTLED_PROC    — exec id живых супервизоров (последнее чтение);
 #   SETTLED_EXTRA   — "id state" супервизоров без строки running; state — состояние
 #                     хаба или none, если строки нет.
-# Пока среди лишних есть переходные (или строка стала running между чтениями),
-# ждём до SUPERVISOR_SETTLE_WAIT секунд, опрашивая каждые SUPERVISOR_SETTLE_POLL;
-# каждое чтение заново берёт и хаб, и /proc. Решение (hard/soft) — у вызывающего.
+# Пока среди лишних есть переходные, ждём до SUPERVISOR_SETTLE_WAIT секунд,
+# опрашивая каждые SUPERVISOR_SETTLE_POLL; каждое чтение заново берёт и хаб,
+# и /proc. Решение (hard/soft) — у вызывающего.
 # Провал запроса к хабу — код 1 (вызывающий обязан умереть, а не считать пустоту).
 # $1 — каталог executions прод-воркера.
 settle_supervisor_rows() {
@@ -1294,10 +1295,15 @@ settle_supervisor_rows() {
                 while read -r row_id row_state; do
                     if [ "${row_id}" = "${id}" ]; then state="${row_state:-none}"; fi
                 done <<<"${states}"
+                # Состояние читается позже списка running: строка могла дойти до
+                # running между ними. Она живая, а не лишняя — иначе истёкшее
+                # ожидание отдало бы её вызывающему как супервизор без строки.
+                if [ "${state}" = "running" ]; then
+                    SETTLED_LIVE+="${SETTLED_LIVE:+$'\n'}${id}"
+                    continue
+                fi
                 SETTLED_EXTRA+="${id} ${state}"$'\n'
-                case " ${SUPERVISOR_TRANSIENT_STATES} running " in
-                    *" ${state} "*) pending+="${pending:+, }${id} ${state}" ;;
-                esac
+                if is_transient_exec_state "${state}"; then pending+="${pending:+, }${id} ${state}"; fi
             done
         fi
         [ -n "${pending}" ] || break

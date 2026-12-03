@@ -194,12 +194,13 @@ setup_transient() {
     spawn_session "${EXEC3}" "${SHA_PREV}" 300
 }
 run_preflight_transient() {
-    if bash "${DEPLOY_DIR}/preflight.sh" "${SHA_PREV}" --source "${REPO_ROOT}" --state "${FAKE_ROOT}/snap.state" \
+    if DEPLOY_FAIL_LOG="${FAKE_ROOT}/codes" bash "${DEPLOY_DIR}/preflight.sh" "${SHA_PREV}" --source "${REPO_ROOT}" --state "${FAKE_ROOT}/snap.state" \
             >"${FAKE_ROOT}/out.log" 2>&1; then
         PF_RC=0
     else
         PF_RC=$?
     fi
+    PF_CODES="$(sort -u "${FAKE_ROOT}/codes" 2>/dev/null || true)"
 }
 
 case_begin "supervisor with a starting row that becomes running"
@@ -217,6 +218,27 @@ grep -qx "${EXEC3}" "${FAKE_ROOT}/state/live-ids" && case_fail "fixture leaked i
 teardown_case
 case_end
 
+# Строка стала running между чтением running и чтением состояний (fake: «starting 1
+# running» — первое чтение её не видит, а запрос состояний уже отвечает running).
+# Такая строка живая: ни ожидания, ни отказа, и сессия входит в снимок тиков —
+# и когда ожидание уже истекло на этом же чтении (SUPERVISOR_SETTLE_WAIT=0).
+for settle_wait in 0 2; do
+    case_begin "row turns running between the two reads (settle wait ${settle_wait} s)"
+    setup_transient "race${settle_wait}"
+    printf '%s starting 1 running\n' "${EXEC3}" >"${FAKE_ROOT}/state/exec-states"
+    SUPERVISOR_SETTLE_WAIT="${settle_wait}" run_preflight_transient
+    assert_eq "${PF_RC}" "0" "exit 0: a row read as running is live"
+    assert_not_contains "${FAKE_ROOT}/out.log" "HARD-FAIL" "no hard failure"
+    assert_not_contains "${FAKE_ROOT}/out.log" "SOFT-FAIL: supervisor runs" "no soft failure"
+    assert_not_contains "${FAKE_ROOT}/out.log" "transitional" "no wait for a running row"
+    assert_eq "${PF_CODES}" "" "no failure codes"
+    assert_contains "${FAKE_ROOT}/out.log" "live execution: ${EXEC3}" "listed as live"
+    grep -q "^${EXEC3} sup=" "${FAKE_ROOT}/snap.state" \
+        && case_ok "execution is in the tick snapshot" || case_fail "execution missing from the tick snapshot"
+    teardown_case
+    case_end
+done
+
 case_begin "supervisor with a row that stays starting"
 setup_transient startstay
 printf '%s starting\n' "${EXEC3}" >"${FAKE_ROOT}/state/exec-states"
@@ -224,6 +246,7 @@ run_preflight_transient
 assert_eq "${PF_RC}" "0" "transitional row is not a hard failure"
 assert_contains "${FAKE_ROOT}/out.log" "SOFT-FAIL: supervisor runs for execution ${EXEC3} whose hub row is still starting after 2 s" "soft failure names the state"
 assert_contains "${FAKE_ROOT}/out.log" "supervisor rows still transitional after 2 s: ${EXEC3} starting" "bounded wait expired"
+assert_eq "${PF_CODES}" "session_starting" "only the soft code session_starting"
 assert_not_contains "${FAKE_ROOT}/out.log" "HARD-FAIL" "no hard failure"
 grep -q "^${EXEC3} " "${FAKE_ROOT}/snap.state" \
     && case_fail "transitional execution in the tick snapshot" || case_ok "transitional execution not in the tick snapshot"
@@ -235,6 +258,7 @@ setup_transient norowat
 run_preflight_transient
 assert_eq "${PF_RC}" "1" "exit 1"
 assert_contains "${FAKE_ROOT}/out.log" "HARD-FAIL: supervisor runs for execution ${EXEC3} with no live hub row (hub row: none)" "missing row is hard"
+assert_eq "${PF_CODES}" "session_inventory" "hard code session_inventory"
 assert_not_contains "${FAKE_ROOT}/out.log" "waiting up to" "no wait for a missing row"
 teardown_case
 case_end
