@@ -19,7 +19,7 @@
   import type { ChatStore } from '#lib/stores/chat.svelte.js';
   import type { ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
   import type { InputView } from '#lib/stores/inputs.js';
-  import { STEER_RETURNED_LABEL, retryAsNew, returnToDraft, sendNow, sendNowCaption, steerSupported } from '#lib/timeline/QueueActions.js';
+  import { STEER_RETURNED_LABEL, retryAsNew, returnToDraft, sendNow, sendNowCaption, steerInterruptsStep, steerSupported } from '#lib/timeline/QueueActions.js';
   import { editInput, editInputCaption } from '#lib/timeline/QueueActions.js';
   import { deliveryIndex, deliveryLabel } from '#lib/timeline/present.js';
   import { turnIsLive } from '#lib/composer/sendRules.js';
@@ -289,7 +289,7 @@
         {/if}
       {/if}
     </div>
-    {#if harnessId === 'opencode' && showSendNow}<p class="reason">Прервёт текущий шаг</p>{/if}
+    {#if showSendNow && steerInterruptsStep(harnessId)}<p class="reason">Прервёт текущий шаг</p>{/if}
     {#if sendNowReason}<p class="reason">{sendNowReason}</p>{/if}
     {#if input.steer === 'returned'}<p class="reason">{STEER_RETURNED_LABEL}</p>
     {:else if sendNowSent || input.steer === 'pending'}<p class="reason">Вливается в идущий ход</p>{/if}

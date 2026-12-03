@@ -52,7 +52,7 @@ export interface SpawnData {
   planTask: SpawnPlanTask | null;
 }
 
-const HARNESS_IDS: Record<string, string> = { claude: 'claude_code', claude_code: 'claude_code', codex: 'codex', opencode: 'opencode' };
+const HARNESS_IDS: Record<string, string> = { claude: 'claude_code', claude_code: 'claude_code', codex: 'codex', opencode: 'opencode', pi: 'pi' };
 
 export function spawnExecutor(harness: string, model: string, effort: string, titles?: ModelTitles): string {
   if (!harness && !model) return effort ? effortName(effort) : '';

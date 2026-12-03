@@ -50,10 +50,20 @@ const PERMISSION_HINTS: Record<string, Record<string, string>> = {
     read_only:
       "OpenCode читает и ищет, а запись и команды модели не предлагаются.",
   },
+  pi: {
+    owner:
+      "Режим не передаётся: действуют настройки и доверие самого Pi, гейт canterlot вызовы не задерживает. Расширения владельца могут спрашивать сами.",
+    ask: "Pi спрашивает перед каждым несвободным инструментом: решение приходит карточкой.",
+    bypass: "Pi выполняет всё без подтверждений, карточек разрешений не будет.",
+    read_only:
+      "Pi читает и ищет по свободным инструментам, а запись и команды гейт блокирует.",
+  },
 };
 
 const PRESET_CHANGE_NOTE =
   "Смена инструкций перезапускает агента между ходами с сохранением истории. Пока идёт фоновая работа, смена ждёт её конца: задачи не останавливаются.";
+const PRESET_CHANGE_NOTE_PI =
+  "Смена инструкций перезапускает агента между ходами с сохранением истории. Pi не сообщает о фоновой работе, и перезапуск её не ждёт.";
 const PRESET_CHANGE_NOTE_OPENCODE =
   "Смена инструкций действует со следующего хода без перезапуска, фоновые задачи продолжат работать. Переход на «Как у владельца» и обратно перезапускает агента и останавливает их.";
 
@@ -65,11 +75,16 @@ export function modelImagesNote(images: boolean | null | undefined): string {
 }
 
 export function presetChangeNote(provider: Value): string {
-  return provider === "opencode" ? PRESET_CHANGE_NOTE_OPENCODE : PRESET_CHANGE_NOTE;
+  if (provider === "opencode") return PRESET_CHANGE_NOTE_OPENCODE;
+  if (provider === "pi") return PRESET_CHANGE_NOTE_PI;
+  return PRESET_CHANGE_NOTE;
 }
 
 export function permissionHint(value: Value, provider: Value): string {
-  const family = provider === "codex" || provider === "opencode" ? provider : "claude";
+  const family =
+    provider === "codex" || provider === "opencode" || provider === "pi"
+      ? provider
+      : "claude";
   return lookup(PERMISSION_HINTS[family] ?? {}, permissionValue(value)) ?? "";
 }
 
@@ -340,6 +355,7 @@ const PROVIDERS: Record<string, string> = {
   claude: "Claude",
   codex: "Codex",
   opencode: "OpenCode",
+  pi: "Pi",
   gemini: "Gemini",
 };
 

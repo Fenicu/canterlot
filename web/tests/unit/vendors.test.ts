@@ -22,6 +22,7 @@ describe('vendorOf', () => {
     ['opencode', 'openai/gpt-oss-120b', 'openai'],
     ['opencode', 'anthropic/claude-sonnet-5', 'anthropic'],
     ['opencode', 'local/unknown-model', 'opencode'],
+    ['pi', 'mock/pi-1', 'pi'],
     ['synthetic', 'synthetic-small', null]
   ])('%s %s → %s', (provider, model, vendor) => {
     expect(vendorOf(provider, model)).toBe(vendor);
@@ -55,6 +56,11 @@ describe('modelShortName', () => {
 describe('logos', () => {
   it('bundles a parsed mark for every vendor', () => {
     for (const vendor of Object.keys(VENDOR_TITLES) as Vendor[]) {
+      // У Pi знака нет по решению владельца: аватар рисует букву в том же круге.
+      if (vendor === 'pi') {
+        expect(LOGOS[vendor], vendor).toBeUndefined();
+        continue;
+      }
       const logo = LOGOS[vendor];
       expect(logo, vendor).toBeDefined();
       expect(logo?.paths.length, vendor).toBeGreaterThan(0);

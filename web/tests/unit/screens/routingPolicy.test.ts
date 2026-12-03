@@ -44,12 +44,26 @@ describe('routing policy editor model', () => {
     const d = draft();
     expect(d.tasks[0]!.candidates.map((c) => c.nudge)).toEqual(['max', 'on', 'off']);
     expect(d.tasks[0]!.candidates[0]!.maxNudges).toBe(2);
-    expect(d.providers.map((p) => p.provider)).toEqual(['claude', 'codex', 'opencode']);
+    expect(d.providers.map((p) => p.provider)).toEqual(['claude', 'codex', 'opencode', 'pi']);
     expect(isDirty(d, policy)).toBe(false);
     const saved = toPolicy(d);
     expect(saved.task_types!.bugfix!.candidates[0]).toMatchObject({ nudge: { max_nudges: 2 }, watchdog_minutes: 90, effort: 'high' });
     expect(saved.task_types!.bugfix!.candidates[1]).toMatchObject({ nudge: true, exclude_workdirs: ['/srv/prod'] });
     expect(saved.providers).toEqual({ codex: { max_weekly_percent: 80, max_five_hour_percent: null, max_monthly_percent: null, max_weekly_fable_percent: null } });
+  });
+
+  test('a pi candidate and its provider threshold round-trip and validate', () => {
+    const d = draft();
+    const added = addCandidate(d, d.tasks[0]!.uid, { harness: 'pi', model: 'mock/pi-1' });
+    if (typeof added === 'string') throw new Error(added);
+    const pi = added.tasks[0]!.candidates.at(-1)!;
+    expect(pi.harness).toBe('pi');
+    expect(issuesAt(validate(added), `candidate:${pi.uid}`)).toEqual([]);
+    added.providers.find((item) => item.provider === 'pi')!.weekly = 80;
+    expect(validate(added)).toEqual([]);
+    const saved = toPolicy(added);
+    expect(saved.task_types!.bugfix!.candidates.at(-1)).toMatchObject({ harness: 'pi', model: 'mock/pi-1' });
+    expect(saved.providers.pi).toMatchObject({ max_weekly_percent: 80 });
   });
 
   test('reorder makes the draft dirty and moving back makes it clean', () => {

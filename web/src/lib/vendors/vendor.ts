@@ -14,7 +14,8 @@ export type Vendor =
   | 'gemini'
   | 'xai'
   | 'mistral'
-  | 'opencode';
+  | 'opencode'
+  | 'pi';
 
 export const VENDOR_TITLES: Record<Vendor, string> = {
   anthropic: 'Anthropic',
@@ -29,7 +30,8 @@ export const VENDOR_TITLES: Record<Vendor, string> = {
   gemini: 'Google Gemini',
   xai: 'xAI',
   mistral: 'Mistral',
-  opencode: 'OpenCode'
+  opencode: 'OpenCode',
+  pi: 'Pi'
 };
 
 // Порядок важен: семейство узнаётся раньше общего `gpt`, который встречается и у чужих моделей.
@@ -57,6 +59,8 @@ export function vendorOf(provider: string, model: string): Vendor | null {
   const family = provider.toLowerCase();
   if (family === 'claude') return 'anthropic';
   if (family === 'codex') return 'openai';
+  // У Pi нет своего знака: семейство узнаётся по харнессу, аватар рисует букву.
+  if (family === 'pi') return 'pi';
   const id = model.toLowerCase();
   for (const [pattern, vendor] of BY_MODEL) if (pattern.test(id)) return vendor;
   if (family === 'opencode') return 'opencode';

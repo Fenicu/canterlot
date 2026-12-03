@@ -84,6 +84,16 @@ export function seedMockupSessions(api: FakeHubApi): MockupSessions {
 		harness: { id: 'codex', title: 'Codex', provider: 'codex' },
 		activity: { state: 'stopped', evidence: { outcome: 'stopped' }, since: AT }
 	});
+	seedConversation(api, {
+		...common,
+		title: 'Перенос адаптера',
+		groups: [review],
+		color: 'accent',
+		model: 'mock/pi-1',
+		harness: { id: 'pi', title: 'Pi', provider: 'pi' },
+		last_activity_at: '2026-10-28T19:20:00.000Z',
+		activity: { state: 'idle', evidence: { kind: 'idle', last_turn_at: AT }, since: AT }
+	});
 	for (const title of ['Поиск по библиотеке', 'Каталог', 'Обложка', 'Глава']) {
 		seedConversation(api, {
 			...common,
@@ -97,13 +107,13 @@ export function seedMockupSessions(api: FakeHubApi): MockupSessions {
 		});
 	}
 	api.counts = {
-		all: 10,
+		all: 11,
 		pinned: 2,
 		archived: 0,
 		trashed: 0,
 		groups: [
 			{ id: canterlot, count: 3 },
-			{ id: review, count: 1 },
+			{ id: review, count: 2 },
 			{ id: books, count: 4 }
 		]
 	};
@@ -139,6 +149,13 @@ export function seedMockupSessions(api: FakeHubApi): MockupSessions {
 				title: 'Claude Code',
 				provider: 'claude',
 				models: [{ id: 'opus', title: 'opus-5.5', efforts: ['medium', 'high'] }],
+				permission_modes: ['owner', 'ask', 'bypass', 'read_only']
+			},
+			{
+				id: 'pi',
+				title: 'Pi',
+				provider: 'pi',
+				models: [{ id: 'mock/pi-1', title: 'Mock Pi', efforts: ['high'] }],
 				permission_modes: ['owner', 'ask', 'bypass', 'read_only']
 			}
 		]
