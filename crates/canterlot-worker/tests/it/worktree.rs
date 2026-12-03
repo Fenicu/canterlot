@@ -842,3 +842,229 @@ async fn remove_runs_no_filter_configured_by_the_repository() {
         "git worktree remove ran a repository filter"
     );
 }
+
+/// Заглушка, оставшаяся от неудавшегося `git worktree remove`: git убрал метаданные копии и
+/// файлы, а каталог с одним файлом `.git` остался.
+fn leave_a_dead_stub(fixture: &Fixture, target: &Path) {
+    let name = target.file_name().unwrap();
+    for entry in fs::read_dir(target).unwrap().flatten() {
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        if entry.file_type().unwrap().is_dir() {
+            fs::remove_dir_all(entry.path()).unwrap();
+        } else {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    let worktrees = fixture.source.join(".git/worktrees");
+    fs::remove_dir_all(worktrees.join(name)).unwrap();
+    // Опустевший `worktrees` git удаляет вместе с последней записью.
+    let _ = fs::remove_dir(worktrees);
+}
+
+fn branch_is_there(fixture: &Fixture, branch: &str) -> bool {
+    git_ok(
+        &fixture.source,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn remove_takes_a_dead_stub_and_its_merged_branch() {
+    let fixture = Fixture::new();
+    let target = fixture.target("s1");
+    let spec = fixture.spec("canterlot/0190ac01");
+    prepare(&target, &fixture.source, &spec).await.unwrap();
+    leave_a_dead_stub(&fixture, &target);
+    assert!(!fixture.source.join(".git/worktrees").exists());
+
+    let done = remove(
+        &fixture.root,
+        &fixture.source,
+        &fixture.removal(&target, &spec.branch, false),
+    )
+    .await;
+    assert_eq!((done.outcome, done.detail), ("removed", ""));
+    assert!(!done.branch_kept);
+    assert!(!target.exists());
+    assert!(!branch_is_there(&fixture, &spec.branch));
+}
+
+/// Рядом остаются чужие записи: `worktrees` на месте, а запись владельца с пропавшим каталогом
+/// уборка заглушки не трогает. Ветка со своими коммитами остаётся.
+#[tokio::test]
+async fn removing_a_dead_stub_keeps_unique_commits_and_foreign_entries() {
+    let fixture = Fixture::new();
+    let foreign = fixture.target("owner-own");
+    git(
+        &fixture.source,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "owner-branch",
+            foreign.to_str().unwrap(),
+        ],
+    );
+    fs::remove_dir_all(&foreign).unwrap();
+    let target = fixture.target("s2");
+    let spec = fixture.spec("canterlot/0190ac02");
+    prepare(&target, &fixture.source, &spec).await.unwrap();
+    fs::write(target.join("done.txt"), "done\n").unwrap();
+    git(&target, &["add", "-A"]);
+    git(&target, &["commit", "-q", "-m", "work"]);
+    leave_a_dead_stub(&fixture, &target);
+
+    let done = remove(
+        &fixture.root,
+        &fixture.source,
+        &fixture.removal(&target, &spec.branch, false),
+    )
+    .await;
+    assert_eq!((done.outcome, done.detail), ("removed", ""));
+    assert!(done.branch_kept);
+    assert!(!target.exists());
+    assert!(branch_is_there(&fixture, &spec.branch));
+    let listed = git(&fixture.source, &["worktree", "list", "--porcelain"]);
+    assert!(listed.contains("owner-own"), "{listed}");
+}
+
+#[tokio::test]
+async fn remove_keeps_everything_that_is_not_a_dead_stub() {
+    let fixture = Fixture::new();
+    let other = Fixture::new();
+    // Живая чужая копия того же репозитория: её запись существует.
+    let neighbour = fixture.target("neighbour");
+    prepare(
+        &neighbour,
+        &fixture.source,
+        &fixture.spec("canterlot/0190ac03"),
+    )
+    .await
+    .unwrap();
+    git(&fixture.source, &["branch", "canterlot/0190ac04"]);
+
+    let worktrees = fixture.source.join(".git/worktrees");
+    let gone = worktrees.join("gone");
+    let dead = format!("gitdir: {}\n", gone.display());
+    let pointers = [
+        (
+            "other-repo",
+            format!(
+                "gitdir: {}\n",
+                other.source.join(".git/worktrees/gone").display()
+            ),
+        ),
+        (
+            "live-entry",
+            format!("gitdir: {}\n", worktrees.join("neighbour").display()),
+        ),
+        (
+            "not-worktrees",
+            format!("gitdir: {}\n", fixture.source.join(".git/gone").display()),
+        ),
+        (
+            "nested",
+            format!("gitdir: {}\n", worktrees.join("a/gone").display()),
+        ),
+        (
+            "dotdot",
+            format!(
+                "gitdir: {}\n",
+                worktrees.join("../worktrees/gone").display()
+            ),
+        ),
+        ("relative", "gitdir: .git/worktrees/gone\n".to_owned()),
+        ("no-prefix", format!("{}\n", gone.display())),
+        ("two-lines", format!("{dead}more\n")),
+        ("empty-file", String::new()),
+    ];
+    let mut cases = Vec::new();
+    for (name, content) in pointers {
+        let target = fixture.target(name);
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join(".git"), content).unwrap();
+        cases.push(target);
+    }
+    let extra_file = fixture.target("extra-file");
+    fs::create_dir(&extra_file).unwrap();
+    fs::write(extra_file.join(".git"), &dead).unwrap();
+    fs::write(extra_file.join("work.txt"), "work\n").unwrap();
+    let extra_dir = fixture.target("extra-dir");
+    fs::create_dir_all(extra_dir.join("empty")).unwrap();
+    fs::write(extra_dir.join(".git"), &dead).unwrap();
+    let git_dir = fixture.target("git-is-a-directory");
+    fs::create_dir_all(git_dir.join(".git")).unwrap();
+    let git_link = fixture.target("git-is-a-link");
+    let pointer = other.source.join("pointer");
+    fs::write(&pointer, &dead).unwrap();
+    fs::create_dir(&git_link).unwrap();
+    std::os::unix::fs::symlink(&pointer, git_link.join(".git")).unwrap();
+    let empty = fixture.target("empty");
+    fs::create_dir(&empty).unwrap();
+    cases.extend([extra_file, extra_dir, git_dir, git_link, empty]);
+
+    for target in cases {
+        let before = snapshot_names(&target);
+        let done = remove(
+            &fixture.root,
+            &fixture.source,
+            &fixture.removal(&target, "canterlot/0190ac04", true),
+        )
+        .await;
+        // С указателем на живую запись git считает каталог копией и отказывает уже сам.
+        let detail = if target.ends_with("live-entry") {
+            "git_failed"
+        } else {
+            "not_a_worktree"
+        };
+        assert_eq!(
+            (done.outcome, done.detail),
+            ("failed", detail),
+            "{target:?}"
+        );
+        assert_eq!(snapshot_names(&target), before, "{target:?}");
+    }
+    assert!(neighbour.join("b.txt").exists());
+    assert!(pointer.exists());
+    assert!(branch_is_there(&fixture, "canterlot/0190ac04"));
+}
+
+fn snapshot_names(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Ссылка на месте копии не проходит дальше проверки пути, даже если ведёт на заглушку.
+#[tokio::test]
+async fn remove_follows_no_symlink_to_a_dead_stub() {
+    let fixture = Fixture::new();
+    let elsewhere = TempDir::new().unwrap();
+    let stub = fs::canonicalize(elsewhere.path()).unwrap().join("stub");
+    fs::create_dir(&stub).unwrap();
+    let gone = fixture.source.join(".git/worktrees/gone");
+    fs::write(stub.join(".git"), format!("gitdir: {}\n", gone.display())).unwrap();
+    let link = fixture.target("s-link");
+    std::os::unix::fs::symlink(&stub, &link).unwrap();
+
+    let done = remove(
+        &fixture.root,
+        &fixture.source,
+        &fixture.removal(&link, "canterlot/0190ac05", true),
+    )
+    .await;
+    assert_eq!((done.outcome, done.detail), ("failed", "path_outside_root"));
+    assert!(stub.join(".git").exists());
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+}
