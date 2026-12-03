@@ -654,7 +654,9 @@ async fn live_probe_reads_models_levels_and_commands() {
         ..PiConfig::default()
     };
     let catalog = probe(&cfg, &lab.install, &work).await.expect("probe");
-    assert_eq!(catalog.version.label(), "1.7.0");
+    // Версия пробы сверяется с пакетом стенда, а не с литералом: запись идёт
+    // тем выпуском, который установлен в лаборатории.
+    assert_eq!(catalog.version.label(), lab.install.version_label);
     let ids: Vec<&str> = catalog
         .models
         .iter()
