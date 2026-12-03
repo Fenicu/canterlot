@@ -24,7 +24,7 @@ use super::{
     Caller, ToolContext, ToolError, ToolErrorCode,
     whitelist::{self, WhitelistEntry},
 };
-use crate::limits_forecast::Forecast;
+use crate::{limits::Window, limits_forecast::Forecast, subscription_registry};
 
 /// Имя встроенного пресета исполнителя: ищется по названию среди пресетов
 /// владельца с назначением `instructions` (если нет — без пресета).
@@ -162,11 +162,10 @@ pub fn validate(policy: &Policy) -> Result<(), String> {
         }
     }
     for (provider, thresholds) in &policy.providers {
-        if !canterlot_proto::harness::harnesses_of(provider).is_empty()
-            || matches!(provider.as_str(), "claude" | "codex" | "opencode")
+        // `pi` — прежний ключ сохранённых политик: принимается и не применяется.
+        if subscription_registry::by_id(provider).is_none()
+            && canterlot_proto::harness::harnesses_of(provider).is_empty()
         {
-            // известный провайдер
-        } else {
             return Err(format!("unknown provider: {provider:?}"));
         }
         check_percent(
@@ -266,6 +265,15 @@ fn candidate(
             Vec::new()
         },
         watchdog_minutes,
+    }
+}
+
+/// Встроенные пороги Kimi: недельного окна у подписки нет.
+fn kimi_thresholds() -> ProviderThresholds {
+    ProviderThresholds {
+        max_five_hour_percent: Some(95.0),
+        max_monthly_percent: Some(95.0),
+        ..ProviderThresholds::default()
     }
 }
 
@@ -417,6 +425,7 @@ pub fn builtin() -> Policy {
                     max_weekly_fable_percent: None,
                 },
             ),
+            ("kimi".to_owned(), kimi_thresholds()),
         ]),
         unlimited_models: vec!["opencode-go/beam-free".to_owned()],
         max_parallel: BTreeMap::from([
@@ -852,9 +861,17 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
             continue;
         }
         // 6. Лимиты провайдера.
-        let provider = canterlot_proto::harness::provider_of(&candidate.harness)
-            .unwrap_or_default()
-            .to_owned();
+        // Квоту определяет подписка пары харнесс + модель; без подписки лимиты не проверяются.
+        // Приём расписаний пока судит по харнессу, и его правила здесь те же.
+        // Публичный статус провайдера по-прежнему идёт за харнессом.
+        let harness_provider =
+            canterlot_proto::harness::provider_of(&candidate.harness).unwrap_or_default();
+        let quota = if schedule_rules.is_some() {
+            Some(harness_provider)
+        } else {
+            subscription_registry::subscription_of(&candidate.harness, &resolved.id).map(|s| s.id)
+        };
+        let provider = quota.unwrap_or(harness_provider).to_owned();
         let fable = provider == "claude" && is_fable_model(&resolved.id);
         let unlimited = policy.unlimited_models.iter().any(|entry| {
             entry == &resolved.id || *entry == format!("{}/{}", candidate.harness, resolved.id)
@@ -863,6 +880,7 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
         // исключение — про пороги дочерней политики, а не про красное окно.
         let label = provider_label(&provider, limits.get(&provider), request.remote);
         if !bypass_limits
+            && quota.is_some()
             && (!unlimited || schedule_rules.is_some())
             && let Some((verdict, reason)) = limits_verdict(
                 policy,
@@ -911,7 +929,7 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
         };
         // 8. Публичный статус провайдера: сбой — к следующему кандидату, остальное — заметка.
         let status = limits
-            .get(&provider)
+            .get(harness_provider)
             .and_then(|view| view.status.as_ref())
             .filter(|status| status.level.is_notable());
         if let Some(status) = status.filter(|status| status.level.is_outage()) {
@@ -1125,7 +1143,13 @@ fn limits_verdict(
     fable: bool,
     schedule_rules: Option<ScheduleRules>,
 ) -> Option<(&'static str, String)> {
-    let thresholds = policy.providers.get(provider);
+    // Политики, сохранённые до Kimi, его не называют: действуют встроенные пороги.
+    // Снять их можно пустой записью `providers.kimi`.
+    let fallback = (provider == "kimi").then(kimi_thresholds);
+    let thresholds = policy.providers.get(provider).or(fallback.as_ref());
+    // Окна, которого у подписки нет, не проверяется и неизвестным не считается.
+    let subscription = subscription_registry::by_id(provider);
+    let has = |window: Window| subscription.is_none_or(|s| s.windows.contains(&window));
     let view = view.cloned().unwrap_or_default();
     if view.reserve_active {
         if let Some(reset) = view.reserve_resets_at
@@ -1185,7 +1209,9 @@ fn limits_verdict(
     if let Some(reason) = check_window(
         label,
         "weekly",
-        thresholds.and_then(|limits| limits.max_weekly_percent),
+        thresholds
+            .and_then(|limits| limits.max_weekly_percent)
+            .filter(|_| has(Window::Weekly)),
         view.weekly.as_ref(),
         unknown,
         stale,
@@ -1217,7 +1243,9 @@ fn limits_verdict(
     if let Some(reason) = check_window(
         label,
         "five_hour",
-        thresholds.and_then(|limits| limits.max_five_hour_percent),
+        thresholds
+            .and_then(|limits| limits.max_five_hour_percent)
+            .filter(|_| has(Window::FiveHour)),
         view.five_hour.as_ref(),
         unknown,
         stale,
@@ -1230,7 +1258,9 @@ fn limits_verdict(
     if let Some(reason) = check_window(
         label,
         "monthly",
-        thresholds.and_then(|limits| limits.max_monthly_percent),
+        thresholds
+            .and_then(|limits| limits.max_monthly_percent)
+            .filter(|_| has(Window::Monthly)),
         view.monthly.as_ref(),
         unknown,
         stale,
@@ -1404,26 +1434,19 @@ pub async fn limits_view(
     conn: &mut PgConnection,
     machine_id: Uuid,
 ) -> Result<HashMap<String, ProviderView>, sqlx::Error> {
-    let accounts: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
-        "select distinct on (provider) provider, account from machine_harnesses
-          where machine_id=$1 order by provider, account",
-    )
-    .bind(machine_id)
-    .fetch_all(&mut *conn)
-    .await?
-    .into_iter()
-    .collect();
+    let mut accounts: HashMap<String, String> = HashMap::new();
+    for offering in crate::limits::offerings(&mut *conn, None, Some(machine_id)).await? {
+        accounts
+            .entry(offering.provider)
+            .or_insert(offering.account);
+    }
     // Все учётные записи провайдеров у владельца: у машин и в строках лимитов.
+    let owner_id: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
+        .bind(machine_id)
+        .fetch_one(&mut *conn)
+        .await?;
     let mut known: HashMap<String, std::collections::HashSet<String>> = HashMap::new();
-    for (provider, account) in sqlx::query_as::<_, (String, String)>(
-        "select distinct h.provider, h.account from machine_harnesses h
-           join machines m on m.id=h.machine_id
-          where m.owner_id=(select owner_id from machines where id=$1)",
-    )
-    .bind(machine_id)
-    .fetch_all(&mut *conn)
-    .await?
-    {
+    for (provider, account) in crate::limits::offered_accounts(&mut *conn, owner_id).await? {
         known.entry(provider).or_default().insert(account);
     }
     let all_rows = crate::limits::current(&mut *conn).await?;
@@ -3723,5 +3746,123 @@ mod tests {
         assert!(validate(&policy).is_err());
         assert!(validate(&builtin()).is_ok());
         let _ = json!(null);
+    }
+
+    /// Разбор единственного кандидата Pi с названной моделью.
+    fn route_pi(
+        model: &str,
+        policy: &Policy,
+        limits: &HashMap<String, ProviderView>,
+    ) -> Considered {
+        let mut policy = policy.clone();
+        policy.task_types.get_mut("bugfix").unwrap().candidates = vec![candidate(
+            "pi",
+            model,
+            None,
+            Value::Bool(false),
+            None,
+            false,
+        )];
+        let catalogs = HashMap::from([(
+            "pi".to_owned(),
+            catalog(&[(model, &["medium"])], &["bypass"]),
+        )]);
+        let entries = [WhitelistEntry {
+            harness: "pi".to_owned(),
+            model: model.to_owned(),
+        }];
+        let considered = match route(RouteInputs {
+            policy: &policy,
+            revision: 1,
+            whitelist: &entries,
+            catalogs: &catalogs,
+            limits,
+            live: &HashMap::new(),
+            stale: Duration::from_secs(1800),
+            now: now(),
+            request: &request("bugfix"),
+            bypass_limits: false,
+            schedule_rules: None,
+        }) {
+            Ok(decision) => decision.considered,
+            Err(RouteError::NoExecutor { considered, .. }) => considered,
+            Err(error) => panic!("{error:?}"),
+        };
+        considered.into_iter().next().unwrap()
+    }
+
+    fn kimi_view(five_hour: f64, monthly: f64) -> HashMap<String, ProviderView> {
+        HashMap::from([(
+            "kimi".to_owned(),
+            ProviderView {
+                five_hour: Some(reading(five_hour, 5)),
+                monthly: Some(reading(monthly, 5)),
+                ..ProviderView::default()
+            },
+        )])
+    }
+
+    #[test]
+    fn pi_with_a_kimi_model_is_checked_by_the_windows_of_kimi() {
+        let mut strict = policy();
+        strict.unknown_limits = UnknownLimits::Skip;
+        let mut stored = strict.clone();
+        // Политика, сохранённая до Kimi, его не называет.
+        stored.providers.remove("kimi");
+        // Недельный порог, заданный для Kimi, не проверяется: такого окна у него нет.
+        let mut weekly = strict.clone();
+        weekly.providers.get_mut("kimi").unwrap().max_weekly_percent = Some(10.0);
+        for policy in [&strict, &stored, &weekly] {
+            for (five_hour, monthly, over) in [
+                (96.0, 10.0, Some("five_hour")),
+                (10.0, 96.0, Some("monthly")),
+                (95.0, 95.0, None),
+            ] {
+                let first = route_pi("kimi-coding/k3", policy, &kimi_view(five_hour, monthly));
+                match over {
+                    Some(window) => {
+                        assert_eq!(first.verdict, "limits_over", "{first:?}");
+                        assert!(first.reason.starts_with(&format!("kimi {window} 96%")));
+                    }
+                    None => assert_eq!(first.verdict, "chosen", "{first:?}"),
+                }
+            }
+        }
+        let mut off = policy();
+        off.providers
+            .insert("kimi".to_owned(), ProviderThresholds::default());
+        let entry = route_pi("kimi-coding/k3", &off, &kimi_view(99.0, 99.0));
+        assert_eq!(
+            entry.verdict, "chosen",
+            "an empty entry switches checks off"
+        );
+    }
+
+    #[test]
+    fn pi_without_a_subscription_has_no_limit_check_and_pi_thresholds_are_ignored() {
+        let mut policy = policy();
+        policy.unknown_limits = UnknownLimits::Skip;
+        policy.providers.insert(
+            "pi".to_owned(),
+            ProviderThresholds {
+                max_weekly_percent: Some(1.0),
+                max_five_hour_percent: Some(1.0),
+                max_monthly_percent: Some(1.0),
+                max_weekly_fable_percent: None,
+            },
+        );
+        assert!(validate(&policy).is_ok());
+        let mut limits = kimi_view(99.0, 99.0);
+        limits.insert(
+            "pi".to_owned(),
+            ProviderView {
+                weekly: Some(reading(99.0, 5)),
+                reserve_active: true,
+                ..ProviderView::default()
+            },
+        );
+        assert_eq!(route_pi("mock/gemma", &policy, &limits).verdict, "chosen");
+        let entry = route_pi("kimi-coding/k3", &policy, &kimi_view(50.0, 50.0));
+        assert_eq!(entry.verdict, "chosen", "{entry:?}");
     }
 }

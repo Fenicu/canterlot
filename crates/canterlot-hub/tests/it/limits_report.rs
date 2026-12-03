@@ -657,7 +657,7 @@ async fn credentials_and_credits_are_listed_per_machine_and_never_mixed_across_a
 }
 
 /// Pi не отдаёт окон лимитов: строка его пары, созданная запуском сессии, не печатается.
-/// Если у провайдера когда-нибудь появится окно, оно подписано его именем, а не Claude.
+/// Окно провайдера вне реестра подписано его id, а не Claude.
 async fn limits_report_omits_pi_without_windows_and_labels_it_with_data(pool: PgPool) {
     let seed = testkit::seed(&pool).await;
     testkit::offer_provider(&pool, seed.machine_id, "pi").await;
@@ -683,7 +683,7 @@ async fn limits_report_omits_pi_without_windows_and_labels_it_with_data(pool: Pg
         .unwrap();
     let text = report["text"].as_str().unwrap();
     assert!(
-        text.starts_with("Pi API budget: weekly window 10% used"),
+        text.starts_with("pi API budget: weekly window 10% used"),
         "{text}"
     );
     assert!(!text.contains("Claude"), "{text}");

@@ -717,13 +717,13 @@ fn parse_when(when: &WhenArgs) -> Result<ParsedWhen, ToolError> {
                 return Err(invalid());
             }
             let provider = when.provider.clone().ok_or_else(invalid)?;
-            if !crate::limits::known_provider(&provider) {
-                return Err(ToolError::new(ToolErrorCode::InvalidArguments));
-            }
+            let subscription =
+                crate::subscription_registry::by_id(&provider).ok_or_else(invalid)?;
             let window = when
                 .window
                 .as_deref()
                 .and_then(window_from_str)
+                .filter(|window| subscription.windows.contains(window))
                 .ok_or_else(invalid)?;
             let below_percent = match when.below_percent {
                 Some(percent) if (0.0..=100.0).contains(&percent) => Some(percent),
@@ -1042,25 +1042,36 @@ async fn insert_probe_job_in_tx(
 }
 
 /// Учётная запись провайдера для `limit_reset` без названной: метка харнесса вызывающей
-/// сессии, если он этого провайдера, иначе любого харнесса этого провайдера на её машине,
-/// иначе `owner`.
+/// сессии, если он этого провайдера, иначе первая, под которой провайдера предлагает её
+/// машина, иначе `owner`.
 async fn caller_limit_account(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     provider: &str,
 ) -> Result<String, sqlx::Error> {
-    let account: Option<String> = sqlx::query_scalar(
+    let own: Option<String> = sqlx::query_scalar(
         "select h.account from conversations c
-           join machine_harnesses h on h.machine_id=c.machine_id and h.provider=$2
-          where c.id=$1
-          order by (h.harness=c.harness) desc, h.account
-          limit 1",
+           join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness
+          where c.id=$1 and h.provider=$2",
     )
     .bind(conversation_id)
     .bind(provider)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
-    Ok(account.unwrap_or_else(crate::model::owner_account))
+    if let Some(account) = own {
+        return Ok(account);
+    }
+    let machine: Option<Uuid> =
+        sqlx::query_scalar("select machine_id from conversations where id=$1")
+            .bind(conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let Some(machine) = machine else {
+        return Ok(crate::model::owner_account());
+    };
+    Ok(crate::limits::machine_accounts(conn, machine, provider)
+        .await?
+        .remove(0))
 }
 
 /// Задание опроса файла: путь и размер лежат в условии будильника, задание несёт

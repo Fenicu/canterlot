@@ -76,13 +76,13 @@ fn window(
     }
 }
 
-fn label(provider: &str) -> &str {
-    match provider {
-        "codex" => "Codex API budget",
-        "opencode" => "OpenCode API budget",
-        "pi" => "Pi API budget",
-        _ => "Claude API budget",
-    }
+/// Имя из реестра подписок; незнакомый id называется самим собой.
+fn name_of(provider: &str) -> &str {
+    crate::subscription_registry::by_id(provider).map_or(provider, |s| s.short_label)
+}
+
+fn label(provider: &str) -> String {
+    format!("{} API budget", name_of(provider))
 }
 
 /// Срок до события простыми словами: `9h 30m`, `2d 4h`, `25m`.
@@ -126,7 +126,7 @@ fn row_label(row: &crate::limits::ProviderLimits, several_accounts: bool) -> Str
     if several_accounts {
         format!("{} ({})", label(&row.provider), row.account)
     } else {
-        label(&row.provider).to_owned()
+        label(&row.provider)
     }
 }
 
@@ -209,13 +209,9 @@ fn status_line(row: &crate::limits::ProviderLimits) -> Option<String> {
         .status
         .as_ref()
         .filter(|status| status.level.is_notable())?;
-    let name = match row.provider.as_str() {
-        "codex" => "Codex",
-        "claude" => "Claude",
-        other => other,
-    };
     Some(format!(
-        "{name} status: {}; {}",
+        "{} status: {}; {}",
+        name_of(&row.provider),
         status.summary(),
         status.url
     ))

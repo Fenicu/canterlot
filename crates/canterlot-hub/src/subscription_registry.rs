@@ -52,6 +52,26 @@ pub const SUBSCRIPTIONS: [Subscription; 4] = [
     },
 ];
 
+/// Подписка по id реестра.
+pub fn by_id(id: &str) -> Option<&'static Subscription> {
+    SUBSCRIPTIONS
+        .iter()
+        .find(|subscription| subscription.id == id)
+}
+
+/// Чью квоту тратит пара харнесс + модель. `None` — подписки с квотой за парой нет, и лимиты
+/// не проверяются. Только про квоту: факты сессий по-прежнему приписываются харнессу.
+pub fn subscription_of(harness: &str, model: &str) -> Option<&'static Subscription> {
+    let id = match canterlot_proto::harness::provider_of(harness)? {
+        "claude" => "claude",
+        "codex" => "codex",
+        "opencode" if model.starts_with("opencode-go/") => "opencode",
+        "pi" if model.starts_with("kimi-coding/") => "kimi",
+        _ => return None,
+    };
+    by_id(id)
+}
+
 /// Сколько подписок участвует в оплате.
 pub const BILLING_COUNT: usize = {
     let mut count = 0;
@@ -79,4 +99,32 @@ pub const fn billing_pairs() -> [(&'static str, &'static str); BILLING_COUNT] {
         index += 1;
     }
     pairs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quota_belongs_to_the_subscription_of_the_harness_and_model() {
+        for (harness, model, expected) in [
+            ("claude_code", "opus[1m]", Some("claude")),
+            ("codex", "gpt-6.1-sol", Some("codex")),
+            (
+                "opencode",
+                "opencode-go/deepseek-v4.1-flash",
+                Some("opencode"),
+            ),
+            ("pi", "kimi-coding/k3", Some("kimi")),
+            ("pi", "mock/gemma", None),
+            ("opencode", "anthropic/claude-opus", None),
+            ("unknown", "kimi-coding/k3", None),
+        ] {
+            assert_eq!(
+                subscription_of(harness, model).map(|s| s.id),
+                expected,
+                "{harness} {model}"
+            );
+        }
+    }
 }

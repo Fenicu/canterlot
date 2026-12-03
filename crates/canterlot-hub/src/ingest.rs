@@ -2710,9 +2710,23 @@ impl crate::grpc::Ingest for Ingest {
                     .await?;
                 // Учётную запись каждого факта называет воркер. Пустая метка — старый воркер:
                 // `owner`, если машина не объявила для провайдера другую, иначе факт отбрасывается.
+                // Подписка без своего харнесса принимается, только пока машина её предлагает
+                // и только по окнам из реестра.
+                let offered = limits::offerings(&mut *conn, None, Some(machine_id)).await?;
+                let accepts = |provider: &str| {
+                    limits::known_provider(provider)
+                        || (limits::has_readings(provider)
+                            && offered.iter().any(|o| o.provider == provider))
+                };
+                let has_window = |provider: &str, window: limits::Window| {
+                    limits::known_provider(provider)
+                        || crate::subscription_registry::by_id(provider)
+                            .is_some_and(|s| s.windows.contains(&window))
+                };
                 let mut stamped = Vec::with_capacity(observations.len());
                 for (mut o, mapped) in observations {
-                    if !limits::known_provider(&o.provider)
+                    if !accepts(&o.provider)
+                        || !has_window(&o.provider, o.window)
                         || (!o.account.is_empty()
                             && !canterlot_proto::limits::valid_account(&o.account))
                     {
@@ -2730,7 +2744,8 @@ impl crate::grpc::Ingest for Ingest {
                 let observations = stamped;
                 let mut stamped_absences = Vec::with_capacity(absences.len());
                 for (provider, account, at) in absences {
-                    if !limits::known_provider(&provider)
+                    if !accepts(&provider)
+                        || !has_window(&provider, limits::Window::FiveHour)
                         || (!account.is_empty()
                             && !canterlot_proto::limits::valid_account(&account))
                     {
