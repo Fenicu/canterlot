@@ -191,6 +191,32 @@ assert_eq "$(result_of "${FAKE_ROOT}/cutover.result" status)/$(result_of "${FAKE
 teardown_case
 case_end
 
+# --- P3. Каждая ловушка сигнала cutover.sh переживает разбор подстановки команды ---
+# bash 5.2: сигнал, ждущий обработки, пока оболочка разбирает следующую $(...) той же команды,
+# ломает разбор строки ловушки («unexpected EOF while looking for matching `)'»): обработчик не
+# выполняется, и имя сигнала теряется. Здесь это окно воспроизводится без гонки: первая
+# подстановка шлёт сигнал, вторая разбирается, пока он ждёт.
+case_begin "signal traps survive a pending signal during command substitution parsing"
+traps=0
+tail_line="$(grep "^SIGNAL_TRAP_TAIL=" "${DEPLOY_DIR}/cutover.sh" || true)"
+while IFS= read -r line; do
+    sig="${line##* }"
+    traps=$((traps + 1))
+    # shellcheck disable=SC2016 # текст раскрывает дочерняя оболочка, а не эта
+    got="$(bash -c '
+        RESULT_SIGNAL=""
+        on_end() { exit 1; }
+        trap '\''printf "signal=%s" "${RESULT_SIGNAL}"'\'' EXIT
+        eval "$3"
+        eval "$1"
+        unused="$(kill -"$2" $$)$(printf x)"
+        printf "not delivered "
+    ' _ "${line}" "${sig}" "${tail_line}" 2>&1)" || true
+    assert_eq "${got}" "signal=${sig}" "${line}"
+done < <(grep -E "^trap [^ ].* (INT|TERM|HUP)$" "${DEPLOY_DIR}/cutover.sh" | grep -v "^trap ''")
+assert_eq "${traps}" "6" "all signal traps of cutover.sh are checked"
+case_end
+
 # --- Q. сигнал во время verify: СТОП-и-доклад, воркер остаётся работать ---
 case_begin "signal during verify"
 setup_cutover sigverify

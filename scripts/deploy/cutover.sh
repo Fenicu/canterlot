@@ -261,9 +261,16 @@ result_exit() {
 exec {RUN_STDOUT}>&1 {RUN_STDERR}>&2
 restore_run_streams() { exec 1>&"${RUN_STDOUT}" 2>&"${RUN_STDERR}"; }
 trap result_exit EXIT
-trap 'RESULT_SIGNAL=INT; exit 130' INT
-trap 'RESULT_SIGNAL=TERM; exit 143' TERM
-trap 'RESULT_SIGNAL=HUP; exit 129' HUP
+# Перевод строки и «)» в конце ловушек сигналов — обход ошибки bash 5.2: сигнал, ждущий
+# обработки, пока оболочка разбирает подстановку $(...), заставляет разбирать и строку
+# ловушки как её продолжение. Без «)» это «unexpected EOF while looking for matching `)'»:
+# обработчик не выполняется, имя сигнала теряется. В обычном случае первая строка выходит
+# из оболочки, и до «)» разбор не доходит, поэтому обработчик обязан кончаться exit.
+# Хвост идёт из переменной: строку ловушки с буквальной «)» не разбирает shellcheck.
+SIGNAL_TRAP_TAIL=$'\n)'
+trap 'RESULT_SIGNAL=INT; exit 130'"${SIGNAL_TRAP_TAIL}" INT
+trap 'RESULT_SIGNAL=TERM; exit 143'"${SIGNAL_TRAP_TAIL}" TERM
+trap 'RESULT_SIGNAL=HUP; exit 129'"${SIGNAL_TRAP_TAIL}" HUP
 while (($#)); do
     case "$1" in
         --source) SOURCE_DIR="$2"; shift 2 ;;
@@ -1333,7 +1340,9 @@ on_end() {
     # HUP здесь обязателен: terminal/ssh hangup не должен убивать восстановление.
     trap '' INT TERM HUP EXIT
     if [ "${ROLLING_BACK}" = "1" ]; then
-        # Повторный вход возвращается в уже работающий обработчик, а не выходит.
+        # Повторный вход возвращается в уже работающий обработчик, а не выходит. Сигналом сюда
+        # не попасть (они заглушены строкой выше, а флаг ставится после); все остальные пути
+        # обработчика кончаются exit, чего требуют ловушки сигналов ниже.
         return 0
     fi
     restore_run_streams
@@ -1390,9 +1399,10 @@ on_end() {
     fi
 }
 trap on_end EXIT
-trap 'RESULT_SIGNAL=INT; on_end' INT
-trap 'RESULT_SIGNAL=TERM; on_end' TERM
-trap 'RESULT_SIGNAL=HUP; on_end' HUP
+# Хвост — тот же обход, что у ловушек выше.
+trap 'RESULT_SIGNAL=INT; on_end'"${SIGNAL_TRAP_TAIL}" INT
+trap 'RESULT_SIGNAL=TERM; on_end'"${SIGNAL_TRAP_TAIL}" TERM
+trap 'RESULT_SIGNAL=HUP; on_end'"${SIGNAL_TRAP_TAIL}" HUP
 # shellcheck disable=SC2317 # вызывается из функций выше и ниже
 cutover_hard() { FAIL_EXPLAINED=1; HARD_FAILURES=$((HARD_FAILURES + 1)); hard_record; fail_code unknown; log "HARD-FAIL: $*"; exit 1; }
 # Отказ проверки, чья причина уже записана с кодом после fail_mark (иначе unknown).
