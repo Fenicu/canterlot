@@ -240,6 +240,7 @@ yn() { if [ "$1" = "1" ]; then printf yes; else printf no; fi; }
 result_exit() {
     local rc=$?
     trap '' INT TERM HUP
+    restore_run_streams
     set +e
     if declare -F release_reservations >/dev/null; then release_reservations; fi
     if [ -n "${REHEARSE_COUNT_FILE:-}" ]; then rm -f "${REHEARSE_COUNT_FILE}"; fi  # lint: local-temp
@@ -253,6 +254,12 @@ result_exit() {
     fi
     exit "${rc}"
 }
+# Обработчик сигнала и EXIT bash выполняет с перенаправлениями той команды, на которой
+# прервался: TERM на команде с >/dev/null (flip билда PWA) отправлял весь STOP-доклад в
+# /dev/null, и прогон выходил с кодом 1 молча. Исходные потоки запоминаются здесь, а
+# обработчики первым делом возвращают их.
+exec {RUN_STDOUT}>&1 {RUN_STDERR}>&2
+restore_run_streams() { exec 1>&"${RUN_STDOUT}" 2>&"${RUN_STDERR}"; }
 trap result_exit EXIT
 trap 'RESULT_SIGNAL=INT; exit 130' INT
 trap 'RESULT_SIGNAL=TERM; exit 143' TERM
@@ -1329,6 +1336,7 @@ on_end() {
         # Повторный вход возвращается в уже работающий обработчик, а не выходит.
         return 0
     fi
+    restore_run_streams
     ROLLING_BACK=1
     set +e
     if [ "${DONE}" = "1" ]; then exit "${FINAL_RC:-0}"; fi

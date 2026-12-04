@@ -169,6 +169,28 @@ assert_proc_alive "${SUP1}" "session 1 alive"
 teardown_case
 case_end
 
+# --- P2. TERM на команде с заглушенным выводом: доклад всё равно в журнале ---
+# Обработчик bash выполняет с перенаправлениями прерванной команды, а flip билда идёт с
+# >/dev/null: без возврата исходных потоков прогон выходил с кодом 1 молча. Сигнал шлёт крючок
+# изнутри самой команды flip, поэтому он приходит ровно на ней.
+case_begin "TERM while a silenced command runs"
+setup_cutover sigterm-silenced
+cat >"${FAKE_ROOT}/flip-hook.sh" <<EOF
+#!/usr/bin/env bash
+kill -TERM "\$(cat '${FAKE_ROOT}/state/cutover.pid')"
+EOF
+export FAKE_SSH_AFTER_CMD='mv -T build.new build' FAKE_SSH_AFTER_NTH=1 FAKE_SSH_AFTER_HOOK="${FAKE_ROOT}/flip-hook.sh"
+run_cutover_bg
+printf '%s\n' "${CUTOVER_PID}" >"${FAKE_ROOT}/state/cutover.pid"
+rc=0; wait "${CUTOVER_PID}" || rc=$?
+unset FAKE_SSH_AFTER_CMD FAKE_SSH_AFTER_NTH FAKE_SSH_AFTER_HOOK
+[ "${rc}" = "1" ] && case_ok "exit 1" || case_fail "exit ${rc}"
+assert_contains "${FAKE_ROOT}/cutover.log" "STOP-AND-REPORT (phase pwa)" "stop-and-report reaches the log"
+assert_contains "${FAKE_ROOT}/cutover.log" "hub and worker keep running" "the report says what keeps running"
+assert_eq "$(result_of "${FAKE_ROOT}/cutover.result" status)/$(result_of "${FAKE_ROOT}/cutover.result" signal)" "stop_and_report/TERM" "result file: stop_and_report by TERM"
+teardown_case
+case_end
+
 # --- Q. сигнал во время verify: СТОП-и-доклад, воркер остаётся работать ---
 case_begin "signal during verify"
 setup_cutover sigverify
