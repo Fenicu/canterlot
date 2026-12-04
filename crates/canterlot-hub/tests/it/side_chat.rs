@@ -1,5 +1,8 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::http::Method;
 use canterlot_hub::{
+    conversations::{self, SubmitMessage},
     delivery::{
         dispatch::{self, DispatchOutcome, GateInputs},
         submit::{self, ContentBlock, SubmitInput},
@@ -14,6 +17,8 @@ use canterlot_hub::{
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+use crate::support::locks::{assert_free, finished_or_waiting, pid};
 
 struct Fixture {
     pool: PgPool,
@@ -442,4 +447,120 @@ async fn side_input_holds_while_pi_parent_is_busy_and_releases_on_idle() {
     .await
     .unwrap();
     assert!(live, "ввод отпускает копию, когда родитель освободился");
+}
+
+const QUEUE: &str =
+    "select conversation_id from queue_state where conversation_id=$1 for update nowait";
+
+impl Fixture {
+    async fn begin(&self) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        self.pool.begin().await.unwrap()
+    }
+
+    async fn say(&self, conversation: Uuid, key: &str) -> Result<(), String> {
+        conversations::submit_message(
+            &self.pool,
+            SubmitMessage {
+                owner_id: self.owner,
+                conversation_id: conversation,
+                key: key.into(),
+                content: vec![ContentBlock::Text {
+                    text: "вопрос".into(),
+                }],
+                attachment_ids: Vec::new(),
+                retry_of: None,
+                received_at: chrono::Utc::now(),
+            },
+            Uuid::now_v7(),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
+    }
+
+    /// Транзакция, которая держит строку подписки провайдера, как разбор лимитов: дальше он
+    /// берёт очереди разговоров этой подписки.
+    async fn limits_transaction(
+        &self,
+        harness: &str,
+    ) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let provider = canterlot_proto::harness::provider_of(harness).unwrap();
+        sqlx::query(
+            "insert into provider_limits(provider,account) values($1,'owner') on conflict do nothing",
+        )
+        .bind(provider)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        let mut tx = self.begin().await;
+        sqlx::query("select provider from provider_limits where provider=$1 for update")
+            .bind(provider)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx
+    }
+}
+
+/// Вопрос в боковой чат поднимает копию в той же транзакции: строка провайдера берётся
+/// раньше очереди копии.
+#[tokio::test]
+async fn side_input_takes_the_provider_row_before_the_queue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("claude_code").await;
+    let side_id = f.side(parent).await;
+    let mut limits = f.limits_transaction("claude_code").await;
+    let holder = pid(&mut limits).await;
+    let done = AtomicBool::new(false);
+    let said = async {
+        let said = f.say(side_id, "side-provider").await;
+        done.store(true, Ordering::SeqCst);
+        said
+    };
+    let probe = async {
+        finished_or_waiting(&f.pool, holder, &done).await;
+        assert_free(&mut limits, QUEUE, side_id).await;
+        limits.commit().await.unwrap();
+    };
+    let (said, ()) = tokio::join!(said, probe);
+    said.unwrap();
+    assert_eq!(
+        f.start_payload(side_id).await["fork_from_native"],
+        "parent-native"
+    );
+}
+
+/// То же при отпускании придержанного вопроса: родитель освободился, копия стартует.
+#[tokio::test]
+async fn releasing_a_held_copy_takes_the_provider_row_before_the_queue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("pi").await;
+    let side_id = f.side(parent).await;
+    let activity = |state: &'static str| {
+        sqlx::query("update conversation_derived set activity_state=$2 where conversation_id=$1")
+            .bind(parent)
+            .bind(state)
+            .execute(&f.pool)
+    };
+    activity("working").await.unwrap();
+    f.say(side_id, "side-held").await.unwrap();
+    activity("idle").await.unwrap();
+    let mut limits = f.limits_transaction("pi").await;
+    let holder = pid(&mut limits).await;
+    let done = AtomicBool::new(false);
+    let sweep = async {
+        let swept = side::sweep(&f.pool, chrono::Utc::now()).await;
+        done.store(true, Ordering::SeqCst);
+        swept
+    };
+    let probe = async {
+        finished_or_waiting(&f.pool, holder, &done).await;
+        assert_free(&mut limits, QUEUE, side_id).await;
+        limits.commit().await.unwrap();
+    };
+    let (swept, ()) = tokio::join!(sweep, probe);
+    swept.unwrap();
+    assert!(f.start_payload(side_id).await["fork_from_native"].is_string());
 }

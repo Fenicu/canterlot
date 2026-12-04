@@ -1378,8 +1378,9 @@ async fn restart_in_tx(
 }
 
 /// Отложенные запуски: своя транзакция в общем порядке блокировок — строка провайдера,
-/// затем очередь. Условия проверяются заново: за это время сессию могли запустить или
-/// остановить.
+/// затем очередь. Сюда попадают конец отгороженного исполнения и пробуждение вводом
+/// ([`crate::hibernate::wake_in_tx`]). Условия проверяются заново: за это время сессию могли
+/// запустить или остановить.
 pub async fn run_deferred_restarts(pool: &PgPool) -> Result<(), sqlx::Error> {
     let due: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
         "select e.id,c.id,c.owner_id from executions e
@@ -1409,8 +1410,17 @@ pub async fn run_deferred_restarts(pool: &PgPool) -> Result<(), sqlx::Error> {
                     .bind(execution_id)
                     .fetch_optional(&mut *conn)
                     .await?;
-                if claimed == 1 && matches!(found, Some((_, _, false))) {
-                    restart_in_tx(conn, owner_id, conversation_id, Uuid::now_v7()).await?;
+                match found {
+                    _ if claimed != 1 => {}
+                    Some((_, _, false)) => {
+                        restart_in_tx(conn, owner_id, conversation_id, Uuid::now_v7()).await?;
+                    }
+                    // Остановку владельцем отложенный запуск не отменяет.
+                    Some(_) => {}
+                    // Не откат: отложено пробуждение, оно само проверит, будить ли ещё.
+                    None => {
+                        crate::hibernate::wake_in_tx(conn, conversation_id, Uuid::now_v7()).await?;
+                    }
                 }
                 Ok(())
             })

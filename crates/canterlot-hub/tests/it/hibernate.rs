@@ -1,6 +1,9 @@
 //! Усыпление простаивающих сессий:-blocking условия, пробуждение вводом и skвозной маршрут.
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use canterlot_hub::{
     delivery::{
@@ -24,6 +27,8 @@ use chrono::{TimeDelta, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
+
+use crate::support::locks::{assert_free, finished_or_waiting, pid};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -828,5 +833,64 @@ async fn recheck_refuses_a_fresh_idle_state() -> TestResult {
     assert!(!hibernate::hibernate_in_tx(&mut conn, seed.conversation_id).await?);
     drop(conn);
     assert!(stop_command(&pool, seed.conversation_id).await.is_none());
+    Ok(())
+}
+
+/// Ввод будит усыплённую сессию уже под её очередью, а разбор лимитов берёт строку
+/// провайдера раньше очередей. Занятую строку пробуждение не ждёт: запуск откладывается на
+/// отдельную транзакцию в обычном порядке и не теряется.
+#[tokio::test]
+async fn a_wake_never_waits_for_the_provider_row() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let (seed, run) = setup(&pool).await;
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 1);
+    Ingest::new(pool.clone())
+        .apply_batch(
+            seed.machine_id,
+            &seed.credential_digest(),
+            JournalKind::Sj,
+            &batch(
+                Uuid::now_v7(),
+                vec![
+                    execution_fact(&run, "stopping", ""),
+                    execution_fact(&run, "stopped", "user_stop"),
+                ],
+            ),
+        )
+        .await?;
+    let mut limits = pool.begin().await?;
+    let locked = sqlx::query("select provider from provider_limits for update")
+        .execute(&mut *limits)
+        .await?
+        .rows_affected();
+    assert_eq!(locked, 1, "the first start created the provider row");
+    let holder = pid(&mut limits).await;
+    let done = AtomicBool::new(false);
+    let input = async {
+        let submitted = owner_input(&pool, seed.conversation_id, "проснись").await;
+        done.store(true, Ordering::SeqCst);
+        submitted
+    };
+    let probe = async {
+        finished_or_waiting(&pool, holder, &done).await;
+        assert_free(
+            &mut limits,
+            "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+            seed.conversation_id,
+        )
+        .await;
+        limits.commit().await.unwrap();
+    };
+    let (submitted, ()) = tokio::join!(input, probe);
+    let submitted = submitted?;
+    canterlot_hub::rewinds::run_deferred_restarts(&pool).await?;
+    assert_eq!(live_executions(&pool, seed.conversation_id).await?, 1);
+    assert_eq!(queued_pauses(&pool, seed.conversation_id).await?, json!([]));
+    assert_eq!(input_state(&pool, submitted.input_id).await?, "queued");
+    // Отметка отложенного запуска одноразовая.
+    let due: bool = sqlx::query_scalar("select exists(select 1 from executions where restart_due)")
+        .fetch_one(&pool)
+        .await?;
+    assert!(!due);
     Ok(())
 }

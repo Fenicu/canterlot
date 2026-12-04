@@ -627,6 +627,8 @@ async fn release_waiting(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 async fn release_one(pool: &PgPool, id: Uuid, owner_id: Uuid) -> Result<(), sqlx::Error> {
     let mut tx = crate::db::begin(pool).await?;
+    // Строка провайдера раньше очереди: снятие удержания уже берёт очередь копии.
+    executions::share_provider_in_tx(&mut tx, owner_id, id).await?;
     clear_hold(&mut tx, id).await?;
     match executions::start_in_tx(&mut tx, owner_id, id, Uuid::now_v7()).await {
         // Родитель не готов (откат или нет записи для форка): удержание остаётся.
