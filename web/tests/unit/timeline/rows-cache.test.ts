@@ -83,6 +83,7 @@ function view(rows: Row[]): unknown {
       if (entry.kind === "secret_request") return `secret_request:${entry.view.id}:${entry.view.state}`;
       if (entry.kind === "input") return `input:${entry.input.key}:${entry.input.placement}:${entry.input.state}`;
       if (entry.kind === "model_change") return `model_change:${entry.change.id}`;
+      if (entry.kind === "branch") return `branch:${entry.branch.id}`;
       return `compaction:${entry.compaction.id}`;
     }),
   }));

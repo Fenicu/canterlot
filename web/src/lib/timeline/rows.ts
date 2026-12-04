@@ -5,7 +5,7 @@ import { isDocked } from "#lib/stores/requests.svelte.js";
 import type { RequestItem } from "#lib/stores/requests.svelte.js";
 import { isSecretRequestDocked, type SecretRequestView } from "#lib/requests/secretRequest.js";
 import type { InputView } from "#lib/stores/inputs.js";
-import type { CompactionModel, ModelChangeModel, TimelineEntry } from "#lib/stores/timeline.js";
+import type { BranchModel, CompactionModel, ModelChangeModel, TimelineEntry } from "#lib/stores/timeline.js";
 import { providerApiError, providerOf, type ProviderId } from "./apiError";
 import { isMainAgent } from "./present";
 import { isEventOrigin } from "./hubEvent";
@@ -261,6 +261,7 @@ export function stampOf(entry: TimelineEntry): number {
   if (entry.kind === "block") return entry.block.createdAt;
   if (entry.kind === "compaction") return entry.compaction.createdAt;
   if (entry.kind === "model_change") return entry.change.createdAt;
+  if (entry.kind === "branch") return entry.branch.createdAt;
   if (entry.kind === "secret_request") return Date.parse(entry.view.created_at) || 0;
   if (entry.kind === "request") return 0;
   return entry.input.createdAt ?? 0;
@@ -268,7 +269,7 @@ export function stampOf(entry: TimelineEntry): number {
 
 function modelOf(
   entry: TimelineEntry,
-): BlockModel | RequestItem | SecretRequestView | InputView | CompactionModel | ModelChangeModel {
+): BlockModel | RequestItem | SecretRequestView | InputView | CompactionModel | ModelChangeModel | BranchModel {
   switch (entry.kind) {
     case "block":
       return entry.block;
@@ -280,6 +281,8 @@ function modelOf(
       return entry.input;
     case "model_change":
       return entry.change;
+    case "branch":
+      return entry.branch;
     default:
       return entry.compaction;
   }
@@ -325,6 +328,9 @@ function shapeOf(entry: TimelineEntry, provider: ProviderId | null = null): stri
   }
   if (entry.kind === "model_change") {
     return ["m", entry.seq, entry.change.createdAt].join("|");
+  }
+  if (entry.kind === "branch") {
+    return ["f", entry.seq, entry.branch.createdAt, entry.branch.sourceConversationId ?? ""].join("|");
   }
   return ["c", entry.seq, entry.compaction.createdAt, entry.compaction.ok].join("|");
 }
@@ -402,6 +408,11 @@ class RowAccumulator {
       // Ответ после смены идёт новой карточкой: строка остаётся на своём месте.
       this.card = null;
       this.#push({ key: entry.key, kind: "model_change", entries: [entry] }, fork);
+      return true;
+    }
+    if (entry.kind === "branch") {
+      this.card = null;
+      this.#push({ key: entry.key, kind: "branch", entries: [entry] }, fork);
       return true;
     }
     if (entry.kind === "compaction") {

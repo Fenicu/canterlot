@@ -40,6 +40,10 @@ export interface InputView {
 	feedSeq: string | null;
 	createdAt: number | null;
 	retryOf: string | null;
+	/** Тексты блоков по порядку, когда их больше одного. */
+	parts?: string[];
+	/** Первый ввод ветки: история до точки ветвления; `text` тогда только сообщение владельца. */
+	preface?: string;
 	/** Отправитель, если ввод пришёл от другой сессии; у ввода владельца пусто. */
 	origin: InputOrigin | null;
 	localOnly: boolean;

@@ -756,6 +756,22 @@ export function conversationInputs(
   );
 }
 
+/** Что получит новая сессия, если начать ветку с этого сообщения. */
+export function branchPreview(
+  conversationId: string,
+  inputId: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<Ok<operations["get__api_v1_conversations__id__branch"]>>
+> {
+  return http(
+    "GET",
+    withQuery(`/api/v1/conversations/${id(conversationId)}/branch`, { at: inputId }),
+    undefined,
+    opts,
+  );
+}
+
 export function createSideChat(
   conversationId: string,
   opts?: RequestOptions,

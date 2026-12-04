@@ -143,7 +143,12 @@ export interface HistoryModelChange {
   created_at: string;
 }
 
+export type HistoryBranch = components["schemas"]["BranchView"] & {
+  kind: "branch";
+};
+
 export type HistoryItem =
+  | HistoryBranch
   | HistoryBlock
   | HistoryInput
   | HistoryRequest
@@ -157,6 +162,7 @@ const HISTORY_KINDS: Record<HistoryItem["kind"], true> = {
   request: true,
   compaction: true,
   model_change: true,
+  branch: true,
 };
 
 /**
@@ -353,6 +359,7 @@ const SHAPING: ReadonlySet<string> = new Set([
   "compaction_started",
   "compaction_finished",
   "session_model_changed",
+  "session_branched",
   "request_opened",
   "request_closed",
   "request_decided",
@@ -474,6 +481,36 @@ export class ChatStore {
   following = true;
   deltaMarks: string[] = [];
   deltaSerial = $state(0);
+  /** Первый ввод этой сессии, если она ветка: в нём перед сообщением лежит история. */
+  #branchInput: string | null = null;
+
+  #noteBranch(inputId: string): void {
+    if (this.#branchInput === inputId) return;
+    this.#branchInput = inputId;
+    // Ввод в очереди приходит раньше строки ветки: уже разложенные делятся заново.
+    for (const input of this.inputs.values()) this.#splitBranch(input);
+  }
+
+  #takeContent(input: InputView, content: HistoryInput["content"]): void {
+    const parts = content
+      .filter((block) => block.type === "text")
+      .map((block) => block.text ?? "");
+    input.parts = parts.length > 1 ? parts : undefined;
+    input.text = parts.join("");
+    this.#splitBranch(input);
+  }
+
+  /** Ввод ветки узнаётся по номеру из строки ветки (или по повтору с него), а не по тексту. */
+  #splitBranch(input: InputView): void {
+    const parts = input.parts;
+    if (!parts) return;
+    const first =
+      this.#branchInput !== null &&
+      (input.id === this.#branchInput || input.retryOf === this.#branchInput);
+    input.preface = first ? parts[0] : undefined;
+    input.text = (first ? parts.slice(1) : parts).join("");
+  }
+
   /** Счётчик отправок с этого устройства: лента по нему возвращается к хвосту. */
   ownSends = $state(0);
   /** Просьба ленты прыгнуть к сообщению: место в ленте и номер попытки. */
@@ -747,7 +784,21 @@ export class ChatStore {
   async focusMessage(inputId: string, seq: string): Promise<void> {
     if (this.timeline.entries.some((entry) => entry.kind === "input" && entry.input.id === inputId))
       return;
-    await this.#focusAround(seq);
+    const at = seq || (await this.#seqOfOwnerMessage(inputId));
+    if (at) await this.#focusAround(at);
+  }
+
+  /** Ссылка ветки не знает места сообщения: оно ищется в списке сообщений владельца. */
+  async #seqOfOwnerMessage(inputId: string, maxPages = 10): Promise<string | null> {
+    let before: string | undefined;
+    for (let page = 0; page < maxPages; page++) {
+      const found = await this.ownerMessages({ before, limit: 200 });
+      const hit = found.items.find((item) => item.id === inputId);
+      if (hit) return hit.seq;
+      if (!found.next_before) break;
+      before = found.next_before;
+    }
+    return null;
   }
 
   async #focusAround(seq: string): Promise<void> {
@@ -1239,6 +1290,14 @@ export class ChatStore {
             modelChangeEntry(event.payload, event.scope_seq, event.committed_at),
           );
         return;
+      case "session_branched":
+        if (event.kind === "session_branched") {
+          this.#noteBranch(event.payload.input_id);
+          this.timeline.upsert(
+            branchEntry(event.payload, event.scope_seq, event.committed_at),
+          );
+        }
+        return;
       case "queue_state_changed":
         if (event.kind === "queue_state_changed") {
           this.queue.pause_reasons = event.payload.pause_reasons;
@@ -1523,6 +1582,8 @@ export class ChatStore {
             ? entry.compaction.createdAt
             : entry.kind === "model_change"
               ? entry.change.createdAt
+              : entry.kind === "branch"
+              ? entry.branch.createdAt
               : entry.kind === "input"
               ? entry.input.createdAt
               : Date.parse(entry.view.created_at);
@@ -1629,7 +1690,7 @@ export class ChatStore {
       freshInput(payload.idempotency_key, "", this.deps.clock.now());
     existing.id = payload.input_id;
     existing.origin = payload.origin ?? null;
-    existing.text = textOf(payload.content as HistoryInput["content"]);
+    this.#takeContent(existing, payload.content as HistoryInput["content"]);
     const rawContent =
       (payload.content as Array<Partial<AttachmentRef> & { type: string }> | undefined) ?? [];
     const attBlocks = rawContent.filter(
@@ -1686,7 +1747,10 @@ export class ChatStore {
     input.marks = marksFor(state);
     if (state === "accepted") this.turnRecorded = true;
     input.attempt = payload.attempt ?? input.attempt;
-    if (payload.retry_of) input.retryOf = payload.retry_of;
+    if (payload.retry_of) {
+      input.retryOf = payload.retry_of;
+      this.#splitBranch(input);
+    }
     // Итог вливания не отклоняет ввод: причина не становится причиной отказа.
     if (payload.cause === "steer_requested") input.steer = "pending";
     else if (payload.cause === "steer_rejected" || payload.cause === "steer_deferred") input.steer = "returned";
@@ -1697,7 +1761,7 @@ export class ChatStore {
       input.revision = Math.max(1, Math.floor(payload.revision));
     }
     if (payload.cause === "edited" && Array.isArray(payload.content)) {
-      input.text = textOf(payload.content as HistoryInput["content"]);
+      this.#takeContent(input, payload.content as HistoryInput["content"]);
       input.attachments = (payload.content as HistoryInput["content"])
         .filter(
           (b): b is Extract<HistoryInput["content"][number], { type: string }> & {
@@ -1944,6 +2008,9 @@ export class ChatStore {
         });
       } else if (item.kind === "model_change") {
         entries.push(modelChangeEntry(item, item.created_seq, item.created_at));
+      } else if (item.kind === "branch") {
+        this.#noteBranch(item.input_id);
+        entries.push(branchEntry(item, item.created_seq, item.created_at));
       } else if (item.kind === "compaction") {
         entries.push({
           kind: "compaction",
@@ -2070,7 +2137,8 @@ export class ChatStore {
         Date.parse(item.created_at),
       );
     input.id = item.id;
-    input.text = textOf(item.content);
+    input.retryOf = item.retry_of ?? null;
+    this.#takeContent(input, item.content);
     input.attachments = item.attachments;
     input.state = state;
     input.revision = item.revision ?? 1;
@@ -2080,12 +2148,12 @@ export class ChatStore {
     input.localOnly = false;
     input.createdSeq = item.created_seq;
     input.createdAt = Date.parse(item.created_at);
-    input.retryOf = item.retry_of ?? null;
     input.origin = item.origin ?? null;
     if (item.feed_seq) input.feedSeq = item.feed_seq;
     this.inputs.set(input.key, input);
     this.deps.ops.settle(input.key);
-    return input;
+    // Лента держит ту же реактивную копию, что и карта: поздняя правка ввода видна в строке.
+    return this.inputs.get(input.key)!;
   }
 
   #adoptSaving(): void {
@@ -2155,6 +2223,35 @@ function modelChangeEntry(
   };
 }
 
+/** Строка ветки из истории и из события одинакова, кроме места и времени. */
+function branchEntry(
+  facts: {
+    id: string;
+    source_conversation_id?: string | null;
+    source_input_id?: string | null;
+    source_title: string;
+    input_id: string;
+    base_commit?: string | null;
+  },
+  seq: string,
+  at: string,
+): TimelineEntry {
+  return {
+    kind: "branch",
+    key: `branch:${facts.id}`,
+    seq,
+    branch: {
+      id: facts.id,
+      sourceConversationId: facts.source_conversation_id ?? null,
+      sourceInputId: facts.source_input_id ?? null,
+      sourceTitle: facts.source_title,
+      inputId: facts.input_id,
+      baseCommit: facts.base_commit ?? null,
+      createdAt: Date.parse(at),
+    },
+  };
+}
+
 function compactionTerminal(entry: Extract<TimelineEntry, { kind: "compaction" }>): boolean {
   return entry.compaction.ok !== null;
 }
@@ -2165,6 +2262,7 @@ function terminalEntry(entry: TimelineEntry): boolean {
   if (entry.kind === "request") return !isDocked(entry.request);
   if (entry.kind === "secret_request") return true;
   if (entry.kind === "model_change") return true;
+  if (entry.kind === "branch") return true;
   if (entry.kind === "compaction") return compactionTerminal(entry);
   return (
     entry.input.state === "accepted" ||

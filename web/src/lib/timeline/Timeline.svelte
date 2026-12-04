@@ -17,6 +17,7 @@
   import { INTERRUPT_FAILED, INTERRUPT_FAILED_OUTCOME, INTERRUPT_IDLE, type InterruptControl } from '#lib/composer/interrupt.svelte.js';
   import CompactionRow from '#lib/timeline/CompactionRow.svelte';
   import ModelChangeRow from '#lib/timeline/ModelChangeRow.svelte';
+  import BranchRow from '#lib/timeline/BranchRow.svelte';
   import EventEntry from '#lib/timeline/EventEntry.svelte';
   import RoutineReportCard from '#lib/timeline/RoutineReportCard.svelte';
   import { placeReports } from '#lib/routines/reports.js';
@@ -53,7 +54,8 @@
     onOpenPlan,
     bookmarks = null,
     markable = true,
-    focusReport = null
+    focusReport = null,
+    onBranch
   }: {
     chat: ChatStore;
     /** Прерывание идущего хода: кнопка в живой строке хода. Только у ленты разговора. */
@@ -71,6 +73,8 @@
     markable?: boolean;
     /** Карточка рутины, к которой привела ссылка `?routine_report=`: лента прокручивается к ней и подсвечивает её. */
     focusReport?: string | null;
+    /** «Ветка отсюда» с сообщения владельца; без обработчика (боковой чат, субагент) кнопки нет. */
+    onBranch?: (inputId: string) => void;
   } = $props();
   let host = $state<HTMLDivElement | null>(null);
   let controller = $state<ScrollController | null>(null);
@@ -883,7 +887,7 @@
         {#if row.entries[0].input.origin?.kind === 'message' || row.entries[0].input.origin?.kind === 'spawn'}
           <SessionMessageBubble input={row.entries[0].input} {bookmarks} />
         {:else}
-          <UserBubble input={row.entries[0].input} {chat} agentWorking={streaming && row.key === lastInput} highlight={row.key === highlightKey} {bookmarks} {markable} />
+          <UserBubble input={row.entries[0].input} {chat} agentWorking={streaming && row.key === lastInput} highlight={row.key === highlightKey} {bookmarks} {markable} {onBranch} prefaceOpen={folds.isOpen(row.key)} onTogglePreface={() => folds.toggle(row.key)} />
         {/if}
       {:else if row.kind === 'event' && row.entries[0]?.kind === 'input'}
         <EventEntry input={row.entries[0].input} conversationId={chat.id} open={folds.isOpen(row.key)} onToggle={() => folds.toggle(row.key)} />
@@ -915,6 +919,8 @@
         <CompactionRow compaction={row.entries[0].compaction} />
       {:else if row.kind === 'model_change' && row.entries[0]?.kind === 'model_change'}
         <ModelChangeRow change={row.entries[0].change} />
+      {:else if row.kind === 'branch' && row.entries[0]?.kind === 'branch'}
+        <BranchRow branch={row.entries[0].branch} />
       {/if}
     </div>
   {/snippet}

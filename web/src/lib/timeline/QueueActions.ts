@@ -101,7 +101,10 @@ export async function retryAsNew(
   const retryTarget = input.id ?? input.key;
 
   const body = {
-    content: [{ type: "text" as const, text: input.text }],
+    // У первого ввода ветки перед сообщением идёт история: без неё агент не узнал бы разговор.
+    content: (input.preface === undefined ? [input.text] : [input.preface, input.text]).map(
+      (text) => ({ type: "text" as const, text }),
+    ),
     attachment_ids: input.attachments.map((a) => a.attachment_id),
     retry_of: retryTarget,
   };
@@ -113,6 +116,10 @@ export async function retryAsNew(
     input.attachments,
   );
   localInput.retryOf = retryTarget;
+  if (input.preface !== undefined) {
+    localInput.preface = input.preface;
+    localInput.parts = [input.preface, input.text];
+  }
   deps.chat.inputs.set(newKey, localInput);
 
   let op: Awaited<ReturnType<OpJournal["begin"]>>;

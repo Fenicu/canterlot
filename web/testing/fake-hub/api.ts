@@ -2203,6 +2203,53 @@ export class FakeHubApi {
 		};
 	}
 
+	/**
+	 * Как хаб: новая сессия начинается строкой о происхождении и первым вводом из двух блоков —
+	 * предисловие с историей и сообщение. Ввод уже принят, чтобы лента показывала его сразу.
+	 */
+	createBranch(id: string, from: components['schemas']['BranchFrom']): void {
+		const preview = this.branchPreview(from.conversation_id, from.input_id);
+		this.branches.set(id, from);
+		const inputId = this.id();
+		const at = new Date().toISOString();
+		const preface =
+			`Это ветка разговора из сессии «${preview.title}». Ниже история до точки ветвления, дальше — ` +
+			`сообщение, с которого ветка начинается.\n\n${preview.excerpt || '_До точки ветвления сообщений не было._'}` +
+			'\n\n---\n\nСообщение, с которого начинается ветка:\n';
+		const attachments = preview.message.attachments.filter((file) => from.attachment_ids?.includes(file.attachment_id));
+		this.histories.set(id, [
+			{
+				kind: 'branch',
+				id: this.id(),
+				source_conversation_id: from.conversation_id,
+				source_input_id: from.input_id,
+				source_title: preview.title,
+				input_id: inputId,
+				base_commit: preview.base.commit ?? null,
+				base_source: preview.base.source,
+				created_seq: '1',
+				created_at: at
+			},
+			{
+				kind: 'input',
+				id: inputId,
+				idempotency_key: `branch-${id}`,
+				state: 'accepted',
+				content: [
+					{ type: 'text', text: preface },
+					{ type: 'text', text: from.text },
+					...attachments.map((file) => ({ type: 'attachment', ...file }))
+				],
+				attachments,
+				created_seq: '2',
+				feed_seq: '3',
+				created_at: at,
+				origin: null,
+				revision: 1
+			}
+		]);
+	}
+
 	/** Как хаб: цены ходов страницы едут с историей. Ход без цен в сидах (нет `cost_micro_usd`) строки не получает. */
 	page(id: string, query: { before?: string; after?: string; around?: string; limit?: number }): HistoryPage {
 		const raw = this.pageItems(id, query);
