@@ -2827,3 +2827,129 @@ async fn a_restart_never_waits_for_a_provider_row_being_created() {
     assert_eq!(rig.latest().await.1, 2);
 }
 
+/// Отложенный запуск ждёт занятую строку провайдера, а доставка остальных разговоров идёт.
+#[tokio::test]
+async fn a_contended_restart_does_not_delay_other_conversations() {
+    let (rig, old, _, second) = two_turns(canterlot_hub::testkit::db().await).await;
+    // Своя машина с потоком данных: доставке диспетчера нужна доступность по реестру.
+    let machine = Uuid::now_v7();
+    sqlx::query(
+        "insert into machines(id,owner_id,name,availability,capabilities)
+         values($1,$2,'other','available','{pilot_v1}')",
+    )
+    .bind(machine)
+    .bind(rig.f.owner)
+    .execute(rig.pool())
+    .await
+    .unwrap();
+    testkit::seed_catalog(rig.pool(), machine).await;
+    let _session = testkit::fake_session(&rig.f.state.registry, machine, &CAPS, true);
+    let other = testkit::seed_conversation(rig.pool(), rig.f.owner, machine).await;
+    sqlx::query(
+        "update conversations set harness='codex',model='synthetic-small',effort='low',
+           permission_mode='bypass' where id=$1",
+    )
+    .bind(other)
+    .execute(rig.pool())
+    .await
+    .unwrap();
+    let running = executions::start(rig.pool(), rig.f.owner, other, Uuid::now_v7())
+        .await
+        .unwrap()
+        .execution_id;
+    rig.run(running, "other-native").await;
+    let input = rig.say_to(other, "вопрос").await;
+
+    rig.rewind(second.input).await;
+    rig.set_state(old, ExecutionState::Stopping, None).await;
+    let mut limits = rig.pool().begin().await.unwrap();
+    sqlx::query("select provider from provider_limits where provider='claude' for update")
+        .execute(&mut *limits)
+        .await
+        .unwrap();
+    rig.set_state(old, ExecutionState::Stopped, Some("user_stop"))
+        .await;
+
+    let (dispatcher, triggers) = canterlot_hub::dispatcher::Dispatcher::channel();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let service = tokio::spawn(canterlot_hub::dispatcher::run(
+        rig.pool().clone(),
+        rig.f.state.registry.clone(),
+        triggers,
+        Default::default(),
+        stopped,
+    ));
+    dispatcher.trigger(other);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+                .bind(input)
+                .fetch_one(rig.pool())
+                .await
+                .unwrap();
+            if state != "queued" {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the other conversation is served");
+    limits.commit().await.unwrap();
+    stop.send(true).unwrap();
+    service.await.unwrap();
+}
+
+/// Ошибка одного отложенного запуска не лишает запуска остальных.
+#[tokio::test]
+async fn a_failed_deferred_restart_does_not_end_the_batch() {
+    let (rig, old, _, second) = two_turns(canterlot_hub::testkit::db().await).await;
+    rig.rewind(second.input).await;
+    rig.set_state(old, ExecutionState::Stopping, None).await;
+    let mut limits = rig.pool().begin().await.unwrap();
+    sqlx::query("select provider from provider_limits where provider='claude' for update")
+        .execute(&mut *limits)
+        .await
+        .unwrap();
+    rig.set_state(old, ExecutionState::Stopped, Some("user_stop"))
+        .await;
+    limits.commit().await.unwrap();
+    let other = testkit::seed_conversation(rig.pool(), rig.f.owner, rig.f.machine).await;
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state,retired_reason,restart_due)
+         values($1,$2,1,'stopped','rewound',true)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(other)
+    .execute(rig.pool())
+    .await
+    .unwrap();
+    for sql in [
+        format!(
+            "create function refuse_restart() returns trigger language plpgsql as $$
+             begin
+               if new.conversation_id = '{}' then raise exception 'refused'; end if;
+               return new;
+             end $$",
+            rig.id
+        ),
+        "create trigger refuse_restart before insert on executions
+           for each row execute function refuse_restart()"
+            .to_owned(),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(rig.pool())
+            .await
+            .unwrap();
+    }
+    let outcome = canterlot_hub::rewinds::run_deferred_restarts(rig.pool()).await;
+    assert!(outcome.is_err(), "ошибка не теряется");
+    let started: bool = sqlx::query_scalar(
+        "select exists(select 1 from executions where conversation_id=$1 and generation=2)",
+    )
+    .bind(other)
+    .fetch_one(rig.pool())
+    .await
+    .unwrap();
+    assert!(started);
+}

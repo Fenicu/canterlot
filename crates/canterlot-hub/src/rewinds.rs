@@ -1399,12 +1399,13 @@ async fn restart_in_tx(
 pub async fn run_deferred_restarts(pool: &PgPool) -> Result<(), sqlx::Error> {
     let due: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
         "select e.id,c.id,c.owner_id from executions e
-           join conversations c on c.id=e.conversation_id where e.restart_due",
+           join conversations c on c.id=e.conversation_id where e.restart_due order by e.id",
     )
     .fetch_all(pool)
     .await?;
+    let mut failed = None;
     for (execution_id, conversation_id, owner_id) in due {
-        crate::db::in_tx::<(), sqlx::Error, _>(pool, move |conn| {
+        let outcome = crate::db::in_tx::<(), sqlx::Error, _>(pool, move |conn| {
             Box::pin(async move {
                 executions::share_provider_in_tx(conn, owner_id, conversation_id).await?;
                 sqlx::query(
@@ -1430,9 +1431,13 @@ pub async fn run_deferred_restarts(pool: &PgPool) -> Result<(), sqlx::Error> {
                 Ok(())
             })
         })
-        .await?;
+        .await;
+        // Отказ одного разговора не лишает запуска остальных: он повторится следующим обходом.
+        if let Err(error) = outcome {
+            failed.get_or_insert(error);
+        }
     }
-    Ok(())
+    failed.map_or(Ok(()), Err)
 }
 
 /// Факты git одной фразой приставки; пусто, когда говорить не о чем.
