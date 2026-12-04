@@ -246,7 +246,7 @@ impl<S: Sink> Dictation<'_, S> {
 
     fn on_loaded(&mut self, st: &mut State, l: Loaded) {
         let mut live = Live::new(self.params.clone(), l.vad_frame.max(1) as u64);
-        live.set_tentative(l.mode == Mode::Gpu);
+        live.set_tentative(l.stream_available);
         let _ = self.link.tx.send(Request::VadReset);
         let pending = std::mem::take(&mut st.pending);
         let outs = live.push_audio(&pending);

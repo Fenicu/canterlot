@@ -35,6 +35,9 @@ impl Mode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Loaded {
     pub mode: Mode,
+    /// Потоковые графы доступны и в режиме CPU с int8-пакетом.
+    #[serde(default)]
+    pub stream_available: bool,
     pub load_ms: u32,
     pub hash_ms: u32,
     pub vad_frame: u32,

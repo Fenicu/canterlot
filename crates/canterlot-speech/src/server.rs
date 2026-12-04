@@ -270,6 +270,7 @@ impl Server {
                     kind = "engine_loaded",
                     reason = "load",
                     mode = mode.as_str(),
+                    stream = loaded.stream_available,
                     load_ms = loaded.load_ms,
                     hash_ms = loaded.hash_ms,
                     parse_ms = loaded.parse_ms,

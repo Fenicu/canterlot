@@ -192,8 +192,10 @@ impl GigaAsr {
         } else {
             None
         };
+        let stream_available = graphs.stream().is_some();
         let loaded = Loaded {
             mode,
+            stream_available,
             load_ms: elapsed_ms(started),
             hash_ms,
             vad_frame: 0,
@@ -214,7 +216,7 @@ impl GigaAsr {
             max_symbols: manifest.max_symbols,
             frame_ms: manifest.encoder_frame_ms as i64,
         }));
-        let stream = if mode == Mode::Gpu {
+        let stream = if stream_available {
             Some(GigaStream::new(Arc::clone(&core), &manifest)?)
         } else {
             None
