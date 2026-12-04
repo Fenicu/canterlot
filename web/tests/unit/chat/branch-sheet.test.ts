@@ -144,6 +144,19 @@ describe("лист «Ветка отсюда»", () => {
     expect(target.querySelector<HTMLInputElement>('input[type="radio"]:checked')!.value).toBe("claude_code");
   });
 
+  it("для каталога не под git говорит, что ветка работает там же", async () => {
+    mocks.branchPreview.mockResolvedValueOnce({
+      data: { ...preview, base: { commit: null, source: "no_git", branch: null } },
+    });
+    const target = await open();
+    expect(target.textContent).toContain(
+      "Каталог не под git: ветка будет работать в том же каталоге, что и исходная сессия",
+    );
+    // Правки не «не переносятся»: ветка видит тот же каталог целиком.
+    expect(target.textContent).not.toContain("Незакоммиченные правки исходной сессии не переносятся");
+    expect(button(target, "Создать ветку").disabled).toBe(false);
+  });
+
   it("отправляет branch_from с правленным текстом и выбранным агентом", async () => {
     const target = await open();
     type(target, "переформулированный вопрос");

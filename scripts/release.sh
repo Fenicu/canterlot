@@ -21,7 +21,9 @@
 #       каждой попытки — в release-X.Y.Z.attempt-N.result, release-X.Y.Z.result —
 #       ссылка на последнюю (формат — pilot.md §11.7). Повторный запуск без
 #       --continue только печатает сохранённое состояние; --continue продолжает с
-#       первой незавершённой фазы и никогда не повторяет боевой прогон.
+#       первой незавершённой фазы. Боевой прогон не повторяется, кроме доказанного
+#       отказа на воротах чтения до любой записи: его --continue повторяет свежей
+#       репетицией и тем же путём, не больше двух раз за выпуск.
 #
 # Коды выхода: 0 — выпуск опубликован; 1 — остановка (причина в файле итога);
 # 2 — отказ предусловий или аргументов; 3 — уже идёт другой выпуск или есть
@@ -62,6 +64,9 @@ kv() { [[ -f $1 ]] || return 0; sed -n "s/^$2=//p" "$1" | sed -n 1p; }
 EXAMPLE_DENYLIST=(example.com 192.0.2. 198.51.100. 203.0.113.)
 TRANSIENT_CODES=" session_starting vzdump_busy "
 TOKEN_CODES=" token_expired token_plan_changed "
+# Сколько раз --continue может повторить доказанный отказ боевого прогона на воротах
+# чтения (до любой записи) за один выпуск.
+READGATE_RETRY_LIMIT=2
 
 head_version() {
     python3 -I -c 'import sys, tomllib
@@ -214,11 +219,22 @@ phase_set() {
 }
 
 # Свободный счётчик для имён логов повторяемых фаз (rehearsal-X.Y.Z-N.log).
+# Номер продолжается за самым большим уже лежащим файлом: после переноса state-файла
+# в сторону новый ship не затирает cutover/rehearsal прошлой попытки.
 next_seq() {
-    local n
-    n=$(state_get "$1")
-    n=$((${n:-0} + 1))
-    state_set "$1" "$n"
+    local key=$1 prefix=$2 n have num
+    n=$(state_get "$key")
+    n=${n:-0}
+    for have in "$STATE_DIR/$prefix-$VER-"*; do
+        [[ -e $have ]] || continue
+        have=${have##*/}
+        have=${have#"$prefix-$VER-"}
+        num=${have%%[!0-9]*}
+        [[ -n $num ]] || continue
+        ((10#$num > n)) && n=$((10#$num))
+    done
+    n=$((n + 1))
+    state_set "$key" "$n"
     printf '%s' "$n"
 }
 
@@ -805,7 +821,7 @@ decide_route() {
 
 run_rehearsal() {
     local n skip=()
-    n=$(next_seq rehearsals)
+    n=$(next_seq rehearsals rehearsal)
     REHEARSAL_RESULT="$STATE_DIR/rehearsal-$VER-$n.result"
     REHEARSAL_LOG="$STATE_DIR/rehearsal-$VER-$n.log"
     state_set rehearsal_result "$REHEARSAL_RESULT"
@@ -907,9 +923,40 @@ fast_rejected_before_writes() {
     [[ $(kv "$r" fail_codes) == fast_path_refused ]]
 }
 
+# Отказ боевого прогона на воротах чтения до любой записи: результат доказывает, что не
+# было ни vzdump, ни остановки воркера, ни flip хаба, и сигнала нет. phase=preflight —
+# та фаза, которую cutover.sh пишет для общего preflight и для ворот чтения (read_gates).
+readgate_rejected_before_writes() {
+    local r=$1
+    cutover_result_complete "$r" || return 1
+    [[ $(kv "$r" status) == refused && $(kv "$r" phase) == preflight && -z $(kv "$r" signal) ]] || return 1
+    [[ $(kv "$r" vzdump_done) == no && $(kv "$r" worker_stopped) == no && $(kv "$r" hub_flipped) == no ]]
+}
+
+# --continue: доказанный отказ боевого прогона на воротах чтения повторяется свежей
+# репетицией и боевым прогоном тем же путём. Лимит — READGATE_RETRY_LIMIT на выпуск.
+retry_readgate_refusal() {
+    local r n
+    r=$(state_get cutover_result)
+    n=$(state_get execute_readgate_retries)
+    n=${n:-0}
+    if ((n >= READGATE_RETRY_LIMIT)); then
+        log "the real cutover refused at the read gates before any write ($r), and $n retries of $READGATE_RETRY_LIMIT are used up: not retried again"
+        record_attempt continue_refused 1 "the real cutover refused at the read gates before any write and $n retries of $READGATE_RETRY_LIMIT are used up; production unchanged, nothing published"
+        exit "$FINISH_CODE"
+    fi
+    n=$((n + 1))
+    # Путь выбран до первого боевого прогона: повтор идёт тем же путём, fastpath заново не спрашивается.
+    case "$ROUTE_PATH" in
+        fast | rehearsed | full) ROUTE_DECIDED=1 ;;
+    esac
+    state_set_many execute_readgate_retries "$n" phase_execute "refused_readgate $(ts)"
+    log "the saved execute attempt refused at the read gates before any write ($r): retry $n of $READGATE_RETRY_LIMIT, a fresh rehearsal then the real run on the $ROUTE_PATH path"
+}
+
 run_execute() {
     local n rc=0 args=() note
-    n=$(next_seq executes)
+    n=$(next_seq executes cutover)
     CUTOVER_RESULT="$STATE_DIR/cutover-$VER-$n.result"
     CUTOVER_LOG="$STATE_DIR/cutover-$VER-$n.log"
     if [[ $ROUTE_PATH == fast ]]; then
@@ -1129,10 +1176,17 @@ ship() {
     load_route
     # Остаток краха старой схемы (execute=started при сохранённом проверенном отказе): восстановить.
     recover_proven_refusal
-    # Отказ до записи (refused_fast, refused_token) боевым прогоном не считается: дальше идёт
-    # свежая репетиция. Всё остальное, начавшее боевой прогон, не повторяется никогда.
+    # Отказ до записи (refused_fast, refused_token, refused_readgate) боевым прогоном не
+    # считается: дальше идёт свежая репетиция. Всё остальное, начавшее боевой прогон, не
+    # повторяется никогда.
     case "$(phase_status execute)" in
-        '' | refused_fast | refused_token) ;;
+        '' | refused_fast | refused_token | refused_readgate) ;;
+        refused)
+            if readgate_rejected_before_writes "$(state_get cutover_result)"; then
+                retry_readgate_refusal
+            else
+                resume_after_execute
+            fi ;;
         *) resume_after_execute ;;
     esac
     if [[ $(phase_status proxy) == "done" ]]; then PROXY_CHECK=pass; fi

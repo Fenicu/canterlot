@@ -3052,7 +3052,7 @@ export interface components {
          * @description Откуда взят коммит рабочей копии ветки.
          * @enum {string}
          */
-        BranchBaseSource: "message" | "current_head";
+        BranchBaseSource: "message" | "current_head" | "no_git";
         /**
          * @description Что ветвить и с какими словами начать новую сессию. Лишние поля (например, история от
          *     клиента) молча отбрасываются: хаб собирает её сам.
@@ -3096,7 +3096,7 @@ export interface components {
             title: string;
             /** @description Начало истории опущено по пределу размера. */
             truncated: boolean;
-            /** @description Исходный репозиторий: его и называет `workdir` запроса создания. */
+            /** @description Исходный каталог: его и называет `workdir` запроса создания. */
             workdir: string;
         };
         /** @description Строка ленты: эта сессия — ветка другой. */

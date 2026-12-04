@@ -9929,7 +9929,8 @@
             "base_source": {
               "enum": [
                 "message",
-                "current_head"
+                "current_head",
+                "no_git"
               ]
             }
           },

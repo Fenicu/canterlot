@@ -3,7 +3,8 @@
 //! История переносится текстом: сообщения владельца и других сессий, ответы агента и по
 //! строке на вызов инструмента, строго до выбранного сообщения. Рассуждения и вывод
 //! инструментов теряются.
-//! Рабочая копия новая, на коммите хода этого сообщения. Исходная сессия не меняется.
+//! Рабочая копия новая, на коммите хода этого сообщения. У каталога вне git копии нет:
+//! ветка работает в том же каталоге. Исходная сессия не меняется.
 
 use std::collections::HashMap;
 
@@ -56,6 +57,8 @@ pub enum BranchBaseSource {
     Message,
     /// Факта нет: берётся то, на чём исходная сессия стоит сейчас.
     CurrentHead,
+    /// Каталог исходной сессии не под git: ветка работает в нём же, без рабочей копии.
+    NoGit,
 }
 
 impl BranchBaseSource {
@@ -63,12 +66,14 @@ impl BranchBaseSource {
         match self {
             Self::Message => "message",
             Self::CurrentHead => "current_head",
+            Self::NoGit => "no_git",
         }
     }
 
     fn parse(value: &str) -> Self {
         match value {
             "message" => Self::Message,
+            "no_git" => Self::NoGit,
             _ => Self::CurrentHead,
         }
     }
@@ -101,7 +106,7 @@ pub struct BranchPreview {
     pub model: String,
     pub effort: String,
     pub permission_mode: String,
-    /// Исходный репозиторий: его и называет `workdir` запроса создания.
+    /// Исходный каталог: его и называет `workdir` запроса создания.
     pub workdir: String,
     pub base: BranchBase,
     pub message: BranchMessage,
@@ -444,6 +449,28 @@ async fn place(
     })
 }
 
+/// Ветка идёт в тот же каталог, только когда git там нет наверняка: своя рабочая копия
+/// или хотя бы одни прочитанные факты `runs.git` — это git. Копия, которой git не дался
+/// (`worktree_not_git`), или все факты ходов без git — не git. Без ходов и фактов судить
+/// нельзя, и остаётся рабочая копия, как раньше.
+async fn under_git(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    worktree: Option<&Value>,
+) -> Result<bool, sqlx::Error> {
+    if let Some(worktree) = worktree {
+        return Ok(worktree["detail"] != "worktree_not_git");
+    }
+    let (read, reported): (i64, i64) = sqlx::query_as(
+        "select count(*) filter (where git->>'available'='true'), count(git)
+           from runs where conversation_id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(read > 0 || reported == 0)
+}
+
 /// Хаб не доверяет воркеру: в `git worktree add` уходит только похожее на хеш.
 fn commit_of(git: Option<Value>, key: &str) -> Option<String> {
     let git = git?;
@@ -565,35 +592,46 @@ async fn derive(
     )
     .await?;
     let command_id: Uuid = input.try_get("command_id")?;
-    let (base, revision) = match message_commit(&mut *conn, conversation_id, command_id).await? {
-        Some(commit) => (
+    let (base, revision) = if !under_git(&mut *conn, conversation_id, worktree.as_ref()).await? {
+        (
             BranchBase {
-                commit: Some(commit.clone()),
-                source: BranchBaseSource::Message,
-                branch: place.branch,
+                commit: None,
+                source: BranchBaseSource::NoGit,
+                branch: None,
             },
-            commit,
-        ),
-        None => {
-            let removed = place.branch.is_none() && worktree.is_some();
-            // Своя копия убрана вместе с веткой: HEAD репозитория к сессии уже не относится.
-            let commit = if removed {
-                last_known_head(&mut *conn, conversation_id).await?
-            } else {
-                None
-            };
-            let revision = commit
-                .clone()
-                .or_else(|| place.branch.clone())
-                .unwrap_or_else(|| HEAD.to_owned());
-            (
+            HEAD.to_owned(),
+        )
+    } else {
+        match message_commit(&mut *conn, conversation_id, command_id).await? {
+            Some(commit) => (
                 BranchBase {
-                    commit,
-                    source: BranchBaseSource::CurrentHead,
+                    commit: Some(commit.clone()),
+                    source: BranchBaseSource::Message,
                     branch: place.branch,
                 },
-                revision,
-            )
+                commit,
+            ),
+            None => {
+                let removed = place.branch.is_none() && worktree.is_some();
+                // Своя копия убрана вместе с веткой: HEAD репозитория к сессии уже не относится.
+                let commit = if removed {
+                    last_known_head(&mut *conn, conversation_id).await?
+                } else {
+                    None
+                };
+                let revision = commit
+                    .clone()
+                    .or_else(|| place.branch.clone())
+                    .unwrap_or_else(|| HEAD.to_owned());
+                (
+                    BranchBase {
+                        commit,
+                        source: BranchBaseSource::CurrentHead,
+                        branch: place.branch,
+                    },
+                    revision,
+                )
+            }
         }
     };
     Ok(Derived {
@@ -701,9 +739,12 @@ pub(crate) async fn create_in_tx(
     if registry.session_info(req.machine_id).is_none() {
         return Err(CreateError::MachineUnavailable);
     }
-    req.worktree_source = Some(WorktreeSource {
-        base: derived.revision.clone(),
-    });
+    // Каталог вне git: ветка работает в нём же, рабочая копия не нужна.
+    if derived.base.source != BranchBaseSource::NoGit {
+        req.worktree_source = Some(WorktreeSource {
+            base: derived.revision.clone(),
+        });
+    }
     let title = req.title.clone();
     let created = conversations::create_in_tx(conn, req, limits, correlation_id, registry).await?;
     let id = created.conversation_id;

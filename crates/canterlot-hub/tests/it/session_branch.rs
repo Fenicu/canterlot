@@ -560,16 +560,22 @@ async fn base_falls_back_to_the_current_head(pool: PgPool) {
     let no_run = s.said("без хода").await;
     let no_git = s.said("ход без фактов").await;
     s.run(no_git, None).await;
-    let not_a_repo = s.said("git недоступен").await;
+    // Без хода и без фактов git каталог считается git: ветка по-прежнему получает копию.
+    let current = json!({"commit": null, "source": "current_head", "branch": null});
+    for input in [no_run, no_git] {
+        assert_eq!(s.preview(input).await["base"], current);
+    }
+    let not_a_repo = s.said("каталог не под git").await;
     s.run(
         not_a_repo,
         Some(json!({"available": false, "head_before": ""})),
     )
     .await;
-    let current = json!({"commit": null, "source": "current_head", "branch": null});
-    for input in [no_run, no_git, not_a_repo] {
-        assert_eq!(s.preview(input).await["base"], current);
-    }
+    // Факты git пришли и говорят, что прочитать репозиторий не вышло: каталог не под git.
+    assert_eq!(
+        s.preview(not_a_repo).await["base"],
+        json!({"commit": null, "source": "no_git", "branch": null})
+    );
 
     s.in_worktree("active", None).await;
     let preview = s.preview(no_run).await;
@@ -591,6 +597,29 @@ async fn base_falls_back_to_the_current_head(pool: PgPool) {
     assert_eq!(
         s.preview(no_run).await["base"],
         json!({"commit": LATER_COMMIT, "source": "current_head", "branch": null})
+    );
+}
+
+async fn a_worktree_that_was_never_a_repository_branches_in_place(pool: PgPool) {
+    let s = Source::new(pool).await;
+    let target = s.said("сообщение в домашнем каталоге").await;
+    s.in_worktree("removed", Some(false)).await;
+    sqlx::query(
+        "update conversations
+            set worktree=worktree||jsonb_build_object('detail','worktree_not_git')
+          where id=$1",
+    )
+    .bind(s.id)
+    .execute(&s.f.pool)
+    .await
+    .unwrap();
+
+    let preview = s.preview(target).await;
+    // Рабочая копия не появилась: ветка вернётся в исходный каталог, а не в путь копии.
+    assert_eq!(preview["workdir"], "/tmp/repo");
+    assert_eq!(
+        preview["base"],
+        json!({"commit": null, "source": "no_git", "branch": null})
     );
 }
 
@@ -866,6 +895,62 @@ async fn create_branches_into_a_new_worktree_with_the_history(pool: PgPool) {
     assert_eq!(replay.status, 201, "{:?}", replay.body);
     assert_eq!(id(&replay.json::<Value>()["conversation_id"]), branch);
     assert_eq!(s.conversations().await, before);
+}
+
+async fn a_non_git_source_branches_in_the_same_directory(pool: PgPool) {
+    let s = Source::new(pool).await;
+    let target = s.said("правка в каталоге без git").await;
+    s.run(
+        target,
+        Some(json!({"available": false, "head_before": "", "head_after": ""})),
+    )
+    .await;
+
+    let preview = s.preview(target).await;
+    assert_eq!(preview["workdir"], "/tmp/repo");
+    assert_eq!(
+        preview["base"],
+        json!({"commit": null, "source": "no_git", "branch": null})
+    );
+
+    let response = s
+        .create("no-git", s.body(s.id, target, "продолжай здесь"))
+        .await;
+    assert_eq!(response.status, 201, "{:?}", response.body);
+    let branch = id(&response.json::<Value>()["conversation_id"]);
+    let execution = id(&response.json::<Value>()["execution"]["execution_id"]);
+    let (workdir, worktree): (String, Option<Value>) =
+        sqlx::query_as("select workdir,worktree from conversations where id=$1")
+            .bind(branch)
+            .fetch_one(&s.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(workdir, "/tmp/repo");
+    assert_eq!(worktree, None, "no worktree for a directory outside git");
+    let start: Value = sqlx::query_scalar(
+        "select payload from commands where kind='start_execution' and execution_id=$1",
+    )
+    .bind(execution)
+    .fetch_one(&s.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(start["workdir"], "/tmp/repo");
+    assert!(
+        start.get("worktree").is_none(),
+        "the worker is not asked for a worktree: {start}"
+    );
+    let (base, base_source): (Option<String>, String) = sqlx::query_as(
+        "select base_commit,base_source from conversation_branches where conversation_id=$1",
+    )
+    .bind(branch)
+    .fetch_one(&s.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(base, None);
+    assert_eq!(base_source, "no_git");
+    let items = s.history(branch).await;
+    assert_eq!(items[0]["base_commit"], Value::Null);
+    assert_eq!(items[0]["base_source"], "no_git");
 }
 
 async fn create_without_a_recorded_commit_starts_at_the_source_head(pool: PgPool) {
@@ -1281,6 +1366,7 @@ async fn branch_preview_table() {
         the_history_keeps_the_orchestrator_of_opencode_and_pi,
         preview_keeps_the_latest_part_of_a_long_history,
         base_falls_back_to_the_current_head,
+        a_worktree_that_was_never_a_repository_branches_in_place,
         session_sharing_a_worktree_branches_from_its_repository,
         a_message_sent_into_a_running_turn_takes_that_turns_commit,
         only_a_delivered_owner_message_can_be_branched,
@@ -1293,6 +1379,7 @@ async fn branch_create_table() {
     Snapshot::take(&pool).await;
     run_cases!(pool.clone(), before = restore;
         create_branches_into_a_new_worktree_with_the_history,
+        a_non_git_source_branches_in_the_same_directory,
         create_without_a_recorded_commit_starts_at_the_source_head,
         create_refuses_and_leaves_nothing_behind,
         attachments_of_the_message_travel_to_the_branch,
