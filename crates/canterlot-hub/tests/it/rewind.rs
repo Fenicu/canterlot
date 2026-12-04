@@ -2133,3 +2133,113 @@ async fn rewind_concurrency_side() {
 async fn rewind_concurrency_branch() {
     a_branch_waits_for_a_concurrent_rewind(canterlot_hub::testkit::db().await).await;
 }
+
+impl Rig {
+    async fn title(&self) -> String {
+        sqlx::query_scalar("select title from conversations where id=$1")
+            .bind(self.id)
+            .fetch_one(self.pool())
+            .await
+            .unwrap()
+    }
+}
+
+async fn the_title_taken_from_a_rewound_message_is_recomputed(pool: PgPool) {
+    let (rig, old) = Rig::started(pool).await;
+    sqlx::query("update conversations set title='',title_source='auto' where id=$1")
+        .bind(rig.id)
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    let first = rig.turn(old, "секретный замысел", "ответ").await;
+    rig.turn(old, "дальше", "ещё ответ").await;
+    assert_eq!(rig.title().await, "секретный замысел");
+    let created = rig.rewind(first.input).await;
+    assert_eq!(rig.title().await, "Новая сессия");
+    assert_eq!(rig.undo(&created).await.status, 200);
+    assert_eq!(rig.title().await, "секретный замысел");
+
+    sqlx::query("update conversations set title='Своё имя',title_source='user' where id=$1")
+        .bind(rig.id)
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    let execution = rig.latest().await.0;
+    rig.stopped(execution).await;
+    rig.rewind(first.input).await;
+    assert_eq!(rig.title().await, "Своё имя");
+}
+
+async fn todos_of_fenced_executions_do_not_reach_the_agent(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    sqlx::query(
+        "insert into agent_todos(conversation_id,lane_block_id,generation,source_revision,revision,
+           items,omitted,updated_at)
+         values($1,null,1,1,1,'[{\"text\":\"крокодилья задача\",\"status\":\"in_progress\"}]',0,
+                clock_timestamp()-interval '1 day')",
+    )
+    .bind(rig.id)
+    .execute(rig.pool())
+    .await
+    .unwrap();
+    for command in [second.command; 1] {
+        sqlx::query("insert into runs(input_command_id,execution_id,conversation_id,finished_at) values($1,$2,$3,clock_timestamp())")
+            .bind(command)
+            .bind(old)
+            .bind(rig.id)
+            .execute(rig.pool())
+            .await
+            .unwrap();
+    }
+    for _ in 0..3 {
+        let command = Uuid::now_v7();
+        sqlx::query("insert into commands(id,machine_id,conversation_id,execution_id,kind,payload,delivery_state) values($1,$2,$3,$4,'deliver_input','{}','completed')")
+            .bind(command)
+            .bind(rig.f.machine)
+            .bind(rig.id)
+            .bind(old)
+            .execute(rig.pool())
+            .await
+            .unwrap();
+        sqlx::query("insert into runs(input_command_id,execution_id,conversation_id,finished_at) values($1,$2,$3,clock_timestamp())")
+            .bind(command)
+            .bind(old)
+            .bind(rig.id)
+            .execute(rig.pool())
+            .await
+            .unwrap();
+    }
+    rig.rewind(second.input).await;
+    let side_id = rig.side().await;
+    let mut conn = rig.pool().acquire().await.unwrap();
+    let preface = side::compose_preface(&mut conn, side_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!preface.contains("крокодилья"), "{preface}");
+    let reminder = canterlot_hub::reminders::todo::take_in_tx(&mut conn, rig.id)
+        .await
+        .unwrap();
+    assert!(reminder.is_none(), "{reminder:?}");
+    // Свежая сессия записала свой список: он снова виден.
+    sqlx::query("update agent_todos set generation=2,revision=2,items='[{\"text\":\"новая задача\",\"status\":\"in_progress\"}]' where conversation_id=$1")
+        .bind(rig.id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let preface = side::compose_preface(&mut conn, side_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(preface.contains("новая задача"), "{preface}");
+}
+
+#[tokio::test]
+async fn rewind_metadata_table() {
+    let pool = canterlot_hub::testkit::db().await;
+    Snapshot::take(&pool).await;
+    run_cases!(pool.clone(), before = restore;
+        the_title_taken_from_a_rewound_message_is_recomputed,
+        todos_of_fenced_executions_do_not_reach_the_agent,
+    );
+}

@@ -975,6 +975,17 @@ async fn create_in_tx(
     .bind(conversation_id)
     .fetch_one(&mut *conn)
     .await?;
+    // До строки отката: ввод, из которого взято автоматическое название.
+    let title_source: Option<i64> = sqlx::query_scalar(
+        "select i.feed_seq from inputs i join conversations c on c.id=i.conversation_id
+          where i.conversation_id=$1 and c.title_source='auto' and not i.service_note
+            and i.feed_seq is not null
+            and canterlot_rewound_input(i.conversation_id,i.feed_seq) is null
+          order by i.input_seq limit 1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
     let id = Uuid::now_v7();
     let event = append(
         conn,
@@ -1016,6 +1027,9 @@ async fn create_in_tx(
     .bind(event.committed_at)
     .execute(&mut *conn)
     .await?;
+    if title_source.is_some_and(|seq| seq >= cut.from_seq) {
+        retitle(conn, owner_id, conversation_id, id, correlation_id).await?;
+    }
     // Подсказка следующего сообщения взята из откаченного.
     crate::prompt_suggestions::clear_in_tx(conn, conversation_id, correlation_id).await?;
 
@@ -1063,6 +1077,47 @@ async fn create_in_tx(
         }
     }
     Ok(Created { id })
+}
+
+/// Название из откаченного сообщения агент видел бы в списке сессий и в поиске: берётся
+/// первое видимое сообщение владельца, а без него — «Новая сессия».
+async fn retitle(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    rewind_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let previous: String = sqlx::query_scalar("select title from conversations where id=$1")
+        .bind(conversation_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let first: Option<(Uuid, Value)> = sqlx::query_as(
+        "select id,content from inputs
+          where conversation_id=$1 and owner_authored and feed_seq is not null
+            and canterlot_rewound_input(conversation_id,feed_seq) is null
+          order by input_seq limit 1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let text = match first {
+        Some((input_id, content)) => words(conn, conversation_id, input_id, content).await?.0,
+        None => String::new(),
+    };
+    let text = [crate::delivery::ContentBlock::Text { text }];
+    if !crate::conversations::auto_title_in_tx(conn, owner_id, conversation_id, &text).await? {
+        return Ok(());
+    }
+    sqlx::query(
+        "update conversation_rewinds r set previous_title=$2,replaced_title=c.title
+           from conversations c where r.id=$1 and c.id=r.conversation_id",
+    )
+    .bind(rewind_id)
+    .bind(previous)
+    .execute(&mut *conn)
+    .await?;
+    crate::conversations::emit_attributes(conn, owner_id, conversation_id, correlation_id).await
 }
 
 async fn append(
@@ -1158,9 +1213,9 @@ pub async fn undo(
         &hashed,
         Some(conversation_id),
         move |conn| {
-            Box::pin(
-                async move { undo_in_tx(conn, conversation_id, rewind_id, correlation_id).await },
-            )
+            Box::pin(async move {
+                undo_in_tx(conn, owner_id, conversation_id, rewind_id, correlation_id).await
+            })
         },
     )
     .await?;
@@ -1175,6 +1230,7 @@ pub async fn undo(
 
 async fn undo_in_tx(
     conn: &mut PgConnection,
+    owner_id: Uuid,
     conversation_id: Uuid,
     rewind_id: Uuid,
     correlation_id: Uuid,
@@ -1213,6 +1269,21 @@ async fn undo_in_tx(
         correlation_id,
     )
     .await?;
+    // Название возвращается, только если владелец с тех пор не задал своё.
+    let restored = sqlx::query(
+        "update conversations c set title=r.previous_title,updated_at=clock_timestamp()
+           from conversation_rewinds r
+          where r.id=$1 and c.id=r.conversation_id and c.title_source='auto'
+            and r.previous_title is not null and c.title=r.replaced_title",
+    )
+    .bind(rewind_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if restored > 0 {
+        crate::conversations::emit_attributes(conn, owner_id, conversation_id, correlation_id)
+            .await?;
+    }
     // Свежее исполнение без истории вводу не годится: оно гаснет, а после него обычное
     // возобновление продолжит прежнюю родную сессию.
     if let Some((execution_id, generation, state)) =

@@ -23,7 +23,11 @@ create table conversation_rewinds (
   seeded_execution_id uuid,
   created_seq bigint not null,
   created_at timestamptz not null default clock_timestamp(),
-  undone_at timestamptz
+  undone_at timestamptz,
+  -- Название, взятое из откаченного сообщения, и то, на что откат его заменил: отмена
+  -- возвращает прежнее.
+  previous_title text,
+  replaced_title text
 );
 create unique index conversation_rewinds_unresolved on conversation_rewinds (conversation_id)
   where state in ('pending', 'dispatched');

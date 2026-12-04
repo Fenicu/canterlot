@@ -460,8 +460,12 @@ pub async fn compose_preface(
     let evidence: Value = row
         .try_get::<Option<Value>, _>("evidence")?
         .unwrap_or_else(|| json!({}));
+    // Список задач, записанный до отката, свежей сессии и её копии не принадлежит.
     let todos: Option<Value> = sqlx::query_scalar(
-        "select items from agent_todos where conversation_id=$1 and lane_block_id is null",
+        "select items from agent_todos t where conversation_id=$1 and lane_block_id is null
+           and not exists(select 1 from conversation_rewinds w
+                           where w.conversation_id=t.conversation_id and w.state<>'undone'
+                             and w.fence_generation>=t.generation)",
     )
     .bind(parent_id)
     .fetch_optional(&mut *conn)

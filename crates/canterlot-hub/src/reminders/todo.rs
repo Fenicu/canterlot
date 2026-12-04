@@ -76,6 +76,9 @@ pub async fn take_in_tx(
                    and r.started_at > t.updated_at and r.finished_at is not null) as turns
          from agent_todos t
          where t.conversation_id = $1 and t.lane_block_id is null
+           and not exists(select 1 from conversation_rewinds w
+                           where w.conversation_id = t.conversation_id and w.state <> 'undone'
+                             and w.fence_generation >= t.generation)
          for update of t",
     )
     .bind(conversation_id)
