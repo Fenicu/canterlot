@@ -1,0 +1,12 @@
+{"dir": "spawn", "data": {"label": "fork-idle", "argv": ["node", "/tmp/probe/exec/canterlot-pi-launcher.mjs", "--agent-dir", "/tmp/probe/agent", "--session-dir", "/tmp/probe/sessions", "-e", "/tmp/probe/exec/canterlot-pi-gate-first.mjs", "--session", "/tmp/probe/sessions/2026-12-04T10-02-49-688Z_01a24081-abd6-774d-a852-259e4abf1cac.jsonl"]}}
+{"dir": "fork-idle>", "data": {"id": "p1", "type": "fork", "entryId": "c4c21080"}}
+{"dir": "fork-idle<", "data": {"id": "p1", "type": "response", "command": "fork", "success": true, "data": {"text": "msg-BRAVO", "cancelled": false}}}
+{"dir": "note", "data": {"text": "fork before M2, killed before any input", "file_exists": true}}
+{"dir": "spawn", "data": {"label": "fork-idle-resume", "argv": ["node", "/tmp/probe/exec/canterlot-pi-launcher.mjs", "--agent-dir", "/tmp/probe/agent", "--session-dir", "/tmp/probe/sessions", "-e", "/tmp/probe/exec/canterlot-pi-gate-first.mjs", "--session", "/tmp/probe/sessions/2026-12-04T10-02-59-457Z_01a24081-d1ff-71ad-8348-ec8894786b3c.jsonl"]}}
+{"dir": "provider_request", "data": {"n": 6, "path": "/v1/chat/completions", "model": "m", "messages": [{"role": "system", "text": "[system prompt, 2418 chars]"}, {"role": "user", "text": "msg-ALPHA"}, {"role": "assistant", "text": "ANSWER-ALPHA"}, {"role": "user", "text": "msg-FOXTROT"}]}}
+{"dir": "note", "data": {"text": "history of msg-FOXTROT", "expected": ["ALPHA", "FOXTROT"], "forbidden": ["BRAVO", "CHARLIE"], "missing": [], "leaked": [], "ok": true}}
+{"dir": "note", "data": {"text": "resume of that file", "ok": true}}
+{"dir": "spawn", "data": {"label": "fork-idle", "argv": ["node", "/tmp/probe/exec/canterlot-pi-launcher.mjs", "--agent-dir", "/tmp/probe/agent", "--session-dir", "/tmp/probe/sessions", "-e", "/tmp/probe/exec/canterlot-pi-gate-first.mjs", "--session", "/tmp/probe/sessions/2026-12-04T10-02-49-688Z_01a24081-abd6-774d-a852-259e4abf1cac.jsonl"]}}
+{"dir": "fork-idle>", "data": {"id": "p1", "type": "fork", "entryId": "24d652b0"}}
+{"dir": "fork-idle<", "data": {"id": "p1", "type": "response", "command": "fork", "success": true, "data": {"text": "msg-ALPHA", "cancelled": false}}}
+{"dir": "note", "data": {"text": "fork before M1, killed before any input", "file_exists": false}}

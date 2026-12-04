@@ -1,0 +1,10 @@
+{"dir": "stage-clear http", "data": {"request": "POST /api/session/ses_6751b0418705420a9da38923b2c99e65/revert/stage", "body": {"messageID": "msg_01900000011670008000000000000116"}, "status": 200, "reply": {"data": {"messageID": "msg_01900000011670008000000000000116", "files": []}}}}
+{"dir": "spawn", "data": {"label": "staged-restart", "argv": ["opencode", "serve", "--stdio", "--port", "0"]}}
+{"dir": "note", "data": {"text": "session.revert after SIGKILL", "revert": {"messageID": "msg_01900000011670008000000000000116", "files": []}}}
+{"dir": "provider_request", "data": {"n": 25, "path": "/v1/chat/completions", "model": "fake-1", "messages": [{"role": "system", "text": "[system prompt, 12124 chars]"}, {"role": "user", "text": "msg-ALPHA"}, {"role": "assistant", "text": "ANSWER-ALPHA"}, {"role": "user", "text": "msg-MIKE"}]}}
+{"dir": "note", "data": {"text": "history of msg-MIKE", "expected": ["ALPHA", "MIKE"], "forbidden": ["BRAVO", "CHARLIE"], "missing": [], "leaked": [], "ok": true}}
+{"dir": "note", "data": {"text": "a prompt while a revert is staged", "cut_applied": true, "revert_after": null, "users": ["msg-ALPHA", "msg-MIKE"]}}
+{"dir": "staged-restart http", "data": {"request": "DELETE /api/session/ses_6751b0418705420a9da38923b2c99e65/revert", "body": null, "status": 204, "reply": null}}
+{"dir": "provider_request", "data": {"n": 26, "path": "/v1/chat/completions", "model": "fake-1", "messages": [{"role": "system", "text": "[system prompt, 12124 chars]"}, {"role": "user", "text": "msg-ALPHA"}, {"role": "assistant", "text": "ANSWER-ALPHA"}, {"role": "user", "text": "msg-MIKE"}, {"role": "assistant", "text": "ANSWER-MIKE"}, {"role": "user", "text": "msg-NOVEMBER"}]}}
+{"dir": "note", "data": {"text": "history of msg-NOVEMBER", "expected": ["ALPHA", "MIKE", "NOVEMBER"], "forbidden": ["BRAVO", "CHARLIE"], "missing": [], "leaked": [], "ok": true}}
+{"dir": "note", "data": {"text": "DELETE /revert after that prompt does not bring the removed turns back", "status": 204, "stays_cut": true}}

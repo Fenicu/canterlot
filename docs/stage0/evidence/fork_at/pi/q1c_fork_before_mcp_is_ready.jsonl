@@ -1,0 +1,4 @@
+{"dir": "spawn", "data": {"label": "fork-unready", "argv": ["node", "/tmp/probe/exec/canterlot-pi-launcher.mjs", "--agent-dir", "/tmp/probe/agent", "--session-dir", "/tmp/probe/sessions", "-e", "/tmp/probe/exec/canterlot-pi-gate-first.mjs", "--session", "/tmp/probe/sessions/2026-12-04T10-02-49-688Z_01a24081-abd6-774d-a852-259e4abf1cac.jsonl"]}}
+{"dir": "fork-unready>", "data": {"id": "p1", "type": "fork", "entryId": "c4c21080"}}
+{"dir": "fork-unready<", "data": {"id": "p1", "type": "response", "command": "fork", "success": true, "data": {"text": "msg-BRAVO", "cancelled": false}}}
+{"dir": "note", "data": {"text": "RPC fork while the gate's mcp-ready timer is still running", "process_died": true, "error": "Error: This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession", "during_turn": true}}

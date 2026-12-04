@@ -1,0 +1,13 @@
+{"dir": "spawn", "data": {"label": "gen1", "argv": ["node", "/tmp/probe/exec/canterlot-pi-launcher.mjs", "--agent-dir", "/tmp/probe/agent", "--session-dir", "/tmp/probe/sessions", "-e", "/tmp/probe/exec/canterlot-pi-gate-first.mjs", "--session", "/tmp/probe/sessions/2026-12-04T10-02-49-688Z_01a24081-abd6-774d-a852-259e4abf1cac.jsonl"]}}
+{"dir": "gen1>", "data": {"id": "p2", "type": "fork", "entryId": "d2399eb0"}}
+{"dir": "gen1<", "data": {"id": "p2", "type": "response", "command": "fork", "success": true, "data": {"text": "msg-CHARLIE", "cancelled": false}}}
+{"dir": "note", "data": {"text": "entry ids of inherited messages in the fork", "preserved": true, "ids": {"ALPHA": "24d652b0", "BRAVO": "c4c21080", "NOVEMBER": "2b4e0b86"}}}
+{"dir": "gen1>", "data": {"id": "p5", "type": "fork", "entryId": "c4c21080"}}
+{"dir": "gen1<", "data": {"id": "p5", "type": "response", "command": "fork", "success": true, "data": {"text": "msg-BRAVO", "cancelled": false}}}
+{"dir": "provider_request", "data": {"n": 20, "path": "/v1/chat/completions", "model": "m", "messages": [{"role": "system", "text": "[system prompt, 2418 chars]"}, {"role": "user", "text": "msg-ALPHA"}, {"role": "assistant", "text": "ANSWER-ALPHA"}, {"role": "user", "text": "msg-OSCAR"}]}}
+{"dir": "note", "data": {"text": "history of msg-OSCAR", "expected": ["ALPHA", "OSCAR"], "forbidden": ["BRAVO", "CHARLIE", "NOVEMBER"], "missing": [], "leaked": [], "ok": true}}
+{"dir": "gen1>", "data": {"id": "p7", "type": "fork", "entryId": "24d652b0"}}
+{"dir": "gen1<", "data": {"id": "p7", "type": "response", "command": "fork", "success": true, "data": {"text": "msg-ALPHA", "cancelled": false}}}
+{"dir": "provider_request", "data": {"n": 21, "path": "/v1/chat/completions", "model": "m", "messages": [{"role": "system", "text": "[system prompt, 2418 chars]"}, {"role": "user", "text": "msg-PAPA"}]}}
+{"dir": "note", "data": {"text": "history of msg-PAPA", "expected": ["PAPA"], "forbidden": ["ALPHA", "OSCAR"], "missing": [], "leaked": [], "ok": true}}
+{"dir": "verdict", "data": {"question": "Q5", "status": "PASS", "text": "entry ids are preserved; fork before inherited M2, then before M1 = empty history"}}

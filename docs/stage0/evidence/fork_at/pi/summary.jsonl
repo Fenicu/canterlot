@@ -1,0 +1,9 @@
+{"dir": "outside_network_refused", "data": []}
+{"dir": "verdict", "data": {"question": "Q1", "status": "PASS", "text": "--session <file>, then RPC {type: fork, entryId: user entry of M2}: new session file, source file byte-identical"}}
+{"dir": "verdict", "data": {"question": "Q4", "status": "PASS", "text": "SIGKILL, then --session <fork file>: the cut holds"}}
+{"dir": "verdict", "data": {"question": "Q2", "status": "PASS", "text": "--session <source file> in a new process: M1-M3 are all there"}}
+{"dir": "verdict", "data": {"question": "Q3", "status": "PARTIAL", "text": "no RPC; extension command calling navigateTree: same file; durable after an input (True), without input=False; reversible (True); old entries stay in the file (True); get_fork_messages still lists them: ['msg-ALPHA', 'msg-BRAVO', 'msg-CHARLIE', 'msg-KILO', 'msg-LIMA']"}}
+{"dir": "verdict", "data": {"question": "Q5", "status": "PASS", "text": "entry ids are preserved; fork before inherited M2, then before M1 = empty history"}}
+{"dir": "verdict", "data": {"question": "Q6", "status": "PASS", "text": "RPC fork has no model; set_model after it: provider saw x"}}
+{"dir": "verdict", "data": {"question": "Q7", "status": "PASS", "text": "a steered input is an ordinary user entry; fork before it keeps the turn it was steered into (True)"}}
+{"dir": "verdict", "data": {"question": "Q8", "status": "PASS", "text": "cuts around compact: {'fork before M2 (behind compaction)': True, 'fork before the first message after compaction': True, 'rewind before M2': True}"}}

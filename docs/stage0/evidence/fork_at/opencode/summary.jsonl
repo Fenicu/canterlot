@@ -1,0 +1,9 @@
+{"dir": "outside_network_refused", "data": ["CONNECT models.opencode.ai:443"]}
+{"dir": "verdict", "data": {"question": "Q1", "status": "PASS", "text": "POST /api/session/{P}/fork {before: msg_<command_id of M2>}; source messages unchanged"}}
+{"dir": "verdict", "data": {"question": "Q4", "status": "PASS", "text": "SIGKILL the server, new server on the same database: the fork keeps the cut"}}
+{"dir": "verdict", "data": {"question": "Q2", "status": "PASS", "text": "prompt to the source in a new server process: M1-M3 are all there"}}
+{"dir": "verdict", "data": {"question": "Q5", "status": "PASS", "text": "fork of a fork works by the ids listed in that fork; inherited ids preserved=False"}}
+{"dir": "verdict", "data": {"question": "Q6", "status": "PASS", "text": "fork has no model field; POST /api/session/{id}/model before the first prompt: provider saw fake-2"}}
+{"dir": "verdict", "data": {"question": "Q3", "status": "PASS", "text": "revert/stage {messageID: msg of M2} + revert/commit: same session, durable; reversible only while staged"}}
+{"dir": "verdict", "data": {"question": "Q7", "status": "PASS", "text": "a steered input is its own message with its own msg id; fork before it keeps the turn it was steered into (True)"}}
+{"dir": "verdict", "data": {"question": "Q8", "status": "PASS", "text": "cuts around POST /compact: {'fork before M2 (behind compaction)': True, 'fork before the first message after compaction': True, 'revert before M2': True}"}}

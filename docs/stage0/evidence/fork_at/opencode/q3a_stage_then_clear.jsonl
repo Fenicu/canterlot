@@ -1,0 +1,11 @@
+{"dir": "spawn", "data": {"label": "stage-clear", "argv": ["opencode", "serve", "--stdio", "--port", "0"]}}
+{"dir": "stage-clear http", "data": {"request": "POST /api/session/ses_6534dc525ea047968222738f183ea55d/revert/stage", "body": {"messageID": "msg_01900000011270008000000000000112"}, "status": 200, "reply": {"data": {"messageID": "msg_01900000011270008000000000000112", "files": []}}}}
+{"dir": "note", "data": {"text": "session.revert after stage", "revert": {"messageID": "msg_01900000011270008000000000000112", "files": []}}}
+{"dir": "note", "data": {"text": "message list after stage", "users": ["msg-ALPHA", "msg-BRAVO", "msg-CHARLIE"]}}
+{"dir": "stage-clear http", "data": {"request": "POST /api/session/ses_6534dc525ea047968222738f183ea55d/fork", "body": {}, "status": 200, "reply": {"id": "ses_dbf7c92acffeLGaew82On7r427", "fork": {"sessionID": "ses_6534dc525ea047968222738f183ea55d", "boundary": {"type": "through", "messageID": "msg_240836d33001DKYoi1Gyuy7W32"}}, "model": {"id": "fake-1", "providerID": "fake", "variant": "default"}}}}
+{"dir": "note", "data": {"text": "full fork of a session with a staged revert", "users": ["msg-ALPHA", "msg-BRAVO", "msg-CHARLIE"]}}
+{"dir": "stage-clear http", "data": {"request": "DELETE /api/session/ses_6534dc525ea047968222738f183ea55d/revert", "body": null, "status": 204, "reply": null}}
+{"dir": "note", "data": {"text": "session.revert after clear", "revert": null}}
+{"dir": "provider_request", "data": {"n": 21, "path": "/v1/chat/completions", "model": "fake-1", "messages": [{"role": "system", "text": "[system prompt, 12124 chars]"}, {"role": "user", "text": "msg-ALPHA"}, {"role": "assistant", "text": "ANSWER-ALPHA"}, {"role": "user", "text": "msg-BRAVO"}, {"role": "assistant", "text": "ANSWER-BRAVO"}, {"role": "user", "text": "msg-CHARLIE"}, {"role": "assistant", "text": "ANSWER-CHARLIE"}, {"role": "user", "text": "msg-LIMA"}]}}
+{"dir": "note", "data": {"text": "history of msg-LIMA", "expected": ["ALPHA", "BRAVO", "CHARLIE", "LIMA"], "forbidden": [], "missing": [], "leaked": [], "ok": true}}
+{"dir": "note", "data": {"text": "stage + DELETE /revert restores everything", "ok": true}}
