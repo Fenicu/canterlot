@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::{
     attachments::BlobStore,
     config::{LimitsConfig, SchedulerConfig, SessionToolsConfig},
-    conversations::{SubmitMessage, submit_message_in_tx},
+    conversations::{SubmitMessage, submit_delayed_message_in_tx},
     crunch::{self, JobOutcome},
     delivery::{ContentBlock, SubmitError},
     dispatcher::Dispatcher,
@@ -957,7 +957,7 @@ impl Scheduler {
         let result = if let Some(input_id) = existing {
             Ok(input_id)
         } else {
-            submit_message_in_tx(
+            submit_delayed_message_in_tx(
                 &mut tx,
                 &SubmitMessage {
                     owner_id: job.owner_id,
@@ -972,14 +972,6 @@ impl Scheduler {
             )
             .await
             .map(|s| s.input_id)
-        };
-        let result = match result {
-            // Отложенное сообщение владелец написал сам: по нему можно ветвить и откатывать.
-            Ok(input_id) => crate::delivery::submit::mark_owner_authored(&mut tx, input_id)
-                .await
-                .map(|()| input_id)
-                .map_err(SubmitError::Db),
-            error => error,
         };
         match result {
             Ok(input_id) => {

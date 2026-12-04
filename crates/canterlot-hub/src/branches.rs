@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::{
     config::LimitsConfig,
     conversations::{self, CreateError, Created, NewConversation, WorktreeSource},
-    delivery::{ContentBlock, SubmitInput, submit_forwarded_message_input_in_tx},
+    delivery::{ContentBlock, SubmitInput, submit::submit_owner_forwarded_input_in_tx},
     events::{self, NewEvent, Scope},
     history::{AttachmentView, InputContentBlock},
     session::Registry,
@@ -765,7 +765,7 @@ pub(crate) async fn create_in_tx(
             text: from.text.clone(),
         },
     ];
-    let submitted = submit_forwarded_message_input_in_tx(
+    let submitted = submit_owner_forwarded_input_in_tx(
         conn,
         &SubmitInput {
             owner_id,
@@ -777,11 +777,9 @@ pub(crate) async fn create_in_tx(
             origin: None,
         },
         &from.attachment_ids,
-        None,
         from.conversation_id,
     )
     .await?;
-    crate::delivery::submit::mark_owner_authored(conn, submitted.input_id).await?;
     // Приём ввода назвал бы сессию по предисловию: название — по словам владельца.
     if title.as_deref().is_none_or(|title| title.trim().is_empty()) {
         let words = if from.text.trim().is_empty() {

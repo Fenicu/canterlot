@@ -2388,6 +2388,36 @@ pub async fn submit_message_in_tx(
     req: &SubmitMessage,
     correlation_id: Uuid,
 ) -> Result<crate::delivery::SubmittedInput, crate::delivery::SubmitError> {
+    submit_without_draft_in_tx(
+        conn,
+        req,
+        correlation_id,
+        crate::delivery::submit::Author::Other,
+    )
+    .await
+}
+
+/// Отложенное сообщение: владелец написал его сам, хаб только отправил в назначенный час.
+pub(crate) async fn submit_delayed_message_in_tx(
+    conn: &mut PgConnection,
+    req: &SubmitMessage,
+    correlation_id: Uuid,
+) -> Result<crate::delivery::SubmittedInput, crate::delivery::SubmitError> {
+    submit_without_draft_in_tx(
+        conn,
+        req,
+        correlation_id,
+        crate::delivery::submit::Author::Owner,
+    )
+    .await
+}
+
+async fn submit_without_draft_in_tx(
+    conn: &mut PgConnection,
+    req: &SubmitMessage,
+    correlation_id: Uuid,
+    author: crate::delivery::submit::Author,
+) -> Result<crate::delivery::SubmittedInput, crate::delivery::SubmitError> {
     ensure_owned_in_tx(conn, req).await?;
     crate::delivery::submit::submit_scheduled_message_input_in_tx(
         conn,
@@ -2402,6 +2432,7 @@ pub async fn submit_message_in_tx(
         },
         &req.attachment_ids,
         req.retry_of,
+        author,
     )
     .await
 }
@@ -2429,8 +2460,6 @@ async fn submit_message_in_tx_with_device(
         draft_device,
     )
     .await?;
-    // Только путь композера: расписание и уведомления хаба идут мимо.
-    crate::delivery::submit::mark_owner_authored(&mut *conn, submitted.input_id).await?;
     // Сообщение владельца возвращает отложенную сессию раньше срока.
     sqlx::query(
         "update conversations set snoozed_until=null where id=$1 and snoozed_until is not null",

@@ -304,18 +304,6 @@ pub(crate) fn check_bounds_reserving(
     check_bounds(&content)
 }
 
-/// Отмечает сообщение, которое написал сам владелец: по нему можно ветвить и откатывать.
-pub(crate) async fn mark_owner_authored(
-    conn: &mut PgConnection,
-    input_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("update inputs set owner_authored=true where id=$1 and origin is null")
-        .bind(input_id)
-        .execute(conn)
-        .await?;
-    Ok(())
-}
-
 /// Резервируем заголовок будущей выдачи до привязки исполнения.
 pub(crate) fn check_bounds(content: &[ContentBlock]) -> Result<(), SubmitError> {
     let command = Command {
@@ -360,6 +348,16 @@ pub(crate) fn check_bounds(content: &[ContentBlock]) -> Result<(), SubmitError> 
 enum Attempt {
     Submitted(SubmittedInput),
     LostRace,
+}
+
+/// Кто написал ввод. Пишется при вставке и повтором того же ключа не меняется: по
+/// сообщению владельца ветвят и откатывают.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Author {
+    /// Сам владелец: композер (сразу или отложенно) и первое сообщение ветки.
+    Owner,
+    /// Расписание, уведомление хаба, другая сессия.
+    Other,
 }
 
 /// Что приём ввода делает с общим черновиком композера. Служебные вводы (события,
@@ -457,6 +455,7 @@ pub async fn submit_input(pool: &PgPool, req: SubmitInput) -> Result<SubmittedIn
         None,
         false,
         DraftEffect::Keep,
+        Author::Other,
     )
     .await
     {
@@ -486,7 +485,19 @@ pub async fn submit_input_in_tx(
         return Err(sqlx::Error::InvalidArgument("an outer transaction is required".into()).into());
     }
     let hash = request_hash(req, &[], None);
-    match submit_attempt(tx, req, &hash, None, &[], None, false, DraftEffect::Keep).await? {
+    match submit_attempt(
+        tx,
+        req,
+        &hash,
+        None,
+        &[],
+        None,
+        false,
+        DraftEffect::Keep,
+        Author::Other,
+    )
+    .await?
+    {
         Attempt::Submitted(submitted) => Ok(submitted),
         Attempt::LostRace => Err(SubmitError::KeyRaceLost),
     }
@@ -615,6 +626,7 @@ pub(crate) async fn submit_message_input_in_tx(
         retry_of,
         None,
         DraftEffect::Clear(draft_device),
+        Author::Owner,
     )
     .await
 }
@@ -625,8 +637,37 @@ pub(crate) async fn submit_scheduled_message_input_in_tx(
     req: &SubmitInput,
     attachments: &[Uuid],
     retry_of: Option<Uuid>,
+    author: Author,
 ) -> Result<SubmittedInput, SubmitError> {
-    submit_message_input_scoped_in_tx(tx, req, attachments, retry_of, None, DraftEffect::Keep).await
+    submit_message_input_scoped_in_tx(
+        tx,
+        req,
+        attachments,
+        retry_of,
+        None,
+        DraftEffect::Keep,
+        author,
+    )
+    .await
+}
+
+/// Первый ввод «Ветки отсюда»: слова владельца с вложениями исходной сессии.
+pub(crate) async fn submit_owner_forwarded_input_in_tx(
+    tx: &mut PgConnection,
+    req: &SubmitInput,
+    attachments: &[Uuid],
+    source_conversation_id: Uuid,
+) -> Result<SubmittedInput, SubmitError> {
+    submit_message_input_scoped_in_tx(
+        tx,
+        req,
+        attachments,
+        None,
+        Some(source_conversation_id),
+        DraftEffect::Keep,
+        Author::Owner,
+    )
+    .await
 }
 
 /// Вложения другого разговора вызывающего: источник проверяется вместо целевого.
@@ -644,6 +685,7 @@ pub async fn submit_forwarded_message_input_in_tx(
         retry_of,
         Some(source_conversation_id),
         DraftEffect::Keep,
+        Author::Other,
     )
     .await
 }
@@ -655,6 +697,7 @@ async fn submit_message_input_scoped_in_tx(
     retry_of: Option<Uuid>,
     source_conversation_id: Option<Uuid>,
     draft: DraftEffect<'_>,
+    author: Author,
 ) -> Result<SubmittedInput, SubmitError> {
     if !tx.is_in_transaction() {
         return Err(sqlx::Error::InvalidArgument("an outer transaction is required".into()).into());
@@ -681,6 +724,7 @@ async fn submit_message_input_scoped_in_tx(
         source_conversation_id,
         true,
         draft,
+        author,
     )
     .await?
     {
@@ -699,6 +743,7 @@ async fn submit_attempt(
     source_conversation_id: Option<Uuid>,
     auto_title: bool,
     draft: DraftEffect<'_>,
+    author: Author,
 ) -> Result<Attempt, SubmitError> {
     match idempotency::lookup(conn, req.owner_id, &req.idempotency_key, OPERATION, hash).await? {
         Begin::Replay(response) => return replay(response).map(Attempt::Submitted),
@@ -793,8 +838,9 @@ async fn submit_attempt(
     .await?;
     let inserted = sqlx::query(
         "insert into inputs (id, conversation_id, owner_id, input_seq, idempotency_key,
-                             content, state, command_id, received_at, retry_of,client_idempotency_key,submission_hash,origin)
-         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $5, $11, $12)
+                             content, state, command_id, received_at, retry_of,client_idempotency_key,submission_hash,origin,
+                             owner_authored)
+         values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $5, $11, $12, $13)
          on conflict (owner_id,client_idempotency_key) do nothing",
     )
     .bind(submitted.input_id)
@@ -809,6 +855,7 @@ async fn submit_attempt(
     .bind(retry_of)
     .bind(hash)
     .bind(&req.origin)
+    .bind(author == Author::Owner && req.origin.is_none())
     .execute(&mut *conn)
     .await?.rows_affected();
     if inserted == 0 {

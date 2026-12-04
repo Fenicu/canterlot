@@ -2470,3 +2470,44 @@ async fn rewind_events_table() {
         late_updates_of_rewound_items_are_marked,
     );
 }
+
+async fn a_replay_does_not_change_the_author(pool: PgPool) {
+    let (rig, _) = Rig::started(pool).await;
+    let message = canterlot_hub::conversations::SubmitMessage {
+        owner_id: rig.f.owner,
+        conversation_id: rig.id,
+        key: "scheduled-input:replayed".into(),
+        content: vec![canterlot_hub::delivery::ContentBlock::Text {
+            text: "по расписанию".into(),
+        }],
+        attachment_ids: Vec::new(),
+        retry_of: None,
+        received_at: chrono::Utc::now(),
+    };
+    let mut tx = rig.pool().begin().await.unwrap();
+    let input =
+        canterlot_hub::conversations::submit_message_in_tx(&mut tx, &message, Uuid::now_v7())
+            .await
+            .unwrap()
+            .input_id;
+    tx.commit().await.unwrap();
+    canterlot_hub::conversations::submit_message_with_device(
+        rig.pool(),
+        message,
+        Uuid::now_v7(),
+        None,
+    )
+    .await
+    .unwrap();
+    let owners: bool = sqlx::query_scalar("select owner_authored from inputs where id=$1")
+        .bind(input)
+        .fetch_one(rig.pool())
+        .await
+        .unwrap();
+    assert!(!owners);
+}
+
+#[tokio::test]
+async fn a_replayed_scheduled_input_keeps_its_author() {
+    a_replay_does_not_change_the_author(canterlot_hub::testkit::db().await).await;
+}
