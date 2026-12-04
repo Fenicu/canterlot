@@ -164,6 +164,11 @@ impl SupervisorFaults {
 
     pub fn abort_at(&self, point: &str) {
         if self.abort_at.as_deref() == Some(point) {
+            // Обрыв задуман тестом: без этого systemd-coredump машины, где идёт гейт, пишет
+            // дамп на каждый такой обрыв, и владелец видит это как падение воркера.
+            let _ = rustix::process::set_dumpable_behavior(
+                rustix::process::DumpableBehavior::NotDumpable,
+            );
             std::process::abort();
         }
     }
