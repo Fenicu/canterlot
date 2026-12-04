@@ -21,6 +21,7 @@ use canterlot_hub::{
     },
     events::{self, NewEvent, Scope},
     executions, goals,
+    ingest::{Ingest, JournalKind},
     model::ExecutionState,
     outbox,
     session::TestLease,
@@ -29,7 +30,8 @@ use canterlot_hub::{
     testkit::{self, TestResponse},
 };
 use canterlot_proto::worker::v1::{
-    BlockDelta, BlockFinal, BlockStarted, CompactionEvent, GoalChanged,
+    BlockDelta, BlockFinal, BlockStarted, CompactionEvent, ExecutionState as ExecutionStateFact,
+    GoalChanged, JournalOpened, JournalRecord, JournalRecords, RecordBody, record_body::Body,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -2030,60 +2032,37 @@ async fn side_chats_keep_their_history_and_never_fork_the_fenced_one(pool: PgPoo
     assert_eq!(payload["fork_from_native"], "native-2");
 }
 
-async fn an_unsent_side_start_forks_only_after_the_seeding(pool: PgPool) {
-    let (rig, old, _, second) = two_turns(pool).await;
+/// Старт, созданный до отката, уходит как есть: копия унаследует прежнюю историю.
+async fn a_side_start_made_before_the_rewind_keeps_its_fork(pool: PgPool) {
+    let (rig, _, _, second) = two_turns(pool).await;
     let side_id = rig.side().await;
     rig.say_to(side_id, "вопрос").await;
     let start = command_of_kind(rig.pool(), side_id, "start_execution").await;
     rig.rewind(second.input).await;
-    assert!(claim(rig.pool(), start).await.is_none(), "старт копии ждёт");
-    assert_eq!(delivery_state(rig.pool(), start).await, "pending");
-    assert!(
-        holds_of(rig.pool(), side_id)
-            .await
-            .contains("side_parent_busy")
-    );
-    let execution = rig.restarted(old, "native-2").await;
-    assert!(claim(rig.pool(), start).await.is_none());
-    rig.turn(execution, "заново", "новый ответ").await;
-    let claimed = claim(rig.pool(), start).await.expect("после засева");
-    assert_eq!(claimed.row.payload["fork_from_native"], "native-2");
-    assert!(
-        !holds_of(rig.pool(), side_id)
-            .await
-            .contains("side_parent_busy")
-    );
+    let claimed = claim(rig.pool(), start)
+        .await
+        .expect("старт до отката не ждёт");
+    assert_eq!(claimed.row.payload["fork_from_native"], "native-1");
 }
 
-async fn a_side_start_in_transport_refuses_the_rewind(pool: PgPool) {
+/// Старт копии, переданный машине, откату не мешает: он создан раньше отката.
+async fn a_copy_start_in_transport_does_not_block_the_rewind(pool: PgPool) {
     let (rig, _, _, second) = two_turns(pool).await;
     let side_id = rig.side().await;
     rig.say_to(side_id, "вопрос").await;
     let start = command_of_kind(rig.pool(), side_id, "start_execution").await;
     assert!(claim(rig.pool(), start).await.is_some());
-    rig.refused(second.input, "command_in_flight").await;
-
-    // Машина сохранила старт, а копия ещё не поднялась: форк впереди.
     sqlx::query("update commands set delivery_state='stored_on_machine' where id=$1")
         .bind(start)
         .execute(rig.pool())
         .await
         .unwrap();
-    rig.refused(second.input, "command_in_flight").await;
-
-    // Копию остановили: форка уже не будет.
-    let execution: Uuid = sqlx::query_scalar("select execution_id from commands where id=$1")
-        .bind(start)
-        .fetch_one(rig.pool())
-        .await
-        .unwrap();
-    rig.set_state(execution, ExecutionState::Starting, None)
-        .await;
-    rig.stopped(execution).await;
     rig.rewind(second.input).await;
 }
 
-async fn a_side_start_waits_for_a_concurrent_rewind(pool: PgPool) {
+/// Откат ещё не зафиксирован: старт копии его не видит и не ждёт. Он создан раньше отката, а
+/// форк прежний и непустой.
+async fn a_side_start_racing_an_uncommitted_rewind_forks_the_old_session(pool: PgPool) {
     let (rig, _, _, second) = two_turns(pool).await;
     let side_id = rig.side().await;
     let rewind = uncommitted_rewind(&rig, rig.feed_seq(second.input).await).await;
@@ -2111,25 +2090,18 @@ async fn a_side_start_waits_for_a_concurrent_rewind(pool: PgPool) {
     };
     let release = async {
         finished_or_blocked(rig.pool(), &done).await;
+        let finished = done.load(Ordering::SeqCst);
         rewind.commit().await.unwrap();
+        finished
     };
-    tokio::join!(submit, release);
-    let forks: i64 = sqlx::query_scalar(
-        "select count(*) from commands where conversation_id=$1 and kind='start_execution'",
-    )
-    .bind(side_id)
-    .fetch_one(rig.pool())
-    .await
-    .unwrap();
-    assert_eq!(forks, 0, "копия не форкает откатываемую сессию");
-    assert!(
-        holds_of(rig.pool(), side_id)
-            .await
-            .contains("side_parent_busy")
-    );
+    let ((), finished) = tokio::join!(submit, release);
+    assert!(finished, "старт копии не ждёт откат родителя");
+    let start = command_of_kind(rig.pool(), side_id, "start_execution").await;
+    assert_eq!(rig.payload(start).await["fork_from_native"], "native-1");
 }
 
-async fn a_branch_waits_for_a_concurrent_rewind(pool: PgPool) {
+/// «Ветка отсюда», начатая до фиксации отката, создана раньше него; следующая — отказывает.
+async fn a_branch_racing_an_uncommitted_rewind_is_created_before_it(pool: PgPool) {
     let (rig, _, _, second) = two_turns(pool).await;
     sqlx::query("update machines set worktree_root='/data/worktrees' where id=$1")
         .bind(rig.f.machine)
@@ -2138,29 +2110,41 @@ async fn a_branch_waits_for_a_concurrent_rewind(pool: PgPool) {
         .unwrap();
     let rewind = uncommitted_rewind(&rig, rig.feed_seq(second.input).await).await;
     let done = AtomicBool::new(false);
+    let branch =
+        |key: &'static str| {
+            let (rig, input) = (&rig, second.input);
+            async move {
+                rig.f
+                .client
+                .send(
+                    Method::POST,
+                    "/api/v1/conversations",
+                    Some(key),
+                    Some(json!({"machine_id":rig.f.machine,"harness":"synthetic","workdir":"/tmp/w",
+                        "model":"synthetic-small","effort":"low","permission_mode":"bypass",
+                        "start":true,
+                        "branch_from":{"conversation_id":rig.id,"input_id":input,"text":"иначе"}})),
+                )
+                .await
+            }
+        };
     let create = async {
-        let response = rig
-            .f
-            .client
-            .send(
-                Method::POST,
-                "/api/v1/conversations",
-                Some("branch-race"),
-                Some(json!({"machine_id":rig.f.machine,"harness":"synthetic","workdir":"/tmp/w",
-                    "model":"synthetic-small","effort":"low","permission_mode":"bypass","start":true,
-                    "branch_from":{"conversation_id":rig.id,"input_id":second.input,"text":"иначе"}})),
-            )
-            .await;
+        let response = branch("branch-race").await;
         done.store(true, Ordering::SeqCst);
         response
     };
     let release = async {
         finished_or_blocked(rig.pool(), &done).await;
+        let finished = done.load(Ordering::SeqCst);
         rewind.commit().await.unwrap();
+        finished
     };
-    let (response, ()) = tokio::join!(create, release);
-    assert_eq!(response.status, 409, "{:?}", response.body);
-    assert_eq!(reason(&response), "branch_input_rewound");
+    let (response, finished) = tokio::join!(create, release);
+    assert!(finished, "ветка не ждёт откат источника");
+    assert_eq!(response.status, 201, "{:?}", response.body);
+    let after = branch("branch-after").await;
+    assert_eq!(after.status, 409, "{:?}", after.body);
+    assert_eq!(reason(&after), "branch_input_rewound");
 }
 
 #[tokio::test]
@@ -2169,19 +2153,23 @@ async fn rewind_side_table() {
     Snapshot::take(&pool).await;
     run_cases!(pool.clone(), before = restore;
         side_chats_keep_their_history_and_never_fork_the_fenced_one,
-        an_unsent_side_start_forks_only_after_the_seeding,
-        a_side_start_in_transport_refuses_the_rewind,
+        a_side_start_made_before_the_rewind_keeps_its_fork,
+        a_copy_start_in_transport_does_not_block_the_rewind,
     );
 }
 
 #[tokio::test]
 async fn rewind_concurrency_side() {
-    a_side_start_waits_for_a_concurrent_rewind(canterlot_hub::testkit::db().await).await;
+    a_side_start_racing_an_uncommitted_rewind_forks_the_old_session(
+        canterlot_hub::testkit::db().await,
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn rewind_concurrency_branch() {
-    a_branch_waits_for_a_concurrent_rewind(canterlot_hub::testkit::db().await).await;
+    a_branch_racing_an_uncommitted_rewind_is_created_before_it(canterlot_hub::testkit::db().await)
+        .await;
 }
 
 impl Rig {
@@ -2909,57 +2897,43 @@ async fn blocked_backends(pool: &PgPool, count: i64) {
     panic!("{count} blocked backends never appeared");
 }
 
-/// Старт копии держит её очередь и ждёт строку родителя, удаление идёт встречно. Строка копии,
-/// удержанная посторонней транзакцией, останавливает удаление на середине.
-async fn removal_against_a_side_start(pool: PgPool, trash: bool) {
-    let (rig, execution) = Rig::started(pool).await;
+/// Корзина родителя встречно старту копии: пока она держит свои замки и ждёт строку родителя,
+/// старт копии проходит целиком, то есть корзина не берёт копию раньше родителя.
+#[tokio::test]
+async fn parent_trash_lets_a_copy_start_through() {
+    let (rig, execution) = Rig::started(canterlot_hub::testkit::db().await).await;
     rig.turn(execution, "первое", "ответ").await;
     let side_id = rig.side().await;
-    if trash {
-        rig.stopped(execution).await;
-    }
+    rig.stopped(execution).await;
     let mut blocker = rig.pool().begin().await.unwrap();
     sqlx::query("select id from conversations where id=$1 for no key update")
-        .bind(side_id)
+        .bind(rig.id)
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let removal = async {
-        if trash {
-            deletion::trash(rig.pool(), rig.f.owner, rig.id, "trash", Uuid::now_v7())
-                .await
-                .map_err(|error| format!("{error:?}"))
-        } else {
-            side::remove(rig.pool(), rig.f.owner, rig.id, Uuid::now_v7())
-                .await
-                .map(|_| ())
-                .map_err(|error| format!("{error:?}"))
-        }
-    };
+    let done = AtomicBool::new(false);
+    let trash = deletion::trash(rig.pool(), rig.f.owner, rig.id, "trash", Uuid::now_v7());
     let start = async {
         blocked_backends(rig.pool(), 1).await;
-        executions::start(rig.pool(), rig.f.owner, side_id, Uuid::now_v7()).await
+        let started = tokio::time::timeout(
+            Duration::from_secs(30),
+            executions::start(rig.pool(), rig.f.owner, side_id, Uuid::now_v7()),
+        )
+        .await;
+        done.store(true, Ordering::SeqCst);
+        started
     };
     let release = async {
-        blocked_backends(rig.pool(), 2).await;
+        while !done.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
         blocker.commit().await.unwrap();
     };
-    let (removed, started, ()) = tokio::join!(removal, start, release);
-    assert!(removed.is_ok(), "{removed:?}");
-    assert!(
-        !matches!(started, Err(executions::ExecutionError::Db(_))),
-        "{started:?}"
-    );
-}
-
-#[tokio::test]
-async fn side_chat_removal_and_start_share_one_lock_order() {
-    removal_against_a_side_start(canterlot_hub::testkit::db().await, false).await;
-}
-
-#[tokio::test]
-async fn parent_trash_and_side_start_share_one_lock_order() {
-    removal_against_a_side_start(canterlot_hub::testkit::db().await, true).await;
+    let (trashed, started, ()) = tokio::join!(trash, start, release);
+    started
+        .expect("the copy start must not wait for the trash")
+        .unwrap();
+    trashed.unwrap();
 }
 
 /// Строку пары прямо сейчас создаёт другая транзакция: вставка своей ждала бы под замком
@@ -3117,4 +3091,141 @@ async fn a_failed_deferred_restart_does_not_end_the_batch() {
     .await
     .unwrap();
     assert!(started);
+}
+
+/// Корзина и удаление держат строку родителя и ждут копии: старт копии, ввод в неё и захват
+/// отправки эту строку не берут.
+#[tokio::test]
+async fn a_copy_start_never_waits_for_the_parent_row() {
+    let (rig, execution) = Rig::started(canterlot_hub::testkit::db().await).await;
+    rig.turn(execution, "первое", "ответ").await;
+    let side_id = rig.side().await;
+    let mut parent = rig.pool().begin().await.unwrap();
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(rig.id)
+        .execute(&mut *parent)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        rig.say_to(side_id, "вопрос").await;
+        let start = command_of_kind(rig.pool(), side_id, "start_execution").await;
+        assert!(claim(rig.pool(), start).await.is_some());
+    })
+    .await
+    .expect("the copy start must not wait for the parent row");
+    parent.commit().await.unwrap();
+}
+
+/// Удаление копии идёт встречно смерти её сопровождения на сессии без откатов.
+#[tokio::test]
+async fn side_removal_survives_a_terminal_journal_fact() {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let side_id = testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await;
+    sqlx::query("update conversations set side_of=$2,side_kind='chat' where id=$1")
+        .bind(side_id)
+        .bind(seed.conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let execution = executions::start(&pool, seed.owner_id, side_id, Uuid::now_v7())
+        .await
+        .unwrap();
+    let ingest = Ingest::new(pool.clone());
+    let credential = seed.credential_digest();
+    let send = |kind: JournalKind, journal: Uuid, bodies: Vec<Body>| {
+        let (ingest, credential) = (&ingest, &credential);
+        async move {
+            let batch = JournalRecords {
+                journal_id: journal.to_string(),
+                records: bodies
+                    .into_iter()
+                    .zip(1..)
+                    .map(|(body, seq)| JournalRecord {
+                        seq,
+                        body: Some(RecordBody { body: Some(body) }),
+                    })
+                    .collect(),
+            };
+            ingest
+                .apply_batch(seed.machine_id, credential, kind, &batch)
+                .await
+                .map_err(|error| format!("{error:?}"))
+        }
+    };
+    let fact = |state: &str, outcome: &str| {
+        Body::ExecutionState(ExecutionStateFact {
+            execution_id: execution.execution_id.to_string(),
+            generation: execution.generation as u64,
+            state: state.into(),
+            outcome: outcome.into(),
+            ..Default::default()
+        })
+    };
+    send(
+        JournalKind::Sj,
+        Uuid::now_v7(),
+        vec![
+            Body::JournalOpened(JournalOpened {
+                execution_id: execution.execution_id.to_string(),
+                generation: execution.generation as u64,
+                supervisor_protocol_version: 1,
+            }),
+            fact("starting", ""),
+            fact("running", ""),
+            fact("stopping", ""),
+        ],
+    )
+    .await
+    .unwrap();
+    // Переход держит очередь и ждёт счётчик событий копии.
+    let mut blocker = pool.begin().await.unwrap();
+    events::lock_scope(&mut blocker, &Scope::Conversation { id: side_id })
+        .await
+        .unwrap();
+    let terminal = send(
+        JournalKind::Cj,
+        Uuid::now_v7(),
+        vec![fact("failed", "supervisor_died")],
+    );
+    let removal = async {
+        blocked_backends(&pool, 1).await;
+        side::remove(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
+            .await
+            .map_err(|error| format!("{error:?}"))
+    };
+    let release = async {
+        blocked_backends(&pool, 2).await;
+        // Переход закроет курсор SJ после очереди: ждущее очередь удаление держать его не должно.
+        let held = sqlx::query(
+            "select journal_id from journal_cursors where execution_id=$1 and kind='sj'
+             for update nowait",
+        )
+        .bind(execution.execution_id)
+        .fetch_one(&pool)
+        .await
+        .err();
+        blocker.commit().await.unwrap();
+        held
+    };
+    let (terminal, removed, held) = tokio::join!(terminal, removal, release);
+    assert!(
+        held.is_none(),
+        "removal holds the cursor while it waits: {held:?}"
+    );
+    terminal.expect("the terminal fact must not deadlock");
+    removed.expect("the removal must not deadlock");
+    let closed: (String, bool) = sqlx::query_as(
+        "select e.state,j.closed from executions e
+           join journal_cursors j on j.execution_id=e.id and j.kind='sj' where e.id=$1",
+    )
+    .bind(execution.execution_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        closed,
+        ("failed".to_owned(), true),
+        "the fact closed the journal"
+    );
 }

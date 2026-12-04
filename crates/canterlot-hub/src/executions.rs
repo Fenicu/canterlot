@@ -130,6 +130,12 @@ pub async fn start(
     .await
 }
 
+macro_rules! resumable_native {
+    () => {
+        "select e.native_conversation_id from executions e where e.conversation_id=$1 and e.native_conversation_id is not null and not exists(select 1 from conversation_rewinds r where r.conversation_id=e.conversation_id and r.state<>'undone' and r.fence_generation>=e.generation) and exists(select 1 from inputs i join commands c on c.id=i.command_id where c.execution_id=e.id and i.state='accepted') order by e.generation desc limit 1"
+    };
+}
+
 /// Беседа, которую можно продолжить: CLI записывает её только после хода, без него `--resume`
 /// отказывает. Значение решает и запуск, и подпись действия, поэтому старт и возобновление едины.
 /// Родные сессии за забором отката (поколение не старше его `fence_generation`) не продолжаются.
@@ -138,8 +144,37 @@ pub async fn resumable_native_id(
     conn: &mut PgConnection,
     conversation_id: Uuid,
 ) -> Result<Option<String>, sqlx::Error> {
-    Ok(sqlx::query_scalar("select e.native_conversation_id from executions e where e.conversation_id=$1 and e.native_conversation_id is not null and not exists(select 1 from conversation_rewinds r where r.conversation_id=e.conversation_id and r.state<>'undone' and r.fence_generation>=e.generation) and exists(select 1 from inputs i join commands c on c.id=i.command_id where c.execution_id=e.id and i.state='accepted') order by e.generation desc limit 1")
-        .bind(conversation_id).fetch_optional(conn).await?.flatten())
+    Ok(sqlx::query_scalar(resumable_native!())
+        .bind(conversation_id)
+        .fetch_optional(conn)
+        .await?
+        .flatten())
+}
+
+/// Что копия видит у родителя при своём старте.
+pub(crate) struct ForkSource {
+    /// Откат родителя не засеян: копия ждёт.
+    pub rewinding: bool,
+    pub native: Option<String>,
+}
+
+/// Состояние отката и родная сессия родителя одним запросом, то есть одним снимком, и без
+/// замков на строках родителя. Старт, не увидевший отката, создан раньше него и форкает
+/// прежнюю запись.
+pub(crate) async fn fork_source(
+    conn: &mut PgConnection,
+    parent_id: Uuid,
+) -> Result<ForkSource, sqlx::Error> {
+    let (rewinding, native): (bool, Option<String>) = sqlx::query_as(concat!(
+        "select exists(select 1 from conversation_rewinds
+           where conversation_id=$1 and state in ('pending','dispatched')), (",
+        resumable_native!(),
+        ")"
+    ))
+    .bind(parent_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(ForkSource { rewinding, native })
 }
 
 pub async fn start_in_tx(
@@ -310,14 +345,16 @@ pub async fn start_in_tx_with_native(
     if let Some((execution_id, _, _)) = live(conn, conversation_id).await? {
         return Err(ExecutionError::AlreadyLive { execution_id });
     }
-    // Строка родителя берётся до проверки и держится до фиксации: нативную запись для
-    // форка ниже откат не сменит между проверкой и чтением.
-    if let Some(parent) = row.try_get::<Option<Uuid>, _>("side_of")? {
-        crate::rewinds::share_source_in_tx(conn, parent).await?;
-        if crate::rewinds::unresolved(conn, parent).await? {
-            return Err(ExecutionError::ParentRewinding);
+    let fork = match row.try_get::<Option<Uuid>, _>("side_of")? {
+        Some(parent) => {
+            let source = fork_source(conn, parent).await?;
+            if source.rewinding {
+                return Err(ExecutionError::ParentRewinding);
+            }
+            Some((parent, source.native))
         }
-    }
+        None => None,
+    };
     if resolved.revision != preset_revision {
         crate::conversations::pin_preset_revision_in_tx(
             conn,
@@ -413,12 +450,13 @@ pub async fn start_in_tx_with_native(
     }
     // Боковой чат: read-only форк от текущей нативной записи родителя. Поля собираются
     // здесь, потому что нативный id читается заново при каждом старте.
-    if let Some(parent_id) = row.try_get::<Option<Uuid>, _>("side_of")? {
+    if let Some((parent_id, parent_native)) = fork {
         let mut side_instructions = payload["instructions"].clone();
         crate::side::prepare_start_in_tx(
             conn,
             conversation_id,
             parent_id,
+            parent_native,
             &mut side_instructions,
             &mut payload,
         )

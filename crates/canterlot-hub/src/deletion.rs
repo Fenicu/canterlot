@@ -680,8 +680,6 @@ async fn trash_in_tx(
     .bind(&known)
     .execute(&mut *conn)
     .await?;
-    // Копии уходят ниже: их курсоры и очереди берутся раньше строки родителя.
-    crate::side::lock_copy_journals_in_tx(&mut *conn, id).await?;
     sqlx::query_scalar::<_, Uuid>(
         "select q.conversation_id from queue_state q join conversations c on c.id=q.conversation_id
          where c.id=$1 and c.owner_id=$2 for update of q",
@@ -691,7 +689,6 @@ async fn trash_in_tx(
     .fetch_optional(&mut *conn)
     .await?
     .ok_or(DeleteError::NotFound)?;
-    crate::side::lock_copy_queues_in_tx(&mut *conn, id).await?;
     let trashed_at: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
         "select trashed_at from conversations where id=$1 and owner_id=$2 for no key update",
     )

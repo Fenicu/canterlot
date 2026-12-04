@@ -363,8 +363,8 @@ async fn a_report_waits_while_the_parent_rewind_is_not_seeded() {
     assert_eq!(started[0]["fork_from_native"], "seeded-native");
 }
 
-/// Откат, ещё не зафиксированный к приёмке отчёта: она ждёт его на строке родителя и копию не
-/// форкает.
+/// Откат, ещё не зафиксированный к приёмке отчёта: приёмка берёт строку родителя `for update`
+/// и поэтому видит его только после фиксации и копию не форкает.
 #[tokio::test]
 async fn a_report_admission_waits_for_a_concurrent_rewind() {
     let pool = canterlot_hub::testkit::db().await;

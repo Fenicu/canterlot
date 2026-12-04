@@ -13,20 +13,20 @@
 //! форкается. Исполнение, остановку которого заказал откат или его отмена, отгорожено и
 //! отметкой `executions.retired_reason`.
 //!
-//! Порядок блокировок — общий порядок хаба (docs/design/README.md): владелец, курсоры
-//! журналов, строка провайдера, очереди, строки разговоров, счётчики событий.
+//! Откат не берёт замков чужих разговоров. Порядок внутри своего (общий порядок хаба,
+//! docs/design/README.md):
 //!
 //! - откат: провайдер → очередь → строка разговора → счётчик;
 //! - отмена: очередь → строка отката → строка разговора → счётчик;
-//! - старт боковой копии: провайдер → очередь копии → строка родителя `for share`;
-//! - захват отправки: очередь → строка родителя `for share` → строка команды;
-//! - удаление копий: владелец → курсоры копий → очереди копий → строки разговоров;
-//! - приём журнала: курсор → провайдер → очередь → строка разговора (отгороженного
-//!   исполнения) → счётчики;
+//! - захват отправки работы модели: очередь → строка команды;
+//! - приём журнала и переход состояния отгороженного исполнения: курсор → провайдер →
+//!   очередь → строка разговора → счётчики;
 //! - отложенный запуск: провайдер → очередь. Под уже взятой очередью строка провайдера не
 //!   ждётся.
 //!
-//! Кто берёт и очередь копии, и строку родителя, берёт очередь первой.
+//! Боковые копии и «Ветка отсюда» читают состояние источника одним запросом без замков
+//! (`executions::fork_source`). Пути боковых чатов и удаления блокируют строки в том же
+//! порядке, что и без отката.
 
 use std::collections::{HashMap, HashSet};
 
@@ -303,66 +303,6 @@ pub(crate) async fn model_work_blocked(
         .bind(execution_id)
         .fetch_one(conn)
         .await?)
-}
-
-/// Строка разговора, из которого берут нативную запись или историю (форк бокового чата,
-/// «Ветка отсюда»). Откат держит её `for no key update`, поэтому чтение и откат
-/// сериализуются: либо читатель видит откат, либо откат ждёт его фиксации.
-pub(crate) async fn share_source_in_tx(
-    conn: &mut PgConnection,
-    source_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("select id from conversations where id=$1 for share")
-        .bind(source_id)
-        .execute(conn)
-        .await?;
-    Ok(())
-}
-
-/// Можно ли передавать машине старт боковой копии. Пока откат родителя не засеян, старт
-/// ждёт у хаба с видимым удержанием; записанный до отката форк от отгороженной нативной
-/// записи заменяется на текущую. `false` — команду не захватывать.
-pub(crate) async fn side_start_ready_in_tx(
-    conn: &mut PgConnection,
-    command_id: Uuid,
-    side_id: Uuid,
-    parent_id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    share_source_in_tx(conn, parent_id).await?;
-    let mut ready = !unresolved(conn, parent_id).await?;
-    let fenced_fork: bool = sqlx::query_scalar(
-        "select exists(
-           select 1 from commands c
-             join executions e on e.native_conversation_id=c.payload->>'fork_from_native'
-             join conversation_rewinds r on r.conversation_id=e.conversation_id
-                  and r.state<>'undone' and r.fence_generation>=e.generation
-            where c.id=$1 and e.conversation_id=$2)",
-    )
-    .bind(command_id)
-    .bind(parent_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    if ready && fenced_fork {
-        match executions::resumable_native_id(conn, parent_id).await? {
-            Some(native) => {
-                sqlx::query(
-                    "update commands set payload=payload||jsonb_build_object('fork_from_native',$2::text)
-                      where id=$1",
-                )
-                .bind(command_id)
-                .bind(native)
-                .execute(&mut *conn)
-                .await?;
-            }
-            None => ready = false,
-        }
-    }
-    if ready {
-        crate::side::clear_hold(conn, side_id).await?;
-    } else {
-        crate::side::hold_for_parent_in_tx(conn, side_id, Uuid::now_v7()).await?;
-    }
-    Ok(ready)
 }
 
 /// Живое исполнение разговора отгорожено.
@@ -786,22 +726,6 @@ async fn session_refusal(
              and c.delivery_state<>'completed'
              and (c.dispatch_claimed_at is not null or c.delivery_state='stored_on_machine')
              and e.state in ('created','starting','running','stopping'))",
-    )
-    .fetch_one(&mut *conn)
-    .await?
-    {
-        return Ok(Some(RewindRefusal::CommandInFlight));
-    }
-    // Старт копии с неизвестным исходом может форкнуть разговор уже после отката: сохранённая
-    // машиной команда ещё не значит, что адаптер скопировал запись. Потерянное исполнение
-    // исходом не считается.
-    if exists(
-        "select exists(select 1 from commands c
-           join conversations s on s.id=c.conversation_id
-           join executions e on e.id=c.execution_id
-           where s.side_of=$1 and c.kind='start_execution' and c.delivery_state<>'completed'
-             and (c.dispatch_claimed_at is not null or c.delivery_state='stored_on_machine')
-             and e.state not in ('stopped','failed'))",
     )
     .fetch_one(&mut *conn)
     .await?
