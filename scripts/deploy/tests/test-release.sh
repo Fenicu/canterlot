@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # scripts/release.sh: prepare (бамп во всех местах, запись CHANGES), предусловия ship,
 # фазы, публикация только при done и нуле мягких ошибок, повтор репетиции только на
-# переходных кодах, боевой прогон никогда не повторяется, --continue, журнал и итог
+# переходных кодах, боевой прогон не повторяется, кроме доказанного отказа на воротах
+# чтения, --continue, журнал и итог
 # на каждом пути. Большинство кейсов — с cutover.sh по сценарию; два — через
 # настоящий cutover.sh на стенде cutover-fixture.
 # shellcheck disable=SC2015 # assert pattern: both branches always exit 0
@@ -627,6 +628,98 @@ for plan in "execute refused phase=token fail_codes=token_invalid" "execute refu
     assert_eq "$(calls_count '--execute')/$(rres status)" "1/failed_before_cutover" "one real run, STOP: ${plan}"
     teardown_case
 done
+case_end
+
+# ---------------------------------------------------------------- отказ на воротах чтения
+# Боевой прогон отказал на воротах чтения до любой записи (status=refused, phase=preflight,
+# vzdump/worker/hub нет, сигнала нет): --continue повторяет его свежей репетицией и боевым
+# прогоном тем же путём, но не больше двух раз за выпуск.
+case_begin "--continue retries a proven read-gate refusal with a fresh rehearsal and the real run"
+setup_release readgate
+cutover_plan "rehearse pass" "execute refused phase=preflight fail_codes=vzdump_busy" "rehearse pass" "execute done"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rstate phase_execute)" "1/failed_before_cutover/refused" "the first run stops with the refusal saved"
+cp "${RDIR}/cutover-${RVER}-1.result" "${FAKE_ROOT}/state/cutover-1.before"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "continue: exit 0"
+assert_eq "$(calls_count '--rehearse')/$(calls_count '--execute')" "1/1" "one fresh rehearsal, one real run"
+assert_eq "$(rres status)" "done" "result: done"
+assert_eq "$(rstate phase_execute)/$(rstate execute_readgate_retries)" "done/1" "state: execute done, the retry recorded"
+T2="$(sed -n 's/^token=//p' "${RDIR}/rehearsal-${RVER}-2.result")"
+assert_contains "${FAKE_ROOT}/state/calls.log" "--confirm ${T2} " "the real run uses the fresh token"
+cmp -s "${RDIR}/cutover-${RVER}-1.result" "${FAKE_ROOT}/state/cutover-1.before" && case_ok "the refused attempt's result is kept" || case_fail "the refused attempt's result was overwritten"
+[ -f "${RDIR}/cutover-${RVER}-2.result" ] && [ -f "${RDIR}/rehearsal-${RVER}-2.result" ] && case_ok "the retry took the next cutover and rehearsal numbers" || case_fail "the retry reused a number"
+teardown_case
+case_end
+
+case_begin "--continue retries a read-gate refusal on the path chosen before the first real run"
+setup_release readgate-fast
+route_is fast "fixture fast"
+cutover_plan "execute refused phase=preflight fail_codes=backup_window" "execute done vzdump_done=no vzdump_skipped=yes"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)" "1/failed_before_cutover" "the first run stops"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres status)" "0/done" "continue: done"
+assert_eq "$(calls_count '--rehearse')/$(calls_count '--execute')" "0/1" "no rehearsal on the fast path, one real run"
+assert_eq "$(grep -- '--execute' "${FAKE_ROOT}/state/calls.log" | grep -c -- '--fast')" "1" "the real run kept --fast"
+teardown_case
+case_end
+
+case_begin "--continue never retries a read-gate refusal that shows a write, a signal or no complete result"
+i=0
+for plan in "execute refused phase=preflight worker_stopped=yes" \
+    "execute refused phase=preflight signal=TERM" \
+    "execute truncated phase=preflight"; do
+    i=$((i + 1))
+    setup_release "readgate-no-$i"
+    cutover_plan "rehearse pass" "${plan}" "rehearse pass" "execute done"
+    run_release ship "${RVER}"
+    assert_eq "${RREL_RC}" "1" "[${plan}] the first run stops"
+    : >"${FAKE_ROOT}/state/calls.log"
+    run_release ship "${RVER}" --continue
+    assert_eq "${RREL_RC}/$(rres status)" "1/continue_refused" "[${plan}] continue: continue_refused"
+    assert_eq "$(calls_count 'cutover ')" "0" "[${plan}] continue: no rehearsal, no cutover"
+    assert_eq "$(rstate execute_readgate_retries)" "" "[${plan}] no retry was recorded"
+    teardown_case
+done
+case_end
+
+case_begin "--continue stops retrying a read-gate refusal after the fixed limit"
+setup_release readgate-limit
+cutover_plan "rehearse pass" "execute refused phase=preflight fail_codes=hub_readyz" \
+    "rehearse pass" "execute refused phase=preflight fail_codes=hub_readyz" \
+    "rehearse pass" "execute refused phase=preflight fail_codes=hub_readyz"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "the first run stops"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rstate execute_readgate_retries)" "1/1" "retry 1 ran and was recorded"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rstate execute_readgate_retries)" "1/2" "retry 2 ran and was recorded"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres status)" "1/continue_refused" "the third continue refuses"
+assert_eq "$(calls_count 'cutover ')" "0" "no third retry"
+assert_contains "${FAKE_ROOT}/release.out" "retries of 2 are used up" "the limit is named"
+teardown_case
+case_end
+
+case_begin "a fresh ship after the state was moved aside numbers new cutover and rehearsal files after the existing ones"
+setup_release renumber
+cutover_plan "rehearse pass" "execute done" "rehearse pass" "execute done"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "the first run is done"
+cp "${RDIR}/cutover-${RVER}-1.result" "${FAKE_ROOT}/state/cutover-1.before"
+cp "${RDIR}/rehearsal-${RVER}-1.result" "${FAKE_ROOT}/state/rehearsal-1.before"
+mv "${RDIR}/release-${RVER}.state" "${RDIR}/release-${RVER}.state.moved-aside"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "a fresh ship after the state was moved aside is done"
+assert_eq "$(rstate rehearsals)/$(rstate executes)" "2/2" "state counters continue after the existing files"
+[ -f "${RDIR}/rehearsal-${RVER}-2.result" ] && [ -f "${RDIR}/cutover-${RVER}-2.result" ] && case_ok "the new run used #2" || case_fail "the new run reused #1"
+cmp -s "${RDIR}/cutover-${RVER}-1.result" "${FAKE_ROOT}/state/cutover-1.before" && cmp -s "${RDIR}/rehearsal-${RVER}-1.result" "${FAKE_ROOT}/state/rehearsal-1.before" && case_ok "the earlier files are untouched" || case_fail "the earlier files were overwritten"
+assert_contains "${FAKE_ROOT}/state/calls.log" "--result ${RDIR}/cutover-${RVER}-2.result" "the real run wrote the #2 result"
+teardown_case
 case_end
 
 # ---------------------------------------------------------------- прогрев spec_compat
