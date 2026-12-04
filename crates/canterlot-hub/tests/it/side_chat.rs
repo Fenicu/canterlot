@@ -102,6 +102,8 @@ impl Fixture {
         .execute(&self.pool)
         .await
         .unwrap();
+        // Форкается только записанная беседа: ход с принятым вводом.
+        testkit::seed_recorded_turn(&self.pool, id).await;
         id
     }
 
@@ -273,6 +275,31 @@ async fn side_every_execution_start_carries_the_side_preset() {
             .unwrap();
         assert_side_preset(&f.start_payload(side_id).await, harness);
     }
+}
+
+/// Беседу без хода CLI не записал: форк берётся от последней записанной.
+#[tokio::test]
+async fn side_forks_the_last_recorded_native_session() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("claude_code").await;
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state,native_conversation_id)
+         values($1,$2,2,'stopped','unrecorded-native')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let side_id = f.side(parent).await;
+    executions::start(&f.pool, f.owner, side_id, Uuid::now_v7())
+        .await
+        .unwrap();
+    assert_eq!(
+        f.start_payload(side_id).await["fork_from_native"],
+        "parent-native"
+    );
 }
 
 #[tokio::test]

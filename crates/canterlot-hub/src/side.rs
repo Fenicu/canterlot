@@ -69,22 +69,6 @@ pub struct SideView {
     pub created: bool,
 }
 
-/// Нативная запись родителя, которую форкает копия.
-pub async fn current_native(
-    conn: &mut PgConnection,
-    id: Uuid,
-) -> Result<Option<String>, sqlx::Error> {
-    Ok(sqlx::query_scalar(
-        "select native_conversation_id from executions
-          where conversation_id=$1 and native_conversation_id is not null
-          order by generation desc limit 1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *conn)
-    .await?
-    .flatten())
-}
-
 /// Родитель занят ходом. OpenCode форкают только на простое: второй сервер на общей
 /// базе при активном ходе не проверен и может запустить восстановление чужого хода.
 /// Pi читает файл родителя через `--fork`, пока родитель может в него писать.
@@ -122,7 +106,9 @@ pub(crate) async fn prepare_start_in_tx(
     instructions: &mut Value,
     payload: &mut Value,
 ) -> Result<(), sqlx::Error> {
-    let parent_native = current_native(conn, parent_id).await?.unwrap_or_default();
+    let parent_native = executions::resumable_native_id(conn, parent_id)
+        .await?
+        .unwrap_or_default();
     payload["isolate_mcp"] = json!(true);
     payload["canterlot_mcp"] = json!("side");
     payload["fork_from_native"] = json!(parent_native);
@@ -211,7 +197,10 @@ pub async fn create(
                     created: false,
                 });
             }
-            if current_native(&mut *conn, parent_id).await?.is_none() {
+            if executions::resumable_native_id(&mut *conn, parent_id)
+                .await?
+                .is_none()
+            {
                 return Err(SideError::NoNativeId);
             }
             if parent_busy(&mut *conn, parent_id).await? {

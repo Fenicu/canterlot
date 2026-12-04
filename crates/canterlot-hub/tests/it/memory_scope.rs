@@ -242,6 +242,7 @@ async fn spawn_side_fork_routine_copy_inherit_parent_scope(pool: PgPool) {
         .execute(&pool)
         .await
         .unwrap();
+    testkit::seed_recorded_turn(&pool, parent).await;
     let side = side::create(&pool, seed.owner_id, parent, Uuid::now_v7(), &registry)
         .await
         .unwrap();

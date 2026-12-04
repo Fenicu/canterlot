@@ -1387,7 +1387,7 @@ async fn start_report_copy(
         return Err(Skip::new(RunState::Failed, "report_capability_missing"));
     }
     // Форкать нечего: сессия ещё не сделала ни одного хода.
-    if crate::side::current_native(tx, parent_id)
+    if crate::executions::resumable_native_id(tx, parent_id)
         .await
         .map_err(db)?
         .is_none()

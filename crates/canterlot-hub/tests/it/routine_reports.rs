@@ -41,6 +41,7 @@ async fn with_native(f: &Fixture) {
     .execute(&f.pool)
     .await
     .unwrap();
+    testkit::seed_recorded_turn(&f.pool, f.seed.conversation_id).await;
 }
 
 async fn post_schedule(f: &Fixture, target: Value) -> (u16, Value) {
