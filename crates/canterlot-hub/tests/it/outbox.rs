@@ -764,12 +764,18 @@ async fn oversize_command_is_rejected_not_sent() {
     let hub = spawn_test_hub(pool.clone(), timers()).await;
     let (machine, conversation) = setup(&pool, &hub).await;
     let submitted = input(&pool, &hub, conversation).await;
-    sqlx::query("update commands set payload = jsonb_set(payload, '{content}', $2) where id = $1")
-        .bind(submitted.command_id)
-        .bind(json!([{"type":"text", "text":"x".repeat(262_145)}]))
-        .execute(&pool)
-        .await
-        .unwrap();
+    // Выдача собирает команду из ввода, поэтому велик должен быть и он.
+    for sql in [
+        "update inputs set content = $2 where command_id = $1",
+        "update commands set payload = jsonb_set(payload, '{content}', $2) where id = $1",
+    ] {
+        sqlx::query(sql)
+            .bind(submitted.command_id)
+            .bind(json!([{"type":"text", "text":"x".repeat(262_145)}]))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
     let mut worker = Worker::connect(&hub, &machine).await;
     timeout(Duration::from_secs(3), async {
         loop {

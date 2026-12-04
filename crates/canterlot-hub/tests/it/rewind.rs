@@ -2558,6 +2558,35 @@ async fn deferred_notes_wait_for_a_later_carrier_that_fits(pool: PgPool) {
     assert!(texts(&rig.payload(command).await["content"]).contains("ддд"));
 }
 
+/// Заметка, переставшая помещаться, не остаётся в тексте повторной выдачи.
+async fn a_redispatched_carrier_is_rebuilt_from_scratch(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.rewind(second.input).await;
+    let execution = rig.restarted(old, "native-2").await;
+    rig.turn(execution, "заново", "ответ").await;
+    let note = note_for(&rig, "короткая заметка".into()).await;
+    rig.say("дальше").await;
+    let (command, attempt) = rig.dispatched().await;
+    assert!(texts(&rig.payload(command).await["content"]).contains("короткая заметка"));
+    rig.receipt(
+        command,
+        attempt,
+        // Эта причина удержания не ставит.
+        InputReceipt::DispatchDeferred {
+            reason: "capability_missing".into(),
+        },
+    )
+    .await;
+    sqlx::query("update inputs set content=$2 where id=$1")
+        .bind(note)
+        .bind(json!([{"type":"text","text":"д".repeat(140_000)}]))
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    let (command, _) = rig.dispatched().await;
+    assert_eq!(texts(&rig.payload(command).await["content"]), "дальше");
+}
+
 async fn an_input_that_cannot_fit_is_held_visibly_and_editable(pool: PgPool) {
     let (rig, old, _, second) = two_turns(pool).await;
     rig.rewind(second.input).await;
@@ -2611,6 +2640,7 @@ async fn rewind_envelope_table() {
         notes_that_do_not_fit_beside_the_history_wait,
         an_input_that_cannot_fit_is_held_visibly_and_editable,
         deferred_notes_wait_for_a_later_carrier_that_fits,
+        a_redispatched_carrier_is_rebuilt_from_scratch,
     );
 }
 

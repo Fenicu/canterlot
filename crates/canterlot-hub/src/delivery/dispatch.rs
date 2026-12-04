@@ -394,15 +394,13 @@ pub async fn dispatch_next(
             .is_none_or(|payload| crate::rewinds::fits_with_content(payload, content))
     };
     let noted = with_service_notes(&mut *conn, conversation_id, input_id, &fits).await?;
-    if !noted.notes.is_empty() {
-        sqlx::query(
-            "update commands set payload=jsonb_set(payload,'{content}',$2::jsonb) where id=$1",
-        )
+    // Всегда: после отложенной или отозванной выдачи в команде остаётся прежний текст с
+    // заметками, которые могли перестать помещаться.
+    sqlx::query("update commands set payload=jsonb_set(payload,'{content}',$2::jsonb) where id=$1")
         .bind(command_id)
         .bind(&noted.content)
         .execute(&mut *conn)
         .await?;
-    }
     let (attempt, machine_id): (i32, Uuid) = sqlx::query_as(
         "update commands set delivery_state = 'pending', dispatch_attempt = dispatch_attempt + 1,
                 execution_id = $2, execution_generation = $3, last_status = null,
