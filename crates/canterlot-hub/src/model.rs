@@ -154,6 +154,12 @@ pub enum PauseReason {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         compaction: Option<CompactionProgress>,
     },
+    /// Беседа не помещается в окно модели или тарифа. Стоит рядом с `fatal_error`:
+    /// клиент, не знающий причины, показывает прежнюю карточку ошибки.
+    ContextExhausted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction: Option<CompactionProgress>,
+    },
 }
 
 /// Ход сжатия контекста, запрошенного владельцем.
@@ -176,6 +182,7 @@ impl PauseReason {
             Self::RestorePending => "restore_pending",
             Self::Hibernated => "hibernated",
             Self::SessionStuck { .. } => "session_stuck",
+            Self::ContextExhausted { .. } => "context_exhausted",
         }
     }
 }
@@ -197,6 +204,7 @@ impl FromStr for PauseReason {
             "unconfirmed_delivery" => Err(ModelError::MissingReasonData("unconfirmed_delivery")),
             "owner_lost" => Ok(Self::OwnerLost),
             "session_stuck" => Ok(Self::SessionStuck { compaction: None }),
+            "context_exhausted" => Ok(Self::ContextExhausted { compaction: None }),
             "restore_pending" => Ok(Self::RestorePending),
             "hibernated" => Ok(Self::Hibernated),
             _ => Err(ModelError::UnknownValue {

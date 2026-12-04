@@ -376,7 +376,9 @@ pub async fn request_stop_guarded_in_tx(
 fn set_compaction(queue: &mut LockedQueue, wanted: Option<CompactionProgress>) -> bool {
     let mut found = false;
     for reason in &mut queue.pause_reasons.0 {
-        if let PauseReason::SessionStuck { compaction } = reason {
+        if let PauseReason::SessionStuck { compaction }
+        | PauseReason::ContextExhausted { compaction } = reason
+        {
             *compaction = wanted;
             found = true;
         }
@@ -385,7 +387,7 @@ fn set_compaction(queue: &mut LockedQueue, wanted: Option<CompactionProgress>) -
 }
 
 /// Сжатие тратит токены, поэтому только по действию владельца: между ходами живого
-/// исполнения, в застрявшей сессии с пометкой прогресса в причине паузы.
+/// исполнения. В паузах, которые оно лечит, прогресс помечается в причине.
 pub async fn request_compaction(
     pool: &PgPool,
     owner_id: Uuid,
@@ -419,7 +421,7 @@ pub async fn request_compaction(
                     reason: "no_live_execution",
                 });
             };
-            // Кнопка доступна и вне застрявшей паузы; в ней помечаем прогресс в причине.
+            // Кнопка доступна и вне этих пауз; в них помечаем прогресс в причине.
             set_compaction(&mut queue, Some(CompactionProgress::Requested));
             let existing: Option<Uuid> = sqlx::query_scalar(
                 "select id from commands where conversation_id = $1 and kind = 'compact_session'
@@ -648,8 +650,8 @@ pub async fn on_session_stuck_in_tx(
     Ok(())
 }
 
-/// Итог сжатия: удача снимает застрявшую паузу и очередь идёт дальше, отказ оставляет
-/// карточку. Вне паузы очередь не трогаем: лишнее `queue_resumed` дёрнуло бы ленту.
+/// Итог сжатия: удача снимает паузу застрявшей сессии или переполнения и очередь идёт
+/// дальше, отказ оставляет карточку. Вне паузы очередь не трогаем: лишнее `queue_resumed` дёрнуло бы ленту.
 pub async fn on_compaction_done_in_tx(
     conn: &mut PgConnection,
     run: &ExecutionRef,
@@ -657,19 +659,19 @@ pub async fn on_compaction_done_in_tx(
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     let mut queue = lock_run(conn, run).await?;
-    if !queue
-        .pause_reasons
-        .0
-        .iter()
-        .any(|reason| matches!(reason, PauseReason::SessionStuck { .. }))
-    {
+    let overflow = |reason: &PauseReason| matches!(reason, PauseReason::ContextExhausted { .. });
+    let curable = |reason: &PauseReason| {
+        overflow(reason) || matches!(reason, PauseReason::SessionStuck { .. })
+    };
+    if !queue.pause_reasons.0.iter().any(curable) {
         return Ok(());
     }
     if ok {
-        queue
-            .pause_reasons
-            .0
-            .retain(|reason| !matches!(reason, PauseReason::SessionStuck { .. }));
+        // `fatal_error` рядом с переполнением — тот же отказ и снимается вместе с ним.
+        let overflowed = queue.pause_reasons.0.iter().any(overflow);
+        queue.pause_reasons.0.retain(|reason| {
+            !curable(reason) && !(overflowed && *reason == PauseReason::FatalError)
+        });
     } else {
         set_compaction(&mut queue, Some(CompactionProgress::Failed));
     }

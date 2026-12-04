@@ -5120,6 +5120,10 @@ export interface components {
             compaction?: components["schemas"]["CompactionProgress"] | null;
             /** @enum {string} */
             reason: "session_stuck";
+        } | {
+            compaction?: components["schemas"]["CompactionProgress"] | null;
+            /** @enum {string} */
+            reason: "context_exhausted";
         };
         PendingMachineView: {
             /**

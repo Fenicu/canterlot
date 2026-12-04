@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 //! Застрявшая сессия: факт воркера ставит очередь на паузу, владелец просит сжатие,
-//! итог сжатия снимает паузу.
+//! итог сжатия снимает паузу. Переполнение контекста идёт тем же путём после возобновления.
 
 use canterlot_hub::{
     delivery::control::{self, CompactOutcome, ControlError},
@@ -97,6 +97,55 @@ impl Run {
         self.send(pool, fact).await;
     }
 
+    /// Исполнение упало переполнением контекста: тот же переход, что приносит воркер.
+    async fn overflow(&self, pool: &PgPool) {
+        for (state, outcome) in [
+            (ExecutionState::Stopping, None),
+            (ExecutionState::Failed, Some("context_exhausted")),
+        ] {
+            executions::set_state(
+                pool,
+                self.execution.execution_id,
+                state,
+                outcome,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    /// Новое исполнение той же беседы; очередь и её паузы остаются как есть.
+    async fn resume(&mut self, pool: &PgPool) {
+        self.execution = executions::start(
+            pool,
+            self.seed.owner_id,
+            self.seed.conversation_id,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        for state in [ExecutionState::Starting, ExecutionState::Running] {
+            executions::set_state(
+                pool,
+                self.execution.execution_id,
+                state,
+                None,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+        }
+        self.journal = Uuid::now_v7();
+        self.seq = 0;
+        let opened = Body::JournalOpened(JournalOpened {
+            execution_id: self.execution.execution_id.to_string(),
+            generation: self.execution.generation as u64,
+            supervisor_protocol_version: 1,
+        });
+        self.send(pool, opened).await;
+    }
+
     async fn status(&mut self, pool: &PgPool, command: Uuid, state: CompactionState) {
         let fact = Body::CompactionStatus(CompactionStatus {
             command_id: command.to_string(),
@@ -130,6 +179,13 @@ impl Run {
 
 fn stuck(compaction: Option<CompactionProgress>) -> PauseReason {
     PauseReason::SessionStuck { compaction }
+}
+
+fn overflowed(compaction: Option<CompactionProgress>) -> Vec<PauseReason> {
+    vec![
+        PauseReason::FatalError,
+        PauseReason::ContextExhausted { compaction },
+    ]
 }
 
 fn id_of(outcome: CompactOutcome) -> Uuid {
@@ -199,4 +255,55 @@ async fn finished_compaction_lifts_the_pause() {
             .unwrap();
     assert_eq!(row.0, "completed");
     assert_eq!(row.1["status"], "completed");
+}
+
+#[tokio::test]
+async fn context_overflow_names_the_pause_and_compaction_lifts_it() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    run.overflow(&pool).await;
+    assert_eq!(run.pauses(&pool).await, overflowed(None));
+    // Без живого исполнения сжимать нечем.
+    assert!(run.compact(&pool, KEY).await.is_err());
+
+    run.resume(&pool).await;
+    assert_eq!(run.pauses(&pool).await, overflowed(None));
+    let command = id_of(run.compact(&pool, OTHER_KEY).await.unwrap());
+    assert_eq!(
+        run.pauses(&pool).await,
+        overflowed(Some(CompactionProgress::Requested))
+    );
+    run.status(&pool, command, CompactionState::SentToAgent)
+        .await;
+    run.status(&pool, command, CompactionState::Completed).await;
+    // Причина снята вместе с общей «ошибкой агента»: очередь идёт дальше сама.
+    assert_eq!(run.pauses(&pool).await, vec![]);
+}
+
+#[tokio::test]
+async fn failed_compaction_of_an_overflow_keeps_the_pause() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    run.overflow(&pool).await;
+    run.resume(&pool).await;
+    let command = id_of(run.compact(&pool, KEY).await.unwrap());
+    run.status(&pool, command, CompactionState::SentToAgent)
+        .await;
+    run.status(&pool, command, CompactionState::Failed).await;
+    assert_eq!(
+        run.pauses(&pool).await,
+        overflowed(Some(CompactionProgress::Failed))
+    );
+}
+
+#[tokio::test]
+async fn execution_ending_mid_compaction_closes_the_overflow_progress() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::start(&pool).await;
+    run.overflow(&pool).await;
+    run.resume(&pool).await;
+    run.compact(&pool, KEY).await.unwrap();
+    run.overflow(&pool).await;
+    // Второй отказ подряд не плодит причин и начинает карточку заново.
+    assert_eq!(run.pauses(&pool).await, overflowed(None));
 }
