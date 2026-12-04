@@ -57,6 +57,13 @@ for n,line in enumerate(sys.stdin,1):
         elif frame=='@wait':
             (d/'waiting').write_text('1')
             while True: time.sleep(1)
+        elif frame=='@control':
+            # Дождаться запроса прерывания посреди хода и ответить квитанцией: цикл
+            # выше прочёл бы его только после всех кадров этого ввода.
+            line=sys.stdin.readline()
+            with (d/'stdin.log').open('a') as f: f.write(line)
+            control=json.loads(line)
+            emit({'type':'control_response','response':{'subtype':'success','request_id':control['request_id'],'response':{'still_queued':[]}}})
         elif frame=='@stdin':
             # Ждать следующей строки stdin, не читая её: кадр вливания уже записан.
             select.select([sys.stdin],[],[])

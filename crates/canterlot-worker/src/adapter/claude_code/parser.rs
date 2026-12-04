@@ -1837,6 +1837,11 @@ impl Parser {
         };
         let ended = self.result_command(value, out);
         let finished = ended.command;
+        // Прерван пробуждающий ход, за которым ждёт записанное сообщение: команду итог не
+        // закрывает, а сопровождению всё равно надо знать, что прерванный прогон кончился.
+        if end == RunEnd::Interrupted && finished.is_none() && ended.adopted.is_none() {
+            out.push(Parsed::Event(AdapterEvent::InterruptedRunEnded));
+        }
         if !self.command_open {
             out.push(Parsed::Event(AdapterEvent::Phase {
                 phase: Phase::AwaitingInput,
