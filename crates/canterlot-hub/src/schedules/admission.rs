@@ -1366,6 +1366,10 @@ async fn start_report_copy(
     content: Vec<ContentBlock>,
 ) -> Result<StartedReport, Skip> {
     let db = |_| Skip::new(RunState::Failed, "database_unavailable");
+    // Строка провайдера раньше строк разговоров: копия поднимается в этой же транзакции.
+    crate::executions::share_provider_in_tx(tx, schedule.owner_id, parent_id)
+        .await
+        .map_err(db)?;
     let parent = sqlx::query(
         "select machine_id,harness,workdir,model,effort,title from conversations
           where id=$1 and owner_id=$2 and trashed_at is null and side_of is null

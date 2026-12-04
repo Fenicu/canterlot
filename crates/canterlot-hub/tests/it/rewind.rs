@@ -13,6 +13,7 @@ use axum::http::Method;
 use canterlot_hub::{
     blocks::{self, ExecutionRef, checksum},
     config::SessionToolsConfig,
+    deletion,
     delivery::{
         dispatch::{self, DispatchOutcome, GateInputs},
         receipts::{InputReceipt, apply_input_receipt, apply_run_finished},
@@ -2599,3 +2600,75 @@ async fn a_restart_never_waits_for_the_provider_row(pool: PgPool) {
 async fn rewind_restart_does_not_wait_for_the_provider() {
     a_restart_never_waits_for_the_provider_row(canterlot_hub::testkit::db().await).await;
 }
+
+/// Ждёт, пока на замках этой базы не встанут `count` соединений.
+async fn blocked_backends(pool: &PgPool, count: i64) {
+    for _ in 0..200_000 {
+        let blocked: i64 = sqlx::query_scalar(
+            "select count(*) from pg_stat_activity
+              where datname=current_database() and wait_event_type='Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked >= count {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("{count} blocked backends never appeared");
+}
+
+/// Старт копии держит её очередь и ждёт строку родителя, удаление идёт встречно. Строка копии,
+/// удержанная посторонней транзакцией, останавливает удаление на середине.
+async fn removal_against_a_side_start(pool: PgPool, trash: bool) {
+    let (rig, execution) = Rig::started(pool).await;
+    rig.turn(execution, "первое", "ответ").await;
+    let side_id = rig.side().await;
+    if trash {
+        rig.stopped(execution).await;
+    }
+    let mut blocker = rig.pool().begin().await.unwrap();
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(side_id)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let removal = async {
+        if trash {
+            deletion::trash(rig.pool(), rig.f.owner, rig.id, "trash", Uuid::now_v7())
+                .await
+                .map_err(|error| format!("{error:?}"))
+        } else {
+            side::remove(rig.pool(), rig.f.owner, rig.id, Uuid::now_v7())
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}"))
+        }
+    };
+    let start = async {
+        blocked_backends(rig.pool(), 1).await;
+        executions::start(rig.pool(), rig.f.owner, side_id, Uuid::now_v7()).await
+    };
+    let release = async {
+        blocked_backends(rig.pool(), 2).await;
+        blocker.commit().await.unwrap();
+    };
+    let (removed, started, ()) = tokio::join!(removal, start, release);
+    assert!(removed.is_ok(), "{removed:?}");
+    assert!(
+        !matches!(started, Err(executions::ExecutionError::Db(_))),
+        "{started:?}"
+    );
+}
+
+#[tokio::test]
+async fn side_chat_removal_and_start_share_one_lock_order() {
+    removal_against_a_side_start(canterlot_hub::testkit::db().await, false).await;
+}
+
+#[tokio::test]
+async fn parent_trash_and_side_start_share_one_lock_order() {
+    removal_against_a_side_start(canterlot_hub::testkit::db().await, true).await;
+}
+

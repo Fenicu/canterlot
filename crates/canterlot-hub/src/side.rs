@@ -266,6 +266,39 @@ pub(crate) async fn insert_copy_in_tx(
     Ok(id)
 }
 
+/// Курсоры журналов копий родителя. Общий порядок: курсоры, очереди, затем строки разговоров.
+pub(crate) async fn lock_copy_journals_in_tx(
+    conn: &mut PgConnection,
+    parent_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "select jc.journal_id from journal_cursors jc
+           join executions e on e.id=jc.execution_id
+           join conversations s on s.id=e.conversation_id
+          where s.side_of=$1 order by jc.journal_id for update of jc",
+    )
+    .bind(parent_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Очереди копий родителя. Берутся раньше строки родителя и строк копий: старт копии держит
+/// её очередь и ждёт строку родителя.
+pub(crate) async fn lock_copy_queues_in_tx(
+    conn: &mut PgConnection,
+    parent_id: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select q.conversation_id from queue_state q
+           join conversations s on s.id=q.conversation_id
+          where s.side_of=$1 order by q.conversation_id for update of q",
+    )
+    .bind(parent_id)
+    .fetch_all(conn)
+    .await
+}
+
 /// Удаление копии: сначала остановка, затем обычный путь удаления. Ответ `false` —
 /// исполнение ещё живо, его остановку заказали, строки уберёт следующий проход.
 pub(crate) async fn stop_and_delete_in_tx(
@@ -292,6 +325,8 @@ pub(crate) async fn stop_and_delete_for_parent_in_tx(
     parent_id: Uuid,
     correlation_id: Uuid,
 ) -> Result<bool, crate::deletion::DeleteError> {
+    lock_copy_journals_in_tx(conn, parent_id).await?;
+    lock_copy_queues_in_tx(conn, parent_id).await?;
     let sides: Vec<Uuid> =
         sqlx::query_scalar("select id from conversations where side_of=$1 order by id for update")
             .bind(parent_id)
@@ -312,6 +347,11 @@ pub async fn remove(
 ) -> Result<bool, SideError> {
     let removed = crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
+            // Владелец раньше всего, как в остальных удалениях; очереди копий раньше строки
+            // родителя.
+            crate::conversations::lock_owner(&mut *conn, owner_id).await?;
+            lock_copy_journals_in_tx(&mut *conn, parent_id).await?;
+            let locked = lock_copy_queues_in_tx(&mut *conn, parent_id).await?;
             let parent: Option<Uuid> = sqlx::query_scalar(
                 "select id from conversations where id=$1 and owner_id=$2 for update",
             )
@@ -329,6 +369,10 @@ pub async fn remove(
             .fetch_optional(&mut *conn)
             .await?;
             let Some(side) = side else { return Ok(false) };
+            // Копия, заведённая между замками: её очередь брать уже поздно, удаление повторяют.
+            if !locked.contains(&side) {
+                return Err(SideError::Live);
+            }
             stop_and_delete_in_tx(&mut *conn, owner_id, side, correlation_id)
                 .await
                 .map_err(|error| match error {
@@ -632,6 +676,7 @@ async fn release_waiting(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 async fn release_one(pool: &PgPool, id: Uuid, owner_id: Uuid) -> Result<(), sqlx::Error> {
     let mut tx = crate::db::begin(pool).await?;
+    executions::share_provider_in_tx(&mut tx, owner_id, id).await?;
     clear_hold(&mut tx, id).await?;
     match executions::start_in_tx(&mut tx, owner_id, id, Uuid::now_v7()).await {
         // Откат родителя начался между выборкой и стартом: удержание остаётся.

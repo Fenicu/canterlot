@@ -2444,6 +2444,16 @@ async fn submit_message_in_tx_with_device(
     draft_device: Option<&str>,
 ) -> Result<crate::delivery::SubmittedInput, crate::delivery::SubmitError> {
     ensure_owned_in_tx(conn, req).await?;
+    // Ввод в боковой чат поднимает копию в этой же транзакции: строка провайдера раньше очереди.
+    let side: bool = sqlx::query_scalar(
+        "select exists(select 1 from conversations where id=$1 and side_of is not null)",
+    )
+    .bind(req.conversation_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if side {
+        crate::executions::share_provider_in_tx(conn, req.owner_id, req.conversation_id).await?;
+    }
     let submitted = crate::delivery::submit::submit_message_input_in_tx(
         conn,
         &crate::delivery::SubmitInput {
