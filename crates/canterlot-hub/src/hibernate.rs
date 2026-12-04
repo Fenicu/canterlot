@@ -457,17 +457,18 @@ pub async fn wake_in_tx(
     // Вызывающий держит очередь, а строка провайдера берётся раньше неё, поэтому здесь она
     // не ждётся: занятая откладывает запуск на отдельную транзакцию
     // ([`crate::rewinds::run_deferred_restarts`]).
-    if !executions::share_provider_without_waiting(conn, owner_id, conversation_id).await? {
-        if let Some((execution_id, ..)) = latest {
-            sqlx::query("update executions set restart_due=true where id=$1")
-                .bind(execution_id)
-                .execute(conn)
-                .await?;
-        }
-        return Ok(false);
-    }
-    match executions::start_in_tx(&mut *conn, owner_id, conversation_id, correlation_id).await {
+    match executions::start_held_in_tx(&mut *conn, owner_id, conversation_id, correlation_id).await
+    {
         Ok(_) => {}
+        Err(executions::ExecutionError::ProviderBusy) => {
+            if let Some((execution_id, ..)) = latest {
+                sqlx::query("update executions set restart_due=true where id=$1")
+                    .bind(execution_id)
+                    .execute(conn)
+                    .await?;
+            }
+            return Ok(false);
+        }
         Err(executions::ExecutionError::Db(error)) => return Err(error),
         Err(executions::ExecutionError::ParentRewinding) => {
             crate::side::hold_for_parent_in_tx(conn, conversation_id, correlation_id).await?;

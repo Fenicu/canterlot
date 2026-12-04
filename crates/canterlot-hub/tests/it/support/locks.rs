@@ -1,9 +1,13 @@
 //! Поставленные чередования транзакций: тест сам держит замки одной стороны, настоящий код
 //! идёт другой, а порядок проверяется по тому, что он успел занять, пока ждёт.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    future::Future,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use sqlx::{PgPool, Postgres, Transaction};
+use uuid::Uuid;
 
 /// Столько раз опрашивается база, прежде чем признать, что сигнала не будет.
 const POLLS: usize = 200_000;
@@ -73,4 +77,86 @@ pub async fn assert_free(
         .execute(&mut **tx)
         .await
         .unwrap_or_else(|error| panic!("the waiting side already holds it: {sql}: {error}"));
+}
+
+/// Учётная запись харнесса сменилась между чтением и замком пути `path`: взятая им строка пары
+/// уже не та, а новую держит разбор лимитов, который ждёт очередь `queue`. Путь не должен ждать
+/// новую строку, держа эту очередь. Строка прежней пары сначала занята, чтобы смена пришлась
+/// ровно между чтением и замком.
+pub async fn relabel_before_the_lock<T>(
+    pool: &PgPool,
+    machine: Uuid,
+    harness: &str,
+    queue: Uuid,
+    path: impl Future<Output = T>,
+) -> T {
+    let provider = canterlot_proto::harness::provider_of(harness).unwrap();
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title) values($1,$2,$3,$2)
+         on conflict do nothing",
+    )
+    .bind(machine)
+    .bind(harness)
+    .bind(provider)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into provider_limits(provider,account) values($1,'owner'),($1,'other')
+         on conflict do nothing",
+    )
+    .bind(provider)
+    .execute(pool)
+    .await
+    .unwrap();
+    let lock = |account: &'static str| async move {
+        let mut tx = pool.begin().await.unwrap();
+        sqlx::query(
+            "select provider from provider_limits where provider=$1 and account=$2 for update",
+        )
+        .bind(provider)
+        .bind(account)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx
+    };
+    let mut old = lock("owner").await;
+    let old_pid = pid(&mut old).await;
+    let done = AtomicBool::new(false);
+    let path = async {
+        let result = path.await;
+        done.store(true, Ordering::SeqCst);
+        result
+    };
+    let probe = async {
+        // Путь прочитал прежнюю учётную запись и встал на её строке.
+        waiting_behind(pool, old_pid, 1).await;
+        let relabelled = sqlx::query(
+            "update machine_harnesses set account='other' where machine_id=$1 and harness=$2",
+        )
+        .bind(machine)
+        .bind(harness)
+        .execute(pool)
+        .await
+        .unwrap()
+        .rows_affected();
+        assert_eq!(relabelled, 1);
+        let mut rule = lock("other").await;
+        let rule_pid = pid(&mut rule).await;
+        old.commit().await.unwrap();
+        // Путь либо закончил без новой строки, либо встал на ней.
+        while !done.load(Ordering::SeqCst) && waiting(pool, rule_pid).await == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert_free(
+            &mut rule,
+            "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+            queue,
+        )
+        .await;
+        rule.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(path, probe);
+    result
 }

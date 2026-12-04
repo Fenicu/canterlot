@@ -146,6 +146,9 @@ pub enum RewindError {
     Dispatched,
     #[error("idempotency conflict")]
     IdempotencyConflict,
+    /// Строка пары провайдера занята под очередью: откат повторяют целиком.
+    #[error("provider row is busy")]
+    ProviderBusy,
     #[error("database error")]
     Db(#[from] sqlx::Error),
 }
@@ -158,7 +161,11 @@ impl From<IdempotencyConflict> for RewindError {
 
 impl crate::db::TransientError for RewindError {
     fn is_transient(&self) -> bool {
-        matches!(self, Self::Db(error) if crate::db::is_transient(error))
+        match self {
+            Self::Db(error) => crate::db::is_transient(error),
+            Self::ProviderBusy => true,
+            _ => false,
+        }
     }
 }
 
@@ -1035,9 +1042,10 @@ async fn create_in_tx(
         .await?;
     }
     if live.is_none() {
-        match executions::start_in_tx(conn, owner_id, conversation_id, correlation_id).await {
+        match executions::start_held_in_tx(conn, owner_id, conversation_id, correlation_id).await {
             Ok(_) => {}
             Err(ExecutionError::Db(error)) => return Err(error.into()),
+            Err(ExecutionError::ProviderBusy) => return Err(RewindError::ProviderBusy),
             Err(_) => return Err(RewindError::Refused(RewindRefusal::NotStartable)),
         }
     }
@@ -1345,25 +1353,35 @@ pub(crate) async fn on_execution_ended_in_tx(
     if stopped {
         return Ok(());
     }
-    if !executions::share_provider_without_waiting(conn, owner_id, conversation_id).await? {
-        sqlx::query("update executions set restart_due=true where id=$1")
-            .bind(execution_id)
-            .execute(conn)
-            .await?;
-        return Ok(());
-    }
-    restart_in_tx(conn, owner_id, conversation_id, correlation_id).await
+    restart_in_tx(
+        conn,
+        owner_id,
+        conversation_id,
+        execution_id,
+        correlation_id,
+    )
+    .await
 }
 
+/// Следующий запуск после `execution_id`. Вызывающий держит очередь, поэтому занятая строка
+/// пары не ждётся: запуск отмечается отложенным.
 async fn restart_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     conversation_id: Uuid,
+    execution_id: Uuid,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    match executions::start_in_tx(conn, owner_id, conversation_id, correlation_id).await {
+    match executions::start_held_in_tx(conn, owner_id, conversation_id, correlation_id).await {
         Ok(_) | Err(ExecutionError::AlreadyLive { .. }) => Ok(()),
         Err(ExecutionError::Db(error)) => Err(error),
+        Err(ExecutionError::ProviderBusy) => {
+            sqlx::query("update executions set restart_due=true where id=$1")
+                .bind(execution_id)
+                .execute(conn)
+                .await?;
+            Ok(())
+        }
         // Поднять можно не всегда: старт отказывает раньше, чем что-либо меняет, и сессия
         // остаётся остановленной до «Возобновить».
         Err(refused) => {
@@ -1413,7 +1431,14 @@ pub async fn run_deferred_restarts(pool: &PgPool) -> Result<(), sqlx::Error> {
                 match found {
                     _ if claimed != 1 => {}
                     Some((_, _, false)) => {
-                        restart_in_tx(conn, owner_id, conversation_id, Uuid::now_v7()).await?;
+                        restart_in_tx(
+                            conn,
+                            owner_id,
+                            conversation_id,
+                            execution_id,
+                            Uuid::now_v7(),
+                        )
+                        .await?;
                     }
                     // Остановку владельцем отложенный запуск не отменяет.
                     Some(_) => {}

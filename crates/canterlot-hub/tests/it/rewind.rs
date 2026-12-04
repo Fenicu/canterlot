@@ -38,7 +38,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::cases::{Snapshot, restore, run_cases};
-use crate::support::locks::{assert_free, pid, waiting_behind};
+use crate::support::locks::{assert_free, pid, relabel_before_the_lock, waiting_behind};
 use crate::support::task9::{Fixture, error_code};
 
 const CAPS: [&str; 7] = [
@@ -3337,4 +3337,51 @@ async fn side_removal_survives_a_terminal_journal_fact() {
         (false, false),
         "the copy is gone and its journal closed"
     );
+}
+
+/// Откат берёт строку пары и потом очередь, а старт внутри него читает пару заново.
+#[tokio::test]
+async fn a_rewind_never_waits_for_a_relabelled_pair_under_the_queue() {
+    let (rig, execution) = Rig::started(canterlot_hub::testkit::db().await).await;
+    rig.turn(execution, "первое", "ответ").await;
+    let second = rig.turn(execution, "второе", "ответ").await;
+    rig.stopped(execution).await;
+    relabel_before_the_lock(
+        rig.pool(),
+        rig.f.machine,
+        "synthetic",
+        rig.id,
+        rig.rewind(second.input),
+    )
+    .await;
+    assert_eq!(rig.latest().await.1, 2);
+}
+
+/// То же у отложенного запуска: он остаётся отложенным, пока новая строка занята.
+#[tokio::test]
+async fn a_deferred_restart_never_waits_for_a_relabelled_pair_under_the_queue() {
+    let (rig, old, _, second) = two_turns(canterlot_hub::testkit::db().await).await;
+    rig.rewind(second.input).await;
+    rig.set_state(old, ExecutionState::Stopping, None).await;
+    let mut limits = rig.pool().begin().await.unwrap();
+    sqlx::query("select provider from provider_limits where provider='claude' for update")
+        .execute(&mut *limits)
+        .await
+        .unwrap();
+    rig.set_state(old, ExecutionState::Stopped, Some("user_stop"))
+        .await;
+    limits.commit().await.unwrap();
+    relabel_before_the_lock(
+        rig.pool(),
+        rig.f.machine,
+        "synthetic",
+        rig.id,
+        canterlot_hub::rewinds::run_deferred_restarts(rig.pool()),
+    )
+    .await
+    .unwrap();
+    canterlot_hub::rewinds::run_deferred_restarts(rig.pool())
+        .await
+        .unwrap();
+    assert_eq!(rig.latest().await.1, 2);
 }

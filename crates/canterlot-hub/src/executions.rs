@@ -38,6 +38,10 @@ pub enum ExecutionError {
     /// Боковой чат ждёт родителя: его откат не засеян или у него нет записи для форка.
     #[error("parent has no session to fork yet")]
     ParentRewinding,
+    /// Строка пары провайдера, нужной старту, занята, а ждать её под очередью нельзя.
+    /// Старт ещё ничего не изменил: транзакцию повторяют или запуск откладывают.
+    #[error("provider row is busy")]
+    ProviderBusy,
     #[error("invalid execution transition from {from:?} to {to:?}")]
     InvalidTransition {
         from: ExecutionState,
@@ -178,7 +182,21 @@ pub(crate) async fn fork_source(
     Ok(ForkSource { rewinding, native })
 }
 
+/// Запуск для пути, который ещё не держит очередь разговора: сначала строка пары провайдера
+/// (ожиданием, в обычном порядке), затем сам запуск.
 pub async fn start_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<StartedExecution, ExecutionError> {
+    share_provider_in_tx(conn, owner_id, conversation_id).await?;
+    start_held_in_tx(conn, owner_id, conversation_id, correlation_id).await
+}
+
+/// Запуск для пути, который уже может держать очередь: строку пары он взял раньше неё
+/// ([`share_provider_in_tx`]) или обходится без ожидания.
+pub(crate) async fn start_held_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     conversation_id: Uuid,
@@ -209,34 +227,19 @@ pub(crate) async fn share_provider_in_tx(
     Ok(())
 }
 
-/// Та же строка пары для пути, который уже держит очередь: взять можно только без
-/// ожидания, иначе порядок блокировок был бы обратным. `false` — она занята.
-pub(crate) async fn share_provider_without_waiting(
+/// Строка пары без ожидания: уже взятая своей транзакцией или свободная. `false` — она занята
+/// либо её ещё нет: своя вставка ждала бы ту, что заводит строку прямо сейчас.
+async fn try_share_provider(
     conn: &mut PgConnection,
-    owner_id: Uuid,
-    conversation_id: Uuid,
+    provider: &str,
+    account: &str,
 ) -> Result<bool, sqlx::Error> {
-    let found: Option<(String, Uuid)> =
-        sqlx::query_as("select harness, machine_id from conversations where id=$1 and owner_id=$2")
-            .bind(conversation_id)
-            .bind(owner_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let Some((harness, machine_id)) = found else {
-        return Ok(true);
-    };
-    let Some(provider) = canterlot_proto::harness::provider_of(&harness) else {
-        return Ok(true);
-    };
-    let account = crate::limits::harness_account(conn, machine_id, &harness).await?;
-    // Строки может не быть и потому, что её прямо сейчас заводит другая транзакция: своя
-    // вставка ждала бы её. Заведёт строку отложенный запуск вне замка очереди.
     sqlx::query_scalar(
         "select exists(select 1 from provider_limits where provider=$1 and account=$2
                        for share skip locked)",
     )
     .bind(provider)
-    .bind(&account)
+    .bind(account)
     .fetch_one(conn)
     .await
 }
@@ -250,6 +253,10 @@ pub(crate) fn worktree_gone(worktree: &serde_json::Value) -> bool {
 
 /// `native_override` — новая сессия продолжает готовую историю: её беседа известна
 /// до первого хода, и `--resume` получает именно этот идентификатор.
+///
+/// Строку пары провайдера вызывающий уже взял. Учётная запись могла смениться между его
+/// чтением и замком, поэтому здесь она читается заново и берётся только без ожидания: под
+/// очередью новую пару ждать нельзя.
 pub async fn start_in_tx_with_native(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -286,8 +293,10 @@ pub async fn start_in_tx_with_native(
         }
         None => crate::model::owner_account(),
     };
-    if let Some(provider) = provider {
-        crate::limits::share_provider(conn, provider, &account).await?;
+    if let Some(provider) = provider
+        && !try_share_provider(conn, provider, &account).await?
+    {
+        return Err(ExecutionError::ProviderBusy);
     }
     let mut queue: LockedQueue = sqlx::query_as(
         "select * from queue_state

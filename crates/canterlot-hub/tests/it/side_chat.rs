@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::locks::{assert_free, pid, waiting_behind};
+use crate::support::locks::{assert_free, pid, relabel_before_the_lock, waiting_behind};
 
 struct Fixture {
     pool: PgPool,
@@ -861,4 +861,76 @@ async fn parent_trash_retries_on_a_journal_attached_after_the_scan() {
 #[tokio::test]
 async fn parent_accept_retries_on_a_journal_attached_after_the_scan() {
     a_journal_attached_after_the_scan_does_not_deadlock_with(Against::Accept).await;
+}
+
+#[tokio::test]
+async fn side_input_never_waits_for_a_relabelled_pair_under_the_queue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("claude_code").await;
+    let side_id = f.side(parent).await;
+    relabel_before_the_lock(
+        &f.pool,
+        f.machine,
+        "claude_code",
+        side_id,
+        f.say(side_id, "side-relabel"),
+    )
+    .await
+    .unwrap();
+    // Вопрос принят; копию, не получившую строку пары, поднимает обход.
+    side::sweep(&f.pool, chrono::Utc::now()).await.unwrap();
+    assert!(f.start_payload(side_id).await["fork_from_native"].is_string());
+}
+
+#[tokio::test]
+async fn releasing_a_held_copy_never_waits_for_a_relabelled_pair_under_the_queue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("pi").await;
+    let side_id = f.side(parent).await;
+    let activity = |state: &'static str| {
+        sqlx::query("update conversation_derived set activity_state=$2 where conversation_id=$1")
+            .bind(parent)
+            .bind(state)
+            .execute(&f.pool)
+    };
+    activity("working").await.unwrap();
+    f.say(side_id, "side-held").await.unwrap();
+    activity("idle").await.unwrap();
+    relabel_before_the_lock(&f.pool, f.machine, "pi", side_id, async {
+        side::sweep(&f.pool, chrono::Utc::now())
+            .await
+            .map_err(|error| format!("{error:?}"))
+    })
+    .await
+    .unwrap();
+    side::sweep(&f.pool, chrono::Utc::now()).await.unwrap();
+    assert!(f.start_payload(side_id).await["fork_from_native"].is_string());
+}
+
+/// Обычный запуск берёт новую пару сам: повтор всей транзакции доходит до старта.
+#[tokio::test]
+async fn a_resume_retries_when_the_pair_is_relabelled_before_the_lock() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("claude_code").await;
+    relabel_before_the_lock(&f.pool, f.machine, "claude_code", parent, async {
+        let response = f
+            .client
+            .send(
+                Method::POST,
+                &format!("/api/v1/conversations/{parent}/resume"),
+                Some("resume-relabel"),
+                Some(json!({})),
+            )
+            .await;
+        match response.status.as_u16() {
+            201 => Ok(()),
+            status => Err(format!("{status} {}", response.json::<Value>())),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(f.start_payload(parent).await.is_object());
 }

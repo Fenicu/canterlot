@@ -78,13 +78,22 @@ transient_from_db!(
     crate::conversations::SettingsError,
     crate::conversations::UpdateError,
     crate::crunch::CrunchError,
-    crate::executions::ExecutionError,
     crate::groups::GroupError,
     crate::message_snippets::MessageSnippetError,
     crate::presets::PresetError,
     crate::scheduler::ScheduleError,
     crate::schedules::ScheduleError,
 );
+
+impl TransientError for crate::executions::ExecutionError {
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Db(error) => is_transient(error),
+            Self::ProviderBusy => true,
+            _ => false,
+        }
+    }
+}
 
 impl TransientError for crate::session_tools::accept::AcceptError {
     fn is_transient(&self) -> bool {

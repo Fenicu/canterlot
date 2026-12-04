@@ -473,12 +473,16 @@ pub(crate) async fn start_for_input_in_tx(
         .retain(|reason| *reason != PauseReason::UserStop);
     let slot = queue.slot()?;
     queue.save(&mut *conn, &slot, None, correlation_id).await?;
-    match executions::start_in_tx(&mut *conn, owner_id, conversation_id, correlation_id).await {
+    match executions::start_held_in_tx(&mut *conn, owner_id, conversation_id, correlation_id).await
+    {
         Ok(_) => Ok(()),
         Err(executions::ExecutionError::AlreadyLive { .. }) => Ok(()),
         Err(executions::ExecutionError::Db(error)) => Err(SideError::Db(error)),
-        // Откат родителя зафиксировался между проверкой и стартом, или форкать пока нечего.
-        Err(executions::ExecutionError::ParentRewinding) => {
+        // Откат родителя зафиксировался между проверкой и стартом, форкать пока нечего или
+        // сменившаяся строка пары занята: копию поднимет обход.
+        Err(
+            executions::ExecutionError::ParentRewinding | executions::ExecutionError::ProviderBusy,
+        ) => {
             hold_for_parent_in_tx(conn, conversation_id, correlation_id).await?;
             Ok(())
         }
@@ -725,9 +729,12 @@ async fn release_one(pool: &PgPool, id: Uuid, owner_id: Uuid) -> Result<(), sqlx
     // Строка провайдера раньше очереди: снятие удержания уже берёт очередь копии.
     executions::share_provider_in_tx(&mut tx, owner_id, id).await?;
     clear_hold(&mut tx, id).await?;
-    match executions::start_in_tx(&mut tx, owner_id, id, Uuid::now_v7()).await {
-        // Родитель не готов (откат или нет записи для форка): удержание остаётся.
-        Err(executions::ExecutionError::ParentRewinding) => tx.rollback().await,
+    match executions::start_held_in_tx(&mut tx, owner_id, id, Uuid::now_v7()).await {
+        // Родитель не готов (откат или нет записи для форка) или сменившаяся строка пары
+        // занята: удержание остаётся.
+        Err(
+            executions::ExecutionError::ParentRewinding | executions::ExecutionError::ProviderBusy,
+        ) => tx.rollback().await,
         Err(executions::ExecutionError::Db(error)) => {
             let _ = tx.rollback().await;
             Err(error)
