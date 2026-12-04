@@ -11,9 +11,10 @@
 #      (без <корень>/worker.toml это не раннер, и скрипт отказывает);
 #   2. собирает образ canterlot-gate:<hash Dockerfile + rust-toolchain.toml> или
 #      переиспользует готовый;
-#   3. запускает контейнер canterlot-gate-<sha12>-<случайное> с --cpus и --memory от
-#      nproc и free (хосту остаются 2 ядра и 4 ГБ), кэшами <корень>/cache/{cargo,
-#      target,npm} и своим tmpfs на /tmp; по TERM и INT контейнер убивается по имени;
+#   3. создаёт и запускает контейнер canterlot-gate-<sha12>-<случайное> с --cpus и
+#      --memory от nproc и free (хосту остаются 2 ядра и 4 ГБ), кэшами <корень>/cache/
+#      {cargo,target,npm} и своим tmpfs на /tmp; по TERM и INT контейнер удаляется по
+#      имени (`docker rm -f`);
 #   4. кладёт result.txt, state.tsv и логи в ./.gate-out (его собирает носитель) и
 #      дописывает в state.tsv строку «runner<TAB>имя»: имя из CANTERLOT_RUNNER_NAME,
 #      иначе имя хоста.
@@ -110,14 +111,14 @@ fi
 
 run_id="$sha12-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 name="canterlot-gate-$run_id"
-run_pid=""
 # Прерывание (задачу отменили или вышел таймаут): контейнер не должен пережить скрипт.
+# Клиента `docker start` обработчик не ждёт: `rm -f` возвращается, когда контейнера уже
+# нет, а запоздавший запуск удалённый контейнер заново не создаст.
 on_signal() {
     local code=$1
     trap '' INT TERM
     log "сигнал: убираю контейнер $name"
-    "$docker_cmd" kill "$name" >/dev/null 2>&1 || true
-    [[ -z "$run_pid" ]] || wait "$run_pid" 2>/dev/null || true
+    "$docker_cmd" rm -f "$name" >/dev/null 2>&1 || true
     exit "$code"
 }
 # Хвост — обход ошибки разбора bash 5.2 (traps.sh), поэтому on_signal обязан кончаться exit.
@@ -159,11 +160,20 @@ run_args=(
 )
 log "контейнер $name: --cpus $cpus --memory ${mem_mb}m"
 gate_code=0
-"$docker_cmd" run "${run_args[@]}" "$image" \
-    bash /build/in-container.sh --src /src --out /out --sha "$sha12" "${stress_flag[@]}" &
-run_pid=$!
-wait "$run_pid" || gate_code=$?
-run_pid=""
+# Контейнер сначала создаётся и только потом запускается: `docker run` в фоне мог создать
+# его уже после уборки, и гейт шёл бы без задачи. `create` выполняется на переднем плане,
+# поэтому обработчик сигнала запускается после него, когда имя уже есть. setsid уводит
+# клиента из сессии задачи: по сигналу отмены он бросил бы запрос, а демон создал бы
+# контейнер всё равно, уже после `rm -f`. Если создание затянется дольше срока до KILL,
+# останется незапущенный контейнер: гейт в нём не пойдёт.
+setsid -w "$docker_cmd" create "${run_args[@]}" "$image" \
+    bash /build/in-container.sh --src /src --out /out --sha "$sha12" "${stress_flag[@]}" \
+    >/dev/null || gate_code=$?
+if ((gate_code == 0)); then
+    "$docker_cmd" start --attach "$name" &
+    run_pid=$!
+    wait "$run_pid" || gate_code=$?
+fi
 log "гейт завершился с кодом $gate_code"
 
 if [[ -f "$out/state.tsv" ]]; then
