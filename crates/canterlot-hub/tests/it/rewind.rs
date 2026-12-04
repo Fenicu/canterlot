@@ -2147,6 +2147,55 @@ async fn a_branch_racing_an_uncommitted_rewind_is_created_before_it(pool: PgPool
     assert_eq!(reason(&after), "branch_input_rewound");
 }
 
+/// Откат фиксируется между проверкой сообщения и чтением истории: ветка либо несёт историю до
+/// отката, либо отказывает, но не берёт урезанную.
+async fn a_branch_never_takes_a_history_cut_after_its_check(pool: PgPool) {
+    let (rig, _, first, second) = two_turns(pool).await;
+    sqlx::query("update machines set worktree_root='/data/worktrees' where id=$1")
+        .bind(rig.f.machine)
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    // Проверка сообщения блоков не читает, а история читает: она встаёт на замке таблицы.
+    let mut rewind = uncommitted_rewind(&rig, rig.feed_seq(first.input).await).await;
+    sqlx::query("lock table blocks in access exclusive mode")
+        .execute(&mut *rewind)
+        .await
+        .unwrap();
+    let done = AtomicBool::new(false);
+    let create = async {
+        let response = rig
+            .f
+            .client
+            .send(
+                Method::POST,
+                "/api/v1/conversations",
+                Some("branch-between"),
+                Some(json!({"machine_id":rig.f.machine,"harness":"synthetic","workdir":"/tmp/w",
+                    "model":"synthetic-small","effort":"low","permission_mode":"bypass","start":true,
+                    "branch_from":{"conversation_id":rig.id,"input_id":second.input,"text":"иначе"}})),
+            )
+            .await;
+        done.store(true, Ordering::SeqCst);
+        response
+    };
+    let release = async {
+        finished_or_blocked(rig.pool(), &done).await;
+        let waited = !done.load(Ordering::SeqCst);
+        rewind.commit().await.unwrap();
+        waited
+    };
+    let (response, waited) = tokio::join!(create, release);
+    assert!(waited, "чтение истории должно было встать");
+    assert_eq!(response.status, 409, "{:?}", response.body);
+    assert_eq!(reason(&response), "branch_input_rewound");
+}
+
+#[tokio::test]
+async fn rewind_concurrency_branch_history() {
+    a_branch_never_takes_a_history_cut_after_its_check(canterlot_hub::testkit::db().await).await;
+}
+
 #[tokio::test]
 async fn rewind_side_table() {
     let pool = canterlot_hub::testkit::db().await;

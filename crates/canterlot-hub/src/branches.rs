@@ -310,11 +310,15 @@ fn without_service_line<'a>(origin: Option<&Value>, text: &'a str) -> &'a str {
 /// Сообщения владельца и других сессий, ответы основного агента и строки его вызовов строго
 /// до `before`, без откаченного. У ветки впереди унаследованное: оно берётся из записи о
 /// ветвлении, виден первый ввод в ленте или скрыт откатом.
+///
+/// `None` — откат скрыл само место `before`. Это проверяется тем же запросом, что читает
+/// историю: откат, зафиксированный после прежних проверок вызывающего, иначе дал бы
+/// урезанную историю вместо отказа.
 pub(crate) async fn history_before(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     before: i64,
-) -> Result<String, sqlx::Error> {
+) -> Result<Option<String>, sqlx::Error> {
     let inherited = inherited(&mut *conn, conversation_id).await?;
     let inherited = inherited.as_ref();
     let mut out = String::new();
@@ -328,7 +332,9 @@ pub(crate) async fn history_before(
     // хаба в историю не входят.
     // Основной агент называется по-разному: у OpenCode и Pi это не `main`.
     let sql = format!(
-        "select * from (
+        "select anchor.rewound, history.*
+           from (select canterlot_rewound_input($1, $2) is not null rewound) anchor
+           left join (
            select i.feed_seq seq, i.id, 'input' kind, i.content::text body,
                   null::text tool_name, null::text summary, i.origin
              from inputs i
@@ -346,7 +352,8 @@ pub(crate) async fn history_before(
               and {}
               and (b.kind='tool_call' or (b.kind='text' and b.state='final'))
               and canterlot_rewound_block(b.block_id) is null
-         ) history order by seq, id",
+           ) history on not anchor.rewound
+          order by history.seq, history.id",
         crate::agents::main_agent_filter("b.agent")
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -357,7 +364,13 @@ pub(crate) async fn history_before(
         .await?;
     let mut previous_tool = false;
     for row in rows {
-        let kind: &str = row.try_get("kind")?;
+        if row.try_get::<bool, _>("rewound")? {
+            return Ok(None);
+        }
+        // Пустая история — одна строка без записи.
+        let Some(kind) = row.try_get::<Option<&str>, _>("kind")? else {
+            continue;
+        };
         let body: String = row.try_get("body")?;
         let tool = kind == "tool_call";
         let entry = match kind {
@@ -406,7 +419,7 @@ pub(crate) async fn history_before(
         push_entry(&mut out, &entry, tool && previous_tool);
         previous_tool = tool;
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Строки инструментов идут одним списком, остальное разделяется пустой строкой.
@@ -612,7 +625,9 @@ async fn derive(
     // С первого сообщения ветки история — та, что она унаследовала.
     let history = match first {
         Some(branch) => branch.excerpt.clone(),
-        None => history_before(&mut *conn, conversation_id, feed_seq).await?,
+        None => history_before(&mut *conn, conversation_id, feed_seq)
+            .await?
+            .ok_or(BranchError::InputRewound)?,
     };
     let (excerpt, truncated) = capped(history);
     let message_attachments = attachments(&content);

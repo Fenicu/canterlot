@@ -632,7 +632,10 @@ async fn derive(
     conversation_id: Uuid,
     from_seq: i64,
 ) -> Result<Derived, sqlx::Error> {
-    let history = crate::branches::history_before(conn, conversation_id, from_seq).await?;
+    // Откат держит очередь, и место разреза уже проверено: скрыть его некому.
+    let history = crate::branches::history_before(conn, conversation_id, from_seq)
+        .await?
+        .unwrap_or_default();
     let (excerpt, truncated) = crate::branches::capped(history);
     let git = git_summary(conn, conversation_id, from_seq).await?;
     let hidden = format!(
