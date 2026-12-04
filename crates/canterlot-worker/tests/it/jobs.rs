@@ -1317,3 +1317,20 @@ async fn live_output_arrives_as_ordered_rate_limited_chunks() {
     assert!(text.starts_with("line-1\n"), "{text}");
     assert!(text.contains("line-3\n"));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orphan_of_the_command_disappears_while_the_job_still_runs() {
+    let harness = Harness::new().await;
+    // Потомок осиротел и вышел раньше команды: `kill -0` на него обязан перестать отвечать, а не
+    // видеть зомби до конца задачи. На это опираются проверки внутри задач (гейт).
+    let id = harness
+        .run(
+            "pid=$(sh -c 'sleep 0.1 >/dev/null 2>&1 & echo $!'); \
+             for _ in $(seq 500); do kill -0 \"$pid\" 2>/dev/null || { echo gone; exit 0; }; \
+             sleep 0.02; done; echo still-there; exit 1",
+        )
+        .await;
+    let finished = harness.finished(&id).await;
+    assert_eq!(finished.tail, b"gone\n");
+    assert_eq!(finished.outcome, JobOutcome::Succeeded as i32);
+}

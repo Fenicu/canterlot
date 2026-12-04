@@ -9,6 +9,7 @@
 //! после перезапуска новый наблюдатель продолжает с того же места.
 
 pub mod log;
+pub mod origin;
 pub mod shim;
 pub mod state;
 pub mod workdir;

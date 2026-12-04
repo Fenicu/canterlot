@@ -1,7 +1,7 @@
 //! Задачи владельца без разговора: `canterlot-worker job run`.
 //!
 //! Команда идёт к воркеру по локальному сокету `jobs.sock` рядом с сокетом аренды (каталог и
-//! сокет закрыты для чужих, а процессы внутри исполнений сервер отклоняет, см.
+//! сокет закрыты для чужих, а процессы внутри исполнений и задач на месте сервер отклоняет, см.
 //! `server::connection`). Воркер носителя шлёт хабу
 //! `OwnerJobSubmit`, хаб отвечает принятием или отказом, а итог приходит позже отдельной
 //! командой `OwnerJobFinished`. Итог лежит файлом по `job_id` в `<data_dir>/owner-jobs/`:
@@ -30,6 +30,8 @@ use uuid::Uuid;
 pub const SOCKET_NAME: &str = "jobs.sock";
 pub const SOCKET_ENV: &str = "CANTERLOT_JOBS_SOCKET";
 const STORE_DIR: &str = "owner-jobs";
+/// Расширение отметки о подаче рядом с файлом итога.
+const SUBMITTED: &str = "submitted";
 
 /// Сокет задач владельца: `<runtime>/canterlot/jobs.sock`, без каталога времени выполнения —
 /// `<data_dir>/jobs.sock`.
@@ -145,6 +147,7 @@ pub use crate::lease::{decode, encode};
 
 /// Итоги задач владельца на диске: по файлу `<job_id>.json`, запись целиком через переименование.
 pub struct Store {
+    data_dir: PathBuf,
     dir: PathBuf,
     arrived: Notify,
 }
@@ -157,14 +160,34 @@ impl Store {
             .mode(0o700)
             .create(&dir)?;
         Ok(Arc::new(Self {
+            data_dir: data_dir.to_path_buf(),
             dir,
             arrived: Notify::new(),
         }))
     }
 
+    /// Каталог данных воркера: в нём же лежат попытки задач на месте.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
     fn file(&self, job_id: &str) -> Option<PathBuf> {
         let id = Uuid::parse_str(job_id).ok()?;
         Some(self.dir.join(format!("{}.json", id.hyphenated())))
+    }
+
+    /// Отметка «задача подана из терминала владельца через этот сокет». Если хаб разместит её
+    /// на этой же машине, её процессы сохраняют права терминала.
+    pub fn mark_submitted(&self, job_id: &str) -> io::Result<()> {
+        let path = self
+            .file(job_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "job id is not a UUID"))?;
+        crate::jobs::state::touch(&path.with_extension(SUBMITTED))
+    }
+
+    pub fn was_submitted(&self, job_id: &str) -> bool {
+        self.file(job_id)
+            .is_some_and(|path| path.with_extension(SUBMITTED).exists())
     }
 
     /// Запись итога. Повтор того же итога (повторная доставка команды) безвреден.
@@ -208,7 +231,7 @@ impl Store {
         }
     }
 
-    /// Убирает итоги старше `retention`. Имена берутся из списка одного каталога.
+    /// Убирает итоги и отметки о подаче старше `retention`. Имена берутся из списка одного каталога.
     pub fn sweep(&self, retention: Duration, now: SystemTime) -> usize {
         let Ok(read) = fs::read_dir(&self.dir) else {
             return 0;
@@ -217,9 +240,12 @@ impl Store {
         for entry in read.flatten() {
             let name = entry.file_name();
             let Some(text) = name.to_str() else { continue };
-            let Some(stem) = text.strip_suffix(".json") else {
+            let Some((stem, extension)) = text.rsplit_once('.') else {
                 continue;
             };
+            if extension != "json" && extension != SUBMITTED {
+                continue;
+            }
             if self.file(stem).is_none() {
                 continue;
             }
@@ -337,7 +363,20 @@ mod tests {
         };
         aged(&old.job_id, Duration::from_secs(9 * 24 * 3600));
         aged(&fresh.job_id, Duration::from_secs(60));
-        assert_eq!(store.sweep(Duration::from_secs(7 * 24 * 3600), now), 1);
+        // Отметки о подаче живут тот же срок, что и итоги.
+        store.mark_submitted(&old.job_id).unwrap();
+        store.mark_submitted(&fresh.job_id).unwrap();
+        fs::File::open(store.file(&old.job_id).unwrap().with_extension(SUBMITTED))
+            .unwrap()
+            .set_modified(now - Duration::from_secs(9 * 24 * 3600))
+            .unwrap();
+        fs::File::open(store.file(&fresh.job_id).unwrap().with_extension(SUBMITTED))
+            .unwrap()
+            .set_modified(now - Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(store.sweep(Duration::from_secs(7 * 24 * 3600), now), 2);
+        assert!(!store.was_submitted(&old.job_id));
+        assert!(store.was_submitted(&fresh.job_id));
         assert!(store.get(&old.job_id).is_none());
         assert!(store.get(&fresh.job_id).is_some());
         assert!(stranger.exists());

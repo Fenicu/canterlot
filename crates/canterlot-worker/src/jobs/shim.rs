@@ -1,6 +1,7 @@
 //! Оболочка попытки: `canterlot-worker job-shim <каталог попытки>`.
 //!
-//! Воркер запускает её отдельным процессом; она создаёт свою сессию, поэтому не умирает
+//! Воркер запускает [`keep`] — хранителя дерева задачи, а тот запускает саму оболочку
+//! ([`run`], тот же вызов с `--kept`). Оболочка создаёт свою сессию, поэтому не умирает
 //! вместе с воркером, а вся её родня собрана в одной сессии и убирается разом. Порядок
 //! важен для восстановления после сбоя:
 //!
@@ -20,6 +21,8 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
+
+use rustix::process::{Pid, WaitOptions};
 
 use super::{
     log::LogWriter,
@@ -41,6 +44,36 @@ const NOT_FOUND: i32 = 127;
 const DRAIN: Duration = Duration::from_secs(2);
 /// Сколько `timeout` ждёт после TERM, прежде чем убить команду.
 const KILL_AFTER: &str = "10s";
+
+/// Хранитель дерева задачи. Держит `PR_SET_CHILD_SUBREAPER`, поэтому потомки команды остаются
+/// под ним, даже уйдя в свою сессию и пережив оболочку, и `jobs.sock` по предкам видит, что они
+/// из задачи ([`super::origin`]). Сессия у него своя: отмена, которая сигналит сессии задачи,
+/// его не трогает. Он только забирает статусы и выходит, когда потомков не осталось; итог задачи
+/// воркер читает из файлов и хранителя не ждёт.
+pub fn keep(dir: PathBuf) -> ExitCode {
+    let _ = rustix::process::setsid();
+    // Без этого потомки могли бы выйти из дерева задачи: тогда команда не запускается.
+    if let Err(error) = rustix::process::set_child_subreaper(Pid::from_raw(1)) {
+        eprintln!("job keeper cannot become a subreaper: {error}");
+        return ExitCode::from(2);
+    }
+    // `/proc/self/exe`, а не путь: выкладка могла уже убрать файл релиза.
+    let shim = std::process::Command::new("/proc/self/exe")
+        .arg(state::SHIM_ARG)
+        .arg(&dir)
+        .arg(state::SHIM_KEPT_ARG)
+        .spawn();
+    if let Err(error) = shim {
+        eprintln!("job shim cannot be started: {error}");
+        return ExitCode::from(2);
+    }
+    loop {
+        match rustix::process::wait(WaitOptions::empty()) {
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(_) => return ExitCode::SUCCESS,
+        }
+    }
+}
 
 pub async fn run(dir: PathBuf) -> ExitCode {
     // Лидером сессии процесс обычно ещё не является; если уже стал, это не ошибка.

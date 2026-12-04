@@ -10,10 +10,18 @@ use std::{
 };
 
 use async_trait::async_trait;
-use canterlot_worker::owner_jobs::{
-    Finished, Hub, JobSpec, Refusal, Store,
-    client::{RunArgs, execute},
-    server::{Executions, OwnerJobServer},
+use canterlot_proto::worker::v1::{
+    CancelInPlaceJob, Command as WorkerCommand, JobLease, MediaHeader, StartInPlaceJob,
+    command::Kind, record_body::Body,
+};
+use canterlot_worker::{
+    config::JobsConfig,
+    jobs::{JobError, JobManager, JobSink, JobsRuntime},
+    owner_jobs::{
+        Finished, Hub, JobSpec, Refusal, Store,
+        client::{RunArgs, execute},
+        server::{Executions, OwnerJobServer},
+    },
 };
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -520,4 +528,334 @@ fn the_binary_exposes_job_run_and_refuses_without_a_socket() {
     ] {
         assert!(text.contains(flag), "{flag}");
     }
+}
+
+/// Приёмник фактов задач: тестам этого файла нужны только файлы попытки.
+struct NoFacts;
+
+#[async_trait]
+impl JobSink for NoFacts {
+    async fn facts(&self, _: Vec<Body>, _: Vec<(String, u32)>) -> Result<(), JobError> {
+        Ok(())
+    }
+
+    async fn upload_log(&self, _: MediaHeader, _: PathBuf) -> Result<(), JobError> {
+        Ok(())
+    }
+}
+
+/// Задачи на месте так, как их ведёт воркер: настоящий менеджер и настоящая `job-shim` над тем
+/// же каталогом данных, что и у сокета задач владельца.
+struct InPlace {
+    manager: Arc<JobManager>,
+    stop: watch::Sender<bool>,
+    data: PathBuf,
+    work: PathBuf,
+}
+
+impl InPlace {
+    fn new(fx: &Fixture) -> Self {
+        let data = fx.dir.path().join("data");
+        let work = fx.dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let work = work.canonicalize().unwrap();
+        let mut rt = JobsRuntime::new(
+            data.clone(),
+            vec![work.clone()],
+            JobsConfig::default(),
+            PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker")),
+            None,
+        );
+        rt.env = vec![
+            ("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()),
+            ("HOME".into(), work.display().to_string()),
+        ];
+        rt.poll_interval = Duration::from_millis(40);
+        let (stop, shutdown) = watch::channel(false);
+        let manager = JobManager::new(rt, Arc::new(NoFacts), shutdown);
+        manager.set_enabled(true);
+        Self {
+            manager,
+            stop,
+            data,
+            work,
+        }
+    }
+
+    /// Команда `StartInPlaceJob`, какой её присылает хаб: для `job_run` сессии и для задачи
+    /// владельца, размещённой на этой машине, она одна и та же.
+    async fn start(&self, job_id: &str, shell: String) {
+        self.manager
+            .start(&WorkerCommand {
+                command_id: Uuid::now_v7().to_string(),
+                dispatch_attempt: 1,
+                kind: Some(Kind::StartInPlaceJob(StartInPlaceJob {
+                    job_id: job_id.into(),
+                    attempt: 1,
+                    workdir: self.work.display().to_string(),
+                    shell,
+                    env: vec![],
+                    timeout_seconds: 60,
+                    lease: JobLease::None as i32,
+                })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Именованный канал в рабочем каталоге: через него тест и задача ждут друг друга.
+    fn fifo(&self, name: &str) -> PathBuf {
+        let path = self.work.join(name);
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        path
+    }
+
+    /// `job run` из команды задачи: вывод и код выхода уходят в канал `name`.
+    fn job_run(&self, fx: &Fixture, name: &str) -> String {
+        let report = self.fifo(name);
+        format!(
+            "{{ CANTERLOT_JOBS_SOCKET='{socket}' '{bin}' job run --title nested \
+             --source '{source}' -- true; echo \"exit=$?\"; }} >'{report}.part' 2>&1; \
+             cat '{report}.part' >'{report}'",
+            socket = fx.socket.display(),
+            bin = env!("CARGO_BIN_EXE_canterlot-worker"),
+            source = fx.source,
+            report = report.display(),
+        )
+    }
+
+    /// Что задача записала в канал. Чтение ждёт писателя в отдельном потоке: при провале он не
+    /// удерживает рантайм теста.
+    async fn report(&self, name: &str) -> String {
+        let path = self.work.join(name);
+        let (sent, received) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || sent.send(fs::read_to_string(path)));
+        tokio::time::timeout(JOB_WAIT, received)
+            .await
+            .unwrap_or_else(|_| panic!("the job never wrote {name}"))
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn cancel(&self, job_id: &str) {
+        self.manager
+            .cancel(&WorkerCommand {
+                command_id: Uuid::now_v7().to_string(),
+                dispatch_attempt: 1,
+                kind: Some(Kind::CancelInPlaceJob(CancelInPlaceJob {
+                    job_id: job_id.into(),
+                    attempt: 1,
+                })),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    /// Потомок в своей сессии, без окружения и вывода задачи: ждёт, пока тест напишет в `go`,
+    /// и только тогда подаёт задачу, отчитываясь в канал `name`.
+    fn detached_job_run(&self, fx: &Fixture, go: &Path, name: &str) -> String {
+        let late = format!(
+            "read -r _ <'{}'; cd '{}'; {}",
+            go.display(),
+            self.work.display(),
+            self.job_run(fx, name),
+        );
+        format!(
+            "env -i setsid -f bash -c {} </dev/null >/dev/null 2>&1",
+            quoted(&late)
+        )
+    }
+
+    /// Задача на месте завершилась по мнению воркера: итог записан.
+    async fn finished(&self, job_id: &str) {
+        let result = self
+            .data
+            .join("jobs")
+            .join(job_id)
+            .join("1")
+            .join("result.json");
+        let progress = self.manager.progress();
+        tokio::time::timeout(JOB_WAIT, async {
+            loop {
+                let notified = progress.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if result.exists() {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("the in-place job finished in time");
+    }
+}
+
+impl Drop for InPlace {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+    }
+}
+
+fn assert_refused(report: &str, fx: &Fixture) {
+    assert!(report.contains("refused: not_allowed"), "{report}");
+    assert!(
+        report.contains("job run is for the owner's terminal"),
+        "{report}"
+    );
+    assert!(report.contains("exit=2"), "{report}");
+    assert!(
+        fx.hub.specs.lock().unwrap().is_empty(),
+        "the hub must not see a job from inside an in-place job"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_process_of_an_in_place_job_cannot_submit_jobs() {
+    let fx = Fixture::start();
+    let jobs = InPlace::new(&fx);
+    // Прямо из команды и из дочерней оболочки со снятым окружением.
+    let direct = jobs.job_run(&fx, "direct");
+    let bare = jobs.job_run(&fx, "bare");
+    let id = Uuid::now_v7().to_string();
+    jobs.start(
+        &id,
+        format!(
+            "{direct}; env -i bash -c \"$(printf %s {})\"",
+            quoted(&bare)
+        ),
+    )
+    .await;
+    assert_refused(&jobs.report("direct").await, &fx);
+    assert_refused(&jobs.report("bare").await, &fx);
+    jobs.finished(&id).await;
+}
+
+/// Хранитель дерева задачи: `job-shim <каталог попытки>` без других аргументов.
+fn keeper_of(jobs: &InPlace, job_id: &str) -> u32 {
+    let dir = jobs.data.join("jobs").join(job_id).join("1");
+    let want = format!("job-shim\0{}\0", dir.display()).into_bytes();
+    fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .find(|pid| {
+            fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| line.ends_with(&want))
+        })
+        .expect("the job still has its keeper process")
+}
+
+/// Одно слово оболочки с одинарными кавычками.
+fn quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_process_left_behind_by_a_finished_in_place_job_cannot_submit_jobs() {
+    let fx = Fixture::start();
+    let jobs = InPlace::new(&fx);
+    // Потомок уходит в свою сессию двойным запуском, отцепляется от вывода задачи, снимает
+    // окружение и ждёт, пока тест разрешит: к этому времени задача давно закончена.
+    let go = jobs.fifo("go");
+    let id = Uuid::now_v7().to_string();
+    jobs.start(&id, jobs.detached_job_run(&fx, &go, "late"))
+        .await;
+    jobs.finished(&id).await;
+    // Итог уже есть, а процесс задачи, в чьём дереве потомок, ещё жив.
+    let keeper = keeper_of(&jobs, &id);
+    // Следит за оболочкой, пока она жива: подписка до того, как потомок отпущен.
+    let mut exit = tokio::process::Command::new("tail")
+        .arg(format!("--pid={keeper}"))
+        .args(["-f", "/dev/null"])
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    std::thread::spawn(move || fs::write(go, "go\n"));
+    assert_refused(&jobs.report("late").await, &fx);
+    // Последний потомок вышел: оболочке больше незачем жить.
+    let status = tokio::time::timeout(JOB_WAIT, exit.wait())
+        .await
+        .expect("the shim exits after its last descendant")
+        .unwrap();
+    assert!(status.success());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_job_does_not_free_what_it_detached() {
+    let fx = Fixture::start();
+    let jobs = InPlace::new(&fx);
+    // `job_cancel` доступен самой сессии: сигнал получает вся сессия задачи вместе с оболочкой,
+    // а ушедший из неё потомок остаётся.
+    let go = jobs.fifo("go");
+    let ready = jobs.fifo("ready");
+    let id = Uuid::now_v7().to_string();
+    jobs.start(
+        &id,
+        format!(
+            "{}; echo up >'{}'; sleep 600",
+            jobs.detached_job_run(&fx, &go, "late"),
+            ready.display()
+        ),
+    )
+    .await;
+    jobs.report("ready").await;
+    jobs.cancel(&id).await;
+    jobs.finished(&id).await;
+    std::thread::spawn(move || fs::write(go, "go\n"));
+    assert_refused(&jobs.report("late").await, &fx);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_job_that_killed_its_own_shim_still_cannot_submit_jobs() {
+    let fx = Fixture::start();
+    let jobs = InPlace::new(&fx);
+    // Лидер сессии задачи — оболочка попытки: команда убивает её и ещё уходит из сессии.
+    let id = Uuid::now_v7().to_string();
+    jobs.start(
+        &id,
+        format!(
+            "shim=$(ps -o sid= -p $$ | tr -d ' '); kill -9 \"$shim\"; \
+             tail --pid=\"$shim\" -f /dev/null; \
+             env -i setsid -f bash -c {} </dev/null >/dev/null 2>&1",
+            quoted(&jobs.job_run(&fx, "orphan")),
+        ),
+    )
+    .await;
+    assert_refused(&jobs.report("orphan").await, &fx);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_job_run_on_this_machine_may_still_submit_jobs() {
+    let mut fx = Fixture::start();
+    // Задачу подал терминал владельца, хаб разместил её на этой же машине.
+    let (code, out, err) = fx.run(fx.args(&["true"])).await;
+    assert_eq!(code, 0, "{err}");
+    let owner_job = out.trim().to_owned();
+    // Воркер успел перезапуститься между принятием задачи и её запуском.
+    fx.restart().await;
+    let jobs = InPlace::new(&fx);
+    let nested = jobs.job_run(&fx, "nested");
+    jobs.start(&owner_job, nested).await;
+    let report = jobs.report("nested").await;
+    assert!(report.contains("exit=0"), "{report}");
+    assert_eq!(fx.hub.specs.lock().unwrap().len(), 2, "{report}");
+    jobs.finished(&owner_job).await;
+    // Чужая задача рядом не получает прав задачи владельца, а терминал проходит как раньше.
+    let other = Uuid::now_v7().to_string();
+    let nested = jobs.job_run(&fx, "other");
+    jobs.start(&other, nested).await;
+    let report = jobs.report("other").await;
+    assert!(report.contains("refused: not_allowed"), "{report}");
+    jobs.finished(&other).await;
+    let (ok, err) = release(waiting_job_run(&fx)).await;
+    assert!(ok, "{err}");
+    assert_eq!(fx.hub.specs.lock().unwrap().len(), 3, "{err}");
 }
