@@ -331,8 +331,9 @@ fi
 UTC_HOUR="$(date -u +%H:%M)"
 if [[ "${UTC_HOUR}" > "02:45" && "${UTC_HOUR}" < "03:45" ]]; then
     hard_code backup_window "inside the 03:30 backup window (${UTC_HOUR} UTC); wait until 03:45"
+else
+    log "outside the 03:30 backup window (${UTC_HOUR} UTC)"
 fi
-log "outside the 03:30 backup window (${UTC_HOUR} UTC)"
 
 [ "${SPEECH_ISSUES}" = "0" ] || log "speech: ${SPEECH_ISSUES} speech soft issue(s) above (dictation only, not counted)"
 summary_exit "preflight PASS for ${SHA}"
