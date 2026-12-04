@@ -1,5 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use axum::http::Method;
 use canterlot_hub::{
     conversations::{self, SubmitMessage},
@@ -20,7 +18,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::locks::{assert_free, finished_or_waiting, pid, waiting_behind};
+use crate::support::locks::{assert_free, pid, waiting_behind};
 
 struct Fixture {
     pool: PgPool,
@@ -505,11 +503,13 @@ impl Fixture {
         .await
         .unwrap();
         let mut tx = self.begin().await;
-        sqlx::query("select provider from provider_limits where provider=$1 for update")
-            .bind(provider)
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        sqlx::query(
+            "select provider from provider_limits where provider=$1 and account='owner' for update",
+        )
+        .bind(provider)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         tx
     }
 }
@@ -523,23 +523,9 @@ enum Against {
     Accept,
 }
 
-/// Старт копии держит её очередь и потом пишет в её строку. Встречный путь идёт настоящим
-/// кодом с обеих сторон: посторонняя транзакция держит строку копии, пока оба не встанут.
-async fn a_copy_start_does_not_deadlock_with(against: Against) {
-    let pool = canterlot_hub::testkit::db().await;
-    let f = fixture(pool).await;
-    let parent = f.parent("claude_code").await;
-    f.delegated(parent).await;
-    let side_id = f.side(parent).await;
-    let mut blocker = f.begin().await;
-    sqlx::query("select id from conversations where id=$1 for no key update")
-        .bind(side_id)
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
-    let holder = pid(&mut blocker).await;
-    let other = async {
-        let (pool, owner, correlation) = (&f.pool, f.owner, Uuid::now_v7());
+impl Fixture {
+    async fn run_against(&self, against: Against, parent: Uuid) -> Result<(), String> {
+        let (pool, owner, correlation) = (&self.pool, self.owner, Uuid::now_v7());
         match against {
             Against::Removal => side::remove(pool, owner, parent, correlation)
                 .await
@@ -560,7 +546,25 @@ async fn a_copy_start_does_not_deadlock_with(against: Against) {
                     .map_err(|error| format!("{error:?}"))
             }
         }
-    };
+    }
+}
+
+/// Старт копии держит её очередь и потом пишет в её строку. Встречный путь идёт настоящим
+/// кодом с обеих сторон: посторонняя транзакция держит строку копии, пока оба не встанут.
+async fn a_copy_start_does_not_deadlock_with(against: Against) {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("claude_code").await;
+    f.delegated(parent).await;
+    let side_id = f.side(parent).await;
+    let mut blocker = f.begin().await;
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(side_id)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let holder = pid(&mut blocker).await;
+    let other = f.run_against(against, parent);
     let start = async {
         waiting_behind(&f.pool, holder, 1).await;
         executions::start(&f.pool, f.owner, side_id, Uuid::now_v7()).await
@@ -622,14 +626,9 @@ async fn side_chat_removal_and_creation_take_the_owner_lock_first() {
 
     let mut attributes = owner_lock().await;
     let holder = pid(&mut attributes).await;
-    let done = AtomicBool::new(false);
-    let removal = async {
-        let removed = side::remove(&f.pool, f.owner, parent, Uuid::now_v7()).await;
-        done.store(true, Ordering::SeqCst);
-        removed
-    };
+    let removal = async { side::remove(&f.pool, f.owner, parent, Uuid::now_v7()).await };
     let probe = async {
-        finished_or_waiting(&f.pool, holder, &done).await;
+        waiting_behind(&f.pool, holder, 1).await;
         assert_free(&mut attributes, ROW, parent).await;
         assert_free(&mut attributes, ROW, side_id).await;
         assert_free(&mut attributes, QUEUE, side_id).await;
@@ -640,20 +639,14 @@ async fn side_chat_removal_and_creation_take_the_owner_lock_first() {
 
     let mut attributes = owner_lock().await;
     let holder = pid(&mut attributes).await;
-    let done = AtomicBool::new(false);
-    let creation = async {
-        let created = side::create(&f.pool, f.owner, parent, Uuid::now_v7(), &f.registry).await;
-        done.store(true, Ordering::SeqCst);
-        created
-    };
+    let creation =
+        async { side::create(&f.pool, f.owner, parent, Uuid::now_v7(), &f.registry).await };
     let probe = async {
-        finished_or_waiting(&f.pool, holder, &done).await;
-        let finished = done.load(Ordering::SeqCst);
+        // Заведение копии ждёт именно замок владельца.
+        waiting_behind(&f.pool, holder, 1).await;
         attributes.commit().await.unwrap();
-        finished
     };
-    let (created, finished) = tokio::join!(creation, probe);
-    assert!(!finished, "заведение копии ждёт замок владельца");
+    let (created, ()) = tokio::join!(creation, probe);
     assert!(created.unwrap().created);
 }
 
@@ -679,15 +672,9 @@ async fn parent_deletion_takes_its_queue_before_announcing_the_copy() {
         .await
         .unwrap();
     let holder = pid(&mut writer).await;
-    let done = AtomicBool::new(false);
-    let delete = async {
-        let deleted =
-            deletion::delete_retained(&f.pool, None, f.owner, parent, Uuid::now_v7()).await;
-        done.store(true, Ordering::SeqCst);
-        deleted
-    };
+    let delete = deletion::delete_retained(&f.pool, None, f.owner, parent, Uuid::now_v7());
     let probe = async {
-        finished_or_waiting(&f.pool, holder, &done).await;
+        waiting_behind(&f.pool, holder, 1).await;
         assert_free(&mut writer, COUNTER, list.clone()).await;
         writer.commit().await.unwrap();
     };
@@ -730,16 +717,10 @@ async fn parent_accept_takes_the_copy_journals_before_its_queue() {
         .await
         .unwrap();
     let holder = pid(&mut batch).await;
-    let done = AtomicBool::new(false);
-    let accepted = async {
-        let accepted =
-            accept::accept_for_owner(&f.pool, f.owner, parent, false, "accept", Uuid::now_v7())
-                .await;
-        done.store(true, Ordering::SeqCst);
-        accepted
-    };
+    let accepted =
+        accept::accept_for_owner(&f.pool, f.owner, parent, false, "accept", Uuid::now_v7());
     let probe = async {
-        finished_or_waiting(&f.pool, holder, &done).await;
+        waiting_behind(&f.pool, holder, 1).await;
         assert_free(&mut batch, QUEUE, parent).await;
         batch.commit().await.unwrap();
     };
@@ -757,14 +738,9 @@ async fn side_input_takes_the_provider_row_before_the_queue() {
     let side_id = f.side(parent).await;
     let mut limits = f.limits_transaction("claude_code").await;
     let holder = pid(&mut limits).await;
-    let done = AtomicBool::new(false);
-    let said = async {
-        let said = f.say(side_id, "side-provider").await;
-        done.store(true, Ordering::SeqCst);
-        said
-    };
+    let said = f.say(side_id, "side-provider");
     let probe = async {
-        finished_or_waiting(&f.pool, holder, &done).await;
+        waiting_behind(&f.pool, holder, 1).await;
         assert_free(&mut limits, QUEUE, side_id).await;
         limits.commit().await.unwrap();
     };
@@ -794,14 +770,9 @@ async fn releasing_a_held_copy_takes_the_provider_row_before_the_queue() {
     activity("idle").await.unwrap();
     let mut limits = f.limits_transaction("pi").await;
     let holder = pid(&mut limits).await;
-    let done = AtomicBool::new(false);
-    let sweep = async {
-        let swept = side::sweep(&f.pool, chrono::Utc::now()).await;
-        done.store(true, Ordering::SeqCst);
-        swept
-    };
+    let sweep = side::sweep(&f.pool, chrono::Utc::now());
     let probe = async {
-        finished_or_waiting(&f.pool, holder, &done).await;
+        waiting_behind(&f.pool, holder, 1).await;
         assert_free(&mut limits, QUEUE, side_id).await;
         limits.commit().await.unwrap();
     };

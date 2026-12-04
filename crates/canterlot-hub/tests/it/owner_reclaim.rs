@@ -1,14 +1,12 @@
 //! Выход из `owner_lost`: то же сопровождение живо, воркер доказал это и пишет факт в CJ, либо
 //! группа подтверждённо пуста, машина перезагружена или решил владелец.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use canterlot_hub::{
     delivery::control::{
         self, ResolveOwnerLostOutcome, StopExecutionOutcome, request_stop_execution,
     },
     executions::{self, StartedExecution},
-    ingest::{Ingest, IngestOutcome, JournalKind},
+    ingest::{Ingest, IngestError, IngestOutcome, JournalKind},
     model::ExecutionState as State,
     testkit::{self, Seed},
 };
@@ -18,7 +16,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::cases::{Snapshot, restore, run_cases};
-use crate::support::locks::{assert_free, finished_or_waiting, pid};
+use crate::support::locks::{assert_free, pid, waiting_behind};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -64,9 +62,8 @@ impl Run {
         run
     }
 
-    async fn apply(&self, kind: JournalKind, journal: Uuid, first: u64, bodies: Vec<Body>) {
-        let last = first + bodies.len() as u64 - 1;
-        let batch = JournalRecords {
+    fn batch(&self, journal: Uuid, first: u64, bodies: Vec<Body>) -> JournalRecords {
+        JournalRecords {
             journal_id: journal.to_string(),
             records: bodies
                 .into_iter()
@@ -76,17 +73,28 @@ impl Run {
                     body: Some(RecordBody { body: Some(body) }),
                 })
                 .collect(),
-        };
-        let outcome = self
-            .ingest
+        }
+    }
+
+    async fn apply_batch(
+        &self,
+        kind: JournalKind,
+        batch: &JournalRecords,
+    ) -> Result<IngestOutcome, IngestError> {
+        self.ingest
             .apply_batch(
                 self.seed.machine_id,
                 &self.seed.credential_digest(),
                 kind,
-                &batch,
+                batch,
             )
             .await
-            .unwrap();
+    }
+
+    async fn apply(&self, kind: JournalKind, journal: Uuid, first: u64, bodies: Vec<Body>) {
+        let last = first + bodies.len() as u64 - 1;
+        let batch = self.batch(journal, first, bodies);
+        let outcome = self.apply_batch(kind, &batch).await.unwrap();
         assert_eq!(outcome, IngestOutcome::Committed { up_to_seq: last });
     }
 
@@ -708,13 +716,9 @@ async fn a_terminal_fact_without_a_supervisor_takes_the_journal_before_the_queue
         .await
         .unwrap();
     let holder = pid(&mut removal).await;
-    let done = AtomicBool::new(false);
-    let fact = async {
-        run.send_cj(vec![failed]).await;
-        done.store(true, Ordering::SeqCst);
-    };
+    let fact = run.send_cj(vec![failed]);
     let probe = async {
-        finished_or_waiting(&pool, holder, &done).await;
+        waiting_behind(&pool, holder, 1).await;
         assert_free(
             &mut removal,
             "select conversation_id from queue_state where conversation_id=$1 for update nowait",

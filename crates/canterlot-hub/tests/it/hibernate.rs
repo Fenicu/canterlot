@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::locks::{assert_free, finished_or_waiting, pid};
+use crate::support::locks::{assert_free, finishes_without_waiting, pid};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -872,7 +872,7 @@ async fn a_wake_never_waits_for_the_provider_row() -> TestResult {
         submitted
     };
     let probe = async {
-        finished_or_waiting(&pool, holder, &done).await;
+        finishes_without_waiting(&pool, holder, &done).await;
         assert_free(
             &mut limits,
             "select conversation_id from queue_state where conversation_id=$1 for update nowait",

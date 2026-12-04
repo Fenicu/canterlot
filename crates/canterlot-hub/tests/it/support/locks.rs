@@ -44,15 +44,20 @@ pub async fn waiting_behind(pool: &PgPool, holder: i32, count: i64) {
     panic!("{count} waiting backends never appeared");
 }
 
-/// Ждёт сигнала: другая сторона либо закончила, либо встала за этой транзакцией.
-pub async fn finished_or_waiting(pool: &PgPool, holder: i32, done: &AtomicBool) {
+/// Другая сторона обязана закончить, ни разу не встав за этой транзакцией.
+pub async fn finishes_without_waiting(pool: &PgPool, holder: i32, done: &AtomicBool) {
     for _ in 0..POLLS {
-        if done.load(Ordering::SeqCst) || waiting(pool, holder).await > 0 {
+        if done.load(Ordering::SeqCst) {
             return;
         }
+        assert_eq!(
+            waiting(pool, holder).await,
+            0,
+            "the other side must not wait"
+        );
         tokio::task::yield_now().await;
     }
-    panic!("neither finished nor waiting");
+    panic!("never finished");
 }
 
 /// Берёт замок без ожидания. Отказ значит, что ждущая сторона уже держит то, что эта

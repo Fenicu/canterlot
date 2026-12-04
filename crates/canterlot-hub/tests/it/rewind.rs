@@ -3015,24 +3015,6 @@ async fn rewind_restart_does_not_wait_for_the_provider() {
     a_restart_never_waits_for_the_provider_row(canterlot_hub::testkit::db().await).await;
 }
 
-/// Ждёт, пока на замках этой базы не встанут `count` соединений.
-async fn blocked_backends(pool: &PgPool, count: i64) {
-    for _ in 0..200_000 {
-        let blocked: i64 = sqlx::query_scalar(
-            "select count(*) from pg_stat_activity
-              where datname=current_database() and wait_event_type='Lock'",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if blocked >= count {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("{count} blocked backends never appeared");
-}
-
 /// Корзина берёт строки по возрастанию: пока она ждёт строку родителя, строку копии не
 /// держит. Очередь копии к этому моменту уже у неё: очереди идут раньше строк.
 #[tokio::test]
@@ -3320,19 +3302,21 @@ async fn side_removal_survives_a_terminal_journal_fact() {
     events::lock_scope(&mut blocker, &Scope::Conversation { id: side_id })
         .await
         .unwrap();
+    let holder = pid(&mut blocker).await;
     let terminal = send(
         JournalKind::Cj,
         Uuid::now_v7(),
         vec![fact("failed", "supervisor_died")],
     );
     let removal = async {
-        blocked_backends(&pool, 1).await;
+        waiting_behind(&pool, holder, 1).await;
         side::remove(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
             .await
             .map_err(|error| format!("{error:?}"))
     };
     let release = async {
-        blocked_backends(&pool, 2).await;
+        // Удаление встало именно за переходом, а не за посторонним замком.
+        waiting_behind(&pool, holder, 2).await;
         blocker.commit().await.unwrap();
     };
     // Курсор SJ переход берёт раньше очереди, и удаление встаёт за ним, а не навстречу.
