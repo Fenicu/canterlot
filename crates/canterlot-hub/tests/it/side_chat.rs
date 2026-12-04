@@ -780,3 +780,85 @@ async fn releasing_a_held_copy_takes_the_provider_row_before_the_queue() {
     swept.unwrap();
     assert!(f.start_payload(side_id).await["fork_from_native"].is_string());
 }
+
+/// Первая пачка нового исполнения копии ещё не зафиксирована, когда удаление читает курсоры,
+/// и фиксируется, пока оно ждёт очередь. Хвост той пачки берёт появившийся курсор и ждёт
+/// очередь копии: держа её, удаление не должно ждать курсор.
+async fn a_journal_attached_after_the_scan_does_not_deadlock_with(against: Against) {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("claude_code").await;
+    f.delegated(parent).await;
+    let side_id = f.side(parent).await;
+    let execution = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'stopped')",
+    )
+    .bind(execution)
+    .bind(side_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    // Очередь, на которой удаление встаёт после просмотра курсоров.
+    let first_queue = match against {
+        Against::Removal => side_id,
+        _ => parent,
+    };
+    let mut first = f.begin().await;
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(first_queue)
+        .execute(&mut *first)
+        .await
+        .unwrap();
+    let holder = pid(&mut first).await;
+    let other = f.run_against(against, parent);
+    let probe = async {
+        waiting_behind(&f.pool, holder, 1).await;
+        let journal = Uuid::now_v7();
+        sqlx::query(
+            "insert into journal_cursors(machine_id,journal_id,kind,committed_seq,execution_id)
+             values($1,$2,'sj',1,$3)",
+        )
+        .bind(f.machine)
+        .bind(journal)
+        .bind(execution)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let mut tail = f.begin().await;
+        sqlx::query("select journal_id from journal_cursors where journal_id=$1 for update")
+            .bind(journal)
+            .execute(&mut *tail)
+            .await
+            .unwrap();
+        let tail_pid = pid(&mut tail).await;
+        first.commit().await.unwrap();
+        // Удаление дошло до курсора и встало за хвостом; очереди копии оно не держит.
+        waiting_behind(&f.pool, tail_pid, 1).await;
+        assert_free(&mut tail, QUEUE, side_id).await;
+        tail.commit().await.unwrap();
+    };
+    let (other, ()) = tokio::join!(other, probe);
+    assert!(other.is_ok(), "{against:?}: {other:?}");
+    let left: bool = sqlx::query_scalar("select exists(select 1 from conversations where id=$1)")
+        .bind(side_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(!left, "{against:?}: the copy is removed");
+}
+
+#[tokio::test]
+async fn side_chat_removal_retries_on_a_journal_attached_after_the_scan() {
+    a_journal_attached_after_the_scan_does_not_deadlock_with(Against::Removal).await;
+}
+
+#[tokio::test]
+async fn parent_trash_retries_on_a_journal_attached_after_the_scan() {
+    a_journal_attached_after_the_scan_does_not_deadlock_with(Against::Trash).await;
+}
+
+#[tokio::test]
+async fn parent_accept_retries_on_a_journal_attached_after_the_scan() {
+    a_journal_attached_after_the_scan_does_not_deadlock_with(Against::Accept).await;
+}

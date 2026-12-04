@@ -1,5 +1,6 @@
 //! Рутины: отчёты по расписанию из контекста существующей сессии через скрытую боковую копию.
 
+use crate::support::locks::{assert_free, pid, waiting_behind};
 use crate::support::task7::Fixture;
 
 use axum::http::Method;
@@ -520,3 +521,85 @@ async fn run_makes_a_pending_card_then_the_report_then_deletes_the_copy() {
 // ---------------------------------------------------------------------------
 // Удаление родителя и пересечение запусков.
 // ---------------------------------------------------------------------------
+
+/// Удаление расписания убирает копии всех карточек одной транзакцией. Все их очереди берутся
+/// до первого события: разбор лимитов держит очередь копии и пишет в тот же общий журнал.
+#[tokio::test]
+async fn deleting_a_schedule_takes_every_copy_before_announcing_any() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = session(&f);
+    with_native(&f).await;
+    let schedule = make_schedule(&f, "Стендап").await;
+    fire(&f, schedule).await;
+    let first = cards(&pool, schedule).await.remove(0);
+    // Вторая карточка с готовым отчётом и своей копией, ещё не убранной.
+    let (card, copy) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(
+        "insert into conversations(id,owner_id,machine_id,harness,workdir,title,side_of,side_kind)
+         select $1,owner_id,machine_id,harness,workdir,title,side_of,'report'
+           from conversations where id=$2",
+    )
+    .bind(copy)
+    .bind(first.copy_id.unwrap())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("insert into queue_state(conversation_id,hold_reasons) values($1,'[]')")
+        .bind(copy)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into routine_reports(id,owner_id,conversation_id,schedule_id,copy_id,title,state,
+                                     dismissed_at,dismiss_reason)
+         select $1,owner_id,conversation_id,schedule_id,$2,title,'ready',clock_timestamp(),'owner'
+           from routine_reports where id=$3",
+    )
+    .bind(card)
+    .bind(copy)
+    .bind(first.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    worker_stops_copies(&pool).await;
+    sqlx::query("update journal_cursors set closed=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let list = format!("owner:{}:conversations", f.seed.owner_id);
+    let mut limits = pool.begin().await.unwrap();
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(copy)
+        .execute(&mut *limits)
+        .await
+        .unwrap();
+    let holder = pid(&mut limits).await;
+    let revision: i64 = sqlx::query_scalar("select revision from schedules where id=$1")
+        .bind(schedule)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let removal = canterlot_hub::schedules::delete(
+        &pool,
+        f.seed.owner_id,
+        schedule,
+        "delete-schedule",
+        revision,
+        Uuid::now_v7(),
+    );
+    let probe = async {
+        waiting_behind(&pool, holder, 1).await;
+        assert_free(
+            &mut limits,
+            "select scope from scope_counters where scope=$1 for update nowait",
+            list.clone(),
+        )
+        .await;
+        limits.commit().await.unwrap();
+    };
+    let (removed, ()) = tokio::join!(removal, probe);
+    removed.unwrap();
+    assert!(copies(&pool, f.seed.conversation_id).await.is_empty());
+}

@@ -84,8 +84,17 @@ transient_from_db!(
     crate::presets::PresetError,
     crate::scheduler::ScheduleError,
     crate::schedules::ScheduleError,
-    crate::session_tools::accept::AcceptError,
 );
+
+impl TransientError for crate::session_tools::accept::AcceptError {
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Db(error) => is_transient(error),
+            Self::Busy => true,
+            _ => false,
+        }
+    }
+}
 
 impl TransientError for crate::http::error::ApiError {
     fn is_transient(&self) -> bool {

@@ -32,7 +32,8 @@ pub enum DeleteError {
     NotTrashed,
     #[error("idempotency conflict")]
     IdempotencyConflict,
-    /// Задание сессии сейчас выполняет планировщик: удаление повторяется позже.
+    /// Задание сессии выполняет планировщик, или курсор журнала занят приёмом: удаление
+    /// повторяется позже.
     #[error("conversation jobs are running")]
     Busy,
     #[error(transparent)]
@@ -504,8 +505,10 @@ async fn delete_in_tx(
     // Порядок ingest: курсор раньше очереди; очередь раньше строки разговора.
     // Встречное исполнение после блокировки очереди либо живое и даёт отказ, либо его
     // курсор удержит внешний ключ. Копии уходят ниже, но их замки берутся здесь же.
-    if !crate::side::lock_family_in_tx(&mut *conn, owner_id, id)
+    // Курсор, появившийся после просмотра и занятый приёмом, откатывает всё до повтора.
+    if !crate::side::lock_family_in_tx(&mut *conn, owner_id, &[id])
         .await?
+        .ok_or(DeleteError::Busy)?
         .contains(&id)
     {
         return Err(DeleteError::NotFound);
@@ -651,8 +654,9 @@ async fn trash_in_tx(
     correlation_id: Uuid,
 ) -> Result<Value, DeleteError> {
     conversations::lock_owner(&mut *conn, owner_id).await?;
-    if !crate::side::lock_family_in_tx(&mut *conn, owner_id, id)
+    if !crate::side::lock_family_in_tx(&mut *conn, owner_id, &[id])
         .await?
+        .ok_or(DeleteError::Busy)?
         .contains(&id)
     {
         return Err(DeleteError::NotFound);
