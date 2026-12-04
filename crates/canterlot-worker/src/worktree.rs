@@ -65,7 +65,62 @@ async fn git(dir: &Path, args: &[&OsStr]) -> Option<Output> {
 
 /// `overrides` идут перед командой как `-c`; дочерние git получают их через окружение.
 async fn git_with(dir: &Path, overrides: &[OsString], args: &[&OsStr]) -> Option<Output> {
-    git_command(dir, overrides, args).output().await.ok()
+    git_command(dir, overrides, args)
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .ok()
+}
+
+/// Сколько байт конца stderr git попадает в журнал.
+const STDERR_TAIL_BYTES: usize = 2048;
+
+/// Конец stderr одной строкой: причина отказа у git стоит последней.
+fn stderr_tail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr).replace(char::is_control, " ");
+    let text = text.trim_end();
+    let mut start = text.len().saturating_sub(STDERR_TAIL_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+/// Отказ шага уборки: хаб получает только короткий код, причина остаётся в журнале воркера.
+/// Аргументы и окружение команды не пишутся.
+fn log_git_failure(step: &'static str, output: Option<&Output>) {
+    match output {
+        Some(output) => tracing::warn!(
+            kind = "worktree_git_failed",
+            step,
+            status = %output.status,
+            stderr = %stderr_tail(&output.stderr),
+            "a git step of the worktree removal failed"
+        ),
+        None => tracing::warn!(
+            kind = "worktree_git_failed",
+            step,
+            "git of the worktree removal could not be run"
+        ),
+    }
+}
+
+/// Шаг уборки, от которого ждут успеха; отказ записывается в журнал.
+async fn removal_step(
+    step: &'static str,
+    dir: &Path,
+    overrides: &[OsString],
+    args: &[&OsStr],
+) -> Option<Output> {
+    let output = git_with(dir, overrides, args).await;
+    if output
+        .as_ref()
+        .is_some_and(|output| output.status.success())
+    {
+        return output;
+    }
+    log_git_failure(step, output.as_ref());
+    None
 }
 
 fn git_command(dir: &Path, overrides: &[OsString], args: &[&OsStr]) -> Command {
@@ -147,13 +202,18 @@ async fn git_text(dir: &Path, args: &[&OsStr]) -> Option<String> {
 /// `filter.<имя>.clean`, `smudge` и `process` с правами воркера. Чтение конфига ничего не
 /// запускает. Имя, которое нельзя передать через `-c`, даёт `None`: удаление откажет.
 async fn filter_overrides(dir: &Path) -> Option<Vec<OsString>> {
-    let output = git(dir, args!["config", "--null", "--get-regexp", r"^filter\."]).await?;
+    let output = git(dir, args!["config", "--null", "--get-regexp", r"^filter\."]).await;
     // Код 1: ни одного фильтра.
-    match output.status.code() {
-        Some(0) => {}
-        Some(1) if output.stdout.is_empty() => return Some(Vec::new()),
-        _ => return None,
-    }
+    let output = match output {
+        Some(output) if output.status.code() == Some(0) => output,
+        Some(output) if output.status.code() == Some(1) && output.stdout.is_empty() => {
+            return Some(Vec::new());
+        }
+        output => {
+            log_git_failure("filter_config", output.as_ref());
+            return None;
+        }
+    };
     let mut names = std::collections::BTreeSet::new();
     for entry in output.stdout.split(|byte| *byte == 0) {
         let Some(key) = entry.split(|byte| *byte == b'\n').next() else {
@@ -165,6 +225,10 @@ async fn filter_overrides(dir: &Path) -> Option<Vec<OsString>> {
         let key = std::str::from_utf8(key).ok()?;
         let name = key.strip_prefix("filter.")?.rsplit_once('.')?.0;
         if name.is_empty() || name.contains('=') {
+            tracing::warn!(
+                kind = "worktree_filter_unsupported",
+                "a git filter name cannot be overridden, the copy is not removed"
+            );
             return None;
         }
         names.insert(name.to_owned());
@@ -520,6 +584,14 @@ async fn remove_inner(root: &Path, source: &Path, request: &RemoveWorktree) -> R
     let Some(common) = common_dir(source).await else {
         // Копии нет: даже если `.git` нашёлся выше, убирать всё равно нечего.
         return if present {
+            // `common_dir` молчит о причине: повтор той же командой ради журнала.
+            let _ = removal_step(
+                "source_check",
+                source,
+                &[],
+                args!["rev-parse", "--is-inside-work-tree"],
+            )
+            .await;
             Removed::failed("source_not_git")
         } else {
             Removed {
@@ -557,22 +629,14 @@ async fn remove_inner(root: &Path, source: &Path, request: &RemoveWorktree) -> R
                 Some(false) => {}
             }
         }
-        let removed = if request.force {
-            git_with(
-                source,
-                &overrides,
-                args!["worktree", "remove", "--force", "--", target],
-            )
-            .await
-        } else {
-            git_with(
-                source,
-                &overrides,
-                args!["worktree", "remove", "--", target],
-            )
-            .await
+        let mut remove_args = vec![OsStr::new("worktree"), OsStr::new("remove")];
+        if request.force {
+            remove_args.push(OsStr::new("--force"));
         }
-        .is_some_and(|output| output.status.success());
+        remove_args.extend([OsStr::new("--"), target.as_os_str()]);
+        let removed = removal_step("worktree_remove", source, &overrides, &remove_args)
+            .await
+            .is_some();
         if !removed {
             // Метаданные копии git убирает, даже когда сам каталог удалить не вышло.
             if !clear_leftover(&target, &common) {
@@ -662,7 +726,8 @@ fn clear_leftover(target: &Path, common: &Path) -> bool {
 /// Изменения внутри подмодулей не смотрятся: их `git status` читал бы конфиг подмодуля
 /// с фильтрами, которых `overrides` не знает. Сдвиг коммита подмодуля виден по-прежнему.
 async fn holds_unsaved_work(target: &Path, overrides: &[OsString]) -> Option<bool> {
-    let status = git_with(
+    let status = removal_step(
+        "status",
         target,
         overrides,
         args![
@@ -672,18 +737,19 @@ async fn holds_unsaved_work(target: &Path, overrides: &[OsString]) -> Option<boo
             "--ignore-submodules=dirty"
         ],
     )
-    .await
-    .filter(|output| output.status.success())?;
+    .await?;
     let status = String::from_utf8_lossy(&status.stdout).trim().to_owned();
     if !status.is_empty() {
         return Some(true);
     }
-    let unreachable = git_text(
+    let unreachable = removal_step(
+        "unreachable_commits",
         target,
+        &[],
         args!["rev-list", "--count", "HEAD", "--not", "--glob=*"],
     )
     .await?;
-    Some(unreachable != "0")
+    Some(unreachable.stdout.trim_ascii() != b"0")
 }
 
 /// `true`, если ветка осталась: в ней есть коммиты без другой ссылки, либо удалить не вышло.
@@ -693,15 +759,24 @@ async fn settle_branch(source: &Path, branch: &str) -> bool {
     }
     let name = format!("refs/heads/{branch}");
     let exclude = format!("--exclude={name}");
-    let unique = git_text(
+    let unique = removal_step(
+        "branch_commits",
         source,
+        &[],
         args!["rev-list", "--count", name, "--not", exclude, "--all"],
     )
     .await;
-    if unique.as_deref() != Some("0") {
+    if unique.is_none_or(|output| output.stdout.trim_ascii() != b"0") {
         return true;
     }
-    !git_ok(source, args!["branch", "-D", "--", branch]).await
+    removal_step(
+        "branch_delete",
+        source,
+        &[],
+        args!["branch", "-D", "--", branch],
+    )
+    .await
+    .is_none()
 }
 
 #[cfg(test)]
@@ -848,6 +923,18 @@ mod tests {
         );
         assert!(staging.join("c1/src/a.txt").exists());
         assert!(branch_exists(&repo.source, &repo.spec.branch).await);
+    }
+
+    #[test]
+    fn the_stderr_tail_is_one_line_of_bounded_length_ending_with_the_reason() {
+        assert_eq!(stderr_tail(b"error: a\r\nfatal: b\n"), "error: a  fatal: b");
+        let long = format!("{}\nfatal: last", "\u{44f}".repeat(4000));
+        let tail = stderr_tail(long.as_bytes());
+        assert!(tail.len() <= STDERR_TAIL_BYTES, "{}", tail.len());
+        assert!(tail.len() > STDERR_TAIL_BYTES - 4, "{}", tail.len());
+        assert!(tail.ends_with(" fatal: last"));
+        assert!(!tail.contains('\n'));
+        assert_eq!(stderr_tail(b""), "");
     }
 
     /// После отказа `git worktree remove` в том же вызове добираются только пустой каталог

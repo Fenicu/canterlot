@@ -1068,3 +1068,75 @@ async fn remove_follows_no_symlink_to_a_dead_stub() {
     assert!(stub.join(".git").exists());
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
 }
+
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+// Один поток: подписчик журнала действует только на своём потоке.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_removal_step_logs_the_git_status_and_stderr_on_one_line() {
+    let fixture = Fixture::new();
+    let target = fixture.target("l1");
+    let spec = fixture.spec("canterlot/0190ad01");
+    prepare(&target, &fixture.source, &spec).await.unwrap();
+    // Запертую копию git не удаляет и отвечает двумя строками.
+    git(
+        &fixture.source,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "held",
+            target.to_str().unwrap(),
+        ],
+    );
+    let captured = Captured::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+
+    let done = remove(
+        &fixture.root,
+        &fixture.source,
+        &fixture.removal(&target, &spec.branch, false),
+    )
+    .await;
+
+    assert_eq!((done.outcome, done.detail), ("failed", "git_failed"));
+    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("kind=\"worktree_git_failed\""))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    let line = lines[0];
+    assert!(line.contains("step=\"worktree_remove\""), "{line}");
+    assert!(line.contains("status=exit status: 128"), "{line}");
+    assert!(
+        line.contains("cannot remove a locked working tree"),
+        "{line}"
+    );
+    assert!(line.contains("unlock first"), "{line}");
+}
