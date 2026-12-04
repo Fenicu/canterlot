@@ -706,30 +706,52 @@ async fn retryable_identity_rejection_backs_off_without_displacing_live_worker()
 
 #[tokio::test]
 async fn commands_are_receipted_while_previous_range_ack_is_pending() {
+    use canterlot_proto::worker::v1::record_body;
     let cmd = || Command {
         command_id: Uuid::now_v7().to_string(),
         kind: Some(command::Kind::CancelInput(CancelInput::default())),
         ..Default::default()
     };
+    let from_hub = cmd();
     let (mut hub, mut store) = ProtocolHub::start(Behavior {
         range_ack: false,
-        command_on_first_batch: Some(cmd()),
+        command_on_first_batch: Some(from_hub.clone()),
         ..Default::default()
     })
     .await;
+    // Без квитанции воркер по `range_ack` законно повторяет первый диапазон, а без
+    // `heartbeat_ack` переподключается и шлёт журнал сначала. Запись команды на загруженном
+    // диске длится дольше коротких тестовых таймеров, поэтому оба вынесены за окно ожидания:
+    // второй пакет внутри него может нести только новые записи.
+    hub.config.timers.range_ack = Duration::from_secs(60);
+    hub.config.timers.heartbeat_ack = Duration::from_secs(60);
     store.accept_command(&cmd()).unwrap();
     let (stop, _state, join) = start(hub.config.clone(), store);
-    let mut batches = Vec::new();
-    while batches.len() < 2 {
-        if let Observed::Control(message) = hub.event().await
-            && let Some(canterlot_proto::worker::v1::control_up::Msg::CjRecords(batch)) =
-                message.msg
-        {
-            batches.push(batch);
+    // Пульс идёт всё время, поэтому срок `hub.event()` сам по себе не истечёт.
+    let batches = timeout(Duration::from_secs(8), async {
+        let mut batches = Vec::new();
+        while batches.len() < 2 {
+            if let Observed::Control(message) = hub.event().await
+                && let Some(canterlot_proto::worker::v1::control_up::Msg::CjRecords(batch)) =
+                    message.msg
+            {
+                batches.push(batch);
+            }
         }
-    }
-    assert_eq!(batches[0].records[0].seq, 1);
-    assert_eq!(batches[1].records[0].seq, 2);
+        batches
+    })
+    .await
+    .expect("the command receipt must not wait for the previous range ack");
+    assert_eq!(
+        batches[0].records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+        [1]
+    );
+    let receipt = &batches[1].records[0];
+    assert_eq!(receipt.seq, 2);
+    assert!(matches!(
+        receipt.body.as_ref().and_then(|b| b.body.as_ref()),
+        Some(record_body::Body::CommandStored(stored)) if stored.command_id == from_hub.command_id
+    ));
     stop_worker(stop, join).await;
 }
 
