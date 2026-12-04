@@ -1,6 +1,8 @@
 //! Выход из `owner_lost`: то же сопровождение живо, воркер доказал это и пишет факт в CJ, либо
 //! группа подтверждённо пуста, машина перезагружена или решил владелец.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use canterlot_hub::{
     delivery::control::{
         self, ResolveOwnerLostOutcome, StopExecutionOutcome, request_stop_execution,
@@ -16,7 +18,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::cases::{Snapshot, restore, run_cases};
-use crate::support::locks::{assert_free, pid, waiting_behind};
+use crate::support::locks::{assert_free, finishes_without_waiting, pid, waiting_behind};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -729,4 +731,138 @@ async fn a_terminal_fact_without_a_supervisor_takes_the_journal_before_the_queue
     };
     tokio::join!(fact, probe);
     assert_eq!(run.state().await.0, "failed");
+}
+
+/// Приём SJ и сверка доходят до закрытия журнала уже под очередью. Курсор, занятый корзиной
+/// или удалением, они там не ждут: пакет откатывается и повторяется.
+#[tokio::test]
+async fn a_supervisorless_end_under_the_queue_never_waits_for_a_journal() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::new(&pool).await;
+    run.lose_owner().await;
+    // Второй открытый журнал того же исполнения.
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "insert into journal_cursors(machine_id,journal_id,kind,committed_seq,execution_id)
+         values($1,$2,'sj',0,$3)",
+    )
+    .bind(run.seed.machine_id)
+    .bind(other)
+    .bind(run.execution.execution_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (conversation, journal) = (run.seed.conversation_id, run.sj);
+    let first = run.sj_seq + 1;
+    let batch = run.batch(journal, first, vec![run.fact("failed", "supervisor_died")]);
+    let mut removal = pool.begin().await.unwrap();
+    sqlx::query("select journal_id from journal_cursors where journal_id=$1 for update")
+        .bind(other)
+        .execute(&mut *removal)
+        .await
+        .unwrap();
+    let holder = pid(&mut removal).await;
+    let done = AtomicBool::new(false);
+    let fact = async {
+        let outcome = run.apply_batch(JournalKind::Sj, &batch).await;
+        done.store(true, Ordering::SeqCst);
+        outcome
+    };
+    let probe = async {
+        finishes_without_waiting(&pool, holder, &done).await;
+        assert_free(
+            &mut removal,
+            "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+            conversation,
+        )
+        .await;
+        removal.commit().await.unwrap();
+    };
+    let (outcome, ()) = tokio::join!(fact, probe);
+    assert!(outcome.is_err(), "{outcome:?}");
+    let stops: i64 = sqlx::query_scalar("select count(*) from journal_stops")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stops, 0, "a busy journal does not stop the stream");
+    // Тот же пакет повторяется, когда курсор свободен.
+    run.apply_batch(JournalKind::Sj, &batch).await.unwrap();
+    assert_eq!(run.state().await.0, "failed");
+}
+
+#[tokio::test]
+async fn a_reconcile_never_waits_for_a_closed_journal_under_the_queues() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::new(&pool).await;
+    run.lose_owner().await;
+    sqlx::query("update journal_cursors set closed=true where journal_id=$1")
+        .bind(run.sj)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let report = ReconcileReport {
+        executions: vec![ExecutionObservation {
+            execution_id: run.execution.execution_id.to_string(),
+            generation: run.execution.generation as u64,
+            state: "failed".into(),
+            outcome: "supervisor_died".into(),
+            sj_journal_id: run.sj.to_string(),
+            ..Default::default()
+        }],
+    };
+    let mut removal = pool.begin().await.unwrap();
+    sqlx::query("select journal_id from journal_cursors where journal_id=$1 for update")
+        .bind(run.sj)
+        .execute(&mut *removal)
+        .await
+        .unwrap();
+    let holder = pid(&mut removal).await;
+    let done = AtomicBool::new(false);
+    let reconcile = async {
+        let outcome = run.ingest.reconcile(run.seed.machine_id, &report).await;
+        done.store(true, Ordering::SeqCst);
+        outcome
+    };
+    let probe = async {
+        finishes_without_waiting(&pool, holder, &done).await;
+        removal.commit().await.unwrap();
+    };
+    let (outcome, ()) = tokio::join!(reconcile, probe);
+    outcome.unwrap();
+    assert_eq!(run.state().await.0, "failed");
+}
+
+/// Пакет прошёл проверку отброшенного журнала, а потом встал за удалением на курсоре: он
+/// подтверждается без применения, а не отвергается.
+#[tokio::test]
+async fn a_batch_that_waited_behind_a_deletion_is_acknowledged() {
+    let pool = canterlot_hub::testkit::db().await;
+    let run = Run::new(&pool).await;
+    let first = run.sj_seq + 1;
+    let closed = Body::JournalClosed(JournalClosed {
+        execution_id: run.execution.execution_id.to_string(),
+        generation: run.execution.generation as u64,
+        reason: "normal_exit".into(),
+    });
+    let batch = run.batch(run.sj, first, vec![closed]);
+    let mut deletion = pool.begin().await.unwrap();
+    sqlx::query(
+        "update journal_cursors set execution_id=null,closed=true,discarded=true
+          where journal_id=$1",
+    )
+    .bind(run.sj)
+    .execute(&mut *deletion)
+    .await
+    .unwrap();
+    let holder = pid(&mut deletion).await;
+    let tail = run.apply_batch(JournalKind::Sj, &batch);
+    let release = async {
+        waiting_behind(&pool, holder, 1).await;
+        deletion.commit().await.unwrap();
+    };
+    let (outcome, ()) = tokio::join!(tail, release);
+    assert_eq!(
+        outcome.unwrap(),
+        IngestOutcome::Committed { up_to_seq: first }
+    );
 }
