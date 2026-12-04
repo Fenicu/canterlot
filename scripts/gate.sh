@@ -19,6 +19,9 @@
 #                                    раннер из конфига воркера, иначе эта VM; local — на этой
 #                                    VM; auto или имя машины — на раннере через
 #                                    canterlot-worker job run (см. «Гейт на раннере»)
+#   scripts/gate.sh --from-job <id>  ничего не гоняет: пишет аттестацию по собранным результатам
+#                                    гейта раннера, запущенного через job_run из сессии агента
+#                                    (см. «Аттестация по задаче»); с другими ключами не сочетается
 #   scripts/gate.sh --help
 #
 # Обычный прогон пишет в .superpowers/gate/<sha8>/ логи, сводку и состояние state.tsv
@@ -37,7 +40,7 @@
 #                           исполнения не влезает в SUN_LEN при длинном пути;
 #   CANTERLOT_GATE_SHM      корень каталога в памяти (по умолчанию /dev/shm; шов для тестов);
 #   CANTERLOT_NO_LEASE=1    идти без аренды (отладка).
-#   CANTERLOT_WORKER_CONFIG конфиг воркера для prefer (по умолчанию
+#   CANTERLOT_WORKER_CONFIG конфиг воркера для prefer и --from-job (по умолчанию
 #                           $HOME/.config/canterlot/worker.toml);
 #   CANTERLOT_GATE_RUNNER_PROBE
 #                           команда пробы доступности раннера: ей передаётся ssh-алиас,
@@ -66,6 +69,16 @@
 # продолжает работать. Скрипт называет её идентификатор; отменить её можно в PWA.
 # --rerun-failed с явным --runner auto|<машина> не поддерживается. С prefer перезапуск идёт
 # локально, если на этом коммите есть локальное состояние; без него — полный гейт через prefer.
+#
+# Аттестация по задаче (--from-job). `job run` из сессии агента отказывает, поэтому сессия сама
+# ставит задачу MCP-инструментом job_run (shell «scripts/gate/runner-gate.sh <sha>», source на
+# этот коммит, outputs .gate-out, без env), а после неё зовёт --from-job <id задачи>. Скрипт
+# берёт <data_dir>/job-outputs/<id>/.gate-out (data_dir — из конфига воркера), копирует его в
+# .superpowers/gate/<sha8>/runner/ и пишет аттестацию с source=job и job=<id>, если проходят
+# те же проверки результата, что у --runner, и раннер назван. Код выхода задачи, её команду и
+# env скрипту прочитать нечем, поэтому они не проверяются: это защита от ошибок, а не от
+# нечестного процесса под тем же пользователем (он и без того может записать .ok сам).
+# --job-outputs <каталог> подменяет <data_dir>/job-outputs; это шов тестов (test_seams=1).
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -73,12 +86,17 @@ original_args=("$@")
 
 usage() {
     echo 'Использование: scripts/gate.sh [--rerun-failed] [--stress] [--no-attest] [--runner prefer|local|auto|<машина>]'
+    echo '              scripts/gate.sh --from-job <id задачи>'
 }
 
 attest=1
 rerun=0
 want_stress=0
 runner=prefer
+runner_given=0
+from_job_given=0
+from_job=""
+job_outputs_override=""
 while (($#)); do
     case "$1" in
         --no-attest) attest=0 ;;
@@ -87,9 +105,23 @@ while (($#)); do
         --runner)
             [[ $# -ge 2 ]] || { usage >&2; exit 2; }
             runner=$2
+            runner_given=1
             shift
             ;;
-        --runner=*) runner=${1#--runner=} ;;
+        --runner=*) runner=${1#--runner=}; runner_given=1 ;;
+        --from-job)
+            [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+            from_job=$2
+            from_job_given=1
+            shift
+            ;;
+        --from-job=*) from_job=${1#--from-job=}; from_job_given=1 ;;
+        --job-outputs)
+            [[ $# -ge 2 && -n "$2" ]] || { usage >&2; exit 2; }
+            job_outputs_override=$2
+            shift
+            ;;
+        --job-outputs=?*) job_outputs_override=${1#--job-outputs=} ;;
         --help | -h) usage; exit 0 ;;
         *) usage >&2; exit 2 ;;
     esac
@@ -97,6 +129,20 @@ while (($#)); do
 done
 if [[ "$runner" != local && "$runner" != prefer && ! "$runner" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     printf 'гейт: --runner: ожидается prefer, local, auto или имя машины, а не «%s»\n' "$runner" >&2
+    exit 2
+fi
+if ((from_job_given)); then
+    if ((rerun || want_stress || !attest || runner_given)); then
+        echo 'гейт: --from-job ничего не гоняет и не сочетается с --rerun-failed, --stress, --no-attest и --runner' >&2
+        exit 2
+    fi
+    # Идентификатор становится частью пути: только UUID.
+    if [[ ! "$from_job" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+        printf 'гейт: --from-job: ожидается идентификатор задачи (UUID), а не «%s»\n' "$from_job" >&2
+        exit 2
+    fi
+elif [[ -n "$job_outputs_override" ]]; then
+    echo 'гейт: --job-outputs работает только вместе с --from-job' >&2
     exit 2
 fi
 if [[ "$runner" != local && "$runner" != prefer ]] && ((rerun)); then
@@ -121,6 +167,8 @@ step_deploy="${CANTERLOT_GATE_STEP_DEPLOY:-}"
 step_web="${CANTERLOT_GATE_STEP_WEB:-}"
 step_stress="${CANTERLOT_GATE_STEP_STRESS:-}"
 step_needed="${CANTERLOT_GATE_DEPLOY_NEEDED:-}"
+# Конфиг воркера: из него prefer берёт раннеры, а --from-job — data_dir.
+worker_config="${CANTERLOT_WORKER_CONFIG:-$HOME/.config/canterlot/worker.toml}"
 # Подменённый шаг — уже не доказательство качества: такой прогон не имеет права
 # дать аттестацию, которую примет release.sh. Метка живёт и в состоянии, чтобы
 # перезапуск не «отмыл» швы, использованные в первом прогоне.
@@ -178,9 +226,68 @@ runner_interrupted() {
 # Значение ключа в state.tsv раннера (первое вхождение).
 runner_state() { awk -F '\t' -v k="$2" '$1==k{print $2;exit}' "$1"; }
 
+# Причина, по которой собранный результат гейта раннера не доказывает коммит <sha>; пустой
+# вывод — доказывает. Общая для --runner и --from-job.
+#   runner_result_reason <каталог .gate-out> <полный sha>
+runner_result_reason() {
+    local result="$1/result.txt" state="$1/state.tsv" sha=$2 first key value
+    if [[ ! -f "$result" || ! -f "$state" ]]; then
+        printf 'в каталоге результатов нет .gate-out/result.txt или state.tsv (%s)\n' "${1%/.gate-out}"
+        return 0
+    fi
+    read -r first _ <"$result" || first=""
+    if [[ "$first" != "${sha:0:8}" ]]; then
+        printf 'result.txt называет коммит «%s», а не %s\n' "${first:-пусто}" "${sha:0:8}"
+    elif [[ "$(runner_state "$state" schema)" != 1 || "$(runner_state "$state" completed)" != 1 ]]; then
+        printf 'state.tsv: неизвестный формат или прогон не завершён\n'
+    elif [[ "$(runner_state "$state" sha)" != "$sha" ]]; then
+        printf 'sha в state.tsv не %s\n' "$sha"
+    elif [[ "$(runner_state "$state" tree)" != clean ]]; then
+        printf 'state.tsv: tree=%s, а не clean\n' "$(runner_state "$state" tree)"
+    elif [[ "$(runner_state "$state" seams)" != 0 ]]; then
+        printf 'state.tsv: на раннере были включены тестовые швы (или seams не записан)\n'
+    else
+        for key in npm_ci_exit check_exit stress_exit deploy_exit web_exit; do
+            value=$(runner_state "$state" "$key")
+            if [[ "$value" != 0 && ! ("$key" == deploy_exit && "$value" == skipped) \
+                && ! ("$key" == stress_exit && "$value" == skipped) ]]; then
+                printf '%s=%s\n' "$key" "${value:-нет}"
+                return 0
+            fi
+        done
+    fi
+}
+
+# Аттестация по результату раннера: прежние ключи, раннер, дополнительные строки, сводка.
+#   write_runner_attestation <sha> <.gate-out> <started> <finished> <duration_s> <логи> <раннер> [строка]...
+write_runner_attestation() {
+    local sha=$1 state="$2/state.tsv" result="$2/result.txt" attestation=".superpowers/gate/$1.ok"
+    local tmp key line
+    tmp="$attestation.tmp.$$"
+    {
+        printf 'sha=%s\n' "$sha"
+        printf 'started=%s\n' "$3"
+        printf 'finished=%s\n' "$4"
+        printf 'duration_s=%s\n' "$5"
+        for key in npm_ci check stress deploy web; do
+            printf '%s_exit=%s\n' "$key" "$(runner_state "$state" "${key}_exit")"
+            printf '%s_duration_s=%s\n' "$key" "$(runner_state "$state" "${key}_duration_s")"
+        done
+        printf 'logs=%s\n' "$6"
+        printf 'runner=%s\n' "$7"
+        shift 7
+        (($# == 0)) || printf '%s\n' "$@"
+        while IFS= read -r line; do
+            printf 'summary=%s\n' "$line"
+        done <"$result"
+    } >"$tmp"
+    mv -f "$tmp" "$attestation"
+    printf 'гейт: аттестация записана в %s\n' "$attestation"
+}
+
 runner_gate() {
     local sha short log_dir started_at started_s tee_pid code=0 outputs collected state result
-    local first key value ran_on why requested=$runner attestation tmp total_s line
+    local ran_on why requested=$runner total_s
     if ! clean_tree; then
         rj_note 'рабочая копия грязная: на раннер уходит ровно закоммиченный sha; закоммитьте или уберите изменения (--no-attest этого не отменяет)'
         git status --short >&2 || true
@@ -232,28 +339,8 @@ runner_gate() {
         why="код задачи $code, не 0"
     elif [[ -z "$outputs" || ! -d "$outputs" ]]; then
         why='задача не вернула каталог результатов'
-    elif [[ ! -f "$result" || ! -f "$state" ]]; then
-        why="в каталоге результатов нет .gate-out/result.txt или state.tsv ($outputs)"
     else
-        read -r first _ <"$result" || first=""
-        if [[ "$first" != "$short" ]]; then
-            why="result.txt называет коммит «${first:-пусто}», а не $short"
-        elif [[ "$(runner_state "$state" schema)" != 1 || "$(runner_state "$state" completed)" != 1 ]]; then
-            why='state.tsv: неизвестный формат или прогон не завершён'
-        elif [[ "$(runner_state "$state" sha)" != "$sha" ]]; then
-            why="sha в state.tsv не $sha"
-        elif [[ "$(runner_state "$state" seams)" == 1 ]]; then
-            why='state.tsv: на раннере были включены тестовые швы'
-        else
-            for key in npm_ci_exit check_exit stress_exit deploy_exit web_exit; do
-                value=$(runner_state "$state" "$key")
-                if [[ "$value" != 0 && ! ("$key" == deploy_exit && "$value" == skipped) \
-                    && ! ("$key" == stress_exit && "$value" == skipped) ]]; then
-                    why="$key=${value:-нет}"
-                    break
-                fi
-            done
-        fi
+        why=$(runner_result_reason "$collected" "$sha")
     fi
     if [[ -n "$why" ]]; then
         rj_note "провал на раннере: $why; аттестация не пишется (логи $log_dir)"
@@ -281,32 +368,85 @@ runner_gate() {
         ran_on=$requested
         [[ "$ran_on" != auto ]] || ran_on=unknown
     fi
-    attestation=".superpowers/gate/$sha.ok"
-    tmp="$attestation.tmp.$$"
-    {
-        printf 'sha=%s\n' "$sha"
-        printf 'started=%s\n' "$started_at"
-        printf 'finished=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        printf 'duration_s=%s\n' "$total_s"
-        printf 'npm_ci_exit=%s\n' "$(runner_state "$state" npm_ci_exit)"
-        printf 'npm_ci_duration_s=%s\n' "$(runner_state "$state" npm_ci_duration_s)"
-        printf 'check_exit=%s\n' "$(runner_state "$state" check_exit)"
-        printf 'check_duration_s=%s\n' "$(runner_state "$state" check_duration_s)"
-        printf 'stress_exit=%s\n' "$(runner_state "$state" stress_exit)"
-        printf 'stress_duration_s=%s\n' "$(runner_state "$state" stress_duration_s)"
-        printf 'deploy_exit=%s\n' "$(runner_state "$state" deploy_exit)"
-        printf 'deploy_duration_s=%s\n' "$(runner_state "$state" deploy_duration_s)"
-        printf 'web_exit=%s\n' "$(runner_state "$state" web_exit)"
-        printf 'web_duration_s=%s\n' "$(runner_state "$state" web_duration_s)"
-        printf 'logs=%s\n' "$log_dir"
-        printf 'runner=%s\n' "$ran_on"
-        while IFS= read -r line; do
-            printf 'summary=%s\n' "$line"
-        done <"$result"
-    } >"$tmp"
-    mv -f "$tmp" "$attestation"
     printf 'гейт %s за %ds на раннере %s\n' "$short" "$total_s" "$ran_on"
-    printf 'гейт: аттестация записана в %s\n' "$attestation"
+    write_runner_attestation "$sha" "$collected" "$started_at" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        "$total_s" "$log_dir" "$ran_on"
+    exit 0
+}
+
+# --- аттестация по задаче job_run ----------------------------------------------------
+# Каталог собранных результатов: <data_dir>/job-outputs, data_dir — из конфига воркера (у
+# воркера это обязательный ключ). Из конфига берётся только он.
+worker_outputs_root() {
+    python3 -I - "$worker_config" <<'PY'
+import os, sys, tomllib
+try:
+    cfg = tomllib.load(open(sys.argv[1], "rb"))
+except (OSError, tomllib.TOMLDecodeError) as exc:
+    print(f"cannot parse worker config: {type(exc).__name__}", file=sys.stderr)
+    sys.exit(1)
+data = cfg.get("data_dir")
+if not isinstance(data, str) or not os.path.isabs(data):
+    print("worker config has no absolute data_dir", file=sys.stderr)
+    sys.exit(1)
+print(os.path.join(data, "job-outputs"))
+PY
+}
+
+job_refuse() {
+    rj_note "задача $from_job: $1; аттестация не пишется"
+    exit 1
+}
+
+from_job_gate() {
+    local sha short log_dir root job_dir collected state why real top ran_on started finished duration
+    local extra=(source=job "job=$from_job")
+    local iso='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+    if ! clean_tree; then
+        git status --short >&2 || true
+        job_refuse 'рабочая копия грязная'
+    fi
+    sha=$(git rev-parse HEAD)
+    short=${sha:0:8}
+
+    if [[ -n "$job_outputs_override" ]]; then
+        printf 'ВНИМАНИЕ: --job-outputs подменяет каталог результатов воркера: это шов тестов; аттестация получит test_seams=1 и будет отклонена release.sh\n' >&2
+        root=$job_outputs_override
+        seams_active=1
+    else
+        [[ -f "$worker_config" ]] \
+            || job_refuse "нет конфига воркера $worker_config (переменная CANTERLOT_WORKER_CONFIG)"
+        root=$(worker_outputs_root) || job_refuse "не удалось взять data_dir из конфига воркера $worker_config"
+    fi
+    job_dir="$root/$from_job"
+    collected="$job_dir/.gate-out"
+    state="$collected/state.tsv"
+    [[ -d "$job_dir" ]] \
+        || job_refuse "нет каталога результатов $job_dir: задача ещё не завершена, не собрала outputs или результаты уже убраны"
+    # Результаты лежат у воркера. Всё, что внутри рабочей копии, могла написать сама сессия.
+    real=$(realpath -e -- "$job_dir") || job_refuse "не удалось разрешить путь $job_dir"
+    top=$(realpath -e -- "$PWD") || job_refuse "не удалось разрешить путь $PWD"
+    [[ "$real/" != "$top/"* ]] || job_refuse "каталог результатов $job_dir лежит внутри рабочей копии"
+    # Носитель копирует только обычные файлы и каталоги: ссылку положил кто-то другой.
+    [[ ! -L "$job_dir" && ! -L "$collected" && ! -L "$collected/result.txt" && ! -L "$state" ]] \
+        || job_refuse "в каталоге результатов $job_dir есть символическая ссылка"
+
+    why=$(runner_result_reason "$collected" "$sha")
+    [[ -z "$why" ]] || job_refuse "$why"
+    ran_on=$(runner_state "$state" runner)
+    [[ -n "$ran_on" ]] || job_refuse 'в state.tsv нет имени раннера (задача шла не через runner-gate.sh или прервана)'
+    started=$(runner_state "$state" started)
+    finished=$(runner_state "$state" finished)
+    [[ "$started" =~ $iso && "$finished" =~ $iso ]] || job_refuse 'в state.tsv нет started/finished'
+    duration=$(($(date -u -d "$finished" +%s) - $(date -u -d "$started" +%s)))
+
+    # Копия рядом с аттестацией: каталог результатов воркер со временем убирает.
+    log_dir=".superpowers/gate/$short"
+    mkdir -p "$log_dir/runner"
+    cp -a "$collected/." "$log_dir/runner/"
+    cat "$collected/result.txt"
+    ((!seams_active)) || extra+=(test_seams=1)
+    write_runner_attestation "$sha" "$collected" "$started" "$finished" "$duration" "$log_dir" "$ran_on" "${extra[@]}"
     exit 0
 }
 
@@ -314,7 +454,6 @@ runner_gate() {
 # prefer смотрит статических раннеров из конфига воркера в порядке записей и идёт на
 # первого доступного. Облако не рассматривается: оно стоит денег. Проба идёт через шов
 # CANTERLOT_GATE_RUNNER_PROBE, чтобы тесты обходились без сети; в обычном прогоне шов пуст.
-worker_config="${CANTERLOT_WORKER_CONFIG:-$HOME/.config/canterlot/worker.toml}"
 runner_probe="${CANTERLOT_GATE_RUNNER_PROBE:-}"
 
 runner_reachable() {
@@ -360,6 +499,10 @@ PY
     printf 'гейт: раннеров нет или они недоступны — гейт идёт на этой машине\n' >&2
     printf '%s\n' local
 }
+
+if ((from_job_given)); then
+    from_job_gate
+fi
 
 if [[ "$runner" == prefer ]]; then
     # Состояние предыдущего прогона лежит только локально: результаты раннера — в

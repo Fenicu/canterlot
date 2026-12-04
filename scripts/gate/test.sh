@@ -786,6 +786,7 @@ fail_cases=(
     "FAKE_WORKER_RESULT_SHA=deadbeef|result.txt"
     "FAKE_WORKER_STATE_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef|sha"
     "FAKE_WORKER_CHECK=1|check_exit"
+    "FAKE_WORKER_TREE=dirty|tree"
     "FAKE_WORKER_CODE=1|код задачи"
     "FAKE_WORKER_NO_OUTPUTS=1|каталог результатов"
 )
@@ -914,6 +915,161 @@ wait "$gate_pid" || gate_rc=$?
 grep -q '00000000-0000-4000-8000-000000000001' "$out" || { cat "$out" >&2; fail 'прерывание: не назван идентификатор задачи'; }
 grep -q 'продолжает работать' "$out" || { cat "$out" >&2; fail 'прерывание: нет предупреждения, что задача продолжает работать'; }
 [[ ! -e "$rt/.superpowers/gate/$(git -C "$rt" rev-parse HEAD).ok" ]] || fail 'прерванный гейт записал аттестацию'
+
+# --- scripts/gate.sh --from-job: аттестация по собранным результатам задачи job_run ---
+# «Каталог результатов воркера» — <data_dir>/job-outputs/<id> во временном каталоге;
+# data_dir берётся из фикстуры конфига, настоящий конфиг и воркер не читаются.
+job_id=00000000-0000-4000-8000-0000000000aa
+job_data="$tmp/job-data"
+printf 'data_dir = "%s"\n' "$job_data" >"$tmp/worker-job.toml"
+job_env=(env CANTERLOT_WORKER_CONFIG="$tmp/worker-job.toml" CANTERLOT_WORKER_BIN=/nonexistent/canterlot-worker)
+# put_job_outputs <корень job-outputs> <sha>: зелёный результат раннера для этого sha.
+put_job_outputs() {
+    local out_dir="$1/$job_id/.gate-out" sha=$2
+    rm -rf "$tmp/job-data" "$tmp/job-override"
+    mkdir -p "$out_dir"
+    printf '%s npm=0 check=0 7s stress=skipped 0s deploy=skipped 0s web=0 9s\n' "${sha:0:8}" >"$out_dir/result.txt"
+    {
+        printf 'started\t2026-01-01T10:00:00Z\n'
+        printf 'schema\t1\nsha\t%s\ntree\tclean\nseams\t0\n' "$sha"
+        printf 'finished\t2026-01-01T10:04:30Z\ncompleted\t1\n'
+        printf 'npm_ci_exit\t0\nnpm_ci_duration_s\t5\n'
+        printf 'check_exit\t0\ncheck_duration_s\t7\n'
+        printf 'stress_exit\tskipped\nstress_duration_s\t0\n'
+        printf 'deploy_exit\tskipped\ndeploy_duration_s\t0\n'
+        printf 'web_exit\t0\nweb_duration_s\t9\n'
+        printf 'runner\trunner-a\n'
+    } >"$out_dir/state.tsv"
+    printf 'лог\n' >"$out_dir/gate.log"
+}
+fj="$tmp/fj"
+new_gate_repo "$fj"
+fjsha=$(git -C "$fj" rev-parse HEAD)
+fjatt="$fj/.superpowers/gate/$fjsha.ok"
+fjout="$job_data/job-outputs"
+fj_gate=("${job_env[@]}" bash "$fj/scripts/gate.sh" --from-job "$job_id")
+
+# Зелёный результат: аттестация называет задачу и раннер, release.sh её принимает, аренда и
+# воркер не нужны, логи задачи копируются рядом (каталог результатов воркер со временем убирает).
+put_job_outputs "$fjout" "$fjsha"
+run 0 "${fj_gate[@]}"
+[[ -s "$fjatt" ]] || { cat "$out" >&2; fail '--from-job не записал аттестацию'; }
+for line in "sha=$fjsha" source=job "job=$job_id" runner=runner-a check_exit=0 web_exit=0 \
+    deploy_exit=skipped stress_exit=skipped duration_s=270 started=2026-01-01T10:00:00Z \
+    finished=2026-01-01T10:04:30Z; do
+    grep -qxF -- "$line" "$fjatt" || { cat "$fjatt" >&2; fail "аттестация --from-job: нет строки $line"; }
+done
+grep -q '^summary=' "$fjatt" || fail 'аттестация --from-job: нет строк summary'
+if grep -q '^test_seams=' "$fjatt"; then fail 'аттестация --from-job помечена тестовыми швами'; fi
+while IFS='=' read -r key value; do
+    if [[ $key == test_seams || $key == *_seam* ]]; then fail "аттестация --from-job: шов $key"; fi
+    if [[ $key == *_exit && $value != 0 && $value != skipped ]]; then fail "аттестация --from-job: $key=$value"; fi
+done <"$fjatt"
+[[ -f "$fj/.superpowers/gate/${fjsha:0:8}/runner/gate.log" ]] || fail '--from-job не скопировал логи задачи'
+
+# Отказы: каждая порча зелёного результата называет причину и не даёт аттестации.
+# Порча — команда в каталоге .gate-out задачи.
+# shellcheck disable=SC2016 # переменные раскрываются внутри bash -c
+job_cases=(
+    'sed -i "1s/^[0-9a-f]*/deadbeef/" result.txt|result.txt'
+    'sed -i "s/^sha\t.*/sha\tdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef/" state.tsv|sha в state.tsv'
+    'sed -i "s/^completed\t1/completed\t0/" state.tsv|не завершён'
+    'sed -i "/^completed\t/d" state.tsv|не завершён'
+    'sed -i "s/^schema\t1/schema\t2/" state.tsv|неизвестный формат'
+    'sed -i "s/^tree\tclean/tree\tdirty/" state.tsv|tree'
+    'sed -i "/^tree\t/d" state.tsv|tree'
+    'sed -i "s/^seams\t0/seams\t1/" state.tsv|швы'
+    'sed -i "/^seams\t/d" state.tsv|швы'
+    'sed -i "s/^npm_ci_exit\t0/npm_ci_exit\t1/" state.tsv|npm_ci_exit=1'
+    'sed -i "s/^npm_ci_exit\t0/npm_ci_exit\tskipped/" state.tsv|npm_ci_exit=skipped'
+    'sed -i "s/^check_exit\t0/check_exit\t100/" state.tsv|check_exit=100'
+    'sed -i "s/^stress_exit\t.*/stress_exit\t1/" state.tsv|stress_exit=1'
+    'sed -i "s/^deploy_exit\t.*/deploy_exit\t1/" state.tsv|deploy_exit=1'
+    'sed -i "/^web_exit\t/d" state.tsv|web_exit=нет'
+    'sed -i "/^runner\t/d" state.tsv|имени раннера'
+    'sed -i "/^started\t/d" state.tsv|started'
+    'rm state.tsv|state.tsv'
+    'rm result.txt|result.txt'
+    'mv state.tsv ../real-state && ln -s ../real-state state.tsv|ссылка'
+    'cd .. && mv .gate-out real && ln -s real .gate-out|ссылка'
+    'cd .. && rm -rf .gate-out|.gate-out'
+)
+for case_spec in "${job_cases[@]}"; do
+    spoil=${case_spec%|*}
+    why=${case_spec##*|}
+    put_job_outputs "$fjout" "$fjsha"
+    rm -f "$fjatt"
+    (cd "$fjout/$job_id/.gate-out" && bash -c "$spoil")
+    run 1 "${fj_gate[@]}"
+    [[ ! -e "$fjatt" ]] || fail "--from-job: аттестация записана после порчи: $spoil"
+    grep -q 'аттестация не пишется' "$out" || { cat "$out" >&2; fail "--from-job: нет отказа после порчи: $spoil"; }
+    grep -qF -- "$why" "$out" || { cat "$out" >&2; fail "--from-job: после порчи «$spoil» не названа причина «$why»"; }
+done
+
+# Каталога задачи нет (задача ещё идёт, чужой идентификатор или результаты уже убраны).
+rm -rf "$tmp/job-data"
+rm -f "$fjatt"
+run 1 "${fj_gate[@]}"
+grep -q 'нет каталога результатов' "$out" || { cat "$out" >&2; fail '--from-job: нет отказа без каталога результатов'; }
+[[ ! -e "$fjatt" ]] || fail '--from-job без каталога результатов записал аттестацию'
+
+# Идентификатор задачи — только UUID: путём вроде ../.. из каталога результатов не выйти.
+put_job_outputs "$fjout" "$fjsha"
+run 2 "${job_env[@]}" bash "$fj/scripts/gate.sh" --from-job "../job-outputs/$job_id"
+grep -q 'идентификатор' "$out" || { cat "$out" >&2; fail '--from-job принял путь вместо идентификатора'; }
+
+# state.tsv, написанный руками в рабочей копии, не принимается: по умолчанию туда не смотрят,
+# а каталог внутри рабочей копии отвергается и через --job-outputs, и через data_dir конфига.
+rm -rf "$tmp/job-data"
+mkdir -p "$fj/.superpowers/forged"
+put_job_outputs "$tmp/job-override" "$fjsha"
+cp -a "$tmp/job-override/." "$fj/.superpowers/forged/job-outputs"
+mkdir -p "$fj/.gate-out"
+cp -a "$tmp/job-override/$job_id/.gate-out/." "$fj/.gate-out/"
+printf '.gate-out/\n' >>"$fj/.git/info/exclude"
+run 1 "${fj_gate[@]}"
+grep -q 'нет каталога результатов' "$out" || { cat "$out" >&2; fail '--from-job взял файлы из рабочей копии'; }
+run 1 "${job_env[@]}" bash "$fj/scripts/gate.sh" --from-job "$job_id" --job-outputs "$fj/.superpowers/forged/job-outputs"
+grep -q 'внутри рабочей копии' "$out" || { cat "$out" >&2; fail '--job-outputs внутри рабочей копии принят'; }
+printf 'data_dir = "%s"\n' "$fj/.superpowers/forged" >"$tmp/worker-forged.toml"
+run 1 env CANTERLOT_WORKER_CONFIG="$tmp/worker-forged.toml" bash "$fj/scripts/gate.sh" --from-job "$job_id"
+grep -q 'внутри рабочей копии' "$out" || { cat "$out" >&2; fail 'data_dir внутри рабочей копии принят'; }
+[[ ! -e "$fjatt" ]] || fail 'аттестация записана по файлам из рабочей копии'
+
+# --job-outputs — шов тестов: аттестация пишется, но помечена test_seams=1, release.sh её отвергнет.
+put_job_outputs "$tmp/job-override" "$fjsha"
+run 0 "${job_env[@]}" bash "$fj/scripts/gate.sh" --from-job="$job_id" --job-outputs="$tmp/job-override"
+grep -qx 'test_seams=1' "$fjatt" || { cat "$fjatt" >&2; fail '--job-outputs не пометил аттестацию test_seams=1'; }
+rm -f "$fjatt"
+
+# Без конфига воркера, без data_dir или с битым конфигом — понятный отказ.
+put_job_outputs "$fjout" "$fjsha"
+run 1 env CANTERLOT_WORKER_CONFIG="$tmp/no-such.toml" bash "$fj/scripts/gate.sh" --from-job "$job_id"
+grep -q 'конфиг' "$out" || { cat "$out" >&2; fail 'нет отказа без конфига воркера'; }
+printf 'data_dir = [\n' >"$tmp/worker-broken.toml"
+run 1 env CANTERLOT_WORKER_CONFIG="$tmp/worker-broken.toml" bash "$fj/scripts/gate.sh" --from-job "$job_id"
+grep -q 'data_dir' "$out" || { cat "$out" >&2; fail 'нет отказа для битого конфига воркера'; }
+[[ ! -e "$fjatt" ]] || fail 'аттестация записана без data_dir'
+
+# Грязная рабочая копия и результат прежнего коммита.
+: >"$fj/stray"
+run 1 "${fj_gate[@]}"
+grep -q 'грязная' "$out" || { cat "$out" >&2; fail '--from-job: нет отказа для грязной копии'; }
+rm -f "$fj/stray"
+git -C "$fj" commit -q --allow-empty -m next
+run 1 "${fj_gate[@]}"
+grep -q 'result.txt называет коммит' "$out" || { cat "$out" >&2; fail '--from-job принял результат прежнего коммита'; }
+[[ ! -e "$fjatt" && ! -e "$fj/.superpowers/gate/$(git -C "$fj" rev-parse HEAD).ok" ]] \
+    || fail '--from-job: аттестация при грязной копии или чужом коммите'
+
+# --from-job не сочетается с ключами прогона, а --job-outputs без него бессмыслен.
+for extra in --rerun-failed --stress --no-attest '--runner local'; do
+    # shellcheck disable=SC2086 # «--runner local» — два аргумента
+    run 2 "${fj_gate[@]}" $extra
+    grep -q -- '--from-job' "$out" || { cat "$out" >&2; fail "нет понятного отказа --from-job с $extra"; }
+done
+run 2 "${job_env[@]}" bash "$fj/scripts/gate.sh" --job-outputs "$tmp/job-override"
+run 2 "${job_env[@]}" bash "$fj/scripts/gate.sh" --from-job
 
 # --- scripts/gate/runner-gate.sh: на раннере, в подготовленной рабочей копии ---
 export FAKE_DOCKER_CALLS="$tmp/docker-calls"
