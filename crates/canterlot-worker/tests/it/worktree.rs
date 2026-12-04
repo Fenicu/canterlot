@@ -1068,3 +1068,295 @@ async fn remove_follows_no_symlink_to_a_dead_stub() {
     assert!(stub.join(".git").exists());
     assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
 }
+
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+// Один поток: подписчик журнала действует только на своём потоке.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_removal_step_logs_the_git_status_and_stderr_on_one_line() {
+    let fixture = Fixture::new();
+    let target = fixture.target("l1");
+    let spec = fixture.spec("canterlot/0190ad01");
+    prepare(&target, &fixture.source, &spec).await.unwrap();
+    // Запертую копию git не удаляет и отвечает двумя строками.
+    git(
+        &fixture.source,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "held",
+            target.to_str().unwrap(),
+        ],
+    );
+    let captured = Captured::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(captured.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+
+    let done = remove(
+        &fixture.root,
+        &fixture.source,
+        &fixture.removal(&target, &spec.branch, false),
+    )
+    .await;
+
+    assert_eq!((done.outcome, done.detail), ("failed", "git_failed"));
+    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("kind=\"worktree_git_failed\""))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    let line = lines[0];
+    assert!(line.contains("step=\"worktree_remove\""), "{line}");
+    assert!(line.contains("status=exit status: 128"), "{line}");
+    assert!(
+        line.contains("cannot remove a locked working tree"),
+        "{line}"
+    );
+    assert!(line.contains("unlock first"), "{line}");
+}
+
+/// То, что оставляет `git worktree remove`, споткнувшийся посреди каталога: записи копии уже
+/// нет, часть файлов удалена, остальные на месте.
+fn leave_a_partial_copy(fixture: &Fixture, target: &Path) {
+    let name = target.file_name().unwrap();
+    fs::remove_dir_all(fixture.source.join(".git/worktrees").join(name)).unwrap();
+    fs::remove_file(target.join("b.txt")).unwrap();
+}
+
+/// Репозиторий с исполняемым файлом и ссылкой: их остаток тоже должен узнаваться.
+fn fixture_with_modes() -> Fixture {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let script = fixture.source.join("src/run.sh");
+    fs::write(&script, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("a.txt", fixture.source.join("src/link")).unwrap();
+    fs::write(fixture.source.join(".gitignore"), "*.log\n").unwrap();
+    git(&fixture.source, &["add", "-A"]);
+    git(&fixture.source, &["commit", "-q", "-m", "modes"]);
+    fixture
+}
+
+#[tokio::test]
+async fn remove_finishes_a_partial_copy_that_holds_only_committed_content() {
+    let fixture = fixture_with_modes();
+    for (name, pointer) in [("p1", false), ("p2", true)] {
+        let target = fixture.target(name);
+        let spec = fixture.spec(&format!("canterlot/{name}"));
+        prepare(&target, &fixture.source, &spec).await.unwrap();
+        leave_a_partial_copy(&fixture, &target);
+        if !pointer {
+            fs::remove_file(target.join(".git")).unwrap();
+        }
+
+        let done = remove(
+            &fixture.root,
+            &fixture.source,
+            &fixture.removal(&target, &spec.branch, false),
+        )
+        .await;
+
+        assert_eq!((done.outcome, done.detail), ("removed", ""), "{name}");
+        assert!(!done.branch_kept, "{name}");
+        assert!(!target.exists(), "{name}");
+        assert!(!branch_is_there(&fixture, &spec.branch), "{name}");
+    }
+}
+
+/// Git убит посреди удаления: `.git` уже стёрт, а запись копии ещё есть.
+#[tokio::test]
+async fn remove_finishes_a_registered_copy_that_lost_its_git_file() {
+    let fixture = Fixture::new();
+    let target = fixture.target("p3");
+    let spec = fixture.spec("canterlot/0190ad03");
+    prepare(&target, &fixture.source, &spec).await.unwrap();
+    fs::remove_file(target.join(".git")).unwrap();
+    fs::remove_file(target.join("b.txt")).unwrap();
+
+    let done = remove(
+        &fixture.root,
+        &fixture.source,
+        &fixture.removal(&target, &spec.branch, false),
+    )
+    .await;
+
+    assert_eq!((done.outcome, done.detail), ("removed", ""));
+    assert!(!done.branch_kept);
+    assert!(!target.exists());
+    assert!(!fixture.source.join(".git/worktrees/p3").exists());
+    assert!(!branch_is_there(&fixture, &spec.branch));
+}
+
+#[tokio::test]
+async fn remove_keeps_a_partial_copy_with_anything_not_in_its_branch() {
+    use std::os::unix::fs::PermissionsExt;
+    type Damage = fn(&Fixture, &Path);
+    let unregister: Damage = |fixture, target| {
+        leave_a_partial_copy(fixture, target);
+        fs::remove_file(target.join(".git")).unwrap();
+    };
+    let cases: [(&str, Damage); 8] = [
+        ("modified", |_, target| {
+            fs::write(target.join("src/a.txt"), "changed\n").unwrap();
+        }),
+        ("untracked", |_, target| {
+            fs::write(target.join("src/new.txt"), "new\n").unwrap();
+        }),
+        ("ignored", |_, target| {
+            fs::write(target.join("build.log"), "log\n").unwrap();
+        }),
+        ("mode", |_, target| {
+            fs::set_permissions(target.join("src/a.txt"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }),
+        ("retargeted", |_, target| {
+            fs::remove_file(target.join("src/link")).unwrap();
+            std::os::unix::fs::symlink("run.sh", target.join("src/link")).unwrap();
+        }),
+        ("nested-repository", |_, target| {
+            fs::create_dir(target.join("src/.git")).unwrap();
+            fs::write(target.join("src/.git/HEAD"), "x\n").unwrap();
+        }),
+        ("foreign-pointer", |_, target| {
+            fs::write(target.join(".git"), "gitdir: /nonexistent/worktrees/x\n").unwrap();
+        }),
+        // Одни пустые каталоги ничем не связаны с этой копией.
+        ("empty-directories", |_, target| {
+            fs::remove_dir_all(target).unwrap();
+            fs::create_dir_all(target.join("src")).unwrap();
+        }),
+    ];
+    let fixture = fixture_with_modes();
+    for (name, damage) in cases {
+        let target = fixture.target(name);
+        let spec = fixture.spec(&format!("canterlot/{name}"));
+        prepare(&target, &fixture.source, &spec).await.unwrap();
+        unregister(&fixture, &target);
+        damage(&fixture, &target);
+        let before = snapshot_names(&target.join("src"));
+
+        let done = remove(
+            &fixture.root,
+            &fixture.source,
+            &fixture.removal(&target, &spec.branch, true),
+        )
+        .await;
+
+        assert_eq!(
+            (done.outcome, done.detail),
+            ("failed", "not_a_worktree"),
+            "{name}"
+        );
+        assert_eq!(snapshot_names(&target.join("src")), before, "{name}");
+        assert!(branch_is_there(&fixture, &spec.branch), "{name}");
+    }
+}
+
+/// Пока запись копии есть, в ней может лежать то, чего нет на диске: подготовленные правки,
+/// коммиты отсоединённого HEAD. Замок владельца тоже держит копию.
+#[tokio::test]
+async fn remove_keeps_a_registered_partial_copy_whose_entry_holds_something() {
+    type Damage = fn(&Fixture, &Path);
+    let cases: [(&str, Damage); 4] = [
+        ("staged", |_, target| {
+            fs::write(target.join("src/a.txt"), "staged\n").unwrap();
+            git(target, &["add", "src/a.txt"]);
+            fs::write(target.join("src/a.txt"), "alpha\n").unwrap();
+        }),
+        ("detached", |_, target| {
+            git(target, &["checkout", "-q", "--detach"]);
+            git(target, &["commit", "-q", "--allow-empty", "-m", "loose"]);
+        }),
+        ("locked", |fixture, target| {
+            git(
+                &fixture.source,
+                &["worktree", "lock", target.to_str().unwrap()],
+            );
+        }),
+        ("other-branch", |_, target| {
+            git(target, &["checkout", "-q", "-b", "elsewhere"]);
+        }),
+    ];
+    let fixture = Fixture::new();
+    for (name, damage) in cases {
+        let target = fixture.target(name);
+        let spec = fixture.spec(&format!("canterlot/{name}"));
+        prepare(&target, &fixture.source, &spec).await.unwrap();
+        damage(&fixture, &target);
+        fs::remove_file(target.join(".git")).unwrap();
+
+        let done = remove(
+            &fixture.root,
+            &fixture.source,
+            &fixture.removal(&target, &spec.branch, true),
+        )
+        .await;
+
+        assert_eq!(
+            (done.outcome, done.detail),
+            ("failed", "not_a_worktree"),
+            "{name}"
+        );
+        assert!(target.join("src/a.txt").exists(), "{name}");
+        assert!(
+            fixture.source.join(".git/worktrees").join(name).exists(),
+            "{name}"
+        );
+    }
+}
+
+/// Настоящий частичный отказ git: из каталога без права записи файл не удалить.
+#[tokio::test]
+async fn a_removal_that_git_left_halfway_succeeds_once_the_obstacle_is_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    // Суперпользователю права не помеха: частичного отказа не вызвать.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let target = fixture.target("p4");
+    let spec = fixture.spec("canterlot/0190ad04");
+    prepare(&target, &fixture.source, &spec).await.unwrap();
+    let blocked = target.join("src");
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o500)).unwrap();
+    let removal = fixture.removal(&target, &spec.branch, false);
+
+    let first = remove(&fixture.root, &fixture.source, &removal).await;
+    let still_blocked = remove(&fixture.root, &fixture.source, &removal).await;
+    let kept = blocked.join("a.txt").exists();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    let last = remove(&fixture.root, &fixture.source, &removal).await;
+
+    assert_eq!((first.outcome, first.detail), ("failed", "git_failed"));
+    assert_eq!(still_blocked.outcome, "failed");
+    assert!(kept);
+    assert_eq!((last.outcome, last.detail), ("removed", ""));
+    assert!(!target.exists());
+    assert!(!branch_is_there(&fixture, &spec.branch));
+}

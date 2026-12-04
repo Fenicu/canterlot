@@ -3,9 +3,10 @@
 //! метаданные копии и одна ветка, наружу ничего не отправляется.
 
 use std::{
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Component, Path, PathBuf},
     process::{Output, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -65,7 +66,62 @@ async fn git(dir: &Path, args: &[&OsStr]) -> Option<Output> {
 
 /// `overrides` идут перед командой как `-c`; дочерние git получают их через окружение.
 async fn git_with(dir: &Path, overrides: &[OsString], args: &[&OsStr]) -> Option<Output> {
-    git_command(dir, overrides, args).output().await.ok()
+    git_command(dir, overrides, args)
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .ok()
+}
+
+/// Сколько байт конца stderr git попадает в журнал.
+const STDERR_TAIL_BYTES: usize = 2048;
+
+/// Конец stderr одной строкой: причина отказа у git стоит последней.
+fn stderr_tail(stderr: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr).replace(char::is_control, " ");
+    let text = text.trim_end();
+    let mut start = text.len().saturating_sub(STDERR_TAIL_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+/// Отказ шага уборки: хаб получает только короткий код, причина остаётся в журнале воркера.
+/// Аргументы и окружение команды не пишутся.
+fn log_git_failure(step: &'static str, output: Option<&Output>) {
+    match output {
+        Some(output) => tracing::warn!(
+            kind = "worktree_git_failed",
+            step,
+            status = %output.status,
+            stderr = %stderr_tail(&output.stderr),
+            "a git step of the worktree removal failed"
+        ),
+        None => tracing::warn!(
+            kind = "worktree_git_failed",
+            step,
+            "git of the worktree removal could not be run"
+        ),
+    }
+}
+
+/// Шаг уборки, от которого ждут успеха; отказ записывается в журнал.
+async fn removal_step(
+    step: &'static str,
+    dir: &Path,
+    overrides: &[OsString],
+    args: &[&OsStr],
+) -> Option<Output> {
+    let output = git_with(dir, overrides, args).await;
+    if output
+        .as_ref()
+        .is_some_and(|output| output.status.success())
+    {
+        return output;
+    }
+    log_git_failure(step, output.as_ref());
+    None
 }
 
 fn git_command(dir: &Path, overrides: &[OsString], args: &[&OsStr]) -> Command {
@@ -147,13 +203,18 @@ async fn git_text(dir: &Path, args: &[&OsStr]) -> Option<String> {
 /// `filter.<имя>.clean`, `smudge` и `process` с правами воркера. Чтение конфига ничего не
 /// запускает. Имя, которое нельзя передать через `-c`, даёт `None`: удаление откажет.
 async fn filter_overrides(dir: &Path) -> Option<Vec<OsString>> {
-    let output = git(dir, args!["config", "--null", "--get-regexp", r"^filter\."]).await?;
+    let output = git(dir, args!["config", "--null", "--get-regexp", r"^filter\."]).await;
     // Код 1: ни одного фильтра.
-    match output.status.code() {
-        Some(0) => {}
-        Some(1) if output.stdout.is_empty() => return Some(Vec::new()),
-        _ => return None,
-    }
+    let output = match output {
+        Some(output) if output.status.code() == Some(0) => output,
+        Some(output) if output.status.code() == Some(1) && output.stdout.is_empty() => {
+            return Some(Vec::new());
+        }
+        output => {
+            log_git_failure("filter_config", output.as_ref());
+            return None;
+        }
+    };
     let mut names = std::collections::BTreeSet::new();
     for entry in output.stdout.split(|byte| *byte == 0) {
         let Some(key) = entry.split(|byte| *byte == b'\n').next() else {
@@ -165,6 +226,10 @@ async fn filter_overrides(dir: &Path) -> Option<Vec<OsString>> {
         let key = std::str::from_utf8(key).ok()?;
         let name = key.strip_prefix("filter.")?.rsplit_once('.')?.0;
         if name.is_empty() || name.contains('=') {
+            tracing::warn!(
+                kind = "worktree_filter_unsupported",
+                "a git filter name cannot be overridden, the copy is not removed"
+            );
             return None;
         }
         names.insert(name.to_owned());
@@ -520,6 +585,14 @@ async fn remove_inner(root: &Path, source: &Path, request: &RemoveWorktree) -> R
     let Some(common) = common_dir(source).await else {
         // Копии нет: даже если `.git` нашёлся выше, убирать всё равно нечего.
         return if present {
+            // `common_dir` молчит о причине: повтор той же командой ради журнала.
+            let _ = removal_step(
+                "source_check",
+                source,
+                &[],
+                args!["rev-parse", "--is-inside-work-tree"],
+            )
+            .await;
             Removed::failed("source_not_git")
         } else {
             Removed {
@@ -532,13 +605,27 @@ async fn remove_inner(root: &Path, source: &Path, request: &RemoveWorktree) -> R
     if !present {
         forget_missing(source, &target).await;
     } else if !is_worktree_of(&target, &common).await {
-        if !remove_dead_stub(&target, &common) {
-            return Removed::failed("not_a_worktree");
+        if remove_dead_stub(&target, &common) {
+            tracing::warn!(
+                kind = "worktree_dead_stub",
+                "leftover of an unfinished removal is removed"
+            );
+        } else {
+            if let Err(reason) =
+                remove_partial_copy(&target, source, &common, &request.branch).await
+            {
+                tracing::warn!(
+                    kind = "worktree_leftover_kept",
+                    reason,
+                    "the directory is not a worktree and is not provably its leftover"
+                );
+                return Removed::failed("not_a_worktree");
+            }
+            tracing::warn!(
+                kind = "worktree_partial_copy",
+                "a partly removed copy with only committed content is removed"
+            );
         }
-        tracing::warn!(
-            kind = "worktree_dead_stub",
-            "leftover of an unfinished removal is removed"
-        );
         forget_missing(source, &target).await;
     } else {
         let Some(overrides) = filter_overrides(&target).await else {
@@ -557,22 +644,14 @@ async fn remove_inner(root: &Path, source: &Path, request: &RemoveWorktree) -> R
                 Some(false) => {}
             }
         }
-        let removed = if request.force {
-            git_with(
-                source,
-                &overrides,
-                args!["worktree", "remove", "--force", "--", target],
-            )
-            .await
-        } else {
-            git_with(
-                source,
-                &overrides,
-                args!["worktree", "remove", "--", target],
-            )
-            .await
+        let mut remove_args = vec![OsStr::new("worktree"), OsStr::new("remove")];
+        if request.force {
+            remove_args.push(OsStr::new("--force"));
         }
-        .is_some_and(|output| output.status.success());
+        remove_args.extend([OsStr::new("--"), target.as_os_str()]);
+        let removed = removal_step("worktree_remove", source, &overrides, &remove_args)
+            .await
+            .is_some();
         if !removed {
             // Метаданные копии git убирает, даже когда сам каталог удалить не вышло.
             if !clear_leftover(&target, &common) {
@@ -606,12 +685,16 @@ fn is_dead_stub(target: &Path, common: &Path) -> bool {
     if !matches!((names.next(), names.next()), (Some(Ok(name)), None) if name == ".git") {
         return false;
     }
-    let pointer = target.join(".git");
+    is_dead_pointer(&target.join(".git"), common)
+}
+
+/// Файл `.git`, называющий запись прямо в `<common>/worktrees`, которой нет.
+fn is_dead_pointer(pointer: &Path, common: &Path) -> bool {
     // Размер проверяется до чтения: файл мог оставить кто угодно.
-    if !fs::symlink_metadata(&pointer).is_ok_and(|meta| meta.is_file() && meta.len() <= 8192) {
+    if !fs::symlink_metadata(pointer).is_ok_and(|meta| meta.is_file() && meta.len() <= 8192) {
         return false;
     }
-    let Ok(content) = fs::read(&pointer) else {
+    let Ok(content) = fs::read(pointer) else {
         return false;
     };
     let Some(path) = content.strip_prefix(b"gitdir: ") else {
@@ -656,13 +739,216 @@ fn clear_leftover(target: &Path, common: &Path) -> bool {
     remove_dead_stub(target, common) || fs::remove_dir(target).is_ok()
 }
 
+/// Копия, удалённая не до конца: `git worktree remove` бросает обход каталога на первом отказе
+/// (например, нет права записи), а запись копии всё равно стирает; убитый посреди обхода git
+/// оставляет запись, но уже без файла `.git`. Убирается только каталог, в котором нет ничего,
+/// чего не было бы в вершине ветки копии: каждый файл и ссылка совпадают с ней по пути, режиму
+/// и содержимому. Изменённое, неотслеживаемое и игнорируемое оставляет каталог на месте, и
+/// `force` этого не меняет. Ошибка — короткая причина отказа для журнала.
+async fn remove_partial_copy(
+    target: &Path,
+    source: &Path,
+    common: &Path,
+    branch: &str,
+) -> Result<(), &'static str> {
+    if !fs::symlink_metadata(target).is_ok_and(|meta| meta.is_dir()) {
+        return Err("not a directory");
+    }
+    let pointer = target.join(".git");
+    let has_pointer = match fs::symlink_metadata(&pointer) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        _ if is_dead_pointer(&pointer, common) => true,
+        _ => return Err("unexpected .git"),
+    };
+    for entry in entries_of(target, common).ok_or("worktree entries are unreadable")? {
+        if !holds_nothing_of_its_own(&entry, common, branch).await {
+            return Err("its worktree entry holds state of its own");
+        }
+    }
+    let tree = branch_tree(source, branch)
+        .await
+        .ok_or("the branch tree is unreadable")?;
+    let leftover = scan_leftover(target, &tree)?;
+    if leftover.files.is_empty() && leftover.links.is_empty() {
+        return Err("no file ties the directory to the branch");
+    }
+    // Порциями: список всех файлов репозитория не поместился бы в одну командную строку.
+    for chunk in leftover.files.chunks(200) {
+        let mut args = vec![
+            OsStr::new("hash-object"),
+            OsStr::new("--no-filters"),
+            OsStr::new("--"),
+        ];
+        args.extend(chunk.iter().map(|(path, _)| path.as_os_str()));
+        let output = removal_step("leftover_hash", source, &[], &args)
+            .await
+            .ok_or("files cannot be hashed")?;
+        let hashes = String::from_utf8_lossy(&output.stdout);
+        if !hashes.lines().eq(chunk.iter().map(|(_, id)| id.as_str())) {
+            return Err("a file differs from the branch");
+        }
+    }
+    for (path, id) in &leftover.links {
+        let output = removal_step("leftover_link", source, &[], args!["cat-file", "blob", id])
+            .await
+            .ok_or("a link cannot be compared")?;
+        if !fs::read_link(path).is_ok_and(|to| to.as_os_str().as_bytes() == output.stdout) {
+            return Err("a link differs from the branch");
+        }
+    }
+    // Без рекурсии: появившееся после проверки остановит `rmdir`. Указатель уходит последним.
+    let removed = leftover
+        .files
+        .iter()
+        .chain(&leftover.links)
+        .try_for_each(|(path, _)| fs::remove_file(path))
+        .and_then(|()| leftover.dirs.iter().rev().try_for_each(fs::remove_dir))
+        .and_then(|()| {
+            if has_pointer {
+                fs::remove_file(&pointer)
+            } else {
+                Ok(())
+            }
+        })
+        .and_then(|()| fs::remove_dir(target));
+    removed.map_err(|_| "the leftover cannot be deleted")
+}
+
+/// Записи `<common>/worktrees`, указывающие на `target`; `None`, если их не прочитать.
+fn entries_of(target: &Path, common: &Path) -> Option<Vec<PathBuf>> {
+    let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+    let listing = match fs::read_dir(common.join("worktrees")) {
+        Ok(listing) => listing,
+        Err(error) => return missing(&error).then(Vec::new),
+    };
+    let mut found = Vec::new();
+    for entry in listing {
+        let admin = entry.ok()?.path();
+        let content = match fs::read(admin.join("gitdir")) {
+            Ok(content) => content,
+            // Без `gitdir` запись ни на что не указывает.
+            Err(error) if missing(&error) => continue,
+            Err(_) => return None,
+        };
+        // Путь бывает относительным от самой записи.
+        let pointer = admin.join(OsStr::from_bytes(content.trim_ascii_end()));
+        let points_here = pointer
+            .parent()
+            .and_then(|dir| fs::canonicalize(dir).ok())
+            .is_some_and(|dir| dir == target);
+        if points_here {
+            found.push(admin);
+        }
+    }
+    Some(found)
+}
+
+/// Запись копии можно стереть без потерь: она не заперта, HEAD стоит на её ветке (не на
+/// отсоединённых коммитах), а в индексе нет подготовленного сверх этой ветки.
+async fn holds_nothing_of_its_own(entry: &Path, common: &Path, branch: &str) -> bool {
+    let unlocked = fs::symlink_metadata(entry.join("locked"))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+    let on_branch = fs::read_to_string(entry.join("HEAD"))
+        .is_ok_and(|head| head.trim_end() == format!("ref: refs/heads/{branch}"));
+    if !unlocked || !on_branch {
+        return false;
+    }
+    let mut git_dir = OsString::from("--git-dir=");
+    git_dir.push(entry);
+    git_ok(
+        common,
+        args![git_dir, "diff-index", "--cached", "--quiet", "HEAD", "--"],
+    )
+    .await
+}
+
+/// Файлы вершины ветки: путь → режим и объект.
+async fn branch_tree(source: &Path, branch: &str) -> Option<HashMap<Vec<u8>, (String, String)>> {
+    let name = format!("refs/heads/{branch}");
+    let output = removal_step(
+        "leftover_tree",
+        source,
+        &[],
+        args!["ls-tree", "-r", "-z", "--full-tree", name],
+    )
+    .await?;
+    let mut tree = HashMap::new();
+    for record in output.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let tab = record.iter().position(|byte| *byte == b'\t')?;
+        let mut fields = std::str::from_utf8(&record[..tab]).ok()?.split(' ');
+        let mode = fields.next()?.to_owned();
+        let id = fields.nth(1)?.to_owned();
+        tree.insert(record[tab + 1..].to_vec(), (mode, id));
+    }
+    Some(tree)
+}
+
+/// Содержимое остатка: пути с объектами ветки и каталоги, внешние раньше вложенных.
+#[derive(Default)]
+struct Leftover {
+    files: Vec<(PathBuf, String)>,
+    links: Vec<(PathBuf, String)>,
+    dirs: Vec<PathBuf>,
+}
+
+/// Обход без перехода по ссылкам; первое, чего нет в ветке, прекращает его. Корневой `.git`
+/// проверен отдельно.
+fn scan_leftover(
+    target: &Path,
+    tree: &HashMap<Vec<u8>, (String, String)>,
+) -> Result<Leftover, &'static str> {
+    const UNREADABLE: &str = "the directory is unreadable";
+    let mut leftover = Leftover::default();
+    let mut pending = vec![target.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).map_err(|_| UNREADABLE)? {
+            let path = entry.map_err(|_| UNREADABLE)?.path();
+            if path == target.join(".git") {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path).map_err(|_| UNREADABLE)?;
+            if meta.is_dir() {
+                leftover.dirs.push(path.clone());
+                pending.push(path);
+                continue;
+            }
+            let mode = if meta.is_symlink() {
+                "120000"
+            } else if !meta.is_file() {
+                return Err("a special file");
+            } else if meta.permissions().mode() & 0o100 != 0 {
+                "100755"
+            } else {
+                "100644"
+            };
+            let relative = path.strip_prefix(target).map_err(|_| UNREADABLE)?;
+            let Some((_, id)) = tree
+                .get(relative.as_os_str().as_bytes())
+                .filter(|(expected, _)| expected == mode)
+            else {
+                return Err("a path or mode is not in the branch");
+            };
+            if meta.is_symlink() {
+                leftover.links.push((path, id.clone()));
+            } else {
+                leftover.files.push((path, id.clone()));
+            }
+        }
+    }
+    Ok(leftover)
+}
+
 /// С каталогом копии пропало бы то, что есть только в нём: незакоммиченные правки и коммиты, до
 /// которых не дойти ни от одной ссылки, например на отсоединённом HEAD. `--all` здесь не годится:
 /// он включает HEAD самой копии и потому всегда даёт ноль.
 /// Изменения внутри подмодулей не смотрятся: их `git status` читал бы конфиг подмодуля
 /// с фильтрами, которых `overrides` не знает. Сдвиг коммита подмодуля виден по-прежнему.
 async fn holds_unsaved_work(target: &Path, overrides: &[OsString]) -> Option<bool> {
-    let status = git_with(
+    let status = removal_step(
+        "status",
         target,
         overrides,
         args![
@@ -672,18 +958,19 @@ async fn holds_unsaved_work(target: &Path, overrides: &[OsString]) -> Option<boo
             "--ignore-submodules=dirty"
         ],
     )
-    .await
-    .filter(|output| output.status.success())?;
+    .await?;
     let status = String::from_utf8_lossy(&status.stdout).trim().to_owned();
     if !status.is_empty() {
         return Some(true);
     }
-    let unreachable = git_text(
+    let unreachable = removal_step(
+        "unreachable_commits",
         target,
+        &[],
         args!["rev-list", "--count", "HEAD", "--not", "--glob=*"],
     )
     .await?;
-    Some(unreachable != "0")
+    Some(unreachable.stdout.trim_ascii() != b"0")
 }
 
 /// `true`, если ветка осталась: в ней есть коммиты без другой ссылки, либо удалить не вышло.
@@ -693,15 +980,24 @@ async fn settle_branch(source: &Path, branch: &str) -> bool {
     }
     let name = format!("refs/heads/{branch}");
     let exclude = format!("--exclude={name}");
-    let unique = git_text(
+    let unique = removal_step(
+        "branch_commits",
         source,
+        &[],
         args!["rev-list", "--count", name, "--not", exclude, "--all"],
     )
     .await;
-    if unique.as_deref() != Some("0") {
+    if unique.is_none_or(|output| output.stdout.trim_ascii() != b"0") {
         return true;
     }
-    !git_ok(source, args!["branch", "-D", "--", branch]).await
+    removal_step(
+        "branch_delete",
+        source,
+        &[],
+        args!["branch", "-D", "--", branch],
+    )
+    .await
+    .is_none()
 }
 
 #[cfg(test)]
@@ -848,6 +1144,18 @@ mod tests {
         );
         assert!(staging.join("c1/src/a.txt").exists());
         assert!(branch_exists(&repo.source, &repo.spec.branch).await);
+    }
+
+    #[test]
+    fn the_stderr_tail_is_one_line_of_bounded_length_ending_with_the_reason() {
+        assert_eq!(stderr_tail(b"error: a\r\nfatal: b\n"), "error: a  fatal: b");
+        let long = format!("{}\nfatal: last", "\u{44f}".repeat(4000));
+        let tail = stderr_tail(long.as_bytes());
+        assert!(tail.len() <= STDERR_TAIL_BYTES, "{}", tail.len());
+        assert!(tail.len() > STDERR_TAIL_BYTES - 4, "{}", tail.len());
+        assert!(tail.ends_with(" fatal: last"));
+        assert!(!tail.contains('\n'));
+        assert_eq!(stderr_tail(b""), "");
     }
 
     /// После отказа `git worktree remove` в том же вызове добираются только пустой каталог
