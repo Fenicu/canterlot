@@ -1,4 +1,4 @@
-// Приём результата делегированной сессии: что показывать по `spawn_depth` и состоянию рабочей копии.
+// Приём результата сессии, запущенной агентом или ветки: что показывать по `spawn_depth` и состоянию рабочей копии.
 export interface AcceptDetail {
   parent_id?: string | null;
   // Родителя могут удалить, а сессия остаётся делегированной: признак дают только глубина и хаб.
@@ -14,7 +14,7 @@ const CONFIRM_WITH_COPY = 'Сессия остановится, рабочая �
 const CONFIRM_NO_COPY = 'Сессия остановится.';
 
 export interface AcceptView {
-  /** Действие есть только у сессии, запущенной агентом, пока она не принята. */
+  /** Действие есть у сессии, запущенной агентом, и у любой со своей рабочей копией, пока она не принята. */
   available: boolean;
   dirty: boolean;
   /** Идёт уборка: повторно просить не нужно. */
@@ -31,7 +31,12 @@ export function acceptView(detail: AcceptDetail | null | undefined): AcceptView 
   const hasCopy = Boolean(detail?.worktree) && state !== 'removed';
   const confirm = hasCopy ? CONFIRM_WITH_COPY : CONFIRM_NO_COPY;
   return {
-    available: (detail?.spawn_depth ?? 0) > 0 && !detail?.archived && state !== 'removed' && !removing,
+    // Ветка владельца стоит на глубине 0, но свою копию без приёма ей не убрать.
+    available:
+      ((detail?.spawn_depth ?? 0) > 0 || Boolean(detail?.worktree)) &&
+      !detail?.archived &&
+      state !== 'removed' &&
+      !removing,
     dirty,
     removing,
     body: dirty ? `${DIRTY_NOTE}. ${confirm}` : confirm,
