@@ -3,7 +3,9 @@
 //! Перевод синхронен и не паникует: неизвестный тип даёт одну диагностику, чужие
 //! служебные кадры пропускаются. Блоки получают UUIDv5 в пространстве (файл
 //! сессии, процесс CLI): внутри процесса id стабилен, а после продолжения того же
-//! файла не повторяется, хотя счётчик сообщений начинается заново.
+//! файла не повторяется, хотя счётчик сообщений начинается заново. Id вызова от
+//! провайдера не уникален (бывает номером внутри сообщения или диалога), поэтому
+//! id блоков инструментов никогда не строятся из него одного.
 
 use super::failure::{self, ProviderFailure};
 use super::rpc::DIAGNOSTIC_TYPE;
@@ -141,7 +143,6 @@ struct ToolState {
     args: Value,
     result_block: Option<Uuid>,
     result_text: String,
-    result_started: bool,
     /// Режим на момент начала вызова: сужение посреди хода не превращает
     /// уже пропущенный вызов в нарушение протокола.
     gated: bool,
@@ -529,6 +530,13 @@ impl Translator {
         if kind == BlockKind::ToolCall
             && let Some(call_id) = call_id
         {
+            // Тот же id у вызова, который не исполнился (сообщение оборвалось, и
+            // провайдер повторил его): прежняя карточка закрывается здесь, иначе
+            // уведомление гейта и запуск достались бы ей, а не новой.
+            if let Some(stale) = self.tools.remove(call_id) {
+                self.held.release(call_id, None, out);
+                self.close_unfinished(stale, out);
+            }
             self.tools.insert(
                 call_id.to_owned(),
                 ToolState {
@@ -537,7 +545,6 @@ impl Translator {
                     args: Value::Null,
                     result_block: None,
                     result_text: String::new(),
-                    result_started: false,
                     gated: self.mode.is_gated(),
                     denied: false,
                     start_seq: None,
@@ -839,6 +846,8 @@ impl Translator {
             return;
         }
         let args = frame.get("args").cloned().unwrap_or(Value::Null);
+        let start_seq = self.tool_seq;
+        self.tool_seq += 1;
         match self.tools.get_mut(id) {
             Some(tool) => {
                 tool.args = args;
@@ -847,7 +856,12 @@ impl Translator {
                 }
             }
             None => {
-                let block = Uuid::new_v5(&self.blocks_namespace, format!("tool\0{id}").as_bytes());
+                // Номер запуска различает повторы: id вложенного вызова Pi строит
+                // из id родителя, а тот провайдер может повторить.
+                let block = Uuid::new_v5(
+                    &self.blocks_namespace,
+                    format!("tool\0{start_seq}\0{id}").as_bytes(),
+                );
                 // Вложенный вызов codemode приходит без `toolcall_end`: родитель
                 // известен только по `parentToolCallId`.
                 let parent = frame
@@ -864,7 +878,6 @@ impl Translator {
                         args,
                         result_block: None,
                         result_text: String::new(),
-                        result_started: false,
                         gated,
                         denied: false,
                         start_seq: None,
@@ -877,8 +890,6 @@ impl Translator {
                 );
             }
         };
-        let start_seq = self.tool_seq;
-        self.tool_seq += 1;
         if let Some(tool) = self.tools.get_mut(id) {
             tool.start_seq = Some(start_seq);
         }
@@ -921,21 +932,16 @@ impl Translator {
             .collect()
     }
 
-    fn result_block(
-        &mut self,
-        id: &str,
-        tool: &mut ToolState,
-        out: &mut VecDeque<AdapterEvent>,
-    ) -> Uuid {
+    fn result_block(&mut self, tool: &mut ToolState, out: &mut VecDeque<AdapterEvent>) -> Uuid {
         if let Some(block) = tool.result_block {
             return block;
         }
+        // Из блока вызова, а не из id вызова: блок вызова уже уникален.
         let block = Uuid::new_v5(
             &self.blocks_namespace,
-            format!("tool_result\0{id}").as_bytes(),
+            format!("tool_result\0{}", tool.call_block).as_bytes(),
         );
         tool.result_block = Some(block);
-        tool.result_started = true;
         let parent = tool.call_block;
         let command = self.command();
         let model = self.model.clone();
@@ -967,7 +973,7 @@ impl Translator {
         let Some(mut tool) = self.tools.remove(&id) else {
             return;
         };
-        let block = self.result_block(&id, &mut tool, out);
+        let block = self.result_block(&mut tool, out);
         let text = Self::content_text(partial);
         if let Some(rest) = text.strip_prefix(&tool.result_text)
             && !rest.is_empty()
@@ -1017,7 +1023,7 @@ impl Translator {
         }
         let result = frame.get("result").cloned().unwrap_or(Value::Null);
         let text = Self::content_text(&result);
-        let block = self.result_block(&id, &mut tool, out);
+        let block = self.result_block(&mut tool, out);
         if let Some(rest) = text.strip_prefix(&tool.result_text)
             && !rest.is_empty()
         {
@@ -1208,35 +1214,34 @@ impl Translator {
         self.finish_run(out, end);
     }
 
+    /// Вызов, который уже не получит `tool_execution_end`: закрыть его блоки.
+    fn close_unfinished(&mut self, mut tool: ToolState, out: &mut VecDeque<AdapterEvent>) {
+        let block = self.result_block(&mut tool, out);
+        finish_block(
+            block,
+            tool.result_text.clone(),
+            Some("interrupted".into()),
+            out,
+        );
+        let text = if tool.args.is_null() {
+            String::new()
+        } else {
+            tool.args.to_string()
+        };
+        let finished = self
+            .blocks
+            .values()
+            .any(|block| block.id == tool.call_block && block.finished);
+        if !finished {
+            finish_block(tool.call_block, text, Some("interrupted".into()), out);
+        }
+    }
+
     fn finish_run(&mut self, out: &mut VecDeque<AdapterEvent>, end: RunEnd) {
         self.held.release_all(out);
-        let tools: Vec<(String, ToolState)> = self.tools.drain().collect();
-        for (id, mut tool) in tools {
-            let block = if tool.result_started {
-                tool.result_block
-            } else {
-                Some(self.result_block(&id, &mut tool, out))
-            };
-            if let Some(block) = block {
-                finish_block(
-                    block,
-                    tool.result_text.clone(),
-                    Some("interrupted".into()),
-                    out,
-                );
-            }
-            let text = if tool.args.is_null() {
-                String::new()
-            } else {
-                tool.args.to_string()
-            };
-            let finished = self
-                .blocks
-                .values()
-                .any(|block| block.id == tool.call_block && block.finished);
-            if !finished {
-                finish_block(tool.call_block, text, Some("interrupted".into()), out);
-            }
+        let tools: Vec<ToolState> = self.tools.drain().map(|(_, tool)| tool).collect();
+        for tool in tools {
+            self.close_unfinished(tool, out);
         }
         let usage = self.take_usage();
         let command = self.command.take().unwrap_or_else(Uuid::nil);
