@@ -553,6 +553,10 @@ pub async fn set_state_in_tx(
     };
     // Конец отгороженного исполнения не пауза очереди: его место займёт следующее.
     let retired = crate::rewinds::fenced(conn, execution_id).await?;
+    // Следующий запуск меняет строку разговора: она берётся раньше первого события.
+    if retired && matches!(to, ExecutionState::Stopped | ExecutionState::Failed) {
+        crate::rewinds::lock_row(conn, queue.conversation_id).await?;
+    }
     if reclaimed {
         queue
             .pause_reasons

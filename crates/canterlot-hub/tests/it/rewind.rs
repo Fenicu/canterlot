@@ -2281,6 +2281,129 @@ async fn todos_of_fenced_executions_do_not_reach_the_agent(pool: PgPool) {
     assert!(preface.contains("новая задача"), "{preface}");
 }
 
+impl Rig {
+    /// Сессия с автоматическим названием, взятым из первого сообщения.
+    async fn titled(pool: PgPool) -> (Self, Turn) {
+        let (rig, old) = Rig::started(pool).await;
+        sqlx::query("update conversations set title='',title_source='auto' where id=$1")
+            .bind(rig.id)
+            .execute(rig.pool())
+            .await
+            .unwrap();
+        let first = rig.turn(old, "первое сообщение", "ответ").await;
+        assert_eq!(rig.title().await, "первое сообщение");
+        (rig, first)
+    }
+
+    async fn rename(&self, title: &str) {
+        let response = self
+            .f
+            .client
+            .send(
+                Method::PATCH,
+                &format!("/api/v1/conversations/{}", self.id),
+                Some(&Uuid::now_v7().to_string()),
+                Some(json!({"title": title})),
+            )
+            .await;
+        assert_eq!(response.status, 200, "{:?}", response.body);
+    }
+}
+
+/// Переход секрета держит строку разговора и потом пишет своё событие: отмена берёт строку
+/// раньше своего, иначе они замыкаются.
+async fn undo_takes_the_conversation_row_before_its_event(pool: PgPool) {
+    let (rig, first) = Rig::titled(pool).await;
+    let rewind = rig.rewind(first.input).await;
+    let mut secret = rig.pool().begin().await.unwrap();
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(rig.id)
+        .execute(&mut *secret)
+        .await
+        .unwrap();
+    let done = AtomicBool::new(false);
+    let undo = async {
+        let response = rig.undo(&rewind).await;
+        done.store(true, Ordering::SeqCst);
+        response
+    };
+    let transition = async {
+        finished_or_blocked(rig.pool(), &done).await;
+        // Отмена повторяет транзакцию после взаимной блокировки, поэтому проверяется причина:
+        // пока она ждёт строку, счётчик событий свободен.
+        sqlx::query("select scope from scope_counters where scope=$1 for update nowait")
+            .bind(format!("conversation:{}", rig.id))
+            .fetch_one(rig.pool())
+            .await
+            .expect("the waiting undo holds no event counter");
+        append_to(&mut secret, rig.id).await?;
+        secret.commit().await
+    };
+    let (response, transition) = tokio::join!(undo, transition);
+    transition.expect("the secret transition must not deadlock");
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    assert_eq!(rig.title().await, "первое сообщение");
+}
+
+/// То же для конца отгороженного исполнения: следующий запуск меняет строку разговора.
+async fn a_terminal_fact_takes_the_conversation_row_before_its_events(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.rewind(second.input).await;
+    sqlx::query("update conversations set pending_settings='{\"effort\":\"high\"}' where id=$1")
+        .bind(rig.id)
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    rig.set_state(old, ExecutionState::Stopping, None).await;
+    let mut secret = rig.pool().begin().await.unwrap();
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(rig.id)
+        .execute(&mut *secret)
+        .await
+        .unwrap();
+    let done = AtomicBool::new(false);
+    let stopped = async {
+        let result = executions::set_state(
+            rig.pool(),
+            old,
+            ExecutionState::Stopped,
+            Some("user_stop"),
+            Uuid::now_v7(),
+        )
+        .await;
+        done.store(true, Ordering::SeqCst);
+        result
+    };
+    let transition = async {
+        finished_or_blocked(rig.pool(), &done).await;
+        append_to(&mut secret, rig.id).await?;
+        secret.commit().await
+    };
+    let (stopped, transition) = tokio::join!(stopped, transition);
+    transition.expect("the secret transition must not deadlock");
+    stopped.expect("the terminal transition must not deadlock");
+    assert_eq!(rig.latest().await.1, 2);
+}
+
+async fn append_to(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    conversation: Uuid,
+) -> Result<(), sqlx::Error> {
+    events::append(
+        tx,
+        NewEvent {
+            scope: Scope::Conversation { id: conversation },
+            kind: "secret_request_changed",
+            conversation_id: Some(conversation),
+            execution_id: None,
+            payload: json!({}),
+            correlation_id: Uuid::now_v7(),
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
 #[tokio::test]
 async fn rewind_metadata_table() {
     let pool = canterlot_hub::testkit::db().await;
@@ -2288,6 +2411,8 @@ async fn rewind_metadata_table() {
     run_cases!(pool.clone(), before = restore;
         the_title_taken_from_a_rewound_message_is_recomputed,
         todos_of_fenced_executions_do_not_reach_the_agent,
+        undo_takes_the_conversation_row_before_its_event,
+        a_terminal_fact_takes_the_conversation_row_before_its_events,
     );
 }
 

@@ -243,6 +243,18 @@ struct Created {
     id: Uuid,
 }
 
+/// Строка разговора в общем порядке: после очереди и раньше счётчиков событий.
+pub(crate) async fn lock_row(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(conversation_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Отгорожено ли исполнение: знает откаченное или гаснет по заказу отката.
 pub(crate) async fn fenced(
     conn: &mut PgConnection,
@@ -961,10 +973,7 @@ async fn create_in_tx(
             .await?
             .ok_or(RewindError::NotFound)?;
     // Строка разговора сериализует откат с новым запросом секрета.
-    sqlx::query("select id from conversations where id=$1 for no key update")
-        .bind(conversation_id)
-        .execute(&mut *conn)
-        .await?;
+    lock_row(conn, conversation_id).await?;
     let side = side_chat(conn, owner_id, conversation_id).await?;
     let cut = cut(conn, conversation_id, side, request.input_id)
         .await?
@@ -1267,6 +1276,8 @@ async fn undo_in_tx(
         RewindState::Dispatched | RewindState::Seeded => return Err(RewindError::Dispatched),
         RewindState::Pending => {}
     }
+    // Строка разговора раньше первого события: переход секрета держит её и потом пишет своё.
+    lock_row(conn, conversation_id).await?;
     sqlx::query(
         "update conversation_rewinds set state='undone',undone_at=clock_timestamp() where id=$1",
     )
