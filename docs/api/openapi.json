@@ -17116,7 +17116,8 @@
         "description": "Откуда взят коммит рабочей копии ветки.",
         "enum": [
           "message",
-          "current_head"
+          "current_head",
+          "no_git"
         ]
       },
       "BranchFrom": {
@@ -17244,7 +17245,7 @@
           },
           "workdir": {
             "type": "string",
-            "description": "Исходный репозиторий: его и называет `workdir` запроса создания."
+            "description": "Исходный каталог: его и называет `workdir` запроса создания."
           }
         }
       },

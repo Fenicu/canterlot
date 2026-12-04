@@ -2139,7 +2139,7 @@ export interface SessionBranched {
     source_title: string;
     input_id: Uuid;
     base_commit: string | null;
-    base_source: "message" | "current_head";
+    base_source: "message" | "current_head" | "no_git";
   };
 }
 export interface ContextChanged {
