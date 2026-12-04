@@ -147,6 +147,10 @@ struct ToolState {
     gated: bool,
     /// Гейт или владелец отказали именно в разрешении, а не в исполнении.
     denied: bool,
+    /// Порядок запуска среди одновременно исполняемых вызовов: по нему
+    /// выбирается фаза, когда закрывается вложенный вызов. `None` — вызов ещё
+    /// не начал исполняться.
+    start_seq: Option<u64>,
 }
 
 pub struct Translator {
@@ -160,6 +164,8 @@ pub struct Translator {
     current: Option<u64>,
     blocks: HashMap<(u64, u32), BlockState>,
     tools: HashMap<String, ToolState>,
+    /// Счётчик запусков вызовов за жизнь переводчика: даёт порядок «кто позже».
+    tool_seq: u64,
     held: HeldTools,
     /// Уведомления гейта, пришедшие по вызовам текущего хода.
     noticed: HashSet<String>,
@@ -188,6 +194,7 @@ impl Translator {
             current: None,
             blocks: HashMap::new(),
             tools: HashMap::new(),
+            tool_seq: 0,
             held: HeldTools::default(),
             noticed: HashSet::new(),
             started_calls: HashSet::new(),
@@ -521,6 +528,7 @@ impl Translator {
                     result_started: false,
                     gated: self.mode.is_gated(),
                     denied: false,
+                    start_seq: None,
                 },
             );
             self.held.hold(
@@ -850,6 +858,7 @@ impl Translator {
                         result_started: false,
                         gated,
                         denied: false,
+                        start_seq: None,
                     },
                 );
                 self.held.hold(
@@ -859,6 +868,11 @@ impl Translator {
                 );
             }
         };
+        let start_seq = self.tool_seq;
+        self.tool_seq += 1;
+        if let Some(tool) = self.tools.get_mut(id) {
+            tool.start_seq = Some(start_seq);
+        }
         if !self.mode.is_gated() {
             self.held.release(id, Some("cli_policy"), out);
         }
@@ -1053,11 +1067,37 @@ impl Translator {
             block.finished = true;
         }
         finish_block(tool.call_block, call_text, Some(summary), out);
-        out.push_back(AdapterEvent::Phase {
-            phase: Phase::Generating,
-            tool_name: None,
-            summary: None,
-        });
+        let parent = frame.get("parentToolCallId").and_then(Value::as_str);
+        out.push_back(self.phase_after_tool_end(parent));
+    }
+
+    /// Фаза после закрытия вызова. Пока исполняется другой вызов, шапка
+    /// показывает его, а не генерацию: вложенный вызов codemode закрывается
+    /// раньше своего скрипта. Родитель закрытого вызова важнее прочих, иначе
+    /// берём самый поздно начатый из ещё исполняемых.
+    fn phase_after_tool_end(&self, parent: Option<&str>) -> AdapterEvent {
+        let running = parent
+            .and_then(|id| self.tools.get(id))
+            .filter(|tool| tool.start_seq.is_some())
+            .or_else(|| {
+                self.tools
+                    .values()
+                    .filter_map(|tool| tool.start_seq.map(|seq| (seq, tool)))
+                    .max_by_key(|(seq, _)| *seq)
+                    .map(|(_, tool)| tool)
+            });
+        match running {
+            Some(tool) => AdapterEvent::Phase {
+                phase: Phase::RunningTool,
+                tool_name: Some(tool.name.clone()),
+                summary: None,
+            },
+            None => AdapterEvent::Phase {
+                phase: Phase::Generating,
+                tool_name: None,
+                summary: None,
+            },
+        }
     }
 
     fn on_retry(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {

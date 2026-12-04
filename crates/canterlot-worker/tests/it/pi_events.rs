@@ -4,7 +4,7 @@
 //! расход, конец хода и диагностика. Только герметичные данные `docs/stage0/evidence/pi`.
 
 use canterlot_worker::adapter::{
-    AdapterEvent, BlockKind, RunEnd,
+    AdapterEvent, BlockKind, Phase, RunEnd,
     pi::events::{RunMode, Translator, fixture_frames},
 };
 use serde_json::{Value, json};
@@ -54,6 +54,19 @@ fn run_end(events: &[AdapterEvent]) -> (RunEnd, Vec<canterlot_worker::adapter::M
             _ => None,
         })
         .expect("run finished")
+}
+
+fn last_phase(events: &[AdapterEvent]) -> (Phase, Option<String>) {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            AdapterEvent::Phase {
+                phase, tool_name, ..
+            } => Some((phase.clone(), tool_name.clone())),
+            _ => None,
+        })
+        .expect("phase event")
 }
 
 fn turn_with_reasoning() -> Vec<Value> {
@@ -581,6 +594,45 @@ fn codemode_nested_calls_become_tool_blocks_of_their_own_under_the_script() {
     assert_eq!(shell.summary, "bash, exit 0");
     assert_eq!(shell.result_summary, "exit 0");
     assert_eq!(shell.result_text, "NESTED_OK");
+}
+
+#[test]
+fn a_nested_codemode_call_leaves_the_script_running_in_the_header() {
+    let frames = fixture_frames("codemode_nested");
+    let first_nested_end = frames
+        .iter()
+        .position(|frame| {
+            frame.get("type").and_then(Value::as_str) == Some("tool_execution_end")
+                && frame
+                    .get("parentToolCallId")
+                    .and_then(Value::as_str)
+                    .is_some()
+        })
+        .expect("nested tool end");
+    // Первый вложенный вызов закрылся, скрипт codemode ещё исполняется.
+    let during = translate_frames(frames[..=first_nested_end].to_vec());
+    assert!(
+        matches!(
+            last_phase(&during),
+            (Phase::RunningTool, Some(name)) if name == "codemode"
+        ),
+        "{:?}",
+        last_phase(&during)
+    );
+
+    // Скрипт закрылся: снова генерация.
+    assert!(matches!(
+        last_phase(&translated("codemode_nested")),
+        (Phase::Generating, None)
+    ));
+}
+
+#[test]
+fn a_single_tool_call_returns_to_generating_when_it_ends() {
+    assert!(matches!(
+        last_phase(&translated("tool_call")),
+        (Phase::Generating, None)
+    ));
 }
 
 #[test]
