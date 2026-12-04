@@ -59,17 +59,6 @@ pub async fn apply(
     if harness != "codex" && harness != "claude_code" {
         return Ok(true);
     }
-    // Агент сообщил о цели: сохранённая машиной команда цели применена. Другого признака
-    // успеха нет, а пока команда числится в пути, откат разговора отказывает.
-    sqlx::query(
-        "update commands set delivery_state = 'completed', completed_at = coalesce(completed_at, now()),
-                result = coalesce(result, jsonb_build_object('status', 'applied'))
-         where execution_id = $1 and kind = 'goal_command' and delivery_state = 'stored_on_machine'",
-    )
-    .bind(run.execution_id)
-    .execute(&mut *conn)
-    .await?;
-
     let stored: Option<GoalView> = match &fact.goal {
         Some(proto) => {
             let status = GoalStatus::parse(&proto.status).unwrap_or_default();

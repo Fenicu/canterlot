@@ -765,11 +765,16 @@ async fn session_refusal(
     {
         return Ok(Some(RewindRefusal::CommandInFlight));
     }
-    // Старт боковой копии в пути форкнул бы разговор уже после отката.
+    // Старт копии с неизвестным исходом может форкнуть разговор уже после отката: сохранённая
+    // машиной команда ещё не значит, что адаптер скопировал запись. Потерянное исполнение
+    // исходом не считается.
     if exists(
-        "select exists(select 1 from commands c join conversations s on s.id=c.conversation_id
-           where s.side_of=$1 and c.kind='start_execution' and c.delivery_state='pending'
-             and c.dispatch_claimed_at is not null)",
+        "select exists(select 1 from commands c
+           join conversations s on s.id=c.conversation_id
+           join executions e on e.id=c.execution_id
+           where s.side_of=$1 and c.kind='start_execution' and c.delivery_state<>'completed'
+             and (c.dispatch_claimed_at is not null or c.delivery_state='stored_on_machine')
+             and e.state not in ('stopped','failed'))",
     )
     .fetch_one(&mut *conn)
     .await?

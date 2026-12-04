@@ -1827,7 +1827,7 @@ async fn a_command_in_transport_refuses_the_rewind(pool: PgPool) {
         .unwrap();
     rig.refused(second.input, "command_in_flight").await;
 
-    // Агент сообщил о цели: команда применена.
+    // Снимок цели не называет команду: он мог прийти и до того, как агент её получил.
     let mut conn = rig.pool().acquire().await.unwrap();
     goals::apply(
         &mut conn,
@@ -1842,7 +1842,11 @@ async fn a_command_in_transport_refuses_the_rewind(pool: PgPool) {
     .await
     .unwrap();
     drop(conn);
-    assert_eq!(delivery_state(rig.pool(), goal).await, "completed");
+    assert_eq!(delivery_state(rig.pool(), goal).await, "stored_on_machine");
+    rig.refused(second.input, "command_in_flight").await;
+
+    // Процесс остановлен: начать ход команде уже не в ком.
+    rig.stopped(old).await;
     rig.rewind(second.input).await;
 }
 
@@ -2054,6 +2058,25 @@ async fn a_side_start_in_transport_refuses_the_rewind(pool: PgPool) {
     let start = command_of_kind(rig.pool(), side_id, "start_execution").await;
     assert!(claim(rig.pool(), start).await.is_some());
     rig.refused(second.input, "command_in_flight").await;
+
+    // Машина сохранила старт, а копия ещё не поднялась: форк впереди.
+    sqlx::query("update commands set delivery_state='stored_on_machine' where id=$1")
+        .bind(start)
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    rig.refused(second.input, "command_in_flight").await;
+
+    // Копию остановили: форка уже не будет.
+    let execution: Uuid = sqlx::query_scalar("select execution_id from commands where id=$1")
+        .bind(start)
+        .fetch_one(rig.pool())
+        .await
+        .unwrap();
+    rig.set_state(execution, ExecutionState::Starting, None)
+        .await;
+    rig.stopped(execution).await;
+    rig.rewind(second.input).await;
 }
 
 async fn a_side_start_waits_for_a_concurrent_rewind(pool: PgPool) {
