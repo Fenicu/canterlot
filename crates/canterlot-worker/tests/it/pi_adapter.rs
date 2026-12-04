@@ -2479,6 +2479,35 @@ async fn a_fallback_process_never_reuses_request_ids_of_the_execution() {
     bench.close().await;
 }
 
+/// Провайдер может повторить id вызова в следующем ходу: карточка и результат
+/// второго вызова не должны получить id блоков первого, иначе хаб их отбросит.
+#[tokio::test]
+async fn a_call_id_repeated_in_the_next_turn_gets_new_blocks() {
+    let turn = fs::read_to_string(evidence_path("tool_call")).unwrap();
+    let mut bench = Bench::scripted(&format!("{turn}\n{turn}"), &[]);
+    bench.start_ok().await;
+    let first = bench.turn("Run the tool").await;
+    let second = bench.turn("Run the tool").await;
+    let kinds = |events: &[AdapterEvent]| {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AdapterEvent::BlockStarted { kind, .. } => Some(kind.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(kinds(&second).contains(&BlockKind::ToolCall));
+    assert!(kinds(&second).contains(&BlockKind::ToolResult));
+    assert_eq!(kinds(&first), kinds(&second));
+    let repeated: Vec<Uuid> = block_ids(&first)
+        .intersection(&block_ids(&second))
+        .copied()
+        .collect();
+    assert!(repeated.is_empty(), "{repeated:?}");
+    bench.close().await;
+}
+
 #[tokio::test]
 async fn side_restart_resumes_the_side_file_and_a_missing_one_is_reforked() {
     let parent = "/srv/pi-test/parent.jsonl".to_owned();
