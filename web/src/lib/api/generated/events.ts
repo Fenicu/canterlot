@@ -231,6 +231,7 @@ export interface InputStateChanged {
   correlation_id: Uuid;
   kind: "input_state_changed";
   payload: {
+    rewound_by?: Uuid;
     input_id: Uuid;
     state:
       | "queued"
@@ -431,6 +432,7 @@ export interface BlockDelta {
   correlation_id: Uuid;
   kind: "block_delta";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     base_rev: number;
     rev: number;
@@ -532,6 +534,7 @@ export interface BlockRevisionGap {
   correlation_id: Uuid;
   kind: "block_revision_gap";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     current_rev: number;
     base_rev: number;
@@ -551,6 +554,7 @@ export interface BlockChecksumMismatch {
   correlation_id: Uuid;
   kind: "block_checksum_mismatch";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     rev: number;
   };
@@ -568,6 +572,7 @@ export interface BlockConflictingFinal {
   correlation_id: Uuid;
   kind: "block_conflicting_final";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     rev: number;
   };
@@ -585,6 +590,7 @@ export interface BlockMediaAttached {
   correlation_id: Uuid;
   kind: "block_media_attached";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     media_id: Uuid;
     mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
@@ -606,6 +612,7 @@ export interface BlockFileAttached {
   correlation_id: Uuid;
   kind: "block_file_attached";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     attachment_id: Uuid;
     name: string;
@@ -1359,6 +1366,7 @@ export interface AttachmentStateChanged {
   correlation_id: Uuid;
   kind: "attachment_state_changed";
   payload: {
+    rewound_by?: Uuid;
     attachment_id: Uuid;
     state?: "created" | "uploading" | "ready" | "failed" | "cancelled" | "released";
     reason?: string | null;
@@ -1399,6 +1407,7 @@ export interface RequestClosed {
   correlation_id: Uuid;
   kind: "request_closed";
   payload: {
+    rewound_by?: Uuid;
     request_id: Uuid;
     reason: string;
   };
@@ -1416,6 +1425,7 @@ export interface RequestDecided {
   correlation_id: Uuid;
   kind: "request_decided";
   payload: {
+    rewound_by?: Uuid;
     request_id: Uuid;
     winner_decision_id: Uuid;
     decision: {};
@@ -1434,6 +1444,7 @@ export interface RequestTransmitting {
   correlation_id: Uuid;
   kind: "request_transmitting";
   payload: {
+    rewound_by?: Uuid;
     request_id: Uuid;
   };
 }

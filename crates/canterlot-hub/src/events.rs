@@ -46,6 +46,27 @@ pub struct StoredEvent {
     pub committed_at: DateTime<Utc>,
 }
 
+/// События о записях ленты: откаченная запись помечается в событии, при создании и позже.
+const ITEM_KINDS: &[&str] = &[
+    "block_started",
+    "block_delta",
+    "block_final",
+    "block_incomplete",
+    "block_media_attached",
+    "block_file_attached",
+    "block_revision_gap",
+    "block_checksum_mismatch",
+    "block_conflicting_final",
+    "request_opened",
+    "request_closed",
+    "request_decided",
+    "request_transmitting",
+    "compaction_started",
+    "compaction_finished",
+    "input_state_changed",
+    "attachment_state_changed",
+];
+
 /// Вызывать в транзакции изменения состояния; блокировка счётчика удерживается до commit.
 pub async fn append(conn: &mut PgConnection, ev: NewEvent) -> Result<StoredEvent, sqlx::Error> {
     let stored: StoredEvent = sqlx::query_as(
@@ -56,7 +77,13 @@ pub async fn append(conn: &mut PgConnection, ev: NewEvent) -> Result<StoredEvent
          )
          insert into events (id, scope, scope_seq, kind, conversation_id, execution_id,
                              payload, correlation_id)
-         select $2, $1, last_seq, $3, $4, $5, $6, $7 from next_seq
+         select $2, $1, last_seq, $3, $4, $5,
+                case when $3 = any($8) and exists(select 1 from conversation_rewinds r
+                              where r.conversation_id = $4 and r.state <> 'undone')
+                     then $6 || jsonb_strip_nulls(jsonb_build_object(
+                                    'rewound_by', canterlot_rewound_event($4, $3, $6)))
+                     else $6 end,
+                $7 from next_seq
          returning id, scope, scope_seq, kind, conversation_id, execution_id,
                    payload, correlation_id, committed_at",
     )
@@ -67,6 +94,7 @@ pub async fn append(conn: &mut PgConnection, ev: NewEvent) -> Result<StoredEvent
     .bind(ev.execution_id)
     .bind(ev.payload)
     .bind(ev.correlation_id)
+    .bind(ITEM_KINDS)
     .fetch_one(&mut *conn)
     .await?;
     crate::bus::appended(conn, &stored.scope, &stored.kind, stored.scope_seq).await?;

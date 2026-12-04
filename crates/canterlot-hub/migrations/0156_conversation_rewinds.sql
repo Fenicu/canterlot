@@ -106,3 +106,24 @@ language sql stable as $$
                             and l.created_seq >= r.from_seq and l.created_seq < r.created_seq)))
    order by r.created_seq desc limit 1
 $$;
+
+-- Откат записи ленты, о которой говорит событие: по ней же размечаются и поздние
+-- обновления (дельты, вложения, запросы, сжатия).
+create function canterlot_rewound_event(conversation uuid, kind text, payload jsonb) returns uuid
+language sql stable as $$
+  select case
+    when kind like 'block\_%' then canterlot_rewound_block((payload->>'block_id')::uuid)
+    when kind like 'request\_%' then
+      (select canterlot_rewound_item(q.conversation_id, q.created_seq, q.execution_id)
+         from requests q
+        where q.id = (payload->>'request_id')::uuid and q.conversation_id = conversation)
+    when kind like 'compaction\_%' then
+      (select canterlot_rewound_item(c.conversation_id, c.created_seq, c.execution_id)
+         from compactions c
+        where c.id = (payload->>'id')::uuid and c.conversation_id = conversation)
+    else
+      (select canterlot_rewound_input(i.conversation_id, i.feed_seq)
+         from inputs i
+        where i.id = (payload->>'input_id')::uuid and i.conversation_id = conversation)
+  end
+$$;

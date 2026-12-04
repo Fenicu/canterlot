@@ -306,28 +306,19 @@ async fn open_requests(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Value>, 
 /// неотличим от несуществующего.
 async fn block_page(
     conn: &mut PgConnection,
-    owner_id: Uuid,
     target: Uuid,
     block_id: Uuid,
     offset: i64,
 ) -> Result<Value, ToolError> {
     let invalid = || ToolError::new(ToolErrorCode::InvalidArguments);
-    let kind: Option<String> = sqlx::query_scalar(
-        "select kind from blocks where block_id=$1 and conversation_id=$2 and kind<>'reasoning'
-           and canterlot_rewound_block(block_id) is null",
-    )
-    .bind(block_id)
-    .bind(target)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let kind = kind.ok_or_else(invalid)?;
-    let page = history::block_content(conn, owner_id, target, block_id, offset, BLOCK_PAGE_BYTES)
-        .await
-        .map_err(|error| match error {
-            HistoryError::Db(error) => error.into(),
-            HistoryError::InvalidOffset | HistoryError::InvalidLimit => invalid(),
-        })?
-        .ok_or_else(invalid)?;
+    let (kind, page) =
+        history::visible_block_content(conn, target, block_id, offset, BLOCK_PAGE_BYTES)
+            .await
+            .map_err(|error| match error {
+                HistoryError::Db(error) => error.into(),
+                HistoryError::InvalidOffset | HistoryError::InvalidLimit => invalid(),
+            })?
+            .ok_or_else(invalid)?;
     Ok(json!({
         "id": block_id,
         "block_kind": kind,
@@ -364,7 +355,7 @@ pub async fn inspect(
     .await?;
     if let Some(block_id) = args.block_id {
         let offset = args.offset.unwrap_or(0);
-        let block = block_page(&mut tx, caller.owner_id, target.id, block_id, offset).await?;
+        let block = block_page(&mut tx, target.id, block_id, offset).await?;
         tx.commit().await?;
         return Ok(json!({"session_id": target.id, "block": block}));
     }

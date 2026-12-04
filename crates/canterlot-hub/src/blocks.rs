@@ -111,7 +111,8 @@ async fn emit(
     .await
 }
 
-/// Живое событие блока из откаченного несёт отметку, как и страница истории.
+/// Событие старта пишется раньше места блока в ленте: поздняя запись отгороженного
+/// исполнения отмечается после того, как место назначено.
 async fn mark_rewound(
     conn: &mut PgConnection,
     run: &ExecutionRef,
@@ -283,7 +284,6 @@ pub async fn finalize(
             correlation_id,
         )
         .await?;
-        mark_rewound(conn, run, block_id, event.scope_seq).await?;
         let sql = format!(
             "update blocks set content = $2, rev = $3, state = 'incomplete', checksum = null, incomplete_reason = 'revision_gap', updated_at = clock_timestamp(), finished_at = $4, summary = coalesce(nullif($5, ''), summary), line_count = case when kind = 'tool_result' then $6 else line_count end{} where block_id = $1",
             raw_assignment(&raw, 7)
@@ -307,7 +307,6 @@ pub async fn finalize(
         }));
     }
     let event = emit(conn, run, "block_final", json!({"block_id": block_id, "rev": fact.rev, "text": text, "checksum": expected, "text_omitted": fact.text_omitted, "summary": non_empty(&fact.summary)}), correlation_id).await?;
-    mark_rewound(conn, run, block_id, event.scope_seq).await?;
     let sql = format!(
         "update blocks set content = $2, rev = $3, state = 'final', checksum = $4, incomplete_reason = null, updated_at = clock_timestamp(), finished_at = $5, summary = coalesce(nullif($6, ''), summary), line_count = case when kind = 'tool_result' then $7 else line_count end{} where block_id = $1",
         raw_assignment(&raw, 8)
@@ -482,7 +481,6 @@ pub async fn mark_incomplete(
         correlation_id,
     )
     .await?;
-    mark_rewound(conn, run, block_id, event.scope_seq).await?;
     let sql = format!(
         "update blocks set content = coalesce((select string_agg(text, '' order by seq) from block_chunks where block_id = $1), ''), state = 'incomplete', rev = $2, incomplete_reason = $3, updated_at = clock_timestamp(), finished_at = $4{} where block_id = $1",
         raw_assignment(&raw, 5)

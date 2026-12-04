@@ -26,7 +26,7 @@ use canterlot_hub::{
     side,
     testkit::{self, TestResponse},
 };
-use canterlot_proto::worker::v1::{BlockFinal, BlockStarted, GoalChanged};
+use canterlot_proto::worker::v1::{BlockDelta, BlockFinal, BlockStarted, GoalChanged};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -2348,5 +2348,125 @@ async fn rewind_envelope_table() {
     run_cases!(pool.clone(), before = restore;
         notes_that_do_not_fit_beside_the_history_wait,
         an_input_that_cannot_fit_is_held_visibly_and_editable,
+    );
+}
+
+async fn late_updates_of_rewound_items_are_marked(pool: PgPool) {
+    let (rig, old, first, second) = two_turns(pool).await;
+    let request = Uuid::now_v7();
+    let compaction = Uuid::now_v7();
+    let append = |kind: &'static str, payload: Value| {
+        let (pool, id) = (rig.pool().clone(), rig.id);
+        async move {
+            let mut conn = pool.acquire().await.unwrap();
+            events::append(
+                &mut conn,
+                NewEvent {
+                    scope: Scope::Conversation { id },
+                    kind,
+                    conversation_id: Some(id),
+                    execution_id: None,
+                    payload,
+                    correlation_id: Uuid::now_v7(),
+                },
+            )
+            .await
+            .unwrap()
+        }
+    };
+    let seq = append(
+        "compaction_started",
+        json!({"id":compaction,"trigger":"auto"}),
+    )
+    .await
+    .scope_seq;
+    sqlx::query("insert into compactions(id,conversation_id,execution_id,trigger,created_seq) values($1,$2,$3,'auto',$4)")
+        .bind(compaction)
+        .bind(rig.id)
+        .bind(old)
+        .bind(seq)
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    sqlx::query("update compactions set finished_at=clock_timestamp(),ok=true where id=$1")
+        .bind(compaction)
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    sqlx::query("insert into requests(id,conversation_id,execution_id,generation,kind,native_request_id,state,request_payload,created_seq) values($1,$2,$3,1,'question','n1','decision_applied','{}',$4)")
+        .bind(request)
+        .bind(rig.id)
+        .bind(old)
+        .bind(seq)
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    let rewind = rig.rewind(second.input).await["id"].clone();
+
+    for (kind, payload) in [
+        ("block_media_attached", json!({"block_id":second.answer})),
+        ("block_file_attached", json!({"block_id":second.answer})),
+        ("request_closed", json!({"request_id":request})),
+        ("request_decided", json!({"request_id":request})),
+        ("compaction_finished", json!({"id":compaction})),
+    ] {
+        let stored = append(kind, payload).await;
+        assert_eq!(stored.payload["rewound_by"], rewind, "{kind}");
+    }
+    let visible = append("block_media_attached", json!({"block_id":first.answer})).await;
+    assert_eq!(visible.payload.get("rewound_by"), None);
+
+    // Поздний потоковый блок старого исполнения: помечены и старт, и дельты.
+    let block = Uuid::now_v7();
+    let run = rig.execution_ref(old);
+    let mut conn = rig.pool().begin().await.unwrap();
+    blocks::start_block(
+        &mut conn,
+        &run,
+        &BlockStarted {
+            block_id: block.to_string(),
+            kind: "text".into(),
+            agent: "main".into(),
+            ..Default::default()
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    blocks::apply_delta(
+        &mut conn,
+        &run,
+        &BlockDelta {
+            block_id: block.to_string(),
+            base_rev: 0,
+            rev: 1,
+            append: "поздняя дельта".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    conn.commit().await.unwrap();
+    for kind in ["block_started", "block_delta"] {
+        let payload: Value = sqlx::query_scalar(
+            "select payload from events where scope=$1 and kind=$2 and payload->>'block_id'=$3",
+        )
+        .bind(format!("conversation:{}", rig.id))
+        .bind(kind)
+        .bind(block.to_string())
+        .fetch_one(rig.pool())
+        .await
+        .unwrap();
+        assert_eq!(payload["rewound_by"], rewind, "{kind}");
+    }
+    assert_events_match_schema(rig.pool(), rig.id, &["block_delta"]).await;
+}
+
+#[tokio::test]
+async fn rewind_events_table() {
+    let pool = canterlot_hub::testkit::db().await;
+    Snapshot::take(&pool).await;
+    run_cases!(pool.clone(), before = restore;
+        late_updates_of_rewound_items_are_marked,
     );
 }

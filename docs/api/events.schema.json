@@ -823,6 +823,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "input_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -1832,6 +1835,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -2309,6 +2315,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -2403,6 +2412,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -2487,6 +2499,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -2571,6 +2586,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -6617,6 +6635,9 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "attachment_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -6972,6 +6993,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "request_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -7055,6 +7079,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "request_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -7142,6 +7169,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "request_id": {
               "$ref": "#/$defs/Uuid"
             }
@@ -10390,6 +10420,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },

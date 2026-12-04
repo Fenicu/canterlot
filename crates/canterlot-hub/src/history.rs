@@ -656,6 +656,42 @@ pub async fn block_content(
         return Err(HistoryError::InvalidLimit);
     }
     let text = blocks::read_text(conn, block_id).await?;
+    block_slice(&r, &text, offset, limit).map(Some)
+}
+
+/// Блок для модели: видимость и текст читаются одним запросом, то есть из одного снимка —
+/// откат, зафиксированный между проверкой и чтением, не проскочит. `None` — блока нет, это
+/// рассуждение или он откачен.
+pub(crate) async fn visible_block_content(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    block_id: Uuid,
+    offset: i64,
+    limit: i64,
+) -> Result<Option<(String, BlockPage)>, HistoryError> {
+    let r = sqlx::query(
+        "select b.kind,b.state,b.rev,b.checksum,
+                case when b.state='streaming'
+                     then coalesce((select string_agg(c.text,'' order by c.seq)
+                                      from block_chunks c where c.block_id=b.block_id),'')
+                     else b.content end body
+           from blocks b
+          where b.block_id=$1 and b.conversation_id=$2 and b.kind<>'reasoning'
+            and canterlot_rewound_block(b.block_id) is null",
+    )
+    .bind(block_id)
+    .bind(conversation_id)
+    .fetch_optional(conn)
+    .await?;
+    let Some(r) = r else { return Ok(None) };
+    let text: String = r.try_get("body")?;
+    Ok(Some((
+        r.try_get("kind")?,
+        block_slice(&r, &text, offset, limit)?,
+    )))
+}
+
+fn block_slice(r: &PgRow, text: &str, offset: i64, limit: i64) -> Result<BlockPage, HistoryError> {
     let offset = usize::try_from(offset)
         .ok()
         .filter(|n| *n <= text.len() && text.is_char_boundary(*n))
@@ -667,7 +703,7 @@ pub async fn block_content(
         cut = &rest[..rest.chars().next().expect("nonempty text").len_utf8()];
     }
     let end = offset + cut.len();
-    Ok(Some(BlockPage {
+    Ok(BlockPage {
         content: cut.into(),
         offset: offset as i64,
         next_offset: (end < text.len()).then_some(end as i64),
@@ -675,7 +711,7 @@ pub async fn block_content(
         state: r.try_get("state")?,
         rev: r.try_get("rev")?,
         checksum: r.try_get("checksum")?,
-    }))
+    })
 }
 #[derive(Serialize, ToSchema)]
 pub struct ContextInfo {
