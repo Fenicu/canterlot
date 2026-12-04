@@ -254,7 +254,7 @@ pub fn npm_package(harness: &str) -> &'static str {
     match harness {
         "claude_code" => "@anthropic-ai/claude-code",
         "codex" => "@openai/codex",
-        "opencode" => "opencode-ai",
+        "opencode" => "@opencode/cli",
         "pi" => "@earendil-works/pi-coding-agent",
         _ => "",
     }
@@ -310,7 +310,7 @@ mod tests {
         );
         assert_eq!(
             install_method(Path::new(
-                "/home/owner/.nvm/versions/node/v22/lib/node_modules/opencode-ai/bin/opencode"
+                "/srv/node/lib/node_modules/@opencode/cli/bin/opencode.exe"
             )),
             InstallMethod::NpmGlobal
         );
@@ -348,11 +348,11 @@ mod tests {
         );
         assert_eq!(
             update_command("opencode", InstallMethod::NpmGlobal),
-            "npm i -g opencode-ai@latest"
+            "npm i -g @opencode/cli@latest"
         );
         assert_eq!(npm_package("claude_code"), "@anthropic-ai/claude-code");
         assert_eq!(npm_package("codex"), "@openai/codex");
-        assert_eq!(npm_package("opencode"), "opencode-ai");
+        assert_eq!(npm_package("opencode"), "@opencode/cli");
         assert_eq!(update_command("pi", InstallMethod::Native), "pi update");
         assert_eq!(
             update_command("pi", InstallMethod::NpmGlobal),
@@ -449,6 +449,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_encodes_a_scoped_package_in_the_registry_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let read = socket.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..read]);
+            let request_line = request.lines().next().unwrap().to_owned();
+            let payload = "{\"dist-tags\":{\"latest\":\"2.4.4\"}}";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            request_line
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let versions = LatestVersions::default();
+        assert_eq!(
+            versions
+                .fetch(
+                    "@opencode/cli",
+                    &format!("http://{addr}"),
+                    &dir.path().join(".npm-latest.json"),
+                    1_700_000_000_000,
+                )
+                .await,
+            "2.4.4"
+        );
+        assert_eq!(server.await.unwrap(), "GET /@opencode%2Fcli HTTP/1.1");
+    }
+
+    #[tokio::test]
     async fn failed_fetch_keeps_the_last_known_value_and_never_fails_the_report() {
         let dir = tempfile::tempdir().unwrap();
         let cache = dir.path().join(".npm-latest.json");
@@ -479,7 +513,10 @@ mod tests {
         // Пустой кэш и недоступный реестр дают пустую строку, а не ошибку.
         let empty = dir.path().join(".missing.json");
         let cold = LatestVersions::default();
-        assert_eq!(cold.fetch("opencode-ai", &registry, &empty, now).await, "");
+        assert_eq!(
+            cold.fetch("@opencode/cli", &registry, &empty, now).await,
+            ""
+        );
         server.abort();
     }
 }
