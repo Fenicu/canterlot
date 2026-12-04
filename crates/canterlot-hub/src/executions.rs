@@ -193,10 +193,10 @@ pub(crate) async fn share_provider_without_waiting(
         return Ok(true);
     };
     let account = crate::limits::harness_account(conn, machine_id, &harness).await?;
-    // Строки ещё нет — держать её некому.
+    // Строки может не быть и потому, что её прямо сейчас заводит другая транзакция: своя
+    // вставка ждала бы её. Заведёт строку отложенный запуск вне замка очереди.
     sqlx::query_scalar(
-        "select not exists(select 1 from provider_limits where provider=$1 and account=$2)
-             or exists(select 1 from provider_limits where provider=$1 and account=$2
+        "select exists(select 1 from provider_limits where provider=$1 and account=$2
                        for share skip locked)",
     )
     .bind(provider)

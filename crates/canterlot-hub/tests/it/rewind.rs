@@ -2797,3 +2797,33 @@ async fn parent_trash_and_side_start_share_one_lock_order() {
     removal_against_a_side_start(canterlot_hub::testkit::db().await, true).await;
 }
 
+/// Строку пары прямо сейчас создаёт другая транзакция: вставка своей ждала бы под замком
+/// очереди.
+#[tokio::test]
+async fn a_restart_never_waits_for_a_provider_row_being_created() {
+    let (rig, old, _, second) = two_turns(canterlot_hub::testkit::db().await).await;
+    rig.rewind(second.input).await;
+    rig.set_state(old, ExecutionState::Stopping, None).await;
+    sqlx::query("delete from provider_limits")
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    let mut limits = rig.pool().begin().await.unwrap();
+    sqlx::query("insert into provider_limits(provider,account) values('claude','owner')")
+        .execute(&mut *limits)
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        rig.set_state(old, ExecutionState::Stopped, Some("user_stop")),
+    )
+    .await
+    .expect("the transition must not wait for the provider row");
+    limits.commit().await.unwrap();
+    assert_eq!(rig.latest().await.0, old, "запуск отложен");
+    canterlot_hub::rewinds::run_deferred_restarts(rig.pool())
+        .await
+        .unwrap();
+    assert_eq!(rig.latest().await.1, 2);
+}
+
