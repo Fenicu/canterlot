@@ -1,9 +1,9 @@
 //! Перевод кадров Pi `--mode rpc` в события адаптера.
 //!
 //! Перевод синхронен и не паникует: неизвестный тип даёт одну диагностику, чужие
-//! служебные кадры пропускаются. Блоки текста и рассуждений получают стабильный
-//! UUIDv5 из (сессии, номера сообщения, вида, contentIndex), поэтому повторный
-//! проигрыш фикстуры даёт те же идентификаторы.
+//! служебные кадры пропускаются. Блоки получают UUIDv5 в пространстве (файл
+//! сессии, процесс CLI): внутри процесса id стабилен, а после продолжения того же
+//! файла не повторяется, хотя счётчик сообщений начинается заново.
 
 use super::failure::{self, ProviderFailure};
 use super::rpc::DIAGNOSTIC_TYPE;
@@ -155,6 +155,8 @@ struct ToolState {
 
 pub struct Translator {
     session: String,
+    /// Пространство имён блоков этого процесса: см. `Translator::new`.
+    blocks_namespace: Uuid,
     model: String,
     mode: RunMode,
     command: Option<Uuid>,
@@ -184,9 +186,19 @@ pub struct Translator {
 }
 
 impl Translator {
-    pub fn new(session: &str, model: &str) -> Self {
+    /// `process` отличает процессы CLI на одном файле сессии. Pi не называет
+    /// сообщения в кадрах RPC, а номер сообщения начинается с нуля в каждом
+    /// процессе: без этой части первый ответ после продолжения получил бы id
+    /// давнего блока, и хаб молча отбросил бы его. Номер из файла сессии не
+    /// годится: Pi пишет сообщение в файл на `message_end`, и оборванного гибелью
+    /// процесса там нет, а его блоки у хаба остались.
+    pub fn new(session: &str, process: Uuid, model: &str) -> Self {
         Self {
             session: session.to_owned(),
+            blocks_namespace: Uuid::new_v5(
+                &BLOCK_NAMESPACE,
+                format!("{session}\0{process}").as_bytes(),
+            ),
             model: model.to_owned(),
             mode: RunMode::Owner,
             command: None,
@@ -454,8 +466,8 @@ impl Translator {
 
     fn block_id(&self, message: u64, kind: &str, index: u32) -> Uuid {
         Uuid::new_v5(
-            &BLOCK_NAMESPACE,
-            format!("{}\0{}\0{}\0{}", self.session, message, kind, index).as_bytes(),
+            &self.blocks_namespace,
+            format!("{message}\0{kind}\0{index}").as_bytes(),
         )
     }
 
@@ -835,10 +847,7 @@ impl Translator {
                 }
             }
             None => {
-                let block = Uuid::new_v5(
-                    &BLOCK_NAMESPACE,
-                    format!("{}\0tool\0{}", self.session, id).as_bytes(),
-                );
+                let block = Uuid::new_v5(&self.blocks_namespace, format!("tool\0{id}").as_bytes());
                 // Вложенный вызов codemode приходит без `toolcall_end`: родитель
                 // известен только по `parentToolCallId`.
                 let parent = frame
@@ -922,8 +931,8 @@ impl Translator {
             return block;
         }
         let block = Uuid::new_v5(
-            &BLOCK_NAMESPACE,
-            format!("{}\0tool_result\0{}", self.session, id).as_bytes(),
+            &self.blocks_namespace,
+            format!("tool_result\0{id}").as_bytes(),
         );
         tool.result_block = Some(block);
         tool.result_started = true;

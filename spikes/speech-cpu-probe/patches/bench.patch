@@ -1,0 +1,204 @@
+diff --git a/crates/canterlot-speech/src/bench.rs b/crates/canterlot-speech/src/bench.rs
+new file mode 100644
+index 000000000..5881e9fcc
+--- /dev/null
++++ b/crates/canterlot-speech/src/bench.rs
+@@ -0,0 +1,131 @@
++//! Временная подкоманда `bench` для замера пакета без диктовки: полный проход
++//! по списку WAV, время декодирования, CPU-время и пик RSS.
++
++use std::path::Path;
++use std::time::Instant;
++
++use serde_json::json;
++
++use crate::config::Config;
++use crate::gigaam::GigaAsr;
++use crate::gigaam::engine::verified_models;
++use crate::probe::read_wav;
++
++fn cpu_times() -> (f64, f64) {
++    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
++    // SAFETY: getrusage заполняет структуру, переданную живым указателем.
++    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
++        return (0.0, 0.0);
++    }
++    let usage = unsafe { usage.assume_init() };
++    let tv = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
++    (tv(usage.ru_utime), tv(usage.ru_stime))
++}
++
++fn peak_rss_mib() -> Option<u64> {
++    let status = std::fs::read_to_string("/proc/self/status").ok()?;
++    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
++    line.split_whitespace().nth(1)?.parse::<u64>().ok().map(|k| k / 1024)
++}
++
++pub fn run(
++    config: Config,
++    list: &Path,
++    out: &Path,
++    limit: Option<usize>,
++    repeat: usize,
++) -> Result<(), String> {
++    let (_, verified) = verified_models(&config).map_err(|e| e.to_string())?;
++    let started = Instant::now();
++    let (mut asr, loaded) = GigaAsr::open(&config, &verified)?;
++    let cold_ms = started.elapsed().as_millis() as u64;
++    eprintln!(
++        "load: {:?} {} ms (parse {} + sessions {} + warm-up {}), peak RSS {:?} MiB",
++        loaded.mode,
++        cold_ms,
++        loaded.parse_ms,
++        loaded.sessions_ms,
++        loaded.warmup_ms,
++        peak_rss_mib()
++    );
++
++    let text = std::fs::read_to_string(list).map_err(|e| format!("{}: {e}", list.display()))?;
++    let mut items = Vec::new();
++    for line in text.lines() {
++        if line.trim().is_empty() {
++            continue;
++        }
++        let item: serde_json::Value =
++            serde_json::from_str(line).map_err(|e| format!("list: {e}"))?;
++        items.push(item);
++        if let Some(limit) = limit
++            && items.len() >= limit
++        {
++            break;
++        }
++    }
++
++    let (user0, sys0) = cpu_times();
++    let wall0 = Instant::now();
++    let mut out_file = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
++    use std::io::Write;
++    writeln!(
++        out_file,
++        "{}",
++        json!({"event":"load","mode":loaded.mode.as_str(),"cold_load_ms":cold_ms,
++               "parse_ms":loaded.parse_ms,"sessions_ms":loaded.sessions_ms,
++               "warmup_ms":loaded.warmup_ms,"peak_rss_mib":peak_rss_mib()})
++    )
++    .map_err(|e| e.to_string())?;
++    let mut decode_ms = Vec::new();
++    let mut audio_ms = Vec::new();
++    for (index, item) in items.iter().enumerate() {
++        let wav = item["wav"].as_str().ok_or("item without wav")?;
++        let pcm = read_wav(Path::new(wav)).map_err(|e| format!("{wav}: {e}"))?;
++        for repetition in 0..repeat.max(1) {
++            let started = Instant::now();
++            let tokens = asr.tokens(&pcm)?;
++            let elapsed = started.elapsed().as_millis() as u64;
++            let hyp = asr.text(&tokens);
++            decode_ms.push(elapsed);
++            audio_ms.push(pcm.len() as u64 * 1000 / 16000);
++            writeln!(
++                out_file,
++                "{}",
++                json!({"utt_id":item["utt_id"],"rep":repetition,
++                       "audio_ms":audio_ms.last(),"decode_ms":elapsed,
++                       "chars":hyp.chars().count(),"text":hyp})
++            )
++            .map_err(|e| e.to_string())?;
++        }
++        if (index + 1) % 50 == 0 {
++            eprintln!("decoded {}/{}", index + 1, items.len());
++        }
++    }
++    let wall = wall0.elapsed().as_secs_f64();
++    let (user1, sys1) = cpu_times();
++    let user = user1 - user0;
++    let sys = sys1 - sys0;
++    let summary = json!({
++        "event":"summary","items":items.len(),"wall_s":wall,
++        "cpu_user_s":user,"cpu_sys_s":sys,"cores":(user+sys)/wall,
++        "decode_ms":{"p50":percentile(&decode_ms,50),"p90":percentile(&decode_ms,90),
++                     "max":decode_ms.iter().copied().max().unwrap_or(0)},
++        "audio_ms":{"total":audio_ms.iter().sum::<u64>()},
++        "rtf": decode_ms.iter().sum::<u64>() as f64 / audio_ms.iter().sum::<u64>().max(1) as f64,
++        "peak_rss_mib":peak_rss_mib()
++    });
++    writeln!(out_file, "{summary}").map_err(|e| e.to_string())?;
++    println!("{summary}");
++    Ok(())
++}
++
++fn percentile(values: &[u64], p: u32) -> u64 {
++    if values.is_empty() {
++        return 0;
++    }
++    let mut sorted = values.to_vec();
++    sorted.sort_unstable();
++    let rank = ((p as usize) * (sorted.len() - 1) + 50) / 100;
++    sorted[rank.min(sorted.len() - 1)]
++}
+diff --git a/crates/canterlot-speech/src/lib.rs b/crates/canterlot-speech/src/lib.rs
+index b96f68ef5..33d2ac82f 100644
+--- a/crates/canterlot-speech/src/lib.rs
++++ b/crates/canterlot-speech/src/lib.rs
+@@ -1,5 +1,6 @@
+ //! Служба распознавания речи для диктовки (docs/design/dictation.md).
+ 
++pub mod bench;
+ pub mod config;
+ pub mod dictation;
+ pub mod engine;
+diff --git a/crates/canterlot-speech/src/main.rs b/crates/canterlot-speech/src/main.rs
+index 900800b32..63c40c127 100644
+--- a/crates/canterlot-speech/src/main.rs
++++ b/crates/canterlot-speech/src/main.rs
+@@ -53,6 +53,20 @@ enum Command {
+         #[arg(long)]
+         text: bool,
+     },
++    /// Временный замер полного прохода по списку WAV.
++    #[command(hide = true)]
++    Bench {
++        #[arg(long)]
++        config: PathBuf,
++        #[arg(long)]
++        list: PathBuf,
++        #[arg(long)]
++        out: PathBuf,
++        #[arg(long)]
++        limit: Option<usize>,
++        #[arg(long, default_value_t = 1)]
++        repeat: usize,
++    },
+     /// Дочерний процесс движка (запускает serve).
+     #[command(hide = true)]
+     Engine {
+@@ -169,6 +183,30 @@ fn main() -> ExitCode {
+             };
+             exit_now(code)
+         }
++        Command::Bench {
++            config,
++            list,
++            out,
++            limit,
++            repeat,
++        } => {
++            let cfg = match Config::load(&config) {
++                Ok(c) => c,
++                Err(e) => {
++                    eprintln!("{e}");
++                    return ExitCode::FAILURE;
++                }
++            };
++            init_native_logging();
++            let code = match canterlot_speech::bench::run(cfg, &list, &out, limit, repeat) {
++                Ok(()) => 0,
++                Err(e) => {
++                    eprintln!("{e}");
++                    1
++                }
++            };
++            exit_now(code)
++        }
+         Command::Engine {
+             config,
+             fake_engine,

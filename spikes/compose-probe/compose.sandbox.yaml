@@ -1,0 +1,8 @@
+# Прототип пробы: ослабления контейнера, без которых не стартует bubblewrap (песочница
+# Codex в read_only). Все три сразу; это решение владельца, а не умолчание.
+services:
+  worker:
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined

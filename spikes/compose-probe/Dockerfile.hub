@@ -1,0 +1,12 @@
+# Прототип пробы (задача №447), не образ продукта.
+# Хаб и статика PWA. openssl нужен только сценарию первого запуска (init.sh).
+FROM debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates openssl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY canterlot-hub /usr/local/bin/canterlot-hub
+COPY web /srv/canterlot-web
+COPY init.sh /usr/local/bin/cprobe-init

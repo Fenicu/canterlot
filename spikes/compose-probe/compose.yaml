@@ -1,0 +1,125 @@
+# Прототип пробы (задача №447). Не тот compose, что увидит пользователь.
+name: cprobe
+
+services:
+  secrets:
+    image: cprobe-hub
+    command: ["cprobe-init", "secrets"]
+    volumes:
+      - secrets:/secrets
+    network_mode: none
+
+  postgres:
+    image: postgres:18.6-trixie
+    environment:
+      POSTGRES_USER: canterlot
+      POSTGRES_DB: canterlot
+      POSTGRES_PASSWORD_FILE: /run/cprobe-secrets/postgres
+    volumes:
+      - postgres:/var/lib/postgresql
+      - secrets:/run/cprobe-secrets:ro
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "canterlot", "-d", "canterlot"]
+      interval: 2s
+      retries: 30
+    networks: [core]
+
+  init:
+    image: cprobe-hub
+    command: ["cprobe-init", "hub"]
+    volumes:
+      - secrets:/secrets:ro
+      - hub-etc:/etc/canterlot
+      - hub-data:/var/lib/canterlot/hub
+      - worker-conf:/worker-conf
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [core]
+
+  hub:
+    image: cprobe-hub
+    user: "980:980"
+    command: ["canterlot-hub", "serve", "--config", "/etc/canterlot/hub/hub.toml"]
+    volumes:
+      - hub-etc:/etc/canterlot:ro
+      - hub-data:/var/lib/canterlot/hub
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    networks: [core]
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2.11-alpine
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - secrets:/run/cprobe-secrets:ro
+      - web:/srv/canterlot-web:ro
+    ports:
+      - "127.0.0.1:18480:80"
+    depends_on:
+      web-copy:
+        condition: service_completed_successfully
+    networks: [core, edge]
+
+  # PWA лежит в образе хаба; Caddy раздаёт её из тома.
+  web-copy:
+    image: cprobe-hub
+    command: ["sh", "-c", "rm -rf /web/* && cp -a /srv/canterlot-web/. /web/ && chmod -R a+rX /web"]
+    volumes:
+      - web:/web
+    network_mode: none
+
+  stub:
+    image: python:3.13-slim-bookworm
+    command: ["python3", "-u", "-B", "/probe/compose-probe/stub.py"]
+    volumes:
+      - ../compose-probe:/probe/compose-probe:ro
+      - ../fork-probe:/probe/fork-probe:ro
+    networks: [core]
+
+  worker:
+    image: cprobe-worker
+    # init: true ставит tini первым процессом: осиротевшие потомки CLI кому-то надо собирать.
+    init: true
+    volumes:
+      - worker-conf:/etc/canterlot-worker:ro
+      - worker-home:/home/canterlot
+      - workspace:/workspace
+    tmpfs:
+      - /run/canterlot-user:uid=1000,gid=1000,mode=0700
+    environment:
+      # Заглушка — ещё и мёртвый прокси: всё, что CLI пытается отправить наружу, видно в её журнале.
+      HTTP_PROXY: http://stub:8090
+      HTTPS_PROXY: http://stub:8090
+      NO_PROXY: hub,stub,localhost,127.0.0.1
+    cpus: 4
+    mem_limit: 4g
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    networks: [core]
+    restart: unless-stopped
+
+networks:
+  # Без выхода наружу: ни один CLI не может дойти до настоящего провайдера.
+  core:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.30.99.0/24
+  edge: {}
+
+volumes:
+  secrets:
+  postgres:
+  hub-etc:
+  hub-data:
+  web:
+  worker-conf:
+  worker-home:
+  workspace:

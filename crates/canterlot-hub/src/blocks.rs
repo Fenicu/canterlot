@@ -134,12 +134,23 @@ pub async fn start_block(
     correlation_id: Uuid,
 ) -> Result<BlockOutcome, sqlx::Error> {
     let block_id = id(&fact.block_id)?;
-    let exists: bool =
-        sqlx::query_scalar("select exists(select 1 from blocks where block_id = $1)")
+    let owner: Option<Uuid> =
+        sqlx::query_scalar("select execution_id from blocks where block_id = $1")
             .bind(block_id)
-            .fetch_one(&mut *conn)
+            .fetch_optional(&mut *conn)
             .await?;
-    if exists {
+    if let Some(owner) = owner {
+        // Живой блок хода с id из другого исполнения — повтор id адаптером: без записи
+        // в журнале ответ пропадает бесследно. Без ввода молчим: OpenCode после
+        // продолжения намеренно присылает историю заново с прежними id.
+        if owner != run.execution_id && !fact.input_command_id.is_empty() {
+            tracing::warn!(
+                %block_id,
+                execution_id = %run.execution_id,
+                owner_execution_id = %owner,
+                "block id already belongs to another execution, block dropped"
+            );
+        }
         return Ok(BlockOutcome::Ignored(BlockIgnored::UnknownBlock));
     }
     if !matches!(

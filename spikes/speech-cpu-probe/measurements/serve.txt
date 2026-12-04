@@ -1,0 +1,11 @@
+serve, nproc=36, load1 на старте 2,6–3,6:
+  cpu  + CPU-only ORT: socket 8,8 с, warm до ok 11,2 с, mode=cpu
+  cpu  + GPU-постав ORT: socket 8,4 с, warm до ok 10,2 с, mode=cpu
+  auto + CPU-only ORT: socket 8,2 с, warm до ok 11,0 с, mode=cpu, gpu_error=cuda_ep_failed
+  auto + GPU-постав ORT: socket 8,8 с, warm до ok 11,0 с, mode=cpu, gpu_error=cuda_ep_failed
+
+int8 + CPU-поток (speech-stream serve), load1=3,2:
+  socket 18,9 с (sha256 пакета 3,0 ГБ), warm до ok 15,2 с, итого 34,1 с, mode=cpu.
+
+Движок без хешей (probe cold_load_ms): fp32 11,2–13,9 с; int8 7,6–8,0 с;
+int8 с потоковыми графами 14,8–16,2 с; fp32 с потоковыми графами 28,7–33,0 с.

@@ -19,6 +19,7 @@ use canterlot_worker::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     ffi::OsString,
     fs,
     os::unix::fs::PermissionsExt as _,
@@ -151,6 +152,31 @@ impl Bench {
 
     fn fixture(name: &str) -> Self {
         Self::new(&evidence_path(name), &[])
+    }
+
+    /// Новый процесс на том же файле сессии, как после «Возобновить» и после
+    /// перезапуска воркера: новое исполнение и новый адаптер, всё остальное прежнее.
+    async fn resume(&mut self, session: &str) {
+        self.adapter = PiAdapter::new(self.cfg.clone(), self.exec.clone(), Duration::from_secs(10))
+            .with_ready_wait(WAIT)
+            .with_data_dir(self.data.clone())
+            .with_env(vec![("HOME".into(), self.home.clone().into_os_string())]);
+        self.spec.execution_id = Uuid::now_v7();
+        self.spec.native_conversation_id = Some(session.to_owned());
+        let started = self.start_ok().await;
+        assert_eq!(started.native_conversation_id, session);
+    }
+
+    /// Один ход до конца: ввод принят, Pi отчитался и снова ждёт ввод.
+    async fn turn(&mut self, text: &str) -> Vec<AdapterEvent> {
+        assert!(matches!(
+            self.transmit(&self.input(text)).await,
+            TransmitOutcome::Accepted(_)
+        ));
+        let (end, events) = self.until_finished().await;
+        assert_eq!(end, RunEnd::Completed);
+        self.expect_awaiting_input().await;
+        events
     }
 
     async fn start(&mut self) -> Result<Started, AdapterError> {
@@ -1494,6 +1520,31 @@ async fn crash_mid_turn_then_resume_same_file() {
 }
 
 #[tokio::test]
+async fn resumed_process_never_reuses_block_ids_of_the_session_file() {
+    // Хаб молча отбрасывает блок с уже занятым id: повтор id стоит ответа в истории.
+    // Фикстура с инструментом: id результата строится от id вызова, а провайдер
+    // вправе повторить и его.
+    let mut bench = Bench::fixture("tool_call");
+    let session = bench.start_ok().await.native_conversation_id;
+    let first = bench.turn("Run it").await;
+    bench.close().await;
+
+    bench.resume(&session).await;
+    let second = bench.turn("Run it again").await;
+    bench.close().await;
+
+    assert!(!block_ids(&first).is_empty());
+    assert_eq!(block_ids(&second).len(), block_ids(&first).len());
+    let reused: Vec<Uuid> = block_ids(&first)
+        .intersection(&block_ids(&second))
+        .copied()
+        .collect();
+    assert!(reused.is_empty(), "reused block ids: {reused:?}");
+    assert!(!final_texts(&second).is_empty());
+    assert_eq!(final_texts(&second), final_texts(&first));
+}
+
+#[tokio::test]
 async fn settings_model_mismatch_rejects_input_settings_not_applied() {
     let mut bench = Bench::new(&evidence_path("turn"), &["--model-mismatch"]);
     bench.start_ok().await;
@@ -2167,6 +2218,27 @@ async fn text_only_model_gets_the_picture_path_without_a_native_block() {
     bench.close().await;
 }
 
+fn block_ids(events: &[AdapterEvent]) -> HashSet<Uuid> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockStarted { block_id, .. } => Some(*block_id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Тексты закрытых блоков по порядку.
+fn final_texts(events: &[AdapterEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockFinal { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn arg_value(args: &[Value], flag: &str) -> Option<String> {
     let index = args.iter().position(|value| value.as_str() == Some(flag))?;
     args.get(index + 1)
@@ -2199,7 +2271,7 @@ async fn instruction_change_restarts_on_the_same_session_file() {
         bench.transmit(&bench.input("First")).await,
         TransmitOutcome::Accepted(_)
     ));
-    bench.until_finished().await;
+    let (_, before) = bench.until_finished().await;
     bench.expect_awaiting_input().await;
 
     let mut input = bench.input("Second");
@@ -2241,8 +2313,10 @@ async fn instruction_change_restarts_on_the_same_session_file() {
         "the input must go to the new process, not the old one"
     );
 
-    let (end, _) = bench.until_finished().await;
+    let (end, after) = bench.until_finished().await;
     assert_eq!(end, RunEnd::Completed);
+    assert!(!block_ids(&after).is_empty());
+    assert!(block_ids(&before).is_disjoint(&block_ids(&after)));
     bench.close().await;
 }
 
@@ -2260,7 +2334,7 @@ async fn failed_instruction_restart_falls_back_to_the_previous_instructions() {
         bench.transmit(&bench.input("First")).await,
         TransmitOutcome::Accepted(_)
     ));
-    bench.until_finished().await;
+    let (_, before) = bench.until_finished().await;
     bench.expect_awaiting_input().await;
     fs::write(&marker, b"").unwrap();
 
@@ -2302,6 +2376,14 @@ async fn failed_instruction_restart_falls_back_to_the_previous_instructions() {
         prompt_position(&frames, "Second").is_none(),
         "the rejected input must not be written to either process"
     );
+    // Запасной процесс тоже новый на том же файле.
+    assert!(matches!(
+        bench.transmit(&bench.input("Third")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (_, after) = bench.until_finished().await;
+    assert!(!block_ids(&after).is_empty());
+    assert!(block_ids(&before).is_disjoint(&block_ids(&after)));
     bench.close().await;
 }
 

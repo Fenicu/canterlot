@@ -1,0 +1,14 @@
+check against results.json (full sets):
+  fleurs_ru: 0.0540 on 15194 words, 775 utts
+  golos_farfield: 0.0307 on 8382 words, 1915 utts
+  podlodka: 0.0944 on 1144 words, 20 utts
+subset:
+  fleurs_ru: gpu 0.0510 (5782 words, 300 utts)
+  fleurs_ru: fp32 0.0297 (5782 words, 300 utts, 300 hyps)
+  fleurs_ru: int8 0.0296 (5782 words, 300 utts, 300 hyps)
+  golos_farfield: gpu 0.0362 (1300 words, 300 utts)
+  golos_farfield: fp32 0.0538 (1300 words, 300 utts, 300 hyps)
+  golos_farfield: int8 0.0538 (1300 words, 300 utts, 300 hyps)
+  podlodka: gpu 0.0944 (1144 words, 20 utts)
+  podlodka: fp32 0.0734 (1144 words, 20 utts, 20 hyps)
+  podlodka: int8 0.0787 (1144 words, 20 utts, 20 hyps)
