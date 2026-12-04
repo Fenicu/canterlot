@@ -4,6 +4,7 @@ import type { RequestItem } from './requests.svelte';
 import type { SecretRequestView } from '#lib/requests/secretRequest.js';
 import { untrack } from 'svelte';
 import type { ModelDirection } from '#lib/format/modelResolution.js';
+import type { RewindModel } from './rewinds.svelte';
 import { rawCell } from './cell.svelte';
 
 export interface CompactionModel {
@@ -13,6 +14,8 @@ export interface CompactionModel {
 	ok: boolean | null;
 	createdAt: number;
 	finishedAt: number | null;
+	/** Откат, скрывший строку; пусто у видимой. */
+	rewoundBy?: string | null;
 }
 
 export interface ModelChangeModel {
@@ -21,6 +24,7 @@ export interface ModelChangeModel {
 	resolved: string;
 	direction: ModelDirection;
 	createdAt: number;
+	rewoundBy?: string | null;
 }
 
 /** Эта сессия — ветка другой: первая строка её ленты. */
@@ -34,6 +38,7 @@ export interface BranchModel {
 	inputId: string;
 	baseCommit: string | null;
 	createdAt: number;
+	rewoundBy?: string | null;
 }
 
 export type TimelineEntry =
@@ -43,7 +48,8 @@ export type TimelineEntry =
 	| { kind: 'secret_request'; key: string; seq: string; view: SecretRequestView }
 	| { kind: 'compaction'; key: string; seq: string; compaction: CompactionModel }
 	| { kind: 'model_change'; key: string; seq: string; change: ModelChangeModel }
-	| { kind: 'branch'; key: string; seq: string; branch: BranchModel };
+	| { kind: 'branch'; key: string; seq: string; branch: BranchModel }
+	| { kind: 'rewind'; key: string; seq: string; rewind: RewindModel };
 
 /** Откуда лента берёт записи и как подгружает старые: у разговора это его окно, у субагента своя ветка. */
 export interface TimelineSource {
@@ -226,6 +232,17 @@ export class TimelineModel {
 		if (trimmed) this.#onTrim();
 	}
 
+	/** Записи без собственной реактивности меняются заменой: лента видит новый объект. */
+	replace(change: (entry: TimelineEntry) => TimelineEntry): void {
+		let changed = false;
+		const next = this.entries.map((entry) => {
+			const replaced = change(entry);
+			changed ||= replaced !== entry;
+			return replaced;
+		});
+		if (changed) this.#entries.set(next);
+	}
+
 	remove(key: string): void {
 		if (!this.entries.some((item) => item.key === key)) return;
 		this.#entries.set(this.entries.filter((item) => item.key !== key));
@@ -251,6 +268,7 @@ function sameEntry(a: TimelineEntry, b: TimelineEntry): boolean {
 	// У ветки меняется только ссылка: исходную сессию могли окончательно удалить.
 	if (a.kind === 'branch')
 		return b.kind === 'branch' && a.branch.id === b.branch.id && a.branch.sourceConversationId === b.branch.sourceConversationId;
+	if (a.kind === 'rewind') return b.kind === 'rewind' && a.rewind === b.rewind;
 	return b.kind === 'input' && a.input === b.input;
 }
 

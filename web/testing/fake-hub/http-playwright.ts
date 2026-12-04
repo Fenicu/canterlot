@@ -176,13 +176,21 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
       }
       return;
     }
-    if ((route.request().method() === 'GET' && kind === 'rewind') || (route.request().method() === 'POST' && kind === 'rewinds' && parts.length === 6)) {
+    if (kind === 'rewind' || kind === 'rewinds') {
+      const method = route.request().method();
+      const rewindId = parts[6] ?? '';
       try {
-        if (kind === 'rewind') {
+        if (kind === 'rewind' && method === 'GET') {
           await route.fulfill({ json: api.rewindPreview(id, url.searchParams.get('at') ?? ''), headers });
-        } else {
+        } else if (parts.length === 6 && method === 'POST') {
           const body = route.request().postDataJSON() as { input_id: string; expected_head_seq: string };
           await route.fulfill({ status: 201, json: api.createRewind(id, body), headers });
+        } else if (parts.length === 7 && method === 'GET') {
+          await route.fulfill({ json: api.rewindDetail(id, rewindId), headers });
+        } else if (parts[7] === 'undo' && method === 'POST') {
+          await route.fulfill({ json: api.undoRewind(id, rewindId), headers });
+        } else {
+          await route.fallback();
         }
       } catch (err) {
         const failure = err as { status?: number; code?: string; reason?: string };

@@ -18,6 +18,9 @@
   import CompactionRow from '#lib/timeline/CompactionRow.svelte';
   import ModelChangeRow from '#lib/timeline/ModelChangeRow.svelte';
   import BranchRow from '#lib/timeline/BranchRow.svelte';
+  import RewindRow from '#lib/timeline/RewindRow.svelte';
+  import { foldLabel, foldRewound, rewoundMark } from '#lib/timeline/rewound.js';
+  import Icon from '#lib/ui/Icon.svelte';
   import EventEntry from '#lib/timeline/EventEntry.svelte';
   import RoutineReportCard from '#lib/timeline/RoutineReportCard.svelte';
   import { placeReports } from '#lib/routines/reports.js';
@@ -55,7 +58,8 @@
     bookmarks = null,
     markable = true,
     focusReport = null,
-    onBranch
+    onBranch,
+    onRewind
   }: {
     chat: ChatStore;
     /** Прерывание идущего хода: кнопка в живой строке хода. Только у ленты разговора. */
@@ -75,6 +79,8 @@
     focusReport?: string | null;
     /** «Ветка отсюда» с сообщения владельца; без обработчика (боковой чат, субагент) кнопки нет. */
     onBranch?: (inputId: string) => void;
+    /** «Откатить сюда» с сообщения владельца; там же, где и ветка. */
+    onRewind?: (inputId: string) => void;
   } = $props();
   let host = $state<HTMLDivElement | null>(null);
   let controller = $state<ScrollController | null>(null);
@@ -130,11 +136,16 @@
   );
   const links = $derived(view.links);
   // Карточки рутин живут только в ленте разговора: у ветки субагента и чужого окна их нет.
-  const rows = $derived(
+  // Там же откаченное сворачивается в строку «Откачено…»; ветка субагента показывает свои шаги как есть.
+  const folded = $derived(
     feed || laneRoot
-      ? view.rows
-      : placeReports(view.rows, chat.routineReports.list, { hasOlder, tailDetached: chat.timeline.tailDetached })
+      ? null
+      : foldRewound(placeReports(view.rows, chat.routineReports.list, { hasOlder, tailDetached: chat.timeline.tailDetached }), {
+          isOpen: (key) => folds.isOpen(key),
+          markOf: (entry) => rewoundMark(entry, chat.rewinds)
+        })
   );
+  const rows = $derived(folded ? folded.rows : view.rows);
   const windowRows = $derived(rows.slice(range.start, range.end));
   const lastInput = $derived(rows.findLast((row) => row.kind === 'input')?.key);
   /** В строке есть живой блок: она ещё растёт. */
@@ -559,6 +570,14 @@
       if (serial === jumpSerial) overscan = 1.5;
       return;
     }
+    // Цель внутри свёрнутого откаченного: без раскрытия её строки в ленте нет.
+    // Вложенный блок строки не имеет: свёртку находит его место в ленте.
+    const wanted =
+      entries.find((entry) =>
+        blockId ? entry.kind === 'block' && entry.block.id === blockId : entry.kind === 'input' && entry.input.id === request.inputId
+      ) ?? entries.find((entry) => request.seq !== '' && entry.seq === request.seq);
+    const group = wanted && folded?.groupOf.get(wanted.key);
+    if (group) folds.show(group);
     // Просьба могла прийти до монтажа ленты: держатель прокрутки появился позже и прижал её к низу.
     held = null;
     controller?.release();
@@ -880,14 +899,21 @@
   {/if}
   {#snippet feedRow(row: Row)}
     {@const first = row.entries[0]}
-    <div class="row" data-row data-kind={row.kind} data-key={row.key} data-jump={(row.kind === 'answer' || row.kind === 'event' || row.kind === 'report') && row.key === highlightKey ? '' : undefined} use:measure>
-      {#if row.kind === 'day'}
+    {@const dimmed = folded?.dimmed.has(row.key) === true}
+    <div class="row" data-row data-kind={row.kind} data-key={row.key} data-rewound={dimmed ? '' : undefined} data-jump={(row.kind === 'answer' || row.kind === 'event' || row.kind === 'report') && row.key === highlightKey ? '' : undefined} use:measure>
+      {#if row.kind === 'rewound' && row.fold}
+        <button type="button" class="rewound-toggle" aria-expanded={row.fold.open} onclick={() => folds.toggle(row.key)}>
+          <Icon name="undo" />{foldLabel(row.fold.count)} · {row.fold.open ? 'скрыть' : 'показать'}
+        </button>
+      {:else if row.kind === 'rewind' && first?.kind === 'rewind'}
+        <RewindRow rewind={first.rewind} {chat} readonly={dimmed} open={folds.isOpen(row.key)} onToggle={() => folds.toggle(row.key)} />
+      {:else if row.kind === 'day'}
         <p class="day">{row.label}</p>
       {:else if row.kind === 'input' && row.entries[0]?.kind === 'input'}
         {#if row.entries[0].input.origin?.kind === 'message' || row.entries[0].input.origin?.kind === 'spawn'}
-          <SessionMessageBubble input={row.entries[0].input} {bookmarks} />
+          <SessionMessageBubble input={row.entries[0].input} bookmarks={dimmed ? null : bookmarks} />
         {:else}
-          <UserBubble input={row.entries[0].input} {chat} agentWorking={streaming && row.key === lastInput} highlight={row.key === highlightKey} {bookmarks} {markable} {onBranch} prefaceOpen={folds.isOpen(row.key)} onTogglePreface={() => folds.toggle(row.key)} />
+          <UserBubble input={row.entries[0].input} {chat} agentWorking={streaming && row.key === lastInput} highlight={row.key === highlightKey} {bookmarks} {markable} {onBranch} {onRewind} prefaceOpen={folds.isOpen(row.key)} onTogglePreface={() => folds.toggle(row.key)} />
         {/if}
       {:else if row.kind === 'event' && row.entries[0]?.kind === 'input'}
         <EventEntry input={row.entries[0].input} conversationId={chat.id} open={folds.isOpen(row.key)} onToggle={() => folds.toggle(row.key)} />
@@ -895,7 +921,7 @@
         <ApiErrorBubble
           block={row.entries[0].block}
           {harness}
-          {bookmarks}
+          bookmarks={dimmed ? null : bookmarks}
           open={folds.isOpen(row.key)}
           onToggle={() => folds.toggle(row.key)}
         />
@@ -912,7 +938,7 @@
       {:else if row.kind === 'request' && first?.kind === 'request'}
         <RequestCard request={first.request} onDecision={async () => undefined} {harnessId} {permissionMode} {now} open={folds.isOpen(row.key)} onToggle={() => folds.toggle(row.key)} />
       {:else if row.kind === 'answer'}
-        <AnswerCard cardKey={row.key} {laneRoot} entries={row.entries} {folds} {links} {harness} {activeRun} {turnLine} settled={settledCards.has(row.key)} notLast={earlierCards.has(row.key)} conversationId={chat.id} {now} {onInfo} costs={laneRoot ? null : chat.runCosts} load={loadBlock} interrupt={feed || laneRoot ? null : interrupt} {leaseWait} {bookmarks} {markable} />
+        <AnswerCard cardKey={row.key} {laneRoot} entries={row.entries} {folds} {links} {harness} {activeRun} {turnLine} settled={settledCards.has(row.key)} notLast={earlierCards.has(row.key)} conversationId={chat.id} {now} {onInfo} costs={laneRoot ? null : chat.runCosts} load={loadBlock} interrupt={feed || laneRoot ? null : interrupt} {leaseWait} {bookmarks} markable={markable && !dimmed} />
       {:else if row.kind === 'report' && row.report}
         <RoutineReportCard report={row.report} onDismissed={(id) => chat.routineReports.dismiss(id)} />
       {:else if row.kind === 'compaction' && row.entries[0]?.kind === 'compaction'}
@@ -937,6 +963,10 @@
      нечего: карточка во весь экран запирала ленту. В ленте жест уходит в саму ленту. */
   .feed :global(.card-root), .feed :global(.secret-request-card) { overscroll-behavior: auto; }
   .row { padding-top: var(--s3); }
+  /* Откаченное читается, но не путается с идущим разговором. */
+  .row[data-rewound] { opacity: var(--opacity-dim); }
+  .rewound-toggle { display: flex; align-items: center; justify-content: center; gap: var(--s3); width: 100%; min-height: var(--target); border: var(--s0); border-radius: var(--radius-card); background: var(--transparent); color: var(--muted); font-size: var(--fs-sm); }
+  .rewound-toggle :global(svg) { flex: none; width: var(--icon-small); height: var(--icon-small); }
   .row[data-kind='input'] { padding-top: var(--s8); }
   /* Карточка ответа, к которой привела ссылка «Отчёт», вспыхивает и гаснет, как своё сообщение после прыжка. */
   .row[data-jump] { border-radius: var(--radius-card); animation: answer-jump var(--duration-jump-glow) var(--ease-jump-glow) both; }

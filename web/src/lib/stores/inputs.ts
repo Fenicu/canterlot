@@ -53,6 +53,8 @@ export interface InputView {
 	/** «Отправить сейчас»: вливание идёт или не удалось и ввод ждёт следующего хода. */
 	steer?: 'pending' | 'returned';
 	stripUntil: number | null;
+	/** Откат, скрывший сообщение; пусто у видимого. */
+	rewoundBy?: string | null;
 }
 
 const FEED: ReadonlySet<InputUiState> = new Set([

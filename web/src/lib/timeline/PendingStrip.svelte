@@ -23,7 +23,7 @@
   import Icon from '#lib/ui/Icon.svelte';
   import Sheet from '#lib/ui/Sheet.svelte';
   import Textarea from '#lib/ui/Textarea.svelte';
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { gapFold } from '#lib/ui/fold.js';
   import { swapOn } from '#lib/ui/swap.js';
 
@@ -208,6 +208,20 @@
     editClosed = { ...editClosed, [input.key]: null };
     editing = { ...editing, [input.key]: true };
   }
+
+  // Карточка удержания просит поправить сообщение: оно может прятаться за «Ещё».
+  $effect(() => {
+    const asked = chat.stripEdit;
+    if (!asked) return;
+    untrack(() => {
+      chat.stripEdit = null;
+      const input = items.find((item) => item.id === asked.inputId);
+      if (!input || input.state !== 'queued') return;
+      expanded = true;
+      startEdit(input);
+      void tick().then(() => document.getElementById(`strip-edit-${input.key}`)?.focus());
+    });
+  });
 
   function dropEditAttachment(input: InputView, attachmentId: string) {
     editKept = {

@@ -40,6 +40,7 @@ import {
 import { LOCAL_SEQ, TimelineModel, cmpSeq, type TimelineEntry } from "./timeline";
 import { rawCell } from "./cell.svelte.js";
 import { RequestsModel, isDocked } from "./requests.svelte";
+import { RewindsModel, type RewindFacts } from "./rewinds.svelte";
 import { SecretRequestsModel } from "./secretRequests.svelte";
 import {
   answerSecretRequest as postSecretAnswer,
@@ -75,6 +76,7 @@ export interface HistoryBlock {
   line_count?: number | null;
   started_at?: string | null;
   finished_at?: string | null;
+  rewound_by?: string | null;
   media?: {
     media_id: string;
     mime: string;
@@ -115,6 +117,7 @@ export interface HistoryInput {
   created_at: string;
   retry_of?: string | null;
   origin?: InputOrigin | null;
+  rewound_by?: string | null;
   revision?: number | null;
 }
 
@@ -131,6 +134,7 @@ export interface HistoryCompaction {
   created_seq: string;
   created_at: string;
   finished_at?: string | null;
+  rewound_by?: string | null;
 }
 
 export interface HistoryModelChange {
@@ -139,6 +143,7 @@ export interface HistoryModelChange {
   previous: string;
   resolved: string;
   direction: ModelDirection;
+  rewound_by?: string | null;
   created_seq: string;
   created_at: string;
 }
@@ -147,7 +152,12 @@ export type HistoryBranch = components["schemas"]["BranchView"] & {
   kind: "branch";
 };
 
+export type HistoryRewind = components["schemas"]["RewindView"] & {
+  kind: "rewind";
+};
+
 export type HistoryItem =
+  | HistoryRewind
   | HistoryBranch
   | HistoryBlock
   | HistoryInput
@@ -163,6 +173,7 @@ const HISTORY_KINDS: Record<HistoryItem["kind"], true> = {
   compaction: true,
   model_change: true,
   branch: true,
+  rewind: true,
 };
 
 /**
@@ -360,6 +371,8 @@ const SHAPING: ReadonlySet<string> = new Set([
   "compaction_finished",
   "session_model_changed",
   "session_branched",
+  "session_rewound",
+  "rewind_updated",
   "request_opened",
   "request_closed",
   "request_decided",
@@ -395,6 +408,7 @@ export class ChatStore {
   readonly background = new BackgroundModel();
   /** Открытые карточки рутин: отдельные записи, не ввод и не блоки ленты. */
   readonly routineReports = new RoutineReportsModel();
+  readonly rewinds = new RewindsModel();
   readonly diagnostics: unknown[] = [];
   readonly queue = $state({
     pause_reasons: [] as unknown[],
@@ -443,6 +457,17 @@ export class ChatStore {
   promptSuggestion = $state<string | null>(null);
   /** Текущая цель сессии; приходит живыми событиями области разговора. */
   goal = $state<components["schemas"]["GoalView"] | null>(null);
+  /** Разговор откатили, а свежая сессия историю ещё не приняла: она перезапускается. */
+  readonly rewinding = $derived.by(() => {
+    const state = this.rewinds.latest?.state;
+    return state === "pending" || state === "dispatched";
+  });
+  /** Цель, которую ведёт нынешняя родная сессия: записанная до отката принадлежит прежней. */
+  readonly currentGoal = $derived.by(() => {
+    const rewind = this.rewinds.latest;
+    if (!this.goal || !rewind) return this.goal;
+    return Date.parse(this.goal.updated_at) < rewind.createdAt ? null : this.goal;
+  });
   alarms = $state<AlarmView[]>([]);
   nudge = $state<NudgeRule | null>(null);
   nudgeEvents = $state<NudgeEvent[]>([]);
@@ -515,6 +540,13 @@ export class ChatStore {
   ownSends = $state(0);
   /** Просьба ленты прыгнуть к сообщению: место в ленте и номер попытки. */
   jumpRequest = $state<{ inputId: string; seq: string; nonce: number; blockId?: string } | null>(null);
+
+  /** Просьба открыть правку ожидающего сообщения в полосе очереди. */
+  stripEdit = $state<{ inputId: string } | null>(null);
+
+  requestStripEdit(inputId: string): void {
+    this.stripEdit = { inputId };
+  }
 
   requestJump(inputId: string, seq: string): void {
     this.jumpRequest = {
@@ -680,6 +712,7 @@ export class ChatStore {
     this.todos.clear();
     this.background.clear();
     this.routineReports.clear();
+    this.rewinds.items.clear();
     this.diagnostics.length = 0;
     this.#held = [];
     this.#laneLive.set([]);
@@ -870,6 +903,7 @@ export class ChatStore {
         known && known.rev >= item.rev && known.state !== "stale" && !known.provisional
           ? known
           : this.#blockFromHistory({ ...item, kind: "block" }, false);
+      block.rewoundBy = this.rewinds.markOf(item.created_seq, item.rewound_by);
       return {
         kind: "block" as const,
         key: `block:${block.id}`,
@@ -1141,8 +1175,13 @@ export class ChatStore {
       }
       return;
     }
-    this.#dispatch(event);
+    this.#apply(event);
     this.#noteTurn();
+  }
+
+  #apply(event: HubEvent): void {
+    this.#dispatch(event);
+    this.#markLive(event);
   }
 
   /** Лента субагента открыта: её блоки применяются сразу, пока лента разговора оторвана от хвоста. */
@@ -1175,7 +1214,7 @@ export class ChatStore {
 
   #flushHeld(): void {
     const events = this.#held.splice(0);
-    for (const event of events) this.#dispatch(event);
+    for (const event of events) this.#apply(event);
     this.#noteTurn();
   }
 
@@ -1297,6 +1336,13 @@ export class ChatStore {
             branchEntry(event.payload, event.scope_seq, event.committed_at),
           );
         }
+        return;
+      case "session_rewound":
+        if (event.kind === "session_rewound")
+          this.#rewound(event.payload, event.scope_seq, event.committed_at);
+        return;
+      case "rewind_updated":
+        if (event.kind === "rewind_updated") this.#rewindUpdated(event.payload);
         return;
       case "queue_state_changed":
         if (event.kind === "queue_state_changed") {
@@ -1536,6 +1582,90 @@ export class ChatStore {
     }
   }
 
+  #rewound(facts: RewindFacts, seq: string, at: string): void {
+    const rewind = this.rewinds.ingest(facts, seq, Date.parse(at));
+    this.todos.retire(rewind.id);
+    this.#remarkLoaded();
+    this.timeline.upsert({ kind: "rewind", key: `rewind:${rewind.id}`, seq, rewind });
+  }
+
+  #rewindUpdated(change: {
+    id: string;
+    state: "dispatched" | "seeded" | "undone";
+    excerpt_bytes?: number;
+    truncated?: boolean;
+  }): void {
+    this.rewinds.advance(change.id, change.state, change);
+    if (change.state !== "undone") return;
+    this.todos.restore(change.id);
+    // Отмена возвращает прежнюю родную сессию, а в ней откаченное сообщение было принято.
+    this.turnRecorded = true;
+    this.#remarkLoaded();
+  }
+
+  /** Новый откат или отмена меняют отметки уже загруженного; остальное приносят страницы и события. */
+  #remarkLoaded(): void {
+    const rewinds = this.rewinds;
+    if (rewinds.items.size === 0) return;
+    for (const rewind of rewinds.items.values())
+      rewind.rewoundBy = rewinds.remark(rewind.createdSeq, rewind.rewoundBy);
+    for (const block of this.blocks.values())
+      if (block.createdSeq !== "0")
+        block.rewoundBy = rewinds.remark(block.createdSeq, block.rewoundBy);
+    for (const input of this.inputs.values())
+      if (input.feedSeq) input.rewoundBy = rewinds.remark(input.feedSeq, input.rewoundBy);
+    this.timeline.replace((entry) => {
+      if (entry.kind === "request")
+        entry.request.rewoundBy = rewinds.remark(entry.seq, entry.request.rewoundBy);
+      else if (entry.kind === "compaction") {
+        const mark = rewinds.remark(entry.seq, entry.compaction.rewoundBy);
+        if (mark !== (entry.compaction.rewoundBy ?? null))
+          return { ...entry, compaction: { ...entry.compaction, rewoundBy: mark } };
+      } else if (entry.kind === "model_change") {
+        const mark = rewinds.remark(entry.seq, entry.change.rewoundBy);
+        if (mark !== (entry.change.rewoundBy ?? null))
+          return { ...entry, change: { ...entry.change, rewoundBy: mark } };
+      } else if (entry.kind === "branch") {
+        const mark = rewinds.remark(entry.seq, entry.branch.rewoundBy);
+        if (mark !== (entry.branch.rewoundBy ?? null))
+          return { ...entry, branch: { ...entry.branch, rewoundBy: mark } };
+      }
+      return entry;
+    });
+  }
+
+  /** Живое событие о скрытой записи несёт отметку само, например запоздалый вывод прежнего процесса. */
+  #markLive(event: HubEvent): void {
+    const payload = event.payload as {
+      rewound_by?: string;
+      block_id?: string;
+      request_id?: string;
+      input_id?: string;
+      id?: string;
+    };
+    const mark = payload.rewound_by;
+    if (!mark || this.rewinds.undone(mark)) return;
+    const kind = event.kind as string;
+    if (kind.startsWith("block_")) {
+      const block = this.blocks.get(payload.block_id ?? "");
+      if (block) block.rewoundBy = mark;
+    } else if (kind.startsWith("request_")) {
+      const request = this.requests.items.get(payload.request_id ?? "");
+      if (request) request.rewoundBy = mark;
+    } else if (kind === "input_state_changed") {
+      for (const input of this.inputs.values())
+        if (input.id === payload.input_id) input.rewoundBy = mark;
+    } else {
+      this.timeline.replace((entry) => {
+        if (entry.kind === "compaction" && entry.compaction.id === payload.id && entry.compaction.rewoundBy !== mark)
+          return { ...entry, compaction: { ...entry.compaction, rewoundBy: mark } };
+        if (entry.kind === "model_change" && entry.change.id === payload.id && entry.change.rewoundBy !== mark)
+          return { ...entry, change: { ...entry.change, rewoundBy: mark } };
+        return entry;
+      });
+    }
+  }
+
   /** Место в ленте запрос получает сразу: туда он и перейдёт, когда владелец ответит. */
   #placeRequest(event: HubEvent): void {
     if (event.kind !== "request_opened") return;
@@ -1584,6 +1714,8 @@ export class ChatStore {
               ? entry.change.createdAt
               : entry.kind === "branch"
               ? entry.branch.createdAt
+              : entry.kind === "rewind"
+              ? entry.rewind.createdAt
               : entry.kind === "input"
               ? entry.input.createdAt
               : Date.parse(entry.view.created_at);
@@ -1920,6 +2052,8 @@ export class ChatStore {
     if (!keepOlder) {
       this.timeline.markReplaced();
       this.timeline.applyHistoryPage([], "tail");
+      // Вместе с окном уходят и откаты: отменённый, пока чат не слушал, не должен метить новые страницы.
+      this.rewinds.items.clear();
     }
     this.#ingest(items, "tail");
     if (!keepOlder) {
@@ -1936,6 +2070,9 @@ export class ChatStore {
     }
     if (data.queue?.queued) this.#adoptQueued(data.queue.queued);
     this.#reconcileCompactRequest(items);
+    // Записи старше страницы снимка могли откатить или вернуть, пока чат не слушал.
+    this.#remarkLoaded();
+    if (this.rewinding) this.todos.retire(this.rewinds.latest!.id);
   }
 
   /**
@@ -1990,13 +2127,23 @@ export class ChatStore {
 
   #entriesFrom(items: HistoryItem[], wholesale: boolean): TimelineEntry[] {
     const entries: TimelineEntry[] = [];
+    // Сначала строки откатов: по ним отмечаются записи страницы, прочитанные до отката.
     for (const item of items) {
-      if (item.kind === "request") {
+      if (item.kind !== "rewind") continue;
+      this.rewinds.ingest(item, item.created_seq, Date.parse(item.created_at), item.rewound_by ?? null);
+    }
+    for (const item of items) {
+      if (item.kind === "rewind") {
+        const rewind = this.rewinds.items.get(item.id)!;
+        entries.push({ kind: "rewind", key: `rewind:${item.id}`, seq: item.created_seq, rewind });
+      } else if (item.kind === "request") {
+        const request = this.requests.ingestHistory(item);
+        request.rewoundBy = this.rewinds.markOf(item.created_seq, item.rewound_by);
         entries.push({
           kind: "request",
           key: `request:${item.id}`,
           seq: item.created_seq,
-          request: this.requests.ingestHistory(item),
+          request,
         });
       } else if (item.kind === "block") {
         const block = this.#blockFromHistory(item, wholesale);
@@ -2007,10 +2154,12 @@ export class ChatStore {
           block,
         });
       } else if (item.kind === "model_change") {
-        entries.push(modelChangeEntry(item, item.created_seq, item.created_at));
+        const rewound_by = this.rewinds.markOf(item.created_seq, item.rewound_by);
+        entries.push(modelChangeEntry({ ...item, rewound_by }, item.created_seq, item.created_at));
       } else if (item.kind === "branch") {
         this.#noteBranch(item.input_id);
-        entries.push(branchEntry(item, item.created_seq, item.created_at));
+        const rewound_by = this.rewinds.markOf(item.created_seq, item.rewound_by);
+        entries.push(branchEntry({ ...item, rewound_by }, item.created_seq, item.created_at));
       } else if (item.kind === "compaction") {
         entries.push({
           kind: "compaction",
@@ -2023,6 +2172,7 @@ export class ChatStore {
             ok: item.ok ?? null,
             createdAt: Date.parse(item.created_at),
             finishedAt: item.finished_at ? Date.parse(item.finished_at) : null,
+            rewoundBy: this.rewinds.markOf(item.created_seq, item.rewound_by),
           },
         });
       } else if (item.kind === "input") {
@@ -2059,6 +2209,7 @@ export class ChatStore {
     block.approvedBy = item.approved_by ?? block.approvedBy;
     block.inputCommandId = item.input_command_id ?? block.inputCommandId;
     block.createdSeq = item.created_seq;
+    block.rewoundBy = this.rewinds.markOf(item.created_seq, item.rewound_by);
     block.createdAt = Date.parse(item.created_at);
     if (item.started_at) block.startedAt = Date.parse(item.started_at);
     else if (block.startedAt === null) block.startedAt = block.createdAt;
@@ -2150,6 +2301,7 @@ export class ChatStore {
     input.createdAt = Date.parse(item.created_at);
     input.origin = item.origin ?? null;
     if (item.feed_seq) input.feedSeq = item.feed_seq;
+    input.rewoundBy = input.feedSeq ? this.rewinds.markOf(input.feedSeq, item.rewound_by) : null;
     this.inputs.set(input.key, input);
     this.deps.ops.settle(input.key);
     // Лента держит ту же реактивную копию, что и карта: поздняя правка ввода видна в строке.
@@ -2210,7 +2362,7 @@ function floorOf(items: HistoryItem[]): string | null {
 
 /** Строка смены модели из истории и из события одинакова: у обоих есть все факты. */
 function modelChangeEntry(
-  facts: { id: string; previous: string; resolved: string; direction: ModelDirection },
+  facts: { id: string; previous: string; resolved: string; direction: ModelDirection; rewound_by?: string | null },
   seq: string,
   at: string,
 ): TimelineEntry {
@@ -2219,7 +2371,7 @@ function modelChangeEntry(
     kind: "model_change",
     key: `model_change:${id}`,
     seq,
-    change: { id, previous, resolved, direction, createdAt: Date.parse(at) },
+    change: { id, previous, resolved, direction, createdAt: Date.parse(at), rewoundBy: facts.rewound_by ?? null },
   };
 }
 
@@ -2232,6 +2384,7 @@ function branchEntry(
     source_title: string;
     input_id: string;
     base_commit?: string | null;
+    rewound_by?: string | null;
   },
   seq: string,
   at: string,
@@ -2248,6 +2401,7 @@ function branchEntry(
       inputId: facts.input_id,
       baseCommit: facts.base_commit ?? null,
       createdAt: Date.parse(at),
+      rewoundBy: facts.rewound_by ?? null,
     },
   };
 }
@@ -2263,6 +2417,7 @@ function terminalEntry(entry: TimelineEntry): boolean {
   if (entry.kind === "secret_request") return true;
   if (entry.kind === "model_change") return true;
   if (entry.kind === "branch") return true;
+  if (entry.kind === "rewind") return true;
   if (entry.kind === "compaction") return compactionTerminal(entry);
   return (
     entry.input.state === "accepted" ||

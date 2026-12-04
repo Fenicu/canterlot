@@ -28,6 +28,7 @@
 	import ConfirmDialog from '#lib/ui/ConfirmDialog.svelte';
 	import { ACCEPT_LABEL, acceptView, type AcceptDetail } from './accept';
 	import { branchingAllowed } from './branch.js';
+	import { rewindingAllowed } from './rewind.js';
 	import { acceptSession } from './controls';
 	import { errorText } from '#lib/api/errors.js';
 	import { fmt } from '#lib/format/ru.js';
@@ -130,6 +131,9 @@
 	/** Сообщение, с которого открыт лист «Ветка отсюда». */
 	let branchFrom = $state<string | null>(null);
 	let BranchSheet = $state<Component<{ conversationId: string; inputId: string; sourceProfile?: string; onclose: () => void }> | null>(null);
+	/** Сообщение, с которого открыт лист «Откатить сюда». */
+	let rewindTo = $state<string | null>(null);
+	let RewindSheet = $state<Component<{ conversationId: string; inputId: string; onclose: () => void }> | null>(null);
 	let OwnerMessagesSheet = $state<Component<{ chat: ChatStore; onpick: (item: OwnerInputView) => void; onclose: () => void }> | null>(null);
 	let AlarmsSheet = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
 	let BookmarksSheet = $state<Component<{ marks: ConversationBookmarks; now: number; onclose: () => void; onpick: (entry: BookmarkView) => void }> | null>(null);
@@ -157,6 +161,7 @@
 	});
 	$effect(() => {
 		if (branchFrom && !BranchSheet) import('./BranchSheet.svelte').then((m) => { BranchSheet = m.default; });
+		if (rewindTo && !RewindSheet) import('./RewindSheet.svelte').then((m) => { RewindSheet = m.default; });
 		if (showMessages && !OwnerMessagesSheet) import('./OwnerMessagesSheet.svelte').then((m) => { OwnerMessagesSheet = m.default; });
 	});
 	$effect(() => {
@@ -332,6 +337,7 @@
 		{now}
 		bookmarks={marks}
 		onBranch={branchingAllowed(chat.detail) ? (inputId) => { branchFrom = inputId; } : undefined}
+		onRewind={rewindingAllowed(chat.detail) ? (inputId) => { rewindTo = inputId; } : undefined}
 		onOpenPlan={(id) => {
 			if (id !== chat.id || !hasPlan) return false;
 			openPlan();
@@ -439,6 +445,10 @@
 			sourceProfile={(chat.detail?.instruction_profile as string | undefined) ?? 'clean'}
 			onclose={() => (branchFrom = null)}
 		/>
+	{/if}
+
+	{#if rewindTo && RewindSheet}
+		<RewindSheet conversationId={chat.id} inputId={rewindTo} onclose={() => (rewindTo = null)} />
 	{/if}
 
 	{#if showSettings && SessionSettings}

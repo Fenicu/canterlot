@@ -84,6 +84,7 @@ function view(rows: Row[]): unknown {
       if (entry.kind === "input") return `input:${entry.input.key}:${entry.input.placement}:${entry.input.state}`;
       if (entry.kind === "model_change") return `model_change:${entry.change.id}`;
       if (entry.kind === "branch") return `branch:${entry.branch.id}`;
+      if (entry.kind === "rewind") return `rewind:${entry.rewind.id}`;
       return `compaction:${entry.compaction.id}`;
     }),
   }));

@@ -82,4 +82,29 @@ describe("timeline/PendingStrip", () => {
     });
     expect(chat.scheduled).toEqual([]);
   });
+
+  it("hold_card_request_opens_the_editor_of_a_hidden_queued_message", async () => {
+    const queued = ["первое", "второе", "третье", "четвёртое"].map((text, index) => ({
+      key: `k${index}`,
+      id: `input-${index}`,
+      text,
+      attachments: [],
+      state: "queued",
+      revision: 1,
+      cancelRequested: false,
+    }));
+    const target = render({
+      id: "conv-1",
+      scheduled: [],
+      inputs: new Map(),
+      strip: () => queued,
+      queue: { run_slot: "free" },
+      activity: null,
+      detail: null,
+      stripEdit: { inputId: "input-3" },
+    } as unknown as ChatStore);
+    await Promise.resolve();
+    flushSync();
+    expect(target.querySelector("textarea")?.value).toBe("четвёртое");
+  });
 });

@@ -6,6 +6,7 @@ import type { RequestItem } from "#lib/stores/requests.svelte.js";
 import { isSecretRequestDocked, type SecretRequestView } from "#lib/requests/secretRequest.js";
 import type { InputView } from "#lib/stores/inputs.js";
 import type { BranchModel, CompactionModel, ModelChangeModel, TimelineEntry } from "#lib/stores/timeline.js";
+import type { RewindModel } from "#lib/stores/rewinds.svelte.js";
 import { providerApiError, providerOf, type ProviderId } from "./apiError";
 import { isMainAgent } from "./present";
 import { isEventOrigin } from "./hubEvent";
@@ -21,6 +22,8 @@ export type Row = {
   label?: string;
   /** Карточка рутины: у строки нет записей ленты, место ей даёт время создания. */
   report?: RoutineReport;
+  /** Свёрнутое откатом: строка-заголовок без записей. */
+  fold?: { rewind: string; count: number; open: boolean };
 };
 
 /** Начало местных суток: подписи дней меняются раз в сутки, а не с каждым тиком часов. */
@@ -262,6 +265,7 @@ export function stampOf(entry: TimelineEntry): number {
   if (entry.kind === "compaction") return entry.compaction.createdAt;
   if (entry.kind === "model_change") return entry.change.createdAt;
   if (entry.kind === "branch") return entry.branch.createdAt;
+  if (entry.kind === "rewind") return entry.rewind.createdAt;
   if (entry.kind === "secret_request") return Date.parse(entry.view.created_at) || 0;
   if (entry.kind === "request") return 0;
   return entry.input.createdAt ?? 0;
@@ -269,7 +273,7 @@ export function stampOf(entry: TimelineEntry): number {
 
 function modelOf(
   entry: TimelineEntry,
-): BlockModel | RequestItem | SecretRequestView | InputView | CompactionModel | ModelChangeModel | BranchModel {
+): BlockModel | RequestItem | SecretRequestView | InputView | CompactionModel | ModelChangeModel | BranchModel | RewindModel {
   switch (entry.kind) {
     case "block":
       return entry.block;
@@ -283,6 +287,8 @@ function modelOf(
       return entry.change;
     case "branch":
       return entry.branch;
+    case "rewind":
+      return entry.rewind;
     default:
       return entry.compaction;
   }
@@ -331,6 +337,9 @@ function shapeOf(entry: TimelineEntry, provider: ProviderId | null = null): stri
   }
   if (entry.kind === "branch") {
     return ["f", entry.seq, entry.branch.createdAt, entry.branch.sourceConversationId ?? ""].join("|");
+  }
+  if (entry.kind === "rewind") {
+    return ["w", entry.seq, entry.rewind.createdAt].join("|");
   }
   return ["c", entry.seq, entry.compaction.createdAt, entry.compaction.ok].join("|");
 }
@@ -413,6 +422,11 @@ class RowAccumulator {
     if (entry.kind === "branch") {
       this.card = null;
       this.#push({ key: entry.key, kind: "branch", entries: [entry] }, fork);
+      return true;
+    }
+    if (entry.kind === "rewind") {
+      this.card = null;
+      this.#push({ key: entry.key, kind: "rewind", entries: [entry] }, fork);
       return true;
     }
     if (entry.kind === "compaction") {

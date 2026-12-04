@@ -26,11 +26,12 @@
   import { turnIsLive } from '#lib/composer/sendRules.js';
   import { originLabel } from '#lib/timeline/origin.js';
   import { BRANCH_LABEL, branchableInput } from '#lib/screens/chat/branch.js';
+  import { REWIND_LABEL, rewindableInput } from '#lib/screens/chat/rewind.js';
   import Icon from '#lib/ui/Icon.svelte';
   import { timeTip } from '#lib/ui/time-tip.js';
   import { waitingForLink } from '#lib/sync/link.js';
 
-  let { input, chat, agentWorking = false, highlight = false, bookmarks = null, markable = true, onBranch, prefaceOpen, onTogglePreface }: { input: InputView; chat: ChatStore; agentWorking?: boolean; highlight?: boolean; bookmarks?: ConversationBookmarks | null; markable?: boolean; onBranch?: (inputId: string) => void; prefaceOpen?: boolean; onTogglePreface?: () => void } = $props();
+  let { input, chat, agentWorking = false, highlight = false, bookmarks = null, markable = true, onBranch, onRewind, prefaceOpen, onTogglePreface }: { input: InputView; chat: ChatStore; agentWorking?: boolean; highlight?: boolean; bookmarks?: ConversationBookmarks | null; markable?: boolean; onBranch?: (inputId: string) => void; onRewind?: (inputId: string) => void; prefaceOpen?: boolean; onTogglePreface?: () => void } = $props();
   // Лента держит раскрытие по строке, чтобы виртуализация его не теряла; без неё пузырь помнит сам.
   let prefaceLocal = $state(false);
   const prefaceShown = $derived(prefaceOpen ?? prefaceLocal);
@@ -125,8 +126,11 @@
 
   // Правка — в самом пузыре: текст уже на месте, черновик композера не трогаем.
   let editing = $state(false);
-  const canBookmark = $derived(markable && input.id !== null && !editing && input.state === 'accepted');
-  const canBranch = $derived(onBranch !== undefined && !editing && branchableInput(input));
+  // Откаченное только читается: ни закладок, ни веток, ни повторов.
+  const rewound = $derived(Boolean(input.rewoundBy));
+  const canBookmark = $derived(markable && !rewound && input.id !== null && !editing && input.state === 'accepted');
+  const canBranch = $derived(onBranch !== undefined && !rewound && !editing && branchableInput(input));
+  const canRewind = $derived(onRewind !== undefined && !editing && rewindableInput(input));
   let editText = $state('');
   let editKept = $state<string[]>([]);
   let editRevision = $state(1);
@@ -194,8 +198,11 @@
 </script>
 
 {#snippet messageActions()}
-  {#if canBookmark || canBranch}
+  {#if canBookmark || canBranch || canRewind}
     <div class="actions message-actions" data-role="bubble-actions">
+      {#if canRewind}
+        <IconButton icon="undo" label={REWIND_LABEL} onclick={() => onRewind?.(input.id!)} />
+      {/if}
       {#if canBranch}
         <IconButton icon="branch" label={BRANCH_LABEL} onclick={() => onBranch?.(input.id!)} />
       {/if}
@@ -280,7 +287,7 @@
     <p class="reason">Отправка не подтверждена, повторяю</p>
     <div class="actions"><Button onclick={() => getRuntime().journal.retryNow(input.key)}>Повторить сейчас</Button></div>
   {/if}
-  {#if input.state === 'acceptance_unconfirmed'}
+  {#if input.state === 'acceptance_unconfirmed' && !rewound}
     <div class="actions">
       <Button
         onclick={() => {
@@ -318,17 +325,19 @@
   {/if}
   {#if input.state === 'rejected'}
     {#if input.rejection}<p class="reason">{rejectionLabel(input.rejection)}</p>{/if}
-    {#if input.preface !== undefined}<p class="reason">В черновик вернётся только ваш текст, без истории ветки</p>{/if}
-    <div class="actions">
-      <Button
-        onclick={() =>
-          returnToDraft(input, {
-            drafts: getRuntime().drafts,
-            conversationId: chat.id,
-            chat
-          })}
-      >Вернуть в черновик</Button>
-    </div>
+    {#if !rewound}
+      {#if input.preface !== undefined}<p class="reason">В черновик вернётся только ваш текст, без истории ветки</p>{/if}
+      <div class="actions">
+        <Button
+          onclick={() =>
+            returnToDraft(input, {
+              drafts: getRuntime().drafts,
+              conversationId: chat.id,
+              chat
+            })}
+        >Вернуть в черновик</Button>
+      </div>
+    {/if}
   {/if}
 </article>
 {#if viewing !== null && Viewer}
