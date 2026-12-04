@@ -42,6 +42,35 @@ exec "${real}" "\$@"
 EOF
     chmod +x "${FAKE_ROOT}/trapbin/${tool}"
 }
+# То же, но сигнал уходит всей группе: Ctrl-C в терминале и kill -TERM -<pgid>. Обёртка
+# в той же группе, поэтому глушит сигнал себе, иначе не успеет запустить настоящую команду.
+signal_group_from() {
+    local tool="$1" sig="$2" needle="$3" real
+    real="$(type -P "${tool}")"
+    : >"${FAKE_ROOT}/state/signal-armed"
+    cat >"${FAKE_ROOT}/trapbin/${tool}" <<EOF
+#!/usr/bin/env bash
+if [[ " \$* " == *"${needle}"* && -e "${FAKE_ROOT}/state/signal-armed" ]]; then
+    rm -f "${FAKE_ROOT}/state/signal-armed"
+    read -r pid <"${FAKE_ROOT}/state/release.pid"
+    trap '' ${sig}
+    kill -${sig} -- "-\${pid}"
+fi
+exec "${real}" "\$@"
+EOF
+    chmod +x "${FAKE_ROOT}/trapbin/${tool}"
+}
+# release.sh в отдельном сеансе: сигнал его группе не должен задеть оболочку набора, а
+# записанный pid — быть вожатым группы. setsid --wait возвращает код самого выпуска.
+# shellcheck disable=SC2016 # скрипт раскрывает свои позиционные аргументы
+run_release_pgid() {
+    RREL_RC=0
+    (cd "${RREPO}" && exec setsid --wait bash -c '
+        printf "%s\n" "$$" >"$1"
+        shift
+        exec env --default-signal=INT,TERM bash scripts/release.sh "$@"
+    ' bash "${FAKE_ROOT}/state/release.pid" "$@") >"${FAKE_ROOT}/release.out" 2>&1 || RREL_RC=$?
+}
 # release.sh с заранее известным pid. INT возвращается к умолчанию: у фонового набора он
 # унаследован заглушённым, а заглушённый на входе сигнал bash не даёт перехватить.
 run_release_pid() {
@@ -108,6 +137,27 @@ run_release_pid ship "${RVER}" --continue
 assert_eq "${RREL_RC}/$(rres status)" "0/done" "--continue finishes the release"
 teardown_case
 case_end
+
+# --- сигнал всей группе процесса ----------------------------------------------
+# tee живёт в группе выпуска: Ctrl-C в терминале или kill -TERM -<pgid> убивал и его,
+# и первая же запись обработчика EXIT умирала от SIGPIPE — итог и конец лога терялись.
+for SIG in INT TERM; do
+    case_begin "SIG${SIG} to the whole process group: tee survives, the outcome and the log tail stay"
+    setup_signal "group-${SIG}"
+    signal_group_from cat "${SIG}" "release-${RVER}.state "
+    run_release_pgid ship "${RVER}"
+    assert_fired
+    assert_eq "${RREL_RC}" "1" "exit 1"
+    assert_eq "$(rres status)/$(rres phase)" "interrupted/tag" "result: interrupted in phase tag"
+    assert_contains "${RDIR}/release-${RVER}.result" "release.sh got SIG${SIG} in phase tag" "result: the signal named"
+    assert_contains "${FAKE_ROOT}/release.out" "release STOP (interrupted)" "STOP line on the terminal"
+    assert_eq "$(tail -n 1 "${RDIR}/release-${RVER}.log" | grep -cF "release STOP (interrupted): release.sh got SIG${SIG} in phase tag")" "1" \
+        "the progress log ends with the STOP line"
+    assert_not_contains "${RDIR}/release-${RVER}.state" "release STOP" "no log lines in the state file"
+    assert_eq "$(rstate sha)" "$(git -C "${RREPO}" rev-parse HEAD)" "state: the pinned sha is intact"
+    teardown_case
+    case_end
+done
 
 # --- боевой прогон и публикация: сигнал откладывается -------------------------
 case_begin "TERM during the real cutover is deferred until its outcome is recorded"

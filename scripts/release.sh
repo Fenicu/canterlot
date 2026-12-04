@@ -507,6 +507,9 @@ close_log_pipe() {
 on_exit() {
     local rc=$?
     trap '' INT TERM
+    # tee может умереть не только от сигнала группы (например, от SIGKILL): без этого
+    # первая же запись итога умерла бы от SIGPIPE. Детей с конвейерами здесь нет.
+    trap '' PIPE
     restore_log_streams
     set +e
     [[ -z $WARM_PID || -z $SIGNALED ]] || log "warm-up of the spec_compat build cancelled by SIG$SIGNALED"
@@ -1125,7 +1128,10 @@ ship() {
     LOG="$STATE_DIR/release-$VER.log"
     JOURNAL="$STATE_DIR/pilot-deploy-log.md"
     # Ход — и в терминал, и в лог; отвалившийся терминал не останавливает запись в лог.
-    exec > >(tee -a --output-error=warn "$LOG") 2>&1
+    # tee не должен умирать от сигнала всей группе (Ctrl-C, kill -TERM -<pgid>): иначе
+    # первая же запись обработчика EXIT уходит в трубу без читателя. Игнор переживает exec,
+    # а pid после него — по-прежнему pid самого tee (для restore_log_streams).
+    exec > >(trap '' INT TERM HUP; exec tee -a --output-error=warn "$LOG") 2>&1
     TEE_PID=$!
     trap on_exit EXIT
     # Сигнал — выход с итогом interrupted; отложен он только на боевом прогоне и публикации.
