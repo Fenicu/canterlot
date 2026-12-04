@@ -866,3 +866,74 @@ async fn a_batch_that_waited_behind_a_deletion_is_acknowledged() {
         IngestOutcome::Committed { up_to_seq: first }
     );
 }
+
+/// Разговор удалили после проверки надгробия, но раньше, чем первая пачка привязала курсор:
+/// отбрасывать удалению было нечего. Пачка подтверждается, а не останавливает поток.
+#[tokio::test]
+async fn a_first_batch_overtaken_by_a_deletion_is_acknowledged() {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let execution = executions::start(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
+        .await
+        .unwrap();
+    executions::set_state(
+        &pool,
+        execution.execution_id,
+        State::Stopped,
+        Some("start_cancelled"),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let ingest = Ingest::new(pool.clone());
+    let credential = seed.credential_digest();
+    let journal = Uuid::now_v7();
+    let batch = JournalRecords {
+        journal_id: journal.to_string(),
+        records: vec![JournalRecord {
+            seq: 1,
+            body: Some(RecordBody {
+                body: Some(Body::JournalOpened(JournalOpened {
+                    execution_id: execution.execution_id.to_string(),
+                    generation: execution.generation as u64,
+                    supervisor_protocol_version: 1,
+                })),
+            }),
+        }],
+    };
+    // Незафиксированный курсор того же журнала держит пачку после первой проверки.
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query(
+        "insert into journal_cursors(machine_id,journal_id,kind,committed_seq)
+         values($1,$2,'sj',0)",
+    )
+    .bind(seed.machine_id)
+    .bind(journal)
+    .execute(&mut *gate)
+    .await
+    .unwrap();
+    let holder = pid(&mut gate).await;
+    let first = ingest.apply_batch(seed.machine_id, &credential, JournalKind::Sj, &batch);
+    let deletion = async {
+        waiting_behind(&pool, holder, 1).await;
+        canterlot_hub::deletion::delete_retained(
+            &pool,
+            None,
+            seed.owner_id,
+            seed.conversation_id,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        gate.rollback().await.unwrap();
+    };
+    let (outcome, ()) = tokio::join!(first, deletion);
+    assert_eq!(outcome.unwrap(), IngestOutcome::Committed { up_to_seq: 1 });
+    let discarded: bool =
+        sqlx::query_scalar("select discarded from journal_cursors where journal_id=$1")
+            .bind(journal)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(discarded);
+}

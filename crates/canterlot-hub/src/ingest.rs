@@ -827,6 +827,26 @@ impl Ingest {
                 });
                 sqlx::query("select q.conversation_id from queue_state q join executions e on e.conversation_id = q.conversation_id join conversations c on c.id = q.conversation_id where e.id = coalesce((select execution_id from journal_cursors where journal_id = $1), $2) and c.machine_id = $3 for update of q")
                     .bind(journal_id).bind(opened).bind(machine_id).fetch_optional(&mut *conn).await?;
+                // Разговор могли удалить после `discard_deleted`, но раньше, чем эта пачка
+                // привязала курсор: отбрасывать удалению было нечего. Очередь дождалась его,
+                // поэтому надгробие уже видно.
+                if let Some(execution) = opened
+                    && crate::deletion::execution_tombstoned(&mut *conn, machine_id, execution)
+                        .await?
+                {
+                    let committed: i64 = sqlx::query_scalar(
+                        "update journal_cursors set committed_seq=greatest(committed_seq,$2),
+                             closed=true, discarded=true, updated_at=clock_timestamp()
+                         where journal_id=$1 returning committed_seq",
+                    )
+                    .bind(journal_id)
+                    .bind(last_seq)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    let committed =
+                        u64::try_from(committed).map_err(|_| IngestError::Database)?;
+                    return Ok((changed_limits, committed, 0, None, None));
+                }
                 // Конец отгороженного исполнения меняет строку разговора, а события пачка пишет
                 // раньше: строка берётся здесь, до первого из них.
                 sqlx::query("select c.id from conversations c join executions e on e.conversation_id = c.id where e.id = coalesce((select execution_id from journal_cursors where journal_id = $1), $2) and c.machine_id = $3 and e.retired_reason is not null for no key update of c")
