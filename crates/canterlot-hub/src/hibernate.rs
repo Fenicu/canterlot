@@ -395,6 +395,16 @@ pub async fn wake_in_tx(
             .bind(conversation_id)
             .fetch_one(&mut *conn)
             .await?;
+    // Отложенный запуск после отката поднимет сессию сам и в своей транзакции.
+    let deferred: bool = sqlx::query_scalar(
+        "select exists(select 1 from executions where conversation_id=$1 and restart_due)",
+    )
+    .bind(conversation_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if deferred {
+        return Ok(false);
+    }
     let latest: Option<(String, Option<String>, bool)> = sqlx::query_as(
         "select state, outcome, hibernate_requested from executions
          where conversation_id=$1 order by generation desc limit 1",

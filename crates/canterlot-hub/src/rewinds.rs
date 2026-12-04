@@ -1305,38 +1305,57 @@ async fn undo_in_tx(
     Ok(Created { id: rewind_id })
 }
 
-/// Отгороженное исполнение кончилось: пока откат ждёт свежую сессию (или отменённый откат —
-/// прежнюю), хаб запускает следующее сам. Остановка владельцем сильнее.
+/// Кому нужен следующий запуск после конца этого исполнения: пока откат ждёт свежую сессию
+/// (или отменённый откат — прежнюю), а позже него никого нет. Остановка владельцем сильнее.
+const RESTART_SQL: &str = "select c.id,c.owner_id,
+        q.closed or q.pause_reasons @> '[{\"reason\":\"user_stop\"}]'::jsonb
+   from executions e
+   join conversations c on c.id=e.conversation_id
+   join queue_state q on q.conversation_id=c.id
+  where e.id=$1 and c.trashed_at is null
+    and (e.retired_reason is not null
+         or exists(select 1 from conversation_rewinds r
+                    where r.conversation_id=c.id and r.state in ('pending','dispatched')
+                      and r.fence_generation>=e.generation))
+    and not exists(select 1 from executions n
+                    where n.conversation_id=c.id and n.generation>e.generation)";
+
+/// Отгороженное исполнение кончилось: хаб запускает следующее сам. Вызывающий держит
+/// очередь, а строка провайдера берётся раньше неё, поэтому здесь она не ждётся: занятая
+/// откладывает запуск на отдельную транзакцию ([`run_deferred_restarts`]).
 pub(crate) async fn on_execution_ended_in_tx(
     conn: &mut PgConnection,
     execution_id: Uuid,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let found: Option<(Uuid, Uuid, bool)> = sqlx::query_as(
-        "select c.id,c.owner_id,
-                q.closed or q.pause_reasons @> '[{\"reason\":\"user_stop\"}]'::jsonb
-           from executions e
-           join conversations c on c.id=e.conversation_id
-           join queue_state q on q.conversation_id=c.id
-          where e.id=$1 and c.trashed_at is null
-            and (e.retired_reason is not null
-                 or exists(select 1 from conversation_rewinds r
-                            where r.conversation_id=c.id and r.state in ('pending','dispatched')
-                              and r.fence_generation>=e.generation))
-            and not exists(select 1 from executions n
-                            where n.conversation_id=c.id and n.generation>e.generation)",
-    )
-    .bind(execution_id)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let found: Option<(Uuid, Uuid, bool)> = sqlx::query_as(RESTART_SQL)
+        .bind(execution_id)
+        .fetch_optional(&mut *conn)
+        .await?;
     let Some((conversation_id, owner_id, stopped)) = found else {
         return Ok(());
     };
     if stopped {
         return Ok(());
     }
+    if !executions::share_provider_without_waiting(conn, owner_id, conversation_id).await? {
+        sqlx::query("update executions set restart_due=true where id=$1")
+            .bind(execution_id)
+            .execute(conn)
+            .await?;
+        return Ok(());
+    }
+    restart_in_tx(conn, owner_id, conversation_id, correlation_id).await
+}
+
+async fn restart_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
     match executions::start_in_tx(conn, owner_id, conversation_id, correlation_id).await {
-        Ok(_) => Ok(()),
+        Ok(_) | Err(ExecutionError::AlreadyLive { .. }) => Ok(()),
         Err(ExecutionError::Db(error)) => Err(error),
         // Поднять можно не всегда: старт отказывает раньше, чем что-либо меняет, и сессия
         // остаётся остановленной до «Возобновить».
@@ -1349,6 +1368,48 @@ pub(crate) async fn on_execution_ended_in_tx(
             Ok(())
         }
     }
+}
+
+/// Отложенные запуски: своя транзакция в общем порядке блокировок — строка провайдера,
+/// затем очередь. Условия проверяются заново: за это время сессию могли запустить или
+/// остановить.
+pub async fn run_deferred_restarts(pool: &PgPool) -> Result<(), sqlx::Error> {
+    let due: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "select e.id,c.id,c.owner_id from executions e
+           join conversations c on c.id=e.conversation_id where e.restart_due",
+    )
+    .fetch_all(pool)
+    .await?;
+    for (execution_id, conversation_id, owner_id) in due {
+        crate::db::in_tx::<(), sqlx::Error, _>(pool, move |conn| {
+            Box::pin(async move {
+                executions::share_provider_in_tx(conn, owner_id, conversation_id).await?;
+                sqlx::query(
+                    "select conversation_id from queue_state where conversation_id=$1 for update",
+                )
+                .bind(conversation_id)
+                .execute(&mut *conn)
+                .await?;
+                let claimed = sqlx::query(
+                    "update executions set restart_due=false where id=$1 and restart_due",
+                )
+                .bind(execution_id)
+                .execute(&mut *conn)
+                .await?
+                .rows_affected();
+                let found: Option<(Uuid, Uuid, bool)> = sqlx::query_as(RESTART_SQL)
+                    .bind(execution_id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                if claimed == 1 && matches!(found, Some((_, _, false))) {
+                    restart_in_tx(conn, owner_id, conversation_id, Uuid::now_v7()).await?;
+                }
+                Ok(())
+            })
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 /// Факты git одной фразой приставки; пусто, когда говорить не о чем.

@@ -37,6 +37,10 @@ create index conversation_rewinds_conversation on conversation_rewinds (conversa
 -- конец не пауза очереди. Значение становится исходом остановленного исполнения.
 alter table executions add column retired_reason text
   check (retired_reason in ('rewound', 'rewind_undone'));
+-- Запуск после конца отгороженного исполнения отложен: строка провайдера была занята, а
+-- ждать её под замком очереди нельзя.
+alter table executions add column restart_due boolean not null default false;
+create index executions_restart_due on executions (conversation_id) where restart_due;
 
 -- Сообщение написал сам владелец: пришло из его композера (сразу или отложенным), а не из
 -- расписания, будильника, толчка, другой сессии или уведомления хаба.

@@ -165,6 +165,13 @@ pub async fn run(
             biased;
             _ = wait_for_shutdown(&mut shutdown) => break,
             _ = async {
+                if let Err(error) = crate::rewinds::run_deferred_restarts(&pool).await {
+                    tracing::warn!(
+                        kind = "deferred_restart_failed",
+                        error = %crate::dberr::describe(&error),
+                        "deferred restart failed"
+                    );
+                }
                 if machine.is_none()
                     && let Err(error) =
                         crate::delivery::receipts::expire_steers(&pool, timers.steer_outcome).await
@@ -190,9 +197,13 @@ pub(crate) async fn queued_conversations(
     machine: Option<Uuid>,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "select distinct i.conversation_id from inputs i
+        "select i.conversation_id from inputs i
          join conversations c on c.id = i.conversation_id
-         where i.state = 'queued' and ($1::uuid is null or c.machine_id = $1)",
+         where i.state = 'queued' and ($1::uuid is null or c.machine_id = $1)
+         union
+         select e.conversation_id from executions e
+         join conversations c on c.id = e.conversation_id
+         where e.restart_due and ($1::uuid is null or c.machine_id = $1)",
     )
     .bind(machine)
     .fetch_all(pool)
@@ -200,6 +211,10 @@ pub(crate) async fn queued_conversations(
 }
 
 async fn dispatch(pool: &PgPool, registry: &Registry, conversation: Uuid) {
+    // Сигнал после конца исполнения: отложенный запуск не ждёт периодического обхода.
+    if let Err(error) = crate::rewinds::run_deferred_restarts(pool).await {
+        report_dispatch_error(conversation, &error);
+    }
     let machine: Result<Uuid, _> =
         sqlx::query_scalar("select machine_id from conversations where id = $1")
             .bind(conversation)

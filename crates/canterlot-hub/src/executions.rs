@@ -173,6 +173,38 @@ pub(crate) async fn share_provider_in_tx(
     Ok(())
 }
 
+/// Та же строка пары для пути, который уже держит очередь: взять можно только без
+/// ожидания, иначе порядок блокировок был бы обратным. `false` — она занята.
+pub(crate) async fn share_provider_without_waiting(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let found: Option<(String, Uuid)> =
+        sqlx::query_as("select harness, machine_id from conversations where id=$1 and owner_id=$2")
+            .bind(conversation_id)
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((harness, machine_id)) = found else {
+        return Ok(true);
+    };
+    let Some(provider) = canterlot_proto::harness::provider_of(&harness) else {
+        return Ok(true);
+    };
+    let account = crate::limits::harness_account(conn, machine_id, &harness).await?;
+    // Строки ещё нет — держать её некому.
+    Ok(sqlx::query_scalar(
+        "select not exists(select 1 from provider_limits where provider=$1 and account=$2)
+             or exists(select 1 from provider_limits where provider=$1 and account=$2
+                       for share skip locked)",
+    )
+    .bind(provider)
+    .bind(&account)
+    .fetch_one(conn)
+    .await?)
+}
+
 /// Копию убирают или уже убрали.
 pub(crate) fn worktree_gone(worktree: &serde_json::Value) -> bool {
     worktree["state"]

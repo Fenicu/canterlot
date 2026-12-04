@@ -2511,3 +2511,45 @@ async fn a_replay_does_not_change_the_author(pool: PgPool) {
 async fn a_replayed_scheduled_input_keeps_its_author() {
     a_replay_does_not_change_the_author(canterlot_hub::testkit::db().await).await;
 }
+
+/// Под замком очереди откат не ждёт строку провайдера: разбор лимитов берёт её раньше
+/// очереди, и ожидание в обратном порядке было бы взаимной блокировкой.
+async fn a_restart_never_waits_for_the_provider_row(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.rewind(second.input).await;
+    rig.set_state(old, ExecutionState::Stopping, None).await;
+    let mut limits = rig.pool().begin().await.unwrap();
+    sqlx::query("insert into provider_limits(provider,account) values('claude','owner') on conflict do nothing")
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    sqlx::query("select provider from provider_limits where provider='claude' for update")
+        .execute(&mut *limits)
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        rig.set_state(old, ExecutionState::Stopped, Some("user_stop")),
+    )
+    .await
+    .expect("the transition must not wait for the provider row");
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(rig.id)
+        .execute(&mut *limits)
+        .await
+        .unwrap();
+    limits.commit().await.unwrap();
+    assert_eq!(rig.latest().await.0, old, "запуск отложен");
+    canterlot_hub::rewinds::run_deferred_restarts(rig.pool())
+        .await
+        .unwrap();
+    let (execution, generation, state, _) = rig.latest().await;
+    assert_ne!(execution, old);
+    assert_eq!((generation, state.as_str()), (2, "created"));
+    assert_eq!(rig.start_native().await, Value::Null);
+}
+
+#[tokio::test]
+async fn rewind_restart_does_not_wait_for_the_provider() {
+    a_restart_never_waits_for_the_provider_row(canterlot_hub::testkit::db().await).await;
+}
