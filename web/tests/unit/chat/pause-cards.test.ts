@@ -4,6 +4,7 @@ import {
   UNCONFIRMED_TEXT_FALLBACK,
   inputExcerpt,
   pauseHoldCards,
+  continueOnRun,
   runLabel,
   type Card,
   type CardAction,
@@ -75,7 +76,84 @@ function stuckCard(compaction?: "requested" | "failed", liveExecution = true) {
   return pauseHoldCards(q, { ...OPENCODE, liveExecution })[0]!;
 }
 
+function overflowCard(
+  compaction?: "requested" | "failed",
+  liveExecution = true,
+) {
+  const q: QueueView = {
+    pause_reasons: [
+      { reason: "fatal_error" },
+      { reason: "context_exhausted", compaction },
+    ],
+    hold_reasons: liveExecution ? [] : [{ reason: "no_live_execution" }],
+    queued: 1,
+  };
+  const cards = pauseHoldCards(q, {
+    ...OPENCODE,
+    provider: "pi",
+    liveExecution,
+    turnRecorded: true,
+    failureReason: liveExecution ? null : "context_exhausted",
+  });
+  // Общая карточка «ошибка агента» говорит о том же и не показывается.
+  expect(cards.map((card) => card.key)).toEqual(["pause:context_exhausted"]);
+  return cards[0]!;
+}
+
 describe("chat/pauseCards", () => {
+  it("overflow_without_an_execution_says_what_happened_and_resumes_to_compact", () => {
+    const card = overflowCard(undefined, false);
+    expect(card.title).toBe("Разговор не помещается в контекст");
+    expect(card.body.join(" ")).toContain("модель или тариф провайдера");
+    expect(card.body.join(" ")).toContain("«Сжать контекст»");
+    expect(card.body.join(" ")).toContain("новую сессию");
+    expect(card.actions).toEqual([
+      { id: "run", label: "Возобновить для сжатия" },
+    ]);
+  });
+
+  it("overflow_with_a_live_execution_offers_compaction_right_there", () => {
+    const card = overflowCard();
+    expect(card.actions).toEqual([
+      { id: "compact_context", label: "Сжать контекст" },
+      { id: "continue_queue", label: "Продолжить очередь" },
+    ]);
+    expect(card.body.join(" ")).toContain("тратит токены");
+  });
+
+  it("overflow_offers_nothing_while_the_resumed_session_is_still_starting", () => {
+    // Хаб отклонил бы сжатие: исполнение ещё не работает.
+    const cards = pauseHoldCards(
+      {
+        pause_reasons: [{ reason: "fatal_error" }, { reason: "context_exhausted" }],
+        hold_reasons: [{ reason: "execution_starting" }],
+        queued: 1,
+      },
+      { ...OPENCODE, liveExecution: true, turnRecorded: true },
+    );
+    const card = cards.find((c) => c.key === "pause:context_exhausted")!;
+    expect(card.actions).toEqual([]);
+    expect(card.body.join(" ")).toContain("«Сжать контекст»");
+  });
+
+  it("overflow_compaction_progress_is_shown_and_a_failure_may_be_retried", () => {
+    const requested = overflowCard("requested");
+    expect(requested.actions).toEqual([]);
+    expect(requested.body).toEqual(["Контекст сжимается"]);
+    const failed = overflowCard("failed");
+    expect(failed.body[0]).toBe("Сжатие не удалось");
+    expect(failed.actions[0]!.id).toBe("compact_context");
+  });
+
+  it("resume_after_an_overflow_keeps_the_queue_waiting", () => {
+    // Иначе ждущее сообщение ушло бы в тот же отказ раньше сжатия.
+    expect(
+      continueOnRun([{ reason: "fatal_error" }, { reason: "context_exhausted" }]),
+    ).toBe(false);
+    expect(continueOnRun([{ reason: "fatal_error" }])).toBe(true);
+    expect(continueOnRun([])).toBe(false);
+  });
+
   it("stuck_session_offers_compaction_and_claims_no_cause", () => {
     const card = stuckCard();
     expect(card.tone).toBe("danger");

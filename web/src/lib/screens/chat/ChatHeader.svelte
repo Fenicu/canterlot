@@ -20,7 +20,7 @@
 	import { stateMark } from '#lib/screens/sessions/rowState.js';
 	import { theme } from '#lib/theme.js';
 	import { stopSession, resumeSession, continueSessionQueue, resolveOwnerLost, controlBusy, clearSnooze } from './controls';
-	import { RESOLVE_WARNING, runLabel } from './pauseCards';
+	import { RESOLVE_WARNING, continueOnRun, runLabel } from './pauseCards';
 	import { goalState, goalUsage } from './goalView';
 	import type { ProviderLimits } from '#lib/stores/limits.js';
 	import { limitThresholds } from '#lib/stores/limitThresholds.svelte.js';
@@ -292,7 +292,7 @@
 	async function handleRun() {
 		actionError = null;
 		try {
-			await resumeSession(chat.id, { continue_queue: chat.queue.pause_reasons.length > 0 });
+			await resumeSession(chat.id, { continue_queue: continueOnRun(chat.queue.pause_reasons) });
 			menuOpen = false;
 		} catch (err: unknown) {
 			actionError = errorText(err, 'Не удалось запустить сессию');
