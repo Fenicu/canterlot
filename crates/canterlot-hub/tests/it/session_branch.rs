@@ -401,6 +401,41 @@ async fn preview_keeps_history_strictly_before_the_message(pool: PgPool) {
     );
 }
 
+/// OpenCode и Pi подписывают основного агента `orchestrator`: его ответы и вызовы — тоже
+/// история.
+async fn the_history_keeps_the_orchestrator_of_opencode_and_pi(pool: PgPool) {
+    let s = Source::new(pool).await;
+    s.said("вопрос").await;
+    s.agent_block(
+        "orchestrator",
+        None,
+        "text",
+        None,
+        None,
+        "ответ оркестратора",
+    )
+    .await;
+    s.agent_block(
+        "orchestrator",
+        None,
+        "tool_call",
+        Some("bash"),
+        Some("ls оркестратора"),
+        "{}",
+    )
+    .await;
+    s.agent_block("explore", None, "text", None, None, "реплика потомка")
+        .await;
+    let target = s.said("следующее").await;
+    let excerpt = s.preview(target).await["excerpt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(excerpt.contains("ответ оркестратора"), "{excerpt}");
+    assert!(excerpt.contains("ls оркестратора"), "{excerpt}");
+    assert!(!excerpt.contains("реплика потомка"), "{excerpt}");
+}
+
 async fn the_history_names_what_other_sessions_said(pool: PgPool) {
     let s = Source::new(pool).await;
     let sender = Uuid::now_v7();
@@ -1136,6 +1171,7 @@ async fn branch_preview_table() {
     run_cases!(pool.clone(), before = restore;
         preview_keeps_history_strictly_before_the_message,
         the_history_names_what_other_sessions_said,
+        the_history_keeps_the_orchestrator_of_opencode_and_pi,
         preview_keeps_the_latest_part_of_a_long_history,
         base_falls_back_to_the_current_head,
         session_sharing_a_worktree_branches_from_its_repository,

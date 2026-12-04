@@ -265,7 +265,8 @@ async fn history_before(
     // Отклонённый ввод агент не видел. Из вводов не от владельца берутся только те, у которых
     // есть отправитель: бриф, письма и итоги делегатов. Будильники, толчки и заметки самого
     // хаба в историю не входят.
-    let rows = sqlx::query(
+    // Основной агент называется по-разному: у OpenCode и Pi это не `main`.
+    let sql = format!(
         "select * from (
            select i.feed_seq seq, i.id, 'input' kind, i.content::text body,
                   null::text tool_name, null::text summary, i.origin
@@ -280,15 +281,17 @@ async fn history_before(
                   b.tool_name, b.summary, null::jsonb
              from blocks b
             where b.conversation_id=$1 and b.created_seq < $2 and b.parent_block_id is null
-              and b.agent='main'
+              and {}
               and (b.kind='tool_call' or (b.kind='text' and b.state='final'))
          ) history order by seq, id",
-    )
-    .bind(conversation_id)
-    .bind(before)
-    .bind(TOOL_SUMMARY_CHARS as i32 * 4)
-    .fetch_all(conn)
-    .await?;
+        crate::agents::main_agent_filter("b.agent")
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(conversation_id)
+        .bind(before)
+        .bind(TOOL_SUMMARY_CHARS as i32 * 4)
+        .fetch_all(conn)
+        .await?;
     let mut out = String::new();
     let mut previous_tool = false;
     for row in rows {
