@@ -4,6 +4,8 @@
 
     CALL[<regex имени>]{"json": "аргументы"}ENDCALL  — один раз вызвать инструмент и
         вернуть его результат ответом «TOOLRESULT: …»;
+    CALL[!<пространство>|<имя>]{…}ENDCALL  — то же без проверки списка инструментов
+        (отложенные инструменты Claude Code и Codex);
     NAP=<секунды>  — задержать ответ (для прерывания).
 
 Без директив отвечает как mock.py. Всё, что CLI шлёт мимо провайдера (заглушка
@@ -64,7 +66,7 @@ def steps(path, body):
             if kind == "message" and item.get("role") == "user":
                 out.append(("user", mock.block_text(item.get("content"))))
             elif kind.endswith("_output"):
-                out.append(("result", flat(item.get("output"))))
+                out.append(("result", flat(item.get("output", item.get("tools")))))
         return out
     for message in body.get("messages") or []:
         content = message.get("content")
@@ -99,6 +101,10 @@ def plan(path, body):
     names = tool_names(path, body)
     if done:
         return ("text", "TOOLRESULT: " + done[-1][:1200]), delay
+    if call.group(1).startswith("!") and names:
+        # Инструмент не в списке запроса (отложенный): «!пространство|имя».
+        namespace, _, name = call.group(1)[1:].rpartition("|")
+        return ("call", namespace or None, name, json.loads(call.group(2))), delay
     for namespace, name in names:
         if name and re.fullmatch(call.group(1), name):
             return ("call", namespace, name, json.loads(call.group(2))), delay
@@ -163,6 +169,9 @@ class Handler(Base):
         self.event({"type": "response.created", "response": {"id": rid}})
         item = {"type": "function_call", "id": f"fc_{number}", "call_id": f"call_stub_{number}",
                 "name": name, "arguments": json.dumps(args)}
+        if name == "tool_search":
+            # У Codex поиск отложенных инструментов — отдельный вид вызова.
+            item = {"type": "tool_search_call", "call_id": f"call_stub_{number}", "execution": "client", "arguments": args}
         if namespace:
             item["namespace"] = namespace
         self.event({"type": "response.output_item.done", "output_index": 0, "item": item})

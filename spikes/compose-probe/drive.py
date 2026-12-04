@@ -101,17 +101,21 @@ def state_of(conv):
     return {k: conversation.get(k) for k in ("status", "state", "activity", "permission_mode") if k in conversation}
 
 
-def settle(conv, timeout=90, quiet=3.0):
-    """Ждать, пока история перестанет меняться и последний ответ завершён, или появится запрос."""
+def settle(conv, timeout=90, quiet=3.0, after=0):
+    """Ждать, пока за `after` старыми записями появится ответ и история перестанет меняться.
+
+    Возвращается и на нерешённом запросе: дальше нужен ответ владельца.
+    """
     deadline, last, since = time.time() + timeout, None, time.time()
     while time.time() < deadline:
         items = history(conv)
         mark = json.dumps(items, sort_keys=True)
         if mark != last:
             last, since = mark, time.time()
-        waiting = [i for i in items if i["kind"] == "request" and i.get("state") == "pending"]
-        done = items and items[-1]["kind"] != "input" and not any(
-            i["kind"] == "block" and i["state"] in ("streaming", "running", "open") for i in items)
+        new = items[after:]
+        waiting = [i for i in new if i["kind"] == "request" and i.get("state") in ("pending", "open")]
+        done = new and new[-1]["kind"] != "input" and not any(
+            i["kind"] == "block" and i["state"] in ("streaming", "running", "open") for i in new)
         if (done or waiting) and time.time() - since > quiet:
             return items
         time.sleep(0.5)
@@ -124,9 +128,11 @@ def show(conv, last=8):
 
 
 def turn(conv, text, timeout=90):
+    before = len(history(conv))
     say(conv, text)
-    settle(conv, timeout)
-    show(conv)
+    items = settle(conv, timeout, after=before)
+    for item in items[before:]:
+        print("   ", brief(item))
 
 
 if __name__ == "__main__":

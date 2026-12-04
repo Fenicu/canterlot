@@ -2,7 +2,8 @@
 # Прототип пробы (задача №447): собрать образы, поднять стенд, прогнать проверки, убрать.
 #   run.sh build   — бинарники и PWA на хосте (Debian 13), образы cprobe-*
 #   run.sh up      — стенд compose, вход владельца, тестовый репозиторий в /workspace
-#   run.sh checks  — checks.py
+#   run.sh checks  — checks.py (можно перечислить разделы)
+#   run.sh pwa     — PWA в headless Chromium, снимок в /tmp/cprobe-pwa.png
 #   run.sh down    — down -v, образы cprobe-* и временные каталоги
 set -euo pipefail
 
@@ -40,7 +41,7 @@ up() {
         curl -fsS http://localhost:18480/readyz >/dev/null 2>&1 && break
         read -rt 1 <> <(:) || true
     done
-    python3 "$HERE/drive.py" login
+    python3 -B "$HERE/drive.py" login
     dc exec -T worker sh -c '
         set -e
         [ -d /workspace/repo/.git ] && exit 0
@@ -55,16 +56,17 @@ down() {
     dc down -v --remove-orphans
     docker image rm cprobe-hub cprobe-worker 2>/dev/null || true
     rm -rf /tmp/cprobe-ctx /tmp/cargo-sonnet-compose-probe
-    rm -f /tmp/cprobe-session.json /tmp/cprobe-cargo.log /tmp/cprobe-web.log
+    rm -f /tmp/cprobe-session.json /tmp/cprobe-pwa.png
 }
 
 case "${1:-}" in
 build) build ;;
 up) up ;;
-checks) python3 "$HERE/checks.py" ;;
+checks) shift; python3 -B "$HERE/checks.py" "$@" ;;
+pwa) node "$HERE/pwa.mjs" ;;
 down) down ;;
 *)
-    echo "usage: run.sh build|up|checks|down" >&2
+    echo "usage: run.sh build|up|checks|pwa|down" >&2
     exit 2
     ;;
 esac
