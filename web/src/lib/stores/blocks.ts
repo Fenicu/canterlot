@@ -121,6 +121,7 @@ export class BlockModel {
   #truncated = cell(false);
   #media = cell<BlockMedia[]>([]);
   #files = cell<BlockFile[]>([]);
+  #rewoundBy = cell<string | null>(null);
 
   constructor(id: string, kind: BlockKind) {
     this.id = id;
@@ -179,6 +180,13 @@ export class BlockModel {
   }
   set media(value: BlockMedia[]) {
     this.#media.set(value);
+  }
+  /** Откат, скрывший блок; пусто у видимого. */
+  get rewoundBy(): string | null {
+    return this.#rewoundBy.get();
+  }
+  set rewoundBy(value: string | null) {
+    this.#rewoundBy.set(value);
   }
   get files(): BlockFile[] {
     return this.#files.get();
