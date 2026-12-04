@@ -501,7 +501,7 @@ pub fn seed_npm_cache(data_dir: &Path, latest: &str) {
     let seeded = serde_json::json!({
         "@anthropic-ai/claude-code": {"version": latest, "fetched_at_ms": u64::MAX},
         "@openai/codex": {"version": latest, "fetched_at_ms": u64::MAX},
-        "opencode-ai": {"version": latest, "fetched_at_ms": u64::MAX},
+        "@opencode/cli": {"version": latest, "fetched_at_ms": u64::MAX},
     });
     fs::create_dir_all(data_dir).unwrap();
     fs::write(
