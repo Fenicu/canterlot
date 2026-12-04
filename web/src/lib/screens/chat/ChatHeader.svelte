@@ -203,7 +203,7 @@
 	// Лимиты в чате молчат, пока окно провайдера этой сессии не дошло до тревожного порога.
 	const limitAlert = $derived(criticalLimit(providers, provider, now, limitThresholds));
 	const goalSupported = $derived(!!detail?.harness?.goals);
-	const goal = $derived(goalSupported ? chat.goal : null);
+	const goal = $derived(goalSupported ? chat.currentGoal : null);
 	const goalStateView = $derived(goal ? goalState(goal.status) : null);
 	const goalUsageText = $derived(goal ? goalUsage(goal) : '');
 	const route = $derived(asDecision((chat.detail as { routing?: unknown } | null)?.routing));
@@ -590,7 +590,7 @@
 							</div>
 						{/if}
 					{:else}
-						<MenuItem icon="play" onclick={() => void handleRun()}>{runLabel(chat.turnRecorded)}</MenuItem>
+						<MenuItem icon="play" onclick={() => void handleRun()}>{runLabel(chat.turnRecorded, chat.rewinding)}</MenuItem>
 					{/if}
 
 					{#if isLive && hasUserStop}

@@ -7,7 +7,7 @@
 
   let { chat, onclose }: { chat: ChatStore; onclose: () => void } = $props();
 
-  const goal = $derived(chat.goal);
+  const goal = $derived(chat.currentGoal);
   const statusView = $derived(goal ? goalState(goal.status) : null);
   const usage = $derived(goal ? goalUsage(goal) : '');
   const busy = $derived(controlBusy(`goal-clear:${chat.id}`));

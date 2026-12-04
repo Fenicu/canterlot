@@ -40,6 +40,8 @@ export interface RequestItem {
   opKey?: string;
   /** Решение отправлено, но не подтверждено и повторяется; причина видна словами на карточке. */
   retry?: RequestRetryReason;
+  /** Откат, скрывший запрос; пусто у видимого. */
+  rewoundBy?: string | null;
 }
 
 function asRecord(val: unknown): Record<string, unknown> {

@@ -250,6 +250,8 @@ const OUTCOMES: Record<string, string> = {
   normal_exit: "Завершено штатно",
   start_cancelled: "Запуск отменён",
   machine_shutdown: "Остановлено перед выключением машины",
+  rewound: "Остановлено для отката",
+  rewind_undone: "Остановлено: откат отменён",
 };
 
 export function executionOutcomeLabel(value: Value): string {

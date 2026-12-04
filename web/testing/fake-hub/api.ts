@@ -174,6 +174,28 @@ export const NUDGE_BUILTIN_TEXT =
 const WAITING = new Set(['queued', 'dispatched', 'on_machine']);
 
 /** У хаба ввод без места в ленте лежит в очереди снимка, а не в истории. */
+type FakeRewindRow = components['schemas']['RewindView'] & { kind: 'rewind' };
+
+/** Откат, скрывший запись ленты. */
+function rewoundBy(item: HistoryItem): string | undefined {
+	return (item as { rewound_by?: string }).rewound_by;
+}
+
+/** История до разреза без откаченного: подписи как у хаба. */
+function rewindExcerpt(history: HistoryItem[], before: string): string {
+	return history
+		.filter((item) => !rewoundBy(item) && cmp(seqOf(item), before) < 0)
+		.sort((a, b) => cmp(seqOf(a), seqOf(b)))
+		.flatMap((item) => {
+			if (item.kind === 'input') {
+				const words = item.content.flatMap((block) => (block.type === 'text' ? [block.text ?? ''] : [])).join('\n');
+				return item.origin || !item.feed_seq ? [] : [`**Владелец:**\n${words}`];
+			}
+			return item.kind === 'block' && item.block_kind === 'text' ? [`**Агент:**\n${item.content}`] : [];
+		})
+		.join('\n\n');
+}
+
 function waiting(item: HistoryItem): boolean {
 	return item.kind === 'input' && WAITING.has(item.state);
 }
@@ -2147,7 +2169,8 @@ export class FakeHubApi {
 				created_at: item.created_at,
 				preview: [...text].slice(0, 200).join(''),
 				attachments_count: item.content.filter((block) => block.type === 'attachment').length,
-				origin: item.origin ?? null
+				origin: item.origin ?? null,
+				rewound_by: rewoundBy(item) ?? null
 			};
 		});
 		return {
@@ -2255,44 +2278,44 @@ export class FakeHubApi {
 		]);
 	}
 
+	/** Факты git предпросмотра отката по сессиям; без записи коммитов и файлов нет. */
+	readonly rewindGit = new Map<string, components['schemas']['GitSummary']>();
+
 	/** «Откатить сюда», упрощённо: разрез по самому сообщению, без вливаний и состояний сессии. */
 	rewindPreview(id: string, at: string): components['schemas']['RewindPreview'] {
 		const history = this.histories.get(id) ?? [];
 		const target = history.find((item): item is HistoryInput => item.kind === 'input' && item.id === at);
 		const detail = this.details.get(id) as Record<string, unknown> | undefined;
 		if (!detail || !target) throw { status: 404, code: 'not_found' };
-		const rewound = (item: HistoryItem) => (item as { rewound_by?: string }).rewound_by;
+		const unresolved = this.rewindRows(id).some((row) => !row.rewound_by && (row.state === 'pending' || row.state === 'dispatched'));
 		const reason: components['schemas']['RewindRefusal'] | null = detail.side_of
 			? 'side_chat'
 			: target.origin
 				? 'not_owner_input'
 				: !target.feed_seq || target.state !== 'accepted'
 					? 'not_delivered'
-					: rewound(target)
+					: rewoundBy(target)
 						? 'input_rewound'
-						: null;
+						: unresolved
+							? 'rewind_unresolved'
+							: null;
 		const words = (item: HistoryInput) => item.content.flatMap((block) => (block.type === 'text' ? [block.text ?? ''] : [])).join('\n');
 		const hidden = history.filter(
-			(item) => !rewound(item) && cmp(seqOf(item), seqOf(target)) >= 0 && (item.kind === 'input' || (item.kind === 'block' && item.block_kind === 'text'))
+			(item) =>
+				!rewoundBy(item) &&
+				cmp(seqOf(item), seqOf(target)) >= 0 &&
+				((item.kind === 'input' && item.state !== 'cancelled') ||
+					(item.kind === 'block' && item.block_kind === 'text' && !item.parent_block_id))
 		);
-		const excerpt = history
-			.filter((item) => !rewound(item) && cmp(seqOf(item), seqOf(target)) < 0)
-			.sort((a, b) => cmp(seqOf(a), seqOf(b)))
-			.flatMap((item) => {
-				if (item.kind === 'input') return item.origin || !item.feed_seq ? [] : [`**Владелец:**\n${words(item)}`];
-				return item.kind === 'block' && item.block_kind === 'text' ? [`**Агент:**\n${item.content}`] : [];
-			})
-			.join('\n\n');
-		const files = target.content.flatMap((block) => (block.type === 'attachment' ? [block] : []));
+		const excerpt = rewindExcerpt(history, seqOf(target));
+		const files = target.attachments.map((file) => ({ ...file, owned: true }));
 		return {
 			cut_input_id: reason ? null : at,
 			snapped: false,
 			restore_text: reason ? '' : words(target),
-			restore_attachments: reason
-				? []
-				: (files.map((file) => ({ ...file, type: undefined, owned: true })) as unknown as components['schemas']['RestoreAttachment'][]),
+			restore_attachments: reason ? [] : files,
 			hidden_items: reason ? 0 : hidden.length,
-			git: { commits: [], files_count: 0, partial: false },
+			git: this.rewindGit.get(id) ?? { commits: [], files_count: 0, partial: false },
 			excerpt_bytes: reason ? 0 : utf8Length(excerpt),
 			truncated: false,
 			head_seq: this.hub.snapshot(`conversation:${id}`).cursor,
@@ -2301,8 +2324,18 @@ export class FakeHubApi {
 		};
 	}
 
-	/** Откаты по id: строка ленты вместе с историей и текстом. */
-	readonly rewinds = new Map<string, components['schemas']['RewindDetail']>();
+	/** Откаты по id: история и текст, которых нет в строке ленты. */
+	readonly rewinds = new Map<string, { excerpt: string; restore_text: string }>();
+
+	private rewindRows(id: string): FakeRewindRow[] {
+		return (this.histories.get(id) ?? []).filter((item) => item.kind === 'rewind') as unknown as FakeRewindRow[];
+	}
+
+	private rewindRow(id: string, rewindId: string): FakeRewindRow {
+		const row = this.rewindRows(id).find((item) => item.id === rewindId);
+		if (!row) throw { status: 404, code: 'not_found' };
+		return row;
+	}
 
 	/** Как хаб: строка отката в конце ленты, всё от сообщения до неё помечено. Перезапуска нет. */
 	createRewind(id: string, body: components['schemas']['CreateRewind']): components['schemas']['RewindDetail'] {
@@ -2327,18 +2360,62 @@ export class FakeHubApi {
 			restore_attachments: preview.restore_attachments
 		};
 		const event = this.hub.append(scope, { kind: 'session_rewound', conversation_id: id, payload });
+		const excerpt = rewindExcerpt(history, payload.from_seq);
 		for (const item of history) {
-			if (cmp(seqOf(item), payload.from_seq) >= 0) (item as { rewound_by?: string }).rewound_by ??= rewindId;
+			if (cmp(seqOf(item), payload.from_seq) >= 0) (item as { rewound_by?: string }).rewound_by = rewindId;
 		}
 		const row = { ...payload, kind: 'rewind', created_seq: event.scope_seq, created_at: event.committed_at };
 		this.histories.set(id, [...history, row as unknown as HistoryItem]);
-		const excerpt = history
-			.filter((item): item is HistoryInput => item.kind === 'input' && cmp(seqOf(item), payload.from_seq) < 0)
-			.flatMap((item) => item.content.flatMap((block) => (block.type === 'text' ? [block.text ?? ''] : [])))
-			.join('\n\n');
-		const detail = { ...row, excerpt, restore_text: preview.restore_text } as unknown as components['schemas']['RewindDetail'];
-		this.rewinds.set(rewindId, detail);
-		return detail;
+		this.rewinds.set(rewindId, { excerpt, restore_text: preview.restore_text });
+		this.setTurnRecorded(id, false);
+		return this.rewindDetail(id, rewindId);
+	}
+
+	rewindDetail(id: string, rewindId: string): components['schemas']['RewindDetail'] {
+		// Подробности — поля строки ленты без её вида.
+		const row: Partial<FakeRewindRow> = { ...this.rewindRow(id, rewindId) };
+		delete row.kind;
+		return { ...(row as components['schemas']['RewindView']), ...this.rewinds.get(rewindId)! };
+	}
+
+	/** Как хаб: отмена только из `pending`, повтор отменённого — тот же ответ. */
+	undoRewind(id: string, rewindId: string): components['schemas']['RewindDetail'] {
+		const row = this.rewindRow(id, rewindId);
+		if (row.state === 'undone') return this.rewindDetail(id, rewindId);
+		if (row.state !== 'pending') throw { status: 409, code: 'invalid_state', reason: 'rewind_dispatched' };
+		row.state = 'undone';
+		const others = this.rewindRows(id).filter((other) => other.state !== 'undone');
+		for (const item of this.histories.get(id) ?? []) {
+			const marked = item as { rewound_by?: string };
+			if (marked.rewound_by !== rewindId) continue;
+			// Из пересекающихся откатов действует новейший оставшийся.
+			marked.rewound_by = others
+				.filter((other) => cmp(seqOf(item), other.from_seq) >= 0 && cmp(seqOf(item), other.created_seq) < 0)
+				.sort((a, b) => cmp(b.created_seq, a.created_seq))[0]?.id;
+		}
+		this.hub.append(`conversation:${id}`, { kind: 'rewind_updated', conversation_id: id, payload: { id: rewindId, state: 'undone' } });
+		this.setTurnRecorded(id, true);
+		return this.rewindDetail(id, rewindId);
+	}
+
+	/** Хаб отдал историю свежему процессу (`dispatched`), затем тот её принял (`seeded`). */
+	advanceRewind(id: string, rewindId: string, state: 'dispatched' | 'seeded'): void {
+		const row = this.rewindRow(id, rewindId);
+		row.state = state;
+		if (state === 'seeded') this.setTurnRecorded(id, true);
+		this.hub.append(`conversation:${id}`, {
+			kind: 'rewind_updated',
+			conversation_id: id,
+			payload:
+				state === 'seeded'
+					? { id: rewindId, state, seeded_execution_id: this.id(), excerpt_bytes: row.excerpt_bytes, truncated: row.truncated }
+					: { id: rewindId, state }
+		});
+	}
+
+	private setTurnRecorded(id: string, value: boolean): void {
+		const detail = this.details.get(id) as Record<string, unknown> | undefined;
+		if (detail) detail.turn_recorded = value;
 	}
 
 	/** Как хаб: цены ходов страницы едут с историей. Ход без цен в сидах (нет `cost_micro_usd`) строки не получает. */
