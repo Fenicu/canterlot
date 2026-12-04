@@ -313,7 +313,13 @@ pub async fn begin_in_tx(
     correlation_id: Uuid,
 ) -> Result<AcceptState, sqlx::Error> {
     conversations::lock_owner(conn, owner_id).await?;
-    send::lock_queue(conn, id).await?;
+    // Общий порядок хаба: курсоры, очереди сессии и копий, строка сессии. Только потом
+    // уходят копии с их событиями.
+    crate::side::lock_family_in_tx(conn, owner_id, id).await?;
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
     // Приём убирает рабочую копию: боковой чат в ней жить не может. Копия уходит
     // первой, а её заказанная остановка не ждёт приёма.
     let _ = crate::side::stop_and_delete_for_parent_in_tx(conn, owner_id, id, correlation_id)

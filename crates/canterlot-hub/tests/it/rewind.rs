@@ -38,6 +38,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::cases::{Snapshot, restore, run_cases};
+use crate::support::locks::{assert_free, pid, waiting_behind};
 use crate::support::task9::{Fixture, error_code};
 
 const CAPS: [&str; 7] = [
@@ -3032,10 +3033,10 @@ async fn blocked_backends(pool: &PgPool, count: i64) {
     panic!("{count} blocked backends never appeared");
 }
 
-/// Корзина родителя встречно старту копии: пока она держит свои замки и ждёт строку родителя,
-/// старт копии проходит целиком, то есть корзина не берёт копию раньше родителя.
+/// Корзина берёт строки по возрастанию: пока она ждёт строку родителя, строку копии не
+/// держит. Очередь копии к этому моменту уже у неё: очереди идут раньше строк.
 #[tokio::test]
-async fn parent_trash_lets_a_copy_start_through() {
+async fn parent_trash_takes_copy_rows_after_the_parent_row() {
     let (rig, execution) = Rig::started(canterlot_hub::testkit::db().await).await;
     rig.turn(execution, "первое", "ответ").await;
     let side_id = rig.side().await;
@@ -3046,28 +3047,19 @@ async fn parent_trash_lets_a_copy_start_through() {
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let done = AtomicBool::new(false);
+    let holder = pid(&mut blocker).await;
     let trash = deletion::trash(rig.pool(), rig.f.owner, rig.id, "trash", Uuid::now_v7());
-    let start = async {
-        blocked_backends(rig.pool(), 1).await;
-        let started = tokio::time::timeout(
-            Duration::from_secs(30),
-            executions::start(rig.pool(), rig.f.owner, side_id, Uuid::now_v7()),
+    let probe = async {
+        waiting_behind(rig.pool(), holder, 1).await;
+        assert_free(
+            &mut blocker,
+            "select id from conversations where id=$1 for no key update nowait",
+            side_id,
         )
         .await;
-        done.store(true, Ordering::SeqCst);
-        started
-    };
-    let release = async {
-        while !done.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
         blocker.commit().await.unwrap();
     };
-    let (trashed, started, ()) = tokio::join!(trash, start, release);
-    started
-        .expect("the copy start must not wait for the trash")
-        .unwrap();
+    let (trashed, ()) = tokio::join!(trash, probe);
     trashed.unwrap();
 }
 
@@ -3343,21 +3335,22 @@ async fn side_removal_survives_a_terminal_journal_fact() {
         blocked_backends(&pool, 2).await;
         blocker.commit().await.unwrap();
     };
-    // Курсор SJ переход берёт раньше очереди, и удаление встречно ему не идёт.
+    // Курсор SJ переход берёт раньше очереди, и удаление встаёт за ним, а не навстречу.
     let (terminal, removed, ()) = tokio::join!(terminal, removal, release);
     terminal.expect("the terminal fact must not deadlock");
-    removed.expect("the removal must not deadlock");
-    let closed: (String, bool) = sqlx::query_as(
-        "select e.state,j.closed from executions e
-           join journal_cursors j on j.execution_id=e.id and j.kind='sj' where e.id=$1",
+    // Удаление дождалось перехода и увидело конец исполнения: копию убирает сразу.
+    assert!(removed.expect("the removal must not deadlock"));
+    let left: (bool, bool) = sqlx::query_as(
+        "select exists(select 1 from conversations where id=$1),
+                exists(select 1 from journal_cursors where kind='sj' and not closed)",
     )
-    .bind(execution.execution_id)
+    .bind(side_id)
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(
-        closed,
-        ("failed".to_owned(), true),
-        "the fact closed the journal"
+        left,
+        (false, false),
+        "the copy is gone and its journal closed"
     );
 }

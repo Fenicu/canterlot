@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use axum::http::Method;
 use canterlot_hub::{
     conversations::{self, SubmitMessage},
+    deletion,
     delivery::{
         dispatch::{self, DispatchOutcome, GateInputs},
         submit::{self, ContentBlock, SubmitInput},
@@ -11,6 +12,7 @@ use canterlot_hub::{
     http::{self, AppState},
     model::ExecutionState,
     session::{CAPABILITY_SIDE_CHAT_V1, Registry, TestLease},
+    session_tools::accept,
     side,
     testkit::{self, TestClient},
 };
@@ -18,7 +20,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::locks::{assert_free, finished_or_waiting, pid};
+use crate::support::locks::{assert_free, finished_or_waiting, pid, waiting_behind};
 
 struct Fixture {
     pool: PgPool,
@@ -451,8 +453,18 @@ async fn side_input_holds_while_pi_parent_is_busy_and_releases_on_idle() {
 
 const QUEUE: &str =
     "select conversation_id from queue_state where conversation_id=$1 for update nowait";
+const ROW: &str = "select id from conversations where id=$1 for no key update nowait";
 
 impl Fixture {
+    /// Приём доступен только делегированной сессии.
+    async fn delegated(&self, conversation: Uuid) {
+        sqlx::query("update conversations set spawn_depth=1 where id=$1")
+            .bind(conversation)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
     async fn begin(&self) -> sqlx::Transaction<'static, sqlx::Postgres> {
         self.pool.begin().await.unwrap()
     }
@@ -500,6 +512,239 @@ impl Fixture {
             .unwrap();
         tx
     }
+}
+
+/// Что идёт навстречу старту копии.
+#[derive(Clone, Copy, Debug)]
+enum Against {
+    Removal,
+    Trash,
+    HardDeletion,
+    Accept,
+}
+
+/// Старт копии держит её очередь и потом пишет в её строку. Встречный путь идёт настоящим
+/// кодом с обеих сторон: посторонняя транзакция держит строку копии, пока оба не встанут.
+async fn a_copy_start_does_not_deadlock_with(against: Against) {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("claude_code").await;
+    f.delegated(parent).await;
+    let side_id = f.side(parent).await;
+    let mut blocker = f.begin().await;
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(side_id)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let holder = pid(&mut blocker).await;
+    let other = async {
+        let (pool, owner, correlation) = (&f.pool, f.owner, Uuid::now_v7());
+        match against {
+            Against::Removal => side::remove(pool, owner, parent, correlation)
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}")),
+            Against::Trash => deletion::trash(pool, owner, parent, "trash", correlation)
+                .await
+                .map_err(|error| format!("{error:?}")),
+            Against::HardDeletion => {
+                deletion::delete_retained(pool, None, owner, parent, correlation)
+                    .await
+                    .map_err(|error| format!("{error:?}"))
+            }
+            Against::Accept => {
+                accept::accept_for_owner(pool, owner, parent, false, "accept", correlation)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| format!("{error:?}"))
+            }
+        }
+    };
+    let start = async {
+        waiting_behind(&f.pool, holder, 1).await;
+        executions::start(&f.pool, f.owner, side_id, Uuid::now_v7()).await
+    };
+    let release = async {
+        waiting_behind(&f.pool, holder, 2).await;
+        blocker.commit().await.unwrap();
+    };
+    let (other, started, ()) = tokio::join!(other, start, release);
+    assert!(other.is_ok(), "{against:?}: {other:?}");
+    assert!(
+        matches!(
+            started,
+            Ok(_) | Err(executions::ExecutionError::ConversationNotFound)
+        ),
+        "{against:?}: {started:?}"
+    );
+}
+
+#[tokio::test]
+async fn side_chat_removal_and_start_share_one_lock_order() {
+    a_copy_start_does_not_deadlock_with(Against::Removal).await;
+}
+
+#[tokio::test]
+async fn parent_trash_and_side_start_share_one_lock_order() {
+    a_copy_start_does_not_deadlock_with(Against::Trash).await;
+}
+
+#[tokio::test]
+async fn parent_deletion_and_side_start_share_one_lock_order() {
+    a_copy_start_does_not_deadlock_with(Against::HardDeletion).await;
+}
+
+#[tokio::test]
+async fn parent_accept_and_side_start_share_one_lock_order() {
+    a_copy_start_does_not_deadlock_with(Against::Accept).await;
+}
+
+/// Удаление копии берёт замок владельца раньше строк, как остальные пути с этим замком, а
+/// заведение копии берёт его тоже: поэтому удалению не нужна строка родителя.
+#[tokio::test]
+async fn side_chat_removal_and_creation_take_the_owner_lock_first() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("claude_code").await;
+    let side_id = f.side(parent).await;
+    let owner_lock = || async {
+        let mut tx = f.begin().await;
+        sqlx::query(
+            "select pg_advisory_xact_lock(hashtextextended('canterlot:attributes:'||$1::text,0))",
+        )
+        .bind(f.owner)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx
+    };
+
+    let mut attributes = owner_lock().await;
+    let holder = pid(&mut attributes).await;
+    let done = AtomicBool::new(false);
+    let removal = async {
+        let removed = side::remove(&f.pool, f.owner, parent, Uuid::now_v7()).await;
+        done.store(true, Ordering::SeqCst);
+        removed
+    };
+    let probe = async {
+        finished_or_waiting(&f.pool, holder, &done).await;
+        assert_free(&mut attributes, ROW, parent).await;
+        assert_free(&mut attributes, ROW, side_id).await;
+        assert_free(&mut attributes, QUEUE, side_id).await;
+        attributes.commit().await.unwrap();
+    };
+    let (removed, ()) = tokio::join!(removal, probe);
+    assert!(removed.unwrap());
+
+    let mut attributes = owner_lock().await;
+    let holder = pid(&mut attributes).await;
+    let done = AtomicBool::new(false);
+    let creation = async {
+        let created = side::create(&f.pool, f.owner, parent, Uuid::now_v7(), &f.registry).await;
+        done.store(true, Ordering::SeqCst);
+        created
+    };
+    let probe = async {
+        finished_or_waiting(&f.pool, holder, &done).await;
+        let finished = done.load(Ordering::SeqCst);
+        attributes.commit().await.unwrap();
+        finished
+    };
+    let (created, finished) = tokio::join!(creation, probe);
+    assert!(!finished, "заведение копии ждёт замок владельца");
+    assert!(created.unwrap().created);
+}
+
+/// Окончательное удаление берёт очередь родителя раньше, чем убирает копию и объявляет об
+/// этом в списке: всякий, кто держит очередь, потом пишет в тот же список.
+#[tokio::test]
+async fn parent_deletion_takes_its_queue_before_announcing_the_copy() {
+    const COUNTER: &str = "select scope from scope_counters where scope=$1 for update nowait";
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("claude_code").await;
+    f.side(parent).await;
+    let list = format!("owner:{}:conversations", f.owner);
+    sqlx::query("insert into scope_counters(scope,last_seq) values($1,0) on conflict do nothing")
+        .bind(&list)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut writer = f.begin().await;
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(parent)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let holder = pid(&mut writer).await;
+    let done = AtomicBool::new(false);
+    let delete = async {
+        let deleted =
+            deletion::delete_retained(&f.pool, None, f.owner, parent, Uuid::now_v7()).await;
+        done.store(true, Ordering::SeqCst);
+        deleted
+    };
+    let probe = async {
+        finished_or_waiting(&f.pool, holder, &done).await;
+        assert_free(&mut writer, COUNTER, list.clone()).await;
+        writer.commit().await.unwrap();
+    };
+    let (deleted, ()) = tokio::join!(delete, probe);
+    deleted.unwrap();
+}
+
+/// Приём берёт курсоры копии раньше очереди родителя. Иначе приём пачки копии, держащий
+/// курсор и ждущий строку провайдера, замыкается с разбором лимитов, ждущим очередь родителя.
+#[tokio::test]
+async fn parent_accept_takes_the_copy_journals_before_its_queue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = fixture(pool).await;
+    let parent = f.parent("claude_code").await;
+    f.delegated(parent).await;
+    let side_id = f.side(parent).await;
+    let (execution, journal) = (Uuid::now_v7(), Uuid::now_v7());
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'stopped')",
+    )
+    .bind(execution)
+    .bind(side_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into journal_cursors(machine_id,journal_id,kind,committed_seq,execution_id)
+         values($1,$2,'sj',0,$3)",
+    )
+    .bind(f.machine)
+    .bind(journal)
+    .bind(execution)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut batch = f.begin().await;
+    sqlx::query("select journal_id from journal_cursors where journal_id=$1 for update")
+        .bind(journal)
+        .execute(&mut *batch)
+        .await
+        .unwrap();
+    let holder = pid(&mut batch).await;
+    let done = AtomicBool::new(false);
+    let accepted = async {
+        let accepted =
+            accept::accept_for_owner(&f.pool, f.owner, parent, false, "accept", Uuid::now_v7())
+                .await;
+        done.store(true, Ordering::SeqCst);
+        accepted
+    };
+    let probe = async {
+        finished_or_waiting(&f.pool, holder, &done).await;
+        assert_free(&mut batch, QUEUE, parent).await;
+        batch.commit().await.unwrap();
+    };
+    let (accepted, ()) = tokio::join!(accepted, probe);
+    accepted.unwrap();
 }
 
 /// Вопрос в боковой чат поднимает копию в той же транзакции: строка провайдера берётся
