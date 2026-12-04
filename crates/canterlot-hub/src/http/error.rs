@@ -250,6 +250,9 @@ error_reasons! {
     SideOfSide => "side_of_side", InvalidState;
     SideNotStarted => "side_not_started", InvalidState;
     SideParentBusy => "side_parent_busy", InvalidState;
+    BranchSideChat => "branch_side_chat", InvalidState;
+    BranchNotOwnerInput => "branch_not_owner_input", InvalidState;
+    BranchInputNotDelivered => "branch_input_not_delivered", InvalidState;
     Logout => "logout", SessionRevoked;
     Owner => "owner", SessionRevoked;
     Others => "others", SessionRevoked;
@@ -296,6 +299,19 @@ impl From<crate::side::SideError> for ApiError {
             E::NoNativeId => refusal("side_not_started"),
             E::ParentBusy => refusal("side_parent_busy"),
             E::Live => refusal("run_in_progress"),
+            E::Db(error) => error.into(),
+        }
+    }
+}
+
+impl From<crate::branches::BranchError> for ApiError {
+    fn from(error: crate::branches::BranchError) -> Self {
+        use crate::branches::BranchError as E;
+        match error {
+            E::NotFound => Self::new(ErrorCode::NotFound),
+            E::SideChat => refusal("branch_side_chat"),
+            E::NotOwnerInput => refusal("branch_not_owner_input"),
+            E::NotDelivered => refusal("branch_input_not_delivered"),
             E::Db(error) => error.into(),
         }
     }
@@ -690,6 +706,8 @@ impl From<crate::conversations::CreateError> for ApiError {
             E::ProfileUnknown => ErrorCode::ProfileUnknown,
             E::WorkdirNotAllowed => ErrorCode::WorkdirNotAllowed,
             E::ResumeHarnessUnsupported => ErrorCode::ResumeHarnessUnsupported,
+            E::Branch(error) => return error.into(),
+            E::Submit(error) => return (*error).into(),
             // Делегата с родителем создаёт только спавн; у владельца родителя нет.
             E::DomainMismatch => return invalid_field("workdir"),
             E::GroupNotFound => ErrorCode::GroupNotFound,

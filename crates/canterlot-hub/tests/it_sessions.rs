@@ -50,6 +50,8 @@ mod ingest;
 mod session_accept;
 #[path = "it/session_api.rs"]
 mod session_api;
+#[path = "it/session_branch.rs"]
+mod session_branch;
 #[path = "it/session_domains.rs"]
 mod session_domains;
 #[path = "it/session_send.rs"]

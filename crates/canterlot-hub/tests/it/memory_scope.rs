@@ -54,6 +54,7 @@ fn request(seed: &Seed, workdir: &str, parent: Option<Uuid>) -> NewConversation 
         resume_native_id: None,
         parent: parent.map(|id| ParentLink { id, spawn_depth: 1 }),
         worktree_source: None,
+        branch_from: None,
     }
 }
 

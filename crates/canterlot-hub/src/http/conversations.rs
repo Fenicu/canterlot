@@ -4,6 +4,7 @@ use super::{
     error::{ApiError, ErrorCode},
     extract::{ApiJson, ApiPath, ApiQuery},
 };
+use crate::branches::{self, BranchFrom, BranchPreview};
 use crate::conversations::{
     self, Attributes, ConversationDetail, Created, CrunchSetting, ListCursor, ListFilter, ListPage,
     ListQuery, NewConversation, NotificationsMuteBody, SnoozeBody,
@@ -20,6 +21,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(create, list))
         .routes(routes!(get, update, remove))
         .routes(routes!(create_side, remove_side))
+        .routes(routes!(branch_preview))
         .routes(routes!(dismiss_routine_report))
         .routes(routes!(restore))
         .routes(routes!(purge_trash))
@@ -916,6 +918,15 @@ pub struct CreateBody {
     pub start: bool,
     /// Продолжить готовую историю Claude Code: только её идентификатор.
     pub resume_native_id: Option<String>,
+    /// «Ветка отсюда»: новая сессия в новой рабочей копии с историей другой сессии.
+    pub branch_from: Option<BranchFrom>,
+}
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct BranchParams {
+    /// Сообщение владельца, с которого начнётся ветка.
+    pub at: Uuid,
 }
 #[derive(Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -965,6 +976,7 @@ async fn create(
             resume_native_id: b.resume_native_id,
             parent: None,
             worktree_source: None,
+            branch_from: b.branch_from,
         },
         &s.limits,
         c,
@@ -972,6 +984,29 @@ async fn create(
     )
     .await?;
     Ok((StatusCode::CREATED, Json(result)))
+}
+#[utoipa::path(get,path="/api/v1/conversations/{id}/branch",tag="conversations",params(("id"=Uuid,Path),BranchParams),
+    responses(
+        (status=200,description="Что получит ветка с этого сообщения",body=BranchPreview),
+        (status=404,description="Нет сессии или сообщения в ней",body=super::error::ErrorEnvelope),
+        (status=409,description="branch_side_chat, branch_not_owner_input, branch_input_not_delivered",body=super::error::ErrorEnvelope)
+    ))]
+async fn branch_preview(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiQuery(p): ApiQuery<BranchParams>,
+) -> Result<Json<BranchPreview>, ApiError> {
+    let result = crate::db::in_tx(&s.pool, move |conn| {
+        Box::pin(async move {
+            sqlx::query("set transaction isolation level repeatable read read only")
+                .execute(&mut *conn)
+                .await?;
+            Ok::<_, ApiError>(branches::preview(&mut *conn, o.owner_id, id, p.at).await?)
+        })
+    })
+    .await;
+    Ok(Json(deleted_or(&s, o.owner_id, id, result).await?))
 }
 #[utoipa::path(get,path="/api/v1/conversations",tag="conversations",params(ListParams),responses((status=200,description="Список сессий",body=ListPage)))]
 async fn list(

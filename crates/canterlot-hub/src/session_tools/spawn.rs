@@ -431,6 +431,9 @@ fn create_error(error: CreateError) -> ToolError {
         CreateError::PermissionModeUnknown
         | CreateError::GroupNotFound
         | CreateError::Invalid(_)
+        // Ветки создаёт только владелец: делегату эти отказы не достаются.
+        | CreateError::Branch(_)
+        | CreateError::Submit(_)
         | CreateError::IdempotencyConflict => ToolErrorCode::InvalidArguments,
         CreateError::Db(error) => return error.into(),
     };
@@ -1147,6 +1150,7 @@ pub(crate) async fn start_child(
             worktree_source: spec.isolated.then(|| WorktreeSource {
                 base: spec.base.clone().unwrap_or_else(|| DEFAULT_BASE.to_owned()),
             }),
+            branch_from: None,
         },
         LimitsConfig::default(),
         correlation_id,

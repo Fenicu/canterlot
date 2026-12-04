@@ -2138,6 +2138,7 @@ fn new_conversation(env: &Env, start_execution: bool) -> NewConversation {
         resume_native_id: None,
         parent: None,
         worktree_source: None,
+        branch_from: None,
     }
 }
 

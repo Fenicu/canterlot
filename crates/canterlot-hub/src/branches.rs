@@ -1,0 +1,821 @@
+//! «Ветка отсюда»: новая сессия продолжает разговор с одного из сообщений владельца.
+//!
+//! История переносится текстом: сообщения владельца, ответы агента и по строке на вызов
+//! инструмента, строго до выбранного сообщения. Рассуждения и вывод инструментов теряются.
+//! Рабочая копия новая, на коммите хода этого сообщения. Исходная сессия не меняется.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sqlx::{PgConnection, Row, postgres::PgRow};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::{
+    config::LimitsConfig,
+    conversations::{self, CreateError, Created, NewConversation, WorktreeSource},
+    delivery::{ContentBlock, SubmitInput, submit_forwarded_message_input_in_tx},
+    events::{self, NewEvent, Scope},
+    history::{AttachmentView, InputContentBlock},
+    session::Registry,
+};
+
+/// Предел истории в первом вводе вместе со строкой об опущенном начале.
+const EXCERPT_BYTES: usize = 48 * 1024;
+/// Запас под строку об опущенном начале и открывающую ограду.
+const CUT_HEADER_BYTES: usize = 128;
+/// Строка вызова инструмента короче строки ленты не обязана быть, но и целым файлом тоже.
+const TOOL_SUMMARY_CHARS: usize = 200;
+/// Ветка без сохранённого коммита: воркер берёт текущий HEAD исходного репозитория.
+const HEAD: &str = "HEAD";
+const SEPARATOR: &str = "Сообщение, с которого начинается ветка:";
+/// Начало строки об опущенной истории: по ней же узнаётся унаследованный обрез.
+const CUT_MARK: &str = "_Начало истории опущено";
+
+/// Что ветвить и с какими словами начать новую сессию. Лишние поля (например, история от
+/// клиента) молча отбрасываются: хаб собирает её сам.
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+pub struct BranchFrom {
+    pub conversation_id: Uuid,
+    /// Сообщение владельца, с которого начинается ветка.
+    pub input_id: Uuid,
+    /// Текст этого сообщения, возможно исправленный владельцем.
+    pub text: String,
+    /// Вложения исходной сессии, которые уходят с сообщением.
+    #[serde(default)]
+    pub attachment_ids: Vec<Uuid>,
+}
+
+/// Откуда взят коммит рабочей копии ветки.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchBaseSource {
+    /// `head_before` хода, ответившего на сообщение.
+    Message,
+    /// Факта нет: берётся то, на чём исходная сессия стоит сейчас.
+    CurrentHead,
+}
+
+impl BranchBaseSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "message",
+            Self::CurrentHead => "current_head",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "message" => Self::Message,
+            _ => Self::CurrentHead,
+        }
+    }
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct BranchBase {
+    /// Коммит хода; `null` у `current_head` — его узнает только машина при создании.
+    pub commit: Option<String>,
+    pub source: BranchBaseSource,
+    /// Ветка git исходной сессии, если та работает в рабочей копии.
+    pub branch: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct BranchMessage {
+    pub text: String,
+    pub attachment_ids: Vec<Uuid>,
+    pub attachments: Vec<AttachmentView>,
+}
+
+/// Что получит ветка, если создать её с этого сообщения.
+#[derive(Serialize, ToSchema)]
+pub struct BranchPreview {
+    pub conversation_id: Uuid,
+    pub input_id: Uuid,
+    pub title: String,
+    pub machine_id: Uuid,
+    pub harness: String,
+    pub model: String,
+    pub effort: String,
+    pub permission_mode: String,
+    /// Исходный репозиторий: его и называет `workdir` запроса создания.
+    pub workdir: String,
+    pub base: BranchBase,
+    pub message: BranchMessage,
+    /// История строго до сообщения в Markdown.
+    pub excerpt: String,
+    pub excerpt_bytes: i64,
+    /// Начало истории опущено по пределу размера.
+    pub truncated: bool,
+}
+
+/// Строка ленты: эта сессия — ветка другой.
+#[derive(Serialize, ToSchema)]
+pub struct BranchView {
+    pub id: Uuid,
+    /// `null`, когда исходная сессия окончательно удалена.
+    pub source_conversation_id: Option<Uuid>,
+    pub source_input_id: Option<Uuid>,
+    /// Название на момент ветвления; у удалённой исходной сессии пустое.
+    pub source_title: String,
+    /// Первый ввод этой сессии: в нём предисловие с историей и сообщение.
+    pub input_id: Uuid,
+    pub base_commit: Option<String>,
+    pub base_source: BranchBaseSource,
+    pub created_seq: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BranchError {
+    #[error("conversation or input not found")]
+    NotFound,
+    #[error("side chat cannot be branched")]
+    SideChat,
+    #[error("input is not the owner's message")]
+    NotOwnerInput,
+    #[error("input is not delivered yet")]
+    NotDelivered,
+    #[error("database error")]
+    Db(#[from] sqlx::Error),
+}
+
+/// Всё, что хаб сам выводит из исходной сессии: и для предпросмотра, и для создания.
+struct Derived {
+    title: String,
+    machine_id: Uuid,
+    harness: String,
+    model: String,
+    effort: String,
+    permission_mode: String,
+    workdir: String,
+    base: BranchBase,
+    /// Ревизия для `git worktree add`: коммит, ветка источника или `HEAD`.
+    revision: String,
+    message: BranchMessage,
+    excerpt: String,
+    truncated: bool,
+}
+
+fn texts(content: &[InputContentBlock]) -> Vec<&str> {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            InputContentBlock::Text { text } => Some(text.as_str()),
+            InputContentBlock::Attachment(_) => None,
+        })
+        .collect()
+}
+
+fn attachments(content: &[InputContentBlock]) -> Vec<AttachmentView> {
+    content
+        .iter()
+        .filter_map(|block| match block {
+            InputContentBlock::Attachment(attachment) => Some(attachment.clone()),
+            InputContentBlock::Text { .. } => None,
+        })
+        .collect()
+}
+
+fn stored_content(value: Value) -> Result<Vec<InputContentBlock>, sqlx::Error> {
+    serde_json::from_value(value)
+        .map_err(|_| sqlx::Error::Protocol("invalid stored input content".into()))
+}
+
+/// Что сессия унаследовала, если сама была веткой: её первый ввод в историю идёт не текстом
+/// предисловия, а этой историей и словами владельца.
+struct Inherited {
+    input_id: Uuid,
+    excerpt: String,
+}
+
+async fn inherited(conn: &mut PgConnection, id: Uuid) -> Result<Option<Inherited>, sqlx::Error> {
+    let row: Option<(Uuid, String)> = sqlx::query_as(
+        "select input_id,excerpt from conversation_branches where conversation_id=$1",
+    )
+    .bind(id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|(input_id, excerpt)| Inherited { input_id, excerpt }))
+}
+
+/// Это первый ввод ветки в виде, в каком его поставил хаб: предисловие и сообщение двумя
+/// блоками. Правка ожидающего ввода сводит его в один блок — тогда агент видел только его.
+fn with_preface<'a>(
+    id: Uuid,
+    content: &[InputContentBlock],
+    inherited: Option<&'a Inherited>,
+) -> Option<&'a Inherited> {
+    inherited.filter(|branch| branch.input_id == id && texts(content).len() > 1)
+}
+
+/// Слова владельца во вводе: у первого ввода ветки без блока предисловия.
+fn owner_words(content: &[InputContentBlock], preface: Option<&Inherited>) -> String {
+    texts(content)[usize::from(preface.is_some())..].join("\n")
+}
+
+fn one_line(text: &str) -> String {
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(TOOL_SUMMARY_CHARS) {
+        Some((end, _)) => format!("{}…", &line[..end]),
+        None => line,
+    }
+}
+
+/// Сообщения владельца, ответы основного агента и строки его вызовов строго до `before`.
+async fn history_before(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    before: i64,
+    inherited: Option<&Inherited>,
+) -> Result<String, sqlx::Error> {
+    // Отклонённый ввод агент не видел; вводы других сессий и хаба в историю не входят.
+    let rows = sqlx::query(
+        "select * from (
+           select i.feed_seq seq, i.id, 'input' kind, i.content::text body,
+                  null::text tool_name, null::text summary
+             from inputs i
+            where i.conversation_id=$1 and i.feed_seq < $2 and i.origin is null
+              and not i.service_note and i.state <> 'rejected'
+           union all
+           select b.created_seq, b.block_id, b.kind,
+                  case when b.kind='text' then b.content else left(b.content, $3) end,
+                  b.tool_name, b.summary
+             from blocks b
+            where b.conversation_id=$1 and b.created_seq < $2 and b.parent_block_id is null
+              and b.agent='main'
+              and (b.kind='tool_call' or (b.kind='text' and b.state='final'))
+         ) history order by seq, id",
+    )
+    .bind(conversation_id)
+    .bind(before)
+    .bind(TOOL_SUMMARY_CHARS as i32 * 4)
+    .fetch_all(conn)
+    .await?;
+    let mut out = String::new();
+    let mut previous_tool = false;
+    for row in rows {
+        let kind: &str = row.try_get("kind")?;
+        let body: String = row.try_get("body")?;
+        let tool = kind == "tool_call";
+        let entry = match kind {
+            "input" => {
+                let id: Uuid = row.try_get("id")?;
+                let content = stored_content(
+                    serde_json::from_str(&body).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
+                )?;
+                let preface = with_preface(id, &content, inherited);
+                if let Some(branch) = preface.filter(|branch| !branch.excerpt.is_empty()) {
+                    push_entry(&mut out, branch.excerpt.trim_end(), false);
+                }
+                let mut entry = format!(
+                    "**Владелец:**\n{}",
+                    owner_words(&content, preface).trim_end()
+                );
+                let names: Vec<String> = attachments(&content)
+                    .into_iter()
+                    .map(|attachment| attachment.name)
+                    .collect();
+                if !names.is_empty() {
+                    entry.push_str(&format!("\n(вложения: {})", names.join(", ")));
+                }
+                entry
+            }
+            "tool_call" => {
+                let name: Option<String> = row.try_get("tool_name")?;
+                let summary: Option<String> = row.try_get("summary")?;
+                let summary = one_line(
+                    summary
+                        .as_deref()
+                        .filter(|summary| !summary.trim().is_empty())
+                        .unwrap_or(&body),
+                );
+                format!("- `{}` {summary}", name.as_deref().unwrap_or("tool"))
+                    .trim_end()
+                    .to_owned()
+            }
+            _ if body.trim().is_empty() => continue,
+            _ => format!("**Агент:**\n{}", body.trim_end()),
+        };
+        push_entry(&mut out, &entry, tool && previous_tool);
+        previous_tool = tool;
+    }
+    Ok(out)
+}
+
+/// Строки инструментов идут одним списком, остальное разделяется пустой строкой.
+fn push_entry(out: &mut String, entry: &str, joined: bool) {
+    if !out.is_empty() {
+        out.push_str(if joined { "\n" } else { "\n\n" });
+    }
+    out.push_str(entry);
+}
+
+fn fence_lines(text: &str) -> usize {
+    text.lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count()
+}
+
+/// Сверх предела остаётся поздняя часть, а первая строка говорит, сколько опущено.
+fn capped(full: String) -> (String, bool) {
+    if full.len() <= EXCERPT_BYTES {
+        let cut_before = full.starts_with(CUT_MARK);
+        return (full, cut_before);
+    }
+    let mut start = full.len() - (EXCERPT_BYTES - CUT_HEADER_BYTES);
+    while !full.is_char_boundary(start) {
+        start += 1;
+    }
+    // С начала строки, если она кончается не слишком далеко.
+    if let Some(end) = full[start..].find('\n').filter(|end| *end < 4096) {
+        start += end + 1;
+    }
+    let tail = &full[start..];
+    let mut out = format!("{CUT_MARK}: {} КБ._\n\n", start.div_ceil(1024));
+    // Обрез внутри блока кода: без открывающей ограды всё после него стало бы кодом.
+    if fence_lines(&full[..start]) % 2 == 1 {
+        out.push_str("```\n");
+    }
+    out.push_str(tail);
+    (out, true)
+}
+
+/// Где сессия работает как git: исходный репозиторий и её ветка, если это рабочая копия.
+struct Place {
+    workdir: String,
+    branch: Option<String>,
+}
+
+async fn place(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    workdir: String,
+    worktree: Option<&Value>,
+) -> Result<Place, sqlx::Error> {
+    // Сессия может делить чужую копию: тогда её каталог — путь копии другого разговора.
+    let worktree = match worktree {
+        Some(worktree) => Some(worktree.clone()),
+        None => {
+            sqlx::query_scalar(
+                "select worktree from conversations
+                  where machine_id=$1 and worktree->>'path'=$2 limit 1",
+            )
+            .bind(machine_id)
+            .bind(&workdir)
+            .fetch_optional(conn)
+            .await?
+        }
+    };
+    let Some(worktree) = worktree else {
+        return Ok(Place {
+            workdir,
+            branch: None,
+        });
+    };
+    // Убранная без коммитов копия уносит и ветку.
+    let gone = worktree["state"] == "removed" && worktree["branch_kept"] != true;
+    Ok(Place {
+        workdir: worktree["source_workdir"]
+            .as_str()
+            .map_or(workdir, str::to_owned),
+        branch: worktree["branch"]
+            .as_str()
+            .filter(|_| !gone)
+            .map(str::to_owned),
+    })
+}
+
+/// Хаб не доверяет воркеру: в `git worktree add` уходит только похожее на хеш.
+fn commit_of(git: Option<Value>, key: &str) -> Option<String> {
+    let git = git?;
+    if git["available"] != true {
+        return None;
+    }
+    git[key]
+        .as_str()
+        .filter(|sha| {
+            matches!(sha.len(), 40 | 64) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        .map(str::to_owned)
+}
+
+/// `head_before` хода сообщения. Влитое в идущий ход своего хода не имеет: берётся тот,
+/// в который оно влито.
+async fn message_commit(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    command_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    let git: Option<Option<Value>> = sqlx::query_scalar(
+        "select git from runs where conversation_id=$1 and input_command_id=coalesce(
+           (select input_command_id from runs where input_command_id=$2),
+           (select (payload->>'expected_running_command_id')::uuid from commands
+             where conversation_id=$1 and kind='steer_input' and target_command_id=$2
+             order by created_at desc, id desc limit 1))",
+    )
+    .bind(conversation_id)
+    .bind(command_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(commit_of(git.flatten(), "head_before"))
+}
+
+async fn last_known_head(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    let git: Option<Value> = sqlx::query_scalar(
+        "select git from runs where conversation_id=$1 and git->>'available'='true'
+           and coalesce(git->>'head_after','')<>''
+         order by started_at desc, input_command_id desc limit 1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(commit_of(git, "head_after"))
+}
+
+async fn derive(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    input_id: Uuid,
+) -> Result<Derived, BranchError> {
+    let source = sqlx::query(
+        "select machine_id,harness,workdir,worktree,title,model,effort,permission_mode,side_of
+           from conversations where id=$1 and owner_id=$2",
+    )
+    .bind(conversation_id)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(BranchError::NotFound)?;
+    if source.try_get::<Option<Uuid>, _>("side_of")?.is_some() {
+        return Err(BranchError::SideChat);
+    }
+    let input: PgRow = sqlx::query(
+        "select command_id,content,origin,service_note,feed_seq from inputs
+          where id=$1 and conversation_id=$2",
+    )
+    .bind(input_id)
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .ok_or(BranchError::NotFound)?;
+    if input.try_get::<Option<Value>, _>("origin")?.is_some()
+        || input.try_get::<bool, _>("service_note")?
+    {
+        return Err(BranchError::NotOwnerInput);
+    }
+    // Без места в ленте сообщение ещё не часть разговора: «до него» не определено.
+    let feed_seq: i64 = input
+        .try_get::<Option<i64>, _>("feed_seq")?
+        .ok_or(BranchError::NotDelivered)?;
+
+    let content = stored_content(input.try_get("content")?)?;
+    let inherited = inherited(&mut *conn, conversation_id).await?;
+    let first = with_preface(input_id, &content, inherited.as_ref());
+    // С первого сообщения ветки история — та, что она унаследовала.
+    let history = match first {
+        Some(branch) => branch.excerpt.clone(),
+        None => history_before(&mut *conn, conversation_id, feed_seq, inherited.as_ref()).await?,
+    };
+    let (excerpt, truncated) = capped(history);
+    let message_attachments = attachments(&content);
+    let message = BranchMessage {
+        text: owner_words(&content, first),
+        attachment_ids: message_attachments
+            .iter()
+            .map(|attachment| attachment.attachment_id)
+            .collect(),
+        attachments: message_attachments,
+    };
+
+    let machine_id: Uuid = source.try_get("machine_id")?;
+    let worktree: Option<Value> = source.try_get("worktree")?;
+    let place = place(
+        &mut *conn,
+        machine_id,
+        source.try_get("workdir")?,
+        worktree.as_ref(),
+    )
+    .await?;
+    let command_id: Uuid = input.try_get("command_id")?;
+    let (base, revision) = match message_commit(&mut *conn, conversation_id, command_id).await? {
+        Some(commit) => (
+            BranchBase {
+                commit: Some(commit.clone()),
+                source: BranchBaseSource::Message,
+                branch: place.branch,
+            },
+            commit,
+        ),
+        None => {
+            let removed = place.branch.is_none() && worktree.is_some();
+            // Своя копия убрана вместе с веткой: HEAD репозитория к сессии уже не относится.
+            let commit = if removed {
+                last_known_head(&mut *conn, conversation_id).await?
+            } else {
+                None
+            };
+            let revision = commit
+                .clone()
+                .or_else(|| place.branch.clone())
+                .unwrap_or_else(|| HEAD.to_owned());
+            (
+                BranchBase {
+                    commit,
+                    source: BranchBaseSource::CurrentHead,
+                    branch: place.branch,
+                },
+                revision,
+            )
+        }
+    };
+    Ok(Derived {
+        title: source.try_get("title")?,
+        machine_id,
+        harness: source.try_get("harness")?,
+        model: source.try_get("model")?,
+        effort: source.try_get("effort")?,
+        permission_mode: source.try_get("permission_mode")?,
+        workdir: place.workdir,
+        base,
+        revision,
+        message,
+        excerpt,
+        truncated,
+    })
+}
+
+pub async fn preview(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    input_id: Uuid,
+) -> Result<BranchPreview, BranchError> {
+    let derived = derive(conn, owner_id, conversation_id, input_id).await?;
+    Ok(BranchPreview {
+        conversation_id,
+        input_id,
+        title: derived.title,
+        machine_id: derived.machine_id,
+        harness: derived.harness,
+        model: derived.model,
+        effort: derived.effort,
+        permission_mode: derived.permission_mode,
+        workdir: derived.workdir,
+        base: derived.base,
+        message: derived.message,
+        excerpt_bytes: derived.excerpt.len() as i64,
+        excerpt: derived.excerpt,
+        truncated: derived.truncated,
+    })
+}
+
+/// Первый блок первого ввода: предисловие, история и подводка к словам владельца.
+fn preface(title: &str, excerpt: &str) -> String {
+    let title = crate::session_tools::origin::clean_title(title);
+    let history = if excerpt.is_empty() {
+        "_До точки ветвления сообщений не было._"
+    } else {
+        excerpt.trim_end()
+    };
+    format!(
+        "Это ветка разговора из сессии «{title}». Ниже история до точки ветвления, дальше — \
+         сообщение, с которого ветка начинается.\n\n{history}\n\n---\n\n{SEPARATOR}\n"
+    )
+}
+
+/// Создание ветки в транзакции создания сессии: хаб выводит историю и базу заново, заводит
+/// сессию в новой рабочей копии, ставит первый ввод и записывает происхождение.
+pub(crate) async fn create_in_tx(
+    conn: &mut PgConnection,
+    mut req: NewConversation,
+    from: BranchFrom,
+    limits: LimitsConfig,
+    correlation_id: Uuid,
+    registry: &Registry,
+) -> Result<Created, CreateError> {
+    let owner_id = req.owner_id;
+    // Владелец раньше строк разговоров: тот же порядок у создания, удаления и архивации.
+    conversations::lock_owner(conn, owner_id).await?;
+    let derived = derive(conn, owner_id, from.conversation_id, from.input_id).await?;
+    // Предисловие делает ввод непустым само по себе, поэтому пустоту проверяет ветка.
+    if from.text.is_empty() && from.attachment_ids.is_empty() {
+        return Err(CreateError::Invalid("content"));
+    }
+    // Коммит лежит в репозитории исходной сессии на её машине, и только там.
+    if req.machine_id != derived.machine_id {
+        return Err(CreateError::Invalid("machine_id"));
+    }
+    if req.workdir != derived.workdir {
+        return Err(CreateError::Invalid("workdir"));
+    }
+    if req.resume_native_id.is_some() {
+        return Err(CreateError::Invalid("resume_native_id"));
+    }
+    // Без сеанса о способностях машины судить нельзя: это недоступность, а не отсутствие.
+    if registry.session_info(req.machine_id).is_none() {
+        return Err(CreateError::MachineUnavailable);
+    }
+    req.worktree_source = Some(WorktreeSource {
+        base: derived.revision.clone(),
+    });
+    let title = req.title.clone();
+    let created = conversations::create_in_tx(conn, req, limits, correlation_id, registry).await?;
+    let id = created.conversation_id;
+
+    // Всегда два блока, даже с пустым вторым: по ним предисловие отличается от сообщения.
+    let content = vec![
+        ContentBlock::Text {
+            text: preface(&derived.title, &derived.excerpt),
+        },
+        ContentBlock::Text {
+            text: from.text.clone(),
+        },
+    ];
+    let submitted = submit_forwarded_message_input_in_tx(
+        conn,
+        &SubmitInput {
+            owner_id,
+            conversation_id: id,
+            idempotency_key: format!("branch-{}", id.simple()),
+            content,
+            received_at: chrono::Utc::now(),
+            correlation_id,
+            origin: None,
+        },
+        &from.attachment_ids,
+        None,
+        from.conversation_id,
+    )
+    .await?;
+    // Приём ввода назвал бы сессию по предисловию: название — по словам владельца.
+    if title.as_deref().is_none_or(|title| title.trim().is_empty()) {
+        let words = if from.text.trim().is_empty() {
+            derived.title.clone()
+        } else {
+            from.text.clone()
+        };
+        let words = [ContentBlock::Text { text: words }];
+        if conversations::auto_title_in_tx(conn, owner_id, id, &words).await? {
+            conversations::emit_attributes(conn, owner_id, id, correlation_id).await?;
+        }
+    }
+    record(
+        conn,
+        id,
+        &derived,
+        &from,
+        submitted.input_id,
+        correlation_id,
+    )
+    .await?;
+    Ok(created)
+}
+
+async fn record(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    derived: &Derived,
+    from: &BranchFrom,
+    input_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let id = Uuid::now_v7();
+    // Событие встаёт раньше места первого ввода в ленте: то назначается квитанцией.
+    let event = events::append(
+        conn,
+        NewEvent {
+            scope: Scope::Conversation {
+                id: conversation_id,
+            },
+            kind: "session_branched",
+            conversation_id: Some(conversation_id),
+            execution_id: None,
+            payload: json!({
+                "id": id,
+                "source_conversation_id": from.conversation_id,
+                "source_input_id": from.input_id,
+                "source_title": derived.title,
+                "input_id": input_id,
+                "base_commit": derived.base.commit,
+                "base_source": derived.base.source,
+            }),
+            correlation_id,
+        },
+    )
+    .await?;
+    sqlx::query(
+        "insert into conversation_branches
+           (conversation_id,id,source_conversation_id,source_input_id,source_title,input_id,
+            base_commit,base_source,excerpt,created_seq,created_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+    )
+    .bind(conversation_id)
+    .bind(id)
+    .bind(from.conversation_id)
+    .bind(from.input_id)
+    .bind(&derived.title)
+    .bind(input_id)
+    .bind(&derived.base.commit)
+    .bind(derived.base.source.as_str())
+    .bind(&derived.excerpt)
+    .bind(event.scope_seq)
+    .bind(event.committed_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Строки ветвления страницы ленты одним запросом.
+pub(crate) async fn views(
+    conn: &mut PgConnection,
+    ids: &[Uuid],
+) -> Result<HashMap<Uuid, BranchView>, sqlx::Error> {
+    sqlx::query("select * from conversation_branches where id = any($1)")
+        .bind(ids)
+        .fetch_all(conn)
+        .await?
+        .into_iter()
+        .map(|row| {
+            let id: Uuid = row.try_get("id")?;
+            Ok((
+                id,
+                BranchView {
+                    id,
+                    source_conversation_id: row.try_get("source_conversation_id")?,
+                    source_input_id: row.try_get("source_input_id")?,
+                    source_title: row.try_get("source_title")?,
+                    input_id: row.try_get("input_id")?,
+                    base_commit: row.try_get("base_commit")?,
+                    base_source: BranchBaseSource::parse(row.try_get("base_source")?),
+                    created_seq: row.try_get::<i64, _>("created_seq")?.to_string(),
+                    created_at: conversations::time(row.try_get("created_at")?),
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Исходная сессия удаляется окончательно: ветки остаются, ссылка и название — нет.
+pub(crate) async fn forget_source_in_tx(
+    conn: &mut PgConnection,
+    source: Uuid,
+) -> Result<(), sqlx::Error> {
+    let branches: Vec<Uuid> = sqlx::query_scalar(
+        "update conversation_branches
+            set source_conversation_id=null, source_input_id=null, source_title=''
+          where source_conversation_id=$1 returning conversation_id",
+    )
+    .bind(source)
+    .fetch_all(&mut *conn)
+    .await?;
+    for branch in branches {
+        sqlx::query(
+            "update events set payload=payload||
+               '{\"source_conversation_id\":null,\"source_input_id\":null,\"source_title\":\"\"}'::jsonb
+             where scope=$1 and kind='session_branched'",
+        )
+        .bind(format!("conversation:{branch}"))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_inside_a_code_block_reopens_it() {
+        let full = format!("```\n{}```\n\nконец", "строка кода\n".repeat(8_000));
+        let (excerpt, truncated) = capped(full);
+        assert!(truncated);
+        assert!(excerpt.len() <= EXCERPT_BYTES);
+        assert_eq!(fence_lines(&excerpt) % 2, 0);
+        assert!(excerpt.ends_with("конец"));
+    }
+
+    #[test]
+    fn an_inherited_cut_is_still_reported() {
+        let (cut, _) = capped("строка истории\n".repeat(8_000));
+        let (again, truncated) = capped(cut.clone());
+        assert_eq!(again, cut);
+        assert!(truncated);
+        assert!(!capped("короткая история".into()).1);
+    }
+
+    #[test]
+    fn a_tool_summary_is_one_short_line() {
+        assert_eq!(one_line("a\n  b\tc"), "a b c");
+        let long = one_line(&"ж".repeat(500));
+        assert_eq!(long.chars().count(), TOOL_SUMMARY_CHARS + 1);
+        assert!(long.ends_with('…'));
+    }
+}

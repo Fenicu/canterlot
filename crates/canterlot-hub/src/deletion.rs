@@ -841,10 +841,13 @@ async fn purge_rows(
         "delete from idempotency_keys where conversation_id=$1",
         "delete from session_subscriptions where subscriber_id=$1 or target_id=$1",
         "delete from machine_event_marks where conversation_id=$1",
+        "delete from conversation_branches where conversation_id=$1",
     ];
     for statement in BY_CONVERSATION.iter().copied() {
         sqlx::query(statement).bind(id).execute(&mut *conn).await?;
     }
+    // Ветки переживают источник (как потомки родителя), но ссылаться им больше не на что.
+    crate::branches::forget_source_in_tx(conn, id).await?;
     // Потомки переживают родителя (D21): остаются сессиями без родителя.
     sqlx::query(
         "update conversations set parent_conversation_id=null where parent_conversation_id=$1",

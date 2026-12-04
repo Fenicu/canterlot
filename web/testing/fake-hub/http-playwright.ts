@@ -163,6 +163,19 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
       });
       return;
     }
+    if (route.request().method() === 'GET' && kind === 'branch') {
+      try {
+        await route.fulfill({ json: api.branchPreview(id, url.searchParams.get('at') ?? ''), headers });
+      } catch (err) {
+        const failure = err as { status?: number; code?: string; reason?: string };
+        await route.fulfill({
+          status: failure.status ?? 500,
+          headers,
+          json: { error: { code: failure.code ?? 'internal', message: 'Ветку создать нельзя', details: { reason: failure.reason } } }
+        });
+      }
+      return;
+    }
     if (route.request().method() === 'GET' && kind === 'images') {
       const limit = url.searchParams.get('limit');
       try {
@@ -590,8 +603,9 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
         await route.fulfill({ status: 201, headers: headers(), json: prior });
         return;
       }
-      const body = route.request().postDataJSON() as { machine_id?: string; workdir?: string; harness?: string; model?: string; effort?: string; permission_mode?: string; resume_native_id?: string };
+      const body = route.request().postDataJSON() as { machine_id?: string; workdir?: string; harness?: string; model?: string; effort?: string; permission_mode?: string; resume_native_id?: string; branch_from?: { conversation_id: string; input_id: string; text: string; attachment_ids?: string[] } };
       const id = api.id();
+      if (body.branch_from) api.branches.set(id, body.branch_from);
       const created = { conversation_id: id };
       if (key) keys.set(key, created);
       const row = {

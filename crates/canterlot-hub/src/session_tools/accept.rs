@@ -273,14 +273,17 @@ pub async fn accept_for_owner(
             Box::pin(async move {
                 conversations::lock_owner(conn, owner_id).await?;
                 // Глубина, а не родитель: потомок удалённого родителя остаётся делегированным.
-                let depth: Option<i32> = sqlx::query_scalar(
-                    "select spawn_depth from conversations where id=$1 and owner_id=$2",
+                // У ветки владельца глубины нет, но рабочую копию убрать больше нечем.
+                let row: Option<(i32, bool)> = sqlx::query_as(
+                    "select spawn_depth, worktree is not null from conversations
+                      where id=$1 and owner_id=$2",
                 )
                 .bind(id)
                 .bind(owner_id)
                 .fetch_optional(&mut *conn)
                 .await?;
-                if depth.ok_or(AcceptError::NotFound)? == 0 {
+                let (depth, has_worktree) = row.ok_or(AcceptError::NotFound)?;
+                if depth == 0 && !has_worktree {
                     return Err(AcceptError::NotDelegated);
                 }
                 Ok::<_, AcceptError>(begin_in_tx(conn, owner_id, id, force, correlation_id).await?)

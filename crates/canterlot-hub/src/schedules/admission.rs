@@ -1182,6 +1182,7 @@ async fn dispatch(
                     resume_native_id: None,
                     parent: None,
                     worktree_source: None,
+                    branch_from: None,
                 },
                 LimitsConfig::default(),
                 Uuid::now_v7(),
