@@ -383,10 +383,15 @@ pub(crate) async fn start_for_input_in_tx(
         .retain(|reason| *reason != PauseReason::UserStop);
     let slot = queue.slot()?;
     queue.save(&mut *conn, &slot, None, correlation_id).await?;
-    match executions::start_in_tx(conn, owner_id, conversation_id, correlation_id).await {
+    match executions::start_in_tx(&mut *conn, owner_id, conversation_id, correlation_id).await {
         Ok(_) => Ok(()),
         Err(executions::ExecutionError::AlreadyLive { .. }) => Ok(()),
         Err(executions::ExecutionError::Db(error)) => Err(SideError::Db(error)),
+        // Откат родителя зафиксировался между проверкой и стартом: ввод ждёт засева.
+        Err(executions::ExecutionError::ParentRewinding) => {
+            hold_for_parent_in_tx(conn, conversation_id, correlation_id).await?;
+            Ok(())
+        }
         Err(_) => Ok(()),
     }
 }
@@ -410,7 +415,10 @@ pub(crate) async fn hold_for_parent_in_tx(
     Ok(())
 }
 
-async fn clear_hold(conn: &mut PgConnection, conversation_id: Uuid) -> Result<(), sqlx::Error> {
+pub(crate) async fn clear_hold(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "update queue_state set hold_reasons=(
            select coalesce(jsonb_agg(value),'[]'::jsonb)

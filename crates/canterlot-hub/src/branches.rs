@@ -720,6 +720,13 @@ pub(crate) async fn create_in_tx(
     let owner_id = req.owner_id;
     // Владелец раньше строк разговоров: тот же порядок у создания, удаления и архивации.
     conversations::lock_owner(conn, owner_id).await?;
+    // Строка пары новой сессии раньше строк разговоров (её же берёт старт), затем строка
+    // источника: откат не пройдёт между проверкой сообщения и записью ветки.
+    if let Some(provider) = canterlot_proto::harness::provider_of(&req.harness) {
+        let account = crate::limits::harness_account(conn, req.machine_id, &req.harness).await?;
+        crate::limits::share_provider(conn, provider, &account).await?;
+    }
+    crate::rewinds::share_source_in_tx(conn, from.conversation_id).await?;
     let derived = derive(conn, owner_id, from.conversation_id, from.input_id).await?;
     // Предисловие делает ввод непустым само по себе, поэтому пустоту проверяет ветка.
     if from.text.is_empty() && from.attachment_ids.is_empty() {

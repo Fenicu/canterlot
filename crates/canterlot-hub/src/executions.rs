@@ -278,10 +278,13 @@ pub async fn start_in_tx_with_native(
     if let Some((execution_id, _, _)) = live(conn, conversation_id).await? {
         return Err(ExecutionError::AlreadyLive { execution_id });
     }
-    if let Some(parent) = row.try_get::<Option<Uuid>, _>("side_of")?
-        && crate::rewinds::unresolved(conn, parent).await?
-    {
-        return Err(ExecutionError::ParentRewinding);
+    // Строка родителя берётся до проверки и держится до фиксации: нативную запись для
+    // форка ниже откат не сменит между проверкой и чтением.
+    if let Some(parent) = row.try_get::<Option<Uuid>, _>("side_of")? {
+        crate::rewinds::share_source_in_tx(conn, parent).await?;
+        if crate::rewinds::unresolved(conn, parent).await? {
+            return Err(ExecutionError::ParentRewinding);
+        }
     }
     if resolved.revision != preset_revision {
         crate::conversations::pin_preset_revision_in_tx(

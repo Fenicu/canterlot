@@ -1,7 +1,13 @@
 //! «Откатить сюда»: откат разговора к сообщению владельца. Сессия продолжается в новой
 //! родной сессии CLI, историю до сообщения хаб отдаёт ей текстом.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::http::Method;
 use canterlot_hub::{
@@ -18,7 +24,7 @@ use canterlot_hub::{
     session::TestLease,
     session_tools::{self, Caller, ToolContext, settle::SettleConfig},
     side,
-    testkit::TestResponse,
+    testkit::{self, TestResponse},
 };
 use canterlot_proto::worker::v1::{BlockFinal, BlockStarted, GoalChanged};
 use serde_json::{Value, json};
@@ -1869,4 +1875,261 @@ async fn rewind_commands_table() {
         model_work_is_not_handed_to_a_fenced_execution,
         the_unseeded_fresh_session_takes_no_model_work,
     );
+}
+
+impl Rig {
+    async fn side(&self) -> Uuid {
+        let response = self
+            .f
+            .client
+            .send(
+                Method::POST,
+                &format!("/api/v1/conversations/{}/side", self.id),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(response.status, 201, "{:?}", response.body);
+        uuid(&response.json::<Value>()["conversation_id"])
+    }
+
+    async fn feed_seq(&self, input: Uuid) -> i64 {
+        sqlx::query_scalar("select feed_seq from inputs where id=$1")
+            .bind(input)
+            .fetch_one(self.pool())
+            .await
+            .unwrap()
+    }
+}
+
+async fn holds_of(pool: &PgPool, conversation: Uuid) -> String {
+    sqlx::query_scalar("select hold_reasons::text from queue_state where conversation_id=$1")
+        .bind(conversation)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Ждёт сигнала: другая сторона либо закончила, либо упёрлась в замок этой базы.
+async fn finished_or_blocked(pool: &PgPool, done: &AtomicBool) {
+    for _ in 0..200_000 {
+        if done.load(Ordering::SeqCst) {
+            return;
+        }
+        let blocked: bool = sqlx::query_scalar(
+            "select exists(select 1 from pg_stat_activity
+              where datname=current_database() and wait_event_type='Lock')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if blocked {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("neither finished nor blocked");
+}
+
+/// Транзакция, которая держит замки отката и уже записала его строку, но не зафиксирована.
+async fn uncommitted_rewind(
+    rig: &Rig,
+    from_seq: i64,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = rig.pool().begin().await.unwrap();
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(rig.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(rig.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into conversation_rewinds
+           (id,conversation_id,input_id,cut_input_id,from_seq,fence_generation,excerpt,
+            restore_text,state,created_seq)
+         select $1,$2,$3,$3,$4,max(generation),'','','pending',1000000
+           from executions where conversation_id=$2",
+    )
+    .bind(Uuid::now_v7())
+    .bind(rig.id)
+    .bind(Uuid::now_v7())
+    .bind(from_seq)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx
+}
+
+async fn side_chats_keep_their_history_and_never_fork_the_fenced_one(pool: PgPool) {
+    let (rig, old, _, _) = two_turns(pool).await;
+    // Копия, которая успела поговорить до отката.
+    let side_id = rig.side().await;
+    let first = executions::start(rig.pool(), rig.f.owner, side_id, Uuid::now_v7())
+        .await
+        .unwrap()
+        .execution_id;
+    sqlx::query(
+        "update executions set native_conversation_id='side-native',state='stopped' where id=$1",
+    )
+    .bind(first)
+    .execute(rig.pool())
+    .await
+    .unwrap();
+    testkit::seed_recorded_turn(rig.pool(), side_id).await;
+    let third = rig.turn(old, "третье поручение", "третий ответ").await;
+    rig.rewind(third.input).await;
+    let execution = rig.restarted(old, "native-2").await;
+    rig.turn(execution, "заново", "новый ответ").await;
+    executions::start(rig.pool(), rig.f.owner, side_id, Uuid::now_v7())
+        .await
+        .unwrap();
+    let payload: Value = sqlx::query_scalar(
+        "select payload from commands where conversation_id=$1 and kind='start_execution'
+         order by execution_generation desc limit 1",
+    )
+    .bind(side_id)
+    .fetch_one(rig.pool())
+    .await
+    .unwrap();
+    assert_eq!(payload["native_conversation_id"], "side-native");
+    assert_eq!(payload["fork_from_native"], "native-2");
+}
+
+async fn an_unsent_side_start_forks_only_after_the_seeding(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    let side_id = rig.side().await;
+    rig.say_to(side_id, "вопрос").await;
+    let start = command_of_kind(rig.pool(), side_id, "start_execution").await;
+    rig.rewind(second.input).await;
+    assert!(claim(rig.pool(), start).await.is_none(), "старт копии ждёт");
+    assert_eq!(delivery_state(rig.pool(), start).await, "pending");
+    assert!(
+        holds_of(rig.pool(), side_id)
+            .await
+            .contains("side_parent_busy")
+    );
+    let execution = rig.restarted(old, "native-2").await;
+    assert!(claim(rig.pool(), start).await.is_none());
+    rig.turn(execution, "заново", "новый ответ").await;
+    let claimed = claim(rig.pool(), start).await.expect("после засева");
+    assert_eq!(claimed.row.payload["fork_from_native"], "native-2");
+    assert!(
+        !holds_of(rig.pool(), side_id)
+            .await
+            .contains("side_parent_busy")
+    );
+}
+
+async fn a_side_start_in_transport_refuses_the_rewind(pool: PgPool) {
+    let (rig, _, _, second) = two_turns(pool).await;
+    let side_id = rig.side().await;
+    rig.say_to(side_id, "вопрос").await;
+    let start = command_of_kind(rig.pool(), side_id, "start_execution").await;
+    assert!(claim(rig.pool(), start).await.is_some());
+    rig.refused(second.input, "command_in_flight").await;
+}
+
+async fn a_side_start_waits_for_a_concurrent_rewind(pool: PgPool) {
+    let (rig, _, _, second) = two_turns(pool).await;
+    let side_id = rig.side().await;
+    let rewind = uncommitted_rewind(&rig, rig.feed_seq(second.input).await).await;
+    let done = AtomicBool::new(false);
+    let submit = async {
+        canterlot_hub::conversations::submit_message_with_device(
+            rig.pool(),
+            canterlot_hub::conversations::SubmitMessage {
+                owner_id: rig.f.owner,
+                conversation_id: side_id,
+                key: "side-race".into(),
+                content: vec![canterlot_hub::delivery::ContentBlock::Text {
+                    text: "вопрос".into(),
+                }],
+                attachment_ids: Vec::new(),
+                retry_of: None,
+                received_at: chrono::Utc::now(),
+            },
+            Uuid::now_v7(),
+            None,
+        )
+        .await
+        .unwrap();
+        done.store(true, Ordering::SeqCst);
+    };
+    let release = async {
+        finished_or_blocked(rig.pool(), &done).await;
+        rewind.commit().await.unwrap();
+    };
+    tokio::join!(submit, release);
+    let forks: i64 = sqlx::query_scalar(
+        "select count(*) from commands where conversation_id=$1 and kind='start_execution'",
+    )
+    .bind(side_id)
+    .fetch_one(rig.pool())
+    .await
+    .unwrap();
+    assert_eq!(forks, 0, "копия не форкает откатываемую сессию");
+    assert!(
+        holds_of(rig.pool(), side_id)
+            .await
+            .contains("side_parent_busy")
+    );
+}
+
+async fn a_branch_waits_for_a_concurrent_rewind(pool: PgPool) {
+    let (rig, _, _, second) = two_turns(pool).await;
+    sqlx::query("update machines set worktree_root='/data/worktrees' where id=$1")
+        .bind(rig.f.machine)
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    let rewind = uncommitted_rewind(&rig, rig.feed_seq(second.input).await).await;
+    let done = AtomicBool::new(false);
+    let create = async {
+        let response = rig
+            .f
+            .client
+            .send(
+                Method::POST,
+                "/api/v1/conversations",
+                Some("branch-race"),
+                Some(json!({"machine_id":rig.f.machine,"harness":"synthetic","workdir":"/tmp/w",
+                    "model":"synthetic-small","effort":"low","permission_mode":"bypass","start":true,
+                    "branch_from":{"conversation_id":rig.id,"input_id":second.input,"text":"иначе"}})),
+            )
+            .await;
+        done.store(true, Ordering::SeqCst);
+        response
+    };
+    let release = async {
+        finished_or_blocked(rig.pool(), &done).await;
+        rewind.commit().await.unwrap();
+    };
+    let (response, ()) = tokio::join!(create, release);
+    assert_eq!(response.status, 409, "{:?}", response.body);
+    assert_eq!(reason(&response), "branch_input_rewound");
+}
+
+#[tokio::test]
+async fn rewind_side_table() {
+    let pool = canterlot_hub::testkit::db().await;
+    Snapshot::take(&pool).await;
+    run_cases!(pool.clone(), before = restore;
+        side_chats_keep_their_history_and_never_fork_the_fenced_one,
+        an_unsent_side_start_forks_only_after_the_seeding,
+        a_side_start_in_transport_refuses_the_rewind,
+    );
+}
+
+#[tokio::test]
+async fn rewind_concurrency_side() {
+    a_side_start_waits_for_a_concurrent_rewind(canterlot_hub::testkit::db().await).await;
+}
+
+#[tokio::test]
+async fn rewind_concurrency_branch() {
+    a_branch_waits_for_a_concurrent_rewind(canterlot_hub::testkit::db().await).await;
 }

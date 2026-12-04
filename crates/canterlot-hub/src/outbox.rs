@@ -858,7 +858,7 @@ pub async fn claim_for_send(pool: &PgPool, row: &CommandRow) -> Result<Option<Cl
     let conversation_id = row.conversation_id;
     let kind = row.kind.clone();
     let execution_id = row.execution_id;
-    let lock_queue = kind == "deliver_input" || model_work(&kind);
+    let lock_queue = kind == "deliver_input" || kind == "start_execution" || model_work(&kind);
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             if lock_queue && let Some(conversation_id) = conversation_id {
@@ -874,6 +874,19 @@ pub async fn claim_for_send(pool: &PgPool, row: &CommandRow) -> Result<Option<Cl
                 && crate::rewinds::model_work_blocked(conn, execution_id).await?
             {
                 withhold(conn, id, &kind, attempt).await?;
+                return Ok(None);
+            }
+            if kind == "start_execution"
+                && let Some(side_id) = conversation_id
+                && let Some(parent_id) = sqlx::query_scalar::<_, Option<Uuid>>(
+                    "select side_of from conversations where id=$1",
+                )
+                .bind(side_id)
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten()
+                && !crate::rewinds::side_start_ready_in_tx(conn, id, side_id, parent_id).await?
+            {
                 return Ok(None);
             }
             sqlx::query_as::<_, Claim>(
