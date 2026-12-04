@@ -56,6 +56,9 @@ enum Command {
     JobShim {
         /// Каталог попытки: `<data_dir>/jobs/<job_id>/<attempt>`.
         dir: PathBuf,
+        /// Процесс уже под хранителем дерева задачи; без флага запускается сам хранитель.
+        #[arg(long)]
+        kept: bool,
     },
     Supervise {
         #[arg(long)]
@@ -372,10 +375,14 @@ async fn worker_status() -> Option<ExitCode> {
 }
 
 async fn job_shim() -> Option<ExitCode> {
-    let Command::JobShim { dir } = Cli::try_parse().ok()?.command else {
+    let Command::JobShim { dir, kept } = Cli::try_parse().ok()?.command else {
         return None;
     };
-    Some(canterlot_worker::jobs::shim::run(dir).await)
+    Some(if kept {
+        canterlot_worker::jobs::shim::run(dir).await
+    } else {
+        canterlot_worker::jobs::shim::keep(dir)
+    })
 }
 
 async fn lease() -> Option<ExitCode> {

@@ -16,6 +16,8 @@ use uuid::Uuid;
 
 /// Подкоманда воркера, которая ведёт одну попытку.
 pub const SHIM_ARG: &str = "job-shim";
+/// Отличает саму оболочку от её хранителя (`shim::keep`).
+pub const SHIM_KEPT_ARG: &str = "--kept";
 
 pub const SPEC: &str = "spec.json";
 /// Номер и время старта процесса-лидера сессии; пишется до запуска команды.

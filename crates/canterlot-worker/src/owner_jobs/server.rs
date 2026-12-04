@@ -16,6 +16,7 @@ use tokio::{
 };
 
 use super::{ClientMessage, Hub, JobSpec, Refusal, ServerMessage, Store, decode, encode};
+use crate::jobs::origin::{Origin, job_origin};
 
 /// Предел одной строки: команда оболочки до 64 КиБ плюс обвязка.
 const MAX_LINE: u64 = 256 * 1024;
@@ -33,7 +34,8 @@ pub struct OwnerJobServer {
 
 impl OwnerJobServer {
     /// `executions` отвечает, кто сейчас считается исполнением: сокет не принимает задачи от
-    /// процессов внутри них (`job run` для владельца, а не для агентов; см. `connection`).
+    /// процессов внутри них и внутри чужих задач на месте из каталога данных `store`
+    /// (`job run` для владельца, а не для агентов; см. `connection`).
     pub fn start(
         socket: PathBuf,
         store: Arc<Store>,
@@ -161,6 +163,26 @@ fn check(spec: &JobSpec) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Процесс `pid` — не терминал владельца: он внутри исполнения или чужой задачи на месте.
+fn foreign(pid: u32, executions: &[(u32, u64)], store: &Store) -> bool {
+    if crate::containment::descends_from_any(pid, executions) {
+        return true;
+    }
+    match job_origin(store.data_dir(), pid, |job_id| store.was_submitted(job_id)) {
+        Origin::Clear => false,
+        Origin::Job(job_id) => {
+            tracing::warn!(
+                kind = "owner_job_peer_refused",
+                pid,
+                job_id,
+                "jobs socket peer belongs to an in-place job"
+            );
+            true
+        }
+        Origin::Unknown => true,
+    }
+}
+
 async fn connection(
     stream: UnixStream,
     store: Arc<Store>,
@@ -168,18 +190,18 @@ async fn connection(
     executions: Executions,
 ) -> io::Result<()> {
     // `job run` запускает работу на других машинах и выбирает домен по пути исходников:
-    // это дело владельца в его терминале. Сессия агента (процесс внутри исполнения) получает
-    // отказ на любое сообщение. Процесс без читаемого pid или с чужим uid — тоже отказ.
+    // это дело владельца в его терминале. Сессия агента (процесс внутри исполнения или задачи
+    // на месте, которую подал не этот сокет) получает отказ на любое сообщение. Процесс без
+    // читаемого pid или с чужим uid — тоже отказ.
     let denied = match stream.peer_cred() {
         Ok(peer) => match peer.pid().and_then(|pid| u32::try_from(pid).ok()) {
             Some(pid) => {
                 let roots = executions();
+                let store = store.clone();
                 peer.uid() != rustix::process::getuid().as_raw()
-                    || tokio::task::spawn_blocking(move || {
-                        crate::containment::descends_from_any(pid, &roots)
-                    })
-                    .await
-                    .unwrap_or(true)
+                    || tokio::task::spawn_blocking(move || foreign(pid, &roots, &store))
+                        .await
+                        .unwrap_or(true)
             }
             None => true,
         },
@@ -218,9 +240,19 @@ async fn connection(
                     Ok(()) => {
                         let json = serde_json::to_string(&spec).map_err(io::Error::other)?;
                         match tokio::time::timeout(HUB_REPLY, hub.submit(json)).await {
-                            Ok(Ok(job_id)) => ServerMessage::Accepted {
-                                job_id: job_id.to_string(),
-                            },
+                            Ok(Ok(job_id)) => {
+                                let job_id = job_id.to_string();
+                                // До ответа: задача на этой машине может стартовать сразу.
+                                if let Err(error) = store.mark_submitted(&job_id) {
+                                    tracing::warn!(
+                                        kind = "owner_job_mark_failed",
+                                        error = ?error.kind(),
+                                        job_id,
+                                        "the job cannot submit further jobs from this machine"
+                                    );
+                                }
+                                ServerMessage::Accepted { job_id }
+                            }
                             Ok(Err(refusal)) => refused(refusal),
                             Err(_) => refused(Refusal::new(
                                 "hub_unavailable",

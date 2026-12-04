@@ -1142,11 +1142,13 @@ async fn strict_lease_without_a_worker_socket_keeps_waiting_instead_of_running()
     let mut start = harness.start_command(&id, &format!("touch {}", marker.display()));
     start.lease = JobLease::Gate as i32;
     harness.start(start).await;
-    // Оболочка сама сообщает, что воркера нет и она продолжает ждать.
+    // Оболочка сама сообщает, что воркера нет и она продолжает ждать. Факт об ожидании пишет
+    // наблюдатель своим шагом, и строка журнала может появиться раньше него: ждём оба.
     let shim_log = harness.attempt_dir(&id).join("shim.log");
     harness
         .wait("the shim to report the missing socket", || {
             fs::read_to_string(&shim_log).is_ok_and(|log| log.contains("still waiting"))
+                && harness.sink.kinds(&id).contains(&"waiting_lease")
         })
         .await;
     assert!(!marker.exists());
@@ -1316,4 +1318,21 @@ async fn live_output_arrives_as_ordered_rate_limited_chunks() {
     let text = String::from_utf8(seen).unwrap();
     assert!(text.starts_with("line-1\n"), "{text}");
     assert!(text.contains("line-3\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_orphan_of_the_command_disappears_while_the_job_still_runs() {
+    let harness = Harness::new().await;
+    // Потомок осиротел и вышел раньше команды: `kill -0` на него обязан перестать отвечать, а не
+    // видеть зомби до конца задачи. На это опираются проверки внутри задач (гейт).
+    let id = harness
+        .run(
+            "pid=$(sh -c 'sleep 0.1 >/dev/null 2>&1 & echo $!'); \
+             for _ in $(seq 500); do kill -0 \"$pid\" 2>/dev/null || { echo gone; exit 0; }; \
+             sleep 0.02; done; echo still-there; exit 1",
+        )
+        .await;
+    let finished = harness.finished(&id).await;
+    assert_eq!(finished.tail, b"gone\n");
+    assert_eq!(finished.outcome, JobOutcome::Succeeded as i32);
 }
