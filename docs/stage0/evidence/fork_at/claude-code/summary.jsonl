@@ -1,0 +1,9 @@
+{"dir": "outside_network_refused", "data": ["CONNECT api.anthropic.com:443"]}
+{"dir": "verdict", "data": {"question": "Q1", "status": "PASS", "text": "--resume P --fork-session --session-id N --resume-session-at <parentUuid of M2>, stream-json input; source file unchanged"}}
+{"dir": "verdict", "data": {"question": "Q4", "status": "PASS", "text": "SIGKILL, then --resume N (no cut flags): the cut holds"}}
+{"dir": "verdict", "data": {"question": "Q2", "status": "PASS", "text": "--resume P in a new process after the forks: M1-M3 are all there"}}
+{"dir": "verdict", "data": {"question": "Q3", "status": "PASS", "text": "control_request rewind_conversation{target_message_uuid: M2, last_seen_user_message_uuid: M3}: same session id; durable after SIGKILL once a new input is sent (without input: SIGKILL=False, clean exit=True); old entries stay in the file, but --resume-session-at <old uuid> no longer finds them"}}
+{"dir": "verdict", "data": {"question": "Q5", "status": "PASS", "text": "inherited uuids are preserved; cut before inherited M2 works; before M1 = new session"}}
+{"dir": "verdict", "data": {"question": "Q6", "status": "PASS", "text": "--model claude-haiku-5-5 on the fork"}}
+{"dir": "verdict", "data": {"question": "Q7", "status": "PASS", "text": "steered message is an attachment (source_uuid=command_id) inside turn 2; cut at it keeps turn 2 up to the tool result"}}
+{"dir": "verdict", "data": {"question": "Q8", "status": "PARTIAL", "text": "behind compaction by flag: False; rewind_conversation: {'plain': 'target_not_found', 'behind': 'target_not_found'}; after compaction: {'first_after_boundary': True, 'second_after_boundary': True, 'first_by_nearest_message': True}"}}

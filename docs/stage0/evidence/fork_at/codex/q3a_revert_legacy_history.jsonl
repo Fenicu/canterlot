@@ -1,0 +1,7 @@
+{"dir": "spawn", "data": {"label": "revert-legacy", "argv": ["codex", "app-server", "--listen", "stdio://", "--enable", "default_mode_request_user_input", "--enable", "goals", "--disable", "incremental_tools"]}}
+{"dir": "revert-legacy>", "data": {"id": 2, "method": "thread/start", "params": {"approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": "danger-full-access", "cwd": "/tmp/probe/work", "model": "gpt-5.5", "developerInstructions": "", "ephemeral": false, "serviceName": "canterlot", "historyMode": "legacy"}}}
+{"dir": "revert-legacy<", "data": {"id": 2, "result": {"thread": {"id": "01a24080-db0d-7241-870b-821c2d3d0ac9", "forkedFromId": null, "historyMode": "legacy", "ephemeral": false, "cliVersion": "0.172.0"}, "model": "gpt-5.5"}}}
+{"dir": "revert-legacy>", "data": {"id": 6, "method": "thread/revert", "params": {"threadId": "01a24080-db0d-7241-870b-821c2d3d0ac9", "beforeTurnId": "01a24080-dbbc-7643-9776-bd07249065d6"}}}
+{"dir": "revert-legacy<", "data": {"error": {"code": -32600, "message": "thread/revert only supports paginated threads"}, "id": 6}}
+{"dir": "note", "data": {"text": "thread/revert on a thread with historyMode=legacy", "reply": {"code": -32600, "message": "thread/revert only supports paginated threads"}}}
+{"dir": "note", "data": {"text": "thread/rollback", "reply": "Invalid request: unknown variant `thread/rollback`, expected one of `initialize`"}}

@@ -215,3 +215,27 @@ codex app-server generate-json-schema --out <dir>   # сверка с schema-0.1
 | `FunctionCallOutputContentItem` и `Project` выше, `ServerRequest` 11 → 10 | — | единственные удаления полей и методов; ни одно не читается адаптером |
 
 Ломающих изменений для адаптера нет, правок протокола не понадобилось, минимум остаётся 0.164.0. 0.172.0 внесена в проверенные версии; живую пробу `live_probe` на ней запускает владелец отдельно, офлайн проверены схема и манифесты.
+
+## 11. Разрез разговора на сообщении N
+
+Проба 04.12.2026, задача плана №437: как отрезать разговор перед сообщением N («Откатить сюда») и как завести новую сессию с историей строго до N («Ветка отсюда»). Codex 0.172.0, `codex app-server --listen stdio://` с `experimentalApi`, как у адаптера, провайдер — заглушка на loopback ([spikes/fork-probe](../../spikes/fork-probe)), без учётных данных и настоящих моделей. Разговор из трёх ходов M1–M3; решающее доказательство каждого PASS — тело запроса, которое получила заглушка на следующий ввод. Воспроизведение: `python3 spikes/fork-probe/codex_probe.py`.
+
+**Сопоставление.** `userMessage.clientId` равен `command_id`; ход с ним находится через `thread/turns/list {itemsView:"full"}`, и его `id` — это `beforeTurnId` разреза. Режется только ход целиком.
+
+| № | Вопрос | Итог | RPC и факт | Доказательство |
+| --- | --- | --- | --- | --- |
+| 1 | Форк перед M2 | PASS | `thread/fork {threadId, beforeTurnId, excludeTurns:true}`; работает и `lastTurnId` хода M1, и эфемерный read-only форк бокового чата; перед M1 — пустая история. `beforeTurnId` и `lastTurnId` вместе не задаются | [q1](evidence/fork_at/codex/q1_fork_before_m2.jsonl), [варианты](evidence/fork_at/codex/q1b_fork_last_turn_id_and_ephemeral.jsonl) |
+| 2 | Источник цел | PASS | `thread/resume` в новом процессе: M1–M3 на месте | [q2](evidence/fork_at/codex/q2_source_intact.jsonl) |
+| 3 | Разрез на месте | PASS | `thread/revert {threadId, beforeTurnId}`: тот же ID, стоек после SIGKILL без нового ввода, работает в живом процессе. Только для `historyMode: paginated` — так 0.172.0 заводит тред и без этого поля; `legacy` отвечает `thread/revert only supports paginated threads`. Необратим через API (`turn not found`), строки остаются в rollout и базах `CODEX_HOME`. `thread/rollback` в 0.172.0 нет | [q3a](evidence/fork_at/codex/q3a_revert_legacy_history.jsonl), [q3b](evidence/fork_at/codex/q3b_revert.jsonl), [живой процесс](evidence/fork_at/codex/q3c_revert_live_process.jsonl) |
+| 4 | Возобновление форка | PASS | SIGKILL, затем `thread/resume` форка: разрез держится, даже если форк убит до первого ввода. Форк не зависит от последующего `revert` источника | [q4](evidence/fork_at/codex/q4_resume_fork.jsonl), [q4b](evidence/fork_at/codex/q4b_fork_killed_before_first_input.jsonl), [q3e](evidence/fork_at/codex/q3e_revert_source_after_fork.jsonl) |
+| 5 | Форк форка | PASS | `turnId` и `clientId` унаследованных ходов сохраняются; перед унаследованным M2 и перед M1 | [q5](evidence/fork_at/codex/q5_fork_of_fork.jsonl) |
+| 6 | Модель форка | PASS | `thread/fork {model}`; `thread/resume` без `model` оставляет модель форка | [q6](evidence/fork_at/codex/q6_model_on_fork.jsonl) |
+| 7 | Влитое в ход (`turn/steer`) | PARTIAL | Влитое сообщение входит в тот же ход: разрез по нему отбрасывает и M2 с его работой. Точки разреза внутри хода нет | [q7](evidence/fork_at/codex/q7_steered.jsonl) |
+| 8 | Сжатие | PASS | `thread/compact/start` на заглушке; форк и `revert` перед сообщением до сжатия возвращают исходную историю без сводки, форк после сжатия несёт сводку. Проверено на `paginated` и `legacy` (кроме `revert`) | [q8](evidence/fork_at/codex/q8_compaction.jsonl) |
+
+Ловушки:
+
+- `thread/revert` принимается **во время идущего хода**: ход исчезает молча, `turn/completed` не приходит. Воркер обязан прервать ход и дождаться конца до разреза ([q3f](evidence/fork_at/codex/q3f_cut_during_a_turn.jsonl)). `thread/fork` во время хода разрешён, кроме `lastTurnId` идущего хода.
+- Треды, заведённые старыми версиями с `legacy`-историей, `revert` не принимают; форк работает на обоих.
+
+**Вывод для canterlot.** «Ветка отсюда» — `thread/fork {beforeTurnId}` (нужен неэфемерный форк с режимом сессии, а не прошитый `ephemeral`/`read-only` бокового чата). «Откатить сюда» — тоже лучше форком с переносом сессии: обратимо и одинаково для обоих видов истории. `thread/revert` годится, если важно сохранить ID треда и необратимость приемлема. Для влитых сообщений кнопку отката не показывать или честно писать, что отрежется весь ход.

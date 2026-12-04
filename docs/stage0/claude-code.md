@@ -242,3 +242,28 @@ cargo run -- all                            # все подряд (≈30 ход�
 Переменные: `CLAUDE_CODE_ENABLE_TODO_TOOLS` и `CLAUDE_CODE_ENABLE_TASKS` в бинарнике есть. Прежнее поведение сохранилось: `=true` у первой включает список задач, `=false` у второй оставляет `TodoWrite` вместо `Task*`; других значений адаптер не шлёт.
 
 Правок адаптера не понадобилось, минимум остаётся 2.1.311, проверенные версии — 2.1.311 и 2.1.332.
+
+## 11. Разрез разговора на сообщении N
+
+Проба 04.12.2026, задача плана №437: как отрезать разговор перед сообщением N («Откатить сюда») и как завести новую сессию с историей строго до N («Ветка отсюда»). Claude Code 2.1.332, `-p` с `stream-json` на входе и выходе, как запускает адаптер, провайдер — заглушка на loopback ([spikes/fork-probe](../../spikes/fork-probe)), без учётных данных и настоящих моделей. Разговор из трёх ходов M1–M3; решающее доказательство каждого PASS — тело запроса, которое получила заглушка на следующий ввод. Воспроизведение: `python3 spikes/fork-probe/claude_probe.py`.
+
+**Сопоставление.** uuid записи транскрипта у сообщения пользователя равен `command_id`. Разрез по флагу берёт предыдущую запись цепочки: `parentUuid` записи N (это может быть ответ или вложение). У первого сообщения `parentUuid` пуст: пустая история — это обычная новая сессия. Влитое сообщение (§ вопрос 7) лежит вложением `queued_command`, его `command_id` — в `attachment.source_uuid`.
+
+| № | Вопрос | Итог | Команда и факт | Доказательство |
+| --- | --- | --- | --- | --- |
+| 1 | Форк перед M2 | PASS | `--resume P --fork-session --session-id N --resume-session-at <parentUuid M2>`: в режиме `stream-json` флаг работает, модель получила только M1, ответ и новый ввод; файл источника не изменился. Источник может быть живым процессом | [q1](evidence/fork_at/claude-code/q1_fork_before_m2.jsonl), [живой источник](evidence/fork_at/claude-code/q1_q3_on_live_process.jsonl) |
+| 2 | Источник цел | PASS | `--resume P` в новом процессе: M1–M3 на месте | [q2](evidence/fork_at/claude-code/q2_source_intact.jsonl) |
+| 3 | Разрез на месте | PASS с оговорками | `control_request` `{"subtype":"rewind_conversation","target_message_uuid":<M2>,"last_seen_user_message_uuid":<M3>}`, форма не документирована. Тот же ID сессии, работает и в живом процессе. Без `last_seen_user_message_uuid` отбросить можно только последний ход (`stale_target`, `unseen_later_turn`). Стоек после SIGKILL, только если после разреза был новый ввод; без ввода разрез переживает штатный выход, но не SIGKILL. Старые записи остаются в файле, но `--resume-session-at` их больше не находит, то есть вернуть нечем | [без last_seen](evidence/fork_at/claude-code/q3_rewind_needs_last_seen.jsonl), [без ввода](evidence/fork_at/claude-code/q3a_rewind_then_kill_or_eof_without_input.jsonl), [с вводом](evidence/fork_at/claude-code/q3b_rewind_then_input_then_kill.jsonl) |
+| 3а | `--resume-session-at` без форка | FAIL как откат | Разрез действует в процессе, но лист цепочки записывается строкой `last-prompt` только при штатном выходе: после SIGKILL следующий `--resume` поднимает старую ветку, даже если новый ввод уже отработал | [q3c](evidence/fork_at/claude-code/q3c_resume_session_at_without_fork.jsonl) |
+| 4 | Возобновление форка | PASS | SIGKILL, затем `--resume N` без флагов разреза: разрез держится. Форк, убитый до первого ввода, не записан (`No conversation found`): перезапуск обязан повторить все флаги форка, включая `--resume-session-at` | [q4](evidence/fork_at/claude-code/q4_resume_fork.jsonl), [q4b](evidence/fork_at/claude-code/q4b_fork_killed_before_first_input.jsonl) |
+| 5 | Форк форка | PASS | uuid унаследованных сообщений сохраняются; разрез перед унаследованным M2 тем же способом, перед M1 — новая сессия (или `rewind_conversation` к M1) | [q5](evidence/fork_at/claude-code/q5_fork_of_fork.jsonl) |
+| 6 | Модель форка | PASS | `--model` на запуске форка | [q6](evidence/fork_at/claude-code/q6_model_on_fork.jsonl) |
+| 7 | Влитое в ход | PASS | Разрез по `parentUuid` вложения (или `rewind_conversation` к `command_id`) оставляет ход, в который вливали, до результата инструмента включительно | [q7](evidence/fork_at/claude-code/q7_steered.jsonl) |
+| 8 | Сжатие | PARTIAL | Сообщение до границы `/compact` не режется ничем: флаг отвечает `No message found`, `rewind_conversation` — `target_not_found` (и с `allow_target_behind_compaction`). После границы форк по `parentUuid` работает | [q8](evidence/fork_at/claude-code/q8_compaction.jsonl) |
+
+Ловушки:
+
+- CLI сравнивает uuid в `rewind_conversation` по первым 24 знакам (так строятся производные uuid блоков). Настоящие UUIDv7 из разных миллисекунд различаются; выдуманные подряд идущие id — нет, и разрез молча уходит на чужое сообщение.
+- `--resume-session-at` включает названную запись, а не отбрасывает её. `--resume-drops-turn` отклоняет разрез, захватывающий больше одного хода: для отката его не передавать ([q3d](evidence/fork_at/claude-code/q3d_drops_turn_guard.jsonl)).
+
+**Вывод для canterlot.** «Ветка отсюда» и «Откатить сюда» делать форком (`--fork-session --resume-session-at`) с переносом сессии на новый ID: источник цел, откат обратим переключением обратно, стойкость не зависит от того, как умер процесс. `rewind_conversation` не нужен: он не документирован, необратим и требует нового ввода, чтобы пережить SIGKILL. Сообщения до сжатия нативно не режутся, для них остаётся пересказ истории текстом.

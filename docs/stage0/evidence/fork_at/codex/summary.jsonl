@@ -1,0 +1,9 @@
+{"dir": "outside_network_refused", "data": ["CONNECT api.github.com:443", "CONNECT chatgpt.com:443", "CONNECT github.com:443"]}
+{"dir": "verdict", "data": {"question": "Q1", "status": "PASS", "text": "thread/fork {threadId, beforeTurnId: turn of M2, excludeTurns: true}; source turns unchanged"}}
+{"dir": "verdict", "data": {"question": "Q4", "status": "PASS", "text": "SIGKILL, then thread/resume of the fork: the cut holds"}}
+{"dir": "verdict", "data": {"question": "Q2", "status": "PASS", "text": "thread/resume of the source in a new process: M1-M3 are all there"}}
+{"dir": "verdict", "data": {"question": "Q3", "status": "PASS", "text": "thread/revert {threadId, beforeTurnId}: same id, durable; no way back to removed turns through the API"}}
+{"dir": "verdict", "data": {"question": "Q5", "status": "PASS", "text": "inherited turn ids preserved=True; fork of a fork before inherited M2 and M1 works"}}
+{"dir": "verdict", "data": {"question": "Q6", "status": "PASS", "text": "thread/fork {model: gpt-5.4-mini}: provider saw gpt-5.4-mini"}}
+{"dir": "verdict", "data": {"question": "Q7", "status": "PARTIAL", "text": "steered message shares the turn id of M2 (same_turn=True); a cut by it also drops M2 and its work (True)"}}
+{"dir": "verdict", "data": {"question": "Q8", "status": "PASS", "text": "cuts around a manual compaction: {'paginated fork before M2': True, 'paginated fork before first turn after compaction': True, 'revert before M2': True, 'legacy fork before M2': True, 'legacy fork before first turn after compaction': True}"}}

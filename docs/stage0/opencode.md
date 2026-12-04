@@ -494,3 +494,30 @@ env -i PATH=... HOME=... XDG_DATA_HOME=<свой> XDG_CONFIG_HOME=<свой> \
 L2-тесты `opencode_live.rs` на 2.4.1: 40 из 43. `real_child_todo_list_goes_to_the_lane_of_its_call` не проходит, потому что фоновый потомок и родитель берут ответы заглушки по очереди: список задач приходит от родителя, а не от потомка, и дорожку вызова не проверить тем же сценарием. `real_mcp_elicitation_is_refused_and_the_call_returns` не проходит: чужой локальный MCP-сервер из файла конфигурации остаётся в статусе `pending`, тогда как сервер canterlot подключается; нужна живая проверка владельца. `real_retry_of_a_rate_limit_finishes_the_same_turn` падает и на 2.2.6 с неизменённым кодом — от версии CLI не зависит. Проверенные версии: 2.1.4, 2.2.5, 2.2.6 и 2.4.1; минимум остаётся 2.1.4.
 
 Живая проверка 25.11.2026 на настоящей модели через canterlot закрыла оба вопроса. MCP-серверы владельца (canterlot и context7) подключились, и их инструменты вызывались. Свой список задач у сессии принят. Фоновый субагент отработал и вернул результат отдельным сообщением, а его список задач хаб положил в дорожку его вызова, отдельно от списка родителя. Оба провала L2 — особенности сценария на заглушке, а не адаптера.
+
+## 12. Разрез разговора на сообщении N
+
+Проба 04.12.2026, задача плана №437: как отрезать разговор перед сообщением N («Откатить сюда») и как завести новую сессию с историей строго до N («Ветка отсюда»). OpenCode 2.4.1, `opencode serve --stdio --port 0`, как у адаптера, провайдер — заглушка на loopback ([spikes/fork-probe](../../spikes/fork-probe)), без учётных данных и настоящих моделей. Разговор из трёх ходов M1–M3; решающее доказательство каждого PASS — тело запроса, которое получила заглушка на следующий ввод. Воспроизведение: `python3 spikes/fork-probe/opencode_probe.py`.
+
+**Сопоставление.** В сессии, где сообщение принято впервые, его id — `msg_<command_id без дефисов>`. **Форк переименовывает унаследованные сообщения** в `msg_<id события>_<seq>`, поэтому в форке искать по `metadata.canterlot_command`, который адаптер уже передаёт в `prompt` и который форк сохраняет. Свои сообщения форка сохраняют заказанный id.
+
+| № | Вопрос | Итог | Запрос и факт | Доказательство |
+| --- | --- | --- | --- | --- |
+| 1 | Форк перед M2 | PASS | `POST /api/session/{id}/fork {"before":"msg_…"}`; без `before` — вся история; перед M1 — пустая; неизвестный id — `MessageNotFoundError`. Источник не изменился | [q1](evidence/fork_at/opencode/q1_fork_before_m2.jsonl), [края](evidence/fork_at/opencode/q1b_fork_edges.jsonl) |
+| 2 | Источник цел | PASS | Новый сервер на той же базе: M1–M3 на месте | [q2](evidence/fork_at/opencode/q2_source_intact.jsonl) |
+| 3 | Разрез на месте | PASS | `POST …/revert/stage {"messageID"}` — обратимо, пока стадия не закрыта: `DELETE …/revert` возвращает всё. `POST …/revert/commit` удаляет строки из базы (`session_message`), вернуть нечем. **Следующий `prompt` при открытой стадии сам фиксирует разрез.** Стадия переживает SIGKILL | [stage и clear](evidence/fork_at/opencode/q3a_stage_then_clear.jsonl), [stage и prompt](evidence/fork_at/opencode/q3b_stage_kill_then_prompt.jsonl), [commit](evidence/fork_at/opencode/q3c_stage_commit_kill.jsonl) |
+| 4 | Возобновление форка | PASS | SIGKILL сервера, новый сервер: разрез держится | [q4](evidence/fork_at/opencode/q4_resume_fork.jsonl) |
+| 5 | Форк форка | PASS | По id, которые перечисляет сам форк; id источника в нём не найдены (`MessageNotFoundError`). При каждом форке унаследованные id меняются снова | [q5](evidence/fork_at/opencode/q5_fork_of_fork.jsonl) |
+| 6 | Модель форка | PASS | У `fork` поля модели нет; `POST …/model` до первого ввода, как уже делает `fork_session` | [q6](evidence/fork_at/opencode/q6_model_on_fork.jsonl) |
+| 7 | Влитое (`delivery:"steer"`) | PASS | Влитое — отдельное сообщение со своим id; разрез перед ним оставляет ход, в который вливали | [q7](evidence/fork_at/opencode/q7_steered.jsonl) |
+| 8 | Сжатие | PASS | `POST …/compact` на заглушке; форк и `revert` перед сообщением до сжатия возвращают исходную историю, форк после сжатия несёт сводку | [q8](evidence/fork_at/opencode/q8_compaction.jsonl) |
+
+Ловушки:
+
+- `before` — граница по порядку любой записи, а не только сообщения пользователя: перед ответом в форке остаётся ввод без ответа.
+- При открытой стадии список сообщений по-прежнему показывает всё (признак — `session.revert`), а полный `fork` такой сессии берёт всю историю, включая «откатанную».
+- `revert/stage` во время хода — 409 `SessionBusyError` ([q3d](evidence/fork_at/opencode/q3d_stage_during_a_turn.jsonl)); `fork` во время хода принимается.
+- Сводка сжатия принимается только в формате шаблона, иначе `session.compaction.failed`.
+- `files` у `revert/stage` не проверялся: адаптер задаёт `snapshots: false`.
+
+**Вывод для canterlot.** «Ветка отсюда» — `fork {before}`. «Откатить сюда» — `revert/stage` + `revert/commit`: тот же ID и id сообщений не переименовываются; если нужна отмена, держать стадию до следующего ввода (`DELETE …/revert`). Альтернатива без удаления данных — форк с переносом сессии, тогда после него сопоставлять только по `metadata.canterlot_command`.

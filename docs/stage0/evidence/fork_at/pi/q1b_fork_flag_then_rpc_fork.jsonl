@@ -1,0 +1,13 @@
+{"dir": "spawn", "data": {"label": "flag-fork", "argv": ["node", "/tmp/probe/exec/canterlot-pi-launcher.mjs", "--agent-dir", "/tmp/probe/agent", "--session-dir", "/tmp/probe/sessions", "-e", "/tmp/probe/exec/canterlot-pi-gate-first.mjs", "--fork", "/tmp/probe/sessions/2026-12-04T10-02-49-688Z_01a24081-abd6-774d-a852-259e4abf1cac.jsonl"]}}
+{"dir": "note", "data": {"text": "--fork <file> (side-chat form) copies the whole history", "entry_ids_preserved": true}}
+{"dir": "flag-fork>", "data": {"id": "p3", "type": "fork", "entryId": "c4c21080"}}
+{"dir": "flag-fork<", "data": {"id": "p3", "type": "response", "command": "fork", "success": true, "data": {"text": "msg-BRAVO", "cancelled": false}}}
+{"dir": "provider_request", "data": {"n": 8, "path": "/v1/chat/completions", "model": "m", "messages": [{"role": "system", "text": "[system prompt, 2418 chars]"}, {"role": "user", "text": "msg-ALPHA"}, {"role": "assistant", "text": "ANSWER-ALPHA"}, {"role": "user", "text": "msg-INDIA"}]}}
+{"dir": "note", "data": {"text": "history of msg-INDIA", "expected": ["ALPHA", "INDIA"], "forbidden": ["BRAVO", "CHARLIE"], "missing": [], "leaked": [], "ok": true}}
+{"dir": "note", "data": {"text": "--fork then RPC fork", "ok": true, "files_created": 2, "full_copy_left_behind": true}}
+{"dir": "flag-fork>", "data": {"id": "p5", "type": "fork", "entryId": "00000000"}}
+{"dir": "flag-fork<", "data": {"id": "p5", "type": "response", "command": "fork", "success": false, "error": "Invalid entry ID for forking"}}
+{"dir": "note", "data": {"text": "fork with an unknown entry id", "success": false, "error": "Invalid entry ID for forking"}}
+{"dir": "flag-fork>", "data": {"id": "p7", "type": "fork", "entryId": "a368fee0"}}
+{"dir": "flag-fork<", "data": {"id": "p7", "type": "response", "command": "fork", "success": false, "error": "Invalid entry ID for forking"}}
+{"dir": "note", "data": {"text": "fork at an assistant entry", "success": false, "error": "Invalid entry ID for forking"}}
