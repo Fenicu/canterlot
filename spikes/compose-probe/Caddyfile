@@ -1,0 +1,27 @@
+# Прототип пробы: HTTP на localhost. CSP выпуска здесь не ставится.
+{
+    auto_https off
+    admin off
+}
+
+:80 {
+    route {
+        request_header -Remote-*
+        request_header -X-Forwarded-*
+        request_header -X-Canterlot-Proxy
+        request_header -X-Canterlot-Client-Ip
+        header X-Content-Type-Options "nosniff"
+        @api path /api/* /healthz /readyz
+        handle @api {
+            reverse_proxy hub:8080 {
+                header_up X-Canterlot-Proxy {file./run/cprobe-secrets/proxy}
+                header_up X-Canterlot-Client-Ip {remote_host}
+            }
+        }
+        handle {
+            root * /srv/canterlot-web/build
+            try_files {path} /200.html
+            file_server
+        }
+    }
+}
