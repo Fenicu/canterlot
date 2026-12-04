@@ -29,6 +29,12 @@ use tokio::time::sleep;
 use uuid::Uuid;
 
 const QUIET: Duration = Duration::from_millis(300);
+/// Окно тишины длиннее любого прогона теста: само оно не истекает, время двигает
+/// [`Bench::elapse`].
+const LONG_QUIET: Duration = Duration::from_secs(10 * 60);
+/// Шаг [`Bench::elapse`]: больше [`LONG_QUIET`], но меньше 30 минут, после которых молчащий
+/// фон перестаёт держать сессию.
+const ELAPSED: &str = "20 minutes";
 const HARNESSES: [&str; 3] = [
     "synthetic",
     "synthetic-exit-on-interrupt",
@@ -177,6 +183,62 @@ impl Bench {
         until("execution stopped", async || {
             let state = &self.p.detail(id).await["execution"]["state"];
             state.is_null() || state == "stopped"
+        })
+        .await;
+    }
+
+    /// «Прошло [`ELAPSED`]»: отметки времени сессии, от которых хаб отсчитывает тишину и
+    /// собирает итог, уезжают в прошлое вместе. Блокировка очереди та же, что у приёма
+    /// журнала и пересчёта проекции, поэтому они не пишут поверх сдвига.
+    async fn elapse(&self, id: Uuid) {
+        let mut tx = self.p.pool.begin().await.unwrap();
+        sqlx::query("select 1 from queue_state where conversation_id=$1 for update")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for update in [
+            "update runs set started_at=started_at-$2::interval,
+                 finished_at=finished_at-$2::interval where conversation_id=$1",
+            "update executions set last_event_at=last_event_at-$2::interval
+                 where conversation_id=$1",
+            "update blocks set created_at=created_at-$2::interval,
+                 updated_at=updated_at-$2::interval where conversation_id=$1",
+            "update conversation_derived set activity_since=activity_since-$2::interval
+                 where conversation_id=$1",
+            "update session_subscriptions set armed_at=armed_at-$2::interval where target_id=$1",
+        ] {
+            sqlx::query(update)
+                .bind(id)
+                .bind(ELAPSED)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+
+    /// Проекция простаивает с таким числом фоновых задач, а всё присланное исполнением,
+    /// вплоть до фазы ожидания ввода, уже принято: после этого отметки времени не двигаются.
+    async fn idle_after(&self, id: Uuid, background: i32, answer: &str) {
+        until("turn is fully ingested", async || {
+            sqlx::query_scalar(
+                "select exists(select 1 from conversation_derived d
+                     join executions e on e.conversation_id=d.conversation_id
+                     where d.conversation_id=$1 and d.activity_state='idle'
+                       and coalesce((d.activity_evidence->>'background_work')::int,0)=$2
+                       and e.phase='awaiting_input' and not e.wake_turn
+                       and exists(select 1 from runs r where r.conversation_id=$1
+                                    and r.finished_at is not null)
+                       and exists(select 1 from blocks b where b.conversation_id=$1
+                                    and b.state='final' and b.content=$3))",
+            )
+            .bind(id)
+            .bind(background)
+            .bind(answer)
+            .fetch_one(&self.p.pool)
+            .await
+            .unwrap()
         })
         .await;
     }
@@ -1350,19 +1412,26 @@ async fn send_to_a_stopped_target_is_heard_after_the_owner_resumes_it() {
 
 /// Фон кончился намного позже хода, ход пробуждения начался сразу за ним: окно тишины должно
 /// отсчитываться от конца фона, иначе родитель получит итог первого хода и оглохнет.
+/// Конец фона и ход пробуждения запускаются файлами, а «намного позже» и истечение окна
+/// задаются сдвигом отметок времени: от нагрузки машины тест не зависит.
 #[tokio::test]
 async fn wake_turn_right_after_background_is_the_reported_result() {
     let pool = canterlot_hub::testkit::db().await;
-    let mut b = Bench::new(&pool).await;
+    let mut options = options();
+    options.activity.idle_quiet = LONG_QUIET;
+    // Сдвиг времени не должен выглядеть долгим простоем с фоном: это отдельное событие.
+    options.activity.idle_background_max = Duration::from_secs(60 * 60);
+    let mut b = Bench::with(&pool, options).await;
     let work = b.p.work.clone();
     let parent = b.session("synthetic", &work).await;
+    let (background_gate, wake_gate) = (work.join("background-gate"), work.join("wake-gate"));
     let brief = script(json!([
         background("running"),
         {"delta": "Запустила фон"},
         {"after_turn": [
-            {"delay_ms": QUIET.as_millis() as u64 * 3},
+            {"wait_file": background_gate},
             background("completed"),
-            {"delay_ms": QUIET.as_millis() as u64 / 2},
+            {"wait_file": wake_gate},
             {"adopt": true},
             {"delta": "Итог после фона"}
         ]}
@@ -1373,11 +1442,31 @@ async fn wake_turn_right_after_background_is_the_reported_result() {
             json!({"harness": "synthetic", "model": "synthetic-small", "brief": brief}),
         )
         .await;
+    let open = vec![(parent, child, None)];
+
+    b.idle_after(child, 1, "Запустила фон").await;
+    b.elapse(child).await;
+    fs::write(&background_gate, "").unwrap();
+    // Проекция и решение подписки пишутся одной транзакцией: раз конец фона виден в проекции,
+    // хаб уже решил, отдавать ли итог.
+    b.idle_after(child, 0, "Запустила фон").await;
+    assert_eq!(
+        b.subscriptions(child).await,
+        open,
+        "background has just ended: the first turn's result is not final"
+    );
+
+    fs::write(&wake_gate, "").unwrap();
+    b.idle_after(child, 0, "Итог после фона").await;
+    b.elapse(child).await;
     let report = b.report_with(parent, "is now idle").await;
     assert!(report.contains("Итог после фона"), "{report}");
     b.quiet(&[parent, child]).await;
-    sleep(QUIET * 2).await;
     assert_eq!(b.reports(parent).await.len(), 1);
+    assert_eq!(
+        b.subscriptions(child).await,
+        vec![(parent, child, Some("idle".to_owned()))]
+    );
     b.finish().await;
 }
 

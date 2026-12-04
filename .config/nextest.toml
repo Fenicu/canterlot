@@ -106,14 +106,6 @@ retries = 2
 filter = 'test(=dictation_buffers_while_loading_and_finishes_with_final)'
 retries = 2
 
-# QUARANTINE: 27.11 упал в проверке main и у делегата #302; отдельно на спокойной машине 1/15 на
-# main и 2/30 на v1.53.1, то есть было и до этих изменений. Родитель получает итог первого
-# хода («Запустила фон») вместо хода пробуждения: окно тишины, видимо, иногда отсчитывается
-# от конца хода, а не от конца фона. Причина не найдена, повтор разрешён только этому тесту.
-[[profile.default.overrides]]
-filter = 'test(=session_tools_e2e::wake_turn_right_after_background_is_the_reported_result)'
-retries = 2
-
 # QUARANTINE: два падения в гейтах подряд (1.60.0 при load1 0.49 и 1.61.0, 02.12) —
 # singleton.rs:234, still_held() вернул true после оборванного по таймауту pg_sleep: соединение,
 # видимо, успело ответить на проверку. Отдельно и в check.sh проходит. Причина не найдена,
