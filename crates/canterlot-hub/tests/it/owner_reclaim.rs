@@ -1,6 +1,8 @@
 //! Выход из `owner_lost`: то же сопровождение живо, воркер доказал это и пишет факт в CJ, либо
 //! группа подтверждённо пуста, машина перезагружена или решил владелец.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use canterlot_hub::{
     delivery::control::{
         self, ResolveOwnerLostOutcome, StopExecutionOutcome, request_stop_execution,
@@ -16,6 +18,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::cases::{Snapshot, restore, run_cases};
+use crate::support::locks::{assert_free, finished_or_waiting, pid};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -687,4 +690,39 @@ async fn reclaim_exit_cases() {
         resolve_ends_with_a_reclaim_when_the_supervisor_was_alive,
         resolve_goes_only_to_a_session_that_agreed_to_it,
     );
+}
+
+/// Конец исполнения без сопровождения закрывает и журнал фактов. Его курсор берётся раньше
+/// очереди, как у корзины и удаления: они держат курсор и ждут очередь.
+#[tokio::test]
+async fn a_terminal_fact_without_a_supervisor_takes_the_journal_before_the_queue() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::new(&pool).await;
+    run.lose_owner().await;
+    let (conversation, journal) = (run.seed.conversation_id, run.sj);
+    let failed = run.fact("failed", "supervisor_died");
+    let mut removal = pool.begin().await.unwrap();
+    sqlx::query("select journal_id from journal_cursors where journal_id=$1 for update")
+        .bind(journal)
+        .execute(&mut *removal)
+        .await
+        .unwrap();
+    let holder = pid(&mut removal).await;
+    let done = AtomicBool::new(false);
+    let fact = async {
+        run.send_cj(vec![failed]).await;
+        done.store(true, Ordering::SeqCst);
+    };
+    let probe = async {
+        finished_or_waiting(&pool, holder, &done).await;
+        assert_free(
+            &mut removal,
+            "select conversation_id from queue_state where conversation_id=$1 for update nowait",
+            conversation,
+        )
+        .await;
+        removal.commit().await.unwrap();
+    };
+    tokio::join!(fact, probe);
+    assert_eq!(run.state().await.0, "failed");
 }

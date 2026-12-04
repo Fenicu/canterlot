@@ -2133,6 +2133,22 @@ async fn apply_execution_fact(
             .await?
             .unwrap_or(false),
         };
+    // Конец без сопровождения закрывает и его журнал фактов (`close_dead_journal`). Курсор
+    // берётся здесь, раньше очереди: корзина и удаление держат курсор и ждут очередь.
+    if matches!(to, ExecutionState::Stopped | ExecutionState::Failed)
+        && matches!(
+            outcome,
+            Some("supervisor_died" | "admin_resolved" | "machine_rebooted")
+        )
+    {
+        sqlx::query(
+            "select journal_id from journal_cursors
+             where execution_id=$1 and kind='sj' order by journal_id for update",
+        )
+        .bind(execution_id)
+        .execute(&mut *conn)
+        .await?;
+    }
     match executions::set_state_in_tx(conn, execution_id, to, outcome, correlation_id).await {
         Ok(()) => {
             if wakes_input {

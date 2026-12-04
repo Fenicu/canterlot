@@ -3341,23 +3341,10 @@ async fn side_removal_survives_a_terminal_journal_fact() {
     };
     let release = async {
         blocked_backends(&pool, 2).await;
-        // Переход закроет курсор SJ после очереди: ждущее очередь удаление держать его не должно.
-        let held = sqlx::query(
-            "select journal_id from journal_cursors where execution_id=$1 and kind='sj'
-             for update nowait",
-        )
-        .bind(execution.execution_id)
-        .fetch_one(&pool)
-        .await
-        .err();
         blocker.commit().await.unwrap();
-        held
     };
-    let (terminal, removed, held) = tokio::join!(terminal, removal, release);
-    assert!(
-        held.is_none(),
-        "removal holds the cursor while it waits: {held:?}"
-    );
+    // Курсор SJ переход берёт раньше очереди, и удаление встречно ему не идёт.
+    let (terminal, removed, ()) = tokio::join!(terminal, removal, release);
     terminal.expect("the terminal fact must not deadlock");
     removed.expect("the removal must not deadlock");
     let closed: (String, bool) = sqlx::query_as(
