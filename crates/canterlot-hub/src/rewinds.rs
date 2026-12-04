@@ -1573,6 +1573,25 @@ fn fitting_preface(
     }
 }
 
+/// Конверт выдачи без заметок, по которому проверяется, помещаются ли они. Только у разговора
+/// с откатом: после него заметки могли отложиться и не должны вытолкнуть следующий ввод за
+/// пределы протокола.
+pub(crate) async fn notes_envelope(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    command_id: Uuid,
+) -> Result<Option<Value>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select c.payload-'rewind_preface'-'rewind_id'-'rewind_excerpt' from commands c
+          where c.id=$2 and exists(select 1 from conversation_rewinds r
+                                    where r.conversation_id=$1 and r.state<>'undone')",
+    )
+    .bind(conversation_id)
+    .bind(command_id)
+    .fetch_optional(conn)
+    .await
+}
+
 /// Что выдача получила от отката.
 pub(crate) enum Preface {
     NotNeeded,

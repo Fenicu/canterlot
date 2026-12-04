@@ -1423,11 +1423,17 @@ pub(crate) async fn request_send_now_in_tx(
             // свободная заметка пропустила бы влитый ввод, а привязанная прошлой выдачей
             // осталась бы у принятого ввода, не побывав в тексте. `note_ids` говорит
             // квитанции, какие заметки в этом тексте были.
+            let envelope =
+                crate::rewinds::notes_envelope(&mut *conn, conversation_id, deliver_command_id)
+                    .await?;
+            let fits = |content: &Value| {
+                envelope
+                    .as_ref()
+                    .is_none_or(|payload| crate::rewinds::fits_with_content(payload, content))
+            };
             let noted =
-                super::dispatch::with_service_notes(&mut *conn, conversation_id, input_id, &|_| {
-                    true
-                })
-                .await?;
+                super::dispatch::with_service_notes(&mut *conn, conversation_id, input_id, &fits)
+                    .await?;
             let steer_command_id = Uuid::now_v7();
             sqlx::query(
                     "insert into commands (id, machine_id, conversation_id, execution_id,

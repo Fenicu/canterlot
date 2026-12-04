@@ -2468,6 +2468,49 @@ async fn notes_that_do_not_fit_beside_the_history_wait(pool: PgPool) {
     assert!(texts(&rig.payload(command).await["content"]).contains("ддд"));
 }
 
+/// Засев прошёл, приставки больше нет, а отложенная заметка всё ещё не должна выталкивать ввод
+/// за пределы протокола: ни при выдаче, ни при «Отправить сейчас».
+async fn deferred_notes_wait_for_a_later_carrier_that_fits(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    // «Отправить сейчас» есть не у всякого харнесса.
+    rig.claude().await;
+    rig.rewind(second.input).await;
+    let execution = rig.restarted(old, "native-2").await;
+    let long = note_for(&rig, "д".repeat(131_000)).await;
+    rig.turn(execution, "дальше", "ответ").await;
+
+    let large = "ж".repeat(20_000);
+    rig.say(&large).await;
+    let (command, attempt) = rig.dispatched().await;
+    let payload = rig.payload(command).await;
+    assert!(payload["rewind_preface"].is_null());
+    assert!(!texts(&payload["content"]).contains("ддд"));
+    rig.receipt(command, attempt, InputReceipt::Accepted).await;
+
+    let steered = rig.say(&large).await;
+    let response = rig
+        .control(&format!("inputs/{steered}/send-now"), None)
+        .await;
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    let steer = uuid(&response.json::<Value>()["requested"]["steer_command_id"]);
+    assert!(!texts(&rig.payload(steer).await["content"]).contains("ддд"));
+    rig.receipt(steer, 0, InputReceipt::TransmissionStarted)
+        .await;
+    rig.receipt(steer, 0, InputReceipt::Accepted).await;
+    rig.finish(execution, command).await;
+
+    let attached: Option<Uuid> =
+        sqlx::query_scalar("select note_attached_to from inputs where id=$1")
+            .bind(long)
+            .fetch_one(rig.pool())
+            .await
+            .unwrap();
+    assert_eq!(attached, None, "заметка всё ещё ждёт");
+    rig.say("ок").await;
+    let (command, _) = rig.dispatched().await;
+    assert!(texts(&rig.payload(command).await["content"]).contains("ддд"));
+}
+
 async fn an_input_that_cannot_fit_is_held_visibly_and_editable(pool: PgPool) {
     let (rig, old, _, second) = two_turns(pool).await;
     rig.rewind(second.input).await;
@@ -2520,6 +2563,7 @@ async fn rewind_envelope_table() {
     run_cases!(pool.clone(), before = restore;
         notes_that_do_not_fit_beside_the_history_wait,
         an_input_that_cannot_fit_is_held_visibly_and_editable,
+        deferred_notes_wait_for_a_later_carrier_that_fits,
     );
 }
 

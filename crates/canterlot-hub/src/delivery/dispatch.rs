@@ -384,8 +384,12 @@ pub async fn dispatch_next(
         }
     };
     queue.hold_reasons.0.retain(|reason| *reason != too_large);
+    let envelope = match fitted {
+        Some(payload) => Some(payload),
+        None => crate::rewinds::notes_envelope(&mut *conn, conversation_id, command_id).await?,
+    };
     let fits = |content: &Value| {
-        fitted
+        envelope
             .as_ref()
             .is_none_or(|payload| crate::rewinds::fits_with_content(payload, content))
     };
