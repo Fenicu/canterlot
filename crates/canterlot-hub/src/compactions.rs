@@ -172,10 +172,6 @@ pub async fn apply_event(
             .bind(event.scope_seq)
             .execute(&mut *conn)
             .await?;
-        let mark =
-            crate::rewinds::item_mark(conn, run.conversation_id, event.scope_seq, run.execution_id)
-                .await?;
-        crate::rewinds::mark_event_in_tx(conn, run.conversation_id, event.scope_seq, mark).await?;
     } else {
         let pre_tokens: Option<i64> = if fact.pre_tokens > 0 {
             Some(i64::try_from(fact.pre_tokens).map_err(|_| invalid("pre tokens"))?)

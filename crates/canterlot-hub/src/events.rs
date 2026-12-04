@@ -81,7 +81,7 @@ pub async fn append(conn: &mut PgConnection, ev: NewEvent) -> Result<StoredEvent
                 case when $3 = any($8) and exists(select 1 from conversation_rewinds r
                               where r.conversation_id = $4 and r.state <> 'undone')
                      then $6 || jsonb_strip_nulls(jsonb_build_object(
-                                    'rewound_by', canterlot_rewound_event($4, $3, $6)))
+                                    'rewound_by', canterlot_rewound_event($4, $3, $6, last_seq)))
                      else $6 end,
                 $7 from next_seq
          returning id, scope, scope_seq, kind, conversation_id, execution_id,

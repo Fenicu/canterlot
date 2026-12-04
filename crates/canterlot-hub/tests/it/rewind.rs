@@ -12,6 +12,7 @@ use std::{
 use axum::http::Method;
 use canterlot_hub::{
     blocks::{self, ExecutionRef, checksum},
+    compactions,
     config::SessionToolsConfig,
     deletion,
     delivery::{
@@ -27,7 +28,9 @@ use canterlot_hub::{
     side,
     testkit::{self, TestResponse},
 };
-use canterlot_proto::worker::v1::{BlockDelta, BlockFinal, BlockStarted, GoalChanged};
+use canterlot_proto::worker::v1::{
+    BlockDelta, BlockFinal, BlockStarted, CompactionEvent, GoalChanged,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -2678,12 +2681,74 @@ async fn late_updates_of_rewound_items_are_marked(pool: PgPool) {
     assert_events_match_schema(rig.pool(), rig.id, &["block_delta"]).await;
 }
 
+async fn assert_event_marked(rig: &Rig, kind: &str, rewind: &Value) {
+    let payload: Value = sqlx::query_scalar(
+        "select payload from events where scope=$1 and kind=$2 order by scope_seq desc limit 1",
+    )
+    .bind(format!("conversation:{}", rig.id))
+    .bind(kind)
+    .fetch_one(rig.pool())
+    .await
+    .unwrap();
+    assert_eq!(&payload["rewound_by"], rewind, "{kind}: {payload}");
+}
+
+/// Финиш сжатия без старта получает место в ленте после своего события.
+async fn a_late_compaction_finish_is_marked(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    let rewind = rig.rewind(second.input).await["id"].clone();
+    // Поздний старт прежнего CLI и финиш без старта.
+    for (started, kind) in [(true, "compaction_started"), (false, "compaction_finished")] {
+        let mut conn = rig.pool().begin().await.unwrap();
+        compactions::apply_event(
+            &mut conn,
+            &rig.execution_ref(old),
+            &CompactionEvent {
+                id: Uuid::now_v7().to_string(),
+                execution_id: old.to_string(),
+                started,
+                ok: true,
+                ..Default::default()
+            },
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        conn.commit().await.unwrap();
+        assert_event_marked(&rig, kind, &rewind).await;
+    }
+}
+
+/// Предложение настройки от гаснущего исполнения, пришедшее после отката.
+async fn a_late_settings_proposal_is_marked(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    let rewind = rig.rewind(second.input).await["id"].clone();
+    let caller = Caller {
+        owner_id: rig.f.owner,
+        conversation_id: rig.id,
+        execution_id: old,
+        machine_id: rig.f.machine,
+        call_id: Uuid::now_v7(),
+    };
+    session_tools::call(
+        &rig.tools(),
+        &caller,
+        "settings.propose_whitelist",
+        json!({"entries":[{"harness":"claude_code","model":"haiku"}],"reason":"x","base_revision":0}),
+    )
+    .await
+    .unwrap();
+    assert_event_marked(&rig, "request_opened", &rewind).await;
+}
+
 #[tokio::test]
 async fn rewind_events_table() {
     let pool = canterlot_hub::testkit::db().await;
     Snapshot::take(&pool).await;
     run_cases!(pool.clone(), before = restore;
         late_updates_of_rewound_items_are_marked,
+        a_late_compaction_finish_is_marked,
+        a_late_settings_proposal_is_marked,
     );
 }
 

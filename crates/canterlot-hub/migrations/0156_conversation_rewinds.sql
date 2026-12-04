@@ -114,17 +114,18 @@ language sql stable as $$
 $$;
 
 -- Откат записи ленты, о которой говорит событие: по ней же размечаются и поздние
--- обновления (дельты, вложения, запросы, сжатия).
-create function canterlot_rewound_event(conversation uuid, kind text, payload jsonb) returns uuid
+-- обновления (дельты, вложения, запросы, сжатия). `at` — место самого события: запись,
+-- открытая им, своего места ещё не получила.
+create function canterlot_rewound_event(conversation uuid, kind text, payload jsonb, at bigint) returns uuid
 language sql stable as $$
   select case
     when kind like 'block\_%' then canterlot_rewound_block((payload->>'block_id')::uuid)
     when kind like 'request\_%' then
-      (select canterlot_rewound_item(q.conversation_id, q.created_seq, q.execution_id)
+      (select canterlot_rewound_item(q.conversation_id, coalesce(q.created_seq, at), q.execution_id)
          from requests q
         where q.id = (payload->>'request_id')::uuid and q.conversation_id = conversation)
     when kind like 'compaction\_%' then
-      (select canterlot_rewound_item(c.conversation_id, c.created_seq, c.execution_id)
+      (select canterlot_rewound_item(c.conversation_id, coalesce(c.created_seq, at), c.execution_id)
          from compactions c
         where c.id = (payload->>'id')::uuid and c.conversation_id = conversation)
     else
