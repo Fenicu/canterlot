@@ -1081,8 +1081,9 @@ new_runner_worktree() {
     seed="$root/seed"
     dir="$root/jobs/personal/job1"
     bare="$root/repos/personal/key.git"
-    mkdir -p "$seed/scripts/gate" "$seed/docker/gate" "$seed/web" "$root/repos/personal" "$root/jobs/personal"
+    mkdir -p "$seed/scripts/gate" "$seed/scripts/deploy" "$seed/docker/gate" "$seed/web" "$root/repos/personal" "$root/jobs/personal"
     cp scripts/gate/runner-gate.sh scripts/gate/in-container.sh "$seed/scripts/gate/"
+    cp scripts/deploy/traps.sh "$seed/scripts/deploy/"
     printf 'FROM scratch\n' >"$seed/docker/gate/Dockerfile"
     printf '[toolchain]\nchannel = "1.99.1"\n' >"$seed/rust-toolchain.toml"
     (
@@ -1241,6 +1242,41 @@ wait "$rg_pid" || rg_rc=$?
 name=$(sed -n 's/^run .*--name \(canterlot-gate-[0-9a-f]*-[0-9a-f]*\) .*/\1/p' "$FAKE_DOCKER_CALLS")
 [[ -n "$name" ]] || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-gate: не нашли имя контейнера в docker run'; }
 grep -qx "kill $name" "$FAKE_DOCKER_CALLS" || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-gate: TERM не убил контейнер по имени'; }
+
+# Сигнал, ждущий обработки, пока bash 5.2 разбирает $(...): без хвоста ловушки
+# (scripts/deploy/traps.sh) обработчик не выполняется, а скрипт падает с «unexpected EOF».
+# Окно воспроизводится без гонки на `--user "$(id -u):$(id -g)"`: подменённый id на -u шлёт
+# сигнал, а вторая подстановка разбирается, пока он ждёт.
+mkdir -p "$tmp/trapbin"
+cat >"$tmp/trapbin/id" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == -u ]]; then
+    read -r pid <"$tmp/runner-gate.pid"
+    kill -"\$RG_SIGNAL" "\$pid"
+    : >"$tmp/signal-sent"
+fi
+exec "$(type -P id)" "\$@"
+EOF
+chmod +x "$tmp/trapbin/id"
+for spec in 'TERM 143' 'INT 130'; do
+    read -r sig want <<<"$spec"
+    rm -rf "$rwt/.gate-out"
+    rm -f "$tmp/signal-sent"
+    : >"$FAKE_DOCKER_CALLS"
+    rg_rc=0
+    # pid известен заранее (цепочка exec). INT возвращён к умолчанию: фоновому прогону он
+    # достаётся заглушённым, а заглушённый на входе сигнал bash не даёт перехватить.
+    (printf '%s\n' "$BASHPID" >"$tmp/runner-gate.pid" \
+        && exec "${rg_env[@]}" RG_SIGNAL="$sig" PATH="$tmp/trapbin:$PATH" \
+            env --default-signal=INT,TERM bash "$rwt/scripts/gate/runner-gate.sh" "$rsha") \
+        >"$out" 2>&1 || rg_rc=$?
+    [[ -e "$tmp/signal-sent" ]] || { cat "$out" >&2; fail "runner-gate: $sig при разборе \$(...) не отправлен"; }
+    grep -qE "^kill canterlot-gate-${rsha:0:12}-[0-9a-f]{8}\$" "$FAKE_DOCKER_CALLS" \
+        || { cat "$out" "$FAKE_DOCKER_CALLS" >&2; fail "runner-gate: $sig при разборе \$(...): обработчик не выполнен (код $rg_rc)"; }
+    [[ "$rg_rc" == "$want" ]] || { cat "$out" >&2; fail "runner-gate: код после $sig при разборе \$(...): $rg_rc, а не $want"; }
+    if grep -q 'unexpected EOF' "$out"; then cat "$out" >&2; fail "runner-gate: $sig уронил разбор строки ловушки"; fi
+    if grep -q '^run ' "$FAKE_DOCKER_CALLS"; then fail "runner-gate: после $sig контейнер всё равно запущен"; fi
+done
 
 # gate-remote.sh --local: рабочая копия — связанный worktree этого репозитория, и
 # контейнеру нужен общий каталог git по его собственному пути (иначе in-container.sh не
