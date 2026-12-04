@@ -97,6 +97,7 @@ install_worker_guard() {
 }
 cleanup_rollback() {
     local rc=$?
+    restore_run_streams
     if [ -n "${RESERVED_RELEASE}" ]; then
         run_write "release reservation" unreserve_releases hub "${RESERVED_RELEASE}" || log "could not release the reservation of ${RESERVED_RELEASE}: .reserved.${RESERVED_RELEASE} remains in ${HUB_BASE}"
         RESERVED_RELEASE=""
@@ -106,6 +107,10 @@ cleanup_rollback() {
     fi
     exit "${rc}"
 }
+# Ловушек сигналов здесь нет: на TERM, INT и HUP bash выполняет эту же ловушку EXIT. Она
+# получает перенаправления прерванной команды (переименование базы идёт с >/dev/null),
+# поэтому исходные потоки запоминаются заранее (traps.sh).
+remember_run_streams
 trap cleanup_rollback EXIT
 
 # Ни один процесс воркера не должен жить (классификация — find_control_worker в lib.sh).

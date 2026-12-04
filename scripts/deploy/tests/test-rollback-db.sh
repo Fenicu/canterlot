@@ -860,5 +860,30 @@ grep -q 'stop canterlot-hub' "${FAKE_ROOT}/state/calls.log" && case_fail "hub st
 teardown_case
 case_end
 
+# Обработчик EXIT bash выполняет с перенаправлениями прерванной команды, а переименование базы
+# идёт с >/dev/null: без возврата исходных потоков отказ уборки уходил в никуда. Крючок шлёт
+# TERM изнутри самой команды переименования и делает маркер резерва неснимаемым.
+case_begin "TERM while a silenced command runs: the cleanup failure is still printed"
+setup_rollback silenced
+FAKE_HOST=local "${FAKE_ROOT}/fake-bin/systemctl" stop canterlot-worker >/dev/null
+cat >"${FAKE_ROOT}/rename-hook.sh" <<EOF
+#!/usr/bin/env bash
+rm -f '${HUB_BASE}/.reserved.${SHA_PREV}'
+mkdir '${HUB_BASE}/.reserved.${SHA_PREV}'
+kill -TERM "\$(cat '${FAKE_ROOT}/state/rollback.pid')"
+EOF
+export FAKE_SSH_AFTER_CMD='alter database' FAKE_SSH_AFTER_HOOK="${FAKE_ROOT}/rename-hook.sh"
+rc=0
+(printf '%s\n' "${BASHPID}" >"${FAKE_ROOT}/state/rollback.pid" \
+    && exec bash "${DEPLOY_DIR}/rollback-db.sh" "${FAKE_ROOT}/hub/backups/can-pre.dump" --to "${SHA_PREV}") \
+    >"${FAKE_ROOT}/rb.log" 2>&1 || rc=$?
+unset FAKE_SSH_AFTER_CMD FAKE_SSH_AFTER_HOOK
+assert_eq "${rc}" "143" "exit 143 (TERM)"
+assert_contains "${FAKE_ROOT}/rb.log" "could not release the reservation of ${SHA_PREV}" "the cleanup failure reaches the log"
+[ ! -e "${WORKER_UNIT_DIR}/${WORKER_UNIT}.service.d/zz-rollback-db-guard.conf" ] \
+    && case_ok "the worker guard is removed" || case_fail "the worker guard remains"
+teardown_case
+case_end
+
 printf 'rollback harness: %s passed, %s failed\n' "${PASS_COUNT}" "${FAIL_COUNT}"
 [ "${FAIL_COUNT}" = "0" ]
