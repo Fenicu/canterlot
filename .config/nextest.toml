@@ -105,11 +105,3 @@ retries = 2
 [[profile.default.overrides]]
 filter = 'test(=dictation_buffers_while_loading_and_finishes_with_final)'
 retries = 2
-
-# QUARANTINE: два падения в гейтах подряд (1.60.0 при load1 0.49 и 1.61.0, 02.12) —
-# singleton.rs:234, still_held() вернул true после оборванного по таймауту pg_sleep: соединение,
-# видимо, успело ответить на проверку. Отдельно и в check.sh проходит. Причина не найдена,
-# повтор разрешён только этому тесту.
-[[profile.default.overrides]]
-filter = 'test(=singleton::tests::slow_lock_check_is_bounded_and_connection_can_be_replaced)'
-retries = 2
