@@ -1142,11 +1142,13 @@ async fn strict_lease_without_a_worker_socket_keeps_waiting_instead_of_running()
     let mut start = harness.start_command(&id, &format!("touch {}", marker.display()));
     start.lease = JobLease::Gate as i32;
     harness.start(start).await;
-    // Оболочка сама сообщает, что воркера нет и она продолжает ждать.
+    // Оболочка сама сообщает, что воркера нет и она продолжает ждать. Факт об ожидании пишет
+    // наблюдатель своим шагом, и строка журнала может появиться раньше него: ждём оба.
     let shim_log = harness.attempt_dir(&id).join("shim.log");
     harness
         .wait("the shim to report the missing socket", || {
             fs::read_to_string(&shim_log).is_ok_and(|log| log.contains("still waiting"))
+                && harness.sink.kinds(&id).contains(&"waiting_lease")
         })
         .await;
     assert!(!marker.exists());
