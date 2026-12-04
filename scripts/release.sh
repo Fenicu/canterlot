@@ -507,6 +507,9 @@ close_log_pipe() {
 on_exit() {
     local rc=$?
     trap '' INT TERM
+    # tee может умереть не только от сигнала группы (например, от SIGKILL): без этого
+    # первая же запись итога умерла бы от SIGPIPE. Детей с конвейерами здесь нет.
+    trap '' PIPE
     restore_log_streams
     set +e
     [[ -z $WARM_PID || -z $SIGNALED ]] || log "warm-up of the spec_compat build cancelled by SIG$SIGNALED"
@@ -908,11 +911,19 @@ recover_proven_refusal() {
     [[ $(phase_status execute) == started ]] || return 0
     r=$(state_get cutover_result)
     [[ -n $r ]] || return 0
-    fast_rejected_before_writes "$r" || return 0
-    log "the saved execute attempt is a proven pre-write refusal of the fast path ($r): recovered as refused_fast, full path"
-    state_set_many route_path full route_rehearsal run route_vzdump run \
-        route_reasons "recovered: cutover.sh refused the fast path before any write (see $r); full path" \
-        route_fallback yes phase_execute "refused_fast $(ts)"
+    if fast_rejected_before_writes "$r"; then
+        log "the saved execute attempt is a proven pre-write refusal of the fast path ($r): recovered as refused_fast, full path"
+        state_set_many route_path full route_rehearsal run route_vzdump run \
+            route_reasons "recovered: cutover.sh refused the fast path before any write (see $r); full path" \
+            route_fallback yes phase_execute "refused_fast $(ts)"
+        return 0
+    fi
+    # Сигнал между концом боевого прогона и записью refused_token оставлял execute=started:
+    # прод не тронут, но --continue считал прогон начатым и не повторял его.
+    if token_rejected_before_writes "$r"; then
+        log "the saved execute attempt is a proven pre-write token rejection ($r): recovered as refused_token, a fresh rehearsal follows"
+        phase_set execute "refused_token"
+    fi
 }
 # Отказ быстрого пути до любой записи: cutover.sh сам пересчитал условия и не согласился.
 fast_rejected_before_writes() {
@@ -1125,7 +1136,10 @@ ship() {
     LOG="$STATE_DIR/release-$VER.log"
     JOURNAL="$STATE_DIR/pilot-deploy-log.md"
     # Ход — и в терминал, и в лог; отвалившийся терминал не останавливает запись в лог.
-    exec > >(tee -a --output-error=warn "$LOG") 2>&1
+    # tee не должен умирать от сигнала всей группе (Ctrl-C, kill -TERM -<pgid>): иначе
+    # первая же запись обработчика EXIT уходит в трубу без читателя. Игнор переживает exec,
+    # а pid после него — по-прежнему pid самого tee (для restore_log_streams).
+    exec > >(trap '' INT TERM HUP; exec tee -a --output-error=warn "$LOG") 2>&1
     TEE_PID=$!
     trap on_exit EXIT
     # Сигнал — выход с итогом interrupted; отложен он только на боевом прогоне и публикации.
