@@ -1151,7 +1151,7 @@ run 1 "${rg_env[@]}" bash "$rwt/scripts/gate/runner-gate.sh" "not-a-sha"
 # раннера, результат в ./.gate-out с именем раннера.
 export FAKE_DOCKER_WRITE=1
 run 0 "${rg_env[@]}" CANTERLOT_RUNNER_NAME=runner-a bash "$rwt/scripts/gate/runner-gate.sh" "$rsha"
-run_line=$(grep '^run ' "$FAKE_DOCKER_CALLS") || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-gate: нет docker run'; }
+run_line=$(grep '^create ' "$FAKE_DOCKER_CALLS") || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-gate: нет docker create'; }
 grep -q -- "--name canterlot-gate-${rsha:0:12}-[0-9a-f]\{8\} " <<<"$run_line" || fail "runner-gate: нет имени canterlot-gate-<sha12>-<случайное>: $run_line"
 grep -q -- '--cpus [0-9]' <<<"$run_line" || fail 'runner-gate: нет --cpus'
 grep -q -- '--memory [0-9]\+m' <<<"$run_line" || fail 'runner-gate: нет --memory'
@@ -1171,12 +1171,26 @@ if grep -q '^tmp ' "$FAKE_DOCKER_CALLS"; then fail 'runner-gate: на /tmp см�
 if grep -q '^build ' "$FAKE_DOCKER_CALLS"; then fail 'runner-gate: образ пересобран, хотя он есть'; fi
 grep -qx 'runner	runner-a' "$rwt/.gate-out/state.tsv" || fail 'runner-gate: имя раннера не дописано в state.tsv'
 [[ -s "$rwt/.gate-out/result.txt" ]] || fail 'runner-gate: нет result.txt в .gate-out'
+# Контейнер сначала создаётся и только потом запускается; идентификатор из `create` в лог
+# задачи не попадает, а отработавший контейнер уходит сам (--rm).
+grep -q -- '^create --rm --init --name ' "$FAKE_DOCKER_CALLS" || fail 'runner-gate: create без --rm и --init'
+name=$(sed -n 's/^create .*--name \([^ ]*\) .*/\1/p' "$FAKE_DOCKER_CALLS")
+grep -qx "start --attach $name" "$FAKE_DOCKER_CALLS" \
+    || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-gate: созданный контейнер не запущен по имени'; }
+if grep -q 'fake-container-id' "$out"; then fail 'runner-gate: идентификатор контейнера попал в вывод'; fi
+[[ -z "$(ls -A "$FAKE_DOCKER_CALLS.state/containers")" ]] || fail 'runner-gate: после гейта остался контейнер'
+
+# Контейнер не создался: код docker проходит наружу, запускать нечего.
+rm -rf "$rwt/.gate-out"
+: >"$FAKE_DOCKER_CALLS"
+run 125 "${rg_env[@]}" FAKE_DOCKER_CREATE_RC=125 bash "$rwt/scripts/gate/runner-gate.sh" "$rsha"
+if grep -q '^start ' "$FAKE_DOCKER_CALLS"; then fail 'runner-gate: запуск после неудачного create'; fi
 
 # --stress передаётся контейнеру и дальше в scripts/gate.sh.
 rm -rf "$rwt/.gate-out"
 : >"$FAKE_DOCKER_CALLS"
 run 0 "${rg_env[@]}" CANTERLOT_RUNNER_NAME=runner-a bash "$rwt/scripts/gate/runner-gate.sh" "$rsha" --stress
-run_line=$(grep '^run ' "$FAKE_DOCKER_CALLS") || fail 'runner-gate --stress: нет docker run'
+run_line=$(grep '^create ' "$FAKE_DOCKER_CALLS") || fail 'runner-gate --stress: нет docker create'
 grep -qF -- "--sha ${rsha:0:12} --stress" <<<"$run_line" || fail 'runner-gate: --stress не дошёл до in-container.sh'
 
 # Образа нет: он собирается из Dockerfile ЭТОЙ рабочей копии с версиями из неё.
@@ -1188,7 +1202,7 @@ grep -qF -- "-f $rwt/docker/gate/Dockerfile" <<<"$build_line" || fail "runner-ga
 grep -qF -- 'RUST_VERSION=1.99.1' <<<"$build_line" || fail 'runner-gate: нет версии Rust из rust-toolchain.toml'
 # Без прокси сетевые аргументы docker не меняются.
 if grep -q -- '--network host' <<<"$build_line"; then fail 'runner-gate: без прокси сборка получила хостовую сеть'; fi
-run_line=$(grep '^run ' "$FAKE_DOCKER_CALLS") || fail 'runner-gate: нет docker run'
+run_line=$(grep '^create ' "$FAKE_DOCKER_CALLS") || fail 'runner-gate: нет docker create'
 if grep -q -- '--network host' <<<"$run_line"; then fail 'runner-gate: без прокси контейнер получил хостовую сеть'; fi
 if grep -qE -- '(^| )-e [A-Za-z_]*PROXY=' <<<"$run_line"; then fail 'runner-gate: без прокси контейнер получил переменные прокси'; fi
 if grep -q -- '--build-arg [A-Za-z_]*PROXY=' <<<"$build_line"; then fail 'runner-gate: без прокси сборка получила переменные прокси'; fi
@@ -1206,7 +1220,7 @@ proxy_env=(env CANTERLOT_DOCKER="$fake_docker"
 run 0 "${proxy_env[@]}" FAKE_DOCKER_IMAGE_RC=1 bash "$rwt/scripts/gate/runner-gate.sh" "$rsha"
 build_line=$(grep '^build ' "$FAKE_DOCKER_CALLS") || fail 'runner-gate: с прокси образ не собран'
 grep -q -- '--network host' <<<"$build_line" || fail 'runner-gate: с прокси сборка без хостовой сети'
-run_line=$(grep '^run ' "$FAKE_DOCKER_CALLS") || fail 'runner-gate: с прокси нет docker run'
+run_line=$(grep '^create ' "$FAKE_DOCKER_CALLS") || fail 'runner-gate: с прокси нет docker create'
 grep -q -- '--network host' <<<"$run_line" || fail 'runner-gate: с прокси контейнер без хостовой сети'
 for name in HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy; do
     grep -qE -- "(^| )--build-arg $name=[^ ]+" <<<"$build_line" \
@@ -1239,9 +1253,9 @@ kill -TERM "$rg_pid"
 rg_rc=0
 wait "$rg_pid" || rg_rc=$?
 [[ "$rg_rc" == 143 ]] || { cat "$out" >&2; fail "runner-gate: код после TERM $rg_rc"; }
-name=$(sed -n 's/^run .*--name \(canterlot-gate-[0-9a-f]*-[0-9a-f]*\) .*/\1/p' "$FAKE_DOCKER_CALLS")
-[[ -n "$name" ]] || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-gate: не нашли имя контейнера в docker run'; }
-grep -qx "kill $name" "$FAKE_DOCKER_CALLS" || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-gate: TERM не убил контейнер по имени'; }
+name=$(sed -n 's/^create .*--name \(canterlot-gate-[0-9a-f]*-[0-9a-f]*\) .*/\1/p' "$FAKE_DOCKER_CALLS")
+[[ -n "$name" ]] || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-gate: не нашли имя контейнера в docker create'; }
+grep -qx "rm -f $name" "$FAKE_DOCKER_CALLS" || { cat "$FAKE_DOCKER_CALLS" >&2; fail 'runner-gate: TERM не убрал контейнер по имени'; }
 
 # Сигнал, ждущий обработки, пока bash 5.2 разбирает $(...): без хвоста ловушки
 # (scripts/deploy/traps.sh) обработчик не выполняется, а скрипт падает с «unexpected EOF».
@@ -1271,11 +1285,84 @@ for spec in 'TERM 143' 'INT 130'; do
             env --default-signal=INT,TERM bash "$rwt/scripts/gate/runner-gate.sh" "$rsha") \
         >"$out" 2>&1 || rg_rc=$?
     [[ -e "$tmp/signal-sent" ]] || { cat "$out" >&2; fail "runner-gate: $sig при разборе \$(...) не отправлен"; }
-    grep -qE "^kill canterlot-gate-${rsha:0:12}-[0-9a-f]{8}\$" "$FAKE_DOCKER_CALLS" \
+    grep -qE "^rm -f canterlot-gate-${rsha:0:12}-[0-9a-f]{8}\$" "$FAKE_DOCKER_CALLS" \
         || { cat "$out" "$FAKE_DOCKER_CALLS" >&2; fail "runner-gate: $sig при разборе \$(...): обработчик не выполнен (код $rg_rc)"; }
     [[ "$rg_rc" == "$want" ]] || { cat "$out" >&2; fail "runner-gate: код после $sig при разборе \$(...): $rg_rc, а не $want"; }
     if grep -q 'unexpected EOF' "$out"; then cat "$out" >&2; fail "runner-gate: $sig уронил разбор строки ловушки"; fi
-    if grep -q '^run ' "$FAKE_DOCKER_CALLS"; then fail "runner-gate: после $sig контейнер всё равно запущен"; fi
+    if grep -qE '^(create|start) ' "$FAKE_DOCKER_CALLS"; then fail "runner-gate: после $sig контейнер всё равно запущен"; fi
+done
+
+# Отмена, пока контейнер не запущен: после выхода скрипта и клиента docker контейнера с этим
+# именем не остаётся. Подменный docker даёт клиенту продолжить только после уборки по имени —
+# самый неудачный порядок. Вывод идёт через канал: `cat` ждёт конца и скрипта, и всех
+# клиентов и «демона», поэтому проверки видят итог.
+race="$tmp/race"
+reset_race() {
+    rm -rf "$rwt/.gate-out" "$tmp/race"
+    mkdir -p "$race/containers"
+    mkfifo "$race/release" "$race/ready"
+    rm -f "$tmp/signal-sent"
+    : >"$FAKE_DOCKER_CALLS"
+}
+assert_race() {
+    local what=$1 want=$2
+    [[ "$rg_rc" == "$want" ]] || { cat "$out" "$FAKE_DOCKER_CALLS" >&2; fail "$what: код $rg_rc, а не $want"; }
+    grep -q 'сигнал: убираю контейнер' "$out" || { cat "$out" >&2; fail "$what: доклад обработчика не дошёл до вывода"; }
+    if grep -q '^hold: no release' "$FAKE_DOCKER_CALLS"; then fail "$what: подмена docker не дождалась уборки"; fi
+    [[ -z "$(ls -A "$race/containers")" ]] \
+        || { cat "$out" "$FAKE_DOCKER_CALLS" >&2; fail "$what: контейнер пережил скрипт"; }
+}
+
+# Сигнал между командами сразу после `&`: точка 1 — до `run_pid=$!`, точка 2 — после него,
+# до `wait`. Ловушка DEBUG приходит из BASH_ENV, сам скрипт не меняется.
+cat >"$tmp/debughook.sh" <<'EOF'
+if [[ -n "${RG_AT:-}" && "$0" == */runner-gate.sh ]]; then
+    rg_seen=0
+    trap '[[ -z "${!:-}" ]] || { ((++rg_seen != RG_AT)) || { printf "%s\n" "$BASH_COMMAND" >"$RG_SENT"; kill -"$RG_SIGNAL" $$; }; }' DEBUG
+fi
+EOF
+for spec in 'TERM 143 1' 'TERM 143 2' 'INT 130 1' 'INT 130 2'; do
+    read -r sig want at <<<"$spec"
+    what="runner-gate: $sig в точке $at после запуска клиента"
+    reset_race
+    exec {hold}<>"$race/release"
+    rg_rc=0
+    "${rg_env[@]}" FAKE_DOCKER_STATE="$race" FAKE_DOCKER_HOLD=start \
+        BASH_ENV="$tmp/debughook.sh" RG_AT="$at" RG_SIGNAL="$sig" RG_SENT="$tmp/signal-sent" \
+        env --default-signal=INT,TERM bash "$rwt/scripts/gate/runner-gate.sh" "$rsha" 2>&1 \
+        | cat >"$out" || rg_rc=$?
+    exec {hold}>&-
+    [[ -e "$tmp/signal-sent" ]] || { cat "$out" >&2; fail "$what: сигнал не отправлен"; }
+    # shellcheck disable=SC2016 # буквальный текст команд скрипта
+    if ((at == 1)); then cmd='run_pid=$!'; else cmd='wait "$run_pid"'; fi
+    [[ "$(cat "$tmp/signal-sent")" == "$cmd"* ]] \
+        || fail "$what: сигнал пришёл перед «$(cat "$tmp/signal-sent")», а не перед «$cmd»"
+    assert_race "$what" "$want"
+    grep -q '^start refused: no such container' "$FAKE_DOCKER_CALLS" \
+        || { cat "$out" "$FAKE_DOCKER_CALLS" >&2; fail "$what: удержанный запуск не дошёл до конца"; }
+done
+
+# Отмена задачи (сигнал всей сессии) во время `docker create`: клиент docker по сигналу
+# бросает запрос, а демон создаёт контейнер всё равно. Клиент должен пережить отмену, чтобы
+# уборка шла уже после создания.
+own_sid=$(ps -o sid= -p $$ | tr -d ' ')
+for spec in 'TERM 143' 'INT 130'; do
+    read -r sig want <<<"$spec"
+    what="runner-gate: $sig всей сессии во время docker create"
+    reset_race
+    exec {hold}<>"$race/release"
+    rg_rc=0
+    # shellcheck disable=SC2016 # раскрывается во внутреннем bash
+    setsid -w bash -c 'echo $$ >"$1"; shift; exec "$@"' session "$race/sid" \
+        "${rg_env[@]}" FAKE_DOCKER_STATE="$race" FAKE_DOCKER_HOLD=create \
+        FAKE_DOCKER_SIGNAL="$sig" FAKE_DOCKER_OWN_SID="$own_sid" \
+        env --default-signal=INT,TERM bash "$rwt/scripts/gate/runner-gate.sh" "$rsha" 2>&1 \
+        | cat >"$out" || rg_rc=$?
+    exec {hold}>&-
+    assert_race "$what" "$want"
+    grep -q '^appeared canterlot-gate-' "$FAKE_DOCKER_CALLS" \
+        || { cat "$out" "$FAKE_DOCKER_CALLS" >&2; fail "$what: демон не создал контейнер, проверка пуста"; }
+    if grep -q '^start ' "$FAKE_DOCKER_CALLS"; then fail "$what: после отмены контейнер всё равно запущен"; fi
 done
 
 # gate-remote.sh --local: рабочая копия — связанный worktree этого репозитория, и

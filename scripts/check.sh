@@ -323,19 +323,20 @@ fi
 
 # --- гейт ---
 # scripts/gate/test.sh (около 20 с, без сети и docker) — когда diff затронул scripts/gate*:
-# scripts/gate.sh, gate-coverage.sh, gate-remote.sh или каталог scripts/gate/; при неизвестном
-# diff — всегда. В --all его нет: сам гейт его не гоняет, правку гейта проверяет check.sh автора.
+# scripts/gate.sh, gate-coverage.sh, gate-remote.sh или каталог scripts/gate/, — или
+# scripts/deploy/traps.sh, который подключает runner-gate.sh; при неизвестном diff — всегда.
+# В --all его нет: сам гейт его не гоняет, правку гейта проверяет check.sh автора.
 if ((!all)); then
     want_gate=$unknown
     while IFS= read -r path; do
-        case "$path" in scripts/gate*) want_gate=1 ;; esac
+        case "$path" in scripts/gate* | scripts/deploy/traps.sh) want_gate=1 ;; esac
     done <<<"$changed"
     if ((want_gate)); then
         stage "gate tests"
         bash scripts/gate/test.sh
         stage_done "gate tests"
     else
-        printf 'gate tests: skipped (no scripts/gate* changes)\n'
+        printf 'gate tests: skipped (no scripts/gate* or scripts/deploy/traps.sh changes)\n'
     fi
 fi
 

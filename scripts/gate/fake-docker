@@ -1,47 +1,143 @@
 #!/usr/bin/env bash
 # Подмена docker для scripts/gate/test.sh (CANTERLOT_DOCKER): пишет вызовы в журнал и
-# изображает `image inspect`, `build`, `run` и `kill`.
+# изображает `image inspect`, `build`, `run` (gate-remote.sh), `create`, `start --attach` и
+# `rm -f` (runner-gate.sh).
+# Контейнер «жив», пока есть его файл в $FAKE_DOCKER_STATE/containers.
 #
 #   FAKE_DOCKER_CALLS      файл журнала вызовов;
+#   FAKE_DOCKER_STATE      каталог состояния (по умолчанию <журнал>.state);
 #   FAKE_DOCKER_IMAGE_RC   код `image inspect` (0 — образ есть, по умолчанию 0);
-#   FAKE_DOCKER_RUN_RC     код `run` (по умолчанию 0);
-#   FAKE_DOCKER_WRITE      `run` кладёт state.tsv в смонтированный на /out каталог;
-#   FAKE_DOCKER_PIDFILE    `run` пишет pid и спит, `kill` останавливает его.
+#   FAKE_DOCKER_CREATE_RC  код `create`; не 0 — контейнер не создаётся;
+#   FAKE_DOCKER_RUN_RC     код контейнера у `run` и `start` (по умолчанию 0);
+#   FAKE_DOCKER_WRITE      контейнер кладёт state.tsv в смонтированный на /out каталог;
+#   FAKE_DOCKER_PIDFILE    `run` и `start` пишут pid и спят, `rm` их останавливает;
+#   FAKE_DOCKER_HOLD       `create` или `start`: на этом шаге контейнер появляется
+#                          (у `start` — запускается) только по разрешению из fifo
+#                          $FAKE_DOCKER_STATE/release; разрешение пишет `rm` после своей
+#                          работы — самый неудачный для скрипта порядок;
+#   FAKE_DOCKER_SIGNAL     для HOLD=create: сигнал всей сессии из $FAKE_DOCKER_STATE/sid
+#                          (так отменяет задачу воркер), пока создание не завершено;
+#   FAKE_DOCKER_OWN_SID    сессия самого теста: в неё сигнал не посылается никогда.
 set -euo pipefail
 printf '%s\n' "$*" >>"$FAKE_DOCKER_CALLS"
+state=${FAKE_DOCKER_STATE:-$FAKE_DOCKER_CALLS.state}
+containers="$state/containers"
+mkdir -p "$containers"
+
+note() { printf '%s\n' "$*" >>"$FAKE_DOCKER_CALLS"; }
+
+# Что смонтировано на /tmp: tmpfs с опциями или каталог хоста (и пуст ли он).
+note_tmp() {
+    local prev="" arg host kind
+    for arg in "$@"; do
+        if [[ "$prev" == --tmpfs ]]; then
+            note "tmpfs $arg"
+        elif [[ "$arg" == *:/tmp ]]; then
+            host=${arg%:/tmp}
+            if [[ -d "$host" && -z "$(ls -A "$host")" ]]; then kind=empty; else kind=not-empty; fi
+            note "tmp $host $kind"
+        fi
+        prev=$arg
+    done
+}
+
+# Из аргументов `run`/`create`: имя, каталог на /out и --rm.
+parse() {
+    local prev="" arg
+    name="" out="" auto_rm=0
+    for arg in "$@"; do
+        [[ "$prev" != --name ]] || name=$arg
+        [[ "$arg" != *:/out ]] || out=${arg%:/out}
+        [[ "$arg" != --rm ]] || auto_rm=1
+        prev=$arg
+    done
+}
+
+# Разрешение теста на следующий шаг; предел — только чтобы сломанный тест не завис.
+wait_release() {
+    read -r -t 30 <"$state/release" || { note 'hold: no release'; exit 70; }
+}
+
+# Тело контейнера: пишет результат в смонтированный на /out каталог и выходит.
+container_main() {
+    if [[ -n "${FAKE_DOCKER_WRITE:-}" && -n "$1" ]]; then
+        printf 'schema\t1\nsha\tfake\ncompleted\t1\n' >"$1/state.tsv"
+        printf 'fake result\n' >"$1/result.txt"
+    fi
+    if [[ -n "${FAKE_DOCKER_PIDFILE:-}" ]]; then
+        echo $$ >"$FAKE_DOCKER_PIDFILE"
+        exec sleep 60
+    fi
+}
+
+stop_main() {
+    [[ -z "${FAKE_DOCKER_PIDFILE:-}" || ! -s "$FAKE_DOCKER_PIDFILE" ]] \
+        || kill "$(cat "$FAKE_DOCKER_PIDFILE")" 2>/dev/null || true
+}
+
+release_held() {
+    [[ -z "${FAKE_DOCKER_HOLD:-}" ]] || echo go >"$state/release"
+}
+
 case "${1:-}" in
     image) exit "${FAKE_DOCKER_IMAGE_RC:-0}" ;;
     build) exit 0 ;;
     run)
-        # Что смонтировано на /tmp: tmpfs с опциями или каталог хоста (и пуст ли он).
-        prev=""
-        for arg in "$@"; do
-            if [[ "$prev" == --tmpfs ]]; then
-                printf 'tmpfs %s\n' "$arg" >>"$FAKE_DOCKER_CALLS"
-            elif [[ "$arg" == *:/tmp ]]; then
-                host=${arg%:/tmp}
-                if [[ -d "$host" && -z "$(ls -A "$host")" ]]; then state=empty; else state=not-empty; fi
-                printf 'tmp %s %s\n' "$host" "$state" >>"$FAKE_DOCKER_CALLS"
-            fi
-            prev=$arg
-        done
-        if [[ -n "${FAKE_DOCKER_WRITE:-}" ]]; then
-            for arg in "$@"; do
-                if [[ "$arg" == *:/out ]]; then
-                    host=${arg%:/out}
-                    printf 'schema\t1\nsha\tfake\ncompleted\t1\n' >"$host/state.tsv"
-                    printf 'fake result\n' >"$host/result.txt"
-                fi
-            done
-        fi
-        if [[ -n "${FAKE_DOCKER_PIDFILE:-}" ]]; then
-            echo $$ >"$FAKE_DOCKER_PIDFILE"
-            exec sleep 60
-        fi
+        note_tmp "$@"
+        parse "$@"
+        container_main "$out"
         exit "${FAKE_DOCKER_RUN_RC:-0}"
         ;;
-    kill)
-        [[ -z "${FAKE_DOCKER_PIDFILE:-}" ]] || kill "$(cat "$FAKE_DOCKER_PIDFILE")" 2>/dev/null || true
+    create)
+        note_tmp "$@"
+        parse "$@"
+        [[ "${FAKE_DOCKER_CREATE_RC:-0}" == 0 ]] || exit "$FAKE_DOCKER_CREATE_RC"
+        printf 'out=%s\nauto_rm=%s\n' "$out" "$auto_rm" >"$state/spec.$name"
+        if [[ "${FAKE_DOCKER_HOLD:-}" == create ]]; then
+            # Демон живёт отдельно от клиента: отмена запроса клиентом создание не отменяет.
+            # shellcheck disable=SC2016 # раскрывается в процессе демона
+            setsid bash -c 'echo up >"$1/ready"
+                read -r -t 30 <"$1/release" || exit 70
+                cp "$1/spec.$2" "$1/containers/$2"
+                printf "appeared %s\n" "$2" >>"$FAKE_DOCKER_CALLS"' daemon "$state" "$name" &
+            read -r -t 30 _ <"$state/ready" || exit 70
+            sid=$(cat "$state/sid")
+            if [[ ! "$sid" =~ ^[0-9]+$ ]] || ((sid <= 1)) || [[ "$sid" == "${FAKE_DOCKER_OWN_SID:?}" ]]; then
+                note "refusing to signal session $sid"
+                exit 70
+            fi
+            # Клиент docker по сигналу бросает запрос и выходит.
+            trap 'exit 1' INT TERM
+            pkill -"${FAKE_DOCKER_SIGNAL:?}" -s "$sid" || true
+            # Сюда доходит только клиент вне сессии задачи: он дожидается демона.
+            echo go >"$state/release"
+            wait
+        else
+            cp "$state/spec.$name" "$containers/$name"
+        fi
+        echo "fake-container-id-$name"
+        exit 0
+        ;;
+    start)
+        [[ "${2:-}" == --attach && -n "${3:-}" ]] || { echo "fake-docker: ожидался start --attach <имя>" >&2; exit 64; }
+        name=$3
+        [[ "${FAKE_DOCKER_HOLD:-}" != start ]] || wait_release
+        if [[ ! -f "$containers/$name" ]]; then
+            note "start refused: no such container $name"
+            echo "Error response from daemon: No such container: $name" >&2
+            exit 1
+        fi
+        out=$(sed -n 's/^out=//p' "$containers/$name")
+        auto_rm=$(sed -n 's/^auto_rm=//p' "$containers/$name")
+        container_main "$out"
+        ((!auto_rm)) || rm -f "$containers/$name"
+        exit "${FAKE_DOCKER_RUN_RC:-0}"
+        ;;
+    rm)
+        [[ "${2:-}" == -f && -n "${3:-}" ]] || { echo "fake-docker: ожидался rm -f <имя>" >&2; exit 64; }
+        stop_main
+        rm -f "$containers/$3"
+        release_held
         exit 0
         ;;
     *) echo "fake-docker: неожиданная команда: $*" >&2; exit 64 ;;
