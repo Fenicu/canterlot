@@ -159,6 +159,23 @@ for SIG in INT TERM; do
     case_end
 done
 
+# --- сигнал между отказом по токену и его записью -----------------------------
+# run_execute уже вернул управление, defer_signals снят, а phase_set execute refused_token
+# ещё не записан: сигнал оставлял execute=started, и --continue не повторял прогон.
+case_begin "TERM after a rejected token but before its record is recovered by --continue"
+setup_signal token-window
+cutover_plan "rehearse pass" "execute refused phase=token fail_codes=token_expired" "rehearse pass" "execute done"
+# tr ',' ' ' — последний шаг проверки token_rejected_before_writes.
+signal_from tr TERM ","
+run_release_pid ship "${RVER}"
+assert_fired
+assert_eq "${RREL_RC}/$(rres status)/$(rstate phase_execute)" "1/interrupted/started" "interrupted after the rejected token, before its record"
+run_release_pid ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres status)/$(rstate phase_execute)" "0/done/done" "--continue recovers the refusal and finishes"
+assert_eq "$(calls_count '--rehearse')/$(calls_count '--execute')" "2/2" "fresh rehearsal, then the real run again"
+teardown_case
+case_end
+
 # --- боевой прогон и публикация: сигнал откладывается -------------------------
 case_begin "TERM during the real cutover is deferred until its outcome is recorded"
 setup_signal execute
