@@ -281,6 +281,14 @@ pub async fn save_decision_in_tx(
         return Ok(DecisionResult::StaleGeneration);
     }
 
+    // Ответ заставил бы отгороженное откатом исполнение продолжить ход.
+    if !conversation_scoped && crate::rewinds::fenced(&mut *tx, row.execution_id).await? {
+        return Ok(DecisionResult::AlreadyClosed {
+            current_state: row.state,
+            reason: "generation_advanced".into(),
+        });
+    }
+
     // 4. Проверка закрытия запроса или продвижения поколения выполнения
     let latest_gen: Option<i64> =
         sqlx::query_scalar("select max(generation) from executions where conversation_id = $1")

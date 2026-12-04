@@ -973,6 +973,14 @@ impl Scheduler {
             .await
             .map(|s| s.input_id)
         };
+        let result = match result {
+            // Отложенное сообщение владелец написал сам: по нему можно ветвить и откатывать.
+            Ok(input_id) => crate::delivery::submit::mark_owner_authored(&mut tx, input_id)
+                .await
+                .map(|()| input_id)
+                .map_err(SubmitError::Db),
+            error => error,
+        };
         match result {
             Ok(input_id) => {
                 if let Err(error) = self

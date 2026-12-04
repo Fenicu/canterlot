@@ -253,6 +253,23 @@ error_reasons! {
     BranchSideChat => "branch_side_chat", InvalidState;
     BranchNotOwnerInput => "branch_not_owner_input", InvalidState;
     BranchInputNotDelivered => "branch_input_not_delivered", InvalidState;
+    BranchInputRewound => "branch_input_rewound", InvalidState;
+    RewindRetiring => "rewind_retiring", InvalidState;
+    SideChat => "side_chat", InvalidState;
+    NotOwnerInput => "not_owner_input", InvalidState;
+    NotDelivered => "not_delivered", InvalidState;
+    InputRewound => "input_rewound", InvalidState;
+    SteerIntoForeignTurn => "steer_into_foreign_turn", InvalidState;
+    TurnRunning => "turn_running", InvalidState;
+    QueueNotEmpty => "queue_not_empty", InvalidState;
+    UnconfirmedDelivery => "unconfirmed_delivery", InvalidState;
+    CompactionOpen => "compaction_open", InvalidState;
+    RewindUnresolved => "rewind_unresolved", InvalidState;
+    SecretRequestOpen => "secret_request_open", InvalidState;
+    BackgroundWork => "background_work", InvalidState;
+    NotStartable => "not_startable", InvalidState;
+    RewindStale => "rewind_stale", InvalidState;
+    RewindDispatched => "rewind_dispatched", InvalidState;
     Logout => "logout", SessionRevoked;
     Owner => "owner", SessionRevoked;
     Others => "others", SessionRevoked;
@@ -312,6 +329,21 @@ impl From<crate::branches::BranchError> for ApiError {
             E::SideChat => refusal("branch_side_chat"),
             E::NotOwnerInput => refusal("branch_not_owner_input"),
             E::NotDelivered => refusal("branch_input_not_delivered"),
+            E::InputRewound => refusal("branch_input_rewound"),
+            E::Db(error) => error.into(),
+        }
+    }
+}
+
+impl From<crate::rewinds::RewindError> for ApiError {
+    fn from(error: crate::rewinds::RewindError) -> Self {
+        use crate::rewinds::RewindError as E;
+        match error {
+            E::NotFound => Self::new(ErrorCode::NotFound),
+            E::Refused(why) => refusal(why.as_str()),
+            E::Stale => refusal("rewind_stale"),
+            E::Dispatched => refusal("rewind_dispatched"),
+            E::IdempotencyConflict => Self::new(ErrorCode::IdempotencyConflict),
             E::Db(error) => error.into(),
         }
     }
@@ -589,6 +621,7 @@ impl From<crate::secrets::SecretError> for ApiError {
             E::NotFound | E::ConversationNotFound => Self::new(ErrorCode::NotFound),
             E::NotOpen => Self::new(ErrorCode::NotOpen),
             E::OwnerStopped => Self::new(ErrorCode::ConversationClosed),
+            E::Rewinding => refusal("rewind_retiring"),
             E::NotDelivered => Self::new(ErrorCode::NotDelivered),
             E::MachineOffline => Self::new(ErrorCode::MachineOffline),
             E::Limit => Self::new(ErrorCode::Limit),
@@ -673,6 +706,7 @@ impl From<ExecutionError> for ApiError {
             ExecutionError::MachineIsRunner => ApiError::new(ErrorCode::MachineIsRunner),
             ExecutionError::SystemConversation => ApiError::new(ErrorCode::SystemConversation),
             ExecutionError::WorktreeRemoved => ApiError::new(ErrorCode::WorktreeRemoved),
+            ExecutionError::ParentRewinding => refusal("side_parent_busy"),
             ExecutionError::InvalidTransition { .. } => ApiError::new(ErrorCode::InvalidState),
             ExecutionError::Db(error) => error.into(),
         }

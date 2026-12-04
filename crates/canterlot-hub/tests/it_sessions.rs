@@ -46,6 +46,8 @@ mod history;
 mod history_search;
 #[path = "it/ingest.rs"]
 mod ingest;
+#[path = "it/rewind.rs"]
+mod rewind;
 #[path = "it/session_accept.rs"]
 mod session_accept;
 #[path = "it/session_api.rs"]

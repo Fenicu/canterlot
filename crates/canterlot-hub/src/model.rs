@@ -247,8 +247,11 @@ pub enum HoldReason {
         #[serde(default, with = "optional_utc_time")]
         resets_at: Option<DateTime<Utc>>,
     },
-    /// Боковой чат OpenCode ждёт простоя родителя: форк активного хода не проверен.
+    /// Боковой чат ждёт родителя: у OpenCode и Pi простоя, а при откате — свежей сессии
+    /// с историей.
     SideParentBusy,
+    /// Откат гасит прежнее исполнение: работу оно не получает.
+    RewindRetiring,
 }
 
 impl HoldReason {
@@ -273,6 +276,7 @@ impl HoldReason {
             Self::QuotaExhausted { .. } => "quota_exhausted",
             Self::WeeklyReserve { .. } => "weekly_reserve",
             Self::SideParentBusy => "side_parent_busy",
+            Self::RewindRetiring => "rewind_retiring",
         }
     }
 }
@@ -293,6 +297,7 @@ impl FromStr for HoldReason {
             "quota_exhausted" => Err(ModelError::MissingReasonData("quota_exhausted")),
             "weekly_reserve" => Err(ModelError::MissingReasonData("weekly_reserve")),
             "side_parent_busy" => Ok(Self::SideParentBusy),
+            "rewind_retiring" => Ok(Self::RewindRetiring),
             _ => Err(ModelError::UnknownValue {
                 kind: "hold reason",
                 value: value.into(),
@@ -340,6 +345,7 @@ pub enum HoldView {
         resets_at: Option<DateTime<Utc>>,
     },
     SideParentBusy,
+    RewindRetiring,
     MachineNotReconciled,
     CapabilityMissing {
         input_id: Uuid,
@@ -385,6 +391,7 @@ impl From<HoldReason> for HoldView {
                 resets_at,
             },
             HoldReason::SideParentBusy => Self::SideParentBusy,
+            HoldReason::RewindRetiring => Self::RewindRetiring,
         }
     }
 }

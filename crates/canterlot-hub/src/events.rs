@@ -338,6 +338,8 @@ pub const CLIENT_KINDS: &[&str] = &[
     "context_changed",
     "session_model_changed",
     "session_branched",
+    "session_rewound",
+    "rewind_updated",
     "machine_availability_changed",
     "machine_report_updated",
     "machine_metrics",

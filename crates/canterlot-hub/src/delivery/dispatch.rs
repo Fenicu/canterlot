@@ -26,8 +26,16 @@ pub enum BlockReason {
     NoLiveRunningExecution,
     MachineUnavailable,
     MachineNotReconciled,
-    CapabilityMissing { input_id: Uuid },
-    SteerInFlight { input_id: Uuid },
+    CapabilityMissing {
+        input_id: Uuid,
+    },
+    SteerInFlight {
+        input_id: Uuid,
+    },
+    /// Ввод вместе с историей после отката не помещается в сообщение протокола.
+    InputTooLarge {
+        input_id: Uuid,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +101,21 @@ pub async fn dispatch_next(
     let slot = queue.slot()?;
     let live = executions::live(&mut *conn, conversation_id).await?;
     let mut reasons = Vec::new();
+    // Забор отката: отгороженному исполнению ввод не уходит, пока оно не кончится.
+    let retiring = crate::rewinds::live_fenced(&mut *conn, conversation_id).await?;
+    if retiring != queue.hold_reasons.0.contains(&HoldReason::RewindRetiring) {
+        if retiring {
+            queue.hold_reasons.0.push(HoldReason::RewindRetiring);
+        } else {
+            queue
+                .hold_reasons
+                .0
+                .retain(|r| *r != HoldReason::RewindRetiring);
+        }
+        queue
+            .save(&mut *conn, &slot, live.map(|(id, _, _)| id), correlation_id)
+            .await?;
+    }
     if queue.closed {
         reasons.push(BlockReason::Closed);
     }
@@ -332,6 +355,20 @@ pub async fn dispatch_next(
         .await?;
     }
     let (execution_id, generation, _) = live.ok_or(sqlx::Error::RowNotFound)?;
+    // Приставка отката собирается последней: предел считается по готовому конверту.
+    if !crate::rewinds::attach_preface_in_tx(
+        &mut *conn,
+        conversation_id,
+        command_id,
+        generation,
+        correlation_id,
+    )
+    .await?
+    {
+        return Ok(DispatchOutcome::Blocked(vec![BlockReason::InputTooLarge {
+            input_id,
+        }]));
+    }
     let (attempt, machine_id): (i32, Uuid) = sqlx::query_as(
         "update commands set delivery_state = 'pending', dispatch_attempt = dispatch_attempt + 1,
                 execution_id = $2, execution_generation = $3, last_status = null,
@@ -430,7 +467,8 @@ pub(crate) struct NotedContent {
 /// и привязанные к этому вводу (правка между выдачами заменяет текст команды и стёрла бы
 /// приставку), и привязанные к вводу, который до агента так и не дошёл: отменён или
 /// отклонён. Карточка «Ход завис» (`turn_hung_notice`) адресована только владельцу: она
-/// остаётся в ленте и к агенту не идёт никогда.
+/// остаётся в ленте и к агенту не идёт никогда. Заметки, записанные до отката разговора,
+/// тоже не идут: свежая сессия не продолжает того, к чему они относились.
 pub(crate) async fn with_service_notes(
     conn: &mut PgConnection,
     conversation_id: Uuid,
@@ -454,6 +492,9 @@ pub(crate) async fn with_service_notes(
                 or exists(select 1 from inputs carrier where carrier.id=n.note_attached_to
                           and carrier.state in ('cancelled','rejected')))
            and coalesce(n.origin#>>'{event,turn_hung_notice}','') <> 'true'
+           and not exists(select 1 from conversation_rewinds r
+                           where r.conversation_id=n.conversation_id and r.state<>'undone'
+                             and n.feed_seq<r.created_seq)
          order by n.input_seq for update of n",
     )
     .bind(conversation_id)

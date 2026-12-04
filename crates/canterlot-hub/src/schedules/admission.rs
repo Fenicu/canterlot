@@ -1387,10 +1387,14 @@ async fn start_report_copy(
         return Err(Skip::new(RunState::Failed, "report_capability_missing"));
     }
     // Форкать нечего: сессия ещё не сделала ни одного хода.
+    // При незасеянном откате родителя копия ждёт свежую сессию, а не форкает прежнюю.
     if crate::executions::resumable_native_id(tx, parent_id)
         .await
         .map_err(db)?
         .is_none()
+        && !crate::rewinds::unresolved(tx, parent_id)
+            .await
+            .map_err(db)?
     {
         return Err(Skip::new(RunState::Failed, "no_native_session"));
     }

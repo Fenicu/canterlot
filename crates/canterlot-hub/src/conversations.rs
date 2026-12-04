@@ -2429,6 +2429,8 @@ async fn submit_message_in_tx_with_device(
         draft_device,
     )
     .await?;
+    // Только путь композера: расписание и уведомления хаба идут мимо.
+    crate::delivery::submit::mark_owner_authored(&mut *conn, submitted.input_id).await?;
     // Сообщение владельца возвращает отложенную сессию раньше срока.
     sqlx::query(
         "update conversations set snoozed_until=null where id=$1 and snoozed_until is not null",

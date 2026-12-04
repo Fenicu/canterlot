@@ -315,6 +315,10 @@ pub async fn hibernate_in_tx(
     else {
         return Ok(false);
     };
+    // Отгороженное откатом исполнение уже гаснет своей остановкой.
+    if crate::rewinds::fenced(&mut *conn, execution_id).await? {
+        return Ok(false);
+    }
     if executions::resumable_native_id(&mut *conn, conversation_id)
         .await?
         .is_none()
@@ -442,6 +446,10 @@ pub async fn wake_in_tx(
     match executions::start_in_tx(&mut *conn, owner_id, conversation_id, correlation_id).await {
         Ok(_) => {}
         Err(executions::ExecutionError::Db(error)) => return Err(error),
+        Err(executions::ExecutionError::ParentRewinding) => {
+            crate::side::hold_for_parent_in_tx(conn, conversation_id, correlation_id).await?;
+            return Ok(false);
+        }
         // Поднять сессию можно не всегда (раннер, снятая рабочая копия, закрытый разговор).
         // Это не сбой вызывающего: ввод остаётся в очереди и ждёт владельца, как у любой
         // остановленной сессии. Ошибка здесь откатила бы приём сообщения, а на пути

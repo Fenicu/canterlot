@@ -50,6 +50,10 @@ pub async fn request(
             ToolErrorCode::ConversationClosed,
             "secrets.request: the conversation is stopped by the owner",
         ),
+        SecretError::Rewinding => ToolError::with_message(
+            ToolErrorCode::ConversationClosed,
+            "secrets.request: the conversation is being rewound",
+        ),
         other => ToolError::from_secret(other),
     })?;
     Ok(json!({"request_id": view.id, "status": "requested"}))

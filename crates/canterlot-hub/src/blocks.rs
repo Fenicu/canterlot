@@ -111,6 +111,17 @@ async fn emit(
     .await
 }
 
+/// Живое событие блока из откаченного несёт отметку, как и страница истории.
+async fn mark_rewound(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+    block_id: Uuid,
+    scope_seq: i64,
+) -> Result<(), sqlx::Error> {
+    let mark = crate::rewinds::block_mark(conn, run.conversation_id, block_id).await?;
+    crate::rewinds::mark_event_in_tx(conn, run.conversation_id, scope_seq, mark).await
+}
+
 pub(crate) fn non_empty(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
@@ -153,6 +164,7 @@ pub async fn start_block(
         .bind(event.committed_at)
         .execute(&mut *conn)
         .await?;
+    mark_rewound(conn, run, block_id, event.scope_seq).await?;
     Ok(BlockOutcome::Applied)
 }
 
@@ -271,6 +283,7 @@ pub async fn finalize(
             correlation_id,
         )
         .await?;
+        mark_rewound(conn, run, block_id, event.scope_seq).await?;
         let sql = format!(
             "update blocks set content = $2, rev = $3, state = 'incomplete', checksum = null, incomplete_reason = 'revision_gap', updated_at = clock_timestamp(), finished_at = $4, summary = coalesce(nullif($5, ''), summary), line_count = case when kind = 'tool_result' then $6 else line_count end{} where block_id = $1",
             raw_assignment(&raw, 7)
@@ -294,6 +307,7 @@ pub async fn finalize(
         }));
     }
     let event = emit(conn, run, "block_final", json!({"block_id": block_id, "rev": fact.rev, "text": text, "checksum": expected, "text_omitted": fact.text_omitted, "summary": non_empty(&fact.summary)}), correlation_id).await?;
+    mark_rewound(conn, run, block_id, event.scope_seq).await?;
     let sql = format!(
         "update blocks set content = $2, rev = $3, state = 'final', checksum = $4, incomplete_reason = null, updated_at = clock_timestamp(), finished_at = $5, summary = coalesce(nullif($6, ''), summary), line_count = case when kind = 'tool_result' then $7 else line_count end{} where block_id = $1",
         raw_assignment(&raw, 8)
@@ -468,6 +482,7 @@ pub async fn mark_incomplete(
         correlation_id,
     )
     .await?;
+    mark_rewound(conn, run, block_id, event.scope_seq).await?;
     let sql = format!(
         "update blocks set content = coalesce((select string_agg(text, '' order by seq) from block_chunks where block_id = $1), ''), state = 'incomplete', rev = $2, incomplete_reason = $3, updated_at = clock_timestamp(), finished_at = $4{} where block_id = $1",
         raw_assignment(&raw, 5)

@@ -288,6 +288,34 @@ pub(crate) fn validate_message_content(
     check_bounds(content)
 }
 
+/// Пределы вместе с `reserved` байтами текста, которые хаб добавит при выдаче (история
+/// после отката).
+pub(crate) fn check_bounds_reserving(
+    content: &[ContentBlock],
+    reserved: usize,
+) -> Result<(), SubmitError> {
+    if reserved == 0 {
+        return check_bounds(content);
+    }
+    let mut content = content.to_vec();
+    content.push(ContentBlock::Text {
+        text: " ".repeat(reserved),
+    });
+    check_bounds(&content)
+}
+
+/// Отмечает сообщение, которое написал сам владелец: по нему можно ветвить и откатывать.
+pub(crate) async fn mark_owner_authored(
+    conn: &mut PgConnection,
+    input_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("update inputs set owner_authored=true where id=$1 and origin is null")
+        .bind(input_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Резервируем заголовок будущей выдачи до привязки исполнения.
 pub(crate) fn check_bounds(content: &[ContentBlock]) -> Result<(), SubmitError> {
     let command = Command {
@@ -705,6 +733,10 @@ async fn submit_attempt(
     }
     if closed {
         return Err(SubmitError::ConversationClosed);
+    }
+    let reserved = crate::rewinds::reserved_bytes(conn, req.conversation_id).await?;
+    if reserved > 0 {
+        check_bounds_reserving(&req.content, reserved)?;
     }
     if let Some(id) = retry_of {
         let valid: bool = sqlx::query_scalar("select exists(select 1 from inputs where id=$1 and conversation_id=$2 and state='acceptance_unconfirmed')").bind(id).bind(req.conversation_id).fetch_one(&mut *conn).await?;

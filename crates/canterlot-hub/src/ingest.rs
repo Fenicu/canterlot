@@ -3696,6 +3696,10 @@ async fn apply_request_opened(
         .bind(event.scope_seq)
         .execute(&mut *conn)
         .await?;
+    let mark =
+        crate::rewinds::item_mark(conn, run.conversation_id, event.scope_seq, run.execution_id)
+            .await?;
+    crate::rewinds::mark_event_in_tx(conn, run.conversation_id, event.scope_seq, mark).await?;
     // Повторно открытый запрос пуша не повторяет: ключ — идентификатор запроса.
     crate::notify::on_request_opened_in_tx(conn, run.conversation_id, id).await?;
 

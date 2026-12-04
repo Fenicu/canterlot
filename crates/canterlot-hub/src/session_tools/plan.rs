@@ -544,7 +544,7 @@ pub async fn details(
             let query = format!(
                 "select block_id,created_seq from blocks
                  where conversation_id=$1 and kind='text' and parent_block_id is null
-                   and {} and btrim(content) <> ''
+                   and {} and btrim(content) <> '' and canterlot_rewound_block(block_id) is null
                  order by created_seq desc nulls last,created_at desc limit 1",
                 crate::agents::main_agent_filter("agent")
             );

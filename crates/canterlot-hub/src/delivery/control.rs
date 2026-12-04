@@ -421,6 +421,11 @@ pub async fn request_compaction(
                     reason: "no_live_execution",
                 });
             };
+            if crate::rewinds::live_fenced(&mut *conn, conversation_id).await? {
+                return Err(ControlError::InvalidRequest {
+                    reason: "rewind_retiring",
+                });
+            }
             // Кнопка доступна и вне этих пауз; в них помечаем прогресс в причине.
             set_compaction(&mut queue, Some(CompactionProgress::Requested));
             let existing: Option<Uuid> = sqlx::query_scalar(
@@ -555,6 +560,11 @@ pub async fn request_goal(
                     reason: "no_live_execution",
                 });
             };
+            if crate::rewinds::live_fenced(&mut *conn, conversation_id).await? {
+                return Err(ControlError::InvalidRequest {
+                    reason: "rewind_retiring",
+                });
+            }
             let payload = json!({"action": action.as_str(), "objective": objective,
                                  "token_budget": token_budget});
             // Дубль — только последняя команда, которая ещё не ушла воркеру и просит того
@@ -1283,6 +1293,11 @@ pub(crate) async fn request_send_now_in_tx(
         let (execution_id, generation, exec_state) = live.ok_or(ControlError::InvalidRequest {
             reason: "no_running_turn",
         })?;
+        if crate::rewinds::fenced(&mut *conn, execution_id).await? {
+            return Err(ControlError::InvalidRequest {
+                reason: "rewind_retiring",
+            });
+        }
         if !matches!(exec_state, ExecutionState::Running) {
             return Err(ControlError::InvalidRequest {
                 reason: "no_running_turn",
@@ -1642,7 +1657,8 @@ pub async fn request_edit_input(
                     .execute(&mut *conn)
                     .await?;
             }
-            crate::delivery::submit::check_bounds(&blocks).map_err(|_| {
+            let reserved = crate::rewinds::reserved_bytes(&mut *conn, conversation_id).await?;
+            crate::delivery::submit::check_bounds_reserving(&blocks, reserved).map_err(|_| {
                 ControlError::InvalidRequest {
                     reason: "content_too_long",
                 }

@@ -72,6 +72,13 @@ struct InputPayload {
     /// Сводка о родителе для бокового чата; пусто у обычной сессии.
     #[serde(default)]
     side_preface: String,
+    /// История после отката для свежей родной сессии и сам откат: по нему квитанция
+    /// отмечает, что история принята.
+    #[serde(default)]
+    rewind_preface: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    rewind_id: Option<Uuid>,
     /// Ветки делегатов для пробы слияния на конец хода (`git_merge_probe_v1`).
     #[serde(default)]
     merge_branches: Vec<String>,
@@ -348,6 +355,21 @@ fn isolate_mcp(payload: &Value) -> bool {
 }
 
 pub fn to_proto(row: &CommandRow) -> Result<Command, OutboxError> {
+    let command = to_proto_unbounded(row)?;
+    check_deliver_input(&command).map_err(|_| OutboxError::ResourceLimit)?;
+    if envelope_bytes(&command) > MAX_MESSAGE_BYTES {
+        return Err(OutboxError::ResourceLimit);
+    }
+    Ok(command)
+}
+
+/// Размер сообщения канала управления с этой командой.
+pub(crate) fn envelope_bytes(command: &Command) -> usize {
+    envelope(command.clone()).encoded_len()
+}
+
+/// Команда без проверки пределов: диспетчер подгоняет под них приставку отката.
+pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxError> {
     let kind = match row.kind.as_str() {
         "deliver_input" => {
             let payload: InputPayload = serde_json::from_value(row.payload.clone())
@@ -360,14 +382,16 @@ pub fn to_proto(row: &CommandRow) -> Result<Command, OutboxError> {
                 .collect();
             // Сводка о сессии идёт перед вопросом владельца и хранится в самой команде:
             // повторная отправка несёт тот же текст.
-            if !payload.side_preface.is_empty() {
-                content.insert(
-                    0,
-                    submit::ContentBlock::Text {
-                        text: payload.side_preface.clone(),
-                    }
-                    .to_proto(),
-                );
+            for preface in [&payload.side_preface, &payload.rewind_preface] {
+                if !preface.is_empty() {
+                    content.insert(
+                        0,
+                        submit::ContentBlock::Text {
+                            text: preface.clone(),
+                        }
+                        .to_proto(),
+                    );
+                }
             }
             command::Kind::DeliverInput(DeliverInput {
                 input_id: payload.input_id.to_string(),
@@ -794,10 +818,6 @@ pub fn to_proto(row: &CommandRow) -> Result<Command, OutboxError> {
         execution_generation,
         kind: Some(kind),
     };
-    check_deliver_input(&command).map_err(|_| OutboxError::ResourceLimit)?;
-    if envelope(command.clone()).encoded_len() > MAX_MESSAGE_BYTES {
-        return Err(OutboxError::ResourceLimit);
-    }
     Ok(command)
 }
 

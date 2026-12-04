@@ -9,6 +9,7 @@ use crate::conversations::{
     self, Attributes, ConversationDetail, Created, CrunchSetting, ListCursor, ListFilter, ListPage,
     ListQuery, NewConversation, NotificationsMuteBody, SnoozeBody,
 };
+use crate::rewinds::{self, CreateRewind, RewindDetail, RewindPreview};
 use axum::{Json, extract::State, http::StatusCode};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -22,6 +23,10 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(get, update, remove))
         .routes(routes!(create_side, remove_side))
         .routes(routes!(branch_preview))
+        .routes(routes!(rewind_preview))
+        .routes(routes!(rewind_create))
+        .routes(routes!(rewind_detail))
+        .routes(routes!(rewind_undo))
         .routes(routes!(dismiss_routine_report))
         .routes(routes!(restore))
         .routes(routes!(purge_trash))
@@ -989,7 +994,7 @@ async fn create(
     responses(
         (status=200,description="Что получит ветка с этого сообщения",body=BranchPreview),
         (status=404,description="Нет сессии или сообщения в ней",body=super::error::ErrorEnvelope),
-        (status=409,description="branch_side_chat, branch_not_owner_input, branch_input_not_delivered",body=super::error::ErrorEnvelope)
+        (status=409,description="branch_side_chat, branch_not_owner_input, branch_input_not_delivered, branch_input_rewound",body=super::error::ErrorEnvelope)
     ))]
 async fn branch_preview(
     State(s): State<AppState>,
@@ -1008,6 +1013,99 @@ async fn branch_preview(
     .await;
     Ok(Json(deleted_or(&s, o.owner_id, id, result).await?))
 }
+#[derive(Deserialize, IntoParams)]
+#[serde(deny_unknown_fields)]
+#[into_params(parameter_in = Query)]
+pub struct RewindParams {
+    /// Сообщение владельца, на котором нажали «Откатить сюда».
+    pub at: Uuid,
+}
+
+#[utoipa::path(get,path="/api/v1/conversations/{id}/rewind",tag="conversations",params(("id"=Uuid,Path),RewindParams),
+    responses(
+        (status=200,description="Что даст откат на этом сообщении; почему нельзя — в unavailable_reason",body=RewindPreview),
+        (status=404,description="Нет сессии или сообщения в ней",body=super::error::ErrorEnvelope)
+    ))]
+async fn rewind_preview(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiQuery(p): ApiQuery<RewindParams>,
+) -> Result<Json<RewindPreview>, ApiError> {
+    let result = crate::db::in_tx(&s.pool, move |conn| {
+        Box::pin(async move {
+            sqlx::query("set transaction isolation level repeatable read read only")
+                .execute(&mut *conn)
+                .await?;
+            Ok::<_, ApiError>(rewinds::preview(&mut *conn, o.owner_id, id, p.at).await?)
+        })
+    })
+    .await;
+    Ok(Json(deleted_or(&s, o.owner_id, id, result).await?))
+}
+
+#[utoipa::path(post,path="/api/v1/conversations/{id}/rewinds",tag="conversations",params(("id"=Uuid,Path),("Idempotency-Key"=String,Header)),request_body=CreateRewind,
+    responses(
+        (status=201,description="Разговор откатан; повтор с тем же ключом отдаёт тот же откат",body=RewindDetail),
+        (status=404,description="Нет сессии или сообщения в ней",body=super::error::ErrorEnvelope),
+        (status=409,description="side_chat, not_owner_input, not_delivered, input_rewound, steer_into_foreign_turn, turn_running, queue_not_empty, unconfirmed_delivery, compaction_open, rewind_unresolved, secret_request_open, background_work, not_startable, rewind_stale",body=super::error::ErrorEnvelope)
+    ))]
+async fn rewind_create(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath(id): ApiPath<Uuid>,
+    IdempotencyKey(key): IdempotencyKey,
+    Correlation(c): Correlation,
+    ApiJson(body): ApiJson<CreateRewind>,
+) -> Result<(StatusCode, Json<RewindDetail>), ApiError> {
+    require_instructions_capability(&s, o.owner_id, id).await?;
+    let result = rewinds::create(&s.pool, o.owner_id, id, &key, body, c)
+        .await
+        .map_err(ApiError::from);
+    let result = deleted_or(&s, o.owner_id, id, result).await?;
+    s.dispatcher.trigger(id);
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+#[utoipa::path(get,path="/api/v1/conversations/{id}/rewinds/{rewind_id}",tag="conversations",params(("id"=Uuid,Path),("rewind_id"=Uuid,Path)),
+    responses(
+        (status=200,description="Откат с историей, которую получает агент, и текстом для поля ввода",body=RewindDetail),
+        (status=404,description="Нет сессии или отката в ней",body=super::error::ErrorEnvelope)
+    ))]
+async fn rewind_detail(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath((id, rewind_id)): ApiPath<(Uuid, Uuid)>,
+) -> Result<Json<RewindDetail>, ApiError> {
+    let mut conn = s.pool.acquire().await?;
+    let result = rewinds::detail(&mut conn, o.owner_id, id, rewind_id)
+        .await
+        .map_err(ApiError::from);
+    drop(conn);
+    Ok(Json(deleted_or(&s, o.owner_id, id, result).await?))
+}
+
+#[utoipa::path(post,path="/api/v1/conversations/{id}/rewinds/{rewind_id}/undo",tag="conversations",params(("id"=Uuid,Path),("rewind_id"=Uuid,Path),("Idempotency-Key"=String,Header)),
+    responses(
+        (status=200,description="Откат отменён; повтор тоже 200",body=RewindDetail),
+        (status=404,description="Нет сессии или отката в ней",body=super::error::ErrorEnvelope),
+        (status=409,description="rewind_dispatched",body=super::error::ErrorEnvelope)
+    ))]
+async fn rewind_undo(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath((id, rewind_id)): ApiPath<(Uuid, Uuid)>,
+    IdempotencyKey(key): IdempotencyKey,
+    Correlation(c): Correlation,
+) -> Result<Json<RewindDetail>, ApiError> {
+    let result = rewinds::undo(&s.pool, o.owner_id, id, rewind_id, &key, c)
+        .await
+        .map_err(ApiError::from);
+    let result = deleted_or(&s, o.owner_id, id, result).await?;
+    s.dispatcher.trigger(id);
+    Ok(Json(result))
+}
+
 #[utoipa::path(get,path="/api/v1/conversations",tag="conversations",params(ListParams),responses((status=200,description="Список сессий",body=ListPage)))]
 async fn list(
     State(s): State<AppState>,
