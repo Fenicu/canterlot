@@ -43,9 +43,11 @@ export type CardAction = {
     | "compact_context"
     | "resolve_owner_lost"
     | "auto_resume"
-    | "cancel_resume";
+    | "cancel_resume"
+    | "edit_input"
+    | "cancel_input";
   label: string;
-  /** Ввод, который повторяет `retry_as_new`. */
+  /** Ввод, который повторяет `retry_as_new`, правит `edit_input` или отменяет `cancel_input`. */
   inputId?: string;
 };
 
@@ -60,6 +62,8 @@ export interface PauseCardsContext {
   turnRecorded?: boolean;
   /** Исполнение ещё в `owner_lost`: хаб отказал бы в запуске до сверки с машиной. */
   executionOwnerLost?: boolean;
+  /** Разговор откатили, а свежая сессия историю ещё не приняла. */
+  rewinding?: boolean;
   /** Причина сбоя из активности сессии. */
   failureReason?: string | null;
   /** Вводы разговора: из них карточка неподтверждённой доставки берёт текст и отправителя. */
@@ -79,6 +83,8 @@ const ACTION_LABELS: Record<
   resolve_owner_lost: "Завершить исполнение",
   auto_resume: "Продолжить при сбросе",
   cancel_resume: "Не продолжать",
+  edit_input: "Изменить",
+  cancel_input: "Отменить сообщение",
 };
 
 export const RESOLVE_WARNING =
@@ -115,7 +121,9 @@ export function continueOnRun(pauses: readonly unknown[]): boolean {
 }
 
 /** Единое действие запуска: хаб сам решает, продолжить ли беседу. */
-export function runLabel(turnRecorded: boolean | undefined): string {
+export function runLabel(turnRecorded: boolean | undefined, rewinding = false): string {
+  // До засева хаб отвечает, что записанного хода нет, а разговор при этом не новый.
+  if (rewinding) return "Запустить после отката";
   return turnRecorded ? "Возобновить" : "Запустить";
 }
 
@@ -140,7 +148,7 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
   );
   const effectiveLive = ctx.liveExecution && !hasNoLiveExecutionHold;
   const hasPauses = q.pause_reasons.length > 0;
-  const run: CardAction = { id: "run", label: runLabel(ctx.turnRecorded) };
+  const run: CardAction = { id: "run", label: runLabel(ctx.turnRecorded, ctx.rewinding) };
   const forward: CardAction[] = ctx.executionOwnerLost
     ? []
     : [
@@ -366,7 +374,7 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
         cards.push({
           key: "hold:execution_starting",
           tone: "default",
-          title: "Сессия запускается",
+          title: ctx.rewinding ? "Сессия перезапускается после отката" : "Сессия запускается",
           body: [],
           actions: [],
         });
@@ -410,9 +418,42 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
         cards.push({
           key: "hold:side_parent_busy",
           tone: "default",
-          title: "Ждём, пока сессия остановится",
-          body: ["Боковой чат OpenCode начнётся на простое родителя."],
+          title: "Ждём основную сессию",
+          body: [
+            "Боковой чат начнётся, когда она закончит ход, перезапустится после отката или получит первый ответ, с которого можно начать копию.",
+          ],
           actions: [],
+        });
+        break;
+      }
+
+      case "rewind_retiring": {
+        cards.push({
+          key: "hold:rewind_retiring",
+          tone: "default",
+          title: "Идёт откат: останавливаю прежний процесс агента",
+          body: ["Затем сессия запустится заново. Сообщения пока подождут в очереди."],
+          actions: [],
+        });
+        break;
+      }
+
+      case "rewind_preface_too_large": {
+        const input = inputsById.get(h.input_id);
+        const excerpt = inputExcerpt(input?.text);
+        cards.push({
+          key: `hold:rewind_preface_too_large:${h.input_id}`,
+          tone: "warning",
+          title: "Сообщение не помещается вместе с историей отката",
+          body: [
+            ...(excerpt ? [`«${excerpt}»`] : []),
+            "Сократите или отмените его: до этого очередь дальше не пойдёт.",
+          ],
+          actions: (["edit_input", "cancel_input"] as const).map((id) => ({
+            id,
+            label: ACTION_LABELS[id],
+            inputId: h.input_id,
+          })),
         });
         break;
       }

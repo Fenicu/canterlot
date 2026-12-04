@@ -105,6 +105,10 @@ export function activityLine(
           tone: "default",
           live: false,
         };
+      if (evidence.outcome === "rewound")
+        return { text: "Остановлена для отката", tone: "default", live: false };
+      if (evidence.outcome === "rewind_undone")
+        return { text: "Остановлена: откат отменён", tone: "default", live: false };
       if (evidence.outcome === "force_stopped")
         return {
           text: "Остановлена принудительно",

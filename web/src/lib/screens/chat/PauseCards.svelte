@@ -13,7 +13,7 @@
 	} from './controls';
 	import { announce } from '#lib/a11y/announce.js';
 	import { errorText } from '#lib/api/errors.js';
-	import { retryAsNew } from '#lib/timeline/QueueActions.js';
+	import { cancelInput, retryAsNew } from '#lib/timeline/QueueActions.js';
 	import Button from '#lib/ui/Button.svelte';
 	import ConfirmDialog from '#lib/ui/ConfirmDialog.svelte';
 
@@ -39,6 +39,7 @@
 			liveExecution,
 			now,
 			turnRecorded: chat.turnRecorded,
+			rewinding: chat.rewinding,
 			executionOwnerLost: chat.execution?.state === 'owner_lost',
 			failureReason: failure?.state === 'failed' ? (failure.evidence?.reason ?? null) : null,
 			inputs: chat.inputs.values()
@@ -127,6 +128,18 @@
 				case 'cancel_resume':
 					await cancelResumeAtReset(chat.id);
 					break;
+				case 'edit_input':
+					// Редактор уже есть в полосе очереди: второго карточка не заводит.
+					if (action.inputId) chat.requestStripEdit(action.inputId);
+					break;
+				case 'cancel_input': {
+					const input = [...chat.inputs.values()].find((item) => item.id === action.inputId);
+					if (!input) break;
+					const outcome = await cancelInput(input);
+					if (outcome === 'lost') actionError = 'Сообщение уже передаётся агенту';
+					else if (typeof outcome === 'object') actionError = outcome.failed;
+					break;
+				}
 				case 'retry_as_new': {
 					const input = [...chat.inputs.values()].find((item) => item.id === action.inputId);
 					if (input) await retryAsNew(input, { ops: chat.ops, chat, conversationId: chat.id, confirm });

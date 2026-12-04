@@ -212,6 +212,8 @@ const SEND_NOW_REASONS = new Set([
   "compacting",
   "unsupported_harness",
   "capability_missing",
+  "rewind_retiring",
+  "rewind_unseeded",
 ]);
 
 /**
@@ -263,6 +265,9 @@ export function sendNowCaption(reason: string): string | null {
     case "unsupported_harness":
     case "capability_missing":
       return null;
+    case "rewind_retiring":
+    case "rewind_unseeded":
+      return REASON_TEXT[reason];
     case "network":
       return "Нет связи с хабом, повторите";
     default:
