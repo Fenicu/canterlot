@@ -9,15 +9,23 @@ export interface Returned {
   notice?: string;
 }
 
-const composers = new Map<string, (returned: Returned) => void>();
+interface MountedComposer {
+  take(returned: Returned): void;
+  /** Пусты ли поле и лоток: только такое поле заполняется без спроса. */
+  empty(): boolean;
+}
+
+const composers = new Map<string, MountedComposer>();
 
 export function bindReturned(
   conversationId: string,
   take: (returned: Returned) => void,
+  empty: () => boolean = () => false,
 ): () => void {
-  composers.set(conversationId, take);
+  const composer = { take, empty };
+  composers.set(conversationId, composer);
   return () => {
-    if (composers.get(conversationId) === take) composers.delete(conversationId);
+    if (composers.get(conversationId) === composer) composers.delete(conversationId);
   };
 }
 
@@ -27,13 +35,33 @@ export async function returnToComposer(
   returned: Returned,
   drafts: DraftStore,
 ): Promise<void> {
-  const take = composers.get(conversationId);
-  if (take) {
-    take(returned);
+  const composer = composers.get(conversationId);
+  if (composer) {
+    composer.take(returned);
     return;
   }
   await drafts.prepend(conversationId, returned.text, returned.attachments);
   if (returned.notice) leaveAttachmentNotice(conversationId, returned.notice);
+}
+
+/**
+ * Сообщение, которое вернул сам хаб без просьбы владельца (откат): набранное им не трогается.
+ * `false` — поле занято, и сообщение осталось только там, откуда его взяли.
+ */
+export async function fillComposerIfEmpty(
+  conversationId: string,
+  returned: Returned,
+  drafts: DraftStore,
+): Promise<boolean> {
+  const composer = composers.get(conversationId);
+  if (composer) {
+    if (!composer.empty()) return false;
+  } else {
+    const draft = await drafts.load(conversationId);
+    if (draft?.text || draft?.attachments?.length) return false;
+  }
+  await returnToComposer(conversationId, returned, drafts);
+  return true;
 }
 
 /** Строка журнала уже удалена: после перезагрузки это единственная копия сообщения. */

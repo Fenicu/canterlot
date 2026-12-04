@@ -320,7 +320,7 @@
       if (node) node.value = text;
       model.typed();
     });
-    const stopReturned = bindReturned(chat.id, (returned) => model.takeBack(returned));
+    const stopReturned = bindReturned(chat.id, (returned) => model.takeBack(returned), () => model.empty);
     // Файл, брошенный мимо композера, не должен уводить приложение на этот файл.
     const blockDrop = (event: DragEvent) => {
       if (hasFileDrag(event.dataTransfer)) event.preventDefault();

@@ -1,5 +1,5 @@
 import { http, type HttpResponse, type RequestOptions } from "#lib/api/http.js";
-import type { operations } from "#lib/api/generated/openapi.js";
+import type { components, operations } from "#lib/api/generated/openapi.js";
 import type { DraftRecord } from "#lib/drafts/sync.js";
 
 type Ok<T> = T extends { responses: infer R }
@@ -769,6 +769,69 @@ export function branchPreview(
     withQuery(`/api/v1/conversations/${id(conversationId)}/branch`, { at: inputId }),
     undefined,
     opts,
+  );
+}
+
+/** Что скроет откат на этом сообщении и можно ли его сделать сейчас. */
+export function rewindPreview(
+  conversationId: string,
+  inputId: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<Ok<operations["get__api_v1_conversations__id__rewind"]>>
+> {
+  return http(
+    "GET",
+    withQuery(`/api/v1/conversations/${id(conversationId)}/rewind`, { at: inputId }),
+    undefined,
+    opts,
+  );
+}
+
+export function createRewind(
+  conversationId: string,
+  body: components["schemas"]["CreateRewind"],
+  key: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<components["schemas"]["RewindDetail"]>
+> {
+  return http(
+    "POST",
+    `/api/v1/conversations/${id(conversationId)}/rewinds`,
+    body,
+    keyed(key, opts),
+  );
+}
+
+export function getRewind(
+  conversationId: string,
+  rewindId: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<Ok<operations["get__api_v1_conversations__id__rewinds__rewind_id_"]>>
+> {
+  return http(
+    "GET",
+    `/api/v1/conversations/${id(conversationId)}/rewinds/${id(rewindId)}`,
+    undefined,
+    opts,
+  );
+}
+
+export function undoRewind(
+  conversationId: string,
+  rewindId: string,
+  key: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<Ok<operations["post__api_v1_conversations__id__rewinds__rewind_id__undo"]>>
+> {
+  return http(
+    "POST",
+    `/api/v1/conversations/${id(conversationId)}/rewinds/${id(rewindId)}/undo`,
+    undefined,
+    keyed(key, opts),
   );
 }
 

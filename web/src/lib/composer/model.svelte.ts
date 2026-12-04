@@ -229,6 +229,14 @@ export class ComposerModel {
     }
   }
 
+  /** Ни текста, ни файлов в лотке: поле можно заполнить, ничего не потеряв. */
+  get empty(): boolean {
+    return (
+      !this.text &&
+      this.deps.uploads.list(this.deps.conversationId).every((item) => item.phase === "cancelled")
+    );
+  }
+
   get gate(): SendGate {
     return this.#gateFor(this.text);
   }
@@ -450,7 +458,7 @@ export class ComposerModel {
 
   /** Сообщение вернулось не из этого нажатия: например, хаб отказал после перезагрузки. */
   takeBack({ text, attachments, notice }: Returned): void {
-    this.#giveBack(text);
+    if (text) this.#giveBack(text);
     this.deps.drafts.set(this.deps.conversationId, { text: this.text });
     this.typed();
     this.deps.uploads.restore(this.deps.conversationId, attachments);

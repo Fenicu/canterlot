@@ -16,13 +16,14 @@
   import Disclosure from '#lib/ui/Disclosure.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
   import Segmented from '#lib/ui/Segmented.svelte';
+  import ScrollText from '#lib/ui/ScrollText.svelte';
   import Select from '#lib/ui/Select.svelte';
-  import Sheet from '#lib/ui/Sheet.svelte';
   import Textarea from '#lib/ui/Textarea.svelte';
   import { BUILTIN_PRESETS, sortPresets } from '../presets/presetsModel.js';
   import ModelPickers from '../sessions/ModelPickers.svelte';
   import { CreateCancelled, keptHarness, NewSessionModel, pendingCreate, soleEffort } from '../sessions/newSessionModel.js';
   import { BRANCH_LABEL, baseLine, excerptTitle } from './branch.js';
+  import PreviewSheet from './PreviewSheet.svelte';
 
   type Preview = components['schemas']['BranchPreview'];
 
@@ -42,7 +43,6 @@
   let runtime = $state<Runtime | null>(null);
   let model = $state<NewSessionModel | null>(null);
   let preview = $state<Preview | null>(null);
-  let loadError = $state('');
   let text = $state('');
   let kept = $state<string[]>([]);
   let harness = $state('');
@@ -84,36 +84,28 @@
   const stalled = $derived(unconfirmed(pending ?? undefined));
 
   async function load(): Promise<void> {
-    loadError = '';
-    try {
-      const [value, config, response] = await Promise.all([
-        browserRuntime(),
-        loadConfig().catch(() => null),
-        branchPreview(conversationId, inputId)
-      ]);
-      if (!mounted) return;
-      const next = response.data as Preview;
-      const fallback = { defaults: { crunch_resume_text: '' }, limit_thresholds: limitThresholds };
-      runtime = value;
-      model = new NewSessionModel(value.machines, (config ?? fallback) as never, value.journal);
-      text = next.message.text;
-      kept = [...next.message.attachment_ids];
-      harness = next.harness;
-      modelId = next.model;
-      effort = next.effort;
-      permission = next.permission_mode;
-      profile = sourceProfile;
-      preview = next;
-    } catch (err) {
-      if (mounted) loadError = errorText(err, 'Не удалось загрузить историю');
-    }
+    const [value, config, response] = await Promise.all([
+      browserRuntime(),
+      loadConfig().catch(() => null),
+      branchPreview(conversationId, inputId)
+    ]);
+    if (!mounted) return;
+    const next = response.data as Preview;
+    const fallback = { defaults: { crunch_resume_text: '' }, limit_thresholds: limitThresholds };
+    runtime = value;
+    model = new NewSessionModel(value.machines, (config ?? fallback) as never, value.journal);
+    text = next.message.text;
+    kept = [...next.message.attachment_ids];
+    harness = next.harness;
+    modelId = next.model;
+    effort = next.effort;
+    permission = next.permission_mode;
+    profile = sourceProfile;
+    preview = next;
   }
 
-  onMount(() => {
-    void load();
-    return () => {
-      mounted = false;
-    };
+  onMount(() => () => {
+    mounted = false;
   });
 
   // Каталог машины приходит позже предпросмотра: значения источника держатся, пока он их знает.
@@ -176,14 +168,8 @@
   }
 </script>
 
-<Sheet open title={BRANCH_LABEL} onclose={() => onclose()}>
-  <div class="fields">
-    {#if loadError}
-      <p class="error" role="alert">{loadError}</p>
-      <Button full onclick={() => void load()}>Повторить</Button>
-    {:else if !preview}
-      <p class="hint" role="status">Готовлю ветку…</p>
-    {:else}
+<PreviewSheet title={BRANCH_LABEL} loadingText="Готовлю ветку…" failText="Не удалось загрузить историю" ready={preview !== null} {load} {onclose}>
+    {#if preview}
       <div class="source">
         <p>Из сессии «{preview.title}»</p>
         <p class="hint path">{machine?.name ?? 'Машина не найдена'} · {preview.workdir}</p>
@@ -193,8 +179,7 @@
         {/if}
       </div>
       <Disclosure flat title={excerptTitle(preview)}>
-        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-        <div class="excerpt" role="region" aria-label="История до сообщения" tabindex="0">{preview.excerpt || 'До этого сообщения истории не было'}</div>
+        <ScrollText label="История до сообщения" text={preview.excerpt || 'До этого сообщения истории не было'} />
       </Disclosure>
       <Textarea label="Сообщение" bind:value={text} />
       {#if files.length > 0}
@@ -225,16 +210,13 @@
         <Button variant="primary" full disabled reason={gate.reason}>Создать ветку</Button>
       {/if}
     {/if}
-  </div>
-</Sheet>
+</PreviewSheet>
 
 <style>
-  .fields { display: flex; flex-direction: column; gap: var(--s6); }
   .source { display: flex; flex-direction: column; gap: var(--s1); }
   p { margin: 0; overflow-wrap: anywhere; }
   .hint { color: var(--muted); font-size: var(--fs-sm); }
   .error { color: var(--danger); }
-  .excerpt { max-height: calc(var(--s15) * 6); overflow: auto; overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--secondary); font-size: var(--fs-sm); }
   .files { display: flex; flex-direction: column; gap: var(--s2); margin: 0; padding: 0; list-style: none; }
   li { display: flex; align-items: center; gap: var(--s2); min-width: 0; }
 </style>
