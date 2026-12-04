@@ -80,7 +80,7 @@ const CONTEXT_TEXTS: &[&str] = &[
 /// `context_length_exceeded` не должен стать лимитом из-за слова «limit».
 pub fn classify(message: &str) -> Option<ProviderFailure> {
     let text = message.to_lowercase();
-    if CONTEXT_TEXTS.iter().any(|pattern| text.contains(pattern)) {
+    if CONTEXT_TEXTS.iter().any(|pattern| text.contains(pattern)) || over_plan_context(&text) {
         return Some(ProviderFailure::Context);
     }
     if LIMIT_TEXTS.iter().any(|pattern| text.contains(pattern)) || reached_usage_limit(&text) {
@@ -94,6 +94,24 @@ pub fn classify(message: &str) -> Option<ProviderFailure> {
 fn reached_usage_limit(text: &str) -> bool {
     text.find("reached your ")
         .is_some_and(|at| text[at..].contains("usage limit"))
+}
+
+/// Отказ тарифа по длине беседы (Kimi): 403 `permission_denied_error` «supports only …
+/// up to 256K context». Одного типа мало: им же отвечают на любой запрет доступа, а
+/// переполнение останавливает исполнение. Поэтому нужен и названный предел окна.
+fn over_plan_context(text: &str) -> bool {
+    text.contains("permission_denied_error")
+        && text.match_indices("up to ").any(|(at, phrase)| {
+            let mut words = text[at + phrase.len()..].split_whitespace();
+            words.next().is_some_and(is_token_count)
+                && words.next().is_some_and(|word| word.starts_with("context"))
+        })
+}
+
+/// Размер окна словом: «256k», «1m».
+fn is_token_count(word: &str) -> bool {
+    word.strip_suffix(['k', 'm'])
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Окно, названное в тексте отказа. Без названия — пятичасовое, как раньше.
@@ -173,6 +191,45 @@ mod tests {
         for (message, window) in cases {
             assert_eq!(classify(message), Some(ProviderFailure::Limit), "{message}");
             assert_eq!(limit_window(message), window, "{message}");
+        }
+    }
+
+    /// Отказ Kimi: беседа длиннее окна, которое пускает тариф.
+    const KIMI_PLAN_CONTEXT: &str = "403: {\"message\":\"Your current plan supports only k3.1-pro up to 256K context. 1M context is available on higher-tier Kimi Code plans. Upgrade: https://www.kimi.com/code?from=server_k31-pro_error#pricing\",\"type\":\"permission_denied_error\"}";
+
+    #[test]
+    fn kimi_plan_context_errors_are_context_not_a_limit() {
+        let variants = [
+            KIMI_PLAN_CONTEXT.to_owned(),
+            KIMI_PLAN_CONTEXT.replace("k3.1-pro", "k4-turbo"),
+            KIMI_PLAN_CONTEXT.replace("256K", "128K"),
+            KIMI_PLAN_CONTEXT.replace("256K", "512K"),
+            KIMI_PLAN_CONTEXT.replace(
+                "www.kimi.com/code?from=server_k31-pro_error",
+                "example.com/plans",
+            ),
+        ];
+        for message in variants {
+            assert_eq!(
+                classify(&message),
+                Some(ProviderFailure::Context),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_permission_denials_are_neither_limit_nor_context() {
+        for message in [
+            "403: {\"message\":\"forbidden\",\"type\":\"permission_denied_error\"}",
+            "403: {\"message\":\"Your current plan does not include k3.1-pro. Upgrade: https://example.com\",\"type\":\"permission_denied_error\"}",
+            // Слово «context» без предела «up to … context» переполнением не делает.
+            "403: {\"message\":\"API key has no access in this context\",\"type\":\"permission_denied_error\"}",
+            "403: {\"message\":\"Context caching is up to your plan\",\"type\":\"permission_denied_error\"}",
+            // Та же фраза без отказа в доступе — не наш случай.
+            "500: {\"message\":\"supports up to 256K context\",\"type\":\"server_error\"}",
+        ] {
+            assert_eq!(classify(message), None, "{message}");
         }
     }
 

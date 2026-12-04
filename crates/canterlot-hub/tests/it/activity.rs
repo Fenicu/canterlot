@@ -385,6 +385,22 @@ fn stuck_session_is_failed_with_that_reason_while_the_execution_lives() {
 }
 
 #[test]
+fn compacting_an_overflowed_conversation_shows_as_maintenance() {
+    let mut i = inputs();
+    i.queue.slot = RunSlot::Free;
+    i.queue.pause_reasons = vec![
+        PauseReason::FatalError,
+        PauseReason::ContextExhausted {
+            compaction: Some(CompactionProgress::Requested),
+        },
+    ];
+    assert!(matches!(
+        activity::compute(&i, &thresholds()).evidence,
+        E::Working { ref phase, .. } if phase == "context_maintenance"
+    ));
+}
+
+#[test]
 fn context_exhausted_is_failed_with_that_reason() {
     let mut i = inputs();
     i.execution.as_mut().unwrap().state = ExecutionState::Failed;

@@ -1575,6 +1575,46 @@ async fn kimi_quota_error_ends_the_turn_with_a_five_hour_limit() {
 }
 
 #[tokio::test]
+async fn kimi_plan_context_error_ends_the_turn_with_context_exhausted() {
+    let script = r#"> {"id":"c0","message":"Go on","type":"prompt"}
+{"id":"c0","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}
+{"type":"agent_start"}
+{"type":"message_start","message":{"role":"assistant","content":[],"provider":"mock","model":"m"}}
+{"type":"message_end","message":{"role":"assistant","content":[],"provider":"mock","model":"m","stopReason":"error","errorMessage":"403: {\"message\":\"Your current plan supports only k3.1-pro up to 256K context. 1M context is available on higher-tier Kimi Code plans. Upgrade: https://example.com/plans\",\"type\":\"permission_denied_error\"}"}}
+{"type":"agent_settled","aborted":false}
+"#;
+    let mut bench = Bench::scripted(script, &[]);
+    bench.start_ok().await;
+    assert!(matches!(
+        bench.transmit(&bench.input("Go on")).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (end, events) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Failed);
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::ContextExhausted)),
+        "{events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::Limit(_))),
+        "{events:?}"
+    );
+    // Текст провайдера остаётся в ленте подробностью.
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockFinal { text, .. } if text.contains("up to 256K context")
+        )),
+        "{events:?}"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
 async fn failed_turn_finishes_then_awaits_input() {
     let script = r#"> {"id":"c0","message":"Fail","type":"prompt"}
 {"id":"c0","type":"response","command":"prompt","success":true,"data":{"disposition":"started"}}

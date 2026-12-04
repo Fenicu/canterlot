@@ -24591,6 +24591,31 @@
                 ]
               }
             }
+          },
+          {
+            "type": "object",
+            "description": "Беседа не помещается в окно модели или тарифа. Стоит рядом с `fatal_error`:\nклиент, не знающий причины, показывает прежнюю карточку ошибки.",
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "compaction": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/CompactionProgress"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "context_exhausted"
+                ]
+              }
+            }
           }
         ]
       },

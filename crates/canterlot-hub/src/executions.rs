@@ -524,6 +524,17 @@ pub async fn set_state_in_tx(
                     },
                 );
             }
+            if to == ExecutionState::Failed && stored_outcome == Some("context_exhausted") {
+                // Повторный отказ начинает заново: прежний ход сжатия к нему не относится.
+                queue
+                    .pause_reasons
+                    .0
+                    .retain(|reason| !matches!(reason, PauseReason::ContextExhausted { .. }));
+                queue
+                    .pause_reasons
+                    .0
+                    .push(PauseReason::ContextExhausted { compaction: None });
+            }
             queue
                 .hold_reasons
                 .0
@@ -531,7 +542,8 @@ pub async fn set_state_in_tx(
             add_once(&mut queue.hold_reasons.0, HoldReason::NoLiveExecution);
             // Итога сжатия уже не будет: карточка не должна ждать его вечно.
             for reason in &mut queue.pause_reasons.0 {
-                if let PauseReason::SessionStuck { compaction } = reason
+                if let PauseReason::SessionStuck { compaction }
+                | PauseReason::ContextExhausted { compaction } = reason
                     && *compaction == Some(CompactionProgress::Requested)
                 {
                     *compaction = Some(CompactionProgress::Failed);

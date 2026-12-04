@@ -66,7 +66,11 @@ export interface PauseCardsContext {
   inputs?: Iterable<InputView>;
 }
 
-const ACTION_LABELS: Record<Exclude<CardAction["id"], "run">, string> = {
+const ACTION_LABELS: Record<
+  Exclude<CardAction["id"], "run"> | "resume_to_compact",
+  string
+> = {
+  resume_to_compact: "Возобновить для сжатия",
   continue_queue: "Продолжить очередь",
   spend_reserve: "Продолжить, тратя резерв",
   edit_resume_text: "Изменить текст продолжения",
@@ -89,6 +93,26 @@ const EXIT_NOTES: Record<string, string> = {
 };
 
 const STUCK_NOTE = "Причина отказа неизвестна. Сжатие контекста может его снять и тратит токены.";
+
+/** Переполнение: что случилось и как выйти. Агент и провайдер любые. */
+const OVERFLOW_NOTE = "Он больше, чем принимает модель или тариф провайдера.";
+const OVERFLOW_STOPPED_NOTE =
+  "Возобновите сессию и нажмите «Сжать контекст» (это тратит токены) или начните новую сессию. Сообщения в очереди пока подождут.";
+const OVERFLOW_STARTING_NOTE =
+  "Сессия запускается. Когда она запустится, здесь появится «Сжать контекст».";
+const OVERFLOW_LIVE_NOTE =
+  "Сожмите контекст (это тратит токены): после удачного сжатия очередь пойдёт дальше. Если не поможет, начните новую сессию.";
+
+/**
+ * Снимать ли паузы вместе с запуском. После переполнения паузы остаются: ждущие
+ * сообщения ушли бы в тот же отказ раньше, чем владелец сожмёт разговор.
+ */
+export function continueOnRun(pauses: readonly unknown[]): boolean {
+  return (
+    pauses.length > 0 &&
+    !pauses.some((p) => (p as { reason?: string })?.reason === "context_exhausted")
+  );
+}
 
 /** Единое действие запуска: хаб сам решает, продолжить ли беседу. */
 export function runLabel(turnRecorded: boolean | undefined): string {
@@ -139,6 +163,9 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
         break;
       }
       case "fatal_error": {
+        // Переполнение стоит рядом отдельной причиной и объясняет эту ошибку.
+        if (q.pause_reasons.some((other) => other.reason === "context_exhausted"))
+          break;
         cards.push({
           key: "pause:fatal_error",
           tone: "danger",
@@ -243,6 +270,45 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
           title: "Восстановление сессии",
           body: [],
           actions: [],
+        });
+        break;
+      }
+      case "context_exhausted": {
+        const progress = compactionLabel(p.compaction);
+        const requested = p.compaction === "requested";
+        // Запуск уже идёт: сжимать хаб даст только работающее исполнение.
+        const starting = q.hold_reasons.some(
+          (h) => h.reason === "execution_starting",
+        );
+        const resume: CardAction[] =
+          ctx.turnRecorded === false
+            ? [run]
+            : [{ id: "run", label: ACTION_LABELS.resume_to_compact }];
+        const live: CardAction[] = [
+          { id: "compact_context", label: ACTION_LABELS.compact_context },
+          { id: "continue_queue", label: ACTION_LABELS.continue_queue },
+        ];
+        cards.push({
+          key: "pause:context_exhausted",
+          tone: "danger",
+          title: "Разговор не помещается в контекст",
+          body: requested
+            ? [progress ?? ""]
+            : [
+                ...(progress ? [progress] : []),
+                OVERFLOW_NOTE,
+                starting
+                  ? OVERFLOW_STARTING_NOTE
+                  : effectiveLive
+                    ? OVERFLOW_LIVE_NOTE
+                    : OVERFLOW_STOPPED_NOTE,
+              ],
+          actions:
+            requested || starting || ctx.executionOwnerLost
+              ? []
+              : effectiveLive
+                ? live
+                : resume,
         });
         break;
       }

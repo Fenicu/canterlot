@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { executionLive, type ChatStore } from '#lib/stores/chat.svelte.js';
-	import { RESOLVE_WARNING, pauseHoldCards, type CardAction, type QueueView } from './pauseCards';
+	import { RESOLVE_WARNING, continueOnRun, pauseHoldCards, type CardAction, type QueueView } from './pauseCards';
 	import {
 		cancelResumeAtReset,
 		compactSessionContext,
@@ -111,7 +111,7 @@
 					break;
 				}
 				case 'run':
-					await resumeSession(chat.id, { continue_queue: chat.queue.pause_reasons.length > 0 });
+					await resumeSession(chat.id, { continue_queue: continueOnRun(chat.queue.pause_reasons) });
 					break;
 				case 'spend_reserve': {
 					const res = await spendSessionReserve(chat.id);

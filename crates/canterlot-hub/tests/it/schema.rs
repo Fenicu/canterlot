@@ -288,6 +288,11 @@ fn model_enums_roundtrip() {
             "restore_pending",
             json!({"reason": "restore_pending"}),
         ),
+        (
+            PauseReason::ContextExhausted { compaction: None },
+            "context_exhausted",
+            json!({"reason": "context_exhausted"}),
+        ),
     ] {
         assert_eq!(value.as_str(), name);
         assert_eq!(name.parse::<PauseReason>().unwrap(), value);

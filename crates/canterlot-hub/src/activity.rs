@@ -662,6 +662,9 @@ pub fn compute(i: &ActivityInputs, t: &Thresholds) -> Activity {
             }
             PauseReason::SessionStuck {
                 compaction: Some(CompactionProgress::Requested),
+            }
+            | PauseReason::ContextExhausted {
+                compaction: Some(CompactionProgress::Requested),
             } => return working("context_maintenance"),
             PauseReason::SessionStuck { .. } => {
                 return Activity {
