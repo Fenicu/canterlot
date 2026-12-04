@@ -21,6 +21,10 @@ pub const TIMELINE_KEYS_SQL: &str = "select * from (
   where conversation_id=$1 and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
   order by created_seq desc limit $5)
  union all
+ (select id, 'branch' item_kind, created_seq seq from conversation_branches
+  where conversation_id=$1 and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
+  order by created_seq desc limit $5)
+ union all
  (select id, 'input' item_kind, feed_seq seq from inputs
   where conversation_id=$1 and feed_seq is not null and (not $3 or feed_seq>$2) and (not $4 or feed_seq<$2)
   order by feed_seq desc limit $5)
@@ -39,6 +43,10 @@ const FORWARD_KEYS_SQL: &str = "select * from (
   order by created_seq asc limit $5)
  union all
  (select id, 'model_change' item_kind, created_seq seq from model_changes
+  where conversation_id=$1 and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
+  order by created_seq asc limit $5)
+ union all
+ (select id, 'branch' item_kind, created_seq seq from conversation_branches
   where conversation_id=$1 and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
   order by created_seq asc limit $5)
  union all
@@ -134,6 +142,7 @@ pub enum TimelineItem {
     Request(Box<RequestItemView>),
     Compaction(Box<crate::compactions::CompactionView>),
     ModelChange(Box<crate::model_resolution::ModelChangeView>),
+    Branch(Box<crate::branches::BranchView>),
 }
 #[derive(Serialize, ToSchema)]
 pub struct HistoryPage {
@@ -395,6 +404,11 @@ pub async fn page(
     } else {
         crate::model_resolution::change_views(conn, ids("model_change")).await?
     };
+    let mut branches = if ids("branch").is_empty() {
+        HashMap::new()
+    } else {
+        crate::branches::views(conn, ids("branch")).await?
+    };
     let mut run_ids: Vec<Uuid> = blocks
         .values()
         .filter_map(|block| block.input_command_id)
@@ -421,6 +435,9 @@ pub async fn page(
                 model_changes
                     .remove(&id)
                     .ok_or_else(|| missing("model change"))?,
+            )),
+            "branch" => TimelineItem::Branch(Box::new(
+                branches.remove(&id).ok_or_else(|| missing("branch"))?,
             )),
             _ => TimelineItem::Block(Box::new(
                 blocks.remove(&id).ok_or_else(|| missing("block"))?,
@@ -511,10 +528,16 @@ pub async fn owner_inputs(
         return Ok(None);
     }
     let mut rows = sqlx::query(
+        // Первый ввод ветки начинается блоком предисловия с историей: в превью идут слова
+        // владельца, то есть всё после него.
         "select i.id,i.feed_seq,i.created_at,i.origin,
          coalesce((select string_agg(b->>'text','' order by ordinality)
                    from jsonb_array_elements(i.content) with ordinality as e(b,ordinality)
-                   where b->>'type'='text'),'') preview,
+                   where b->>'type'='text'
+                     and not (ordinality=1 and jsonb_array_length(i.content)>1
+                              and exists(select 1 from conversation_branches cb
+                                          where cb.conversation_id=i.conversation_id
+                                            and cb.input_id=i.id))),'') preview,
          (select count(*) from jsonb_array_elements(i.content) as e(b) where b->>'type'='attachment') attachments_count
          from inputs i join conversations c on c.id=i.conversation_id
          where i.conversation_id=$1 and c.owner_id=$2 and i.feed_seq is not null

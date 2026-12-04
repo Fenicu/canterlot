@@ -2156,6 +2156,53 @@ export class FakeHubApi {
 		};
 	}
 
+	/** «Ветка отсюда»: откуда создана каждая ветка, по id новой сессии. */
+	readonly branches = new Map<string, components['schemas']['BranchFrom']>();
+
+	/** Упрощённый предпросмотр ветки: история строго до сообщения владельца. */
+	branchPreview(id: string, at: string): components['schemas']['BranchPreview'] {
+		const history = this.histories.get(id) ?? [];
+		const target = history.find((item): item is HistoryInput => item.kind === 'input' && item.id === at);
+		const refuse = (status: number, code: string, reason?: string) => ({ status, code, reason });
+		const detail = this.details.get(id) as Record<string, unknown> | undefined;
+		if (!detail || !target) throw refuse(404, 'not_found');
+		if (detail.side_of) throw refuse(409, 'invalid_state', 'branch_side_chat');
+		if (target.origin) throw refuse(409, 'invalid_state', 'branch_not_owner_input');
+		if (!target.feed_seq) throw refuse(409, 'invalid_state', 'branch_input_not_delivered');
+		const words = (item: HistoryInput) => item.content.flatMap((block) => (block.type === 'text' ? [block.text ?? ''] : [])).join('\n');
+		const excerpt = history
+			.filter((item) => cmp(seqOf(item), seqOf(target)) < 0)
+			.sort((a, b) => cmp(seqOf(a), seqOf(b)))
+			.flatMap((item) => {
+				if (item.kind === 'input') return item.origin || !item.feed_seq ? [] : [`**Владелец:**\n${words(item)}`];
+				if (item.kind !== 'block') return [];
+				if (item.block_kind === 'text') return [`**Агент:**\n${item.content}`];
+				return item.block_kind === 'tool_call' ? [`- \`${item.tool_name ?? 'tool'}\` ${item.summary ?? ''}`] : [];
+			})
+			.join('\n\n');
+		const attachments = target.content.flatMap((block) => (block.type === 'attachment' ? [block] : []));
+		return {
+			conversation_id: id,
+			input_id: at,
+			title: String(detail.title ?? ''),
+			machine_id: (detail.machine as { id: string }).id,
+			harness: (detail.harness as { id: string }).id,
+			model: String(detail.model ?? ''),
+			effort: String(detail.effort ?? ''),
+			permission_mode: String(detail.permission_mode ?? 'bypass'),
+			workdir: String(detail.workdir ?? '/'),
+			base: { commit: null, source: 'current_head', branch: null },
+			message: {
+				text: words(target),
+				attachment_ids: attachments.map((file) => String(file.attachment_id)),
+				attachments: attachments as unknown as components['schemas']['BranchMessage']['attachments']
+			},
+			excerpt,
+			excerpt_bytes: utf8Length(excerpt),
+			truncated: false
+		};
+	}
+
 	/** Как хаб: цены ходов страницы едут с историей. Ход без цен в сидах (нет `cost_micro_usd`) строки не получает. */
 	page(id: string, query: { before?: string; after?: string; around?: string; limit?: number }): HistoryPage {
 		const raw = this.pageItems(id, query);

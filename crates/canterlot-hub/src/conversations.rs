@@ -1,6 +1,8 @@
 use crate::{
     activity,
+    branches::{self, BranchError, BranchFrom},
     config::LimitsConfig,
+    delivery::SubmitError,
     events::{self, NewEvent, Scope},
     executions::{self, StartedExecution},
     idempotency,
@@ -48,6 +50,9 @@ pub struct NewConversation {
     pub parent: Option<ParentLink>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree_source: Option<WorktreeSource>,
+    /// «Ветка отсюда»: историю, базу копии и первый ввод хаб выводит сам.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch_from: Option<BranchFrom>,
 }
 /// Кто запустил сессию: родитель и глубина самой новой сессии.
 #[derive(Clone, Copy, Serialize)]
@@ -98,10 +103,32 @@ pub enum CreateError {
     DomainMismatch,
     #[error("invalid request")]
     Invalid(&'static str),
+    /// Ветку с этого сообщения создать нельзя.
+    #[error("branch refused")]
+    Branch(BranchError),
+    /// Первый ввод ветки не принят: размер, вложения.
+    #[error("first input refused")]
+    Submit(Box<SubmitError>),
     #[error("idempotency conflict")]
     IdempotencyConflict,
     #[error("database error")]
     Db(#[from] sqlx::Error),
+}
+impl From<BranchError> for CreateError {
+    fn from(error: BranchError) -> Self {
+        match error {
+            BranchError::Db(error) => Self::Db(error),
+            other => Self::Branch(other),
+        }
+    }
+}
+impl From<SubmitError> for CreateError {
+    fn from(error: SubmitError) -> Self {
+        match error {
+            SubmitError::Db(error) => Self::Db(error),
+            other => Self::Submit(Box::new(other)),
+        }
+    }
 }
 #[derive(thiserror::Error)]
 pub enum UpdateError {
@@ -1047,9 +1074,16 @@ pub async fn create(
         None,
         move |conn| {
             let registry = registry.clone();
-            Box::pin(
-                async move { create_in_tx(conn, req, limits, correlation_id, &registry).await },
-            )
+            Box::pin(async move {
+                let mut req = req;
+                match req.branch_from.take() {
+                    Some(from) => {
+                        branches::create_in_tx(conn, req, from, limits, correlation_id, &registry)
+                            .await
+                    }
+                    None => create_in_tx(conn, req, limits, correlation_id, &registry).await,
+                }
+            })
         },
     )
     .await?;

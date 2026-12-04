@@ -244,6 +244,13 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
     .await;
     exec(
         pool,
+        "insert into conversation_branches(conversation_id,id,source_title,input_id,base_source,excerpt,created_seq,created_at)
+         values($1,$2,'t',$3,'current_head','',3,now())",
+        &[conversation, Uuid::now_v7(), Uuid::now_v7()],
+    )
+    .await;
+    exec(
+        pool,
         "insert into scheduled_jobs(id,kind,owner_id,conversation_id,run_at,payload)
          values($1,'message',$2,$3,now()+interval '1 day','{}')",
         &[job, owner, conversation],

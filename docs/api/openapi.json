@@ -4692,6 +4692,113 @@
         }
       }
     },
+    "/api/v1/conversations/{id}/branch": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "get__api_v1_conversations__id__branch",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "description": "Сообщение владельца, с которого начнётся ветка.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Что получит ветка с этого сообщения",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BranchPreview"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Нет сессии или сообщения в ней",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "branch_side_chat, branch_not_owner_input, branch_input_not_delivered",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/conversations/{id}/compact": {
       "post": {
         "tags": [
@@ -16979,6 +17086,225 @@
           }
         }
       },
+      "BranchBase": {
+        "type": "object",
+        "required": [
+          "source"
+        ],
+        "properties": {
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ветка git исходной сессии, если та работает в рабочей копии."
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Коммит хода; `null` у `current_head` — его узнает только машина при создании."
+          },
+          "source": {
+            "$ref": "#/components/schemas/BranchBaseSource"
+          }
+        }
+      },
+      "BranchBaseSource": {
+        "type": "string",
+        "description": "Откуда взят коммит рабочей копии ветки.",
+        "enum": [
+          "message",
+          "current_head"
+        ]
+      },
+      "BranchFrom": {
+        "type": "object",
+        "description": "Что ветвить и с какими словами начать новую сессию. Лишние поля (например, история от\nклиента) молча отбрасываются: хаб собирает её сам.",
+        "required": [
+          "conversation_id",
+          "input_id",
+          "text"
+        ],
+        "properties": {
+          "attachment_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Вложения исходной сессии, которые уходят с сообщением."
+          },
+          "conversation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "input_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Сообщение владельца, с которого начинается ветка."
+          },
+          "text": {
+            "type": "string",
+            "description": "Текст этого сообщения, возможно исправленный владельцем."
+          }
+        }
+      },
+      "BranchMessage": {
+        "type": "object",
+        "required": [
+          "text",
+          "attachment_ids",
+          "attachments"
+        ],
+        "properties": {
+          "attachment_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AttachmentView"
+            }
+          },
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "BranchPreview": {
+        "type": "object",
+        "description": "Что получит ветка, если создать её с этого сообщения.",
+        "required": [
+          "conversation_id",
+          "input_id",
+          "title",
+          "machine_id",
+          "harness",
+          "model",
+          "effort",
+          "permission_mode",
+          "workdir",
+          "base",
+          "message",
+          "excerpt",
+          "excerpt_bytes",
+          "truncated"
+        ],
+        "properties": {
+          "base": {
+            "$ref": "#/components/schemas/BranchBase"
+          },
+          "conversation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "effort": {
+            "type": "string"
+          },
+          "excerpt": {
+            "type": "string",
+            "description": "История строго до сообщения в Markdown."
+          },
+          "excerpt_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "input_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "message": {
+            "$ref": "#/components/schemas/BranchMessage"
+          },
+          "model": {
+            "type": "string"
+          },
+          "permission_mode": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean",
+            "description": "Начало истории опущено по пределу размера."
+          },
+          "workdir": {
+            "type": "string",
+            "description": "Исходный репозиторий: его и называет `workdir` запроса создания."
+          }
+        }
+      },
+      "BranchView": {
+        "type": "object",
+        "description": "Строка ленты: эта сессия — ветка другой.",
+        "required": [
+          "id",
+          "source_title",
+          "input_id",
+          "base_source",
+          "created_seq",
+          "created_at"
+        ],
+        "properties": {
+          "base_commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "base_source": {
+            "$ref": "#/components/schemas/BranchBaseSource"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "created_seq": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "input_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Первый ввод этой сессии: в нём предисловие с историей и сообщение."
+          },
+          "source_conversation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "`null`, когда исходная сессия окончательно удалена."
+          },
+          "source_input_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "source_title": {
+            "type": "string",
+            "description": "Название на момент ветвления; у удалённой исходной сессии пустое."
+          }
+        }
+      },
       "BudgetView": {
         "type": "object",
         "description": "Всё, что показывает экран бюджета владельца и инструмент `runners_list`.",
@@ -18062,6 +18388,17 @@
           "effort"
         ],
         "properties": {
+          "branch_from": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BranchFrom",
+                "description": "«Ветка отсюда»: новая сессия в новой рабочей копии с историей другой сессии."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "color": {
             "type": [
               "string",
@@ -19055,6 +19392,9 @@
           "side_of_side",
           "side_not_started",
           "side_parent_busy",
+          "branch_side_chat",
+          "branch_not_owner_input",
+          "branch_input_not_delivered",
           "logout",
           "owner",
           "others",
@@ -28504,6 +28844,27 @@
                     "type": "string",
                     "enum": [
                       "model_change"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/BranchView"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "branch"
                     ]
                   }
                 }

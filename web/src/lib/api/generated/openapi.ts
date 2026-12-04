@@ -799,6 +799,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/conversations/{id}/branch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_conversations__id__branch"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/conversations/{id}/compact": {
         parameters: {
             query?: never;
@@ -2956,6 +2972,87 @@ export interface components {
             target_id: string;
             target_kind: components["schemas"]["TargetKind"];
         };
+        BranchBase: {
+            /** @description Ветка git исходной сессии, если та работает в рабочей копии. */
+            branch?: string | null;
+            /** @description Коммит хода; `null` у `current_head` — его узнает только машина при создании. */
+            commit?: string | null;
+            source: components["schemas"]["BranchBaseSource"];
+        };
+        /**
+         * @description Откуда взят коммит рабочей копии ветки.
+         * @enum {string}
+         */
+        BranchBaseSource: "message" | "current_head";
+        /**
+         * @description Что ветвить и с какими словами начать новую сессию. Лишние поля (например, история от
+         *     клиента) молча отбрасываются: хаб собирает её сам.
+         */
+        BranchFrom: {
+            /** @description Вложения исходной сессии, которые уходят с сообщением. */
+            attachment_ids?: string[];
+            /** Format: uuid */
+            conversation_id: string;
+            /**
+             * Format: uuid
+             * @description Сообщение владельца, с которого начинается ветка.
+             */
+            input_id: string;
+            /** @description Текст этого сообщения, возможно исправленный владельцем. */
+            text: string;
+        };
+        BranchMessage: {
+            attachment_ids: string[];
+            attachments: components["schemas"]["AttachmentView"][];
+            text: string;
+        };
+        /** @description Что получит ветка, если создать её с этого сообщения. */
+        BranchPreview: {
+            base: components["schemas"]["BranchBase"];
+            /** Format: uuid */
+            conversation_id: string;
+            effort: string;
+            /** @description История строго до сообщения в Markdown. */
+            excerpt: string;
+            /** Format: int64 */
+            excerpt_bytes: number;
+            harness: string;
+            /** Format: uuid */
+            input_id: string;
+            /** Format: uuid */
+            machine_id: string;
+            message: components["schemas"]["BranchMessage"];
+            model: string;
+            permission_mode: string;
+            title: string;
+            /** @description Начало истории опущено по пределу размера. */
+            truncated: boolean;
+            /** @description Исходный репозиторий: его и называет `workdir` запроса создания. */
+            workdir: string;
+        };
+        /** @description Строка ленты: эта сессия — ветка другой. */
+        BranchView: {
+            base_commit?: string | null;
+            base_source: components["schemas"]["BranchBaseSource"];
+            created_at: string;
+            created_seq: string;
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: uuid
+             * @description Первый ввод этой сессии: в нём предисловие с историей и сообщение.
+             */
+            input_id: string;
+            /**
+             * Format: uuid
+             * @description `null`, когда исходная сессия окончательно удалена.
+             */
+            source_conversation_id?: string | null;
+            /** Format: uuid */
+            source_input_id?: string | null;
+            /** @description Название на момент ветвления; у удалённой исходной сессии пустое. */
+            source_title: string;
+        };
         /** @description Всё, что показывает экран бюджета владельца и инструмент `runners_list`. */
         BudgetView: {
             auto_mode: boolean;
@@ -3282,6 +3379,7 @@ export interface components {
             trashed: number;
         };
         CreateBody: {
+            branch_from?: components["schemas"]["BranchFrom"] | null;
             color?: string | null;
             crunch?: components["schemas"]["CrunchSetting"];
             effort: string;
@@ -3553,7 +3651,7 @@ export interface components {
             error: components["schemas"]["ErrorBody"];
         };
         /** @enum {string} */
-        ErrorReason: "closed_without_decision" | "generation_advanced" | "invalid_idempotency_key" | "input_not_queued" | "no_running_turn" | "hung_episode_resolved" | "request_open" | "compacting" | "unsupported_harness" | "capability_missing" | "revision_conflict" | "steer_in_flight" | "empty_content" | "content_too_long" | "objective_required" | "objective_invalid" | "objective_unexpected" | "budget_invalid" | "attachment_unavailable" | "attachment_not_ready" | "attachment_not_found" | "run_in_progress" | "no_live_execution" | "conversation_closed" | "nul_character" | "spawn_refused" | "side_of_side" | "side_not_started" | "side_parent_busy" | "logout" | "owner" | "others" | "password_changed" | "idle" | "server" | "limit" | "cascade";
+        ErrorReason: "closed_without_decision" | "generation_advanced" | "invalid_idempotency_key" | "input_not_queued" | "no_running_turn" | "hung_episode_resolved" | "request_open" | "compacting" | "unsupported_harness" | "capability_missing" | "revision_conflict" | "steer_in_flight" | "empty_content" | "content_too_long" | "objective_required" | "objective_invalid" | "objective_unexpected" | "budget_invalid" | "attachment_unavailable" | "attachment_not_ready" | "attachment_not_found" | "run_in_progress" | "no_live_execution" | "conversation_closed" | "nul_character" | "spawn_refused" | "side_of_side" | "side_not_started" | "side_parent_busy" | "branch_side_chat" | "branch_not_owner_input" | "branch_input_not_delivered" | "logout" | "owner" | "others" | "password_changed" | "idle" | "server" | "limit" | "cascade";
         /** @enum {string} */
         ErrorScope: "browser" | "auth" | "hub_db" | "delivery" | "worker_disk" | "cli_start" | "adapter_protocol" | "agent_service";
         Evidence: {
@@ -6428,6 +6526,9 @@ export interface components {
         }) | (components["schemas"]["ModelChangeView"] & {
             /** @enum {string} */
             kind: "model_change";
+        }) | (components["schemas"]["BranchView"] & {
+            /** @enum {string} */
+            kind: "branch";
         });
         TodoItemView: {
             status: components["schemas"]["TodoStatus"];
@@ -9399,6 +9500,66 @@ export interface operations {
             };
             /** @description Неизвестный вид цели */
             422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_conversations__id__branch: {
+        parameters: {
+            query: {
+                /** @description Сообщение владельца, с которого начнётся ветка. */
+                at: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Что получит ветка с этого сообщения */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BranchPreview"];
+                };
+            };
+            /** @description Нет сессии или сообщения в ней */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description branch_side_chat, branch_not_owner_input, branch_input_not_delivered */
+            409: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */
                     "X-Server-Time-Ms"?: number;

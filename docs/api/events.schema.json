@@ -199,6 +199,9 @@
       "$ref": "#/$defs/session_model_changed"
     },
     {
+      "$ref": "#/$defs/session_branched"
+    },
+    {
       "$ref": "#/$defs/context_changed"
     },
     {
@@ -8551,6 +8554,9 @@
                   "$ref": "#/$defs/session_model_changed"
                 },
                 {
+                  "$ref": "#/$defs/session_branched"
+                },
+                {
                   "$ref": "#/$defs/context_changed"
                 },
                 {
@@ -9779,6 +9785,129 @@
             "previous",
             "resolved",
             "direction"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "scope",
+        "scope_seq",
+        "scope_seq_from",
+        "committed_at",
+        "committed_at_from",
+        "conversation_id",
+        "execution_id",
+        "correlation_id",
+        "kind",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    "session_branched": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "scope_seq": {
+          "$ref": "#/$defs/Seq"
+        },
+        "scope_seq_from": {
+          "$ref": "#/$defs/Seq"
+        },
+        "committed_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "committed_at_from": {
+          "$ref": "#/$defs/Time"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "kind": {
+          "const": "session_branched"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "source_conversation_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source_input_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "source_title": {
+              "type": "string"
+            },
+            "input_id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "base_commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "base_source": {
+              "enum": [
+                "message",
+                "current_head"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "source_conversation_id",
+            "source_input_id",
+            "source_title",
+            "input_id",
+            "base_commit",
+            "base_source"
           ],
           "additionalProperties": false
         }

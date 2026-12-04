@@ -129,6 +129,7 @@ fn message(item: &TimelineItem) -> Option<Value> {
         // Служебная строка ленты для PWA; в сообщениях агенту её нет, как и запросов.
         TimelineItem::Compaction(_) => None,
         TimelineItem::ModelChange(_) => None,
+        TimelineItem::Branch(_) => None,
         TimelineItem::Block(block) if block.kind == "reasoning" => None,
         TimelineItem::Block(block) => {
             let mut row = clipped(&block.content, block.content_bytes, block.content_truncated);

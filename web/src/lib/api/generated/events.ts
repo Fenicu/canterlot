@@ -64,6 +64,7 @@ export type WireEvent =
   | CompactionStarted
   | CompactionFinished
   | SessionModelChanged
+  | SessionBranched
   | ContextChanged
   | RoutingPolicyChanged
   | SpawnWhitelistChanged
@@ -1956,6 +1957,28 @@ export interface SessionModelChanged {
     previous: string;
     resolved: string;
     direction: ModelDirection;
+  };
+}
+export interface SessionBranched {
+  v: 1;
+  id: Uuid;
+  scope: Scope;
+  scope_seq: Seq;
+  scope_seq_from: Seq;
+  committed_at: Time;
+  committed_at_from: Time;
+  conversation_id: Uuid | null;
+  execution_id: Uuid | null;
+  correlation_id: Uuid;
+  kind: "session_branched";
+  payload: {
+    id: Uuid;
+    source_conversation_id: Uuid | null;
+    source_input_id: Uuid | null;
+    source_title: string;
+    input_id: Uuid;
+    base_commit: string | null;
+    base_source: "message" | "current_head";
   };
 }
 export interface ContextChanged {
