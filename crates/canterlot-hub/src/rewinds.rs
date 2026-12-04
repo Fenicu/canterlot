@@ -87,6 +87,8 @@ pub enum RewindRefusal {
     QueueNotEmpty,
     UnconfirmedDelivery,
     CompactionOpen,
+    /// Команда, способная начать ход, уже могла дойти до машины.
+    CommandInFlight,
     SecretRequestOpen,
     BackgroundWork,
     NotStartable,
@@ -105,6 +107,7 @@ impl RewindRefusal {
             Self::QueueNotEmpty => "queue_not_empty",
             Self::UnconfirmedDelivery => "unconfirmed_delivery",
             Self::CompactionOpen => "compaction_open",
+            Self::CommandInFlight => "command_in_flight",
             Self::SecretRequestOpen => "secret_request_open",
             Self::BackgroundWork => "background_work",
             Self::NotStartable => "not_startable",
@@ -256,6 +259,23 @@ pub(crate) async fn fenced(
     .fetch_optional(conn)
     .await?
     .unwrap_or(false))
+}
+
+/// Работу модели вне обычной выдачи (цель, сжатие, решение, вливание) исполнению не дают:
+/// отгороженному и свежему, пока ему не ушла история.
+pub(crate) async fn model_work_blocked(
+    conn: &mut PgConnection,
+    execution_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    Ok(fenced(conn, execution_id).await?
+        || sqlx::query_scalar(
+            "select exists(select 1 from executions e join conversation_rewinds r
+                    on r.conversation_id=e.conversation_id and r.state='pending'
+              where e.id=$1)",
+        )
+        .bind(execution_id)
+        .fetch_one(conn)
+        .await?)
 }
 
 /// Живое исполнение разговора отгорожено.
@@ -662,6 +682,21 @@ async fn session_refusal(
         .await?
     {
         return Ok(Some(RewindRefusal::CompactionOpen));
+    }
+    // Переданную или переданную и ещё не отчитавшуюся команду не отозвать: она начала бы
+    // ход прежнего CLI уже после отметки отката. Неотправленные откат гасит сам.
+    if exists(
+        "select exists(select 1 from commands c join executions e on e.id=c.execution_id
+           where c.conversation_id=$1
+             and c.kind in ('goal_command','deliver_decision','steer_input')
+             and c.delivery_state<>'completed'
+             and (c.dispatch_claimed_at is not null or c.delivery_state='stored_on_machine')
+             and e.state in ('created','starting','running','stopping'))",
+    )
+    .fetch_one(&mut *conn)
+    .await?
+    {
+        return Ok(Some(RewindRefusal::CommandInFlight));
     }
     if exists(
         "select exists(select 1 from secret_requests where conversation_id=$1

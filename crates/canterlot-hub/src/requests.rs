@@ -282,7 +282,9 @@ pub async fn save_decision_in_tx(
     }
 
     // Ответ заставил бы отгороженное откатом исполнение продолжить ход.
-    if !conversation_scoped && crate::rewinds::fenced(&mut *tx, row.execution_id).await? {
+    if !conversation_scoped
+        && crate::rewinds::model_work_blocked(&mut *tx, row.execution_id).await?
+    {
         return Ok(DecisionResult::AlreadyClosed {
             current_state: row.state,
             reason: "generation_advanced".into(),

@@ -491,6 +491,8 @@ export const REASON_TEXT: Record<ErrorReason, string> = {
   branch_input_not_delivered: "Сообщение ещё не доставлено агенту",
   branch_input_rewound: "Сообщение откачено: ветку с него не начать",
   rewind_retiring: "Идёт откат: подождите, пока сессия перезапустится",
+  rewind_unseeded: "Откат ещё не вступил в силу: сначала отправьте сообщение",
+  command_in_flight: "Агент ещё не получил предыдущее действие",
   side_chat: "В боковом чате отката нет",
   not_owner_input: "Откатить можно только к вашему сообщению",
   not_delivered: "Сообщение ещё не принято агентом",

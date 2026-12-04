@@ -3736,7 +3736,7 @@ export interface components {
             error: components["schemas"]["ErrorBody"];
         };
         /** @enum {string} */
-        ErrorReason: "closed_without_decision" | "generation_advanced" | "invalid_idempotency_key" | "input_not_queued" | "no_running_turn" | "hung_episode_resolved" | "request_open" | "compacting" | "unsupported_harness" | "capability_missing" | "revision_conflict" | "steer_in_flight" | "empty_content" | "content_too_long" | "objective_required" | "objective_invalid" | "objective_unexpected" | "budget_invalid" | "attachment_unavailable" | "attachment_not_ready" | "attachment_not_found" | "run_in_progress" | "no_live_execution" | "conversation_closed" | "nul_character" | "spawn_refused" | "side_of_side" | "side_not_started" | "side_parent_busy" | "branch_side_chat" | "branch_not_owner_input" | "branch_input_not_delivered" | "branch_input_rewound" | "rewind_retiring" | "side_chat" | "not_owner_input" | "not_delivered" | "input_rewound" | "steer_into_foreign_turn" | "turn_running" | "queue_not_empty" | "unconfirmed_delivery" | "compaction_open" | "rewind_unresolved" | "secret_request_open" | "background_work" | "not_startable" | "rewind_stale" | "rewind_dispatched" | "logout" | "owner" | "others" | "password_changed" | "idle" | "server" | "limit" | "cascade";
+        ErrorReason: "closed_without_decision" | "generation_advanced" | "invalid_idempotency_key" | "input_not_queued" | "no_running_turn" | "hung_episode_resolved" | "request_open" | "compacting" | "unsupported_harness" | "capability_missing" | "revision_conflict" | "steer_in_flight" | "empty_content" | "content_too_long" | "objective_required" | "objective_invalid" | "objective_unexpected" | "budget_invalid" | "attachment_unavailable" | "attachment_not_ready" | "attachment_not_found" | "run_in_progress" | "no_live_execution" | "conversation_closed" | "nul_character" | "spawn_refused" | "side_of_side" | "side_not_started" | "side_parent_busy" | "branch_side_chat" | "branch_not_owner_input" | "branch_input_not_delivered" | "branch_input_rewound" | "rewind_retiring" | "rewind_unseeded" | "command_in_flight" | "side_chat" | "not_owner_input" | "not_delivered" | "input_rewound" | "steer_into_foreign_turn" | "turn_running" | "queue_not_empty" | "unconfirmed_delivery" | "compaction_open" | "rewind_unresolved" | "secret_request_open" | "background_work" | "not_startable" | "rewind_stale" | "rewind_dispatched" | "logout" | "owner" | "others" | "password_changed" | "idle" | "server" | "limit" | "cascade";
         /** @enum {string} */
         ErrorScope: "browser" | "auth" | "hub_db" | "delivery" | "worker_disk" | "cli_start" | "adapter_protocol" | "agent_service";
         Evidence: {
@@ -6057,7 +6057,7 @@ export interface components {
          * @description Почему откатить нельзя.
          * @enum {string}
          */
-        RewindRefusal: "side_chat" | "not_owner_input" | "not_delivered" | "input_rewound" | "steer_into_foreign_turn" | "rewind_unresolved" | "turn_running" | "queue_not_empty" | "unconfirmed_delivery" | "compaction_open" | "secret_request_open" | "background_work" | "not_startable";
+        RewindRefusal: "side_chat" | "not_owner_input" | "not_delivered" | "input_rewound" | "steer_into_foreign_turn" | "rewind_unresolved" | "turn_running" | "queue_not_empty" | "unconfirmed_delivery" | "compaction_open" | "command_in_flight" | "secret_request_open" | "background_work" | "not_startable";
         /** @enum {string} */
         RewindState: "pending" | "dispatched" | "seeded" | "undone";
         /** @description Строка ленты «Откат». */
@@ -11367,7 +11367,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description side_chat, not_owner_input, not_delivered, input_rewound, steer_into_foreign_turn, turn_running, queue_not_empty, unconfirmed_delivery, compaction_open, rewind_unresolved, secret_request_open, background_work, not_startable, rewind_stale */
+            /** @description side_chat, not_owner_input, not_delivered, input_rewound, steer_into_foreign_turn, turn_running, queue_not_empty, unconfirmed_delivery, compaction_open, command_in_flight, rewind_unresolved, secret_request_open, background_work, not_startable, rewind_stale */
             409: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */

@@ -12,14 +12,15 @@ use canterlot_hub::{
         receipts::{InputReceipt, apply_input_receipt, apply_run_finished},
     },
     events::{self, NewEvent, Scope},
-    executions,
+    executions, goals,
     model::ExecutionState,
+    outbox,
     session::TestLease,
     session_tools::{self, Caller, ToolContext, settle::SettleConfig},
     side,
     testkit::TestResponse,
 };
-use canterlot_proto::worker::v1::{BlockFinal, BlockStarted};
+use canterlot_proto::worker::v1::{BlockFinal, BlockStarted, GoalChanged};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -1720,5 +1721,152 @@ async fn rewind_reading_table() {
         branches_skip_the_rewound_part,
         side_chats_wait_for_the_seeding,
         the_side_preface_skips_the_rewound_part,
+    );
+}
+
+impl Rig {
+    async fn claude(&self) {
+        sqlx::query("update conversations set harness='claude_code' where id=$1")
+            .bind(self.id)
+            .execute(self.pool())
+            .await
+            .unwrap();
+    }
+
+    async fn control(&self, path: &str, body: Option<Value>) -> TestResponse {
+        self.f
+            .client
+            .send(
+                Method::POST,
+                &format!("/api/v1/conversations/{}/{path}", self.id),
+                Some(&Uuid::now_v7().to_string()),
+                body,
+            )
+            .await
+    }
+
+    async fn goal(&self) -> TestResponse {
+        self.control("goal", Some(json!({"action":"set","objective":"доделать"})))
+            .await
+    }
+}
+
+/// Команда последнего вида разговора.
+async fn command_of_kind(pool: &PgPool, conversation: Uuid, kind: &str) -> Uuid {
+    sqlx::query_scalar(
+        "select id from commands where conversation_id=$1 and kind=$2
+         order by created_at desc,id desc limit 1",
+    )
+    .bind(conversation)
+    .bind(kind)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Захват команды отправкой, как это делает outbox перед передачей воркеру.
+async fn claim(pool: &PgPool, command: Uuid) -> Option<outbox::Claim> {
+    let row: outbox::CommandRow = sqlx::query_as("select * from commands where id=$1")
+        .bind(command)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    outbox::claim_for_send(pool, &row).await.unwrap()
+}
+
+async fn delivery_state(pool: &PgPool, command: Uuid) -> String {
+    sqlx::query_scalar("select delivery_state from commands where id=$1")
+        .bind(command)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn a_command_in_transport_refuses_the_rewind(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.claude().await;
+    assert_eq!(rig.goal().await.status, 200);
+    let goal = command_of_kind(rig.pool(), rig.id, "goal_command").await;
+    assert!(claim(rig.pool(), goal).await.is_some());
+    rig.refused(second.input, "command_in_flight").await;
+
+    // Машина сохранила команду: она всё ещё может начать ход.
+    sqlx::query("update commands set delivery_state='stored_on_machine' where id=$1")
+        .bind(goal)
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    rig.refused(second.input, "command_in_flight").await;
+
+    // Агент сообщил о цели: команда применена.
+    let mut conn = rig.pool().acquire().await.unwrap();
+    goals::apply(
+        &mut conn,
+        &rig.execution_ref(old),
+        &GoalChanged {
+            execution_id: old.to_string(),
+            generation: 1,
+            goal: None,
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    drop(conn);
+    assert_eq!(delivery_state(rig.pool(), goal).await, "completed");
+    rig.rewind(second.input).await;
+}
+
+async fn model_work_is_not_handed_to_a_fenced_execution(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.claude().await;
+    rig.rewind(second.input).await;
+    // Команда, поставленная мимо проверок: захват отправки сверяет забор сам.
+    let command = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,
+           kind,payload,delivery_state)
+         values($1,$2,$3,$4,1,'goal_command','{\"action\":\"clear\"}','pending')",
+    )
+    .bind(command)
+    .bind(rig.f.machine)
+    .bind(rig.id)
+    .bind(old)
+    .execute(rig.pool())
+    .await
+    .unwrap();
+    assert!(claim(rig.pool(), command).await.is_none());
+    assert_eq!(delivery_state(rig.pool(), command).await, "completed");
+}
+
+async fn the_unseeded_fresh_session_takes_no_model_work(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.claude().await;
+    rig.rewind(second.input).await;
+    let execution = rig.restarted(old, "native-2").await;
+    for response in [rig.goal().await, rig.control("compact", None).await] {
+        assert_eq!(reason(&response), "rewind_unseeded", "{:?}", response.body);
+    }
+    let sent: i64 = sqlx::query_scalar(
+        "select count(*) from commands where execution_id=$1
+         and kind in ('goal_command','compact_session')",
+    )
+    .bind(execution)
+    .fetch_one(rig.pool())
+    .await
+    .unwrap();
+    assert_eq!(sent, 0);
+    rig.turn(execution, "заново", "новый ответ").await;
+    assert_eq!(rig.goal().await.status, 200, "после засева цель доступна");
+}
+
+#[tokio::test]
+async fn rewind_commands_table() {
+    let pool = canterlot_hub::testkit::db().await;
+    Snapshot::take(&pool).await;
+    run_cases!(pool.clone(), before = restore;
+        a_command_in_transport_refuses_the_rewind,
+        model_work_is_not_handed_to_a_fenced_execution,
+        the_unseeded_fresh_session_takes_no_model_work,
     );
 }

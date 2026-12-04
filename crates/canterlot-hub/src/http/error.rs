@@ -255,6 +255,8 @@ error_reasons! {
     BranchInputNotDelivered => "branch_input_not_delivered", InvalidState;
     BranchInputRewound => "branch_input_rewound", InvalidState;
     RewindRetiring => "rewind_retiring", InvalidState;
+    RewindUnseeded => "rewind_unseeded", InvalidState;
+    CommandInFlight => "command_in_flight", InvalidState;
     SideChat => "side_chat", InvalidState;
     NotOwnerInput => "not_owner_input", InvalidState;
     NotDelivered => "not_delivered", InvalidState;

@@ -1048,7 +1048,7 @@ async fn rewind_preview(
     responses(
         (status=201,description="Разговор откатан; повтор с тем же ключом отдаёт тот же откат",body=RewindDetail),
         (status=404,description="Нет сессии или сообщения в ней",body=super::error::ErrorEnvelope),
-        (status=409,description="side_chat, not_owner_input, not_delivered, input_rewound, steer_into_foreign_turn, turn_running, queue_not_empty, unconfirmed_delivery, compaction_open, rewind_unresolved, secret_request_open, background_work, not_startable, rewind_stale",body=super::error::ErrorEnvelope)
+        (status=409,description="side_chat, not_owner_input, not_delivered, input_rewound, steer_into_foreign_turn, turn_running, queue_not_empty, unconfirmed_delivery, compaction_open, command_in_flight, rewind_unresolved, secret_request_open, background_work, not_startable, rewind_stale",body=super::error::ErrorEnvelope)
     ))]
 async fn rewind_create(
     State(s): State<AppState>,

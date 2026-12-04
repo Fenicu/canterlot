@@ -426,6 +426,12 @@ pub async fn request_compaction(
                     reason: "rewind_retiring",
                 });
             }
+            // Свежая сессия без истории начала бы ход, не зная разговора.
+            if crate::rewinds::unresolved(&mut *conn, conversation_id).await? {
+                return Err(ControlError::InvalidRequest {
+                    reason: "rewind_unseeded",
+                });
+            }
             // Кнопка доступна и вне этих пауз; в них помечаем прогресс в причине.
             set_compaction(&mut queue, Some(CompactionProgress::Requested));
             let existing: Option<Uuid> = sqlx::query_scalar(
@@ -563,6 +569,12 @@ pub async fn request_goal(
             if crate::rewinds::live_fenced(&mut *conn, conversation_id).await? {
                 return Err(ControlError::InvalidRequest {
                     reason: "rewind_retiring",
+                });
+            }
+            // Свежая сессия без истории начала бы ход, не зная разговора.
+            if crate::rewinds::unresolved(&mut *conn, conversation_id).await? {
+                return Err(ControlError::InvalidRequest {
+                    reason: "rewind_unseeded",
                 });
             }
             let payload = json!({"action": action.as_str(), "objective": objective,
@@ -1296,6 +1308,11 @@ pub(crate) async fn request_send_now_in_tx(
         if crate::rewinds::fenced(&mut *conn, execution_id).await? {
             return Err(ControlError::InvalidRequest {
                 reason: "rewind_retiring",
+            });
+        }
+        if crate::rewinds::unresolved(&mut *conn, conversation_id).await? {
+            return Err(ControlError::InvalidRequest {
+                reason: "rewind_unseeded",
             });
         }
         if !matches!(exec_state, ExecutionState::Running) {

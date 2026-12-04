@@ -7719,7 +7719,7 @@
             }
           },
           "409": {
-            "description": "side_chat, not_owner_input, not_delivered, input_rewound, steer_into_foreign_turn, turn_running, queue_not_empty, unconfirmed_delivery, compaction_open, rewind_unresolved, secret_request_open, background_work, not_startable, rewind_stale",
+            "description": "side_chat, not_owner_input, not_delivered, input_rewound, steer_into_foreign_turn, turn_running, queue_not_empty, unconfirmed_delivery, compaction_open, command_in_flight, rewind_unresolved, secret_request_open, background_work, not_startable, rewind_stale",
             "headers": {
               "X-Server-Time-Ms": {
                 "schema": {
@@ -19843,6 +19843,8 @@
           "branch_input_not_delivered",
           "branch_input_rewound",
           "rewind_retiring",
+          "rewind_unseeded",
+          "command_in_flight",
           "side_chat",
           "not_owner_input",
           "not_delivered",
@@ -27286,6 +27288,7 @@
           "queue_not_empty",
           "unconfirmed_delivery",
           "compaction_open",
+          "command_in_flight",
           "secret_request_open",
           "background_work",
           "not_startable"
