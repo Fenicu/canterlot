@@ -176,6 +176,24 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
       }
       return;
     }
+    if ((route.request().method() === 'GET' && kind === 'rewind') || (route.request().method() === 'POST' && kind === 'rewinds' && parts.length === 6)) {
+      try {
+        if (kind === 'rewind') {
+          await route.fulfill({ json: api.rewindPreview(id, url.searchParams.get('at') ?? ''), headers });
+        } else {
+          const body = route.request().postDataJSON() as { input_id: string; expected_head_seq: string };
+          await route.fulfill({ status: 201, json: api.createRewind(id, body), headers });
+        }
+      } catch (err) {
+        const failure = err as { status?: number; code?: string; reason?: string };
+        await route.fulfill({
+          status: failure.status ?? 500,
+          headers,
+          json: { error: { code: failure.code ?? 'internal', message: 'Откатить нельзя', details: { reason: failure.reason } } }
+        });
+      }
+      return;
+    }
     if (route.request().method() === 'GET' && kind === 'images') {
       const limit = url.searchParams.get('limit');
       try {

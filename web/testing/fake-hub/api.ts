@@ -2250,6 +2250,92 @@ export class FakeHubApi {
 		]);
 	}
 
+	/** «Откатить сюда», упрощённо: разрез по самому сообщению, без вливаний и состояний сессии. */
+	rewindPreview(id: string, at: string): components['schemas']['RewindPreview'] {
+		const history = this.histories.get(id) ?? [];
+		const target = history.find((item): item is HistoryInput => item.kind === 'input' && item.id === at);
+		const detail = this.details.get(id) as Record<string, unknown> | undefined;
+		if (!detail || !target) throw { status: 404, code: 'not_found' };
+		const rewound = (item: HistoryItem) => (item as { rewound_by?: string }).rewound_by;
+		const reason: components['schemas']['RewindRefusal'] | null = detail.side_of
+			? 'side_chat'
+			: target.origin
+				? 'not_owner_input'
+				: !target.feed_seq || target.state !== 'accepted'
+					? 'not_delivered'
+					: rewound(target)
+						? 'input_rewound'
+						: null;
+		const words = (item: HistoryInput) => item.content.flatMap((block) => (block.type === 'text' ? [block.text ?? ''] : [])).join('\n');
+		const hidden = history.filter(
+			(item) => !rewound(item) && cmp(seqOf(item), seqOf(target)) >= 0 && (item.kind === 'input' || (item.kind === 'block' && item.block_kind === 'text'))
+		);
+		const excerpt = history
+			.filter((item) => !rewound(item) && cmp(seqOf(item), seqOf(target)) < 0)
+			.sort((a, b) => cmp(seqOf(a), seqOf(b)))
+			.flatMap((item) => {
+				if (item.kind === 'input') return item.origin || !item.feed_seq ? [] : [`**Владелец:**\n${words(item)}`];
+				return item.kind === 'block' && item.block_kind === 'text' ? [`**Агент:**\n${item.content}`] : [];
+			})
+			.join('\n\n');
+		const files = target.content.flatMap((block) => (block.type === 'attachment' ? [block] : []));
+		return {
+			cut_input_id: reason ? null : at,
+			snapped: false,
+			restore_text: reason ? '' : words(target),
+			restore_attachments: reason
+				? []
+				: (files.map((file) => ({ ...file, type: undefined, owned: true })) as unknown as components['schemas']['RestoreAttachment'][]),
+			hidden_items: reason ? 0 : hidden.length,
+			git: { commits: [], files_count: 0, partial: false },
+			excerpt_bytes: reason ? 0 : utf8Length(excerpt),
+			truncated: false,
+			head_seq: this.hub.snapshot(`conversation:${id}`).cursor,
+			available: !reason,
+			unavailable_reason: reason
+		};
+	}
+
+	/** Откаты по id: строка ленты вместе с историей и текстом. */
+	readonly rewinds = new Map<string, components['schemas']['RewindDetail']>();
+
+	/** Как хаб: строка отката в конце ленты, всё от сообщения до неё помечено. Перезапуска нет. */
+	createRewind(id: string, body: components['schemas']['CreateRewind']): components['schemas']['RewindDetail'] {
+		const preview = this.rewindPreview(id, body.input_id);
+		if (!preview.available) throw { status: 409, code: 'invalid_state', reason: preview.unavailable_reason };
+		if (preview.head_seq !== body.expected_head_seq) throw { status: 409, code: 'invalid_state', reason: 'rewind_stale' };
+		const history = this.histories.get(id) ?? [];
+		const target = history.find((item): item is HistoryInput => item.kind === 'input' && item.id === body.input_id) as HistoryInput;
+		const rewindId = this.id();
+		const scope = `conversation:${id}`;
+		for (const item of history) this.hub.reach(scope, seqOf(item));
+		const payload = {
+			id: rewindId,
+			input_id: body.input_id,
+			cut_input_id: body.input_id,
+			from_seq: seqOf(target),
+			state: 'pending' as const,
+			excerpt_bytes: preview.excerpt_bytes,
+			truncated: false,
+			git_summary: preview.git,
+			restore_text_bytes: utf8Length(preview.restore_text),
+			restore_attachments: preview.restore_attachments
+		};
+		const event = this.hub.append(scope, { kind: 'session_rewound', conversation_id: id, payload });
+		for (const item of history) {
+			if (cmp(seqOf(item), payload.from_seq) >= 0) (item as { rewound_by?: string }).rewound_by ??= rewindId;
+		}
+		const row = { ...payload, kind: 'rewind', created_seq: event.scope_seq, created_at: event.committed_at };
+		this.histories.set(id, [...history, row as unknown as HistoryItem]);
+		const excerpt = history
+			.filter((item): item is HistoryInput => item.kind === 'input' && cmp(seqOf(item), payload.from_seq) < 0)
+			.flatMap((item) => item.content.flatMap((block) => (block.type === 'text' ? [block.text ?? ''] : [])))
+			.join('\n\n');
+		const detail = { ...row, excerpt, restore_text: preview.restore_text } as unknown as components['schemas']['RewindDetail'];
+		this.rewinds.set(rewindId, detail);
+		return detail;
+	}
+
 	/** Как хаб: цены ходов страницы едут с историей. Ход без цен в сидах (нет `cost_micro_usd`) строки не получает. */
 	page(id: string, query: { before?: string; after?: string; around?: string; limit?: number }): HistoryPage {
 		const raw = this.pageItems(id, query);
