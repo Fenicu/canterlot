@@ -1288,6 +1288,25 @@ async fn a_legacy_edited_first_message_keeps_the_inherited_history(pool: PgPool)
     assert_eq!(draft.status, 200, "{:?}", draft.body);
     assert_eq!(draft.json::<Value>()["restore_text"], "переписано целиком");
 
+    // Слова подводки в самом сообщении: срезается только поставленное хабом.
+    let quoted = format!("разбери строку\n\n---\n\n{SEPARATOR}\nи что после неё");
+    sqlx::query("update inputs set content=$2 where id=$1")
+        .bind(first)
+        .bind(json!([{"type": "text", "text": format!("{}{quoted}", texts[0])}]))
+        .execute(&s.f.pool)
+        .await
+        .unwrap();
+    let draft =
+        s.f.client
+            .send(
+                Method::GET,
+                &format!("/api/v1/conversations/{branch}/rewind?at={first}"),
+                None,
+                None,
+            )
+            .await;
+    assert_eq!(draft.json::<Value>()["restore_text"], quoted);
+
     // Правка в один блок без предисловия: унаследованное всё равно в истории.
     sqlx::query("update inputs set content=$2 where id=$1")
         .bind(first)

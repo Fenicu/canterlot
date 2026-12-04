@@ -224,14 +224,29 @@ fn with_preface<'a>(
     inherited.filter(|branch| branch.input_id == id && texts(content).len() > 1)
 }
 
-/// Прежняя правка могла записать предисловие и сообщение одним блоком: повтор
-/// унаследованной истории из него убирается.
-fn without_preface(text: &str) -> &str {
+/// Прежняя правка могла записать предисловие и сообщение одним блоком. Срезается только
+/// поставленное хабом — по известному хвосту с унаследованной историей; слова владельца,
+/// даже повторяющие подводку, остаются целиком.
+fn without_preface<'a>(text: &'a str, excerpt: &str) -> &'a str {
     if !text.starts_with(PREFACE_HEAD) {
         return text;
     }
-    text.rsplit_once(SEPARATOR)
-        .map_or(text, |(_, words)| words.trim_start_matches('\n'))
+    let tail = preface_tail(excerpt);
+    text.find(&tail)
+        .map_or(text, |at| text[at + tail.len()..].trim_start_matches('\n'))
+}
+
+/// Всё, что в предисловии идёт после названия источника, без завершающего перевода строки.
+fn preface_tail(excerpt: &str) -> String {
+    let history = if excerpt.is_empty() {
+        "_До точки ветвления сообщений не было._"
+    } else {
+        excerpt.trim_end()
+    };
+    format!(
+        "Ниже история до точки ветвления, дальше — сообщение, с которого ветка начинается.\
+         \n\n{history}\n\n---\n\n{SEPARATOR}"
+    )
 }
 
 /// Слова ввода без предисловия внутри блока: оно бывает только у первого ввода ветки.
@@ -243,11 +258,10 @@ pub(crate) async fn without_inline_preface(
 ) -> Result<String, sqlx::Error> {
     let opening = inherited(conn, conversation_id)
         .await?
-        .is_some_and(|branch| branch.input_id == input_id);
-    Ok(if opening {
-        without_preface(&text).to_owned()
-    } else {
-        text
+        .filter(|branch| branch.input_id == input_id);
+    Ok(match opening {
+        Some(branch) => without_preface(&text, &branch.excerpt).to_owned(),
+        None => text,
     })
 }
 
@@ -356,7 +370,7 @@ pub(crate) async fn history_before(
                 let origin: Option<Value> = row.try_get("origin")?;
                 let words = owner_words(&content, preface);
                 let words = match inherited.filter(|branch| branch.input_id == id) {
-                    Some(_) => without_preface(&words),
+                    Some(branch) => without_preface(&words, &branch.excerpt),
                     None => &words,
                 };
                 let mut entry = format!(
@@ -725,15 +739,7 @@ pub(crate) async fn preface_of(
 /// Первый блок первого ввода: предисловие, история и подводка к словам владельца.
 fn preface(title: &str, excerpt: &str) -> String {
     let title = crate::session_tools::origin::clean_title(title);
-    let history = if excerpt.is_empty() {
-        "_До точки ветвления сообщений не было._"
-    } else {
-        excerpt.trim_end()
-    };
-    format!(
-        "{PREFACE_HEAD} «{title}». Ниже история до точки ветвления, дальше — \
-         сообщение, с которого ветка начинается.\n\n{history}\n\n---\n\n{SEPARATOR}\n"
-    )
+    format!("{PREFACE_HEAD} «{title}». {}\n", preface_tail(excerpt))
 }
 
 /// Создание ветки в транзакции создания сессии: хаб выводит историю и базу заново, заводит
