@@ -2243,3 +2243,110 @@ async fn rewind_metadata_table() {
         todos_of_fenced_executions_do_not_reach_the_agent,
     );
 }
+
+async fn note_for(rig: &Rig, text: String) -> Uuid {
+    let mut tx = rig.pool().begin().await.unwrap();
+    let note = canterlot_hub::delivery::submit::submit_service_note_in_tx(
+        &mut tx,
+        &canterlot_hub::delivery::SubmitInput {
+            owner_id: rig.f.owner,
+            conversation_id: rig.id,
+            idempotency_key: Uuid::now_v7().to_string(),
+            content: vec![canterlot_hub::delivery::ContentBlock::Text { text }],
+            received_at: chrono::Utc::now(),
+            correlation_id: Uuid::now_v7(),
+            origin: Some(json!({"kind":"event","event":{"kind":"note"}})),
+        },
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    note.input_id
+}
+
+async fn notes_that_do_not_fit_beside_the_history_wait(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.rewind(second.input).await;
+    let execution = rig.restarted(old, "native-2").await;
+    let short = note_for(&rig, "короткая заметка".into()).await;
+    let long = note_for(&rig, "д".repeat(131_000)).await;
+    rig.say("дальше").await;
+    let (command, attempt) = rig.dispatched().await;
+    let payload = rig.payload(command).await;
+    assert!(payload["rewind_preface"].is_string());
+    assert!(texts(&payload["content"]).contains("короткая заметка"));
+    assert!(!texts(&payload["content"]).contains("ддд"));
+    let pool = rig.pool().clone();
+    let attached = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<Uuid>>("select note_attached_to from inputs where id=$1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert!(attached(short).await.is_some());
+    assert_eq!(attached(long).await, None, "не поместившаяся ждёт");
+    rig.receipt(command, attempt, InputReceipt::Accepted).await;
+    rig.finish(execution, command).await;
+    rig.say("ещё").await;
+    let (command, _) = rig.dispatched().await;
+    assert!(texts(&rig.payload(command).await["content"]).contains("ддд"));
+}
+
+async fn an_input_that_cannot_fit_is_held_visibly_and_editable(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.rewind(second.input).await;
+    rig.restarted(old, "native-2").await;
+    let input = rig.say("дальше").await;
+    // Приём резервирует место под приставку: переполнение подставляется в базу.
+    for sql in [
+        "update inputs set content=$2 where id=$1",
+        "update commands set payload=jsonb_set(payload,'{content}',$2)
+          where id=(select command_id from inputs where id=$1)",
+    ] {
+        sqlx::query(sql)
+            .bind(input)
+            .bind(json!([{"type":"text","text":"я".repeat(131_000)}]))
+            .execute(rig.pool())
+            .await
+            .unwrap();
+    }
+    let outcome = rig.dispatch().await;
+    assert!(
+        matches!(outcome, DispatchOutcome::Blocked(_)),
+        "{outcome:?}"
+    );
+    let holds = holds_of(rig.pool(), rig.id).await;
+    assert!(holds.contains("rewind_preface_too_large"), "{holds}");
+    assert!(holds.contains(&input.to_string()), "{holds}");
+    let edit = rig
+        .f
+        .client
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/conversations/{}/inputs/{input}", rig.id),
+            Some("shorter"),
+            Some(json!({"text":"короче","expected_revision":1})),
+        )
+        .await;
+    assert_eq!(edit.status, 200, "{:?}", edit.body);
+    rig.dispatched().await;
+    assert!(
+        !holds_of(rig.pool(), rig.id)
+            .await
+            .contains("rewind_preface_too_large")
+    );
+}
+
+#[tokio::test]
+async fn rewind_envelope_table() {
+    let pool = canterlot_hub::testkit::db().await;
+    Snapshot::take(&pool).await;
+    run_cases!(pool.clone(), before = restore;
+        notes_that_do_not_fit_beside_the_history_wait,
+        an_input_that_cannot_fit_is_held_visibly_and_editable,
+    );
+}

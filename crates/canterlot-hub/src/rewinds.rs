@@ -1414,6 +1414,38 @@ fn preface(excerpt: &str, budget: usize, git: Option<&GitSummary>) -> String {
     format!("{PREFACE_INTRO}{space}{git} {PREFACE_OUTRO}\n\n{history}\n\n---\n")
 }
 
+/// Команда выдачи с этим payload: насколько она превышает пределы протокола. `None` —
+/// не превышает или разобрать её нельзя (такую отклонит отправка).
+fn overflow(payload: &Value) -> Option<usize> {
+    let command = crate::outbox::to_proto_unbounded(&crate::outbox::CommandRow {
+        id: Uuid::nil(),
+        machine_id: Uuid::nil(),
+        conversation_id: Some(Uuid::nil()),
+        execution_id: Some(Uuid::nil()),
+        execution_generation: Some(i64::MAX),
+        kind: "deliver_input".into(),
+        payload: payload.clone(),
+        dispatch_attempt: i32::MAX,
+    })
+    .ok()?;
+    match check_deliver_input(&command) {
+        Ok(()) => crate::outbox::envelope_bytes(&command)
+            .checked_sub(MAX_MESSAGE_BYTES)
+            .filter(|over| *over > 0),
+        Err(LimitError::InputText { actual }) => Some(actual - MAX_INPUT_TEXT_BYTES),
+        Err(LimitError::Message { actual }) => Some(actual - MAX_MESSAGE_BYTES),
+        // Прочие пределы приставка и заметки не меняют: сократить нечего.
+        Err(_) => Some(MAX_MESSAGE_BYTES),
+    }
+}
+
+/// Помещается ли команда с таким содержимым: так заметки берутся в оставшееся место.
+pub(crate) fn fits_with_content(payload: &Value, content: &Value) -> bool {
+    let mut probe = payload.clone();
+    probe["content"] = content.clone();
+    overflow(&probe).is_none()
+}
+
 /// Приставка, с которой окончательный конверт выдачи проходит пределы протокола: история
 /// обрезается с начала, а в крайнем случае уходят и факты git. `None` — не помещается и
 /// пустая приставка.
@@ -1424,34 +1456,11 @@ fn fitting_preface(payload: &Value, excerpt: &str, git: Option<&GitSummary>) -> 
     loop {
         let text = preface(excerpt, budget, git);
         probe["rewind_preface"] = json!(text);
-        let command = crate::outbox::to_proto_unbounded(&crate::outbox::CommandRow {
-            id: Uuid::nil(),
-            machine_id: Uuid::nil(),
-            conversation_id: Some(Uuid::nil()),
-            execution_id: Some(Uuid::nil()),
-            execution_generation: Some(i64::MAX),
-            kind: "deliver_input".into(),
-            payload: probe.clone(),
-            dispatch_attempt: i32::MAX,
-        });
-        // Неразборчивую команду отклонит отправка: приставка тут ни при чём.
-        let Ok(command) = command else {
+        let Some(over) = overflow(&probe) else {
             return Some(text);
         };
-        let overflow = match check_deliver_input(&command) {
-            Ok(()) => {
-                let envelope = crate::outbox::envelope_bytes(&command);
-                if envelope <= MAX_MESSAGE_BYTES {
-                    return Some(text);
-                }
-                envelope - MAX_MESSAGE_BYTES
-            }
-            Err(LimitError::InputText { actual }) => actual - MAX_INPUT_TEXT_BYTES,
-            Err(LimitError::Message { actual }) => actual - MAX_MESSAGE_BYTES,
-            Err(_) => return None,
-        };
         if budget > TRIMMED.len() {
-            budget = budget.min(text.len()).saturating_sub(overflow + 64);
+            budget = budget.min(text.len()).saturating_sub(over + 64);
         } else if git.is_some() {
             git = None;
         } else {
@@ -1460,15 +1469,25 @@ fn fitting_preface(payload: &Value, excerpt: &str, git: Option<&GitSummary>) -> 
     }
 }
 
+/// Что выдача получила от отката.
+pub(crate) enum Preface {
+    NotNeeded,
+    /// Приставка записана в команду; здесь её payload без заметок.
+    Attached(Value),
+    /// Ввод и приставка вместе не помещаются: выдачи не будет.
+    TooLarge,
+}
+
 /// Выдача исполнению: пока откат не засеян, свежая сессия получает историю с каждым вводом,
-/// иначе приставки у команды нет. `false` — ввод вместе с ней не помещается в сообщение.
+/// иначе приставки у команды нет. Команда получает собственный текст ввода без заметок:
+/// они добавляются после, в оставшееся место.
 pub(crate) async fn attach_preface_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     command_id: Uuid,
     generation: i64,
     correlation_id: Uuid,
-) -> Result<bool, sqlx::Error> {
+) -> Result<Preface, sqlx::Error> {
     let rewind: Option<(Uuid, String, String, Option<Json<GitSummary>>)> = sqlx::query_as(
         "select id,state,excerpt,git_summary from conversation_rewinds
           where conversation_id=$1 and state in ('pending','dispatched') and fence_generation<$2",
@@ -1485,25 +1504,25 @@ pub(crate) async fn attach_preface_in_tx(
         .bind(command_id)
         .execute(conn)
         .await?;
-        return Ok(true);
+        return Ok(Preface::NotNeeded);
     };
-    let payload: Value =
-        sqlx::query_scalar("select payload-'rewind_preface'-'rewind_id' from commands where id=$1")
-            .bind(command_id)
-            .fetch_one(&mut *conn)
-            .await?;
-    let Some(text) = fitting_preface(&payload, &excerpt, git.as_ref().map(|git| &git.0)) else {
-        return Ok(false);
-    };
-    sqlx::query(
-        "update commands set payload=payload||jsonb_build_object('rewind_preface',$2::text,
-           'rewind_id',$3::uuid) where id=$1",
+    let mut payload: Value = sqlx::query_scalar(
+        "select jsonb_set(c.payload-'rewind_preface'-'rewind_id','{content}',i.content)
+           from commands c join inputs i on i.command_id=c.id where c.id=$1",
     )
     .bind(command_id)
-    .bind(text)
-    .bind(rewind_id)
-    .execute(&mut *conn)
+    .fetch_one(&mut *conn)
     .await?;
+    let Some(text) = fitting_preface(&payload, &excerpt, git.as_ref().map(|git| &git.0)) else {
+        return Ok(Preface::TooLarge);
+    };
+    payload["rewind_preface"] = json!(text);
+    payload["rewind_id"] = json!(rewind_id);
+    sqlx::query("update commands set payload=$2 where id=$1")
+        .bind(command_id)
+        .bind(&payload)
+        .execute(&mut *conn)
+        .await?;
     if state == "pending" {
         sqlx::query("update conversation_rewinds set state='dispatched' where id=$1")
             .bind(rewind_id)
@@ -1518,7 +1537,7 @@ pub(crate) async fn attach_preface_in_tx(
         )
         .await?;
     }
-    Ok(true)
+    Ok(Preface::Attached(payload))
 }
 
 /// Агент принял ввод с приставкой: история у свежей сессии есть. Позднее доказательство

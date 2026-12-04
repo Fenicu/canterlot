@@ -252,6 +252,11 @@ pub enum HoldReason {
     SideParentBusy,
     /// Откат гасит прежнее исполнение: работу оно не получает.
     RewindRetiring,
+    /// Ввод вместе с обязательной приставкой отката не помещается в сообщение протокола:
+    /// владельцу его надо сократить или отменить.
+    RewindPrefaceTooLarge {
+        input_id: Uuid,
+    },
 }
 
 impl HoldReason {
@@ -277,6 +282,7 @@ impl HoldReason {
             Self::WeeklyReserve { .. } => "weekly_reserve",
             Self::SideParentBusy => "side_parent_busy",
             Self::RewindRetiring => "rewind_retiring",
+            Self::RewindPrefaceTooLarge { .. } => "rewind_preface_too_large",
         }
     }
 }
@@ -298,6 +304,9 @@ impl FromStr for HoldReason {
             "weekly_reserve" => Err(ModelError::MissingReasonData("weekly_reserve")),
             "side_parent_busy" => Ok(Self::SideParentBusy),
             "rewind_retiring" => Ok(Self::RewindRetiring),
+            "rewind_preface_too_large" => {
+                Err(ModelError::MissingReasonData("rewind_preface_too_large"))
+            }
             _ => Err(ModelError::UnknownValue {
                 kind: "hold reason",
                 value: value.into(),
@@ -346,6 +355,9 @@ pub enum HoldView {
     },
     SideParentBusy,
     RewindRetiring,
+    RewindPrefaceTooLarge {
+        input_id: Uuid,
+    },
     MachineNotReconciled,
     CapabilityMissing {
         input_id: Uuid,
@@ -392,6 +404,9 @@ impl From<HoldReason> for HoldView {
             },
             HoldReason::SideParentBusy => Self::SideParentBusy,
             HoldReason::RewindRetiring => Self::RewindRetiring,
+            HoldReason::RewindPrefaceTooLarge { input_id } => {
+                Self::RewindPrefaceTooLarge { input_id }
+            }
         }
     }
 }

@@ -4070,6 +4070,11 @@ export interface components {
             /** @enum {string} */
             reason: "rewind_retiring";
         } | {
+            /** Format: uuid */
+            input_id: string;
+            /** @enum {string} */
+            reason: "rewind_preface_too_large";
+        } | {
             /** @enum {string} */
             reason: "machine_not_reconciled";
         } | {

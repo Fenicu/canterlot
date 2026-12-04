@@ -545,7 +545,10 @@ async fn edit_input(
     )
     .await
     .map_err(ApiError::from);
-    Ok(Json(deleted_or(&s, o.owner_id, id, result).await?))
+    let result = deleted_or(&s, o.owner_id, id, result).await?;
+    // Сокращённый ввод мог держать очередь удержанием приставки отката.
+    s.dispatcher.trigger(id);
+    Ok(Json(result))
 }
 #[derive(Clone, PartialEq, Eq, Deserialize, serde::Serialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

@@ -1424,7 +1424,10 @@ pub(crate) async fn request_send_now_in_tx(
             // осталась бы у принятого ввода, не побывав в тексте. `note_ids` говорит
             // квитанции, какие заметки в этом тексте были.
             let noted =
-                super::dispatch::with_service_notes(&mut *conn, conversation_id, input_id).await?;
+                super::dispatch::with_service_notes(&mut *conn, conversation_id, input_id, &|_| {
+                    true
+                })
+                .await?;
             let steer_command_id = Uuid::now_v7();
             sqlx::query(
                     "insert into commands (id, machine_id, conversation_id, execution_id,
