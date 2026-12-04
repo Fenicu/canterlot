@@ -1248,6 +1248,70 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/conversations/{id}/rewind": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_conversations__id__rewind"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/conversations/{id}/rewinds": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_conversations__id__rewinds"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/conversations/{id}/rewinds/{rewind_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_conversations__id__rewinds__rewind_id_"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/conversations/{id}/rewinds/{rewind_id}/undo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_conversations__id__rewinds__rewind_id__undo"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/conversations/{id}/routine-reports/{report_id}/dismiss": {
         parameters: {
             query?: never;
@@ -2929,6 +2993,11 @@ export interface components {
             /** Format: int64 */
             rev: number;
             revision_gap: boolean;
+            /**
+             * Format: uuid
+             * @description Откат, скрывший эту запись; пусто у видимой.
+             */
+            rewound_by?: string | null;
             started_at: string;
             state: string;
             summary?: string | null;
@@ -3043,6 +3112,11 @@ export interface components {
              * @description Первый ввод этой сессии: в нём предисловие с историей и сообщение.
              */
             input_id: string;
+            /**
+             * Format: uuid
+             * @description Откат, скрывший эту запись; пусто у видимой.
+             */
+            rewound_by?: string | null;
             /**
              * Format: uuid
              * @description `null`, когда исходная сессия окончательно удалена.
@@ -3243,6 +3317,11 @@ export interface components {
             ok?: boolean | null;
             /** Format: int64 */
             pre_tokens?: number | null;
+            /**
+             * Format: uuid
+             * @description Откат, скрывший эту запись; пусто у видимой.
+             */
+            rewound_by?: string | null;
             trigger: string;
         };
         CompleteBody: {
@@ -3409,6 +3488,12 @@ export interface components {
             project?: string | null;
             subject: string;
             valid_until?: string | null;
+        };
+        CreateRewind: {
+            /** @description `head_seq` предпросмотра. */
+            expected_head_seq: string;
+            /** Format: uuid */
+            input_id: string;
         };
         CreateSnippetBody: {
             body: string;
@@ -3651,7 +3736,7 @@ export interface components {
             error: components["schemas"]["ErrorBody"];
         };
         /** @enum {string} */
-        ErrorReason: "closed_without_decision" | "generation_advanced" | "invalid_idempotency_key" | "input_not_queued" | "no_running_turn" | "hung_episode_resolved" | "request_open" | "compacting" | "unsupported_harness" | "capability_missing" | "revision_conflict" | "steer_in_flight" | "empty_content" | "content_too_long" | "objective_required" | "objective_invalid" | "objective_unexpected" | "budget_invalid" | "attachment_unavailable" | "attachment_not_ready" | "attachment_not_found" | "run_in_progress" | "no_live_execution" | "conversation_closed" | "nul_character" | "spawn_refused" | "side_of_side" | "side_not_started" | "side_parent_busy" | "branch_side_chat" | "branch_not_owner_input" | "branch_input_not_delivered" | "logout" | "owner" | "others" | "password_changed" | "idle" | "server" | "limit" | "cascade";
+        ErrorReason: "closed_without_decision" | "generation_advanced" | "invalid_idempotency_key" | "input_not_queued" | "no_running_turn" | "hung_episode_resolved" | "request_open" | "compacting" | "unsupported_harness" | "capability_missing" | "revision_conflict" | "steer_in_flight" | "empty_content" | "content_too_long" | "objective_required" | "objective_invalid" | "objective_unexpected" | "budget_invalid" | "attachment_unavailable" | "attachment_not_ready" | "attachment_not_found" | "run_in_progress" | "no_live_execution" | "conversation_closed" | "nul_character" | "spawn_refused" | "side_of_side" | "side_not_started" | "side_parent_busy" | "branch_side_chat" | "branch_not_owner_input" | "branch_input_not_delivered" | "branch_input_rewound" | "rewind_retiring" | "rewind_unseeded" | "command_in_flight" | "side_chat" | "not_owner_input" | "not_delivered" | "input_rewound" | "steer_into_foreign_turn" | "turn_running" | "queue_not_empty" | "unconfirmed_delivery" | "compaction_open" | "rewind_unresolved" | "secret_request_open" | "background_work" | "not_startable" | "rewind_stale" | "rewind_dispatched" | "logout" | "owner" | "others" | "password_changed" | "idle" | "server" | "limit" | "cascade";
         /** @enum {string} */
         ErrorScope: "browser" | "auth" | "hub_db" | "delivery" | "worker_disk" | "cli_start" | "adapter_protocol" | "agent_service";
         Evidence: {
@@ -3753,6 +3838,18 @@ export interface components {
         FreshView: {
             /** Format: date-time */
             fresh_until: string;
+        };
+        GitCommit: {
+            sha: string;
+            subject: string;
+        };
+        /** @description Что поменялось в git за ход сообщения и позже. Откат этого не отменяет. */
+        GitSummary: {
+            commits: components["schemas"]["GitCommit"][];
+            /** Format: int64 */
+            files_count: number;
+            /** @description У какого-то хода фактов нет или они обрезаны. */
+            partial: boolean;
         };
         GoalBody: {
             /** @description `set`, `clear`, `pause` или `resume`. */
@@ -3909,6 +4006,11 @@ export interface components {
             kind: components["schemas"]["HitKind"];
             model: string;
             origin_kind: components["schemas"]["OriginKind"] | null;
+            /**
+             * Format: uuid
+             * @description Откат, скрывший эту запись; агенту такие совпадения не отдаются; пусто у видимой.
+             */
+            rewound_by?: string | null;
             /** Format: int64 */
             seq: number;
             snippet: components["schemas"]["SnippetSegment"][];
@@ -3964,6 +4066,14 @@ export interface components {
         } | {
             /** @enum {string} */
             reason: "side_parent_busy";
+        } | {
+            /** @enum {string} */
+            reason: "rewind_retiring";
+        } | {
+            /** Format: uuid */
+            input_id: string;
+            /** @enum {string} */
+            reason: "rewind_preface_too_large";
         } | {
             /** @enum {string} */
             reason: "machine_not_reconciled";
@@ -4218,6 +4328,11 @@ export interface components {
              * @description Ревизия текста и вложений: правка ожидающего ввода идёт сравнением-и-заменой.
              */
             revision: number;
+            /**
+             * Format: uuid
+             * @description Откат, скрывший эту запись; пусто у видимой.
+             */
+            rewound_by?: string | null;
             state: string;
         };
         /** @description Задача и последний хвост её вывода. */
@@ -4840,6 +4955,11 @@ export interface components {
             id: string;
             previous: string;
             resolved: string;
+            /**
+             * Format: uuid
+             * @description Откат, скрывший эту запись; пусто у видимой.
+             */
+            rewound_by?: string | null;
         };
         /**
          * @description Куда сменилась конкретная модель.
@@ -5025,6 +5145,11 @@ export interface components {
             origin?: components["schemas"]["InputOrigin"] | null;
             /** @description Первая часть текста без разбора: строку списка выбирает клиент. */
             preview: string;
+            /**
+             * Format: uuid
+             * @description Откат, скрывший эту запись; пусто у видимой.
+             */
+            rewound_by?: string | null;
             /** @description Место ввода в ленте (`feed_seq`): по нему клиент прыгает к сообщению. */
             seq: string;
         };
@@ -5772,6 +5897,11 @@ export interface components {
             id: string;
             request_kind: string;
             request_payload: unknown;
+            /**
+             * Format: uuid
+             * @description Откат, скрывший эту запись; пусто у видимой.
+             */
+            rewound_by?: string | null;
             state: string;
         };
         RequestView: {
@@ -5826,6 +5956,22 @@ export interface components {
                 command_id: string;
             };
         } | "not_owner_lost";
+        /** @description Вложение сообщения, которое возвращается в поле ввода. */
+        RestoreAttachment: {
+            /** Format: uuid */
+            attachment_id: string;
+            image: boolean;
+            mime: string;
+            name: string;
+            /**
+             * @description Лежит в этой сессии: только такое можно приложить заново. Пересланное из другой
+             *     сессии называется, но не прикладывается.
+             */
+            owned: boolean;
+            sha256: string;
+            /** Format: int64 */
+            size: number;
+        };
         RestoreMemoryBody: {
             /** @description Обязателен: `work` или `personal`. */
             domain?: string | null;
@@ -5880,6 +6026,76 @@ export interface components {
         RevokedView: {
             /** @description Отозванные сеансы, включая каскад. */
             revoked: string[];
+        };
+        /** @description Откат с историей и текстом, который лента не носит. */
+        RewindDetail: components["schemas"]["RewindView"] & {
+            /** @description История, которую получает агент. */
+            excerpt: string;
+            restore_text: string;
+        };
+        /** @description Что даст откат на этом сообщении и можно ли его сделать сейчас. */
+        RewindPreview: {
+            available: boolean;
+            /**
+             * Format: uuid
+             * @description Ввод, по которому пройдёт разрез; пуст, если само сообщение не годится.
+             */
+            cut_input_id: string | null;
+            /** Format: int64 */
+            excerpt_bytes: number;
+            git: components["schemas"]["GitSummary"];
+            /** @description Голова ленты разговора: её и присылает создание. */
+            head_seq: string;
+            /**
+             * Format: int64
+             * @description Сколько сообщений и ответов скроется.
+             */
+            hidden_items: number;
+            restore_attachments: components["schemas"]["RestoreAttachment"][];
+            restore_text: string;
+            /** @description Сообщение было влито в идущий ход: разрез перенесён на ввод, открывший ход. */
+            snapped: boolean;
+            truncated: boolean;
+            unavailable_reason: components["schemas"]["RewindRefusal"] | null;
+        };
+        /**
+         * @description Почему откатить нельзя.
+         * @enum {string}
+         */
+        RewindRefusal: "side_chat" | "not_owner_input" | "not_delivered" | "input_rewound" | "steer_into_foreign_turn" | "rewind_unresolved" | "turn_running" | "queue_not_empty" | "unconfirmed_delivery" | "compaction_open" | "command_in_flight" | "secret_request_open" | "background_work" | "not_startable";
+        /** @enum {string} */
+        RewindState: "pending" | "dispatched" | "seeded" | "undone";
+        /** @description Строка ленты «Откат». */
+        RewindView: {
+            created_at: string;
+            created_seq: string;
+            /**
+             * Format: uuid
+             * @description Ввод, по которому разрезано.
+             */
+            cut_input_id: string;
+            /** Format: int64 */
+            excerpt_bytes: number;
+            /** @description Место разреза в ленте: скрыто всё отсюда до самой строки отката. */
+            from_seq: string;
+            git_summary: components["schemas"]["GitSummary"] | null;
+            /** Format: uuid */
+            id: string;
+            /**
+             * Format: uuid
+             * @description Сообщение, на котором нажали «Откатить сюда».
+             */
+            input_id: string;
+            restore_attachments: components["schemas"]["RestoreAttachment"][];
+            /** Format: int64 */
+            restore_text_bytes: number;
+            /**
+             * Format: uuid
+             * @description Откат, скрывший эту строку отката.
+             */
+            rewound_by?: string | null;
+            state: components["schemas"]["RewindState"];
+            truncated: boolean;
         };
         RouteTarget: {
             level?: string | null;
@@ -6533,6 +6749,9 @@ export interface components {
         }) | (components["schemas"]["BranchView"] & {
             /** @enum {string} */
             kind: "branch";
+        }) | (components["schemas"]["RewindView"] & {
+            /** @enum {string} */
+            kind: "rewind";
         });
         TodoItemView: {
             status: components["schemas"]["TodoStatus"];
@@ -9562,7 +9781,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description branch_side_chat, branch_not_owner_input, branch_input_not_delivered */
+            /** @description branch_side_chat, branch_not_owner_input, branch_input_not_delivered, branch_input_rewound */
             409: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */
@@ -11050,6 +11269,225 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["StartedExecution"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_conversations__id__rewind: {
+        parameters: {
+            query: {
+                /** @description Сообщение владельца, на котором нажали «Откатить сюда». */
+                at: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Что даст откат на этом сообщении; почему нельзя — в unavailable_reason */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RewindPreview"];
+                };
+            };
+            /** @description Нет сессии или сообщения в ней */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_conversations__id__rewinds: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRewind"];
+            };
+        };
+        responses: {
+            /** @description Разговор откатан; повтор с тем же ключом отдаёт тот же откат */
+            201: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RewindDetail"];
+                };
+            };
+            /** @description Нет сессии или сообщения в ней */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description side_chat, not_owner_input, not_delivered, input_rewound, steer_into_foreign_turn, turn_running, queue_not_empty, unconfirmed_delivery, compaction_open, command_in_flight, rewind_unresolved, secret_request_open, background_work, not_startable, rewind_stale */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_conversations__id__rewinds__rewind_id_: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                rewind_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Откат с историей, которую получает агент, и текстом для поля ввода */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RewindDetail"];
+                };
+            };
+            /** @description Нет сессии или отката в ней */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_conversations__id__rewinds__rewind_id__undo: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+                rewind_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Откат отменён; повтор тоже 200 */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RewindDetail"];
+                };
+            };
+            /** @description Нет сессии или отката в ней */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description rewind_dispatched */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */

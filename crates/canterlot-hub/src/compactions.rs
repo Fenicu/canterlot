@@ -26,6 +26,9 @@ pub struct CompactionView {
     pub created_seq: Option<String>,
     pub created_at: String,
     pub finished_at: Option<String>,
+    /// Откат, скрывший эту запись; пусто у видимой.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewound_by: Option<Uuid>,
 }
 
 fn invalid(what: &str) -> sqlx::Error {
@@ -72,7 +75,8 @@ pub(crate) async fn compaction_views(
     ids: &[Uuid],
 ) -> Result<std::collections::HashMap<Uuid, CompactionView>, sqlx::Error> {
     let rows = sqlx::query(
-        "select c.*, e.state as execution_state
+        "select c.*, e.state as execution_state,
+           canterlot_rewound_item(c.conversation_id, c.created_seq, c.execution_id) rewound_by
          from compactions c join executions e on e.id = c.execution_id
          where c.id = any($1)",
     )
@@ -106,6 +110,7 @@ pub(crate) async fn compaction_views(
                     .map(|seq| seq.to_string()),
                 created_at: time(created),
                 finished_at: finished.map(time),
+                rewound_by: row.try_get("rewound_by")?,
             },
         );
     }

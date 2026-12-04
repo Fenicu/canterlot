@@ -290,6 +290,10 @@ async fn record_change(
     .bind(event.committed_at)
     .execute(&mut *conn)
     .await?;
+    let mark =
+        crate::rewinds::item_mark(conn, run.conversation_id, event.scope_seq, run.execution_id)
+            .await?;
+    crate::rewinds::mark_event_in_tx(conn, run.conversation_id, event.scope_seq, mark).await?;
     Ok(())
 }
 
@@ -302,6 +306,9 @@ pub struct ModelChangeView {
     pub direction: ModelDirection,
     pub created_seq: String,
     pub created_at: String,
+    /// Откат, скрывший эту запись; пусто у видимой.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewound_by: Option<Uuid>,
 }
 
 /// Смены модели страницы ленты одним запросом.
@@ -309,26 +316,30 @@ pub(crate) async fn change_views(
     conn: &mut PgConnection,
     ids: &[Uuid],
 ) -> Result<HashMap<Uuid, ModelChangeView>, sqlx::Error> {
-    sqlx::query("select * from model_changes where id = any($1)")
-        .bind(ids)
-        .fetch_all(conn)
-        .await?
-        .into_iter()
-        .map(|row| {
-            let id: Uuid = row.try_get("id")?;
-            Ok((
+    sqlx::query(
+        "select *, canterlot_rewound_item(conversation_id, created_seq, execution_id) rewound_by
+           from model_changes where id = any($1)",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(|row| {
+        let id: Uuid = row.try_get("id")?;
+        Ok((
+            id,
+            ModelChangeView {
                 id,
-                ModelChangeView {
-                    id,
-                    previous: row.try_get("previous")?,
-                    resolved: row.try_get("resolved")?,
-                    direction: ModelDirection::parse(row.try_get("direction")?),
-                    created_seq: row.try_get::<i64, _>("created_seq")?.to_string(),
-                    created_at: time(row.try_get("created_at")?),
-                },
-            ))
-        })
-        .collect()
+                previous: row.try_get("previous")?,
+                resolved: row.try_get("resolved")?,
+                direction: ModelDirection::parse(row.try_get("direction")?),
+                created_seq: row.try_get::<i64, _>("created_seq")?.to_string(),
+                created_at: time(row.try_get("created_at")?),
+                rewound_by: row.try_get("rewound_by")?,
+            },
+        ))
+    })
+    .collect()
 }
 
 /// С чем сравнивать текущую конкретную модель сессии.

@@ -1,5 +1,6 @@
 use sqlx::PgPool;
-use tokio::sync::{broadcast, mpsc, watch};
+use std::time::Duration;
+use tokio::sync::{Notify, broadcast, mpsc, watch};
 use uuid::Uuid;
 
 use crate::{
@@ -130,13 +131,62 @@ impl Dispatcher {
 pub async fn run(
     pool: PgPool,
     registry: Registry,
-    mut rx: mpsc::Receiver<Uuid>,
+    rx: mpsc::Receiver<Uuid>,
     timers: HubTimers,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) {
     if *shutdown.borrow() {
         return;
     }
+    // Отложенные запуски ждут строку провайдера, поэтому идут своим шагом: занятая не
+    // задерживает доставку остальным разговорам.
+    let due = Notify::new();
+    let period = timers.dispatch_sweep;
+    tokio::join!(
+        restarts(&pool, period, shutdown.clone(), &due),
+        deliveries(&pool, registry, rx, timers, shutdown, &due),
+    );
+}
+
+async fn restarts(
+    pool: &PgPool,
+    period: Duration,
+    mut shutdown: watch::Receiver<bool>,
+    due: &Notify,
+) {
+    let mut sweep = tokio::time::interval(period);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            _ = due.notified() => {}
+            _ = sweep.tick() => {}
+        }
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            outcome = crate::rewinds::run_deferred_restarts(pool) => {
+                if let Err(error) = outcome {
+                    tracing::warn!(
+                        kind = "deferred_restart_failed",
+                        error = %crate::dberr::describe(&error),
+                        "deferred restart failed"
+                    );
+                }
+            }
+        }
+    }
+}
+
+async fn deliveries(
+    pool: &PgPool,
+    registry: Registry,
+    mut rx: mpsc::Receiver<Uuid>,
+    timers: HubTimers,
+    mut shutdown: watch::Receiver<bool>,
+    due: &Notify,
+) {
     let mut changes = registry.subscribe_changes();
     let mut sweep = tokio::time::interval(timers.dispatch_sweep);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -146,10 +196,12 @@ pub async fn run(
             _ = wait_for_shutdown(&mut shutdown) => break,
             conversation = rx.recv(), if !rx.is_closed() || !rx.is_empty() => {
                 if let Some(conversation) = conversation {
+                    // Конец исполнения мог отложить запуск.
+                    due.notify_one();
                     tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown) => break,
-                        _ = dispatch(&pool, &registry, conversation) => {},
+                        _ = dispatch(pool, &registry, conversation) => {},
                     }
                 }
                 continue;
@@ -167,13 +219,13 @@ pub async fn run(
             _ = async {
                 if machine.is_none()
                     && let Err(error) =
-                        crate::delivery::receipts::expire_steers(&pool, timers.steer_outcome).await
+                        crate::delivery::receipts::expire_steers(pool, timers.steer_outcome).await
                 {
                     report_steer_expiry_error(&error);
                 }
-                if let Ok(conversations) = queued_conversations(&pool, machine).await {
+                if let Ok(conversations) = queued_conversations(pool, machine).await {
                     for conversation in conversations {
-                        dispatch(&pool, &registry, conversation).await;
+                        dispatch(pool, &registry, conversation).await;
                     }
                 }
             } => {},

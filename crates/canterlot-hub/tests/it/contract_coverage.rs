@@ -461,6 +461,38 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         .execute(&pool)
         .await
         .unwrap();
+    // Откат: по сессии с принятым сообщением владельца для создания и для отмены.
+    let mut rewindable = Vec::new();
+    for _ in 0..2 {
+        let conversation = testkit::seed_conversation(&pool, owner, machine).await;
+        let (command, input) = (Uuid::now_v7(), Uuid::now_v7());
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state)
+             values($1,$2,$3,'deliver_input','{}','completed')",
+        )
+        .bind(command)
+        .bind(machine)
+        .bind(conversation)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,
+                                state,command_id,received_at,feed_seq,owner_authored)
+             values($1,$2,$3,1,$4,'[{\"type\":\"text\",\"text\":\"сообщение\"}]',
+                    'accepted',$5,clock_timestamp(),1,true)",
+        )
+        .bind(input)
+        .bind(conversation)
+        .bind(owner)
+        .bind(input.to_string())
+        .bind(command)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Голова ленты разговора без событий: счётчика ещё нет.
+        rewindable.push((conversation, input));
+    }
     let client = TestClient::in_process(http::router(AppState::new(deps))).as_owner();
     let setup = async |method: Method, path: String, key: &str, body: Option<Value>| -> Value {
         let response = client.send(method, &path, Some(key), body).await;
@@ -749,6 +781,13 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
     .unwrap();
     sqlx::query("insert into requests(id,conversation_id,execution_id,generation,kind,native_request_id,state,request_payload) values($1,$2,$3,1,'permission','coverage','open','{}')")
         .bind(decision_request).bind(decision_conversation).bind(decision_execution).execute(&pool).await.unwrap();
+    let pending_rewind = setup(
+        Method::POST,
+        format!("/api/v1/conversations/{}/rewinds", rewindable[1].0),
+        "setup_rewind",
+        Some(json!({"input_id":rewindable[1].1,"expected_head_seq":"0"})),
+    )
+    .await;
     let cases = vec![
         case(
             Method::POST,
@@ -1080,6 +1119,24 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
             format!(
                 "/api/v1/conversations/{send_now_conversation}/inputs/{}/send-now",
                 queued["input_id"].as_str().unwrap()
+            ),
+            None,
+            None,
+        ),
+        case(
+            Method::POST,
+            "/api/v1/conversations/{id}/rewinds",
+            format!("/api/v1/conversations/{}/rewinds", rewindable[0].0),
+            Some(json!({"input_id":rewindable[0].1,"expected_head_seq":"0"})),
+            Some(json!({"input_id":rewindable[0].1,"expected_head_seq":"1"})),
+        ),
+        case(
+            Method::POST,
+            "/api/v1/conversations/{id}/rewinds/{rewind_id}/undo",
+            format!(
+                "/api/v1/conversations/{}/rewinds/{}/undo",
+                rewindable[1].0,
+                pending_rewind["id"].as_str().unwrap()
             ),
             None,
             None,

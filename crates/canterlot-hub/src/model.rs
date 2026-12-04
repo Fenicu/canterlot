@@ -247,8 +247,16 @@ pub enum HoldReason {
         #[serde(default, with = "optional_utc_time")]
         resets_at: Option<DateTime<Utc>>,
     },
-    /// Боковой чат OpenCode ждёт простоя родителя: форк активного хода не проверен.
+    /// Боковой чат ждёт родителя: у OpenCode и Pi простоя, а при откате — свежей сессии
+    /// с историей.
     SideParentBusy,
+    /// Откат гасит прежнее исполнение: работу оно не получает.
+    RewindRetiring,
+    /// Ввод вместе с обязательной приставкой отката не помещается в сообщение протокола:
+    /// владельцу его надо сократить или отменить.
+    RewindPrefaceTooLarge {
+        input_id: Uuid,
+    },
 }
 
 impl HoldReason {
@@ -273,6 +281,8 @@ impl HoldReason {
             Self::QuotaExhausted { .. } => "quota_exhausted",
             Self::WeeklyReserve { .. } => "weekly_reserve",
             Self::SideParentBusy => "side_parent_busy",
+            Self::RewindRetiring => "rewind_retiring",
+            Self::RewindPrefaceTooLarge { .. } => "rewind_preface_too_large",
         }
     }
 }
@@ -293,6 +303,10 @@ impl FromStr for HoldReason {
             "quota_exhausted" => Err(ModelError::MissingReasonData("quota_exhausted")),
             "weekly_reserve" => Err(ModelError::MissingReasonData("weekly_reserve")),
             "side_parent_busy" => Ok(Self::SideParentBusy),
+            "rewind_retiring" => Ok(Self::RewindRetiring),
+            "rewind_preface_too_large" => {
+                Err(ModelError::MissingReasonData("rewind_preface_too_large"))
+            }
             _ => Err(ModelError::UnknownValue {
                 kind: "hold reason",
                 value: value.into(),
@@ -340,6 +354,10 @@ pub enum HoldView {
         resets_at: Option<DateTime<Utc>>,
     },
     SideParentBusy,
+    RewindRetiring,
+    RewindPrefaceTooLarge {
+        input_id: Uuid,
+    },
     MachineNotReconciled,
     CapabilityMissing {
         input_id: Uuid,
@@ -385,6 +403,10 @@ impl From<HoldReason> for HoldView {
                 resets_at,
             },
             HoldReason::SideParentBusy => Self::SideParentBusy,
+            HoldReason::RewindRetiring => Self::RewindRetiring,
+            HoldReason::RewindPrefaceTooLarge { input_id } => {
+                Self::RewindPrefaceTooLarge { input_id }
+            }
         }
     }
 }

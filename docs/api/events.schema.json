@@ -202,6 +202,12 @@
       "$ref": "#/$defs/session_branched"
     },
     {
+      "$ref": "#/$defs/session_rewound"
+    },
+    {
+      "$ref": "#/$defs/rewind_updated"
+    },
+    {
       "$ref": "#/$defs/context_changed"
     },
     {
@@ -817,6 +823,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "input_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -1660,6 +1669,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -1823,6 +1835,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -1916,6 +1931,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -2024,6 +2042,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -2294,6 +2315,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -2388,6 +2412,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -2472,6 +2499,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -2556,6 +2586,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -6602,6 +6635,9 @@
           "type": "object",
           "additionalProperties": false,
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "attachment_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -6867,6 +6903,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "request_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -6954,6 +6993,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "request_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -7037,6 +7079,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "request_id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -7124,6 +7169,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "request_id": {
               "$ref": "#/$defs/Uuid"
             }
@@ -8557,6 +8605,12 @@
                   "$ref": "#/$defs/session_branched"
                 },
                 {
+                  "$ref": "#/$defs/session_rewound"
+                },
+                {
+                  "$ref": "#/$defs/rewind_updated"
+                },
+                {
                   "$ref": "#/$defs/context_changed"
                 },
                 {
@@ -9597,6 +9651,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -9680,6 +9737,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -9767,6 +9827,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "id": {
               "$ref": "#/$defs/Uuid"
             },
@@ -9909,6 +9972,291 @@
             "input_id",
             "base_commit",
             "base_source"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "scope",
+        "scope_seq",
+        "scope_seq_from",
+        "committed_at",
+        "committed_at_from",
+        "conversation_id",
+        "execution_id",
+        "correlation_id",
+        "kind",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    "session_rewound": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "scope_seq": {
+          "$ref": "#/$defs/Seq"
+        },
+        "scope_seq_from": {
+          "$ref": "#/$defs/Seq"
+        },
+        "committed_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "committed_at_from": {
+          "$ref": "#/$defs/Time"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "kind": {
+          "const": "session_rewound"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "input_id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "cut_input_id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "from_seq": {
+              "$ref": "#/$defs/Seq"
+            },
+            "state": {
+              "const": "pending"
+            },
+            "excerpt_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
+            },
+            "git_summary": {
+              "type": "object",
+              "properties": {
+                "commits": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "sha": {
+                        "type": "string"
+                      },
+                      "subject": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "sha",
+                      "subject"
+                    ],
+                    "additionalProperties": false
+                  }
+                },
+                "files_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "partial": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "commits",
+                "files_count",
+                "partial"
+              ],
+              "additionalProperties": false
+            },
+            "restore_text_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "restore_attachments": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "attachment_id": {
+                    "$ref": "#/$defs/Uuid"
+                  },
+                  "name": {
+                    "type": "string"
+                  },
+                  "mime": {
+                    "type": "string"
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "sha256": {
+                    "type": "string"
+                  },
+                  "image": {
+                    "type": "boolean"
+                  },
+                  "owned": {
+                    "type": "boolean"
+                  }
+                },
+                "required": [
+                  "attachment_id",
+                  "name",
+                  "mime",
+                  "size",
+                  "sha256",
+                  "image",
+                  "owned"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "id",
+            "input_id",
+            "cut_input_id",
+            "from_seq",
+            "state",
+            "excerpt_bytes",
+            "truncated",
+            "git_summary",
+            "restore_text_bytes",
+            "restore_attachments"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "scope",
+        "scope_seq",
+        "scope_seq_from",
+        "committed_at",
+        "committed_at_from",
+        "conversation_id",
+        "execution_id",
+        "correlation_id",
+        "kind",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    "rewind_updated": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "scope_seq": {
+          "$ref": "#/$defs/Seq"
+        },
+        "scope_seq_from": {
+          "$ref": "#/$defs/Seq"
+        },
+        "committed_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "committed_at_from": {
+          "$ref": "#/$defs/Time"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "kind": {
+          "const": "rewind_updated"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "state": {
+              "enum": [
+                "dispatched",
+                "seeded",
+                "undone"
+              ]
+            },
+            "seeded_execution_id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "excerpt_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "id",
+            "state"
           ],
           "additionalProperties": false
         }
@@ -10079,6 +10427,9 @@
         "payload": {
           "type": "object",
           "properties": {
+            "rewound_by": {
+              "$ref": "#/$defs/Uuid"
+            },
             "block_id": {
               "$ref": "#/$defs/Uuid"
             },

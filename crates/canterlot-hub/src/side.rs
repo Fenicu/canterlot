@@ -69,22 +69,6 @@ pub struct SideView {
     pub created: bool,
 }
 
-/// Нативная запись родителя, которую форкает копия.
-pub async fn current_native(
-    conn: &mut PgConnection,
-    id: Uuid,
-) -> Result<Option<String>, sqlx::Error> {
-    Ok(sqlx::query_scalar(
-        "select native_conversation_id from executions
-          where conversation_id=$1 and native_conversation_id is not null
-          order by generation desc limit 1",
-    )
-    .bind(id)
-    .fetch_optional(&mut *conn)
-    .await?
-    .flatten())
-}
-
 /// Родитель занят ходом. OpenCode форкают только на простое: второй сервер на общей
 /// базе при активном ходе не проверен и может запустить восстановление чужого хода.
 /// Pi читает файл родителя через `--fork`, пока родитель может в него писать.
@@ -119,10 +103,10 @@ pub(crate) async fn prepare_start_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     parent_id: Uuid,
+    parent_native: String,
     instructions: &mut Value,
     payload: &mut Value,
 ) -> Result<(), sqlx::Error> {
-    let parent_native = current_native(conn, parent_id).await?.unwrap_or_default();
     payload["isolate_mcp"] = json!(true);
     payload["canterlot_mcp"] = json!("side");
     payload["fork_from_native"] = json!(parent_native);
@@ -148,7 +132,7 @@ pub(crate) async fn prepare_start_in_tx(
     .await?;
     let seq: Option<i64> = sqlx::query_scalar(
         "select greatest(
-           coalesce((select max(created_seq) from inputs where conversation_id=$1),0),
+           coalesce((select max(feed_seq) from inputs where conversation_id=$1),0),
            coalesce((select max(created_seq) from blocks where conversation_id=$1),0))",
     )
     .bind(parent_id)
@@ -211,7 +195,10 @@ pub async fn create(
                     created: false,
                 });
             }
-            if current_native(&mut *conn, parent_id).await?.is_none() {
+            // Пока откат родителя не засеян, форкать нечего, но копию завести можно: она
+            // стартует, когда свежая сессия получит историю.
+            let source = executions::fork_source(&mut *conn, parent_id).await?;
+            if source.native.is_none() && !source.rewinding {
                 return Err(SideError::NoNativeId);
             }
             if parent_busy(&mut *conn, parent_id).await? {
@@ -373,17 +360,10 @@ pub(crate) async fn start_for_input_in_tx(
     {
         return Ok(());
     }
-    if parent_busy(&mut *conn, parent_id).await? {
-        let mut queue: LockedQueue =
-            sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
-                .bind(conversation_id)
-                .fetch_one(&mut *conn)
-                .await?;
-        if !queue.hold_reasons.0.contains(&HoldReason::SideParentBusy) {
-            queue.hold_reasons.0.push(HoldReason::SideParentBusy);
-            let slot = queue.slot()?;
-            queue.save(&mut *conn, &slot, None, correlation_id).await?;
-        }
+    if parent_busy(&mut *conn, parent_id).await?
+        || crate::rewinds::unresolved(&mut *conn, parent_id).await?
+    {
+        hold_for_parent_in_tx(&mut *conn, conversation_id, correlation_id).await?;
         return Ok(());
     }
     clear_hold(&mut *conn, conversation_id).await?;
@@ -398,15 +378,42 @@ pub(crate) async fn start_for_input_in_tx(
         .retain(|reason| *reason != PauseReason::UserStop);
     let slot = queue.slot()?;
     queue.save(&mut *conn, &slot, None, correlation_id).await?;
-    match executions::start_in_tx(conn, owner_id, conversation_id, correlation_id).await {
+    match executions::start_in_tx(&mut *conn, owner_id, conversation_id, correlation_id).await {
         Ok(_) => Ok(()),
         Err(executions::ExecutionError::AlreadyLive { .. }) => Ok(()),
         Err(executions::ExecutionError::Db(error)) => Err(SideError::Db(error)),
+        // Откат родителя зафиксировался между проверкой и стартом, или форкать пока нечего.
+        Err(executions::ExecutionError::ParentRewinding) => {
+            hold_for_parent_in_tx(conn, conversation_id, correlation_id).await?;
+            Ok(())
+        }
         Err(_) => Ok(()),
     }
 }
 
-async fn clear_hold(conn: &mut PgConnection, conversation_id: Uuid) -> Result<(), sqlx::Error> {
+/// Копия ждёт родителя; отпускает обход [`sweep`].
+pub(crate) async fn hold_for_parent_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let mut queue: LockedQueue =
+        sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
+            .bind(conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if !queue.hold_reasons.0.contains(&HoldReason::SideParentBusy) {
+        queue.hold_reasons.0.push(HoldReason::SideParentBusy);
+        let slot = queue.slot()?;
+        queue.save(conn, &slot, None, correlation_id).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn clear_hold(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "update queue_state set hold_reasons=(
            select coalesce(jsonb_agg(value),'[]'::jsonb)
@@ -448,17 +455,22 @@ pub async fn compose_preface(
     let evidence: Value = row
         .try_get::<Option<Value>, _>("evidence")?
         .unwrap_or_else(|| json!({}));
+    // Список задач, записанный до отката, свежей сессии и её копии не принадлежит.
     let todos: Option<Value> = sqlx::query_scalar(
-        "select items from agent_todos where conversation_id=$1 and lane_block_id is null",
+        "select items from agent_todos t where conversation_id=$1 and lane_block_id is null
+           and not exists(select 1 from conversation_rewinds w
+                           where w.conversation_id=t.conversation_id and w.state<>'undone'
+                             and w.fence_generation>=t.generation)",
     )
     .bind(parent_id)
     .fetch_optional(&mut *conn)
     .await?;
     let owner_rows: Vec<(i64, Value)> = sqlx::query_as(
-        "select created_seq, content from inputs
-          where conversation_id=$1 and created_seq>$2
+        "select feed_seq, content from inputs
+          where conversation_id=$1 and feed_seq>$2
             and state not in ('cancelled','rejected')
-          order by created_seq",
+            and canterlot_rewound_input(conversation_id, feed_seq) is null
+          order by feed_seq",
     )
     .bind(parent_id)
     .bind(after)
@@ -468,6 +480,7 @@ pub async fn compose_preface(
         "select created_seq, content from blocks
           where conversation_id=$1 and kind='text' and parent_block_id is null
             and created_seq>$2 and btrim(content)<>''
+            and canterlot_rewound_block(block_id) is null
           order by created_seq",
     )
     .bind(parent_id)
@@ -592,6 +605,8 @@ async fn release_waiting(pool: &PgPool) -> Result<(), sqlx::Error> {
            left join conversation_derived d on d.conversation_id=p.id
           where q.hold_reasons @> '[{{\"reason\":\"side_parent_busy\"}}]'::jsonb
             and exists(select 1 from inputs i where i.conversation_id=c.id and i.state='queued')
+            and not exists(select 1 from conversation_rewinds r
+                            where r.conversation_id=p.id and r.state in ('pending','dispatched'))
             and (p.harness not in ({}) or coalesce(d.activity_state,'idle')='idle')",
         live_fork_harness_sql()
     );
@@ -614,6 +629,8 @@ async fn release_one(pool: &PgPool, id: Uuid, owner_id: Uuid) -> Result<(), sqlx
     let mut tx = crate::db::begin(pool).await?;
     clear_hold(&mut tx, id).await?;
     match executions::start_in_tx(&mut tx, owner_id, id, Uuid::now_v7()).await {
+        // Родитель не готов (откат или нет записи для форка): удержание остаётся.
+        Err(executions::ExecutionError::ParentRewinding) => tx.rollback().await,
         Err(executions::ExecutionError::Db(error)) => {
             let _ = tx.rollback().await;
             Err(error)

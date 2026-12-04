@@ -26,8 +26,16 @@ pub enum BlockReason {
     NoLiveRunningExecution,
     MachineUnavailable,
     MachineNotReconciled,
-    CapabilityMissing { input_id: Uuid },
-    SteerInFlight { input_id: Uuid },
+    CapabilityMissing {
+        input_id: Uuid,
+    },
+    SteerInFlight {
+        input_id: Uuid,
+    },
+    /// Ввод вместе с историей после отката не помещается в сообщение протокола.
+    InputTooLarge {
+        input_id: Uuid,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +101,21 @@ pub async fn dispatch_next(
     let slot = queue.slot()?;
     let live = executions::live(&mut *conn, conversation_id).await?;
     let mut reasons = Vec::new();
+    // Забор отката: отгороженному исполнению ввод не уходит, пока оно не кончится.
+    let retiring = crate::rewinds::live_fenced(&mut *conn, conversation_id).await?;
+    if retiring != queue.hold_reasons.0.contains(&HoldReason::RewindRetiring) {
+        if retiring {
+            queue.hold_reasons.0.push(HoldReason::RewindRetiring);
+        } else {
+            queue
+                .hold_reasons
+                .0
+                .retain(|r| *r != HoldReason::RewindRetiring);
+        }
+        queue
+            .save(&mut *conn, &slot, live.map(|(id, _, _)| id), correlation_id)
+            .await?;
+    }
     if queue.closed {
         reasons.push(BlockReason::Closed);
     }
@@ -147,6 +170,8 @@ pub async fn dispatch_next(
                 HoldReason::RunInProgress
                     | HoldReason::WorkdirBusy { .. }
                     | HoldReason::AttachmentsPending { .. }
+                    // Перепроверяется ниже на самой голове очереди: правка или отмена снимают.
+                    | HoldReason::RewindPrefaceTooLarge { .. }
             )
         })
         .cloned()
@@ -185,6 +210,17 @@ pub async fn dispatch_next(
     .bind(conversation_id)
     .fetch_optional(&mut *conn)
     .await?;
+    // Удержание о непомещающемся вводе относится только к нему самому.
+    let head_id = head.map(|(id, _, _)| id);
+    let stale = |reason: &HoldReason| {
+        matches!(reason, HoldReason::RewindPrefaceTooLarge { input_id } if Some(*input_id) != head_id)
+    };
+    if queue.hold_reasons.0.iter().any(stale) {
+        queue.hold_reasons.0.retain(|reason| !stale(reason));
+        queue
+            .save(&mut *conn, &slot, live.map(|(id, _, _)| id), correlation_id)
+            .await?;
+    }
     let Some((input_id, command_id, steering)) = head else {
         return Ok(DispatchOutcome::Empty);
     };
@@ -321,17 +357,50 @@ pub async fn dispatch_next(
     // Напоминания складываются заметками прямо перед сборкой приставки и едут с этим вводом;
     // откат выдачи откатывает и их, и отметку о том, что они сказаны.
     crate::reminders::prepare_in_tx(&mut *conn, conversation_id, correlation_id).await?;
-    let noted = with_service_notes(&mut *conn, conversation_id, input_id).await?;
-    if !noted.notes.is_empty() {
-        sqlx::query(
-            "update commands set payload=jsonb_set(payload,'{content}',$2::jsonb) where id=$1",
-        )
+    let (execution_id, generation, _) = live.ok_or(sqlx::Error::RowNotFound)?;
+    // Сначала обязательное — ввод и приставка отката, затем заметки в оставшееся место.
+    let preface = crate::rewinds::attach_preface_in_tx(
+        &mut *conn,
+        conversation_id,
+        command_id,
+        generation,
+        correlation_id,
+    )
+    .await?;
+    let too_large = HoldReason::RewindPrefaceTooLarge { input_id };
+    let fitted = match preface {
+        crate::rewinds::Preface::NotNeeded => None,
+        crate::rewinds::Preface::Attached(payload) => Some(payload),
+        crate::rewinds::Preface::TooLarge => {
+            if !queue.hold_reasons.0.contains(&too_large) {
+                queue.hold_reasons.0.push(too_large);
+                queue
+                    .save(&mut *conn, &slot, Some(execution_id), correlation_id)
+                    .await?;
+            }
+            return Ok(DispatchOutcome::Blocked(vec![BlockReason::InputTooLarge {
+                input_id,
+            }]));
+        }
+    };
+    queue.hold_reasons.0.retain(|reason| *reason != too_large);
+    let envelope = match fitted {
+        Some(payload) => Some(payload),
+        None => crate::rewinds::notes_envelope(&mut *conn, conversation_id, command_id).await?,
+    };
+    let fits = |content: &Value| {
+        envelope
+            .as_ref()
+            .is_none_or(|payload| crate::rewinds::fits_with_content(payload, content))
+    };
+    let noted = with_service_notes(&mut *conn, conversation_id, input_id, &fits).await?;
+    // Всегда: после отложенной или отозванной выдачи в команде остаётся прежний текст с
+    // заметками, которые могли перестать помещаться.
+    sqlx::query("update commands set payload=jsonb_set(payload,'{content}',$2::jsonb) where id=$1")
         .bind(command_id)
         .bind(&noted.content)
         .execute(&mut *conn)
         .await?;
-    }
-    let (execution_id, generation, _) = live.ok_or(sqlx::Error::RowNotFound)?;
     let (attempt, machine_id): (i32, Uuid) = sqlx::query_as(
         "update commands set delivery_state = 'pending', dispatch_attempt = dispatch_attempt + 1,
                 execution_id = $2, execution_generation = $3, last_status = null,
@@ -430,11 +499,13 @@ pub(crate) struct NotedContent {
 /// и привязанные к этому вводу (правка между выдачами заменяет текст команды и стёрла бы
 /// приставку), и привязанные к вводу, который до агента так и не дошёл: отменён или
 /// отклонён. Карточка «Ход завис» (`turn_hung_notice`) адресована только владельцу: она
-/// остаётся в ленте и к агенту не идёт никогда.
+/// остаётся в ленте и к агенту не идёт никогда. Заметки, записанные до отката разговора,
+/// тоже не идут: свежая сессия не продолжает того, к чему они относились.
 pub(crate) async fn with_service_notes(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     input_id: Uuid,
+    fits: &(dyn Fn(&Value) -> bool + Send + Sync),
 ) -> Result<NotedContent, sqlx::Error> {
     // Основа — текст самого ввода, а не прежнее содержимое команды: в команде после
     // несостоявшейся выдачи уже стоит приставка, и вторая легла бы поверх первой.
@@ -454,32 +525,60 @@ pub(crate) async fn with_service_notes(
                 or exists(select 1 from inputs carrier where carrier.id=n.note_attached_to
                           and carrier.state in ('cancelled','rejected')))
            and coalesce(n.origin#>>'{event,turn_hung_notice}','') <> 'true'
+           and not exists(select 1 from conversation_rewinds r
+                           where r.conversation_id=n.conversation_id and r.state<>'undone'
+                             and n.feed_seq<r.created_seq)
          order by n.input_seq for update of n",
     )
     .bind(conversation_id)
     .bind(input_id)
     .fetch_all(&mut *conn)
     .await?;
-    if notes.is_empty() {
+    // Заметки берутся по порядку, пока текст помещается; остальные ждут следующей выдачи.
+    let blocks = own.as_array().cloned().unwrap_or_default();
+    let mut texts: Vec<&str> = Vec::new();
+    let mut content = blocks.clone();
+    let mut ids: Vec<Uuid> = Vec::new();
+    let mut left: Vec<Uuid> = Vec::new();
+    for (id, note) in &notes {
+        let text = note
+            .as_array()
+            .and_then(|blocks| blocks.first())
+            .and_then(|block| block.get("text"))
+            .and_then(Value::as_str);
+        if !left.is_empty() {
+            left.push(*id);
+            continue;
+        }
+        if let Some(text) = text {
+            texts.push(text);
+            let joined = texts.join("\n\n");
+            let mut candidate = blocks.clone();
+            if !joined.is_empty() {
+                candidate.insert(0, json!({"type":"text","text":joined}));
+            }
+            if !fits(&json!(candidate)) {
+                texts.pop();
+                left.push(*id);
+                continue;
+            }
+            content = candidate;
+        }
+        ids.push(*id);
+    }
+    // Не поместившаяся заметка не остаётся за вводом, который её не несёт.
+    if !left.is_empty() {
+        sqlx::query(
+            "update inputs set note_attached_to=null where id=any($1) and note_attached_to=$2",
+        )
+        .bind(&left)
+        .bind(input_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if texts.iter().all(|text| text.is_empty()) {
         return Ok(plain(own));
     }
-    let text = notes
-        .iter()
-        .filter_map(|(_, content)| {
-            content
-                .as_array()
-                .and_then(|blocks| blocks.first())
-                .and_then(|block| block.get("text"))
-                .and_then(Value::as_str)
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if text.is_empty() {
-        return Ok(plain(own));
-    }
-    let mut content = own.as_array().cloned().unwrap_or_default();
-    content.insert(0, json!({"type":"text","text":text}));
-    let ids: Vec<Uuid> = notes.iter().map(|(id, _)| *id).collect();
     sqlx::query(
         "update inputs set note_attached_to=$2
          where id=any($1) and note_attached_to is distinct from $2",

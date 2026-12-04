@@ -137,6 +137,10 @@ pub struct Hit {
     pub jump_seq: i64,
     pub created_at: String,
     pub snippet: Vec<SnippetSegment>,
+    /// Откат, скрывший эту запись; агенту такие совпадения не отдаются; пусто у видимой.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewound_by: Option<Uuid>,
+
     #[serde(skip)]
     #[schema(ignore)]
     pub(crate) key: Option<Cursor>,
@@ -297,7 +301,11 @@ const BLOCK_WHERE: &str = "b.kind = 'text' and b.state <> 'streaming'
    and ($6::timestamptz is null or b.created_at < $6::timestamptz)
    and ($7::text is null or c.harness = $7::text)
    and ($10::uuid is null or c.id = $10::uuid or c.memory_domain = $11::text)
-   and $8::boolean";
+   and $8::boolean
+   and ($10::uuid is null
+        or not exists(select 1 from conversation_rewinds r
+                       where r.conversation_id = b.conversation_id and r.state <> 'undone')
+        or canterlot_rewound_block(b.block_id) is null)";
 
 /// Сообщения ленты: владелец, другая сессия, бриф запуска и итог делегата, в том числе
 /// оставшийся после удаления делегата (`sender_deleted` вместо `from`). Будильники,
@@ -315,7 +323,9 @@ const INPUT_WHERE: &str = "i.feed_seq is not null
    and ($6::timestamptz is null or i.created_at < $6::timestamptz)
    and ($7::text is null or c.harness = $7::text)
    and ($10::uuid is null or c.id = $10::uuid or c.memory_domain = $11::text)
-   and $9::boolean";
+   and $9::boolean
+   and ($10::uuid is null
+        or canterlot_rewound_input(i.conversation_id, i.feed_seq) is null)";
 
 /// Текст ввода для фрагмента: та же выборка, что в `canterlot_input_doc`.
 const INPUT_TEXT: &str = "array_to_string(array(select jsonb_array_elements_text(jsonb_path_query_array(i.content, 'lax $[*] ? (@.type == \"text\").text'))), E'\\n')";
@@ -345,6 +355,8 @@ pub static PAGE_SQL: LazyLock<String> = LazyLock::new(|| {
          select p.kind, p.id, p.conversation_id, p.created_at,
                 c.title, c.harness, c.model, c.archived_at is not null archived,
                 coalesce(b.created_seq, i.feed_seq) seq, b.parent_block_id, i.origin,
+                case when p.kind = 'answer' then canterlot_rewound_block(b.block_id)
+                     else canterlot_rewound_input(i.conversation_id, i.feed_seq) end rewound_by,
                 ts_headline('pg_catalog.russian',
                   left(replace(replace(case when p.kind = 'answer' then b.content else {INPUT_TEXT} end,
                                        U&'\\E000', ''), U&'\\E001', ''), 32768),
@@ -475,6 +487,7 @@ async fn run(conn: &mut PgConnection, query: &SearchQuery) -> Result<SearchPage,
             jump_seq: seq,
             created_at: time(at),
             snippet: segments(&snippet),
+            rewound_by: row.try_get("rewound_by")?,
             key: Some(Cursor { at, kind, id }),
         });
     }

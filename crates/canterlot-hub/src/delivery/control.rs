@@ -421,6 +421,17 @@ pub async fn request_compaction(
                     reason: "no_live_execution",
                 });
             };
+            if crate::rewinds::live_fenced(&mut *conn, conversation_id).await? {
+                return Err(ControlError::InvalidRequest {
+                    reason: "rewind_retiring",
+                });
+            }
+            // Свежая сессия без истории начала бы ход, не зная разговора.
+            if crate::rewinds::unresolved(&mut *conn, conversation_id).await? {
+                return Err(ControlError::InvalidRequest {
+                    reason: "rewind_unseeded",
+                });
+            }
             // Кнопка доступна и вне этих пауз; в них помечаем прогресс в причине.
             set_compaction(&mut queue, Some(CompactionProgress::Requested));
             let existing: Option<Uuid> = sqlx::query_scalar(
@@ -555,6 +566,17 @@ pub async fn request_goal(
                     reason: "no_live_execution",
                 });
             };
+            if crate::rewinds::live_fenced(&mut *conn, conversation_id).await? {
+                return Err(ControlError::InvalidRequest {
+                    reason: "rewind_retiring",
+                });
+            }
+            // Свежая сессия без истории начала бы ход, не зная разговора.
+            if crate::rewinds::unresolved(&mut *conn, conversation_id).await? {
+                return Err(ControlError::InvalidRequest {
+                    reason: "rewind_unseeded",
+                });
+            }
             let payload = json!({"action": action.as_str(), "objective": objective,
                                  "token_budget": token_budget});
             // Дубль — только последняя команда, которая ещё не ушла воркеру и просит того
@@ -1283,6 +1305,16 @@ pub(crate) async fn request_send_now_in_tx(
         let (execution_id, generation, exec_state) = live.ok_or(ControlError::InvalidRequest {
             reason: "no_running_turn",
         })?;
+        if crate::rewinds::fenced(&mut *conn, execution_id).await? {
+            return Err(ControlError::InvalidRequest {
+                reason: "rewind_retiring",
+            });
+        }
+        if crate::rewinds::unresolved(&mut *conn, conversation_id).await? {
+            return Err(ControlError::InvalidRequest {
+                reason: "rewind_unseeded",
+            });
+        }
         if !matches!(exec_state, ExecutionState::Running) {
             return Err(ControlError::InvalidRequest {
                 reason: "no_running_turn",
@@ -1391,8 +1423,17 @@ pub(crate) async fn request_send_now_in_tx(
             // свободная заметка пропустила бы влитый ввод, а привязанная прошлой выдачей
             // осталась бы у принятого ввода, не побывав в тексте. `note_ids` говорит
             // квитанции, какие заметки в этом тексте были.
+            let envelope =
+                crate::rewinds::notes_envelope(&mut *conn, conversation_id, deliver_command_id)
+                    .await?;
+            let fits = |content: &Value| {
+                envelope
+                    .as_ref()
+                    .is_none_or(|payload| crate::rewinds::fits_with_content(payload, content))
+            };
             let noted =
-                super::dispatch::with_service_notes(&mut *conn, conversation_id, input_id).await?;
+                super::dispatch::with_service_notes(&mut *conn, conversation_id, input_id, &fits)
+                    .await?;
             let steer_command_id = Uuid::now_v7();
             sqlx::query(
                     "insert into commands (id, machine_id, conversation_id, execution_id,
@@ -1642,15 +1683,16 @@ pub async fn request_edit_input(
                     .execute(&mut *conn)
                     .await?;
             }
-            crate::delivery::submit::check_bounds(&blocks).map_err(|_| {
+            let reserved = crate::rewinds::reserved_bytes(&mut *conn, conversation_id).await?;
+            crate::delivery::submit::check_bounds_reserving(&blocks, reserved).map_err(|_| {
                 ControlError::InvalidRequest {
                     reason: "content_too_long",
                 }
             })?;
             let content = serde_json::to_value(&blocks)
                 .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
-            // Единственный источник текста для выдачи — строка команды: воркер
-            // читает её при каждой выдаче и повторе, старого текста у него нет.
+            // Выдача собирает текст команды из строки ввода заново. Команды правятся здесь
+            // же ради вливания: ещё не захваченное уйдёт с тем, что записано в нём.
             sqlx::query("update inputs set content = $2, revision = revision + 1 where id = $1")
                 .bind(input_id)
                 .bind(&content)

@@ -4759,7 +4759,7 @@
             }
           },
           "409": {
-            "description": "branch_side_chat, branch_not_owner_input, branch_input_not_delivered",
+            "description": "branch_side_chat, branch_not_owner_input, branch_input_not_delivered, branch_input_rewound",
             "headers": {
               "X-Server-Time-Ms": {
                 "schema": {
@@ -7530,6 +7530,410 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/StartedExecution"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conversations/{id}/rewind": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "get__api_v1_conversations__id__rewind",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "at",
+            "in": "query",
+            "description": "Сообщение владельца, на котором нажали «Откатить сюда».",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Что даст откат на этом сообщении; почему нельзя — в unavailable_reason",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RewindPreview"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Нет сессии или сообщения в ней",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conversations/{id}/rewinds": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "post__api_v1_conversations__id__rewinds",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRewind"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Разговор откатан; повтор с тем же ключом отдаёт тот же откат",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RewindDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Нет сессии или сообщения в ней",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "side_chat, not_owner_input, not_delivered, input_rewound, steer_into_foreign_turn, turn_running, queue_not_empty, unconfirmed_delivery, compaction_open, command_in_flight, rewind_unresolved, secret_request_open, background_work, not_startable, rewind_stale",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conversations/{id}/rewinds/{rewind_id}": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "get__api_v1_conversations__id__rewinds__rewind_id_",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "rewind_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Откат с историей, которую получает агент, и текстом для поля ввода",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RewindDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Нет сессии или отката в ней",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conversations/{id}/rewinds/{rewind_id}/undo": {
+      "post": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "post__api_v1_conversations__id__rewinds__rewind_id__undo",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "rewind_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Откат отменён; повтор тоже 200",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RewindDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Нет сессии или отката в ней",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "rewind_dispatched",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
                 }
               }
             }
@@ -16937,6 +17341,14 @@
           "revision_gap": {
             "type": "boolean"
           },
+          "rewound_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Откат, скрывший эту запись; пусто у видимой."
+          },
           "started_at": {
             "type": "string"
           },
@@ -17284,6 +17696,14 @@
             "type": "string",
             "format": "uuid",
             "description": "Первый ввод этой сессии: в нём предисловие с историей и сообщение."
+          },
+          "rewound_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Откат, скрывший эту запись; пусто у видимой."
           },
           "source_conversation_id": {
             "type": [
@@ -17860,6 +18280,14 @@
               "null"
             ],
             "format": "int64"
+          },
+          "rewound_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Откат, скрывший эту запись; пусто у видимой."
           },
           "trigger": {
             "type": "string"
@@ -18514,6 +18942,23 @@
           }
         },
         "additionalProperties": false
+      },
+      "CreateRewind": {
+        "type": "object",
+        "required": [
+          "input_id",
+          "expected_head_seq"
+        ],
+        "properties": {
+          "expected_head_seq": {
+            "type": "string",
+            "description": "`head_seq` предпросмотра."
+          },
+          "input_id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
       },
       "CreateSnippetBody": {
         "type": "object",
@@ -19396,6 +19841,25 @@
           "branch_side_chat",
           "branch_not_owner_input",
           "branch_input_not_delivered",
+          "branch_input_rewound",
+          "rewind_retiring",
+          "rewind_unseeded",
+          "command_in_flight",
+          "side_chat",
+          "not_owner_input",
+          "not_delivered",
+          "input_rewound",
+          "steer_into_foreign_turn",
+          "turn_running",
+          "queue_not_empty",
+          "unconfirmed_delivery",
+          "compaction_open",
+          "rewind_unresolved",
+          "secret_request_open",
+          "background_work",
+          "not_startable",
+          "rewind_stale",
+          "rewind_dispatched",
           "logout",
           "owner",
           "others",
@@ -19771,6 +20235,46 @@
           "fresh_until": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "GitCommit": {
+        "type": "object",
+        "required": [
+          "sha",
+          "subject"
+        ],
+        "properties": {
+          "sha": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        }
+      },
+      "GitSummary": {
+        "type": "object",
+        "description": "Что поменялось в git за ход сообщения и позже. Откат этого не отменяет.",
+        "required": [
+          "commits",
+          "files_count",
+          "partial"
+        ],
+        "properties": {
+          "commits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GitCommit"
+            }
+          },
+          "files_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "partial": {
+            "type": "boolean",
+            "description": "У какого-то хода фактов нет или они обрезаны."
           }
         }
       },
@@ -20344,6 +20848,14 @@
               }
             ]
           },
+          "rewound_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Откат, скрывший эту запись; агенту такие совпадения не отдаются; пусто у видимой."
+          },
           "seq": {
             "type": "integer",
             "format": "int64"
@@ -20563,6 +21075,39 @@
                 "type": "string",
                 "enum": [
                   "side_parent_busy"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "rewind_retiring"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "input_id",
+              "reason"
+            ],
+            "properties": {
+              "input_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "rewind_preface_too_large"
                 ]
               }
             }
@@ -21383,6 +21928,14 @@
             "type": "integer",
             "format": "int64",
             "description": "Ревизия текста и вложений: правка ожидающего ввода идёт сравнением-и-заменой."
+          },
+          "rewound_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Откат, скрывший эту запись; пусто у видимой."
           },
           "state": {
             "type": "string"
@@ -23268,6 +23821,14 @@
           },
           "resolved": {
             "type": "string"
+          },
+          "rewound_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Откат, скрывший эту запись; пусто у видимой."
           }
         }
       },
@@ -23875,6 +24436,14 @@
           "preview": {
             "type": "string",
             "description": "Первая часть текста без разбора: строку списка выбирает клиент."
+          },
+          "rewound_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Откат, скрывший эту запись; пусто у видимой."
           },
           "seq": {
             "type": "string",
@@ -26250,6 +26819,14 @@
             "type": "string"
           },
           "request_payload": {},
+          "rewound_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Откат, скрывший эту запись; пусто у видимой."
+          },
           "state": {
             "type": "string"
           }
@@ -26439,6 +27016,45 @@
           }
         ]
       },
+      "RestoreAttachment": {
+        "type": "object",
+        "description": "Вложение сообщения, которое возвращается в поле ввода.",
+        "required": [
+          "attachment_id",
+          "name",
+          "mime",
+          "size",
+          "sha256",
+          "image",
+          "owned"
+        ],
+        "properties": {
+          "attachment_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "image": {
+            "type": "boolean"
+          },
+          "mime": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owned": {
+            "type": "boolean",
+            "description": "Лежит в этой сессии: только такое можно приложить заново. Пересланное из другой\nсессии называется, но не прикладывается."
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
       "RestoreMemoryBody": {
         "type": "object",
         "properties": {
@@ -26578,6 +27194,213 @@
               "format": "uuid"
             },
             "description": "Отозванные сеансы, включая каскад."
+          }
+        }
+      },
+      "RewindDetail": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/RewindView"
+          },
+          {
+            "type": "object",
+            "required": [
+              "excerpt",
+              "restore_text"
+            ],
+            "properties": {
+              "excerpt": {
+                "type": "string",
+                "description": "История, которую получает агент."
+              },
+              "restore_text": {
+                "type": "string"
+              }
+            }
+          }
+        ],
+        "description": "Откат с историей и текстом, который лента не носит."
+      },
+      "RewindPreview": {
+        "type": "object",
+        "description": "Что даст откат на этом сообщении и можно ли его сделать сейчас.",
+        "required": [
+          "cut_input_id",
+          "snapped",
+          "restore_text",
+          "restore_attachments",
+          "hidden_items",
+          "git",
+          "excerpt_bytes",
+          "truncated",
+          "head_seq",
+          "available",
+          "unavailable_reason"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "cut_input_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Ввод, по которому пройдёт разрез; пуст, если само сообщение не годится."
+          },
+          "excerpt_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "git": {
+            "$ref": "#/components/schemas/GitSummary"
+          },
+          "head_seq": {
+            "type": "string",
+            "description": "Голова ленты разговора: её и присылает создание."
+          },
+          "hidden_items": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Сколько сообщений и ответов скроется."
+          },
+          "restore_attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RestoreAttachment"
+            }
+          },
+          "restore_text": {
+            "type": "string"
+          },
+          "snapped": {
+            "type": "boolean",
+            "description": "Сообщение было влито в идущий ход: разрез перенесён на ввод, открывший ход."
+          },
+          "truncated": {
+            "type": "boolean"
+          },
+          "unavailable_reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RewindRefusal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "RewindRefusal": {
+        "type": "string",
+        "description": "Почему откатить нельзя.",
+        "enum": [
+          "side_chat",
+          "not_owner_input",
+          "not_delivered",
+          "input_rewound",
+          "steer_into_foreign_turn",
+          "rewind_unresolved",
+          "turn_running",
+          "queue_not_empty",
+          "unconfirmed_delivery",
+          "compaction_open",
+          "command_in_flight",
+          "secret_request_open",
+          "background_work",
+          "not_startable"
+        ]
+      },
+      "RewindState": {
+        "type": "string",
+        "enum": [
+          "pending",
+          "dispatched",
+          "seeded",
+          "undone"
+        ]
+      },
+      "RewindView": {
+        "type": "object",
+        "description": "Строка ленты «Откат».",
+        "required": [
+          "id",
+          "input_id",
+          "cut_input_id",
+          "from_seq",
+          "state",
+          "excerpt_bytes",
+          "truncated",
+          "git_summary",
+          "restore_text_bytes",
+          "restore_attachments",
+          "created_seq",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "created_seq": {
+            "type": "string"
+          },
+          "cut_input_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Ввод, по которому разрезано."
+          },
+          "excerpt_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "from_seq": {
+            "type": "string",
+            "description": "Место разреза в ленте: скрыто всё отсюда до самой строки отката."
+          },
+          "git_summary": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GitSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "input_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Сообщение, на котором нажали «Откатить сюда»."
+          },
+          "restore_attachments": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RestoreAttachment"
+            }
+          },
+          "restore_text_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "rewound_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Откат, скрывший эту строку отката."
+          },
+          "state": {
+            "$ref": "#/components/schemas/RewindState"
+          },
+          "truncated": {
+            "type": "boolean"
           }
         }
       },
@@ -28891,6 +29714,27 @@
                     "type": "string",
                     "enum": [
                       "branch"
+                    ]
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RewindView"
+              },
+              {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "rewind"
                     ]
                   }
                 }

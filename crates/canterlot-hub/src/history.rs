@@ -25,6 +25,10 @@ pub const TIMELINE_KEYS_SQL: &str = "select * from (
   where conversation_id=$1 and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
   order by created_seq desc limit $5)
  union all
+ (select id, 'rewind' item_kind, created_seq seq from conversation_rewinds
+  where conversation_id=$1 and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
+  order by created_seq desc limit $5)
+ union all
  (select id, 'input' item_kind, feed_seq seq from inputs
   where conversation_id=$1 and feed_seq is not null and (not $3 or feed_seq>$2) and (not $4 or feed_seq<$2)
   order by feed_seq desc limit $5)
@@ -47,6 +51,10 @@ const FORWARD_KEYS_SQL: &str = "select * from (
   order by created_seq asc limit $5)
  union all
  (select id, 'branch' item_kind, created_seq seq from conversation_branches
+  where conversation_id=$1 and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
+  order by created_seq asc limit $5)
+ union all
+ (select id, 'rewind' item_kind, created_seq seq from conversation_rewinds
   where conversation_id=$1 and (not $3 or created_seq>$2) and (not $4 or created_seq<$2)
   order by created_seq asc limit $5)
  union all
@@ -75,6 +83,9 @@ pub struct InputView {
     /// От какой сессии пришёл ввод; у ввода владельца пусто.
     #[schema(value_type = Option<crate::session_tools::origin::InputOrigin>)]
     pub origin: Option<Value>,
+    /// Откат, скрывший эту запись; пусто у видимой.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewound_by: Option<Uuid>,
 }
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct AttachmentView {
@@ -121,6 +132,9 @@ pub struct BlockView {
     pub media: Vec<crate::media::MediaView>,
     /// Файлы, которые агент отдал владельцу; появляются после `block_file_attached`.
     pub files: Vec<crate::media::FileView>,
+    /// Откат, скрывший эту запись; пусто у видимой.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewound_by: Option<Uuid>,
 }
 /// Вопрос или разрешение на том месте ленты, где агент его задал: открытый запрос
 /// стоит у поля ввода, решённый остаётся здесь и после перезагрузки.
@@ -133,6 +147,9 @@ pub struct RequestItemView {
     pub decision_payload: Option<Value>,
     pub created_seq: String,
     pub created_at: String,
+    /// Откат, скрывший эту запись; пусто у видимой.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewound_by: Option<Uuid>,
 }
 #[derive(Serialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -143,6 +160,7 @@ pub enum TimelineItem {
     Compaction(Box<crate::compactions::CompactionView>),
     ModelChange(Box<crate::model_resolution::ModelChangeView>),
     Branch(Box<crate::branches::BranchView>),
+    Rewind(Box<crate::rewinds::RewindView>),
 }
 #[derive(Serialize, ToSchema)]
 pub struct HistoryPage {
@@ -165,6 +183,9 @@ pub struct OwnerInputView {
     /// От какой сессии или службы пришёл ввод; у ввода владельца пусто.
     #[schema(value_type = Option<crate::session_tools::origin::InputOrigin>)]
     pub origin: Option<Value>,
+    /// Откат, скрывший эту запись; пусто у видимой.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewound_by: Option<Uuid>,
 }
 #[derive(Serialize, ToSchema)]
 pub struct OwnerInputsPage {
@@ -215,6 +236,8 @@ pub(crate) fn input_view(r: PgRow) -> Result<InputView, sqlx::Error> {
         created_at: time(r.try_get("created_at")?),
         retry_of: r.try_get("retry_of")?,
         origin: r.try_get("origin")?,
+        // Колонку несут только запросы ленты: очереди откаченное не бывает.
+        rewound_by: r.try_get("rewound_by").unwrap_or(None),
     })
 }
 pub(crate) fn prefix(text: &str, max: usize) -> &str {
@@ -231,7 +254,7 @@ async fn request_views(
     // Как в снимке: незавершённому запросу остановленного исполнения ответа уже не будет;
     // предложение настройки живёт в разговоре сутки и показывается настоящим состоянием.
     let rows = sqlx::query(
-        "select r.id,r.kind,case when r.state in ('open','decision_saved','decision_transmitting') and e.state in ('stopped','failed','owner_lost') and r.kind not in ('settings_change', 'cloud_window') then 'closed_without_decision' else r.state end state,r.request_payload,r.decision_payload,r.created_seq,r.created_at from requests r join executions e on e.id=r.execution_id where r.id=any($1)",
+        "select r.id,r.kind,case when r.state in ('open','decision_saved','decision_transmitting') and e.state in ('stopped','failed','owner_lost') and r.kind not in ('settings_change', 'cloud_window') then 'closed_without_decision' else r.state end state,r.request_payload,r.decision_payload,r.created_seq,r.created_at,canterlot_rewound_item(r.conversation_id,r.created_seq,r.execution_id) rewound_by from requests r join executions e on e.id=r.execution_id where r.id=any($1)",
     )
     .bind(ids)
     .fetch_all(conn)
@@ -249,6 +272,7 @@ async fn request_views(
                 decision_payload: r.try_get("decision_payload")?,
                 created_seq: r.try_get::<i64, _>("created_seq")?.to_string(),
                 created_at: time(r.try_get("created_at")?),
+                rewound_by: r.try_get("rewound_by")?,
             },
         );
     }
@@ -260,6 +284,8 @@ const TOOL_PREVIEW_BYTES: usize = 4096;
 /// (символов не меньше, чем байт в пределе), а размер и число строк считаются там же.
 const BLOCK_VIEWS_SQL: &str = "select b.block_id,b.kind,b.agent,b.model,b.parent_block_id,b.input_command_id,
  b.tool_name,b.summary,b.approved_by,b.state,b.created_seq,b.created_at,b.finished_at,b.rev,b.revision_gap,b.incomplete_reason,
+ case when exists(select 1 from conversation_rewinds r where r.conversation_id=b.conversation_id and r.state<>'undone')
+  then canterlot_rewound_block(b.block_id) end rewound_by,
  octet_length(t.text)::bigint content_bytes,
  (length(t.text)-length(replace(t.text,E'\\n',''))+(t.text<>'' and right(t.text,1)<>E'\\n')::int)::bigint line_count,
  case when b.kind in ('tool_call','tool_result') then left(t.text,$2) else t.text end content
@@ -319,6 +345,7 @@ async fn block_views(
                 incomplete_reason: r.try_get("incomplete_reason")?,
                 media: media.remove(&id).unwrap_or_default(),
                 files: files.remove(&id).unwrap_or_default(),
+                rewound_by: r.try_get("rewound_by")?,
             },
         );
     }
@@ -380,10 +407,13 @@ pub async fn page(
     let mut blocks = block_views(conn, ids("block")).await?;
     let mut inputs = HashMap::new();
     if !ids("input").is_empty() {
-        for r in sqlx::query("select * from inputs where id=any($1)")
-            .bind(ids("input"))
-            .fetch_all(&mut *conn)
-            .await?
+        for r in sqlx::query(
+            "select *,canterlot_rewound_input(conversation_id,feed_seq) rewound_by
+               from inputs where id=any($1)",
+        )
+        .bind(ids("input"))
+        .fetch_all(&mut *conn)
+        .await?
         {
             let view = input_view(r)?;
             inputs.insert(view.id, view);
@@ -408,6 +438,11 @@ pub async fn page(
         HashMap::new()
     } else {
         crate::branches::views(conn, ids("branch")).await?
+    };
+    let mut rewinds = if ids("rewind").is_empty() {
+        HashMap::new()
+    } else {
+        crate::rewinds::views(conn, ids("rewind")).await?
     };
     let mut run_ids: Vec<Uuid> = blocks
         .values()
@@ -438,6 +473,9 @@ pub async fn page(
             )),
             "branch" => TimelineItem::Branch(Box::new(
                 branches.remove(&id).ok_or_else(|| missing("branch"))?,
+            )),
+            "rewind" => TimelineItem::Rewind(Box::new(
+                rewinds.remove(&id).ok_or_else(|| missing("rewind"))?,
             )),
             _ => TimelineItem::Block(Box::new(
                 blocks.remove(&id).ok_or_else(|| missing("block"))?,
@@ -531,6 +569,7 @@ pub async fn owner_inputs(
         // Первый ввод ветки начинается блоком предисловия с историей: в превью идут слова
         // владельца, то есть всё после него.
         "select i.id,i.feed_seq,i.created_at,i.origin,
+         canterlot_rewound_input(i.conversation_id,i.feed_seq) rewound_by,
          coalesce((select string_agg(b->>'text','' order by ordinality)
                    from jsonb_array_elements(i.content) with ordinality as e(b,ordinality)
                    where b->>'type'='text'
@@ -573,6 +612,7 @@ pub async fn owner_inputs(
                 preview: preview(&text, PREVIEW_CHARS),
                 attachments_count: row.try_get("attachments_count")?,
                 origin: row.try_get("origin")?,
+                rewound_by: row.try_get("rewound_by")?,
             })
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()?;
@@ -616,6 +656,42 @@ pub async fn block_content(
         return Err(HistoryError::InvalidLimit);
     }
     let text = blocks::read_text(conn, block_id).await?;
+    block_slice(&r, &text, offset, limit).map(Some)
+}
+
+/// Блок для модели: видимость и текст читаются одним запросом, то есть из одного снимка —
+/// откат, зафиксированный между проверкой и чтением, не проскочит. `None` — блока нет, это
+/// рассуждение или он откачен.
+pub(crate) async fn visible_block_content(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    block_id: Uuid,
+    offset: i64,
+    limit: i64,
+) -> Result<Option<(String, BlockPage)>, HistoryError> {
+    let r = sqlx::query(
+        "select b.kind,b.state,b.rev,b.checksum,
+                case when b.state='streaming'
+                     then coalesce((select string_agg(c.text,'' order by c.seq)
+                                      from block_chunks c where c.block_id=b.block_id),'')
+                     else b.content end body
+           from blocks b
+          where b.block_id=$1 and b.conversation_id=$2 and b.kind<>'reasoning'
+            and canterlot_rewound_block(b.block_id) is null",
+    )
+    .bind(block_id)
+    .bind(conversation_id)
+    .fetch_optional(conn)
+    .await?;
+    let Some(r) = r else { return Ok(None) };
+    let text: String = r.try_get("body")?;
+    Ok(Some((
+        r.try_get("kind")?,
+        block_slice(&r, &text, offset, limit)?,
+    )))
+}
+
+fn block_slice(r: &PgRow, text: &str, offset: i64, limit: i64) -> Result<BlockPage, HistoryError> {
     let offset = usize::try_from(offset)
         .ok()
         .filter(|n| *n <= text.len() && text.is_char_boundary(*n))
@@ -627,7 +703,7 @@ pub async fn block_content(
         cut = &rest[..rest.chars().next().expect("nonempty text").len_utf8()];
     }
     let end = offset + cut.len();
-    Ok(Some(BlockPage {
+    Ok(BlockPage {
         content: cut.into(),
         offset: offset as i64,
         next_offset: (end < text.len()).then_some(end as i64),
@@ -635,7 +711,7 @@ pub async fn block_content(
         state: r.try_get("state")?,
         rev: r.try_get("rev")?,
         checksum: r.try_get("checksum")?,
-    }))
+    })
 }
 #[derive(Serialize, ToSchema)]
 pub struct ContextInfo {

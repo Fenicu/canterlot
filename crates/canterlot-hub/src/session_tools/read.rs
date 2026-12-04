@@ -21,6 +21,8 @@ const DEFAULT_MESSAGES: i64 = 5;
 const MAX_MESSAGES: i64 = 20;
 /// Запросы и рассуждения не показываются, поэтому страница берётся с запасом.
 const PAGE_FACTOR: i64 = 3;
+/// Откаченный хвост ленты не даёт строк: за ними идут к более ранним страницам, не дальше.
+const MAX_PAGES: usize = 20;
 const MESSAGE_BYTES: usize = 4096;
 const TOTAL_BYTES: usize = 64 * 1024;
 /// Одна страница блока: длинный результат читается по `next_offset`.
@@ -123,13 +125,26 @@ fn next_offset(row: &Value) -> Option<usize> {
     truncated.then(|| row["text"].as_str().map_or(0, str::len))
 }
 
+/// Откаченное для модели не существует.
+fn rewound(item: &TimelineItem) -> bool {
+    match item {
+        TimelineItem::Input(input) => input.rewound_by.is_some(),
+        TimelineItem::Block(block) => block.rewound_by.is_some(),
+        _ => false,
+    }
+}
+
 fn message(item: &TimelineItem) -> Option<Value> {
+    if rewound(item) {
+        return None;
+    }
     match item {
         TimelineItem::Request(_) => None,
         // Служебная строка ленты для PWA; в сообщениях агенту её нет, как и запросов.
         TimelineItem::Compaction(_) => None,
         TimelineItem::ModelChange(_) => None,
         TimelineItem::Branch(_) => None,
+        TimelineItem::Rewind(_) => None,
         TimelineItem::Block(block) if block.kind == "reasoning" => None,
         TimelineItem::Block(block) => {
             let mut row = clipped(&block.content, block.content_bytes, block.content_truncated);
@@ -231,7 +246,10 @@ async fn last_run(conn: &mut PgConnection, id: Uuid) -> Result<Value, sqlx::Erro
                 coalesce(sum(u.input_tokens),0)::bigint input_tokens,
                 coalesce(sum(u.output_tokens),0)::bigint output_tokens
          from runs r left join run_model_usage u on u.input_command_id=r.input_command_id
-         where r.conversation_id=$1 group by r.input_command_id
+         where r.conversation_id=$1
+           and not exists(select 1 from inputs i where i.command_id=r.input_command_id
+                           and canterlot_rewound_input(i.conversation_id,i.feed_seq) is not null)
+         group by r.input_command_id
          order by r.started_at desc limit 1",
     )
     .bind(id)
@@ -266,6 +284,7 @@ async fn open_requests(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Value>, 
          join executions e on e.id=r.execution_id
          where r.conversation_id=$1 and r.state='open'
            and e.state not in ('stopped','failed','owner_lost')
+           and canterlot_rewound_item(r.conversation_id,r.created_seq,r.execution_id) is null
          order by r.created_at,r.id",
     )
     .bind(id)
@@ -287,27 +306,19 @@ async fn open_requests(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Value>, 
 /// неотличим от несуществующего.
 async fn block_page(
     conn: &mut PgConnection,
-    owner_id: Uuid,
     target: Uuid,
     block_id: Uuid,
     offset: i64,
 ) -> Result<Value, ToolError> {
     let invalid = || ToolError::new(ToolErrorCode::InvalidArguments);
-    let kind: Option<String> = sqlx::query_scalar(
-        "select kind from blocks where block_id=$1 and conversation_id=$2 and kind<>'reasoning'",
-    )
-    .bind(block_id)
-    .bind(target)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let kind = kind.ok_or_else(invalid)?;
-    let page = history::block_content(conn, owner_id, target, block_id, offset, BLOCK_PAGE_BYTES)
-        .await
-        .map_err(|error| match error {
-            HistoryError::Db(error) => error.into(),
-            HistoryError::InvalidOffset | HistoryError::InvalidLimit => invalid(),
-        })?
-        .ok_or_else(invalid)?;
+    let (kind, page) =
+        history::visible_block_content(conn, target, block_id, offset, BLOCK_PAGE_BYTES)
+            .await
+            .map_err(|error| match error {
+                HistoryError::Db(error) => error.into(),
+                HistoryError::InvalidOffset | HistoryError::InvalidLimit => invalid(),
+            })?
+            .ok_or_else(invalid)?;
     Ok(json!({
         "id": block_id,
         "block_kind": kind,
@@ -344,7 +355,7 @@ pub async fn inspect(
     .await?;
     if let Some(block_id) = args.block_id {
         let offset = args.offset.unwrap_or(0);
-        let block = block_page(&mut tx, caller.owner_id, target.id, block_id, offset).await?;
+        let block = block_page(&mut tx, target.id, block_id, offset).await?;
         tx.commit().await?;
         return Ok(json!({"session_id": target.id, "block": block}));
     }
@@ -354,16 +365,28 @@ pub async fn inspect(
     let (messages, omitted) = if count == 0 {
         (Vec::new(), 0)
     } else {
-        let page = history::page(
-            &mut tx,
-            caller.owner_id,
-            target.id,
-            HistoryCursor::Tail,
-            count * PAGE_FACTOR,
-        )
-        .await?
-        .ok_or_else(|| ToolError::new(ToolErrorCode::SessionNotFound))?;
-        let rows = page.items.iter().filter_map(message).collect();
+        let mut cursor = HistoryCursor::Tail;
+        let mut rows: Vec<Value> = Vec::new();
+        for _ in 0..MAX_PAGES {
+            let page = history::page(
+                &mut tx,
+                caller.owner_id,
+                target.id,
+                cursor,
+                count * PAGE_FACTOR,
+            )
+            .await?
+            .ok_or_else(|| ToolError::new(ToolErrorCode::SessionNotFound))?;
+            let hidden = page.items.iter().any(rewound);
+            rows.splice(0..0, page.items.iter().filter_map(message));
+            let before = page.next_before.and_then(|key| key.parse().ok());
+            match before {
+                Some(key) if hidden && rows.len() < count as usize => {
+                    cursor = HistoryCursor::Before(key);
+                }
+                _ => break,
+            }
+        }
         within_budget(rows, count as usize)
     };
     let processes = processes(&mut tx, target.id).await?;

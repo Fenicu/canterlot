@@ -65,6 +65,8 @@ export type WireEvent =
   | CompactionFinished
   | SessionModelChanged
   | SessionBranched
+  | SessionRewound
+  | RewindUpdated
   | ContextChanged
   | RoutingPolicyChanged
   | SpawnWhitelistChanged
@@ -229,6 +231,7 @@ export interface InputStateChanged {
   correlation_id: Uuid;
   kind: "input_state_changed";
   payload: {
+    rewound_by?: Uuid;
     input_id: Uuid;
     state:
       | "queued"
@@ -403,6 +406,7 @@ export interface BlockStarted {
   correlation_id: Uuid;
   kind: "block_started";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     rev: number;
     kind: "text" | "reasoning" | "tool_call" | "tool_result" | "warning" | "error";
@@ -428,6 +432,7 @@ export interface BlockDelta {
   correlation_id: Uuid;
   kind: "block_delta";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     base_rev: number;
     rev: number;
@@ -447,6 +452,7 @@ export interface BlockFinal {
   correlation_id: Uuid;
   kind: "block_final";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     rev: number;
     text: string;
@@ -468,6 +474,7 @@ export interface BlockIncomplete {
   correlation_id: Uuid;
   kind: "block_incomplete";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     rev: number;
     reason: string;
@@ -527,6 +534,7 @@ export interface BlockRevisionGap {
   correlation_id: Uuid;
   kind: "block_revision_gap";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     current_rev: number;
     base_rev: number;
@@ -546,6 +554,7 @@ export interface BlockChecksumMismatch {
   correlation_id: Uuid;
   kind: "block_checksum_mismatch";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     rev: number;
   };
@@ -563,6 +572,7 @@ export interface BlockConflictingFinal {
   correlation_id: Uuid;
   kind: "block_conflicting_final";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     rev: number;
   };
@@ -580,6 +590,7 @@ export interface BlockMediaAttached {
   correlation_id: Uuid;
   kind: "block_media_attached";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     media_id: Uuid;
     mime: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
@@ -601,6 +612,7 @@ export interface BlockFileAttached {
   correlation_id: Uuid;
   kind: "block_file_attached";
   payload: {
+    rewound_by?: Uuid;
     block_id: Uuid;
     attachment_id: Uuid;
     name: string;
@@ -1354,6 +1366,7 @@ export interface AttachmentStateChanged {
   correlation_id: Uuid;
   kind: "attachment_state_changed";
   payload: {
+    rewound_by?: Uuid;
     attachment_id: Uuid;
     state?: "created" | "uploading" | "ready" | "failed" | "cancelled" | "released";
     reason?: string | null;
@@ -1375,6 +1388,7 @@ export interface RequestOpened {
   correlation_id: Uuid;
   kind: "request_opened";
   payload: {
+    rewound_by?: Uuid;
     request_id: Uuid;
     kind: string;
     payload: {};
@@ -1393,6 +1407,7 @@ export interface RequestClosed {
   correlation_id: Uuid;
   kind: "request_closed";
   payload: {
+    rewound_by?: Uuid;
     request_id: Uuid;
     reason: string;
   };
@@ -1410,6 +1425,7 @@ export interface RequestDecided {
   correlation_id: Uuid;
   kind: "request_decided";
   payload: {
+    rewound_by?: Uuid;
     request_id: Uuid;
     winner_decision_id: Uuid;
     decision: {};
@@ -1428,6 +1444,7 @@ export interface RequestTransmitting {
   correlation_id: Uuid;
   kind: "request_transmitting";
   payload: {
+    rewound_by?: Uuid;
     request_id: Uuid;
   };
 }
@@ -1918,6 +1935,7 @@ export interface CompactionStarted {
   correlation_id: Uuid;
   kind: "compaction_started";
   payload: {
+    rewound_by?: Uuid;
     id: Uuid;
     trigger: string;
   };
@@ -1935,6 +1953,7 @@ export interface CompactionFinished {
   correlation_id: Uuid;
   kind: "compaction_finished";
   payload: {
+    rewound_by?: Uuid;
     id: Uuid;
     trigger: string;
     ok: boolean;
@@ -1953,6 +1972,7 @@ export interface SessionModelChanged {
   correlation_id: Uuid;
   kind: "session_model_changed";
   payload: {
+    rewound_by?: Uuid;
     id: Uuid;
     previous: string;
     resolved: string;
@@ -1979,6 +1999,66 @@ export interface SessionBranched {
     input_id: Uuid;
     base_commit: string | null;
     base_source: "message" | "current_head" | "no_git";
+  };
+}
+export interface SessionRewound {
+  v: 1;
+  id: Uuid;
+  scope: Scope;
+  scope_seq: Seq;
+  scope_seq_from: Seq;
+  committed_at: Time;
+  committed_at_from: Time;
+  conversation_id: Uuid | null;
+  execution_id: Uuid | null;
+  correlation_id: Uuid;
+  kind: "session_rewound";
+  payload: {
+    id: Uuid;
+    input_id: Uuid;
+    cut_input_id: Uuid;
+    from_seq: Seq;
+    state: "pending";
+    excerpt_bytes: number;
+    truncated: boolean;
+    git_summary: {
+      commits: {
+        sha: string;
+        subject: string;
+      }[];
+      files_count: number;
+      partial: boolean;
+    };
+    restore_text_bytes: number;
+    restore_attachments: {
+      attachment_id: Uuid;
+      name: string;
+      mime: string;
+      size: number;
+      sha256: string;
+      image: boolean;
+      owned: boolean;
+    }[];
+  };
+}
+export interface RewindUpdated {
+  v: 1;
+  id: Uuid;
+  scope: Scope;
+  scope_seq: Seq;
+  scope_seq_from: Seq;
+  committed_at: Time;
+  committed_at_from: Time;
+  conversation_id: Uuid | null;
+  execution_id: Uuid | null;
+  correlation_id: Uuid;
+  kind: "rewind_updated";
+  payload: {
+    id: Uuid;
+    state: "dispatched" | "seeded" | "undone";
+    seeded_execution_id?: Uuid;
+    excerpt_bytes?: number;
+    truncated?: boolean;
   };
 }
 export interface ContextChanged {

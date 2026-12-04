@@ -759,6 +759,10 @@ impl Ingest {
                 });
                 sqlx::query("select q.conversation_id from queue_state q join executions e on e.conversation_id = q.conversation_id join conversations c on c.id = q.conversation_id where e.id = coalesce((select execution_id from journal_cursors where journal_id = $1), $2) and c.machine_id = $3 for update of q")
                     .bind(journal_id).bind(opened).bind(machine_id).fetch_optional(&mut *conn).await?;
+                // Конец отгороженного исполнения меняет строку разговора, а события пачка пишет
+                // раньше: строка берётся здесь, до первого из них.
+                sqlx::query("select c.id from conversations c join executions e on e.conversation_id = c.id where e.id = coalesce((select execution_id from journal_cursors where journal_id = $1), $2) and c.machine_id = $3 and e.retired_reason is not null for no key update of c")
+                    .bind(journal_id).bind(opened).bind(machine_id).fetch_optional(&mut *conn).await?;
                 initial_seq = up_to_seq;
                 locked = true;
             }

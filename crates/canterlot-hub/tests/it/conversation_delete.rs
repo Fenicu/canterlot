@@ -251,6 +251,14 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
     .await;
     exec(
         pool,
+        "insert into conversation_rewinds(id,conversation_id,input_id,cut_input_id,from_seq,
+           fence_generation,excerpt,restore_text,state,created_seq)
+         values($2,$1,$3,$3,1,1,'секретный отрывок','секретный текст','seeded',4)",
+        &[conversation, Uuid::now_v7(), Uuid::now_v7()],
+    )
+    .await;
+    exec(
+        pool,
         "insert into scheduled_jobs(id,kind,owner_id,conversation_id,run_at,payload)
          values($1,'message',$2,$3,now()+interval '1 day','{}')",
         &[job, owner, conversation],

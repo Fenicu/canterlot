@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::{
     config::LimitsConfig,
     conversations::{self, CreateError, Created, NewConversation, WorktreeSource},
-    delivery::{ContentBlock, SubmitInput, submit_forwarded_message_input_in_tx},
+    delivery::{ContentBlock, SubmitInput, submit::submit_owner_forwarded_input_in_tx},
     events::{self, NewEvent, Scope},
     history::{AttachmentView, InputContentBlock},
     session::Registry,
@@ -32,6 +32,8 @@ const TOOL_SUMMARY_CHARS: usize = 200;
 /// Ветка без сохранённого коммита: воркер берёт текущий HEAD исходного репозитория.
 const HEAD: &str = "HEAD";
 const SEPARATOR: &str = "Сообщение, с которого начинается ветка:";
+/// Первые слова предисловия: по ним узнаётся предисловие, записанное внутри одного блока.
+const PREFACE_HEAD: &str = "Это ветка разговора из сессии";
 /// Начало строки об опущенной истории: по ней же узнаётся унаследованный обрез.
 const CUT_MARK: &str = "_Начало истории опущено";
 
@@ -132,6 +134,9 @@ pub struct BranchView {
     pub base_source: BranchBaseSource,
     pub created_seq: String,
     pub created_at: String,
+    /// Откат, скрывший эту запись; пусто у видимой.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rewound_by: Option<Uuid>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -144,6 +149,8 @@ pub enum BranchError {
     NotOwnerInput,
     #[error("input is not delivered yet")]
     NotDelivered,
+    #[error("input is rewound")]
+    InputRewound,
     #[error("database error")]
     Db(#[from] sqlx::Error),
 }
@@ -217,6 +224,47 @@ fn with_preface<'a>(
     inherited.filter(|branch| branch.input_id == id && texts(content).len() > 1)
 }
 
+/// Прежняя правка могла записать предисловие и сообщение одним блоком. Срезается только
+/// поставленное хабом — по известному хвосту с унаследованной историей; слова владельца,
+/// даже повторяющие подводку, остаются целиком.
+fn without_preface<'a>(text: &'a str, excerpt: &str) -> &'a str {
+    if !text.starts_with(PREFACE_HEAD) {
+        return text;
+    }
+    let tail = preface_tail(excerpt);
+    text.find(&tail)
+        .map_or(text, |at| text[at + tail.len()..].trim_start_matches('\n'))
+}
+
+/// Всё, что в предисловии идёт после названия источника, без завершающего перевода строки.
+fn preface_tail(excerpt: &str) -> String {
+    let history = if excerpt.is_empty() {
+        "_До точки ветвления сообщений не было._"
+    } else {
+        excerpt.trim_end()
+    };
+    format!(
+        "Ниже история до точки ветвления, дальше — сообщение, с которого ветка начинается.\
+         \n\n{history}\n\n---\n\n{SEPARATOR}"
+    )
+}
+
+/// Слова ввода без предисловия внутри блока: оно бывает только у первого ввода ветки.
+pub(crate) async fn without_inline_preface(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    input_id: Uuid,
+    text: String,
+) -> Result<String, sqlx::Error> {
+    let opening = inherited(conn, conversation_id)
+        .await?
+        .filter(|branch| branch.input_id == input_id);
+    Ok(match opening {
+        Some(branch) => without_preface(&text, &branch.excerpt).to_owned(),
+        None => text,
+    })
+}
+
 /// Слова владельца во вводе: у первого ввода ветки без блока предисловия.
 fn owner_words(content: &[InputContentBlock], preface: Option<&Inherited>) -> String {
     texts(content)[usize::from(preface.is_some())..].join("\n")
@@ -260,22 +308,38 @@ fn without_service_line<'a>(origin: Option<&Value>, text: &'a str) -> &'a str {
 }
 
 /// Сообщения владельца и других сессий, ответы основного агента и строки его вызовов строго
-/// до `before`.
-async fn history_before(
+/// до `before`, без откаченного. У ветки впереди унаследованное: оно берётся из записи о
+/// ветвлении, виден первый ввод в ленте или скрыт откатом.
+///
+/// `None` — откат скрыл само место `before`. Это проверяется тем же запросом, что читает
+/// историю: откат, зафиксированный после прежних проверок вызывающего, иначе дал бы
+/// урезанную историю вместо отказа.
+pub(crate) async fn history_before(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     before: i64,
-    inherited: Option<&Inherited>,
-) -> Result<String, sqlx::Error> {
+) -> Result<Option<String>, sqlx::Error> {
+    let inherited = inherited(&mut *conn, conversation_id).await?;
+    let inherited = inherited.as_ref();
+    let mut out = String::new();
+    // Что унаследовано, говорит запись о ветвлении, а не вид первого ввода: правка могла его
+    // переписать, а откат — скрыть.
+    if let Some(branch) = inherited.filter(|branch| !branch.excerpt.is_empty()) {
+        push_entry(&mut out, branch.excerpt.trim_end(), false);
+    }
     // Отклонённый ввод агент не видел. Из вводов не от владельца берутся только те, у которых
     // есть отправитель: бриф, письма и итоги делегатов. Будильники, толчки и заметки самого
     // хаба в историю не входят.
-    let rows = sqlx::query(
-        "select * from (
+    // Основной агент называется по-разному: у OpenCode и Pi это не `main`.
+    let sql = format!(
+        "select anchor.rewound, history.*
+           from (select canterlot_rewound_input($1, $2) is not null rewound) anchor
+           left join (
            select i.feed_seq seq, i.id, 'input' kind, i.content::text body,
                   null::text tool_name, null::text summary, i.origin
              from inputs i
             where i.conversation_id=$1 and i.feed_seq < $2
+              and canterlot_rewound_input(i.conversation_id, i.feed_seq) is null
               and (i.origin is null or i.origin->>'from' is not null
                    or i.origin->>'sender_deleted'='true')
               and not i.service_note and i.state <> 'rejected'
@@ -285,19 +349,28 @@ async fn history_before(
                   b.tool_name, b.summary, null::jsonb
              from blocks b
             where b.conversation_id=$1 and b.created_seq < $2 and b.parent_block_id is null
-              and b.agent='main'
+              and {}
               and (b.kind='tool_call' or (b.kind='text' and b.state='final'))
-         ) history order by seq, id",
-    )
-    .bind(conversation_id)
-    .bind(before)
-    .bind(TOOL_SUMMARY_CHARS as i32 * 4)
-    .fetch_all(conn)
-    .await?;
-    let mut out = String::new();
+              and canterlot_rewound_block(b.block_id) is null
+           ) history on not anchor.rewound
+          order by history.seq, history.id",
+        crate::agents::main_agent_filter("b.agent")
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(conversation_id)
+        .bind(before)
+        .bind(TOOL_SUMMARY_CHARS as i32 * 4)
+        .fetch_all(conn)
+        .await?;
     let mut previous_tool = false;
     for row in rows {
-        let kind: &str = row.try_get("kind")?;
+        if row.try_get::<bool, _>("rewound")? {
+            return Ok(None);
+        }
+        // Пустая история — одна строка без записи.
+        let Some(kind) = row.try_get::<Option<&str>, _>("kind")? else {
+            continue;
+        };
         let body: String = row.try_get("body")?;
         let tool = kind == "tool_call";
         let entry = match kind {
@@ -307,15 +380,16 @@ async fn history_before(
                     serde_json::from_str(&body).map_err(|e| sqlx::Error::Decode(Box::new(e)))?,
                 )?;
                 let preface = with_preface(id, &content, inherited);
-                if let Some(branch) = preface.filter(|branch| !branch.excerpt.is_empty()) {
-                    push_entry(&mut out, branch.excerpt.trim_end(), false);
-                }
                 let origin: Option<Value> = row.try_get("origin")?;
                 let words = owner_words(&content, preface);
+                let words = match inherited.filter(|branch| branch.input_id == id) {
+                    Some(branch) => without_preface(&words, &branch.excerpt),
+                    None => &words,
+                };
                 let mut entry = format!(
                     "**{}:**\n{}",
                     speaker(origin.as_ref()),
-                    without_service_line(origin.as_ref(), &words).trim_end()
+                    without_service_line(origin.as_ref(), words).trim_end()
                 );
                 let names: Vec<String> = attachments(&content)
                     .into_iter()
@@ -345,7 +419,7 @@ async fn history_before(
         push_entry(&mut out, &entry, tool && previous_tool);
         previous_tool = tool;
     }
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Строки инструментов идут одним списком, остальное разделяется пустой строкой.
@@ -363,7 +437,7 @@ fn fence_lines(text: &str) -> usize {
 }
 
 /// Сверх предела остаётся поздняя часть, а первая строка говорит, сколько опущено.
-fn capped(full: String) -> (String, bool) {
+pub(crate) fn capped(full: String) -> (String, bool) {
     if full.len() <= EXCERPT_BYTES {
         let cut_before = full.starts_with(CUT_MARK);
         return (full, cut_before);
@@ -522,8 +596,9 @@ async fn derive(
         return Err(BranchError::SideChat);
     }
     let input: PgRow = sqlx::query(
-        "select command_id,content,origin,service_note,feed_seq from inputs
-          where id=$1 and conversation_id=$2",
+        "select command_id,content,origin,service_note,owner_authored,feed_seq,
+                canterlot_rewound_input(conversation_id,feed_seq) is not null rewound
+           from inputs where id=$1 and conversation_id=$2",
     )
     .bind(input_id)
     .bind(conversation_id)
@@ -532,6 +607,7 @@ async fn derive(
     .ok_or(BranchError::NotFound)?;
     if input.try_get::<Option<Value>, _>("origin")?.is_some()
         || input.try_get::<bool, _>("service_note")?
+        || !input.try_get::<bool, _>("owner_authored")?
     {
         return Err(BranchError::NotOwnerInput);
     }
@@ -539,6 +615,9 @@ async fn derive(
     let feed_seq: i64 = input
         .try_get::<Option<i64>, _>("feed_seq")?
         .ok_or(BranchError::NotDelivered)?;
+    if input.try_get::<bool, _>("rewound")? {
+        return Err(BranchError::InputRewound);
+    }
 
     let content = stored_content(input.try_get("content")?)?;
     let inherited = inherited(&mut *conn, conversation_id).await?;
@@ -546,7 +625,9 @@ async fn derive(
     // С первого сообщения ветки история — та, что она унаследовала.
     let history = match first {
         Some(branch) => branch.excerpt.clone(),
-        None => history_before(&mut *conn, conversation_id, feed_seq, inherited.as_ref()).await?,
+        None => history_before(&mut *conn, conversation_id, feed_seq)
+            .await?
+            .ok_or(BranchError::InputRewound)?,
     };
     let (excerpt, truncated) = capped(history);
     let message_attachments = attachments(&content);
@@ -673,15 +754,7 @@ pub(crate) async fn preface_of(
 /// Первый блок первого ввода: предисловие, история и подводка к словам владельца.
 fn preface(title: &str, excerpt: &str) -> String {
     let title = crate::session_tools::origin::clean_title(title);
-    let history = if excerpt.is_empty() {
-        "_До точки ветвления сообщений не было._"
-    } else {
-        excerpt.trim_end()
-    };
-    format!(
-        "Это ветка разговора из сессии «{title}». Ниже история до точки ветвления, дальше — \
-         сообщение, с которого ветка начинается.\n\n{history}\n\n---\n\n{SEPARATOR}\n"
-    )
+    format!("{PREFACE_HEAD} «{title}». {}\n", preface_tail(excerpt))
 }
 
 /// Создание ветки в транзакции создания сессии: хаб выводит историю и базу заново, заводит
@@ -735,7 +808,7 @@ pub(crate) async fn create_in_tx(
             text: from.text.clone(),
         },
     ];
-    let submitted = submit_forwarded_message_input_in_tx(
+    let submitted = submit_owner_forwarded_input_in_tx(
         conn,
         &SubmitInput {
             owner_id,
@@ -747,7 +820,6 @@ pub(crate) async fn create_in_tx(
             origin: None,
         },
         &from.attachment_ids,
-        None,
         from.conversation_id,
     )
     .await?;
@@ -834,29 +906,33 @@ pub(crate) async fn views(
     conn: &mut PgConnection,
     ids: &[Uuid],
 ) -> Result<HashMap<Uuid, BranchView>, sqlx::Error> {
-    sqlx::query("select * from conversation_branches where id = any($1)")
-        .bind(ids)
-        .fetch_all(conn)
-        .await?
-        .into_iter()
-        .map(|row| {
-            let id: Uuid = row.try_get("id")?;
-            Ok((
+    sqlx::query(
+        "select *, canterlot_rewound_item(conversation_id, created_seq, null) rewound_by
+           from conversation_branches where id = any($1)",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?
+    .into_iter()
+    .map(|row| {
+        let id: Uuid = row.try_get("id")?;
+        Ok((
+            id,
+            BranchView {
                 id,
-                BranchView {
-                    id,
-                    source_conversation_id: row.try_get("source_conversation_id")?,
-                    source_input_id: row.try_get("source_input_id")?,
-                    source_title: row.try_get("source_title")?,
-                    input_id: row.try_get("input_id")?,
-                    base_commit: row.try_get("base_commit")?,
-                    base_source: BranchBaseSource::parse(row.try_get("base_source")?),
-                    created_seq: row.try_get::<i64, _>("created_seq")?.to_string(),
-                    created_at: conversations::time(row.try_get("created_at")?),
-                },
-            ))
-        })
-        .collect()
+                source_conversation_id: row.try_get("source_conversation_id")?,
+                source_input_id: row.try_get("source_input_id")?,
+                source_title: row.try_get("source_title")?,
+                input_id: row.try_get("input_id")?,
+                base_commit: row.try_get("base_commit")?,
+                base_source: BranchBaseSource::parse(row.try_get("base_source")?),
+                created_seq: row.try_get::<i64, _>("created_seq")?.to_string(),
+                created_at: conversations::time(row.try_get("created_at")?),
+                rewound_by: row.try_get("rewound_by")?,
+            },
+        ))
+    })
+    .collect()
 }
 
 /// Исходная сессия удаляется окончательно: ветки остаются, ссылка и название — нет.

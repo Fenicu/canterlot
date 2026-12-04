@@ -437,6 +437,9 @@ pub async fn apply_input_receipt_in_tx(
             .execute(&mut *conn)
             .await?;
     }
+    if input_state == InputState::Accepted && !steer {
+        crate::rewinds::on_accepted_in_tx(conn, command_id, correlation_id).await?;
+    }
     if steer {
         // Вливание спасения зависшего хода считается состоявшимся только по квитанции.
         crate::rescue::on_steer_receipt_in_tx(

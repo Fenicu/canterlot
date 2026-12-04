@@ -111,6 +111,18 @@ async fn emit(
     .await
 }
 
+/// Событие старта пишется раньше места блока в ленте: поздняя запись отгороженного
+/// исполнения отмечается после того, как место назначено.
+async fn mark_rewound(
+    conn: &mut PgConnection,
+    run: &ExecutionRef,
+    block_id: Uuid,
+    scope_seq: i64,
+) -> Result<(), sqlx::Error> {
+    let mark = crate::rewinds::block_mark(conn, run.conversation_id, block_id).await?;
+    crate::rewinds::mark_event_in_tx(conn, run.conversation_id, scope_seq, mark).await
+}
+
 pub(crate) fn non_empty(value: &str) -> Option<&str> {
     (!value.is_empty()).then_some(value)
 }
@@ -164,6 +176,7 @@ pub async fn start_block(
         .bind(event.committed_at)
         .execute(&mut *conn)
         .await?;
+    mark_rewound(conn, run, block_id, event.scope_seq).await?;
     Ok(BlockOutcome::Applied)
 }
 

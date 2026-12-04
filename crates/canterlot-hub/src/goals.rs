@@ -59,7 +59,6 @@ pub async fn apply(
     if harness != "codex" && harness != "claude_code" {
         return Ok(true);
     }
-
     let stored: Option<GoalView> = match &fact.goal {
         Some(proto) => {
             let status = GoalStatus::parse(&proto.status).unwrap_or_default();

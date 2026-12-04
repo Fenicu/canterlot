@@ -187,6 +187,8 @@ pub enum SecretError {
     ConversationNotFound,
     #[error("conversation is stopped by the owner")]
     OwnerStopped,
+    #[error("conversation is being rewound")]
+    Rewinding,
     #[error("database error")]
     Database(#[from] sqlx::Error),
 }
@@ -380,6 +382,11 @@ pub async fn open(
     .await?;
     if stopped {
         return Err(SecretError::OwnerStopped);
+    }
+    // Строка разговора выше сериализует это с откатом: карточка досталась бы гаснущему
+    // исполнению.
+    if crate::rewinds::live_fenced(&mut tx, conversation_id).await? {
+        return Err(SecretError::Rewinding);
     }
     let open_here: i64 = sqlx::query_scalar(
         "select count(*) from secret_requests

@@ -4,7 +4,15 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use axum::http::Method;
-use canterlot_hub::testkit::TestResponse;
+use canterlot_hub::{
+    delivery::{
+        dispatch::{self, DispatchOutcome, GateInputs},
+        receipts::{InputReceipt, apply_input_receipt, apply_run_finished},
+    },
+    executions,
+    model::ExecutionState,
+    testkit::TestResponse,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -399,6 +407,41 @@ async fn preview_keeps_history_strictly_before_the_message(pool: PgPool) {
         preview["base"],
         json!({"commit": COMMIT, "source": "message", "branch": null})
     );
+}
+
+/// OpenCode и Pi подписывают основного агента `orchestrator`: его ответы и вызовы — тоже
+/// история.
+async fn the_history_keeps_the_orchestrator_of_opencode_and_pi(pool: PgPool) {
+    let s = Source::new(pool).await;
+    s.said("вопрос").await;
+    s.agent_block(
+        "orchestrator",
+        None,
+        "text",
+        None,
+        None,
+        "ответ оркестратора",
+    )
+    .await;
+    s.agent_block(
+        "orchestrator",
+        None,
+        "tool_call",
+        Some("bash"),
+        Some("ls оркестратора"),
+        "{}",
+    )
+    .await;
+    s.agent_block("explore", None, "text", None, None, "реплика потомка")
+        .await;
+    let target = s.said("следующее").await;
+    let excerpt = s.preview(target).await["excerpt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(excerpt.contains("ответ оркестратора"), "{excerpt}");
+    assert!(excerpt.contains("ls оркестратора"), "{excerpt}");
+    assert!(!excerpt.contains("реплика потомка"), "{excerpt}");
 }
 
 async fn the_history_names_what_other_sessions_said(pool: PgPool) {
@@ -1080,6 +1123,105 @@ async fn a_branch_of_a_branch_keeps_the_inherited_history(pool: PgPool) {
     assert!(!excerpt.contains(PREFACE) && !excerpt.contains(SEPARATOR));
 }
 
+/// История ветки берётся из записи о ветвлении, а не из первого ввода: откат на этот ввод
+/// скрывает его, а унаследованное остаётся.
+async fn a_rewound_first_message_keeps_the_inherited_history(pool: PgPool) {
+    let s = Source::new(pool).await;
+    s.said("первый вопрос").await;
+    s.answered("первый ответ").await;
+    let target = s.said("второй вопрос").await;
+    let branch = s.branched(s.id, target, "ошибочная формулировка").await;
+    let (first, _) = s.first_input(branch).await;
+    let execution: Uuid = sqlx::query_scalar("select id from executions where conversation_id=$1")
+        .bind(branch)
+        .fetch_one(&s.f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update conversations set worktree=jsonb_set(worktree,'{state}','\"active\"') where id=$1",
+    )
+    .bind(branch)
+    .execute(&s.f.pool)
+    .await
+    .unwrap();
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        executions::set_state(&s.f.pool, execution, state, None, Uuid::now_v7())
+            .await
+            .unwrap();
+    }
+    let gate = GateInputs {
+        machine_available: true,
+        machine_reconciled: true,
+        session_capabilities: vec!["pilot_v1".into(), "instructions_v1".into()],
+    };
+    let DispatchOutcome::Dispatched {
+        command_id,
+        attempt,
+        ..
+    } = dispatch::dispatch_next(&s.f.pool, branch, gate, Uuid::now_v7())
+        .await
+        .unwrap()
+    else {
+        panic!("first input not dispatched");
+    };
+    apply_input_receipt(
+        &s.f.pool,
+        command_id,
+        attempt,
+        InputReceipt::Accepted,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    apply_run_finished(&s.f.pool, execution, command_id, Uuid::now_v7())
+        .await
+        .unwrap();
+
+    let head =
+        s.f.client
+            .send(
+                Method::GET,
+                &format!("/api/v1/conversations/{branch}/rewind?at={first}"),
+                None,
+                None,
+            )
+            .await;
+    assert_eq!(head.status, 200, "{:?}", head.body);
+    let head = head.json::<Value>();
+    assert_eq!(head["restore_text"], "ошибочная формулировка");
+    let response =
+        s.f.client
+            .send(
+                Method::POST,
+                &format!("/api/v1/conversations/{branch}/rewinds"),
+                Some("rewind-branch"),
+                Some(json!({"input_id": first, "expected_head_seq": head["head_seq"]})),
+            )
+            .await;
+    assert_eq!(response.status, 201, "{:?}", response.body);
+    let excerpt = response.json::<Value>()["excerpt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(excerpt.contains("первый вопрос") && excerpt.contains("первый ответ"));
+    assert!(!excerpt.contains("ошибочная"), "{excerpt}");
+    assert!(!excerpt.contains(PREFACE), "{excerpt}");
+
+    // Ветка от ветки после отката: унаследованное впереди, откаченного нет.
+    let later = s.submitted("unused", &[]).await;
+    sqlx::query("update inputs set conversation_id=$2,state='accepted',feed_seq=$3 where id=$1")
+        .bind(later)
+        .bind(branch)
+        .bind(2_000_000_000_i64 + next_seq())
+        .execute(&s.f.pool)
+        .await
+        .unwrap();
+    let preview = s.preview_of(branch, later).await.json::<Value>();
+    let excerpt = preview["excerpt"].as_str().unwrap();
+    assert!(excerpt.contains("первый ответ"), "{excerpt}");
+    assert!(!excerpt.contains("ошибочная"), "{excerpt}");
+}
+
 async fn an_edited_first_message_stays_in_the_history(pool: PgPool) {
     let s = Source::new(pool).await;
     let target = s.said("сообщение").await;
@@ -1095,6 +1237,89 @@ async fn an_edited_first_message_stays_in_the_history(pool: PgPool) {
 
     let preview = s.preview_of(branch, first).await.json::<Value>();
     assert_eq!(preview["message"]["text"], "переписано целиком");
+}
+
+/// Прежняя правка свела первый ввод ветки в один блок: унаследованное берётся из записи о
+/// ветвлении, а не из этого ввода.
+async fn a_legacy_edited_first_message_keeps_the_inherited_history(pool: PgPool) {
+    let s = Source::new(pool).await;
+    s.said("первый вопрос").await;
+    s.answered("первый ответ").await;
+    let target = s.said("сообщение").await;
+    let branch = s.branched(s.id, target, "ветка").await;
+    let (first, texts) = s.first_input(branch).await;
+    // Правка, переписавшая и предисловие: оно повторяет унаследованное в тексте ввода.
+    sqlx::query("update inputs set content=$2 where id=$1")
+        .bind(first)
+        .bind(json!([{"type": "text", "text": format!("{}переписано целиком", texts[0])}]))
+        .execute(&s.f.pool)
+        .await
+        .unwrap();
+    s.deliver(first).await;
+    let later = s.submitted("unused", &[]).await;
+    sqlx::query("update inputs set conversation_id=$2,state='accepted',feed_seq=$3 where id=$1")
+        .bind(later)
+        .bind(branch)
+        .bind(2_000_000_000_i64 + next_seq())
+        .execute(&s.f.pool)
+        .await
+        .unwrap();
+    let excerpt = s.preview_of(branch, later).await.json::<Value>()["excerpt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(excerpt.contains("переписано целиком"), "{excerpt}");
+    assert!(
+        !excerpt.contains(PREFACE) && !excerpt.contains(SEPARATOR),
+        "{excerpt}"
+    );
+    assert_eq!(excerpt.matches("первый ответ").count(), 1, "{excerpt}");
+
+    // Откат с первого ввода возвращает в поле ввода слова без предисловия.
+    let draft =
+        s.f.client
+            .send(
+                Method::GET,
+                &format!("/api/v1/conversations/{branch}/rewind?at={first}"),
+                None,
+                None,
+            )
+            .await;
+    assert_eq!(draft.status, 200, "{:?}", draft.body);
+    assert_eq!(draft.json::<Value>()["restore_text"], "переписано целиком");
+
+    // Слова подводки в самом сообщении: срезается только поставленное хабом.
+    let quoted = format!("разбери строку\n\n---\n\n{SEPARATOR}\nи что после неё");
+    sqlx::query("update inputs set content=$2 where id=$1")
+        .bind(first)
+        .bind(json!([{"type": "text", "text": format!("{}{quoted}", texts[0])}]))
+        .execute(&s.f.pool)
+        .await
+        .unwrap();
+    let draft =
+        s.f.client
+            .send(
+                Method::GET,
+                &format!("/api/v1/conversations/{branch}/rewind?at={first}"),
+                None,
+                None,
+            )
+            .await;
+    assert_eq!(draft.json::<Value>()["restore_text"], quoted);
+
+    // Правка в один блок без предисловия: унаследованное всё равно в истории.
+    sqlx::query("update inputs set content=$2 where id=$1")
+        .bind(first)
+        .bind(json!([{"type": "text", "text": "только новые слова"}]))
+        .execute(&s.f.pool)
+        .await
+        .unwrap();
+    let excerpt = s.preview_of(branch, later).await.json::<Value>()["excerpt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(excerpt.contains("первый ответ"), "{excerpt}");
+    assert!(excerpt.contains("только новые слова"), "{excerpt}");
 }
 
 async fn editing_the_queued_first_message_keeps_the_preface(pool: PgPool) {
@@ -1221,6 +1446,7 @@ async fn branch_preview_table() {
     run_cases!(pool.clone(), before = restore;
         preview_keeps_history_strictly_before_the_message,
         the_history_names_what_other_sessions_said,
+        the_history_keeps_the_orchestrator_of_opencode_and_pi,
         preview_keeps_the_latest_part_of_a_long_history,
         base_falls_back_to_the_current_head,
         a_worktree_that_was_never_a_repository_branches_in_place,
@@ -1241,7 +1467,9 @@ async fn branch_create_table() {
         create_refuses_and_leaves_nothing_behind,
         attachments_of_the_message_travel_to_the_branch,
         a_branch_of_a_branch_keeps_the_inherited_history,
+        a_rewound_first_message_keeps_the_inherited_history,
         an_edited_first_message_stays_in_the_history,
+        a_legacy_edited_first_message_keeps_the_inherited_history,
         editing_the_queued_first_message_keeps_the_preface,
         the_owner_removes_the_worktree_of_a_branch_by_accepting_it,
         deleting_the_source_leaves_the_branch_without_a_link,

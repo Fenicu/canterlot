@@ -71,6 +71,7 @@ pub mod reminders;
 pub mod rendition;
 pub mod requests;
 pub mod rescue;
+pub mod rewinds;
 pub mod routines;
 pub mod runs;
 pub mod scheduler;

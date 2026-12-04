@@ -72,6 +72,17 @@ struct InputPayload {
     /// Сводка о родителе для бокового чата; пусто у обычной сессии.
     #[serde(default)]
     side_preface: String,
+    /// История после отката для свежей родной сессии и сам откат: по нему квитанция
+    /// отмечает, что история принята.
+    #[serde(default)]
+    rewind_preface: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    rewind_id: Option<Uuid>,
+    /// Часть истории внутри приставки: по принятой выдаче она и становится «что видел агент».
+    #[serde(default)]
+    #[allow(dead_code)]
+    rewind_excerpt: String,
     /// Ветки делегатов для пробы слияния на конец хода (`git_merge_probe_v1`).
     #[serde(default)]
     merge_branches: Vec<String>,
@@ -348,6 +359,21 @@ fn isolate_mcp(payload: &Value) -> bool {
 }
 
 pub fn to_proto(row: &CommandRow) -> Result<Command, OutboxError> {
+    let command = to_proto_unbounded(row)?;
+    check_deliver_input(&command).map_err(|_| OutboxError::ResourceLimit)?;
+    if envelope_bytes(&command) > MAX_MESSAGE_BYTES {
+        return Err(OutboxError::ResourceLimit);
+    }
+    Ok(command)
+}
+
+/// Размер сообщения канала управления с этой командой.
+pub(crate) fn envelope_bytes(command: &Command) -> usize {
+    envelope(command.clone()).encoded_len()
+}
+
+/// Команда без проверки пределов: диспетчер подгоняет под них приставку отката.
+pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxError> {
     let kind = match row.kind.as_str() {
         "deliver_input" => {
             let payload: InputPayload = serde_json::from_value(row.payload.clone())
@@ -360,14 +386,16 @@ pub fn to_proto(row: &CommandRow) -> Result<Command, OutboxError> {
                 .collect();
             // Сводка о сессии идёт перед вопросом владельца и хранится в самой команде:
             // повторная отправка несёт тот же текст.
-            if !payload.side_preface.is_empty() {
-                content.insert(
-                    0,
-                    submit::ContentBlock::Text {
-                        text: payload.side_preface.clone(),
-                    }
-                    .to_proto(),
-                );
+            for preface in [&payload.side_preface, &payload.rewind_preface] {
+                if !preface.is_empty() {
+                    content.insert(
+                        0,
+                        submit::ContentBlock::Text {
+                            text: preface.clone(),
+                        }
+                        .to_proto(),
+                    );
+                }
             }
             command::Kind::DeliverInput(DeliverInput {
                 input_id: payload.input_id.to_string(),
@@ -794,10 +822,6 @@ pub fn to_proto(row: &CommandRow) -> Result<Command, OutboxError> {
         execution_generation,
         kind: Some(kind),
     };
-    check_deliver_input(&command).map_err(|_| OutboxError::ResourceLimit)?;
-    if envelope(command.clone()).encoded_len() > MAX_MESSAGE_BYTES {
-        return Err(OutboxError::ResourceLimit);
-    }
     Ok(command)
 }
 
@@ -818,15 +842,27 @@ pub struct Claim {
     pub newly_claimed: bool,
 }
 
+/// Команды, по которым агент может начать работу модели вне обычной выдачи ввода.
+fn model_work(kind: &str) -> bool {
+    matches!(
+        kind,
+        "goal_command" | "deliver_decision" | "compact_session" | "steer_input"
+    )
+}
+
 /// Захватывает команду для отправки под замком очереди и возвращает её свежую
 /// строку. После захвата правка ввода отклоняется, поэтому payload, прочитанный
 /// здесь, уже не может разойтись с отправленным. Для ввода и вливания замок тот
-/// же, что у правки, выдачи и квитанций.
+/// же, что у правки, выдачи и квитанций. Команда работы модели берётся под тем же
+/// замком, что и откат разговора: либо откат видит захват и отказывает, либо захват
+/// видит откат и гасит команду.
 pub async fn claim_for_send(pool: &PgPool, row: &CommandRow) -> Result<Option<Claim>, sqlx::Error> {
     let id = row.id;
     let attempt = row.dispatch_attempt;
     let conversation_id = row.conversation_id;
-    let lock_queue = matches!(row.kind.as_str(), "deliver_input" | "steer_input");
+    let kind = row.kind.clone();
+    let execution_id = row.execution_id;
+    let lock_queue = kind == "deliver_input" || model_work(&kind);
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             if lock_queue && let Some(conversation_id) = conversation_id {
@@ -836,6 +872,13 @@ pub async fn claim_for_send(pool: &PgPool, row: &CommandRow) -> Result<Option<Cl
                 .bind(conversation_id)
                 .execute(&mut *conn)
                 .await?;
+            }
+            if model_work(&kind)
+                && let Some(execution_id) = execution_id
+                && crate::rewinds::model_work_blocked(conn, execution_id).await?
+            {
+                withhold(conn, id, &kind, attempt).await?;
+                return Ok(None);
             }
             sqlx::query_as::<_, Claim>(
                 "with prev as (
@@ -858,13 +901,57 @@ pub async fn claim_for_send(pool: &PgPool, row: &CommandRow) -> Result<Option<Cl
     .await
 }
 
+/// Гасит команду работы модели, которую отгороженное исполнение получать не должно. Ввод
+/// вливания остаётся в очереди, решение закрывает свой запрос.
+async fn withhold(
+    conn: &mut sqlx::PgConnection,
+    id: Uuid,
+    kind: &str,
+    attempt: i32,
+) -> Result<(), sqlx::Error> {
+    match kind {
+        "steer_input" => {
+            apply_input_receipt_in_tx(
+                &mut *conn,
+                id,
+                attempt,
+                InputReceipt::DispatchDeferred {
+                    reason: "rewound".into(),
+                },
+                Uuid::now_v7(),
+            )
+            .await?;
+        }
+        "deliver_decision" => {
+            crate::requests::fail_decision_command_in_tx(
+                &mut *conn,
+                id,
+                attempt,
+                "rewound",
+                Uuid::now_v7(),
+            )
+            .await?;
+        }
+        _ => {}
+    }
+    sqlx::query(
+        "update commands set delivery_state='completed',completed_at=coalesce(completed_at,now()),
+                result=coalesce(result,jsonb_build_object('status','superseded'))
+          where id=$1 and delivery_state<>'completed'",
+    )
+    .bind(id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Снимает захват команды, которая точно не попала в транспорт. Замок тот же,
 /// что у выдачи и правки: отмена не увидит команду захваченной.
 async fn release_claim(pool: &PgPool, row: &CommandRow) {
     let id = row.id;
     let attempt = row.dispatch_attempt;
     let conversation_id = row.conversation_id;
-    let lock_queue = matches!(row.kind.as_str(), "deliver_input" | "steer_input");
+    let lock_queue = row.kind == "deliver_input" || model_work(&row.kind);
     let result: Result<(), sqlx::Error> = crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             if lock_queue && let Some(conversation_id) = conversation_id {

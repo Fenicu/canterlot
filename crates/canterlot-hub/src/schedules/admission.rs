@@ -1387,11 +1387,11 @@ async fn start_report_copy(
         return Err(Skip::new(RunState::Failed, "report_capability_missing"));
     }
     // Форкать нечего: сессия ещё не сделала ни одного хода.
-    if crate::side::current_native(tx, parent_id)
+    // При незасеянном откате родителя копия ждёт свежую сессию, а не форкает прежнюю.
+    let source = crate::executions::fork_source(tx, parent_id)
         .await
-        .map_err(db)?
-        .is_none()
-    {
+        .map_err(db)?;
+    if source.native.is_none() && !source.rewinding {
         return Err(Skip::new(RunState::Failed, "no_native_session"));
     }
     let copy = crate::side::insert_copy_in_tx(tx, schedule.owner_id, parent_id, &parent, "report")

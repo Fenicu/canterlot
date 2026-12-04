@@ -35,6 +35,9 @@ pub enum ExecutionError {
     SystemConversation,
     #[error("worktree already removed")]
     WorktreeRemoved,
+    /// Боковой чат ждёт родителя: его откат не засеян или у него нет записи для форка.
+    #[error("parent has no session to fork yet")]
+    ParentRewinding,
     #[error("invalid execution transition from {from:?} to {to:?}")]
     InvalidTransition {
         from: ExecutionState,
@@ -127,14 +130,52 @@ pub async fn start(
     .await
 }
 
+macro_rules! resumable_native {
+    () => {
+        "select e.native_conversation_id from executions e where e.conversation_id=$1 and e.native_conversation_id is not null and not exists(select 1 from conversation_rewinds r where r.conversation_id=e.conversation_id and r.state<>'undone' and r.fence_generation>=e.generation) and exists(select 1 from inputs i join commands c on c.id=i.command_id where c.execution_id=e.id and i.state='accepted') order by e.generation desc limit 1"
+    };
+}
+
 /// Беседа, которую можно продолжить: CLI записывает её только после хода, без него `--resume`
 /// отказывает. Значение решает и запуск, и подпись действия, поэтому старт и возобновление едины.
+/// Родные сессии за забором отката (поколение не старше его `fence_generation`) не продолжаются.
+/// Это же единственный источник родной сессии родителя для форка бокового чата.
 pub async fn resumable_native_id(
     conn: &mut PgConnection,
     conversation_id: Uuid,
 ) -> Result<Option<String>, sqlx::Error> {
-    Ok(sqlx::query_scalar("select e.native_conversation_id from executions e where e.conversation_id=$1 and e.native_conversation_id is not null and exists(select 1 from inputs i join commands c on c.id=i.command_id where c.execution_id=e.id and i.state='accepted') order by e.generation desc limit 1")
-        .bind(conversation_id).fetch_optional(conn).await?.flatten())
+    Ok(sqlx::query_scalar(resumable_native!())
+        .bind(conversation_id)
+        .fetch_optional(conn)
+        .await?
+        .flatten())
+}
+
+/// Что копия видит у родителя при своём старте.
+pub(crate) struct ForkSource {
+    /// Откат родителя не засеян: копия ждёт.
+    pub rewinding: bool,
+    pub native: Option<String>,
+}
+
+/// Состояние отката и родная сессия родителя одним запросом, то есть одним снимком, и без
+/// замков на строках родителя. Граница «до отката или после» — это чтение: старт, не увидевший
+/// отката, считается созданным раньше него и форкает прежнюю запись, даже если откат
+/// зафиксирован прежде, чем старт записал свою команду.
+pub(crate) async fn fork_source(
+    conn: &mut PgConnection,
+    parent_id: Uuid,
+) -> Result<ForkSource, sqlx::Error> {
+    let (rewinding, native): (bool, Option<String>) = sqlx::query_as(concat!(
+        "select exists(select 1 from conversation_rewinds
+           where conversation_id=$1 and state in ('pending','dispatched')), (",
+        resumable_native!(),
+        ")"
+    ))
+    .bind(parent_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(ForkSource { rewinding, native })
 }
 
 pub async fn start_in_tx(
@@ -144,6 +185,67 @@ pub async fn start_in_tx(
     correlation_id: Uuid,
 ) -> Result<StartedExecution, ExecutionError> {
     start_in_tx_with_native(conn, owner_id, conversation_id, correlation_id, None).await
+}
+
+/// Строка пары провайдера раньше очереди: путь, который держит очередь и потом запускает
+/// исполнение, берёт её этой функцией сначала.
+pub(crate) async fn share_provider_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let found: Option<(String, Uuid)> =
+        sqlx::query_as("select harness, machine_id from conversations where id=$1 and owner_id=$2")
+            .bind(conversation_id)
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some((harness, machine_id)) = found
+        && let Some(provider) = canterlot_proto::harness::provider_of(&harness)
+    {
+        let account = crate::limits::harness_account(conn, machine_id, &harness).await?;
+        crate::limits::share_provider(conn, provider, &account).await?;
+    }
+    Ok(())
+}
+
+/// Та же строка пары для пути, который уже держит очередь: взять можно только без
+/// ожидания, иначе порядок блокировок был бы обратным. `false` — она занята.
+pub(crate) async fn share_provider_without_waiting(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let found: Option<(String, Uuid)> =
+        sqlx::query_as("select harness, machine_id from conversations where id=$1 and owner_id=$2")
+            .bind(conversation_id)
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((harness, machine_id)) = found else {
+        return Ok(true);
+    };
+    let Some(provider) = canterlot_proto::harness::provider_of(&harness) else {
+        return Ok(true);
+    };
+    let account = crate::limits::harness_account(conn, machine_id, &harness).await?;
+    // Строки может не быть и потому, что её прямо сейчас заводит другая транзакция: своя
+    // вставка ждала бы её. Заведёт строку отложенный запуск вне замка очереди.
+    sqlx::query_scalar(
+        "select exists(select 1 from provider_limits where provider=$1 and account=$2
+                       for share skip locked)",
+    )
+    .bind(provider)
+    .bind(&account)
+    .fetch_one(conn)
+    .await
+}
+
+/// Копию убирают или уже убрали.
+pub(crate) fn worktree_gone(worktree: &serde_json::Value) -> bool {
+    worktree["state"]
+        .as_str()
+        .is_some_and(|state| !matches!(state, "active" | "dirty"))
 }
 
 /// `native_override` — новая сессия продолжает готовую историю: её беседа известна
@@ -238,16 +340,24 @@ pub async fn start_in_tx_with_native(
     }
     // Копию убирают или уже убрали: запуск в ней создал бы пустой каталог вместо работы.
     let worktree = row.try_get::<Option<serde_json::Value>, _>("worktree")?;
-    if worktree
-        .as_ref()
-        .and_then(|worktree| worktree["state"].as_str())
-        .is_some_and(|state| !matches!(state, "active" | "dirty"))
-    {
+    if worktree.as_ref().is_some_and(worktree_gone) {
         return Err(ExecutionError::WorktreeRemoved);
     }
     if let Some((execution_id, _, _)) = live(conn, conversation_id).await? {
         return Err(ExecutionError::AlreadyLive { execution_id });
     }
+    let fork = match row.try_get::<Option<Uuid>, _>("side_of")? {
+        Some(parent) => {
+            let source = fork_source(conn, parent).await?;
+            // Без записи родителя форкать нечего, а запуск без форка потерял бы его историю:
+            // свежая сессия после отката могла засеяться, не сообщив своей записи.
+            match source.native.filter(|native| !native.is_empty()) {
+                Some(native) if !source.rewinding => Some((parent, native)),
+                _ => return Err(ExecutionError::ParentRewinding),
+            }
+        }
+        None => None,
+    };
     if resolved.revision != preset_revision {
         crate::conversations::pin_preset_revision_in_tx(
             conn,
@@ -343,12 +453,13 @@ pub async fn start_in_tx_with_native(
     }
     // Боковой чат: read-only форк от текущей нативной записи родителя. Поля собираются
     // здесь, потому что нативный id читается заново при каждом старте.
-    if let Some(parent_id) = row.try_get::<Option<Uuid>, _>("side_of")? {
+    if let Some((parent_id, parent_native)) = fork {
         let mut side_instructions = payload["instructions"].clone();
         crate::side::prepare_start_in_tx(
             conn,
             conversation_id,
             parent_id,
+            parent_native,
             &mut side_instructions,
             &mut payload,
         )
@@ -447,8 +558,14 @@ pub async fn set_state_in_tx(
     .bind(execution_id)
     .fetch_one(&mut *conn)
     .await?;
-    let (state, generation, hibernate_requested): (String, i64, bool) = sqlx::query_as(
-        "select state, generation, hibernate_requested from executions where id = $1",
+    let (state, generation, hibernate_requested, retired_reason): (
+        String,
+        i64,
+        bool,
+        Option<String>,
+    ) = sqlx::query_as(
+        "select state, generation, hibernate_requested, retired_reason from executions
+         where id = $1",
     )
     .bind(execution_id)
     .fetch_one(&mut *conn)
@@ -464,11 +581,23 @@ pub async fn set_state_in_tx(
     // Усыпление — не сбой и не воля владельца остановить сессию: воркер сообщает
     // обычный `user_stop`, а хаб сохраняет отдельную причину, по которой PWA показывает
     // «усыплена», а следующее сообщение будит беседу.
-    let stored_outcome = if to == ExecutionState::Stopped && hibernate_requested {
-        Some("hibernated")
-    } else {
-        outcome
+    // Так же и остановка откатом: это не сбой и не воля владельца остановить сессию.
+    let stored_outcome = match retired_reason.as_deref() {
+        Some(retired)
+            if to == ExecutionState::Stopped
+                && !matches!(outcome, Some("machine_rebooted" | "machine_shutdown")) =>
+        {
+            Some(retired)
+        }
+        _ if to == ExecutionState::Stopped && hibernate_requested => Some("hibernated"),
+        _ => outcome,
     };
+    // Конец отгороженного исполнения не пауза очереди: его место займёт следующее.
+    let retired = crate::rewinds::fenced(conn, execution_id).await?;
+    // Следующий запуск меняет строку разговора: она берётся раньше первого события.
+    if retired && matches!(to, ExecutionState::Stopped | ExecutionState::Failed) {
+        crate::rewinds::lock_row(conn, queue.conversation_id).await?;
+    }
     if reclaimed {
         queue
             .pause_reasons
@@ -511,10 +640,12 @@ pub async fn set_state_in_tx(
             )
         }),
         ExecutionState::Stopped | ExecutionState::Failed => {
-            if !matches!(
-                stored_outcome,
-                Some("user_stop" | "start_cancelled" | "force_stopped" | "hibernated")
-            ) {
+            if !retired
+                && !matches!(
+                    stored_outcome,
+                    Some("user_stop" | "start_cancelled" | "force_stopped" | "hibernated")
+                )
+            {
                 add_once(
                     &mut queue.pause_reasons.0,
                     if to == ExecutionState::Stopped {
@@ -524,7 +655,10 @@ pub async fn set_state_in_tx(
                     },
                 );
             }
-            if to == ExecutionState::Failed && stored_outcome == Some("context_exhausted") {
+            if !retired
+                && to == ExecutionState::Failed
+                && stored_outcome == Some("context_exhausted")
+            {
                 // Повторный отказ начинает заново: прежний ход сжатия к нему не относится.
                 queue
                     .pause_reasons
@@ -535,10 +669,12 @@ pub async fn set_state_in_tx(
                     .0
                     .push(PauseReason::ContextExhausted { compaction: None });
             }
-            queue
-                .hold_reasons
-                .0
-                .retain(|reason| *reason != HoldReason::ExecutionStarting);
+            queue.hold_reasons.0.retain(|reason| {
+                !matches!(
+                    reason,
+                    HoldReason::ExecutionStarting | HoldReason::RewindRetiring
+                )
+            });
             add_once(&mut queue.hold_reasons.0, HoldReason::NoLiveExecution);
             // Итога сжатия уже не будет: карточка не должна ждать его вечно.
             for reason in &mut queue.pause_reasons.0 {
@@ -597,6 +733,7 @@ pub async fn set_state_in_tx(
             correlation_id,
         )
         .await?;
+        crate::rewinds::on_execution_ended_in_tx(conn, execution_id, correlation_id).await?;
     }
     Ok(())
 }
