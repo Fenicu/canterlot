@@ -2830,6 +2830,14 @@ impl Supervisor {
                     self.aborting_turn = false;
                 }
             }
+            AdapterEvent::InterruptedRunEnded => {
+                // Ход команды продолжается, кончился только прерванный прогон перед ним.
+                // Ждать конца хода нельзя: прерывание досталось бы уже другой работе.
+                if !self.pending_interrupts.is_empty() {
+                    self.close_blocks("interrupted")?;
+                    self.complete_interrupts()?;
+                }
+            }
             AdapterEvent::RunFinished {
                 input_command_id,
                 usage,
@@ -3226,7 +3234,12 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Прерванный прогон CLI кончился: ждущие прерывания выполнены, и следующие запросы
+    /// агента уже не «во время прерывания», даже если ход команды ещё идёт.
     fn complete_interrupts(&mut self) -> Result<(), SupervisorError> {
+        if !self.pending_interrupts.is_empty() {
+            self.aborting_turn = false;
+        }
         for (command_id, attempt) in std::mem::take(&mut self.pending_interrupts) {
             self.record(Body::InterruptStatus(InterruptStatus {
                 command_id,
@@ -5864,6 +5877,99 @@ mod tests {
             !supervisor.interrupted,
             "a later clean exit is a normal exit"
         );
+    }
+
+    fn run_finished(command: Uuid, end: crate::adapter::RunEnd) -> AdapterEvent {
+        AdapterEvent::RunFinished {
+            input_command_id: command,
+            usage: Vec::new(),
+            context_tokens: 0,
+            context_window_tokens: 0,
+            end,
+        }
+    }
+
+    /// CLI прервал прогон, не приписанный ни одной команде: прерывание кончилось с ним,
+    /// а не с ходом команды, который идёт дальше.
+    #[tokio::test]
+    async fn interrupt_completes_with_the_run_it_interrupted_not_with_the_next_one() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().ack_interrupt = true;
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        // Без ждущего прерывания такой конец ничего не значит.
+        supervisor
+            .on_adapter_event(AdapterEvent::InterruptedRunEnded)
+            .await
+            .unwrap();
+
+        supervisor.on_interrupt("int-1".into(), 1).await.unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::InterruptedRunEnded)
+            .await
+            .unwrap();
+        assert_eq!(
+            interrupt_states(&shipped_bodies(&mut supervisor), "int-1"),
+            [
+                InterruptState::SentToAgent as i32,
+                InterruptState::Acknowledged as i32,
+                InterruptState::Completed as i32,
+            ]
+        );
+        assert_eq!(supervisor.active_turn, Some(first.0), "the turn goes on");
+        assert!(!supervisor.aborting_turn, "nothing is being aborted now");
+        // Ход команды отвечает владельцу как обычно.
+        supervisor
+            .on_adapter_event(permission_opened("req-1"))
+            .await
+            .unwrap();
+        assert!(supervisor.sj.request("req-1").is_some() && supervisor.sj.has_open_requests());
+        assert!(state.lock().unwrap().refused.is_empty());
+
+        supervisor.on_interrupt("int-2".into(), 1).await.unwrap();
+        supervisor
+            .on_adapter_event(run_finished(first.0, crate::adapter::RunEnd::Interrupted))
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(interrupt_states(&bodies, "int-1").is_empty(), "{bodies:?}");
+        assert_eq!(
+            interrupt_states(&bodies, "int-2").last(),
+            Some(&(InterruptState::Completed as i32))
+        );
+    }
+
+    /// Прерванный пробуждающий ход приписан прежней команде, а передана уже новая: прерывание
+    /// кончилось с ним, и запросы новой команды не отклоняются как «во время прерывания».
+    #[tokio::test]
+    async fn interrupted_adopted_run_leaves_the_transmitted_turn_answerable() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().ack_interrupt = true;
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        let earlier = Uuid::now_v7();
+        supervisor
+            .on_adapter_event(AdapterEvent::RunAdopted {
+                input_command_id: earlier,
+            })
+            .await
+            .unwrap();
+        supervisor.on_interrupt("int-1".into(), 1).await.unwrap();
+        supervisor
+            .on_adapter_event(run_finished(earlier, crate::adapter::RunEnd::Interrupted))
+            .await
+            .unwrap();
+        assert_eq!(
+            interrupt_states(&shipped_bodies(&mut supervisor), "int-1").last(),
+            Some(&(InterruptState::Completed as i32))
+        );
+        assert_eq!(supervisor.active_turn, Some(first.0));
+        supervisor
+            .on_adapter_event(permission_opened("req-1"))
+            .await
+            .unwrap();
+        assert!(supervisor.sj.has_open_requests());
+        assert!(state.lock().unwrap().refused.is_empty());
     }
 
     #[tokio::test]

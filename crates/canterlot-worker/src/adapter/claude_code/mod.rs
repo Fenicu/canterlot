@@ -440,7 +440,7 @@ impl ClaudeCodeAdapter {
                             });
                         self.flush_tool(*parent, mark);
                     }
-                    AdapterEvent::RunFinished { .. } => {
+                    AdapterEvent::RunFinished { .. } | AdapterEvent::InterruptedRunEnded => {
                         let blocks: Vec<_> = self.tools.keys().copied().collect();
                         for block in blocks {
                             self.flush_tool(block, None);

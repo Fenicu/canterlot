@@ -338,3 +338,79 @@ async fn queue_keeps_moving_after_a_merged_wake_turn() {
     b.p.accepted(third).await;
     b.settles_idle(id, 30, "after the queue drains").await;
 }
+
+/// Прерванный итог, как его пишет CLI; `origin` отличает пробуждающий ход.
+fn aborted(uuids: Value, origin: Option<&str>, output: u64) -> Value {
+    let mut frame = result(uuids, origin, output);
+    frame["subtype"] = json!("error_during_execution");
+    frame["is_error"] = json!(true);
+    frame["terminal_reason"] = json!("aborted_streaming");
+    frame
+}
+
+/// Сообщение записано, а CLI сначала ведёт пробуждающий ход: прерывание попадает в него,
+/// у его итога нет ни своей команды, ни `RunFinished`. Следом идёт ход сообщения.
+fn interrupted_wake_then_own_turn() -> Vec<Value> {
+    let lifecycle =
+        |state| json!({"type":"command_lifecycle","state":state,"command_uuid":"@input"});
+    vec![
+        lifecycle("queued"),
+        init(),
+        message_start("w1"),
+        json!("@control"),
+        aborted(Value::Null, Some("task-notification"), 15),
+        lifecycle("started"),
+        init(),
+        message_start("m2"),
+        json!("@control"),
+        aborted(json!(["@input"]), None, 20),
+    ]
+}
+
+impl Bench {
+    async fn interrupt(&self, id: Uuid) -> Uuid {
+        let stop = self
+            .p
+            .post(&format!("/api/v1/conversations/{id}/interrupt"), None, 200)
+            .await;
+        uuid(&stop["requested"]["interrupt_command_id"])
+    }
+
+    async fn interrupt_status(&self, command: Uuid) -> String {
+        sqlx::query_scalar("select coalesce(last_status,'') from commands where id=$1")
+            .bind(command)
+            .fetch_one(&self.p.pool)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn interrupt_of_a_wake_turn_completes_before_the_queued_message_runs() {
+    let pool = canterlot_hub::testkit::db().await;
+    let b = Bench::new(&pool, vec![notified(), interrupted_wake_then_own_turn()]).await;
+    let id = b.session().await;
+    let first = b.p.submit(id, "Запусти фоновую задачу", &[]).await;
+    b.p.accepted(uuid(&first["input_id"])).await;
+    b.settles_idle(id, 10, "after the first turn").await;
+    let second = b.p.submit(id, "Второе сообщение", &[]).await;
+    let second = uuid(&second["input_id"]);
+    until("the second input is on its way to the CLI", async || {
+        ["transmitting", "accepted"].contains(&b.p.input_state(second).await.as_str())
+    })
+    .await;
+
+    let wake_interrupt = b.interrupt(id).await;
+    // Доказательство приёма (`started`) CLI присылает уже после итога пробуждающего хода.
+    b.p.accepted(second).await;
+    // Записи сопровождения идут по порядку: раз приём уже у хаба,
+    // всё о прерванном пробуждающем ходе тоже доехало.
+    assert_eq!(b.interrupt_status(wake_interrupt).await, "completed");
+
+    // Прошлое прерывание закрыто, поэтому «Прервать» ещё раз заводит новую команду.
+    let own_interrupt = b.interrupt(id).await;
+    assert_ne!(own_interrupt, wake_interrupt);
+    b.settles_idle(id, 20, "after the interrupted turn of the message")
+        .await;
+    assert_eq!(b.interrupt_status(own_interrupt).await, "completed");
+}

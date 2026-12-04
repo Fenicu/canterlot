@@ -570,6 +570,10 @@ pub enum AdapterEvent {
     RunAdopted {
         input_command_id: Uuid,
     },
+    /// Прогон CLI, не приписанный ни одной команде, кончился прерыванием: `RunFinished`
+    /// у него не будет. Так кончается пробуждающий ход, за которым уже ждёт записанное
+    /// сообщение: ход команды продолжается, а прерывание этого прогона закончено.
+    InterruptedRunEnded,
     RunFinished {
         input_command_id: Uuid,
         usage: Vec<ModelUsage>,
@@ -738,6 +742,7 @@ impl fmt::Debug for AdapterEvent {
                 .debug_struct("RunAdopted")
                 .field("input_command_id", input_command_id)
                 .finish(),
+            Self::InterruptedRunEnded => f.write_str("InterruptedRunEnded"),
             Self::RunFinished {
                 input_command_id, ..
             } => f

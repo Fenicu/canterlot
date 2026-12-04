@@ -1502,6 +1502,45 @@ fn result_naming_another_message_does_not_finish_the_open_command() {
     assert_eq!(finished(&own), [command_id()]);
 }
 
+/// Прерывание попало в пробуждающий ход, за которым ждёт записанное сообщение: у его итога
+/// нет `RunFinished`, и о конце прерванного прогона надо сказать отдельно.
+#[test]
+fn interrupted_wake_result_without_a_command_reports_the_end_of_that_run() {
+    let rows = fixtures::replay_fixture_rows("background_race");
+    let wake = rows.iter().position(|(_, f)| is_wake_result(f)).unwrap();
+    let ended = |parsed: &[Parsed]| {
+        parsed
+            .iter()
+            .filter(|p| matches!(p, Parsed::Event(AdapterEvent::InterruptedRunEnded)))
+            .count()
+    };
+
+    // Тот же записанный итог, как его пишет CLI после прерывания.
+    let mut aborted = rows.clone();
+    let mut frame: Value = serde_json::from_str(&aborted[wake].1).unwrap();
+    frame["subtype"] = json!("error_during_execution");
+    frame["is_error"] = json!(true);
+    frame["terminal_reason"] = json!("aborted_streaming");
+    aborted[wake].1 = frame.to_string();
+
+    let mut parser = Parser::new();
+    let before = replay_rows(&mut parser, &aborted[..wake]);
+    assert_eq!(ended(&before), 0);
+    let during = replay_rows(&mut parser, &aborted[wake..=wake]);
+    assert_eq!(ended(&during), 1);
+    assert!(finished(&during).is_empty(), "the message is not finished");
+    let after = replay_rows(&mut parser, &aborted[wake + 1..]);
+    assert_eq!(ended(&after), 0);
+    assert_eq!(
+        finished(&after).first(),
+        Some(&Uuid::parse_str(RACE_SECOND).unwrap())
+    );
+
+    // Пробуждающий ход, кончившийся сам, прерванным не назван.
+    let mut parser = Parser::new();
+    assert_eq!(ended(&replay_rows(&mut parser, &rows)), 0);
+}
+
 #[test]
 fn message_start_of_a_user_turn_is_not_a_wake_turn() {
     let rows = fixtures::replay_fixture_rows("background_race");
