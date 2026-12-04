@@ -1239,6 +1239,70 @@ async fn an_edited_first_message_stays_in_the_history(pool: PgPool) {
     assert_eq!(preview["message"]["text"], "переписано целиком");
 }
 
+/// Прежняя правка свела первый ввод ветки в один блок: унаследованное берётся из записи о
+/// ветвлении, а не из этого ввода.
+async fn a_legacy_edited_first_message_keeps_the_inherited_history(pool: PgPool) {
+    let s = Source::new(pool).await;
+    s.said("первый вопрос").await;
+    s.answered("первый ответ").await;
+    let target = s.said("сообщение").await;
+    let branch = s.branched(s.id, target, "ветка").await;
+    let (first, texts) = s.first_input(branch).await;
+    // Правка, переписавшая и предисловие: оно повторяет унаследованное в тексте ввода.
+    sqlx::query("update inputs set content=$2 where id=$1")
+        .bind(first)
+        .bind(json!([{"type": "text", "text": format!("{}переписано целиком", texts[0])}]))
+        .execute(&s.f.pool)
+        .await
+        .unwrap();
+    s.deliver(first).await;
+    let later = s.submitted("unused", &[]).await;
+    sqlx::query("update inputs set conversation_id=$2,state='accepted',feed_seq=$3 where id=$1")
+        .bind(later)
+        .bind(branch)
+        .bind(2_000_000_000_i64 + next_seq())
+        .execute(&s.f.pool)
+        .await
+        .unwrap();
+    let excerpt = s.preview_of(branch, later).await.json::<Value>()["excerpt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(excerpt.contains("переписано целиком"), "{excerpt}");
+    assert!(
+        !excerpt.contains(PREFACE) && !excerpt.contains(SEPARATOR),
+        "{excerpt}"
+    );
+    assert_eq!(excerpt.matches("первый ответ").count(), 1, "{excerpt}");
+
+    // Откат с первого ввода возвращает в поле ввода слова без предисловия.
+    let draft =
+        s.f.client
+            .send(
+                Method::GET,
+                &format!("/api/v1/conversations/{branch}/rewind?at={first}"),
+                None,
+                None,
+            )
+            .await;
+    assert_eq!(draft.status, 200, "{:?}", draft.body);
+    assert_eq!(draft.json::<Value>()["restore_text"], "переписано целиком");
+
+    // Правка в один блок без предисловия: унаследованное всё равно в истории.
+    sqlx::query("update inputs set content=$2 where id=$1")
+        .bind(first)
+        .bind(json!([{"type": "text", "text": "только новые слова"}]))
+        .execute(&s.f.pool)
+        .await
+        .unwrap();
+    let excerpt = s.preview_of(branch, later).await.json::<Value>()["excerpt"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(excerpt.contains("первый ответ"), "{excerpt}");
+    assert!(excerpt.contains("только новые слова"), "{excerpt}");
+}
+
 async fn editing_the_queued_first_message_keeps_the_preface(pool: PgPool) {
     let s = Source::new(pool).await;
     s.said("первый вопрос").await;
@@ -1386,6 +1450,7 @@ async fn branch_create_table() {
         a_branch_of_a_branch_keeps_the_inherited_history,
         a_rewound_first_message_keeps_the_inherited_history,
         an_edited_first_message_stays_in_the_history,
+        a_legacy_edited_first_message_keeps_the_inherited_history,
         editing_the_queued_first_message_keeps_the_preface,
         the_owner_removes_the_worktree_of_a_branch_by_accepting_it,
         deleting_the_source_leaves_the_branch_without_a_link,

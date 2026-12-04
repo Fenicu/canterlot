@@ -32,6 +32,8 @@ const TOOL_SUMMARY_CHARS: usize = 200;
 /// Ветка без сохранённого коммита: воркер берёт текущий HEAD исходного репозитория.
 const HEAD: &str = "HEAD";
 const SEPARATOR: &str = "Сообщение, с которого начинается ветка:";
+/// Первые слова предисловия: по ним узнаётся предисловие, записанное внутри одного блока.
+const PREFACE_HEAD: &str = "Это ветка разговора из сессии";
 /// Начало строки об опущенной истории: по ней же узнаётся унаследованный обрез.
 const CUT_MARK: &str = "_Начало истории опущено";
 
@@ -222,6 +224,33 @@ fn with_preface<'a>(
     inherited.filter(|branch| branch.input_id == id && texts(content).len() > 1)
 }
 
+/// Прежняя правка могла записать предисловие и сообщение одним блоком: повтор
+/// унаследованной истории из него убирается.
+fn without_preface(text: &str) -> &str {
+    if !text.starts_with(PREFACE_HEAD) {
+        return text;
+    }
+    text.rsplit_once(SEPARATOR)
+        .map_or(text, |(_, words)| words.trim_start_matches('\n'))
+}
+
+/// Слова ввода без предисловия внутри блока: оно бывает только у первого ввода ветки.
+pub(crate) async fn without_inline_preface(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    input_id: Uuid,
+    text: String,
+) -> Result<String, sqlx::Error> {
+    let opening = inherited(conn, conversation_id)
+        .await?
+        .is_some_and(|branch| branch.input_id == input_id);
+    Ok(if opening {
+        without_preface(&text).to_owned()
+    } else {
+        text
+    })
+}
+
 /// Слова владельца во вводе: у первого ввода ветки без блока предисловия.
 fn owner_words(content: &[InputContentBlock], preface: Option<&Inherited>) -> String {
     texts(content)[usize::from(preface.is_some())..].join("\n")
@@ -275,14 +304,10 @@ pub(crate) async fn history_before(
     let inherited = inherited(&mut *conn, conversation_id).await?;
     let inherited = inherited.as_ref();
     let mut out = String::new();
+    // Что унаследовано, говорит запись о ветвлении, а не вид первого ввода: правка могла его
+    // переписать, а откат — скрыть.
     if let Some(branch) = inherited.filter(|branch| !branch.excerpt.is_empty()) {
-        // Первый ввод, сведённый правкой в один блок, агент видел без предисловия.
-        let prefaced = preface_of(&mut *conn, conversation_id, branch.input_id)
-            .await?
-            .is_some();
-        if prefaced {
-            push_entry(&mut out, branch.excerpt.trim_end(), false);
-        }
+        push_entry(&mut out, branch.excerpt.trim_end(), false);
     }
     // Отклонённый ввод агент не видел. Из вводов не от владельца берутся только те, у которых
     // есть отправитель: бриф, письма и итоги делегатов. Будильники, толчки и заметки самого
@@ -330,10 +355,14 @@ pub(crate) async fn history_before(
                 let preface = with_preface(id, &content, inherited);
                 let origin: Option<Value> = row.try_get("origin")?;
                 let words = owner_words(&content, preface);
+                let words = match inherited.filter(|branch| branch.input_id == id) {
+                    Some(_) => without_preface(&words),
+                    None => &words,
+                };
                 let mut entry = format!(
                     "**{}:**\n{}",
                     speaker(origin.as_ref()),
-                    without_service_line(origin.as_ref(), &words).trim_end()
+                    without_service_line(origin.as_ref(), words).trim_end()
                 );
                 let names: Vec<String> = attachments(&content)
                     .into_iter()
@@ -702,7 +731,7 @@ fn preface(title: &str, excerpt: &str) -> String {
         excerpt.trim_end()
     };
     format!(
-        "Это ветка разговора из сессии «{title}». Ниже история до точки ветвления, дальше — \
+        "{PREFACE_HEAD} «{title}». Ниже история до точки ветвления, дальше — \
          сообщение, с которого ветка начинается.\n\n{history}\n\n---\n\n{SEPARATOR}\n"
     )
 }

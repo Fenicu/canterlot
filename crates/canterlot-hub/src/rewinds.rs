@@ -508,7 +508,14 @@ async fn words(
         }
     }
     let texts = texts.split_off(usize::from(preface).min(texts.len()));
-    Ok((texts.join("\n"), attachments))
+    let text = crate::branches::without_inline_preface(
+        &mut *conn,
+        conversation_id,
+        input_id,
+        texts.join("\n"),
+    )
+    .await?;
+    Ok((text, attachments))
 }
 
 async fn cut(
