@@ -21,6 +21,8 @@ export interface CallFacts {
   memorySubject?: (id: string) => string | null;
   /** Носитель файла `share_file`: вложение хаб привязал к нему, а не к вызову. */
   carrier?: BlockModel | null;
+  /** Сколько вызовов сделал скрипт этого вызова. */
+  nested?: number;
 }
 
 /** Состояние вызова из тех же признаков, что у обычного блока инструмента. */
@@ -66,6 +68,7 @@ export function cardCall(block: BlockModel, result: BlockModel | null, facts: Ca
     previous: facts.previous ?? (() => null),
     planBefore: facts.planBefore ?? (() => null),
     memorySubject: facts.memorySubject ?? (() => null),
-    carrier: facts.carrier ?? null
+    carrier: facts.carrier ?? null,
+    nested: facts.nested ?? 0
   };
 }

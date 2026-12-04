@@ -162,6 +162,7 @@ cargo test -p canterlot-worker --features pi-live --test it pi_record::record_pe
 - Встроенный гейт остаётся последним и после `new_session`: расширение-переписыватель меняло `bash` на `printf REWRITTEN`, и логирующий гейт видел уже переписанную команду.
 - `sourceInfo` отличает встроенные инструменты: `path:"builtin:read"`, `source:"builtin"`; заменённый расширением инструмент имеет путь расширения.
 - Вложенный вызов codemode виден гейту с `parentToolCallId`, равным id вызова `codemode`: `{"name":"read","parent":"call_0_stub"}`.
+- В ленте RPC вложенный вызов приходит своими `tool_execution_start/update/end` с id `<id codemode>/<n>`, настоящим именем инструмента, аргументами, результатом, `isError` и `parentToolCallId`; `toolcall_*` у него нет. Инструмент `codemode` включается, когда у какого-то MCP-сервера есть инструменты с `exposure: "codemode"`. [Ж: codemode_nested.jsonl]
 - Инструменты MCP-сервера `canterlot` приходят с `sourceInfo.path:"builtin:mcp"`, `source:"builtin"`, `scope:"temporary"`. Живая проба: `mcp.json` с сервером `canterlot` и инструментом `plan_list` даёт `pi.getAllTools()` запись `{"name":"mcp__canterlot__plan_list","sourceInfo":{"path":"builtin:mcp","source":"builtin","scope":"temporary","origin":"top-level"}}`. Поэтому в `free_tools` источник таких вызовов — `builtin:mcp`, а не имя сервера. [И: `dist/extensions/mcp/tools.js`, `createMcpToolDefinition`; `dist/extensions/mcp/index.js`, `registerTools`]
 - `ctx.ui.confirm` без `timeout`, но с `signal` из `ctx` снимается прерыванием: `abort` разрешает вопрос значением `false`, и ход доходит до `agent_settled`. Без `signal` и без `timeout` вопрос не снимается прерыванием и `abort` не отвечает.
 - Первый гейт — отдельное расширение, переданное путём через `-e`. Загрузчик ставит его до обнаруженных расширений, поэтому он запоминает исходный объект `event.input` по `toolCallId`, а последний встроенный гейт сверяет ссылку и снимок `JSON.stringify`. Замена `event.input` целиком блокируется, изменение вложенного аргумента во время ожидания подтверждения — тоже. Оба гейта сообщают готовность: `canterlot-first` → `ready:<nonce>`, `canterlot` → `gate-ready:<nonce>`.
@@ -198,6 +199,7 @@ cargo test -p canterlot-worker --features pi-live --test it pi_record::record_co
 | `session_resume.jsonl` | продолжение по `--session <файл>` |
 | `session_fork.jsonl` | форк в новый файл |
 | `compaction.jsonl` | сжатие и отказ `prompt` во время него |
+| `codemode_nested.jsonl` | три вызова из скрипта `codemode`: инструмент canterlot, `bash` и сорвавшееся чтение |
 | `image.jsonl` | картинка в `prompt` |
 | `long_bash.jsonl` | длинный вывод и файл полного вывода |
 | `unicode.jsonl` | U+2028/U+2029 внутри строки |

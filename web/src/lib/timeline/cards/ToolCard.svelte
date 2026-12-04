@@ -4,7 +4,7 @@
   import type { BlockModel, BlockPage } from '#lib/stores/blocks.js';
   import { arrivedNow } from '#lib/timeline/arrival.js';
   import type { FeedFolds } from '#lib/timeline/folds.js';
-  import type { BlockLinks } from '#lib/timeline/rows.js';
+  import { scriptCalls, type BlockLinks } from '#lib/timeline/rows.js';
   import ToolBlock from '#lib/timeline/ToolBlock.svelte';
   import { cardCall } from './call';
   import { feedCards } from './context';
@@ -51,7 +51,8 @@
       previous: () => feed.previous(block),
       planBefore: (number) => feed.planBefore?.(block, number) ?? null,
       memorySubject: (id) => feed.memorySubject?.(block, id) ?? null,
-      carrier: links.carrier(block.id)
+      carrier: links.carrier(block.id),
+      nested: scriptCalls(block, links).length
     })
   );
   // Блок с медиа показывает обычный инструмент: картинка не должна тонуть в бледной строке свёртки.

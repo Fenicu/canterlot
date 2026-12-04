@@ -11,7 +11,7 @@
   import { agentTitle, cardLiveLine, handBackText, isMainAgent, type LiveTurnLine } from '#lib/timeline/present.js';
   import { liveLineQuiet } from '#lib/timeline/reasoning.js';
   import { apiErrorView } from '#lib/timeline/system.js';
-  import { shownInCard, type BlockLinks } from '#lib/timeline/rows.js';
+  import { scriptCalls, shownInCard, type BlockLinks } from '#lib/timeline/rows.js';
   import { foldSteps, type CardItem } from '#lib/timeline/steps.js';
   import LiveLine from '#lib/timeline/LiveLine.svelte';
   import type { InterruptControl } from '#lib/composer/interrupt.svelte.js';
@@ -102,8 +102,10 @@
   const ownReasoning = $derived(active?.kind === 'reasoning' && shownInCard(active));
   const quietLiveLine = $derived(liveLineQuiet(phase, ownReasoning));
   const report = (block: BlockModel) => block.parentId === laneRoot && block.kind === 'tool_result' && isMainAgent(block.agent);
-  // Итог ветки стоит на виду всегда; что свернуть в строку сводки, решает реестр (`cardNoise`).
-  const items = $derived(foldSteps(blocks, { links, working, folds, stays: report, noise: cardNoise, label: cardLabel, fold: cardFold }));
+  // Итог ветки и скрипт со своими вызовами стоят на виду всегда; что свернуть в строку сводки, решает реестр (`cardNoise`).
+  const fold = (list: TimelineEntry[]): CardItem[] =>
+    foldSteps(list, { links, working, folds, stays: (block) => report(block) || scriptCalls(block, links).length > 0, noise: cardNoise, label: cardLabel, fold: cardFold });
+  const items = $derived(fold(blocks));
   const view = $derived(folds.view(cardKey, items, live));
   const topBlocks = $derived(all.filter((block) => block.parentId === null));
   const anchor = $derived(bookmarkAnchor(topBlocks));
@@ -124,6 +126,14 @@
       </section>
     {:else if block.kind === 'tool_call' || block.kind === 'tool_result'}
       <ToolCard {block} result={links.result(block.id)} background={links.background(block.id)} {working} {now} {load} {links} {folds} {conversationId} open={folds.isOpen(block.id)} onToggle={() => folds.toggle(block.id)} />
+      {@const nested = scriptCalls(block, links)}
+      {#if nested.length > 0}
+        <div class="nested">
+          {#each fold(nested) as item (item.key)}
+            {@render itemRow(item)}
+          {/each}
+        </div>
+      {/if}
     {:else if block.kind === 'warning' || block.kind === 'error'}
       {#if !apiErrorView(block, harness)}<NoticeBlock {block} />{/if}
     {:else if block.kind === 'reasoning'}
@@ -213,6 +223,8 @@
   .hint { display: block; max-width: 100%; margin-top: var(--s0); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .footer-actions { display: flex; align-items: center; gap: var(--s1); }
   .entry { min-width: 0; }
+  /* Вызовы скрипта: обычные карточки с отступом, чтобы было видно, где скрипт кончился. */
+  .nested { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; margin-top: var(--s2); padding-left: var(--s4); }
   .entry:has(> :global(.text)) { margin-block: var(--s2); }
   .report { display: flex; flex-direction: column; gap: var(--s2); margin-top: var(--s2); }
   h3 { margin: var(--s0); font-size: var(--fs-body); font-weight: var(--weight-semibold); }
@@ -222,6 +234,7 @@
      Абзацы держат свои поля, чтобы не слипаться со строками, подпись ниже цели касания. */
   @media (hover: hover) and (pointer: fine) {
     .card { gap: var(--s0); }
+    .nested { gap: var(--s0); margin-top: var(--s0); }
     .entry:has(> :global(.text)) { margin-block: var(--s3); }
     .byline { min-height: var(--row-footer); margin-top: var(--s0); }
     .byline :global(button) { min-width: var(--row-footer); min-height: var(--row-footer); }

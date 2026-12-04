@@ -48,6 +48,7 @@ import * as sessions from './defs/sessions';
 import { find, read } from './defs/explore';
 import { edit, patch, write } from './defs/files';
 import { forgejo } from './defs/forgejo';
+import { script } from './defs/script';
 import { share } from './defs/share';
 import { shell } from './defs/shell';
 import { todo } from './defs/todo';
@@ -221,6 +222,7 @@ const REGISTRY: Record<string, AnyCard> = {
   'file.write': card(outcomed(write), EditCard),
   'file.patch': card(outcomed(patch), EditCard),
   'shell.exec': card(outcomed(shell), ShellCard),
+  'script.run': card(script),
   'meta.tool_search': card(quiet),
   'meta.monitor': card(quiet),
   'meta.task_stop': card(quiet),

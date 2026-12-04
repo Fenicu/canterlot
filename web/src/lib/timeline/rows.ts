@@ -236,6 +236,18 @@ export function blockLinks(
   return index.snapshot(background);
 }
 
+/**
+ * Вызовы, сделанные из скрипта `codemode`, записями ленты по порядку; у остальных блоков пусто.
+ * Они стоят в карточке под строкой скрипта, а не в ленте субагента: агент у них тот же.
+ */
+export function scriptCalls(block: BlockModel, links: BlockLinks): TimelineEntry[] {
+  if (block.kind !== "tool_call" || toolId(block.toolName) !== "script.run") return [];
+  return links
+    .children(block.id)
+    .filter((child) => child.kind === "tool_call")
+    .map((child) => ({ kind: "block", key: `block:${child.id}`, seq: child.createdSeq, block: child }));
+}
+
 /** Рассуждение без текста открывать не на что: ни строки, ни отступа от него. */
 export function shownInCard(block: BlockModel): boolean {
   return block.kind !== "reasoning" || block.text.trim().length > 0;
