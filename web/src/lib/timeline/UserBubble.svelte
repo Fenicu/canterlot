@@ -25,10 +25,19 @@
   import { deliveryIndex, deliveryLabel } from '#lib/timeline/present.js';
   import { turnIsLive } from '#lib/composer/sendRules.js';
   import { originLabel } from '#lib/timeline/origin.js';
+  import { BRANCH_LABEL, branchableInput } from '#lib/screens/chat/branch.js';
+  import Icon from '#lib/ui/Icon.svelte';
   import { timeTip } from '#lib/ui/time-tip.js';
   import { waitingForLink } from '#lib/sync/link.js';
 
-  let { input, chat, agentWorking = false, highlight = false, bookmarks = null, markable = true }: { input: InputView; chat: ChatStore; agentWorking?: boolean; highlight?: boolean; bookmarks?: ConversationBookmarks | null; markable?: boolean } = $props();
+  let { input, chat, agentWorking = false, highlight = false, bookmarks = null, markable = true, onBranch, prefaceOpen, onTogglePreface }: { input: InputView; chat: ChatStore; agentWorking?: boolean; highlight?: boolean; bookmarks?: ConversationBookmarks | null; markable?: boolean; onBranch?: (inputId: string) => void; prefaceOpen?: boolean; onTogglePreface?: () => void } = $props();
+  // Лента держит раскрытие по строке, чтобы виртуализация его не теряла; без неё пузырь помнит сам.
+  let prefaceLocal = $state(false);
+  const prefaceShown = $derived(prefaceOpen ?? prefaceLocal);
+  function togglePreface() {
+    if (onTogglePreface) onTogglePreface();
+    else prefaceLocal = !prefaceLocal;
+  }
   const today = $derived(ticker.day);
   let ask = $state<string | null>(null);
   let decided = $state<((ok: boolean) => void) | null>(null);
@@ -117,6 +126,7 @@
   // Правка — в самом пузыре: текст уже на месте, черновик композера не трогаем.
   let editing = $state(false);
   const canBookmark = $derived(markable && input.id !== null && !editing && input.state === 'accepted');
+  const canBranch = $derived(onBranch !== undefined && !editing && branchableInput(input));
   let editText = $state('');
   let editKept = $state<string[]>([]);
   let editRevision = $state(1);
@@ -183,10 +193,42 @@
   }
 </script>
 
+{#snippet messageActions()}
+  {#if canBookmark || canBranch}
+    <div class="actions message-actions" data-role="bubble-actions">
+      {#if canBranch}
+        <IconButton icon="branch" label={BRANCH_LABEL} onclick={() => onBranch?.(input.id!)} />
+      {/if}
+      {#if canBookmark}
+        <IconButton
+          icon="bookmark"
+          solid={bookmarked}
+          pressed={bookmarked}
+          active={bookmarked}
+          inert={!bookmarks}
+          label={bookmarked ? 'Убрать из избранного' : 'В избранное'}
+          onclick={() => bookmarks && void bookmarks.toggle('input', input.id!)}
+        />
+      {/if}
+    </div>
+  {/if}
+{/snippet}
+
 <!-- Программный фокус после прыжка: сообщение получает -1, чтобы экранный диктор прочитал его. -->
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
 <article class="bubble" data-state={input.state} data-origin={input.origin?.kind} data-optimistic={input.optimistic ? '' : undefined} data-jump={highlight ? '' : undefined} tabindex={highlight ? -1 : undefined} use:enter>
   {#if from}<p class="origin">{from}</p>{/if}
+  {#if input.preface !== undefined}
+    <div class="preface">
+      <button type="button" class="preface-toggle" aria-expanded={prefaceShown} onclick={togglePreface}>
+        <span class="chevron"><Icon name="chevron" /></span>История до точки ветвления
+      </button>
+      {#if prefaceShown}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <div class="preface-text" role="region" aria-label="История до точки ветвления" tabindex="0">{input.preface.trimEnd()}</div>
+      {/if}
+    </div>
+  {/if}
   {#if editing}
     <div data-unsaved-edit><Textarea label="Текст сообщения" id="edit-{input.key}" bind:value={editText} /></div>
     {#if editKept.length > 0}
@@ -223,36 +265,12 @@
   {#if settled}
     <div class="status-row" data-role="status-row">
       <p class="status">{label}{#if stampAt !== null}{stampSeparator}<time class="tap-target" datetime={new Date(stampAt).toISOString()} use:timeTip={stampAt}>{fmt.messageTime(stampAt, today)}</time>{/if}</p>
-      {#if canBookmark}
-        <div class="actions message-actions" data-role="bubble-actions">
-          <IconButton
-            icon="bookmark"
-            solid={bookmarked}
-            pressed={bookmarked}
-            active={bookmarked}
-            inert={!bookmarks}
-            label={bookmarked ? 'Убрать из избранного' : 'В избранное'}
-            onclick={() => bookmarks && void bookmarks.toggle('input', input.id!)}
-          />
-        </div>
-      {/if}
+      {@render messageActions()}
     </div>
   {:else}
     <div class="status-row" data-role="status-row">
       <StageTrack {stages} {index} state="active" form="compact" label="Доставка сообщения" status={label} />
-      {#if canBookmark}
-        <div class="actions message-actions" data-role="bubble-actions">
-          <IconButton
-            icon="bookmark"
-            solid={bookmarked}
-            pressed={bookmarked}
-            active={bookmarked}
-            inert={!bookmarks}
-            label={bookmarked ? 'Убрать из избранного' : 'В избранное'}
-            onclick={() => bookmarks && void bookmarks.toggle('input', input.id!)}
-          />
-        </div>
-      {/if}
+      {@render messageActions()}
     </div>
   {/if}
   {#if input.state === 'saving' && offline}
@@ -300,6 +318,7 @@
   {/if}
   {#if input.state === 'rejected'}
     {#if input.rejection}<p class="reason">{rejectionLabel(input.rejection)}</p>{/if}
+    {#if input.preface !== undefined}<p class="reason">В черновик вернётся только ваш текст, без истории ветки</p>{/if}
     <div class="actions">
       <Button
         onclick={() =>
@@ -376,5 +395,11 @@
   li.image :global(.thumb) { width: 100%; }
   .actions { display: flex; flex-wrap: wrap; gap: var(--s2); }
   .edit-file { align-items: center; gap: var(--s2); }
+  .preface { display: flex; flex-direction: column; gap: var(--s2); min-width: 0; }
+  .preface-toggle { display: flex; align-items: center; gap: var(--s2); min-height: var(--target); border: 0; background: var(--transparent); color: var(--secondary); padding: var(--s0); font-size: var(--fs-sm); text-align: left; }
+  .chevron { display: flex; flex: none; transition: transform var(--duration-fast) var(--ease); }
+  .chevron :global(svg) { width: var(--icon-small); height: var(--icon-small); }
+  .preface-toggle[aria-expanded='true'] .chevron { transform: rotate(90deg); }
+  .preface-text { max-height: calc(var(--s15) * 6); overflow: auto; overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--secondary); font-size: var(--fs-sm); }
   .edited { color: var(--secondary); font-size: var(--fs-sm); }
 </style>

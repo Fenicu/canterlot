@@ -44,6 +44,14 @@ describe('chat/accept', () => {
     expect(acceptView({ spawn_depth: 1, worktree: null }).available).toBe(true);
   });
 
+  it('a_branch_session_with_its_own_worktree_is_accepted_at_depth_zero', () => {
+    // Ветка создаётся владельцем: глубина 0, но копию без приёма убрать нечем.
+    const view = acceptView({ spawn_depth: 0, worktree: { branch: 'canterlot/ab', state: 'active', path: '/w' } });
+    expect(view.available).toBe(true);
+    expect(view.confirmLabel).toBe('Принять результат и убрать');
+    expect(acceptView({ spawn_depth: 0, worktree: { state: 'removed' } }).available).toBe(false);
+  });
+
   it('a_child_outlives_its_parent_and_can_still_be_accepted', () => {
     const view = acceptView({ parent_id: null, spawn_depth: 2, worktree: { state: 'active' } });
     expect(view.available).toBe(true);

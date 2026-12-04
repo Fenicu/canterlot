@@ -160,6 +160,8 @@ export class NewSessionModel {
   permission = "";
   profile = "clean";
   resumeNativeId = "";
+  /** «Ветка отсюда»: с ним создание идёт как ветка, историю и коммит берёт хаб. */
+  branch: components["schemas"]["BranchFrom"] | null = null;
   crunch = false;
   resumeText: string;
   recent: string[] = [];
@@ -187,6 +189,7 @@ export class NewSessionModel {
       this.permission,
       this.profile,
       this.resumeNativeId,
+      this.branch,
     ]);
   }
 
@@ -247,6 +250,9 @@ export class NewSessionModel {
     if (!this.model) return { ok: false, reason: "Выберите модель" };
     if (!this.effort || !this.efforts.includes(this.effort))
       return { ok: false, reason: "Выберите усилие" };
+    // Хаб отклоняет пустую ветку: история сама по себе сообщением не считается.
+    if (this.branch && !this.branch.text.trim() && !this.branch.attachment_ids?.length)
+      return { ok: false, reason: "Напишите сообщение или оставьте вложение" };
     return { ok: true };
   }
 
@@ -295,6 +301,7 @@ export class NewSessionModel {
           enabled: this.crunch,
           resume_text: this.crunch ? this.resumeText : null,
         },
+        ...(this.branch ? { branch_from: this.branch } : {}),
         start: true,
       },
       { persist: true, key: this.#key },

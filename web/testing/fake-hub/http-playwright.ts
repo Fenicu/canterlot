@@ -605,12 +605,25 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
       }
       const body = route.request().postDataJSON() as { machine_id?: string; workdir?: string; harness?: string; model?: string; effort?: string; permission_mode?: string; resume_native_id?: string; branch_from?: { conversation_id: string; input_id: string; text: string; attachment_ids?: string[] } };
       const id = api.id();
-      if (body.branch_from) api.branches.set(id, body.branch_from);
+      if (body.branch_from) {
+        try {
+          api.createBranch(id, body.branch_from);
+        } catch (err) {
+          const failure = err as { status?: number; code?: string; reason?: string };
+          await route.fulfill({
+            status: failure.status ?? 500,
+            headers: headers(),
+            json: { error: { code: failure.code ?? 'internal', message: 'Ветку создать нельзя', details: { reason: failure.reason } } }
+          });
+          return;
+        }
+      }
       const created = { conversation_id: id };
       if (key) keys.set(key, created);
       const row = {
         id,
-        title: 'Новая сессия',
+        // Как хаб: название ветки берётся из сообщения, а не из предисловия.
+        title: body.branch_from?.text.trim().slice(0, 80) || 'Новая сессия',
         title_source: 'auto',
         color: null,
         pinned: false,
@@ -635,7 +648,11 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
       api.list.set(id, row);
       api.details.set(id, {
         ...row,
-        ...(body.resume_native_id ? { continued_from_at: new Date().toISOString() } : {})
+        ...(body.resume_native_id ? { continued_from_at: new Date().toISOString() } : {}),
+        // Ветка всегда получает свою рабочую копию: её убирают приёмом.
+        ...(body.branch_from
+          ? { worktree: { branch: `canterlot/${id.slice(-8)}`, state: 'active', path: `/srv/worktrees/${id}` } }
+          : {})
       });
       api.bindConversation(id);
       await route.fulfill({ status: 201, headers: headers(), json: created });

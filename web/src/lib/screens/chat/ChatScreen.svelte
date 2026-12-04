@@ -27,6 +27,7 @@
 	import WorktreeNotice from './WorktreeNotice.svelte';
 	import ConfirmDialog from '#lib/ui/ConfirmDialog.svelte';
 	import { ACCEPT_LABEL, acceptView, type AcceptDetail } from './accept';
+	import { branchingAllowed } from './branch.js';
 	import { acceptSession } from './controls';
 	import { errorText } from '#lib/api/errors.js';
 	import { fmt } from '#lib/format/ru.js';
@@ -126,6 +127,9 @@
 	let SessionSettings = $state<Component<{ chat: ChatStore; machine?: MachineRecord | null; desktop?: boolean; onclose?: () => void }> | null>(null);
 	let Diagnostics = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
 	let InfoSheet = $state<Component<{ chat: ChatStore; runId: string; onclose: () => void }> | null>(null);
+	/** Сообщение, с которого открыт лист «Ветка отсюда». */
+	let branchFrom = $state<string | null>(null);
+	let BranchSheet = $state<Component<{ conversationId: string; inputId: string; sourceProfile?: string; onclose: () => void }> | null>(null);
 	let OwnerMessagesSheet = $state<Component<{ chat: ChatStore; onpick: (item: OwnerInputView) => void; onclose: () => void }> | null>(null);
 	let AlarmsSheet = $state<Component<{ chat: ChatStore; onclose: () => void }> | null>(null);
 	let BookmarksSheet = $state<Component<{ marks: ConversationBookmarks; now: number; onclose: () => void; onpick: (entry: BookmarkView) => void }> | null>(null);
@@ -152,6 +156,7 @@
 		if (infoRunId && !InfoSheet) import('./InfoSheet.svelte').then((m) => { InfoSheet = m.default; });
 	});
 	$effect(() => {
+		if (branchFrom && !BranchSheet) import('./BranchSheet.svelte').then((m) => { BranchSheet = m.default; });
 		if (showMessages && !OwnerMessagesSheet) import('./OwnerMessagesSheet.svelte').then((m) => { OwnerMessagesSheet = m.default; });
 	});
 	$effect(() => {
@@ -248,7 +253,8 @@
 		const input = params.get('input');
 		const seq = params.get('seq') ?? '';
 		if (block) return { key: `block:${block}:${seq}`, block, input: '', seq };
-		if (input && seq) return { key: `input:${input}:${seq}`, block: '', input, seq };
+		// Ссылка строки ветки места сообщения не знает: чат находит его сам.
+		if (input) return { key: `input:${input}:${seq}`, block: '', input, seq };
 		return null;
 	});
 	// Прыжок ждёт снимка: до него ленты нет, и искать блок негде. Каждая ссылка — один раз за показ.
@@ -325,6 +331,7 @@
 		}}
 		{now}
 		bookmarks={marks}
+		onBranch={branchingAllowed(chat.detail) ? (inputId) => { branchFrom = inputId; } : undefined}
 		onOpenPlan={(id) => {
 			if (id !== chat.id || !hasPlan) return false;
 			openPlan();
@@ -422,6 +429,15 @@
 				void runAccept(accept.force);
 			}}
 			onclose={() => (showAccept = false)}
+		/>
+	{/if}
+
+	{#if branchFrom && BranchSheet}
+		<BranchSheet
+			conversationId={chat.id}
+			inputId={branchFrom}
+			sourceProfile={(chat.detail?.instruction_profile as string | undefined) ?? 'clean'}
+			onclose={() => (branchFrom = null)}
 		/>
 	{/if}
 

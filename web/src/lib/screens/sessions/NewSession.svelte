@@ -11,8 +11,8 @@
   import { isTouchPrimary } from '#lib/composer/sendRules.js';
   import { browserRuntime } from '#lib/app/browser.js';
   import { catalogModelLabel } from '#lib/format/modelResolution.js';
-  import ModelResolutionNote from './ModelResolutionNote.svelte';
-  import { DEFAULT_PERMISSION_MODE, NO_MODELS_HINT, effortLabel, modelImagesNote, permissionHint, permissionLabel } from '#lib/format/labels.js';
+  import ModelPickers from './ModelPickers.svelte';
+  import { DEFAULT_PERMISSION_MODE, effortLabel, permissionHint, permissionLabel } from '#lib/format/labels.js';
   import Button from '#lib/ui/Button.svelte';
   import Segmented from '#lib/ui/Segmented.svelte';
   import Select from '#lib/ui/Select.svelte';
@@ -24,7 +24,7 @@
   import { CreateCancelled, defaultModelId, historySize, keptHarness, machineProblem, NewSessionModel, pendingCreate, prefillWorkdir, soleEffort, soleMachine } from './newSessionModel';
   import { latestSession, prefillFromSession, shortenHomePath } from './newSessionPrefill';
   import WorkdirField from './WorkdirField.svelte';
-  import { sortPresets, type PresetSummaryLike } from '../presets/presetsModel.js';
+  import { BUILTIN_PRESETS, sortPresets } from '../presets/presetsModel.js';
   import { sessionMachines } from '../machines/runner.js';
 
   const touch = isTouchPrimary();
@@ -63,32 +63,6 @@
   const models = $derived(selectedHarness?.models ?? []);
   const efforts = $derived(models.find((item) => item.id === modelId)?.efforts ?? []);
   const permissions = $derived(selectedHarness?.permission_modes ?? []);
-  const BUILTIN_PRESETS: PresetSummaryLike[] = [
-    {
-      id: 'clean',
-      kind: 'clean',
-      purpose: 'instructions',
-      title: 'Без инструкций',
-      description: 'Агент запускается без личных инструкций владельца: без его глобальных CLAUDE.md и AGENTS.md и без автопамяти. Инструкции самого репозитория, вход, MCP-серверы и плагины владельца остаются.',
-      revision: null,
-      text_bytes: null,
-      created: { by: 'builtin', conversation_id: null, conversation_title: null, at: null },
-      last_edit: null,
-      used_by: 0
-    },
-    {
-      id: 'owner',
-      kind: 'owner',
-      purpose: 'instructions',
-      title: 'Как у владельца',
-      description: 'Конфигурация агента владельца без изменений: его CLAUDE.md, AGENTS.md и автопамять.',
-      revision: null,
-      text_bytes: null,
-      created: { by: 'builtin', conversation_id: null, conversation_title: null, at: null },
-      last_edit: null,
-      used_by: 0
-    }
-  ];
   const presets = $derived(runtime && runtime.list.presets.length > 0 ? sortPresets([...runtime.list.presets]) : BUILTIN_PRESETS);
   const selectedPreset = $derived(presets.find((item) => item.id === profile) ?? BUILTIN_PRESETS[0]);
   const machineOptions = $derived([
@@ -98,8 +72,6 @@
       return { value: item.id, label: `${item.name}${problem ? ` · ${problem}` : ''}`, disabled: Boolean(problem) };
     })
   ]);
-  const modelOptions = $derived([{ value: '', label: 'Выбрать' }, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item) }))]);
-  const effortOptions = $derived([{ value: '', label: 'Выбрать' }, ...efforts.map((item) => ({ value: item, label: effortLabel(item) }))]);
   const presetOptions = $derived(presets.map((item) => ({ value: item.id, label: item.title })));
   const permissionOptions = $derived(permissions.map((value) => ({ value, label: permissionLabel(value) })));
   const canResume = $derived(
@@ -108,7 +80,6 @@
         (selectedHarness?.id === 'claude_code' || selectedHarness?.provider === 'claude')
     )
   );
-  const imagesNote = $derived(modelImagesNote(models.find((item) => item.id === modelId)?.images));
   const summaryModel = $derived(models.find((item) => item.id === modelId));
   const summary = $derived([
     'Как в прошлый раз',
@@ -383,13 +354,7 @@
           {/if}
         </details>
       {/if}
-      <div class="pair">
-        <Select label="Модель" options={modelOptions} bind:value={modelId} />
-        <Select label="Усилие" options={effortOptions} bind:value={effort} />
-      </div>
-      <ModelResolutionNote entry={models.find((item) => item.id === modelId)} />
-      {#if harness && models.length === 0}<p class="hint">{NO_MODELS_HINT}</p>{/if}
-      {#if imagesNote}<p class="hint">{imagesNote}</p>{/if}
+      <ModelPickers {models} {harness} bind:modelId bind:effort />
     {/if}
     {#if permissionOptions.length > 0}
       <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={permissionHint(permission, provider)} />
@@ -442,7 +407,6 @@
   .fields { display: flex; flex-direction: column; gap: var(--s6); }
   .summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); }
   .summary-line { flex: 1 1 0; min-width: 0; margin: 0; color: var(--muted); font-size: var(--fs-sm); overflow-wrap: anywhere; }
-  .pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--gauge-width)), 1fr)); gap: var(--s4); }
   .error { margin: 0; color: var(--danger); }
   .hint { color: var(--muted); font-size: var(--fs-sm); margin: 0; }
   .recent { display: flex; flex-direction: column; gap: var(--s1); }

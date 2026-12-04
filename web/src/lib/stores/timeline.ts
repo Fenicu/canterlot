@@ -23,13 +23,27 @@ export interface ModelChangeModel {
 	createdAt: number;
 }
 
+/** Эта сессия — ветка другой: первая строка её ленты. */
+export interface BranchModel {
+	id: string;
+	/** Пусто, когда исходная сессия окончательно удалена. */
+	sourceConversationId: string | null;
+	sourceInputId: string | null;
+	sourceTitle: string;
+	/** Первый ввод ветки: в нём история и сообщение. */
+	inputId: string;
+	baseCommit: string | null;
+	createdAt: number;
+}
+
 export type TimelineEntry =
 	| { kind: 'input'; key: string; seq: string; input: InputView }
 	| { kind: 'block'; key: string; seq: string; block: BlockModel }
 	| { kind: 'request'; key: string; seq: string; request: RequestItem }
 	| { kind: 'secret_request'; key: string; seq: string; view: SecretRequestView }
 	| { kind: 'compaction'; key: string; seq: string; compaction: CompactionModel }
-	| { kind: 'model_change'; key: string; seq: string; change: ModelChangeModel };
+	| { kind: 'model_change'; key: string; seq: string; change: ModelChangeModel }
+	| { kind: 'branch'; key: string; seq: string; branch: BranchModel };
 
 /** Откуда лента берёт записи и как подгружает старые: у разговора это его окно, у субагента своя ветка. */
 export interface TimelineSource {
@@ -234,6 +248,9 @@ function sameEntry(a: TimelineEntry, b: TimelineEntry): boolean {
 	if (a.kind === 'compaction') return b.kind === 'compaction' && a.compaction === b.compaction;
 	// Строка смены не меняется: повтор события и история несут то же самое.
 	if (a.kind === 'model_change') return b.kind === 'model_change' && a.change.id === b.change.id;
+	// У ветки меняется только ссылка: исходную сессию могли окончательно удалить.
+	if (a.kind === 'branch')
+		return b.kind === 'branch' && a.branch.id === b.branch.id && a.branch.sourceConversationId === b.branch.sourceConversationId;
 	return b.kind === 'input' && a.input === b.input;
 }
 

@@ -11,6 +11,34 @@ export const PRESET_TEXT_LIMIT = 65_536;
 // Текст толчка короче инструкции: правило обещает до 4 КиБ (§4.5).
 export const PRESET_NUDGE_TEXT_LIMIT = 4_096;
 
+// Пока список пресетов не пришёл, формы предлагают встроенные.
+export const BUILTIN_PRESETS: PresetSummaryLike[] = [
+  {
+    id: 'clean',
+    kind: 'clean',
+    purpose: 'instructions',
+    title: 'Без инструкций',
+    description: 'Агент запускается без личных инструкций владельца: без его глобальных CLAUDE.md и AGENTS.md и без автопамяти. Инструкции самого репозитория, вход, MCP-серверы и плагины владельца остаются.',
+    revision: null,
+    text_bytes: null,
+    created: { by: 'builtin', conversation_id: null, conversation_title: null, at: null },
+    last_edit: null,
+    used_by: 0
+  },
+  {
+    id: 'owner',
+    kind: 'owner',
+    purpose: 'instructions',
+    title: 'Как у владельца',
+    description: 'Конфигурация агента владельца без изменений: его CLAUDE.md, AGENTS.md и автопамять.',
+    revision: null,
+    text_bytes: null,
+    created: { by: 'builtin', conversation_id: null, conversation_title: null, at: null },
+    last_edit: null,
+    used_by: 0
+  }
+];
+
 // Встроенные пресеты всегда первые: «Без инструкций», затем «Как у владельца».
 // Пользовательские идут дальше по названию без учёта регистра.
 export function sortPresets(items: PresetSummaryLike[]): PresetSummaryLike[] {

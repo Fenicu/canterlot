@@ -1562,7 +1562,15 @@ pub async fn request_edit_input(
                     reason: "empty_content",
                 });
             }
-            let mut blocks = vec![crate::delivery::submit::ContentBlock::Text { text }];
+            let mut blocks = Vec::new();
+            // Первый ввод ветки начинается блоком предисловия с историей: владелец правит
+            // только сообщение после него, иначе агент остался бы без истории.
+            if let Some(preface) =
+                crate::branches::preface_of(&mut *conn, conversation_id, input_id).await?
+            {
+                blocks.push(crate::delivery::submit::ContentBlock::Text { text: preface });
+            }
+            blocks.push(crate::delivery::submit::ContentBlock::Text { text });
             // Те же правила текста, что у отправки: NUL иначе дошёл бы до jsonb.
             crate::delivery::submit::validate_message_content(&blocks, !attachment_ids.is_empty())
                 .map_err(|error| match error {
