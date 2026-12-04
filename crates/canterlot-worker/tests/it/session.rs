@@ -83,7 +83,18 @@ async fn fixture(
 }
 
 async fn wait_state(state: &mut watch::Receiver<SessionState>, expected: SessionState) {
-    timeout(Duration::from_secs(8), async {
+    wait_state_within(state, expected, Duration::from_secs(8)).await;
+}
+
+// Срок — только против зависания, а не ожидаемое время перехода: общий срок в 8 с
+// короток для теста, который сперва засевает 16 МБ журнала и лишь потом ждёт Live.
+// Свой срок оставляет быстрые сообщения об ошибке остальным тестам.
+async fn wait_state_within(
+    state: &mut watch::Receiver<SessionState>,
+    expected: SessionState,
+    within: Duration,
+) {
+    timeout(within, async {
         loop {
             if *state.borrow_and_update() == expected {
                 return;
@@ -2385,7 +2396,9 @@ async fn precheck_backpressure_second_busy_first_intact() {
     hub.config.execution.allowed_workdir_roots = vec![hub.config.data_dir.clone()];
     let workdir = hub.config.data_dir.to_string_lossy().into_owned();
     let (stop, mut state, join) = start(hub.config.clone(), store);
-    wait_state(&mut state, SessionState::Live).await;
+    // Засев 16 МБ и рукопожатие под нагрузкой гейта шли дольше общего срока в 8 с;
+    // этот срок — только против зависания.
+    wait_state_within(&mut state, SessionState::Live, Duration::from_secs(60)).await;
     let first = SchedulePrecheck {
         attempt_id: Uuid::now_v7().to_string(),
         workdir: workdir.clone(),
