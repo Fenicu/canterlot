@@ -46,6 +46,11 @@ export class FeedFolds {
     this.#choice.set(id, !open);
   }
 
+  /** Раскрытие по прыжку: место ленты задаёт сам прыжок. */
+  show(id: string): void {
+    this.#choice.set(id, true);
+  }
+
   /** Автоматическое сворачивание: прижатая лента остаётся у хвоста, отведённая держится за якорь. */
   autoChange(closing: boolean): void {
     this.#beforeChange(closing, true);
