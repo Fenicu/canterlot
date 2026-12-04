@@ -10,6 +10,7 @@
 #   FAKE_WORKER_CHECK       код шага check в state.tsv (по умолчанию 0);
 #   FAKE_WORKER_RESULT_SHA  что написать в начале result.txt вместо sha8;
 #   FAKE_WORKER_STATE_SHA   что написать в sha состояния вместо полного sha;
+#   FAKE_WORKER_TREE        значение tree в state.tsv (по умолчанию clean);
 #   FAKE_WORKER_NO_OUTPUTS  не печатать строку `outputs:`;
 #   FAKE_WORKER_DIRTY       каталог, где «задача» оставит лишний файл;
 #   FAKE_WORKER_COMMIT      репозиторий, где «задача» сделает новый коммит;
@@ -39,6 +40,7 @@ mkdir -p "$dir/.gate-out"
 {
     printf 'schema\t1\n'
     printf 'sha\t%s\n' "${FAKE_WORKER_STATE_SHA:-$sha}"
+    printf 'tree\t%s\n' "${FAKE_WORKER_TREE:-clean}"
     printf 'seams\t0\n'
     printf 'completed\t1\n'
     printf 'npm_ci_exit\t0\nnpm_ci_duration_s\t5\n'
