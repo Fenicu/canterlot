@@ -74,7 +74,6 @@
       "rust_clock": 2
     },
     "crates/canterlot-hub/src/singleton.rs": {
-      "rust_clock": 1,
       "rust_sleep": 1
     },
     "crates/canterlot-hub/src/subscriptions.rs": {

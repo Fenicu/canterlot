@@ -222,18 +222,51 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            tokio::time::timeout(
-                Duration::from_millis(10),
-                sqlx::query("select pg_sleep(3)").execute(&mut lock.connection)
-            )
+        // Ворота держит тест, поэтому запрос на соединении замка не кончится сам.
+        let mut gate = crate::db::begin(&pool).await.unwrap();
+        sqlx::query("select pg_advisory_xact_lock(1)")
+            .execute(&mut *gate)
             .await
-            .is_err()
-        );
-        let start = tokio::time::Instant::now();
-        assert!(!lock.still_held().await);
-        assert!(start.elapsed() < Duration::from_secs(3));
+            .unwrap();
+        // Бросать запрос можно только когда сервер его уже исполняет: sqlx сперва готовит
+        // оператор, и обрыв по сроку на этом шаге оставляет соединение свободным, а
+        // проверку — честно успешной.
+        {
+            let slow = sqlx::query("select pg_advisory_xact_lock(1)").execute(&mut lock.connection);
+            let blocked = async {
+                while !sqlx::query_scalar::<_, bool>(
+                    "select exists(select 1 from pg_locks where pid=$1 and not granted)",
+                )
+                .bind(lock.pid)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+                {}
+            };
+            tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::select! {
+                    done = slow => panic!("query passed the closed gate: {done:?}"),
+                    () = blocked => {}
+                }
+            })
+            .await
+            .unwrap();
+        }
+        // Пока ворота закрыты, ответить проверке нечем: непрерванная зависла бы навсегда.
+        let held = tokio::time::timeout(Duration::from_secs(30), lock.still_held())
+            .await
+            .expect("lock check is bounded");
+        assert!(!held);
         lock.release().await;
+        // Сервер ещё исполняет брошенный запрос, и замок остаётся за старым соединением:
+        // замене его не отдают, пока то не завершится.
+        assert!(
+            Singleton::acquire(&options, "slow-check")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        gate.rollback().await.unwrap();
         let mut replacement = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(lock) = Singleton::acquire(&options, "slow-check").await.unwrap() {
