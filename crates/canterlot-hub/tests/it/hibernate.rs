@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::locks::{assert_free, finishes_without_waiting, pid};
+use crate::support::locks::{assert_free, finishes_without_waiting, pid, waiting_behind};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -1016,4 +1016,133 @@ async fn a_second_message_does_not_strand_a_deferred_hibernation_wake() -> TestR
 #[tokio::test]
 async fn a_second_message_does_not_strand_a_deferred_reboot_wake() -> TestResult {
     a_second_message_before_the_deferred_wake("machine_rebooted").await
+}
+
+const OWNER_RESERVE: &str = "select exists(select 1 from queue_state q,
+   jsonb_array_elements(q.hold_reasons) h
+   where q.conversation_id=$1 and h->>'reason'='weekly_reserve'
+     and coalesce(h->>'account','owner')='owner')";
+
+async fn relabel(pool: &PgPool, machine: Uuid, account: &str) {
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,account)
+         values($1,'synthetic','claude','synthetic',$2)
+         on conflict(machine_id,harness) do update set account=excluded.account",
+    )
+    .bind(machine)
+    .bind(account)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn owner_reserve(pool: &PgPool) {
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_reserve_active)
+         values('claude','owner',true)
+         on conflict(provider,account) do update set weekly_reserve_active=true",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Харнесса ещё нет в отчётах машины, и старт читает запасную запись `owner`. Отчёт добавляет
+/// его под другой записью раньше, чем строка пары взята: удержание по чужой записи не пишется,
+/// а запуск повторяется.
+#[tokio::test]
+async fn a_start_never_holds_for_an_account_the_session_has_left() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let (seed, run) = setup(&pool).await;
+    sqlx::query("delete from machine_harnesses where machine_id=$1")
+        .bind(seed.machine_id)
+        .execute(&pool)
+        .await?;
+    assert_eq!(hibernate::sweep(&pool, &Presence::default()).await?, 1);
+    owner_input(&pool, seed.conversation_id, "проснись").await?;
+    for (state, outcome) in [
+        (ExecutionState::Stopping, None),
+        (ExecutionState::Stopped, Some("user_stop")),
+    ] {
+        executions::set_state(&pool, run.execution_id, state, outcome, Uuid::now_v7()).await?;
+    }
+    owner_reserve(&pool).await;
+    // Замок таблицы останавливает старт между чтением учётной записи и замком строки.
+    let mut gate = pool.begin().await?;
+    sqlx::query("lock table provider_limits in exclusive mode")
+        .execute(&mut *gate)
+        .await?;
+    let holder = pid(&mut gate).await;
+    let wake = async {
+        let mut tx = pool.begin().await?;
+        let woken = hibernate::wake_in_tx(&mut tx, seed.conversation_id, Uuid::now_v7()).await?;
+        tx.commit().await?;
+        Ok::<_, sqlx::Error>(woken)
+    };
+    let report = async {
+        waiting_behind(&pool, holder, 1).await;
+        relabel(&pool, seed.machine_id, "work").await;
+        gate.commit().await.unwrap();
+    };
+    let (woken, ()) = tokio::join!(wake, report);
+    assert!(!woken?, "the stale pair is not used");
+    canterlot_hub::rewinds::run_deferred_restarts(&pool).await?;
+    assert_eq!(live_executions(&pool, seed.conversation_id).await?, 1);
+    let held: bool = sqlx::query_scalar(OWNER_RESERVE)
+        .bind(seed.conversation_id)
+        .fetch_one(&pool)
+        .await?;
+    assert!(!held);
+    Ok(())
+}
+
+/// Удержание по записи, из которой разговор уже ушёл без смены метки (харнесса не было в
+/// отчётах), снимает выход этой записи из резерва. Разрешение обойти резерв своей записи он
+/// не трогает.
+#[tokio::test]
+async fn leaving_the_reserve_releases_a_session_that_moved_to_another_account() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    relabel(&pool, seed.machine_id, "work").await;
+    owner_reserve(&pool).await;
+    sqlx::query("update provider_limits set weekly_low_count=2")
+        .execute(&pool)
+        .await?;
+    sqlx::query("update queue_state set hold_reasons=$2 where conversation_id=$1")
+        .bind(seed.conversation_id)
+        .bind(json!([{"reason":"weekly_reserve","provider":"claude","resets_at":null}]))
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "update conversations set reserve_override_until=clock_timestamp()+interval '1 day'
+          where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await?;
+    let mut tx = pool.begin().await?;
+    canterlot_hub::crunch::apply_weekly_rule_in_tx(
+        &mut tx,
+        seed.owner_id,
+        "claude",
+        "owner",
+        &Default::default(),
+        Utc::now(),
+        Uuid::now_v7(),
+    )
+    .await?;
+    tx.commit().await?;
+    let held: bool = sqlx::query_scalar(OWNER_RESERVE)
+        .bind(seed.conversation_id)
+        .fetch_one(&pool)
+        .await?;
+    assert!(!held);
+    let overridden: bool = sqlx::query_scalar(
+        "select reserve_override_until is not null from conversations where id=$1",
+    )
+    .bind(seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(overridden);
+    Ok(())
 }

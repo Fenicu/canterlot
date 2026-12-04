@@ -293,10 +293,18 @@ pub async fn start_in_tx_with_native(
         }
         None => crate::model::owner_account(),
     };
-    if let Some(provider) = provider
-        && !try_share_provider(conn, provider, &account).await?
-    {
-        return Err(ExecutionError::ProviderBusy);
+    if let Some(provider) = provider {
+        if !try_share_provider(conn, provider, &account).await? {
+            return Err(ExecutionError::ProviderBusy);
+        }
+        // Отчёт машины мог сменить запись, пока строка не была взята: харнесс, которого в
+        // отчётах не было (запасная `owner`), появляется под другой записью без всяких замков
+        // строк. Удержание по записи, из которой разговор ушёл, писать нельзя.
+        if let Some((harness, machine_id, _)) = &found
+            && crate::limits::harness_account(conn, *machine_id, harness).await? != account
+        {
+            return Err(ExecutionError::ProviderBusy);
+        }
     }
     let mut queue: LockedQueue = sqlx::query_as(
         "select * from queue_state
