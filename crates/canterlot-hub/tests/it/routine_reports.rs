@@ -603,3 +603,97 @@ async fn deleting_a_schedule_takes_every_copy_before_announcing_any() {
     removed.unwrap();
     assert!(copies(&pool, f.seed.conversation_id).await.is_empty());
 }
+
+/// Счётчик ленты родителя берётся раньше общего счётчика списка, как в пересчёте активности:
+/// сначала снимаются все карточки, потом удаляются копии. Иначе удаление копии старой
+/// карточки занимает список, а снятие следующей ждёт ленту, которую держит пересчёт.
+#[tokio::test]
+async fn deleting_a_schedule_dismisses_every_card_before_removing_any_copy() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = session(&f);
+    with_native(&f).await;
+    let parent = f.seed.conversation_id;
+    let schedule = make_schedule(&f, "Стендап").await;
+    fire(&f, schedule).await;
+    // Старая карточка уже снята, но её остановленная копия ещё не убрана.
+    let old = cards(&pool, schedule).await.remove(0);
+    sqlx::query(
+        "update routine_reports set state='ready',dismissed_at=clock_timestamp(),
+           dismiss_reason='owner' where id=$1",
+    )
+    .bind(old.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    worker_stops_copies(&pool).await;
+    sqlx::query("update journal_cursors set closed=true")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Следующая карточка открыта: её снятие пишет в ленту родителя.
+    sqlx::query(
+        "insert into routine_reports(id,owner_id,conversation_id,schedule_id,title,state)
+         select $1,owner_id,conversation_id,schedule_id,title,'ready'
+           from routine_reports where id=$2",
+    )
+    .bind(Uuid::now_v7())
+    .bind(old.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Пересчёту есть что опубликовать и в ленту, и в список.
+    sqlx::query("update conversation_derived set unread_count=999 where conversation_id=$1")
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let revision: i64 = sqlx::query_scalar("select revision from schedules where id=$1")
+        .bind(schedule)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    let mut feed = pool.begin().await.unwrap();
+    canterlot_hub::events::lock_scope(
+        &mut feed,
+        &canterlot_hub::events::Scope::Conversation { id: parent },
+    )
+    .await
+    .unwrap();
+    let holder = pid(&mut feed).await;
+    let thresholds = canterlot_hub::activity::Thresholds::from(
+        &canterlot_hub::config::ActivityConfig::default(),
+    );
+    let refresh =
+        canterlot_hub::activity::refresh(&pool, parent, Utc::now(), &thresholds, Uuid::now_v7());
+    let removal = async {
+        // Пересчёт встаёт за счётчиком ленты первым.
+        waiting_behind(&pool, holder, 1).await;
+        canterlot_hub::schedules::delete(
+            &pool,
+            f.seed.owner_id,
+            schedule,
+            "delete-schedule",
+            revision,
+            Uuid::now_v7(),
+        )
+        .await
+    };
+    let list = format!("owner:{}:conversations", f.seed.owner_id);
+    let probe = async {
+        waiting_behind(&pool, holder, 2).await;
+        assert_free(
+            &mut feed,
+            "select scope from scope_counters where scope=$1 for update nowait",
+            list.clone(),
+        )
+        .await;
+        feed.commit().await.unwrap();
+    };
+    let (refreshed, removed, ()) = tokio::join!(refresh, removal, probe);
+    refreshed.unwrap();
+    removed.unwrap();
+    assert!(copies(&pool, parent).await.is_empty());
+    assert!(open_cards(&pool, schedule).await.is_empty());
+}

@@ -941,7 +941,7 @@ pub(crate) async fn on_schedule_deleted_in_tx(
     schedule_id: Uuid,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let cards: Vec<CardRow> =
+    let mut cards: Vec<CardRow> =
         sqlx::query_as("select * from routine_reports where schedule_id=$1 order by id for update")
             .bind(schedule_id)
             .fetch_all(&mut *conn)
@@ -953,7 +953,11 @@ pub(crate) async fn on_schedule_deleted_in_tx(
     let locked = crate::side::lock_family_in_tx(conn, owner_id, &copies)
         .await?
         .is_some();
-    for card in cards {
+    // Счётчики событий в общем порядке: ленты разговоров по возрастанию ID, потом список.
+    // Поэтому сначала снимаются все карточки и только затем удаляются копии: удаление копии
+    // занимает счётчик списка, а пересчёт активности родителя берёт свою ленту раньше него.
+    cards.sort_by_key(|card| (card.conversation_id, card.id));
+    for card in &cards {
         sqlx::query(
             "update routine_reports
                 set state=case when state='pending' then 'failed' else state end,
@@ -978,6 +982,8 @@ pub(crate) async fn on_schedule_deleted_in_tx(
             )
             .await?;
         }
+    }
+    for card in cards {
         if let Some(copy_id) = card.copy_id
             && locked
         {
