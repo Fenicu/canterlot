@@ -363,6 +363,68 @@ async fn a_report_waits_while_the_parent_rewind_is_not_seeded() {
     assert_eq!(started[0]["fork_from_native"], "seeded-native");
 }
 
+/// Откат, ещё не зафиксированный к приёмке отчёта: она ждёт его на строке родителя и копию не
+/// форкает.
+#[tokio::test]
+async fn a_report_admission_waits_for_a_concurrent_rewind() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = session(&f);
+    with_native(&f).await;
+    let schedule = make_schedule(&f, "Стендап").await;
+    let mut rewind = pool.begin().await.unwrap();
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(f.seed.conversation_id)
+        .execute(&mut *rewind)
+        .await
+        .unwrap();
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(f.seed.conversation_id)
+        .execute(&mut *rewind)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into conversation_rewinds
+           (id,conversation_id,input_id,cut_input_id,from_seq,fence_generation,excerpt,
+            restore_text,state,created_seq)
+         values($1,$2,$3,$3,1,1,'','','pending',2)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(f.seed.conversation_id)
+    .bind(Uuid::now_v7())
+    .execute(&mut *rewind)
+    .await
+    .unwrap();
+    let release = async {
+        // Приёмка упёрлась в замок отката.
+        for _ in 0..200_000 {
+            let blocked: bool = sqlx::query_scalar(
+                "select exists(select 1 from pg_stat_activity
+                  where datname=current_database() and wait_event_type='Lock')",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            if blocked {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        rewind.commit().await.unwrap();
+    };
+    tokio::join!(fire(&f, schedule), release);
+    let made = copies(&pool, f.seed.conversation_id).await;
+    assert_eq!(made.len(), 1);
+    let starts: i64 = sqlx::query_scalar(
+        "select count(*) from commands where conversation_id=$1 and kind='start_execution'",
+    )
+    .bind(made[0].0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(starts, 0);
+}
+
 #[tokio::test]
 async fn run_makes_a_pending_card_then_the_report_then_deletes_the_copy() {
     let pool = canterlot_hub::testkit::db().await;
