@@ -38,6 +38,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::cases::{Snapshot, restore, run_cases};
+use crate::support::locks::{assert_free, pid, relabel_before_the_lock, waiting_behind};
 use crate::support::task9::{Fixture, error_code};
 
 const CAPS: [&str; 7] = [
@@ -3014,28 +3015,10 @@ async fn rewind_restart_does_not_wait_for_the_provider() {
     a_restart_never_waits_for_the_provider_row(canterlot_hub::testkit::db().await).await;
 }
 
-/// Ждёт, пока на замках этой базы не встанут `count` соединений.
-async fn blocked_backends(pool: &PgPool, count: i64) {
-    for _ in 0..200_000 {
-        let blocked: i64 = sqlx::query_scalar(
-            "select count(*) from pg_stat_activity
-              where datname=current_database() and wait_event_type='Lock'",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        if blocked >= count {
-            return;
-        }
-        tokio::task::yield_now().await;
-    }
-    panic!("{count} blocked backends never appeared");
-}
-
-/// Корзина родителя встречно старту копии: пока она держит свои замки и ждёт строку родителя,
-/// старт копии проходит целиком, то есть корзина не берёт копию раньше родителя.
+/// Корзина берёт строки по возрастанию: пока она ждёт строку родителя, строку копии не
+/// держит. Очередь копии к этому моменту уже у неё: очереди идут раньше строк.
 #[tokio::test]
-async fn parent_trash_lets_a_copy_start_through() {
+async fn parent_trash_takes_copy_rows_after_the_parent_row() {
     let (rig, execution) = Rig::started(canterlot_hub::testkit::db().await).await;
     rig.turn(execution, "первое", "ответ").await;
     let side_id = rig.side().await;
@@ -3046,28 +3029,19 @@ async fn parent_trash_lets_a_copy_start_through() {
         .execute(&mut *blocker)
         .await
         .unwrap();
-    let done = AtomicBool::new(false);
+    let holder = pid(&mut blocker).await;
     let trash = deletion::trash(rig.pool(), rig.f.owner, rig.id, "trash", Uuid::now_v7());
-    let start = async {
-        blocked_backends(rig.pool(), 1).await;
-        let started = tokio::time::timeout(
-            Duration::from_secs(30),
-            executions::start(rig.pool(), rig.f.owner, side_id, Uuid::now_v7()),
+    let probe = async {
+        waiting_behind(rig.pool(), holder, 1).await;
+        assert_free(
+            &mut blocker,
+            "select id from conversations where id=$1 for no key update nowait",
+            side_id,
         )
         .await;
-        done.store(true, Ordering::SeqCst);
-        started
-    };
-    let release = async {
-        while !done.load(Ordering::SeqCst) {
-            tokio::task::yield_now().await;
-        }
         blocker.commit().await.unwrap();
     };
-    let (trashed, started, ()) = tokio::join!(trash, start, release);
-    started
-        .expect("the copy start must not wait for the trash")
-        .unwrap();
+    let (trashed, ()) = tokio::join!(trash, probe);
     trashed.unwrap();
 }
 
@@ -3328,49 +3302,86 @@ async fn side_removal_survives_a_terminal_journal_fact() {
     events::lock_scope(&mut blocker, &Scope::Conversation { id: side_id })
         .await
         .unwrap();
+    let holder = pid(&mut blocker).await;
     let terminal = send(
         JournalKind::Cj,
         Uuid::now_v7(),
         vec![fact("failed", "supervisor_died")],
     );
     let removal = async {
-        blocked_backends(&pool, 1).await;
+        waiting_behind(&pool, holder, 1).await;
         side::remove(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
             .await
             .map_err(|error| format!("{error:?}"))
     };
     let release = async {
-        blocked_backends(&pool, 2).await;
-        // Переход закроет курсор SJ после очереди: ждущее очередь удаление держать его не должно.
-        let held = sqlx::query(
-            "select journal_id from journal_cursors where execution_id=$1 and kind='sj'
-             for update nowait",
-        )
-        .bind(execution.execution_id)
-        .fetch_one(&pool)
-        .await
-        .err();
+        // Удаление встало именно за переходом, а не за посторонним замком.
+        waiting_behind(&pool, holder, 2).await;
         blocker.commit().await.unwrap();
-        held
     };
-    let (terminal, removed, held) = tokio::join!(terminal, removal, release);
-    assert!(
-        held.is_none(),
-        "removal holds the cursor while it waits: {held:?}"
-    );
+    // Курсор SJ переход берёт раньше очереди, и удаление встаёт за ним, а не навстречу.
+    let (terminal, removed, ()) = tokio::join!(terminal, removal, release);
     terminal.expect("the terminal fact must not deadlock");
-    removed.expect("the removal must not deadlock");
-    let closed: (String, bool) = sqlx::query_as(
-        "select e.state,j.closed from executions e
-           join journal_cursors j on j.execution_id=e.id and j.kind='sj' where e.id=$1",
+    // Удаление дождалось перехода и увидело конец исполнения: копию убирает сразу.
+    assert!(removed.expect("the removal must not deadlock"));
+    let left: (bool, bool) = sqlx::query_as(
+        "select exists(select 1 from conversations where id=$1),
+                exists(select 1 from journal_cursors where kind='sj' and not closed)",
     )
-    .bind(execution.execution_id)
+    .bind(side_id)
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(
-        closed,
-        ("failed".to_owned(), true),
-        "the fact closed the journal"
+        left,
+        (false, false),
+        "the copy is gone and its journal closed"
     );
+}
+
+/// Откат берёт строку пары и потом очередь, а старт внутри него читает пару заново.
+#[tokio::test]
+async fn a_rewind_never_waits_for_a_relabelled_pair_under_the_queue() {
+    let (rig, execution) = Rig::started(canterlot_hub::testkit::db().await).await;
+    rig.turn(execution, "первое", "ответ").await;
+    let second = rig.turn(execution, "второе", "ответ").await;
+    rig.stopped(execution).await;
+    relabel_before_the_lock(
+        rig.pool(),
+        rig.f.machine,
+        "synthetic",
+        rig.id,
+        rig.rewind(second.input),
+    )
+    .await;
+    assert_eq!(rig.latest().await.1, 2);
+}
+
+/// То же у отложенного запуска: он остаётся отложенным, пока новая строка занята.
+#[tokio::test]
+async fn a_deferred_restart_never_waits_for_a_relabelled_pair_under_the_queue() {
+    let (rig, old, _, second) = two_turns(canterlot_hub::testkit::db().await).await;
+    rig.rewind(second.input).await;
+    rig.set_state(old, ExecutionState::Stopping, None).await;
+    let mut limits = rig.pool().begin().await.unwrap();
+    sqlx::query("select provider from provider_limits where provider='claude' for update")
+        .execute(&mut *limits)
+        .await
+        .unwrap();
+    rig.set_state(old, ExecutionState::Stopped, Some("user_stop"))
+        .await;
+    limits.commit().await.unwrap();
+    relabel_before_the_lock(
+        rig.pool(),
+        rig.f.machine,
+        "synthetic",
+        rig.id,
+        canterlot_hub::rewinds::run_deferred_restarts(rig.pool()),
+    )
+    .await
+    .unwrap();
+    canterlot_hub::rewinds::run_deferred_restarts(rig.pool())
+        .await
+        .unwrap();
+    assert_eq!(rig.latest().await.1, 2);
 }

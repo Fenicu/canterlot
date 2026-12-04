@@ -32,7 +32,8 @@ pub enum DeleteError {
     NotTrashed,
     #[error("idempotency conflict")]
     IdempotencyConflict,
-    /// Задание сессии сейчас выполняет планировщик: удаление повторяется позже.
+    /// Задание сессии выполняет планировщик, или курсор журнала занят приёмом: удаление
+    /// повторяется позже.
     #[error("conversation jobs are running")]
     Busy,
     #[error(transparent)]
@@ -482,25 +483,6 @@ async fn delete_in_tx(
     trash_guard: TrashGuard,
 ) -> Result<Value, DeleteError> {
     conversations::lock_owner(&mut *conn, owner_id).await?;
-    // Боковой чат родителя уходит первым: связь без каскада, и строка копии
-    // не должна пережить строку, на которую ссылается.
-    let side_of: Option<Option<Uuid>> =
-        sqlx::query_scalar("select side_of from conversations where id=$1 and owner_id=$2")
-            .bind(id)
-            .bind(owner_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if matches!(side_of, Some(None))
-        && !Box::pin(crate::side::stop_and_delete_for_parent_in_tx(
-            &mut *conn,
-            owner_id,
-            id,
-            correlation_id,
-        ))
-        .await?
-    {
-        return Err(DeleteError::Live);
-    }
     // Задания разговора берутся до очереди и без ожидания: планировщик держит строку
     // задания и потом ждёт очередь, а под блокировкой очереди ждать задание нельзя.
     // Запертое задание уже выполняется; удаление откатывается и повторяется позже.
@@ -522,36 +504,25 @@ async fn delete_in_tx(
     }
     // Порядок ingest: курсор раньше очереди; очередь раньше строки разговора.
     // Встречное исполнение после блокировки очереди либо живое и даёт отказ, либо его
-    // курсор удержит внешний ключ.
-    let known: Vec<Uuid> = sqlx::query_scalar("select id from executions where conversation_id=$1")
+    // курсор удержит внешний ключ. Копии уходят ниже, но их замки берутся здесь же.
+    // Курсор, появившийся после просмотра и занятый приёмом, откатывает всё до повтора.
+    if !crate::side::lock_family_in_tx(&mut *conn, owner_id, &[id])
+        .await?
+        .ok_or(DeleteError::Busy)?
+        .contains(&id)
+    {
+        return Err(DeleteError::NotFound);
+    }
+    let (machine_id, trashed_at, side_of): (Uuid, Option<DateTime<Utc>>, Option<Uuid>) =
+        sqlx::query_as(
+            "select machine_id,trashed_at,side_of from conversations
+             where id=$1 and owner_id=$2 for update",
+        )
         .bind(id)
-        .fetch_all(&mut *conn)
-        .await?;
-    sqlx::query(
-        "select journal_id from journal_cursors where execution_id=any($1)
-         order by journal_id for update",
-    )
-    .bind(&known)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query_scalar::<_, Uuid>(
-        "select q.conversation_id from queue_state q join conversations c on c.id=q.conversation_id
-         where c.id=$1 and c.owner_id=$2 for update of q",
-    )
-    .bind(id)
-    .bind(owner_id)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or(DeleteError::NotFound)?;
-    let (machine_id, trashed_at): (Uuid, Option<DateTime<Utc>>) = sqlx::query_as(
-        "select machine_id,trashed_at from conversations
-         where id=$1 and owner_id=$2 for update",
-    )
-    .bind(id)
-    .bind(owner_id)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or(DeleteError::NotFound)?;
+        .bind(owner_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(DeleteError::NotFound)?;
     // Окончательная уборка не трогает сессию, которую успели вернуть: отметка снята
     // или обновлена после отбора кандидатов. Владелец блокировки решает гонку целиком.
     match trash_guard {
@@ -580,6 +551,19 @@ async fn delete_in_tx(
     }
     if holds_worktree(conn, id).await? {
         return Err(DeleteError::WorktreeNotRemoved);
+    }
+    // Боковой чат родителя уходит первым: связь без каскада, и строка копии
+    // не должна пережить строку, на которую ссылается.
+    if side_of.is_none()
+        && !Box::pin(crate::side::stop_and_delete_for_parent_in_tx(
+            &mut *conn,
+            owner_id,
+            id,
+            correlation_id,
+        ))
+        .await?
+    {
+        return Err(DeleteError::Live);
     }
     // До очистки runs: расходы уходят родителю одной строкой и переживают уборку.
     crate::session_usage::fold_in_tx(&mut *conn, id).await?;
@@ -659,8 +643,9 @@ pub(crate) async fn delete_side_in_tx(
 }
 
 /// Мягкое удаление в тех же блокировках, что и окончательное: владелец, курсоры журнала,
-/// очередь, строка разговора. Строка берётся `FOR NO KEY UPDATE`: подписка держит на ней
-/// `FOR KEY SHARE`, и обновление неключевой отметки корзины не должно с ней конфликтовать.
+/// очереди разговора и копий, строка разговора. Строка берётся `FOR NO KEY UPDATE`: подписка
+/// держит на ней `FOR KEY SHARE`, и обновление неключевой отметки корзины не должно с ней
+/// конфликтовать.
 /// Ни одна строка сессии не удаляется.
 async fn trash_in_tx(
     conn: &mut PgConnection,
@@ -669,26 +654,13 @@ async fn trash_in_tx(
     correlation_id: Uuid,
 ) -> Result<Value, DeleteError> {
     conversations::lock_owner(&mut *conn, owner_id).await?;
-    let known: Vec<Uuid> = sqlx::query_scalar("select id from executions where conversation_id=$1")
-        .bind(id)
-        .fetch_all(&mut *conn)
-        .await?;
-    sqlx::query(
-        "select journal_id from journal_cursors where execution_id=any($1)
-         order by journal_id for update",
-    )
-    .bind(&known)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query_scalar::<_, Uuid>(
-        "select q.conversation_id from queue_state q join conversations c on c.id=q.conversation_id
-         where c.id=$1 and c.owner_id=$2 for update of q",
-    )
-    .bind(id)
-    .bind(owner_id)
-    .fetch_optional(&mut *conn)
-    .await?
-    .ok_or(DeleteError::NotFound)?;
+    if !crate::side::lock_family_in_tx(&mut *conn, owner_id, &[id])
+        .await?
+        .ok_or(DeleteError::Busy)?
+        .contains(&id)
+    {
+        return Err(DeleteError::NotFound);
+    }
     let trashed_at: Option<Option<DateTime<Utc>>> = sqlx::query_scalar(
         "select trashed_at from conversations where id=$1 and owner_id=$2 for no key update",
     )

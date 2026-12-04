@@ -38,6 +38,10 @@ pub enum ExecutionError {
     /// Боковой чат ждёт родителя: его откат не засеян или у него нет записи для форка.
     #[error("parent has no session to fork yet")]
     ParentRewinding,
+    /// Строка пары провайдера, нужной старту, занята, а ждать её под очередью нельзя.
+    /// Старт ещё ничего не изменил: транзакцию повторяют или запуск откладывают.
+    #[error("provider row is busy")]
+    ProviderBusy,
     #[error("invalid execution transition from {from:?} to {to:?}")]
     InvalidTransition {
         from: ExecutionState,
@@ -178,7 +182,21 @@ pub(crate) async fn fork_source(
     Ok(ForkSource { rewinding, native })
 }
 
+/// Запуск для пути, который ещё не держит очередь разговора: сначала строка пары провайдера
+/// (ожиданием, в обычном порядке), затем сам запуск.
 pub async fn start_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<StartedExecution, ExecutionError> {
+    share_provider_in_tx(conn, owner_id, conversation_id).await?;
+    start_held_in_tx(conn, owner_id, conversation_id, correlation_id).await
+}
+
+/// Запуск для пути, который уже может держать очередь: строку пары он взял раньше неё
+/// ([`share_provider_in_tx`]) или обходится без ожидания.
+pub(crate) async fn start_held_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     conversation_id: Uuid,
@@ -209,34 +227,19 @@ pub(crate) async fn share_provider_in_tx(
     Ok(())
 }
 
-/// Та же строка пары для пути, который уже держит очередь: взять можно только без
-/// ожидания, иначе порядок блокировок был бы обратным. `false` — она занята.
-pub(crate) async fn share_provider_without_waiting(
+/// Строка пары без ожидания: уже взятая своей транзакцией или свободная. `false` — она занята
+/// либо её ещё нет: своя вставка ждала бы ту, что заводит строку прямо сейчас.
+async fn try_share_provider(
     conn: &mut PgConnection,
-    owner_id: Uuid,
-    conversation_id: Uuid,
+    provider: &str,
+    account: &str,
 ) -> Result<bool, sqlx::Error> {
-    let found: Option<(String, Uuid)> =
-        sqlx::query_as("select harness, machine_id from conversations where id=$1 and owner_id=$2")
-            .bind(conversation_id)
-            .bind(owner_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let Some((harness, machine_id)) = found else {
-        return Ok(true);
-    };
-    let Some(provider) = canterlot_proto::harness::provider_of(&harness) else {
-        return Ok(true);
-    };
-    let account = crate::limits::harness_account(conn, machine_id, &harness).await?;
-    // Строки может не быть и потому, что её прямо сейчас заводит другая транзакция: своя
-    // вставка ждала бы её. Заведёт строку отложенный запуск вне замка очереди.
     sqlx::query_scalar(
         "select exists(select 1 from provider_limits where provider=$1 and account=$2
                        for share skip locked)",
     )
     .bind(provider)
-    .bind(&account)
+    .bind(account)
     .fetch_one(conn)
     .await
 }
@@ -250,6 +253,10 @@ pub(crate) fn worktree_gone(worktree: &serde_json::Value) -> bool {
 
 /// `native_override` — новая сессия продолжает готовую историю: её беседа известна
 /// до первого хода, и `--resume` получает именно этот идентификатор.
+///
+/// Строку пары провайдера вызывающий уже взял. Учётная запись могла смениться между его
+/// чтением и замком, поэтому здесь она читается заново и берётся только без ожидания: под
+/// очередью новую пару ждать нельзя.
 pub async fn start_in_tx_with_native(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -287,7 +294,17 @@ pub async fn start_in_tx_with_native(
         None => crate::model::owner_account(),
     };
     if let Some(provider) = provider {
-        crate::limits::share_provider(conn, provider, &account).await?;
+        if !try_share_provider(conn, provider, &account).await? {
+            return Err(ExecutionError::ProviderBusy);
+        }
+        // Отчёт машины мог сменить запись, пока строка не была взята: харнесс, которого в
+        // отчётах не было (запасная `owner`), появляется под другой записью без всяких замков
+        // строк. Удержание по записи, из которой разговор ушёл, писать нельзя.
+        if let Some((harness, machine_id, _)) = &found
+            && crate::limits::harness_account(conn, *machine_id, harness).await? != account
+        {
+            return Err(ExecutionError::ProviderBusy);
+        }
     }
     let mut queue: LockedQueue = sqlx::query_as(
         "select * from queue_state
@@ -391,6 +408,26 @@ pub async fn start_in_tx_with_native(
         generation,
         command_id: Uuid::now_v7(),
     };
+    // Любой запуск заменяет отложенный. Раз тот ждал, паузы, объяснённые остановкой машины,
+    // снимаются вместе с ним: иначе вопрос, ради которого будили, остался бы в очереди.
+    let deferred = sqlx::query(
+        "update executions set restart_due=false where conversation_id=$1 and restart_due",
+    )
+    .bind(conversation_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        > 0;
+    let rebooted: bool = deferred
+        && sqlx::query_scalar(
+            "select coalesce((select state='stopped'
+                               and outcome in ('machine_rebooted','machine_shutdown')
+                 from executions where conversation_id=$1
+                order by generation desc limit 1), false)",
+        )
+        .bind(conversation_id)
+        .fetch_one(&mut *conn)
+        .await?;
     sqlx::query(
         "insert into executions (id, conversation_id, generation, state, native_conversation_id)
          values ($1, $2, $3, 'created', $4)",
@@ -483,6 +520,14 @@ pub async fn start_in_tx_with_native(
         .bind(machine_id.to_string())
         .execute(&mut *conn)
         .await?;
+    // Живое исполнение не бывает усыплённым, кто бы его ни запустил.
+    let pauses = queue.pause_reasons.0.len();
+    queue.pause_reasons.0.retain(|reason| match reason {
+        PauseReason::Hibernated => false,
+        PauseReason::ProcessExited | PauseReason::OwnerLost => !rebooted,
+        _ => true,
+    });
+    let woken = queue.pause_reasons.0.len() != pauses;
     queue
         .hold_reasons
         .0
@@ -518,6 +563,22 @@ pub async fn start_in_tx_with_native(
         ),
     )
     .await?;
+    if woken {
+        events::append(
+            conn,
+            NewEvent {
+                scope: Scope::Conversation {
+                    id: conversation_id,
+                },
+                kind: "queue_resumed",
+                conversation_id: Some(conversation_id),
+                execution_id: None,
+                payload: json!({"pause_reasons": queue.pause_reasons.0}),
+                correlation_id,
+            },
+        )
+        .await?;
+    }
     Ok(started)
 }
 

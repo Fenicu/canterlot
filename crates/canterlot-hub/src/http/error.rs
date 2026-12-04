@@ -318,6 +318,7 @@ impl From<crate::side::SideError> for ApiError {
             E::NoNativeId => refusal("side_not_started"),
             E::ParentBusy => refusal("side_parent_busy"),
             E::Live => refusal("run_in_progress"),
+            E::Busy => ApiError::new(ErrorCode::DbUnavailable),
             E::Db(error) => error.into(),
         }
     }
@@ -346,6 +347,7 @@ impl From<crate::rewinds::RewindError> for ApiError {
             E::Stale => refusal("rewind_stale"),
             E::Dispatched => refusal("rewind_dispatched"),
             E::IdempotencyConflict => Self::new(ErrorCode::IdempotencyConflict),
+            E::ProviderBusy => Self::new(ErrorCode::DbUnavailable),
             E::Db(error) => error.into(),
         }
     }
@@ -709,6 +711,7 @@ impl From<ExecutionError> for ApiError {
             ExecutionError::SystemConversation => ApiError::new(ErrorCode::SystemConversation),
             ExecutionError::WorktreeRemoved => ApiError::new(ErrorCode::WorktreeRemoved),
             ExecutionError::ParentRewinding => refusal("side_parent_busy"),
+            ExecutionError::ProviderBusy => ApiError::new(ErrorCode::DbUnavailable),
             ExecutionError::InvalidTransition { .. } => ApiError::new(ErrorCode::InvalidState),
             ExecutionError::Db(error) => error.into(),
         }
@@ -722,6 +725,7 @@ impl From<crate::session_tools::accept::AcceptError> for ApiError {
             E::NotFound | E::NotParent => ApiError::new(ErrorCode::NotFound),
             E::NotDelegated => ApiError::new(ErrorCode::NotDelegated),
             E::IdempotencyConflict => ApiError::new(ErrorCode::IdempotencyConflict),
+            E::Busy => ApiError::new(ErrorCode::DbUnavailable),
             E::Db(error) => error.into(),
         }
     }

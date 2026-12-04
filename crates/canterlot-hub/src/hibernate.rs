@@ -385,6 +385,7 @@ pub async fn hibernate_in_tx(
 /// один раз новым исполнением. Прочие остановки — `user_stop`, `force_stopped` и сбои —
 /// ждут владельца и сами не возобновляются. `Ok(false)` — сессию не разбудили: будить
 /// нечего либо старт отказал, и ввод остаётся в очереди.
+/// Занятую строку провайдера пробуждение не ждёт: запуск откладывается, и ответ `Ok(false)`.
 pub async fn wake_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
@@ -395,7 +396,7 @@ pub async fn wake_in_tx(
             .bind(conversation_id)
             .fetch_one(&mut *conn)
             .await?;
-    // Отложенный запуск после отката поднимет сессию сам и в своей транзакции.
+    // Отложенный запуск поднимет сессию сам и в своей транзакции.
     let deferred: bool = sqlx::query_scalar(
         "select exists(select 1 from executions where conversation_id=$1 and restart_due)",
     )
@@ -405,8 +406,8 @@ pub async fn wake_in_tx(
     if deferred {
         return Ok(false);
     }
-    let latest: Option<(String, Option<String>, bool)> = sqlx::query_as(
-        "select state, outcome, hibernate_requested from executions
+    let latest: Option<(Uuid, String, Option<String>, bool)> = sqlx::query_as(
+        "select id, state, outcome, hibernate_requested from executions
          where conversation_id=$1 order by generation desc limit 1",
     )
     .bind(conversation_id)
@@ -416,14 +417,14 @@ pub async fn wake_in_tx(
     // Остановку перезагрузкой записывает воркер при следующем старте, остановку перед
     // выключением — сопровождение до него: разговор, как и усыплённый, просыпается
     // следующим вводом, а не сам по себе.
-    let rebooted = latest.as_ref().is_some_and(|(state, outcome, _)| {
+    let rebooted = latest.as_ref().is_some_and(|(_, state, outcome, _)| {
         state == "stopped"
             && matches!(
                 outcome.as_deref(),
                 Some("machine_rebooted" | "machine_shutdown")
             )
     });
-    let hibernate_requested = latest.as_ref().is_some_and(|(_, _, requested)| *requested);
+    let hibernate_requested = latest.as_ref().is_some_and(|(.., requested)| *requested);
     if !hibernated && !hibernate_requested && !rebooted {
         return Ok(false);
     }
@@ -453,8 +454,21 @@ pub async fn wake_in_tx(
         .bind(conversation_id)
         .fetch_one(&mut *conn)
         .await?;
-    match executions::start_in_tx(&mut *conn, owner_id, conversation_id, correlation_id).await {
+    // Вызывающий держит очередь, а строка провайдера берётся раньше неё, поэтому здесь она
+    // не ждётся: занятая откладывает запуск на отдельную транзакцию
+    // ([`crate::rewinds::run_deferred_restarts`]).
+    match executions::start_held_in_tx(&mut *conn, owner_id, conversation_id, correlation_id).await
+    {
         Ok(_) => {}
+        Err(executions::ExecutionError::ProviderBusy) => {
+            if let Some((execution_id, ..)) = latest {
+                sqlx::query("update executions set restart_due=true where id=$1")
+                    .bind(execution_id)
+                    .execute(conn)
+                    .await?;
+            }
+            return Ok(false);
+        }
         Err(executions::ExecutionError::Db(error)) => return Err(error),
         Err(executions::ExecutionError::ParentRewinding) => {
             crate::side::hold_for_parent_in_tx(conn, conversation_id, correlation_id).await?;
@@ -474,26 +488,19 @@ pub async fn wake_in_tx(
             return Ok(false);
         }
     }
-    if hibernated || rebooted {
+    // Паузу усыпления снял сам запуск.
+    if rebooted {
         let mut queue: LockedQueue =
             sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
                 .bind(conversation_id)
                 .fetch_one(&mut *conn)
                 .await?;
         let before = queue.pause_reasons.0.clone();
-        if hibernated {
-            queue
-                .pause_reasons
-                .0
-                .retain(|reason| *reason != PauseReason::Hibernated);
-        }
         // Перезагрузка объясняет и потерю процесса, и потерю владельца: обе паузы снимает
         // тот же ввод, что будит сессию. Остальные причины остановки остаются.
-        if rebooted {
-            queue.pause_reasons.0.retain(|reason| {
-                !matches!(reason, PauseReason::ProcessExited | PauseReason::OwnerLost)
-            });
-        }
+        queue.pause_reasons.0.retain(|reason| {
+            !matches!(reason, PauseReason::ProcessExited | PauseReason::OwnerLost)
+        });
         if queue.pause_reasons.0 != before {
             let slot = queue.slot()?;
             queue.save(&mut *conn, &slot, None, correlation_id).await?;

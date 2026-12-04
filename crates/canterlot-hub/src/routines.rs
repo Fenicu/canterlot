@@ -860,24 +860,30 @@ async fn remove_in_tx(
     // Порядок приёма журнала: курсор раньше очереди. Исполнение копии уже остановилось, но
     // `JournalClosed` мог ещё не прийти: хвост последней пачки приём держит под курсором и
     // ждёт очередь, а жёсткое удаление, взяв очередь первой, замкнулось бы с ним. Открытый
-    // журнал откладывает удаление на следующий тик.
-    let open_journals: Vec<bool> = sqlx::query_scalar(
-        "select not jc.closed and not jc.discarded
-           from journal_cursors jc join executions e on e.id=jc.execution_id
-          where e.conversation_id=$1 order by jc.journal_id for update of jc",
+    // журнал откладывает удаление на следующий тик, как и занятый курсор.
+    if crate::side::lock_family_in_tx(conn, owner_id, &[copy_id])
+        .await?
+        .is_none()
+    {
+        return Ok(Removal::Pending { backoff: false });
+    }
+    let open_journals: bool = sqlx::query_scalar(
+        "select exists(select 1 from journal_cursors jc
+           join executions e on e.id=jc.execution_id
+          where e.conversation_id=$1 and not jc.closed and not jc.discarded)",
     )
     .bind(copy_id)
-    .fetch_all(&mut *conn)
+    .fetch_one(&mut *conn)
     .await?;
     // Живое исполнение журнал держит открытым само: ему сначала нужна остановка ниже.
-    if open_journals.contains(&true)
+    if open_journals
         && crate::executions::live(&mut *conn, copy_id)
             .await?
             .is_none()
     {
         return Ok(Removal::Pending { backoff: false });
     }
-    // Очередь копии раньше строки разговора, как в удалении и в отпускании ввода.
+    // Очередь уже взята вместе с курсорами; нет её — копии больше нет.
     let queued: Option<Uuid> = sqlx::query_scalar(
         "select conversation_id from queue_state where conversation_id=$1 for update",
     )
@@ -935,12 +941,23 @@ pub(crate) async fn on_schedule_deleted_in_tx(
     schedule_id: Uuid,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let cards: Vec<CardRow> =
+    let mut cards: Vec<CardRow> =
         sqlx::query_as("select * from routine_reports where schedule_id=$1 order by id for update")
             .bind(schedule_id)
             .fetch_all(&mut *conn)
             .await?;
-    for card in cards {
+    // Курсоры и очереди всех копий — до первого события: следующая копия не берётся после
+    // записей в общий журнал, под которым её очередь держит разбор лимитов. Занятый курсор
+    // оставляет копии периодической уборке.
+    let copies: Vec<Uuid> = cards.iter().filter_map(|card| card.copy_id).collect();
+    let locked = crate::side::lock_family_in_tx(conn, owner_id, &copies)
+        .await?
+        .is_some();
+    // Счётчики событий в общем порядке: ленты разговоров по возрастанию ID, потом список.
+    // Поэтому сначала снимаются все карточки и только затем удаляются копии: удаление копии
+    // занимает счётчик списка, а пересчёт активности родителя берёт свою ленту раньше него.
+    cards.sort_by_key(|card| (card.conversation_id, card.id));
+    for card in &cards {
         sqlx::query(
             "update routine_reports
                 set state=case when state='pending' then 'failed' else state end,
@@ -965,7 +982,11 @@ pub(crate) async fn on_schedule_deleted_in_tx(
             )
             .await?;
         }
-        if let Some(copy_id) = card.copy_id {
+    }
+    for card in cards {
+        if let Some(copy_id) = card.copy_id
+            && locked
+        {
             remove_in_tx(conn, card.id, owner_id, copy_id).await?;
         }
     }

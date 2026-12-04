@@ -1094,18 +1094,22 @@ async fn leave(
 ) -> Result<(), sqlx::Error> {
     sqlx::query("update provider_limits set weekly_reserve_active=false,weekly_reserve_resets_at=null,weekly_low_count=0,weekly_low_at=null,updated_at=$2 where provider=$1 and account=$3")
         .bind(provider).bind(now).bind(account).execute(&mut *conn).await?;
-    let marker = if account == canterlot_proto::limits::OWNER_ACCOUNT {
-        json!([{"reason":"weekly_reserve","provider":provider}])
-    } else {
-        json!([{"reason":"weekly_reserve","provider":provider,"account":account}])
-    };
-    let ids: Vec<Uuid> = sqlx::query_scalar(conversations_of_account!(
-        "and (q.hold_reasons @> $4 or c.reserve_override_until is not null) order by c.id"
-    ))
+    // Разговоры берутся по самому удержанию, а не только по нынешней записи: разговор мог уйти
+    // из неё без смены метки (харнесса не было в отчётах), и тогда его не снял бы никто.
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        "select c.id from conversations c join queue_state q on q.conversation_id=c.id
+           left join machine_harnesses mh on mh.machine_id=c.machine_id and mh.harness=c.harness
+          where c.owner_id=$1 and c.harness=any($2)
+            and (exists(select 1 from jsonb_array_elements(q.hold_reasons) h
+                         where h->>'reason'='weekly_reserve' and h->>'provider'=$4
+                           and coalesce(h->>'account','owner')=$3)
+                 or (coalesce(mh.account,'owner')=$3 and c.reserve_override_until is not null))
+          order by c.id",
+    )
     .bind(owner_id)
     .bind(harnesses)
     .bind(account)
-    .bind(&marker)
+    .bind(provider)
     .fetch_all(&mut *conn)
     .await?;
     let queues = lock_queues(conn, &ids).await?;
@@ -1116,9 +1120,11 @@ async fn leave(
         crunch_enabled: bool,
         resume_pending: bool,
         reserve_override_until: Option<DateTime<Utc>>,
+        /// Разговор всё ещё на этой учётной записи: разрешение обойти резерв — её.
+        on_account: bool,
     }
-    let rows: Vec<Row> = sqlx::query_as("select id,owner_id,crunch_enabled,resume_pending,reserve_override_until from conversations where id=any($1) order by id for no key update")
-        .bind(&ids).fetch_all(&mut *conn).await?;
+    let rows: Vec<Row> = sqlx::query_as("select id,owner_id,crunch_enabled,resume_pending,reserve_override_until,coalesce((select h.account from machine_harnesses h where h.machine_id=c.machine_id and h.harness=c.harness),'owner')=$2 as on_account from conversations c where id=any($1) order by id for no key update")
+        .bind(&ids).bind(account).fetch_all(&mut *conn).await?;
     let hold_key = weekly_key(provider, account);
     let mut payload =
         json!({"provider":provider,"window":"weekly","hold_key":hold_key,"verified":true});
@@ -1142,7 +1148,7 @@ async fn leave(
         if had {
             release_held_notifications_in_tx(conn, id, now).await?;
         }
-        if row.reserve_override_until.is_some() {
+        if row.on_account && row.reserve_override_until.is_some() {
             sqlx::query("update conversations set reserve_override_until=null where id=$1")
                 .bind(id)
                 .execute(&mut *conn)

@@ -27,8 +27,8 @@
 //! Боковые копии и «Ветка отсюда» читают состояние источника одним запросом без замков
 //! (`executions::fork_source`, `branches::history_before`). Всё, что прочитало источник до
 //! фиксации отката, считается созданным раньше него, когда бы ни записались его команды:
-//! граница — момент чтения. Пути боковых чатов и удаления блокируют строки в том же
-//! порядке, что и без отката.
+//! граница — момент чтения. Порядок боковых чатов и удаления записан там же («Боковые
+//! копии и удаление»): откат в нём не участвует и чужих замков им не добавляет.
 
 use std::collections::{HashMap, HashSet};
 
@@ -146,6 +146,9 @@ pub enum RewindError {
     Dispatched,
     #[error("idempotency conflict")]
     IdempotencyConflict,
+    /// Строка пары провайдера занята под очередью: откат повторяют целиком.
+    #[error("provider row is busy")]
+    ProviderBusy,
     #[error("database error")]
     Db(#[from] sqlx::Error),
 }
@@ -158,7 +161,11 @@ impl From<IdempotencyConflict> for RewindError {
 
 impl crate::db::TransientError for RewindError {
     fn is_transient(&self) -> bool {
-        matches!(self, Self::Db(error) if crate::db::is_transient(error))
+        match self {
+            Self::Db(error) => crate::db::is_transient(error),
+            Self::ProviderBusy => true,
+            _ => false,
+        }
     }
 }
 
@@ -1035,9 +1042,10 @@ async fn create_in_tx(
         .await?;
     }
     if live.is_none() {
-        match executions::start_in_tx(conn, owner_id, conversation_id, correlation_id).await {
+        match executions::start_held_in_tx(conn, owner_id, conversation_id, correlation_id).await {
             Ok(_) => {}
             Err(ExecutionError::Db(error)) => return Err(error.into()),
+            Err(ExecutionError::ProviderBusy) => return Err(RewindError::ProviderBusy),
             Err(_) => return Err(RewindError::Refused(RewindRefusal::NotStartable)),
         }
     }
@@ -1345,25 +1353,35 @@ pub(crate) async fn on_execution_ended_in_tx(
     if stopped {
         return Ok(());
     }
-    if !executions::share_provider_without_waiting(conn, owner_id, conversation_id).await? {
-        sqlx::query("update executions set restart_due=true where id=$1")
-            .bind(execution_id)
-            .execute(conn)
-            .await?;
-        return Ok(());
-    }
-    restart_in_tx(conn, owner_id, conversation_id, correlation_id).await
+    restart_in_tx(
+        conn,
+        owner_id,
+        conversation_id,
+        execution_id,
+        correlation_id,
+    )
+    .await
 }
 
+/// Следующий запуск после `execution_id`. Вызывающий держит очередь, поэтому занятая строка
+/// пары не ждётся: запуск отмечается отложенным.
 async fn restart_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     conversation_id: Uuid,
+    execution_id: Uuid,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    match executions::start_in_tx(conn, owner_id, conversation_id, correlation_id).await {
+    match executions::start_held_in_tx(conn, owner_id, conversation_id, correlation_id).await {
         Ok(_) | Err(ExecutionError::AlreadyLive { .. }) => Ok(()),
         Err(ExecutionError::Db(error)) => Err(error),
+        Err(ExecutionError::ProviderBusy) => {
+            sqlx::query("update executions set restart_due=true where id=$1")
+                .bind(execution_id)
+                .execute(conn)
+                .await?;
+            Ok(())
+        }
         // Поднять можно не всегда: старт отказывает раньше, чем что-либо меняет, и сессия
         // остаётся остановленной до «Возобновить».
         Err(refused) => {
@@ -1378,8 +1396,9 @@ async fn restart_in_tx(
 }
 
 /// Отложенные запуски: своя транзакция в общем порядке блокировок — строка провайдера,
-/// затем очередь. Условия проверяются заново: за это время сессию могли запустить или
-/// остановить.
+/// затем очередь. Сюда попадают конец отгороженного исполнения и пробуждение вводом
+/// ([`crate::hibernate::wake_in_tx`]). Условия проверяются заново: за это время сессию могли
+/// запустить или остановить.
 pub async fn run_deferred_restarts(pool: &PgPool) -> Result<(), sqlx::Error> {
     let due: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
         "select e.id,c.id,c.owner_id from executions e
@@ -1409,8 +1428,24 @@ pub async fn run_deferred_restarts(pool: &PgPool) -> Result<(), sqlx::Error> {
                     .bind(execution_id)
                     .fetch_optional(&mut *conn)
                     .await?;
-                if claimed == 1 && matches!(found, Some((_, _, false))) {
-                    restart_in_tx(conn, owner_id, conversation_id, Uuid::now_v7()).await?;
+                match found {
+                    _ if claimed != 1 => {}
+                    Some((_, _, false)) => {
+                        restart_in_tx(
+                            conn,
+                            owner_id,
+                            conversation_id,
+                            execution_id,
+                            Uuid::now_v7(),
+                        )
+                        .await?;
+                    }
+                    // Остановку владельцем отложенный запуск не отменяет.
+                    Some(_) => {}
+                    // Не откат: отложено пробуждение, оно само проверит, будить ли ещё.
+                    None => {
+                        crate::hibernate::wake_in_tx(conn, conversation_id, Uuid::now_v7()).await?;
+                    }
                 }
                 Ok(())
             })

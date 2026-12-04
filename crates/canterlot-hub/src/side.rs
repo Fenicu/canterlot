@@ -2,6 +2,10 @@
 //!
 //! Копия не видна в списках, не шлёт пушей и не трогает очередь родителя. Строка
 //! `conversations.side_of` — единственная связь; удаление идёт приложением, без каскада.
+//!
+//! Порядок блокировок общий для хаба (docs/design/README.md, «Боковые копии и удаление»):
+//! замок владельца, курсоры журналов, строка провайдера, очереди, строки разговоров. Копии
+//! заводят и убирают только под замком владельца, а их очереди берутся раньше строк.
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -58,6 +62,9 @@ pub enum SideError {
     ParentBusy,
     #[error("side execution is live")]
     Live,
+    /// Замок вне порядка не достался: удаление повторяют целиком.
+    #[error("side chat is busy")]
+    Busy,
     #[error("database error")]
     Db(#[from] sqlx::Error),
 }
@@ -164,12 +171,16 @@ pub async fn create(
     .is_some_and(|machine| registry.has_capability(machine, CAPABILITY_SIDE_CHAT_V1));
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
-            // Строка родителя — общий замок создания, удаления и пересоздания.
+            // Замок владельца — общий для создания, удаления и пересоздания копии: под ним
+            // удаление знает все копии раньше, чем берёт их очереди.
+            crate::conversations::lock_owner(&mut *conn, owner_id).await?;
+            // Строка родителя не даёт ему уйти в корзину. Ключ она не меняет, поэтому
+            // ссылкам на родителя, которые пишет старт его копии, не мешает.
             let parent = sqlx::query(
                 "select machine_id,harness,workdir,model,effort,title,side_of
                    from conversations
                   where id=$1 and owner_id=$2 and trashed_at is null
-                  for update",
+                  for no key update",
             )
             .bind(parent_id)
             .bind(owner_id)
@@ -261,6 +272,64 @@ pub(crate) async fn insert_copy_in_tx(
     Ok(id)
 }
 
+/// Курсоры журналов разговоров `$1` и всех их копий у владельца `$2`.
+macro_rules! family_journals {
+    () => {
+        "from journal_cursors j
+           join executions e on e.id=j.execution_id
+           join conversations c on c.id=e.conversation_id
+          where (c.id=any($1) or c.side_of=any($1)) and c.owner_id=$2"
+    };
+}
+
+/// Курсоры журналов и очереди разговоров `ids` и всех их копий; возвращает разговоры, чьи
+/// очереди взяты. Берутся раньше любой их строки: старт копии держит её очередь и потом пишет
+/// в её строку, а приём пачки копии держит курсор и ждёт строку провайдера, за которой разбор
+/// лимитов ждёт очередь родителя. Вызывающий держит замок владельца.
+///
+/// Первая пачка нового исполнения могла фиксироваться, пока ждали очереди: её курсора первый
+/// просмотр не видел, а следующая пачка держит его и ждёт очередь. Поэтому под очередями
+/// курсоры берутся только без ожидания, и `None` значит, что всю транзакцию надо откатить и
+/// повторить. Пока очереди взяты, новый курсор исполнения не появится: его привязка берёт
+/// очередь раньше. Поэтому повторный вызов для той же семьи внутри транзакции ничего не ждёт.
+pub(crate) async fn lock_family_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    ids: &[Uuid],
+) -> Result<Option<Vec<Uuid>>, sqlx::Error> {
+    sqlx::query(concat!(
+        "select j.journal_id ",
+        family_journals!(),
+        " order by j.journal_id for update of j"
+    ))
+    .bind(ids)
+    .bind(owner_id)
+    .execute(&mut *conn)
+    .await?;
+    let queues: Vec<Uuid> = sqlx::query_scalar(
+        "select q.conversation_id from queue_state q
+           join conversations c on c.id=q.conversation_id
+          where (c.id=any($1) or c.side_of=any($1)) and c.owner_id=$2
+          order by q.conversation_id for update of q",
+    )
+    .bind(ids)
+    .bind(owner_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let complete: bool = sqlx::query_scalar(concat!(
+        "with held as materialized (select j.journal_id ",
+        family_journals!(),
+        " for update of j skip locked) select (select count(*) from held) = (select count(*) ",
+        family_journals!(),
+        ")"
+    ))
+    .bind(ids)
+    .bind(owner_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(complete.then_some(queues))
+}
+
 /// Удаление копии: сначала остановка, затем обычный путь удаления. Ответ `false` —
 /// исполнение ещё живо, его остановку заказали, строки уберёт следующий проход.
 pub(crate) async fn stop_and_delete_in_tx(
@@ -280,7 +349,8 @@ pub(crate) async fn stop_and_delete_in_tx(
 }
 
 /// Остановка и удаление всех копий родителя: чата владельца и копий отчётов.
-/// Возвращает `false`, если какая-то копия ещё остановится.
+/// Возвращает `false`, если какая-то копия ещё остановится. Вызывающий уже взял
+/// [`lock_family_in_tx`]: здесь берутся строки копий.
 pub(crate) async fn stop_and_delete_for_parent_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -305,37 +375,62 @@ pub async fn remove(
     parent_id: Uuid,
     correlation_id: Uuid,
 ) -> Result<bool, SideError> {
-    let removed = crate::db::in_tx(pool, move |conn| {
+    const ATTEMPTS: u32 = 3;
+    let mut attempt = 1;
+    loop {
+        match remove_once(pool, owner_id, parent_id, correlation_id).await {
+            Err(SideError::Busy) if attempt < ATTEMPTS => {
+                tokio::time::sleep(crate::db::retry_delay(Uuid::now_v7(), attempt)).await;
+                attempt += 1;
+            }
+            removed => return removed,
+        }
+    }
+}
+
+async fn remove_once(
+    pool: &PgPool,
+    owner_id: Uuid,
+    parent_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<bool, SideError> {
+    crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
-            let parent: Option<Uuid> = sqlx::query_scalar(
-                "select id from conversations where id=$1 and owner_id=$2 for update",
+            // Строку родителя удаление копии не берёт: с созданием копии его разводит
+            // замок владельца.
+            crate::conversations::lock_owner(&mut *conn, owner_id).await?;
+            let found: bool = sqlx::query_scalar(
+                "select exists(select 1 from conversations where id=$1 and owner_id=$2)",
             )
             .bind(parent_id)
             .bind(owner_id)
-            .fetch_optional(&mut *conn)
+            .fetch_one(&mut *conn)
             .await?;
-            if parent.is_none() {
+            if !found {
                 return Err(SideError::NotFound);
             }
             let side: Option<Uuid> = sqlx::query_scalar(
-                "select id from conversations where side_of=$1 and side_kind='chat' for update",
+                "select id from conversations where side_of=$1 and side_kind='chat'",
             )
             .bind(parent_id)
             .fetch_optional(&mut *conn)
             .await?;
             let Some(side) = side else { return Ok(false) };
+            lock_family_in_tx(&mut *conn, owner_id, &[side])
+                .await?
+                .ok_or(SideError::Busy)?;
             stop_and_delete_in_tx(&mut *conn, owner_id, side, correlation_id)
                 .await
                 .map_err(|error| match error {
                     crate::deletion::DeleteError::Live => SideError::Live,
                     crate::deletion::DeleteError::NotFound => SideError::NotFound,
                     crate::deletion::DeleteError::Db(error) => SideError::Db(error),
+                    crate::deletion::DeleteError::Busy => SideError::Busy,
                     _ => SideError::Live,
                 })
         })
     })
-    .await?;
-    Ok(removed)
+    .await
 }
 
 /// Ввод в боковой чат сам поднимает исполнение: следующая копия форкается заново.
@@ -378,12 +473,16 @@ pub(crate) async fn start_for_input_in_tx(
         .retain(|reason| *reason != PauseReason::UserStop);
     let slot = queue.slot()?;
     queue.save(&mut *conn, &slot, None, correlation_id).await?;
-    match executions::start_in_tx(&mut *conn, owner_id, conversation_id, correlation_id).await {
+    match executions::start_held_in_tx(&mut *conn, owner_id, conversation_id, correlation_id).await
+    {
         Ok(_) => Ok(()),
         Err(executions::ExecutionError::AlreadyLive { .. }) => Ok(()),
         Err(executions::ExecutionError::Db(error)) => Err(SideError::Db(error)),
-        // Откат родителя зафиксировался между проверкой и стартом, или форкать пока нечего.
-        Err(executions::ExecutionError::ParentRewinding) => {
+        // Откат родителя зафиксировался между проверкой и стартом, форкать пока нечего или
+        // сменившаяся строка пары занята: копию поднимет обход.
+        Err(
+            executions::ExecutionError::ParentRewinding | executions::ExecutionError::ProviderBusy,
+        ) => {
             hold_for_parent_in_tx(conn, conversation_id, correlation_id).await?;
             Ok(())
         }
@@ -627,10 +726,15 @@ async fn release_waiting(pool: &PgPool) -> Result<(), sqlx::Error> {
 
 async fn release_one(pool: &PgPool, id: Uuid, owner_id: Uuid) -> Result<(), sqlx::Error> {
     let mut tx = crate::db::begin(pool).await?;
+    // Строка провайдера раньше очереди: снятие удержания уже берёт очередь копии.
+    executions::share_provider_in_tx(&mut tx, owner_id, id).await?;
     clear_hold(&mut tx, id).await?;
-    match executions::start_in_tx(&mut tx, owner_id, id, Uuid::now_v7()).await {
-        // Родитель не готов (откат или нет записи для форка): удержание остаётся.
-        Err(executions::ExecutionError::ParentRewinding) => tx.rollback().await,
+    match executions::start_held_in_tx(&mut tx, owner_id, id, Uuid::now_v7()).await {
+        // Родитель не готов (откат или нет записи для форка) или сменившаяся строка пары
+        // занята: удержание остаётся.
+        Err(
+            executions::ExecutionError::ParentRewinding | executions::ExecutionError::ProviderBusy,
+        ) => tx.rollback().await,
         Err(executions::ExecutionError::Db(error)) => {
             let _ = tx.rollback().await;
             Err(error)

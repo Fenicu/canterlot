@@ -70,6 +70,9 @@ pub enum AcceptError {
     NotParent,
     #[error("idempotency conflict")]
     IdempotencyConflict,
+    /// Замок вне порядка не достался: приём повторяют целиком.
+    #[error("session is busy")]
+    Busy,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -203,6 +206,7 @@ fn tool_error(error: AcceptError) -> ToolError {
         AcceptError::NotDelegated => ToolError::new(ToolErrorCode::NotDelegated),
         AcceptError::NotParent => ToolError::new(ToolErrorCode::NotParent),
         AcceptError::IdempotencyConflict => ToolError::new(ToolErrorCode::InvalidArguments),
+        AcceptError::Busy => ToolError::new(ToolErrorCode::Internal),
         AcceptError::Db(error) => error.into(),
     }
 }
@@ -214,18 +218,47 @@ pub async fn accept(
     arguments: Value,
 ) -> Result<Value, ToolError> {
     let args: AcceptArgs = parse_arguments("session_accept", arguments)?;
+    const ATTEMPTS: u32 = 3;
+    let mut attempt = 1;
+    let (target, state) = loop {
+        match accept_once(context, caller, args.session_id, args.force).await {
+            Ok(done) => break done,
+            Err(Attempt::Busy) if attempt < ATTEMPTS => {
+                tokio::time::sleep(crate::db::retry_delay(Uuid::now_v7(), attempt)).await;
+                attempt += 1;
+            }
+            Err(Attempt::Busy) => return Err(tool_error(AcceptError::Busy)),
+            Err(Attempt::Failed(error)) => return Err(error),
+        }
+    };
+    wake(context.dispatcher.as_ref(), &context.pool, target);
+    Ok(json!({"status": state.as_str(), "hint": state.hint()}))
+}
+
+/// Исход одной транзакции приёма инструментом: занятый замок повторяется целиком.
+enum Attempt {
+    Busy,
+    Failed(ToolError),
+}
+
+impl<E: Into<ToolError>> From<E> for Attempt {
+    fn from(error: E) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
+async fn accept_once(
+    context: &ToolContext,
+    caller: &Caller,
+    session_id: Uuid,
+    force: bool,
+) -> Result<(Uuid, AcceptState), Attempt> {
     let mut tx = crate::db::begin(&context.pool).await?;
     // Владелец раньше строк разговоров: тот же порядок у создания, удаления и архивации.
     conversations::lock_owner(&mut tx, caller.owner_id).await?;
     let me = access::caller_in_tx(&mut tx, caller.owner_id, caller.conversation_id).await?;
-    let target = access::target_in_tx(
-        &mut tx,
-        &context.config,
-        &me,
-        caller.owner_id,
-        args.session_id,
-    )
-    .await?;
+    let target =
+        access::target_in_tx(&mut tx, &context.config, &me, caller.owner_id, session_id).await?;
     let parent = parent_of(&mut tx, caller.owner_id, target.id)
         .await?
         .ok_or_else(|| ToolError::new(ToolErrorCode::SessionNotFound))?;
@@ -236,21 +269,18 @@ pub async fn accept(
         let adopted = matches!(error, AcceptError::NotParent | AcceptError::NotDelegated)
             && super::plan::owns_executor_in_tx(&mut tx, caller.owner_id, me.id, target.id).await?;
         if !adopted {
-            return Err(tool_error(error));
+            return Err(tool_error(error).into());
         }
     }
-    access::check_accept(&me, &target, args.force)?;
-    let state = begin_in_tx(
-        &mut tx,
-        caller.owner_id,
-        target.id,
-        args.force,
-        caller.call_id,
-    )
-    .await?;
+    access::check_accept(&me, &target, force)?;
+    let state = begin_in_tx(&mut tx, caller.owner_id, target.id, force, caller.call_id)
+        .await
+        .map_err(|error| match error {
+            AcceptError::Busy => Attempt::Busy,
+            error => Attempt::Failed(tool_error(error)),
+        })?;
     tx.commit().await?;
-    wake(context.dispatcher.as_ref(), &context.pool, target.id);
-    Ok(json!({"status": state.as_str(), "hint": state.hint()}))
+    Ok((target.id, state))
 }
 
 /// Владелец принимает любую делегированную сессию; повтор с тем же ключом отвечает тем же.
@@ -286,7 +316,7 @@ pub async fn accept_for_owner(
                 if depth == 0 && !has_worktree {
                     return Err(AcceptError::NotDelegated);
                 }
-                Ok::<_, AcceptError>(begin_in_tx(conn, owner_id, id, force, correlation_id).await?)
+                begin_in_tx(conn, owner_id, id, force, correlation_id).await
             })
         },
     )
@@ -311,16 +341,25 @@ pub async fn begin_in_tx(
     id: Uuid,
     force: bool,
     correlation_id: Uuid,
-) -> Result<AcceptState, sqlx::Error> {
+) -> Result<AcceptState, AcceptError> {
     conversations::lock_owner(conn, owner_id).await?;
-    send::lock_queue(conn, id).await?;
+    // Общий порядок хаба: курсоры, очереди сессии и копий, строка сессии. Только потом
+    // уходят копии с их событиями.
+    crate::side::lock_family_in_tx(conn, owner_id, &[id])
+        .await?
+        .ok_or(AcceptError::Busy)?;
+    sqlx::query("select id from conversations where id=$1 for no key update")
+        .bind(id)
+        .execute(&mut *conn)
+        .await?;
     // Приём убирает рабочую копию: боковой чат в ней жить не может. Копия уходит
     // первой, а её заказанная остановка не ждёт приёма.
     let _ = crate::side::stop_and_delete_for_parent_in_tx(conn, owner_id, id, correlation_id)
         .await
         .map_err(|error| match error {
-            crate::deletion::DeleteError::Db(error) => error,
-            _ => sqlx::Error::RowNotFound,
+            crate::deletion::DeleteError::Db(error) => AcceptError::Db(error),
+            crate::deletion::DeleteError::Busy => AcceptError::Busy,
+            _ => AcceptError::Db(sqlx::Error::RowNotFound),
         })?;
     let child = load_child(conn, owner_id, id)
         .await?

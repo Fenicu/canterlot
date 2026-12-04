@@ -76,6 +76,9 @@ pub enum IngestError {
     Database,
     #[error("rejected_value")]
     RejectedValue,
+    /// Курсор, нужный вне порядка блокировок, занят: транзакцию повторяют целиком.
+    #[error("journal_busy")]
+    Busy,
 }
 
 impl IngestError {
@@ -86,7 +89,7 @@ impl IngestError {
 
     /// Запись не применена, и повтор без обновления хаба или воркера даст тот же итог.
     fn stops_journal(&self) -> bool {
-        !matches!(self, Self::Database | Self::CredentialRevoked)
+        !matches!(self, Self::Database | Self::CredentialRevoked | Self::Busy)
     }
 }
 
@@ -108,6 +111,17 @@ impl From<ExecutionError> for IngestError {
         }
     }
 }
+
+/// Наблюдение сверки с разобранными идентификатором, поколением и состоянием.
+type ReconcileFact = (
+    Uuid,
+    i64,
+    ExecutionState,
+    canterlot_proto::worker::v1::ExecutionObservation,
+);
+
+/// Сколько раз повторяется транзакция, которой не достался курсор вне порядка.
+const BUSY_ATTEMPTS: u32 = 3;
 
 #[derive(Clone)]
 pub struct Ingest {
@@ -201,27 +215,12 @@ impl Ingest {
         self
     }
 
-    pub async fn reconcile(
+    /// Одна транзакция сверки: очереди всех разговоров машины, затем итоги.
+    async fn reconcile_once(
         &self,
         machine_id: Uuid,
-        report: &ReconcileReport,
+        observations: Vec<ReconcileFact>,
     ) -> Result<(), IngestError> {
-        let observations = report
-            .executions
-            .iter()
-            .map(|observation| {
-                Ok((
-                    parse_id(&observation.execution_id)?,
-                    i64::try_from(observation.generation)
-                        .map_err(|_| IngestError::InvalidRecord)?,
-                    observation
-                        .state
-                        .parse::<ExecutionState>()
-                        .map_err(|_| IngestError::InvalidRecord)?,
-                    observation.clone(),
-                ))
-            })
-            .collect::<Result<Vec<_>, IngestError>>()?;
         let pool = self.pool.clone();
         let registry = self.registry.clone();
         crate::db::in_tx::<(), IngestError, _>(&pool, move |conn| {
@@ -332,7 +331,43 @@ impl Ingest {
                 Ok(())
             })
         })
-        .await?;
+        .await
+    }
+
+    pub async fn reconcile(
+        &self,
+        machine_id: Uuid,
+        report: &ReconcileReport,
+    ) -> Result<(), IngestError> {
+        let observations = report
+            .executions
+            .iter()
+            .map(|observation| {
+                Ok((
+                    parse_id(&observation.execution_id)?,
+                    i64::try_from(observation.generation)
+                        .map_err(|_| IngestError::InvalidRecord)?,
+                    observation
+                        .state
+                        .parse::<ExecutionState>()
+                        .map_err(|_| IngestError::InvalidRecord)?,
+                    observation.clone(),
+                ))
+            })
+            .collect::<Result<Vec<_>, IngestError>>()?;
+        let mut attempt = 1;
+        loop {
+            match self.reconcile_once(machine_id, observations.clone()).await {
+                Err(IngestError::Busy) if attempt < BUSY_ATTEMPTS => {
+                    tokio::time::sleep(crate::db::retry_delay(Uuid::now_v7(), attempt)).await;
+                    attempt += 1;
+                }
+                outcome => {
+                    outcome?;
+                    break;
+                }
+            }
+        }
         if let Some(dispatcher) = &self.dispatcher {
             for conversation in
                 crate::dispatcher::queued_conversations(&self.pool, Some(machine_id)).await?
@@ -362,10 +397,20 @@ impl Ingest {
         kind: JournalKind,
         batch: &JournalRecords,
     ) -> (Result<IngestOutcome, IngestError>, BatchProgress) {
-        let mut progress = BatchProgress::default();
-        let result = self
-            .apply_batch_inner(machine_id, credential, kind, batch, &mut progress)
-            .await;
+        let mut attempt = 1;
+        let (result, progress) = loop {
+            let mut progress = BatchProgress::default();
+            let result = self
+                .apply_batch_inner(machine_id, credential, kind, batch, &mut progress)
+                .await;
+            // Повтор перечитывает курсор и пропускает уже зафиксированные записи.
+            if matches!(result, Err(IngestError::Busy)) && attempt < BUSY_ATTEMPTS {
+                tokio::time::sleep(crate::db::retry_delay(Uuid::now_v7(), attempt)).await;
+                attempt += 1;
+                continue;
+            }
+            break (result, progress);
+        };
         match &result {
             Err(error) => tracing::warn!(kind = %error, machine_id = %machine_id,
                 journal_id = ?Uuid::parse_str(&batch.journal_id).ok(), "ingest rejected"),
@@ -590,6 +635,10 @@ impl Ingest {
                 .registry
                 .as_ref()
                 .and_then(|registry| registry.current_secrets_epoch(machine_id));
+            if let Err(error) = lock_journal_of_a_dead_end(&mut tx, machine_id, body).await {
+                let _ = tx.rollback().await;
+                return Err(error);
+            }
             let ignored = match apply_journal_body(
                 &mut tx,
                 machine_id,
@@ -692,6 +741,9 @@ impl Ingest {
         if pending.is_empty() {
             return Ok(IngestOutcome::Committed { up_to_seq });
         }
+        let last_seq = pending.iter().map(|(record, _)| record.seq).max();
+        let last_seq =
+            i64::try_from(last_seq.unwrap_or(0)).map_err(|_| IngestError::InvalidRecord)?;
         let (changed_limits, up_to_seq, ignored_count, failure, gap): SjBatchOutcome =
             crate::db::in_tx::<SjBatchOutcome, IngestError, _>(&pool, move |conn| {
             Box::pin(async move {
@@ -718,6 +770,22 @@ impl Ingest {
                 let rows = sqlx::query_as("select machine_id, kind, committed_seq, last_record_digest from journal_cursors where journal_id = $1 for update")
                     .bind(journal_id).fetch_all(&mut *conn).await?;
                 (up_to_seq, last_digest) = checked_cursor(machine_id, JournalKind::Sj, rows)?;
+                // Пакет прошёл `discard_deleted`, а потом мог ждать удаление на этом курсоре:
+                // записи удалённого разговора подтверждаются без применения.
+                let discarded: Option<i64> = sqlx::query_scalar(
+                    "update journal_cursors set committed_seq=greatest(committed_seq,$2),
+                         updated_at=clock_timestamp()
+                     where journal_id=$1 and discarded returning committed_seq",
+                )
+                .bind(journal_id)
+                .bind(last_seq)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if let Some(committed) = discarded {
+                    let committed =
+                        u64::try_from(committed).map_err(|_| IngestError::Database)?;
+                    return Ok((changed_limits, committed, 0, None, None));
+                }
                 // Строки пар (провайдер, учётная запись) берутся в отсортированном порядке.
                 // Факт без метки получает учётную запись так же, как при применении ниже.
                 let mut providers: BTreeSet<(String, String)> = BTreeSet::new();
@@ -759,6 +827,26 @@ impl Ingest {
                 });
                 sqlx::query("select q.conversation_id from queue_state q join executions e on e.conversation_id = q.conversation_id join conversations c on c.id = q.conversation_id where e.id = coalesce((select execution_id from journal_cursors where journal_id = $1), $2) and c.machine_id = $3 for update of q")
                     .bind(journal_id).bind(opened).bind(machine_id).fetch_optional(&mut *conn).await?;
+                // Разговор могли удалить после `discard_deleted`, но раньше, чем эта пачка
+                // привязала курсор: отбрасывать удалению было нечего. Очередь дождалась его,
+                // поэтому надгробие уже видно.
+                if let Some(execution) = opened
+                    && crate::deletion::execution_tombstoned(&mut *conn, machine_id, execution)
+                        .await?
+                {
+                    let committed: i64 = sqlx::query_scalar(
+                        "update journal_cursors set committed_seq=greatest(committed_seq,$2),
+                             closed=true, discarded=true, updated_at=clock_timestamp()
+                         where journal_id=$1 returning committed_seq",
+                    )
+                    .bind(journal_id)
+                    .bind(last_seq)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    let committed =
+                        u64::try_from(committed).map_err(|_| IngestError::Database)?;
+                    return Ok((changed_limits, committed, 0, None, None));
+                }
                 // Конец отгороженного исполнения меняет строку разговора, а события пачка пишет
                 // раньше: строка берётся здесь, до первого из них.
                 sqlx::query("select c.id from conversations c join executions e on e.conversation_id = c.id where e.id = coalesce((select execution_id from journal_cursors where journal_id = $1), $2) and c.machine_id = $3 and e.retired_reason is not null for no key update of c")
@@ -1612,12 +1700,10 @@ async fn apply_body(
                         }
                         sqlx::query("update commands set delivery_state = 'completed', completed_at = coalesce(completed_at, now()), result = case when kind in ('stop_execution', 'resolve_owner_lost') then jsonb_build_object('outcome', $3::text) else jsonb_build_object('status', 'superseded') end, last_status = case when kind = 'interrupt' then 'superseded' else last_status end where execution_id = $1 and machine_id = $2 and kind in ('stop_execution', 'interrupt', 'resolve_owner_lost') and delivery_state <> 'completed'")
                             .bind(execution_id).bind(machine_id).bind(&stored_outcome).execute(&mut *conn).await?;
-                        if let Some(outcome) = stored_outcome.as_deref().filter(|outcome| {
-                            matches!(
-                                *outcome,
-                                "supervisor_died" | "admin_resolved" | "machine_rebooted"
-                            )
-                        }) {
+                        if let Some(outcome) = stored_outcome
+                            .as_deref()
+                            .filter(|outcome| ends_without_supervisor(outcome))
+                        {
                             close_dead_journal(
                                 conn,
                                 machine_id,
@@ -2396,6 +2482,7 @@ impl Ingest {
                 IngestError::Database | IngestError::Execution | IngestError::RejectedValue => {
                     tonic::Status::internal(message)
                 }
+                IngestError::Busy => tonic::Status::unavailable(message),
                 IngestError::UnknownRecord
                 | IngestError::InvalidRecord
                 | IngestError::JournalKindMismatch => tonic::Status::invalid_argument(message),
@@ -2474,6 +2561,7 @@ impl crate::grpc::Ingest for Ingest {
         Ingest::reconcile(self, machine_id, &report)
             .await
             .map_err(|error| match error {
+                IngestError::Busy => tonic::Status::unavailable(error.to_string()),
                 IngestError::InvalidRecord => tonic::Status::invalid_argument(error.to_string()),
                 _ => tonic::Status::internal(error.to_string()),
             })
@@ -3450,8 +3538,54 @@ async fn apply_owner_reclaimed(
     Ok(false)
 }
 
+/// Исходы, после которых журнал фактов за сопровождение закрывает хаб.
+fn ends_without_supervisor(outcome: &str) -> bool {
+    matches!(
+        outcome,
+        "supervisor_died" | "admin_resolved" | "machine_rebooted"
+    )
+}
+
+/// Факт конца без сопровождения в CJ: очередь ещё не взята, и курсор журнала фактов берётся
+/// раньше неё, в обычном порядке — корзина и удаление держат курсор и ждут очередь.
+async fn lock_journal_of_a_dead_end(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    body: &Body,
+) -> Result<(), IngestError> {
+    let Body::ExecutionState(fact) = body else {
+        return Ok(());
+    };
+    let ends = matches!(
+        fact.state.parse(),
+        Ok(ExecutionState::Stopped | ExecutionState::Failed)
+    ) && ends_without_supervisor(&fact.outcome);
+    let Ok(execution_id) = Uuid::parse_str(&fact.execution_id) else {
+        return Ok(());
+    };
+    if !ends {
+        return Ok(());
+    }
+    sqlx::query(
+        "select j.journal_id from journal_cursors j
+           join executions e on e.id=j.execution_id
+           join conversations c on c.id=e.conversation_id
+          where e.id=$1 and c.machine_id=$2 and j.kind='sj' and not j.closed
+          order by j.journal_id for update of j",
+    )
+    .bind(execution_id)
+    .bind(machine_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Сопровождение журнал уже не закроет: всё, что от него осталось, воркер отдал раньше итога,
 /// поэтому незавершённым блокам ждать больше нечего.
+///
+/// Вызывающий держит очередь (приём SJ, сверка, CJ после перехода), поэтому курсоры берутся
+/// только без ожидания; занятый откатывает транзакцию до повтора. В CJ он уже взят раньше
+/// очереди ([`lock_journal_of_a_dead_end`]).
 async fn close_dead_journal(
     conn: &mut PgConnection,
     machine_id: Uuid,
@@ -3468,6 +3602,20 @@ async fn close_dead_journal(
         generation,
         reason: outcome.into(),
     };
+    let complete: bool = sqlx::query_scalar(
+        "with held as materialized (
+           select journal_id from journal_cursors
+            where execution_id=$1 and kind='sj' and not closed for update skip locked
+         )
+         select (select count(*) from held) = (select count(*) from journal_cursors
+            where execution_id=$1 and kind='sj' and not closed)",
+    )
+    .bind(execution_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !complete {
+        return Err(IngestError::Busy);
+    }
     blocks::close_journal(conn, &run, &fact, correlation_id).await?;
     let closed = sqlx::query_scalar::<_, Uuid>(
         "update journal_cursors set closed = true
