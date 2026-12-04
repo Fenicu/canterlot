@@ -876,7 +876,9 @@ impl PiAdapter {
             check_resume(Path::new(&session))
                 .map_err(|_| AdapterError::StartFailed("native_session_missing"))?;
         }
-        let mut translator = Translator::new(&session, &self.model);
+        // Свой переводчик и своя метка у каждого процесса: продолжение, перезапуск
+        // ради инструкций и запасной запуск пишут в тот же файл сессии.
+        let mut translator = Translator::new(&session, Uuid::now_v7(), &self.model);
         translator.set_mode(self.mode);
         self.translator = Some(translator);
         self.spec = Some(spec.clone());

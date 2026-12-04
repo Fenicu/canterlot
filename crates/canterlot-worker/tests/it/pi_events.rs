@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 fn translate_frames(frames: Vec<Value>) -> Vec<AdapterEvent> {
     let command = Uuid::now_v7();
-    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
     translator.begin_run(command);
     let mut events = Vec::new();
     for frame in frames {
@@ -103,6 +103,34 @@ fn turn_with_reasoning() -> Vec<Value> {
 }
 
 #[test]
+fn block_ids_are_stable_for_one_process_and_differ_between_processes() {
+    let ids = |process: Uuid| {
+        let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", process, "mock/m");
+        translator.begin_run(Uuid::now_v7());
+        let events: Vec<AdapterEvent> = fixture_frames("tool_call")
+            .iter()
+            .flat_map(|frame| translator.on_frame(frame))
+            .collect();
+        blocks(&events)
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect::<Vec<_>>()
+    };
+    let (one, two) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let first = ids(one);
+    assert!(!first.is_empty());
+    assert_eq!(
+        first.len(),
+        first.iter().collect::<BTreeSet<_>>().len(),
+        "ids inside a process are unique"
+    );
+    assert_eq!(first, ids(one));
+    let second = ids(two);
+    assert_eq!(second.len(), first.len());
+    assert!(second.iter().all(|id| !first.contains(id)));
+}
+
+#[test]
 fn turn_fixture_yields_text_reasoning_and_run_finished_completed() {
     let events = translate_frames(turn_with_reasoning());
     let kinds: Vec<BlockKind> = blocks(&events).into_iter().map(|(_, kind)| kind).collect();
@@ -141,7 +169,7 @@ fn turn_fixture_yields_text_reasoning_and_run_finished_completed() {
 #[test]
 fn tool_fixture_releases_card_at_execution_start_as_cli_policy() {
     let command = Uuid::now_v7();
-    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
     translator.begin_run(command);
     let mut events = Vec::new();
     let mut card_at_start = false;
@@ -176,7 +204,7 @@ fn final_message_wins_over_deltas_with_diagnostic() {
         }
     }
     let command = Uuid::now_v7();
-    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
     translator.begin_run(command);
     let mut events = Vec::new();
     for frame in frames {
@@ -207,7 +235,7 @@ fn abort_fixture_ends_interrupted() {
 #[test]
 fn auto_retry_maps_to_retry_and_extension_error_to_diagnostic() {
     let command = Uuid::now_v7();
-    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
     translator.begin_run(command);
     let retry = translator.on_frame(&json!({
         "type": "auto_retry_start",
@@ -274,7 +302,7 @@ fn call_end(id: &str, executed: bool) -> Value {
 }
 
 fn gated_translator() -> Translator {
-    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
     translator.set_mode(RunMode::Ask);
     translator.begin_run(Uuid::now_v7());
     translator
@@ -299,7 +327,7 @@ fn accepted(events: &[AdapterEvent]) -> Vec<Uuid> {
 
 #[test]
 fn steered_user_messages_prove_queued_steers_in_order() {
-    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
     translator.begin_run(Uuid::now_v7());
     let first = Uuid::now_v7();
     let second = Uuid::now_v7();
@@ -320,7 +348,7 @@ fn steered_user_messages_prove_queued_steers_in_order() {
 
 #[test]
 fn steered_text_mismatch_reports_a_diagnostic_and_proves_nothing() {
-    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
     translator.begin_run(Uuid::now_v7());
     let command = Uuid::now_v7();
     translator.steer_queued(command, "Expected");
@@ -344,7 +372,7 @@ fn steered_text_mismatch_reports_a_diagnostic_and_proves_nothing() {
 
 #[test]
 fn cleared_queue_drops_matching_steers_without_proof() {
-    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
     translator.begin_run(Uuid::now_v7());
     let command = Uuid::now_v7();
     translator.steer_queued(command, "Queued");
@@ -394,7 +422,7 @@ fn compaction_fixture_yields_started_and_finished_manual() {
 
 #[test]
 fn compaction_without_a_result_is_not_ok() {
-    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
     translator.begin_run(Uuid::now_v7());
     let events = translator.on_frame(&json!({
         "type": "compaction_end",
@@ -415,7 +443,7 @@ fn compaction_without_a_result_is_not_ok() {
 
 #[test]
 fn assistant_image_content_becomes_media() {
-    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", "mock/m");
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
     translator.begin_run(Uuid::now_v7());
     translator.on_frame(&json!({
         "type": "message_start",
