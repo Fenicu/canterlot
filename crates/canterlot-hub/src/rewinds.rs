@@ -1670,9 +1670,8 @@ const VIEW_SQL: &str =
 
 /// История, которую получил агент: из принятой выдачи, а до неё — снятая при откате.
 fn shown_excerpt(row: &PgRow) -> Result<String, sqlx::Error> {
-    Ok(row
-        .try_get::<Option<String>, _>("sent_excerpt")?
-        .map_or_else(|| row.try_get("excerpt"), Ok)?)
+    row.try_get::<Option<String>, _>("sent_excerpt")?
+        .map_or_else(|| row.try_get("excerpt"), Ok)
 }
 
 fn view(row: &PgRow) -> Result<RewindView, sqlx::Error> {

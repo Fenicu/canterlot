@@ -194,7 +194,7 @@ pub(crate) async fn share_provider_without_waiting(
     };
     let account = crate::limits::harness_account(conn, machine_id, &harness).await?;
     // Строки ещё нет — держать её некому.
-    Ok(sqlx::query_scalar(
+    sqlx::query_scalar(
         "select not exists(select 1 from provider_limits where provider=$1 and account=$2)
              or exists(select 1 from provider_limits where provider=$1 and account=$2
                        for share skip locked)",
@@ -202,7 +202,7 @@ pub(crate) async fn share_provider_without_waiting(
     .bind(provider)
     .bind(&account)
     .fetch_one(conn)
-    .await?)
+    .await
 }
 
 /// Копию убирают или уже убрали.
