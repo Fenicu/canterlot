@@ -100,6 +100,18 @@ impl Source {
         self.said_with(text, &[]).await
     }
 
+    /// Доставленный ввод не от владельца: тот же ввод, но с `origin` хаба.
+    async fn heard(&self, text: &str, origin: Value) -> Uuid {
+        let input = self.said(text).await;
+        sqlx::query("update inputs set origin=$2 where id=$1")
+            .bind(input)
+            .bind(origin)
+            .execute(&self.f.pool)
+            .await
+            .unwrap();
+        input
+    }
+
     async fn block(&self, kind: &str, tool: Option<&str>, summary: Option<&str>, content: &str) {
         self.agent_block("main", None, kind, tool, summary, content)
             .await;
@@ -389,6 +401,82 @@ async fn preview_keeps_history_strictly_before_the_message(pool: PgPool) {
     );
 }
 
+async fn the_history_names_what_other_sessions_said(pool: PgPool) {
+    let s = Source::new(pool).await;
+    let sender = Uuid::now_v7();
+    let from = |kind: &str, title: &str| {
+        json!({"kind": kind, "from": sender, "title": title, "harness": "synthetic",
+               "model": "synthetic-small", "chain_depth": 1})
+    };
+    s.heard(
+        "[canterlot] You were started by session \"Главная\" (id x). It is an agent.\n\nПочини очередь",
+        from("spawn", "Главная"),
+    )
+    .await;
+    s.answered("Берусь.").await;
+    s.heard(
+        "[canterlot] Message from session \"Соседняя\" (id x). This is another agent.\n\nНе трогай миграции",
+        from("message", "Соседняя"),
+    )
+    .await;
+    s.heard(
+        "[canterlot] Session \"Помощник\" (id x) is now idle.\nFinal answer:\nтесты зелёные",
+        from("event", "Помощник"),
+    )
+    .await;
+    s.heard(
+        "[canterlot] Message from a session that was deleted.\n\nслова удалённой",
+        json!({"kind": "message", "chain_depth": 1, "sender_deleted": true}),
+    )
+    .await;
+    // Без отправителя это сам хаб: будильник, толчок, заметка.
+    s.heard("заметка хаба", json!({"kind": "event", "chain_depth": 0}))
+        .await;
+    s.heard("будильник", json!({"kind": "alarm", "chain_depth": 0}))
+        .await;
+    let note = s.heard("служебная строка", from("event", "Помощник")).await;
+    sqlx::query("update inputs set service_note=true where id=$1")
+        .bind(note)
+        .execute(&s.f.pool)
+        .await
+        .unwrap();
+    let rejected = s.heard("отклонённое", from("message", "Соседняя")).await;
+    sqlx::query("update inputs set state='rejected' where id=$1")
+        .bind(rejected)
+        .execute(&s.f.pool)
+        .await
+        .unwrap();
+    let target = s.said("дальше").await;
+
+    let preview = s.preview(target).await;
+    let excerpt = preview["excerpt"].as_str().unwrap();
+    let expected = [
+        "**Сессия «Главная»:**\nПочини очередь",
+        "Берусь.",
+        "**Сессия «Соседняя»:**\nНе трогай миграции",
+        "**Сессия «Помощник»:**\n[canterlot] Session \"Помощник\"",
+        "тесты зелёные",
+        "**Удалённая сессия:**\nслова удалённой",
+    ];
+    let mut at = 0;
+    for part in expected {
+        let found = excerpt[at..]
+            .find(part)
+            .unwrap_or_else(|| panic!("{part} missing or out of order in {excerpt}"));
+        at += found + part.len();
+    }
+    for absent in [
+        "You were started by",
+        "заметка хаба",
+        "будильник",
+        "служебная строка",
+        "отклонённое",
+        "**Владелец:**",
+    ] {
+        assert!(!excerpt.contains(absent), "{absent} leaked into {excerpt}");
+    }
+}
+
 async fn preview_keeps_the_latest_part_of_a_long_history(pool: PgPool) {
     let s = Source::new(pool).await;
     s.said("самое первое сообщение").await;
@@ -583,13 +671,11 @@ async fn only_a_delivered_owner_message_can_be_branched(pool: PgPool) {
         .unwrap()
         .to_owned();
     assert!(excerpt.contains("от владельца"));
-    // Вводы не от владельца, отклонённые и не доставленные в историю не входят.
-    for absent in [
-        "от другой сессии",
-        "служебная строка",
-        "ещё в очереди",
-        "агент это не получил",
-    ] {
+    // Ввод другой сессии в историю входит, хотя ветку с него начать нельзя.
+    assert!(excerpt.contains("**Другая сессия:**\nот другой сессии"));
+    // Служебные, отклонённые и не доставленные вводы в историю не входят.
+    for absent in ["служебная строка", "ещё в очереди", "агент это не получил"]
+    {
         assert!(!excerpt.contains(absent), "{absent} leaked into {excerpt}");
     }
 
@@ -1001,6 +1087,7 @@ async fn branch_preview_table() {
     Snapshot::take(&pool).await;
     run_cases!(pool.clone(), before = restore;
         preview_keeps_history_strictly_before_the_message,
+        the_history_names_what_other_sessions_said,
         preview_keeps_the_latest_part_of_a_long_history,
         base_falls_back_to_the_current_head,
         session_sharing_a_worktree_branches_from_its_repository,

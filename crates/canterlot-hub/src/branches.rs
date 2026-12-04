@@ -1,7 +1,8 @@
 //! «Ветка отсюда»: новая сессия продолжает разговор с одного из сообщений владельца.
 //!
-//! История переносится текстом: сообщения владельца, ответы агента и по строке на вызов
-//! инструмента, строго до выбранного сообщения. Рассуждения и вывод инструментов теряются.
+//! История переносится текстом: сообщения владельца и других сессий, ответы агента и по
+//! строке на вызов инструмента, строго до выбранного сообщения. Рассуждения и вывод
+//! инструментов теряются.
 //! Рабочая копия новая, на коммите хода этого сообщения. Исходная сессия не меняется.
 
 use std::collections::HashMap;
@@ -224,25 +225,59 @@ fn one_line(text: &str) -> String {
     }
 }
 
-/// Сообщения владельца, ответы основного агента и строки его вызовов строго до `before`.
+/// Кто это сказал: подпись записи в истории.
+fn speaker(origin: Option<&Value>) -> String {
+    let Some(origin) = origin else {
+        return "Владелец".to_owned();
+    };
+    match origin["title"]
+        .as_str()
+        .filter(|title| !title.trim().is_empty())
+    {
+        Some(title) => format!(
+            "Сессия «{}»",
+            crate::session_tools::origin::clean_title(title)
+        ),
+        None if origin["sender_deleted"] == true => "Удалённая сессия".to_owned(),
+        None => "Другая сессия".to_owned(),
+    }
+}
+
+/// У письма и задания первая строка служебная: кто это, уже сказано подписью, а слова о
+/// рабочей копии получателя к ветке не относятся. У событий хаба первая строка — факт.
+fn without_service_line<'a>(origin: Option<&Value>, text: &'a str) -> &'a str {
+    let written =
+        origin.is_some_and(|origin| matches!(origin["kind"].as_str(), Some("message" | "spawn")));
+    if !written || !text.starts_with("[canterlot] ") {
+        return text;
+    }
+    text.split_once("\n\n").map_or(text, |(_, body)| body)
+}
+
+/// Сообщения владельца и других сессий, ответы основного агента и строки его вызовов строго
+/// до `before`.
 async fn history_before(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     before: i64,
     inherited: Option<&Inherited>,
 ) -> Result<String, sqlx::Error> {
-    // Отклонённый ввод агент не видел; вводы других сессий и хаба в историю не входят.
+    // Отклонённый ввод агент не видел. Из вводов не от владельца берутся только те, у которых
+    // есть отправитель: бриф, письма и итоги делегатов. Будильники, толчки и заметки самого
+    // хаба в историю не входят.
     let rows = sqlx::query(
         "select * from (
            select i.feed_seq seq, i.id, 'input' kind, i.content::text body,
-                  null::text tool_name, null::text summary
+                  null::text tool_name, null::text summary, i.origin
              from inputs i
-            where i.conversation_id=$1 and i.feed_seq < $2 and i.origin is null
+            where i.conversation_id=$1 and i.feed_seq < $2
+              and (i.origin is null or i.origin->>'from' is not null
+                   or i.origin->>'sender_deleted'='true')
               and not i.service_note and i.state <> 'rejected'
            union all
            select b.created_seq, b.block_id, b.kind,
                   case when b.kind='text' then b.content else left(b.content, $3) end,
-                  b.tool_name, b.summary
+                  b.tool_name, b.summary, null::jsonb
              from blocks b
             where b.conversation_id=$1 and b.created_seq < $2 and b.parent_block_id is null
               and b.agent='main'
@@ -270,9 +305,12 @@ async fn history_before(
                 if let Some(branch) = preface.filter(|branch| !branch.excerpt.is_empty()) {
                     push_entry(&mut out, branch.excerpt.trim_end(), false);
                 }
+                let origin: Option<Value> = row.try_get("origin")?;
+                let words = owner_words(&content, preface);
                 let mut entry = format!(
-                    "**Владелец:**\n{}",
-                    owner_words(&content, preface).trim_end()
+                    "**{}:**\n{}",
+                    speaker(origin.as_ref()),
+                    without_service_line(origin.as_ref(), &words).trim_end()
                 );
                 let names: Vec<String> = attachments(&content)
                     .into_iter()
