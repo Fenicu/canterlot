@@ -1691,8 +1691,8 @@ pub async fn request_edit_input(
             })?;
             let content = serde_json::to_value(&blocks)
                 .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
-            // Единственный источник текста для выдачи — строка команды: воркер
-            // читает её при каждой выдаче и повторе, старого текста у него нет.
+            // Выдача собирает текст команды из строки ввода заново. Команды правятся здесь
+            // же ради вливания: ещё не захваченное уйдёт с тем, что записано в нём.
             sqlx::query("update inputs set content = $2, revision = revision + 1 where id = $1")
                 .bind(input_id)
                 .bind(&content)
