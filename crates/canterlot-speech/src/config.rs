@@ -53,6 +53,9 @@ pub enum Device {
 pub struct AsrConfig {
     pub model_dir: PathBuf,
     pub manifest_sha256: String,
+    /// Отдельный пакет для CPU; без него используется `model_dir`.
+    pub cpu_model_dir: Option<PathBuf>,
+    pub cpu_manifest_sha256: Option<String>,
     pub onnxruntime: PathBuf,
     #[serde(default = "default_language")]
     pub language: String,
@@ -203,6 +206,9 @@ impl Config {
         })?;
         let base = path.parent().unwrap_or(Path::new("."));
         config.asr.model_dir = base.join(&config.asr.model_dir);
+        if let Some(dir) = &config.asr.cpu_model_dir {
+            config.asr.cpu_model_dir = Some(base.join(dir));
+        }
         config.asr.onnxruntime = base.join(&config.asr.onnxruntime);
         config.vad.path = base.join(&config.vad.path);
         Ok(config)
@@ -228,6 +234,14 @@ impl Config {
                     "{name}: нужны 64 шестнадцатеричных символа"
                 )));
             }
+        }
+        if self.asr.cpu_model_dir.is_some() != self.asr.cpu_manifest_sha256.is_some() {
+            return bad("asr.cpu_model_dir and asr.cpu_manifest_sha256 must be set together");
+        }
+        if let Some(hex) = &self.asr.cpu_manifest_sha256
+            && (hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return bad("asr.cpu_manifest_sha256: нужны 64 шестнадцатеричных символа");
         }
         if !LANGUAGE_CODES.contains(&self.asr.language.as_str()) {
             return Err(ConfigError::Invalid(format!(
@@ -368,6 +382,8 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
         assert_eq!(c.cache_dir, PathBuf::from(DEFAULT_CACHE_DIR));
         assert_eq!(c.asr.language, "auto");
         assert_eq!(c.asr.model_name(), "gigaam-ml2-s320");
+        assert_eq!(c.asr.cpu_model_dir, None);
+        assert_eq!(c.asr.cpu_manifest_sha256, None);
         assert_eq!(c.live.pause, Duration::from_millis(500));
         assert_eq!(c.live.max_segment, Duration::from_secs(20));
         assert_eq!(c.live.preroll, Duration::from_millis(200));
@@ -376,6 +392,32 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
         assert_eq!(c.limits.lifetime, Duration::from_secs(660));
         assert_eq!(c.limits.start_deadline, Duration::from_secs(120));
         assert_eq!(c.limits.load_deadline, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn cpu_package_is_optional_and_paired_with_its_sha() {
+        let text = MIN.replace(
+            "onnxruntime = \"libonnxruntime.so.1.23.2\"",
+            "cpu_model_dir = \"gigaam-int8\"\ncpu_manifest_sha256 = \"2222222222222222222222222222222222222222222222222222222222222222\"\nonnxruntime = \"libonnxruntime.so.1.23.2\"",
+        );
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.asr.cpu_model_dir, Some(PathBuf::from("gigaam-int8")));
+        assert_eq!(
+            c.asr.cpu_manifest_sha256.as_deref(),
+            Some("2".repeat(64).as_str())
+        );
+        let without_sha = MIN.replace(
+            "onnxruntime = \"libonnxruntime.so.1.23.2\"",
+            "cpu_model_dir = \"gigaam-int8\"\nonnxruntime = \"libonnxruntime.so.1.23.2\"",
+        );
+        assert!(Config::parse(&without_sha).is_err());
+        let without_dir = MIN.replace(
+            "onnxruntime = \"libonnxruntime.so.1.23.2\"",
+            "cpu_manifest_sha256 = \"2222222222222222222222222222222222222222222222222222222222222222\"\nonnxruntime = \"libonnxruntime.so.1.23.2\"",
+        );
+        assert!(Config::parse(&without_dir).is_err());
+        let bad_sha = text.replace(&"2".repeat(64), "not-a-sha");
+        assert!(Config::parse(&bad_sha).is_err());
     }
 
     #[test]
@@ -427,9 +469,14 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
     fn load_joins_relative_paths_to_the_config_dir() {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("speech.toml");
-        std::fs::write(&cfg_path, MIN).unwrap();
+        let text = MIN.replace(
+            "onnxruntime = \"libonnxruntime.so.1.23.2\"",
+            "cpu_model_dir = \"gigaam-int8\"\ncpu_manifest_sha256 = \"2222222222222222222222222222222222222222222222222222222222222222\"\nonnxruntime = \"libonnxruntime.so.1.23.2\"",
+        );
+        std::fs::write(&cfg_path, text).unwrap();
         let c = Config::load(&cfg_path).unwrap();
         assert_eq!(c.asr.model_dir, dir.path().join("gigaam-ml2-s320"));
+        assert_eq!(c.asr.cpu_model_dir, Some(dir.path().join("gigaam-int8")));
         assert_eq!(
             c.asr.onnxruntime,
             dir.path().join("libonnxruntime.so.1.23.2")

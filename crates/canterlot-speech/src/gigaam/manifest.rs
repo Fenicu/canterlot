@@ -37,6 +37,9 @@ pub const DTYPE_FLOAT32: &str = "float";
 pub struct Manifest {
     pub format: u32,
     pub model_id: String,
+    /// Динамическое int8-квантование энкодеров; такой пакет предназначен только для CPU.
+    #[serde(default)]
+    pub quantized: bool,
     pub source: Source,
     pub sample_rate: u32,
     pub mel: MelSpec,
@@ -465,6 +468,21 @@ mod tests {
             manifest.local_name(&manifest.initializers[0], "whole"),
             Some("w")
         );
+    }
+
+    #[test]
+    fn manifest_reads_quantized_cpu_flag() {
+        let p = package();
+        let manifest = Manifest::load(p.dir.path(), &p.sha).unwrap();
+        assert!(!manifest.quantized, "старый пакет остаётся fp32");
+        let path = p.dir.path().join(MANIFEST_FILE);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        json["quantized"] = serde_json::Value::Bool(true);
+        let bytes = serde_json::to_vec(&json).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let manifest = Manifest::load(p.dir.path(), &sha256_hex(&bytes)).unwrap();
+        assert!(manifest.quantized);
     }
 
     #[test]
