@@ -56,6 +56,8 @@ export interface CardCall {
   memorySubject: (id: string) => string | null;
   /** Блок-носитель файла, который воркер записал для этого вызова `share_file`. */
   carrier: BlockModel | null;
+  /** Сколько вызовов сделал скрипт этого вызова; у остальных инструментов ноль. */
+  nested: number;
 }
 
 /** Задача плана в ответе прошлого вызова той же ленты. */

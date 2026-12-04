@@ -96,7 +96,9 @@ const BUILTIN: Record<string, string> = {
   notebookedit: 'file.edit',
   grep: 'file.search',
   glob: 'file.search',
-  list: 'file.search'
+  list: 'file.search',
+  // Pi: JavaScript, из которого модель зовёт другие инструменты.
+  codemode: 'script.run'
 };
 
 function canterlot(tool: string): string | null {
