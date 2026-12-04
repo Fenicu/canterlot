@@ -83,7 +83,18 @@ async fn fixture(
 }
 
 async fn wait_state(state: &mut watch::Receiver<SessionState>, expected: SessionState) {
-    timeout(Duration::from_secs(8), async {
+    wait_state_within(state, expected, Duration::from_secs(8)).await;
+}
+
+// Срок — только против зависания, а не ожидаемое время перехода: общий срок в 8 с
+// короток для теста, который сперва засевает 16 МБ журнала и лишь потом ждёт Live.
+// Свой срок оставляет быстрые сообщения об ошибке остальным тестам.
+async fn wait_state_within(
+    state: &mut watch::Receiver<SessionState>,
+    expected: SessionState,
+    within: Duration,
+) {
+    timeout(within, async {
         loop {
             if *state.borrow_and_update() == expected {
                 return;
@@ -2385,7 +2396,9 @@ async fn precheck_backpressure_second_busy_first_intact() {
     hub.config.execution.allowed_workdir_roots = vec![hub.config.data_dir.clone()];
     let workdir = hub.config.data_dir.to_string_lossy().into_owned();
     let (stop, mut state, join) = start(hub.config.clone(), store);
-    wait_state(&mut state, SessionState::Live).await;
+    // Засев 16 МБ и рукопожатие под нагрузкой гейта шли дольше общего срока в 8 с;
+    // этот срок — только против зависания.
+    wait_state_within(&mut state, SessionState::Live, Duration::from_secs(60)).await;
     let first = SchedulePrecheck {
         attempt_id: Uuid::now_v7().to_string(),
         workdir: workdir.clone(),
@@ -2483,12 +2496,20 @@ fn filler_command() -> Command {
     }
 }
 
-/// Всё, что воркер прислал за `window`: пакеты журнала управления и отчёты задач.
-async fn collect_control(hub: &mut ProtocolHub, window: Duration) -> Vec<Msg> {
+/// Собирает сообщения управления, пока `done` не станет верно, но не дольше `deadline`.
+/// Ждёт сигнал, а не отмеряет фиксированное окно: под нагрузкой нужное сообщение
+/// приходит позже, и окно закрывается раньше него.
+async fn collect_control_until(
+    hub: &mut ProtocolHub,
+    deadline: Duration,
+    mut done: impl FnMut(&[Msg]) -> bool,
+) -> Vec<Msg> {
     let mut seen = Vec::new();
-    // Окно ограничивает сбор, а не отмеряет событие: пустой хаб просто молчит `window`.
-    let _ = timeout(window, async {
-        while let Some(event) = hub.events.recv().await {
+    let _ = timeout(deadline, async {
+        while !done(&seen) {
+            let Some(event) = hub.events.recv().await else {
+                break;
+            };
             if let Observed::Control(message) = event
                 && let Some(msg) = message.msg
             {
@@ -2498,6 +2519,24 @@ async fn collect_control(hub: &mut ProtocolHub, window: Duration) -> Vec<Msg> {
     })
     .await;
     seen
+}
+
+/// Есть ли в собранных сообщениях отказ команде по недостающей возможности.
+fn rejected_for_missing_capability(messages: &[Msg]) -> bool {
+    use canterlot_proto::worker::v1::record_body::Body;
+    messages
+        .iter()
+        .filter_map(|msg| match msg {
+            Msg::CjRecords(batch) => Some(batch),
+            _ => None,
+        })
+        .flat_map(|batch| batch.records.iter())
+        .any(|record| {
+            matches!(
+                record.body.as_ref().and_then(|body| body.body.as_ref()),
+                Some(Body::CommandRejected(rejected)) if rejected.reason == "capability_missing"
+            )
+        })
 }
 
 fn job_facts(messages: &[Msg]) -> Vec<canterlot_proto::worker::v1::record_body::Body> {
@@ -2539,7 +2578,25 @@ async fn negotiated_connection_runs_job_commands_reports_jobs_and_ships_their_fa
     // Хаб шлёт команду в ответ на первый пакет журнала: он должен появиться.
     store.accept_command(&filler_command()).unwrap();
     let (stop, _state, join) = start(hub.config.clone(), store);
-    let messages = collect_control(&mut hub, Duration::from_secs(3)).await;
+    // Ждём сами факты, отчёт о задачах и отчёт машины, а не фиксированное окно.
+    let messages = collect_control_until(&mut hub, Duration::from_secs(60), |messages| {
+        let facts = job_facts(messages);
+        let finished = facts.iter().any(|fact| {
+            matches!(
+                fact,
+                Body::JobFinished(done) if done.outcome == JobOutcome::WorkdirRefused as i32
+            )
+        });
+        let jobs_report = messages.iter().any(|msg| matches!(msg, Msg::JobsReport(_)));
+        let capacity = messages.iter().any(|msg| {
+            matches!(
+                msg,
+                Msg::MachineReport(report) if report.jobs_max_running == 4
+            )
+        });
+        finished && jobs_report && capacity
+    })
+    .await;
     let facts = job_facts(&messages);
     assert!(
         matches!(facts.first(), Some(Body::JobDispatched(_))),
@@ -2567,7 +2624,6 @@ async fn negotiated_connection_runs_job_commands_reports_jobs_and_ships_their_fa
 
 #[tokio::test]
 async fn connection_without_the_capability_rejects_job_commands_and_sends_no_job_messages() {
-    use canterlot_proto::worker::v1::record_body::Body;
     let (mut hub, mut store) = ProtocolHub::start(Behavior {
         capabilities: vec!["exec_v1".into(), "pilot_v1".into()],
         command_on_first_batch: Some(job_command("relative/dir")),
@@ -2576,7 +2632,24 @@ async fn connection_without_the_capability_rejects_job_commands_and_sends_no_job
     .await;
     store.accept_command(&filler_command()).unwrap();
     let (stop, _state, join) = start(hub.config.clone(), store);
-    let messages = collect_control(&mut hub, Duration::from_secs(2)).await;
+    // Ждём сам отказ и настоящий отчёт машины, а не фиксированное окно: под
+    // нагрузкой запись в журнал приходит позже, и окно закрывается раньше неё.
+    let mut messages = collect_control_until(&mut hub, Duration::from_secs(60), |messages| {
+        rejected_for_missing_capability(messages)
+            && messages
+                .iter()
+                .any(|msg| matches!(msg, Msg::MachineReport(_)))
+    })
+    .await;
+    assert!(rejected_for_missing_capability(&messages), "{messages:?}");
+    // Отказ пришёл; следующий heartbeat показывает, что воркер прошёл дальше
+    // по циклу и после отказа задач уже не пошлёт.
+    messages.extend(
+        collect_control_until(&mut hub, Duration::from_secs(10), |later| {
+            later.iter().any(|msg| matches!(msg, Msg::Heartbeat(_)))
+        })
+        .await,
+    );
     assert!(
         job_facts(&messages).is_empty(),
         "no job facts: {messages:?}"
@@ -2588,24 +2661,19 @@ async fn connection_without_the_capability_rejects_job_commands_and_sends_no_job
         "no job reports without the capability"
     );
     // Команда не пропала молча: отказ записан в журнал словом.
-    let rejected = messages
+    assert!(rejected_for_missing_capability(&messages), "{messages:?}");
+    // Ёмкость задач хабу без возможности не сообщается; проверяем настоящий отчёт.
+    let reports: Vec<_> = messages
         .iter()
         .filter_map(|msg| match msg {
-            Msg::CjRecords(batch) => Some(batch),
+            Msg::MachineReport(report) => Some(report),
             _ => None,
         })
-        .flat_map(|batch| batch.records.iter())
-        .any(|record| {
-            matches!(
-                record.body.as_ref().and_then(|body| body.body.as_ref()),
-                Some(Body::CommandRejected(rejected)) if rejected.reason == "capability_missing"
-            )
-        });
-    assert!(rejected, "{messages:?}");
-    // Ёмкость задач хабу без возможности не сообщается.
-    assert!(messages.iter().all(|msg| !matches!(
-        msg,
-        Msg::MachineReport(report) if report.jobs_max_running != 0
-    )));
+        .collect();
+    assert!(!reports.is_empty(), "{messages:?}");
+    assert!(
+        reports.iter().all(|report| report.jobs_max_running == 0),
+        "{messages:?}"
+    );
     stop_worker(stop, join).await;
 }
