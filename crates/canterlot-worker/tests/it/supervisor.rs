@@ -12,14 +12,16 @@ use std::{
 };
 
 use canterlot_journal::{Journal, JournalOptions};
+use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use canterlot_proto::worker::{
     ipc::{
         Attach, Attached, ControlToSupervisor, DeliverAck, ShipFrom, SjAck, StartCli, StopRequest,
         SupervisorToControl, control_to_supervisor as down, supervisor_to_control as up,
     },
     v1::{
-        Command, ContentBlock, DeliverInput, Instructions, InterruptState, RecordBody, TextBlock,
-        TodoStatus, command::Kind, content_block, record_body::Body,
+        Command, ContentBlock, DeliverDecision, DeliverInput, Instructions, InterruptState,
+        RecordBody, SettingsOverride, TextBlock, TodoStatus, command::Kind, content_block,
+        record_body::Body,
     },
 };
 use canterlot_worker::supervisor::ipc::{read_message, write_message};
@@ -729,11 +731,9 @@ async fn second_input_waits_for_awaiting_input_after_first_turn() {
     harness.shutdown().await;
 }
 
-/// Pi на двойнике `fake-pi` через настоящий супервизор: после конца первого
-/// хода адаптер должен сообщить о готовности, иначе второй ввод остаётся на
-/// машине и не уходит в CLI.
-#[tokio::test]
-async fn pi_second_input_is_transmitted_after_the_first_turn() {
+/// Супервизор с Pi на двойнике `fake-pi`, проигрывающем запись этапа 0, и
+/// запущенный CLI. Каталог двойника живёт, пока жив возвращённый `TempDir`.
+async fn start_pi(evidence: &str, permission_mode: &str) -> (Harness, TempDir) {
     let pi = TempDir::new().unwrap();
     let owner = pi.path().join("owner");
     let package = pi.path().join("pi-package");
@@ -745,7 +745,7 @@ async fn pi_second_input_is_transmitted_after_the_first_turn() {
     )
     .unwrap();
     let fake = env!("CARGO_BIN_EXE_fake-pi");
-    let script = canterlot_worker::adapter::pi::events::evidence_path("turn");
+    let script = canterlot_worker::adapter::pi::events::evidence_path(evidence);
     let node = pi.path().join("node");
     fs::write(
         &node,
@@ -771,7 +771,7 @@ async fn pi_second_input_is_transmitted_after_the_first_turn() {
             workdir,
             model: "mock/m".into(),
             effort: "low".into(),
-            permission_mode: "owner".into(),
+            permission_mode: permission_mode.into(),
             instructions: Some(Instructions {
                 mode: "clean".into(),
                 ..Default::default()
@@ -782,6 +782,15 @@ async fn pi_second_input_is_transmitted_after_the_first_turn() {
     harness
         .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
         .await;
+    (harness, pi)
+}
+
+/// Pi на двойнике `fake-pi` через настоящий супервизор: после конца первого
+/// хода адаптер должен сообщить о готовности, иначе второй ввод остаётся на
+/// машине и не уходит в CLI.
+#[tokio::test]
+async fn pi_second_input_is_transmitted_after_the_first_turn() {
+    let (mut harness, _pi) = start_pi("turn", "owner").await;
     let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
     harness.deliver(first, 1, "Say hi").await;
     harness.deliver(second, 1, "Again").await;
@@ -806,6 +815,69 @@ async fn pi_second_input_is_transmitted_after_the_first_turn() {
     assert!(first_done < second_accepted);
     assert!(second_accepted < finished(second).unwrap());
     assert_eq!(transmissions(&bodies, second), 1);
+    harness.shutdown().await;
+}
+
+/// Смена инструкций перезапускает Pi внутри того же исполнения. Карточка нового
+/// процесса обязана открыться: сопровождение помнит id запросов прежнего и
+/// повтор молча пропускает, а Pi ждал бы ответа вечно.
+#[tokio::test]
+async fn pi_card_after_an_instruction_restart_is_opened_and_answered() {
+    let (mut harness, _pi) = start_pi("gate_ask_allow", "ask").await;
+    let opened = |bodies: &[Body]| -> Vec<String> {
+        bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::RequestOpened(request) => Some(request.request_id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let restart = SettingsOverride {
+        instructions: Some(Instructions {
+            mode: "preset".into(),
+            text: "CANARY_B".into(),
+            preset_id: Uuid::nil().to_string(),
+            revision: 1,
+            title: "Пресет".into(),
+        }),
+        ..Default::default()
+    };
+    for (turn, settings) in [None, Some(restart)].into_iter().enumerate() {
+        let id = Uuid::now_v7();
+        let mut command = harness.command(id, 1, "Run the gated tool", 1);
+        if let Some(Kind::DeliverInput(input)) = command.kind.as_mut() {
+            input.settings = settings;
+        }
+        harness.deliver_command(command).await;
+        let bodies = harness
+            .wait_records("a card of this turn", |b| opened(b).len() > turn)
+            .await;
+        let request_id = opened(&bodies)[turn].clone();
+        harness
+            .send(down::Msg::DeliverDecision(DeliverDecision {
+                request_id: request_id.clone(),
+                decision_id: Uuid::now_v7().to_string(),
+                generation: 1,
+                kind: "permission".into(),
+                decision_payload_json: serde_json::to_vec(&DecisionPayload::Permission {
+                    behavior: PermissionBehavior::Allow,
+                    message: None,
+                })
+                .unwrap(),
+            }))
+            .await;
+        harness
+            .wait_records("decision applied and the turn finished", |b| {
+                b.iter()
+                    .any(|x| matches!(x, Body::DecisionApplied(f) if f.request_id == request_id))
+                    && run_finished(b, id)
+            })
+            .await;
+    }
+    let ids = opened(&harness.records.values().cloned().collect::<Vec<_>>());
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    assert_ne!(ids[0], ids[1]);
     harness.shutdown().await;
 }
 

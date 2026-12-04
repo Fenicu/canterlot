@@ -494,6 +494,7 @@ pub struct Gate {
     question_calls: HashMap<String, String>,
     answer_acks: HashMap<String, ()>,
     aborting: bool,
+    /// Номер последнего запроса исполнения: переживает смену процесса.
     counter: u64,
 }
 
@@ -525,6 +526,16 @@ impl Gate {
             answer_acks: HashMap::new(),
             aborting: false,
             counter: 0,
+        }
+    }
+
+    /// Гейт нового процесса того же исполнения: ожидающее решения забывается, а
+    /// номер запросов продолжается. Сопровождение и хаб помнят id запроса всё
+    /// исполнение и повтор молча не открывают — Pi ждал бы ответа вечно.
+    pub fn next_process(&self, nonce: impl Into<String>, mode: RunMode, generation: u64) -> Self {
+        Self {
+            counter: self.counter,
+            ..Self::new(nonce, mode, generation)
         }
     }
 

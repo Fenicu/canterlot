@@ -5,7 +5,10 @@
 
 use canterlot_worker::adapter::{
     AdapterEvent, BlockKind, Phase, RunEnd,
-    pi::events::{RunMode, Translator, fixture_frames},
+    pi::{
+        events::{RunMode, Translator, fixture_frames},
+        gate::{GateDecision, GateNotice},
+    },
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -674,4 +677,125 @@ fn a_failed_nested_codemode_call_is_shown_as_failed() {
     assert!(read.result_text.contains("ENOENT"));
     // Сам скрипт ошибку перехватил и завершился.
     assert_eq!(calls[0].summary, "codemode, completed");
+}
+
+/// Блоки, начатые за события, вместе с родителем: порядок как в ленте.
+fn started(events: &[AdapterEvent]) -> Vec<(Uuid, BlockKind, Option<Uuid>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                block_id,
+                kind,
+                parent,
+                ..
+            } => Some((*block_id, kind.clone(), *parent)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Один и тот же записанный ход дважды: id вызовов повторяются и между ходами,
+/// и между сообщениями ассистента одного хода.
+fn replayed_twice(name: &str, new_run: bool) -> Vec<AdapterEvent> {
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(Uuid::now_v7());
+    let mut events = Vec::new();
+    for pass in 0..2 {
+        if pass == 1 && new_run {
+            translator.begin_run(Uuid::now_v7());
+        }
+        for frame in fixture_frames(name) {
+            if !new_run && frame.get("type").and_then(Value::as_str) == Some("agent_settled") {
+                continue;
+            }
+            events.extend(translator.on_frame(&frame));
+        }
+    }
+    events
+}
+
+#[test]
+fn a_repeated_call_id_never_repeats_tool_block_ids() {
+    // `codemode_nested`: вложенные вызовы идут без `toolcall_start`, их id Pi
+    // строит из id родителя и повторяет вместе с ним.
+    for name in ["tool_call", "codemode_nested"] {
+        for new_run in [true, false] {
+            let events = replayed_twice(name, new_run);
+            let blocks = started(&events);
+            let unique: BTreeSet<Uuid> = blocks.iter().map(|(id, ..)| *id).collect();
+            assert_eq!(unique.len(), blocks.len(), "{name}, new_run={new_run}");
+            // Результат висит под своим вызовом, и каждый начатый блок закрыт раз.
+            let calls: BTreeSet<Uuid> = blocks
+                .iter()
+                .filter(|(_, kind, _)| *kind == BlockKind::ToolCall)
+                .map(|(id, ..)| *id)
+                .collect();
+            let parents: BTreeSet<Uuid> = blocks
+                .iter()
+                .filter(|(_, kind, _)| *kind == BlockKind::ToolResult)
+                .filter_map(|(_, _, parent)| *parent)
+                .collect();
+            assert_eq!(calls, parents, "{name}, new_run={new_run}");
+            let finals = finals(&events);
+            for (id, ..) in &blocks {
+                assert_eq!(
+                    finals.iter().filter(|(done, _)| done == id).count(),
+                    1,
+                    "{name}, new_run={new_run}, block {id}"
+                );
+            }
+        }
+    }
+}
+
+/// Сообщение с вызовом оборвалось ошибкой, вызов не исполнялся, а повтор
+/// провайдера прислал тот же id: уведомление и запуск относятся к новому вызову.
+#[test]
+fn a_call_id_repeated_after_an_unexecuted_call_releases_the_new_card() {
+    let mut translator = gated_translator();
+    let message = |stop: &str| {
+        [
+            json!({"type":"message_start","message":{"role":"assistant"}}),
+            json!({"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"call_1","toolName":"bash"}}),
+            json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"call_1","name":"bash","arguments":{}}],"stopReason":stop}}),
+        ]
+    };
+    let mut events = Vec::new();
+    for frame in message("error").into_iter().chain(message("toolUse")) {
+        events.extend(translator.on_frame(&frame));
+    }
+    events.extend(translator.on_frame(&call_start("call_1")));
+    events.extend(translator.on_gate_notice(&GateNotice {
+        tool_call_id: "call_1".into(),
+        parent_tool_call_id: None,
+        tool_name: "bash".into(),
+        input: json!({}),
+        decision: GateDecision::Free,
+        generation: 1,
+        mode: RunMode::Ask,
+        dialog_id: None,
+    }));
+    let calls: Vec<Uuid> = started(&events)
+        .into_iter()
+        .filter(|(_, kind, _)| *kind == BlockKind::ToolCall)
+        .map(|(id, ..)| id)
+        .collect();
+    assert_eq!(calls.len(), 2, "обе карточки видны: {events:?}");
+    let marks: Vec<Option<String>> = events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::ToolCall,
+                approved_by,
+                ..
+            } => Some(approved_by.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        [None, Some("cli_policy".to_owned())],
+        "пометка гейта принадлежит исполняемому вызову"
+    );
 }

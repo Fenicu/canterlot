@@ -2387,6 +2387,127 @@ async fn failed_instruction_restart_falls_back_to_the_previous_instructions() {
     bench.close().await;
 }
 
+/// Один ход с карточкой разрешения: ввод, карточка, ответ владельца, конец хода.
+async fn gated_turn(bench: &mut Bench, input: Transmission) -> String {
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (request_id, _, _) = bench.until_request().await;
+    assert!(matches!(
+        decide(bench, &request_id, allow()).await,
+        DecisionOutcome::Applied(_)
+    ));
+    bench.until_finished().await;
+    bench.expect_awaiting_input().await;
+    request_id
+}
+
+/// Супервизор и хаб помнят id запроса всё исполнение и повтор молча не
+/// открывают: новый процесс того же исполнения не должен начинать нумерацию
+/// заново, иначе Pi ждёт ответа на карточку, которой никто не увидит.
+#[tokio::test]
+async fn a_restarted_process_never_reuses_request_ids_of_the_execution() {
+    let mut bench = Bench::fixture("gate_ask_allow");
+    bench.spec.permission_mode = "ask".into();
+    let first = bench.start_ok().await;
+    let input = bench.input("Run the gated tool");
+    let before = gated_turn(&mut bench, input).await;
+
+    let mut input = bench.input("Run the gated tool");
+    input.settings = Some(SettingsChange {
+        instructions: Some(preset("CANARY_B")),
+        ..SettingsChange::default()
+    });
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    assert!(matches!(
+        bench.event().await,
+        AdapterEvent::CliRestarted { cli_pid, .. } if cli_pid != first.cli_pid
+    ));
+    let (after, _, _) = bench.until_request().await;
+    assert_ne!(before, after);
+    // Опоздавший ответ на карточку прежнего процесса не достаётся новому вызову.
+    match decide(&mut bench, &before, deny()).await {
+        DecisionOutcome::NotApplied(reason) => assert_eq!(reason, "request_not_pending"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        decide(&mut bench, &after, allow()).await,
+        DecisionOutcome::Applied(_)
+    ));
+    let (end, _) = bench.until_finished().await;
+    assert_eq!(end, RunEnd::Completed);
+    bench.close().await;
+}
+
+/// Запасной запуск после проваленного перезапуска — тоже новый процесс того же
+/// исполнения.
+#[tokio::test]
+async fn a_fallback_process_never_reuses_request_ids_of_the_execution() {
+    let root = TempDir::new().unwrap();
+    let marker = root.path().join("fail-next-start");
+    let mut bench = Bench::with_root(
+        root,
+        &evidence_path("gate_ask_allow"),
+        &["--fail-once", marker.to_str().unwrap()],
+    );
+    bench.spec.permission_mode = "ask".into();
+    let first = bench.start_ok().await;
+    let input = bench.input("Run the gated tool");
+    let before = gated_turn(&mut bench, input).await;
+    fs::write(&marker, b"").unwrap();
+
+    let mut input = bench.input("Run the gated tool");
+    input.settings = Some(SettingsChange {
+        instructions: Some(preset("CANARY_B")),
+        ..SettingsChange::default()
+    });
+    match bench.transmit(&input).await {
+        TransmitOutcome::Rejected(reason) => assert_eq!(reason, "instructions_change_failed"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        bench.event().await,
+        AdapterEvent::CliRestarted { cli_pid, .. } if cli_pid != first.cli_pid
+    ));
+    let input = bench.input("Run the gated tool");
+    let after = gated_turn(&mut bench, input).await;
+    assert_ne!(before, after);
+    bench.close().await;
+}
+
+/// Провайдер может повторить id вызова в следующем ходу: карточка и результат
+/// второго вызова не должны получить id блоков первого, иначе хаб их отбросит.
+#[tokio::test]
+async fn a_call_id_repeated_in_the_next_turn_gets_new_blocks() {
+    let turn = fs::read_to_string(evidence_path("tool_call")).unwrap();
+    let mut bench = Bench::scripted(&format!("{turn}\n{turn}"), &[]);
+    bench.start_ok().await;
+    let first = bench.turn("Run the tool").await;
+    let second = bench.turn("Run the tool").await;
+    let kinds = |events: &[AdapterEvent]| {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                AdapterEvent::BlockStarted { kind, .. } => Some(kind.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(kinds(&second).contains(&BlockKind::ToolCall));
+    assert!(kinds(&second).contains(&BlockKind::ToolResult));
+    assert_eq!(kinds(&first), kinds(&second));
+    let repeated: Vec<Uuid> = block_ids(&first)
+        .intersection(&block_ids(&second))
+        .copied()
+        .collect();
+    assert!(repeated.is_empty(), "{repeated:?}");
+    bench.close().await;
+}
+
 #[tokio::test]
 async fn side_restart_resumes_the_side_file_and_a_missing_one_is_reforked() {
     let parent = "/srv/pi-test/parent.jsonl".to_owned();

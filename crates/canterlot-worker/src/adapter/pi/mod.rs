@@ -755,7 +755,7 @@ impl PiAdapter {
             .map_err(|_| AdapterError::StartFailed("exec_dir_failed"))?;
         self.control_generation = generation;
         let nonce = self.control_nonce();
-        self.gate = Gate::new(nonce.clone(), self.mode, generation);
+        self.gate = self.gate.next_process(nonce.clone(), self.mode, generation);
         let root = sessions::session_root(&self.data_root(), &spec.execution_id.to_string());
         fs::create_dir_all(&root).map_err(|_| AdapterError::StartFailed("session_root_failed"))?;
         let assets = self
