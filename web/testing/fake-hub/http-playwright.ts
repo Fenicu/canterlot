@@ -649,8 +649,9 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
       api.details.set(id, {
         ...row,
         ...(body.resume_native_id ? { continued_from_at: new Date().toISOString() } : {}),
-        // Ветка всегда получает свою рабочую копию: её убирают приёмом.
-        ...(body.branch_from
+        // Ветка git-источника получает свою рабочую копию: её убирают приёмом.
+        // Каталог вне git работает в исходном каталоге, копии нет.
+        ...(body.branch_from && !api.noGit.has(body.branch_from.conversation_id)
           ? { worktree: { branch: `canterlot/${id.slice(-8)}`, state: 'active', path: `/srv/worktrees/${id}` } }
           : {})
       });

@@ -23,6 +23,8 @@ export function shortCommit(commit: string): string {
 }
 
 export function baseLine(base: components['schemas']['BranchBase']): string {
+  // Каталог не под git: ветка остаётся в нём же, поэтому и коммита нет.
+  if (base.source === 'no_git') return 'Каталог не под git: ветка будет работать в том же каталоге, что и исходная сессия';
   const sha = base.commit ? shortCommit(base.commit) : '';
   if (base.source === 'message') return `Код на момент этого сообщения · ${sha}`;
   // Копию источника убрали вместе с веткой: хаб берёт последний известный коммит сессии.

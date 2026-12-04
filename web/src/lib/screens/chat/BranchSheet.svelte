@@ -188,7 +188,9 @@
         <p>Из сессии «{preview.title}»</p>
         <p class="hint path">{machine?.name ?? 'Машина не найдена'} · {preview.workdir}</p>
         <p data-role="branch-base">{baseLine(preview.base)}</p>
-        <p class="hint">Незакоммиченные правки исходной сессии не переносятся</p>
+        {#if preview.base.source !== 'no_git'}
+          <p class="hint">Незакоммиченные правки исходной сессии не переносятся</p>
+        {/if}
       </div>
       <Disclosure flat title={excerptTitle(preview)}>
         <!-- svelte-ignore a11y_no_noninteractive_tabindex -->

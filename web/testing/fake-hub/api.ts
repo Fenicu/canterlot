@@ -2159,6 +2159,9 @@ export class FakeHubApi {
 	/** «Ветка отсюда»: откуда создана каждая ветка, по id новой сессии. */
 	readonly branches = new Map<string, components['schemas']['BranchFrom']>();
 
+	/** Сессии, чей каталог не под git: предпросмотр ветки отвечает источником `no_git`. */
+	readonly noGit = new Set<string>();
+
 	/** Упрощённый предпросмотр ветки: история строго до сообщения владельца. */
 	branchPreview(id: string, at: string): components['schemas']['BranchPreview'] {
 		const history = this.histories.get(id) ?? [];
@@ -2191,7 +2194,9 @@ export class FakeHubApi {
 			effort: String(detail.effort ?? ''),
 			permission_mode: String(detail.permission_mode ?? 'bypass'),
 			workdir: String(detail.workdir ?? '/'),
-			base: { commit: null, source: 'current_head', branch: null },
+			base: this.noGit.has(id)
+				? { commit: null, source: 'no_git', branch: null }
+				: { commit: null, source: 'current_head', branch: null },
 			message: {
 				text: words(target),
 				attachment_ids: attachments.map((file) => String(file.attachment_id)),
