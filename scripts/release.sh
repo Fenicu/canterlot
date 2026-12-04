@@ -39,6 +39,9 @@ export LC_ALL=C
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo"
+# Хвост ловушек сигналов — общий с cutover.sh.
+# shellcheck disable=SC1091 # путь к traps.sh задаётся рабочей копией
+source "$repo/scripts/deploy/traps.sh"
 
 usage() {
     cat >&2 <<'EOF'
@@ -311,6 +314,8 @@ journal_brief() {
 # Итог такой попытки: свой файл итога и запись в журнале; сбой записи — код 4.
 record_attempt() {
     local status=$1 code=$2 reason=$3 failed=""
+    # Запись итога не прерывается: обработчик с exit оставил бы попытку без файла итога.
+    trap '' INT TERM
     FINISHED=1
     set +e
     journal_brief "$status" "$code" "$reason" || failed+=" journal ($JOURNAL)"
@@ -423,6 +428,8 @@ finish() {
 }
 finish_record() {
     local status=$1 code=$2 reason=$3 failed="" outcome=$1
+    # Как в record_attempt: раздел журнала, состояние и итог пишутся целиком.
+    trap '' INT TERM
     FINISHED=1
     set +e
     if [[ -f $STATE ]]; then
@@ -458,13 +465,42 @@ finish_record() {
     fi
 }
 
+# Обработчик EXIT получает перенаправления команды, на которой прервался: вернуть вывод в
+# канал tee. Копии дескрипторов (remember_run_streams, как у cutover.sh) здесь не годятся: их
+# наследует всё запущенное выпуском, и служба, оставленная боевым прогоном, держала бы канал —
+# wait по tee не кончался бы. Поэтому канал открывается заново через /proc самого tee.
+restore_log_streams() {
+    [[ -n $TEE_PID && -w /proc/$TEE_PID/fd/0 ]] || return 0
+    exec >"/proc/$TEE_PID/fd/0" 2>&1
+}
+# Закрыть все дескрипторы этой оболочки на канал tee, чтобы он дописал лог и кончился.
+# Одних 1 и 2 мало: выход из ловушки внутри { …; } >файл оставляет у bash копию прежнего
+# вывода, и wait по tee тогда не кончался.
+close_log_pipe() {
+    local pipe fd
+    pipe=$(readlink "/proc/$TEE_PID/fd/0")
+    exec 1>&- 2>&-
+    for fd in "/proc/$$/fd/"*; do
+        fd=${fd##*/}
+        [[ $(readlink "/proc/$$/fd/$fd") != "$pipe" ]] || exec {fd}>&-
+    done
+}
+
 # Любой выход ship: неожиданный после старта — итог error; затем дождаться,
 # пока tee допишет лог.
 on_exit() {
     local rc=$?
+    trap '' INT TERM
+    restore_log_streams
     set +e
+    [[ -z $WARM_PID || -z $SIGNALED ]] || log "warm-up of the spec_compat build cancelled by SIG$SIGNALED"
     warm_cancel
-    if [[ $FINISHED == 0 && $RUN_STARTED == 1 ]]; then
+    # Остановка по сигналу — только выход самого обработчика (130 или 143): после отложенного
+    # сигнала SIGNALED не пуст и у обычного сбоя.
+    if [[ $FINISHED == 0 && $RUN_STARTED == 1 && -n $SIGNALED && ($rc == 130 || $rc == 143) ]]; then
+        finish_record interrupted 1 "$(interrupted_reason)"
+        rc=$FINISH_CODE
+    elif [[ $FINISHED == 0 && $RUN_STARTED == 1 ]]; then
         finish_record error 1 "release.sh stopped unexpectedly (exit $rc) in phase $CURRENT_PHASE; see $LOG"
         rc=$FINISH_CODE
     elif [[ $FINISHED == 0 && -n $SIGNALED ]]; then
@@ -474,13 +510,33 @@ on_exit() {
         record_attempt error 1 "release.sh stopped unexpectedly (exit $rc) before the run started; see $LOG"
         rc=$FINISH_CODE
     fi
-    exec 1>&- 2>&-
+    close_log_pipe
     [[ -z $TEE_PID ]] || wait "$TEE_PID" 2>/dev/null
     exit "$rc"
 }
 
+interrupted_reason() {
+    printf 'release.sh got SIG%s in phase %s; see the state, resume with --continue' "$SIGNALED" "$CURRENT_PHASE"
+}
+# Остановка по отложенному сигналу (см. defer_signals) в первой безопасной точке.
 stop_if_signaled() {
-    [[ -z $SIGNALED ]] || finish interrupted 1 "release.sh got SIG$SIGNALED in phase $CURRENT_PHASE; see the state, resume with --continue"
+    [[ -z $SIGNALED ]] || finish interrupted 1 "$(interrupted_reason)"
+}
+
+# Обычные ловушки: записать имя сигнала и выйти (итог пишет on_exit). Пока идёт дочерняя
+# команда, bash откладывает ловушку до её конца, так что она не бросается на полпути.
+exit_on_signals() {
+    trap 'SIGNALED=INT; exit 130'"${SIGNAL_TRAP_TAIL}" INT
+    trap 'SIGNALED=TERM; exit 143'"${SIGNAL_TRAP_TAIL}" TERM
+}
+# Отложенный сигнал для участков, где после дочерней команды надо ещё записать её исход:
+# ловушка только запоминает имя, а выпуск останавливает stop_if_signaled. До exit_on_signals
+# здесь можно лишь внешние команды, подоболочки и присваивания без подстановок: вернувшийся
+# внутри разбора $(...) обработчик роняет bash 5.2 на самой прерванной команде (traps.sh).
+# Функции с подстановками вызываются в подоболочке — разбирает тогда она.
+defer_signals() {
+    trap 'SIGNALED=INT' INT
+    trap 'SIGNALED=TERM' TERM
 }
 
 # Тот же коммит, ветка main, чистое дерево — перед каждой фазой.
@@ -634,19 +690,11 @@ warm_cancel() {
     fi
     wait "$pid" 2>/dev/null || true
 }
-# Ждать прогрев; сигнал, пришедший пока ждём (wait им прерывается), отменяет прогрев.
+# Ждать прогрев; сигнал прерывает wait, обработчик выходит, и прогрев отменяет on_exit.
 warm_wait() {
-    local wlog=$1 pid=$WARM_PID rc=0
-    [[ -n $pid ]] || return 0
-    while :; do
-        if [[ -n $SIGNALED ]]; then
-            warm_cancel
-            log "warm-up of the spec_compat build cancelled by SIG$SIGNALED"
-            return 0
-        fi
-        if wait "$pid"; then rc=0; break; else rc=$?; fi
-        kill -0 "$pid" 2>/dev/null || break
-    done
+    local wlog=$1 rc=0
+    [[ -n $WARM_PID ]] || return 0
+    wait "$WARM_PID" || rc=$?
     WARM_PID=""
     if ((rc == 0)); then
         log "warm-up of the spec_compat build done (the preflight still runs the check itself)"
@@ -860,27 +908,28 @@ fast_rejected_before_writes() {
 }
 
 run_execute() {
-    local n rc=0 args=()
+    local n rc=0 args=() note
     n=$(next_seq executes)
     CUTOVER_RESULT="$STATE_DIR/cutover-$VER-$n.result"
     CUTOVER_LOG="$STATE_DIR/cutover-$VER-$n.log"
-    state_set cutover_result "$CUTOVER_RESULT"
-    state_set log_cutover "$CUTOVER_LOG"
-    # Фаза отмечается начатой ДО запуска: после этого --continue её не повторит.
-    phase_set execute started
     if [[ $ROUTE_PATH == fast ]]; then
         args=(--fast)
-        log "real cutover (fast path, no token): scripts/deploy/cutover.sh --execute $SHA12 --fast (log $CUTOVER_LOG)"
+        note="real cutover (fast path, no token): scripts/deploy/cutover.sh --execute $SHA12 --fast (log $CUTOVER_LOG)"
     else
         args=(--confirm "$TOKEN")
         [[ $ROUTE_VZDUMP != skip ]] || args+=(--skip-ct-backup)
-        log "real cutover: scripts/deploy/cutover.sh --execute $SHA12 --confirm <rehearsal token>${ROUTE_VZDUMP:+ (vzdump $ROUTE_VZDUMP)} (log $CUTOVER_LOG)"
+        note="real cutover: scripts/deploy/cutover.sh --execute $SHA12 --confirm <rehearsal token>${ROUTE_VZDUMP:+ (vzdump $ROUTE_VZDUMP)} (log $CUTOVER_LOG)"
     fi
+    # Сигнал откладывается, пока не записаны и начало, и код выхода боевого прогона: по ним
+    # --continue разбирает его исход.
+    defer_signals
+    # Фаза отмечается начатой ДО запуска: после этого --continue её не повторит.
+    (state_set cutover_result "$CUTOVER_RESULT"; state_set log_cutover "$CUTOVER_LOG"; phase_set execute started; log "$note")
     scripts/deploy/cutover.sh --execute "$SHA12" "${args[@]}" --source "$repo" --dist "$DIST_ROOT" \
         --result "$CUTOVER_RESULT" >"$CUTOVER_LOG" 2>&1 || rc=$?
+    (state_set execute_exit "$rc"; log "cutover exited $rc")
+    exit_on_signals
     CUTOVER_RC=$rc
-    state_set execute_exit "$rc"
-    log "cutover exited $rc"
 }
 
 # Боевой прогон завершён чисто, только если согласны все признаки: статус done,
@@ -963,7 +1012,7 @@ phase_proxy() {
 }
 
 phase_publish() {
-    local r=$CUTOVER_RESULT plog="$STATE_DIR/publish-$VER.log"
+    local r=$CUTOVER_RESULT plog="$STATE_DIR/publish-$VER.log" rc=0
     if [[ $(kv "$r" soft_failures) != 0 ]]; then
         phase_set publish withheld
         finish stopped_before_publish 1 "cutover done with soft failures $(kv "$r" soft_failures) ($(kv "$r" soft_by_kind)); publication withheld until reviewed (then scripts/publish-release.sh $TAG by hand)"
@@ -974,12 +1023,18 @@ phase_publish() {
     fi
     state_set log_publish "$plog"
     phase_set publish started
-    if ! scripts/publish-release.sh "$TAG" >"$plog" 2>&1; then
+    # Сигнал откладывается, пока не записано, что релиз опубликован.
+    defer_signals
+    scripts/publish-release.sh "$TAG" >"$plog" 2>&1 || rc=$?
+    if ((rc == 0)); then
+        PUBLISHED=yes
+        (phase_set publish "done")
+    fi
+    exit_on_signals
+    if ((rc != 0)); then
         phase_set publish failed
         finish publish_failed 1 "scripts/publish-release.sh failed (publication may be partial), see $plog; it is re-entrant: --continue"
     fi
-    PUBLISHED=yes
-    phase_set publish "done"
 }
 
 # После начала боевого прогона --continue только дочитывает его итог.
@@ -1026,9 +1081,8 @@ ship() {
     exec > >(tee -a --output-error=warn "$LOG") 2>&1
     TEE_PID=$!
     trap on_exit EXIT
-    # До старта сигнал — выход с итогом interrupted; после старта — флаг SIGNALED.
-    trap 'SIGNALED=INT; exit 130' INT
-    trap 'SIGNALED=TERM; exit 143' TERM
+    # Сигнал — выход с итогом interrupted; отложен он только на боевом прогоне и публикации.
+    exit_on_signals
     # Отвалившийся терминал выпуск не останавливает (запуск в фоне).
     trap '' HUP
     new_attempt || { log "cannot create an attempt result in $STATE_DIR"; exit 4; }
@@ -1062,16 +1116,12 @@ ship() {
     [[ ! -f $STATE ]] || [[ $(state_get route_forced) != yes ]] || FORCE_FULL=1
     preconditions
     RUN_STARTED=1
-    trap 'SIGNALED=INT' INT
-    trap 'SIGNALED=TERM' TERM
     STARTED_AT=$(ts)
     if [[ -z $SHA ]]; then
         SHA=$(git rev-parse HEAD)
-        state_set format 1
-        state_set version "$VER"
-        state_set tag "$TAG"
-        state_set sha "$SHA"
-        state_set started_at "$STARTED_AT"
+        # Одной записью: сигнал между ключами оставил бы состояние без sha, с которым
+        # --continue отказывает.
+        state_set_many format 1 version "$VER" tag "$TAG" sha "$SHA" started_at "$STARTED_AT"
         log "pinned $SHA in $STATE"
     fi
     SHA12=${SHA:0:12}

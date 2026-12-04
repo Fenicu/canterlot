@@ -198,7 +198,7 @@ case_end
 # подстановка шлёт сигнал, вторая разбирается, пока он ждёт.
 case_begin "signal traps survive a pending signal during command substitution parsing"
 traps=0
-tail_line="$(grep "^SIGNAL_TRAP_TAIL=" "${DEPLOY_DIR}/cutover.sh" || true)"
+tail_line="$(grep "^SIGNAL_TRAP_TAIL=" "${DEPLOY_DIR}/traps.sh" || true)"
 while IFS= read -r line; do
     sig="${line##* }"
     traps=$((traps + 1))

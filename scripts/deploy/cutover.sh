@@ -254,20 +254,10 @@ result_exit() {
     fi
     exit "${rc}"
 }
-# Обработчик сигнала и EXIT bash выполняет с перенаправлениями той команды, на которой
-# прервался: TERM на команде с >/dev/null (flip билда PWA) отправлял весь STOP-доклад в
-# /dev/null, и прогон выходил с кодом 1 молча. Исходные потоки запоминаются здесь, а
-# обработчики первым делом возвращают их.
-exec {RUN_STDOUT}>&1 {RUN_STDERR}>&2
-restore_run_streams() { exec 1>&"${RUN_STDOUT}" 2>&"${RUN_STDERR}"; }
+# Исходные потоки и хвост ловушек сигналов — traps.sh: TERM на команде с >/dev/null (flip
+# билда PWA) отправлял весь STOP-доклад в /dev/null, и прогон выходил с кодом 1 молча.
+remember_run_streams
 trap result_exit EXIT
-# Перевод строки и «)» в конце ловушек сигналов — обход ошибки bash 5.2: сигнал, ждущий
-# обработки, пока оболочка разбирает подстановку $(...), заставляет разбирать и строку
-# ловушки как её продолжение. Без «)» это «unexpected EOF while looking for matching `)'»:
-# обработчик не выполняется, имя сигнала теряется. В обычном случае первая строка выходит
-# из оболочки, и до «)» разбор не доходит, поэтому обработчик обязан кончаться exit.
-# Хвост идёт из переменной: строку ловушки с буквальной «)» не разбирает shellcheck.
-SIGNAL_TRAP_TAIL=$'\n)'
 trap 'RESULT_SIGNAL=INT; exit 130'"${SIGNAL_TRAP_TAIL}" INT
 trap 'RESULT_SIGNAL=TERM; exit 143'"${SIGNAL_TRAP_TAIL}" TERM
 trap 'RESULT_SIGNAL=HUP; exit 129'"${SIGNAL_TRAP_TAIL}" HUP

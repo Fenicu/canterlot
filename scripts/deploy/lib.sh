@@ -8,6 +8,8 @@ export LC_ALL=C
 DEPLOY_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091 # deploy.conf lives next to lib.sh, path is dynamic
 source "${DEPLOY_DIR}/deploy.conf"
+# shellcheck disable=SC1091 # traps.sh lives next to lib.sh, path is dynamic
+source "${DEPLOY_DIR}/traps.sh"
 
 # Журнал и ошибки — по-английски; комментарии — по-русски.
 # Строка лога не валит прогон: закрытый канал (ушёл tee ручной команды) даёт EPIPE, а не выход
@@ -336,7 +338,7 @@ _plan_file_hash() {
 # хэш HEAD проверяемого чекаута (только в режимах без vzdump).
 plan_text() {
     local sha="$1" dist_dir="$2" b_hub="$3" b_web="$4" b_worker="$5" skip_vz="${6:-}" checkout="${7:-}" f toolkit step2 step3
-    toolkit="$(for f in cutover.sh lib.sh verify.sh retain.sh preflight.sh target-check.sh deploy.conf fastpath-classify.py migration-compare.py toolkit-bound.py; do
+    toolkit="$(for f in cutover.sh lib.sh traps.sh verify.sh retain.sh preflight.sh target-check.sh deploy.conf fastpath-classify.py migration-compare.py toolkit-bound.py; do
         printf '%s %s\n' "$(_plan_file_hash "${DEPLOY_DIR}/${f}")" "${f}"
     done | sha256sum | cut -c1-12)"
     step2="  2 fresh vzdump of CT ${HUB_CTID} while hub and worker run (notes pre-${sha}-<ts>); the control worker is exactly the unit MainPID"

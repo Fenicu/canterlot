@@ -134,6 +134,7 @@ EOF
     cat >"${r}/scripts/publish-release.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "publish-release $*" >>"${FAKE_ROOT}/state/calls.log"
+if [ -e "${FAKE_ROOT}/state/signal-on-publish" ]; then rm -f "${FAKE_ROOT}/state/signal-on-publish"; kill -TERM "${PPID}"; fi
 if [ -e "${FAKE_ROOT}/state/publish-fail" ]; then echo "GitHub upload failed (fixture)"; exit 1; fi
 echo "published $1"
 EOF
@@ -168,6 +169,15 @@ line="$(sed -n "${n}p" "${FAKE_ROOT}/state/cutover-plan")"
 [ -n "${line}" ] || { echo "fixture: no cutover-plan line ${n}"; exit 99; }
 read -r want status rest <<<"${line}"
 [ "${want}" = "${mode}" ] || { echo "fixture: expected ${want}, got ${mode}"; exit 98; }
+# state/signal-on-<режим> — этот прогон шлёт release.sh TERM, пока тот ждёт его.
+if [ -e "${FAKE_ROOT}/state/signal-on-${mode}" ]; then rm -f "${FAKE_ROOT}/state/signal-on-${mode}"; kill -TERM "${PPID}"; fi
+# state/break-state-on-execute — следующая запись состояния release.sh провалится.
+if [ "${mode}" = execute ] && [ -e "${FAKE_ROOT}/state/break-state-on-execute" ]; then mkdir "${result%/*}/release-1.1.0.state.tmp.${PPID}"; fi
+# state/daemon-on-execute — боевой прогон оставляет за собой долгоживущий процесс.
+if [ "${mode}" = execute ] && [ -e "${FAKE_ROOT}/state/daemon-on-execute" ]; then
+    setsid tail -f /dev/null </dev/null >/dev/null 2>&1 &
+    echo "$!" >"${FAKE_ROOT}/state/daemon.pid"
+fi
 echo "fake cutover ${mode} -> ${status}"
 [ "${status}" != none ] || exit 1
 declare -A kv=([format]=1 [mode]="${mode}" [status]="${status}" [exit_code]=1 [signal]="" [release]="${sha}"
@@ -224,7 +234,7 @@ make_release_repo() {
     { printf 'История изменений\n=================\n\n'; changes_entry 1.0.0; } >"${RREPO}/CHANGES.rst"
     printf '.superpowers/\n' >"${RREPO}/.gitignore"
     cp "${REPO_ROOT}/scripts/release.sh" "${REPO_ROOT}/scripts/check-version.sh" "${RREPO}/scripts/"
-    cp "${REPO_ROOT}/scripts/deploy/deploy.conf" "${RREPO}/scripts/deploy/"
+    cp "${REPO_ROOT}/scripts/deploy/deploy.conf" "${REPO_ROOT}/scripts/deploy/traps.sh" "${RREPO}/scripts/deploy/"
     write_release_fakes "${RREPO}"
     export PATH="${FAKE_ROOT}/gitbin:${PATH}"
     (
