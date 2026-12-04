@@ -64,6 +64,18 @@ pub async fn finishes_without_waiting(pool: &PgPool, holder: i32, done: &AtomicB
     panic!("never finished");
 }
 
+/// Для проверки, где допустимы оба исхода: другая сторона закончила или встала за этой
+/// транзакцией.
+async fn finished_or_waiting_behind(pool: &PgPool, holder: i32, done: &AtomicBool) {
+    for _ in 0..POLLS {
+        if done.load(Ordering::SeqCst) || waiting(pool, holder).await > 0 {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("neither finished nor waiting");
+}
+
 /// Берёт замок без ожидания. Отказ значит, что ждущая сторона уже держит то, что эта
 /// транзакция возьмёт следующим, то есть порядок обратный. Взаимную блокировку так видно
 /// сразу и без расчёта на то, кого из двоих выберет жертвой PostgreSQL.
@@ -146,9 +158,7 @@ pub async fn relabel_before_the_lock<T>(
         let rule_pid = pid(&mut rule).await;
         old.commit().await.unwrap();
         // Путь либо закончил без новой строки, либо встал на ней.
-        while !done.load(Ordering::SeqCst) && waiting(pool, rule_pid).await == 0 {
-            tokio::task::yield_now().await;
-        }
+        finished_or_waiting_behind(pool, rule_pid, &done).await;
         assert_free(
             &mut rule,
             "select conversation_id from queue_state where conversation_id=$1 for update nowait",

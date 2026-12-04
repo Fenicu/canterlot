@@ -2561,6 +2561,7 @@ impl crate::grpc::Ingest for Ingest {
         Ingest::reconcile(self, machine_id, &report)
             .await
             .map_err(|error| match error {
+                IngestError::Busy => tonic::Status::unavailable(error.to_string()),
                 IngestError::InvalidRecord => tonic::Status::invalid_argument(error.to_string()),
                 _ => tonic::Status::internal(error.to_string()),
             })

@@ -937,3 +937,49 @@ async fn a_first_batch_overtaken_by_a_deletion_is_acknowledged() {
             .unwrap();
     assert!(discarded);
 }
+
+/// Сверка, исчерпавшая повторы, отвечает воркеру так же, как пачка: временно недоступно.
+#[tokio::test]
+async fn an_exhausted_reconcile_is_reported_as_unavailable() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::new(&pool).await;
+    run.lose_owner().await;
+    sqlx::query("update journal_cursors set closed=true where journal_id=$1")
+        .bind(run.sj)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Второй открытый журнал исполнения занят всё время сверки.
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "insert into journal_cursors(machine_id,journal_id,kind,committed_seq,execution_id)
+         values($1,$2,'sj',0,$3)",
+    )
+    .bind(run.seed.machine_id)
+    .bind(other)
+    .bind(run.execution.execution_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut removal = pool.begin().await.unwrap();
+    sqlx::query("select journal_id from journal_cursors where journal_id=$1 for update")
+        .bind(other)
+        .execute(&mut *removal)
+        .await
+        .unwrap();
+    let report = ReconcileReport {
+        executions: vec![ExecutionObservation {
+            execution_id: run.execution.execution_id.to_string(),
+            generation: run.execution.generation as u64,
+            state: "failed".into(),
+            outcome: "supervisor_died".into(),
+            sj_journal_id: run.sj.to_string(),
+            ..Default::default()
+        }],
+    };
+    let status = canterlot_hub::grpc::Ingest::reconcile(&run.ingest, run.seed.machine_id, report)
+        .await
+        .unwrap_err();
+    assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+    removal.rollback().await.unwrap();
+}
