@@ -2147,6 +2147,48 @@ async fn a_branch_racing_an_uncommitted_rewind_is_created_before_it(pool: PgPool
     assert_eq!(reason(&after), "branch_input_rewound");
 }
 
+/// Свежая сессия засеяла откат, а своей записи не сообщила: форкать копии нечего, и без
+/// форка она не запускается.
+async fn a_copy_waits_while_the_parent_has_no_session_to_fork(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    let side_id = rig.side().await;
+    let rewind = rig.rewind(second.input).await;
+    rig.stopped(old).await;
+    let (fresh, ..) = rig.latest().await;
+    rig.set_state(fresh, ExecutionState::Starting, None).await;
+    rig.set_state(fresh, ExecutionState::Running, None).await;
+    rig.turn(fresh, "заново", "новый ответ").await;
+    assert_eq!(rig.state_of(&rewind).await.0, "seeded");
+
+    rig.say_to(side_id, "вопрос").await;
+    let forks = || async {
+        sqlx::query_scalar::<_, Value>(
+            "select payload->'fork_from_native' from commands
+             where conversation_id=$1 and kind='start_execution'",
+        )
+        .bind(side_id)
+        .fetch_all(rig.pool())
+        .await
+        .unwrap()
+    };
+    assert_eq!(forks().await, Vec::<Value>::new());
+    assert!(
+        holds_of(rig.pool(), side_id)
+            .await
+            .contains("side_parent_busy")
+    );
+    side::sweep(rig.pool(), chrono::Utc::now()).await.unwrap();
+    assert_eq!(forks().await, Vec::<Value>::new());
+
+    sqlx::query("update executions set native_conversation_id='native-late' where id=$1")
+        .bind(fresh)
+        .execute(rig.pool())
+        .await
+        .unwrap();
+    side::sweep(rig.pool(), chrono::Utc::now()).await.unwrap();
+    assert_eq!(forks().await, vec![json!("native-late")]);
+}
+
 /// Откат фиксируется между проверкой сообщения и чтением истории: ветка либо несёт историю до
 /// отката, либо отказывает, но не берёт урезанную.
 async fn a_branch_never_takes_a_history_cut_after_its_check(pool: PgPool) {
@@ -2204,6 +2246,7 @@ async fn rewind_side_table() {
         side_chats_keep_their_history_and_never_fork_the_fenced_one,
         a_side_start_made_before_the_rewind_keeps_its_fork,
         a_copy_start_in_transport_does_not_block_the_rewind,
+        a_copy_waits_while_the_parent_has_no_session_to_fork,
     );
 }
 
@@ -3220,6 +3263,16 @@ async fn side_removal_survives_a_terminal_journal_fact() {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state,native_conversation_id)
+         values($1,$2,1,'stopped','parent-native')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(seed.conversation_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    testkit::seed_recorded_turn(&pool, seed.conversation_id).await;
     let execution = executions::start(&pool, seed.owner_id, side_id, Uuid::now_v7())
         .await
         .unwrap();

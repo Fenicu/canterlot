@@ -103,13 +103,13 @@ pub(crate) async fn prepare_start_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     parent_id: Uuid,
-    parent_native: Option<String>,
+    parent_native: String,
     instructions: &mut Value,
     payload: &mut Value,
 ) -> Result<(), sqlx::Error> {
     payload["isolate_mcp"] = json!(true);
     payload["canterlot_mcp"] = json!("side");
-    payload["fork_from_native"] = json!(parent_native.unwrap_or_default());
+    payload["fork_from_native"] = json!(parent_native);
     let text = instructions
         .get("text")
         .and_then(Value::as_str)
@@ -382,7 +382,7 @@ pub(crate) async fn start_for_input_in_tx(
         Ok(_) => Ok(()),
         Err(executions::ExecutionError::AlreadyLive { .. }) => Ok(()),
         Err(executions::ExecutionError::Db(error)) => Err(SideError::Db(error)),
-        // Откат родителя зафиксировался между проверкой и стартом: ввод ждёт засева.
+        // Откат родителя зафиксировался между проверкой и стартом, или форкать пока нечего.
         Err(executions::ExecutionError::ParentRewinding) => {
             hold_for_parent_in_tx(conn, conversation_id, correlation_id).await?;
             Ok(())
@@ -629,7 +629,7 @@ async fn release_one(pool: &PgPool, id: Uuid, owner_id: Uuid) -> Result<(), sqlx
     let mut tx = crate::db::begin(pool).await?;
     clear_hold(&mut tx, id).await?;
     match executions::start_in_tx(&mut tx, owner_id, id, Uuid::now_v7()).await {
-        // Откат родителя начался между выборкой и стартом: удержание остаётся.
+        // Родитель не готов (откат или нет записи для форка): удержание остаётся.
         Err(executions::ExecutionError::ParentRewinding) => tx.rollback().await,
         Err(executions::ExecutionError::Db(error)) => {
             let _ = tx.rollback().await;

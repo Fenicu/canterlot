@@ -35,8 +35,8 @@ pub enum ExecutionError {
     SystemConversation,
     #[error("worktree already removed")]
     WorktreeRemoved,
-    /// Боковой чат ждёт, пока откат родителя не получит свежую сессию с историей.
-    #[error("parent rewind is not seeded")]
+    /// Боковой чат ждёт родителя: его откат не засеян или у него нет записи для форка.
+    #[error("parent has no session to fork yet")]
     ParentRewinding,
     #[error("invalid execution transition from {from:?} to {to:?}")]
     InvalidTransition {
@@ -348,10 +348,12 @@ pub async fn start_in_tx_with_native(
     let fork = match row.try_get::<Option<Uuid>, _>("side_of")? {
         Some(parent) => {
             let source = fork_source(conn, parent).await?;
-            if source.rewinding {
-                return Err(ExecutionError::ParentRewinding);
+            // Без записи родителя форкать нечего, а запуск без форка потерял бы его историю:
+            // свежая сессия после отката могла засеяться, не сообщив своей записи.
+            match source.native.filter(|native| !native.is_empty()) {
+                Some(native) if !source.rewinding => Some((parent, native)),
+                _ => return Err(ExecutionError::ParentRewinding),
             }
-            Some((parent, source.native))
         }
         None => None,
     };
