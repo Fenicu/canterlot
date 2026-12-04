@@ -43,6 +43,9 @@ sha12=${sha:0:12}
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 wt=$(pwd)
+# Хвост ловушек сигналов — общий с cutover.sh и release.sh.
+# shellcheck disable=SC1091 # путь к traps.sh задаётся рабочей копией
+source "$wt/scripts/deploy/traps.sh"
 docker_cmd=${CANTERLOT_DOCKER:-docker}
 
 head=$(git rev-parse HEAD) || die 'не git-копия'
@@ -117,8 +120,12 @@ on_signal() {
     [[ -z "$run_pid" ]] || wait "$run_pid" 2>/dev/null || true
     exit "$code"
 }
-trap 'on_signal 130' INT
-trap 'on_signal 143' TERM
+# Хвост — обход ошибки разбора bash 5.2 (traps.sh), поэтому on_signal обязан кончаться exit.
+# Возвращать потоки (restore_run_streams) здесь незачем: ниже нет функций, групп и read с
+# перенаправлениями, а перенаправления внешней команды, printf и wait в обработчик не
+# попадают. Появится такое место — потоки придётся возвращать.
+trap 'on_signal 130'"${SIGNAL_TRAP_TAIL}" INT
+trap 'on_signal 143'"${SIGNAL_TRAP_TAIL}" TERM
 
 # Рабочая копия — связанный worktree: её .git — файл, указывающий в общий каталог git
 # (<корень>/repos/<домен>/<ключ>.git) вне рабочей копии. Контейнер видит только /src, и без
