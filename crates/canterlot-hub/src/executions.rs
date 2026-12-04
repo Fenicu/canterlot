@@ -400,6 +400,26 @@ pub async fn start_in_tx_with_native(
         generation,
         command_id: Uuid::now_v7(),
     };
+    // Любой запуск заменяет отложенный. Раз тот ждал, паузы, объяснённые остановкой машины,
+    // снимаются вместе с ним: иначе вопрос, ради которого будили, остался бы в очереди.
+    let deferred = sqlx::query(
+        "update executions set restart_due=false where conversation_id=$1 and restart_due",
+    )
+    .bind(conversation_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected()
+        > 0;
+    let rebooted: bool = deferred
+        && sqlx::query_scalar(
+            "select coalesce((select state='stopped'
+                               and outcome in ('machine_rebooted','machine_shutdown')
+                 from executions where conversation_id=$1
+                order by generation desc limit 1), false)",
+        )
+        .bind(conversation_id)
+        .fetch_one(&mut *conn)
+        .await?;
     sqlx::query(
         "insert into executions (id, conversation_id, generation, state, native_conversation_id)
          values ($1, $2, $3, 'created', $4)",
@@ -492,6 +512,14 @@ pub async fn start_in_tx_with_native(
         .bind(machine_id.to_string())
         .execute(&mut *conn)
         .await?;
+    // Живое исполнение не бывает усыплённым, кто бы его ни запустил.
+    let pauses = queue.pause_reasons.0.len();
+    queue.pause_reasons.0.retain(|reason| match reason {
+        PauseReason::Hibernated => false,
+        PauseReason::ProcessExited | PauseReason::OwnerLost => !rebooted,
+        _ => true,
+    });
+    let woken = queue.pause_reasons.0.len() != pauses;
     queue
         .hold_reasons
         .0
@@ -527,6 +555,22 @@ pub async fn start_in_tx_with_native(
         ),
     )
     .await?;
+    if woken {
+        events::append(
+            conn,
+            NewEvent {
+                scope: Scope::Conversation {
+                    id: conversation_id,
+                },
+                kind: "queue_resumed",
+                conversation_id: Some(conversation_id),
+                execution_id: None,
+                payload: json!({"pause_reasons": queue.pause_reasons.0}),
+                correlation_id,
+            },
+        )
+        .await?;
+    }
     Ok(started)
 }
 

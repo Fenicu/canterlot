@@ -894,3 +894,126 @@ async fn a_wake_never_waits_for_the_provider_row() -> TestResult {
     assert!(!due);
     Ok(())
 }
+
+/// Боковой чат усыпляется, пока в него приходит вопрос, и пробуждение откладывается из-за
+/// занятой строки провайдера. Второй вопрос опережает отложенный запуск и сам поднимает копию:
+/// паузы пробуждения должны уйти вместе с ним, иначе оба вопроса останутся в очереди.
+async fn a_second_message_before_the_deferred_wake(outcome: &str) -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let parent = seed.conversation_id;
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state,native_conversation_id)
+         values($1,$2,1,'stopped','parent-native')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(parent)
+    .execute(&pool)
+    .await?;
+    testkit::seed_recorded_turn(&pool, parent).await;
+    let copy = testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await;
+    sqlx::query("update conversations set side_of=$2,side_kind='chat' where id=$1")
+        .bind(copy)
+        .bind(parent)
+        .execute(&pool)
+        .await?;
+    let copy_seed = Seed {
+        conversation_id: copy,
+        ..seed
+    };
+    let run = start_running(&pool, &copy_seed).await;
+    idle_since(&pool, copy, Duration::from_secs(61 * 60)).await;
+    let rebooted = outcome == "machine_rebooted";
+    if !rebooted {
+        let mut conn = pool.acquire().await?;
+        assert!(hibernate::hibernate_in_tx(&mut conn, copy).await?);
+    }
+    let say = async |text: &str| {
+        canterlot_hub::conversations::submit_message(
+            &pool,
+            canterlot_hub::conversations::SubmitMessage {
+                owner_id: copy_seed.owner_id,
+                conversation_id: copy,
+                key: Uuid::now_v7().to_string(),
+                content: vec![ContentBlock::Text { text: text.into() }],
+                attachment_ids: Vec::new(),
+                retry_of: None,
+                received_at: Utc::now(),
+            },
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap()
+    };
+    let first = say("первый вопрос").await;
+    let mut limits = pool.begin().await?;
+    sqlx::query("select provider from provider_limits for update")
+        .execute(&mut *limits)
+        .await?;
+    let mut facts = Vec::new();
+    if !rebooted {
+        facts.push(execution_fact(&run, "stopping", ""));
+    }
+    facts.push(execution_fact(&run, "stopped", outcome));
+    Ingest::new(pool.clone())
+        .apply_batch(
+            seed.machine_id,
+            &seed.credential_digest(),
+            JournalKind::Sj,
+            &batch(Uuid::now_v7(), facts),
+        )
+        .await?;
+    limits.commit().await?;
+    assert_eq!(
+        live_executions(&pool, copy).await?,
+        0,
+        "the wake is deferred"
+    );
+
+    say("второй вопрос").await;
+    assert_eq!(live_executions(&pool, copy).await?, 1);
+    canterlot_hub::rewinds::run_deferred_restarts(&pool).await?;
+    assert_eq!(live_executions(&pool, copy).await?, 1);
+    assert_eq!(queued_pauses(&pool, copy).await?, json!([]));
+    let due: bool = sqlx::query_scalar("select exists(select 1 from executions where restart_due)")
+        .fetch_one(&pool)
+        .await?;
+    assert!(!due, "the start that happened supersedes the deferred one");
+
+    let next: Uuid = sqlx::query_scalar(
+        "select id from executions where conversation_id=$1 order by generation desc limit 1",
+    )
+    .bind(copy)
+    .fetch_one(&pool)
+    .await?;
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        executions::set_state(&pool, next, state, None, Uuid::now_v7()).await?;
+    }
+    let delivered = dispatch_next(
+        &pool,
+        copy,
+        GateInputs {
+            machine_available: true,
+            machine_reconciled: true,
+            session_capabilities: vec!["pilot_v1".into()],
+        },
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert!(
+        matches!(delivered, DispatchOutcome::Dispatched { .. }),
+        "{delivered:?}"
+    );
+    assert_eq!(input_state(&pool, first.input_id).await?, "dispatched");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_second_message_does_not_strand_a_deferred_hibernation_wake() -> TestResult {
+    a_second_message_before_the_deferred_wake("user_stop").await
+}
+
+#[tokio::test]
+async fn a_second_message_does_not_strand_a_deferred_reboot_wake() -> TestResult {
+    a_second_message_before_the_deferred_wake("machine_rebooted").await
+}

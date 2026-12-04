@@ -488,26 +488,19 @@ pub async fn wake_in_tx(
             return Ok(false);
         }
     }
-    if hibernated || rebooted {
+    // Паузу усыпления снял сам запуск.
+    if rebooted {
         let mut queue: LockedQueue =
             sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
                 .bind(conversation_id)
                 .fetch_one(&mut *conn)
                 .await?;
         let before = queue.pause_reasons.0.clone();
-        if hibernated {
-            queue
-                .pause_reasons
-                .0
-                .retain(|reason| *reason != PauseReason::Hibernated);
-        }
         // Перезагрузка объясняет и потерю процесса, и потерю владельца: обе паузы снимает
         // тот же ввод, что будит сессию. Остальные причины остановки остаются.
-        if rebooted {
-            queue.pause_reasons.0.retain(|reason| {
-                !matches!(reason, PauseReason::ProcessExited | PauseReason::OwnerLost)
-            });
-        }
+        queue.pause_reasons.0.retain(|reason| {
+            !matches!(reason, PauseReason::ProcessExited | PauseReason::OwnerLost)
+        });
         if queue.pause_reasons.0 != before {
             let slot = queue.slot()?;
             queue.save(&mut *conn, &slot, None, correlation_id).await?;
