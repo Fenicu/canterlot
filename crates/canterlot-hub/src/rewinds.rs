@@ -1061,11 +1061,12 @@ async fn retitle(
     .bind(conversation_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let pending = first.is_none();
     let text = match first {
         Some((input_id, content)) => words(conn, conversation_id, input_id, content).await?.0,
         None => String::new(),
     };
+    // Без слов (видимых сообщений нет или это одно вложение) название даст следующее.
+    let pending = text.trim().is_empty();
     let text = [crate::delivery::ContentBlock::Text { text }];
     if !crate::conversations::auto_title_in_tx(conn, owner_id, conversation_id, &text).await? {
         return Ok(());
@@ -1082,7 +1083,7 @@ async fn retitle(
     crate::conversations::emit_attributes(conn, owner_id, conversation_id, correlation_id).await
 }
 
-/// Первое сообщение владельца после отката, не оставившего ни одного видимого, даёт название.
+/// Первое сообщение владельца со словами после отката, не оставившего видимых, даёт название.
 /// Заданное владельцем название сильнее.
 pub(crate) async fn name_after_rewind_in_tx(
     conn: &mut PgConnection,
@@ -1090,6 +1091,12 @@ pub(crate) async fn name_after_rewind_in_tx(
     conversation_id: Uuid,
     content: &[crate::delivery::ContentBlock],
 ) -> Result<bool, sqlx::Error> {
+    let wordless = !content.iter().any(|block| {
+        matches!(block, crate::delivery::ContentBlock::Text { text } if !text.trim().is_empty())
+    });
+    if wordless {
+        return Ok(false);
+    }
     let rewinds: Vec<Uuid> = sqlx::query_scalar(
         "update conversation_rewinds set title_pending=false
           where conversation_id=$1 and title_pending and state<>'undone' returning id",

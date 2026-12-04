@@ -2314,6 +2314,18 @@ async fn the_first_message_after_a_rewind_names_the_session(pool: PgPool) {
     assert_eq!(rig.title().await, "первое сообщение");
 }
 
+/// Одно вложение названия не даёт: его даст первое сообщение с текстом.
+async fn an_attachment_only_message_does_not_name_the_session(pool: PgPool) {
+    let (rig, first) = Rig::titled(pool).await;
+    rig.rewind(first.input).await;
+    let file = rig.f.ready("файл.txt", "text/plain", b"own").await;
+    let response = rig.f.submit_to(rig.id, "only-file", "", &[file]).await;
+    assert_eq!(response.status, 201, "{:?}", response.body);
+    assert_eq!(rig.title().await, "Новая сессия");
+    rig.say("новое начало разговора").await;
+    assert_eq!(rig.title().await, "новое начало разговора");
+}
+
 async fn a_rename_wins_over_the_rewind_title(pool: PgPool) {
     let (rig, first) = Rig::titled(pool).await;
     let rewind = rig.rewind(first.input).await;
@@ -2456,6 +2468,7 @@ async fn rewind_metadata_table() {
         the_title_taken_from_a_rewound_message_is_recomputed,
         todos_of_fenced_executions_do_not_reach_the_agent,
         the_first_message_after_a_rewind_names_the_session,
+        an_attachment_only_message_does_not_name_the_session,
         a_rename_wins_over_the_rewind_title,
         an_undo_waits_for_a_rename_and_keeps_it,
         undo_takes_the_conversation_row_before_its_event,
