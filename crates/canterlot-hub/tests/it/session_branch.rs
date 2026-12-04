@@ -1012,6 +1012,54 @@ async fn an_edited_first_message_stays_in_the_history(pool: PgPool) {
     assert_eq!(preview["message"]["text"], "переписано целиком");
 }
 
+async fn editing_the_queued_first_message_keeps_the_preface(pool: PgPool) {
+    let s = Source::new(pool).await;
+    s.said("первый вопрос").await;
+    let target = s.said("сообщение").await;
+    let branch = s.branched(s.id, target, "ветка").await;
+    let (first, before) = s.first_input(branch).await;
+    let edit = |text: &str, revision: i64| {
+        let client = s.f.client.clone();
+        let body = json!({"text": text, "attachment_ids": [], "expected_revision": revision});
+        async move {
+            client
+                .send(
+                    Method::PATCH,
+                    &format!("/api/v1/conversations/{branch}/inputs/{first}"),
+                    Some(&Uuid::now_v7().to_string()),
+                    Some(body),
+                )
+                .await
+        }
+    };
+
+    let response = edit("исправленная ветка", 1).await;
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    let (_, after) = s.first_input(branch).await;
+    assert_eq!(after, [before[0].clone(), "исправленная ветка".to_owned()]);
+    // Воркер читает текст из команды выдачи: предисловие должно быть и там.
+    let command: Value = sqlx::query_scalar(
+        "select c.payload->'content' from commands c join inputs i on i.command_id=c.id
+          where i.id=$1",
+    )
+    .bind(first)
+    .fetch_one(&s.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(command[0]["text"], json!(before[0]));
+    assert_eq!(command[1]["text"], "исправленная ветка");
+
+    // Пустое сообщение без вложений отклоняется и при наличии предисловия.
+    let response = edit("", 2).await;
+    assert_eq!(
+        error_code(&response),
+        "invalid_request",
+        "{:?}",
+        response.body
+    );
+    assert_eq!(reason(&response), "empty_content");
+}
+
 async fn the_owner_removes_the_worktree_of_a_branch_by_accepting_it(pool: PgPool) {
     let s = Source::new(pool).await;
     let target = s.said("сообщение").await;
@@ -1107,6 +1155,7 @@ async fn branch_create_table() {
         attachments_of_the_message_travel_to_the_branch,
         a_branch_of_a_branch_keeps_the_inherited_history,
         an_edited_first_message_stays_in_the_history,
+        editing_the_queued_first_message_keeps_the_preface,
         the_owner_removes_the_worktree_of_a_branch_by_accepting_it,
         deleting_the_source_leaves_the_branch_without_a_link,
     );

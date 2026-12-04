@@ -614,6 +614,24 @@ pub async fn preview(
     })
 }
 
+/// Блок предисловия, если это первый ввод ветки в виде двух блоков (см. [`with_preface`]).
+pub(crate) async fn preface_of(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    input_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select i.content->0->>'text' from inputs i
+           join conversation_branches b on b.conversation_id=i.conversation_id and b.input_id=i.id
+          where i.id=$2 and i.conversation_id=$1
+            and i.content->0->>'type'='text' and i.content->1->>'type'='text'",
+    )
+    .bind(conversation_id)
+    .bind(input_id)
+    .fetch_optional(conn)
+    .await
+}
+
 /// Первый блок первого ввода: предисловие, история и подводка к словам владельца.
 fn preface(title: &str, excerpt: &str) -> String {
     let title = crate::session_tools::origin::clean_title(title);
