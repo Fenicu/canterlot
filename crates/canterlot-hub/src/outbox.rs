@@ -79,6 +79,10 @@ struct InputPayload {
     #[serde(default)]
     #[allow(dead_code)]
     rewind_id: Option<Uuid>,
+    /// Часть истории внутри приставки: по принятой выдаче она и становится «что видел агент».
+    #[serde(default)]
+    #[allow(dead_code)]
+    rewind_excerpt: String,
     /// Ветки делегатов для пробы слияния на конец хода (`git_merge_probe_v1`).
     #[serde(default)]
     merge_branches: Vec<String>,

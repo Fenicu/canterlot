@@ -13,6 +13,8 @@ create table conversation_rewinds (
   -- Старшее поколение исполнения на момент отката: оно и всё младше знают откаченное.
   fence_generation bigint not null,
   excerpt text not null,
+  -- Часть истории, ушедшая принятой выдаче: под пределы выдачи начало могли обрезать ещё.
+  sent_excerpt text,
   -- Начало истории опущено по пределу размера.
   truncated boolean not null default false,
   git_summary jsonb,

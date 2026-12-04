@@ -84,7 +84,7 @@
 | Разговор | `session_model_changed` | Конкретная модель сессии сменилась: `{id, previous, resolved, direction}`, где `direction` — `upgrade`, `downgrade` или `unknown`; строка ленты встаёт перед первым блоком новой модели |
 | Разговор | `session_branched` | Сессия начата веткой другой: `{id, source_conversation_id, source_input_id, source_title, input_id, base_commit, base_source}`; пишется один раз при создании и даёт первую строку ленты (раздел «Ветка отсюда») |
 | Разговор | `session_rewound` | Разговор откатили к сообщению владельца: `{id, input_id, cut_input_id, from_seq, state, excerpt_bytes, truncated, git_summary, restore_text_bytes, restore_attachments}`; `scope_seq` события — место строки отката в ленте, всё от `from_seq` до него скрыто (раздел «Откатить сюда») |
-| Разговор | `rewind_updated` | Откат сменил состояние: `{id, state, seeded_execution_id?}`; `state` — `dispatched` (история ушла агенту, вернуть нельзя), `seeded` (агент принял её) или `undone` (откат отменён, отметки снимаются) |
+| Разговор | `rewind_updated` | Откат сменил состояние: `{id, state, seeded_execution_id?, excerpt_bytes?, truncated?}` (последние три — у `seeded`); `state` — `dispatched` (история ушла агенту, вернуть нельзя), `seeded` (агент принял её) или `undone` (откат отменён, отметки снимаются) |
 | Разговор | `context_changed` | Последний известный расход контекста: `{tokens, window_tokens}` (`null` — неизвестно или сброшено сжатием) |
 | Разговор, список | `derived_changed` | Вычисленное состояние: активность, непрочитанное, очередь, настройки, кранч |
 | Список | `conversation_created` | Создание разговора (полный элемент списка) |
@@ -464,7 +464,7 @@ Codex и Claude Code держат сквозную цель: владелец м
 
 `unavailable_reason`: `side_chat`, `not_owner_input`, `not_delivered`, `input_rewound`, `steer_into_foreign_turn`, `rewind_unresolved` (предыдущий откат ещё не засеян), `turn_running`, `queue_not_empty`, `unconfirmed_delivery`, `compaction_open`, `command_in_flight` (команда цели, решения или вливания, а также старт бокового чата уже могли дойти до машины: отозвать их нельзя, откат ждёт их отчёта; неотправленные он гасит сам), `secret_request_open`, `background_work`, `not_startable` (сессию нельзя запустить: служебная, закрытая, раннер, убранная рабочая копия, отозванная машина, `owner_lost`). Остановка владельцем откату не мешает: он перезапускает сессию и снимает `user_stop`, как «Возобновить».
 
-**Создание.** `POST …/rewinds {input_id, expected_head_seq}` с `Idempotency-Key`; `expected_head_seq` — `head_seq` предпросмотра. `201` с `RewindDetail`: поля строки отката плюс `excerpt` и `restore_text`. Повтор с тем же ключом отдаёт тот же откат. `409 invalid_state` с `details.reason` из списка выше или `rewind_stale` (лента ушла вперёд).
+**Создание.** `POST …/rewinds {input_id, expected_head_seq}` с `Idempotency-Key`; `expected_head_seq` — `head_seq` предпросмотра. `201` с `RewindDetail`: поля строки отката плюс `excerpt` и `restore_text`. После засева `excerpt`, `excerpt_bytes` и `truncated` описывают то, что ушло принятой выдаче (под пределы начало могли обрезать ещё); то же несёт `rewind_updated` со `state:"seeded"`. Повтор с тем же ключом отдаёт тот же откат. `409 invalid_state` с `details.reason` из списка выше или `rewind_stale` (лента ушла вперёд).
 
 **Состояния.** `pending` → `dispatched` → `seeded` либо `undone`.
 

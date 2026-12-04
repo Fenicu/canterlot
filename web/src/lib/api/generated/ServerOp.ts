@@ -2218,6 +2218,8 @@ export interface RewindUpdated {
     id: Uuid;
     state: "dispatched" | "seeded" | "undone";
     seeded_execution_id?: Uuid;
+    excerpt_bytes?: number;
+    truncated?: boolean;
   };
 }
 export interface ContextChanged {

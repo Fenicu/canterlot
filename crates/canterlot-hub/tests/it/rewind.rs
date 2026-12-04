@@ -906,6 +906,29 @@ async fn an_oversized_input_gets_a_trimmed_excerpt(pool: PgPool) {
     assert!(preface.starts_with(PREFACE));
     assert!(preface.contains("КОНЕЦ ИСТОРИИ"), "обрезается начало");
     assert!(preface.len() < 25 * 1024);
+    let (command, attempt) = (command, 1);
+    rig.receipt(command, attempt, InputReceipt::Accepted).await;
+    let detail: Value = rig
+        .f
+        .client
+        .send(
+            Method::GET,
+            &format!(
+                "/api/v1/conversations/{}/rewinds/{}",
+                rig.id,
+                uuid(&created["id"])
+            ),
+            None,
+            None,
+        )
+        .await
+        .json();
+    let sent = detail["excerpt"].as_str().unwrap();
+    assert!(preface.contains(sent), "показано отправленное");
+    assert!(sent.contains("КОНЕЦ ИСТОРИИ"));
+    assert_eq!(detail["excerpt_bytes"], sent.len() as i64);
+    assert!(detail["excerpt_bytes"].as_i64().unwrap() < 25 * 1024);
+    assert_eq!(detail["truncated"], true);
 }
 
 async fn undo_before_the_first_dispatch_resumes_the_old_session(pool: PgPool) {

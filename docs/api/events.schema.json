@@ -10245,6 +10245,13 @@
             },
             "seeded_execution_id": {
               "$ref": "#/$defs/Uuid"
+            },
+            "excerpt_bytes": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "truncated": {
+              "type": "boolean"
             }
           },
           "required": [

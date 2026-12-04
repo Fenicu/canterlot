@@ -1464,11 +1464,21 @@ fn tail(excerpt: &str, budget: usize) -> String {
     }
 }
 
-fn preface(excerpt: &str, budget: usize, git: Option<&GitSummary>) -> String {
-    let history = if excerpt.is_empty() {
-        NO_HISTORY.to_owned()
+/// История, которая ляжет в приставку при таком месте под неё; пусто, если до точки отката
+/// сообщений не было.
+fn history_part(excerpt: &str, budget: usize) -> String {
+    if excerpt.is_empty() {
+        String::new()
     } else {
         tail(excerpt, budget)
+    }
+}
+
+fn preface(history: &str, git: Option<&GitSummary>) -> String {
+    let history = if history.is_empty() {
+        NO_HISTORY
+    } else {
+        history
     };
     let git = git.map(git_sentence).unwrap_or_default();
     let space = if git.is_empty() { "" } else { " " };
@@ -1509,16 +1519,21 @@ pub(crate) fn fits_with_content(payload: &Value, content: &Value) -> bool {
 
 /// Приставка, с которой окончательный конверт выдачи проходит пределы протокола: история
 /// обрезается с начала, а в крайнем случае уходят и факты git. `None` — не помещается и
-/// пустая приставка.
-fn fitting_preface(payload: &Value, excerpt: &str, git: Option<&GitSummary>) -> Option<String> {
+/// пустая приставка. Вместе с приставкой возвращается вошедшая в неё часть истории.
+fn fitting_preface(
+    payload: &Value,
+    excerpt: &str,
+    git: Option<&GitSummary>,
+) -> Option<(String, String)> {
     let mut probe = payload.clone();
     let mut budget = excerpt.len();
     let mut git = git;
     loop {
-        let text = preface(excerpt, budget, git);
+        let history = history_part(excerpt, budget);
+        let text = preface(&history, git);
         probe["rewind_preface"] = json!(text);
         let Some(over) = overflow(&probe) else {
-            return Some(text);
+            return Some((text, history));
         };
         if budget > TRIMMED.len() {
             budget = budget.min(text.len()).saturating_sub(over + 64);
@@ -1559,7 +1574,7 @@ pub(crate) async fn attach_preface_in_tx(
     .await?;
     let Some((rewind_id, state, excerpt, git)) = rewind else {
         sqlx::query(
-            "update commands set payload=payload-'rewind_preface'-'rewind_id'
+            "update commands set payload=payload-'rewind_preface'-'rewind_id'-'rewind_excerpt'
               where id=$1 and payload ? 'rewind_id'",
         )
         .bind(command_id)
@@ -1568,16 +1583,18 @@ pub(crate) async fn attach_preface_in_tx(
         return Ok(Preface::NotNeeded);
     };
     let mut payload: Value = sqlx::query_scalar(
-        "select jsonb_set(c.payload-'rewind_preface'-'rewind_id','{content}',i.content)
+        "select jsonb_set(c.payload-'rewind_preface'-'rewind_id'-'rewind_excerpt','{content}',i.content)
            from commands c join inputs i on i.command_id=c.id where c.id=$1",
     )
     .bind(command_id)
     .fetch_one(&mut *conn)
     .await?;
-    let Some(text) = fitting_preface(&payload, &excerpt, git.as_ref().map(|git| &git.0)) else {
+    let Some((text, history)) = fitting_preface(&payload, &excerpt, git.as_ref().map(|git| &git.0))
+    else {
         return Ok(Preface::TooLarge);
     };
     payload["rewind_preface"] = json!(text);
+    payload["rewind_excerpt"] = json!(history);
     payload["rewind_id"] = json!(rewind_id);
     sqlx::query("update commands set payload=$2 where id=$1")
         .bind(command_id)
@@ -1609,7 +1626,8 @@ pub(crate) async fn on_accepted_in_tx(
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     let seeded: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
-        "update conversation_rewinds r set state='seeded',seeded_execution_id=e.id
+        "update conversation_rewinds r set state='seeded',seeded_execution_id=e.id,
+                sent_excerpt=c.payload->>'rewind_excerpt'
            from commands c join executions e on e.id=c.execution_id
           where c.id=$1 and c.payload ? 'rewind_id'
             and r.id=(c.payload->>'rewind_id')::uuid and r.conversation_id=c.conversation_id
@@ -1623,12 +1641,15 @@ pub(crate) async fn on_accepted_in_tx(
     .fetch_optional(&mut *conn)
     .await?;
     if let Some((rewind_id, conversation_id, execution_id)) = seeded {
+        let shown = views(conn, &[rewind_id]).await?;
+        let shown = shown.get(&rewind_id).ok_or(sqlx::Error::RowNotFound)?;
         append(
             conn,
             conversation_id,
             "rewind_updated",
             json!({"id": rewind_id, "state": RewindState::Seeded,
-                "seeded_execution_id": execution_id}),
+                "seeded_execution_id": execution_id,
+                "excerpt_bytes": shown.excerpt_bytes, "truncated": shown.truncated}),
             correlation_id,
         )
         .await?;
@@ -1640,15 +1661,24 @@ const VIEW_SQL: &str =
     "select *,canterlot_rewound_item(conversation_id,created_seq,null) rewound_by
    from conversation_rewinds";
 
+/// История, которую получил агент: из принятой выдачи, а до неё — снятая при откате.
+fn shown_excerpt(row: &PgRow) -> Result<String, sqlx::Error> {
+    Ok(row
+        .try_get::<Option<String>, _>("sent_excerpt")?
+        .map_or_else(|| row.try_get("excerpt"), Ok)?)
+}
+
 fn view(row: &PgRow) -> Result<RewindView, sqlx::Error> {
+    let shown = shown_excerpt(row)?;
+    let cut_further = shown.trim_end() != row.try_get::<&str, _>("excerpt")?.trim_end();
     Ok(RewindView {
         id: row.try_get("id")?,
         input_id: row.try_get("input_id")?,
         cut_input_id: row.try_get("cut_input_id")?,
         from_seq: row.try_get::<i64, _>("from_seq")?.to_string(),
         state: RewindState::parse(row.try_get("state")?)?,
-        excerpt_bytes: row.try_get::<&str, _>("excerpt")?.len() as i64,
-        truncated: row.try_get("truncated")?,
+        excerpt_bytes: shown.len() as i64,
+        truncated: row.try_get::<bool, _>("truncated")? || cut_further,
         git_summary: row
             .try_get::<Option<Json<GitSummary>>, _>("git_summary")?
             .map(|git| git.0),
@@ -1693,7 +1723,7 @@ pub async fn detail(
     .ok_or(RewindError::NotFound)?;
     Ok(RewindDetail {
         rewind: view(&row)?,
-        excerpt: row.try_get("excerpt")?,
+        excerpt: shown_excerpt(&row)?,
         restore_text: row.try_get("restore_text")?,
     })
 }
@@ -1705,15 +1735,15 @@ mod tests {
     #[test]
     fn a_trimmed_preface_keeps_the_end_of_the_history() {
         let excerpt = format!("{}конец", "строка\n".repeat(100));
-        let text = preface(&excerpt, 200, None);
+        let text = preface(&history_part(&excerpt, 200), None);
         assert!(text.contains(TRIMMED) && text.contains("конец\n\n---"));
         assert!(text.len() < PREFACE_INTRO.len() + PREFACE_OUTRO.len() + 300);
-        assert!(preface("", 0, None).contains(NO_HISTORY));
+        assert!(preface(&history_part("", 0), None).contains(NO_HISTORY));
     }
 
     #[test]
     fn the_reserve_covers_a_preface_without_history_and_git() {
-        assert!(preface(&"x".repeat(100), 0, None).len() < PREFACE_RESERVE);
+        assert!(preface(&history_part(&"x".repeat(100), 0), None).len() < PREFACE_RESERVE);
     }
 
     #[test]
