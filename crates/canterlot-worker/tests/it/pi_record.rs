@@ -409,6 +409,88 @@ async fn record_gate_interrupt_with_pending_confirm() {
     assert!(session.finish().await.success());
 }
 
+/// Двойник сервера canterlot на stdio: один инструмент `memory_update` с ответом,
+/// похожим на ответ хаба.
+const CANTERLOT_STUB: &str = r#"import json, sys
+def send(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    if "id" not in message:
+        continue
+    method = message.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "canterlot", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "memory_update", "description": "Update a memory record",
+                  "inputSchema": {"type": "object", "properties": {
+                      "id": {"type": "string"}, "body": {"type": "string"}}}}]}
+    elif method == "tools/call":
+        arguments = message["params"]["arguments"]
+        result = {"content": [{"type": "text",
+                  "text": json.dumps({"id": arguments["id"], "version": 2})}]}
+    else:
+        result = {}
+    send({"jsonrpc": "2.0", "id": message["id"], "result": result})
+"#;
+
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn record_codemode() {
+    if !recording() {
+        return;
+    }
+    // Сценарий зовёт инструмент canterlot, встроенный bash и чтение, которое срывается.
+    let script = r#"const memory = await tools.mcp__canterlot__memory_update({ id: "00000000-0000-0000-0000-000000000000", body: "Updated by script" });
+const shell = await tools.bash({ command: "printf NESTED_OK" });
+try {
+  await tools.read({ path: "missing.txt" });
+} catch (error) {
+  text("read failed");
+}
+text(memory);
+text(shell.output);"#;
+    let lab = Lab::start(vec![
+        tool("codemode", json!({ "code": script })),
+        text("Done."),
+    ])
+    .await;
+    let server = lab.root.path().join("mcp-canterlot.py");
+    fs::write(&server, CANTERLOT_STUB).unwrap();
+    lab.write_agent_file(
+        "mcp.json",
+        // Наш сервер объявлен напрямую, как у воркера. Второй сервер с выдачей через
+        // codemode включает сам инструмент `codemode`.
+        &json!({"mcpServers": {
+            "canterlot": {
+                "command": "python3",
+                "args": [server.to_string_lossy()],
+                "exposure": "direct",
+            },
+            "scripted": {
+                "command": "python3",
+                "args": [server.to_string_lossy()],
+                "exposure": "codemode",
+            },
+        }})
+        .to_string(),
+    );
+    let mut session = lab.spawn_with_args(vec![
+        OsString::from("--agent-dir"),
+        lab.agent.clone().into_os_string(),
+        OsString::from("--session-dir"),
+        lab.sessions.clone().into_os_string(),
+        OsString::from("--no-approve"),
+        OsString::from("-e"),
+        lab.assets.first_gate.clone().into_os_string(),
+    ]);
+    prompt(&mut session, "Run the script").await;
+    session.wait_settled().await.expect("settle");
+    session.write_fixture("codemode_nested", &lab.replacements());
+    assert!(session.finish().await.success());
+}
+
 #[tokio::test]
 #[ignore = "L2: настоящий pi, см. заголовок файла"]
 async fn record_compaction() {

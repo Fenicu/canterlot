@@ -478,3 +478,120 @@ fn the_recorded_overflow_ends_the_run_with_context_exhausted() {
             .any(|event| matches!(event, AdapterEvent::ContextExhausted))
     );
 }
+
+/// Блок вызова инструмента так, как его увидят хаб и лента.
+#[derive(Debug)]
+struct Call {
+    block: Uuid,
+    parent: Option<Uuid>,
+    name: String,
+    args: Value,
+    summary: String,
+    result_text: String,
+    result_summary: String,
+}
+
+/// Вызовы в порядке начала вместе с их результатами; результат — ребёнок вызова.
+fn tool_calls(events: &[AdapterEvent]) -> Vec<Call> {
+    let final_of = |id: Uuid| {
+        events.iter().find_map(|event| match event {
+            AdapterEvent::BlockFinal {
+                block_id,
+                text,
+                summary,
+            } if *block_id == id => Some((text.clone(), summary.clone().unwrap_or_default())),
+            _ => None,
+        })
+    };
+    events
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                block_id,
+                kind: BlockKind::ToolCall,
+                parent,
+                tool_name,
+                ..
+            } => Some((*block_id, *parent, tool_name.clone().unwrap_or_default())),
+            _ => None,
+        })
+        .map(|(block, parent, name)| {
+            let result = events
+                .iter()
+                .find_map(|event| match event {
+                    AdapterEvent::BlockStarted {
+                        block_id,
+                        kind: BlockKind::ToolResult,
+                        parent: Some(parent),
+                        ..
+                    } if *parent == block => Some(*block_id),
+                    _ => None,
+                })
+                .expect("result block");
+            let (text, summary) = final_of(block).expect("call final");
+            let (result_text, result_summary) = final_of(result).expect("result final");
+            Call {
+                block,
+                parent,
+                name,
+                args: serde_json::from_str(&text).expect("call args"),
+                summary,
+                result_text,
+                result_summary,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn codemode_nested_calls_become_tool_blocks_of_their_own_under_the_script() {
+    let events = translated("codemode_nested");
+    let calls = tool_calls(&events);
+    let names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["codemode", "mcp__canterlot__memory_update", "bash", "read"]
+    );
+
+    let script = &calls[0];
+    assert_eq!(script.parent, None);
+    assert!(
+        script.args["code"]
+            .as_str()
+            .is_some_and(|code| code.contains("tools.mcp__canterlot__memory_update"))
+    );
+    assert_eq!(script.summary, "codemode, completed");
+    assert!(script.result_text.contains("NESTED_OK"));
+    for nested in &calls[1..] {
+        assert_eq!(nested.parent, Some(script.block), "{}", nested.name);
+    }
+
+    let memory = &calls[1];
+    assert_eq!(
+        memory.args,
+        json!({"id": "00000000-0000-0000-0000-000000000000", "body": "Updated by script"})
+    );
+    assert_eq!(memory.summary, "mcp__canterlot__memory_update, completed");
+    assert_eq!(memory.result_summary, "completed");
+    assert!(memory.result_text.contains("\"version\": 2"));
+
+    // Тот же вид, что у прямого вызова bash: аргументы, вывод и код выхода.
+    let shell = &calls[2];
+    assert_eq!(shell.args, json!({"command": "printf NESTED_OK"}));
+    assert_eq!(shell.summary, "bash, exit 0");
+    assert_eq!(shell.result_summary, "exit 0");
+    assert_eq!(shell.result_text, "NESTED_OK");
+}
+
+#[test]
+fn a_failed_nested_codemode_call_is_shown_as_failed() {
+    let events = translated("codemode_nested");
+    let calls = tool_calls(&events);
+    let read = &calls[3];
+    assert_eq!(read.args, json!({"path": "missing.txt"}));
+    assert_eq!(read.summary, "read, failed");
+    assert_eq!(read.result_summary, "error");
+    assert!(read.result_text.contains("ENOENT"));
+    // Сам скрипт ошибку перехватил и завершился.
+    assert_eq!(calls[0].summary, "codemode, completed");
+}
