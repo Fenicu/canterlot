@@ -2313,6 +2313,59 @@ impl Rig {
     }
 }
 
+/// Запасное название держится, только пока видимых сообщений владельца нет.
+async fn the_first_message_after_a_rewind_names_the_session(pool: PgPool) {
+    let (rig, first) = Rig::titled(pool).await;
+    let rewind = rig.rewind(first.input).await;
+    assert_eq!(rig.title().await, "Новая сессия");
+    rig.say("новое начало разговора").await;
+    assert_eq!(rig.title().await, "новое начало разговора");
+    rig.say("и ещё одно").await;
+    assert_eq!(rig.title().await, "новое начало разговора");
+    assert_eq!(rig.undo(&rewind).await.status, 200);
+    assert_eq!(rig.title().await, "первое сообщение");
+}
+
+async fn a_rename_wins_over_the_rewind_title(pool: PgPool) {
+    let (rig, first) = Rig::titled(pool).await;
+    let rewind = rig.rewind(first.input).await;
+    rig.rename("Моё название").await;
+    rig.say("новое начало разговора").await;
+    assert_eq!(rig.title().await, "Моё название");
+    assert_eq!(rig.undo(&rewind).await.status, 200);
+    assert_eq!(rig.title().await, "Моё название");
+}
+
+/// Переименование, не зафиксированное к началу отмены.
+async fn an_undo_waits_for_a_rename_and_keeps_it(pool: PgPool) {
+    let (rig, first) = Rig::titled(pool).await;
+    let rewind = rig.rewind(first.input).await;
+    let mut rename = rig.pool().begin().await.unwrap();
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(rig.id)
+        .execute(&mut *rename)
+        .await
+        .unwrap();
+    sqlx::query("update conversations set title='Моё название',title_source='user' where id=$1")
+        .bind(rig.id)
+        .execute(&mut *rename)
+        .await
+        .unwrap();
+    let done = AtomicBool::new(false);
+    let undo = async {
+        let response = rig.undo(&rewind).await;
+        done.store(true, Ordering::SeqCst);
+        response
+    };
+    let release = async {
+        finished_or_blocked(rig.pool(), &done).await;
+        rename.commit().await.unwrap();
+    };
+    let (response, ()) = tokio::join!(undo, release);
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    assert_eq!(rig.title().await, "Моё название");
+}
+
 /// Переход секрета держит строку разговора и потом пишет своё событие: отмена берёт строку
 /// раньше своего, иначе они замыкаются.
 async fn undo_takes_the_conversation_row_before_its_event(pool: PgPool) {
@@ -2414,6 +2467,9 @@ async fn rewind_metadata_table() {
     run_cases!(pool.clone(), before = restore;
         the_title_taken_from_a_rewound_message_is_recomputed,
         todos_of_fenced_executions_do_not_reach_the_agent,
+        the_first_message_after_a_rewind_names_the_session,
+        a_rename_wins_over_the_rewind_title,
+        an_undo_waits_for_a_rename_and_keeps_it,
         undo_takes_the_conversation_row_before_its_event,
         a_terminal_fact_takes_the_conversation_row_before_its_events,
     );

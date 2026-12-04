@@ -29,7 +29,9 @@ create table conversation_rewinds (
   -- Название, взятое из откаченного сообщения, и то, на что откат его заменил: отмена
   -- возвращает прежнее.
   previous_title text,
-  replaced_title text
+  replaced_title text,
+  -- Видимых сообщений владельца не осталось: название даст следующее.
+  title_pending boolean not null default false
 );
 create unique index conversation_rewinds_unresolved on conversation_rewinds (conversation_id)
   where state in ('pending', 'dispatched');

@@ -1122,6 +1122,7 @@ async fn retitle(
     .bind(conversation_id)
     .fetch_optional(&mut *conn)
     .await?;
+    let pending = first.is_none();
     let text = match first {
         Some((input_id, content)) => words(conn, conversation_id, input_id, content).await?.0,
         None => String::new(),
@@ -1131,14 +1132,46 @@ async fn retitle(
         return Ok(());
     }
     sqlx::query(
-        "update conversation_rewinds r set previous_title=$2,replaced_title=c.title
+        "update conversation_rewinds r set previous_title=$2,replaced_title=c.title,title_pending=$3
            from conversations c where r.id=$1 and c.id=r.conversation_id",
     )
     .bind(rewind_id)
     .bind(previous)
+    .bind(pending)
     .execute(&mut *conn)
     .await?;
     crate::conversations::emit_attributes(conn, owner_id, conversation_id, correlation_id).await
+}
+
+/// Первое сообщение владельца после отката, не оставившего ни одного видимого, даёт название.
+/// Заданное владельцем название сильнее.
+pub(crate) async fn name_after_rewind_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    content: &[crate::delivery::ContentBlock],
+) -> Result<bool, sqlx::Error> {
+    let rewinds: Vec<Uuid> = sqlx::query_scalar(
+        "update conversation_rewinds set title_pending=false
+          where conversation_id=$1 and title_pending and state<>'undone' returning id",
+    )
+    .bind(conversation_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rewinds.is_empty()
+        || !crate::conversations::auto_title_in_tx(conn, owner_id, conversation_id, content).await?
+    {
+        return Ok(false);
+    }
+    // Отмена возвращает прежнее название и поверх этого.
+    sqlx::query(
+        "update conversation_rewinds r set replaced_title=c.title
+           from conversations c where r.id=any($1) and c.id=r.conversation_id",
+    )
+    .bind(&rewinds)
+    .execute(conn)
+    .await?;
+    Ok(true)
 }
 
 async fn append(

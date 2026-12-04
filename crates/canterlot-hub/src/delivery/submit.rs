@@ -922,6 +922,14 @@ async fn submit_attempt(
             &req.content,
         )
         .await?
+    } else if author == Author::Owner && req.origin.is_none() {
+        crate::rewinds::name_after_rewind_in_tx(
+            conn,
+            req.owner_id,
+            req.conversation_id,
+            &req.content,
+        )
+        .await?
     } else {
         false
     };
