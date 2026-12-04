@@ -1,0 +1,65 @@
+--- a/crates/canterlot-speech/src/gigaam/sessions.rs
++++ b/crates/canterlot-speech/src/gigaam/sessions.rs
+@@ -39,7 +39,13 @@
+ }
+ 
+ /// Графы CPU-пути: полный проход и голова.
+-const CPU_GRAPHS: [&str; 3] = ["whole", "e2e_decoder", "e2e_joint"];
++const CPU_GRAPHS: [&str; 5] = [
++    "whole",
++    "stream_frontend",
++    "stream_step",
++    "e2e_decoder",
++    "e2e_joint",
++];
+ 
+ fn graphs_for(device: DeviceKind) -> &'static [&'static str] {
+     match device {
+@@ -573,11 +579,17 @@
+     threads: u32,
+ ) -> Result<Session, LoadError> {
+     let mut builder = Session::builder(env).map_err(|e| wrap(device, graph, e))?;
++    let level = match optimized {
++        Some(_) => GraphOptimizationLevel::All,
++        // CPU-поток требует оптимизации: без неё ORT находит рассогласование
++        // типов вокруг self_attn.
++        None if device == DeviceKind::Cpu && graph.starts_with("stream_") => {
++            GraphOptimizationLevel::All
++        }
++        None => GraphOptimizationLevel::Disable,
++    };
+     builder = builder
+-        .with_optimization_level(match optimized {
+-            Some(_) => GraphOptimizationLevel::All,
+-            None => GraphOptimizationLevel::Disable,
+-        })
++        .with_optimization_level(level)
+         .map_err(|e| wrap(device, graph, e))?;
+     // Один поток на время создания: так быстрее готовится граф, а тяжёлая
+     // работа всё равно на видеокарте. На CPU потоков столько, сколько задано
+--- a/crates/canterlot-speech/src/gigaam/engine.rs
++++ b/crates/canterlot-speech/src/gigaam/engine.rs
+@@ -200,11 +200,7 @@
+             max_symbols: manifest.max_symbols,
+             frame_ms: manifest.encoder_frame_ms as i64,
+         }));
+-        let stream = if mode == Mode::Gpu {
+-            Some(GigaStream::new(Arc::clone(&core), &manifest)?)
+-        } else {
+-            None
+-        };
++        let stream = Some(GigaStream::new(Arc::clone(&core), &manifest)?);
+         Ok((GigaAsr { core }, stream, loaded))
+     }
+ }
+--- a/crates/canterlot-speech/src/dictation.rs
++++ b/crates/canterlot-speech/src/dictation.rs
+@@ -246,7 +246,7 @@
+ 
+     fn on_loaded(&mut self, st: &mut State, l: Loaded) {
+         let mut live = Live::new(self.params.clone(), l.vad_frame.max(1) as u64);
+-        live.set_tentative(l.mode == Mode::Gpu);
++        live.set_tentative(true);
+         let _ = self.link.tx.send(Request::VadReset);
+         let pending = std::mem::take(&mut st.pending);
+         let outs = live.push_audio(&pending);

@@ -1,0 +1,35 @@
+BENCH fp32 t=1  load=12885 rss=5515 cores_med=1.00 cores_p90=1.00 rtf_med=0.612 long=21558ms/RTF0.583 medium=6845ms/RTF0.557 short=3659ms/RTF0.792
+BENCH fp32 t=2  load=11704 rss=5408 cores_med=1.99 cores_p90=1.99 rtf_med=0.338 long=11828ms/RTF0.320 medium=3772ms/RTF0.307 short=2154ms/RTF0.466
+BENCH fp32 t=4  load=11005 rss=5398 cores_med=3.91 cores_p90=3.92 rtf_med=0.225 long=8318ms/RTF0.225 medium=2383ms/RTF0.194 short=1410ms/RTF0.305
+BENCH fp32 t=8  load=11201 rss=5510 cores_med=7.68 cores_p90=7.71 rtf_med=0.158 long=5741ms/RTF0.155 medium=1867ms/RTF0.152 short=1173ms/RTF0.254
+BENCH fp32 t=16 load=11029 rss=5583 cores_med=14.83 cores_p90=14.89 rtf_med=0.124 long=5002ms/RTF0.135 medium=1621ms/RTF0.132 short=1025ms/RTF0.222
+BENCH int8 t=1  load=7690 rss=1905 cores_med=1.00 cores_p90=1.00 rtf_med=0.447 long=17932ms/RTF0.485 medium=5017ms/RTF0.408 short=1876ms/RTF0.406
+BENCH int8 t=2  load=7874 rss=1940 cores_med=1.98 cores_p90=1.98 rtf_med=0.253 long=10416ms/RTF0.282 medium=2774ms/RTF0.226 short=1108ms/RTF0.240
+BENCH int8 t=4  load=7713 rss=1923 cores_med=3.94 cores_p90=3.94 rtf_med=0.169 long=6921ms/RTF0.187 medium=1851ms/RTF0.150 short=687ms/RTF0.149
+BENCH int8 t=8  load=7625 rss=1911 cores_med=7.71 cores_p90=7.74 rtf_med=0.115 long=4970ms/RTF0.134 medium=1132ms/RTF0.092 short=473ms/RTF0.102
+BENCH int8 t=16 load=7961 rss=1802 cores_med=14.92 cores_p90=14.97 rtf_med=0.092 long=3970ms/RTF0.107 medium=884ms/RTF0.072 short=409ms/RTF0.089
+PROBE fp32 t=1  short  load=12277 final_med=3197 final_p90=3283 commit_med=3195 seg=1 rss=3528 audio=4620
+PROBE fp32 t=1  medium load=13535 final_med=6154 final_p90=6334 commit_med=6453 seg=1 rss=3500 audio=12300
+PROBE fp32 t=1  long   load=13858 final_med=7011 final_p90=7511 commit_med=6461 seg=4 rss=3815 audio=36960
+PROBE fp32 t=2  short  load=12710 final_med=2126 final_p90=2190 commit_med=2124 seg=1 rss=3538 audio=4620
+PROBE fp32 t=2  medium load=13129 final_med=4062 final_p90=4071 commit_med=4360 seg=1 rss=3500 audio=12300
+PROBE fp32 t=2  long   load=13723 final_med=4167 final_p90=4226 commit_med=4217 seg=4 rss=3900 audio=36960
+PROBE fp32 t=4  short  load=12332 final_med=1303 final_p90=1330 commit_med=1301 seg=1 rss=3532 audio=4620
+PROBE fp32 t=4  medium load=13922 final_med=2204 final_p90=2259 commit_med=2503 seg=1 rss=3582 audio=12300
+PROBE fp32 t=4  long   load=12840 final_med=2544 final_p90=2586 commit_med=2548 seg=4 rss=3899 audio=36960
+PROBE fp32 t=8  short  load=12269 final_med=1046 final_p90=1053 commit_med=1044 seg=1 rss=3538 audio=4620
+PROBE fp32 t=8  medium load=11961 final_med=1470 final_p90=1543 commit_med=1769 seg=1 rss=3548 audio=12300
+PROBE fp32 t=8  long   load=11692 final_med=1637 final_p90=1695 commit_med=1736 seg=4 rss=3873 audio=36960
+PROBE fp32 t=16 short  load=11687 final_med=886 final_p90=925 commit_med=883 seg=1 rss=3554 audio=4620
+PROBE fp32 t=16 medium load=12444 final_med=1163 final_p90=1342 commit_med=1462 seg=1 rss=3573 audio=12300
+PROBE fp32 t=16 long   load=13022 final_med=1313 final_p90=1455 commit_med=1383 seg=4 rss=3904 audio=36960
+STREAM fp32 t=1  load=32967 step_p50_med=1758 step_p90_med=2370 step_p90_max=2484 final_med=7311 word_delay_p90_med=12492 rss=7650
+STREAM fp32 t=2  load=31586 step_p50_med=645 step_p90_med=1018 step_p90_max=1076 final_med=3974 word_delay_p90_med=5180 rss=7653
+STREAM fp32 t=4  load=30637 step_p50_med=219 step_p90_med=236 step_p90_max=238 final_med=2342 word_delay_p90_med=695 rss=8622
+STREAM fp32 t=8  load=28689 step_p50_med=167 step_p90_med=183 step_p90_max=184 final_med=1572 word_delay_p90_med=653 rss=8235
+STREAM fp32 t=16 load=30514 step_p50_med=166 step_p90_med=180 step_p90_max=183 final_med=1208 word_delay_p90_med=644 rss=7617
+STREAM int8 t=1  load=14837 step_p50_med=291 step_p90_med=307 step_p90_max=322 final_med=4352 word_delay_p90_med=748 rss=2121
+STREAM int8 t=2  load=16211 step_p50_med=197 step_p90_med=221 step_p90_max=241 final_med=2636 word_delay_p90_med=653 rss=2147
+STREAM int8 t=4  load=16200 step_p50_med=135 step_p90_med=147 step_p90_max=148 final_med=1315 word_delay_p90_med=592 rss=2113
+STREAM int8 t=8  load=15916 step_p50_med=114 step_p90_med=126 step_p90_max=127 final_med=910 word_delay_p90_med=562 rss=2121
+STREAM int8 t=16 load=15178 step_p50_med=105 step_p90_med=113 step_p90_max=119 final_med=562 word_delay_p90_med=553 rss=2129
