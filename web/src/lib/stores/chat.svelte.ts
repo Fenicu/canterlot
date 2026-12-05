@@ -459,13 +459,22 @@ export class ChatStore {
   goal = $state<components["schemas"]["GoalView"] | null>(null);
   /** Разговор откатили, а свежая сессия историю ещё не приняла: она перезапускается. */
   readonly rewinding = $derived.by(() => {
+    const active = this.detail?.active_rewind as
+      | components["schemas"]["ActiveRewindView"]
+      | null
+      | undefined;
+    // Поле появилось после отката: его отсутствие отличаем от известного null.
+    if (active !== undefined) return active !== null;
     const state = this.rewinds.latest?.state;
     return state === "pending" || state === "dispatched";
   });
   /** Цель, которую ведёт нынешняя родная сессия: записанная до отката принадлежит прежней. */
   readonly currentGoal = $derived.by(() => {
+    if (!this.goal) return null;
+    if (this.goal.rewound_by !== undefined) return this.goal.rewound_by ? null : this.goal;
+    // Прежний хаб отметки не знает: оставляем только для него сравнение часов.
     const rewind = this.rewinds.latest;
-    if (!this.goal || !rewind) return this.goal;
+    if (!rewind) return this.goal;
     return Date.parse(this.goal.updated_at) < rewind.createdAt ? null : this.goal;
   });
   alarms = $state<AlarmView[]>([]);
@@ -1584,6 +1593,12 @@ export class ChatStore {
 
   #rewound(facts: RewindFacts, seq: string, at: string): void {
     const rewind = this.rewinds.ingest(facts, seq, Date.parse(at));
+    this.detail = {
+      ...(this.detail ?? {}),
+      active_rewind: { id: rewind.id, state: rewind.state },
+    };
+    if (this.goal?.rewound_by !== undefined)
+      this.goal = { ...this.goal, rewound_by: rewind.id };
     this.todos.retire(rewind.id);
     this.#remarkLoaded();
     this.timeline.upsert({ kind: "rewind", key: `rewind:${rewind.id}`, seq, rewind });
@@ -1596,8 +1611,24 @@ export class ChatStore {
     truncated?: boolean;
   }): void {
     this.rewinds.advance(change.id, change.state, change);
+    const active = this.detail?.active_rewind as
+      | components["schemas"]["ActiveRewindView"]
+      | null
+      | undefined;
+    if (this.detail && active !== undefined) {
+      const next =
+        change.state === "dispatched" && (active === null || active.id === change.id)
+          ? { id: change.id, state: change.state }
+          : active?.id === change.id
+            ? null
+            : active;
+      this.detail = { ...this.detail, active_rewind: next };
+    }
     if (change.state !== "undone") return;
-    this.todos.restore(change.id);
+    const coveredBy = this.rewinds.latest?.id ?? null;
+    this.todos.restore(change.id, coveredBy);
+    if (this.goal?.rewound_by === change.id)
+      this.goal = { ...this.goal, rewound_by: coveredBy };
     // Отмена возвращает прежнюю родную сессию, а в ней откаченное сообщение было принято.
     this.turnRecorded = true;
     this.#remarkLoaded();
@@ -2072,7 +2103,7 @@ export class ChatStore {
     this.#reconcileCompactRequest(items);
     // Записи старше страницы снимка могли откатить или вернуть, пока чат не слушал.
     this.#remarkLoaded();
-    if (this.rewinding) this.todos.retire(this.rewinds.latest!.id);
+    if (this.rewinding && this.rewinds.latest) this.todos.retire(this.rewinds.latest.id);
   }
 
   /**

@@ -192,6 +192,7 @@
 							<span class="meta">
 								<span class="origin" data-search-origin>{originLabel(hit)}</span>
 								{#if hit.archived}<span class="archived" data-search-archived>в архиве</span>{/if}
+								{#if hit.rewound_by}<span class="rewound" data-search-rewound>откачено</span>{/if}
 								<span class="who">{hitHarness(hit.harness)}{hit.model ? ` · ${modelLabel(hit.model)}` : ''}</span>
 							</span>
 							<HitSnippet segments={hit.snippet} />
@@ -423,6 +424,9 @@
 	}
 	.archived {
 		color: var(--warning);
+	}
+	.rewound {
+		color: var(--muted);
 	}
 	.who {
 		min-width: 0;

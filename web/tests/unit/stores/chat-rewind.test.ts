@@ -63,6 +63,7 @@ function view(extra: Record<string, unknown> = {}) {
     cut_input_id: uuid(3),
     from_seq: "30",
     state: "pending",
+    hidden_items: 7,
     excerpt_bytes: 120,
     truncated: false,
     git_summary: { commits: [], files_count: 0, partial: false },
@@ -185,15 +186,27 @@ describe("откат: отметки загруженных записей", () 
 describe("откат: свёртка ленты", () => {
   const rows = (store: ChatStore) => buildRows(store.timeline.entries, { now: Date.parse(AT) });
   const fold = (store: ChatStore, open: ReadonlySet<string> = new Set()) =>
-    foldRewound(rows(store), { isOpen: (key) => open.has(key), markOf: (entry) => rewoundMark(entry, store.rewinds) });
+    foldRewound(rows(store), {
+      isOpen: (key) => open.has(key),
+      markOf: (entry) => rewoundMark(entry, store.rewinds),
+      hiddenOf: (rewind) => store.rewinds.items.get(rewind)?.hiddenItems ?? undefined,
+    });
 
-  it("откаченное свёрнуто в одну строку со счётом сообщений и ответов", () => {
+  it("свёртка берёт полный счёт хаба, а не только загруженные записи", () => {
     const store = seeded();
     apply(store, ev("session_rewound", view(), "40"));
     const folded = fold(store);
     expect(folded.rows.map((row) => row.kind)).toEqual(["day", "input", "answer", "rewound", "rewind"]);
     const header = folded.rows.find((row) => row.kind === "rewound")!;
-    expect(header.fold).toEqual({ rewind: REWIND, count: 2, open: false });
+    expect(header.fold).toEqual({ rewind: REWIND, count: 7, open: false });
+  });
+
+  it("прежний хаб без hidden_items оставляет счёт загруженных записей", () => {
+    const store = seeded();
+    const old: Record<string, unknown> = view();
+    delete old.hidden_items;
+    apply(store, ev("session_rewound", old, "40"));
+    expect(fold(store).rows.find((row) => row.kind === "rewound")!.fold?.count).toBe(2);
   });
 
   it("раскрытая свёртка показывает строки приглушёнными, свёрнутая прячет", () => {
@@ -229,6 +242,20 @@ describe("откат: состояния", () => {
     expect([canUndoRewind(rewind()), store.rewinding]).toEqual([false, false]);
   });
 
+  it("active_rewind из снимка не зависит от загруженной строки и следует событиям", () => {
+    const store = seeded([], { detail: { active_rewind: { id: REWIND, state: "pending" } } });
+    expect(store.rewinding).toBe(true);
+    apply(store, ev("rewind_updated", { id: REWIND, state: "dispatched" }, "41"));
+    expect(store.rewinding).toBe(true);
+    apply(store, ev("rewind_updated", { id: REWIND, state: "seeded" }, "42"));
+    expect(store.rewinding).toBe(false);
+  });
+
+  it("известный active_rewind=null сильнее старой загруженной строки", () => {
+    const store = seeded([marker("40")], { detail: { active_rewind: null } });
+    expect(store.rewinding).toBe(false);
+  });
+
   it("откат внутри нового отката не возвращается", () => {
     const store = seeded([marker("20", { id: OLDER_REWIND, from_seq: "15", rewound_by: REWIND })]);
     expect(canUndoRewind(store.rewinds.items.get(OLDER_REWIND)!)).toBe(false);
@@ -255,8 +282,8 @@ describe("откат: список задач и цель прежнего пр�
       store,
       ev("session_rewound", view(), "40"),
       ev("rewind_updated", { id: REWIND, state: "seeded" }, "41"),
-      ev("todo_updated", { ...todos, revision: 2 }, "42"),
-      ev("goal_changed", { conversation_id: CONV, goal: { ...goal, objective: "новая цель", updated_at: LATER } }, "43"),
+      ev("todo_updated", { ...todos, revision: 2, rewound_by: null }, "42"),
+      ev("goal_changed", { conversation_id: CONV, goal: { ...goal, objective: "новая цель", updated_at: LATER, rewound_by: null } }, "43"),
     );
     expect([store.todos.lane(null)?.revision, store.currentGoal?.objective]).toEqual([2, "новая цель"]);
   });
@@ -278,8 +305,35 @@ describe("откат: список задач и цель прежнего пр�
     expect([store.todos.lane(null), store.currentGoal]).toEqual([undefined, null]);
   });
 
-  it("цель старше засеянного отката не считается текущей", () => {
+  it("цель старше засеянного отката не считается текущей у прежнего хаба", () => {
     const store = seeded([...SEEDED, marker("40", { state: "seeded" })], { goal });
     expect(store.currentGoal).toBeNull();
+  });
+
+  it("отметки хаба прячут прежние задачи и цель после перезагрузки, отмена возвращает их", () => {
+    const current = {
+      todos: [{ ...todos, rewound_by: null }],
+      goal: { ...goal, rewound_by: null },
+      detail: { active_rewind: null },
+    };
+    const store = seeded(SEEDED, current);
+    apply(store, ev("session_rewound", view(), "40"));
+    expect([store.todos.lane(null), store.currentGoal]).toEqual([undefined, null]);
+    apply(store, ev("rewind_updated", { id: REWIND, state: "undone" }, "41"));
+    expect([store.todos.lane(null)?.items.length, store.currentGoal?.objective]).toEqual([1, goal.objective]);
+
+    const reloaded = seeded([...SEEDED, marker("40", { state: "seeded" })], {
+      todos: [{ ...todos, rewound_by: REWIND }],
+      goal: { ...goal, rewound_by: REWIND },
+      detail: { active_rewind: null },
+    });
+    expect([reloaded.todos.lane(null), reloaded.currentGoal]).toEqual([undefined, null]);
+  });
+
+  it("rewound_by=null показывает свежую цель независимо от часов", () => {
+    const store = seeded([...SEEDED, marker("40", { state: "seeded" })], {
+      goal: { ...goal, updated_at: EARLIER, rewound_by: null },
+    });
+    expect(store.currentGoal?.objective).toBe(goal.objective);
   });
 });

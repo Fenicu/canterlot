@@ -134,6 +134,7 @@
 						{#if ownerMessageOrigin(item.origin)}
 							<span class="origin">{ownerMessageOrigin(item.origin)}</span>
 						{/if}
+						{#if item.rewound_by}<span class="rewound" data-owner-rewound>откачено</span>{/if}
 						{#if item.attachments_count > 0}
 							<span class="files">
 								<span class="sr-only">Вложений: {item.attachments_count}</span>
@@ -217,6 +218,10 @@
 	.time {
 		flex: none;
 		font-variant-numeric: tabular-nums;
+	}
+	.rewound {
+		flex: none;
+		color: var(--muted);
 	}
 	.origin {
 		flex: 1;

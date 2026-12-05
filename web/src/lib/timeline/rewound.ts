@@ -48,7 +48,12 @@ function counted(entry: TimelineEntry): boolean {
 
 export function foldRewound(
 	rows: Row[],
-	options: { isOpen: (key: string) => boolean; markOf: (entry: TimelineEntry) => string | null }
+	options: {
+		isOpen: (key: string) => boolean;
+		markOf: (entry: TimelineEntry) => string | null;
+		/** Полный счёт от нового хаба; без него остаётся число загруженных записей. */
+		hiddenOf?: (rewind: string) => number | undefined;
+	}
 ): FoldedRows {
 	const rowMark = (row: Row): string | null => {
 		if (row.entries.length === 0) return null;
@@ -85,7 +90,8 @@ export function foldRewound(
 		const open = options.isOpen(key);
 		const entries = group.flatMap((row) => row.entries);
 		for (const entry of entries) groupOf.set(entry.key, key);
-		out.push({ key, kind: 'rewound', entries: [], fold: { rewind: mark, count: entries.filter(counted).length, open } });
+		const count = options.hiddenOf?.(mark) ?? entries.filter(counted).length;
+		out.push({ key, kind: 'rewound', entries: [], fold: { rewind: mark, count, open } });
 		if (open) {
 			for (const row of group) {
 				out.push(row);
