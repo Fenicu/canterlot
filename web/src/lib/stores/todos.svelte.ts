@@ -41,11 +41,20 @@ export class TodosModel {
 
 	/** Откат: список писал прежний процесс. Свежая сессия покажет свой, когда запишет новую ревизию. */
 	retire(rewindId: string): void {
-		const list = this.lists.get(MAIN_LANE);
-		if (list && !this.#retired.has(rewindId)) this.#retired.set(rewindId, list.revision);
+		this.retireRevision(rewindId);
 		for (const [key, list] of this.lists)
 			if (list.rewound_by === null)
 				this.lists.set(key, { ...list, rewound_by: rewindId });
+	}
+
+	/**
+	 * Только забор прежнего хаба: снимок уже несёт отметки задач, а ревизию основной
+	 * дорожки хаб до этой версии не называет. Отмеченные списки не трогаем — среди них
+	 * может быть план, записанный свежей сессией, пока откат ещё шёл.
+	 */
+	retireRevision(rewindId: string): void {
+		const list = this.lists.get(MAIN_LANE);
+		if (list && !this.#retired.has(rewindId)) this.#retired.set(rewindId, list.revision);
 	}
 
 	/** Отмена снимает только своё: спрятанное прежним откатом остаётся спрятанным. */

@@ -15,6 +15,7 @@ const LATER = "2026-12-04T13:00:00.000Z";
 const EARLIER = "2026-12-04T11:00:00.000Z";
 const REWIND = "00000000-0000-4000-8000-0000000000d1";
 const OLDER_REWIND = "00000000-0000-4000-8000-0000000000d0";
+const LANE = "00000000-0000-4000-8000-0000000000c1";
 const uuid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
 function input(n: number, seq: string, text: string, extra: Record<string, unknown> = {}): HistoryItem {
@@ -332,6 +333,30 @@ describe("откат: список задач и цель прежнего пр�
   it("снимок с незасеянным откатом прежнее не показывает", () => {
     const store = seeded([...SEEDED, marker("40")], { todos: [todos], goal });
     expect([store.todos.lane(null), store.currentGoal]).toEqual([undefined, null]);
+  });
+
+  it("снимок идущего отката не прячет список, записанный свежей сессией", () => {
+    const fresh = {
+      ...todos,
+      lane_block_id: LANE,
+      revision: 2,
+      items: [{ text: "новый шаг", status: "pending" }],
+      rewound_by: null,
+    };
+    const store = seeded([...SEEDED, marker("40", { state: "dispatched" })], {
+      todos: [{ ...todos, rewound_by: REWIND }, fresh],
+      detail: { active_rewind: { id: REWIND, state: "dispatched" } },
+    });
+    expect(store.todos.lane(null)).toBeUndefined();
+    expect(store.todos.lane(LANE)?.items[0]?.text).toBe("новый шаг");
+  });
+
+  it("снимок прежнего хаба по-прежнему прячет список основной дорожки", () => {
+    const store = seeded([...SEEDED, marker("40", { state: "dispatched" })], {
+      todos: [todos],
+      detail: { active_rewind: { id: REWIND, state: "dispatched" } },
+    });
+    expect(store.todos.lane(null)).toBeUndefined();
   });
 
   it("цель старше засеянного отката не считается текущей у прежнего хаба", () => {

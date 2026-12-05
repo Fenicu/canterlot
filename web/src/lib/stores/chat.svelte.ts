@@ -2102,7 +2102,8 @@ export class ChatStore {
     this.#reconcileCompactRequest(items);
     // Записи старше страницы снимка могли откатить или вернуть, пока чат не слушал.
     this.#remarkLoaded();
-    if (this.rewinding && this.rewinds.latest) this.todos.retire(this.rewinds.latest.id);
+    // Снимок несёт готовые отметки задач нового хаба; прежнему нужен лишь забор по ревизии.
+    if (this.rewinding && this.rewinds.latest) this.todos.retireRevision(this.rewinds.latest.id);
   }
 
   /**
