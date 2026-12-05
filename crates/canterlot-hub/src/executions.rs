@@ -601,8 +601,10 @@ pub async fn start_in_tx_with_native(
 /// Отказ запуску, который по текущему отчёту машины не сможет работать без песочницы.
 /// `fork` — боковая копия: адаптер форкает её в `read_only` при любом режиме разговора.
 ///
-/// Режим берётся тот, с которым запуск уйдёт на самом деле: ожидающие настройки, не прошедшие
-/// проверку, отбрасываются здесь же, и тогда действует прежний режим.
+/// Ожидающее переключение в `read_only` отказывает само и остаётся ждать: отбросить его, как
+/// прочие недоступные настройки, значило бы запустить сессию шире, чем просил владелец. В
+/// остальных случаях берётся режим, с которым запуск уйдёт на самом деле: ожидающие настройки,
+/// не прошедшие проверку, отбрасываются здесь же, и тогда действует прежний режим.
 async fn refuse_missing_sandbox(
     conn: &mut PgConnection,
     conversation_id: Uuid,
@@ -622,7 +624,13 @@ async fn refuse_missing_sandbox(
     if reason.is_empty() {
         return Ok(());
     }
-    let mode = if fork {
+    let asked: Option<String> = sqlx::query_scalar(
+        "select pending_settings->>'permission_mode' from conversations where id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let mode = if fork || asked.as_deref() == Some("read_only") {
         "read_only".to_owned()
     } else {
         let (pending, _) =

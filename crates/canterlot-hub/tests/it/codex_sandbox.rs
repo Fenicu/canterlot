@@ -425,3 +425,56 @@ async fn existing_codex_side_chat_does_not_start_after_the_sandbox_is_lost() {
     assert_eq!(status, 201, "{body}");
     assert_eq!(f.executions(side).await, 1);
 }
+
+/// Владелец попросил `read_only`, а машина потеряла песочницу: отбросить просьбу и запуститься
+/// в прежнем, более широком режиме нельзя. Запуск отказывает, а переключение ждёт песочницы.
+#[tokio::test]
+async fn pending_switch_to_read_only_is_not_dropped_when_the_sandbox_is_lost() {
+    let f = Fixture::new(testkit::db().await).await;
+    for (mode, stale_model) in [("bypass", false), ("ask", false), ("bypass", true)] {
+        f.report("").await;
+        let id = f.conversation("codex", mode).await;
+        f.stop(id).await;
+        let path = format!("/api/v1/conversations/{id}");
+        let (status, body) = f
+            .send(
+                Method::PATCH,
+                &format!("{path}/settings"),
+                Some(json!({"permission_mode":"read_only"})),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+        // Заодно пропала выбранная модель: её отбрасывают, но не вместе с `read_only`.
+        if stale_model {
+            sqlx::query(
+                "update conversations set pending_settings=pending_settings||'{\"model\":\"gone\"}'
+                  where id=$1",
+            )
+            .bind(id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
+        f.report(REASON).await;
+
+        let (status, body) = f.resume(id).await;
+        assert_eq!(status, 409, "{mode}: {body}");
+        assert_eq!(body["error"]["code"], CODE, "{body}");
+        assert_eq!(f.executions(id).await, 1, "{mode}: запуска нет");
+        let pending: Value =
+            sqlx::query_scalar("select pending_settings from conversations where id=$1")
+                .bind(id)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(pending["permission_mode"], "read_only", "{mode}: {pending}");
+        let (status, body) = f.send(Method::GET, &path, None).await;
+        assert_eq!(status, 200, "{body}");
+
+        // Песочница вернулась: отложенное переключение применяется.
+        f.report("").await;
+        let (status, body) = f.resume(id).await;
+        assert_eq!(status, 201, "{mode}: {body}");
+        assert_eq!(f.dispatched_mode(id).await, "read_only");
+    }
+}
