@@ -154,7 +154,14 @@ class ArchiveRules(unittest.TestCase):
         self.assertNotIn('clean', result.stdout)
 
 
-@unittest.skipUnless(shutil.which('docker'), 'docker is not available')
+def docker_works():
+    # Одной команды docker мало: в контейнере гейта она есть, а демона нет.
+    if not shutil.which('docker'):
+        return False
+    return subprocess.run(['docker', 'info'], capture_output=True, check=False).returncode == 0
+
+
+@unittest.skipUnless(docker_works(), 'docker daemon is not available')
 class DockerFixture(unittest.TestCase):
     """Настоящий `docker image save`: образ FROM scratch, без скачивания баз."""
 
@@ -171,9 +178,12 @@ class DockerFixture(unittest.TestCase):
         self.addCleanup(
             subprocess.run, ['docker', 'image', 'rm', '-f', tag], capture_output=True, check=False
         )
-        subprocess.run(
-            ['docker', 'build', '-q', '-t', tag, context.name], capture_output=True, check=True
+        built = subprocess.run(
+            ['docker', 'build', '-q', '-t', tag, context.name],
+            capture_output=True, text=True, check=False,
         )
+        if built.returncode != 0:
+            self.fail(f'docker build {tag} failed: {built.stderr.strip()}')
 
     def test_planted_package_fails_and_clean_passes(self):
         suffix = os.getpid()
