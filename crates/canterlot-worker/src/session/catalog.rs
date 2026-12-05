@@ -4,7 +4,7 @@
 //! машины проходит, и повтор возвращает каталог в живой поток управления.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -19,10 +19,12 @@ use crate::{
         claude_code::version::{self as claude_version, CliVersion},
         cli_version,
         codex::{self, CodexCatalog},
-        opencode::{self, OpenCodeCatalog},
+        opencode::{self, OpenCodeCatalog, catalog::ModelEntry},
         pi::{self, PiCatalog},
     },
-    config::{ClaudeCodeConfig, CodexConfig, OpenCodeConfig, PiConfig, WorkerConfig},
+    config::{
+        ClaudeCodeConfig, CodexConfig, MachineConfig, OpenCodeConfig, PiConfig, WorkerConfig,
+    },
     machine::{
         cli_versions::{self, HarnessVersion, LatestVersions, NPM_REGISTRY},
         slash_catalog::{self, CatalogCache, CatalogEntry, Source},
@@ -448,6 +450,18 @@ impl Catalogs {
         self.emit(config);
     }
 
+    /// Провайдеры, из-за пропажи которых эту повторную пробу надо отложить.
+    fn held_back(&self, slot: &Slot, losses: u32) -> Option<Vec<String>> {
+        let Slot::OpenCode { catalog, .. } = slot else {
+            return None;
+        };
+        let state = self.state.lock().expect("catalog lock");
+        match judge_reprobe(&state.opencode.as_ref()?.models, &catalog.models, losses) {
+            Reprobe::Accept => None,
+            Reprobe::Hold(lost) => Some(lost.into_iter().map(str::to_owned).collect()),
+        }
+    }
+
     /// Обновить слот после повторной пробы. Без изменений отчёт хабу не уходит:
     /// повторная проба того же каталога не шлёт новый отчёт машины.
     pub(super) fn insert_if_changed(&self, config: &WorkerConfig, slot: Slot) -> bool {
@@ -580,7 +594,8 @@ type Discover = Box<
 
 /// Повторная проба одного харнесса: периодическая и по смене метаданных файлов
 /// владельца. Цикл последовательный, поэтому двух проб одного харнесса одновременно
-/// не бывает; сбой держит прежний каталог.
+/// не бывает; сбой держит прежний каталог, как и неполный ответ OpenCode
+/// (`judge_reprobe`).
 pub(super) struct Refresh {
     probe: Probe,
     watch: Vec<std::path::PathBuf>,
@@ -645,6 +660,43 @@ impl Refresh {
     }
 }
 
+/// Столько неполных проб подряд нужно, чтобы поверить, что провайдера правда нет.
+const PROVIDER_LOSS_CONFIRMATIONS: u32 = 3;
+
+/// Что делать с каталогом OpenCode из повторной пробы.
+#[derive(Debug, PartialEq, Eq)]
+enum Reprobe<'a> {
+    Accept,
+    /// Пропали эти провайдеры: держать прежний каталог и перепроверить скоро.
+    Hold(Vec<&'a str>),
+}
+
+/// Под нагрузкой проба может не дождаться волны провайдера и вернуть каталог без него:
+/// маршруты лишились бы моделей до следующего периода, а владелец получал бы «модели
+/// удалены» и тут же «добавлены». Поэтому пропажа целого провайдера принимается только
+/// на третьей пробе подряд (`losses` — сколько неполных уже было перед этой): настоящий
+/// выход из провайдера пройдёт, но чуть позже. Модели внутри оставшегося провайдера
+/// меняются сразу.
+fn judge_reprobe<'a>(current: &'a [ModelEntry], new: &[ModelEntry], losses: u32) -> Reprobe<'a> {
+    fn providers(entries: &[ModelEntry]) -> BTreeSet<&str> {
+        entries
+            .iter()
+            .filter_map(|entry| entry.id.split_once('/'))
+            .map(|(provider, _)| provider)
+            .collect()
+    }
+    let found = providers(new);
+    let lost: Vec<&str> = providers(current)
+        .into_iter()
+        .filter(|provider| !found.contains(provider))
+        .collect();
+    if lost.is_empty() || losses + 1 >= PROVIDER_LOSS_CONFIRMATIONS {
+        Reprobe::Accept
+    } else {
+        Reprobe::Hold(lost)
+    }
+}
+
 /// Метаданные (изменение, размер) наблюдаемых файлов: содержимое не читается.
 fn metadata_snapshot(files: &[std::path::PathBuf]) -> Vec<(Option<std::time::SystemTime>, u64)> {
     files
@@ -676,6 +728,8 @@ pub(super) async fn refresh_loop(
     let mut next_periodic = tokio::time::Instant::now() + schedule.interval;
     let mut next_watch = tokio::time::Instant::now() + schedule.watch_interval;
     let mut warned_at = tokio::time::Instant::now();
+    // Сколько проб подряд вернули каталог без целого провайдера.
+    let mut losses = 0;
     loop {
         let fire = tokio::select! {
             _ = super::stopped(&mut shutdown) => return,
@@ -700,6 +754,20 @@ pub(super) async fn refresh_loop(
         };
         match result {
             Ok(slot) => {
+                if let Some(lost) = catalogs.held_back(&slot, losses) {
+                    losses += 1;
+                    next_periodic = tokio::time::Instant::now()
+                        + schedule
+                            .interval
+                            .min(MachineConfig::MIN_CATALOG_REFRESH_INTERVAL);
+                    tracing::warn!(
+                        kind = "opencode_catalog_incomplete",
+                        "OpenCode catalog re-probe lost provider {}; keeping the last catalog",
+                        lost.join(", ")
+                    );
+                    continue;
+                }
+                losses = 0;
                 if catalogs.insert_if_changed(&config, slot) {
                     tracing::info!(
                         kind = probe.discovered_kind(),
@@ -709,6 +777,8 @@ pub(super) async fn refresh_loop(
                 }
             }
             Err(reason) => {
+                // Сбой между неполными пробами рвёт их череду.
+                losses = 0;
                 // Прежний каталог остаётся: сбой входа или CLI не должен
                 // скрывать харнесс до следующего успеха.
                 if warned_at.elapsed() >= FAILURE_WARN_EVERY {
@@ -774,6 +844,28 @@ mod tests {
         }
     }
 
+    fn opencode_entries(ids: &[&str]) -> Vec<ModelEntry> {
+        ids.iter()
+            .map(|id| ModelEntry {
+                id: (*id).to_owned(),
+                title: (*id).to_owned(),
+                efforts: vec!["default".to_owned()],
+                images: None,
+                context_window: None,
+            })
+            .collect()
+    }
+
+    fn opencode_slot(ids: &[&str]) -> Slot {
+        Slot::OpenCode {
+            catalog: OpenCodeCatalog {
+                version: CliVersion::Verified("2.4.1".into()),
+                models: opencode_entries(ids),
+            },
+            latest: "2.4.1".to_owned(),
+        }
+    }
+
     fn test_config(root: &Path) -> WorkerConfig {
         toml::from_str(&format!(
             r#"
@@ -786,6 +878,8 @@ restore_generation = "00000000-0000-0000-0000-000000000003"
 data_dir = "{0}/store"
 [pi]
 executable = "/opt/pi"
+[opencode]
+executable = "/opt/opencode"
 "#,
             root.display()
         ))
@@ -836,10 +930,14 @@ executable = "/opt/pi"
     }
 
     fn pi_models(report: &MachineReport) -> Vec<String> {
+        models_of(report, "pi")
+    }
+
+    fn models_of(report: &MachineReport, name: &str) -> Vec<String> {
         report
             .harnesses
             .iter()
-            .find(|harness| harness.harness == "pi")
+            .find(|harness| harness.harness == name)
             .map(|harness| {
                 harness
                     .models
@@ -960,6 +1058,112 @@ executable = "/opt/pi"
         assert!(reports.has_changed().expect("report watch open"));
         let report = reports.borrow_and_update().clone();
         assert_eq!(pi_models(&report), ["mock/a", "mock/c"]);
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    const BOTH: [&str; 3] = ["opencode/a", "opencode-go/b", "opencode-go/c"];
+    const WITHOUT_GO: [&str; 1] = ["opencode/a"];
+
+    #[test]
+    fn a_lost_provider_is_held_until_the_third_probe_in_a_row() {
+        let current = opencode_entries(&BOTH);
+        let new = opencode_entries(&WITHOUT_GO);
+        let held = Reprobe::Hold(vec!["opencode-go"]);
+        assert_eq!(judge_reprobe(&current, &new, 0), held);
+        assert_eq!(judge_reprobe(&current, &new, 1), held);
+        assert_eq!(judge_reprobe(&current, &new, 2), Reprobe::Accept);
+        // Пустой каталог — пропажа всех провайдеров.
+        assert_eq!(
+            judge_reprobe(&current, &[], 0),
+            Reprobe::Hold(vec!["opencode", "opencode-go"])
+        );
+    }
+
+    #[test]
+    fn changes_that_keep_every_provider_are_accepted_at_once() {
+        let current = opencode_entries(&BOTH);
+        for new in [
+            // Модель пропала или появилась внутри провайдера.
+            &["opencode/a", "opencode-go/b"][..],
+            &[
+                "opencode/a",
+                "opencode-go/b",
+                "opencode-go/c",
+                "opencode-go/d",
+            ],
+            // Провайдер появился; `/` в имени модели провайдера не меняет.
+            &["opencode/a", "opencode-go/b", "anthropic/e/f"],
+        ] {
+            let new = opencode_entries(new);
+            assert_eq!(judge_reprobe(&current, &new, 0), Reprobe::Accept);
+        }
+        assert_eq!(judge_reprobe(&[], &current, 0), Reprobe::Accept);
+    }
+
+    /// Неполная проба держит прежний каталог и повторяется через минуту; вернувшийся
+    /// провайдер обнуляет счёт; третья пропажа подряд принимается.
+    #[tokio::test(start_paused = true)]
+    async fn incomplete_opencode_reprobe_keeps_the_catalog_and_retries_soon() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        let catalogs = Arc::new(Catalogs::new());
+        catalogs.insert(&config, opencode_slot(&BOTH));
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+
+        let mut rig = rig(
+            &[],
+            vec![
+                Ok(opencode_slot(&WITHOUT_GO)),
+                Ok(opencode_slot(&BOTH)),
+                Ok(opencode_slot(&WITHOUT_GO)),
+                Ok(opencode_slot(&WITHOUT_GO)),
+                Ok(opencode_slot(&WITHOUT_GO)),
+                Ok(opencode_slot(&WITHOUT_GO)),
+            ],
+        );
+        rig.refresh.probe = Probe::OpenCode(OpenCodeConfig::default());
+        let schedule = Schedule {
+            interval: Duration::from_secs(600),
+            watch_interval: Duration::from_secs(30),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(refresh_loop(
+            rig.refresh,
+            schedule,
+            catalogs.clone(),
+            config.clone(),
+            shutdown,
+        ));
+        tokio::task::yield_now().await;
+
+        // Шаг времени, ожидаемое число проб после него и ушёл ли новый отчёт.
+        for (seconds, probes, reported) in [
+            (600, 1, false), // пропажа: каталог держится
+            (60, 2, false),  // провайдер вернулся
+            (599, 2, false), // и повтор снова по периоду
+            (1, 3, false),   // пропажа, счёт с начала
+            (60, 4, false),
+            (60, 5, true), // третья подряд принята
+            (599, 5, false),
+            (1, 6, false),
+        ] {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(rig.probes.load(Ordering::SeqCst), probes);
+            assert_eq!(
+                reports.has_changed().expect("report watch open"),
+                reported,
+                "after probe {probes}"
+            );
+            let expected: &[&str] = if probes < 5 { &BOTH } else { &WITHOUT_GO };
+            assert_eq!(
+                models_of(&reports.borrow_and_update(), "opencode"),
+                expected
+            );
+        }
 
         task.abort();
         let _ = task.await;
