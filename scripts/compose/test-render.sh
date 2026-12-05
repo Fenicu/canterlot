@@ -119,7 +119,7 @@ check_base() {
         || fail "$label: пользователи hub и worker"
     jq -e '[.services.secrets.user, .services.init.user, .services["worker-init"].user, .services["speech-model"].user] == ["0:0","0:0","0:0","0:0"]' \
         "$json" >/dev/null || fail "$label: root только у одноразовых"
-    jq -e '.services.speech.user == "981:981" and .services.speech.group_add == ["980"]' "$json" >/dev/null \
+    jq -e '.services.speech.user == "981" and .services.speech.group_add == ["980"] and .services.speech.healthcheck.test == ["CMD","canterlot-speech","health"] and .services.speech.healthcheck.start_period == "40s"' "$json" >/dev/null \
         || fail "$label: пользователь speech"
     jq -e '.services.worker.init == true and .services.worker.stop_grace_period == "1m0s"' "$json" >/dev/null \
         || fail "$label: init и stop_grace_period воркера"

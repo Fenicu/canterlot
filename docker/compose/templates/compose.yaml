@@ -180,7 +180,7 @@ services:
   # служба простаивает: движок грузится только по запросу.
   speech:
     image: @IMAGE_SPEECH@
-    user: "981:981"
+    user: "981"
     group_add: ["980"]
     environment:
       CANTERLOT_SPEECH_MODEL: ${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}
@@ -192,6 +192,13 @@ services:
       - speech-models:/var/lib/canterlot-speech/models:ro
       - speech-run:/run/canterlot-speech
       - speech-cache:/var/cache/canterlot-speech
+    # Холодный движок (ещё не загружен) тоже отвечает ok.
+    healthcheck:
+      test: ["CMD", "canterlot-speech", "health"]
+      interval: 10s
+      timeout: 10s
+      start_period: 40s
+      retries: 6
     # Запас над измеренным пиком 2,1–2,8 ГиБ; CPU — по числу потоков.
     mem_limit: @SPEECH_MEM_LIMIT@
     cpus: ${CANTERLOT_SPEECH_THREADS:-4}
