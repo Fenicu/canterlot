@@ -71,6 +71,21 @@ services:
 
 Compose читает этот файл сам; если задан `COMPOSE_FILE`, впишите его туда. Агент в режиме bypass может прочитать всё, что смонтировано, поэтому отдавайте только то, что готовы ему доверить.
 
+<a id="opencode-providers"></a>
+
+### Модели OpenCode
+
+В выборе модели по умолчанию есть только модели `opencode-go`. Другие провайдеры, в которых вы вошли или которые описали в `/home/canterlot/.config/opencode/opencode.json`, перечислите в `.env` и выполните `docker compose up -d`:
+
+```bash
+CANTERLOT_OPENCODE_PROVIDERS=anthropic,openrouter
+# необязательно: оставить у провайдера только часть моделей и выбрать первую в списке
+CANTERLOT_OPENCODE_PROVIDER_MODELS=openrouter=anthropic/*,openrouter=*:free
+CANTERLOT_OPENCODE_DEFAULT_MODEL=openrouter/anthropic/claude-sonnet-4.5
+```
+
+Идентификатор провайдера — это часть имени модели до первой `/`: латинские буквы, цифры, `.`, `_` и `-`. Шаблон фильтра сравнивается с остальной частью имени, `*` допускается только в начале и в конце. Фильтр и модель по умолчанию могут называть только `opencode-go` и провайдеров из списка. С негодным значением `init` отказывает (`invalid CANTERLOT_OPENCODE_…`), и `up -d` заканчивается ошибкой. Эти настройки `init` записывает в `worker.toml`, поэтому их смена пересоздаёт воркер, и идущие сессии останавливаются.
+
 ## Переменные
 
 Все настройки задаются в `.env`; образец с пояснениями — `env.example`.
@@ -95,6 +110,9 @@ Compose читает этот файл сам; если задан `COMPOSE_FILE
 | `CANTERLOT_DICTATION` | `on` | `off` убирает диктовку из PWA |
 | `CANTERLOT_SPEECH_MODEL` | `gigaam-ml2-int8` | модель диктовки; выпуск предлагает только эту |
 | `CANTERLOT_SPEECH_THREADS` | `4` | потоки распознавания службы `speech` |
+| `CANTERLOT_OPENCODE_PROVIDERS` | пусто | [провайдеры OpenCode](#opencode-providers) в выборе модели сверх `opencode-go`, через запятую |
+| `CANTERLOT_OPENCODE_PROVIDER_MODELS` | пусто | фильтр их моделей: пары `провайдер=шаблон` через запятую |
+| `CANTERLOT_OPENCODE_DEFAULT_MODEL` | пусто | модель OpenCode `провайдер/модель`, первая в выборе |
 | `CANTERLOT_CLI_CLAUDE` | пусто | версия Claude Code вместо закреплённой выпуском: `latest` или `X.Y.Z` |
 | `CANTERLOT_CLI_CODEX` | пусто | то же для Codex |
 | `CANTERLOT_CLI_OPENCODE` | пусто | то же для OpenCode |
@@ -108,7 +126,7 @@ Compose читает этот файл сам; если задан `COMPOSE_FILE
 docker compose up -d
 ```
 
-Настройки хаба пишет в `hub.toml` служба `init`. Если изменилась одна из них (`CANTERLOT_ORIGIN`, `CANTERLOT_OWNER_LOGIN`, `CANTERLOT_GRPC_PUBLIC`, `CANTERLOT_DICTATION`, `CANTERLOT_UPSTREAM_NET`), `up -d` после `init` пересоздаёт и хаб. После смены `CANTERLOT_UPSTREAM_NET` или `CANTERLOT_CORE_SUBNET` сначала выполните `docker compose down`, затем `docker compose up -d`.
+Настройки хаба пишет в `hub.toml` служба `init`. Если изменилась одна из них (`CANTERLOT_ORIGIN`, `CANTERLOT_OWNER_LOGIN`, `CANTERLOT_GRPC_PUBLIC`, `CANTERLOT_DICTATION`, `CANTERLOT_UPSTREAM_NET`), `up -d` после `init` пересоздаёт и хаб. Так же смена переменной `CANTERLOT_OPENCODE_…`, которые `init` пишет в `worker.toml`, пересоздаёт воркер. После смены `CANTERLOT_UPSTREAM_NET` или `CANTERLOT_CORE_SUBNET` сначала выполните `docker compose down`, затем `docker compose up -d`.
 
 ## Доступ с телефона
 
@@ -323,7 +341,7 @@ docker compose up -d
 
 - Из файлов хоста агенты видят только `/workspace`. Ваши настройки, плагины и входы CLI с хоста в контейнер не попадают.
 - В образе есть git, curl, клиент ssh, Node 24 и npm. Компиляторов, Python и Docker нет, а ставить пакеты системы агенту нечем: он не root.
-- `worker.toml` пересоздаётся при каждом запуске, поэтому свои корни, метки учётных записей и раннеры по SSH не настроить.
+- `worker.toml` пересоздаётся при каждом запуске, поэтому свои корни, метки учётных записей и раннеры по SSH не настроить. Из настроек воркера через `.env` задаются только [провайдеры и модели OpenCode](#opencode-providers).
 - Остановка, перезапуск и обновление контейнера заканчивают сессии и задачи с итогом `machine_shutdown`. Родной воркер переживает свой перезапуск, не трогая сессии.
 - Карточка машины помечена «контейнер»: CPU и память — пределы контейнера, средней нагрузки нет.
 - CodexBar в образе нет: вне идущих сессий лимиты Claude и OpenCode Go не опрашиваются.

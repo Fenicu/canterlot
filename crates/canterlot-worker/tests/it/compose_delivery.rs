@@ -23,7 +23,19 @@ async fn compose_delivery_is_a_loadable_worker_config() {
     url.set_password(None).unwrap();
     fs::write(paths.pg_password_file(), password).unwrap();
     create_secrets(&paths).unwrap();
-    let mut env = BootstrapEnv::from_lookup(|_| None).unwrap();
+    // Выбор моделей OpenCode приходит из `.env`; загрузчик воркера проверяет фильтр сам.
+    let mut env = BootstrapEnv::from_lookup(|name| {
+        let value = match name {
+            "CANTERLOT_OPENCODE_PROVIDERS" => "openrouter,local.llm",
+            "CANTERLOT_OPENCODE_PROVIDER_MODELS" => {
+                "openrouter=anthropic/*,local.llm=*,openrouter=*:free,opencode-go=*mini*"
+            }
+            "CANTERLOT_OPENCODE_DEFAULT_MODEL" => "openrouter/anthropic/claude-sonnet-4.5",
+            _ => return None,
+        };
+        Some(value.to_owned())
+    })
+    .unwrap();
     env.database = url;
     env.database_wait = Duration::from_secs(20);
     run_steps(&env, &paths, &NoHooks).await.unwrap();
@@ -52,7 +64,26 @@ async fn compose_delivery_is_a_loadable_worker_config() {
     };
     assert_eq!(config.claude_code.unwrap().executable, cli("claude"));
     assert_eq!(config.codex.unwrap().executable, cli("codex"));
-    assert_eq!(config.opencode.unwrap().executable, cli("opencode"));
+    let opencode = config.opencode.unwrap();
+    assert_eq!(opencode.executable, cli("opencode"));
+    assert_eq!(opencode.providers, ["openrouter", "local.llm"]);
+    let patterns = |list: &[&str]| list.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>();
+    assert_eq!(
+        opencode.provider_models,
+        [
+            ("local.llm".to_owned(), patterns(&["*"])),
+            ("opencode-go".to_owned(), patterns(&["*mini*"])),
+            (
+                "openrouter".to_owned(),
+                patterns(&["anthropic/*", "*:free"])
+            ),
+        ]
+        .into()
+    );
+    assert_eq!(
+        opencode.default_model.as_deref(),
+        Some("openrouter/anthropic/claude-sonnet-4.5")
+    );
     assert_eq!(config.pi.unwrap().executable, cli("pi"));
 
     let token = canterlot_worker::config::read_token(&config.token_file).unwrap();

@@ -895,6 +895,41 @@ async fn worker_slot_created_once(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+/// `worker.toml` переписывается каждым запуском: выбор провайдеров OpenCode приходит и
+/// уходит вместе с переменной.
+async fn worker_config_follows_opencode_providers(pool: PgPool) -> TestResult {
+    let mut fx = fx(&pool);
+    let opencode = |fx: &Fx| -> Result<toml::Table, Box<dyn std::error::Error + Send + Sync>> {
+        let text = fs::read_to_string(fx.paths.worker_conf.join("worker.toml"))?;
+        Ok(text.parse::<toml::Table>()?["opencode"]
+            .as_table()
+            .ok_or("no [opencode]")?
+            .clone())
+    };
+    bootstrap(&fx).await?;
+    assert_eq!(opencode(&fx)?.keys().collect::<Vec<_>>(), ["executable"]);
+
+    let mut chosen = env_with(&[(
+        "CANTERLOT_OPENCODE_PROVIDERS",
+        "anthropic,openrouter,anthropic",
+    )])?;
+    chosen.database = fx.env.database.clone();
+    chosen.database_wait = fx.env.database_wait;
+    chosen.pg_tools = fx.env.pg_tools.clone();
+    (chosen.worker_uid, chosen.worker_gid) = (fx.env.worker_uid, fx.env.worker_gid);
+    let plain = std::mem::replace(&mut fx.env, chosen);
+    bootstrap(&fx).await?;
+    assert_eq!(
+        opencode(&fx)?["providers"],
+        toml::Value::from(vec!["anthropic", "openrouter"])
+    );
+
+    fx.env = plain;
+    bootstrap(&fx).await?;
+    assert_eq!(opencode(&fx)?.keys().collect::<Vec<_>>(), ["executable"]);
+    Ok(())
+}
+
 async fn worker_delivery_recovers_by_rotation(pool: PgPool) -> TestResult {
     let fx = fx(&pool);
     crash_after(&fx, Step::WorkerCommitted).await;
@@ -1279,6 +1314,7 @@ async fn bootstrap_cases() {
         no_connection_attempt_after_the_deadline,
         cli_refusals_are_one_line,
         worker_slot_created_once,
+        worker_config_follows_opencode_providers,
         worker_delivery_recovers_by_rotation,
         worker_lost_volume_rotates,
         worker_revoked_stays_revoked,
@@ -1364,8 +1400,54 @@ fn environment_defaults_and_values() -> TestResult {
         ("CANTERLOT_DICTATION", "maybe"),
         ("CANTERLOT_UID", "0"),
         ("CANTERLOT_GID", "-1"),
+        // Не идентификаторы провайдеров, в том числе попытки дописать TOML.
+        ("CANTERLOT_OPENCODE_PROVIDERS", "anthropic openrouter"),
+        ("CANTERLOT_OPENCODE_PROVIDERS", "anthropic\"]\n[pi]"),
+        ("CANTERLOT_OPENCODE_PROVIDERS", "openrouter/some-model"),
+        ("CANTERLOT_OPENCODE_PROVIDERS", "-anthropic"),
     ] {
         let error = env_with(&[(name, value)]).expect_err(value).to_string();
+        assert_eq!(
+            error,
+            format!("bootstrap failed at environment: invalid {name}")
+        );
+    }
+    Ok(())
+}
+
+/// `provider_models` и `default_model` называют только `opencode-go` и провайдеров из
+/// списка: иначе воркер не стартует (фильтр) или молча не покажет модель (выбор).
+#[test]
+fn opencode_model_settings_are_checked_against_the_providers() -> TestResult {
+    let providers = ("CANTERLOT_OPENCODE_PROVIDERS", " openrouter, ,anthropic,");
+    env_with(&[
+        providers,
+        (
+            "CANTERLOT_OPENCODE_PROVIDER_MODELS",
+            "openrouter=anthropic/*, openrouter=*:free,opencode-go=*",
+        ),
+        (
+            "CANTERLOT_OPENCODE_DEFAULT_MODEL",
+            "openrouter/anthropic/claude-sonnet-4.5",
+        ),
+    ])?;
+    env_with(&[("CANTERLOT_OPENCODE_DEFAULT_MODEL", "opencode-go/some-model")])?;
+
+    for (name, value) in [
+        ("CANTERLOT_OPENCODE_PROVIDER_MODELS", "openrouter"),
+        ("CANTERLOT_OPENCODE_PROVIDER_MODELS", "openrouter="),
+        ("CANTERLOT_OPENCODE_PROVIDER_MODELS", "openrouter=gpt*mini"),
+        ("CANTERLOT_OPENCODE_PROVIDER_MODELS", "openrouter=a\"b"),
+        ("CANTERLOT_OPENCODE_PROVIDER_MODELS", "openai=*"),
+        ("CANTERLOT_OPENCODE_DEFAULT_MODEL", "claude-sonnet"),
+        ("CANTERLOT_OPENCODE_DEFAULT_MODEL", "anthropic/"),
+        ("CANTERLOT_OPENCODE_DEFAULT_MODEL", "anthropic/a b"),
+        ("CANTERLOT_OPENCODE_DEFAULT_MODEL", "anthropic/a\"\nb"),
+        ("CANTERLOT_OPENCODE_DEFAULT_MODEL", "openai/some-model"),
+    ] {
+        let error = env_with(&[providers, (name, value)])
+            .expect_err(value)
+            .to_string();
         assert_eq!(
             error,
             format!("bootstrap failed at environment: invalid {name}")

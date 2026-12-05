@@ -54,6 +54,9 @@ services:
       CANTERLOT_DICTATION: ${CANTERLOT_DICTATION:-on}
       CANTERLOT_UID: ${CANTERLOT_UID:-1000}
       CANTERLOT_GID: ${CANTERLOT_GID:-1000}
+      CANTERLOT_OPENCODE_PROVIDERS: ${CANTERLOT_OPENCODE_PROVIDERS:-}
+      CANTERLOT_OPENCODE_PROVIDER_MODELS: ${CANTERLOT_OPENCODE_PROVIDER_MODELS:-}
+      CANTERLOT_OPENCODE_DEFAULT_MODEL: ${CANTERLOT_OPENCODE_DEFAULT_MODEL:-}
     volumes:
       - hub-etc:/etc/canterlot
       - hub-data:/var/lib/canterlot/hub
@@ -149,6 +152,12 @@ services:
     user: "${CANTERLOT_UID:-1000}:${CANTERLOT_GID:-1000}"
     init: true
     stop_grace_period: 60s
+    # Переменные, из которых init пишет worker.toml, по тому же правилу, что метки hub:
+    # воркер читает файл только при старте.
+    labels:
+      io.github.fenicu.canterlot.worker-toml.CANTERLOT_OPENCODE_PROVIDERS: ${CANTERLOT_OPENCODE_PROVIDERS:-}
+      io.github.fenicu.canterlot.worker-toml.CANTERLOT_OPENCODE_PROVIDER_MODELS: ${CANTERLOT_OPENCODE_PROVIDER_MODELS:-}
+      io.github.fenicu.canterlot.worker-toml.CANTERLOT_OPENCODE_DEFAULT_MODEL: ${CANTERLOT_OPENCODE_DEFAULT_MODEL:-}
     environment:
       HOME: /home/canterlot
       XDG_RUNTIME_DIR: /run/canterlot-user

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     fmt,
     net::{IpAddr, Ipv4Addr},
     path::PathBuf,
@@ -45,6 +46,12 @@ pub struct BootstrapEnv {
     pub speech_socket: PathBuf,
     pub worker_uid: u32,
     pub worker_gid: u32,
+    /// Провайдеры в каталоге моделей OpenCode сверх `opencode-go`.
+    pub opencode_providers: Vec<String>,
+    /// Фильтр моделей OpenCode: провайдер → шаблоны.
+    pub opencode_provider_models: BTreeMap<String, Vec<String>>,
+    /// Модель, которая идёт первой в каталоге OpenCode.
+    pub opencode_default_model: Option<String>,
     /// База без пароля; пароль берётся из `pg-secret`.
     pub database: Url,
     pub database_wait: Duration,
@@ -106,6 +113,32 @@ impl BootstrapEnv {
                 .filter(|id| *id != 0 && *id != u32::MAX)
                 .ok_or(invalid(name))
         };
+        let opencode_providers = get("CANTERLOT_OPENCODE_PROVIDERS")
+            .map(|value| parse_providers(&value).ok_or(invalid("CANTERLOT_OPENCODE_PROVIDERS")))
+            .transpose()?
+            .unwrap_or_default();
+        // Только они есть в каталоге: фильтр другого провайдера воркер не принимает и не
+        // стартует, а выбор модели другого провайдера молча ничего не делает.
+        let listed = |provider: &str| {
+            provider == OPENCODE_GO || opencode_providers.iter().any(|name| name == provider)
+        };
+        let opencode_provider_models = get("CANTERLOT_OPENCODE_PROVIDER_MODELS")
+            .map(|value| {
+                parse_provider_models(&value)
+                    .filter(|filters| filters.keys().all(|provider| listed(provider)))
+                    .ok_or(invalid("CANTERLOT_OPENCODE_PROVIDER_MODELS"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let opencode_default_model = get("CANTERLOT_OPENCODE_DEFAULT_MODEL")
+            .map(|value| {
+                value
+                    .split_once('/')
+                    .is_some_and(|(provider, model)| listed(provider) && model_text(model))
+                    .then(|| value.clone())
+                    .ok_or(invalid("CANTERLOT_OPENCODE_DEFAULT_MODEL"))
+            })
+            .transpose()?;
         Ok(Self {
             origin,
             tls,
@@ -117,12 +150,76 @@ impl BootstrapEnv {
             speech_socket: "/run/canterlot-speech/speech.sock".into(),
             worker_uid: id("CANTERLOT_UID")?,
             worker_gid: id("CANTERLOT_GID")?,
+            opencode_providers,
+            opencode_provider_models,
+            opencode_default_model,
             database: Url::parse("postgres://canterlot@postgres/canterlot")
                 .map_err(|_| invalid("database"))?,
             database_wait: Duration::from_secs(60),
             pg_tools: PgTools::default(),
         })
     }
+}
+
+/// Провайдер, который воркер показывает всегда (`GO_PROVIDER` его каталога).
+const OPENCODE_GO: &str = "opencode-go";
+
+/// Идентификатор провайдера: начало идентификатора модели до первой `/`.
+fn provider_id(value: &str) -> bool {
+    value.len() <= 64
+        && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Идентификатор модели или шаблон: без пробелов, кавычек и разделителей списков.
+fn model_text(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 200
+        && value
+            .chars()
+            .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\' | ',' | '='))
+}
+
+/// Элементы списка через запятую; пустые (хвостовая запятая) пропускаются.
+fn list(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+}
+
+fn parse_providers(value: &str) -> Option<Vec<String>> {
+    let mut providers: Vec<String> = Vec::new();
+    for item in list(value) {
+        if !provider_id(item) {
+            return None;
+        }
+        if !providers.iter().any(|name| name == item) {
+            providers.push(item.to_owned());
+        }
+    }
+    Some(providers)
+}
+
+/// `провайдер=шаблон` через запятую, шаблоны одного провайдера складываются. `*` только в
+/// начале и в конце шаблона: то же правило у загрузчика конфига воркера.
+fn parse_provider_models(value: &str) -> Option<BTreeMap<String, Vec<String>>> {
+    let mut filters: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for item in list(value) {
+        let (provider, pattern) = item.split_once('=')?;
+        let core = pattern.strip_prefix('*').unwrap_or(pattern);
+        let core = core.strip_suffix('*').unwrap_or(core);
+        if !provider_id(provider) || !model_text(pattern) || core.contains('*') {
+            return None;
+        }
+        filters
+            .entry(provider.to_owned())
+            .or_default()
+            .push(pattern.to_owned());
+    }
+    Some(filters)
 }
 
 /// Только `scheme://host[:port]`: так же выглядит заголовок `Origin` браузера.

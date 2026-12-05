@@ -115,7 +115,7 @@ fn write_files(
     fsx::write_if_changed(&conf.join("ca.pem"), &ca, 0o644).map_err(io)?;
     fsx::write_if_changed(
         &conf.join("worker.toml"),
-        render_worker_toml(installation, machine_id, paths).as_bytes(),
+        render_worker_toml(env, installation, machine_id, paths).as_bytes(),
         0o644,
     )
     .map_err(io)?;
@@ -124,7 +124,12 @@ fn write_files(
 
 /// `worker.toml` целиком. Сервис `worker` монтирует `worker-conf` по тому же пути, что и
 /// `init`; CLI ставит `canterlot-worker cli ensure` в `<prefix>/<name>/current`.
-fn render_worker_toml(installation: &Installation, machine_id: Uuid, paths: &AioPaths) -> String {
+fn render_worker_toml(
+    env: &BootstrapEnv,
+    installation: &Installation,
+    machine_id: Uuid,
+    paths: &AioPaths,
+) -> String {
     let text = |value: &str| toml::Value::String(value.to_owned()).to_string();
     let path = |value: PathBuf| text(&value.to_string_lossy());
     let cli = |name: &str| {
@@ -157,6 +162,7 @@ fn render_worker_toml(installation: &Installation, machine_id: Uuid, paths: &Aio
          \n\
          [opencode]\n\
          executable = {opencode}\n\
+         {opencode_models}\
          \n\
          [pi]\n\
          executable = {pi}\n",
@@ -169,6 +175,32 @@ fn render_worker_toml(installation: &Installation, machine_id: Uuid, paths: &Aio
         claude = cli("claude"),
         codex = cli("codex"),
         opencode = cli("opencode"),
+        opencode_models = opencode_models(env),
         pi = cli("pi"),
     )
+}
+
+/// Выбор моделей OpenCode из `.env`. Незаданный ключ не пишется: действует умолчание воркера.
+fn opencode_models(env: &BootstrapEnv) -> String {
+    let text = |value: &String| toml::Value::String(value.clone());
+    let texts = |values: &[String]| toml::Value::Array(values.iter().map(text).collect());
+    let mut keys = Vec::new();
+    if !env.opencode_providers.is_empty() {
+        keys.push(("providers", texts(&env.opencode_providers)));
+    }
+    if !env.opencode_provider_models.is_empty() {
+        // Таблица в одну строку: ключ провайдера с точкой берётся в кавычки сам.
+        let filters = env
+            .opencode_provider_models
+            .iter()
+            .map(|(provider, patterns)| (provider.clone(), texts(patterns)))
+            .collect();
+        keys.push(("provider_models", toml::Value::Table(filters)));
+    }
+    if let Some(model) = &env.opencode_default_model {
+        keys.push(("default_model", text(model)));
+    }
+    keys.into_iter()
+        .map(|(key, value)| format!("{key} = {value}\n"))
+        .collect()
 }

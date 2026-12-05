@@ -149,6 +149,10 @@ check_base() {
     jq -e --arg prefix "$hub_marker" '(.services.init.environment) as $init
         | (.services.hub.labels // {}) == ([["CANTERLOT_DICTATION", "CANTERLOT_GRPC_PUBLIC", "CANTERLOT_ORIGIN", "CANTERLOT_OWNER_LOGIN", "CANTERLOT_UPSTREAM_SUBNET"][] | {($prefix + .): $init[.]}] | add)' \
         "$json" >/dev/null || fail "$label: метки пересоздания hub не совпадают с окружением init"
+    # То же для worker: init пишет из этих переменных worker.toml, а воркер читает его на старте.
+    jq -e --arg prefix "$worker_marker" '(.services.init.environment) as $init
+        | (.services.worker.labels // {}) == ([["CANTERLOT_OPENCODE_DEFAULT_MODEL", "CANTERLOT_OPENCODE_PROVIDERS", "CANTERLOT_OPENCODE_PROVIDER_MODELS"][] | {($prefix + .): $init[.]}] | add)' \
+        "$json" >/dev/null || fail "$label: метки пересоздания worker не совпадают с окружением init"
     # serve не читает CANTERLOT_*: настройки приходят ему только из hub.toml.
     jq -e '.services.hub.environment == null' "$json" >/dev/null || fail "$label: окружение hub не пустое"
     # Docker не создаёт контейнер с пределом cpus больше числа процессоров хоста, поэтому
@@ -156,6 +160,7 @@ check_base() {
     jq -e '[.services[] | select(.cpus != null)] == []' "$json" >/dev/null || fail "$label: предел cpus по умолчанию"
 }
 hub_marker=io.github.fenicu.canterlot.hub-toml.
+worker_marker=io.github.fenicu.canterlot.worker-toml.
 
 if config local >"$tmp/base.json"; then
     check_base "$tmp/base.json" base
@@ -210,6 +215,20 @@ for change in CANTERLOT_ORIGIN=https://chat.example.com CANTERLOT_OWNER_LOGIN=so
     if (export "${change?}" && config local >"$tmp/changed.json"); then
         jq -e --slurpfile base "$tmp/base.json" '.services.hub != $base[0].services.hub' "$tmp/changed.json" >/dev/null \
             || fail "${change%%=*}: сервис hub не изменился, up -d оставит старый хаб"
+    else
+        fail "$change: compose config упал"
+    fi
+done
+
+# То же для worker.toml: без изменения сервиса worker он остался бы со старым каталогом.
+for change in CANTERLOT_OPENCODE_PROVIDERS=anthropic,openrouter \
+    'CANTERLOT_OPENCODE_PROVIDER_MODELS=openrouter=*:free' \
+    CANTERLOT_OPENCODE_DEFAULT_MODEL=anthropic/some-model; do
+    if (export "${change?}" && config local >"$tmp/changed.json"); then
+        jq -e --slurpfile base "$tmp/base.json" '.services.worker != $base[0].services.worker' "$tmp/changed.json" >/dev/null \
+            || fail "${change%%=*}: сервис worker не изменился, up -d оставит старый воркер"
+        jq -e --arg name "${change%%=*}" --arg value "${change#*=}" '.services.init.environment[$name] == $value' \
+            "$tmp/changed.json" >/dev/null || fail "${change%%=*}: init не получает значение"
     else
         fail "$change: compose config упал"
     fi
