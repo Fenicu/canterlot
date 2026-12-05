@@ -1189,11 +1189,14 @@ async fn dispatch(
                 scheduler.registry().expect("registry checked earlier"),
             )
             .await
-            .map_err(|error| {
-                Skip::with(
+            .map_err(|error| match error {
+                conversations::CreateError::CodexSandboxUnavailable => {
+                    Skip::new(RunState::Failed, "codex_sandbox_unavailable")
+                }
+                error => Skip::with(
                     RunState::Failed,
                     json!({"reason": "create_failed", "detail": format!("{error:?}")}),
-                )
+                ),
             })
             .map_err(fail)?
             .conversation_id;

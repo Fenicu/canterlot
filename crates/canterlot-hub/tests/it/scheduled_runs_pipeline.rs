@@ -3127,3 +3127,49 @@ async fn same_process_guard_holds_the_row_until_the_guard_is_dropped() {
     .unwrap();
     assert_eq!(executions, 1, "one execution");
 }
+
+/// Рутина «новая сессия» в `read_only` на машине без песочницы Codex называет причину кодом,
+/// как и копия отчёта, а не отладочной строкой.
+#[tokio::test]
+async fn a_codex_read_only_new_session_run_names_the_missing_sandbox() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = testkit::fake_session(&f.state.registry, f.seed.machine_id, &caps(), true);
+    sqlx::query("update machines set availability='available' where id=$1")
+        .bind(f.seed.machine_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,images,settings_midsession,
+                                       permission_modes,models)
+         values($1,'codex','codex','Codex',true,true,'[\"bypass\",\"read_only\"]',
+                '[{\"id\":\"model\",\"title\":\"m\",\"efforts\":[\"low\"]}]')",
+    )
+    .bind(f.seed.machine_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let target = json!({
+        "kind": "new_session",
+        "machine_id": f.seed.machine_id,
+        "workdir": "/tmp/scheduled-sandbox",
+        "executor": {"harness": "codex", "model": "model", "effort": "low"},
+        "permission_mode": "read_only",
+    });
+    let id = create(&f, target, "0 9 * * *").await;
+    sqlx::query(
+        "update machine_harnesses set permission_modes='[\"bypass\"]',
+                sandbox_unavailable='bwrap_namespace_denied'
+          where machine_id=$1 and harness='codex'",
+    )
+    .bind(f.seed.machine_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    due(&pool, &id, Utc::now() - TimeDelta::seconds(30)).await;
+    scheduler(&f).tick(Utc::now()).await.unwrap();
+    let rid = run_id(&pool, &id).await;
+    let detail = wait_state(&pool, rid, "failed").await;
+    assert_eq!(detail["reason"], "codex_sandbox_unavailable", "{detail}");
+}
