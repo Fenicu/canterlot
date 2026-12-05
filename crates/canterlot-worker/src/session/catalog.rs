@@ -242,9 +242,8 @@ impl Probe {
                 Err(reason) => Err(format!("{reason:?}")),
             },
             Self::Codex(cfg) => {
-                match codex::discover_with_cache(cfg, Some(&cache), &data_dir.join("sandbox-probe"))
-                    .await
-                {
+                let scratch = data_dir.join(codex::sandbox::SCRATCH_DIR);
+                match codex::discover_with_cache(cfg, Some(&cache), &scratch).await {
                     Ok(catalog) => Ok(Slot::Codex {
                         latest: latest_version(
                             npm,

@@ -81,12 +81,15 @@ pub enum DiscoverError {
 }
 
 // `codex --version`, model/list без запроса к модели (три попытки за минуту) и проба песочницы.
-pub async fn discover(cfg: &CodexConfig) -> Result<CodexCatalog, DiscoverError> {
-    discover_with_cache(cfg, None, &std::env::temp_dir()).await
+pub async fn discover(
+    cfg: &CodexConfig,
+    data_dir: &std::path::Path,
+) -> Result<CodexCatalog, DiscoverError> {
+    discover_with_cache(cfg, None, &data_dir.join(sandbox::SCRATCH_DIR)).await
 }
 
-/// То же с общим на процессы файлом кэша версии; `sandbox_scratch` — каталог пробы песочницы,
-/// вне временных каталогов системы: там Codex отказывается заводить свои помощники.
+/// То же с общим на процессы файлом кэша версии; `sandbox_scratch` — каталог пробы песочницы
+/// (у воркера — [`sandbox::SCRATCH_DIR`] в каталоге данных).
 pub async fn discover_with_cache(
     cfg: &CodexConfig,
     cache: Option<&std::path::Path>,

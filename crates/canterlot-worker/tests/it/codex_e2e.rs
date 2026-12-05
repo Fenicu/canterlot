@@ -1096,10 +1096,13 @@ async fn discover_reads_every_model_list_page() {
     fake_exec::write_executable(&exe, PAGED_PROBE, 0o700);
     let catalog = tokio::time::timeout(
         WAIT,
-        canterlot_worker::adapter::codex::discover(&CodexConfig {
-            executable: exe,
-            ..Default::default()
-        }),
+        canterlot_worker::adapter::codex::discover(
+            &CodexConfig {
+                executable: exe,
+                ..Default::default()
+            },
+            dir.path(),
+        ),
     )
     .await
     .unwrap()
@@ -3007,7 +3010,7 @@ async fn live_probe() {
             .success()
     );
     let config = smoke_config();
-    let catalog = canterlot_worker::adapter::codex::discover(&config)
+    let catalog = canterlot_worker::adapter::codex::discover(&config, dir.path())
         .await
         .expect("discover against the real CLI");
     eprintln!("PROBE: cli={:?}", catalog.version);
@@ -3236,7 +3239,7 @@ async fn live_smoke() {
         .status()
         .unwrap();
     let config = smoke_config();
-    let catalog = canterlot_worker::adapter::codex::discover(&config)
+    let catalog = canterlot_worker::adapter::codex::discover(&config, dir.path())
         .await
         .expect("discover against the real CLI");
     eprintln!(

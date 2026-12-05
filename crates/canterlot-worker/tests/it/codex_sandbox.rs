@@ -27,14 +27,26 @@ printf '%s' "$CODEX_HOME" > "$0.home"
 shift 4
 "#;
 
-/// Песочница, которая читает всё и отвергает любую запись.
+/// Песочница, которая читает всё и отвергает любую запись. `$5` команды записи — цель.
 const WORKING: &str = r#"case "$1" in
   /bin/cat) exec "$@" ;;
 esac
 echo ran
-echo "sh: 1: cannot create: Read-only file system" >&2
+echo "sh: 1: cannot create $5: Read-only file system" >&2
 exit 2
 "#;
+
+/// Читает, а команду записи заканчивает по-своему: `$5` — цель.
+fn writes_as(ending: &str) -> Fake {
+    Fake::new(&format!(
+        "case \"$1\" in /bin/cat) exec \"$@\" ;; esac\necho ran\n{ending}\n"
+    ))
+}
+
+/// Свой каталог вне `/dev`: гейт кладёт `TMPDIR` в `/dev/shm`, а такую пробу воркер отвергает.
+fn temp() -> TempDir {
+    tempfile::tempdir_in("/tmp").unwrap()
+}
 
 struct Fake {
     dir: TempDir,
@@ -43,7 +55,7 @@ struct Fake {
 
 impl Fake {
     fn new(body: &str) -> Self {
-        let dir = TempDir::new().unwrap();
+        let dir = temp();
         let exe = dir.path().join("fake-codex");
         fake_exec::write_executable(&exe, format!("{ENTRY}{body}"), 0o700);
         Self { dir, exe }
@@ -109,8 +121,54 @@ async fn sandbox_probe_write_that_never_ran_is_not_a_denial() {
 }
 
 #[tokio::test]
+async fn sandbox_probe_names_each_kind_of_denial() {
+    // dash и bash как `sh`; EROFS у bubblewrap, EACCES у Landlock, EPERM у seccomp.
+    for line in [
+        "sh: 1: cannot create $5: Read-only file system",
+        "sh: 1: cannot create $5: Permission denied",
+        "sh: 1: cannot create $5: Operation not permitted",
+        "sh: line 1: $5: Read-only file system",
+    ] {
+        let fake = writes_as(&format!("echo \"{line}\" >&2\nexit 1"));
+        assert_eq!(fake.probe().await, "", "{line}");
+    }
+}
+
+/// Запись не прошла, но не из-за запрета: изоляция этим не доказана.
+#[tokio::test]
+async fn sandbox_probe_unknown_write_outcome_is_unavailable() {
+    for ending in [
+        // Сигнал.
+        "kill -KILL $$",
+        // Посторонняя ошибка ввода-вывода и переполненный диск.
+        r#"echo "sh: 1: cannot create $5: Input/output error" >&2; exit 2"#,
+        r#"echo "sh: 1: cannot create $5: No space left on device" >&2; exit 2"#,
+        // Неизвестный исход без слова о цели.
+        "exit 1",
+        // Запрет, но не про цель записи.
+        r#"echo "bwrap: something: Permission denied" >&2; exit 1"#,
+    ] {
+        let fake = writes_as(ending);
+        assert_eq!(fake.probe().await, "sandbox_probe_failed", "{ending}");
+    }
+}
+
+/// Codex в песочнице подменяет `/dev`, и каталог пробы там читался бы как «чтение не прошло».
+#[tokio::test]
+async fn sandbox_probe_refuses_a_scratch_dir_the_sandbox_masks() {
+    let fake = Fake::new(WORKING);
+    let scratch = tempfile::tempdir_in("/dev/shm").unwrap();
+    assert_eq!(
+        sandbox::probe(&fake.exe, scratch.path(), PROBE_TIMEOUT).await,
+        "sandbox_probe_failed"
+    );
+    assert_eq!(std::fs::read_dir(scratch.path()).unwrap().count(), 0);
+    assert!(!fake.dir.path().join("fake-codex.home").exists());
+}
+
+#[tokio::test]
 async fn sandbox_probe_without_the_entry_is_unavailable() {
-    let dir = TempDir::new().unwrap();
+    let dir = temp();
     let missing = dir.path().join("no-such-codex");
     assert_eq!(
         sandbox::probe(&missing, &dir.path().join("scratch"), PROBE_TIMEOUT).await,
@@ -200,15 +258,14 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn codex_discovery_probes_the_sandbox() {
-    let dir = TempDir::new().unwrap();
+    let dir = temp();
     let exe = dir.path().join("fake-codex");
     fake_exec::write_executable(&exe, NO_SANDBOX_CLI, 0o700);
-    let catalog = discover(&CodexConfig {
+    let config = CodexConfig {
         executable: exe,
         ..Default::default()
-    })
-    .await
-    .unwrap();
+    };
+    let catalog = discover(&config, dir.path()).await.unwrap();
     assert_eq!(catalog.sandbox_unavailable, "bwrap_namespace_denied");
     assert_eq!(catalog.models().len(), 1);
 }

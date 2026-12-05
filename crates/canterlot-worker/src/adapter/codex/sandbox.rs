@@ -3,7 +3,9 @@
 //! В контейнере bubblewrap обычно не может создать пространства имён, и сессия `read_only`
 //! без изоляции бесполезна: падает на первой же команде. Проба идёт тем же входом, что и сам
 //! Codex (`codex sandbox`, с его выбором системного или своего `bwrap`), тем же uid, и
-//! проверяет две вещи: файл читается, а запись отказывается.
+//! проверяет две вещи: файл читается, а запись отказывается именно запретом. Любой другой
+//! неудачный исход записи (сигнал, ошибка ввода-вывода, кончившееся место) изоляцию не
+//! доказывает.
 //!
 //! `CODEX_HOME` у пробы свой и пустой: настройки, вход и профили разрешений владельца не должны
 //! менять ответ о возможностях машины.
@@ -19,6 +21,10 @@ use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 use super::process::GroupKill;
 use crate::adapter::{InstructionMode, reaped, spawn_with_retry_io};
 
+/// Каталог пробы внутри каталога данных воркера: временные каталоги системы не годятся,
+/// там Codex отказывается заводить свои помощники.
+pub const SCRATCH_DIR: &str = "sandbox-probe";
+
 /// Срок на всю пробу: зависшая песочница значит «недоступна», а не зависший каталог.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const OUTPUT_CAP: u64 = 64 * 1024;
@@ -33,7 +39,7 @@ pub const READ_FAILED: &str = "sandbox_read_failed";
 pub const WRITE_NOT_DENIED: &str = "sandbox_write_not_denied";
 /// Проба не уложилась в срок.
 pub const TIMED_OUT: &str = "sandbox_probe_timeout";
-/// Воркер не смог подготовить каталог пробы.
+/// Воркер не смог провести пробу: не подготовил её каталог или не понял исход записи.
 pub const PROBE_FAILED: &str = "sandbox_probe_failed";
 
 /// Так bubblewrap называет запреты контейнера или ядра (проба №447 и исходники bwrap).
@@ -43,6 +49,14 @@ const NAMESPACE_MARKERS: [&str; 5] = [
     "Failed to make / slave",
     "Can't mount proc",
     "setting up uid map",
+];
+
+/// Так оболочка называет запрет записи: `EROFS` у bubblewrap, `EACCES` у Landlock,
+/// `EPERM` у seccomp. Оболочка идёт с `LC_ALL=C`.
+const DENIAL_MARKERS: [&str; 3] = [
+    "Read-only file system",
+    "Permission denied",
+    "Operation not permitted",
 ];
 
 /// Пустая строка — песочница работает, иначе один из кодов выше.
@@ -69,8 +83,17 @@ impl Dirs {
     fn create(scratch: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(scratch)?;
         // Канонический путь: внутрь песочницы уходит ровно тот, что есть на диске.
-        let root = std::fs::canonicalize(scratch)?
-            .join(format!("probe-{}", uuid::Uuid::now_v7().simple()));
+        let scratch = std::fs::canonicalize(scratch)?;
+        // `/dev` в песочнице свой, вместе с `/dev/shm`: файл оттуда читался бы как
+        // «чтение не прошло», хотя песочница исправна.
+        if scratch.starts_with("/dev") {
+            tracing::warn!(
+                kind = "codex_sandbox_scratch_masked",
+                "the sandbox probe directory is under /dev, which the sandbox replaces"
+            );
+            return Err(std::io::ErrorKind::Unsupported.into());
+        }
+        let root = scratch.join(format!("probe-{}", uuid::Uuid::now_v7().simple()));
         let dirs = Self {
             home: root.join("home"),
             work: root.join("work"),
@@ -116,6 +139,9 @@ async fn check(executable: &Path, dirs: &Dirs) -> Result<(), &'static str> {
     if write.stdout.trim() != "ran" {
         return Err(write.failure());
     }
+    if !write.denied(&target) {
+        return Err(PROBE_FAILED);
+    }
     Ok(())
 }
 
@@ -128,6 +154,17 @@ struct Output {
 }
 
 impl Output {
+    /// Строка самой оболочки о цели записи с запретом. Запрет без цели может быть чужим.
+    fn denied(&self, target: &Path) -> bool {
+        let target = target.to_string_lossy();
+        self.stderr.lines().any(|line| {
+            line.contains(&*target)
+                && DENIAL_MARKERS
+                    .iter()
+                    .any(|marker| line.trim_end().ends_with(marker))
+        })
+    }
+
     /// Почему команда в песочнице не дала ожидаемого.
     fn failure(&self) -> &'static str {
         if NAMESPACE_MARKERS
@@ -158,6 +195,7 @@ async fn run(
                 InstructionMode::Owner,
                 None,
             ))
+            .env("LC_ALL", "C")
             .env("CODEX_HOME", &dirs.home)
             .env_remove("CODEX_SQLITE_HOME")
             .args(["sandbox", "-c", r#"sandbox_mode="read-only""#, "--"])
