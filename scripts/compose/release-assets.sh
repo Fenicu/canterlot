@@ -9,7 +9,8 @@
 # загружает scripts/publish-release.sh. Контрольные суммы переписываются по порядку:
 # сначала внутренние (DIR/publish/SHA256SUMS — все файлы выпуска), потом внешние
 # (DIR/SHA256SUMS — весь dist). Новые суммы получают только перечисленные здесь файлы:
-# остальные до этого сверяются с прежними, поэтому испорченный dist не «узаконивается».
+# остальные до этого сверяются с прежними, а у архивов, install.sh и CSP строки обязаны
+# быть в обоих списках, поэтому испорченный или неполный dist не «узаконивается».
 # Повторный запуск (после прерывания тоже) даёт тот же результат.
 set -euo pipefail
 export LC_ALL=C
@@ -41,6 +42,16 @@ done
 [[ -n "$dist" && -n "$images" && -n "$version" ]] || usage
 [[ -f "$dist/SHA256SUMS" && -f "$dist/publish/SHA256SUMS" ]] || die "$dist is not a built dist (no SHA256SUMS)"
 out=$dist/publish
+
+# Обязательные файлы выпуска должны иметь строку в обоих списках. Сверка по списку не
+# замечает пропавшей строки, а новые списки узаконили бы пропуск.
+listed() { awk -v n="$1" '$2 == n { found = 1 } END { exit !found }' "$2"; }
+for name in install.sh "canterlot-csp-$version.txt" "canterlot-$version-x86_64-linux.tar.gz" \
+    "canterlot-hub-$version-x86_64-linux-gnu.tar.gz" "canterlot-worker-$version-x86_64-linux-gnu.tar.gz" \
+    "canterlot-web-$version.tar.gz"; do
+    listed "$name" "$out/SHA256SUMS" || die "$out/SHA256SUMS has no line for $name"
+    listed "./publish/$name" "$dist/SHA256SUMS" || die "$dist/SHA256SUMS has no line for ./publish/$name"
+done
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/canterlot-release-assets.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT

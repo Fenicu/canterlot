@@ -1296,6 +1296,35 @@ assert_eq "$(rstate image_hub_digest)" "${HUB_DIGEST}" "the recorded digest is s
 teardown_case
 case_end
 
+# Строка контрольной суммы пропала, а файл на месте: новые списки не должны это «узаконить».
+case_begin "a missing checksum line of a required asset stops stage-assets before any list is rewritten"
+for victim in "canterlot-worker-${RVER}-x86_64-linux-gnu.tar.gz" "canterlot-hub-${RVER}-x86_64-linux-gnu.tar.gz" "canterlot-web-${RVER}.tar.gz" \
+    "canterlot-${RVER}-x86_64-linux.tar.gz" "canterlot-csp-${RVER}.txt" install.sh; do
+    for list in publish/SHA256SUMS SHA256SUMS; do
+        setup_release compose-lostline
+        cutover_plan "${HAPPY_PLAN[@]}"
+        : >"${FAKE_ROOT}/state/model-missing"
+        run_release ship "${RVER}"
+        D="$(dist_dir)"
+        name="${victim}"
+        [ "${list}" = publish/SHA256SUMS ] || name="./publish/${victim}"
+        awk -v n="${name}" '$2 != n' "${D}/${list}" >"${FAKE_ROOT}/state/list" && cp "${FAKE_ROOT}/state/list" "${D}/${list}"
+        cp "${D}/SHA256SUMS" "${FAKE_ROOT}/state/outer.before"
+        cp "${D}/publish/SHA256SUMS" "${FAKE_ROOT}/state/inner.before"
+        rm -f "${FAKE_ROOT}/state/model-missing"
+        RC=0
+        (cd "${RREPO}" && bash scripts/compose/release-assets.sh --dist "${D}" --images "${RDIR}/images-${RVER}.json" --version "${RVER}") \
+            >"${FAKE_ROOT}/assets.out" 2>&1 || RC=$?
+        [ "${RC}" != 0 ] && case_ok "[${list} without ${victim}] refused" || case_fail "[${list} without ${victim}] accepted the omission"
+        assert_contains "${FAKE_ROOT}/assets.out" "${victim}" "[${list} without ${victim}] the asset is named"
+        cmp -s "${D}/SHA256SUMS" "${FAKE_ROOT}/state/outer.before" && cmp -s "${D}/publish/SHA256SUMS" "${FAKE_ROOT}/state/inner.before" \
+            && [ ! -e "${D}/assets.inventory" ] && [ ! -e "${D}/publish/compose.yaml" ] \
+            && case_ok "[${list} without ${victim}] nothing rewritten" || case_fail "[${list} without ${victim}] the dist was changed"
+        teardown_case
+    done
+done
+case_end
+
 # Настоящий publish-release.sh по dist после выпуска стенда: Forgejo — подмена curl, GitHub —
 # fake-bin/gh.
 setup_publish() {
