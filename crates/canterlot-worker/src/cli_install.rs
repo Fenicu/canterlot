@@ -297,11 +297,13 @@ fn ensure_one(cli: &CliEntry, prefix: &Path, lock_root: &Path) -> Result<String,
     let version = requested_override
         .clone()
         .unwrap_or_else(|| cli.version.clone());
-    if installed_version(prefix, &cli.name).as_deref() == Some(&version) {
+    let parent = prefix.join(&cli.name);
+    // Ссылка без бинарника не считается установкой: иначе повтор такой том не лечит.
+    if installed_version(prefix, &cli.name).as_deref() == Some(&version)
+        && binary(&parent.join("current"), &cli.bin).is_file()
+    {
         return Ok(version);
     }
-
-    let parent = prefix.join(&cli.name);
 
     let staging = prefix.join(format!("{}.staging", cli.name));
     let release = parent.join(format!("{}-{version}", cli.name));

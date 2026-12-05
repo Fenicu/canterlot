@@ -335,3 +335,16 @@ fn missing_clis_reach_only_a_hub_that_declared_the_capability() {
         full.missing_clis
     );
 }
+
+#[test]
+fn cli_ensure_reinstalls_when_the_binary_is_gone() {
+    // Повтор из подсказки должен лечить и том, где `current` цел, а бинарника нет.
+    let rig = rig();
+    manifest(&rig, "1.0.0");
+    ensure(&rig, &[]);
+    let binary = rig.prefix.join("claude/current/node_modules/.bin/fake-cli");
+    fs::remove_file(&binary).unwrap();
+    assert_eq!(only_missing(&report(&rig)).harness, "claude_code");
+    ensure(&rig, &[]);
+    assert!(binary.is_file());
+}
