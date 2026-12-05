@@ -7,15 +7,15 @@ set -u
 WORK=${WORK:-/tmp/speech-model-probe-work}
 OUT=${OUT:-$WORK/results}
 REPO=${REPO:-$(git rev-parse --show-toplevel)}
-BIN=/tmp/speech-model-probe-work/cargo-current/release/canterlot-speech
-OLD_BIN=/tmp/speech-model-probe-work/cargo-parakeet/release/canterlot-speech
-OLD_BENCH=/tmp/speech-model-probe-work/cargo-parakeet/release/examples/bench_old
-ORT=/tmp/speech-model-probe-work/ort-venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.23.2
-FP32=/tmp/speech-model-probe/gigaam-ml2-s320
+BIN=${BIN:-$WORK/cargo-current/release/canterlot-speech}
+OLD_BIN=${OLD_BIN:-$WORK/cargo-parakeet/release/canterlot-speech}
+OLD_BENCH=${OLD_BENCH:-$WORK/cargo-parakeet/release/examples/bench_old}
+ORT=${ORT:-$WORK/ort-venv/lib/python3.12/site-packages/onnxruntime/capi/libonnxruntime.so.1.23.2}
+FP32=${FP32:-/tmp/speech-model-probe/gigaam-ml2-s320}
+INT8=${INT8:-$WORK/int8-pkg}
+VADP=${VADP:-$WORK/silero-vad-v6.2.gguf}
 FP32_SHA=f1f75be0f3321b067c6576ac3ac9f0ebd4d02ca1e397706de229df0fc1efba86
-INT8=/tmp/speech-model-probe-work/int8-pkg
 INT8_SHA=c9cfc39f99ae1911312dc22c274e7e908c99f7f0c495ce451a6194d627ae8bd1
-VADP=/tmp/speech-model-probe-work/silero-vad-v6.2.gguf
 VAD_SHA=0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6
 THREADS=${THREADS:-"4 8"}
 REPS=${REPS:-3}
@@ -137,9 +137,28 @@ section_wer() {
     "$OUT/it-parakeet.jsonl" 2>"$OUT/it-parakeet.err" || true
 }
 
+section_v4() {
+  quiet "v4 start"
+  : "${V4_MODEL:?V4_MODEL env must point at the v4 rnnt snapshot dir}"
+  export V4_MODEL
+  V4PY=$WORK/v4-venv/bin/python
+  for t in $THREADS; do
+    quiet "v4 stream fp32 threads=$t"
+    "$V4PY" "$REPO/spikes/speech-model-probe/scripts/v4-stream-bench.py" \
+      --onnx "$WORK/v4-onnx-320" --wav "$WORK/lists/clips/medium.wav" --threads "$t" \
+      >"$OUT/v4-stream-fp32-t$t.log" 2>&1 || true
+    quiet "v4 stream int8 threads=$t"
+    "$V4PY" "$REPO/spikes/speech-model-probe/scripts/v4-stream-bench.py" \
+      --onnx "$WORK/v4-onnx-320" --wav "$WORK/lists/clips/medium.wav" --threads "$t" \
+      --quantized-step "$WORK/v4-onnx-320/rnnt_dynamic_stream_step.int8x.onnx" \
+      >"$OUT/v4-stream-int8-t$t.log" 2>&1 || true
+  done
+}
+
 case "${1:-all}" in
   clips) section_clips ;;
   wer) section_wer ;;
-  all) section_clips; section_wer ;;
+  v4) section_v4 ;;
+  all) section_clips; section_wer; section_v4 ;;
   *) echo "unknown section $1" >&2; exit 2 ;;
 esac
