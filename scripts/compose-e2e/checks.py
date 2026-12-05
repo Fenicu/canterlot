@@ -2,7 +2,8 @@
 """Сквозная проверка compose-установки: случаи, прогон и отчёт (запуск — run.sh).
 
 Каждый случай получает свежий или общий стенд (drive.Stack) и утверждает исход; пропуск
-никогда не засчитывается как успех. Стенд гасится после последнего случая, которому он
+никогда не засчитывается как успех, а «неприменимо» (not_applicable) — случаю нечего
+проверять на этой паре выпусков — провалом не считается. Стенд гасится после последнего случая, которому он
 нужен. `E2E_KEEP=1` оставляет стенды и рабочий каталог для разбора.
 """
 
@@ -39,6 +40,10 @@ SCHEMA = max(
 
 class Skip(Exception):
     pass
+
+
+class NotApplicable(Exception):
+    """Проверять нечего: этой паре выпусков случай не нужен. Успеху прогона не мешает."""
 
 
 class Context:
@@ -660,6 +665,14 @@ def origin_change(ctx):
 # --- обновление ---
 
 
+def update_migrates(previous, candidate):
+    """Есть ли миграция между схемой прежнего выпуска и схемой кандидата."""
+    check(candidate >= previous,
+          f"the candidate schema {candidate} is lower than the previous release schema {previous}: "
+          "an update cannot downgrade the database")
+    return candidate > previous
+
+
 class Update:
     """Стенд на файлах прежнего выпуска и переход на кандидата командами из PWA."""
 
@@ -732,6 +745,19 @@ class Update:
     def attempt(self):
         return json.loads(self.stack.read_volume("backups", "cat /v/attempt.json"))
 
+    def attempt_file(self):
+        """attempt.json как есть; None — файла нет."""
+        text = self.stack.read_volume("backups", "if [ -e /v/attempt.json ]; then echo =; cat /v/attempt.json; fi")
+        return text or None
+
+    def check_candidate_images(self):
+        """Без миграции схема не отличает кандидата от прежнего выпуска: отличают образы."""
+        images = json.loads(Path(self.ctx.images).read_text())
+        for service in ("hub", "web") + (("worker",) if self.worker_before else ()):
+            running = self.stack.inspect(service, "{{.Image}}")
+            check(running == images[service]["id"],
+                  f"{service} runs {running} after the update, the candidate image is {images[service]['id']}")
+
     def verify_dump(self, name):
         """Дамп читается целиком и снят со схемы прежнего выпуска."""
         image = json.loads(Path(self.ctx.images).read_text())["hub"]["id"]
@@ -745,12 +771,11 @@ class Update:
               f"dump {name} holds schema {max(versions, default=None)}, expected {self.schema}")
 
     def finished(self):
-        """Хаб на новой схеме, прежние данные на месте, воркер работает."""
+        """Хаб на схеме кандидата, прежние данные на месте, воркер работает."""
         stack = self.stack
         stack.wait_hub()
         schema = schema_version(stack)
-        check(schema == SCHEMA and schema > self.schema,
-              f"schema went {self.schema} -> {schema}; the repository has {SCHEMA}")
+        check(schema == SCHEMA, f"schema went {self.schema} -> {schema}; the repository has {SCHEMA}")
         check(identity(stack) == self.identity, "installation identity changed")
         check(stack.api.call("GET", "/api/v1/me")["login"] == "owner", "the session cookie did not survive")
         items = stack.api.call("GET", "/api/v1/memory?domain=personal")["items"]
@@ -772,10 +797,20 @@ class Update:
 def update_between_releases(ctx):
     update = Update(ctx, "update")
     update.remember()
+    migrates = update_migrates(update.schema, SCHEMA)
+    dumps_before, attempt_before = update.dumps(), update.attempt_file()
     done = update.run()
     check(done.returncode == 0, f"update commands failed:\n{(done.stdout + done.stderr)[-3000:]}")
     schema = update.finished()
     dumps = update.dumps()
+    if not migrates:
+        # Нечего мигрировать — bootstrap не снимает дамп и не заводит попытку.
+        update.check_candidate_images()
+        check(dumps == dumps_before, f"an update without a migration changed the dumps: {dumps_before} -> {dumps}")
+        attempt = update.attempt_file()
+        check(attempt == attempt_before, f"attempt.json changed without a migration: {attempt_before} -> {attempt}")
+        return {"migration": False, "from_schema": update.schema, "to_schema": schema,
+                "previous_worker": update.worker_before}
     check(len(dumps) == 1 and re.fullmatch(rf"pre-{update.schema}-to-{schema}-\d{{8}}T\d{{6}}Z\.dump", dumps[0]),
           f"dumps in backups: {dumps}")
     update.verify_dump(dumps[0])
@@ -785,15 +820,18 @@ def update_between_releases(ctx):
     update.stack.compose("run", "--rm", "-T", "init", timeout=300)
     check(update.attempt()["state"] == "complete", f"attempt.json after a restart: {update.attempt()}")
     check(update.dumps() == dumps, "a second dump appeared")
-    return {"from_schema": update.schema, "to_schema": schema, "dump": dumps[0],
+    return {"migration": True, "from_schema": update.schema, "to_schema": schema, "dump": dumps[0],
             "previous_worker": update.worker_before}
 
 
 @case("update_retry_after_failure", "update-retry")
 def update_retry_after_failure(ctx):
     update = Update(ctx, "update-retry")
-    update.remember()
     stack = update.stack
+    previous = schema_version(stack)
+    if not update_migrates(previous, SCHEMA):
+        raise NotApplicable(f"no migration to fail: the previous release and the candidate are both on schema {SCHEMA}")
+    update.remember()
     # Дамп читает, а миграция не может писать: обновление обрывается после проверенного дампа.
     stack.sql("alter database canterlot set default_transaction_read_only = on")
     failures = []
@@ -825,6 +863,14 @@ def update_retry_after_failure(ctx):
 
 
 # --- прогон ---
+
+
+def report_ok(cases, allowed_skips):
+    """Прогон успешен, если каждый случай прошёл, неприменим или пропущен с разрешения."""
+    return all(
+        entry["status"] in ("passed", "not_applicable")
+        or (entry["status"] == "skipped" and entry["name"] in allowed_skips)
+        for entry in cases)
 
 
 def save_logs(directory, name, ctx):
@@ -921,6 +967,8 @@ def main(argv):
                     entry["details"] = details
             except Skip as skip:
                 entry.update(status="skipped", reason=str(skip))
+            except NotApplicable as reason:
+                entry.update(status="not_applicable", reason=str(reason))
             except KeyboardInterrupt:
                 entry["reason"] = "interrupted"
                 raise
@@ -945,13 +993,11 @@ def main(argv):
         for name in selected:
             if name not in done:
                 report["cases"].append({"name": name, "status": "failed", "reason": "not run", "duration_seconds": 0})
-        report["ok"] = all(
-            entry["status"] == "passed" or (entry["status"] == "skipped" and entry["name"] in args.allow_skip)
-            for entry in report["cases"])
+        report["ok"] = report_ok(report["cases"], args.allow_skip)
         write_report()
         print("\ncompose-e2e summary:")
         for entry in report["cases"]:
-            print(f"  {entry['status']:<8} {entry['duration_seconds']:>7.1f}s  {entry['name']}"
+            print(f"  {entry['status']:<14} {entry['duration_seconds']:>7.1f}s  {entry['name']}"
                   f"{'  (' + entry['reason'].splitlines()[0][:160] + ')' if entry.get('reason') else ''}")
         print(f"compose-e2e: {'OK' if report['ok'] else 'FAILED'} in {report['duration_seconds']:.0f}s; "
               f"report {report_path}")

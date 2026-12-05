@@ -40,6 +40,27 @@ status=0
 "$here/run.sh" --images /dev/null --report /dev/null --case no_such_case >/dev/null 2>&1 || status=$?
 [[ "$status" == 2 ]] || fail "an unknown case must exit 2, got $status"
 
+# Случаи обновления: по схемам прежнего выпуска и кандидата выбирается, есть ли миграция;
+# «неприменимо» успеху прогона не мешает, а пропуск — только разрешённый по имени.
+PYTHONPATH="$here" python3 -B -c '
+import checks
+
+assert checks.update_migrates(159, 160) is True
+assert checks.update_migrates(160, 160) is False
+try:
+    checks.update_migrates(160, 159)
+except checks.Failure as error:
+    assert "160" in str(error) and "159" in str(error), str(error)
+else:
+    raise AssertionError("a downgrade of the schema was accepted")
+
+def ok(status, allowed=()):
+    return checks.report_ok([{"name": "a", "status": "passed"}, {"name": "b", "status": status}], allowed)
+
+assert ok("passed") and ok("not_applicable") and ok("skipped", ["b"])
+assert not ok("skipped") and not ok("skipped", ["a"]) and not ok("failed", ["b"])
+' || fail "the update decision or the report verdict is wrong"
+
 # build-dist.sh: справка и отказ от непустого каталога наступают до аренды и сборки.
 help=$("$here/build-dist.sh" --help) || fail "build-dist.sh --help failed"
 [[ "$help" == *"build-dist.sh <out-dir>"* ]] || fail "build-dist.sh --help shows no usage:
