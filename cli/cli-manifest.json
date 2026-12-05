@@ -1,0 +1,32 @@
+{
+  "clis": [
+    {
+      "name": "claude",
+      "package": "@anthropic-ai/claude-code",
+      "version": "2.1.332",
+      "bin": "claude",
+      "lock": "locks/claude/package-lock.json"
+    },
+    {
+      "name": "codex",
+      "package": "@openai/codex",
+      "version": "0.172.0",
+      "bin": "codex",
+      "lock": "locks/codex/package-lock.json"
+    },
+    {
+      "name": "opencode",
+      "package": "@opencode/cli",
+      "version": "2.4.1",
+      "bin": "opencode",
+      "lock": "locks/opencode/package-lock.json"
+    },
+    {
+      "name": "pi",
+      "package": "@earendil-works/pi-coding-agent",
+      "version": "1.8.0",
+      "bin": "pi",
+      "lock": "locks/pi/package-lock.json"
+    }
+  ]
+}

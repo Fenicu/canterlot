@@ -74,6 +74,7 @@ mod claude_code_process;
 mod claude_code_restart_stuck;
 mod claude_ignored;
 mod cli_ensure;
+mod cli_manifest;
 mod codex_containment;
 mod codex_e2e;
 mod codex_events;
