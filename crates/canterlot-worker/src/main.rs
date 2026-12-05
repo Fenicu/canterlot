@@ -35,6 +35,11 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Управление CLI агентов в постоянном томе контейнера.
+    Cli {
+        #[command(subcommand)]
+        command: CliCommand,
+    },
     #[cfg(feature = "synthetic-adapter")]
     #[command(hide = true)]
     CodexReplay {
@@ -93,6 +98,17 @@ enum Command {
         /// Одна строка JSON вместо текста.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CliCommand {
+    /// Доставить отсутствующие версии и атомарно переключить `current`.
+    Ensure {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        prefix: PathBuf,
     },
 }
 
@@ -202,6 +218,9 @@ async fn main() -> ExitCode {
     if let Some(code) = capabilities() {
         return code;
     }
+    if let Some(code) = cli_ensure() {
+        return code;
+    }
     if let Some(code) = lease().await {
         return code;
     }
@@ -239,6 +258,24 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn cli_ensure() -> Option<ExitCode> {
+    let Command::Cli {
+        command: CliCommand::Ensure { manifest, prefix },
+    } = Cli::try_parse().ok()?.command
+    else {
+        return None;
+    };
+    Some(
+        match canterlot_worker::cli_install::ensure(&manifest, &prefix) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("cli ensure: {error}");
+                ExitCode::FAILURE
+            }
+        },
+    )
 }
 
 fn capabilities() -> Option<ExitCode> {
@@ -491,6 +528,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         | Command::JobShim { .. }
         | Command::Supervise { .. }
         | Command::Capabilities
+        | Command::Cli { .. }
         | Command::Memory { .. }
         | Command::Job { .. }
         | Command::Status { .. }

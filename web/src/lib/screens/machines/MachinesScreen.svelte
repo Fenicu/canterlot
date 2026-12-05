@@ -182,7 +182,7 @@
       {:else if !machine}<p>Машины ещё не подключены. Подключите воркер к хабу</p>
       {:else}
       {#if machines.length > 1}<Segmented name="machine" label="Машина" options={machines.map(m => ({ value: m.id, label: m.availability === 'degraded' ? `${m.name} · нестабильно` : m.availability === 'unavailable' ? `${m.name} · не в сети` : m.availability === 'offline' && isRunner(m) ? `${m.name} · недоступен` : m.name }))} bind:value={selected} />{/if}
-      <div class="heading"><h2>{machine.name}</h2>{#key machine.id}
+      <div class="heading"><h2>{machine.name}</h2>{#if machine.containment === 'container'}<Pill>контейнер</Pill>{/if}{#key machine.id}
         {#if runnerState}<span class="availability" data-availability={machine.availability} data-tone={runnerState.tone} data-runner-availability use:swapOn={{ text: runnerState.text, key: machine.availability }}></span>
         {:else}<span class="availability" data-availability={machine.availability} use:swapOn={{ text: machineStatus(machine.availability), key: machine.availability }}></span>{/if}{/key}</div>
       {#if runner}
@@ -248,7 +248,7 @@
             </section>
           {/if}
           {#if unleased}<p class="notice" data-watch="unleased">{unleased}</p>{/if}
-          <MetricCard title="Нагрузка" value={loadText(metrics.load1_centi)} caption={`1 / 5 / 15 мин: ${loadText(metrics.load1_centi)} · ${loadText(metrics.load5_centi)} · ${loadText(metrics.load15_centi)}`} />
+          {#if machine.containment !== 'container'}<MetricCard title="Нагрузка" value={loadText(metrics.load1_centi)} caption={`1 / 5 / 15 мин: ${loadText(metrics.load1_centi)} · ${loadText(metrics.load5_centi)} · ${loadText(metrics.load15_centi)}`} />{/if}
         {:else}
           <p>Метрики ещё не поступили. Ожидаю сигнал машины</p>
           {#each journalStops(machine?.warnings ?? []) as warning (warning)}<p class="notice">{warning}</p>{/each}

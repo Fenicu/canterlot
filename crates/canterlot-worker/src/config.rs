@@ -697,7 +697,8 @@ pub struct MachineConfig {
     #[serde(with = "humantime_serde")]
     pub catalog_refresh_interval: Duration,
     /// Ёмкость очереди тяжёлых задач: `build` занимает слот, `gate` — все.
-    pub lease_slots: u32,
+    /// Без ключа контейнер получает слоты по своей квоте CPU.
+    pub lease_slots: Option<u32>,
     /// Где сторож ищет крупные каталоги сборки кроме корня рабочих копий. Нет ключа —
     /// домашний каталог; `/` не обходится никогда.
     pub hotspot_roots: Option<Vec<PathBuf>>,
@@ -736,6 +737,12 @@ impl MachineConfig {
         self.catalog_refresh_interval
             .max(Self::MIN_CATALOG_REFRESH_INTERVAL)
     }
+
+    pub fn lease_slots(&self, container_cpus: Option<f64>) -> u32 {
+        self.lease_slots.unwrap_or_else(|| {
+            container_cpus.map_or(2, |cpus| cpus.ceil().clamp(1.0, u32::MAX as f64) as u32)
+        })
+    }
 }
 
 impl Default for MachineConfig {
@@ -745,7 +752,7 @@ impl Default for MachineConfig {
             codexbar_path: None,
             limits_poll_interval: Self::MIN_LIMITS_POLL_INTERVAL,
             catalog_refresh_interval: Duration::from_secs(600),
-            lease_slots: 2,
+            lease_slots: None,
             hotspot_roots: None,
             disk_warn_free_gb: 30,
             idle_cache_hours: 3,

@@ -173,13 +173,13 @@ pub fn advertised_capabilities(config: &WorkerConfig) -> Vec<String> {
 /// Провайдеры, чьи лимиты воркер опрашивает вне сессий: по одному на включённый харнесс.
 pub fn polled_providers(config: &WorkerConfig) -> Vec<&'static str> {
     let mut providers = Vec::new();
-    if config.claude_code.is_some() {
+    if config.claude_code.is_some() && !config.container.enabled {
         providers.push("claude");
     }
     if config.codex.is_some() {
         providers.push("codex");
     }
-    if config.opencode.is_some() {
+    if config.opencode.is_some() && !config.container.enabled {
         providers.push("opencode");
     }
     providers
@@ -768,11 +768,16 @@ impl Worker {
         let codexbar_path = config.machine.codexbar_path.clone();
         let limits_interval = config.machine.limits_poll_interval();
         let codexbar = |fallback: Option<Arc<dyn crate::machine::limits::LimitsSource>>| {
-            Arc::new(crate::machine::codexbar::CodexBarLimitsSource::new(
-                codexbar_path.clone(),
-                limits_interval,
-                fallback,
-            )) as Arc<dyn crate::machine::limits::LimitsSource>
+            if config.container.enabled {
+                Arc::new(crate::machine::limits::NoLimitsSource)
+                    as Arc<dyn crate::machine::limits::LimitsSource>
+            } else {
+                Arc::new(crate::machine::codexbar::CodexBarLimitsSource::new(
+                    codexbar_path.clone(),
+                    limits_interval,
+                    fallback,
+                )) as Arc<dyn crate::machine::limits::LimitsSource>
+            }
         };
         for provider in polled_providers(&config) {
             idle_ticker.register(provider, limits_interval);
@@ -780,11 +785,16 @@ impl Worker {
         if let Some(claude) = &config.claude_code {
             routes.insert(
                 "claude".into(),
-                crate::machine::limits::claude_limits_route(
-                    claude.executable.clone(),
-                    codexbar_path.clone(),
-                    limits_interval,
-                ),
+                if config.container.enabled {
+                    Arc::new(crate::machine::limits::NoLimitsSource)
+                        as Arc<dyn crate::machine::limits::LimitsSource>
+                } else {
+                    crate::machine::limits::claude_limits_route(
+                        claude.executable.clone(),
+                        codexbar_path.clone(),
+                        limits_interval,
+                    )
+                },
             );
         }
         if let Some(codex) = &config.codex {
@@ -793,13 +803,21 @@ impl Worker {
                 Arc::new(move |provider| cache_for_hub.get(provider).map(|c| c.received_at));
             routes.insert(
                 "codex".into(),
-                crate::machine::limits::codex_limits_route(
-                    codex,
-                    codexbar_path.clone(),
-                    limits_interval,
-                    live_limits.clone(),
-                    hub_age,
-                ),
+                if config.container.enabled {
+                    Arc::new(crate::machine::limits::CodexRateLimitsSource::new(
+                        codex,
+                        live_limits.clone(),
+                        hub_age,
+                    )) as Arc<dyn crate::machine::limits::LimitsSource>
+                } else {
+                    crate::machine::limits::codex_limits_route(
+                        codex,
+                        codexbar_path.clone(),
+                        limits_interval,
+                        live_limits.clone(),
+                        hub_age,
+                    )
+                },
             );
         }
         if config.opencode.is_some() {
@@ -828,13 +846,21 @@ impl Worker {
                 default_source,
             ))
         };
-        let metrics = crate::machine::metrics::ProcMetricsSource::new(
+        let collector = if config.container.enabled {
+            crate::machine::metrics::MetricsCollector::new_container(
+                config.data_dir.clone(),
+                config.execution.allowed_workdir_roots.clone(),
+                "/proc".into(),
+                "/sys/fs/cgroup".into(),
+            )
+        } else {
             crate::machine::metrics::MetricsCollector::new(
                 config.data_dir.clone(),
                 config.execution.allowed_workdir_roots.clone(),
                 "/proc".into(),
-            ),
-        );
+            )
+        };
+        let metrics = crate::machine::metrics::ProcMetricsSource::new(collector);
         let workdirs = crate::machine::workdirs::WorkdirSuggester::new(
             config.execution.allowed_workdir_roots.clone(),
         );
@@ -994,7 +1020,11 @@ impl Worker {
         let mut retry = Vec::new();
         for probe in catalog::Probe::configured(&self.config) {
             match probe
-                .discover(&self.config.data_dir, self.catalogs.npm())
+                .discover(
+                    &self.config.data_dir,
+                    self.catalogs.npm(),
+                    self.config.container.enabled,
+                )
                 .await
             {
                 Ok(slot) => {
@@ -1080,7 +1110,18 @@ impl Worker {
             let mut lease = crate::lease::server::ServerConfig::new(
                 runtime_dir.as_deref(),
                 &self.config.data_dir,
-                self.config.machine.lease_slots,
+                self.config.machine.lease_slots(
+                    self.config
+                        .container
+                        .enabled
+                        .then(|| {
+                            crate::machine::cgroup::cpu_count(
+                                "/sys/fs/cgroup".as_ref(),
+                                "/proc".as_ref(),
+                            )
+                        })
+                        .flatten(),
+                ),
             );
             lease.worker_status = Some(self.status_source(&manager));
             self.lease = Some(crate::lease::server::LeaseServer::start(

@@ -73,6 +73,7 @@ mod claude_code_presets;
 mod claude_code_process;
 mod claude_code_restart_stuck;
 mod claude_ignored;
+mod cli_ensure;
 mod codex_containment;
 mod codex_e2e;
 mod codex_events;

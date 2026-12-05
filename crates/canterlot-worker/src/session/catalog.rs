@@ -166,6 +166,20 @@ impl Slot {
     }
 }
 
+async fn latest_version(
+    npm: &LatestVersions,
+    package: &str,
+    cache: &Path,
+    now: u64,
+    container: bool,
+) -> String {
+    if container {
+        String::new()
+    } else {
+        npm.fetch(package, NPM_REGISTRY, cache, now).await
+    }
+}
+
 /// Настроенные харнессы. Выключенный в конфигурации харнесс сюда не попадает:
 /// его не пробуют и не повторяют.
 #[derive(Clone)]
@@ -198,6 +212,7 @@ impl Probe {
         &self,
         data_dir: &Path,
         npm: &LatestVersions,
+        container: bool,
     ) -> Result<Slot, String> {
         let cache = data_dir.join(".cli-versions.json");
         let npm_cache = data_dir.join(".npm-latest.json");
@@ -211,28 +226,28 @@ impl Probe {
             .await
             {
                 Ok(version) => Ok(Slot::Claude {
-                    latest: npm
-                        .fetch(
-                            cli_versions::npm_package("claude_code"),
-                            NPM_REGISTRY,
-                            &npm_cache,
-                            now,
-                        )
-                        .await,
+                    latest: latest_version(
+                        npm,
+                        cli_versions::npm_package("claude_code"),
+                        &npm_cache,
+                        now,
+                        container,
+                    )
+                    .await,
                     version,
                 }),
                 Err(reason) => Err(format!("{reason:?}")),
             },
             Self::Codex(cfg) => match codex::discover_with_cache(cfg, Some(&cache)).await {
                 Ok(catalog) => Ok(Slot::Codex {
-                    latest: npm
-                        .fetch(
-                            cli_versions::npm_package("codex"),
-                            NPM_REGISTRY,
-                            &npm_cache,
-                            now,
-                        )
-                        .await,
+                    latest: latest_version(
+                        npm,
+                        cli_versions::npm_package("codex"),
+                        &npm_cache,
+                        now,
+                        container,
+                    )
+                    .await,
                     catalog,
                 }),
                 Err(reason) => Err(format!("{reason:?}")),
@@ -240,14 +255,14 @@ impl Probe {
             Self::OpenCode(cfg) => {
                 match opencode::discover_with_cache(cfg, data_dir, Some(&cache)).await {
                     Ok(catalog) => Ok(Slot::OpenCode {
-                        latest: npm
-                            .fetch(
-                                cli_versions::npm_package("opencode"),
-                                NPM_REGISTRY,
-                                &npm_cache,
-                                now,
-                            )
-                            .await,
+                        latest: latest_version(
+                            npm,
+                            cli_versions::npm_package("opencode"),
+                            &npm_cache,
+                            now,
+                            container,
+                        )
+                        .await,
                         catalog,
                     }),
                     Err(reason) => Err(format!("{reason:?}")),
@@ -264,14 +279,14 @@ impl Probe {
                 let _ = std::fs::remove_dir_all(&work);
                 match result {
                     Ok(catalog) => Ok(Slot::Pi {
-                        latest: npm
-                            .fetch(
-                                cli_versions::npm_package("pi"),
-                                NPM_REGISTRY,
-                                &npm_cache,
-                                now,
-                            )
-                            .await,
+                        latest: latest_version(
+                            npm,
+                            cli_versions::npm_package("pi"),
+                            &npm_cache,
+                            now,
+                            container,
+                        )
+                        .await,
                         catalog,
                     }),
                     Err(reason) => Err(reason.to_string()),
@@ -500,7 +515,7 @@ pub(super) async fn retry_until_discovered(
         }
         let result = tokio::select! {
             _ = super::stopped(&mut shutdown) => return,
-            result = probe.discover(&config.data_dir, catalogs.npm()) => result,
+            result = probe.discover(&config.data_dir, catalogs.npm(), config.container.enabled) => result,
         };
         match result {
             Ok(slot) => {
@@ -614,11 +629,12 @@ impl Refresh {
         let data_dir = config.data_dir.clone();
         let catalogs = Arc::clone(catalogs);
         let task = probe.clone();
+        let container = config.container.enabled;
         let discover = Box::new(move || {
             let probe = task.clone();
             let data_dir = data_dir.clone();
             let catalogs = Arc::clone(&catalogs);
-            Box::pin(async move { probe.discover(&data_dir, catalogs.npm()).await })
+            Box::pin(async move { probe.discover(&data_dir, catalogs.npm(), container).await })
                 as std::pin::Pin<Box<dyn std::future::Future<Output = Result<Slot, String>> + Send>>
         });
         Some(Self {

@@ -538,7 +538,7 @@ mod tests {
         );
         assert_eq!(config.memory.work_roots, ["/srv/runner/jobs/work"]);
         assert_eq!(config.jobs.max_running, 3);
-        assert_eq!(config.machine.lease_slots, 2);
+        assert_eq!(config.machine.lease_slots, Some(2));
         assert_eq!(config.jobs.env_file, None, "a static runner has no proxy");
         assert!(
             config.claude_code.is_none() && config.codex.is_none() && config.opencode.is_none()

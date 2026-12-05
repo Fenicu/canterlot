@@ -451,7 +451,7 @@ async fn forward_install_token_and_config_bring_a_runner_worker_to_the_hub() {
     );
     assert_eq!(config.machine_id, fixture.control.machine_id);
     assert_eq!(config.jobs.max_running, 3);
-    assert_eq!(config.machine.lease_slots, 2);
+    assert_eq!(config.machine.lease_slots, Some(2));
     assert!(config.claude_code.is_none() && config.codex.is_none() && config.opencode.is_none());
     // Токен запрошен один раз и со сбросом: каталога состояния ещё не было.
     assert_eq!(

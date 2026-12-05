@@ -5,7 +5,9 @@ use canterlot_worker::{
     adapter::catalog,
     config::WorkerConfig,
     machine::{
-        build_report,
+        build_report, build_report_with_versions,
+        cgroup::{Cgroup, CpuQuota, MemoryUsage, cpu_utilisation_per_mille},
+        cli_versions::HarnessVersion,
         metrics::{
             ExecutionProbe, MetricsCollector, parse_loadavg, parse_meminfo, parse_proc_stat,
         },
@@ -33,6 +35,90 @@ fn fixture() -> tempfile::TempDir {
 }
 fn collector(dir: &Path) -> MetricsCollector {
     MetricsCollector::new(dir.into(), vec![dir.into(), dir.join(".")], dir.into())
+}
+
+fn cgroup_fixture(name: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/cgroup")
+        .join(name)
+}
+
+#[test]
+fn cgroup_cpu_max_quota() {
+    let quota = Cgroup::new(cgroup_fixture("quota"))
+        .cpu_quota()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        quota,
+        CpuQuota {
+            quota_usec: 400_000,
+            period_usec: 100_000,
+        }
+    );
+    assert_eq!(quota.cpus(), 4.0);
+}
+
+#[test]
+fn cgroup_cpu_max_unlimited() {
+    assert_eq!(
+        Cgroup::new(cgroup_fixture("unlimited"))
+            .cpu_quota()
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn cgroup_memory_max() {
+    assert_eq!(
+        Cgroup::new(cgroup_fixture("memory")).memory().unwrap(),
+        Some(MemoryUsage {
+            total_bytes: 4 * 1024 * 1024 * 1024,
+            available_bytes: 3 * 1024 * 1024 * 1024,
+        })
+    );
+}
+
+#[test]
+fn cgroup_missing_files_fall_back() {
+    let dir = fixture();
+    let sample = MetricsCollector::new_container(
+        dir.path().into(),
+        vec![dir.path().into()],
+        dir.path().into(),
+        cgroup_fixture("missing"),
+    )
+    .sample(&[])
+    .unwrap();
+    assert_eq!(sample.cpu_cores, 1);
+    assert_eq!(sample.mem_total_bytes, 1_024_000);
+    assert_eq!(sample.mem_available_bytes, 256_000);
+}
+
+#[test]
+fn utilisation_normalised_by_quota() {
+    assert_eq!(
+        cpu_utilisation_per_mille(500_000, std::time::Duration::from_secs(1), 2.0),
+        250
+    );
+}
+
+#[test]
+fn load_unavailable_in_container() {
+    let dir = fixture();
+    let sample = MetricsCollector::new_container(
+        dir.path().into(),
+        vec![dir.path().into()],
+        dir.path().into(),
+        cgroup_fixture("quota"),
+    )
+    .sample(&[])
+    .unwrap();
+    assert_eq!(
+        (sample.load1_centi, sample.load5_centi, sample.load15_centi),
+        (0, 0, 0)
+    );
 }
 fn process(dir: &Path, pid: u32, ppid: u32, ticks: u64, cpu: u64) {
     let path = dir.join(pid.to_string());
@@ -394,6 +480,59 @@ async fn suggester_gives_up_at_the_time_limit_and_keeps_one_listing_at_a_time() 
 fn config(dir: &Path) -> WorkerConfig {
     toml::from_str(&format!("hub_url='https://localhost'\nca_cert='ca'\ntoken_file='token'\nmachine_id='{}'\ninstallation_id='{}'\nrestore_generation='{}'\ndata_dir='{}'\n[execution]\nallowed_workdir_roots=['{}']",Uuid::now_v7(),Uuid::now_v7(),Uuid::now_v7(),dir.display(),dir.join(".").display())).unwrap()
 }
+#[test]
+fn container_lease_defaults_scale_to_cpu_quota() {
+    let machine = canterlot_worker::config::MachineConfig::default();
+    assert_eq!(machine.lease_slots(None), 2);
+    assert_eq!(machine.lease_slots(Some(0.5)), 1);
+    assert_eq!(machine.lease_slots(Some(4.0)), 4);
+    let explicit = canterlot_worker::config::MachineConfig {
+        lease_slots: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(explicit.lease_slots(Some(8.0)), 2);
+}
+
+#[test]
+fn card_container_mode_no_npm() {
+    let dir = fixture();
+    let mut config = config(dir.path());
+    config.container.enabled = true;
+    let versions = std::collections::BTreeMap::from([(
+        "claude_code".to_owned(),
+        HarnessVersion {
+            installed: "2.1.332".into(),
+            latest: "2.1.337".into(),
+            minimum: "2.1.311".into(),
+            update_command: "npm i -g @anthropic-ai/claude-code@latest".into(),
+        },
+    )]);
+    let catalog = vec![canterlot_worker::adapter::HarnessCatalog {
+        harness: "claude_code",
+        provider: "claude",
+        title: "Claude Code",
+        images: false,
+        settings_midsession: true,
+        settings_midsession_effort: true,
+        permission_modes: vec![],
+        models: vec![],
+        goals: true,
+    }];
+    let report = build_report_with_versions(&config, &catalog, &versions);
+    assert_eq!(report.containment, "container");
+    let claude = report
+        .harnesses
+        .iter()
+        .find(|harness| harness.harness == "claude_code")
+        .unwrap();
+    assert_eq!(claude.installed_version, "2.1.332");
+    assert_eq!(claude.latest_version, "");
+    assert_eq!(
+        claude.update_command,
+        "CANTERLOT_CLI_CLAUDE=X.Y.Z в .env, затем docker compose up -d"
+    );
+}
+
 #[test]
 fn report_carries_canonical_roots_without_instruction_profiles() {
     // Профили инструкций воркера убраны планом 2c задачей 3: пресеты хранит хаб,

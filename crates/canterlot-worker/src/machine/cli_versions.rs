@@ -249,6 +249,18 @@ pub fn update_command(harness: &str, method: InstallMethod) -> String {
     }
 }
 
+/// В контейнере версию меняет образ и переменная compose, а не глобальный npm.
+pub fn container_update_command(harness: &str) -> String {
+    let name = match harness {
+        "claude_code" => "CLAUDE",
+        "codex" => "CODEX",
+        "opencode" => "OPENCODE",
+        "pi" => "PI",
+        _ => return String::new(),
+    };
+    format!("CANTERLOT_CLI_{name}=X.Y.Z в .env, затем docker compose up -d")
+}
+
 /// Пакет npm, из которого берётся `dist-tags.latest`.
 pub fn npm_package(harness: &str) -> &'static str {
     match harness {

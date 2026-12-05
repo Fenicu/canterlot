@@ -17,6 +17,7 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+pub mod cgroup;
 pub mod claude_history;
 pub mod cli_versions;
 pub mod codexbar;
@@ -134,9 +135,17 @@ pub fn build_report_with_extras(
                     goals: c.goals,
                     account: config.account_for_harness(c.harness).into(),
                     installed_version: version.map_or_else(String::new, |v| v.installed.clone()),
-                    latest_version: version.map_or_else(String::new, |v| v.latest.clone()),
+                    latest_version: if config.container.enabled {
+                        String::new()
+                    } else {
+                        version.map_or_else(String::new, |v| v.latest.clone())
+                    },
                     min_version: version.map_or_else(String::new, |v| v.minimum.clone()),
-                    update_command: version.map_or_else(String::new, |v| v.update_command.clone()),
+                    update_command: if config.container.enabled {
+                        cli_versions::container_update_command(c.harness)
+                    } else {
+                        version.map_or_else(String::new, |v| v.update_command.clone())
+                    },
                     catalog: catalogs
                         .get(c.harness)
                         .map(|entries| proto_catalog(entries))
@@ -158,7 +167,11 @@ pub fn build_report_with_extras(
             .collect(),
         max_attachment_bytes: MAX_ATTACHMENT_BYTES,
         max_attachments_per_input: MAX_ATTACHMENTS_PER_INPUT as u32,
-        containment: "tree".into(),
+        containment: if config.container.enabled {
+            "container".into()
+        } else {
+            "tree".into()
+        },
         os: os_line(),
         home_dir: std::env::home_dir()
             .filter(|home| home.is_absolute())

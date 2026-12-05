@@ -14,6 +14,8 @@ export interface MachineRecord {
 	name: string;
 	availability: string;
 	os: string | null;
+	/** `container` у воркера в режиме `[container]`, иначе вид изоляции процессов. */
+	containment?: string | null;
 	heartbeat_age_ms?: number | null;
 	heartbeat_received_at?: number;
 	availability_since?: string | null;

@@ -19,6 +19,8 @@ pub enum MetricsError {
     Fs(#[from] rustix::io::Errno),
     #[error("metrics task failed")]
     Task,
+    #[error("cgroup metrics failed")]
+    Cgroup(#[from] super::cgroup::CgroupError),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CpuTimes {
@@ -128,10 +130,16 @@ struct Process {
     cpu: u64,
     rss: u64,
 }
+struct CgroupMetrics {
+    source: super::cgroup::Cgroup,
+    previous_usage_usec: Option<u64>,
+}
+
 pub struct MetricsCollector {
     data_dir: PathBuf,
     roots: Vec<PathBuf>,
     proc_root: PathBuf,
+    cgroup: Option<CgroupMetrics>,
     cpu: Option<CpuTimes>,
     previous: HashMap<(u32, u64), u64>,
     at: Option<Instant>,
@@ -142,39 +150,102 @@ impl MetricsCollector {
             data_dir,
             roots,
             proc_root,
+            cgroup: None,
             cpu: None,
             previous: HashMap::new(),
             at: None,
         }
     }
+
+    pub fn new_container(
+        data_dir: PathBuf,
+        roots: Vec<PathBuf>,
+        proc_root: PathBuf,
+        cgroup_root: PathBuf,
+    ) -> Self {
+        let mut collector = Self::new(data_dir, roots, proc_root);
+        collector.cgroup = Some(CgroupMetrics {
+            source: super::cgroup::Cgroup::new(cgroup_root),
+            previous_usage_usec: None,
+        });
+        collector
+    }
+
     pub fn sample(
         &mut self,
         executions: &[ExecutionProbe],
     ) -> Result<MachineMetrics, MetricsError> {
-        let stat = fs::read_to_string(self.proc_root.join("stat"))?;
-        let current = parse_proc_stat(&stat)?;
-        let cpu_permille = self.cpu.map_or(0, |p| {
-            let total = current.total.saturating_sub(p.total);
-            if total == 0 {
-                0
-            } else {
-                current
-                    .busy
-                    .saturating_sub(p.busy)
-                    .saturating_mul(1000)
-                    .checked_div(total)
-                    .unwrap_or(0)
-                    .min(1000) as u32
-            }
+        let now = Instant::now();
+        let elapsed_duration = self.at.map(|at| now.duration_since(at));
+        let elapsed = elapsed_duration.map(|duration| duration.as_secs_f64());
+        let stat = match self.cgroup.is_some() {
+            true => match fs::read_to_string(self.proc_root.join("stat")) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            },
+            false => Some(fs::read_to_string(self.proc_root.join("stat"))?),
+        };
+        let current = stat.as_deref().map(parse_proc_stat).transpose()?;
+        let proc_cores = stat.as_deref().map_or(1, |stat| {
+            stat.lines()
+                .filter(|line| {
+                    line.strip_prefix("cpu")
+                        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+                })
+                .count()
+                .max(1) as u32
         });
-        let (mem_total_bytes, mem_available_bytes) =
-            parse_meminfo(&fs::read_to_string(self.proc_root.join("meminfo"))?)?;
-        let (load1_centi, load5_centi, load15_centi) =
-            parse_loadavg(&fs::read_to_string(self.proc_root.join("loadavg"))?)?;
+        let proc_cpu_permille = match (self.cpu, current) {
+            (Some(previous), Some(current)) => {
+                let total = current.total.saturating_sub(previous.total);
+                if total == 0 {
+                    0
+                } else {
+                    current
+                        .busy
+                        .saturating_sub(previous.busy)
+                        .saturating_mul(1000)
+                        .checked_div(total)
+                        .unwrap_or(0)
+                        .min(1000) as u32
+                }
+            }
+            _ => 0,
+        };
+        let mut cpu_cores = proc_cores;
+        let mut cpu_permille = proc_cpu_permille;
+        if let Some(cgroup) = &mut self.cgroup {
+            let quota = cgroup.source.cpu_quota()?;
+            if let Some(quota) = quota {
+                cpu_cores = quota.reported_cores();
+            }
+            if let Some(usage) = cgroup.source.cpu_usage_usec()? {
+                cpu_permille = cgroup.previous_usage_usec.map_or(0, |previous| {
+                    super::cgroup::cpu_utilisation_per_mille(
+                        usage.saturating_sub(previous),
+                        elapsed_duration.unwrap_or_default(),
+                        quota.map_or(proc_cores as f64, |quota| quota.cpus()),
+                    )
+                });
+                cgroup.previous_usage_usec = Some(usage);
+            }
+        }
+        let cgroup_memory = match &self.cgroup {
+            Some(cgroup) => cgroup.source.memory()?,
+            None => None,
+        };
+        let (mem_total_bytes, mem_available_bytes) = match cgroup_memory {
+            Some(memory) => (memory.total_bytes, memory.available_bytes),
+            None => parse_meminfo(&fs::read_to_string(self.proc_root.join("meminfo"))?)?,
+        };
+        let (load1_centi, load5_centi, load15_centi) = if self.cgroup.is_some() {
+            (0, 0, 0)
+        } else {
+            parse_loadavg(&fs::read_to_string(self.proc_root.join("loadavg"))?)?
+        };
         let disks = self.disks()?;
         let processes = self.processes()?;
-        let now = Instant::now();
-        let elapsed = self.at.map(|at| now.duration_since(at).as_secs_f64());
         let ticks = rustix::param::clock_ticks_per_second() as f64;
         let mut rows = Vec::new();
         for execution in executions {
@@ -249,7 +320,7 @@ impl MetricsCollector {
                 cli_alive: Some(cli_alive),
             });
         }
-        self.cpu = Some(current);
+        self.cpu = current;
         self.at = Some(now);
         self.previous = processes
             .into_iter()
@@ -257,14 +328,7 @@ impl MetricsCollector {
             .collect();
         Ok(MachineMetrics {
             machine_time_ms: super::now_ms(),
-            cpu_cores: stat
-                .lines()
-                .filter(|l| {
-                    l.strip_prefix("cpu")
-                        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
-                })
-                .count()
-                .max(1) as u32,
+            cpu_cores,
             cpu_permille,
             mem_total_bytes,
             mem_available_bytes,
