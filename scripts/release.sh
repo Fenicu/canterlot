@@ -902,15 +902,21 @@ verify_remote_digests() {
 
 # GHCR на первой отправке в ещё не созданный пакет принимает слои и отвечает denied на
 # манифест, а повтор того же тега проходит. Повтор один и только на denied.
+# PUSHED_DIGEST — digest манифеста из строки «<тег>: digest: … size: …» самого push: тег в
+# реестре изменяем, и прочитанный по нему позже digest может быть уже чужим.
+PUSHED_DIGEST=""
 push_image() {
     local ref=$1 plog=$2 last="$2.last" rc=0
+    PUSHED_DIGEST=""
     registry_docker push "$ref" >"$last" 2>&1 || rc=$?
     cat "$last" >>"$plog"
     if ((rc != 0)) && grep -q denied "$last"; then
         log "push $ref was denied, as GHCR does on the first push of a new package: one more try"
         rc=0
-        registry_docker push "$ref" >>"$plog" 2>&1 || rc=$?
+        registry_docker push "$ref" >"$last" 2>&1 || rc=$?
+        cat "$last" >>"$plog"
     fi
+    ((rc != 0)) || PUSHED_DIGEST=$(sed -n "s/^${ref##*:}: digest: \(sha256:[0-9a-f]\{64\}\) size: .*/\1/p" "$last" | sed -n '$p')
     rm -f "$last"
     return "$rc"
 }
@@ -932,9 +938,11 @@ phase_push_images() {
         registry_docker tag "$(state_get "image_${name}_id")" "$ref" >>"$plog" 2>&1 \
             || finish failed_before_cutover 1 "the local $name image $(state_get "image_${name}_id") cannot be tagged, see $plog; if it was pruned, move $STATE aside and run ship again"
         push_image "$ref" "$plog" || finish failed_before_cutover 1 "docker push $ref failed, see $plog"
+        [[ -n $PUSHED_DIGEST ]] || finish failed_before_cutover 1 "docker push $ref reported no digest, see $plog"
         digest=$(registry_regctl image digest "$ref") || finish failed_before_cutover 1 "cannot read the digest of $ref from the registry"
-        [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || finish failed_before_cutover 1 "unexpected digest for $ref: $digest"
-        state_set "image_${name}_digest" "$digest"
+        [[ $digest == "$PUSHED_DIGEST" ]] || finish failed_before_cutover 1 \
+            "$ref in the registry is $digest, but the push of the checked image reported $PUSHED_DIGEST: the tag changed between the push and the lookup; nothing is recorded"
+        state_set "image_${name}_digest" "$PUSHED_DIGEST"
     done
     write_images_json || finish failed_before_cutover 1 "cannot write $STATE_DIR/images-$VER.json"
     phase_set push-images "done"

@@ -1199,6 +1199,19 @@ assert_no_token
 teardown_case
 case_end
 
+case_begin "the pushed digest comes from the push itself: a tag changed before the lookup is not recorded"
+setup_release compose-retag
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/retag-after-push-hub"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/push-images" "stopped in the push"
+assert_eq "$(rstate image_hub_digest)" "" "the digest of the foreign manifest is not recorded"
+assert_contains "${FAKE_ROOT}/release.out" "changed between the push and the lookup" "the reason is named"
+assert_eq "$(calls_count 'stage ')$(calls_count 'cutover ')$(calls_count 'regctl image copy')" "000" "nothing staged, deployed or promoted"
+[ ! -e "$(dist_dir)/publish/compose.yaml" ] && case_ok "no compose.yaml rendered" || case_fail "compose.yaml rendered with an unchecked digest"
+teardown_case
+case_end
+
 # Настоящий publish-release.sh по dist после выпуска стенда: Forgejo — подмена curl, GitHub —
 # fake-bin/gh.
 setup_publish() {

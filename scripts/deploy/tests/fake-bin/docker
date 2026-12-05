@@ -213,8 +213,29 @@ with open(out, "wb") as file:
             exit 1
         fi
         id="$(resolve "$2")" || { echo "Error: No such image: $2" >&2; exit 1; }
-        sha "pushed ${id}" >"${images}/registry/$(esc "$2")"
-        echo "pushed $2"
+        # Реестр: тег → digest манифеста, digest → config. Обычное хранилище docker: id образа —
+        # digest config; state/containerd-store: id и есть digest манифеста.
+        if [ -e "${FAKE_ROOT}/state/containerd-store" ]; then
+            digest="${id}"
+            config="$(sha "config ${id}")"
+        else
+            digest="$(sha "pushed ${id}")"
+            config="${id}"
+        fi
+        mkdir -p "${images}/manifests"
+        printf '%s' "${config}" >"${images}/manifests/${digest#sha256:}"
+        printf '%s' "${digest}" >"${images}/registry/$(esc "$2")"
+        echo "The push refers to repository [${2%:*}]"
+        # state/push-then-fail-<имя> — реестр принял образ, а ответ не дошёл (обрыв).
+        if [ -e "${FAKE_ROOT}/state/push-then-fail-${name}" ]; then
+            echo "unexpected EOF" >&2
+            exit 1
+        fi
+        echo "${2##*:}: digest: ${digest} size: 856"
+        # state/retag-after-push-<имя> — тег сменили между push и чтением digest.
+        if [ -e "${FAKE_ROOT}/state/retag-after-push-${name}" ]; then
+            printf 'sha256:%064d' 5 >"${images}/registry/$(esc "$2")"
+        fi
         exit 0
         ;;
 esac

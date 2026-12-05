@@ -26,7 +26,7 @@ case "${1:-} ${2:-}" in
         if [ -f "${FAKE_ROOT}/state/remote-digest-${name}" ]; then
             cat "${FAKE_ROOT}/state/remote-digest-${name}"
         else
-            cat "${registry}/$(esc "$3")" 2>/dev/null || { echo "not found: $3" >&2; exit 1; }
+            cat "${registry}/$(esc "$3")" 2>/dev/null || { echo "failed to get digest: request failed: not found [http 404]: " >&2; exit 1; }
             echo
         fi
         ;;
