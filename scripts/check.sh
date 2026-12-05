@@ -92,7 +92,7 @@ if ((!unknown)) && [[ "$mode" == fast ]]; then
     want_speech=0
     while IFS= read -r path; do
         case "$path" in
-            crates/canterlot-speech/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | .cargo/* | .config/* | scripts/check.sh)
+            crates/canterlot-speech/* | docker/compose/speech/testdata/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | .cargo/* | .config/* | scripts/check.sh)
                 want_speech=1 ;;
         esac
     done <<<"$changed"
@@ -375,6 +375,25 @@ if ((want_web_image)); then
     stage_done "web image"
 else
     printf 'web image: skipped (no changes)\n'
+fi
+
+# --- образ speech ---
+# Тест точки входа подставляет службу и не требует docker: ~секунда.
+want_speech_image=$unknown
+((all)) && want_speech_image=1
+while IFS= read -r path; do
+    case "$path" in
+        docker/compose/speech/*)
+            want_speech_image=1
+            ;;
+    esac
+done <<<"$changed"
+if ((want_speech_image)); then
+    stage "speech image"
+    bash docker/compose/speech/test-entrypoint.sh
+    stage_done "speech image"
+else
+    printf 'speech image: skipped (no changes)\n'
 fi
 
 bash scripts/list-quarantine.sh

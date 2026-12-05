@@ -394,6 +394,27 @@ sha256 = "1111111111111111111111111111111111111111111111111111111111111111"
         assert_eq!(c.limits.load_deadline, Duration::from_secs(120));
     }
 
+    /// `speech.toml`, который пишет точка входа образа compose-сборки: эталон из
+    /// `docker/compose/speech` обязан приниматься службой.
+    #[test]
+    fn compose_speech_toml_is_accepted() {
+        let text = include_str!("../../../docker/compose/speech/testdata/speech.toml.golden")
+            .replace("@THREADS@", "8")
+            .replace("@MANIFEST@", &"0".repeat(64));
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.socket, PathBuf::from(DEFAULT_SOCKET));
+        assert_eq!(c.device, Device::Cpu);
+        assert_eq!(c.threads, 8);
+        assert_eq!(c.idle_unload, Duration::from_secs(30 * 60));
+        assert_eq!(c.cache_dir, PathBuf::from(DEFAULT_CACHE_DIR));
+        assert_eq!(c.asr.language, "auto");
+        assert_eq!(
+            c.asr.model_dir,
+            PathBuf::from("/var/lib/canterlot-speech/models/gigaam-ml2-int8")
+        );
+        assert_eq!(c.asr.cpu_model_dir, None);
+    }
+
     #[test]
     fn cpu_package_is_optional_and_paired_with_its_sha() {
         let text = MIN.replace(

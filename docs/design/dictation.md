@@ -169,7 +169,7 @@ Unix-сокет потока, путь из `socket` конфигурации с
 
 `export-gigaam.py --check` прогоняет эталонный декодер `scripts/speech/gigaam_ref.py` на наборе клипов и пишет `reference.json` (`clip`, `full`, `stream` с токенами `[id, frame]` и текстом), сверяя текст с эталоном спайка.
 
-`scripts/speech/quantize-gigaam-cpu.py` воспроизводимо собирает из fp32-пакета отдельный `gigaam-ml2-s320-int8-cpu` с `model_id = "gigaam-ml2-e2e-s320-int8-cpu"` и `"quantized": true`. Скрипт запускается через `uv` с закреплёнными NumPy, ONNX и ONNX Runtime: переводит `whole` и `stream_step` во fp32, динамически квантует MatMul/Gemm в int8 и возвращает fp16-преобразования на границах графов. В `weights.bin` остаются только нужные фронтенду и голове тензоры, смещения внешних данных переписываются. Этот пакет указывается в `cpu_model_dir`, а не заменяет GPU-пакет.
+`scripts/speech/quantize-gigaam-cpu.py` воспроизводимо собирает из fp32-пакета отдельный `gigaam-ml2-s320-int8-cpu` с `model_id = "gigaam-ml2-e2e-s320-int8-cpu"` и `"quantized": true`. Скрипт запускается через `uv` с закреплёнными NumPy, ONNX и ONNX Runtime: переводит `whole` и `stream_step` во fp32, динамически квантует MatMul/Gemm в int8 и возвращает fp16-преобразования на границах графов. В `weights.bin` остаются только нужные фронтенду и голове тензоры, смещения внешних данных переписываются. Рядом с GPU-пакетом он указывается в `cpu_model_dir`, а не заменяет его. В CPU-only установке (образ `speech` compose-сборки, `docker/compose/speech`) он задаётся прямо как `model_dir` при `device = "cpu"`.
 
 ## 4. Ограничения службы
 

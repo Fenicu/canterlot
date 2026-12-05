@@ -1,0 +1,14 @@
+socket = "/run/canterlot-speech/speech.sock"
+device = "cpu"
+threads = @THREADS@
+idle_unload = "30m"
+cache_dir = "/var/cache/canterlot-speech"
+
+[asr]
+model_dir = "/var/lib/canterlot-speech/models/gigaam-ml2-int8"
+manifest_sha256 = "@MANIFEST@"
+onnxruntime = "/usr/lib/canterlot-speech/libonnxruntime.so.1.23.2"
+
+[vad]
+path = "/usr/share/canterlot/silero-vad-v6.2.gguf"
+sha256 = "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6"

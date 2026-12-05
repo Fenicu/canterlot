@@ -1,0 +1,12 @@
+{
+  "default": "gigaam-ml2-int8",
+  "models": [
+    {
+      "id": "gigaam-ml2-int8",
+      "manifest_sha256": "c9cfc39f99ae1911312dc22c274e7e908c99f7f0c495ce451a6194d627ae8bd1",
+      "engine": "gigaam",
+      "threads": 4,
+      "mem_limit": "3g"
+    }
+  ]
+}
