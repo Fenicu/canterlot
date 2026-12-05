@@ -345,6 +345,9 @@ pub struct ConversationDetail {
     pub holds: Vec<HoldView>,
     /// Принятый ход записан: следующий запуск продолжит беседу, а не начнёт новую.
     pub turn_recorded: bool,
+    /// Откат ждёт отправки или принятия истории свежей сессией; `None` — активного нет.
+    #[serde(default)]
+    pub active_rewind: Option<crate::rewinds::ActiveRewindView>,
     /// Решение маршрута, выбравшее исполнителя; `None` — запуск без маршрута.
     pub routing: Option<Value>,
     /// Домен общей памяти сессии (`work` или `personal`); `None` — у сессии нет памяти.
@@ -894,6 +897,7 @@ pub async fn detail(
         side_fresh_at: optional_time(&row, "side_fresh_at")?,
         holds,
         turn_recorded,
+        active_rewind: crate::rewinds::active(&mut *conn, id).await?,
         routing: row.try_get("routing").ok().flatten(),
         memory_domain: row.try_get("memory_domain")?,
         memory_project: row.try_get("memory_project")?,

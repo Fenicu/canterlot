@@ -1395,6 +1395,7 @@ export class FakeHubApi {
 			for (const task of (ev.payload as { tasks: BackgroundTask[] }).tasks) background.set(task.task_id, task);
 		}
 		const todos = new Map<string | null, TodoList>();
+		const todoSeqs = new Map<string | null, string>();
 		const alarms = new Map<string, AlarmView>();
 		for (const ev of this.hub.log(`conversation:${id}`)) {
 			if (ev.kind === 'alarm_changed') {
@@ -1405,12 +1406,31 @@ export class FakeHubApi {
 			}
 			if (ev.kind !== 'todo_updated') continue;
 			const list = ev.payload as TodoList;
-			todos.set(list.lane_block_id ?? null, list);
+			const lane = list.lane_block_id ?? null;
+			todos.set(lane, list);
+			todoSeqs.set(lane, ev.scope_seq);
 		}
 		let goal: GoalView | null = null;
+		let goalSeq = '0';
 		for (const ev of this.hub.log(`conversation:${id}`)) {
-			if (ev.kind === 'goal_changed') goal = (ev.payload as { goal: GoalView | null }).goal;
+			if (ev.kind === 'goal_changed') {
+				goal = (ev.payload as { goal: GoalView | null }).goal;
+				goalSeq = ev.scope_seq;
+			}
 		}
+		// У заглушки нет поколений исполнений: запись до строки отката считается прежней,
+		// после неё — свежей. Это сохраняет различие и при явном `rewound_by: null` в событии.
+		// Как хаб: отметку даёт старейший из накрывающих откатов.
+		const fences = this.rewindRows(id).filter((row) => row.state !== 'undone').sort((a, b) => cmp(a.created_seq, b.created_seq));
+		for (const [lane, list] of todos) {
+			const fence = fences.find((row) => cmp(todoSeqs.get(lane) ?? '0', row.created_seq) < 0);
+			todos.set(lane, { ...list, rewound_by: fence?.id ?? list.rewound_by ?? null });
+		}
+		if (goal) {
+			const fence = fences.find((row) => cmp(goalSeq, row.created_seq) < 0);
+			goal = { ...goal, rewound_by: fence?.id ?? goal.rewound_by ?? null };
+		}
+		const active = this.rewindRows(id).find((row) => row.state === 'pending' || row.state === 'dispatched');
 		const held = this.details.get(id)?.queue as Partial<Record<keyof QueueSnapshot, unknown>> | undefined;
 		let context: SnapshotData['context'];
 		for (const ev of this.hub.log(`conversation:${id}`)) {
@@ -1423,7 +1443,10 @@ export class FakeHubApi {
 		}
 
 		return {
-			detail: this.details.get(id) ?? { id, title: 'Сессия' },
+			detail: {
+				...(this.details.get(id) ?? { id, title: 'Сессия' }),
+				active_rewind: active ? { id: active.id, state: active.state } : null
+			},
 			goal,
 			queue: {
 				pause_reasons: (held?.pause_reasons ?? []) as QueueSnapshot['pause_reasons'],
@@ -1538,7 +1561,13 @@ export class FakeHubApi {
 		return this.hub.append(`conversation:${id}`, {
 			kind: 'todo_updated',
 			conversation_id: id,
-			payload: { lane_block_id: lane, revision: known + 1, items, omitted }
+			payload: {
+				lane_block_id: lane,
+				revision: known + 1,
+				items,
+				omitted,
+				rewound_by: null
+			}
 		});
 	}
 
@@ -2353,6 +2382,7 @@ export class FakeHubApi {
 			cut_input_id: body.input_id,
 			from_seq: seqOf(target),
 			state: 'pending' as const,
+			hidden_items: preview.hidden_items,
 			excerpt_bytes: preview.excerpt_bytes,
 			truncated: false,
 			git_summary: preview.git,

@@ -142,7 +142,8 @@
       ? null
       : foldRewound(placeReports(view.rows, chat.routineReports.list, { hasOlder, tailDetached: chat.timeline.tailDetached }), {
           isOpen: (key) => folds.isOpen(key),
-          markOf: (entry) => rewoundMark(entry, chat.rewinds)
+          markOf: (entry) => rewoundMark(entry, chat.rewinds),
+          hiddenOf: (rewind) => chat.rewinds.items.get(rewind)?.hiddenItems ?? undefined
         })
   );
   const rows = $derived(folded ? folded.rows : view.rows);

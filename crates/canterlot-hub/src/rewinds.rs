@@ -238,6 +238,8 @@ pub struct RewindView {
     /// Место разреза в ленте: скрыто всё отсюда до самой строки отката.
     pub from_seq: String,
     pub state: RewindState,
+    /// Сколько сообщений и ответов скрыто: снято при создании и дальше не меняется.
+    pub hidden_items: i64,
     pub excerpt_bytes: i64,
     pub truncated: bool,
     #[schema(required = true)]
@@ -249,6 +251,13 @@ pub struct RewindView {
     /// Откат, скрывший эту строку отката.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rewound_by: Option<Uuid>,
+}
+
+/// Незавершённый откат: история свежей сессии ещё не принята.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ActiveRewindView {
+    pub id: Uuid,
+    pub state: RewindState,
 }
 
 /// Откат с историей и текстом, который лента не носит.
@@ -337,6 +346,41 @@ pub(crate) async fn unresolved(
     .bind(conversation_id)
     .fetch_one(conn)
     .await
+}
+
+/// Единственный незавершённый откат разговора для снимка. Дальнейшие переходы приходят
+/// событиями `session_rewound` и `rewind_updated`.
+pub(crate) async fn active(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<Option<ActiveRewindView>, sqlx::Error> {
+    sqlx::query_as::<_, (Uuid, String)>(
+        "select id,state from conversation_rewinds
+          where conversation_id=$1 and state in ('pending','dispatched')",
+    )
+    .bind(conversation_id)
+    .fetch_optional(conn)
+    .await?
+    .map(|(id, state)| {
+        Ok(ActiveRewindView {
+            id,
+            state: RewindState::parse(&state)?,
+        })
+    })
+    .transpose()
+}
+
+/// Откат, отгородивший поколение, которое записало задачи или цель.
+pub(crate) async fn generation_mark(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    generation: i64,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("select canterlot_rewound_generation($1,$2)")
+        .bind(conversation_id)
+        .bind(generation)
+        .fetch_one(conn)
+        .await
 }
 
 /// Место под приставку: пока откат не засеян, ввод обязан уместиться вместе с ней.
@@ -969,6 +1013,7 @@ async fn create_in_tx(
             "cut_input_id": cut.cut_input_id,
             "from_seq": cut.from_seq.to_string(),
             "state": RewindState::Pending,
+            "hidden_items": derived.hidden_items,
             "excerpt_bytes": derived.excerpt.len(),
             "truncated": derived.truncated,
             "git_summary": derived.git,
@@ -980,9 +1025,9 @@ async fn create_in_tx(
     .await?;
     sqlx::query(
         "insert into conversation_rewinds
-           (id,conversation_id,input_id,cut_input_id,from_seq,fence_generation,excerpt,truncated,
-            git_summary,restore_text,restore_attachments,state,created_seq,created_at)
-         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'pending',$12,$13)",
+           (id,conversation_id,input_id,cut_input_id,from_seq,fence_generation,hidden_items,
+            excerpt,truncated,git_summary,restore_text,restore_attachments,state,created_seq,created_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending',$13,$14)",
     )
     .bind(id)
     .bind(conversation_id)
@@ -990,6 +1035,7 @@ async fn create_in_tx(
     .bind(cut.cut_input_id)
     .bind(cut.from_seq)
     .bind(fence)
+    .bind(derived.hidden_items)
     .bind(&derived.excerpt)
     .bind(derived.truncated)
     .bind(Json(&derived.git))
@@ -1742,6 +1788,7 @@ fn view(row: &PgRow) -> Result<RewindView, sqlx::Error> {
         cut_input_id: row.try_get("cut_input_id")?,
         from_seq: row.try_get::<i64, _>("from_seq")?.to_string(),
         state: RewindState::parse(row.try_get("state")?)?,
+        hidden_items: row.try_get("hidden_items")?,
         excerpt_bytes: shown.len() as i64,
         truncated: row.try_get::<bool, _>("truncated")? || cut_further,
         git_summary: row

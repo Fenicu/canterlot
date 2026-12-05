@@ -16,7 +16,12 @@ export class TodosModel {
 	apply(list: TodoList): void {
 		const key = list.lane_block_id ?? MAIN_LANE;
 		const known = this.lists.get(key);
-		if (known && known.revision >= list.revision) return;
+		if (
+			known &&
+			(known.revision > list.revision ||
+				(known.revision === list.revision && known.rewound_by === list.rewound_by))
+		)
+			return;
 		this.lists.set(key, list);
 	}
 
@@ -27,7 +32,10 @@ export class TodosModel {
 
 	lane(id: string | null): TodoList | undefined {
 		const list = this.lists.get(id ?? MAIN_LANE);
-		if (!list || id !== null) return list;
+		if (!list) return undefined;
+		// Новый хаб называет забор прямо; прежний клиент по-прежнему держит ревизию основной дорожки.
+		if (list.rewound_by !== undefined) return list.rewound_by ? undefined : list;
+		if (id !== null) return list;
 		return list.revision > Math.max(0, ...this.#retired.values()) ? list : undefined;
 	}
 
@@ -35,11 +43,16 @@ export class TodosModel {
 	retire(rewindId: string): void {
 		const list = this.lists.get(MAIN_LANE);
 		if (list && !this.#retired.has(rewindId)) this.#retired.set(rewindId, list.revision);
+		for (const [key, list] of this.lists)
+			if (list.rewound_by === null)
+				this.lists.set(key, { ...list, rewound_by: rewindId });
 	}
 
 	/** Отмена снимает только своё: спрятанное прежним откатом остаётся спрятанным. */
 	restore(rewindId: string): void {
 		this.#retired.delete(rewindId);
+		for (const [key, list] of this.lists)
+			if (list.rewound_by === rewindId) this.lists.set(key, { ...list, rewound_by: null });
 	}
 
 	clear(): void {

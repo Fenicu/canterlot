@@ -1361,6 +1361,7 @@ export interface GoalChanged {
       token_budget: number | null;
       turns_used: number | null;
       updated_at: Time;
+      rewound_by: Uuid | null;
     };
   };
 }
@@ -1655,6 +1656,7 @@ export interface TodoUpdated {
       status: "pending" | "in_progress" | "completed" | "cancelled";
     }[];
     omitted: number;
+    rewound_by: Uuid | null;
   };
 }
 export interface BackgroundWorkChanged {
@@ -2180,6 +2182,7 @@ export interface SessionRewound {
     cut_input_id: Uuid;
     from_seq: Seq;
     state: "pending";
+    hidden_items: number;
     excerpt_bytes: number;
     truncated: boolean;
     git_summary: {

@@ -28,10 +28,12 @@ use canterlot_hub::{
     session_tools::{self, Caller, ToolContext, settle::SettleConfig},
     side,
     testkit::{self, TestResponse},
+    todos,
 };
 use canterlot_proto::worker::v1::{
     BlockDelta, BlockFinal, BlockStarted, CompactionEvent, ExecutionState as ExecutionStateFact,
-    GoalChanged, JournalOpened, JournalRecord, JournalRecords, RecordBody, record_body::Body,
+    GoalChanged, GoalState as ProtoGoalState, JournalOpened, JournalRecord, JournalRecords,
+    RecordBody, TodoItem, TodoStatus, TodoUpdated, record_body::Body,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -457,6 +459,86 @@ impl Rig {
         assert_eq!(self.start_native().await, Value::Null);
         self.run(execution, native).await;
         execution
+    }
+
+    async fn snapshot(&self) -> Value {
+        let response = self
+            .f
+            .client
+            .send(
+                Method::GET,
+                &format!("/api/v1/conversations/{}/snapshot", self.id),
+                None,
+                None,
+            )
+            .await;
+        assert_eq!(response.status, 200, "{:?}", response.body);
+        response.json::<Value>()["data"].clone()
+    }
+
+    async fn todo(&self, execution: Uuid, generation: u64, revision: u64, text: &str) {
+        self.write_todo(execution, generation, revision, "", text)
+            .await;
+    }
+
+    async fn todo_lane(&self, execution: Uuid, generation: u64, lane: Uuid, text: &str) {
+        self.write_todo(execution, generation, 1, &lane.to_string(), text)
+            .await;
+    }
+
+    async fn write_todo(
+        &self,
+        execution: Uuid,
+        generation: u64,
+        revision: u64,
+        lane: &str,
+        text: &str,
+    ) {
+        let mut conn = self.pool().begin().await.unwrap();
+        todos::apply(
+            &mut conn,
+            &self.execution_ref(execution),
+            &TodoUpdated {
+                execution_id: execution.to_string(),
+                generation,
+                revision,
+                lane_block_id: lane.into(),
+                items: vec![TodoItem {
+                    text: text.into(),
+                    status: TodoStatus::InProgress as i32,
+                }],
+                omitted: 0,
+            },
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        conn.commit().await.unwrap();
+    }
+
+    async fn write_goal(&self, execution: Uuid, generation: u64, objective: &str) {
+        let mut conn = self.pool().begin().await.unwrap();
+        goals::apply(
+            &mut conn,
+            &self.execution_ref(execution),
+            &GoalChanged {
+                execution_id: execution.to_string(),
+                generation,
+                goal: Some(ProtoGoalState {
+                    objective: objective.into(),
+                    status: "active".into(),
+                    tokens_used: 0,
+                    time_used_seconds: 0,
+                    token_budget: None,
+                    turns_used: None,
+                    updated_at_ms: 1,
+                }),
+            },
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        conn.commit().await.unwrap();
     }
 
     async fn history(&self, query: &str) -> Vec<Value> {
@@ -1504,6 +1586,173 @@ async fn history_marks_rewound_items_everywhere(pool: PgPool) {
     );
 }
 
+async fn the_read_model_names_the_hidden_count_and_active_rewind(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    assert_eq!(rig.snapshot().await["detail"]["active_rewind"], Value::Null);
+
+    let created = rig.rewind(second.input).await;
+    let rewind = created["id"].clone();
+    assert_eq!(created["hidden_items"], 2);
+    assert_eq!(
+        rig.snapshot().await["detail"]["active_rewind"],
+        json!({"id": rewind, "state": "pending"})
+    );
+    let event: Value = sqlx::query_scalar(
+        "select payload from events where conversation_id=$1 and kind='session_rewound'",
+    )
+    .bind(rig.id)
+    .fetch_one(rig.pool())
+    .await
+    .unwrap();
+    assert_eq!(event["hidden_items"], 2);
+
+    let execution = rig.restarted(old, "native-2").await;
+    rig.say("новое поручение").await;
+    let (command, attempt) = rig.dispatched().await;
+    assert_eq!(
+        rig.snapshot().await["detail"]["active_rewind"],
+        json!({"id": rewind, "state": "dispatched"})
+    );
+    rig.receipt(command, attempt, InputReceipt::Accepted).await;
+    assert_eq!(rig.snapshot().await["detail"]["active_rewind"], Value::Null);
+    rig.finish(execution, command).await;
+    rig.turn(execution, "следующее", "новый ответ").await;
+
+    // Счёт снят при создании: новые страницы и ходы его не увеличивают.
+    let detail = rig
+        .f
+        .client
+        .send(
+            Method::GET,
+            &format!("/api/v1/conversations/{}/rewinds/{}", rig.id, uuid(&rewind)),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(detail.status, 200, "{:?}", detail.body);
+    assert_eq!(detail.json::<Value>()["hidden_items"], 2);
+    let marker = rig
+        .history("")
+        .await
+        .into_iter()
+        .find(|item| item["id"] == rewind)
+        .unwrap();
+    assert_eq!(marker["hidden_items"], 2);
+}
+
+async fn undo_clears_the_active_rewind(pool: PgPool) {
+    let (rig, _, _, second) = two_turns(pool).await;
+    let created = rig.rewind(second.input).await;
+    assert!(rig.snapshot().await["detail"]["active_rewind"].is_object());
+    assert_eq!(rig.undo(&created).await.status, 200);
+    assert_eq!(rig.snapshot().await["detail"]["active_rewind"], Value::Null);
+}
+
+async fn todos_and_goals_carry_the_generation_fence_mark(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.claude().await;
+    rig.todo(old, 1, 1, "прежний план").await;
+    rig.write_goal(old, 1, "прежняя цель").await;
+    let before = rig.snapshot().await;
+    assert_eq!(before["todos"][0]["rewound_by"], Value::Null);
+    assert_eq!(before["goal"]["rewound_by"], Value::Null);
+
+    let created = rig.rewind(second.input).await;
+    let rewind = created["id"].clone();
+    let fenced = rig.snapshot().await;
+    assert_eq!(fenced["todos"][0]["rewound_by"], rewind);
+    assert_eq!(fenced["goal"]["rewound_by"], rewind);
+    rig.todo(old, 1, 2, "поздний план").await;
+    rig.write_goal(old, 1, "поздняя цель").await;
+    for kind in ["todo_updated", "goal_changed"] {
+        let payload: Value = sqlx::query_scalar(
+            "select payload from events where scope=$1 and kind=$2 order by scope_seq desc limit 1",
+        )
+        .bind(format!("conversation:{}", rig.id))
+        .bind(kind)
+        .fetch_one(rig.pool())
+        .await
+        .unwrap();
+        let goal = payload["goal"].clone();
+        assert_eq!(
+            if kind == "goal_changed" {
+                &goal["rewound_by"]
+            } else {
+                &payload["rewound_by"]
+            },
+            &rewind,
+            "{kind}: {payload}"
+        );
+    }
+
+    let fresh = rig.restarted(old, "native-2").await;
+    rig.todo(fresh, 2, 1, "новый план").await;
+    rig.write_goal(fresh, 2, "новая цель").await;
+    let current = rig.snapshot().await;
+    assert_eq!(current["todos"][0]["rewound_by"], Value::Null);
+    assert_eq!(current["goal"]["rewound_by"], Value::Null);
+    assert_events_match_schema(
+        rig.pool(),
+        rig.id,
+        &["session_rewound", "todo_updated", "goal_changed"],
+    )
+    .await;
+}
+
+async fn undo_removes_the_todo_and_goal_marks(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.claude().await;
+    rig.todo(old, 1, 1, "прежний план").await;
+    rig.write_goal(old, 1, "прежняя цель").await;
+    let created = rig.rewind(second.input).await;
+    assert_eq!(
+        rig.snapshot().await["todos"][0]["rewound_by"],
+        created["id"]
+    );
+    assert_eq!(rig.undo(&created).await.status, 200);
+    let restored = rig.snapshot().await;
+    assert_eq!(restored["todos"][0]["rewound_by"], Value::Null);
+    assert_eq!(restored["goal"]["rewound_by"], Value::Null);
+    rig.todo(old, 1, 2, "снова текущий").await;
+    let payload: Value = sqlx::query_scalar(
+        "select payload from events where scope=$1 and kind='todo_updated' order by scope_seq desc limit 1",
+    )
+    .bind(format!("conversation:{}", rig.id))
+    .fetch_one(rig.pool())
+    .await
+    .unwrap();
+    assert_eq!(payload["rewound_by"], Value::Null);
+}
+
+async fn the_oldest_covering_rewind_keeps_the_todo_mark(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.claude().await;
+    rig.todo(old, 1, 1, "план до первого отката").await;
+    let earlier = rig.rewind(second.input).await;
+    let fresh = rig.restarted(old, "native-2").await;
+    let third = rig.turn(fresh, "третье", "ответ три").await;
+    // Отдельная дорожка, чтобы свежий список не заменил прежний.
+    rig.todo_lane(fresh, 2, Uuid::from_u128(2), "план после первого отката")
+        .await;
+    let later = rig.rewind(third.input).await;
+    let mark = |snapshot: &Value, text: &str| {
+        snapshot["todos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|list| list["items"][0]["text"] == text)
+            .unwrap_or_else(|| panic!("no list {text}: {snapshot}"))["rewound_by"]
+            .clone()
+    };
+    let pending = rig.snapshot().await;
+    assert_eq!(mark(&pending, "план до первого отката"), earlier["id"]);
+    assert_eq!(mark(&pending, "план после первого отката"), later["id"]);
+    assert_eq!(rig.undo(&later).await.status, 200);
+    let restored = rig.snapshot().await;
+    assert_eq!(mark(&restored, "план до первого отката"), earlier["id"]);
+    assert_eq!(mark(&restored, "план после первого отката"), Value::Null);
+}
+
 async fn the_newest_rewind_covers_and_an_undone_one_unmarks(pool: PgPool) {
     let (rig, old, first, second) = two_turns(pool).await;
     let earlier = rig.rewind(second.input).await;
@@ -1751,6 +2000,11 @@ async fn rewind_reading_table() {
     Snapshot::take(&pool).await;
     run_cases!(pool.clone(), before = restore;
         history_marks_rewound_items_everywhere,
+        the_read_model_names_the_hidden_count_and_active_rewind,
+        undo_clears_the_active_rewind,
+        todos_and_goals_carry_the_generation_fence_mark,
+        undo_removes_the_todo_and_goal_marks,
+        the_oldest_covering_rewind_keeps_the_todo_mark,
         the_newest_rewind_covers_and_an_undone_one_unmarks,
         a_second_rewind_excludes_the_first_rewound_part,
         agents_cannot_read_rewound_content,

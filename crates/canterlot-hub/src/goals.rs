@@ -24,6 +24,8 @@ pub struct GoalView {
     pub turns_used: Option<i64>,
     #[serde(with = "crate::model::utc_time")]
     pub updated_at: DateTime<Utc>,
+    /// Откат, отгородивший исполнение, записавшее цель; `null` — цель текущая.
+    pub rewound_by: Option<Uuid>,
 }
 
 fn bound(text: &str) -> String {
@@ -76,7 +78,8 @@ pub async fn apply(
                    updated_at = excluded.updated_at
                  where g.generation <= excluded.generation
                  returning objective, status, tokens_used, time_used_seconds,
-                           token_budget, turns_used, updated_at",
+                           token_budget, turns_used, updated_at,
+                           canterlot_rewound_generation(conversation_id,generation) rewound_by",
             )
             .bind(run.conversation_id)
             .bind(generation)
@@ -94,7 +97,8 @@ pub async fn apply(
             sqlx::query_as(
                 "delete from conversation_goals where conversation_id = $1 and generation <= $2
                  returning objective, status, tokens_used, time_used_seconds,
-                           token_budget, turns_used, updated_at",
+                           token_budget, turns_used, updated_at,
+                           canterlot_rewound_generation(conversation_id,generation) rewound_by",
             )
             .bind(run.conversation_id)
             .bind(generation)
@@ -124,7 +128,8 @@ pub async fn in_snapshot(
 ) -> Result<Option<GoalView>, sqlx::Error> {
     sqlx::query_as(
         "select objective, status, tokens_used, time_used_seconds,
-                token_budget, turns_used, updated_at
+                token_budget, turns_used, updated_at,
+                canterlot_rewound_generation(conversation_id,generation) rewound_by
          from conversation_goals where conversation_id = $1",
     )
     .bind(conversation_id)
@@ -192,5 +197,6 @@ pub fn view(goal: GoalState) -> GoalView {
         token_budget: goal.token_budget,
         turns_used: goal.turns_used,
         updated_at: millis(goal.updated_at_ms),
+        rewound_by: None,
     }
 }

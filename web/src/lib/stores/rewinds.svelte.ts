@@ -14,6 +14,8 @@ export interface RewindModel {
 	createdSeq: string;
 	createdAt: number;
 	state: RewindState;
+	/** Полный счёт снят хабом при создании; у прежнего хаба его нет. */
+	hiddenItems: number | null;
 	excerptBytes: number;
 	truncated: boolean;
 	restoreTextBytes: number;
@@ -26,7 +28,7 @@ export interface RewindModel {
 export type RewindFacts = Pick<
 	RewindView,
 	'id' | 'input_id' | 'from_seq' | 'state' | 'excerpt_bytes' | 'truncated' | 'restore_text_bytes' | 'restore_attachments'
->;
+> & { hidden_items?: number };
 
 /** Состояния идут только вперёд: запоздавшая страница не возвращает прежнее. */
 const RANK: Record<RewindState, number> = { pending: 0, dispatched: 1, seeded: 2, undone: 3 };
@@ -45,6 +47,7 @@ export class RewindsModel {
 		const known = this.items.get(facts.id);
 		if (known) {
 			known.rewoundBy = rewoundBy ?? known.rewoundBy;
+			known.hiddenItems = facts.hidden_items ?? known.hiddenItems;
 			this.advance(facts.id, facts.state, facts);
 			return known;
 		}
@@ -55,6 +58,7 @@ export class RewindsModel {
 			createdSeq,
 			createdAt,
 			state: facts.state,
+			hiddenItems: facts.hidden_items ?? null,
 			excerptBytes: facts.excerpt_bytes,
 			truncated: facts.truncated,
 			restoreTextBytes: facts.restore_text_bytes,
