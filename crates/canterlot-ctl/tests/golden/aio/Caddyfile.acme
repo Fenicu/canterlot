@@ -26,7 +26,7 @@
         handle @api {
             encode zstd gzip
             reverse_proxy hub-upstream:8080 {
-                header_up X-Canterlot-Proxy {file./run/secrets/canterlot-proxy}
+                header_up X-Canterlot-Proxy {file./run/secrets/proxy/secret}
                 header_up X-Canterlot-Client-Ip {remote_host}
             }
         }

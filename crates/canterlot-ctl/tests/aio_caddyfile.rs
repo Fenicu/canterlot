@@ -85,7 +85,12 @@ fn aio_caddyfile_scrubs_headers_before_proxy() {
             assert!(at > last && at < proxy, "{mode:?}: {scrub} out of order");
             last = at;
         }
-        assert!(text.contains("header_up X-Canterlot-Proxy {file./run/secrets/canterlot-proxy}"));
+        // Хаб в compose пишет `secret` в том proxy-secret, смонтированный в
+        // /run/secrets/proxy: с другим путём Caddy шлёт пустой секрет, и хаб отвергает всё.
+        assert!(
+            text.contains("header_up X-Canterlot-Proxy {file./run/secrets/proxy/secret}"),
+            "{mode:?}: {text}"
+        );
         assert!(text.contains("header_up X-Canterlot-Client-Ip {remote_host}"));
     }
 }

@@ -24,8 +24,14 @@
 
 Прокси идёт только на `hub-upstream:8080` (адрес `upstream`-сети), заголовки
 `Remote-*`, `X-Forwarded-*` и `X-Canterlot-*` срезаются, секрет прокси добавляется из
-`/run/secrets/canterlot-proxy`. CSP приходит из выпуска, в нём пример `chat.example.com`
+`/run/secrets/proxy/secret`: том `proxy-secret` монтируется в `/run/secrets/proxy`. CSP приходит из выпуска, в нём пример `chat.example.com`
 заменяется на `{$CANTERLOT_SITE}` и раскрывается Caddy при старте.
+
+## Проверки
+
+`test-entrypoint.sh` проверяет точку входа с подставным `caddy`. `test-caddy.sh`
+запускает эталонные Caddyfile в настоящем Caddy (нужен docker; без него тест
+пропускается) и проверяет запрос через прокси с тестовым секретом.
 
 ## compose.grpc.yaml
 

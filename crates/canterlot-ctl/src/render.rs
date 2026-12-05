@@ -28,6 +28,11 @@ pub const HUB_GID: u32 = 980;
 pub const DEFAULT_GRPC_PORT: u16 = 7443;
 /// Порт, на котором внутренний Caddy в режиме `external` ждёт внешний прокси.
 pub const EXTERNAL_BACKEND_PORT: u16 = 8080;
+/// Где Caddy установщика читает секрет прокси: compose монтирует туда один файл.
+const INSTALLER_PROXY_SECRET: &str = "/run/secrets/canterlot-proxy";
+/// В образе web секрет лежит в томе `proxy-secret`, смонтированном в `/run/secrets/proxy`:
+/// туда `canterlot-hub bootstrap secrets` пишет файл `secret`.
+const AIO_PROXY_SECRET: &str = "/run/secrets/proxy/secret";
 /// Пример адреса PWA, с которым выпуск публикует `canterlot-csp-X.txt`.
 const CSP_SAMPLE_WSS: &str = "wss://chat.example.com";
 
@@ -220,7 +225,15 @@ pub fn render_caddyfile(s: &InstallState, csp: &str) -> String {
     };
     // Порядок директив — канонический блок docs/pwa.md; матчер обслуживания стоит до @api,
     // чтобы во время обновления API отвечал 503, а статика продолжала раздаваться.
-    out.push_str(&route_body(csp, "hub:8080", client_ip, &lead));
+    out.push_str(&route_body(
+        csp,
+        &Proxy {
+            upstream: "hub:8080",
+            secret_file: INSTALLER_PROXY_SECRET,
+            client_ip,
+        },
+        &lead,
+    ));
     out.push_str("}\n");
     out
 }
@@ -249,13 +262,21 @@ pub fn render_aio_caddyfile(mode: AioTls, csp: &str) -> String {
             );
         }
     }
-    out.push_str(&route_body(csp, "hub-upstream:8080", "{remote_host}", ""));
+    out.push_str(&route_body(
+        csp,
+        &Proxy {
+            upstream: "hub-upstream:8080",
+            secret_file: AIO_PROXY_SECRET,
+            client_ip: "{remote_host}",
+        },
+        "",
+    ));
     out.push_str("}\n");
     out
 }
 
 /// Тело маршрута за обратным прокси, общее для установщика и образа web. Отличаются только
-/// адрес хаба, источник адреса клиента и первая директива `route` (`lead`).
+/// параметры [`Proxy`] и первая директива `route` (`lead`).
 const ROUTE_BODY: &str = r#"    route {
 __LEAD__        request_header -Remote-*
         request_header -X-Forwarded-*
@@ -278,7 +299,7 @@ __LEAD__        request_header -Remote-*
         handle @api {
             encode zstd gzip
             reverse_proxy __UPSTREAM__ {
-                header_up X-Canterlot-Proxy {file./run/secrets/canterlot-proxy}
+                header_up X-Canterlot-Proxy {file.__SECRET_FILE__}
                 header_up X-Canterlot-Client-Ip __CLIENT_IP__
             }
         }
@@ -301,11 +322,20 @@ __LEAD__        request_header -Remote-*
     }
 "#;
 
-fn route_body(csp: &str, upstream: &str, client_ip: &str, lead: &str) -> String {
+/// Чем различается проксирование к хабу у установщика и образа web.
+struct Proxy<'a> {
+    upstream: &'a str,
+    secret_file: &'a str,
+    /// Подстановка Caddy с адресом клиента.
+    client_ip: &'a str,
+}
+
+fn route_body(csp: &str, proxy: &Proxy, lead: &str) -> String {
     ROUTE_BODY
         .replace("__LEAD__", lead)
-        .replace("__UPSTREAM__", upstream)
-        .replace("__CLIENT_IP__", client_ip)
+        .replace("__UPSTREAM__", proxy.upstream)
+        .replace("__SECRET_FILE__", proxy.secret_file)
+        .replace("__CLIENT_IP__", proxy.client_ip)
         .replace("__CSP__", csp)
 }
 

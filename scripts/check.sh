@@ -355,23 +355,26 @@ else
     printf 'install.sh: skipped (no changes)\n'
 fi
 
-# --- точка входа образа web ---
-# Тест подставляет caddy и не требует docker: ~секунда.
-want_web_entrypoint=$unknown
-((all)) && want_web_entrypoint=1
+# --- образ web ---
+# Тест точки входа подставляет caddy и не требует docker: ~секунда. Тест с настоящим
+# Caddy (~10 с) сам пропускается там, где docker нет, например в контейнере гейта.
+want_web_image=$unknown
+((all)) && want_web_image=1
 while IFS= read -r path; do
     case "$path" in
-        docker/compose/web/entrypoint.sh | docker/compose/web/test-entrypoint.sh)
-            want_web_entrypoint=1
+        docker/compose/web/* | crates/canterlot-ctl/src/render.rs | \
+            crates/canterlot-ctl/tests/golden/*)
+            want_web_image=1
             ;;
     esac
 done <<<"$changed"
-if ((want_web_entrypoint)); then
-    stage "web entrypoint"
+if ((want_web_image)); then
+    stage "web image"
     bash docker/compose/web/test-entrypoint.sh
-    stage_done "web entrypoint"
+    bash docker/compose/web/test-caddy.sh
+    stage_done "web image"
 else
-    printf 'web entrypoint: skipped (no changes)\n'
+    printf 'web image: skipped (no changes)\n'
 fi
 
 bash scripts/list-quarantine.sh
