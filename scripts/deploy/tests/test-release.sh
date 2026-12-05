@@ -1150,6 +1150,36 @@ assert_no_token
 teardown_case
 case_end
 
+pushes_of() { grep -c "^docker local push ghcr.io/fenicu/canterlot-$1:" "${FAKE_ROOT}/state/calls.log" || true; }
+
+case_begin "a denied push of a new package is retried exactly once"
+setup_release compose-deny-once
+cutover_plan "${HAPPY_PLAN[@]}"
+for n in "${IMAGES[@]}"; do : >"${FAKE_ROOT}/state/push-deny-once-${n}"; done
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)" "0/done" "the release goes on after one denial per new package"
+for n in "${IMAGES[@]}"; do
+    assert_eq "$(pushes_of "${n}")" "2" "${n}: pushed twice"
+    [ -n "$(rstate "image_${n}_digest")" ] && case_ok "${n}: digest recorded" || case_fail "${n}: no digest"
+done
+assert_contains "${RDIR}/push-images-${RVER}.log" "error from registry: denied" "the denial stays in the push log"
+teardown_case
+setup_release compose-deny-always
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/push-deny-hub"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/push-images" "a lasting denial stops"
+assert_eq "$(pushes_of hub)" "2" "one retry, no more"
+assert_eq "$(rstate image_hub_digest)" "" "no digest for a denied image"
+teardown_case
+setup_release compose-push-error
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/push-fail-hub"
+run_release ship "${RVER}"
+assert_eq "$(pushes_of hub)" "1" "another failure is not retried"
+teardown_case
+case_end
+
 # Настоящий publish-release.sh по dist после выпуска стенда: Forgejo — подмена curl, GitHub —
 # fake-bin/gh.
 setup_publish() {

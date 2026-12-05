@@ -199,6 +199,13 @@ with open(out, "wb") as file:
         name="${2##*/canterlot-}"
         name="${name%%:*}"
         [ ! -e "${FAKE_ROOT}/state/push-fail-${name}" ] || { echo "push failed (fixture)" >&2; exit 1; }
+        # Как GHCR при первой отправке в новый пакет: слои ушли, на манифесте отказ.
+        # push-deny-once-<имя> — один раз, push-deny-<имя> — всегда.
+        if [ -e "${FAKE_ROOT}/state/push-deny-once-${name}" ] || [ -e "${FAKE_ROOT}/state/push-deny-${name}" ]; then
+            rm -f "${FAKE_ROOT}/state/push-deny-once-${name}"
+            echo "error from registry: denied" >&2
+            exit 1
+        fi
         id="$(resolve "$2")" || { echo "Error: No such image: $2" >&2; exit 1; }
         sha "pushed ${id}" >"${images}/registry/$(esc "$2")"
         echo "pushed $2"

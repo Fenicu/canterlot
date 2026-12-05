@@ -894,6 +894,21 @@ verify_remote_digests() {
     for name in "${IMAGE_NAMES[@]}"; do verify_remote_digest "$name"; done
 }
 
+# GHCR на первой отправке в ещё не созданный пакет принимает слои и отвечает denied на
+# манифест, а повтор того же тега проходит. Повтор один и только на denied.
+push_image() {
+    local ref=$1 plog=$2 last="$2.last" rc=0
+    registry_docker push "$ref" >"$last" 2>&1 || rc=$?
+    cat "$last" >>"$plog"
+    if ((rc != 0)) && grep -q denied "$last"; then
+        log "push $ref was denied, as GHCR does on the first push of a new package: one more try"
+        rc=0
+        registry_docker push "$ref" >>"$plog" 2>&1 || rc=$?
+    fi
+    rm -f "$last"
+    return "$rc"
+}
+
 # Отправка по id: это ровно те образы, что прошли scan и compose-check. Digest пишется
 # после каждого образа, так что --continue сверяет уже отправленные и досылает остальные.
 phase_push_images() {
@@ -910,7 +925,7 @@ phase_push_images() {
         log "push $ref (log $plog)"
         registry_docker tag "$(state_get "image_${name}_id")" "$ref" >>"$plog" 2>&1 \
             || finish failed_before_cutover 1 "the local $name image $(state_get "image_${name}_id") cannot be tagged, see $plog; if it was pruned, move $STATE aside and run ship again"
-        registry_docker push "$ref" >>"$plog" 2>&1 || finish failed_before_cutover 1 "docker push $ref failed, see $plog"
+        push_image "$ref" "$plog" || finish failed_before_cutover 1 "docker push $ref failed, see $plog"
         digest=$(registry_regctl image digest "$ref") || finish failed_before_cutover 1 "cannot read the digest of $ref from the registry"
         [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || finish failed_before_cutover 1 "unexpected digest for $ref: $digest"
         state_set "image_${name}_digest" "$digest"
