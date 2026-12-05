@@ -60,6 +60,7 @@ services:
       - backups:/var/lib/canterlot/backups
       - worker-conf:/worker-conf
       - pg-secret:/run/secrets/pg:ro
+      - proxy-secret:/run/secrets/proxy:ro
       - postgres:/var/lib/postgresql:ro
     depends_on:
       postgres:

@@ -60,11 +60,12 @@ if grep -q "sha256:$(hex 1)" "$tmp/release/compose.yaml"; then
 fi
 grep -q '9\.8\.7' "$tmp/release/compose.yaml" || fail 'release: версии нет в заголовке'
 # Базы — только по digest.
+model_tag="\${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}"
 while read -r image; do
     case "$image" in
         *@sha256:[0-9a-f]*) ;;
         sha256:[0-9a-f]*) ;;
-        *'${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}') ;;
+        *"$model_tag") ;;
         *) fail "образ не закреплён: $image" ;;
     esac
 done < <(sed -n 's/^ *image: *//p' "$tmp/release/compose.yaml")
@@ -128,6 +129,8 @@ check_base() {
         || fail "$label: hub-etc у хаба не только на чтение"
     jq -e '[.services[] | .volumes[]? | select(.source == "pg-secret")] | length == 3' "$json" >/dev/null \
         || fail "$label: pg-secret у лишних сервисов"
+    jq -e '[.services.init.volumes[] | select(.source == "pg-secret" or .source == "proxy-secret") | .read_only] == [true, true]' \
+        "$json" >/dev/null || fail "$label: init без секретов только на чтение"
     jq -e '[.services.web.volumes[] | select(.source == "pg-secret")] | length == 0' "$json" >/dev/null \
         || fail "$label: Caddy видит пароль базы"
     jq -e '.services.worker.security_opt == null' "$json" >/dev/null || fail "$label: песочница ослаблена по умолчанию"
