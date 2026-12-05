@@ -9,24 +9,37 @@ export function releaseNumber(value: string): string | null {
 	return RELEASE.exec(value.trim())?.[1] ?? null;
 }
 
+/** Файлы выпуска: скачиваются, сверяются и ставятся только они, поимённо. */
+const FILES = ['compose.yaml', 'compose.grpc.yaml', 'compose.sandbox.yaml'];
+
 /**
  * Порядок из документации: сохранить прежние файлы, скачать файлы выпуска в отдельный
  * каталог, проверить суммы и только потом подменить и пересоздать стек. Прежние файлы
  * называются по действующей версии и не перезаписываются: повтор после неудачи не должен
  * заменить то, с чем откатываются. `.env` команды не касаются.
+ *
+ * Циклы идут в подоболочке и выходят из неё на первой неудаче: иначе её скрыл бы успех
+ * следующего шага цикла. Копия пишется во временный файл, чтобы обрыв не оставил половину
+ * под именем прежнего. Каталог выпуска может остаться от прошлой попытки, поэтому из него
+ * берутся только названные файлы, и у каждого должна быть своя строка в `SHA256SUMS`.
  */
 export function composeUpdateCommand(current: string, target: string | null): string {
-	const previous = `${releaseNumber(current) ?? 'old'}.prev`;
+	const version = releaseNumber(current) ?? 'old';
+	const previous = `${version}.prev`;
+	const partial = `${version}.part`;
+	const files = FILES.join(' ');
 	return [
 		`V=${target ?? 'X.Y.Z'}`,
 		`url=${RELEASES_URL}/download/v$V`,
 		'test -f compose.yaml &&',
-		`for f in compose*.yaml; do [ -f "$f.${previous}" ] || cp "$f" "$f.${previous}"; done &&`,
+		'(for f in compose*.yaml; do',
+		`  [ -f "$f.${previous}" ] || { cp "$f" "$f.${partial}" && mv "$f.${partial}" "$f.${previous}"; } || exit 1`,
+		'done) &&',
 		'mkdir -p "release-$V" &&',
 		'(cd "release-$V" &&',
-		'  curl --fail-early -fsSL --remote-name-all "$url/compose.yaml" "$url/compose.grpc.yaml" "$url/compose.sandbox.yaml" "$url/SHA256SUMS" &&',
-		'  sha256sum --ignore-missing -c SHA256SUMS) &&',
-		'cp "release-$V"/compose*.yaml . &&',
+		`  curl --fail-early -fsSL --remote-name-all ${FILES.map((name) => `"$url/${name}"`).join(' ')} "$url/SHA256SUMS" &&`,
+		`  for f in ${files}; do grep " [ *]$f\\$" SHA256SUMS | sha256sum -c - || exit 1; done) &&`,
+		`cp ${FILES.map((name) => `"release-$V/${name}"`).join(' ')} . &&`,
 		'docker compose pull &&',
 		'docker compose up -d'
 	].join('\n');
