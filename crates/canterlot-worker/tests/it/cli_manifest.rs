@@ -55,7 +55,11 @@ fn cli_manifest_matches_docs() {
         .iter()
         .map(|cli| (cli.name.clone(), (cli.package.clone(), cli.version.clone())))
         .collect();
-    assert_eq!(from_manifest.len(), manifest.clis.len(), "duplicate CLI names");
+    assert_eq!(
+        from_manifest.len(),
+        manifest.clis.len(),
+        "duplicate CLI names"
+    );
     assert_eq!(from_manifest, docs_pins());
     // Имена каталогов задаёт `worker.toml` bootstrap: `<prefix>/<name>/current/.bin/<name>`.
     let names: Vec<&str> = from_manifest.keys().map(String::as_str).collect();
@@ -94,8 +98,8 @@ fn cli_locks_pin_the_manifest_versions() {
     let manifest = manifest();
     for cli in &manifest.clis {
         let path = repo().join("cli").join(&cli.lock);
-        let lock: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap_or_else(|error| {
+        let lock: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap())
+            .unwrap_or_else(|error| {
                 panic!("{}: {error}", path.display());
             });
         assert_eq!(lock["lockfileVersion"], 3, "{}", cli.name);
