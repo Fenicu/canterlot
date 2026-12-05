@@ -1,0 +1,12 @@
+# canterlot @VERSION@: необязательный override для песочницы Codex (режим «только чтение»
+# и боковой чат). Песочница Codex (bubblewrap) не стартует в контейнере с профилями по
+# умолчанию, поэтому файл снимает с воркера seccomp, AppArmor и маскировку системных путей.
+# Это ослабляет изоляцию контейнера воркера целиком, а не только Codex: включайте файл,
+# только если режим «только чтение» нужен. Включается в `.env`:
+#   COMPOSE_FILE=compose.yaml:compose.sandbox.yaml
+services:
+  worker:
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined

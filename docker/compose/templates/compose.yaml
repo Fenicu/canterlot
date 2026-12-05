@@ -1,0 +1,231 @@
+# canterlot @VERSION@: хаб, PWA, воркер и диктовка одним `docker compose up -d`.
+# Файл выпуска, образы закреплены по digest. Настройки — переменные в `.env` рядом с этим
+# файлом (образец — env.example); сам файл при обновлении заменяется файлом нового выпуска.
+# Ссылка первого входа: `docker compose logs init`.
+name: ${COMPOSE_PROJECT_NAME:-canterlot-aio}
+
+services:
+  # Пароль PostgreSQL и секрет прокси, до первого старта базы. Пароль создаётся, только
+  # пока в томе postgres нет кластера.
+  secrets:
+    image: @IMAGE_HUB@
+    user: "0:0"
+    command: ["canterlot-hub", "bootstrap", "secrets"]
+    network_mode: none
+    volumes:
+      - pg-secret:/run/secrets/pg
+      - proxy-secret:/run/secrets/proxy
+      - postgres:/var/lib/postgresql:ro
+    restart: "no"
+
+  postgres:
+    image: @IMAGE_POSTGRES@
+    environment:
+      POSTGRES_USER: canterlot
+      POSTGRES_DB: canterlot
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg/password
+    volumes:
+      - postgres:/var/lib/postgresql
+      - pg-secret:/run/secrets/pg:ro
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "canterlot", "-d", "canterlot"]
+      interval: 2s
+      timeout: 5s
+      retries: 60
+    networks: [db]
+    restart: unless-stopped
+
+  # Классификация установки, сертификаты, hub.toml, дамп перед миграцией, миграции,
+  # машина воркера и ссылка первого входа. Одноразовый, от root.
+  init:
+    image: @IMAGE_HUB@
+    user: "0:0"
+    command: ["canterlot-hub", "bootstrap", "run"]
+    environment:
+      CANTERLOT_ORIGIN: ${CANTERLOT_ORIGIN:-http://localhost:8480}
+      CANTERLOT_TLS: ${CANTERLOT_TLS:-off}
+      CANTERLOT_OWNER_LOGIN: ${CANTERLOT_OWNER_LOGIN:-owner}
+      CANTERLOT_GRPC_PUBLIC: ${CANTERLOT_GRPC_PUBLIC:-}
+      CANTERLOT_UPSTREAM_SUBNET: ${CANTERLOT_UPSTREAM_NET:-172.30.232}.0/24
+      CANTERLOT_CORE_SUBNET: ${CANTERLOT_CORE_SUBNET:-172.30.233.0/24}
+      CANTERLOT_DICTATION: ${CANTERLOT_DICTATION:-on}
+      CANTERLOT_UID: ${CANTERLOT_UID:-1000}
+      CANTERLOT_GID: ${CANTERLOT_GID:-1000}
+    volumes:
+      - hub-etc:/etc/canterlot
+      - hub-data:/var/lib/canterlot/hub
+      - backups:/var/lib/canterlot/backups
+      - worker-conf:/worker-conf
+      - pg-secret:/run/secrets/pg:ro
+      - postgres:/var/lib/postgresql:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [db]
+    restart: "no"
+
+  hub:
+    image: @IMAGE_HUB@
+    user: "980:980"
+    command: ["canterlot-hub", "serve", "--config", "/etc/canterlot/hub/hub.toml"]
+    volumes:
+      - hub-etc:/etc/canterlot:ro
+      - hub-data:/var/lib/canterlot/hub
+      - proxy-secret:/run/secrets/proxy:ro
+      - speech-run:/run/canterlot-speech
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "canterlot-hub", "probe", "--config", "/etc/canterlot/hub/hub.toml"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+    networks:
+      db: {}
+      # Caddy ходит к хабу только по этому имени: оно есть лишь в сети upstream.
+      upstream:
+        aliases: [hub-upstream]
+      core: {}
+      egress: {}
+    restart: unless-stopped
+
+  # Caddy и PWA. Caddyfile выбирается по CANTERLOT_TLS при старте.
+  web:
+    image: @IMAGE_WEB@
+    environment:
+      CANTERLOT_ORIGIN: ${CANTERLOT_ORIGIN:-http://localhost:8480}
+      CANTERLOT_TLS: ${CANTERLOT_TLS:-off}
+      CANTERLOT_ACME_EMAIL: ${CANTERLOT_ACME_EMAIL:-}
+    ports:
+      - "${CANTERLOT_HTTP_BIND:-127.0.0.1:8480}:80"
+      - "${CANTERLOT_HTTPS_BIND:-127.0.0.1:8443}:443"
+    volumes:
+      - proxy-secret:/run/secrets/proxy:ro
+      - caddy-data:/data
+    depends_on:
+      hub:
+        condition: service_healthy
+    networks:
+      # Хаб доверяет ровно этому адресу (/32): десятый адрес подсети upstream.
+      upstream:
+        ipv4_address: ${CANTERLOT_UPSTREAM_NET:-172.30.232}.10
+      egress: {}
+    restart: unless-stopped
+
+  # Отдаёт том worker-home пользователю воркера, в том числе после смены CANTERLOT_UID.
+  worker-init:
+    image: @IMAGE_WORKER@
+    user: "0:0"
+    entrypoint: ["/usr/local/lib/canterlot/worker-init.sh"]
+    environment:
+      CANTERLOT_UID: ${CANTERLOT_UID:-1000}
+      CANTERLOT_GID: ${CANTERLOT_GID:-1000}
+    volumes:
+      - worker-home:/home/canterlot
+      - ${CANTERLOT_PROJECTS:-./projects}:/workspace
+    network_mode: none
+    restart: "no"
+
+  # Агенты работают от этого uid; CLI ставятся в worker-home при старте.
+  # `docker compose exec worker claude` идёт от того же пользователя и с тем же домом.
+  worker:
+    image: @IMAGE_WORKER@
+    user: "${CANTERLOT_UID:-1000}:${CANTERLOT_GID:-1000}"
+    init: true
+    stop_grace_period: 60s
+    environment:
+      HOME: /home/canterlot
+      XDG_RUNTIME_DIR: /run/canterlot-user
+      CANTERLOT_CLI_CLAUDE: ${CANTERLOT_CLI_CLAUDE:-}
+      CANTERLOT_CLI_CODEX: ${CANTERLOT_CLI_CODEX:-}
+      CANTERLOT_CLI_OPENCODE: ${CANTERLOT_CLI_OPENCODE:-}
+      CANTERLOT_CLI_PI: ${CANTERLOT_CLI_PI:-}
+    tmpfs:
+      - /run/canterlot-user:uid=${CANTERLOT_UID:-1000},gid=${CANTERLOT_GID:-1000},mode=0700
+    volumes:
+      - worker-conf:/worker-conf:ro
+      - worker-home:/home/canterlot
+      - ${CANTERLOT_PROJECTS:-./projects}:/workspace
+      # Необязательно: git-идентичность и ключи хоста. Агент в режиме bypass может их
+      # прочитать, поэтому монтируйте только то, что готовы ему доверить.
+      # - ~/.gitconfig:/home/canterlot/.gitconfig:ro
+      # - ~/.ssh:/home/canterlot/.ssh:ro
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      worker-init:
+        condition: service_completed_successfully
+    networks: [core, egress]
+    restart: unless-stopped
+
+  # Копирует выбранную модель диктовки в том speech-models, если её там ещё нет.
+  speech-model:
+    image: @IMAGE_SPEECH_MODEL@
+    user: "0:0"
+    environment:
+      CANTERLOT_SPEECH_MODEL: ${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}
+    volumes:
+      - speech-models:/target
+    network_mode: none
+    restart: "no"
+
+  # Распознавание речи на CPU. С CANTERLOT_DICTATION=off хаб диктовку не показывает, и
+  # служба простаивает: движок грузится только по запросу.
+  speech:
+    image: @IMAGE_SPEECH@
+    user: "981:981"
+    group_add: ["980"]
+    environment:
+      CANTERLOT_SPEECH_MODEL: ${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}
+      CANTERLOT_SPEECH_THREADS: ${CANTERLOT_SPEECH_THREADS:-4}
+      CANTERLOT_DICTATION: ${CANTERLOT_DICTATION:-on}
+    tmpfs:
+      - /run/canterlot-speech-config:uid=981,gid=981,mode=0700
+    volumes:
+      - speech-models:/var/lib/canterlot-speech/models:ro
+      - speech-run:/run/canterlot-speech
+      - speech-cache:/var/cache/canterlot-speech
+    # Запас над измеренным пиком 2,1–2,8 ГиБ; CPU — по числу потоков.
+    mem_limit: @SPEECH_MEM_LIMIT@
+    cpus: ${CANTERLOT_SPEECH_THREADS:-4}
+    depends_on:
+      speech-model:
+        condition: service_completed_successfully
+    network_mode: none
+    restart: unless-stopped
+
+networks:
+  db:
+    internal: true
+  upstream:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${CANTERLOT_UPSTREAM_NET:-172.30.232}.0/24
+  core:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${CANTERLOT_CORE_SUBNET:-172.30.233.0/24}
+  egress: {}
+
+# Вместе бэкапятся postgres, hub-data, hub-etc и pg-secret.
+volumes:
+  pg-secret:
+  proxy-secret:
+  postgres:
+  hub-etc:
+  hub-data:
+  backups:
+  worker-conf:
+  worker-home:
+  caddy-data:
+  speech-run:
+  speech-models:
+  speech-cache:

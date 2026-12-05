@@ -1,0 +1,200 @@
+#!/usr/bin/env bash
+# Самотест scripts/compose/render.sh: шаблоны рендерятся в обоих режимах, а
+# `docker compose config` принимает итог для каждого сочетания override-файлов (база,
+# +grpc, +sandbox, диктовка выключена) и показывает ожидаемые порты, сети и пользователей.
+# Демон docker не нужен: `config` работает и у отдельного docker-compose. Без compose
+# остаются только проверки текста, и тест говорит об этом.
+#
+#   bash scripts/compose/test-render.sh
+set -euo pipefail
+export LC_ALL=C
+
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+render="$repo/scripts/compose/render.sh"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/aio-test-render.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+fails=0
+fail() {
+    printf 'ПРОВАЛ: %s\n' "$*" >&2
+    fails=$((fails + 1))
+}
+
+hex() { printf '%064d' "$1"; }
+cat >"$tmp/images.json" <<EOF
+{
+  "hub": { "id": "sha256:$(hex 1)", "digest": "sha256:$(hex 11)" },
+  "web": { "id": "sha256:$(hex 2)", "digest": "sha256:$(hex 12)" },
+  "worker": { "id": "sha256:$(hex 3)", "digest": "sha256:$(hex 13)" },
+  "speech": { "id": "sha256:$(hex 4)", "digest": "sha256:$(hex 14)" }
+}
+EOF
+jq 'del(.web.digest)' "$tmp/images.json" >"$tmp/no-digest.json"
+
+# --- рендер ---
+bash "$render" --images "$tmp/images.json" --out "$tmp/local" || fail 'локальный рендер упал'
+bash "$render" --images "$tmp/images.json" --out "$tmp/release" --release --version 9.8.7 \
+    || fail 'рендер выпуска упал'
+if bash "$render" --images "$tmp/no-digest.json" --out "$tmp/bad" --release 2>"$tmp/err"; then
+    fail 'рендер выпуска без digest не отказал'
+fi
+grep -q 'web' "$tmp/err" || fail 'отказ без digest не называет образ'
+if bash "$render" --images "$tmp/images.json" --out "$tmp/local" 2>/dev/null; then
+    fail 'рендер в непустой каталог не отказал'
+fi
+
+for dir in local release; do
+    for file in compose.yaml compose.grpc.yaml compose.sandbox.yaml env.example; do
+        [[ -f "$tmp/$dir/$file" ]] || fail "$dir: нет $file"
+    done
+    if grep -n '@[A-Z_]*@' "$tmp/$dir"/compose*.yaml "$tmp/$dir/env.example"; then
+        fail "$dir: остались подстановки"
+    fi
+done
+grep -q "image: sha256:$(hex 1)\$" "$tmp/local/compose.yaml" || fail 'local: hub не по id'
+grep -q "image: ghcr.io/fenicu/canterlot-hub@sha256:$(hex 11)\$" "$tmp/release/compose.yaml" \
+    || fail 'release: hub не по digest'
+grep -q "image: ghcr.io/fenicu/canterlot-speech@sha256:$(hex 14)\$" "$tmp/release/compose.yaml" \
+    || fail 'release: speech не по digest'
+if grep -q "sha256:$(hex 1)" "$tmp/release/compose.yaml"; then
+    fail 'release: остался локальный id'
+fi
+grep -q '9\.8\.7' "$tmp/release/compose.yaml" || fail 'release: версии нет в заголовке'
+# Базы — только по digest.
+while read -r image; do
+    case "$image" in
+        *@sha256:[0-9a-f]*) ;;
+        sha256:[0-9a-f]*) ;;
+        *'${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}') ;;
+        *) fail "образ не закреплён: $image" ;;
+    esac
+done < <(sed -n 's/^ *image: *//p' "$tmp/release/compose.yaml")
+
+# --- docker compose config ---
+compose=()
+if docker compose version >/dev/null 2>&1; then
+    compose=(docker compose)
+elif command -v docker-compose >/dev/null 2>&1; then
+    compose=(docker-compose)
+fi
+if ((${#compose[@]} == 0)); then
+    printf 'test-render: docker compose недоступен, проверки config пропущены\n' >&2
+    if ((fails)); then exit 1; fi
+    printf 'test-render: ok (без compose)\n'
+    exit 0
+fi
+
+# Окружение пользователя не должно влиять на проверку.
+while IFS= read -r name; do unset "$name"; done < <(env | sed -n 's/^\(CANTERLOT_[A-Z_]*\|COMPOSE_[A-Z_]*\)=.*/\1/p')
+
+config() {
+    local dir=$1
+    shift
+    (cd "$tmp/$dir" && "${compose[@]}" "$@" config --format json)
+}
+
+check_base() {
+    local json=$1 label=$2
+    jq -e '.name == "canterlot-aio"' "$json" >/dev/null || fail "$label: имя проекта"
+    jq -e '[.services | keys[]] | sort == ["hub","init","postgres","secrets","speech","speech-model","web","worker","worker-init"]' \
+        "$json" >/dev/null || fail "$label: набор сервисов"
+    jq -e '.services.postgres.ports == null and .services.hub.ports == null' "$json" >/dev/null \
+        || fail "$label: postgres или hub опубликован"
+    jq -e '[.services.web.ports[] | "\(.host_ip):\(.published)->\(.target)"] | sort == ["127.0.0.1:8443->443","127.0.0.1:8480->80"]' \
+        "$json" >/dev/null || fail "$label: порты web"
+    jq -e '.services.web.networks.upstream.ipv4_address == "172.30.232.10"' "$json" >/dev/null \
+        || fail "$label: адрес Caddy"
+    jq -e '.networks.upstream.ipam.config[0].subnet == "172.30.232.0/24" and .networks.core.ipam.config[0].subnet == "172.30.233.0/24"' \
+        "$json" >/dev/null || fail "$label: подсети"
+    jq -e '.networks.db.internal and .networks.upstream.internal and .networks.core.internal and (.networks.egress.internal | not)' \
+        "$json" >/dev/null || fail "$label: внутренние сети"
+    jq -e '(.services.postgres.networks | keys) == ["db"]' "$json" >/dev/null || fail "$label: postgres вне db"
+    jq -e '(.services.worker.networks | keys | sort) == ["core","egress"]' "$json" >/dev/null \
+        || fail "$label: сети воркера"
+    jq -e '(.services.web.networks | keys | sort) == ["egress","upstream"]' "$json" >/dev/null \
+        || fail "$label: сети web"
+    jq -e '.services.hub.networks.upstream.aliases | index("hub-upstream")' "$json" >/dev/null \
+        || fail "$label: нет hub-upstream"
+    jq -e '.services.hub.user == "980:980" and .services.worker.user == "1000:1000"' "$json" >/dev/null \
+        || fail "$label: пользователи hub и worker"
+    jq -e '[.services.secrets.user, .services.init.user, .services["worker-init"].user, .services["speech-model"].user] == ["0:0","0:0","0:0","0:0"]' \
+        "$json" >/dev/null || fail "$label: root только у одноразовых"
+    jq -e '.services.speech.user == "981:981" and .services.speech.group_add == ["980"]' "$json" >/dev/null \
+        || fail "$label: пользователь speech"
+    jq -e '.services.worker.init == true and .services.worker.stop_grace_period == "1m0s"' "$json" >/dev/null \
+        || fail "$label: init и stop_grace_period воркера"
+    jq -e '.services.init.depends_on.postgres.condition == "service_healthy" and .services.hub.depends_on.init.condition == "service_completed_successfully" and .services.worker.depends_on["worker-init"].condition == "service_completed_successfully" and .services.speech.depends_on["speech-model"].condition == "service_completed_successfully"' \
+        "$json" >/dev/null || fail "$label: порядок запуска"
+    jq -e '[.services.hub.volumes[] | select(.target == "/etc/canterlot")][0].read_only == true' "$json" >/dev/null \
+        || fail "$label: hub-etc у хаба не только на чтение"
+    jq -e '[.services[] | .volumes[]? | select(.source == "pg-secret")] | length == 3' "$json" >/dev/null \
+        || fail "$label: pg-secret у лишних сервисов"
+    jq -e '[.services.web.volumes[] | select(.source == "pg-secret")] | length == 0' "$json" >/dev/null \
+        || fail "$label: Caddy видит пароль базы"
+    jq -e '.services.worker.security_opt == null' "$json" >/dev/null || fail "$label: песочница ослаблена по умолчанию"
+}
+
+if config local >"$tmp/base.json"; then
+    check_base "$tmp/base.json" base
+    jq -e '.services.init.environment.CANTERLOT_UPSTREAM_SUBNET == "172.30.232.0/24" and .services.init.environment.CANTERLOT_DICTATION == "on"' \
+        "$tmp/base.json" >/dev/null || fail 'base: окружение init'
+else
+    fail 'base: compose config упал'
+fi
+
+if config release >"$tmp/release.json"; then
+    check_base "$tmp/release.json" release
+else
+    fail 'release: compose config упал'
+fi
+
+if CANTERLOT_GRPC_BIND=127.0.0.1:17443 config local -f compose.yaml -f compose.grpc.yaml >"$tmp/grpc.json"; then
+    jq -e '[.services.hub.ports[] | "\(.host_ip):\(.published)->\(.target)"] == ["127.0.0.1:17443->7443"]' \
+        "$tmp/grpc.json" >/dev/null || fail '+grpc: порт хаба'
+else
+    fail '+grpc: compose config упал'
+fi
+if config local -f compose.yaml -f compose.grpc.yaml >/dev/null 2>&1; then
+    fail '+grpc без CANTERLOT_GRPC_BIND не отказал'
+fi
+
+if config local -f compose.yaml -f compose.sandbox.yaml >"$tmp/sandbox.json"; then
+    jq -e '.services.worker.security_opt | sort == ["apparmor=unconfined","seccomp=unconfined","systempaths=unconfined"]' \
+        "$tmp/sandbox.json" >/dev/null || fail '+sandbox: security_opt'
+else
+    fail '+sandbox: compose config упал'
+fi
+
+if CANTERLOT_GRPC_BIND=0.0.0.0:7443 COMPOSE_FILE=compose.yaml:compose.grpc.yaml:compose.sandbox.yaml \
+    config local >"$tmp/all.json"; then
+    jq -e '.services.hub.ports and .services.worker.security_opt' "$tmp/all.json" >/dev/null \
+        || fail 'COMPOSE_FILE: override не подхвачены'
+else
+    fail 'COMPOSE_FILE с обоими override упал'
+fi
+
+if CANTERLOT_DICTATION=off config local >"$tmp/off.json"; then
+    jq -e '.services.init.environment.CANTERLOT_DICTATION == "off" and .services.speech.environment.CANTERLOT_DICTATION == "off"' \
+        "$tmp/off.json" >/dev/null || fail 'диктовка off: окружение'
+else
+    fail 'диктовка off: compose config упал'
+fi
+
+# Второй стек: другие имя, подсети, порты и uid.
+if COMPOSE_PROJECT_NAME=second CANTERLOT_UPSTREAM_NET=172.31.50 CANTERLOT_CORE_SUBNET=172.31.51.0/24 \
+    CANTERLOT_HTTP_BIND=127.0.0.1:9480 CANTERLOT_HTTPS_BIND=127.0.0.1:9443 CANTERLOT_UID=1001 CANTERLOT_GID=1002 \
+    CANTERLOT_SPEECH_THREADS=8 config local >"$tmp/second.json"; then
+    jq -e '.name == "second" and .services.web.networks.upstream.ipv4_address == "172.31.50.10" and .networks.upstream.ipam.config[0].subnet == "172.31.50.0/24" and .networks.core.ipam.config[0].subnet == "172.31.51.0/24" and .services.init.environment.CANTERLOT_UPSTREAM_SUBNET == "172.31.50.0/24" and .services.init.environment.CANTERLOT_CORE_SUBNET == "172.31.51.0/24"' \
+        "$tmp/second.json" >/dev/null || fail 'второй стек: сети'
+    jq -e '.services.worker.user == "1001:1002" and .services.init.environment.CANTERLOT_UID == "1001" and .services.speech.cpus == 8' \
+        "$tmp/second.json" >/dev/null || fail 'второй стек: uid или потоки'
+    jq -e '[.services.web.ports[] | .published] | sort == ["9443","9480"]' "$tmp/second.json" >/dev/null \
+        || fail 'второй стек: порты'
+else
+    fail 'второй стек: compose config упал'
+fi
+
+if ((fails)); then
+    printf 'test-render: %d провалов\n' "$fails" >&2
+    exit 1
+fi
+printf 'test-render: ok\n'

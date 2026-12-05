@@ -46,15 +46,16 @@ CSRF `X-Canterlot-Client: 1`), секрет прокси добавляется 
 ## compose.grpc.yaml
 
 Необязательный override публикует gRPC второй машине. Единственное изменение — порт у
-`hub`; без файла gRPC наружу не выходит. Шаблон рендерит сборка релиза:
+`hub`; без файла gRPC наружу не выходит. Шаблон — `docker/compose/templates/compose.grpc.yaml`,
+его рендерит `scripts/compose/render.sh`:
 
 ```yaml
 services:
   hub:
     ports:
-      - "${CANTERLOT_GRPC_BIND}:7443"
+      - "${CANTERLOT_GRPC_BIND:?compose.grpc.yaml needs CANTERLOT_GRPC_BIND (host:port)}:7443"
 ```
 
-`CANTERLOT_GRPC_BIND` — адрес и порт на хосте (по умолчанию пусто, то есть выключено).
-Рекламируемое имя `CANTERLOT_GRPC_PUBLIC` уходит в SAN сертификата хаба и в код
+`CANTERLOT_GRPC_BIND` — адрес и порт на хосте; с файлом, но без переменной compose
+отказывает. Рекламируемое имя `CANTERLOT_GRPC_PUBLIC` уходит в SAN сертификата хаба и в код
 присоединения; оно может отличаться от bind-адреса.

@@ -1,0 +1,10 @@
+# canterlot @VERSION@: необязательный override, публикует gRPC хаба для второй машины
+# (`canterlot join` с родным воркером). Включается в `.env`:
+#   COMPOSE_FILE=compose.yaml:compose.grpc.yaml
+#   CANTERLOT_GRPC_BIND=0.0.0.0:7443        адрес и порт на этом хосте
+#   CANTERLOT_GRPC_PUBLIC=hub.example.internal:7443   имя для других машин (SAN и код присоединения)
+# Без этого файла gRPC наружу не выходит.
+services:
+  hub:
+    ports:
+      - "${CANTERLOT_GRPC_BIND:?compose.grpc.yaml needs CANTERLOT_GRPC_BIND (host:port)}:7443"
