@@ -550,7 +550,7 @@ impl Fixture {
         fs::write(layout.hub_etc().join("tls/hub.key"), key).unwrap();
         fs::write(
             layout.hub_etc().join("hub.toml"),
-            render::render_hub_toml(&state),
+            render::render_hub_toml(&state, &old),
         )
         .unwrap();
         state.save(&layout).unwrap();

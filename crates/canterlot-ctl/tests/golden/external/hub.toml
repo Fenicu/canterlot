@@ -21,3 +21,6 @@ path = "/var/lib/canterlot/hub/geoip/dbip-city-lite.mmdb"
 
 [enroll]
 grpc_endpoint = "hub.example.internal:7444"
+
+[deployment]
+kind = "installer"

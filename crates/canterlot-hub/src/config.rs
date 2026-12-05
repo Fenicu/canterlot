@@ -115,8 +115,8 @@ impl PriceConfig {
     }
 }
 
-/// `[deployment]`: способ установки. Таблицу пишет `canterlot-hub bootstrap`; вручную и
-/// установщиком она не задаётся.
+/// `[deployment]`: способ установки. Таблицу пишут `canterlot-hub bootstrap` и установщик
+/// `canterlot`; вручную она не задаётся.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeploymentConfig {

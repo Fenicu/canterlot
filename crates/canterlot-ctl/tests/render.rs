@@ -69,13 +69,34 @@ fn check_mode(mode: TlsMode, dir: &str) {
         golden(dir, "Caddyfile"),
         "{dir} Caddyfile"
     );
+    // hub.toml пишется выпуску, хаб которого знает `[deployment]`.
+    let hub = Version::parse("2.0.0").unwrap();
     assert_eq!(
-        render_hub_toml(&s),
+        render_hub_toml(&s, &hub),
         golden(dir, "hub.toml"),
         "{dir} hub.toml"
     );
     // Хаб читает hub.toml как TOML: файл обязан разбираться.
-    let _: toml::Table = toml::from_str(&render_hub_toml(&s)).unwrap();
+    let _: toml::Table = toml::from_str(&render_hub_toml(&s, &hub)).unwrap();
+}
+
+// Хаб 1.69.0 и старше отвергает незнакомую таблицу, и `install --version` не прошёл бы.
+#[test]
+fn hub_toml_names_the_installer_only_for_hubs_that_know_the_table() {
+    let s = state(TlsMode::Acme);
+    let render = |version: &str| -> toml::Table {
+        toml::from_str(&render_hub_toml(&s, &Version::parse(version).unwrap())).unwrap()
+    };
+    for version in ["1.9.9", "1.68.0", "1.69.0"] {
+        assert!(!render(version).contains_key("deployment"), "{version}");
+    }
+    for version in ["1.69.1", "1.70.0", "1.100.0", "2.0.0"] {
+        assert_eq!(
+            render(version)["deployment"]["kind"].as_str(),
+            Some("installer"),
+            "{version}"
+        );
+    }
 }
 
 #[test]

@@ -578,7 +578,7 @@ fn write_hub_files(
     fsx::write_atomic_mode(&tls_dir.join("ca.crt"), ca.cert_pem.as_bytes(), 0o640)?;
     fsx::write_atomic_mode(
         &hub.join("hub.toml"),
-        render::render_hub_toml(state).as_bytes(),
+        render::render_hub_toml(state, version).as_bytes(),
         0o640,
     )?;
     for name in [

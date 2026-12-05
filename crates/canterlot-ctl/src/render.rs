@@ -33,6 +33,9 @@ const INSTALLER_PROXY_SECRET: &str = "/run/secrets/canterlot-proxy";
 /// В образе web секрет лежит в томе `proxy-secret`, смонтированном в `/run/secrets/proxy`:
 /// туда `canterlot-hub bootstrap secrets` пишет файл `secret`.
 const AIO_PROXY_SECRET: &str = "/run/secrets/proxy/secret";
+/// Последний выпуск, хаб которого не знает `[deployment]`: он отверг бы такой hub.toml
+/// (`deny_unknown_fields`), а утилита умеет ставить и прежние выпуски (`--version`).
+const LAST_HUB_WITHOUT_DEPLOYMENT: (u64, u64, u64) = (1, 69, 0);
 /// Пример адреса PWA, с которым выпуск публикует `canterlot-csp-X.txt`.
 const CSP_SAMPLE_WSS: &str = "wss://chat.example.com";
 
@@ -351,7 +354,8 @@ fn q(text: &str) -> String {
     toml::Value::String(text.to_owned()).to_string()
 }
 
-pub fn render_hub_toml(s: &InstallState) -> String {
+/// `v` — версия хаба, которому пишется конфиг.
+pub fn render_hub_toml(s: &InstallState, v: &Version) -> String {
     let origin = s.origin.as_deref().unwrap_or("https://localhost");
     let login = s.owner_login.as_deref().unwrap_or("owner");
     let mut out = String::from(HEADER);
@@ -385,6 +389,10 @@ path = "/var/lib/canterlot/hub/geoip/dbip-city-lite.mmdb"
     );
     if let Some(endpoint) = &s.grpc_endpoint {
         let _ = write!(out, "\n[enroll]\ngrpc_endpoint = {}\n", q(endpoint));
+    }
+    if v.key() > LAST_HUB_WITHOUT_DEPLOYMENT {
+        // По этой таблице хаб сообщает PWA, чем поставлен; без неё — `manual`.
+        out.push_str("\n[deployment]\nkind = \"installer\"\n");
     }
     out
 }
