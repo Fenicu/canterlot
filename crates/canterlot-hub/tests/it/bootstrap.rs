@@ -1655,6 +1655,34 @@ async fn lost_backups_after_a_successful_start_do_not_block() -> TestResult {
     Ok(())
 }
 
+/// Чистка трогает только имена, которые составил сам `bootstrap`: копия, названная
+/// человеком, остаётся, даже если оканчивается временем.
+#[tokio::test]
+async fn prune_leaves_manually_named_dumps() -> TestResult {
+    let (_pool, fx) = installed().await;
+    let manual = [
+        "pre-manual-20200101T000000Z.dump",
+        "pre-upgrade-to-new-host-20200101T000000Z.dump",
+        "pre-1-to-2-keep-20200101T000000Z.dump",
+        "pre-1-to--20200101T000000Z.dump",
+        "pre-+1-to-2-20200101T000000Z.dump",
+        "pre-1-to-2-202011T000Z.dump",
+    ];
+    let old = (1..=6).map(|day| format!("pre-1-to-2-2026010{day}T000000Z.dump"));
+    for name in manual.map(String::from).into_iter().chain(old) {
+        fs::write(fx.paths.backups.join(name), "old")?;
+    }
+    upgrade(&fx, &[FIRST]).await?;
+    record_start(&fx.paths.started_marker(), 900_001)?;
+    upgrade(&fx, &[FIRST]).await?;
+    let kept = dumps(&fx);
+    for name in manual {
+        assert!(kept.iter().any(|kept| kept == name), "{name}: {kept:?}");
+    }
+    assert_eq!(kept.len(), manual.len() + 5, "{kept:?}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn prune_only_after_successful_start() -> TestResult {
     let (_pool, fx) = installed().await;

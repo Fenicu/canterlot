@@ -251,13 +251,16 @@ fn forget_start(paths: &AioPaths) -> Result<(), BootstrapError> {
     Ok(())
 }
 
-/// Время из имени `pre-<from>-to-<to>-<время>.dump`; другие файлы `bootstrap` не трогает.
+/// Время из имени `pre-<from>-to-<to>-<время>.dump`, составленного [`dump_name`]; другие
+/// файлы, в том числе названные человеком похоже, `bootstrap` не трогает.
 fn stamp_of(name: &str) -> Option<&str> {
     let stem = name.strip_prefix("pre-")?.strip_suffix(".dump")?;
-    let stamp = stem.rsplit_once('-')?.1;
-    chrono::NaiveDateTime::parse_from_str(stamp, STAMP)
-        .is_ok()
-        .then_some(stamp)
+    let (from, rest) = stem.split_once("-to-")?;
+    let (to, stamp) = rest.split_once('-')?;
+    let version = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    // Разбор прощает короткие поля, поэтому время должно печататься обратно тем же.
+    let at = chrono::NaiveDateTime::parse_from_str(stamp, STAMP).ok()?;
+    (version(from) && version(to) && at.format(STAMP).to_string() == stamp).then_some(stamp)
 }
 
 fn names(dir: &Path) -> io::Result<Vec<String>> {
