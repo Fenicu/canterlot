@@ -179,7 +179,7 @@ speech_entrypoint_matches_image() {
     grep -qF -- "$ort" "$dockerfile" || fail "Dockerfile не кладёт ONNX Runtime в $ort"
     grep -qF -- /usr/share/canterlot/silero-vad-v6.2.gguf "$dockerfile" \
         || fail "Dockerfile не кладёт VAD"
-    grep -qE '^USER canterlot-speech$' "$dockerfile" || fail "образ speech работает от root"
+    grep -qE '^USER 981:981$' "$dockerfile" || fail "образ speech работает не от uid 981"
     jq -e '.default == "gigaam-ml2-int8"
         and (.models | length == 1)
         and .models[0].id == .default

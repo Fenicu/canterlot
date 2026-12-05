@@ -7,6 +7,7 @@
 # База закреплена по digest (regctl image digest debian:trixie-slim).
 
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS fetch
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 # hadolint ignore=DL3008
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl unzip \
@@ -69,5 +70,5 @@ COPY --chmod=755 bin/canterlot-speech /usr/local/bin/canterlot-speech
 COPY --chmod=755 speech/entrypoint.sh /usr/share/canterlot/entrypoint.sh
 COPY --chmod=644 speech/speech-models.json /usr/share/canterlot/speech-models.json
 
-USER canterlot-speech
+USER 981:981
 ENTRYPOINT ["/usr/share/canterlot/entrypoint.sh"]
