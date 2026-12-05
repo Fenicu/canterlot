@@ -18,7 +18,10 @@ case "${1:-} ${2:-}" in
         fi
         ;;
     "auth token") printf '%s\n' "${token}" ;;
-    "api user") echo fixture-owner ;;
+    "api user")
+        # state/gh-user-fail — имя пользователя не читается (истёк токен и т. п.).
+        [ ! -e "${FAKE_ROOT}/state/gh-user-fail" ] || { echo "gh: HTTP 403 (fixture)" >&2; exit 1; }
+        echo fixture-owner ;;
     "api repos/"*"/releases?"*)
         # Список выпусков GitHub: state/gh-releases.json; state/gh-api-error — сбой.
         [ ! -e "${FAKE_ROOT}/state/gh-api-error" ] || { echo "gh: HTTP 502" >&2; exit 1; }

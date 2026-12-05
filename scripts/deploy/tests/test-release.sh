@@ -92,6 +92,18 @@ assert_refused() {
     assert_contains "${RDIR}/pilot-deploy-log.md" "release.sh ship ${RVER} attempt ${n}: refused (exit 2)" "journal: the refusal recorded briefly"
     assert_not_contains "${RDIR}/pilot-deploy-log.md" "## Update to" "journal: no release section"
 }
+# Отказ предусловий, которые уже успели что-то спросить (gh): код 2, итог refused,
+# состояния нет, ни тега, ни отправки, ни сборки.
+assert_refused_after_checks() {
+    assert_eq "${RREL_RC}" "2" "exit 2"
+    assert_eq "$(rres status)" "refused" "result file: refused"
+    [ ! -e "${RDIR}/release-${RVER}.state" ] && case_ok "no state written" || case_fail "state written"
+    assert_eq "$(git -C "${RREPO}" tag -l)" "" "no local tag"
+    assert_eq "$(origin_tag)" "" "no tag pushed"
+    assert_eq "$(calls_count 'git tag')$(calls_count 'git push')$(calls_count 'build-release')" "000" "no tag, push or build"
+    assert_contains "${RDIR}/pilot-deploy-log.md" "refused (exit 2)" "journal: the refusal recorded briefly"
+    assert_not_contains "${RDIR}/pilot-deploy-log.md" "## Update to" "journal: no release section"
+}
 
 case_begin "ship refuses a dirty tree"
 setup_release dirty
@@ -912,8 +924,8 @@ assert_eq "$(sed -n 's/^PHASES=//p' "${RREPO}/scripts/release.sh")" \
 for p in tag push build dist images scan compose-check push-images stage-assets stage rehearsal execute proxy publish promote journal; do
     assert_eq "$(rstate "phase_${p}")" "done" "state: phase ${p} done"
 done
-in_order "${FAKE_ROOT}/state/calls.log" "build-release v${RVER}" "docker local build" "docker local image save" "compose-e2e --images" \
-    "gh auth status" "docker local push git.fenicu.com/" "regctl image copy git.fenicu.com/fenicu/canterlot-hub@" \
+in_order "${FAKE_ROOT}/state/calls.log" "gh auth status" "build-release v${RVER}" "docker local build" "docker local image save" "compose-e2e --images" \
+    "docker local login ghcr.io -u fixture-owner" "docker local push git.fenicu.com/" "regctl image copy git.fenicu.com/fenicu/canterlot-hub@" \
     "regctl manifest head git.fenicu.com/fenicu/canterlot-speech-model:gigaam-ml2-int8" \
     "stage " "--rehearse" "--execute" "check-proxy" "publish-release" "canterlot-hub:latest" \
     && case_ok "phases in order" || case_fail "phases out of order"
@@ -1094,26 +1106,63 @@ cmp -s "${D}/SHA256SUMS" "${FAKE_ROOT}/state/outer.before" && case_ok "outer lis
 teardown_case
 case_end
 
-case_begin "missing_write_packages_scope_stops_clearly: names the scope and the command, prints no token"
+case_begin "missing_write_packages_scope_refuses_before_the_tag: names the scope and the command, prints no token"
 for variant in none inactive-only; do
     setup_release "compose-scope-${variant}"
-    cutover_plan "${HAPPY_PLAN[@]}"
     echo "'gist', 'read:org', 'repo', 'read:packages'" >"${FAKE_ROOT}/state/gh-scopes"
     [ "${variant}" = none ] || : >"${FAKE_ROOT}/state/gh-second-account"
     run_release ship "${RVER}"
-    assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/push-images" "[${variant}] stopped before the push"
+    assert_refused_after_checks
     assert_contains "${FAKE_ROOT}/release.out" "write:packages" "[${variant}] the scope is named"
     assert_contains "${FAKE_ROOT}/release.out" "gh auth refresh -s write:packages" "[${variant}] the command is named"
-    assert_eq "$(calls_count 'docker local push')$(calls_count 'docker local login')$(calls_count 'gh auth token')" "000" "[${variant}] no token read, no login, no push to either registry"
+    assert_eq "$(calls_count 'gh auth status')$(calls_count 'gh api user')" "10" "[${variant}] the scope is asked for, the name is not"
     assert_no_token
-    if [ "${variant}" = none ]; then
-        rm -f "${FAKE_ROOT}/state/gh-scopes"
-        run_release ship "${RVER}" --continue
-        assert_eq "${RREL_RC}/$(rres status)" "0/done" "[${variant}] --continue after the scope is granted"
-        assert_no_token
-    fi
     teardown_case
 done
+case_end
+
+case_begin "an_unreadable_gh_user_name_refuses_before_the_tag"
+setup_release compose-scope-user
+: >"${FAKE_ROOT}/state/gh-user-fail"
+run_release ship "${RVER}"
+assert_refused_after_checks
+assert_contains "${FAKE_ROOT}/release.out" "cannot read the gh user name" "the failed name lookup is named"
+assert_contains "${FAKE_ROOT}/release.out" "gh api user" "the command that failed is named"
+assert_eq "$(calls_count 'gh auth status')$(calls_count 'gh api user')" "11" "the scope is asked for, then the name"
+assert_no_token
+teardown_case
+case_end
+
+case_begin "a_continue_after_push_images_does_not_need_the_scope"
+setup_release compose-scope-continue
+cutover_plan "${HAPPY_PLAN[@]}"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)" "0/done" "the release ships with the scope"
+echo "'gist', 'read:org', 'repo'" >"${FAKE_ROOT}/state/gh-scopes"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres status)" "0/done" "--continue after push-images needs no scope"
+assert_contains "${FAKE_ROOT}/release.out" "preconditions OK" "preconditions passed"
+assert_eq "$(calls_count 'gh auth status')$(calls_count 'gh api user')$(calls_count 'gh auth token')" "000" "gh is not asked at all"
+assert_no_token
+teardown_case
+case_end
+
+case_begin "a_continue_with_the_scope_gone_still_stops_at_registry_open"
+setup_release compose-scope-gone
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/model-missing"
+run_release ship "${RVER}"
+assert_eq "$(rres phase)" "stage-assets" "the first run pushed the images and stopped at the assets"
+rm -f "${FAKE_ROOT}/state/model-missing"
+echo "'gist', 'read:org', 'repo', 'read:packages'" >"${FAKE_ROOT}/state/gh-scopes"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/push-images" "the scope is checked again at the registry login"
+assert_contains "${FAKE_ROOT}/release.out" "gh auth refresh -s write:packages" "the same hint as before"
+assert_eq "$(calls_count 'docker local push')$(calls_count 'docker local login')$(calls_count 'gh auth token')" "000" "no login and no push"
+assert_no_token
+teardown_case
 case_end
 
 case_begin "scan_hit_stops_release: an agent CLI in any layer stops before the compose check and the push"
@@ -1232,7 +1281,7 @@ assert_contains "${FAKE_ROOT}/state/calls.log" "docker local login ghcr.io -u fi
 assert_contains "${FAKE_ROOT}/state/calls.log" "regctl registry login ghcr.io -u fixture-owner --pass-stdin" "regctl logs in as the gh user"
 assert_contains "${FAKE_ROOT}/state/calls.log" "docker local login git.fenicu.com -u Fenicu --password-stdin" "docker logs in to Forgejo from stdin"
 assert_contains "${FAKE_ROOT}/state/calls.log" "regctl registry login git.fenicu.com -u Fenicu --pass-stdin" "regctl logs in to Forgejo from stdin"
-assert_eq "$(calls_count 'gh api user')" "$(calls_count 'docker local login ghcr.io')" "the gh user is asked only for GHCR"
+assert_eq "$(calls_count 'gh api user')" "$(( $(calls_count 'docker local login ghcr.io') + 1 ))" "the gh user is asked once in preconditions and once per GHCR login"
 for host in git.fenicu.com ghcr.io; do
     LOGINS="$(calls_count "docker local login ${host}")"
     [ "${LOGINS}" -ge 1 ] && case_ok "logged in to ${host} ${LOGINS} times" || case_fail "never logged in to ${host}"

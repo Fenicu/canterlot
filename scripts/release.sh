@@ -641,7 +641,7 @@ site_values() {
 }
 
 preconditions() {
-    local branch head ver att key value bad=() deny dir free tool missing=()
+    local branch head ver att key value bad=() deny dir free tool missing=() user gh_note=""
     [[ $(git rev-parse --absolute-git-dir) == "$(cd "$(git rev-parse --git-common-dir)" && pwd)" ]] \
         || refuse "run from the main checkout, not from a linked worktree"
     branch=$(git symbolic-ref -q --short HEAD || true)
@@ -695,7 +695,16 @@ preconditions() {
         [[ -s $FORGEJO_TOKEN_PATH ]] \
             || refuse "no Forgejo token file $FORGEJO_TOKEN_PATH (FORGEJO_TOKEN_FILE): the images and the release are published with it"
     fi
-    log "preconditions OK: main checkout on main, clean, version $VER, gate attestation for $head, site values set, disk space"
+    # Право gh на пакеты и имя пользователя нужны отправке образов. Пока push-images не
+    # пройдена, проверяем их здесь: иначе забытый gh auth refresh стоит тега и всей сборки.
+    # registry_open проверяет их снова — токен может смениться между попытками.
+    if [[ $(phase_status push-images) != "done" ]]; then
+        gh_has_write_packages || refuse "the gh token has no write:packages scope, which ${MIRROR_REGISTRY%%/*} needs: the owner runs 'gh auth refresh -s write:packages', then scripts/release.sh ship $VER again (on a resumed run, --continue)"
+        user=$(gh api user --jq .login) || user=""
+        [[ $user =~ ^[A-Za-z0-9-]+$ ]] || refuse "cannot read the gh user name (gh api user) for the login to ${MIRROR_REGISTRY%%/*}"
+        gh_note=", gh token can push to the mirror"
+    fi
+    log "preconditions OK: main checkout on main, clean, version $VER, gate attestation for $head, site values set, disk space$gh_note"
 }
 
 report_state() {
