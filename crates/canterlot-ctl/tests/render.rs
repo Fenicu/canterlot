@@ -231,6 +231,26 @@ fn csp_substitutes_origin_host() {
 }
 
 #[test]
+fn csp_substitutes_origin_host_with_explicit_port() {
+    assert_eq!(
+        csp_for_origin(CSP_TXT, "https://pwa.example.org:8443").unwrap(),
+        "default-src 'self'; connect-src 'self' wss://pwa.example.org:8443"
+    );
+    // Явный порт по умолчанию Url::port() не возвращает: источник остаётся без порта.
+    for origin in ["https://pwa.example.org", "https://pwa.example.org:443"] {
+        assert_eq!(
+            csp_for_origin(CSP_TXT, origin).unwrap(),
+            "default-src 'self'; connect-src 'self' wss://pwa.example.org",
+            "{origin}"
+        );
+    }
+    assert_eq!(
+        csp_for_origin(CSP_TXT, "https://[2001:db8::1]:8443").unwrap(),
+        "default-src 'self'; connect-src 'self' wss://[2001:db8::1]:8443"
+    );
+}
+
+#[test]
 fn fenced_override_resets_hub_ports_and_disables_restart() {
     let text = render_compose_fenced();
     // Кандидат не должен перезапускаться Docker после упавшей миграции: иначе причина

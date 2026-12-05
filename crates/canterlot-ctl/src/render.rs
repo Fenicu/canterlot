@@ -90,10 +90,23 @@ fn validate_csp(csp_txt: &str) -> Result<&str, CtlError> {
     Ok(csp)
 }
 
+/// Источник WebSocket для CSP. Origin установщика всегда https, поэтому схема `wss`.
+/// Порт встаёт в источник, только когда он не по умолчанию: `Url::port()` для него `None`,
+/// а без порта браузер пустил бы WebSocket лишь на 443 и заблокировал бы, например, `:8443`.
+fn ws_origin(origin: &str) -> String {
+    let Ok(url) = Url::parse(origin) else {
+        return format!("wss://{}", host_of(origin));
+    };
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("wss://{host}:{port}"),
+        _ => format!("wss://{}", host_of(origin)),
+    }
+}
+
 /// CSP выпуска собран для примера `chat.example.com`; подставляем хост своего PWA.
 pub fn csp_for_origin(csp_txt: &str, origin: &str) -> Result<String, CtlError> {
     let csp = validate_csp(csp_txt)?;
-    Ok(csp.replace(CSP_SAMPLE_WSS, &format!("wss://{}", host_of(origin))))
+    Ok(csp.replace(CSP_SAMPLE_WSS, &ws_origin(origin)))
 }
 
 /// CSP для образа web: адрес известен только в контейнере, поэтому в файл встаёт
