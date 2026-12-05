@@ -1616,6 +1616,9 @@ pub(crate) async fn create_in_tx(
             .await
             .map_err(|e| match e {
                 executions::ExecutionError::Db(e) => CreateError::Db(e),
+                executions::ExecutionError::CodexSandboxUnavailable => {
+                    CreateError::CodexSandboxUnavailable
+                }
                 _ => CreateError::Invalid("start"),
             })?,
         )
@@ -2502,6 +2505,9 @@ async fn submit_message_in_tx_with_device(
         .await
         .map_err(|error| match error {
             crate::side::SideError::Db(error) => crate::delivery::SubmitError::Db(error),
+            crate::side::SideError::CodexSandboxUnavailable => {
+                crate::delivery::SubmitError::CodexSandboxUnavailable
+            }
             _ => crate::delivery::SubmitError::ConversationNotFound,
         })?;
     Ok(submitted)

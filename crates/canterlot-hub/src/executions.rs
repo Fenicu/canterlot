@@ -35,6 +35,10 @@ pub enum ExecutionError {
     SystemConversation,
     #[error("worktree already removed")]
     WorktreeRemoved,
+    /// Запуску Codex нужна песочница (`read_only` или боковая копия), а на машине она не
+    /// работает.
+    #[error("codex sandbox unavailable")]
+    CodexSandboxUnavailable,
     /// Боковой чат ждёт родителя: его откат не засеян или у него нет записи для форка.
     #[error("parent has no session to fork yet")]
     ParentRewinding,
@@ -375,6 +379,18 @@ pub async fn start_in_tx_with_native(
         }
         None => None,
     };
+    // Создание и смена режима проверяют песочницу в свой момент, а машина могла потерять её
+    // позже: сохранённый `read_only` и боковая копия сверяются с отчётом перед самым запуском.
+    // Отказ идёт раньше любых изменений разговора, откатывать после него нечего.
+    refuse_missing_sandbox(
+        conn,
+        conversation_id,
+        machine_id,
+        &row.try_get::<String, _>("harness")?,
+        fork.is_some(),
+        correlation_id,
+    )
+    .await?;
     if resolved.revision != preset_revision {
         crate::conversations::pin_preset_revision_in_tx(
             conn,
@@ -580,6 +596,52 @@ pub async fn start_in_tx_with_native(
         .await?;
     }
     Ok(started)
+}
+
+/// Отказ запуску, который по текущему отчёту машины не сможет работать без песочницы.
+/// `fork` — боковая копия: адаптер форкает её в `read_only` при любом режиме разговора.
+///
+/// Режим берётся тот, с которым запуск уйдёт на самом деле: ожидающие настройки, не прошедшие
+/// проверку, отбрасываются здесь же, и тогда действует прежний режим.
+async fn refuse_missing_sandbox(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    machine_id: Uuid,
+    harness: &str,
+    fork: bool,
+    correlation_id: Uuid,
+) -> Result<(), ExecutionError> {
+    let reason: String = sqlx::query_scalar(
+        "select sandbox_unavailable from machine_harnesses where machine_id=$1 and harness=$2",
+    )
+    .bind(machine_id)
+    .bind(harness)
+    .fetch_optional(&mut *conn)
+    .await?
+    .unwrap_or_default();
+    if reason.is_empty() {
+        return Ok(());
+    }
+    let mode = if fork {
+        "read_only".to_owned()
+    } else {
+        let (pending, _) =
+            crate::conversations::revalidate_pending_in_tx(conn, conversation_id, correlation_id)
+                .await?;
+        match pending["permission_mode"].as_str() {
+            Some(mode) => mode.to_owned(),
+            None => {
+                sqlx::query_scalar("select permission_mode from conversations where id=$1")
+                    .bind(conversation_id)
+                    .fetch_one(conn)
+                    .await?
+            }
+        }
+    };
+    if crate::conversations::needs_missing_sandbox(harness, &mode, &reason) {
+        return Err(ExecutionError::CodexSandboxUnavailable);
+    }
+    Ok(())
 }
 
 pub async fn set_state(

@@ -578,6 +578,7 @@ fn submit_failure(error: &SubmitError) -> (&'static str, bool) {
     match error {
         SubmitError::QueueFull { .. } => ("queue_full", false),
         SubmitError::ConversationClosed => ("conversation_closed", true),
+        SubmitError::CodexSandboxUnavailable => ("codex_sandbox_unavailable", true),
         SubmitError::ConversationNotFound => ("conversation_not_found", true),
         SubmitError::SystemConversation => ("system_conversation", true),
         SubmitError::ResourceLimit { .. } => ("resource_limit", true),

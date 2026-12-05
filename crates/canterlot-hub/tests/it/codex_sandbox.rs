@@ -273,3 +273,155 @@ async fn machine_snapshot_names_the_sandbox_reason() {
     let (_, machine) = f.send(Method::GET, &path, None).await;
     assert!(codex(&machine)["sandbox_unavailable"].is_null());
 }
+
+impl Fixture {
+    /// Остановленное исполнение после принятого хода: так сессия ждёт «Возобновить».
+    async fn stop(&self, id: Uuid) {
+        sqlx::query("delete from executions where conversation_id=$1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "insert into executions(id,conversation_id,generation,state,native_conversation_id)
+             values($1,$2,100,'stopped','native')",
+        )
+        .bind(Uuid::now_v7())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn resume(&self, id: Uuid) -> (u16, Value) {
+        self.send(
+            Method::POST,
+            &format!("/api/v1/conversations/{id}/resume"),
+            Some(json!({})),
+        )
+        .await
+    }
+
+    async fn executions(&self, id: Uuid) -> i64 {
+        sqlx::query_scalar("select count(*) from executions where conversation_id=$1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    /// Режим, с которым хаб отправил последний запуск.
+    async fn dispatched_mode(&self, id: Uuid) -> String {
+        sqlx::query_scalar(
+            "select c.payload->>'permission_mode' from commands c
+               join executions e on e.id=c.execution_id
+              where c.conversation_id=$1 and c.kind='start_execution'
+              order by e.generation desc limit 1",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn say(&self, id: Uuid) -> (u16, Value) {
+        self.send(
+            Method::POST,
+            &format!("/api/v1/conversations/{id}/inputs"),
+            Some(json!({"content":[{"type":"text","text":"вопрос"}]})),
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn saved_codex_read_only_session_does_not_start_after_the_sandbox_is_lost() {
+    let f = Fixture::new(testkit::db().await).await;
+    f.report("").await;
+    let id = f.conversation("codex", "read_only").await;
+    f.stop(id).await;
+    f.report(REASON).await;
+
+    let (status, body) = f.resume(id).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], CODE, "{body}");
+    let (status, body) = f
+        .send(
+            Method::POST,
+            &format!("/api/v1/conversations/{id}/executions"),
+            None,
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], CODE, "{body}");
+    assert_eq!(f.executions(id).await, 1, "новый запуск не заведён");
+
+    // Режим меняют, и сессия запускается с ним.
+    let (status, body) = f
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/conversations/{id}/settings"),
+            Some(json!({"permission_mode":"bypass"})),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = f.resume(id).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(f.dispatched_mode(id).await, "bypass");
+
+    // Другому харнессу той же машины `read_only` песочница Codex не нужна.
+    let claude = f.conversation("claude_code", "read_only").await;
+    f.stop(claude).await;
+    let (status, body) = f.resume(claude).await;
+    assert_eq!(status, 201, "{body}");
+}
+
+/// Ожидающие настройки, отброшенные перед запуском, возвращают действующий `read_only`:
+/// проверяется режим, с которым запуск уйдёт, а не тот, что просили.
+#[tokio::test]
+async fn rejected_pending_settings_do_not_bring_back_read_only_without_the_sandbox() {
+    let f = Fixture::new(testkit::db().await).await;
+    f.report("").await;
+    let id = f.conversation("codex", "read_only").await;
+    f.stop(id).await;
+    f.report(REASON).await;
+    sqlx::query("update conversations set pending_settings=$2 where id=$1")
+        .bind(id)
+        .bind(json!({"permission_mode":"gone"}))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let (status, body) = f.resume(id).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], CODE, "{body}");
+    assert_eq!(f.executions(id).await, 1);
+}
+
+#[tokio::test]
+async fn existing_codex_side_chat_does_not_start_after_the_sandbox_is_lost() {
+    let f = Fixture::new(testkit::db().await).await;
+    f.report("").await;
+    let parent = f.parent("codex").await;
+    let (status, body) = f.side(parent).await;
+    assert_eq!(status, 201, "{body}");
+    let side: Uuid = body["conversation_id"].as_str().unwrap().parse().unwrap();
+    f.report(REASON).await;
+
+    let (status, body) = f.say(side).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], CODE, "{body}");
+    assert_eq!(f.executions(side).await, 0, "копия не запущена");
+    // История копии остаётся доступной.
+    let (status, body) = f
+        .send(Method::GET, &format!("/api/v1/conversations/{side}"), None)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let (status, again) = f.side(parent).await;
+    assert_eq!(status, 200, "{again}");
+
+    f.report("").await;
+    let (status, body) = f.say(side).await;
+    assert_eq!(status, 201, "{body}");
+    assert_eq!(f.executions(side).await, 1);
+}

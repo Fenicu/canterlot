@@ -669,6 +669,9 @@ impl From<SubmitError> for ApiError {
             SubmitError::ConversationNotFound => ApiError::new(ErrorCode::NotFound),
             SubmitError::SystemConversation => ApiError::new(ErrorCode::SystemConversation),
             SubmitError::ConversationClosed => ApiError::new(ErrorCode::ConversationClosed),
+            SubmitError::CodexSandboxUnavailable => {
+                ApiError::new(ErrorCode::CodexSandboxUnavailable)
+            }
             SubmitError::Db(error) => error.into(),
         }
     }
@@ -713,6 +716,9 @@ impl From<ExecutionError> for ApiError {
             ExecutionError::MachineIsRunner => ApiError::new(ErrorCode::MachineIsRunner),
             ExecutionError::SystemConversation => ApiError::new(ErrorCode::SystemConversation),
             ExecutionError::WorktreeRemoved => ApiError::new(ErrorCode::WorktreeRemoved),
+            ExecutionError::CodexSandboxUnavailable => {
+                ApiError::new(ErrorCode::CodexSandboxUnavailable)
+            }
             ExecutionError::ParentRewinding => refusal("side_parent_busy"),
             ExecutionError::ProviderBusy => ApiError::new(ErrorCode::DbUnavailable),
             ExecutionError::InvalidTransition { .. } => ApiError::new(ErrorCode::InvalidState),

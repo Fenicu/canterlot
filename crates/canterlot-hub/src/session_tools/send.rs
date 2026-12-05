@@ -54,6 +54,9 @@ pub(super) fn submit_error(error: SubmitError) -> ToolError {
     match error {
         SubmitError::QueueFull { .. } => ToolError::new(ToolErrorCode::QueueFull),
         SubmitError::ConversationClosed => ToolError::new(ToolErrorCode::ConversationClosed),
+        SubmitError::CodexSandboxUnavailable => {
+            ToolError::new(ToolErrorCode::CodexSandboxUnavailable)
+        }
         SubmitError::ConversationNotFound => ToolError::new(ToolErrorCode::SessionNotFound),
         SubmitError::SystemConversation => ToolError::new(ToolErrorCode::SystemConversation),
         SubmitError::ResourceLimit { .. } => ToolError::new(ToolErrorCode::TextTooLarge),

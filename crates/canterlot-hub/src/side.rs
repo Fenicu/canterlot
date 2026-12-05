@@ -508,6 +508,10 @@ pub(crate) async fn start_for_input_in_tx(
         Ok(_) => Ok(()),
         Err(executions::ExecutionError::AlreadyLive { .. }) => Ok(()),
         Err(executions::ExecutionError::Db(error)) => Err(SideError::Db(error)),
+        // У копии нет «Возобновить»: молча принятый вопрос так и остался бы в очереди.
+        Err(executions::ExecutionError::CodexSandboxUnavailable) => {
+            Err(SideError::CodexSandboxUnavailable)
+        }
         // Откат родителя зафиксировался между проверкой и стартом, форкать пока нечего или
         // сменившаяся строка пары занята: копию поднимет обход.
         Err(

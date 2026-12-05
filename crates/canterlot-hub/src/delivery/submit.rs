@@ -128,6 +128,8 @@ pub enum SubmitError {
     },
     ConversationNotFound,
     ConversationClosed,
+    /// Вопрос поднял бы боковую копию Codex, а её песочница на машине не работает.
+    CodexSandboxUnavailable,
     /// Служебный разговор облачных карточек не принимает сообщений.
     SystemConversation,
     Attachment(AttachmentError),
@@ -192,6 +194,7 @@ impl fmt::Debug for SubmitError {
                 .finish(),
             Self::ConversationNotFound => f.write_str("ConversationNotFound"),
             Self::ConversationClosed => f.write_str("ConversationClosed"),
+            Self::CodexSandboxUnavailable => f.write_str("CodexSandboxUnavailable"),
             Self::SystemConversation => f.write_str("SystemConversation"),
             Self::Attachment(error) => f.debug_tuple("Attachment").field(error).finish(),
             Self::Db(error) => {
@@ -221,6 +224,7 @@ impl fmt::Display for SubmitError {
             ),
             Self::ConversationNotFound => f.write_str("conversation not found"),
             Self::ConversationClosed => f.write_str("conversation closed"),
+            Self::CodexSandboxUnavailable => f.write_str("codex sandbox unavailable"),
             Self::SystemConversation => f.write_str("system conversation"),
             Self::Attachment(error) => write!(f, "attachment: {error}"),
             Self::Db(error) => {
