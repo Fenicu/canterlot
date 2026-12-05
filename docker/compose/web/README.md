@@ -22,8 +22,9 @@
 В режиме `off` точка входа отказывает, если `CANTERLOT_ORIGIN` не `localhost` и не
 `127.0.0.1`: защищённые cookie и WebAuthn на другом хосте требуют HTTPS.
 
-Прокси идёт только на `hub-upstream:8080` (адрес `upstream`-сети), заголовки
-`Remote-*`, `X-Forwarded-*` и `X-Canterlot-*` срезаются, секрет прокси добавляется из
+Прокси идёт только на `hub-upstream:8080` (адрес `upstream`-сети), присланные клиентом
+заголовки `Remote-*`, `X-Forwarded-*` и `X-Canterlot-*` срезаются (остаётся только метка
+CSRF `X-Canterlot-Client: 1`), секрет прокси добавляется из
 `/run/secrets/proxy/secret`: том `proxy-secret` монтируется в `/run/secrets/proxy`. CSP приходит из выпуска, в нём пример `chat.example.com`
 заменяется на `{$CANTERLOT_SITE}` и раскрывается Caddy при старте.
 

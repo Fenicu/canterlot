@@ -7,8 +7,10 @@
     route {
         request_header -Remote-*
         request_header -X-Forwarded-*
-        request_header -X-Canterlot-Proxy
-        request_header -X-Canterlot-Client-Ip
+        vars canterlot_client "{header.X-Canterlot-Client}"
+        request_header -X-Canterlot-*
+        @pwa vars {vars.canterlot_client} 1
+        request_header @pwa X-Canterlot-Client 1
         header Content-Security-Policy "default-src 'self'; connect-src 'self' wss://192.0.2.10"
         header X-Content-Type-Options "nosniff"
         @maint {

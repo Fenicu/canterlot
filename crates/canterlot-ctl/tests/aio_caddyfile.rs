@@ -76,8 +76,11 @@ fn aio_caddyfile_scrubs_headers_before_proxy() {
         for scrub in [
             "request_header -Remote-*",
             "request_header -X-Forwarded-*",
-            "request_header -X-Canterlot-Proxy",
-            "request_header -X-Canterlot-Client-Ip",
+            // Метку CSRF читают до очистки семейства и возвращают после неё.
+            "vars canterlot_client \"{header.X-Canterlot-Client}\"",
+            "request_header -X-Canterlot-*",
+            "@pwa vars {vars.canterlot_client} 1",
+            "request_header @pwa X-Canterlot-Client 1",
         ] {
             let at = text
                 .find(scrub)

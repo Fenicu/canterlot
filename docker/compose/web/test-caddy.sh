@@ -92,4 +92,62 @@ authenticated_request_reaches_the_hub() {
     ok authenticated_request_reaches_the_hub
 }
 
+# Изменяющий запрос PWA: без `X-Canterlot-Client: 1` хаб отвечает origin_rejected.
+mutating_pwa_request_keeps_the_client_marker() {
+    local body
+    body=$(fetch --header 'Origin: http://localhost:8480' --header 'X-Canterlot-Client: 1' \
+        --header 'Content-Type: application/json' --post-data '{}' \
+        http://localhost/api/v1/auth/logout) \
+        || fail "изменяющий запрос не прошёл: $(cat "$tmp/headers")"
+    [[ $body == *'client=[1] '* ]] || fail "метка клиента не дошла до хаба: $body"
+    ok mutating_pwa_request_keeps_the_client_marker
+}
+
+client_headers_of_the_family_are_stripped() {
+    local body
+    body=$(fetch --header 'X-Canterlot-Client: 1' \
+        --header 'X-Canterlot-Proxy: forged' --header 'X-Canterlot-Client-Ip: 203.0.113.7' \
+        --header 'X-Canterlot-Proxy-Leak: 1' --header 'x-canterlot-extra: forged' \
+        --header 'Remote-User: owner' http://localhost/api/v1/me) \
+        || fail "подделанный секрет прокси не заменён настоящим: $(cat "$tmp/headers")"
+    [[ $body == *'extra=[] '* && $body == *'leak=[] '* && $body == *'remote=[]'* ]] \
+        || fail "присланные клиентом заголовки дошли до хаба: $body"
+    [[ $body != *203.0.113.7* && $body != *'ip=[] '* ]] \
+        || fail "адрес клиента назначил не прокси: $body"
+    ok client_headers_of_the_family_are_stripped
+}
+
+# Метка проходит только в том виде, в каком её шлёт PWA: ровно одно значение `1`.
+other_client_markers_are_stripped() {
+    local body
+    body=$(fetch --header 'X-Canterlot-Client: forged' http://localhost/api/v1/me) \
+        || fail "запрос не прошёл: $(cat "$tmp/headers")"
+    [[ $body == *'client=[] '* ]] || fail "чужое значение метки дошло до хаба: $body"
+    body=$(fetch --header 'X-Canterlot-Client: 1' --header 'X-Canterlot-Client: 1' \
+        http://localhost/api/v1/me) || fail "запрос не прошёл: $(cat "$tmp/headers")"
+    [[ $body == *'client=[] '* ]] || fail "двойная метка дошла до хаба одной: $body"
+    ok other_client_markers_are_stripped
+}
+
+# Правка общего маршрута касается и установщика: Caddy должен принимать все эталоны.
+every_golden_caddyfile_adapts() {
+    local file mode
+    for mode in acme external self-signed; do
+        docker cp "crates/canterlot-ctl/tests/golden/$mode/Caddyfile" "$web:/tmp/Caddyfile.$mode"
+        docker exec "$web" caddy adapt --adapter caddyfile --config "/tmp/Caddyfile.$mode" \
+            >/dev/null 2>"$tmp/headers" || fail "$mode не разбирается: $(cat "$tmp/headers")"
+    done
+    for file in off acme internal; do
+        docker exec -e CANTERLOT_SITE=canterlot.example.internal \
+            -e CANTERLOT_WS_ORIGIN=wss://canterlot.example.internal "$web" \
+            caddy validate --adapter caddyfile --config "/etc/caddy/Caddyfile.$file" \
+            >/dev/null 2>"$tmp/headers" || fail "образ web, $file: $(cat "$tmp/headers")"
+    done
+    ok every_golden_caddyfile_adapts
+}
+
 authenticated_request_reaches_the_hub
+mutating_pwa_request_keeps_the_client_marker
+client_headers_of_the_family_are_stripped
+other_client_markers_are_stripped
+every_golden_caddyfile_adapts

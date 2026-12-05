@@ -277,11 +277,17 @@ pub fn render_aio_caddyfile(mode: AioTls, csp: &str) -> String {
 
 /// Тело маршрута за обратным прокси, общее для установщика и образа web. Отличаются только
 /// параметры [`Proxy`] и первая директива `route` (`lead`).
+///
+/// Из присланных клиентом `X-Canterlot-*` до хаба доходит только метка CSRF
+/// `X-Canterlot-Client: 1` (без неё хаб отвергает изменяющие запросы): её значение читается
+/// до очистки семейства. Секрет и адрес клиента добавляет только `header_up`.
 const ROUTE_BODY: &str = r#"    route {
 __LEAD__        request_header -Remote-*
         request_header -X-Forwarded-*
-        request_header -X-Canterlot-Proxy
-        request_header -X-Canterlot-Client-Ip
+        vars canterlot_client "{header.X-Canterlot-Client}"
+        request_header -X-Canterlot-*
+        @pwa vars {vars.canterlot_client} 1
+        request_header @pwa X-Canterlot-Client 1
         header Content-Security-Policy "__CSP__"
         header X-Content-Type-Options "nosniff"
         @maint {
