@@ -26,7 +26,7 @@ pub struct CurrentSettings {
 }
 
 // Запись model/list для проверки настроек.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModelEntry {
     pub id: String,
     pub title: String,

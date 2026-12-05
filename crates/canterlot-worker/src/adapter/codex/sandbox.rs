@@ -51,6 +51,11 @@ const NAMESPACE_MARKERS: [&str; 5] = [
     "setting up uid map",
 ];
 
+/// Проба не получила ответа о машине (срок или собственный сбой): такой исход повторяют.
+pub fn is_transient(reason: &str) -> bool {
+    reason == TIMED_OUT || reason == PROBE_FAILED
+}
+
 /// Так оболочка называет запрет записи: `EROFS` у bubblewrap, `EACCES` у Landlock,
 /// `EPERM` у seccomp. Оболочка идёт с `LC_ALL=C`.
 const DENIAL_MARKERS: [&str; 3] = [

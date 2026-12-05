@@ -106,7 +106,7 @@ impl VersionPolicy {
 
 /// Успешная проба помнится по самому бинарнику: путь, размер, mtime и inode.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Identity {
+pub(crate) struct Identity {
     size: u64,
     mtime: i64,
     mtime_nsec: i64,
@@ -137,7 +137,7 @@ pub fn resolve(executable: &Path) -> Option<PathBuf> {
     Some(std::fs::canonicalize(&found).unwrap_or(found))
 }
 
-fn identity(executable: &Path) -> Option<(PathBuf, Identity)> {
+pub(crate) fn identity(executable: &Path) -> Option<(PathBuf, Identity)> {
     use std::os::unix::fs::MetadataExt;
     let path = resolve(executable)?;
     let meta = std::fs::metadata(&path).ok()?;

@@ -60,6 +60,17 @@ impl CatalogState {
                 self.claude_version = Some(version);
             }
             Slot::Codex { catalog, latest } => {
+                // Повторные пробы идут по периоду, поэтому пишется только смена вердикта.
+                let known = self.codex.as_ref().map(|c| c.sandbox_unavailable);
+                if !catalog.sandbox_unavailable.is_empty()
+                    && known != Some(catalog.sandbox_unavailable)
+                {
+                    tracing::warn!(
+                        kind = "codex_sandbox_unavailable",
+                        reason = catalog.sandbox_unavailable,
+                        "Codex sandbox is unavailable; read_only is not offered"
+                    );
+                }
                 self.latest.insert("codex", latest);
                 self.codex = Some(catalog);
             }
@@ -474,6 +485,15 @@ impl Catalogs {
             .is_some_and(|catalog| opencode::has_go(&catalog.models))
     }
 
+    /// Нынешний вердикт Codex о песочнице — не ответ о машине.
+    fn codex_sandbox_unanswered(&self) -> bool {
+        let state = self.state.lock().expect("catalog lock");
+        state
+            .codex
+            .as_ref()
+            .is_some_and(|catalog| codex::sandbox::is_transient(catalog.sandbox_unavailable))
+    }
+
     /// Провайдеры, из-за пропажи которых эту повторную пробу надо отложить.
     fn held_back(&self, slot: &Slot, losses: u32) -> Option<Vec<String>> {
         let Slot::OpenCode { catalog, .. } = slot else {
@@ -499,8 +519,12 @@ impl Catalogs {
                     state.opencode.as_ref() == Some(catalog)
                         && state.latest.get("opencode") == Some(latest)
                 }
-                // Claude Code и Codex не повторяются: такой слот всегда новый.
-                Slot::Claude { .. } | Slot::Codex { .. } => false,
+                Slot::Codex { catalog, latest } => {
+                    state.codex.as_ref() == Some(catalog)
+                        && state.latest.get("codex") == Some(latest)
+                }
+                // Claude Code не повторяется: такой слот всегда новый.
+                Slot::Claude { .. } => false,
             }
         };
         if same {
@@ -657,8 +681,10 @@ impl Schedule {
 
 impl Refresh {
     /// Pi: `pi login` и смена моделей пишут `auth.json` и `models.json` каталога
-    /// агента владельца; их смена запускает пробу раньше периода. OpenCode
-    /// повторяется только по периоду. Claude Code и Codex не повторяются.
+    /// агента владельца; их смена запускает пробу раньше периода. Codex: раньше
+    /// периода пробу запускает замена самого CLI, иначе отчёт хранил бы вердикт о
+    /// песочнице прежнего; период ловит смену версии за неизменной обёрткой.
+    /// OpenCode повторяется только по периоду. Claude Code не повторяется.
     pub(super) fn for_probe(
         probe: &Probe,
         config: &WorkerConfig,
@@ -674,7 +700,8 @@ impl Refresh {
                 vec![owner.join("auth.json"), owner.join("models.json")]
             }
             Probe::OpenCode(_) => Vec::new(),
-            Probe::Claude(_) | Probe::Codex(_) => return None,
+            Probe::Codex(cfg) => vec![cfg.executable.clone()],
+            Probe::Claude(_) => return None,
         };
         let probe = probe.clone();
         let data_dir = config.data_dir.clone();
@@ -733,16 +760,24 @@ fn judge_reprobe<'a>(current: &'a [ModelEntry], new: &[ModelEntry], losses: u32)
     }
 }
 
-/// Метаданные (изменение, размер) наблюдаемых файлов: содержимое не читается.
-fn metadata_snapshot(files: &[std::path::PathBuf]) -> Vec<(Option<std::time::SystemTime>, u64)> {
+/// Метаданные наблюдаемых файлов, содержимое не читается. Путь берётся разрешённый (голое
+/// имя ищется в `PATH`) вместе с inode: переставленная ссылка на файл того же размера и
+/// времени тоже замена.
+fn metadata_snapshot(
+    files: &[std::path::PathBuf],
+) -> Vec<Option<(std::path::PathBuf, cli_version::Identity)>> {
     files
         .iter()
-        .map(|file| {
-            std::fs::metadata(file)
-                .map(|meta| (meta.modified().ok(), meta.len()))
-                .unwrap_or((None, 0))
-        })
+        .map(|file| cli_version::identity(file))
         .collect()
+}
+
+/// Срок скорого повтора: те же паузы, что у повторов после неудачи на старте, не дольше
+/// периода.
+fn retry_soon(quick: &mut usize, interval: Duration) -> tokio::time::Instant {
+    let delay = RETRY_DELAYS[(*quick).min(RETRY_DELAYS.len() - 1)];
+    *quick += 1;
+    tokio::time::Instant::now() + delay.min(interval)
 }
 
 /// Повторные пробы до остановки воркера. Смена метаданных и период дают одну
@@ -766,6 +801,12 @@ pub(super) async fn refresh_loop(
     let mut warned_at = tokio::time::Instant::now();
     // Сколько проб подряд вернули каталог без целого провайдера.
     let mut losses = 0;
+    // Сколько скорых повторов подряд уже назначено: пауза растёт, как при старте.
+    let mut quick = 0;
+    // Стартовая проба могла не получить ответа о песочнице: период для этого долог.
+    if matches!(probe, Probe::Codex(_)) && catalogs.codex_sandbox_unanswered() {
+        next_periodic = retry_soon(&mut quick, schedule.interval);
+    }
     loop {
         let fire = tokio::select! {
             _ = super::stopped(&mut shutdown) => return,
@@ -804,6 +845,13 @@ pub(super) async fn refresh_loop(
                     continue;
                 }
                 losses = 0;
+                if matches!(&slot, Slot::Codex { catalog, .. }
+                    if codex::sandbox::is_transient(catalog.sandbox_unavailable))
+                {
+                    next_periodic = retry_soon(&mut quick, schedule.interval);
+                } else {
+                    quick = 0;
+                }
                 if catalogs.insert_if_changed(&config, slot) {
                     tracing::info!(
                         kind = probe.discovered_kind(),
@@ -815,6 +863,10 @@ pub(super) async fn refresh_loop(
             Err(reason) => {
                 // Сбой между неполными пробами рвёт их череду.
                 losses = 0;
+                // Codex после замены CLI нельзя оставлять со старым вердиктом до периода.
+                if matches!(probe, Probe::Codex(_)) {
+                    next_periodic = retry_soon(&mut quick, schedule.interval);
+                }
                 // Прежний каталог остаётся: сбой входа или CLI не должен
                 // скрывать харнесс до следующего успеха.
                 if warned_at.elapsed() >= FAILURE_WARN_EVERY {
@@ -1232,6 +1284,199 @@ executable = "/opt/opencode"
             assert_eq!(opencode::go_remembered(&config.data_dir), probes < 5);
             assert_eq!(catalogs.has_opencode_go(), probes < 5);
         }
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    fn codex_slot(sandbox_unavailable: &'static str) -> Slot {
+        Slot::Codex {
+            catalog: CodexCatalog {
+                version: CliVersion::Verified("0.172.0".into()),
+                models: Vec::new(),
+                sandbox_unavailable,
+            },
+            latest: "0.172.0".to_owned(),
+        }
+    }
+
+    fn codex_sandbox_of(report: &MachineReport) -> String {
+        report
+            .harnesses
+            .iter()
+            .find(|harness| harness.harness == "codex")
+            .expect("codex in the report")
+            .sandbox_unavailable
+            .clone()
+    }
+
+    /// Каталог с Codex, его вердикт о песочнице и повторная проба двойника.
+    fn codex_rig(
+        root: &Path,
+        sandbox_unavailable: &'static str,
+        watch: &[PathBuf],
+        answers: Vec<Result<Slot, String>>,
+    ) -> (Rig, WorkerConfig, Arc<Catalogs>) {
+        let mut config = test_config(root);
+        config.codex = Some(CodexConfig::default());
+        let catalogs = Arc::new(Catalogs::new());
+        catalogs.insert(&config, codex_slot(sandbox_unavailable));
+        let mut rig = rig(watch, answers);
+        rig.refresh.probe = Probe::Codex(CodexConfig::default());
+        (rig, config, catalogs)
+    }
+
+    /// Прогоняет повторные пробы по паузному времени: шаг, число проб после него,
+    /// ушёл ли отчёт и какой в нём вердикт.
+    async fn codex_steps(
+        refresh: Refresh,
+        config: WorkerConfig,
+        catalogs: Arc<Catalogs>,
+        probes: Arc<AtomicUsize>,
+        steps: &[(u64, usize, bool, &str)],
+    ) {
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+        let schedule = Schedule {
+            interval: Duration::from_secs(600),
+            watch_interval: Duration::from_secs(3600),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(refresh_loop(refresh, schedule, catalogs, config, shutdown));
+        tokio::task::yield_now().await;
+        for &(seconds, count, reported, verdict) in steps {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(probes.load(Ordering::SeqCst), count, "after {seconds}s");
+            assert_eq!(
+                reports.has_changed().expect("report watch open"),
+                reported,
+                "after probe {count}"
+            );
+            assert_eq!(codex_sandbox_of(&reports.borrow_and_update()), verdict);
+        }
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Таймаут и сбой самой пробы — не ответ о машине: они повторяются скоро и с растущей
+    /// паузой, а после ясного ответа проба идёт снова по периоду.
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_codex_sandbox_verdict_is_retried_soon() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (rig, config, catalogs) = codex_rig(
+            root.path(),
+            "sandbox_probe_timeout",
+            &[],
+            vec![
+                Ok(codex_slot("sandbox_probe_failed")),
+                Ok(codex_slot("")),
+                Ok(codex_slot("")),
+            ],
+        );
+        codex_steps(
+            rig.refresh,
+            config,
+            catalogs,
+            rig.probes,
+            &[
+                (14, 0, false, "sandbox_probe_timeout"),
+                (1, 1, true, "sandbox_probe_failed"),
+                (29, 1, false, "sandbox_probe_failed"),
+                (1, 2, true, ""),
+                (599, 2, false, ""),
+                // Тот же каталог по периоду отчёт не повторяет.
+                (1, 3, false, ""),
+            ],
+        )
+        .await;
+    }
+
+    /// Ясный отказ повторяется только по периоду, а сорвавшаяся проба Codex — скоро.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_codex_reprobe_is_retried_soon_and_a_denial_is_not() {
+        let root = tempfile::TempDir::new().unwrap();
+        let denied = "bwrap_namespace_denied";
+        let (rig, config, catalogs) = codex_rig(
+            root.path(),
+            denied,
+            &[],
+            vec![Err("model/list failed".to_owned()), Ok(codex_slot(denied))],
+        );
+        codex_steps(
+            rig.refresh,
+            config,
+            catalogs,
+            rig.probes,
+            &[
+                (599, 0, false, denied),
+                (1, 1, false, denied),
+                (15, 2, false, denied),
+                (599, 2, false, denied),
+            ],
+        )
+        .await;
+    }
+
+    /// Замена CLI под работающим воркером запускает новую пробу, даже если подменили только
+    /// цель ссылки, а размер и время файла совпали.
+    #[tokio::test(start_paused = true)]
+    async fn a_replaced_codex_executable_is_probed_again() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (old, new) = (root.path().join("codex-1"), root.path().join("codex-2"));
+        let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for path in [&old, &new] {
+            std::fs::write(path, "same").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(stamp)
+                .unwrap();
+        }
+        let link = root.path().join("codex");
+        std::os::unix::fs::symlink(&old, &link).unwrap();
+        let mut config = test_config(root.path());
+        let codex = CodexConfig {
+            executable: link.clone(),
+            ..Default::default()
+        };
+        config.codex = Some(codex.clone());
+        let catalogs = Arc::new(Catalogs::new());
+        catalogs.insert(&config, codex_slot(""));
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+
+        let mut refresh = Refresh::for_probe(&Probe::Codex(codex), &config, &catalogs)
+            .expect("Codex is probed again");
+        let rig = rig(&[], vec![Ok(codex_slot("bwrap_namespace_denied"))]);
+        refresh.discover = rig.refresh.discover;
+        let schedule = Schedule {
+            interval: Duration::from_secs(3600),
+            watch_interval: Duration::from_secs(30),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(refresh_loop(
+            refresh,
+            schedule,
+            catalogs.clone(),
+            config.clone(),
+            shutdown,
+        ));
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 0);
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&new, &link).unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        rig.signal.notified().await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            codex_sandbox_of(&reports.borrow_and_update()),
+            "bwrap_namespace_denied"
+        );
 
         task.abort();
         let _ = task.await;

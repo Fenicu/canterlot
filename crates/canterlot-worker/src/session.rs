@@ -1038,7 +1038,7 @@ impl Worker {
                         &self.catalogs,
                         shutdown.clone(),
                     ));
-                    // Pi и OpenCode: повторные пробы каталога без перезапуска воркера.
+                    // Pi, OpenCode и Codex: повторные пробы каталога без перезапуска воркера.
                     if let Some(refresh) =
                         catalog::Refresh::for_probe(&probe, &self.config, &self.catalogs)
                     {

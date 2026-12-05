@@ -49,7 +49,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 use uuid::Uuid;
 
 // Каталог моделей из зонда worker start: версия CLI и записи model/list.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct CodexCatalog {
     pub version: version::CliVersion,
     pub models: Vec<ModelEntry>,
@@ -116,13 +116,6 @@ pub async fn discover_with_cache(
             Ok(pages) => {
                 let sandbox_unavailable =
                     sandbox::probe(&cfg.executable, sandbox_scratch, sandbox::PROBE_TIMEOUT).await;
-                if !sandbox_unavailable.is_empty() {
-                    tracing::warn!(
-                        kind = "codex_sandbox_unavailable",
-                        reason = sandbox_unavailable,
-                        "Codex sandbox is unavailable; read_only is not offered"
-                    );
-                }
                 return Ok(CodexCatalog {
                     version,
                     models: pages.iter().flat_map(model_entries).collect(),
