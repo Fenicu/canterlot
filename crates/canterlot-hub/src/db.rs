@@ -66,6 +66,35 @@ pub async fn schema_newer_than(
     }))
 }
 
+/// Где стоит схема базы относительно миграций бинаря.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaState {
+    /// Старшая применённая версия.
+    pub from: i64,
+    /// Старшая версия, известная бинарю.
+    pub to: i64,
+    /// Есть ли у бинаря неприменённые миграции.
+    pub pending: bool,
+}
+
+pub async fn schema_state(
+    pool: &sqlx::PgPool,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<SchemaState, sqlx::Error> {
+    let applied = applied_versions(pool).await?;
+    Ok(SchemaState {
+        from: applied.iter().copied().max().unwrap_or(0),
+        to: migrator
+            .iter()
+            .map(|migration| migration.version)
+            .max()
+            .unwrap_or(0),
+        pending: migrator.iter().any(|migration| {
+            migration.migration_type.is_up_migration() && !applied.contains(&migration.version)
+        }),
+    })
+}
+
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;

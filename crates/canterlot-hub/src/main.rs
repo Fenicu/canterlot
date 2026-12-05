@@ -415,6 +415,19 @@ async fn run(args: Args) -> Result<(), String> {
                     DeploymentKind::Installer | DeploymentKind::Manual => newer.to_string(),
                 });
             }
+            // В compose мигрирует только `init`: он сначала снимает и проверяет дамп.
+            if config.deployment.kind == DeploymentKind::Compose {
+                let schema = db::schema_state(&pool, &db::MIGRATOR)
+                    .await
+                    .map_err(|_| "db_error".to_owned())?;
+                if schema.pending {
+                    return Err(format!(
+                        "pending_migrations from={} to={}; run the init service first \
+                         (docker compose up -d); see docs/deploy/compose.md#restore",
+                        schema.from, schema.to
+                    ));
+                }
+            }
             db::MIGRATOR
                 .run(&pool)
                 .await
@@ -915,6 +928,7 @@ mod tests {
             "installation::check_manifest",
             // Только чтение `_sqlx_migrations`: классификатору выката знать о нём не нужно.
             "db::schema_newer_than",
+            "db::schema_state",
             "db::migration_error_code",
             "sqlx::query_scalar",
             "installation::check",

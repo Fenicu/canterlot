@@ -1638,14 +1638,16 @@ fn serving_config(fx: &Fx) -> std::path::PathBuf {
     path
 }
 
-/// `serve` пишет отметку, по которой следующий `bootstrap` закрывает попытку обновления.
-#[tokio::test]
-async fn serve_records_successful_start() -> TestResult {
+/// `serve` с конфигом `config`, пока в журнале не встретится `needle` или процесс не выйдет:
+/// строки журнала и сам процесс, чтобы он жил, пока тест на него смотрит.
+async fn serve_until(
+    config: &Path,
+    needle: &str,
+) -> std::io::Result<(Vec<String>, tokio::process::Child)> {
     use tokio::io::{AsyncBufReadExt, BufReader};
-    let (_pool, fx) = installed().await;
     let mut hub = tokio::process::Command::new(env!("CARGO_BIN_EXE_canterlot-hub"))
         .args(["serve", "--config"])
-        .arg(serving_config(&fx))
+        .arg(config)
         .env_clear()
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -1654,21 +1656,100 @@ async fn serve_records_successful_start() -> TestResult {
     let seen = tokio::time::timeout(Duration::from_secs(60), async {
         let mut seen = Vec::new();
         while let Some(line) = lines.next_line().await? {
-            let recorded = line.contains("start_recorded");
+            let found = line.contains(needle);
             seen.push(line);
-            if recorded {
-                return Ok::<_, std::io::Error>(seen);
+            if found {
+                break;
             }
         }
-        Err(std::io::Error::other(seen.join("\n")))
+        Ok::<_, std::io::Error>(seen)
     })
     .await??;
-    assert!(!seen.is_empty());
+    Ok((seen, hub))
+}
+
+/// `serve` пишет отметку, по которой следующий `bootstrap` закрывает попытку обновления.
+#[tokio::test]
+async fn serve_records_successful_start() -> TestResult {
+    let (_pool, fx) = installed().await;
+    let (seen, mut hub) = serve_until(&serving_config(&fx), "start_recorded").await?;
+    assert!(
+        seen.last()
+            .is_some_and(|line| line.contains("start_recorded")),
+        "{seen:?}"
+    );
     assert_eq!(
         fs::read_to_string(fx.paths.started_marker())?,
         format!("{}\n", schema_of_binary())
     );
     hub.kill().await?;
+    Ok(())
+}
+
+/// Возвращает базу на схему до миграции с местом машины, как будто выпуск ещё не обновляли.
+async fn forget_machine_slot(pool: &PgPool) {
+    sqlx::raw_sql(
+        "alter table machines drop column slot;
+         delete from _sqlx_migrations where description = 'machine slot';",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn has_machine_slot(pool: &PgPool) -> bool {
+    sqlx::query_scalar(
+        "select exists(select 1 from information_schema.columns
+          where table_name = 'machines' and column_name = 'slot')",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// В compose миграции делает только `init`: он сначала снимает и проверяет дамп. Хаб,
+/// запущенный напрямую на прежней схеме (в том числе после неудачного `init`), обошёл бы это.
+/// Установщик и ручной запуск по-прежнему мигрируют из `serve`.
+#[tokio::test]
+async fn compose_serve_leaves_pending_migrations_to_init() -> TestResult {
+    let (pool, fx) = installed().await;
+    forget_machine_slot(&pool).await;
+    let from: i64 = sqlx::query_scalar("select max(version) from _sqlx_migrations")
+        .fetch_one(&pool)
+        .await?;
+    let compose = serving_config(&fx);
+    let (seen, mut hub) = serve_until(&compose, "migrations_applied").await?;
+    assert!(
+        !has_machine_slot(&pool).await,
+        "serve migrated a compose database: {seen:?}"
+    );
+    assert!(!hub.wait().await?.success());
+    assert_eq!(
+        seen.last().map(String::as_str),
+        Some(
+            format!(
+                "pending_migrations from={from} to={}; run the init service first \
+                 (docker compose up -d); see docs/deploy/compose.md#restore",
+                schema_of_binary()
+            )
+            .as_str()
+        ),
+        "{seen:?}"
+    );
+    assert!(!fx.paths.started_marker().exists());
+
+    let text = fs::read_to_string(&compose)?;
+    let manual = text[..text.find("[deployment]").unwrap()].to_owned();
+    let installer = text.replace("kind = \"compose\"", "kind = \"installer\"");
+    assert_ne!(installer, text);
+    for (kind, text) in [("manual", manual), ("installer", installer)] {
+        let config = fx._dir.path().join(format!("{kind}.toml"));
+        fs::write(&config, text)?;
+        let (seen, mut hub) = serve_until(&config, "migrations_applied").await?;
+        assert!(has_machine_slot(&pool).await, "{kind}: {seen:?}");
+        hub.kill().await?;
+        forget_machine_slot(&pool).await;
+    }
     Ok(())
 }
 

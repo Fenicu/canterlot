@@ -286,18 +286,9 @@ pub(super) async fn before_migration(
     paths: &AioPaths,
     migrator: &Migrator,
 ) -> Result<(), BootstrapError> {
-    let applied = crate::db::applied_versions(pool)
+    let crate::db::SchemaState { from, to, pending } = crate::db::schema_state(pool, migrator)
         .await
         .map_err(|error| BootstrapError::db("backup", &error))?;
-    let from = applied.iter().copied().max().unwrap_or(0);
-    let to = migrator
-        .iter()
-        .map(|migration| migration.version)
-        .max()
-        .unwrap_or(0);
-    let pending = migrator.iter().any(|migration| {
-        migration.migration_type.is_up_migration() && !applied.contains(&migration.version)
-    });
 
     let mut open = None;
     if let Some(mut attempt) = read_attempt(paths)? {
