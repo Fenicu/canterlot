@@ -98,7 +98,7 @@ bash scripts/check.sh
 
 ## Статическая публикация
 
-После `npm run build` Caddy обслуживает `web/build`, глубокие ссылки получают `200.html`. Последний шаг сборки — `web/scripts/precompress.mjs`: рядом с каждым сжимаемым файлом (`.js`, `.mjs`, `.css`, `.html`, `.json`, `.svg`, `.webmanifest`, `.txt`, `.xml`, `.map`; от 1 КиБ) лежат готовые `<name>.br` (Brotli 11, режим текста), `<name>.zst` (zstd 22) и `<name>.gz` (gzip 9, mtime 0), если сосед меньше оригинала. Эти файлы детерминированы и входят в архив выпуска; `file_server` отдаёт их вместо сжатия на лету. Статика публична: оболочка должна загрузиться, чтобы показать страницу входа, данных в сборке нет. API и WSS требуют сеанса хаба (ADR-0005). До проксирования удаляются присланные клиентом `Remote-*`, `X-Forwarded-*`, `X-Canterlot-Proxy` и `X-Canterlot-Client-Ip`; секрет и адрес клиента к хабу добавляет только `header_up`; адрес — `{remote_host}` (TCP-пир Caddy), не `{client_ip}`, который при глобальном `trusted_proxies` Caddy берётся из `X-Forwarded-For` ([HTTP](http.md#caddy)). Заголовок CSP формируется из `web/csp.mjs` с точными hashes bootstrap-скрипта текущей сборки и единственным `wss://<origin-host>`:
+После `npm run build` Caddy обслуживает `web/build`, глубокие ссылки получают `200.html`. Последний шаг сборки — `web/scripts/precompress.mjs`: рядом с каждым сжимаемым файлом (`.js`, `.mjs`, `.css`, `.html`, `.json`, `.svg`, `.webmanifest`, `.txt`, `.xml`, `.map`; от 1 КиБ) лежат готовые `<name>.br` (Brotli 11, режим текста), `<name>.zst` (zstd 22) и `<name>.gz` (gzip 9, mtime 0), если сосед меньше оригинала. Эти файлы детерминированы и входят в архив выпуска; `file_server` отдаёт их вместо сжатия на лету. Статика публична: оболочка должна загрузиться, чтобы показать страницу входа, данных в сборке нет. API и WSS требуют сеанса хаба (ADR-0005). До проксирования удаляются присланные клиентом `Remote-*`, `X-Forwarded-*` и все `X-Canterlot-*`, кроме метки CSRF `X-Canterlot-Client: 1`; секрет и адрес клиента к хабу добавляет только `header_up`; адрес — `{remote_host}` (TCP-пир Caddy), не `{client_ip}`, который при глобальном `trusted_proxies` Caddy берётся из `X-Forwarded-For` ([HTTP](http.md#caddy)). Заголовок CSP формируется из `web/csp.mjs` с точными hashes bootstrap-скрипта текущей сборки и единственным `wss://<origin-host>`:
 
 ```bash
 node web/scripts/print-csp.mjs https://chat.example
@@ -111,8 +111,10 @@ chat.example {
     route {
         request_header -Remote-*
         request_header -X-Forwarded-*
-        request_header -X-Canterlot-Proxy
-        request_header -X-Canterlot-Client-Ip
+        vars canterlot_client "{header.X-Canterlot-Client}"
+        request_header -X-Canterlot-*
+        @pwa vars {vars.canterlot_client} 1
+        request_header @pwa X-Canterlot-Client 1
         header Content-Security-Policy "{$CANTERLOT_CSP}"
         header X-Content-Type-Options "nosniff"
         @api path /api/* /healthz

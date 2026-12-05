@@ -87,15 +87,17 @@ sudo -u canterlot canterlot-hub auth recovery-link --config /etc/canterlot/hub.t
 
 ## Caddy
 
-Caddy раздаёт статику PWA без входа (оболочка должна загрузиться, чтобы показать страницу входа; данных в сборке нет) и проксирует `/api/*` вместе с WSS к хабу. Присланные клиентом `Remote-*`, `X-Forwarded-*`, `X-Canterlot-Proxy` и `X-Canterlot-Client-Ip` вычищаются навсегда, затем к запросу к хабу добавляются секрет и адрес клиента. Директивы внутри `route` выполняются в порядке записи.
+Caddy раздаёт статику PWA без входа (оболочка должна загрузиться, чтобы показать страницу входа; данных в сборке нет) и проксирует `/api/*` вместе с WSS к хабу. Присланные клиентом `Remote-*`, `X-Forwarded-*` и все `X-Canterlot-*` вычищаются навсегда; из последних до хаба доходит только метка CSRF `X-Canterlot-Client: 1`, без которой он отвергает изменяющие запросы. Затем к запросу к хабу добавляются секрет и адрес клиента. Так же устроены Caddyfile установщика и образа web [compose-поставки](deploy/compose.md). Директивы внутри `route` выполняются в порядке записи.
 
 ```caddyfile
 chat.example {
     route {
         request_header -Remote-*
         request_header -X-Forwarded-*
-        request_header -X-Canterlot-Proxy
-        request_header -X-Canterlot-Client-Ip
+        vars canterlot_client "{header.X-Canterlot-Client}"
+        request_header -X-Canterlot-*
+        @pwa vars {vars.canterlot_client} 1
+        request_header @pwa X-Canterlot-Client 1
 
         @api path /api/* /healthz /readyz
         handle @api {
@@ -113,7 +115,7 @@ chat.example {
 }
 ```
 
-`{remote_host}` — адрес непосредственного собеседника Caddy (TCP-пир), его клиент подделать не может. Вариант только для своего доверенного CDN или прокси перед Caddy: `{client_ip}` вместе с глобальной опцией Caddy `servers { trusted_proxies … }`, перечисляющей ровно адреса этого прокси. Осторожно: `{client_ip}` вычисляется из `X-Forwarded-For` для любого пира из глобального `trusted_proxies` и раньше, чем `request_header -X-Forwarded-*`; при широком списке (например `static private_ranges`) клиент из такой сети сам выбирает адрес, а с ним корзину перебора, IP в списке сеансов и пуш о новой стране. Без CDN — только `{remote_host}`. Адрес Caddy (или сеть контейнера) укажите в `[http].trusted_proxies` хаба.
+`{remote_host}` — адрес непосредственного собеседника Caddy (TCP-пир), его клиент подделать не может. Вариант только для своего доверенного CDN или прокси перед Caddy: `{client_ip}` вместе с глобальной опцией Caddy `servers { trusted_proxies … }`, перечисляющей ровно адреса этого прокси; так делает режим `external` установщика, который добавляет `trusted_proxies_strict` и обрывает запросы от всех, кроме внешнего прокси. Осторожно: `{client_ip}` вычисляется из `X-Forwarded-For` для любого пира из глобального `trusted_proxies` и раньше, чем `request_header -X-Forwarded-*`; при широком списке (например `static private_ranges`) клиент из такой сети сам выбирает адрес, а с ним корзину перебора, IP в списке сеансов и пуш о новой стране. Без CDN — только `{remote_host}`. Адрес Caddy (или сеть контейнера) укажите в `[http].trusted_proxies` хаба.
 
 Заголовок личности старого прокси (`[http].user_header`, по умолчанию `Remote-User`) хаб больше не читает. Если такой заголовок дошёл до хаба от доверенного прокси, ответ несёт `X-Canterlot-Proxy-Leak: 1`, а журнал раз в 10 минут пишет `identity_header_forwarded`. Чистка `Remote-*` в Caddy остаётся навсегда: перед откатом хаба на версию без собственного входа (1.29 и раньше) в Caddy сначала возвращается блок входа, иначе старый хаб принял бы поддельный `Remote-User`.
 
