@@ -8,7 +8,9 @@ use crate::{
 };
 use canterlot_proto::{
     limits::{MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_INPUT},
-    worker::v1::{CatalogEntry as ProtoCatalogEntry, HarnessInfo, MachineReport, ModelInfo},
+    worker::v1::{
+        CatalogEntry as ProtoCatalogEntry, HarnessInfo, MachineReport, MissingCli, ModelInfo,
+    },
 };
 use std::{
     collections::BTreeMap,
@@ -49,6 +51,13 @@ pub fn gated_report(mut report: MachineReport, capabilities: &[String]) -> Machi
         .any(|capability| capability == crate::session::CAPABILITY_JOBS_INPLACE_V1)
     {
         report.jobs_max_running = 0;
+    }
+    // Старый хаб не установленные CLI не хранит и не показывает.
+    if !capabilities
+        .iter()
+        .any(|capability| capability == crate::session::CAPABILITY_CLI_MISSING_V1)
+    {
+        report.missing_clis.clear();
     }
     let versions = capabilities
         .iter()
@@ -187,8 +196,36 @@ pub fn build_report_with_extras(
             .filter_map(|root| root.to_str().map(str::to_owned))
             .collect(),
         jobs_max_running: config.jobs.max_running(),
-        missing_clis: Vec::new(),
+        missing_clis: missing_clis(config, catalog),
     }
+}
+
+/// CLI, обещанные образом контейнера и не установленные. На нативном воркере манифеста нет:
+/// там отсутствующий CLI в отчёт не попадает. Выключенный в конфигурации и прошедший пробу
+/// харнесс не называется.
+fn missing_clis(config: &WorkerConfig, catalog: &[HarnessCatalog]) -> Vec<MissingCli> {
+    if !config.container.enabled {
+        return Vec::new();
+    }
+    let Some(prefix) = config.container.cli_prefix() else {
+        return Vec::new();
+    };
+    crate::cli_install::missing(&config.container.cli_manifest, &prefix)
+        .into_iter()
+        .filter(|cli| match cli.harness {
+            "claude_code" => config.claude_code.is_some(),
+            "codex" => config.codex.is_some(),
+            "opencode" => config.opencode.is_some(),
+            "pi" => config.pi.is_some(),
+            _ => false,
+        })
+        .filter(|cli| catalog.iter().all(|entry| entry.harness != cli.harness))
+        .map(|cli| MissingCli {
+            harness: cli.harness.into(),
+            title: cli.title.into(),
+            error: cli.error,
+        })
+        .collect()
 }
 
 /// Корень изолированных рабочих копий: личный каталог воркера; пусто, если создать не удалось.

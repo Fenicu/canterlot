@@ -87,6 +87,7 @@ async fn worker_without_exec_capability_echo_rejects_start() {
             "provider_credits_v1",
             "cli_versions_v1",
             "slash_catalog_v1",
+            "cli_missing_v1",
             "schedule_precheck_v1",
             "goals_v1",
             "memory_scope_v1",

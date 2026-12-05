@@ -7,6 +7,13 @@ use std::{
     process::{Command, Output},
 };
 
+use canterlot_proto::worker::v1::{MachineReport, MissingCli};
+use canterlot_worker::{
+    config::{ClaudeCodeConfig, WorkerConfig},
+    machine::{build_report, gated_report},
+};
+use uuid::Uuid;
+
 struct Rig {
     _root: tempfile::TempDir,
     manifest: PathBuf,
@@ -26,7 +33,7 @@ fn rig() -> Rig {
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "$NPM_TEST_LOG"
 if [ "${NPM_TEST_OFFLINE:-}" = "1" ]; then
-  echo "npm registry unreachable" >&2
+  echo "${NPM_TEST_ERROR:-npm registry unreachable}" >&2
   exit 1
 fi
 prefix=
@@ -200,4 +207,131 @@ fn cli_ensure_validation_failure_keeps_previous() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert_eq!(current(&rig), Path::new("claude-0.9.0"));
     assert!(stderr(&output).contains("validation failed"));
+}
+
+/// Конфигурация контейнерного воркера над манифестом и томом оснастки.
+fn container_config(rig: &Rig) -> WorkerConfig {
+    let mut config: WorkerConfig = toml::from_str(&format!(
+        "hub_url='https://localhost'\nca_cert='ca'\ntoken_file='token'\nmachine_id='{}'\n\
+         installation_id='{}'\nrestore_generation='{}'\ndata_dir='{}'\n[container]\nenabled=true",
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        rig.home.display()
+    ))
+    .unwrap();
+    config.claude_code = Some(ClaudeCodeConfig::default());
+    config.container.cli_manifest = rig.manifest.clone();
+    config.container.cli_prefix = Some(rig.prefix.clone());
+    config
+}
+
+/// Отчёт воркера, у которого ни одна проба харнесса не прошла.
+fn report(rig: &Rig) -> MachineReport {
+    build_report(&container_config(rig), &[])
+}
+
+fn only_missing(report: &MachineReport) -> &MissingCli {
+    assert_eq!(report.missing_clis.len(), 1, "{:?}", report.missing_clis);
+    &report.missing_clis[0]
+}
+
+#[test]
+fn report_names_the_cli_that_failed_to_install() {
+    let rig = rig();
+    manifest(&rig, "1.0.0");
+    ensure(&rig, &[("NPM_TEST_OFFLINE", "1")]);
+    let report = report(&rig);
+    assert!(report.harnesses.is_empty(), "{:?}", report.harnesses);
+    let missing = only_missing(&report);
+    assert_eq!(missing.harness, "claude_code");
+    assert_eq!(missing.title, "Claude Code");
+    assert!(
+        missing.error.contains("npm registry unreachable"),
+        "{}",
+        missing.error
+    );
+    // Командная строка npm с путями тома владельцу не нужна.
+    assert!(
+        !missing.error.contains(rig.prefix.to_str().unwrap()),
+        "{}",
+        missing.error
+    );
+}
+
+#[test]
+fn report_names_the_cli_that_failed_validation() {
+    let rig = rig();
+    manifest(&rig, "1.0.0");
+    ensure(&rig, &[("NPM_TEST_INVALID_CLI", "1")]);
+    let report = report(&rig);
+    let error = &only_missing(&report).error;
+    assert!(error.contains("validation failed"), "{error}");
+    assert!(error.contains("broken cli"), "{error}");
+}
+
+#[test]
+fn report_drops_the_cli_and_its_error_after_a_successful_retry() {
+    let rig = rig();
+    manifest(&rig, "1.0.0");
+    ensure(&rig, &[("NPM_TEST_OFFLINE", "1")]);
+    ensure(&rig, &[]);
+    assert!(report(&rig).missing_clis.is_empty());
+    // Том потерял рабочую версию: старая причина к новой пропаже не относится.
+    fs::remove_file(rig.prefix.join("claude/current")).unwrap();
+    assert_eq!(only_missing(&report(&rig)).error, "");
+}
+
+#[test]
+fn report_keeps_the_error_short_and_without_registry_credentials() {
+    let rig = rig();
+    manifest(&rig, "1.0.0");
+    let noise = format!(
+        "request to https://robot:hunter2@registry.example.internal/pkg failed {}",
+        "x".repeat(5000)
+    );
+    ensure(
+        &rig,
+        &[("NPM_TEST_OFFLINE", "1"), ("NPM_TEST_ERROR", &noise)],
+    );
+    let report = report(&rig);
+    let error = &only_missing(&report).error;
+    assert!(
+        error.contains("https://***@registry.example.internal/pkg"),
+        "{error}"
+    );
+    assert!(!error.contains("hunter2"), "{error}");
+    assert!(error.chars().count() <= 600, "{}", error.chars().count());
+}
+
+#[test]
+fn report_lists_missing_clis_only_in_container_mode_and_for_enabled_harnesses() {
+    let rig = rig();
+    manifest(&rig, "1.0.0");
+    let mut native = container_config(&rig);
+    native.container.enabled = false;
+    assert!(build_report(&native, &[]).missing_clis.is_empty());
+    let mut disabled = container_config(&rig);
+    disabled.claude_code = None;
+    assert!(build_report(&disabled, &[]).missing_clis.is_empty());
+}
+
+#[test]
+fn missing_clis_reach_only_a_hub_that_declared_the_capability() {
+    let rig = rig();
+    manifest(&rig, "1.0.0");
+    let full = report(&rig);
+    assert!(!full.missing_clis.is_empty());
+    assert!(
+        gated_report(
+            full.clone(),
+            &["cli_versions_v1".into(), "slash_catalog_v1".into()]
+        )
+        .missing_clis
+        .is_empty()
+    );
+    assert_eq!(
+        gated_report(full.clone(), &["cli_missing_v1".into()]).missing_clis,
+        full.missing_clis
+    );
 }

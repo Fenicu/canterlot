@@ -71,6 +71,22 @@ pub struct ContainerConfig {
     /// compose (60 с), после него контейнер убивают.
     #[serde(with = "humantime_serde")]
     pub drain_timeout: Duration,
+    /// Манифест CLI образа. Подмена только для тестов: из файла не читается.
+    #[serde(skip)]
+    pub cli_manifest: PathBuf,
+    /// Том, куда `cli ensure` ставит CLI; `None` — каталог в `HOME` из точки входа образа.
+    /// Подмена только для тестов: из файла не читается.
+    #[serde(skip)]
+    pub cli_prefix: Option<PathBuf>,
+}
+
+impl ContainerConfig {
+    /// Том CLI контейнера: тот же каталог называют точка входа образа и `worker.toml`.
+    pub fn cli_prefix(&self) -> Option<PathBuf> {
+        self.cli_prefix
+            .clone()
+            .or_else(|| std::env::home_dir().map(|home| home.join(".local/share/canterlot-cli")))
+    }
 }
 
 impl Default for ContainerConfig {
@@ -78,6 +94,8 @@ impl Default for ContainerConfig {
         Self {
             enabled: false,
             drain_timeout: Duration::from_secs(45),
+            cli_manifest: PathBuf::from("/usr/share/canterlot/cli-manifest.json"),
+            cli_prefix: None,
         }
     }
 }

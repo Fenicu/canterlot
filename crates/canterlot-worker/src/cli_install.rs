@@ -2,12 +2,25 @@
 //! переключается только после успешной установки и проверки `--version`.
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     path::{Component, Path, PathBuf},
     process::Command,
 };
 
 use serde::Deserialize;
+
+/// Имя CLI в манифесте, его харнесс в отчёте машины и название для владельца.
+const HARNESS_OF: &[(&str, &str, &str)] = &[
+    ("claude", "claude_code", "Claude Code"),
+    ("codex", "codex", "Codex"),
+    ("opencode", "opencode", "OpenCode"),
+    ("pi", "pi", "Pi"),
+];
+/// Причина последней неудачной установки в каталоге CLI; удачная установка её убирает.
+const ERROR_FILE: &str = "install-error";
+/// Причину читают с телефона, а подробности npm остаются в журнале контейнера.
+const ERROR_MAX_CHARS: usize = 600;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CliInstallError {
@@ -46,16 +59,52 @@ pub struct EnsureReport {
     pub failed: Vec<String>,
 }
 
-pub fn ensure(manifest: &Path, prefix: &Path) -> Result<EnsureReport, CliInstallError> {
+/// CLI, обещанный манифестом, рабочей версии которого в томе нет.
+pub struct MissingCli {
+    pub harness: &'static str,
+    pub title: &'static str,
+    /// Причина последней неудачной установки; пусто, если она не записана.
+    pub error: String,
+}
+
+/// Манифест, который не читается, ничего не обещает: о нём уже сказал `cli ensure`.
+pub fn missing(manifest: &Path, prefix: &Path) -> Vec<MissingCli> {
+    let Ok(parsed) = read_manifest(manifest) else {
+        return Vec::new();
+    };
+    parsed
+        .clis
+        .iter()
+        .filter(|cli| validate(cli).is_ok())
+        .filter_map(|cli| {
+            let &(_, harness, title) = HARNESS_OF.iter().find(|(name, _, _)| *name == cli.name)?;
+            let current = prefix.join(&cli.name).join("current");
+            (!binary(&current, &cli.bin).is_file()).then(|| MissingCli {
+                harness,
+                title,
+                error: read_error(prefix, &cli.name),
+            })
+        })
+        .collect()
+}
+
+fn binary(release: &Path, bin: &str) -> PathBuf {
+    release.join("node_modules/.bin").join(bin)
+}
+
+fn read_manifest(manifest: &Path) -> Result<CliManifest, CliInstallError> {
     let bytes = fs::read(manifest).map_err(|source| CliInstallError::Read {
         path: manifest.to_owned(),
         source,
     })?;
-    let parsed: CliManifest =
-        serde_json::from_slice(&bytes).map_err(|source| CliInstallError::Json {
-            path: manifest.to_owned(),
-            source,
-        })?;
+    serde_json::from_slice(&bytes).map_err(|source| CliInstallError::Json {
+        path: manifest.to_owned(),
+        source,
+    })
+}
+
+pub fn ensure(manifest: &Path, prefix: &Path) -> Result<EnsureReport, CliInstallError> {
+    let parsed = read_manifest(manifest)?;
     fs::create_dir_all(prefix).map_err(|source| CliInstallError::Prefix {
         path: prefix.to_owned(),
         source,
@@ -67,11 +116,13 @@ pub fn ensure(manifest: &Path, prefix: &Path) -> Result<EnsureReport, CliInstall
         let had_installed = installed_version(prefix, &cli.name).is_some();
         match ensure_one(cli, prefix, lock_root) {
             Ok(version) => {
+                forget_error(prefix, &cli.name);
                 eprintln!("{} {version} is ready", cli.name);
                 report.installed.push(cli.name.clone());
             }
-            Err(error) => {
-                eprintln!("{} install failed: {error}", cli.name);
+            Err(failure) => {
+                eprintln!("{} install failed: {}", cli.name, failure.log);
+                record_error(prefix, &cli.name, &failure.brief);
                 if !had_installed {
                     eprintln!("{} is not installed; restart the worker to retry", cli.name);
                 } else {
@@ -158,7 +209,90 @@ fn installed_version(prefix: &Path, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn ensure_one(cli: &CliEntry, prefix: &Path, lock_root: &Path) -> Result<String, String> {
+/// Неудача установки: полный текст в журнал и краткий, без командной строки, на карточку машины.
+struct Failure {
+    log: String,
+    brief: String,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            log: message.clone(),
+            brief: message,
+        }
+    }
+}
+
+fn record_error(prefix: &Path, name: &str, error: &str) {
+    // Адрес реестра может нести пароль; обрезка после замены, чтобы он не остался куском.
+    let text: String = without_userinfo(error)
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .take(ERROR_MAX_CHARS)
+        .collect();
+    let directory = prefix.join(name);
+    if let Err(error) =
+        fs::create_dir_all(&directory).and_then(|()| fs::write(directory.join(ERROR_FILE), text))
+    {
+        eprintln!("{name}: cannot record the install error: {error}");
+    }
+}
+
+fn forget_error(prefix: &Path, name: &str) {
+    if let Err(error) = remove(&prefix.join(name).join(ERROR_FILE)) {
+        eprintln!("{name}: cannot remove the recorded install error: {error}");
+    }
+}
+
+fn read_error(prefix: &Path, name: &str) -> String {
+    let path = prefix.join(name).join(ERROR_FILE);
+    // Только обычный файл: чтение подложенного канала остановило бы отчёт машины.
+    if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+        return String::new();
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    if file
+        .take(ERROR_MAX_CHARS as u64 * 4)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return String::new();
+    }
+    String::from_utf8_lossy(&bytes)
+        .chars()
+        .take(ERROR_MAX_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// `scheme://user:password@host` → `scheme://***@host`.
+fn without_userinfo(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme) = rest.find("://") {
+        let (head, tail) = rest.split_at(scheme + 3);
+        out.push_str(head);
+        let authority = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\''))
+            .unwrap_or(tail.len());
+        rest = match tail[..authority].rfind('@') {
+            Some(at) => {
+                out.push_str("***");
+                &tail[at..]
+            }
+            None => tail,
+        };
+    }
+    out.push_str(rest);
+    out
+}
+
+fn ensure_one(cli: &CliEntry, prefix: &Path, lock_root: &Path) -> Result<String, Failure> {
     let requested_override = override_version(&cli.name).map_err(|error| error.to_string())?;
     let version = requested_override
         .clone()
@@ -168,6 +302,7 @@ fn ensure_one(cli: &CliEntry, prefix: &Path, lock_root: &Path) -> Result<String,
     }
 
     let parent = prefix.join(&cli.name);
+
     let staging = prefix.join(format!("{}.staging", cli.name));
     let release = parent.join(format!("{}-{version}", cli.name));
     remove(&staging).map_err(|error| format!("clear staging: {error}"))?;
@@ -211,7 +346,7 @@ fn ensure_one(cli: &CliEntry, prefix: &Path, lock_root: &Path) -> Result<String,
     }
     run(npm, "npm install")?;
 
-    let executable = staging.join("node_modules/.bin").join(&cli.bin);
+    let executable = binary(&staging, &cli.bin);
     let mut validation = Command::new(&executable);
     validation.arg("--version");
     run(validation, "validation failed")?;
@@ -238,21 +373,25 @@ fn remove(path: &Path) -> io::Result<()> {
     }
 }
 
-fn run(mut command: Command, context: &str) -> Result<(), String> {
+fn run(mut command: Command, context: &str) -> Result<(), Failure> {
     let description = format!("{command:?}");
-    let output = command
-        .output()
-        .map_err(|error| format!("{context}: cannot run {description}: {error}"))?;
+    let output = command.output().map_err(|error| Failure {
+        log: format!("{context}: cannot run {description}: {error}"),
+        brief: format!("{context}: {error}"),
+    })?;
     if output.status.success() {
         return Ok(());
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = format!("{stdout}{stderr}");
-    Err(format!(
-        "{context}: {description} exited with {}{}{}",
-        output.status,
-        if detail.trim().is_empty() { "" } else { ": " },
-        detail.trim()
-    ))
+    let detail = detail.trim();
+    let separator = if detail.is_empty() { "" } else { ": " };
+    Err(Failure {
+        log: format!(
+            "{context}: {description} exited with {}{separator}{detail}",
+            output.status
+        ),
+        brief: format!("{context}: {}{separator}{detail}", output.status),
+    })
 }
