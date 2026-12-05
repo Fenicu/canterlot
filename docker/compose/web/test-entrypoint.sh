@@ -6,18 +6,11 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
 entrypoint=docker/compose/web/entrypoint.sh
 
-# Литеральный путь: тест удаляет только свой каталог и только с меткой.
-tmp=/tmp/canterlot-aio-web-entrypoint-test
-if [[ -e "$tmp" ]]; then
-    [[ -f "$tmp/.canterlot-aio-web-entrypoint-test" ]] || {
-        echo "FATAL: $tmp занят не этим тестом" >&2
-        exit 1
-    }
-    rm -rf "$tmp"
-fi
+# Свой каталог на каждый прогон: параллельные прогоны (гейт и сессии агентов на одной
+# машине) не удаляют файлы друг друга.
+tmp=$(mktemp -d /tmp/canterlot-aio-web-entrypoint-test.XXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp/bin"
-: >"$tmp/.canterlot-aio-web-entrypoint-test"
-trap 'rm -rf /tmp/canterlot-aio-web-entrypoint-test' EXIT
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 ok() { printf 'ok %s\n' "$*"; }
