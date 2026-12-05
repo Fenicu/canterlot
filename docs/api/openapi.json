@@ -16447,6 +16447,23 @@
           }
         }
       },
+      "ActiveRewindView": {
+        "type": "object",
+        "description": "Незавершённый откат: история свежей сессии ещё не принята.",
+        "required": [
+          "id",
+          "state"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "state": {
+            "$ref": "#/components/schemas/RewindState"
+          }
+        }
+      },
       "ActivityConfigView": {
         "type": "object",
         "required": [
@@ -18524,6 +18541,17 @@
               "turn_recorded"
             ],
             "properties": {
+              "active_rewind": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ActiveRewindView",
+                    "description": "Откат ждёт отправки или принятия истории свежей сессией; `None` — активного нет."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "activity": {
                 "$ref": "#/components/schemas/ActivityView"
               },
@@ -20361,6 +20389,14 @@
         "properties": {
           "objective": {
             "type": "string"
+          },
+          "rewound_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Откат, отгородивший исполнение, записавшее цель; `null` — цель текущая."
           },
           "status": {
             "type": "string"
@@ -27331,6 +27367,7 @@
           "cut_input_id",
           "from_seq",
           "state",
+          "hidden_items",
           "excerpt_bytes",
           "truncated",
           "git_summary",
@@ -27368,6 +27405,11 @@
                 "type": "null"
               }
             ]
+          },
+          "hidden_items": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Сколько сообщений и ответов скрыто: снято при создании и дальше не меняется."
           },
           "id": {
             "type": "string",
@@ -29789,6 +29831,14 @@
             "type": "integer",
             "format": "int64",
             "description": "Растёт с каждым принятым обновлением дорожки."
+          },
+          "rewound_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Откат, отгородивший исполнение, записавшее список; `null` — список текущий."
           }
         }
       },

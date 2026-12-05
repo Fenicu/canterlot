@@ -5077,11 +5077,14 @@
                     "turns_used": {
                       "anyOf": [ { "type": "integer" }, { "type": "null" } ]
                     },
-                    "updated_at": { "$ref": "#/$defs/Time" }
+                    "updated_at": { "$ref": "#/$defs/Time" },
+                    "rewound_by": {
+                      "anyOf": [ { "$ref": "#/$defs/Uuid" }, { "type": "null" } ]
+                    }
                   },
                   "required": [
                     "objective", "status", "tokens_used", "time_used_seconds",
-                    "token_budget", "turns_used", "updated_at"
+                    "token_budget", "turns_used", "updated_at", "rewound_by"
                   ]
                 }
               ]
@@ -7402,13 +7405,24 @@
             "omitted": {
               "type": "integer",
               "minimum": 0
+            },
+            "rewound_by": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/Uuid"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": [
             "lane_block_id",
             "revision",
             "items",
-            "omitted"
+            "omitted",
+            "rewound_by"
           ],
           "additionalProperties": false
         }
@@ -10060,6 +10074,10 @@
             "state": {
               "const": "pending"
             },
+            "hidden_items": {
+              "type": "integer",
+              "minimum": 0
+            },
             "excerpt_bytes": {
               "type": "integer",
               "minimum": 0
@@ -10155,6 +10173,7 @@
             "cut_input_id",
             "from_seq",
             "state",
+            "hidden_items",
             "excerpt_bytes",
             "truncated",
             "git_summary",

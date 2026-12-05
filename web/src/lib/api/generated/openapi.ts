@@ -2726,6 +2726,12 @@ export interface components {
         AcceptView: {
             state: components["schemas"]["AcceptState"];
         };
+        /** @description Незавершённый откат: история свежей сессии ещё не принята. */
+        ActiveRewindView: {
+            /** Format: uuid */
+            id: string;
+            state: components["schemas"]["RewindState"];
+        };
         ActivityConfigView: {
             /** Format: int64 */
             stalled_generating_secs: number;
@@ -3389,6 +3395,7 @@ export interface components {
             removed: components["schemas"]["PauseReason"][];
         };
         ConversationDetail: components["schemas"]["AttributeView"] & {
+            active_rewind?: components["schemas"]["ActiveRewindView"] | null;
             activity: components["schemas"]["ActivityView"];
             /** @description Начало продолженной истории Claude Code; тихая первая строка ленты. */
             continued_from_at?: string | null;
@@ -3872,6 +3879,11 @@ export interface components {
         };
         GoalView: {
             objective: string;
+            /**
+             * Format: uuid
+             * @description Откат, отгородивший исполнение, записавшее цель; `null` — цель текущая.
+             */
+            rewound_by?: string | null;
             status: string;
             /** Format: int64 */
             time_used_seconds: number;
@@ -6079,6 +6091,11 @@ export interface components {
             /** @description Место разреза в ленте: скрыто всё отсюда до самой строки отката. */
             from_seq: string;
             git_summary: components["schemas"]["GitSummary"] | null;
+            /**
+             * Format: int64
+             * @description Сколько сообщений и ответов скрыто: снято при создании и дальше не меняется.
+             */
+            hidden_items: number;
             /** Format: uuid */
             id: string;
             /**
@@ -6774,6 +6791,11 @@ export interface components {
              * @description Растёт с каждым принятым обновлением дорожки.
              */
             revision: number;
+            /**
+             * Format: uuid
+             * @description Откат, отгородивший исполнение, записавшее список; `null` — список текущий.
+             */
+            rewound_by?: string | null;
         };
         /** @enum {string} */
         TodoStatus: "pending" | "in_progress" | "completed" | "cancelled";

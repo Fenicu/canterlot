@@ -151,6 +151,7 @@ async fn list_is_stored_published_and_comes_back_in_the_snapshot() {
                 {"text": "выкатка", "status": "pending"},
             ],
             "omitted": 0,
+            "rewound_by": null,
         })
     );
     assert_eq!(
@@ -164,6 +165,7 @@ async fn list_is_stored_published_and_comes_back_in_the_snapshot() {
                 view("выкатка", ViewStatus::Pending),
             ],
             omitted: 0,
+            rewound_by: None,
         }]
     );
 }

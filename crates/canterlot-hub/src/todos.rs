@@ -48,6 +48,8 @@ pub struct TodoListView {
     pub items: Vec<TodoItemView>,
     /// Сколько пунктов не поместилось в запись воркера.
     pub omitted: i64,
+    /// Откат, отгородивший исполнение, записавшее список; `null` — список текущий.
+    pub rewound_by: Option<Uuid>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -56,6 +58,7 @@ struct TodoRow {
     revision: i64,
     items: Json<Vec<TodoItemView>>,
     omitted: i64,
+    rewound_by: Option<Uuid>,
 }
 
 fn invalid(what: &str) -> sqlx::Error {
@@ -120,6 +123,8 @@ pub async fn apply(
     let Some(revision) = revision else {
         return Ok(true);
     };
+    let rewound_by =
+        crate::rewinds::generation_mark(&mut *conn, run.conversation_id, generation).await?;
     events::append(
         conn,
         NewEvent {
@@ -134,6 +139,7 @@ pub async fn apply(
                 "revision": revision,
                 "items": items,
                 "omitted": omitted,
+                "rewound_by": rewound_by,
             }),
             correlation_id,
         },
@@ -151,7 +157,9 @@ pub async fn list(
     conversation_id: Uuid,
 ) -> Result<Vec<TodoListView>, sqlx::Error> {
     let rows: Vec<TodoRow> = sqlx::query_as(
-        "select lane_block_id, revision, items, omitted from agent_todos
+        "select lane_block_id, revision, items, omitted,
+                canterlot_rewound_generation(conversation_id,generation) rewound_by
+           from agent_todos
          where conversation_id = $1
            and (lane_block_id is null
                 or lane_block_id in (select r.lane_block_id from agent_todos r
@@ -170,6 +178,7 @@ pub async fn list(
             revision: row.revision,
             items: row.items.0,
             omitted: row.omitted,
+            rewound_by: row.rewound_by,
         })
         .collect())
 }
