@@ -78,6 +78,10 @@ sha256 = "$VAD_SHA"
 EOF
 }
 
+has_summary() {
+  [ -f "$1" ] && grep -q '"event":"summary"' "$1"
+}
+
 section_clips() {
   quiet "clips start"
   for t in $THREADS; do
@@ -86,15 +90,21 @@ section_clips() {
     parakeet_cfg "$WORK/parakeet-$t.toml" "$t"
     for clip in short medium long; do
       for r in $(seq 1 "$REPS"); do
-        quiet "ml2-fp32 probe $clip threads=$t rep=$r"
-        "$BIN" probe --config "$WORK/ml2-fp32-$t.toml" --wav "$WORK/lists/clips/$clip.wav" \
-          --realtime --json >"$OUT/ml2-fp32-$clip-t$t-r$r.jsonl" 2>"$OUT/ml2-fp32-$clip-t$t-r$r.err" || true
-        quiet "ml2-int8 probe $clip threads=$t rep=$r"
-        "$BIN" probe --config "$WORK/ml2-int8-$t.toml" --wav "$WORK/lists/clips/$clip.wav" \
-          --realtime --json >"$OUT/ml2-int8-$clip-t$t-r$r.jsonl" 2>"$OUT/ml2-int8-$clip-t$t-r$r.err" || true
-        quiet "parakeet probe $clip threads=$t rep=$r"
-        "$OLD_BIN" probe --config "$WORK/parakeet-$t.toml" --wav "$WORK/lists/clips/$clip.wav" \
-          --realtime --json >"$OUT/parakeet-$clip-t$t-r$r.jsonl" 2>"$OUT/parakeet-$clip-t$t-r$r.err" || true
+        if ! has_summary "$OUT/ml2-fp32-$clip-t$t-r$r.jsonl"; then
+          quiet "ml2-fp32 probe $clip threads=$t rep=$r"
+          "$BIN" probe --config "$WORK/ml2-fp32-$t.toml" --wav "$WORK/lists/clips/$clip.wav" \
+            --realtime --json >"$OUT/ml2-fp32-$clip-t$t-r$r.jsonl" 2>"$OUT/ml2-fp32-$clip-t$t-r$r.err" || true
+        fi
+        if ! has_summary "$OUT/ml2-int8-$clip-t$t-r$r.jsonl"; then
+          quiet "ml2-int8 probe $clip threads=$t rep=$r"
+          "$BIN" probe --config "$WORK/ml2-int8-$t.toml" --wav "$WORK/lists/clips/$clip.wav" \
+            --realtime --json >"$OUT/ml2-int8-$clip-t$t-r$r.jsonl" 2>"$OUT/ml2-int8-$clip-t$t-r$r.err" || true
+        fi
+        if ! has_summary "$OUT/parakeet-$clip-t$t-r$r.jsonl"; then
+          quiet "parakeet probe $clip threads=$t rep=$r"
+          "$OLD_BIN" probe --config "$WORK/parakeet-$t.toml" --wav "$WORK/lists/clips/$clip.wav" \
+            --realtime --json >"$OUT/parakeet-$clip-t$t-r$r.jsonl" 2>"$OUT/parakeet-$clip-t$t-r$r.err" || true
+        fi
       done
     done
   done
@@ -155,10 +165,45 @@ section_v4() {
   done
 }
 
+section_v4rss() {
+  # Чистый ORT-замер v4 (без torch в процессе): мел дампится заранее торч-скриптом.
+  quiet "v4rss start"
+  : "${V4_MODEL:?V4_MODEL env must point at the v4 rnnt snapshot dir}"
+  export V4_MODEL
+  if [ ! -f "$WORK/lists/long-mel.npy" ]; then
+    quiet "v4 mel dump"
+    "$WORK/v4-venv/bin/python" - "$WORK/lists/clips/long.wav" "$WORK/lists/long-mel.npy" <<'EOF' 2>"$OUT/v4-mel-dump.err" || true
+import sys, os, numpy as np, torch
+sys.path.insert(0, os.environ["V4_MODEL"])
+from modeling_gigaam import GigaAMModel, load_audio
+m = GigaAMModel.from_pretrained("ai-sage/GigaAM-v4", revision="rnnt", trust_remote_code=True).eval()
+wav = load_audio(sys.argv[1])
+with torch.inference_mode():
+    feats, lengths = m.model.preprocessor(wav[None], torch.tensor([wav.numel()]))
+np.save(sys.argv[2], feats[0].numpy())
+print("mel frames:", lengths.item(), flush=True)
+EOF
+  fi
+  ORTPY=$WORK/ort-venv/bin/python
+  for t in $THREADS; do
+    for q in fp32 int8; do
+      arg="--quantized-step $WORK/v4-onnx-320/rnnt_dynamic_stream_step.int8x.onnx"
+      [ "$q" = fp32 ] && arg=""
+      # shellcheck disable=SC2086
+      quiet "v4 ort $q threads=$t"
+      $ORTPY "$REPO/spikes/speech-model-probe/scripts/v4-ort-bench.py" \
+        --onnx "$WORK/v4-onnx-320" --mel "$WORK/lists/long-mel.npy" --threads "$t" $arg \
+        --out "$OUT/v4-ort-$q-t$t.json" >"$OUT/v4-ort-$q-t$t.log" 2>&1 || true
+    done
+  done
+}
+
 case "${1:-all}" in
   clips) section_clips ;;
   wer) section_wer ;;
   v4) section_v4 ;;
-  all) section_clips; section_wer; section_v4 ;;
+  v4rss) section_v4rss ;;
+  gate) section_clips; section_v4; section_v4rss ;;
+  all) section_clips; section_wer; section_v4; section_v4rss ;;
   *) echo "unknown section $1" >&2; exit 2 ;;
 esac
