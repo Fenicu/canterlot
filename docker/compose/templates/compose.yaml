@@ -72,6 +72,15 @@ services:
     image: @IMAGE_HUB@
     user: "980:980"
     command: ["canterlot-hub", "serve", "--config", "/etc/canterlot/hub/hub.toml"]
+    # Переменные, из которых init пишет hub.toml, с теми же выражениями. Без меток `up -d`
+    # после их смены не пересоздал бы работающий хаб, и он остался бы со старыми настройками.
+    # Новая переменная в hub.toml добавляется и сюда.
+    labels:
+      io.github.fenicu.canterlot.hub-toml.CANTERLOT_ORIGIN: ${CANTERLOT_ORIGIN:-http://localhost:8480}
+      io.github.fenicu.canterlot.hub-toml.CANTERLOT_OWNER_LOGIN: ${CANTERLOT_OWNER_LOGIN:-owner}
+      io.github.fenicu.canterlot.hub-toml.CANTERLOT_GRPC_PUBLIC: ${CANTERLOT_GRPC_PUBLIC:-}
+      io.github.fenicu.canterlot.hub-toml.CANTERLOT_UPSTREAM_SUBNET: ${CANTERLOT_UPSTREAM_NET:-172.30.232}.0/24
+      io.github.fenicu.canterlot.hub-toml.CANTERLOT_DICTATION: ${CANTERLOT_DICTATION:-on}
     volumes:
       - hub-etc:/etc/canterlot:ro
       - hub-data:/var/lib/canterlot/hub

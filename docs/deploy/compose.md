@@ -97,10 +97,10 @@ Compose читает этот файл сам; если задан `COMPOSE_FILE
 ### Применить изменения
 
 ```bash
-docker compose up -d && docker compose restart hub
+docker compose up -d
 ```
 
-Перезапуск хаба нужен обязательно. Настройки хаба пишет в `hub.toml` служба `init`, а `up -d` запускает её снова, но работающий хаб не пересоздаёт, если изменились только переменные `init`. Без перезапуска он останется со старыми адресом PWA, логином, адресом gRPC и переключателем диктовки. После смены `CANTERLOT_UPSTREAM_NET` или `CANTERLOT_CORE_SUBNET` сначала выполните `docker compose down`, затем `docker compose up -d`.
+Настройки хаба пишет в `hub.toml` служба `init`. Если изменилась одна из них (`CANTERLOT_ORIGIN`, `CANTERLOT_OWNER_LOGIN`, `CANTERLOT_GRPC_PUBLIC`, `CANTERLOT_DICTATION`, `CANTERLOT_UPSTREAM_NET`), `up -d` после `init` пересоздаёт и хаб. После смены `CANTERLOT_UPSTREAM_NET` или `CANTERLOT_CORE_SUBNET` сначала выполните `docker compose down`, затем `docker compose up -d`.
 
 ## Доступ с телефона
 
@@ -166,7 +166,7 @@ CANTERLOT_GRPC_PUBLIC=hub.example.internal:7443
 Примените изменения и выдайте код привязки:
 
 ```bash
-docker compose up -d && docker compose restart hub
+docker compose up -d
 docker compose exec hub canterlot-hub machine join-code --config /etc/canterlot/hub/hub.toml --name machine-b
 ```
 
@@ -290,7 +290,7 @@ docker compose up -d
 | `backup_unusable dump=…` | обновление прервано на середине, а исходный дамп потерян или повреждён | вернуть в том `backups` файл дампа с этим именем из своей копии и повторить |
 | `attempt_invalid` | запись о попытке обновления не читается | поддерживаемого пути нет; сохраните тома |
 | `secret_missing_pg` | том `pg-secret` потерял пароль существующей базы | вернуть том |
-| `secret_missing_proxy` | в томе `proxy-secret` нет секрета | `docker compose up -d && docker compose restart hub`: служба `secrets` создаст его заново |
+| `secret_missing_proxy` | в томе `proxy-secret` нет секрета | `docker compose up -d && docker compose restart hub`: служба `secrets` создаст его заново, а работающий хаб читает секрет только при старте |
 | `db_without_manifest`, `manifest_without_db` | база и `hub-etc` не пара: один из томов пуст или чужой | вернуть тот том |
 | `identity_mismatch` | тома от разных установок | подключить тома одной установки |
 | `data_missing`, `data_without_identity` | потерян `hub-data` либо остались данные без тождества установки | вернуть тома |

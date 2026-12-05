@@ -134,7 +134,14 @@ check_base() {
     jq -e '[.services.web.volumes[] | select(.source == "pg-secret")] | length == 0' "$json" >/dev/null \
         || fail "$label: Caddy видит пароль базы"
     jq -e '.services.worker.security_opt == null' "$json" >/dev/null || fail "$label: песочница ослаблена по умолчанию"
+    # Метки hub — ровно переменные из hub.toml с теми же значениями, что получает init.
+    jq -e --arg prefix "$hub_marker" '(.services.init.environment) as $init
+        | (.services.hub.labels // {}) == ([["CANTERLOT_DICTATION", "CANTERLOT_GRPC_PUBLIC", "CANTERLOT_ORIGIN", "CANTERLOT_OWNER_LOGIN", "CANTERLOT_UPSTREAM_SUBNET"][] | {($prefix + .): $init[.]}] | add)' \
+        "$json" >/dev/null || fail "$label: метки пересоздания hub не совпадают с окружением init"
+    # serve не читает CANTERLOT_*: настройки приходят ему только из hub.toml.
+    jq -e '.services.hub.environment == null' "$json" >/dev/null || fail "$label: окружение hub не пустое"
 }
+hub_marker=io.github.fenicu.canterlot.hub-toml.
 
 if config local >"$tmp/base.json"; then
     check_base "$tmp/base.json" base
@@ -181,6 +188,18 @@ if CANTERLOT_DICTATION=off config local >"$tmp/off.json"; then
 else
     fail 'диктовка off: compose config упал'
 fi
+
+# Смена любой переменной из hub.toml должна менять сервис hub: init перепишет файл, но
+# работающий хаб compose пересоздаёт, только если изменилось его собственное описание.
+for change in CANTERLOT_ORIGIN=https://chat.example.com CANTERLOT_OWNER_LOGIN=someone \
+    CANTERLOT_GRPC_PUBLIC=hub.example.internal:7443 CANTERLOT_DICTATION=off CANTERLOT_UPSTREAM_NET=172.31.50; do
+    if (export "${change?}" && config local >"$tmp/changed.json"); then
+        jq -e --slurpfile base "$tmp/base.json" '.services.hub != $base[0].services.hub' "$tmp/changed.json" >/dev/null \
+            || fail "${change%%=*}: сервис hub не изменился, up -d оставит старый хаб"
+    else
+        fail "$change: compose config упал"
+    fi
+done
 
 # Второй стек: другие имя, подсети, порты и uid.
 if COMPOSE_PROJECT_NAME=second CANTERLOT_UPSTREAM_NET=172.31.50 CANTERLOT_CORE_SUBNET=172.31.51.0/24 \
