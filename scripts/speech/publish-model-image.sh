@@ -6,9 +6,11 @@
 #   scripts/speech/publish-model-image.sh --package <каталог> --local <тег>
 #   scripts/speech/publish-model-image.sh --package <каталог> --push
 #
-# --local только собирает и помечает образ. --push собирает и отправляет
+# --local только собирает и помечает образ. --push собирает, отправляет
+# git.fenicu.com/fenicu/canterlot-speech-model:<id> и копирует тот же манифест по digest в
 # ghcr.io/fenicu/canterlot-speech-model:<id>; запускает его оператор под своей уже
-# выполненной авторизацией docker — скрипт в реестр не входит.
+# выполненной авторизацией docker в обоих реестрах (regctl берёт её оттуда же) — скрипт в
+# реестры не входит.
 #
 # id берётся из docker/compose/speech/speech-models.json, и манифест пакета обязан
 # совпадать с записанным там sha256: этот же файл образ speech сверяет при запуске.
@@ -18,7 +20,8 @@ set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 image_dir=$repo/docker/compose/speech/model-image
 list=${SPEECH_MODELS_JSON:-$repo/docker/compose/speech/speech-models.json}
-registry_image=ghcr.io/fenicu/canterlot-speech-model
+registry_image=git.fenicu.com/fenicu/canterlot-speech-model
+mirror_image=ghcr.io/fenicu/canterlot-speech-model
 
 usage() {
     echo "usage: publish-model-image.sh --package <dir> (--local <tag> | --push)" >&2
@@ -81,9 +84,19 @@ while read -r _ name; do
 done <<<"$files"
 cp -- "$manifest" "$context/model/manifest.json"
 
+# Без regctl образ остался бы только в первом реестре.
+((!push)) || command -v regctl >/dev/null || die "regctl is not installed: it copies the pushed image to $mirror_image"
 ((push)) && tag=$registry_image:$id
 docker build --platform linux/amd64 --build-arg "MODEL_ID=$id" -t "$tag" "$context"
 if ((push)); then
-    docker push "$tag"
+    docker push "$tag" | tee "$context/push.log"
+    # Digest — из вывода самого push: тег в реестре изменяем.
+    digest=$(sed -n "s/^$id: digest: \(sha256:[0-9a-f]\{64\}\) size: .*/\1/p" "$context/push.log" | sed -n '$p')
+    [[ -n "$digest" ]] || die "docker push $tag reported no digest"
+    regctl image copy "$registry_image@$digest" "$mirror_image:$id" \
+        || die "cannot copy to $mirror_image:$id (a first push to a new GHCR package may be denied once: run again)"
+    mirrored=$(regctl image digest "$mirror_image:$id") || die "cannot read the digest of $mirror_image:$id"
+    [[ "$mirrored" == "$digest" ]] || die "$mirror_image:$id is $mirrored and differs from $digest in $registry_image"
+    echo "publish-model-image: $mirror_image:$id ($digest)"
 fi
 echo "publish-model-image: $tag ($id, manifest sha256 $actual)"

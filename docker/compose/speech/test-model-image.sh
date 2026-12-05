@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Проверки образа с пакетом модели: скрипт копирования в том speech-models и
-# scripts/speech/publish-model-image.sh с подставным docker. Настоящий docker не нужен,
-# реестр не вызывается.
+# scripts/speech/publish-model-image.sh с подставными docker и regctl. Настоящий docker не
+# нужен, реестры не вызываются.
 set -euo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
@@ -102,7 +102,8 @@ copy_takes_the_model_id_from_compose() {
     ok copy_takes_the_model_id_from_compose
 }
 
-# Подставной docker записывает вызовы и состав контекста сборки.
+# Подставные docker и regctl записывают вызовы; docker — ещё и состав контекста сборки.
+digest=sha256:$(printf '%064d' 5)
 cat >"$tmp/bin/docker" <<'STUB'
 #!/bin/sh
 printf '%s\n' "$*" >>"$DOCKER_LOG"
@@ -110,8 +111,18 @@ if [ "$1" = build ]; then
     for last; do :; done
     (cd "$last" && find . -type f | LC_ALL=C sort) >"$CONTEXT_LOG"
 fi
+if [ "$1" = push ]; then
+    echo "${2##*:}: digest: sha256:0000000000000000000000000000000000000000000000000000000000000005 size: 856"
+fi
 STUB
-chmod 0755 "$tmp/bin/docker"
+cat >"$tmp/bin/regctl" <<'STUB'
+#!/bin/sh
+printf 'regctl %s\n' "$*" >>"$DOCKER_LOG"
+if [ "$1 $2" = "image digest" ]; then
+    echo "${MIRROR_DIGEST:-sha256:0000000000000000000000000000000000000000000000000000000000000005}"
+fi
+STUB
+chmod 0755 "$tmp/bin/docker" "$tmp/bin/regctl"
 
 docker_log=$tmp/docker
 context_log=$tmp/context
@@ -127,7 +138,7 @@ run_publish() {
     : >"$context_log"
     status=0
     env -i PATH="$tmp/bin:$PATH" TMPDIR="$tmp/publish" DOCKER_LOG="$docker_log" \
-        CONTEXT_LOG="$context_log" SPEECH_MODELS_JSON="$list" \
+        CONTEXT_LOG="$context_log" SPEECH_MODELS_JSON="$list" MIRROR_DIGEST="${mirror_digest:-}" \
         bash "$publish" "$@" >"$out" 2>"$err" || status=$?
 }
 
@@ -174,14 +185,44 @@ publish_ships_the_model_license() {
     ok publish_ships_the_model_license
 }
 
-publish_push_pushes_the_model_tag() {
-    local image=ghcr.io/fenicu/canterlot-speech-model:$id
+# Сначала реестр проекта, затем копия того же манифеста в GHCR и сверка digest.
+publish_push_fills_both_registries() {
+    local image=git.fenicu.com/fenicu/canterlot-speech-model mirror=ghcr.io/fenicu/canterlot-speech-model
     run_publish --package "$package" --push
     [[ $status -eq 0 ]] || fail "--push отказал: $(cat "$err")"
-    grep -qF -- "-t $image " "$docker_log" || fail "образ не собран как $image"
-    [[ "$(tail -n 1 "$docker_log")" == "push $image" ]] \
-        || fail "последним вызовом не push: $(cat "$docker_log")"
-    ok publish_push_pushes_the_model_tag
+    grep -qF -- "-t $image:$id " "$docker_log" || fail "образ не собран как $image:$id"
+    diff <(grep -v '^build ' "$docker_log") - <<EOF || fail "не те обращения к реестрам: $(cat "$docker_log")"
+push $image:$id
+regctl image copy $image@$digest $mirror:$id
+regctl image digest $mirror:$id
+EOF
+    ok publish_push_fills_both_registries
+}
+
+publish_push_refuses_a_different_mirror() {
+    mirror_digest=sha256:$(printf '%064d' 6) run_publish --package "$package" --push
+    [[ $status -ne 0 ]] || fail "другой digest в зеркале принят"
+    grep -qF "differs" "$err" || fail "сообщение: $(cat "$err")"
+    ok publish_push_refuses_a_different_mirror
+}
+
+# Без regctl копию в GHCR не сделать: отказ до сборки и отправки в первый реестр.
+publish_push_needs_regctl() {
+    local dir=$tmp/publish/noregctl tool
+    # PATH только из названного: настоящий regctl машины не должен находиться.
+    mkdir -p "$dir"
+    for tool in bash sh jq sha256sum cut mktemp cp mkdir rm dirname sed tee find sort; do
+        ln -sf "$(command -v "$tool")" "$dir/$tool"
+    done
+    cp "$tmp/bin/docker" "$dir/docker"
+    : >"$docker_log"
+    status=0
+    env -i PATH="$dir" TMPDIR="$tmp/publish" DOCKER_LOG="$docker_log" CONTEXT_LOG="$context_log" \
+        SPEECH_MODELS_JSON="$list" "$dir/bash" "$publish" --package "$package" --push >"$out" 2>"$err" || status=$?
+    [[ $status -ne 0 ]] || fail "--push без regctl прошёл"
+    grep -qF "regctl is not installed" "$err" || fail "сообщение: $(cat "$err")"
+    [[ ! -s "$docker_log" ]] || fail "docker вызван без regctl: $(cat "$docker_log")"
+    ok publish_push_needs_regctl
 }
 
 publish_needs_an_explicit_mode() {
@@ -218,6 +259,8 @@ copy_replaces_on_changed_manifest
 copy_takes_the_model_id_from_compose
 publish_local_builds_without_push
 publish_ships_the_model_license
-publish_push_pushes_the_model_tag
+publish_push_fills_both_registries
+publish_push_refuses_a_different_mirror
+publish_push_needs_regctl
 publish_needs_an_explicit_mode
 publish_refuses_a_package_that_does_not_match
