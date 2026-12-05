@@ -7,7 +7,7 @@ use std::{fs, io, path::PathBuf};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::{AioPaths, BootstrapError, Step, StepHooks, fsx};
+use super::{AioPaths, BootstrapEnv, BootstrapError, Step, StepHooks, fsx};
 use crate::{
     installation::{self, Installation},
     machines::{self, RotateTokenError, SLOT_AIO_WORKER},
@@ -24,8 +24,13 @@ const TOKEN_LIMIT: u64 = 256;
 
 /// Машина создаётся один раз. Если в томе нет действующего токена этой машины (обрыв после
 /// commit, потерянный том), токен меняется; отозванная машина остаётся без файлов.
+///
+/// Воркер может быть подключён с прежним токеном, а отказ по нему он считает окончательным.
+/// Поэтому новые файлы ложатся в том до commit ротации: к моменту, когда прежний токен
+/// перестаёт действовать, перезапущенный воркер находит годный.
 pub(super) async fn deliver(
     pool: &PgPool,
+    env: &BootstrapEnv,
     paths: &AioPaths,
     hooks: &dyn StepHooks,
 ) -> Result<(), BootstrapError> {
@@ -34,7 +39,6 @@ pub(super) async fn deliver(
     let installation = installation::check(pool, &paths.manifest())
         .await
         .map_err(|error| BootstrapError::failed("worker", error.to_string()))?;
-    let token_path = paths.worker_conf.join("token");
     let found = machines::find_slot(pool, installation.owner_id, SLOT_AIO_WORKER)
         .await
         .map_err(db)?;
@@ -47,7 +51,7 @@ pub(super) async fn deliver(
             (machine.machine_id, machine.token)
         }
         Some(machine_id) => {
-            let current = fsx::read_short(&token_path, TOKEN_LIMIT)
+            let current = fsx::read_short(&paths.worker_conf.join("token"), TOKEN_LIMIT)
                 .map_err(io)?
                 .and_then(|bytes| String::from_utf8(bytes).ok())
                 .map(|text| text.trim().to_owned());
@@ -59,37 +63,63 @@ pub(super) async fn deliver(
                 {
                     token
                 }
-                _ => match machines::rotate_token_keep_revoked(pool, machine_id).await {
-                    Ok(Some(token)) => token,
-                    Ok(None) => {
-                        return Err(BootstrapError::failed("worker", "machine_not_found"));
-                    }
-                    Err(RotateTokenError::MachineRevoked) => {
-                        tracing::warn!(
-                            kind = "compose_worker_revoked",
-                            machine_id = %machine_id,
-                            "compose worker is revoked"
-                        );
-                        return Ok(());
-                    }
-                    Err(RotateTokenError::Database(error)) => return Err(db(error)),
-                },
+                _ => {
+                    let (rotation, token) =
+                        match machines::begin_rotation_keep_revoked(pool, machine_id).await {
+                            Ok(Some(rotation)) => rotation,
+                            Ok(None) => {
+                                return Err(BootstrapError::failed("worker", "machine_not_found"));
+                            }
+                            Err(RotateTokenError::MachineRevoked) => {
+                                tracing::warn!(
+                                    kind = "compose_worker_revoked",
+                                    machine_id = %machine_id,
+                                    "compose worker is revoked"
+                                );
+                                return Ok(());
+                            }
+                            Err(RotateTokenError::Database(error)) => return Err(db(error)),
+                        };
+                    write_files(env, paths, &installation, machine_id, &token)?;
+                    hooks.after(Step::TokenPublished);
+                    rotation.commit().await.map_err(db)?;
+                    tracing::warn!(
+                        kind = "compose_worker_token_rotated",
+                        machine_id = %machine_id,
+                        "compose worker token was replaced: worker-conf held no current one"
+                    );
+                    token
+                }
             };
             (machine_id, token)
         }
     };
     hooks.after(Step::WorkerCommitted);
+    write_files(env, paths, &installation, machine_id, &token)
+}
 
+/// Файлы воркера в `worker-conf`. Токен читает только его uid, поэтому владелец задаётся до
+/// того, как файл встанет на место; остальное доделывает шаг `ownership`.
+fn write_files(
+    env: &BootstrapEnv,
+    paths: &AioPaths,
+    installation: &Installation,
+    machine_id: Uuid,
+    token: &str,
+) -> Result<(), BootstrapError> {
+    let io = |error: io::Error| BootstrapError::io("worker", &error);
     let conf = &paths.worker_conf;
+    // Без root владельца сменить нельзя: так идут только тесты, команда требует root.
+    let owner = fsx::running_as_root().then_some((env.worker_uid, env.worker_gid));
     let ca = fs::read(paths.tls_dir().join("ca.crt")).map_err(io)?;
     fsx::write_if_changed(&conf.join("ca.pem"), &ca, 0o644).map_err(io)?;
-    fsx::write_if_changed(&token_path, token.as_bytes(), 0o600).map_err(io)?;
     fsx::write_if_changed(
         &conf.join("worker.toml"),
-        render_worker_toml(&installation, machine_id, paths).as_bytes(),
+        render_worker_toml(installation, machine_id, paths).as_bytes(),
         0o644,
     )
-    .map_err(io)
+    .map_err(io)?;
+    fsx::write_if_changed_as(&conf.join("token"), token.as_bytes(), 0o600, owner).map_err(io)
 }
 
 /// `worker.toml` целиком. Сервис `worker` монтирует `worker-conf` по тому же пути, что и

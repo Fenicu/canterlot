@@ -258,13 +258,16 @@ pub async fn rotate_token(
     .await
 }
 
-/// Новый токен действующей машины. Отозванная остаётся отозванной: `MachineRevoked`,
-/// `revoked_at` не снимается.
-pub async fn rotate_token_keep_revoked(
+/// Новый токен действующей машины в ещё не зафиксированной транзакции: прежний действует до
+/// commit, поэтому вызывающий успевает доставить новый, а без commit не меняется ничего.
+/// Отозванная машина остаётся отозванной: `MachineRevoked`, `revoked_at` не снимается.
+pub async fn begin_rotation_keep_revoked(
     pool: &PgPool,
     machine_id: Uuid,
-) -> Result<Option<String>, RotateTokenError> {
-    rotate_token(pool, machine_id, false, false).await
+) -> Result<Option<(sqlx::Transaction<'static, sqlx::Postgres>, String)>, RotateTokenError> {
+    let mut tx = crate::db::begin(pool).await?;
+    let token = rotate_token_in_tx(&mut tx, machine_id, false, false).await?;
+    Ok(token.map(|token| (tx, token)))
 }
 
 async fn rotate_token_in_tx(

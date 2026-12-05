@@ -55,12 +55,26 @@ pub fn ensure_dir(path: &Path, mode: u32) -> io::Result<()> {
 
 /// Временный файл, затем rename: читатель видит прежнее или новое содержимое целиком.
 pub fn write_atomic(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+    write_atomic_as(path, contents, mode, None)
+}
+
+/// Как [`write_atomic`], но с владельцем `owner` (uid, gid) ещё до rename: читатель с этим uid
+/// не увидит файла, который не может открыть.
+pub fn write_atomic_as(
+    path: &Path,
+    contents: &[u8],
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     temporary.write_all(contents)?;
     temporary
         .as_file()
         .set_permissions(Permissions::from_mode(mode))?;
+    if let Some((uid, gid)) = owner {
+        own_fd(temporary.as_file(), uid, gid)?;
+    }
     temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
     sync_dir(parent)
@@ -120,6 +134,16 @@ pub fn read_short(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
 /// Как [`write_atomic`], но файл с тем же содержимым не переписывается. Читается не больше
 /// ожидаемой длины и байта сверх неё: в томе другого uid может лежать что угодно.
 pub fn write_if_changed(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
+    write_if_changed_as(path, contents, mode, None)
+}
+
+/// [`write_if_changed`], где заменяющий файл получает владельца `owner` ([`write_atomic_as`]).
+pub fn write_if_changed_as(
+    path: &Path,
+    contents: &[u8],
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> io::Result<()> {
     if let Some(file) = open_plain(path)? {
         let mut current = Vec::new();
         (&file)
@@ -132,7 +156,7 @@ pub fn write_if_changed(path: &Path, contents: &[u8], mode: u32) -> io::Result<(
             return Ok(());
         }
     }
-    write_atomic(path, contents, mode)
+    write_atomic_as(path, contents, mode, owner)
 }
 
 pub fn running_as_root() -> bool {
@@ -395,6 +419,18 @@ mod tests {
         let error = own_listed(&t.volume, &["worker.toml"], uid, gid).unwrap_err();
         assert!(error.to_string().contains("hard link"), "{error}");
         assert_eq!(owner(&t.outside.join("file")), before);
+    }
+
+    #[test]
+    fn replaced_file_gets_the_requested_owner() {
+        let Some((uid, gid)) = other_owner() else {
+            return;
+        };
+        let t = tree();
+        let token = t.volume.join("token");
+        write_if_changed_as(&token, b"new", 0o600, Some((uid, gid))).unwrap();
+        assert_eq!(owner(&token), (uid, gid));
+        assert_eq!(fs::read(&token).unwrap(), b"new");
     }
 
     #[test]

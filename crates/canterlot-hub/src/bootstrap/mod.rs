@@ -137,7 +137,10 @@ pub enum Step {
     /// Транзакция установки зафиксирована, манифест ещё не переименован.
     InstallCommitted,
     Install,
-    /// Машина compose-воркера или новый токен зафиксированы, файлы ещё не записаны.
+    /// Новый токен действующей машины уже в томе, ротация ещё не зафиксирована.
+    TokenPublished,
+    /// Машина compose-воркера или новый токен зафиксированы. У новой машины файлы ещё не
+    /// записаны.
     WorkerCommitted,
     Worker,
     Ownership,
@@ -306,7 +309,7 @@ async fn run_on(
     }
     hooks.after(Step::Install);
 
-    worker::deliver(pool, paths, hooks).await?;
+    worker::deliver(pool, env, paths, hooks).await?;
     hooks.after(Step::Worker);
     apply_ownership(env, paths).map_err(|error| BootstrapError::io("ownership", &error))?;
     hooks.after(Step::Ownership);

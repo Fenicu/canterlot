@@ -1020,6 +1020,43 @@ async fn worker_conf_huge_leftovers_are_replaced(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+/// Файл токена пропал при подключённом воркере. Прежний токен перестаёт действовать только
+/// после того, как новый лёг в том: отказ по нему воркер считает окончательным, а при
+/// перезапуске он должен найти уже годный.
+async fn worker_repair_publishes_before_revoking(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    let machine = slot_machines(&pool).await[0];
+    let token = fx.paths.worker_conf.join("token");
+    let first = slot_token(&fx);
+
+    // Обрыв между записью нового токена и commit: прежний всё ещё действует.
+    fs::remove_file(&token)?;
+    crash_after(&fx, Step::TokenPublished).await;
+    assert_ne!(slot_token(&fx), first);
+    assert_eq!(verified(&pool, &first).await, Some(machine));
+    assert_eq!(credentials(&pool).await, (1, 1));
+
+    // Обрыв сразу после commit: годный токен уже в томе.
+    fs::remove_file(&token)?;
+    crash_after(&fx, Step::WorkerCommitted).await;
+    assert_eq!(verified(&pool, &slot_token(&fx)).await, Some(machine));
+    assert_eq!(verified(&pool, &first).await, None);
+    assert_eq!(fs::metadata(&token)?.mode() & 0o777, 0o600);
+    Ok(())
+}
+
+async fn worker_repair_is_logged_without_the_token(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    fs::remove_file(fx.paths.worker_conf.join("token"))?;
+    let (ok, log) = cli_run(&fx, ORIGIN);
+    assert!(ok, "{log}");
+    assert!(log.contains("compose worker token was replaced"), "{log}");
+    assert!(!log.contains(&slot_token(&fx)), "{log}");
+    Ok(())
+}
+
 const ORIGIN: &str = "http://localhost:8480";
 
 /// `bootstrap run` так, как его видит `docker compose logs init`.
@@ -1247,6 +1284,8 @@ async fn bootstrap_cases() {
         worker_revoked_stays_revoked,
         worker_conf_symlinks_are_not_followed,
         worker_conf_huge_leftovers_are_replaced,
+        worker_repair_publishes_before_revoking,
+        worker_repair_is_logged_without_the_token,
         signin_link_when_no_credential,
         no_signin_link_with_password,
         signin_link_after_origin_change,
