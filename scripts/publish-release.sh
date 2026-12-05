@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Публикует собранный заранее выпуск на Forgejo и на зеркале GitHub: готовые файлы
-# publish/, включая install.sh и SHA256SUMS, и раздел CHANGES.rst как описание.
-# Ничего не собирает: берёт каталог .superpowers/deploy/dist/<sha12>/, который
-# кладёт scripts/build-release.sh.
+# Публикует собранный заранее выпуск на Forgejo и на зеркале GitHub: файлы publish/,
+# перечисленные в assets.inventory (архивы, install.sh, compose-файлы, SHA256SUMS), и
+# раздел CHANGES.rst как описание. Ничего не собирает: берёт каталог
+# .superpowers/deploy/dist/<sha12>/, который кладёт scripts/build-release.sh и дополняет
+# фаза stage-assets scripts/release.sh (scripts/compose/release-assets.sh). Повторный
+# запуск скачивает уже опубликованные файлы и сверяет их содержимое с локальным; при
+# расхождении отказывает, ничего не заменяя.
 #
 #   scripts/publish-release.sh v1.11.0             опубликовать
 #   scripts/publish-release.sh v1.11.0 --dry-run   показать файлы и описание без сети
@@ -42,10 +45,23 @@ out=$dist/publish
 triple=x86_64-linux-gnu
 [[ -f "$out/SHA256SUMS" ]] || { echo "нет $out/SHA256SUMS: соберите выпуск scripts/build-release.sh $tag" >&2; exit 1; }
 (cd "$out" && sha256sum --quiet -c SHA256SUMS) || { echo "$out не сходится с SHA256SUMS" >&2; exit 1; }
+inventory=$dist/assets.inventory
+[[ -f "$inventory" ]] || {
+    echo "нет $inventory: список файлов выпуска составляет фаза stage-assets scripts/release.sh (scripts/compose/release-assets.sh)" >&2
+    exit 1
+}
+mapfile -t assets <"$inventory"
 for f in install.sh "canterlot-hub-$version-$triple.tar.gz" \
     "canterlot-worker-$version-$triple.tar.gz" "canterlot-web-$version.tar.gz" \
-    "canterlot-csp-$version.txt" "canterlot-$version-x86_64-linux.tar.gz"; do
-    [[ -f "$out/$f" ]] || { echo "в $out нет $f" >&2; exit 1; }
+    "canterlot-csp-$version.txt" "canterlot-$version-x86_64-linux.tar.gz" \
+    compose.yaml compose.grpc.yaml compose.sandbox.yaml env.example SHA256SUMS; do
+    grep -qxF "$f" "$inventory" || { echo "в $inventory нет $f" >&2; exit 1; }
+done
+for name in "${assets[@]}"; do
+    [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && -f "$out/$name" ]] \
+        || { echo "assets.inventory: нет файла '$name' в $out" >&2; exit 1; }
+    [[ "$name" == SHA256SUMS ]] || awk -v n="$name" '$2 == n { found = 1 } END { exit !found }' "$out/SHA256SUMS" \
+        || { echo "$name нет в $out/SHA256SUMS" >&2; exit 1; }
 done
 
 # Раздел выпуска из CHANGES.rst: заголовки разделов RST превращаются в заголовки Markdown.
@@ -60,16 +76,24 @@ body=$(awk -v start=".. _$tag:" '
     END { for (i = 0; i < n; i++) print lines[i] }
 ')
 [[ -n "${body//[[:space:]]/}" ]] || { echo "в CHANGES.rst нет раздела $tag" >&2; exit 1; }
-body+=$'\n\n### Файлы\n\nХаб и воркер собраны для x86_64 под glibc Debian 13 (2.41) и новее. PWA — статические файлы для Caddy, `canterlot-csp-*.txt` — заголовок CSP для них с примером домена из сборки. Утилита лежит в `canterlot-X-x86_64-linux.tar.gz`, однострочная установка — в `install.sh`. Контрольные суммы — в `SHA256SUMS`.'
+body+=$'\n\n### Файлы\n\nХаб и воркер собраны для x86_64 под glibc Debian 13 (2.41) и новее. PWA — статические файлы для Caddy, `canterlot-csp-*.txt` — заголовок CSP для них с примером домена из сборки. Утилита лежит в `canterlot-X-x86_64-linux.tar.gz`, однострочная установка — в `install.sh`. `compose.yaml`, `compose.grpc.yaml`, `compose.sandbox.yaml` и `env.example` — запуск всего сервиса в Docker из образов `ghcr.io/fenicu/canterlot-*`. Контрольные суммы — в `SHA256SUMS`.'
 
 if ((dry_run)); then
-    ls -l "$out"
+    (cd "$out" && ls -l -- "${assets[@]}")
     printf '%s\n' "$body"
     exit 0
 fi
 
 [[ -s "$token_file" ]] || { echo "нет токена $token_file" >&2; exit 1; }
 auth=(-H "Authorization: token $(tr -d '\n' <"$token_file")")
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/canterlot-publish.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+# Имя совпало — этого мало: опубликованный файл обязан быть тем же самым.
+differs() {
+    echo "$1: опубликованный $2 отличается от $out/$2; разберитесь и удалите его из выпуска руками, затем повторите" >&2
+    exit 1
+}
 
 release=$(curl -fsS "${auth[@]}" "$api/releases/tags/$tag" 2>/dev/null || true)
 if [[ -z "$release" ]]; then
@@ -80,9 +104,18 @@ if [[ -z "$release" ]]; then
 fi
 id=$(jq -r .id <<<"$release")
 have=$(jq -r '.assets[]?.name' <<<"$release")
-for file in "$out"/*; do
-    name=$(basename "$file")
+# Токен уходит при скачивании только на тот же сервер, что и API.
+[[ "$api" =~ ^(https?://[^/]+/) ]] || { echo "неверный FORGEJO_API: $api" >&2; exit 1; }
+origin=${BASH_REMATCH[1]}
+for name in "${assets[@]}"; do
+    file=$out/$name
     if grep -qxF "$name" <<<"$have"; then
+        url=$(jq -r --arg name "$name" 'first(.assets[] | select(.name == $name)) | .browser_download_url' <<<"$release")
+        download_auth=()
+        [[ "$url" != "$origin"* ]] || download_auth=("${auth[@]}")
+        curl -fsSL "${download_auth[@]}" -o "$work/asset" "$url" \
+            || { echo "Forgejo: не скачивается $name для сверки" >&2; exit 1; }
+        cmp -s "$work/asset" "$file" || differs Forgejo "$name"
         echo "уже есть: $name"
         continue
     fi
@@ -105,9 +138,13 @@ if ! gh release view "$tag" --repo "$github_repo" >/dev/null 2>&1; then
     echo "создан выпуск $tag на GitHub"
 fi
 have=$(gh release view "$tag" --repo "$github_repo" --json assets --jq '.assets[].name')
-for file in "$out"/*; do
-    name=$(basename "$file")
+mkdir "$work/github"
+for name in "${assets[@]}"; do
+    file=$out/$name
     if grep -qxF "$name" <<<"$have"; then
+        gh release download "$tag" --repo "$github_repo" --pattern "$name" --dir "$work/github" >/dev/null \
+            || { echo "GitHub: не скачивается $name для сверки" >&2; exit 1; }
+        cmp -s "$work/github/$name" "$file" || differs GitHub "$name"
         echo "уже есть на GitHub: $name"
         continue
     fi

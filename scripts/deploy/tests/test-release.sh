@@ -1150,5 +1150,90 @@ assert_no_token
 teardown_case
 case_end
 
+# Настоящий publish-release.sh по dist после выпуска стенда: Forgejo — подмена curl, GitHub —
+# fake-bin/gh.
+setup_publish() {
+    setup_release "$1"
+    cutover_plan "${HAPPY_PLAN[@]}"
+    run_release ship "${RVER}"
+    assert_eq "${RREL_RC}" "0" "the fixture release is done"
+    cp "${REPO_ROOT}/scripts/publish-release.sh" "${RREPO}/scripts/publish-release.real.sh"
+    echo fixture-forgejo-token >"${FAKE_ROOT}/forgejo-token"
+    git -C "${RREPO}" rev-parse HEAD >"${FAKE_ROOT}/state/gh-sha"
+    mkdir -p "${FAKE_ROOT}/state/forgejo"
+    cat >"${FAKE_ROOT}/fake-bin/curl" <<'FAKECURL'
+#!/usr/bin/env bash
+# Forgejo выпуска: файлы лежат в state/forgejo.
+store="${FAKE_ROOT}/state/forgejo"
+url="" out="" file=""
+while (($#)); do
+    case "$1" in
+        -o) out="$2"; shift ;;
+        -F) file="${2#attachment=@}"; shift ;;
+        -H | -X | -d) shift ;;
+        -*) ;;
+        *) url="$1" ;;
+    esac
+    shift
+done
+echo "forgejo ${url}" >>"${FAKE_ROOT}/state/calls.log"
+case "${url}" in
+    */releases/tags/*)
+        for f in "${store}"/*; do
+            [ -e "${f}" ] && printf '{"name":"%s","browser_download_url":"https://forge.test/dl/%s"}\n' "${f##*/}" "${f##*/}"
+        done | jq -s '{id: 1, assets: .}'
+        ;;
+    */assets\?name=*) cp "${file}" "${store}/${url##*name=}" ;;
+    https://forge.test/dl/*) cp "${store}/${url##*/}" "${out}" ;;
+    */push_mirrors-sync) ;;
+    *) echo "fake-forgejo: unknown ${url}" >&2; exit 22 ;;
+esac
+FAKECURL
+    chmod +x "${FAKE_ROOT}/fake-bin/curl"
+    : >"${FAKE_ROOT}/state/calls.log"
+}
+run_publish() {
+    PUB_RC=0
+    (cd "${RREPO}" && FORGEJO_API=https://forge.test/api FORGEJO_TOKEN_FILE="${FAKE_ROOT}/forgejo-token" CANTERLOT_DIST_ROOT="${RDIR}/dist" \
+        CANTERLOT_GITHUB_REPO=fixture/canterlot bash scripts/publish-release.real.sh "v${RVER}") >"${FAKE_ROOT}/publish.out" 2>&1 || PUB_RC=$?
+}
+
+case_begin "publish-release.sh uploads exactly the inventory and verifies the remote content on resume"
+setup_publish publish-inventory
+D="$(dist_dir)"
+echo stray >"${D}/publish/stray.txt"
+run_publish
+assert_eq "${PUB_RC}" "0" "exit 0"
+[ "${PUB_RC}" = "0" ] || tail -20 "${FAKE_ROOT}/publish.out"
+WANT="$(LC_ALL=C sort "${D}/assets.inventory" | paste -sd' ')"
+assert_eq "$(find "${FAKE_ROOT}/state/forgejo" -type f -printf '%f\n' | LC_ALL=C sort | paste -sd' ')" "${WANT}" "Forgejo: exactly the inventory, no stray file"
+assert_eq "$(find "${FAKE_ROOT}/state/gh-release" -type f -printf '%f\n' | LC_ALL=C sort | paste -sd' ')" "${WANT}" "GitHub: exactly the inventory"
+: >"${FAKE_ROOT}/state/calls.log"
+run_publish
+assert_eq "${PUB_RC}" "0" "resume: identical content is accepted"
+assert_eq "$(calls_count 'gh release upload')$(calls_count 'assets?name=')" "00" "resume: nothing uploaded again"
+echo other >"${FAKE_ROOT}/state/forgejo/compose.yaml"
+run_publish
+[ "${PUB_RC}" != "0" ] && case_ok "a differing asset on Forgejo refuses" || case_fail "a differing Forgejo asset was accepted by name"
+assert_contains "${FAKE_ROOT}/publish.out" "compose.yaml" "the asset is named"
+cp "${D}/publish/compose.yaml" "${FAKE_ROOT}/state/forgejo/compose.yaml"
+echo other >"${FAKE_ROOT}/state/gh-release/env.example"
+run_publish
+[ "${PUB_RC}" != "0" ] && case_ok "a differing asset on GitHub refuses" || case_fail "a differing GitHub asset was accepted by name"
+assert_contains "${FAKE_ROOT}/publish.out" "env.example" "the asset is named"
+teardown_case
+case_end
+
+case_begin "publish-release.sh refuses a dist without the asset inventory"
+setup_publish publish-noinventory
+rm -f "$(dist_dir)/assets.inventory"
+(cd "$(dist_dir)" && { grep -v ' \./assets\.inventory$' SHA256SUMS >SHA256SUMS.new || true; } && mv SHA256SUMS.new SHA256SUMS)
+run_publish
+[ "${PUB_RC}" != "0" ] && case_ok "refused" || case_fail "published without an inventory"
+assert_contains "${FAKE_ROOT}/publish.out" "assets.inventory" "the missing file is named"
+assert_eq "$(calls_count forgejo)" "0" "nothing sent"
+teardown_case
+case_end
+
 printf 'release harness: %s passed, %s failed (cumulative)\n' "${PASS_COUNT}" "${FAIL_COUNT}"
 [ "${FAIL_COUNT}" = "0" ]
