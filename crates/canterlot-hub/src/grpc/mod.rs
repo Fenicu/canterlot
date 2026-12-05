@@ -14,7 +14,10 @@ use tokio_stream::{Stream, wrappers::TcpListenerStream};
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tonic::{
     Status,
-    transport::{Identity, Server, ServerTlsConfig, server::Router},
+    transport::{
+        Identity, Server, ServerTlsConfig,
+        server::{Router, TcpIncoming},
+    },
 };
 use uuid::Uuid;
 
@@ -707,21 +710,60 @@ fn router(state: HubGrpc, cert: &str, key: &str) -> Result<Router, tonic::transp
         .add_service(WorkerEnrollServer::new(enroll).max_decoding_message_size(16 * 1024)))
 }
 
-pub async fn serve(
+/// Сервер с разобранным TLS и занятым портом: всё, что может отказать до обслуживания,
+/// уже прошло.
+pub struct Bound {
+    router: Router,
+    incoming: TcpIncoming,
+    pool: sqlx::PgPool,
+    registry: Registry,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BindError {
+    #[error(transparent)]
+    Tls(#[from] tonic::transport::Error),
+    #[error(transparent)]
+    Listen(#[from] std::io::Error),
+}
+
+pub fn bind(
     state: HubGrpc,
     listen: SocketAddr,
     tls_cert_pem: &str,
     tls_key_pem: &str,
-    shutdown: impl Future<Output = ()>,
-) -> Result<(), tonic::transport::Error> {
-    let _revocations = revocation::start(state.pool.clone(), state.registry.clone()).await;
-    let cancel = state.shutdown.clone();
-    router(state, tls_cert_pem, tls_key_pem)?
-        .serve_with_shutdown(listen, async move {
-            shutdown.await;
-            cancel.cancel();
-        })
-        .await
+) -> Result<Bound, BindError> {
+    let (pool, registry, cancel) = (
+        state.pool.clone(),
+        state.registry.clone(),
+        state.shutdown.clone(),
+    );
+    let router = router(state, tls_cert_pem, tls_key_pem)?;
+    Ok(Bound {
+        router,
+        // `Server` не настраивает чужой поток соединений: `TCP_NODELAY` задаётся здесь.
+        incoming: TcpIncoming::bind(listen)?.with_nodelay(Some(true)),
+        pool,
+        registry,
+        cancel,
+    })
+}
+
+impl Bound {
+    pub async fn serve(
+        self,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), tonic::transport::Error> {
+        let _revocations = revocation::start(self.pool, self.registry).await;
+        let cancel = self.cancel;
+        self.router
+            .serve_with_incoming_shutdown(self.incoming, async move {
+                shutdown.await;
+                cancel.cancel();
+            })
+            .await
+    }
 }
 
 pub async fn serve_with_listener(

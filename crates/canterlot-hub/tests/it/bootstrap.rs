@@ -1686,6 +1686,46 @@ async fn serve_records_successful_start() -> TestResult {
     Ok(())
 }
 
+/// Занятый порт gRPC или негодный TLS роняют `serve` уже после настройки HTTP. Отметка,
+/// записанная раньше, дала бы следующему `bootstrap` закрыть попытку и убрать дампы, хотя
+/// хаб ни разу не обслуживал.
+#[tokio::test]
+async fn start_is_not_recorded_when_grpc_cannot_serve() -> TestResult {
+    let (_pool, fx) = installed().await;
+    let refuses = |config: &Path| -> TestResult {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_canterlot-hub"))
+            .args(["serve", "--config"])
+            .arg(config)
+            .env_clear()
+            .output()?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(stderr.lines().last(), Some("grpc_server_error"), "{stderr}");
+        assert!(
+            !fx.paths.started_marker().exists(),
+            "recorded a start that failed: {stderr}"
+        );
+        Ok(())
+    };
+
+    let busy = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let config = serving_config(&fx);
+    let text = fs::read_to_string(&config)?.replacen(
+        "grpc_listen = \"127.0.0.1:0\"",
+        &format!("grpc_listen = \"{}\"", busy.local_addr()?),
+        1,
+    );
+    assert!(text.contains(&busy.local_addr()?.to_string()), "{text}");
+    fs::write(&config, text)?;
+    refuses(&config)?;
+
+    let key = fx.paths.tls_dir().join("hub.key");
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+    fs::write(&key, "not a key")?;
+    refuses(&serving_config(&fx))?;
+    Ok(())
+}
+
 /// Возвращает базу на схему до миграции с местом машины, как будто выпуск ещё не обновляли.
 async fn forget_machine_slot(pool: &PgPool) {
     sqlx::raw_sql(

@@ -781,6 +781,9 @@ async fn serve(
             .with_limits(limits.clone())
             .with_prices(canterlot_hub::pricing::PriceBook::with_overrides(&pricing)),
     );
+    // До фоновых задач и отметки о старте: занятый порт и негодный TLS — отказ запуска.
+    let grpc_bound =
+        grpc::bind(state, grpc_listen, &cert, &key).map_err(|_| "grpc_server_error".to_owned())?;
     let background = Background::start(BackgroundDeps {
         pool: pool.clone(),
         registry: registry.clone(),
@@ -816,14 +819,7 @@ async fn serve(
     // Любой из серверов, завершившись, останавливает второй.
     let grpc_root = root.clone();
     let grpc_serving = async {
-        let result = grpc::serve(
-            state,
-            grpc_listen,
-            &cert,
-            &key,
-            grpc_root.clone().cancelled_owned(),
-        )
-        .await;
+        let result = grpc_bound.serve(grpc_root.clone().cancelled_owned()).await;
         grpc_root.cancel();
         result.map_err(|_| "grpc_server_error".to_owned())
     };
@@ -867,7 +863,7 @@ async fn serve(
         http_root.cancel();
         result.map_err(|_| "http_server_error".to_owned())
     };
-    // Серверы настроены и HTTP слушает: дальше `serve` только обслуживает.
+    // Оба порта заняты, TLS разобран: дальше `serve` только обслуживает.
     if let Some(started_file) = &deployment.started_file {
         let schema = db::MIGRATOR
             .iter()
