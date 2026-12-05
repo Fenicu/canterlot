@@ -61,14 +61,18 @@ const READY_WAIT: Duration = Duration::from_secs(20);
 /// Под нагрузкой сервер и его relay поднимаются дольше, чем строка готовности CLI.
 const MCP_READY_WAIT: Duration = Duration::from_secs(90);
 const REQUEST_WAIT: Duration = Duration::from_secs(10);
-/// Весь `discover` при старте воркера: запуск сервера, версия и каталог.
+/// Запуск сервера, версия и каталог, а также ожидание одного ответа через 503.
 const DISCOVER_WAIT: Duration = Duration::from_secs(20);
 /// 2.4.1 наполняет `/api/model` после первой сессии волнами; ждём не дольше этого,
-/// чтобы пустой каталог остался пустым, а не стал отказом по общему сроку.
-const MODEL_SETTLE: Duration = Duration::from_secs(5);
-/// Список без всех нужных провайдеров принимается, когда он столько не менялся: так
-/// кончается проба на машине без входа в Go. Замер со входом аккаунтом: волна одних
-/// `opencode` держалась около 0,5 с до прихода Go, поэтому затишье втрое длиннее.
+/// чтобы пустой каталог остался пустым, а не стал отказом по общему сроку. Запас большой:
+/// на загруженной машине волна Go приходит через много секунд после первой.
+const MODEL_SETTLE: Duration = Duration::from_secs(30);
+/// Весь `discover`. Ожидание волн идёт сверх обычного срока: иначе машина без Go, всегда
+/// ждущая все `MODEL_SETTLE`, осталась бы без каталога по общему сроку.
+const DISCOVER_LIMIT: Duration = DISCOVER_WAIT.saturating_add(MODEL_SETTLE);
+/// Список с Go, но без кого-то из перечисленных провайдеров принимается, когда он столько
+/// не менялся: такой провайдер без входа не придёт. Пока нет самого Go, затишье ничего не
+/// значит: под нагрузкой оно после первой волны длиннее любого разумного порога.
 const MODEL_QUIET: Duration = Duration::from_millis(1500);
 const INTERRUPT_WAIT: Duration = Duration::from_secs(5);
 const POLL_EVERY: Duration = Duration::from_millis(100);
@@ -198,7 +202,7 @@ pub async fn discover_with_cache(
     data_dir: &Path,
     cache: Option<&Path>,
 ) -> Result<OpenCodeCatalog, DiscoverError> {
-    discover_within_with_cache(cfg, data_dir, cache, DISCOVER_WAIT).await
+    discover_within_with_cache(cfg, data_dir, cache, DISCOVER_LIMIT).await
 }
 
 /// Отмена по сроку безопасна: брошенный процесс снимают EOF stdin и SIGTERM при `Drop`.
@@ -285,6 +289,19 @@ fn all_providers_present(seen: &BTreeSet<(String, String)>, providers: &[String]
         .all(|wanted| seen.iter().any(|(provider, _)| provider == wanted))
 }
 
+/// Пора ли перестать ждать волны. Машина без подписки Go ждёт до `MODEL_SETTLE`.
+fn models_settled(
+    seen: &BTreeSet<(String, String)>,
+    providers: &[String],
+    quiet_for: Duration,
+) -> bool {
+    all_providers_present(seen, providers)
+        || (quiet_for >= MODEL_QUIET
+            && seen
+                .iter()
+                .any(|(provider, _)| provider == catalog::GO_PROVIDER))
+}
+
 // Список моделей зависит от учётных данных и конфигурации, поэтому его отдаёт сам сервер.
 // Запуск короткий и без сессий, на общей базе canterlot это безопасно.
 async fn probe_models(
@@ -310,7 +327,8 @@ async fn probe_models(
             // встроенные провайдеры, затем настроенные. При входе аккаунтом первая волна —
             // одни `opencode`, даже модели Go в ней под этим провайдером, а Go приходит
             // следующей. Заводим временную сессию и ждём модели Go и всех перечисленных
-            // провайдеров либо затишья списка, затем убираем её за собой.
+            // провайдеров, а когда Go уже есть — то и затишья списка, затем убираем её
+            // за собой.
             let session = http
                 .post("/api/session", &json!({}), DISCOVER_WAIT)
                 .await
@@ -325,8 +343,7 @@ async fn probe_models(
                 let deadline = Instant::now() + MODEL_SETTLE;
                 let mut seen = kept_models(&models, &cfg.providers);
                 let mut changed = Instant::now();
-                while !all_providers_present(&seen, &cfg.providers)
-                    && (seen.is_empty() || changed.elapsed() < MODEL_QUIET)
+                while !models_settled(&seen, &cfg.providers, changed.elapsed())
                     && Instant::now() < deadline
                 {
                     tokio::time::sleep(POLL_EVERY).await;
@@ -2880,5 +2897,47 @@ impl Adapter for OpenCodeAdapter {
             .await?;
         self.exited = self.proc.is_some() || self.exited;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(providers: &[&str]) -> BTreeSet<(String, String)> {
+        providers
+            .iter()
+            .map(|provider| ((*provider).to_owned(), "model".to_owned()))
+            .collect()
+    }
+
+    /// Выход из ожидания волн `/api/model`: затишье без Go ничего не значит.
+    #[test]
+    fn quiet_list_ends_the_wait_only_after_go_has_appeared() {
+        let providers = ["opencode".to_owned(), "anthropic".to_owned()];
+        let long = Duration::from_secs(3600);
+        let short = Duration::ZERO;
+        assert!(!models_settled(&seen(&[]), &providers, long));
+        assert!(!models_settled(&seen(&["opencode"]), &providers, long));
+        assert!(!models_settled(
+            &seen(&["opencode", "anthropic"]),
+            &providers,
+            long
+        ));
+        assert!(!models_settled(
+            &seen(&["opencode", "opencode-go"]),
+            &providers,
+            short
+        ));
+        assert!(models_settled(
+            &seen(&["opencode", "opencode-go"]),
+            &providers,
+            MODEL_QUIET
+        ));
+        assert!(models_settled(
+            &seen(&["opencode", "anthropic", "opencode-go"]),
+            &providers,
+            short
+        ));
     }
 }

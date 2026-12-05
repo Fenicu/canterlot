@@ -685,7 +685,7 @@ async fn failed_startup_probe_is_retried_and_updates_the_catalog() {
     assert_eq!(harnesses, 0);
     assert_eq!(*stack.state.borrow(), SessionState::Live);
 
-    // Повторный discover сам может идти до DISCOVER_WAIT (20 с): под нагрузкой 10 с не хватало.
+    // Повторный discover сам может идти до своего общего срока: под нагрузкой 10 с не хватало.
     until("opencode catalog after retry", async || {
         sqlx::query_scalar::<_, i64>(
             "select count(*) from machine_harnesses where machine_id = $1
