@@ -385,15 +385,19 @@
   .bubble[data-state='rejected'] { background: var(--danger-soft); }
   p { margin: 0; overflow-wrap: anywhere; }
   .text { white-space: pre-wrap; }
-  .status-row { display: flex; align-items: center; gap: var(--s3); min-width: 0; }
+  /* Узкий пузырь не ужимает состояние доставки и не рвёт обойму действий: она целиком уходит
+     на свою строку, а строка состояния остаётся целой. Запас между строками покрывает
+     отрицательное поле обоймы, поэтому цель касания не заходит на текст строки статуса. */
+  .status-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s3); row-gap: calc(var(--s3) + (var(--target) - var(--fs-sm) * var(--lh-body)) / 2); min-width: 0; }
   /* Над строкой статуса стоят вложения: цель закладки выступает выше строки на половину остатка цели
      и заходила бы на плитку. Пузырь с вложениями отдаёт этот зазор строке, а без вложений своей высоты
      не меняет; лишний 1 px оставляет между целью и плиткой чистую полосу. */
   .files + .status-row { margin-block-start: calc((var(--target) - var(--fs-sm) * var(--lh-body)) / 2 - var(--s3) + var(--hairline)); }
   .status { min-width: 0; }
   .status, .reason { color: var(--secondary); font-size: var(--fs-sm); }
-  /* Значок держит цель касания, но не делает строку статуса выше: поле съедается отрицательным отступом. */
-  .message-actions { align-items: center; margin-left: auto; margin-block: calc((var(--target) - var(--fs-sm) * var(--lh-body)) / -2); }
+  /* Значок держит цель касания, но не делает строку статуса выше: поле съедается отрицательным отступом.
+     Обойма не сжимается: иначе последняя кнопка отрывалась бы от пары и вставала отдельной строкой. */
+  .message-actions { flex: none; align-items: center; margin-left: auto; margin-block: calc((var(--target) - var(--fs-sm) * var(--lh-body)) / -2); }
   [data-state='rejected'] .status { color: var(--danger); font-weight: var(--weight-medium); }
   [data-state='acceptance_unconfirmed'] .status { color: var(--warning); }
   .files { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s2); margin: 0; padding: 0; list-style: none; }
