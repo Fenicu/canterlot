@@ -4762,6 +4762,11 @@ export interface components {
             lease?: components["schemas"]["LeaseStateView"] | null;
             limits_ok: boolean;
             metrics?: components["schemas"]["MetricsView"] | null;
+            /**
+             * @description CLI, обещанные образом контейнера и не установленные (`cli_missing_v1`): ни сессий, ни
+             *     маршрутов на них нет. Пусто у машины без контейнера и у старого воркера.
+             */
+            missing_harnesses: components["schemas"]["MissingHarnessView"][];
             name: string;
             /**
              * @description Раннер: когда несущая сделала последнее наблюдение его достижимости (возраст берётся
@@ -4972,6 +4977,13 @@ export interface components {
             mem_total_bytes: number;
             /** Format: date-time */
             observed_at: string;
+        };
+        /** @description CLI, обещанный образом контейнера и не установленный на машине. */
+        MissingHarnessView: {
+            /** @description Почему не установился в последний раз; `null`, если воркер причину не записал. */
+            error?: string | null;
+            id: string;
+            title: string;
         };
         /** @description Строка ленты: конкретная модель сессии сменилась. */
         ModelChangeView: {

@@ -7753,6 +7753,32 @@
                 "string",
                 "null"
               ]
+            },
+            "missing_harnesses": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "id": {
+                    "type": "string"
+                  },
+                  "title": {
+                    "type": "string"
+                  },
+                  "error": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "required": [
+                  "id",
+                  "title",
+                  "error"
+                ],
+                "additionalProperties": false
+              }
             }
           },
           "required": [

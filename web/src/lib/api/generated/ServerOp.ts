@@ -1720,6 +1720,11 @@ export interface MachineReportUpdated {
     capabilities: string[];
     limits_ok: boolean;
     home_dir?: string | null;
+    missing_harnesses?: {
+      id: string;
+      title: string;
+      error: string | null;
+    }[];
   };
 }
 export interface MachineMetrics {

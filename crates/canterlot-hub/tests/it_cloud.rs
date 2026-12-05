@@ -47,6 +47,8 @@ mod machine_outage;
 mod machine_updates;
 #[path = "it/machines.rs"]
 mod machines;
+#[path = "it/missing_cli.rs"]
+mod missing_cli;
 #[path = "it/remote_spawn.rs"]
 mod remote_spawn;
 #[path = "it/reserve_settings.rs"]

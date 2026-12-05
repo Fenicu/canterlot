@@ -4,7 +4,7 @@ use super::{
     error::{ApiError, ErrorCode},
     extract::{ApiJson, ApiPath, ApiQuery},
 };
-use crate::{conversations, idempotency};
+use crate::{conversations, idempotency, machine_info::MissingHarnessView};
 use axum::{Json, extract::State};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -121,6 +121,9 @@ pub struct MachineView {
     /// Принимает ли машина делегатов и команды сессий других машин; включает владелец.
     pub accepts_remote_work: bool,
     pub harnesses: Vec<HarnessView>,
+    /// CLI, обещанные образом контейнера и не установленные (`cli_missing_v1`): ни сессий, ни
+    /// маршрутов на них нет. Пусто у машины без контейнера и у старого воркера.
+    pub missing_harnesses: Vec<MissingHarnessView>,
     /// Конец входа провайдера на этой машине: по строке на провайдера с известной датой.
     pub credentials: Vec<CredentialView>,
     #[schema(value_type=Option<MetricsView>)]
@@ -418,6 +421,9 @@ pub(crate) async fn load_stored(
         limits_ok,
         accepts_remote_work: r.try_get("accepts_remote_work")?,
         harnesses,
+        missing_harnesses: r
+            .try_get::<sqlx::types::Json<Vec<MissingHarnessView>>, _>("missing_harnesses")?
+            .0,
         credentials,
         metrics,
         sessions,

@@ -48,6 +48,8 @@ pub const CAPABILITY_PROVIDER_CREDITS_V1: &str = "provider_credits_v1";
 pub const CAPABILITY_CLI_VERSIONS_V1: &str = "cli_versions_v1";
 /// Отчёт машины несёт каталог команд и навыков харнесса.
 pub const CAPABILITY_SLASH_CATALOG_V1: &str = "slash_catalog_v1";
+/// Отчёт машины несёт `missing_clis`: обещанные образом контейнера, но не установленные CLI.
+pub const CAPABILITY_CLI_MISSING_V1: &str = "cli_missing_v1";
 /// Воркер ведёт состояние цели и принимает команды управления ею.
 pub const CAPABILITY_GOALS_V1: &str = canterlot_proto::goals::CAPABILITY_GOALS_V1;
 

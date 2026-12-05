@@ -187,6 +187,7 @@ pub fn build_report_with_extras(
             .filter_map(|root| root.to_str().map(str::to_owned))
             .collect(),
         jobs_max_running: config.jobs.max_running(),
+        missing_clis: Vec::new(),
     }
 }
 

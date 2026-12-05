@@ -7,14 +7,59 @@ use canterlot_proto::{
     worker::v1::{MachineMetrics, MachineReport},
 };
 use chrono::{DateTime, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use std::{
+    collections::HashSet,
     sync::Mutex,
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+use utoipa::ToSchema;
 use uuid::Uuid;
+
+/// Перечень приходит от воркера и показывается владельцу: число записей и длина строк ограничены.
+const MAX_MISSING_HARNESSES: usize = 8;
+const MAX_MISSING_NAME_CHARS: usize = 64;
+const MAX_MISSING_ERROR_CHARS: usize = 1000;
+
+/// CLI, обещанный образом контейнера и не установленный на машине.
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct MissingHarnessView {
+    pub id: String,
+    pub title: String,
+    /// Почему не установился в последний раз; `null`, если воркер причину не записал.
+    pub error: Option<String>,
+}
+
+/// Что из отчёта хранить: без `cli_missing_v1` ничего, а харнесс из `harnesses` установлен.
+fn missing_harnesses(report: &MachineReport, capabilities: &[String]) -> Vec<MissingHarnessView> {
+    if !capabilities
+        .iter()
+        .any(|capability| capability == crate::session::CAPABILITY_CLI_MISSING_V1)
+    {
+        return Vec::new();
+    }
+    let bounded = |text: &str, limit: usize| text.chars().take(limit).collect::<String>();
+    // Повтор идентификатора ломает список с ключами на экране машины.
+    let mut seen: HashSet<&str> = report
+        .harnesses
+        .iter()
+        .map(|h| h.harness.as_str())
+        .collect();
+    report
+        .missing_clis
+        .iter()
+        .filter(|cli| !cli.harness.is_empty() && seen.insert(cli.harness.as_str()))
+        .take(MAX_MISSING_HARNESSES)
+        .map(|cli| MissingHarnessView {
+            id: bounded(&cli.harness, MAX_MISSING_NAME_CHARS),
+            title: bounded(&cli.title, MAX_MISSING_NAME_CHARS),
+            error: (!cli.error.is_empty()).then(|| bounded(&cli.error, MAX_MISSING_ERROR_CHARS)),
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricsOutcome {
@@ -40,6 +85,9 @@ fn replace_nul(report: &mut MachineReport) {
     ];
     texts.extend(&mut report.allowed_roots);
     texts.extend(&mut report.memory_work_roots);
+    for cli in &mut report.missing_clis {
+        texts.extend([&mut cli.harness, &mut cli.title, &mut cli.error]);
+    }
     for harness in &mut report.harnesses {
         texts.extend([
             &mut harness.harness,
@@ -164,6 +212,12 @@ pub async fn apply_report_with_capabilities(
             );
         }
     }
+    let missing = missing_harnesses(&report, &capabilities);
+    sqlx::query("update machines set missing_harnesses=$2 where id=$1")
+        .bind(machine_id)
+        .bind(sqlx::types::Json(&missing))
+        .execute(&mut *conn)
+        .await?;
     let versions_enabled = capabilities
         .iter()
         .any(|capability| capability == crate::session::CAPABILITY_CLI_VERSIONS_V1);
@@ -210,7 +264,7 @@ pub async fn apply_report_with_capabilities(
         .await?;
     }
     crate::limits::emit_offered_changed(&mut *conn, owner_id, &offered, correlation_id).await?;
-    emit(&mut *conn,owner_id,"machine_report_updated",json!({"machine_id":machine_id,"worker_version":report.worker_version,"capabilities":capabilities,"limits_ok":report.max_attachment_bytes==MAX_ATTACHMENT_BYTES&&report.max_attachments_per_input as usize==MAX_ATTACHMENTS_PER_INPUT,"home_dir":(!report.home_dir.is_empty()).then_some(&report.home_dir)}),correlation_id).await?;
+    emit(&mut *conn,owner_id,"machine_report_updated",json!({"machine_id":machine_id,"worker_version":report.worker_version,"capabilities":capabilities,"limits_ok":report.max_attachment_bytes==MAX_ATTACHMENT_BYTES&&report.max_attachments_per_input as usize==MAX_ATTACHMENTS_PER_INPUT,"home_dir":(!report.home_dir.is_empty()).then_some(&report.home_dir),"missing_harnesses":missing}),correlation_id).await?;
     Ok(released)
         })
     })

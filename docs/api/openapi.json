@@ -23152,6 +23152,7 @@
           "limits_ok",
           "accepts_remote_work",
           "harnesses",
+          "missing_harnesses",
           "credentials",
           "sessions",
           "warnings"
@@ -23254,6 +23255,13 @@
                 "type": "null"
               }
             ]
+          },
+          "missing_harnesses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MissingHarnessView"
+            },
+            "description": "CLI, обещанные образом контейнера и не установленные (`cli_missing_v1`): ни сессий, ни\nмаршрутов на них нет. Пусто у машины без контейнера и у старого воркера."
           },
           "name": {
             "type": "string"
@@ -23846,6 +23854,29 @@
           "observed_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "MissingHarnessView": {
+        "type": "object",
+        "description": "CLI, обещанный образом контейнера и не установленный на машине.",
+        "required": [
+          "id",
+          "title"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Почему не установился в последний раз; `null`, если воркер причину не записал."
+          },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
           }
         }
       },

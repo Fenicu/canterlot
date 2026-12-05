@@ -930,6 +930,11 @@ fn pilot_records_roundtrip() {
         worktree_root: "/data/worktrees".into(),
         memory_work_roots: vec!["/h/work".into()],
         jobs_max_running: 4,
+        missing_clis: vec![MissingCli {
+            harness: "codex".into(),
+            title: "Codex".into(),
+            error: "npm install: exit status: 1".into(),
+        }],
     };
     let metrics = MachineMetrics {
         machine_time_ms: 123456,

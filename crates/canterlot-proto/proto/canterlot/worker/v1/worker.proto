@@ -1123,6 +1123,16 @@ message MachineReport {
   // Только при согласованной возможности jobs_inplace_v1: сколько задач на месте воркер
   // принимает одновременно (`[jobs].max_running`); 0 у воркера без возможности.
   uint32 jobs_max_running = 12;
+  // Только при согласованной возможности cli_missing_v1: CLI, обещанные манифестом образа
+  // контейнера, рабочей версии которых в томе нет. В harnesses их нет: сессию на них не начать.
+  repeated MissingCli missing_clis = 13;
+}
+
+message MissingCli {
+  string harness = 1;
+  string title = 2;
+  // Почему не поставился последний раз; пусто, если причина не записана.
+  string error = 3;
 }
 
 message HarnessInfo {
