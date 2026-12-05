@@ -539,6 +539,7 @@ def offline_first_start(ctx):
     for name in d.HARNESS_OF:
         check(f"{name} is not installed; restart the worker to retry" in logs, f"no retry hint for {name}")
     shown = {h["id"]: h.get("installed_version") for h in stack.machine()["harnesses"]}
+    missing = {h["id"]: h.get("error") for h in stack.machine().get("missing_harnesses", [])}
     check(not any(shown.values()), f"CLIs installed without a registry: {shown}")
     failed = logs.count("install failed")
     time.sleep(45)
@@ -551,10 +552,10 @@ def offline_first_start(ctx):
     stack.up("worker", timeout=600)
     wait_for("the CLIs after the registry is back", lambda: stack.installed_versions() == PINS, 900, 5)
     # Требование проверяется последним, чтобы отказ по нему не скрывал остального.
-    check(set(shown) == set(PINS),
+    check(set(missing) == set(PINS) and all(missing.values()),
           "everything else holds (hub, web and speech came up, no loop, retry hint in the worker log, "
-          f"CLIs install once the registry is back), but the machine card offline listed {sorted(shown) or 'no'} "
-          "CLIs instead of all four as not installed with a retry hint (spec T5, Review Focus 4)")
+          f"CLIs install once the registry is back), but the machine card offline listed {sorted(missing) or 'no'} "
+          "CLIs as not installed with an error instead of all four (spec T5, Review Focus 4)")
 
 
 def hub_only(ctx, name, **kwargs):
