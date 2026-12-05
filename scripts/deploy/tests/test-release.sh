@@ -884,5 +884,271 @@ assert_eq "$(calls_count '--execute')" "0" "no real cutover"
 teardown_case
 case_end
 
+# ---------------------------------------------------------------- compose-установка
+# Фазы images, scan, compose-check, push-images, stage-assets и promote: настоящие
+# build-images.sh, scan-layers.py, render.sh и release-assets.sh, подменённые docker, regctl, gh.
+IMAGES=(hub web worker speech)
+FIXTURE_TOKEN=fixture-gh-token-not-a-secret
+calls() { cat "${FAKE_ROOT}/state/calls.log"; }
+dist_dir() { printf '%s' "${RDIR}/dist/$(git -C "${RREPO}" rev-parse --short=12 HEAD)"; }
+# Вход временный и убран, токен-заглушка не попала ни в один файл выпуска и ни в вывод.
+assert_no_token() {
+    local found
+    found="$(grep -rlF "${FIXTURE_TOKEN}" "${RDIR}" "${FAKE_ROOT}/release.out" "${FAKE_ROOT}/state/calls.log" 2>/dev/null || true)"
+    assert_eq "${found}" "" "the token is in no log, state, result or output"
+    assert_eq "$(ls -A "${CANTERLOT_RELEASE_SECRET_DIR}")" "" "the temporary registry login is removed"
+}
+
+case_begin "the whole phase list runs end to end: images, scan, compose check, push, assets, deploy, publish, latest"
+setup_release compose-happy
+cutover_plan "${HAPPY_PLAN[@]}"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "exit 0"
+[ "${RREL_RC}" = "0" ] || tail -20 "${FAKE_ROOT}/release.out"
+assert_eq "$(sed -n 's/^PHASES=//p' "${RREPO}/scripts/release.sh")" \
+    "(tag push build dist images scan compose-check push-images stage-assets stage rehearsal execute proxy publish promote journal)" "the phase list"
+for p in tag push build dist images scan compose-check push-images stage-assets stage rehearsal execute proxy publish promote journal; do
+    assert_eq "$(rstate "phase_${p}")" "done" "state: phase ${p} done"
+done
+in_order "${FAKE_ROOT}/state/calls.log" "build-release v${RVER}" "docker local build" "docker local image save" "compose-e2e --images" \
+    "gh auth status" "docker local push" "regctl manifest head ghcr.io/fenicu/canterlot-speech-model:gigaam-ml2-int8" \
+    "stage " "--rehearse" "--execute" "check-proxy" "publish-release" "regctl image copy" \
+    && case_ok "phases in order" || case_fail "phases out of order"
+for n in "${IMAGES[@]}"; do
+    ID="$(rstate "image_${n}_id")"
+    DIGEST="$(rstate "image_${n}_digest")"
+    [[ "${ID}" =~ ^sha256:[0-9a-f]{64}$ && "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ && "${ID}" != "${DIGEST}" ]] \
+        && case_ok "state: image_${n}_id and image_${n}_digest" || case_fail "state: ${n} id [${ID}] digest [${DIGEST}]"
+    assert_eq "$(jq -r --arg n "${n}" '.[$n].id' "${FAKE_ROOT}/state/compose-e2e-images.json")" "${ID}" "the compose check got the ${n} image of this build"
+    assert_contains "${FAKE_ROOT}/state/calls.log" "docker local tag ${ID} ghcr.io/fenicu/canterlot-${n}:${RVER}" "the ${n} image is pushed by the id that was scanned and checked"
+done
+assert_eq "$(jq -r '[.[] | has("digest")] | any' "${FAKE_ROOT}/state/compose-e2e-images.json")" "false" "no digest before the push"
+assert_eq "$(jq -r '.speech.digest' "${RDIR}/images-${RVER}.json")" "$(rstate image_speech_digest)" "images.json carries the digests after the push"
+assert_eq "$(calls_count 'docker local image save')" "4" "all four images scanned"
+assert_contains "${RDIR}/pilot-deploy-log.md" "ghcr.io/fenicu/canterlot-hub@$(rstate image_hub_digest)" "journal: the published digests"
+assert_eq "$(paste -sd' ' "${FAKE_ROOT}/state/logins-at-cutover")" "0 0" "no registry login on disk during the rehearsal and the real run"
+assert_no_token
+teardown_case
+case_end
+
+case_begin "latest_only_in_promote: latest moves only after the publication, by digest"
+setup_release compose-latest
+cutover_plan "${HAPPY_PLAN[@]}"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "exit 0"
+assert_eq "$(calls | grep -c ':latest' || true)" "4" "four calls mention latest"
+assert_eq "$(calls | grep ':latest' | grep -c '^regctl image copy ghcr.io/fenicu/canterlot-[a-z]*@sha256:' || true)" "4" "all four are copies by digest"
+for n in "${IMAGES[@]}"; do
+    assert_contains "${FAKE_ROOT}/state/calls.log" "regctl image copy ghcr.io/fenicu/canterlot-${n}@$(rstate "image_${n}_digest") ghcr.io/fenicu/canterlot-${n}:latest" "${n}: latest points at the released digest"
+done
+in_order "${FAKE_ROOT}/state/calls.log" "publish-release" "regctl image copy" && case_ok "latest after the publication" || case_fail "latest before the publication"
+assert_eq "$(calls | grep -c 'docker local push ' || true)" "4" "four pushes, none of latest"
+teardown_case
+setup_release compose-latest-withheld
+cutover_plan "rehearse pass" "execute done soft_failures=1 soft_by_kind=pwa:1"
+run_release ship "${RVER}"
+assert_eq "$(rres status)" "stopped_before_publish" "publication withheld"
+assert_eq "$(calls | grep -c ':latest' || true)" "0" "a withheld publication leaves latest alone"
+teardown_case
+setup_release compose-latest-pubfail
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/publish-fail"
+run_release ship "${RVER}"
+assert_eq "$(rres status)" "publish_failed" "publish failed"
+assert_eq "$(calls | grep -c ':latest' || true)" "0" "a failed publication leaves latest alone"
+teardown_case
+case_end
+
+case_begin "a failed promote is reported as such and --continue repeats only the promote"
+setup_release compose-promotefail
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/copy-fail"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "exit 1"
+assert_eq "$(rres status)/$(rres published)/$(rres phase)" "promote_failed/yes/promote" "result: published, latest not moved"
+rm -f "${FAKE_ROOT}/state/copy-fail"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "continue: exit 0"
+assert_eq "$(calls | grep -c 'regctl image copy' || true)" "4" "continue: latest moved"
+assert_eq "$(calls_count 'cutover ')$(calls_count publish-release)$(calls_count 'docker local push')" "000" "continue: nothing else re-run"
+assert_eq "$(rres status)" "done" "result: done"
+assert_no_token
+teardown_case
+case_end
+
+case_begin "resume_verifies_remote_digest: a pushed tag that changed in the registry refuses --continue"
+setup_release compose-resume-partial
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/push-fail-worker"
+run_release ship "${RVER}"
+assert_eq "$(rres status)/$(rres phase)" "failed_before_cutover/push-images" "stopped in the push"
+[ -n "$(rstate image_hub_digest)" ] && [ -n "$(rstate image_web_digest)" ] && [ -z "$(rstate image_worker_digest)" ] \
+    && case_ok "digests recorded image by image" || case_fail "recorded digests are wrong"
+rm -f "${FAKE_ROOT}/state/push-fail-worker"
+printf 'sha256:%064d\n' 9 >"${FAKE_ROOT}/state/remote-digest-hub"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "1" "continue refuses"
+assert_contains "${FAKE_ROOT}/release.out" "does not match the recorded digest" "the mismatch is named"
+assert_contains "${FAKE_ROOT}/release.out" "canterlot-hub:${RVER}" "the image is named"
+assert_eq "$(calls_count 'docker local push')$(calls_count 'stage ')$(calls_count 'cutover ')" "000" "nothing pushed, staged or deployed"
+rm -f "${FAKE_ROOT}/state/remote-digest-hub"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "matching digests: continue succeeds"
+assert_eq "$(calls_count 'docker local push')" "2" "only the missing worker and speech are pushed"
+assert_eq "$(calls_count 'docker local build')$(calls_count 'compose-e2e')" "00" "images are not rebuilt or rechecked"
+teardown_case
+
+setup_release compose-resume-after-push
+cutover_plan "rehearse fail fail_codes=unknown" "rehearse pass" "execute done"
+run_release ship "${RVER}"
+assert_eq "$(rstate phase_push-images)/$(rres phase)" "done/rehearsal" "pushed, then stopped at the rehearsal"
+printf 'sha256:%064d\n' 9 >"${FAKE_ROOT}/state/remote-digest-speech"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres status)" "1/failed_before_cutover" "a done push is verified again, mismatch refuses"
+assert_eq "$(calls_count 'cutover ')" "0" "no rehearsal, no cutover"
+teardown_case
+
+setup_release compose-resume-publish
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/publish-fail"
+run_release ship "${RVER}"
+rm -f "${FAKE_ROOT}/state/publish-fail"
+printf 'sha256:%064d\n' 9 >"${FAKE_ROOT}/state/remote-digest-web"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres status)" "1/stopped_before_publish" "after the cutover the mismatch stops before the publication"
+assert_eq "$(calls_count publish-release)$(calls_count 'regctl image copy')" "00" "nothing published, latest untouched"
+teardown_case
+case_end
+
+case_begin "inventory_lists_compose_assets_and_env_example: the release assets and the pinned compose files"
+setup_release compose-inventory
+cutover_plan "${HAPPY_PLAN[@]}"
+run_release ship "${RVER}"
+D="$(dist_dir)"
+assert_eq "$(LC_ALL=C sort "${D}/assets.inventory" | paste -sd' ')" \
+    "SHA256SUMS canterlot-${RVER}-x86_64-linux.tar.gz canterlot-csp-${RVER}.txt canterlot-hub-${RVER}-x86_64-linux-gnu.tar.gz canterlot-web-${RVER}.tar.gz canterlot-worker-${RVER}-x86_64-linux-gnu.tar.gz compose.grpc.yaml compose.sandbox.yaml compose.yaml env.example install.sh" \
+    "assets.inventory: one asset per line, with the compose files and env.example"
+for f in compose.yaml compose.grpc.yaml compose.sandbox.yaml env.example; do
+    [ -f "${D}/publish/${f}" ] && case_ok "publish/${f}" || case_fail "no publish/${f}"
+done
+for n in "${IMAGES[@]}"; do
+    assert_contains "${D}/publish/compose.yaml" "image: ghcr.io/fenicu/canterlot-${n}@$(rstate "image_${n}_digest")" "compose.yaml pins ${n} by the registry digest"
+done
+assert_contains "${D}/publish/compose.yaml" "canterlot ${RVER}" "compose.yaml names the release"
+teardown_case
+case_end
+
+case_begin "inner_then_outer_checksums: SHA256SUMS of the assets, then of the whole dist"
+setup_release compose-sums
+cutover_plan "${HAPPY_PLAN[@]}"
+run_release ship "${RVER}"
+D="$(dist_dir)"
+(cd "${D}/publish" && sha256sum --quiet --strict -c SHA256SUMS) && case_ok "inner checksums verify" || case_fail "inner checksums"
+assert_eq "$(awk '{print $2}' "${D}/publish/SHA256SUMS" | LC_ALL=C sort | paste -sd' ')" \
+    "$(grep -vx SHA256SUMS "${D}/assets.inventory" | LC_ALL=C sort | paste -sd' ')" "inner list: every asset except itself"
+(cd "${D}" && sha256sum --quiet --strict -c SHA256SUMS) && case_ok "outer checksums verify" || case_fail "outer checksums"
+for f in ./publish/SHA256SUMS ./publish/compose.yaml ./publish/compose.grpc.yaml ./publish/compose.sandbox.yaml ./publish/env.example ./assets.inventory ./hub/bin/canterlot-hub; do
+    assert_eq "$(awk -v f="${f}" '$2 == f' "${D}/SHA256SUMS" | grep -c . || true)" "1" "outer list: ${f} exactly once"
+done
+# Повторный прогон фазы (после прерывания) не меняет ничего, а испорченный архив не
+# получает новых контрольных сумм.
+J="${RDIR}/images-${RVER}.json"
+cp "${D}/SHA256SUMS" "${FAKE_ROOT}/state/outer.before"
+cp "${D}/publish/SHA256SUMS" "${FAKE_ROOT}/state/inner.before"
+(cd "${RREPO}" && bash scripts/compose/release-assets.sh --dist "${D}" --images "${J}" --version "${RVER}") >/dev/null 2>&1 \
+    && case_ok "a rerun succeeds" || case_fail "a rerun failed"
+cmp -s "${D}/SHA256SUMS" "${FAKE_ROOT}/state/outer.before" && cmp -s "${D}/publish/SHA256SUMS" "${FAKE_ROOT}/state/inner.before" \
+    && case_ok "a rerun changes nothing" || case_fail "a rerun changed the checksums"
+echo tampered >>"${D}/publish/install.sh"
+RC=0
+(cd "${RREPO}" && bash scripts/compose/release-assets.sh --dist "${D}" --images "${J}" --version "${RVER}") >/dev/null 2>&1 || RC=$?
+[ "${RC}" != "0" ] && case_ok "a tampered asset is refused" || case_fail "a tampered asset got new checksums"
+cmp -s "${D}/SHA256SUMS" "${FAKE_ROOT}/state/outer.before" && case_ok "outer list untouched after the refusal" || case_fail "outer list rewritten over a tampered asset"
+teardown_case
+case_end
+
+case_begin "missing_write_packages_scope_stops_clearly: names the scope and the command, prints no token"
+for variant in none inactive-only; do
+    setup_release "compose-scope-${variant}"
+    cutover_plan "${HAPPY_PLAN[@]}"
+    echo "'gist', 'read:org', 'repo', 'read:packages'" >"${FAKE_ROOT}/state/gh-scopes"
+    [ "${variant}" = none ] || : >"${FAKE_ROOT}/state/gh-second-account"
+    run_release ship "${RVER}"
+    assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/push-images" "[${variant}] stopped before the push"
+    assert_contains "${FAKE_ROOT}/release.out" "write:packages" "[${variant}] the scope is named"
+    assert_contains "${FAKE_ROOT}/release.out" "gh auth refresh -s write:packages" "[${variant}] the command is named"
+    assert_eq "$(calls_count 'docker local push')$(calls_count 'docker local login')$(calls_count 'gh auth token')" "000" "[${variant}] no token read, no login, no push"
+    assert_no_token
+    if [ "${variant}" = none ]; then
+        rm -f "${FAKE_ROOT}/state/gh-scopes"
+        run_release ship "${RVER}" --continue
+        assert_eq "${RREL_RC}/$(rres status)" "0/done" "[${variant}] --continue after the scope is granted"
+        assert_no_token
+    fi
+    teardown_case
+done
+case_end
+
+case_begin "scan_hit_stops_release: an agent CLI in any layer stops before the compose check and the push"
+setup_release compose-scan
+cutover_plan "${HAPPY_PLAN[@]}"
+echo "canterlot-aio-worker:${RVER}" >"${FAKE_ROOT}/state/plant-image"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/scan" "stopped at the scan"
+assert_contains "${RDIR}/scan-${RVER}.log" "node_modules/@openai/codex" "the hit is in the scan log"
+assert_eq "$(calls_count 'compose-e2e')$(calls_count 'docker local push')$(calls_count 'stage ')$(calls_count 'cutover ')" "0000" "nothing checked, pushed, staged or deployed"
+assert_eq "$(rstate phase_scan)" "" "the scan is not marked done: --continue scans again"
+teardown_case
+case_end
+
+case_begin "compose_check_missing_harness_stops: no harness in the commit, no push"
+setup_release compose-noharness
+git -C "${RREPO}" rm -q scripts/compose-e2e/run.sh
+git -C "${RREPO}" commit -qm "Убрать стенд compose"
+attest_head
+cutover_plan "${HAPPY_PLAN[@]}"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/compose-check" "stopped at the compose check"
+assert_contains "${FAKE_ROOT}/release.out" "scripts/compose-e2e/run.sh is missing" "the message names the harness"
+assert_eq "$(calls_count 'docker local push')$(calls_count 'stage ')$(calls_count 'cutover ')" "000" "nothing pushed, staged or deployed"
+teardown_case
+setup_release compose-checkfail
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/compose-check-fail"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/compose-check" "a failed case stops"
+assert_contains "${RDIR}/compose-check-${RVER}.log" "case fresh_bootstrap failed" "the harness log is kept"
+[ -f "${RDIR}/compose-e2e-${RVER}.json" ] && case_ok "the report path was given" || case_fail "no report"
+assert_eq "$(calls_count 'docker local push')" "0" "nothing pushed"
+rm -f "${FAKE_ROOT}/state/compose-check-fail"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "--continue after a fixed check"
+assert_eq "$(calls_count 'docker local build')/$(calls_count 'compose-e2e')" "0/1" "the same images are checked again"
+teardown_case
+case_end
+
+case_begin "model_image_missing_stops_stage_assets: no model image, no compose files"
+setup_release compose-model
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/model-missing"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/stage-assets" "stopped at stage-assets"
+assert_contains "${FAKE_ROOT}/release.out" "canterlot-speech-model:gigaam-ml2-int8" "the missing image is named"
+assert_contains "${FAKE_ROOT}/release.out" "scripts/speech/publish-model-image.sh" "the publish script is named"
+[ ! -e "$(dist_dir)/publish/compose.yaml" ] && [ ! -e "$(dist_dir)/assets.inventory" ] && case_ok "nothing rendered" || case_fail "rendered despite the missing model"
+assert_eq "$(calls_count 'stage ')$(calls_count 'cutover ')" "00" "nothing staged or deployed"
+rm -f "${FAKE_ROOT}/state/model-missing"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "--continue after the model is published"
+assert_no_token
+teardown_case
+case_end
+
 printf 'release harness: %s passed, %s failed (cumulative)\n' "${PASS_COUNT}" "${FAIL_COUNT}"
 [ "${FAIL_COUNT}" = "0" ]

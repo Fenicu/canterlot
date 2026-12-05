@@ -1,8 +1,10 @@
 # shellcheck shell=bash
 # Стенд scripts/release.sh: временный «основной чекаут» (git-репозиторий с origin в
-# соседнем голом репозитории), настоящие release.sh, check-version.sh и deploy.conf,
-# подменённые git tag -s, build-release.sh, stage.sh, cutover.sh, check-proxy.sh и
-# publish-release.sh. Подключается из test-release.sh после lib-harness.sh.
+# соседнем голом репозитории), настоящие release.sh, check-version.sh, deploy.conf и
+# скрипты compose-установки (build-images, scan-layers, render, release-assets),
+# подменённые git tag -s, build-release.sh, stage.sh, cutover.sh, check-proxy.sh,
+# publish-release.sh и compose-e2e/run.sh; docker, regctl и gh — из fake-bin.
+# Подключается из test-release.sh после lib-harness.sh.
 # shellcheck disable=SC2034,SC2015,SC2119,SC2120
 
 RVER=1.1.0
@@ -113,11 +115,22 @@ fi
 if [ -e "${FAKE_ROOT}/state/build-fail" ]; then echo "build failed (fixture)"; exit 1; fi
 sha="$(git rev-parse "$1^{commit}")"
 d="${CANTERLOT_DIST_ROOT}/${sha:0:12}"
-mkdir -p "${d}/hub/bin"
-echo bin >"${d}/hub/bin/canterlot-hub"
+ver="${1#v}"
+mkdir -p "${d}/hub/bin" "${d}/worker/bin" "${d}/ctl/bin" "${d}/web" "${d}/publish"
+for bin in hub/bin/canterlot-hub hub/bin/canterlot-speech worker/bin/canterlot-worker ctl/bin/canterlot; do
+    printf '#!/bin/sh\necho "%s %s"\n' "${bin##*/}" "${ver}" >"${d}/${bin}"
+    chmod 0755 "${d}/${bin}"
+done
+echo '<!doctype html>' >"${d}/web/200.html"
+for name in "canterlot-hub-${ver}-x86_64-linux-gnu.tar.gz" "canterlot-worker-${ver}-x86_64-linux-gnu.tar.gz" \
+    "canterlot-web-${ver}.tar.gz" "canterlot-${ver}-x86_64-linux.tar.gz" "canterlot-csp-${ver}.txt" install.sh; do
+    echo "${name} of ${sha}" >"${d}/publish/${name}"
+done
+(cd "${d}/publish" && sha256sum -- *.tar.gz *.txt install.sh >SHA256SUMS)
 printf 'sha=%s\nmigrations_last=0041_x.sql\nsource=%s\n' "${sha:0:12}" "${sha}" >"${d}/RELEASE"
 printf 'format=1\ncapabilities=exec_v1 pilot\n' >"${d}/EXPECT"
-(cd "${d}" && sha256sum hub/bin/canterlot-hub RELEASE EXPECT >SHA256SUMS)
+# Без find: на его вызове test-release-signals шлёт сигнал фазе dist.
+(cd "${d}" && sha256sum ./EXPECT ./RELEASE ./ctl/bin/* ./hub/bin/* ./publish/* ./web/* ./worker/bin/* >SHA256SUMS)
 echo "built ${d}"
 EOF
     cat >"${r}/scripts/deploy/stage.sh" <<'EOF'
@@ -178,6 +191,8 @@ if [ "${mode}" = execute ] && [ -e "${FAKE_ROOT}/state/daemon-on-execute" ]; the
     setsid tail -f /dev/null </dev/null >/dev/null 2>&1 &
     echo "$!" >"${FAKE_ROOT}/state/daemon.pid"
 fi
+# Сколько временных входов в реестр лежит на диске, пока идёт прогон.
+ls -A "${CANTERLOT_RELEASE_SECRET_DIR:?}" | wc -l >>"${FAKE_ROOT}/state/logins-at-cutover"
 echo "fake cutover ${mode} -> ${status}"
 [ "${status}" != none ] || exit 1
 declare -A kv=([format]=1 [mode]="${mode}" [status]="${status}" [exit_code]=1 [signal]="" [release]="${sha}"
@@ -208,7 +223,20 @@ fi
 # proc_exit=N — код выхода процесса, отличный от exit_code в файле результата.
 exit "${kv[proc_exit]:-${kv[exit_code]}}"
 EOF
-    chmod +x "${FAKE_ROOT}/gitbin/git" "${FAKE_ROOT}/fake-bin/cargo" "${r}"/scripts/*.sh "${r}"/scripts/deploy/*.sh
+    # Проверка compose-установки (e2e) — тяжёлый стенд на настоящем docker: здесь подмена с
+    # тем же интерфейсом. state/compose-check-fail — не прошедший кейс.
+    mkdir -p "${r}/scripts/compose-e2e"
+    cat >"${r}/scripts/compose-e2e/run.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "compose-e2e $*" >>"${FAKE_ROOT}/state/calls.log"
+[ "${1:-}" = --images ] && [ "${3:-}" = --report ] || exit 2
+cp "$2" "${FAKE_ROOT}/state/compose-e2e-images.json" || exit 2
+echo '{"cases":[]}' >"$4"
+if [ -e "${FAKE_ROOT}/state/compose-check-fail" ]; then echo "case fresh_bootstrap failed (fixture)"; exit 1; fi
+echo "all cases passed"
+EOF
+    chmod +x "${FAKE_ROOT}/gitbin/git" "${FAKE_ROOT}/fake-bin/cargo" "${r}"/scripts/*.sh "${r}"/scripts/deploy/*.sh \
+        "${r}/scripts/compose-e2e/run.sh"
 }
 
 # Решение fastpath.sh стенда: route_is fast|rehearsed|full "причины".
@@ -235,6 +263,14 @@ make_release_repo() {
     printf '.superpowers/\n' >"${RREPO}/.gitignore"
     cp "${REPO_ROOT}/scripts/release.sh" "${REPO_ROOT}/scripts/check-version.sh" "${RREPO}/scripts/"
     cp "${REPO_ROOT}/scripts/deploy/deploy.conf" "${REPO_ROOT}/scripts/deploy/traps.sh" "${RREPO}/scripts/deploy/"
+    # Настоящие скрипты и шаблоны compose-установки: фазы images…promote гоняют их.
+    mkdir -p "${RREPO}/scripts/compose" "${RREPO}/docker"
+    cp "${REPO_ROOT}"/scripts/compose/*.sh "${REPO_ROOT}/scripts/compose/scan-layers.py" "${RREPO}/scripts/compose/"
+    cp -r "${REPO_ROOT}/docker/compose" "${RREPO}/docker/"
+    cp -r "${REPO_ROOT}/cli" "${RREPO}/"
+    # Временный вход в реестр — под FAKE_ROOT, а не в каталоге пользователя.
+    export CANTERLOT_RELEASE_SECRET_DIR="${FAKE_ROOT}/secrets"
+    mkdir -p "${CANTERLOT_RELEASE_SECRET_DIR}"
     write_release_fakes "${RREPO}"
     export PATH="${FAKE_ROOT}/gitbin:${PATH}"
     (

@@ -105,5 +105,105 @@ if [ "${1:-}" = "compose" ]; then
     esac
     exit 0
 fi
+
+# --- выпуск: сборка, выгрузка и отправка образов compose-установки (test-release.sh) ---
+# Состояние: state/images/{ids,tags,registry}. Реестра нет: push пишет digest в файл,
+# который читает fake-bin/regctl. Вход обязателен и только во временный DOCKER_CONFIG.
+images="${FAKE_ROOT}/state/images"
+mkdir -p "${images}/ids" "${images}/tags" "${images}/registry"
+esc() { printf '%s' "$1" | tr '/:@' '___'; }
+sha() { printf 'sha256:%s' "$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)"; }
+# id по id или тегу локального образа.
+resolve() {
+    if [[ "$1" == sha256:* ]]; then
+        [ -f "${images}/ids/${1#sha256:}" ] || return 1
+        printf '%s' "$1"
+    else
+        cat "${images}/tags/$(esc "$1")" 2>/dev/null
+    fi
+}
+temp_config() {
+    case "${DOCKER_CONFIG:-}" in
+        "${FAKE_ROOT}"/*) ;;
+        *) echo "fake-docker: registry commands need a temporary DOCKER_CONFIG under FAKE_ROOT, got '${DOCKER_CONFIG:-}'" >&2; exit 99 ;;
+    esac
+}
+case "${1:-}" in
+    context) echo unix:///run/fake-docker.sock; exit 0 ;;
+    build)
+        shift
+        tag=""
+        while (($#)); do
+            [ "$1" != --tag ] || { tag="$2"; shift; }
+            shift
+        done
+        id="$(sha "image ${tag} $(cat "${FAKE_ROOT}/state/build-salt" 2>/dev/null || true)")"
+        : >"${images}/ids/${id#sha256:}"
+        printf '%s' "${id}" >"${images}/tags/$(esc "${tag}")"
+        exit 0
+        ;;
+    image)
+        case "${2:-}" in
+            inspect)
+                ref="${*: -1}"
+                resolve "${ref}" || { echo "Error: No such image: ${ref}" >&2; exit 1; }
+                echo
+                exit 0
+                ;;
+            save)
+                [ "${3:-}" = -o ] || { echo "fake-docker: image save wants -o" >&2; exit 99; }
+                id="$(resolve "$5")" || { echo "Error: No such image: $5" >&2; exit 1; }
+                # state/plant-image — тег образа, в слое которого лежит агентский CLI.
+                planted=""
+                if [ -f "${FAKE_ROOT}/state/plant-image" ] \
+                    && [ "${id}" = "$(resolve "$(cat "${FAKE_ROOT}/state/plant-image")")" ]; then
+                    planted=usr/lib/node_modules/@openai/codex/package.json
+                fi
+                # Архив `docker image save` с одним слоем: его читает настоящий scan-layers.py.
+                /usr/bin/python3 -I -c 'import io, json, sys, tarfile
+def archive(entries):
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as tar:
+        for name, data in entries:
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+out, planted = sys.argv[1], sys.argv[2]
+layer = [("usr/bin/hello", b"hello")]
+if planted:
+    layer.append((planted, b"{}"))
+manifest = json.dumps([{"Layers": ["layer.tar"]}]).encode()
+with open(out, "wb") as file:
+    file.write(archive([("manifest.json", manifest), ("layer.tar", archive(layer))]))' "$4" "${planted}"
+                exit 0
+                ;;
+        esac
+        ;;
+    tag)
+        id="$(resolve "$2")" || { echo "Error: No such image: $2" >&2; exit 1; }
+        printf '%s' "${id}" >"${images}/tags/$(esc "$3")"
+        exit 0
+        ;;
+    login)
+        temp_config
+        read -r password || true
+        [ "${password}" = "${FAKE_GH_TOKEN:-fixture-gh-token-not-a-secret}" ] || { echo "unauthorized" >&2; exit 1; }
+        : >"${DOCKER_CONFIG}/fake-login"
+        echo "Login Succeeded"
+        exit 0
+        ;;
+    push)
+        temp_config
+        [ -f "${DOCKER_CONFIG}/fake-login" ] || { echo "denied: not logged in" >&2; exit 1; }
+        name="${2##*/canterlot-}"
+        name="${name%%:*}"
+        [ ! -e "${FAKE_ROOT}/state/push-fail-${name}" ] || { echo "push failed (fixture)" >&2; exit 1; }
+        id="$(resolve "$2")" || { echo "Error: No such image: $2" >&2; exit 1; }
+        sha "pushed ${id}" >"${images}/registry/$(esc "$2")"
+        echo "pushed $2"
+        exit 0
+        ;;
+esac
 echo "fake-docker: unknown: $*" >&2
 exit 99

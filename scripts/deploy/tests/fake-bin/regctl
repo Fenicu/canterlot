@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Подмена regctl: реестр — файлы state/images/registry, которые пишет fake-bin/docker push.
+# Настоящая сеть недостижима. Вход только во временный REGCTL_CONFIG.
+set -euo pipefail
+[ -n "${FAKE_ROOT:-}" ] || { echo "fake-regctl: FAKE_ROOT unset" >&2; exit 99; }
+echo "regctl $*" >>"${FAKE_ROOT}/state/calls.log"
+registry="${FAKE_ROOT}/state/images/registry"
+mkdir -p "${registry}"
+esc() { printf '%s' "$1" | tr '/:@' '___'; }
+case "${REGCTL_CONFIG:-}" in
+    "${FAKE_ROOT}"/*) ;;
+    *) echo "fake-regctl: needs a temporary REGCTL_CONFIG under FAKE_ROOT, got '${REGCTL_CONFIG:-}'" >&2; exit 99 ;;
+esac
+logged_in() { [ -s "${REGCTL_CONFIG}" ] || { echo "unauthorized: not logged in" >&2; exit 1; }; }
+case "${1:-} ${2:-}" in
+    "registry login")
+        read -r password || true
+        [ "${password}" = "${FAKE_GH_TOKEN:-fixture-gh-token-not-a-secret}" ] || { echo "unauthorized" >&2; exit 1; }
+        echo logged-in >"${REGCTL_CONFIG}"
+        ;;
+    "image digest")
+        logged_in
+        # state/remote-digest-<имя> — чужое содержимое под тем же тегом.
+        name="${3##*/canterlot-}"
+        name="${name%%:*}"
+        if [ -f "${FAKE_ROOT}/state/remote-digest-${name}" ]; then
+            cat "${FAKE_ROOT}/state/remote-digest-${name}"
+        else
+            cat "${registry}/$(esc "$3")" 2>/dev/null || { echo "not found: $3" >&2; exit 1; }
+            echo
+        fi
+        ;;
+    "manifest head")
+        logged_in
+        if [[ "$3" == *canterlot-speech-model:* ]] && [ -e "${FAKE_ROOT}/state/model-missing" ]; then
+            echo "request failed: not found [http 404]" >&2
+            exit 1
+        fi
+        echo "Docker-Content-Digest: sha256:$(printf '%064d' 7)"
+        ;;
+    "image copy")
+        logged_in
+        [ ! -e "${FAKE_ROOT}/state/copy-fail" ] || { echo "copy failed (fixture)" >&2; exit 1; }
+        printf '%s' "${3##*@}" >"${registry}/$(esc "$4")"
+        ;;
+    *) echo "fake-regctl: unknown: $*" >&2; exit 99 ;;
+esac

@@ -8,9 +8,11 @@
 #       CHANGES.rst пишется заранее руками; из грязного дерева допускается только
 #       изменённый CHANGES.rst, он входит в коммит. Ничего не пушит.
 #   scripts/release.sh ship X.Y.Z [--continue] [--full]
-#       тег, push main + тег одной атомарной операцией, сборка, проверка dist, stage,
-#       репетиция, боевой прогон по её токену, check-proxy без входа, публикация,
-#       раздел журнала выката. Путь выбирается автоматически (scripts/deploy/fastpath.sh,
+#       тег, push main + тег одной атомарной операцией, сборка, проверка dist, образы
+#       compose-установки (сборка, проверка слоёв, сквозная проверка стенда, push в ghcr.io,
+#       compose-файлы по digest в файлы выпуска), stage, репетиция, боевой прогон по её
+#       токену, check-proxy без входа, публикация, перевод latest у образов, раздел
+#       журнала выката. Путь выбирается автоматически (scripts/deploy/fastpath.sh,
 #       по git diff между развёрнутым и целевым релизом): без новых миграций и без правок
 #       обвязки выката репетиции нет (боевой прогон cutover.sh --fast сам пересчитывает
 #       условия), без новых миграций нет и vzdump (pg_dump с проверкой чтения остаётся);
@@ -24,6 +26,10 @@
 #       первой незавершённой фазы. Боевой прогон не повторяется, кроме доказанного
 #       отказа на воротах чтения до любой записи: его --continue повторяет свежей
 #       репетицией и тем же путём, не больше двух раз за выпуск.
+#       Образы ghcr.io/fenicu/canterlot-{hub,web,worker,speech}:X.Y.Z отправляются по id,
+#       прошедшим проверки; --continue сверяет digest в реестре с записанным и при
+#       расхождении отказывает. Вход в ghcr.io — токеном gh владельца (нужно право
+#       write:packages) во временный конфиг, который удаляется после фазы.
 #
 # Коды выхода: 0 — выпуск опубликован; 1 — остановка (причина в файле итога);
 # 2 — отказ предусловий или аргументов; 3 — уже идёт другой выпуск или есть
@@ -33,8 +39,9 @@
 # Окружение: CANTERLOT_RELEASE_DIR (каталог логов, состояния и журнала, по умолчанию
 # .superpowers/deploy), CANTERLOT_GATE_DIR (аттестации гейта, .superpowers/gate),
 # CANTERLOT_DIST_ROOT (dist, .superpowers/deploy/dist), RELEASE_RETRY_DELAY (пауза
-# перед повтором репетиции, 120 с), RELEASE_MIN_FREE_MB (свободное место, 10240 МБ).
-# Секреты не читаются и не печатаются; конфиги и site.env не меняются.
+# перед повтором репетиции, 120 с), RELEASE_MIN_FREE_MB (свободное место, 10240 МБ),
+# CANTERLOT_RELEASE_SECRET_DIR (где лежит временный вход в реестр, XDG_RUNTIME_DIR).
+# Секреты не печатаются и не передаются аргументами; конфиги и site.env не меняются.
 # shellcheck disable=SC2016 # обратные кавычки в printf — разметка Markdown журнала
 set -euo pipefail
 export LC_ALL=C
@@ -67,6 +74,9 @@ TOKEN_CODES=" token_expired token_plan_changed "
 # Сколько раз --continue может повторить доказанный отказ боевого прогона на воротах
 # чтения (до любой записи) за один выпуск.
 READGATE_RETRY_LIMIT=2
+# Образы compose-установки: <REGISTRY>/canterlot-<имя>:X.Y.Z, latest двигает только promote.
+REGISTRY=ghcr.io/fenicu
+IMAGE_NAMES=(hub web worker speech)
 
 head_version() {
     python3 -I -c 'import sys, tomllib
@@ -143,7 +153,7 @@ PY
 
 # --- ship: файлы и состояние -----------------------------------------------------
 
-PHASES=(tag push build dist stage rehearsal execute proxy publish journal)
+PHASES=(tag push build dist images scan compose-check push-images stage-assets stage rehearsal execute proxy publish promote journal)
 VER=""
 TAG=""
 SHA=""
@@ -181,6 +191,9 @@ CUTOVER_LOG=""
 CUTOVER_RC=""
 PROXY_CHECK=not_run
 PUBLISHED=no
+# Временный вход в реестр этого запуска (registry_open) и адрес демона docker.
+REGISTRY_DIR=""
+DOCKER_ENDPOINT=""
 
 state_get() { kv "$STATE" "$1"; }
 # Запись ключа на месте (или в конец), атомарно через временный файл рядом.
@@ -381,9 +394,16 @@ append_journal() {
             fi
             [[ -z $(kv "$cr" recovery) ]] || printf -- '- recovery before the hub flip: %s\n' "$(kv "$cr" recovery)"
         fi
+        if [[ -n $(state_get image_hub_digest) ]]; then
+            printf '\n### Images\n'
+            for p in "${IMAGE_NAMES[@]}"; do
+                st=$(state_get "image_${p}_digest")
+                [[ -z $st ]] || printf -- '- `%s@%s`\n' "$(image_repo "$p")" "$st"
+            done
+        fi
         printf '\n### Logs\n'
         printf -- '- release: `%s`; state `%s`; result `%s`\n' "$LOG" "$STATE" "$RESULT"
-        for p in build stage proxy publish; do
+        for p in build images scan compose-check push-images stage-assets stage proxy publish promote; do
             st=$(state_get "log_$p")
             [[ -z $st ]] || printf -- '- %s: `%s`\n' "$p" "$st"
         done
@@ -466,7 +486,7 @@ finish_record() {
         code=4
     fi
     FINISH_CODE=$code
-    if [[ $outcome == "done" || $outcome == stopped_before_publish || $outcome == publish_failed ]]; then
+    if [[ $outcome == "done" || $outcome == stopped_before_publish || $outcome == publish_failed || $outcome == promote_failed ]]; then
         print_owner_checklist
     fi
     if [[ -n $CUTOVER_RESULT && $(kv "$CUTOVER_RESULT" stop_block) != "" ]]; then
@@ -512,6 +532,7 @@ on_exit() {
     trap '' PIPE
     restore_log_streams
     set +e
+    registry_close
     [[ -z $WARM_PID || -z $SIGNALED ]] || log "warm-up of the spec_compat build cancelled by SIG$SIGNALED"
     warm_cancel
     # Остановка по сигналу — только выход самого обработчика (130 или 143): после отложенного
@@ -558,11 +579,22 @@ defer_signals() {
     trap 'SIGNALED=TERM' TERM
 }
 
+# Статус остановки по тому, что уже сделано: после боевого прогона прод на релизе
+# (остановка — до публикации), после публикации не переведён только latest.
+stop_status() {
+    if [[ $(phase_status publish) == "done" ]]; then
+        echo promote_failed
+    elif [[ $(phase_status execute) == "done" ]]; then
+        echo stopped_before_publish
+    else
+        echo failed_before_cutover
+    fi
+}
+
 # Тот же коммит, ветка main, чистое дерево — перед каждой фазой.
 check_pin() {
-    local head branch st=failed_before_cutover
-    # После боевого прогона прод уже на релизе: остановка — до публикации.
-    [[ $(phase_status execute) != "done" ]] || st=stopped_before_publish
+    local head branch st
+    st=$(stop_status)
     head=$(git rev-parse HEAD)
     [[ $head == "$SHA" ]] || finish "$st" 1 "HEAD moved from the pinned $SHA to $head"
     branch=$(git symbolic-ref -q --short HEAD || true)
@@ -637,7 +669,7 @@ report_state() {
     sed 's/^/  /' "$STATE"
     [[ ! -f $RESULT ]] || log "last result: status $(kv "$RESULT" status): $(kv "$RESULT" reason)"
     if [[ -n $(phase_status execute) ]]; then
-        log "the real cutover already started; --continue only resumes check-proxy/publish/journal after a done cutover"
+        log "the real cutover already started; --continue only resumes check-proxy/publish/promote/journal after a done cutover"
     else
         log "resume with: scripts/release.sh ship $VER --continue"
     fi
@@ -746,6 +778,175 @@ phase_dist() {
     dist_ok || finish failed_before_cutover 1 "dist check failed for $d (SHA256SUMS, RELEASE source=, EXPECT format=1)"
     log "dist: SHA256SUMS OK, $(find "$d" -type f | wc -l) files, source=$SHA, $(grep -m1 '^capabilities=' "$d/EXPECT" || echo 'no capabilities line')"
     phase_set dist "done"
+}
+
+# --- образы compose-установки --------------------------------------------------------
+
+image_repo() { printf '%s/canterlot-%s' "$REGISTRY" "$1"; }
+
+# images.json из состояния: id собранных образов и, после push, digest реестра.
+write_images_json() {
+    local out="$STATE_DIR/images-$VER.json" name id digest json='{}'
+    for name in "${IMAGE_NAMES[@]}"; do
+        id=$(state_get "image_${name}_id")
+        [[ -n $id ]] || return 1
+        digest=$(state_get "image_${name}_digest")
+        json=$(jq --arg n "$name" --arg id "$id" --arg d "$digest" \
+            '.[$n] = ({ id: $id } + (if $d == "" then {} else { digest: $d } end))' <<<"$json") || return 1
+    done
+    printf '%s\n' "$json" >"$out.tmp" && mv -f "$out.tmp" "$out"
+}
+
+phase_images() {
+    local ilog="$STATE_DIR/images-$VER.log" built="$STATE_DIR/images-$VER.built.json" name id
+    local -a pairs=()
+    state_set log_images "$ilog"
+    log "images: docker/compose/build-images.sh (log $ilog)"
+    bash docker/compose/build-images.sh --out "$built" "$DIST_ROOT/$SHA12" "$VER" >"$ilog" 2>&1 \
+        || finish failed_before_cutover 1 "docker/compose/build-images.sh failed, see $ilog"
+    for name in "${IMAGE_NAMES[@]}"; do
+        id=$(jq -r --arg n "$name" '.[$n].id // empty' "$built") || id=""
+        [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] || finish failed_before_cutover 1 "build-images.sh recorded no id for the $name image, see $built"
+        pairs+=("image_${name}_id" "$id")
+    done
+    state_set_many "${pairs[@]}"
+    write_images_json || finish failed_before_cutover 1 "cannot write $STATE_DIR/images-$VER.json"
+    phase_set images "done"
+}
+
+phase_scan() {
+    local slog="$STATE_DIR/scan-$VER.log" name rc=0
+    local -a ids=()
+    state_set log_scan "$slog"
+    for name in "${IMAGE_NAMES[@]}"; do ids+=("$(state_get "image_${name}_id")"); done
+    python3 -I scripts/compose/scan-layers.py "${ids[@]}" >"$slog" 2>&1 || rc=$?
+    case $rc in
+        0) ;;
+        1) finish failed_before_cutover 1 "an image layer holds an agent CLI or a package cache, see $slog; nothing was pushed" ;;
+        *) finish failed_before_cutover 1 "scripts/compose/scan-layers.py could not read an image (exit $rc), see $slog" ;;
+    esac
+    phase_set scan "done"
+}
+
+phase_compose_check() {
+    local harness=scripts/compose-e2e/run.sh clog="$STATE_DIR/compose-check-$VER.log" report="$STATE_DIR/compose-e2e-$VER.json"
+    [[ -f $harness ]] || finish failed_before_cutover 1 "$harness is missing: this commit has no compose end-to-end check; nothing was pushed"
+    write_images_json || finish failed_before_cutover 1 "cannot write $STATE_DIR/images-$VER.json"
+    state_set log_compose-check "$clog"
+    log "compose-check: $harness (log $clog, report $report)"
+    bash "$harness" --images "$STATE_DIR/images-$VER.json" --report "$report" >"$clog" 2>&1 \
+        || finish failed_before_cutover 1 "the compose end-to-end check failed, see $clog and $report; nothing was pushed"
+    phase_set compose-check "done"
+}
+
+# Права активной учётной записи gh. Сам вывод gh auth status не печатается.
+gh_has_write_packages() {
+    local status scopes
+    status=$(gh auth status --hostname github.com 2>&1) || true
+    scopes=$(awk '/Logged in to|Failed to log in/ { active = "" } /Active account:/ { active = $NF }
+        /Token scopes:/ && active != "false" { print; exit }' <<<"$status")
+    [[ $scopes == *"'write:packages'"* ]]
+}
+
+registry_docker() {
+    env -u DOCKER_CONTEXT DOCKER_CONFIG="$REGISTRY_DIR" ${DOCKER_ENDPOINT:+DOCKER_HOST="$DOCKER_ENDPOINT"} docker "$@"
+}
+registry_regctl() { env DOCKER_CONFIG="$REGISTRY_DIR" REGCTL_CONFIG="$REGISTRY_DIR/regctl.json" regctl "$@"; }
+
+# Вход в реестр на время фазы: свои конфиги docker и regctl во временном каталоге (убирают
+# цикл фаз и on_exit). Токен gh идёт только по конвейеру — не аргументом, не в лог и не в
+# конфиг пользователя.
+registry_open() {
+    local host=${REGISTRY%%/*} user=${REGISTRY#*/} base
+    [[ -z $REGISTRY_DIR ]] || return 0
+    gh_has_write_packages || finish "$(stop_status)" 1 \
+        "the gh token has no write:packages scope, which $host needs: the owner runs 'gh auth refresh -s write:packages', then scripts/release.sh ship $VER --continue"
+    # Адрес демона берётся из прежнего конфига: во временном нет контекстов docker.
+    DOCKER_ENDPOINT=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}
+    base=${CANTERLOT_RELEASE_SECRET_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}}
+    REGISTRY_DIR=$(mktemp -d "$base/canterlot-registry.XXXXXX") \
+        || finish "$(stop_status)" 1 "cannot create a temporary directory in $base"
+    # Непустой auths: docker не уносит этот вход в связку ключей пользователя.
+    printf '{"auths":{"%s":{}}}\n' "$host" >"$REGISTRY_DIR/config.json"
+    gh auth token --hostname github.com | registry_docker login "$host" -u "$user" --password-stdin \
+        || finish "$(stop_status)" 1 "docker login to $host failed"
+    gh auth token --hostname github.com | registry_regctl registry login "$host" -u "$user" --pass-stdin \
+        || finish "$(stop_status)" 1 "regctl login to $host failed"
+}
+registry_close() {
+    [[ -z $REGISTRY_DIR ]] || rm -rf -- "$REGISTRY_DIR"
+    REGISTRY_DIR=""
+}
+
+# Тег X.Y.Z образа в реестре указывает на записанный digest; иначе стоп.
+verify_remote_digest() {
+    local name=$1 want have ref
+    ref="$(image_repo "$name"):$VER"
+    want=$(state_get "image_${name}_digest")
+    [[ -n $want ]] || finish "$(stop_status)" 1 "the state has no digest for $ref"
+    have=$(registry_regctl image digest "$ref") || finish "$(stop_status)" 1 "cannot read the digest of $ref from the registry"
+    [[ $have == "$want" ]] || finish "$(stop_status)" 1 \
+        "$ref in the registry is $have and does not match the recorded digest $want: someone else pushed this tag; nothing more is done with it"
+}
+verify_remote_digests() {
+    local name
+    registry_open
+    for name in "${IMAGE_NAMES[@]}"; do verify_remote_digest "$name"; done
+}
+
+# Отправка по id: это ровно те образы, что прошли scan и compose-check. Digest пишется
+# после каждого образа, так что --continue сверяет уже отправленные и досылает остальные.
+phase_push_images() {
+    local plog="$STATE_DIR/push-images-$VER.log" name ref digest
+    state_set log_push-images "$plog"
+    registry_open
+    : >>"$plog"
+    for name in "${IMAGE_NAMES[@]}"; do
+        if [[ -n $(state_get "image_${name}_digest") ]]; then
+            verify_remote_digest "$name"
+            continue
+        fi
+        ref="$(image_repo "$name"):$VER"
+        log "push $ref (log $plog)"
+        registry_docker tag "$(state_get "image_${name}_id")" "$ref" >>"$plog" 2>&1 \
+            || finish failed_before_cutover 1 "the local $name image $(state_get "image_${name}_id") cannot be tagged, see $plog; if it was pruned, move $STATE aside and run ship again"
+        registry_docker push "$ref" >>"$plog" 2>&1 || finish failed_before_cutover 1 "docker push $ref failed, see $plog"
+        digest=$(registry_regctl image digest "$ref") || finish failed_before_cutover 1 "cannot read the digest of $ref from the registry"
+        [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || finish failed_before_cutover 1 "unexpected digest for $ref: $digest"
+        state_set "image_${name}_digest" "$digest"
+    done
+    write_images_json || finish failed_before_cutover 1 "cannot write $STATE_DIR/images-$VER.json"
+    phase_set push-images "done"
+}
+
+# Compose-файлы по digest — в файлы выпуска. Образ модели диктовки публикуется отдельно и
+# один раз на модель: без него compose.yaml выпуска не поднимется, поэтому он проверяется.
+phase_stage_assets() {
+    local alog="$STATE_DIR/stage-assets-$VER.log" model ref
+    state_set log_stage-assets "$alog"
+    registry_open
+    model=$(jq -r '.default // empty' docker/compose/speech/speech-models.json) || model=""
+    [[ -n $model ]] || finish failed_before_cutover 1 "docker/compose/speech/speech-models.json has no default model"
+    ref="$REGISTRY/canterlot-speech-model:$model"
+    registry_regctl manifest head "$ref" >"$alog" 2>&1 || finish failed_before_cutover 1 \
+        "$ref is not in the registry (see $alog): publish it once with scripts/speech/publish-model-image.sh --package <dir> --push, then --continue"
+    write_images_json || finish failed_before_cutover 1 "cannot write $STATE_DIR/images-$VER.json"
+    bash scripts/compose/release-assets.sh --dist "$DIST_ROOT/$SHA12" --images "$STATE_DIR/images-$VER.json" --version "$VER" >>"$alog" 2>&1 \
+        || finish failed_before_cutover 1 "scripts/compose/release-assets.sh failed, see $alog"
+    phase_set stage-assets "done"
+}
+
+# Единственное место, где двигается latest: после публикации выпуска, копией по digest.
+phase_promote() {
+    local plog="$STATE_DIR/promote-$VER.log" name repo_ref
+    state_set log_promote "$plog"
+    verify_remote_digests
+    for name in "${IMAGE_NAMES[@]}"; do
+        repo_ref=$(image_repo "$name")
+        registry_regctl image copy "$repo_ref@$(state_get "image_${name}_digest")" "$repo_ref:latest" >>"$plog" 2>&1 \
+            || finish promote_failed 1 "cannot move $repo_ref:latest, see $plog; the release is published, --continue repeats the promote"
+    done
+    phase_set promote "done"
 }
 
 phase_stage() {
@@ -1118,7 +1319,7 @@ resume_after_execute() {
         exit "$FINISH_CODE"
     fi
     [[ $(phase_status execute) == "done" ]] || phase_set execute "done"
-    log "the real cutover is done ($r): resuming check-proxy, publication and the journal"
+    log "the real cutover is done ($r): resuming check-proxy, publication, latest and the journal"
 }
 
 ship() {
@@ -1206,6 +1407,9 @@ ship() {
     if [[ $(phase_status proxy) == "done" ]]; then PROXY_CHECK=pass; fi
     if [[ $(phase_status publish) == "done" ]]; then PUBLISHED=yes; fi
     for p in "${PHASES[@]}"; do
+        # Вход в реестр живёт не дольше фазы, которой он нужен: во время боевого прогона
+        # его на диске нет.
+        registry_close
         CURRENT_PHASE=$p
         stop_if_signaled
         case "$p" in
@@ -1216,14 +1420,17 @@ ship() {
             *)
                 if [[ $(phase_status "$p") == "done" ]]; then
                     log "phase $p: already done"
+                    # --continue не верит тегам: пока latest не переведён, отправленные
+                    # образы сверяются с реестром.
+                    [[ $p != push-images || $(phase_status promote) == "done" ]] || verify_remote_digests
                     continue
                 fi ;;
         esac
         check_pin
-        "phase_$p"
+        "phase_${p//-/_}"
     done
     CURRENT_PHASE=journal
-    finish "done" 0 "hub, worker and PWA on $SHA12, check-proxy passed, $TAG published"
+    finish "done" 0 "hub, worker and PWA on $SHA12, check-proxy passed, $TAG published, compose images $VER are latest"
 }
 
 case "${1:-}" in

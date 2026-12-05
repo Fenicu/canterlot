@@ -3,12 +3,14 @@
 set -euo pipefail
 mode=""
 isdir=0
+parents=0
 mode_next=0
 skip_next=0
 args=()
 for arg in "$@"; do
     case "${arg}" in
         -d) isdir=1 ;;
+        -D) parents=1 ;;
         -m) mode_next=1 ;;
         -o | -g) skip_next=1 ;;
         -*) ;;
@@ -19,6 +21,7 @@ if [ "${isdir}" = "1" ]; then
     mkdir -p "${args[@]}"
     if [ -n "${mode}" ]; then chmod "${mode}" "${args[@]}"; fi
 else
+    if [ "${parents}" = "1" ]; then mkdir -p "$(dirname "${args[1]}")"; fi
     cp "${args[0]}" "${args[1]}"
     if [ -n "${mode}" ]; then chmod "${mode}" "${args[1]}"; fi
 fi

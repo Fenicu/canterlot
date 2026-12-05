@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Подмена gh: состояние входа, токен-заглушка и выпуск GitHub в каталоге state/gh-release.
+set -euo pipefail
+[ -n "${FAKE_ROOT:-}" ] || { echo "fake-gh: FAKE_ROOT unset" >&2; exit 99; }
+echo "gh $*" >>"${FAKE_ROOT}/state/calls.log"
+token="${FAKE_GH_TOKEN:-fixture-gh-token-not-a-secret}"
+release="${FAKE_ROOT}/state/gh-release"
+case "${1:-} ${2:-}" in
+    "auth status")
+        # Хуже настоящего gh: печатает токен целиком — вызывающий не должен показывать этот вывод.
+        scopes="$(cat "${FAKE_ROOT}/state/gh-scopes" 2>/dev/null || echo "'gist', 'read:org', 'repo', 'write:packages'")"
+        printf 'github.com\n  ✓ Logged in to github.com account fixture-owner (keyring)\n  - Active account: true\n'
+        printf '  - Git operations protocol: ssh\n  - Token: %s\n  - Token scopes: %s\n' "${token}" "${scopes}"
+        # state/gh-second-account — права есть и у неактивной учётной записи.
+        if [ -e "${FAKE_ROOT}/state/gh-second-account" ]; then
+            printf '\n  ✓ Logged in to github.com account fixture-other (keyring)\n  - Active account: false\n'
+            printf "  - Token: %s\n  - Token scopes: 'repo', 'write:packages'\n" "${token}"
+        fi
+        ;;
+    "auth token") printf '%s\n' "${token}" ;;
+    "api "*) cat "${FAKE_ROOT}/state/gh-sha" ;;
+    "release view")
+        [ -d "${release}" ] || { echo "release not found" >&2; exit 1; }
+        if [[ " $* " == *" --json "* ]]; then ls -A "${release}"; fi
+        ;;
+    "release create") mkdir -p "${release}" ;;
+    "release upload") cp "$4" "${release}/" ;;
+    "release download")
+        pattern="" dir=""
+        shift 3
+        while (($#)); do
+            case "$1" in
+                --pattern) pattern="$2"; shift ;;
+                --dir) dir="$2"; shift ;;
+            esac
+            shift
+        done
+        cp "${release}/${pattern}" "${dir}/"
+        ;;
+    *) echo "fake-gh: unknown: $*" >&2; exit 99 ;;
+esac
