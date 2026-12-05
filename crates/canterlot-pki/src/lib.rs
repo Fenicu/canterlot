@@ -108,17 +108,35 @@ pub fn pin_of(der: &[u8]) -> String {
 impl Ca {
     /// УЦ из сохранённых PEM-файлов.
     pub fn from_pem(cert_pem: String, key_pem: String) -> Result<Self, PkiError> {
+        let cert_der = pem_der(&cert_pem)?;
+        let key = KeyPair::from_pem(&key_pem).map_err(tls_error)?;
+        let (_, cert) =
+            X509Certificate::from_der(&cert_der).map_err(|_| PkiError("bad certificate".into()))?;
+        if key.subject_public_key_info() != cert.public_key().raw {
+            return Err(PkiError("key does not match the certificate".into()));
+        }
         Ok(Self {
-            cert_der: pem_der(&cert_pem)?,
+            cert_der,
             cert_pem,
             key_pem,
         })
+    }
+
+    /// Срок сертификата вышел (или сертификат не разбирается).
+    pub fn is_expired(&self) -> bool {
+        expired(&self.cert_der)
     }
 
     /// Ключ УЦ: только для записи в файл с правами, не для журналов.
     pub fn key_pem(&self) -> &str {
         &self.key_pem
     }
+}
+
+fn expired(der: &[u8]) -> bool {
+    X509Certificate::from_der(der).map_or(true, |(_, cert)| {
+        cert.validity().not_after.timestamp() < OffsetDateTime::now_utc().unix_timestamp()
+    })
 }
 
 pub fn pem_der(text: &str) -> Result<Vec<u8>, PkiError> {
@@ -147,11 +165,12 @@ pub fn cert_names(cert_pem: &str) -> Option<Vec<String>> {
         .collect()
 }
 
-/// Годен ли записанный сертификат хаба: подписан этим УЦ, парный ключу и несёт ровно
-/// эти имена (порядок не важен).
+/// Годен ли записанный сертификат хаба: не просрочен, подписан этим УЦ, парный ключу и
+/// несёт ровно эти имена (порядок не важен).
 pub fn hub_cert_matches(ca: &Ca, cert_pem: &str, key_pem: &str, names: &[String]) -> bool {
     let signed_pair = || -> Option<()> {
         let der = pem_der(cert_pem).ok()?;
+        (!expired(&der)).then_some(())?;
         let (_, cert) = X509Certificate::from_der(&der).ok()?;
         let (_, ca_cert) = X509Certificate::from_der(&ca.cert_der).ok()?;
         let key = KeyPair::from_pem(key_pem).ok()?;
@@ -183,6 +202,8 @@ mod tests {
         let (_, other_key) = issue_hub_cert(&ca, &names).unwrap();
         assert!(!hub_cert_matches(&ca, &cert, &other_key, &names));
         assert!(!hub_cert_matches(&new_ca().unwrap(), &cert, &key, &names));
+        let foreign = new_ca().unwrap();
+        assert!(Ca::from_pem(ca.cert_pem.clone(), foreign.key_pem().to_owned()).is_err());
         let loaded = Ca::from_pem(ca.cert_pem.clone(), ca.key_pem().to_owned()).unwrap();
         assert_eq!(loaded.cert_der, ca.cert_der);
     }
