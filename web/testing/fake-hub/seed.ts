@@ -151,6 +151,8 @@ export function seedMachine(api: FakeHubApi, patch: Partial<MachineRecord> = {})
 		...(patch.is_carrier !== undefined ? { is_carrier: patch.is_carrier } : {}),
 		...(patch.observed_at !== undefined ? { observed_at: patch.observed_at } : {}),
 		...(patch.accepts_remote_work !== undefined ? { accepts_remote_work: patch.accepts_remote_work } : {}),
+		...(patch.containment !== undefined ? { containment: patch.containment } : {}),
+		...(patch.missing_harnesses !== undefined ? { missing_harnesses: patch.missing_harnesses } : {}),
 		harnesses: patch.harnesses ?? [
 			{
 				id: 'claude',

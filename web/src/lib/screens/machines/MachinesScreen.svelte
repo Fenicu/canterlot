@@ -202,6 +202,18 @@
         {@const line = credentialLine(credential.provider, credential.expires_at, now)}
         {#if line}<p class="credential" data-provider={credential.provider} data-tone={line.tone}>{line.text}</p>{/if}
       {/each}
+      {#if machine.missing_harnesses?.length}
+        <section class="watch" aria-labelledby="missing-harnesses" data-missing-harnesses>
+          <h3 id="missing-harnesses">Агенты на машине</h3>
+          <ul>
+            {#each machine.missing_harnesses as item (item.id)}
+              <li><div class="row"><span class="name">{item.title}</span><span class="warned">не установлен</span></div>
+                {#if item.error}<span class="reason">{item.error}</span>{/if}</li>
+            {/each}
+          </ul>
+          <p class="hint">Чтобы повторить установку, перезапустите воркер: <code>docker compose restart worker</code>. Идущие на машине сессии при этом остановятся</p>
+        </section>
+      {/if}
       <section class="remote" aria-labelledby="remote-work-label" data-remote-work>
         <label class="switch">
           <input type="checkbox" role="switch" checked={machine.accepts_remote_work === true} disabled={remoteBusy}
@@ -317,6 +329,7 @@
   .watch strong { flex: none; font-variant-numeric: tabular-nums; }
   .watch .path { font-family: var(--font-mono); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   .watch .meta, .watch .hint { color: var(--muted); font-size: var(--fs-meta); }
+  .watch .reason { color: var(--muted); font-family: var(--font-mono); font-size: var(--fs-sm); overflow-wrap: anywhere; white-space: pre-wrap; }
   .watch .hint { margin-block: var(--s2) 0; }
   /* Выключатель — одна поверхность с подписью; зависит от владельца, а не от метрик. */
   .remote { background: var(--surface); border-radius: var(--radius-card); padding: var(--s5) var(--s6); margin-block: var(--s4); }

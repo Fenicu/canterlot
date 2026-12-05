@@ -23,6 +23,8 @@ export interface MachineRecord {
 	warnings: string[];
 	metrics: MachineMetrics | null;
 	harnesses: { id: string; title: string; provider: string; models: { id: string; title: string; efforts: string[]; images?: boolean | null; context_window?: number | null }[]; permission_modes: string[]; sandbox_unavailable?: string | null; settings_midsession?: boolean; settings_midsession_effort?: boolean; catalog?: { name: string; description: string; kind: string; argument_hint: string }[] }[];
+	/** CLI, обещанные образом контейнера и не установленные; на них сессию не начать. */
+	missing_harnesses?: { id: string; title: string; error?: string | null }[];
 	/** Конец входа провайдера на этой машине: по строке на провайдера с известной датой. */
 	credentials?: { provider: string; expires_at: string; observed_at: string }[];
 	worker_version?: string | null;
@@ -168,6 +170,8 @@ export class MachinesStore {
 			machine.capabilities = event.payload.capabilities;
 			machine.limits_ok = event.payload.limits_ok;
 			machine.home_dir = event.payload.home_dir ?? null;
+			// Хаб без поля не знает о не установленных CLI: прежний перечень тогда пуст.
+			machine.missing_harnesses = event.payload.missing_harnesses ?? [];
 			this.items.set(machine.id, { ...machine });
 			return;
 		}
