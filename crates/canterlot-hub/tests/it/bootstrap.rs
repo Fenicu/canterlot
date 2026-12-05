@@ -1533,10 +1533,13 @@ async fn backup_before_migration_verified() -> TestResult {
 }
 
 /// Обрезан хвост данных: оглавление читается, и отличить дамп можно только полным чтением.
+///
+/// `pg_dump` пишет здесь в канал: тогда архив — оглавление и за ним данные. В файл напрямую он
+/// после данных кладёт вторую копию оглавления, и отрезанный от неё хвост ничего не теряет.
 #[tokio::test]
 async fn truncated_dump_rejected() -> TestResult {
     let (pool, mut fx) = installed().await;
-    let cut = "t=$(mktemp) && \"$@\" >\"$t\" && head -c $(($(stat -c %s \"$t\") - 200)) \"$t\"; \
+    let cut = "t=$(mktemp) && \"$@\" | cat >\"$t\" && head -c $(($(stat -c %s \"$t\") - 200)) \"$t\"; \
                code=$?; rm -f \"$t\"; exit $code";
     let mut tool = vec!["sh".to_owned(), "-c".into(), cut.into(), "sh".into()];
     tool.extend(fx.env.pg_tools.pg_dump.clone());
