@@ -1325,6 +1325,29 @@ for victim in "canterlot-worker-${RVER}-x86_64-linux-gnu.tar.gz" "canterlot-hub-
 done
 case_end
 
+case_begin "images that cannot be pulled anonymously stop before the cutover and name the settings pages"
+setup_release compose-private
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/private-canterlot-hub"
+: >"${FAKE_ROOT}/state/private-canterlot-speech-model"
+DOCKER_AUTH_CONFIG='{"auths":{"ghcr.io":{}}}' run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/stage-assets" "stopped before the cutover"
+for pkg in canterlot-hub canterlot-speech-model; do
+    assert_contains "${FAKE_ROOT}/release.out" "https://github.com/users/fenicu/packages/container/${pkg}/settings" "the settings page of ${pkg}"
+done
+assert_not_contains "${FAKE_ROOT}/release.out" "container/canterlot-web/settings" "public packages are not listed"
+assert_contains "${FAKE_ROOT}/release.out" "--continue" "says how to go on"
+assert_eq "$(calls_count 'stage ')$(calls_count 'cutover ')" "00" "nothing staged or deployed"
+[ ! -e "$(dist_dir)/publish/compose.yaml" ] && case_ok "no compose.yaml rendered" || case_fail "rendered despite private packages"
+rm -f "${FAKE_ROOT}/state/private-canterlot-hub" "${FAKE_ROOT}/state/private-canterlot-speech-model" "${FAKE_ROOT}/state/anon-heads"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres status)" "0/done" "--continue after the visibility change"
+WANT="$( { for n in "${IMAGES[@]}"; do echo "ghcr.io/fenicu/canterlot-${n}@$(rstate "image_${n}_digest")"; done
+    echo ghcr.io/fenicu/canterlot-speech-model:gigaam-ml2-int8; } | LC_ALL=C sort | paste -sd' ')"
+assert_eq "$(LC_ALL=C sort "${FAKE_ROOT}/state/anon-heads" 2>/dev/null | paste -sd' ')" "${WANT}" "anonymous: the four recorded digests and the speech model"
+teardown_case
+case_end
+
 # Настоящий publish-release.sh по dist после выпуска стенда: Forgejo — подмена curl, GitHub —
 # fake-bin/gh.
 setup_publish() {

@@ -984,6 +984,29 @@ phase_push_images() {
     phase_set push-images "done"
 }
 
+# compose.yaml выпуска тянет образы без входа, а все прочие обращения здесь — с входом.
+# Поэтому до боевого прогона манифесты спрашиваются без учётных данных: пустые HOME и конфиги
+# docker и regctl. Новый пакет GHCR появляется закрытым после первой отправки.
+require_anonymous_pull() {
+    local alog=$1 model=$2 anon name i pages=""
+    local -a refs=()
+    for name in "${IMAGE_NAMES[@]}"; do
+        refs+=("canterlot-$name" "$(image_repo "$name")@$(state_get "image_${name}_digest")")
+    done
+    refs+=(canterlot-speech-model "$REGISTRY/canterlot-speech-model:$model")
+    anon=$(mktemp -d "${TMPDIR:-/tmp}/canterlot-anonymous.XXXXXX") \
+        || finish failed_before_cutover 1 "cannot create a temporary directory for the anonymous check"
+    for ((i = 0; i < ${#refs[@]}; i += 2)); do
+        if ! env -u DOCKER_AUTH_CONFIG HOME="$anon" XDG_CONFIG_HOME="$anon" DOCKER_CONFIG="$anon" REGCTL_CONFIG="$anon/regctl.json" \
+            regctl manifest head "${refs[i + 1]}" >>"$alog" 2>&1; then
+            pages+=" https://github.com/users/${REGISTRY#*/}/packages/container/${refs[i]}/settings"
+        fi
+    done
+    rm -rf -- "$anon"
+    [[ -z $pages ]] || finish failed_before_cutover 1 \
+        "these GHCR packages cannot be read without a login (private, or the registry did not answer: see $alog): make each public on its settings page, then scripts/release.sh ship $VER --continue:$pages"
+}
+
 # Compose-файлы по digest — в файлы выпуска. Образ модели диктовки публикуется отдельно и
 # один раз на модель: без него compose.yaml выпуска не поднимется, поэтому он проверяется.
 phase_stage_assets() {
@@ -995,6 +1018,7 @@ phase_stage_assets() {
     ref="$REGISTRY/canterlot-speech-model:$model"
     registry_regctl manifest head "$ref" >"$alog" 2>&1 || finish failed_before_cutover 1 \
         "$ref is not in the registry (see $alog): publish it once with scripts/speech/publish-model-image.sh --package <dir> --push, then --continue"
+    require_anonymous_pull "$alog" "$model"
     write_images_json || finish failed_before_cutover 1 "cannot write $STATE_DIR/images-$VER.json"
     bash scripts/compose/release-assets.sh --dist "$DIST_ROOT/$SHA12" --images "$STATE_DIR/images-$VER.json" --version "$VER" >>"$alog" 2>&1 \
         || finish failed_before_cutover 1 "scripts/compose/release-assets.sh failed, see $alog"

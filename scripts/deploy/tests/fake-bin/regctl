@@ -41,7 +41,25 @@ case "${1:-} ${2:-}" in
         fi
         ;;
     "manifest head")
-        logged_in
+        if [ ! -s "${REGCTL_CONFIG}" ]; then
+            # Без входа: ни конфига docker с auth, ни DOCKER_AUTH_CONFIG, HOME пустой.
+            if [ -n "${DOCKER_AUTH_CONFIG:-}" ] || [ -e "${DOCKER_CONFIG:-/nonexistent}/config.json" ] \
+                || [[ "${DOCKER_CONFIG:-}" != "${FAKE_ROOT}"/* || "${HOME:-}" != "${DOCKER_CONFIG:-}" ]]; then
+                echo "fake-regctl: the anonymous check is not anonymous" >&2
+                exit 99
+            fi
+            echo "$3" >>"${FAKE_ROOT}/state/anon-heads"
+            pkg="${3##*/}"
+            pkg="${pkg%%@*}"
+            pkg="${pkg%%:*}"
+            # state/private-<пакет> — пакет закрыт.
+            if [ -e "${FAKE_ROOT}/state/private-${pkg}" ]; then
+                echo "request failed: unauthorized [http 401]: " >&2
+                exit 1
+            fi
+        else
+            logged_in
+        fi
         if [[ "$3" == *canterlot-speech-model:* ]] && [ -e "${FAKE_ROOT}/state/model-missing" ]; then
             echo "request failed: not found [http 404]" >&2
             exit 1
