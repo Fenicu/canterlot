@@ -477,6 +477,23 @@ impl Rig {
     }
 
     async fn todo(&self, execution: Uuid, generation: u64, revision: u64, text: &str) {
+        self.write_todo(execution, generation, revision, "", text)
+            .await;
+    }
+
+    async fn todo_lane(&self, execution: Uuid, generation: u64, lane: Uuid, text: &str) {
+        self.write_todo(execution, generation, 1, &lane.to_string(), text)
+            .await;
+    }
+
+    async fn write_todo(
+        &self,
+        execution: Uuid,
+        generation: u64,
+        revision: u64,
+        lane: &str,
+        text: &str,
+    ) {
         let mut conn = self.pool().begin().await.unwrap();
         todos::apply(
             &mut conn,
@@ -485,7 +502,7 @@ impl Rig {
                 execution_id: execution.to_string(),
                 generation,
                 revision,
-                lane_block_id: String::new(),
+                lane_block_id: lane.into(),
                 items: vec![TodoItem {
                     text: text.into(),
                     status: TodoStatus::InProgress as i32,
@@ -1707,6 +1724,35 @@ async fn undo_removes_the_todo_and_goal_marks(pool: PgPool) {
     assert_eq!(payload["rewound_by"], Value::Null);
 }
 
+async fn the_oldest_covering_rewind_keeps_the_todo_mark(pool: PgPool) {
+    let (rig, old, _, second) = two_turns(pool).await;
+    rig.claude().await;
+    rig.todo(old, 1, 1, "план до первого отката").await;
+    let earlier = rig.rewind(second.input).await;
+    let fresh = rig.restarted(old, "native-2").await;
+    let third = rig.turn(fresh, "третье", "ответ три").await;
+    // Отдельная дорожка, чтобы свежий список не заменил прежний.
+    rig.todo_lane(fresh, 2, Uuid::from_u128(2), "план после первого отката")
+        .await;
+    let later = rig.rewind(third.input).await;
+    let mark = |snapshot: &Value, text: &str| {
+        snapshot["todos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|list| list["items"][0]["text"] == text)
+            .unwrap_or_else(|| panic!("no list {text}: {snapshot}"))["rewound_by"]
+            .clone()
+    };
+    let pending = rig.snapshot().await;
+    assert_eq!(mark(&pending, "план до первого отката"), earlier["id"]);
+    assert_eq!(mark(&pending, "план после первого отката"), later["id"]);
+    assert_eq!(rig.undo(&later).await.status, 200);
+    let restored = rig.snapshot().await;
+    assert_eq!(mark(&restored, "план до первого отката"), earlier["id"]);
+    assert_eq!(mark(&restored, "план после первого отката"), Value::Null);
+}
+
 async fn the_newest_rewind_covers_and_an_undone_one_unmarks(pool: PgPool) {
     let (rig, old, first, second) = two_turns(pool).await;
     let earlier = rig.rewind(second.input).await;
@@ -1958,6 +2004,7 @@ async fn rewind_reading_table() {
         undo_clears_the_active_rewind,
         todos_and_goals_carry_the_generation_fence_mark,
         undo_removes_the_todo_and_goal_marks,
+        the_oldest_covering_rewind_keeps_the_todo_mark,
         the_newest_rewind_covers_and_an_undone_one_unmarks,
         a_second_rewind_excludes_the_first_rewound_part,
         agents_cannot_read_rewound_content,

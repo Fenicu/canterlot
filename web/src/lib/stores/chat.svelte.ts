@@ -1597,7 +1597,7 @@ export class ChatStore {
       ...(this.detail ?? {}),
       active_rewind: { id: rewind.id, state: rewind.state },
     };
-    if (this.goal?.rewound_by !== undefined)
+    if (this.goal?.rewound_by === null)
       this.goal = { ...this.goal, rewound_by: rewind.id };
     this.todos.retire(rewind.id);
     this.#remarkLoaded();
@@ -1625,10 +1625,9 @@ export class ChatStore {
       this.detail = { ...this.detail, active_rewind: next };
     }
     if (change.state !== "undone") return;
-    const coveredBy = this.rewinds.latest?.id ?? null;
-    this.todos.restore(change.id, coveredBy);
+    this.todos.restore(change.id);
     if (this.goal?.rewound_by === change.id)
-      this.goal = { ...this.goal, rewound_by: coveredBy };
+      this.goal = { ...this.goal, rewound_by: null };
     // Отмена возвращает прежнюю родную сессию, а в ней откаченное сообщение было принято.
     this.turnRecorded = true;
     this.#remarkLoaded();

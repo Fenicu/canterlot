@@ -6,8 +6,9 @@ alter table conversation_rewinds add column hidden_items bigint not null default
 -- исключает прежнюю родную сессию, задачи и напоминания о них; отменённый откат не считается.
 create function canterlot_rewound_generation(conversation uuid, generation bigint) returns uuid
 language sql stable as $$
+  -- Старейший накрывающий: отмена более нового отката не меняет отметку спрятанного раньше.
   select r.id from conversation_rewinds r
    where r.conversation_id = canterlot_rewound_generation.conversation
      and r.state <> 'undone' and r.fence_generation >= generation
-   order by r.created_seq desc limit 1
+   order by r.created_seq asc limit 1
 $$;

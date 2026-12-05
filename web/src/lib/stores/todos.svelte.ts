@@ -44,15 +44,15 @@ export class TodosModel {
 		const list = this.lists.get(MAIN_LANE);
 		if (list && !this.#retired.has(rewindId)) this.#retired.set(rewindId, list.revision);
 		for (const [key, list] of this.lists)
-			if (list.rewound_by !== undefined && list.rewound_by !== rewindId)
+			if (list.rewound_by === null)
 				this.lists.set(key, { ...list, rewound_by: rewindId });
 	}
 
 	/** Отмена снимает только своё: спрятанное прежним откатом остаётся спрятанным. */
-	restore(rewindId: string, coveredBy: string | null = null): void {
+	restore(rewindId: string): void {
 		this.#retired.delete(rewindId);
 		for (const [key, list] of this.lists)
-			if (list.rewound_by === rewindId) this.lists.set(key, { ...list, rewound_by: coveredBy });
+			if (list.rewound_by === rewindId) this.lists.set(key, { ...list, rewound_by: null });
 	}
 
 	clear(): void {

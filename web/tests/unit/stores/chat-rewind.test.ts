@@ -300,6 +300,35 @@ describe("откат: список задач и цель прежнего пр�
     expect(store.todos.lane(null)).toBeUndefined();
   });
 
+  it("отмена следующего отката возвращает записанное свежей сессией после прежнего", () => {
+    const store = seeded(SEEDED, { todos: [todos], goal, detail: { active_rewind: null } });
+    apply(
+      store,
+      ev("session_rewound", view({ id: OLDER_REWIND }), "40"),
+      ev("rewind_updated", { id: OLDER_REWIND, state: "seeded" }, "41"),
+      ev("todo_updated", { ...todos, revision: 2, rewound_by: null }, "42"),
+      ev("goal_changed", { conversation_id: CONV, goal: { ...goal, objective: "новая цель", updated_at: LATER, rewound_by: null } }, "43"),
+      ev("session_rewound", view({ from_seq: "45" }), "50"),
+    );
+    expect([store.todos.lane(null), store.currentGoal]).toEqual([undefined, null]);
+    apply(store, ev("rewind_updated", { id: REWIND, state: "undone" }, "51"));
+    expect([store.todos.lane(null)?.revision, store.currentGoal?.objective]).toEqual([2, "новая цель"]);
+  });
+
+  it("отмеченное прежним откатом остаётся спрятанным после отмены следующего", () => {
+    const store = seeded([...SEEDED, marker("40", { id: OLDER_REWIND, state: "seeded" })], {
+      todos: [{ ...todos, rewound_by: OLDER_REWIND }],
+      goal: { ...goal, rewound_by: OLDER_REWIND },
+      detail: { active_rewind: null },
+    });
+    apply(
+      store,
+      ev("session_rewound", view({ from_seq: "10" }), "50"),
+      ev("rewind_updated", { id: REWIND, state: "undone" }, "51"),
+    );
+    expect([store.todos.lane(null), store.currentGoal]).toEqual([undefined, null]);
+  });
+
   it("снимок с незасеянным откатом прежнее не показывает", () => {
     const store = seeded([...SEEDED, marker("40")], { todos: [todos], goal });
     expect([store.todos.lane(null), store.currentGoal]).toEqual([undefined, null]);

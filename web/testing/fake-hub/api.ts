@@ -1420,14 +1420,15 @@ export class FakeHubApi {
 		}
 		// У заглушки нет поколений исполнений: запись до строки отката считается прежней,
 		// после неё — свежей. Это сохраняет различие и при явном `rewound_by: null` в событии.
-		const fence = this.rewindRows(id).filter((row) => row.state !== 'undone').sort((a, b) => cmp(b.created_seq, a.created_seq))[0];
+		// Как хаб: отметку даёт старейший из накрывающих откатов.
+		const fences = this.rewindRows(id).filter((row) => row.state !== 'undone').sort((a, b) => cmp(a.created_seq, b.created_seq));
 		for (const [lane, list] of todos) {
-			const beforeFence = fence && cmp(todoSeqs.get(lane) ?? '0', fence.created_seq) < 0;
-			todos.set(lane, { ...list, rewound_by: beforeFence ? fence.id : (list.rewound_by ?? null) });
+			const fence = fences.find((row) => cmp(todoSeqs.get(lane) ?? '0', row.created_seq) < 0);
+			todos.set(lane, { ...list, rewound_by: fence?.id ?? list.rewound_by ?? null });
 		}
 		if (goal) {
-			const beforeFence = fence && cmp(goalSeq, fence.created_seq) < 0;
-			goal = { ...goal, rewound_by: beforeFence ? fence.id : (goal.rewound_by ?? null) };
+			const fence = fences.find((row) => cmp(goalSeq, row.created_seq) < 0);
+			goal = { ...goal, rewound_by: fence?.id ?? goal.rewound_by ?? null };
 		}
 		const active = this.rewindRows(id).find((row) => row.state === 'pending' || row.state === 'dispatched');
 		const held = this.details.get(id)?.queue as Partial<Record<keyof QueueSnapshot, unknown>> | undefined;
