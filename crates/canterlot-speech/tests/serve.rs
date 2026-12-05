@@ -524,6 +524,30 @@ async fn cpu_mode_sends_only_committed_text() {
 }
 
 #[tokio::test]
+async fn cpu_mode_with_stream_grows_tentative_text() {
+    let svc = Service::launch("cpu,cpu_stream,decode=10", "", "");
+    let mut s = svc.start().await;
+    send_audio(&mut s, &[(true, 20)]).await;
+    let mut saw_cpu = false;
+    let live = loop {
+        let m = read_one(&mut s).await;
+        if m["type"] == "state" && m["state"] == "listening" {
+            assert_eq!(m["mode"], "cpu");
+            saw_cpu = true;
+        }
+        if m["type"] == "text" && !m["tentative"].as_str().unwrap_or_default().is_empty() {
+            break m;
+        }
+        assert_ne!(m["type"], "final", "итог без хвоста: {m}");
+    };
+    assert!(saw_cpu);
+    assert_eq!(live["committed"], "");
+    send_json(&mut s, r#"{"type":"finish"}"#).await;
+    let msgs = read_all(&mut s).await;
+    assert_eq!(msgs.last().unwrap()["type"], "final");
+}
+
+#[tokio::test]
 async fn health_command_exit_codes() {
     let svc = Service::launch("", "", "");
     let out = Command::new(BIN)

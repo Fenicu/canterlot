@@ -210,7 +210,7 @@ pub async fn run(
         .ok()
         .flatten();
     emit(
-        json!({"event":"load","mode":loaded.mode.as_str(),"cold_load_ms":cold_ms,
+        json!({"event":"load","mode":loaded.mode.as_str(),"stream_available":loaded.stream_available,"cold_load_ms":cold_ms,
                "engine_load_ms":loaded.load_ms,"hash_ms":loaded.hash_ms,
                "parse_ms":loaded.parse_ms,"sessions_ms":loaded.sessions_ms,
                "warmup_ms":loaded.warmup_ms,"cache":loaded.cache,"vram_mib":loaded.vram_mib,

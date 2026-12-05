@@ -1301,7 +1301,7 @@ nvidia-smi                                    # видна Tesla V100, верс�
 
 Версии жёсткие: ONNX Runtime 1.23.2 собран под CUDA 12 и cuDNN 9; сборки 1.31 и новее идут под CUDA 13, а CUDA 13 не поддерживает Volta (sm_70), то есть V100. Библиотеки берутся из колёс PyPI, а не с GitHub: GPU-хост не достаёт GitHub, и прод использует тот же источник. Колёса NVIDIA — `nvidia-cublas-cu12` 12.9.1.4, `nvidia-cudnn-cu12` 9.10.2.21, `nvidia-cufft-cu12` 11.4.1.4, `nvidia-curand-cu12` 10.3.10.19, `nvidia-cuda-runtime-cu12` 12.9.79; ONNX Runtime — `onnxruntime-gpu` 1.23.2, колесо cp312.
 
-Место: распакованные библиотеки занимают около 2,3 ГБ, пакет модели — около 1,5 ГБ, колёса во временном каталоге — ещё около 1,9 ГБ. Перед началом `df -h /` должен показать не меньше 6 ГБ свободных.
+Место: распакованные библиотеки занимают около 2,3 ГБ, два пакета модели — около 3 ГБ, колёса во временном каталоге — ещё около 1,9 ГБ. Перед началом `df -h /` должен показать не меньше 8 ГБ свободных.
 
 ```bash
 # на hub-host
@@ -1362,23 +1362,33 @@ install -d -o canterlot-speech -g canterlot -m 0750 /var/lib/canterlot-speech /v
 runuser -u canterlot-speech -- nvidia-smi    # GPU виден от имени службы
 ```
 
-Пакет модели `gigaam-ml2-s320` собирает `scripts/speech/export-gigaam.py` на `gpu-host`; состав пакета и поля манифеста — в [dictation.md §3.4](../design/dictation.md#34-пакет-модели). На хосте экспорта он лежит в `/srv/models/gigaam-ml2-s320`. Каталог копируется целиком и сверяется с `manifest.json`: служба проверяет sha256 каждого файла из `files` при запуске и отказывается стартовать при расхождении.
+Пакет модели `gigaam-ml2-s320` собирает `scripts/speech/export-gigaam.py` на `gpu-host`; состав пакета и поля манифеста — в [dictation.md §3.4](../design/dictation.md#34-пакет-модели). На хосте экспорта он лежит в `/srv/models/gigaam-ml2-s320`. Из него `uv`-скрипт собирает отдельный CPU-only int8-пакет для живого хвоста при явном CPU-режиме и запасном переходе `auto`. Оба каталога копируются целиком и сверяются с их `manifest.json`: служба проверяет sha256 каждого файла из `files` при запуске и отказывается стартовать при расхождении.
 
 ```bash
-# на hub-host: места хватает (2,3 ГБ библиотек + 1,5 ГБ модели)
+# на gpu-host, из корня чекаута: экспорт CPU-пакета (сама установка на хаб здесь не выполняется)
+uv run --default-index https://pypi.org/simple scripts/speech/quantize-gigaam-cpu.py \
+    --src /srv/models/gigaam-ml2-s320 \
+    --work /var/tmp/gigaam-int8-work \
+    --out /srv/models/gigaam-ml2-s320-int8-cpu
+
+# на hub-host: места хватает (2,3 ГБ библиотек + два пакета модели примерно по 1,5 ГБ)
 df -h /var/lib/canterlot-speech /opt
 
 install -d -o canterlot-speech -g canterlot -m 0750 /var/lib/canterlot-speech/models
-ssh gpu-host 'tar -C /srv/models -cf - gigaam-ml2-s320' \
+ssh gpu-host 'tar -C /srv/models -cf - gigaam-ml2-s320 gigaam-ml2-s320-int8-cpu' \
     | tar -C /var/lib/canterlot-speech/models -xf -
-chown -R canterlot-speech:canterlot /var/lib/canterlot-speech/models/gigaam-ml2-s320
-find /var/lib/canterlot-speech/models/gigaam-ml2-s320 -type d -exec chmod 0750 {} +
-find /var/lib/canterlot-speech/models/gigaam-ml2-s320 -type f -exec chmod 0640 {} +
+for model in gigaam-ml2-s320 gigaam-ml2-s320-int8-cpu; do
+    chown -R canterlot-speech:canterlot "/var/lib/canterlot-speech/models/${model}"
+    find "/var/lib/canterlot-speech/models/${model}" -type d -exec chmod 0750 {} +
+    find "/var/lib/canterlot-speech/models/${model}" -type f -exec chmod 0640 {} +
+done
 
-cd /var/lib/canterlot-speech/models/gigaam-ml2-s320
-sha256sum manifest.json                     # значение для asr.manifest_sha256
-jq -r '.files | to_entries[] | "\(.value)  \(.key)"' manifest.json | sha256sum -c -
-# каждый файл пакета: OK
+for model in gigaam-ml2-s320 gigaam-ml2-s320-int8-cpu; do
+    cd "/var/lib/canterlot-speech/models/${model}"
+    sha256sum manifest.json       # fp32: asr.manifest_sha256; int8: asr.cpu_manifest_sha256
+    jq -r '.files | to_entries[] | "\(.value)  \(.key)"' manifest.json | sha256sum -c -
+    # каждый файл пакета: OK
+done
 ```
 
 Silero VAD v6.2 (F32) остаётся тем же, что был у Parakeet, — он распаковывается из `handy-computer/silero-vad-v6.2-gguf` и нужен новой службе без изменений. Если файла ещё нет:
@@ -1399,13 +1409,15 @@ chown canterlot-speech:canterlot silero-vad-v6.2.gguf && chmod 0640 silero-vad-v
   cat > /etc/canterlot/speech.toml.gigaam <<'EOF'
 socket = "/run/canterlot-speech/speech.sock"
 device = "auto"
-threads = 4
+threads = 8
 idle_unload = "30m"
 cache_dir = "/var/cache/canterlot-speech"
 
 [asr]
 model_dir = "/var/lib/canterlot-speech/models/gigaam-ml2-s320"
 manifest_sha256 = "<sha256 manifest.json из sha256sum выше>"
+cpu_model_dir = "/var/lib/canterlot-speech/models/gigaam-ml2-s320-int8-cpu"
+cpu_manifest_sha256 = "<sha256 manifest.json int8-пакета из sha256sum выше>"
 onnxruntime = "/opt/onnxruntime-1.23.2/lib/libonnxruntime.so.1.23.2"
 language = "auto"
 
@@ -1417,7 +1429,7 @@ EOF
 chown root:canterlot /etc/canterlot/speech.toml.gigaam && chmod 0640 /etc/canterlot/speech.toml.gigaam
 ```
 
-Юнит — файл [`docs/deploy/canterlot-speech.service`](canterlot-speech.service) из репозитория, без правок, ставится под отдельным именем: `User=canterlot-speech`, `Group=canterlot`, `SupplementaryGroups=video`; `Environment=LD_LIBRARY_PATH` на три каталога §12.3; `ExecStart` из `/opt/canterlot/current`; `RuntimeDirectory=canterlot-speech` с режимом `0750`, `UMask=0077` (каталог кэша и `graphs/` — 0700, сокет служба явно ставит `0660 canterlot-speech:canterlot` после bind); `CacheDirectory=canterlot-speech` (`/var/cache/canterlot-speech`, режим `0700`, хозяин службы, переживает перезапуски); `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes` (кроме сокета и кэша службе писать некуда, `ReadWritePaths` нет); та же песочница, что у хаба (§2.7), где она не мешает CUDA: `SyslogIdentifier`, пустые `CapabilityBoundingSet=` и `AmbientCapabilities=`, `ProtectKernel*`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `RemoveIPC`, `SystemCallArchitectures=native` и `RestrictAddressFamilies=AF_UNIX` (сети у службы нет); `DevicePolicy=closed` и явные `DeviceAllow` для пяти устройств NVIDIA; без `MemoryDenyWriteExecute` (драйвер CUDA отображает память с записью и исполнением), без `PrivateDevices` и без `SystemCallFilter` (набор вызовов драйвера NVIDIA не проверен на живой карте); `MemoryMax=4352M`, `MemorySwapMax=0`, `LimitCORE=0`; `Restart=on-failure`, `RestartSec=5s`, `TimeoutStopSec=15s`, не больше пяти неудачных запусков за 5 минут. Предел памяти: пик RSS на GPU — 2,1 ГиБ, запасной режим CPU держит в памяти процесса веса пакета (1,5 ГБ), промежуточные тензоры и до 10 минут звука одной диктовки — пик 3,4 ГиБ; 4352M — это пик CPU × 1,25, округлённый до 256 МиБ, и он остаётся внутри 6 ГиБ контейнера. Своп и дамп памяти выключены, чтобы звук и текст не попали на диск.
+Юнит — файл [`docs/deploy/canterlot-speech.service`](canterlot-speech.service) из репозитория, без правок, ставится под отдельным именем: `User=canterlot-speech`, `Group=canterlot`, `SupplementaryGroups=video`; `Environment=LD_LIBRARY_PATH` на три каталога §12.3; `ExecStart` из `/opt/canterlot/current`; `RuntimeDirectory=canterlot-speech` с режимом `0750`, `UMask=0077` (каталог кэша и `graphs/` — 0700, сокет служба явно ставит `0660 canterlot-speech:canterlot` после bind); `CacheDirectory=canterlot-speech` (`/var/cache/canterlot-speech`, режим `0700`, хозяин службы, переживает перезапуски); `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes` (кроме сокета и кэша службе писать некуда, `ReadWritePaths` нет); та же песочница, что у хаба (§2.7), где она не мешает CUDA: `SyslogIdentifier`, пустые `CapabilityBoundingSet=` и `AmbientCapabilities=`, `ProtectKernel*`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`, `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `RemoveIPC`, `SystemCallArchitectures=native` и `RestrictAddressFamilies=AF_UNIX` (сети у службы нет); `DevicePolicy=closed` и явные `DeviceAllow` для пяти устройств NVIDIA; без `MemoryDenyWriteExecute` (драйвер CUDA отображает память с записью и исполнением), без `PrivateDevices` и без `SystemCallFilter` (набор вызовов драйвера NVIDIA не проверен на живой карте); `MemoryMax=4352M`, `MemorySwapMax=0`, `LimitCORE=0`; `Restart=on-failure`, `RestartSec=5s`, `TimeoutStopSec=15s`, не больше пяти неудачных запусков за 5 минут. Предел памяти: пик RSS на GPU — 2,1 ГиБ, int8-пакет на трёх замеренных клипах дал 2,04–2,21 ГиБ, но без `cpu_model_dir` прежний fp32 CPU-путь держит веса пакета (1,5 ГБ), промежуточные тензоры и до 10 минут звука одной диктовки — пик 3,4 ГиБ. Поэтому 4352M не уменьшается: это пик fp32 CPU × 1,25, округлённый до 256 МиБ, и он остаётся внутри 6 ГиБ контейнера. Своп и дамп памяти выключены, чтобы звук и текст не попали на диск.
 
 ```bash
 # на hub-host: каталог для замен, которые ещё не установлены
@@ -1483,7 +1495,7 @@ systemd-analyze verify /etc/canterlot/staged/canterlot-speech.service
          /opt/canterlot/current/bin/canterlot-speech probe --config /etc/canterlot/speech.toml \
          --wav /var/lib/canterlot-speech/acceptance/clip.wav --realtime --json
      ```
-     В выводе: `load_ms`, длительности шагов потока, задержка слова p50/p90, задержка `final`, пик RSS и VRAM.
+     В выводе: `load_ms`, `stream_available`, длительности шагов потока, задержка слова p50/p90, задержка `final`, пик RSS и VRAM. На CPU с настроенным int8-пакетом `stream_available` должно быть `true`, а обновления `tentative` — приходить; без `cpu_model_dir` прежний fp32 CPU-путь потока не имеет.
    - Снять пик VRAM во время диктовок 1, 5, 15, 20 и 30 с. Опрос раз в 100 мс:
      ```bash
      nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits   # базовая линия
@@ -1517,7 +1529,7 @@ systemd-analyze verify /etc/canterlot/staged/canterlot-speech.service
 
 ### 12.7. Память GPU, журналы, сбои
 
-- **VRAM.** Движок — дочерний процесс службы: загружается на первую диктовку или `warm` (10,4 с с готовым кэшем графов, около 50 с на первую сборку кэша, около 20 с для CPU-пути) и через `idle_unload` (30 минут без диктовок) завершается целиком, освобождая память карты для других контейнеров. Пока движок загружен, он держит около 2,2 ГиБ VRAM. Если память карты занята другим пользователем GPU, при `device = "auto"` движок загружается на CPU (`mode=cpu`: медленнее, без промежуточного текста, только окончательный по паузам); следующая диктовка после выгрузки снова пробует GPU.
+- **VRAM.** Движок — дочерний процесс службы: загружается на первую диктовку или `warm` (10,4 с с готовым кэшем графов, около 50 с на первую сборку кэша, около 20 с для прежнего fp32 CPU-пути и 15–18 с для int8 в замерах §8) и через `idle_unload` (30 минут без диктовок) завершается целиком, освобождая память карты для других контейнеров. Пока движок загружен, он держит около 2,2 ГиБ VRAM. Если память карты занята другим пользователем GPU, при `device = "auto"` движок загружается на CPU (`mode=cpu`). С настроенным `cpu_model_dir` запасной int8-пакет продолжает выдавать промежуточный текст; без него fp32-путь выдаёт только окончательный по паузам. Следующая диктовка после выгрузки снова пробует GPU.
 - **Журнал**: `journalctl -u canterlot-speech`. Строки `kind=…` уровня INFO: `speech_started`, `engine_spawned`, `engine_loaded` (режим, время загрузки и его части, состояние кэша, VRAM), `engine_unloaded`, `engine_killed` (причина), `dictation_started`, `dictation_finished` (длительность, задержки, число шагов потока, режим, исход). WARN: `engine_load_failed`, `engine_failed`, `engine_exited`, `cache_write_failed` (кэш графов не пишется, диктовка работает) — сбои движка, следующая диктовка запускает его заново. Звук и распознанный текст в журнал не пишутся никогда.
 - **Выкат и проверка**: `cutover.sh` перезапускает службу после старта воркера (§11.4, шаг 7), `verify.sh` спрашивает `health` и читает её журнал. Всё это мягко: строки `SPEECH-SOFT` и итог `speech: …` в строке `cutover done` выкат, токен и откат не останавливают, их разбирают отдельно. Типичные причины: юнит в `failed` после пяти неудачных запусков (sha256 модели не сходится с `speech.toml`, нет ONNX Runtime или его библиотек — `systemctl status` и журнал), `health` с `"ok":false` (последняя загрузка движка не удалась), `speech_unavailable` у `health` (служба не слушает или у пользователя нет доступа к сокету).
 - **Откат**: правило §11.4 «Откат хаба ниже релиза с диктовкой» — `[dictation]` убирается из `hub.toml`, миграция `0091_dictation_terms` идёт по строке 2 (восстановление базы), юнит на релизе без бинаря останавливается и выключается (`rollback-db.sh` делает это сам). Набор отката и ручные шаги — §12.5.

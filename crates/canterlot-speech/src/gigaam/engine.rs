@@ -51,9 +51,16 @@ pub fn verified_models(config: &Config) -> Result<(String, Vec<String>), String>
     let (manifest, payloads) =
         Manifest::load_known(&config.asr.model_dir, &config.asr.manifest_sha256, &[])
             .map_err(|e| e.to_string())?;
+    if config.device == Device::Gpu {
+        ensure_device(manifest.quantized, DeviceKind::Cuda).map_err(|e| e.to_string())?;
+    }
     let mut fingerprints = Vec::with_capacity(payloads.len() + 1);
     fingerprints.push(vad);
     fingerprints.extend(payloads);
+    if let (Some(dir), Some(sha)) = (&config.asr.cpu_model_dir, &config.asr.cpu_manifest_sha256) {
+        let (_, cpu_payloads) = Manifest::load_known(dir, sha, &[]).map_err(|e| e.to_string())?;
+        fingerprints.extend(cpu_payloads);
+    }
     Ok((manifest.model_id, fingerprints))
 }
 
@@ -118,43 +125,37 @@ impl GigaAsr {
     ) -> Result<(GigaAsr, Option<GigaStream>, Loaded), String> {
         let started = Instant::now();
         let asr = &config.asr;
-        let dir = &asr.model_dir;
 
-        // 1. Целостность: манифест и его файлы.
-        let hash_started = Instant::now();
-        let (manifest, _) = Manifest::load_known(dir, &asr.manifest_sha256, verified)
-            .map_err(|e| manifest_code(&e).to_owned())?;
-        let hash_ms = elapsed_ms(hash_started);
-
-        // 2. Разбор пакета.
-        let parse_started = Instant::now();
-        let vocab =
-            Vocab::load(&dir.join("e2e_vocab.txt")).map_err(|_| "model_invalid".to_owned())?;
-        let filterbank = read_filterbank(&dir.join("mel_filterbank.f32"))?;
-        let language = language_vector(&manifest, asr)?;
-        let parse_ms = elapsed_ms(parse_started);
-
-        // 3. Сессии. Отсутствующая ONNX Runtime не лечится CPU-путём.
+        // Отсутствующая ONNX Runtime не лечится CPU-путём. Пакет выбирается
+        // отдельно для каждой попытки: после сбоя CUDA CPU может получить int8.
         let sessions_started = Instant::now();
         let library = asr.onnxruntime.as_path();
         let env = init_runtime(library).map_err(|e| format!("{}: {}", e.code, e.message))?;
         let threads = config.threads;
         let attempt = |kind: DeviceKind| -> Result<Attempt, LoadError> {
+            let package = load_package(asr, kind, verified)?;
             let intra = match kind {
                 DeviceKind::Cuda => 1,
                 DeviceKind::Cpu => threads.max(1),
             };
             let (mut graphs, outcome) = build_graphs(
                 &env,
-                &manifest,
-                dir,
+                &package.manifest,
+                package.dir.as_path(),
                 library,
                 &config.cache_dir,
                 kind,
                 intra,
             )?;
-            let warmup_ms = warm_up(&mut graphs, &manifest, &filterbank, &language, kind)?;
+            let warmup_ms = warm_up(
+                &mut graphs,
+                &package.manifest,
+                &package.filterbank,
+                &package.language,
+                kind,
+            )?;
             Ok(Attempt {
+                package,
                 graphs,
                 outcome,
                 warmup_ms,
@@ -166,20 +167,35 @@ impl GigaAsr {
             || attempt(DeviceKind::Cpu),
         )
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
-        let sessions_ms = elapsed_ms(sessions_started).saturating_sub(attempt.warmup_ms);
+        let sessions_ms = elapsed_ms(sessions_started)
+            .saturating_sub(attempt.warmup_ms)
+            .saturating_sub(attempt.package.hash_ms)
+            .saturating_sub(attempt.package.parse_ms);
 
         let Attempt {
+            package,
             graphs,
             outcome,
             warmup_ms,
         } = attempt;
+        let ModelPackage {
+            manifest,
+            vocab,
+            filterbank,
+            language,
+            hash_ms,
+            parse_ms,
+            ..
+        } = package;
         let vram_mib = if mode == Mode::Gpu {
             vram_used_mib()
         } else {
             None
         };
+        let stream_available = graphs.stream().is_some();
         let loaded = Loaded {
             mode,
+            stream_available,
             load_ms: elapsed_ms(started),
             hash_ms,
             vad_frame: 0,
@@ -200,13 +216,72 @@ impl GigaAsr {
             max_symbols: manifest.max_symbols,
             frame_ms: manifest.encoder_frame_ms as i64,
         }));
-        let stream = if mode == Mode::Gpu {
+        let stream = if stream_available {
             Some(GigaStream::new(Arc::clone(&core), &manifest)?)
         } else {
             None
         };
         Ok((GigaAsr { core }, stream, loaded))
     }
+}
+
+/// Пакет, выбранный для одной попытки устройства.
+struct ModelPackage {
+    dir: std::path::PathBuf,
+    manifest: Manifest,
+    vocab: Vocab,
+    filterbank: Vec<f32>,
+    language: Vec<f32>,
+    hash_ms: u32,
+    parse_ms: u32,
+}
+
+fn load_package(
+    asr: &AsrConfig,
+    device: DeviceKind,
+    verified: &[String],
+) -> Result<ModelPackage, LoadError> {
+    let cpu = match (&asr.cpu_model_dir, &asr.cpu_manifest_sha256) {
+        (Some(dir), Some(sha)) => Some((dir.as_path(), sha.as_str())),
+        _ => None,
+    };
+    let primary = (asr.model_dir.as_path(), asr.manifest_sha256.as_str());
+    let (dir, expected_sha) = match device {
+        DeviceKind::Cuda => primary,
+        DeviceKind::Cpu => cpu.unwrap_or(primary),
+    };
+
+    let hash_started = Instant::now();
+    let (manifest, _) = Manifest::load_known(dir, expected_sha, verified)
+        .map_err(|e| LoadError::new(manifest_code(&e), e.to_string()))?;
+    let hash_ms = elapsed_ms(hash_started);
+    ensure_device(manifest.quantized, device)?;
+
+    let parse_started = Instant::now();
+    let vocab =
+        Vocab::load(&dir.join("e2e_vocab.txt")).map_err(|e| LoadError::new("model_invalid", e))?;
+    let filterbank = read_filterbank(&dir.join("mel_filterbank.f32"))?;
+    let language = language_vector(&manifest, asr)?;
+    let parse_ms = elapsed_ms(parse_started);
+    Ok(ModelPackage {
+        dir: dir.to_path_buf(),
+        manifest,
+        vocab,
+        filterbank,
+        language,
+        hash_ms,
+        parse_ms,
+    })
+}
+
+fn ensure_device(quantized: bool, device: DeviceKind) -> Result<(), LoadError> {
+    if quantized && device == DeviceKind::Cuda {
+        return Err(LoadError::new(
+            "model_wrong_device",
+            "quantized GigaAM package is CPU-only; configure it as [asr].cpu_model_dir",
+        ));
+    }
+    Ok(())
 }
 
 /// Всё, что делят полный и потоковый проходы: сессии, словарь и параметры.
@@ -223,6 +298,7 @@ pub(crate) struct Core {
 
 /// Результат удачной попытки устройства.
 struct Attempt {
+    package: ModelPackage,
     graphs: GraphSet,
     outcome: CacheOutcome,
     warmup_ms: u32,
@@ -369,10 +445,14 @@ pub(crate) fn encoded_frames(shape: &[i64], data: &[f16]) -> Result<Vec<Vec<f32>
     }
 }
 
-fn read_filterbank(path: &Path) -> Result<Vec<f32>, String> {
-    let bytes = std::fs::read(path).map_err(|_| "model_missing".to_owned())?;
+fn read_filterbank(path: &Path) -> Result<Vec<f32>, LoadError> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| LoadError::new("model_missing", format!("{}: {e}", path.display())))?;
     if bytes.len() != BINS * N_MELS * 4 {
-        return Err("model_invalid".into());
+        return Err(LoadError::new(
+            "model_invalid",
+            "invalid mel filterbank size",
+        ));
     }
     Ok(bytes
         .as_chunks::<4>()
@@ -382,12 +462,14 @@ fn read_filterbank(path: &Path) -> Result<Vec<f32>, String> {
         .collect())
 }
 
-fn language_vector(manifest: &Manifest, asr: &AsrConfig) -> Result<Vec<f32>, String> {
+fn language_vector(manifest: &Manifest, asr: &AsrConfig) -> Result<Vec<f32>, LoadError> {
     let code = asr.language_code();
-    let slot = manifest
-        .languages
-        .get(code)
-        .ok_or_else(|| "language_unknown".to_owned())?;
+    let slot = manifest.languages.get(code).ok_or_else(|| {
+        LoadError::new(
+            "language_unknown",
+            format!("language {code} is not in the package"),
+        )
+    })?;
     let mut vector = vec![0f32; manifest::LANGUAGE_SLOTS as usize];
     vector[*slot as usize] = 1.0;
     Ok(vector)
@@ -671,6 +753,15 @@ mod tests {
         fn drop(&mut self) {
             self.0.push("gpu_released");
         }
+    }
+
+    #[test]
+    fn gpu_refuses_quantized_package_and_cpu_accepts_it() {
+        let error = ensure_device(true, DeviceKind::Cuda).unwrap_err();
+        assert_eq!(error.code, "model_wrong_device");
+        assert!(error.message.contains("CPU-only"), "{error}");
+        ensure_device(true, DeviceKind::Cpu).unwrap();
+        ensure_device(false, DeviceKind::Cuda).unwrap();
     }
 
     #[test]

@@ -21,6 +21,8 @@ pub struct FakeSpec {
     /// Распознавание висит и не слушает отмену (нативный прогон, который не вернулся).
     pub stall: bool,
     pub cpu: bool,
+    /// Включить ложный поток и на CPU: настоящий int8-пакет имеет живой хвост.
+    pub cpu_stream: bool,
     pub fail_load: bool,
     pub fail_decode: bool,
     /// Обработчик atexit, который роняет процесс, как деструкторы ggml-cuda после
@@ -60,6 +62,7 @@ impl FakeSpec {
                 }
                 None if part == "stall" => spec.stall = true,
                 None if part == "cpu" => spec.cpu = true,
+                None if part == "cpu_stream" => spec.cpu_stream = true,
                 None if part == "fail_load" => spec.fail_load = true,
                 None if part == "hang_load" => spec.hang_load = true,
                 None if part == "fail_decode" => spec.fail_decode = true,
@@ -91,6 +94,7 @@ impl Loader for FakeLoader {
         }
         let loaded = Loaded {
             mode: if spec.cpu { Mode::Cpu } else { Mode::Gpu },
+            stream_available: !spec.cpu || spec.cpu_stream,
             load_ms: spec.load_ms as u32,
             hash_ms: 0,
             vad_frame: FRAME as u32,
@@ -101,7 +105,7 @@ impl Loader for FakeLoader {
             cache: None,
             vram_mib: None,
         };
-        let stream = if spec.cpu {
+        let stream = if spec.cpu && !spec.cpu_stream {
             None
         } else {
             Some(Box::new(FakeStream::new(spec.clone())) as Box<dyn Streamer>)

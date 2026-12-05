@@ -2,8 +2,9 @@
 //!
 //! Графы GPU-пути строятся с общими весами из [`SharedWeights`] и полной
 //! оптимизацией; готовые оптимизированные графы складываются в кэш. Загрузка
-//! из кэша идёт с выключенной оптимизацией. CPU-путь грузит только полный
-//! проход и голову: потоковая сессия на CPU непригодна по скорости.
+//! из кэша идёт с выключенной оптимизацией. CPU-путь грузит полный проход и
+//! голову. Квантованный CPU-пакет дополнительно загружает потоковые графы:
+//! int8 укладывает их шаг в бюджет живого хвоста.
 //!
 //! Ошибки загрузки названы кодами, чтобы движок мог отличить отсутствующую
 //! библиотеку от нехватки видеопамяти и повторить загрузку на CPU. Битый или
@@ -41,9 +42,10 @@ impl DeviceKind {
 /// Графы CPU-пути: полный проход и голова.
 const CPU_GRAPHS: [&str; 3] = ["whole", "e2e_decoder", "e2e_joint"];
 
-fn graphs_for(device: DeviceKind) -> &'static [&'static str] {
+fn graphs_for(device: DeviceKind, quantized: bool) -> &'static [&'static str] {
     match device {
         DeviceKind::Cuda => &manifest::REQUIRED_GRAPHS,
+        DeviceKind::Cpu if quantized => &manifest::REQUIRED_GRAPHS,
         DeviceKind::Cpu => &CPU_GRAPHS,
     }
 }
@@ -94,7 +96,7 @@ pub struct GraphSet {
     whole: Session,
     decoder: Session,
     joint: Session,
-    /// Потоковые графы есть только на GPU.
+    /// Потоковые графы есть на GPU и на CPU с int8-пакетом.
     stream_frontend: Option<Session>,
     stream_step: Option<Session>,
     /// Общие веса: держатся ровно столько же, сколько сессии, и умирают после
@@ -120,7 +122,7 @@ impl GraphSet {
         (&mut self.decoder, &mut self.joint)
     }
 
-    /// Пара потоковых графов, если путь GPU.
+    /// Пара потоковых графов, если пакет и устройство их загрузили.
     pub fn stream(&self) -> Option<(&Session, &Session)> {
         match (&self.stream_frontend, &self.stream_step) {
             (Some(frontend), Some(step)) => Some((frontend, step)),
@@ -219,7 +221,7 @@ pub fn build_graphs(
             device,
             threads,
         };
-        let sessions = build.create(graphs_for(device))?;
+        let sessions = build.create(graphs_for(device, manifest.quantized))?;
         return Ok((assemble(sessions, None, None), CacheOutcome::Disabled));
     }
     let key = cache_key(manifest, library, device, threads)?;
@@ -285,7 +287,7 @@ fn load_cache(
     device: DeviceKind,
     threads: u32,
 ) -> Result<Option<GraphSet>, LoadError> {
-    let graphs = graphs_for(device);
+    let graphs = graphs_for(device, manifest.quantized);
     let entry = match cache::open(cache_dir, key, graphs) {
         Ok(Some(entry)) => entry,
         Ok(None) => return Ok(None),
@@ -377,7 +379,7 @@ fn build_and_publish(
             device,
             threads,
         }
-        .create(graphs_for(device))
+        .create(graphs_for(device, manifest.quantized))
     })?;
     if !created.saved {
         return Ok((
@@ -386,7 +388,13 @@ fn build_and_publish(
         ));
     }
     let sessions = created.sessions;
-    let outcome = match cache::build_map(manifest, dir, &staging, graphs_for(device), key) {
+    let outcome = match cache::build_map(
+        manifest,
+        dir,
+        &staging,
+        graphs_for(device, manifest.quantized),
+        key,
+    ) {
         Ok(_) => match cache::publish_atomic(&staging, &dest) {
             Ok(()) => CacheOutcome::Built,
             Err(e) => {
@@ -429,7 +437,7 @@ fn build_and_publish(
         device,
         threads,
     }
-    .create(graphs_for(device))?;
+    .create(graphs_for(device, manifest.quantized))?;
     let outcome = if outcome == CacheOutcome::Built {
         CacheOutcome::WriteFailed
     } else {
@@ -573,11 +581,17 @@ fn open_session(
     threads: u32,
 ) -> Result<Session, LoadError> {
     let mut builder = Session::builder(env).map_err(|e| wrap(device, graph, e))?;
+    let level = match optimized {
+        Some(_) => GraphOptimizationLevel::All,
+        // На CPU потоковые графы требуют полной оптимизации: без неё ORT
+        // падает вокруг self_attn, а Level1 делает шаг слишком медленным.
+        None if device == DeviceKind::Cpu && graph.starts_with("stream_") => {
+            GraphOptimizationLevel::All
+        }
+        None => GraphOptimizationLevel::Disable,
+    };
     builder = builder
-        .with_optimization_level(match optimized {
-            Some(_) => GraphOptimizationLevel::All,
-            None => GraphOptimizationLevel::Disable,
-        })
+        .with_optimization_level(level)
         .map_err(|e| wrap(device, graph, e))?;
     // Один поток на время создания: так быстрее готовится граф, а тяжёлая
     // работа всё равно на видеокарте. На CPU потоков столько, сколько задано
@@ -723,6 +737,16 @@ mod tests {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
             dir
         }
+    }
+
+    #[test]
+    fn cpu_loads_stream_graphs_only_for_quantized_package() {
+        assert_eq!(graphs_for(DeviceKind::Cpu, false), CPU_GRAPHS);
+        assert_eq!(graphs_for(DeviceKind::Cpu, true), manifest::REQUIRED_GRAPHS);
+        assert_eq!(
+            graphs_for(DeviceKind::Cuda, false),
+            manifest::REQUIRED_GRAPHS
+        );
     }
 
     #[test]

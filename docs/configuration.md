@@ -877,18 +877,20 @@ canterlot-hub machine rotate-token --config ~/.config/canterlot/hub.toml --machi
 
 ## Служба распознавания речи (speech.toml)
 
-`canterlot-speech serve --config /etc/canterlot/speech.toml` — служба диктовки на хосте хаба: хаб пересылает ей звук из PWA по unix-сокету, она возвращает текст (устройство и протокол — [docs/design/dictation.md](design/dictation.md)). Распознаёт GigaAM-Multilingual-v2 через ONNX Runtime, детектор речи — Silero VAD. Заранее готовятся: пакет модели `gigaam-ml2-s320` (его собирает `scripts/speech/export-gigaam.py`, состав — в [dictation.md §3.4](design/dictation.md#34-пакет-модели)), библиотека ONNX Runtime 1.23.2 для CUDA 12 и Silero VAD из `handy-computer/silero-vad-v6.2-gguf`. Неизвестные ключи — ошибка запуска; несовпадение `manifest_sha256` или sha256 файла пакета — отказ запуска (и отказ загрузки движком).
+`canterlot-speech serve --config /etc/canterlot/speech.toml` — служба диктовки на хосте хаба: хаб пересылает ей звук из PWA по unix-сокету, она возвращает текст (устройство и протокол — [docs/design/dictation.md](design/dictation.md)). Распознаёт GigaAM-Multilingual-v2 через ONNX Runtime, детектор речи — Silero VAD. Заранее готовятся: fp32-пакет модели `gigaam-ml2-s320` (его собирает `scripts/speech/export-gigaam.py`, состав — в [dictation.md §3.4](design/dictation.md#34-пакет-модели)), библиотека ONNX Runtime 1.23.2 для CUDA 12 и Silero VAD из `handy-computer/silero-vad-v6.2-gguf`. Для живого хвоста на CPU дополнительно можно собрать CPU-only int8-пакет командой `scripts/speech/quantize-gigaam-cpu.py`. Неизвестные ключи — ошибка запуска; несовпадение `manifest_sha256`, `cpu_manifest_sha256` или sha256 файла пакета — отказ запуска (и отказ загрузки движком).
 
 ```toml
 socket = "/run/canterlot-speech/speech.sock" # UMask=0077 юнита; служба ставит сокету 0660 canterlot-speech:canterlot после bind
 device = "auto"      # auto: CUDA, при сбое CUDA или прогрева — CPU; gpu: только CUDA; cpu: только CPU
-threads = 4          # потоки CPU для распознавания (режим CPU)
+threads = 8          # рекомендуемые потоки CPU; на GPU-путь значение не влияет
 idle_unload = "30m"  # движок без диктовок выгружается: процесс завершается, VRAM свободна
 cache_dir = "/var/cache/canterlot-speech" # кэш оптимизированных графов (CacheDirectory юнита): первая загрузка собирает его около 50 с, дальше загрузка около 10 с
 
 [asr]                # пути относительные к каталогу этого файла или абсолютные
 model_dir = "/var/lib/canterlot-speech/models/gigaam-ml2-s320"
 manifest_sha256 = "<64 шестнадцатеричных символа>" # sha256 файла manifest.json
+cpu_model_dir = "/var/lib/canterlot-speech/models/gigaam-ml2-s320-int8-cpu" # необязательный CPU-only int8-пакет
+cpu_manifest_sha256 = "<64 шестнадцатеричных символа>" # обязателен вместе с cpu_model_dir
 onnxruntime = "/opt/onnxruntime-1.23.2/lib/libonnxruntime.so.1.23.2"
 language = "auto"    # auto, ru, en, kk (kz — псевдоним), ky, uz, be, fr, es, ba, ka, hy, ro, tk, az, tg, de, it, nl, pl, pt, tt
 
@@ -908,7 +910,7 @@ cancel_grace = "2s"     # нативный прогон не вернулся п
 write_timeout = "5s"    # запись кадра хабу
 finish_timeout = "60s"  # от finish до итога
 
-[live]                       # промежуточный хвост идёт потоком движка на каждый сегмент (только GPU)
+[live]                       # хвост идёт потоком на GPU и на CPU с int8-пакетом; старый fp32 CPU — только итог
 pause = "500ms"              # пауза, на которой режется сегмент
 max_segment = "20s"          # принудительный разрез длинного сегмента
 forced_window = "5s"         # где искать самый тихий кадр для принудительного разреза
@@ -920,4 +922,4 @@ vad_neg_threshold = 0.35
 
 `canterlot-speech health --socket PATH` печатает `{"ok":…,"engine":"cold"|"warm","mode":…,"model":…}` и выходит с кодом 0 только при `ok`; недоступный сокет — код 1 и строка `speech_unavailable` уровня INFO в stderr. `canterlot-speech probe --config FILE --wav FILE [--realtime] [--json] [--text]` прогоняет живой алгоритм на записи в одном процессе и печатает время загрузки, длительности шагов потока и окончательного распознавания, задержку слова по часам полного прохода и задержку итога, пик RSS и память GPU.
 
-Служба не компонуется с CUDA: transcribe.cpp собирается без неё (там только Silero VAD на CPU), а ONNX Runtime загружается из `[asr].onnxruntime` при старте движка. Поэтому ONNX Runtime 1.23.2 (CUDA 12, cuDNN 9), библиотеки CUDA 12 и cuDNN 9 — предварительные условия хоста, а не содержимое выпуска. Отсутствие ONNX Runtime — фатальная ошибка загрузки `ort_core_missing`; сбой CUDA-провайдера или прогрева при `device = "auto"` уводит движок на CPU (режим `cpu`, только окончательный текст). Кэш графов в `cache_dir` привязан к сборке ONNX Runtime и устройству: после обновления библиотеки или смены устройства он собирается заново, около 50 с; загрузка с готовым кэшем занимает около 10 с. Порядок установки и проверки — в [pilot.md](deploy/pilot.md).
+Служба не компонуется с CUDA: transcribe.cpp собирается без неё (там только Silero VAD на CPU), а ONNX Runtime загружается из `[asr].onnxruntime` при старте движка. Поэтому ONNX Runtime 1.23.2 (CUDA 12, cuDNN 9), библиотеки CUDA 12 и cuDNN 9 — предварительные условия хоста, а не содержимое выпуска. Отсутствие ONNX Runtime — фатальная ошибка загрузки `ort_core_missing`; сбой CUDA-провайдера или прогрева при `device = "auto"` уводит движок на CPU. Явный `device = "cpu"` и такой запасной переход используют `cpu_model_dir`, если он задан: пакет с `"quantized": true` даёт потоковый промежуточный текст, наружный режим остаётся `cpu`. GPU всегда использует `model_dir`; квантованный пакет там отклоняется с `model_wrong_device`. Без пары `cpu_model_dir` и `cpu_manifest_sha256` CPU по-прежнему загружает fp32-пакет и выдаёт только окончательный текст. Кэш графов в `cache_dir` привязан к сборке ONNX Runtime и устройству: после обновления библиотеки или смены устройства он собирается заново, около 50 с; загрузка с готовым кэшем занимает около 10 с. CPU-сессии кэш не используют. Порядок установки и проверки — в [pilot.md](deploy/pilot.md).
