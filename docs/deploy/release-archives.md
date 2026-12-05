@@ -1,6 +1,6 @@
 # Развёртывание из готовых архивов
 
-В [выпусках на GitHub](https://github.com/Fenicu/canterlot/releases) лежат собранные хаб, воркер и PWA, а также `compose.yaml`, `compose.grpc.yaml`, `compose.sandbox.yaml` и `env.example` для запуска всего сервиса в Docker из образов того же выпуска (закреплены по digest). Все файлы выпуска перечислены в его `SHA256SUMS`. Хаб и воркер собраны для x86_64 под glibc 2.41 и новее (Debian 13, Ubuntu 25.04 и новее). Подробности каждого шага — в [pilot.md](pilot.md), ключи конфигурации — в [конфигурации](../configuration.md). Собрать всё из исходников можно по [development.md](../development.md).
+В [выпусках на GitHub](https://github.com/Fenicu/canterlot/releases) лежат собранные хаб, воркер и PWA, а также `compose.yaml`, `compose.grpc.yaml`, `compose.sandbox.yaml` и `env.example` для запуска всего сервиса в Docker из образов того же выпуска (закреплены по digest). Образы лежат в `git.fenicu.com/fenicu`, где выпуск появляется первым, и в его зеркале `ghcr.io/fenicu`, из которого они берутся по умолчанию; digest в обоих один. Все файлы выпуска перечислены в его `SHA256SUMS`. Хаб и воркер собраны для x86_64 под glibc 2.41 и новее (Debian 13, Ubuntu 25.04 и новее). Подробности каждого шага — в [pilot.md](pilot.md), ключи конфигурации — в [конфигурации](../configuration.md). Собрать всё из исходников можно по [development.md](../development.md).
 
 Чтобы попробовать canterlot целиком в контейнерах, вместе с воркером, есть отдельная поставка: [установка в Docker Compose](compose.md).
 

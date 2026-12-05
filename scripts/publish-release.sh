@@ -77,7 +77,7 @@ body=$(awk -v start=".. _$tag:" '
     END { for (i = 0; i < n; i++) print lines[i] }
 ')
 [[ -n "${body//[[:space:]]/}" ]] || { echo "в CHANGES.rst нет раздела $tag" >&2; exit 1; }
-body+=$'\n\n### Файлы\n\nХаб и воркер собраны для x86_64 под glibc Debian 13 (2.41) и новее. PWA — статические файлы для Caddy, `canterlot-csp-*.txt` — заголовок CSP для них с примером домена из сборки. Утилита лежит в `canterlot-X-x86_64-linux.tar.gz`, однострочная установка — в `install.sh`. `compose.yaml`, `compose.grpc.yaml`, `compose.sandbox.yaml` и `env.example` — запуск всего сервиса в Docker из образов `ghcr.io/fenicu/canterlot-*`. Контрольные суммы — в `SHA256SUMS`.'
+body+=$'\n\n### Файлы\n\nХаб и воркер собраны для x86_64 под glibc Debian 13 (2.41) и новее. PWA — статические файлы для Caddy, `canterlot-csp-*.txt` — заголовок CSP для них с примером домена из сборки. Утилита лежит в `canterlot-X-x86_64-linux.tar.gz`, однострочная установка — в `install.sh`. `compose.yaml`, `compose.grpc.yaml`, `compose.sandbox.yaml` и `env.example` — запуск всего сервиса в Docker из образов `ghcr.io/fenicu/canterlot-*`; те же образы с теми же digest лежат в `git.fenicu.com/fenicu/canterlot-*` (`CANTERLOT_REGISTRY`). Контрольные суммы — в `SHA256SUMS`.'
 
 if ((dry_run)); then
     (cd "$out" && ls -l -- "${assets[@]}")

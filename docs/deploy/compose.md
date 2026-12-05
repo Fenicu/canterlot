@@ -6,6 +6,8 @@
 
 ## Быстрый старт
 
+Образы выпуска лежат в двух реестрах с одними и теми же digest: `ghcr.io/fenicu`, из которого они берутся по умолчанию, и `git.fenicu.com/fenicu` — собственный реестр проекта, где выпуск появляется первым (`CANTERLOT_REGISTRY` в `.env`).
+
 ```bash
 mkdir -p canterlot/projects && cd canterlot
 curl -fsSLO https://github.com/Fenicu/canterlot/releases/latest/download/compose.yaml
