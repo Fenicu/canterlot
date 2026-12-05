@@ -407,14 +407,15 @@ else
 fi
 
 # --- образы compose-установки ---
-# hadolint по Dockerfile, рендер compose-файлов с `docker compose config` и самотест скана
+# hadolint по Dockerfile, рендер compose-файлов с `docker compose config`, список случаев
+# сквозной проверки (scripts/compose-e2e) и самотест скана
 # слоёв (сборка образов FROM scratch, если есть docker). Без docker и compose тесты
 # говорят, что пропустили; hadolint ставится закреплённой версией.
 want_compose_images=$unknown
 ((all)) && want_compose_images=1
 while IFS= read -r path; do
     case "$path" in
-        docker/compose/* | scripts/compose/* | cli/* | scripts/install-tools.sh) want_compose_images=1 ;;
+        docker/compose/* | scripts/compose/* | scripts/compose-e2e/* | cli/* | scripts/install-tools.sh) want_compose_images=1 ;;
     esac
 done <<<"$changed"
 if ((want_compose_images)); then
@@ -424,6 +425,7 @@ if ((want_compose_images)); then
         docker/compose/speech/model-image/Dockerfile
     bash scripts/compose/test-render.sh
     python3 scripts/compose/test-scan-layers.py -q
+    bash scripts/compose-e2e/test-list.sh
     stage_done "образы compose"
 else
     printf 'compose images: skipped (no changes)\n'
