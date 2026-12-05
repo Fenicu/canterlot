@@ -13,8 +13,9 @@ use canterlot_worker::{
         opencode::{
             DiscoverError, OpenCodeAdapter,
             catalog::ModelEntry,
-            discover, discover_within,
+            discover, discover_with_cache, discover_within,
             permissions::PermissionMode,
+            remember_go,
             replay::{Gather, Reply, Script, Step, evidence_path},
         },
     },
@@ -2757,10 +2758,23 @@ fn wave(models: &[(&str, &str)]) -> Reply {
 /// 2.4.1 после первой сессии: `/api/model` наполняется волнами, ответы идут по опросам.
 /// Возвращает каталог и число запросов `GET /api/model`.
 async fn discovered_lazily(waves: Vec<Reply>) -> (Vec<ModelEntry>, usize) {
-    discovered_lazily_with(&["opencode"], waves).await
+    discovered_lazily_with(&["opencode"], Go::Unknown, waves).await
 }
 
-async fn discovered_lazily_with(providers: &[&str], waves: Vec<Reply>) -> (Vec<ModelEntry>, usize) {
+/// Откуда проба знает, что Go стоит ждать.
+enum Go {
+    Unknown,
+    /// Пометка в каталоге данных: последний принятый каталог был с Go.
+    Remembered,
+    /// Каталог с Go сейчас в памяти воркера (повторная проба).
+    InMemory,
+}
+
+async fn discovered_lazily_with(
+    providers: &[&str],
+    go: Go,
+    waves: Vec<Reply>,
+) -> (Vec<ModelEntry>, usize) {
     let mut script = Script {
         version: "opencode v2.4.1".into(),
         ..Default::default()
@@ -2787,7 +2801,19 @@ async fn discovered_lazily_with(providers: &[&str], waves: Vec<Reply>) -> (Vec<M
         .into(),
         ..Default::default()
     };
-    let found = tokio::time::timeout(WAIT, discover(&cfg, &data))
+    if matches!(go, Go::Remembered) {
+        std::fs::create_dir_all(&data).unwrap();
+        let last = ModelEntry {
+            id: "opencode-go/last".to_owned(),
+            title: "last".to_owned(),
+            efforts: Vec::new(),
+            images: None,
+            context_window: None,
+        };
+        remember_go(&data, &[last]).unwrap();
+    }
+    let in_memory = matches!(go, Go::InMemory);
+    let found = tokio::time::timeout(WAIT, discover_with_cache(&cfg, &data, None, in_memory))
         .await
         .expect("discover must finish")
         .unwrap();
@@ -2843,8 +2869,7 @@ async fn lazy_discover_waits_for_the_go_wave() {
 
 // Под нагрузкой Go приходит позже затишья после первой волны. Каждый опрос идёт не чаще
 // раза в 100 мс, так что двадцать повторов первой волны держат список около двух секунд.
-#[tokio::test]
-async fn lazy_discover_waits_for_a_late_go_wave() {
+fn late_go_wave() -> Vec<Reply> {
     let first = [("opencode", "big-pickle")];
     let settled = [
         ("opencode", "big-pickle"),
@@ -2853,11 +2878,37 @@ async fn lazy_discover_waits_for_a_late_go_wave() {
     let mut waves = vec![wave(&[])];
     waves.extend(std::iter::repeat_with(|| wave(&first)).take(20));
     waves.push(wave(&settled));
-    let (models, _) = discovered_lazily(waves).await;
+    waves
+}
+
+#[tokio::test]
+async fn lazy_discover_waits_for_a_late_go_wave_when_go_was_there_before() {
+    for go in [Go::Remembered, Go::InMemory] {
+        let (models, _) = discovered_lazily_with(&["opencode"], go, late_go_wave()).await;
+        assert_eq!(
+            ids(&models),
+            ["opencode-go/deepseek-v4.1-flash", "opencode/big-pickle"]
+        );
+    }
+}
+
+// Машину без Go проба не задерживает: без пометки хватает затишья списка, и берётся
+// осевший список, а не промежуточный.
+#[tokio::test]
+async fn lazy_discover_without_go_ends_once_the_list_is_quiet() {
+    let first = [
+        ("opencode", "big-pickle"),
+        ("opencode", "hy4-flash-free"),
+        ("opencode", "flint-40b-free"),
+    ];
+    let settled = [("opencode", "big-pickle"), ("opencode", "hy4-flash-free")];
+    let (models, polls) = discovered_lazily(vec![wave(&[]), wave(&first), wave(&settled)]).await;
     assert_eq!(
         ids(&models),
-        ["opencode-go/deepseek-v4.1-flash", "opencode/big-pickle"]
+        ["opencode/big-pickle", "opencode/hy4-flash-free"]
     );
+    // Опрос раз в 100 мс: до срока в 5 с было бы около пятидесяти запросов.
+    assert!(polls < 30, "{polls} polls: the probe ran into its deadline");
 }
 
 // Go уже здесь, а перечисленный провайдер без входа не придёт: проба кончается после
@@ -2875,6 +2926,7 @@ async fn lazy_discover_with_go_ends_once_the_list_is_quiet() {
     ];
     let (models, polls) = discovered_lazily_with(
         &["opencode", "anthropic"],
+        Go::Remembered,
         vec![wave(&[]), wave(&first), wave(&settled)],
     )
     .await;
@@ -2889,12 +2941,17 @@ async fn lazy_discover_with_go_ends_once_the_list_is_quiet() {
     );
 }
 
-// Машина без подписки Go ждёт её до конца срока, но каталог получает: общий срок
-// пробы длиннее ожидания волн. Тест идёт эти полминуты по-настоящему.
+// Go был, а теперь не пришёл: проба ждёт его до конца срока, но каталог получает —
+// общий срок пробы длиннее ожидания волн. Тест идёт эти полминуты по-настоящему.
 #[tokio::test]
-async fn lazy_discover_without_go_still_delivers_the_catalog_at_the_deadline() {
+async fn lazy_discover_expecting_go_still_delivers_the_catalog_at_the_deadline() {
     let settled = [("opencode", "big-pickle"), ("opencode", "hy4-flash-free")];
-    let (models, polls) = discovered_lazily(vec![wave(&[]), wave(&settled)]).await;
+    let (models, polls) = discovered_lazily_with(
+        &["opencode"],
+        Go::Remembered,
+        vec![wave(&[]), wave(&settled)],
+    )
+    .await;
     assert_eq!(
         ids(&models),
         ["opencode/big-pickle", "opencode/hy4-flash-free"]

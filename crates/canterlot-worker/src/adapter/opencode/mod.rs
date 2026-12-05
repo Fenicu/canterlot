@@ -41,8 +41,10 @@ use crate::{
     },
     config::OpenCodeConfig,
     containment::Containment,
+    jobs::state::{read_json, write_json},
 };
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -64,15 +66,19 @@ const REQUEST_WAIT: Duration = Duration::from_secs(10);
 /// Запуск сервера, версия и каталог, а также ожидание одного ответа через 503.
 const DISCOVER_WAIT: Duration = Duration::from_secs(20);
 /// 2.4.1 наполняет `/api/model` после первой сессии волнами; ждём не дольше этого,
-/// чтобы пустой каталог остался пустым, а не стал отказом по общему сроку. Запас большой:
-/// на загруженной машине волна Go приходит через много секунд после первой.
-const MODEL_SETTLE: Duration = Duration::from_secs(30);
-/// Весь `discover`. Ожидание волн идёт сверх обычного срока: иначе машина без Go, всегда
-/// ждущая все `MODEL_SETTLE`, осталась бы без каталога по общему сроку.
-const DISCOVER_LIMIT: Duration = DISCOVER_WAIT.saturating_add(MODEL_SETTLE);
-/// Список с Go, но без кого-то из перечисленных провайдеров принимается, когда он столько
-/// не менялся: такой провайдер без входа не придёт. Пока нет самого Go, затишье ничего не
-/// значит: под нагрузкой оно после первой волны длиннее любого разумного порога.
+/// чтобы пустой каталог остался пустым, а не стал отказом по общему сроку.
+const MODEL_SETTLE: Duration = Duration::from_secs(5);
+/// То же, когда Go был в последнем принятом каталоге. Запас большой: на загруженной машине
+/// его волна приходит через много секунд после первой.
+const GO_SETTLE: Duration = Duration::from_secs(30);
+/// Весь `discover`. Ожидание волн идёт сверх обычного срока: иначе проба, прождавшая Go
+/// все `GO_SETTLE`, осталась бы без каталога по общему сроку.
+const DISCOVER_LIMIT: Duration = DISCOVER_WAIT.saturating_add(GO_SETTLE);
+/// Список без всех нужных провайдеров принимается, когда он столько не менялся: так
+/// кончается проба на машине без входа в Go. Замер со входом аккаунтом: волна одних
+/// `opencode` держалась около 0,5 с до прихода Go, поэтому затишье втрое длиннее. Когда Go
+/// ждут, затишье без него ничего не значит: под нагрузкой оно после первой волны длиннее
+/// любого разумного порога.
 const MODEL_QUIET: Duration = Duration::from_millis(1500);
 const INTERRUPT_WAIT: Duration = Duration::from_secs(5);
 const POLL_EVERY: Duration = Duration::from_millis(100);
@@ -193,16 +199,47 @@ pub async fn discover(
     cfg: &OpenCodeConfig,
     data_dir: &Path,
 ) -> Result<OpenCodeCatalog, DiscoverError> {
-    discover_with_cache(cfg, data_dir, None).await
+    discover_with_cache(cfg, data_dir, None, false).await
 }
 
-/// То же с общим на процессы файлом кэша версии.
+/// Файл в каталоге данных воркера: был ли Go в последнем принятом каталоге.
+const GO_MARKER: &str = ".opencode-catalog.json";
+
+#[derive(Serialize, Deserialize)]
+struct GoMarker {
+    go: bool,
+}
+
+/// Есть ли в каталоге модели подписки Go.
+pub fn has_go(models: &[catalog::ModelEntry]) -> bool {
+    models.iter().any(|model| {
+        model
+            .id
+            .split_once('/')
+            .is_some_and(|(provider, _)| provider == catalog::GO_PROVIDER)
+    })
+}
+
+/// Был ли Go в последнем принятом каталоге; без пометки — нет.
+pub fn go_remembered(data_dir: &Path) -> bool {
+    read_json::<GoMarker>(&data_dir.join(GO_MARKER)).is_some_and(|marker| marker.go)
+}
+
+/// Записать пометку по принятому каталогу: по ней проба, и после перезапуска воркера тоже,
+/// решает, ждать ли волну Go.
+pub fn remember_go(data_dir: &Path, models: &[catalog::ModelEntry]) -> std::io::Result<()> {
+    write_json(&data_dir.join(GO_MARKER), &GoMarker { go: has_go(models) })
+}
+
+/// То же с общим на процессы файлом кэша версии. `go_in_memory` — в нынешнем каталоге
+/// воркера есть Go: тогда проба ждёт его волну, даже если пометка на диске не записалась.
 pub async fn discover_with_cache(
     cfg: &OpenCodeConfig,
     data_dir: &Path,
     cache: Option<&Path>,
+    go_in_memory: bool,
 ) -> Result<OpenCodeCatalog, DiscoverError> {
-    discover_within_with_cache(cfg, data_dir, cache, DISCOVER_LIMIT).await
+    discover_within_with_cache(cfg, data_dir, cache, go_in_memory, DISCOVER_LIMIT).await
 }
 
 /// Отмена по сроку безопасна: брошенный процесс снимают EOF stdin и SIGTERM при `Drop`.
@@ -211,16 +248,17 @@ pub async fn discover_within(
     data_dir: &Path,
     limit: Duration,
 ) -> Result<OpenCodeCatalog, DiscoverError> {
-    discover_within_with_cache(cfg, data_dir, None, limit).await
+    discover_within_with_cache(cfg, data_dir, None, false, limit).await
 }
 
 async fn discover_within_with_cache(
     cfg: &OpenCodeConfig,
     data_dir: &Path,
     cache: Option<&Path>,
+    go_in_memory: bool,
     limit: Duration,
 ) -> Result<OpenCodeCatalog, DiscoverError> {
-    tokio::time::timeout(limit, discover_inner(cfg, data_dir, cache))
+    tokio::time::timeout(limit, discover_inner(cfg, data_dir, cache, go_in_memory))
         .await
         .map_err(|_| DiscoverError::Timeout)?
 }
@@ -229,7 +267,9 @@ async fn discover_inner(
     cfg: &OpenCodeConfig,
     data_dir: &Path,
     cache: Option<&Path>,
+    go_in_memory: bool,
 ) -> Result<OpenCodeCatalog, DiscoverError> {
+    let expect_go = go_in_memory || go_remembered(data_dir);
     let layout = DataLayout::for_worker(cfg, data_dir);
     let env = prepared_env(cfg, &layout, layout.tmp())
         .await
@@ -247,6 +287,7 @@ async fn discover_inner(
         env,
         &layout.tmp(),
         version::parse_version(version.label()).is_ok_and(|number| number >= (2, 4, 1)),
+        expect_go,
     )
     .await
     .map_err(|_| DiscoverError::Catalog)?;
@@ -289,17 +330,21 @@ fn all_providers_present(seen: &BTreeSet<(String, String)>, providers: &[String]
         .all(|wanted| seen.iter().any(|(provider, _)| provider == wanted))
 }
 
-/// Пора ли перестать ждать волны. Машина без подписки Go ждёт до `MODEL_SETTLE`.
+/// Пора ли перестать ждать волны. Когда Go ждут, без него проба идёт до `GO_SETTLE`.
 fn models_settled(
     seen: &BTreeSet<(String, String)>,
     providers: &[String],
     quiet_for: Duration,
+    expect_go: bool,
 ) -> bool {
     all_providers_present(seen, providers)
         || (quiet_for >= MODEL_QUIET
-            && seen
-                .iter()
-                .any(|(provider, _)| provider == catalog::GO_PROVIDER))
+            && if expect_go {
+                seen.iter()
+                    .any(|(provider, _)| provider == catalog::GO_PROVIDER)
+            } else {
+                !seen.is_empty()
+            })
 }
 
 // Список моделей зависит от учётных данных и конфигурации, поэтому его отдаёт сам сервер.
@@ -309,6 +354,7 @@ async fn probe_models(
     mut env: Vec<(OsString, OsString)>,
     workdir: &Path,
     lazy_models: bool,
+    expect_go: bool,
 ) -> Result<Vec<catalog::ModelEntry>, ()> {
     let password = random_password();
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
@@ -327,8 +373,7 @@ async fn probe_models(
             // встроенные провайдеры, затем настроенные. При входе аккаунтом первая волна —
             // одни `opencode`, даже модели Go в ней под этим провайдером, а Go приходит
             // следующей. Заводим временную сессию и ждём модели Go и всех перечисленных
-            // провайдеров, а когда Go уже есть — то и затишья списка, затем убираем её
-            // за собой.
+            // провайдеров либо затишья списка (`models_settled`), затем убираем её за собой.
             let session = http
                 .post("/api/session", &json!({}), DISCOVER_WAIT)
                 .await
@@ -340,10 +385,11 @@ async fn probe_models(
                 .map(str::to_owned);
             let mut models = models;
             if let Some(id) = id {
-                let deadline = Instant::now() + MODEL_SETTLE;
+                let settle = if expect_go { GO_SETTLE } else { MODEL_SETTLE };
+                let deadline = Instant::now() + settle;
                 let mut seen = kept_models(&models, &cfg.providers);
                 let mut changed = Instant::now();
-                while !models_settled(&seen, &cfg.providers, changed.elapsed())
+                while !models_settled(&seen, &cfg.providers, changed.elapsed(), expect_go)
                     && Instant::now() < deadline
                 {
                     tokio::time::sleep(POLL_EVERY).await;
@@ -2911,33 +2957,61 @@ mod tests {
             .collect()
     }
 
-    /// Выход из ожидания волн `/api/model`: затишье без Go ничего не значит.
     #[test]
-    fn quiet_list_ends_the_wait_only_after_go_has_appeared() {
+    fn quiet_list_without_expected_go_ends_the_wait() {
+        let providers = ["opencode".to_owned()];
+        let long = Duration::from_secs(3600);
+        assert!(!models_settled(&seen(&[]), &providers, long, false));
+        assert!(!models_settled(
+            &seen(&["opencode"]),
+            &providers,
+            Duration::ZERO,
+            false
+        ));
+        assert!(models_settled(
+            &seen(&["opencode"]),
+            &providers,
+            MODEL_QUIET,
+            false
+        ));
+    }
+
+    /// Выход из ожидания волн `/api/model`, когда Go ждут: затишье без него ничего не значит.
+    #[test]
+    fn quiet_list_ends_the_wait_only_after_expected_go_has_appeared() {
         let providers = ["opencode".to_owned(), "anthropic".to_owned()];
         let long = Duration::from_secs(3600);
         let short = Duration::ZERO;
-        assert!(!models_settled(&seen(&[]), &providers, long));
-        assert!(!models_settled(&seen(&["opencode"]), &providers, long));
+        assert!(!models_settled(&seen(&[]), &providers, long, true));
+        assert!(!models_settled(
+            &seen(&["opencode"]),
+            &providers,
+            long,
+            true
+        ));
         assert!(!models_settled(
             &seen(&["opencode", "anthropic"]),
             &providers,
-            long
+            long,
+            true
         ));
         assert!(!models_settled(
             &seen(&["opencode", "opencode-go"]),
             &providers,
-            short
+            short,
+            true
         ));
         assert!(models_settled(
             &seen(&["opencode", "opencode-go"]),
             &providers,
-            MODEL_QUIET
+            MODEL_QUIET,
+            true
         ));
         assert!(models_settled(
             &seen(&["opencode", "anthropic", "opencode-go"]),
             &providers,
-            short
+            short,
+            true
         ));
     }
 }

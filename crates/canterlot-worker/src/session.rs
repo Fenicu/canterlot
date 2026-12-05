@@ -1022,7 +1022,7 @@ impl Worker {
             match probe
                 .discover(
                     &self.config.data_dir,
-                    self.catalogs.npm(),
+                    &self.catalogs,
                     self.config.container.enabled,
                 )
                 .await

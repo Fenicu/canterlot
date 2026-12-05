@@ -213,9 +213,10 @@ impl Probe {
     pub(super) async fn discover(
         &self,
         data_dir: &Path,
-        npm: &LatestVersions,
+        catalogs: &Catalogs,
         container: bool,
     ) -> Result<Slot, String> {
+        let npm = catalogs.npm();
         let cache = data_dir.join(".cli-versions.json");
         let npm_cache = data_dir.join(".npm-latest.json");
         let now = crate::machine::now_ms();
@@ -255,7 +256,14 @@ impl Probe {
                 Err(reason) => Err(format!("{reason:?}")),
             },
             Self::OpenCode(cfg) => {
-                match opencode::discover_with_cache(cfg, data_dir, Some(&cache)).await {
+                match opencode::discover_with_cache(
+                    cfg,
+                    data_dir,
+                    Some(&cache),
+                    catalogs.has_opencode_go(),
+                )
+                .await
+                {
                     Ok(catalog) => Ok(Slot::OpenCode {
                         latest: latest_version(
                             npm,
@@ -441,13 +449,26 @@ impl Catalogs {
     }
 
     pub(super) fn publish(&self, config: &WorkerConfig, state: CatalogState) {
+        remember_opencode(config, state.opencode.as_ref());
         *self.state.lock().expect("catalog lock") = state;
         self.emit(config);
     }
 
     pub(super) fn insert(&self, config: &WorkerConfig, slot: Slot) {
+        if let Slot::OpenCode { catalog, .. } = &slot {
+            remember_opencode(config, Some(catalog));
+        }
         self.state.lock().expect("catalog lock").set(slot);
         self.emit(config);
+    }
+
+    /// Есть ли Go в нынешнем каталоге OpenCode: тогда повторная проба ждёт его волну.
+    fn has_opencode_go(&self) -> bool {
+        let state = self.state.lock().expect("catalog lock");
+        state
+            .opencode
+            .as_ref()
+            .is_some_and(|catalog| opencode::has_go(&catalog.models))
     }
 
     /// Провайдеры, из-за пропажи которых эту повторную пробу надо отложить.
@@ -500,6 +521,18 @@ impl Catalogs {
     }
 }
 
+/// Принятый каталог OpenCode оставляет пометку о Go; без каталога прежняя пометка в силе.
+fn remember_opencode(config: &WorkerConfig, catalog: Option<&OpenCodeCatalog>) {
+    let Some(catalog) = catalog else { return };
+    if let Err(error) = opencode::remember_go(&config.data_dir, &catalog.models) {
+        tracing::warn!(
+            kind = "opencode_go_marker_failed",
+            reason = %error,
+            "cannot remember whether the OpenCode catalog has Go"
+        );
+    }
+}
+
 pub(super) fn retry_delays() -> Vec<Duration> {
     RETRY_DELAYS.to_vec()
 }
@@ -529,7 +562,7 @@ pub(super) async fn retry_until_discovered(
         }
         let result = tokio::select! {
             _ = super::stopped(&mut shutdown) => return,
-            result = probe.discover(&config.data_dir, catalogs.npm(), config.container.enabled) => result,
+            result = probe.discover(&config.data_dir, &catalogs, config.container.enabled) => result,
         };
         match result {
             Ok(slot) => {
@@ -649,7 +682,7 @@ impl Refresh {
             let probe = task.clone();
             let data_dir = data_dir.clone();
             let catalogs = Arc::clone(&catalogs);
-            Box::pin(async move { probe.discover(&data_dir, catalogs.npm(), container).await })
+            Box::pin(async move { probe.discover(&data_dir, &catalogs, container).await })
                 as std::pin::Pin<Box<dyn std::future::Future<Output = Result<Slot, String>> + Send>>
         });
         Some(Self {
@@ -1102,12 +1135,41 @@ executable = "/opt/opencode"
         assert_eq!(judge_reprobe(&[], &current, 0), Reprobe::Accept);
     }
 
+    /// Пометка о Go пишется с принятым каталогом: при старте и при повторной пробе.
+    #[test]
+    fn the_accepted_opencode_catalog_remembers_whether_it_had_go() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Catalogs::new();
+        assert!(!opencode::go_remembered(&config.data_dir));
+        assert!(!catalogs.has_opencode_go());
+
+        let mut startup = CatalogState::default();
+        startup.set(opencode_slot(&BOTH));
+        catalogs.publish(&config, startup);
+        assert!(opencode::go_remembered(&config.data_dir));
+        assert!(catalogs.has_opencode_go());
+
+        // Проба при старте не прошла: каталога нет, и забывать нечего.
+        Catalogs::new().publish(&config, CatalogState::default());
+        catalogs.insert(&config, pi_slot(&["mock/a"], "1.0"));
+        assert!(opencode::go_remembered(&config.data_dir));
+
+        catalogs.insert(&config, opencode_slot(&WITHOUT_GO));
+        assert!(!opencode::go_remembered(&config.data_dir));
+        assert!(!catalogs.has_opencode_go());
+        catalogs.insert(&config, opencode_slot(&BOTH));
+        assert!(opencode::go_remembered(&config.data_dir));
+    }
+
     /// Неполная проба держит прежний каталог и повторяется через минуту; вернувшийся
     /// провайдер обнуляет счёт; третья пропажа подряд принимается.
     #[tokio::test(start_paused = true)]
     async fn incomplete_opencode_reprobe_keeps_the_catalog_and_retries_soon() {
         let root = tempfile::TempDir::new().unwrap();
         let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
         let catalogs = Arc::new(Catalogs::new());
         catalogs.insert(&config, opencode_slot(&BOTH));
         let mut reports = catalogs.subscribe();
@@ -1163,6 +1225,9 @@ executable = "/opt/opencode"
                 models_of(&reports.borrow_and_update(), "opencode"),
                 expected
             );
+            // Отложенная проба пометку не снимает: Go забывается вместе с принятым каталогом.
+            assert_eq!(opencode::go_remembered(&config.data_dir), probes < 5);
+            assert_eq!(catalogs.has_opencode_go(), probes < 5);
         }
 
         task.abort();
