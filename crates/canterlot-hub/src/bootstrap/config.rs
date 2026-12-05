@@ -1,6 +1,6 @@
 use std::{
     fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr},
     path::PathBuf,
     time::Duration,
 };
@@ -87,6 +87,9 @@ impl BootstrapEnv {
             parse_subnet(&value(name, default)).ok_or(invalid(name))
         };
         let upstream_subnet = subnet("CANTERLOT_UPSTREAM_SUBNET", "172.30.232.0/24")?;
+        if caddy_upstream_ip(upstream_subnet).is_none() {
+            return Err(invalid("CANTERLOT_UPSTREAM_SUBNET"));
+        }
         let core_subnet = subnet("CANTERLOT_CORE_SUBNET", "172.30.233.0/24")?;
         let dictation = match value("CANTERLOT_DICTATION", "on").as_str() {
             "on" => true,
@@ -121,6 +124,12 @@ impl BootstrapEnv {
 
 /// Только `scheme://host[:port]`: так же выглядит заголовок `Origin` браузера.
 fn parse_origin(value: &str) -> Option<Url> {
+    // Разбор URL молча выбрасывает табы и переводы строк, а хаб принимает не всё, что
+    // принимает он: сначала то же правило, что у `allowed_origins` хаба.
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    crate::config::absolute_http_uri(value.strip_suffix('/').unwrap_or(value))?;
     let url = Url::parse(value).ok()?;
     let plain = matches!(url.scheme(), "http" | "https")
         && url.host_str().is_some()
@@ -137,38 +146,40 @@ fn parse_host_port(value: &str) -> Option<HostPort> {
         return None;
     }
     let (host, port) = value.rsplit_once(':')?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    // Адрес в каноническом виде, как его читают из сертификата: иначе выпуск на каждом
+    // запуске.
+    let host = host
+        .parse::<IpAddr>()
+        .map_or_else(|_| host.to_owned(), |ip| ip.to_string());
     Some(HostPort {
-        host: host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_owned(),
+        host,
         port: port.parse().ok()?,
     })
 }
 
-/// IPv4-подсеть, в которой есть адрес `.10` для Caddy.
 fn parse_subnet(value: &str) -> Option<IpNet> {
     let IpNet::V4(net) = value.parse().ok()? else {
         return None;
     };
-    (net.prefix_len() <= 28).then(|| IpNet::V4(net.trunc()))
+    Some(IpNet::V4(net.trunc()))
 }
 
-/// Статический адрес Caddy в сети `upstream`: десятый адрес подсети. То же правило держит
-/// compose-файл.
-pub fn caddy_upstream_ip(subnet: IpNet) -> IpAddr {
-    match subnet.network() {
-        IpAddr::V4(network) => Ipv4Addr::from(u32::from(network).wrapping_add(10)).into(),
-        IpAddr::V6(network) => Ipv6Addr::from(u128::from(network).wrapping_add(10)).into(),
-    }
+/// Статический адрес Caddy в сети `upstream`: десятый адрес IPv4-подсети. То же правило
+/// держит compose-файл. `None`, если в подсети такого адреса узла нет.
+pub fn caddy_upstream_ip(subnet: IpNet) -> Option<IpAddr> {
+    let IpNet::V4(net) = subnet else {
+        return None;
+    };
+    (net.prefix_len() <= 28)
+        .then(|| Ipv4Addr::from(u32::from(net.network()).wrapping_add(10)).into())
 }
 
 /// `hub.toml` целиком: файл пересоздаётся при каждом запуске, руками его не правят.
 pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
     let text = |value: &str| toml::Value::String(value.to_owned()).to_string();
     let path = |value: PathBuf| text(&value.to_string_lossy());
-    let caddy = caddy_upstream_ip(env.upstream_subnet);
-    let prefix = if caddy.is_ipv4() { 32 } else { 128 };
+    let caddy = caddy_upstream_ip(env.upstream_subnet).expect("validated subnet");
     let grpc_public = env
         .grpc_public
         .as_ref()
@@ -207,7 +218,7 @@ pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
         key = path(paths.tls_dir().join("hub.key")),
         ca = path(paths.tls_dir().join("ca.crt")),
         manifest = path(paths.manifest()),
-        proxy = text(&format!("{caddy}/{prefix}")),
+        proxy = text(&format!("{caddy}/32")),
         owner = text(&env.owner_login),
         origin = text(&env.origin.origin().ascii_serialization()),
         secret = path(paths.proxy_secret_file()),

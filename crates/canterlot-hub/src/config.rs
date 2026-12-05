@@ -1106,7 +1106,7 @@ impl AuthConfig {
     }
 }
 
-fn absolute_http_uri(value: &str) -> Option<tonic::codegen::http::Uri> {
+pub(crate) fn absolute_http_uri(value: &str) -> Option<tonic::codegen::http::Uri> {
     let uri: tonic::codegen::http::Uri = value.parse().ok()?;
     if !matches!(uri.scheme_str(), Some("http" | "https")) {
         return None;

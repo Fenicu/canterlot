@@ -3,10 +3,15 @@
 //! каждый шаг идемпотентен. Манифест никогда не восстанавливается из базы
 //! (docs/design/recovery.md, R1).
 
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use sqlx::PgPool;
-use tokio::time::{Instant, timeout};
+use sqlx::{Connection, PgPool};
+use tokio::time::{Instant, sleep_until, timeout};
 
 mod classify;
 mod config;
@@ -52,6 +57,18 @@ impl Default for AioPaths {
 }
 
 impl AioPaths {
+    /// Тома каталогами внутри `root`: для проверки команды вне контейнера.
+    pub fn under(root: &Path) -> Self {
+        Self {
+            etc: root.join("etc"),
+            data: root.join("data"),
+            backups: root.join("backups"),
+            worker_conf: root.join("worker-conf"),
+            pg_secret: root.join("pg-secret"),
+            proxy_secret: root.join("proxy-secret"),
+            pg_data: root.join("pg-data"),
+        }
+    }
     pub fn hub_dir(&self) -> PathBuf {
         self.etc.join("hub")
     }
@@ -93,7 +110,11 @@ pub enum Step {
     Database,
     Classify,
     Marker,
+    /// Ключ УЦ записан, сертификата ещё нет.
+    CaKey,
     Ca,
+    /// Ключ хаба записан, сертификата ещё нет.
+    HubKey,
     HubCert,
     Config,
     Backup,
@@ -157,6 +178,10 @@ impl BootstrapError {
     }
 }
 
+/// Ключ advisory-блокировки: один `bootstrap run` на базу. Табличная блокировка
+/// `installation` не годится: до миграций таблицы нет.
+const BOOTSTRAP_LOCK: i64 = 0x0063_616e_626f_6f74;
+
 /// `bootstrap run`: шаги по порядку, каждый идемпотентен.
 pub async fn run_steps(
     env: &BootstrapEnv,
@@ -166,7 +191,24 @@ pub async fn run_steps(
     let url = database_url(env, paths)?;
     let pool = wait_for_database(url.as_str(), env).await?;
     hooks.after(Step::Database);
+    // Отдельное соединение вне пула: блокировка снимается вместе с ним при любом исходе.
+    let locked = async {
+        let mut lock = pool.acquire().await?.detach();
+        sqlx::query("set lock_timeout = '10min'")
+            .execute(&mut lock)
+            .await?;
+        sqlx::query("select pg_advisory_lock($1)")
+            .bind(BOOTSTRAP_LOCK)
+            .execute(&mut lock)
+            .await?;
+        Ok::<_, sqlx::Error>(lock)
+    };
+    let lock = locked
+        .await
+        .map_err(|error| BootstrapError::db("lock", &error))?;
     let result = run_on(&pool, url.as_str(), env, paths, hooks).await;
+    // Ошибка закрытия не меняет исхода: сервер снимет блокировку с разрывом соединения.
+    let _ = lock.close().await;
     pool.close().await;
     result
 }
@@ -199,17 +241,18 @@ async fn run_on(
 
     // УЦ создаётся только в первой установке: классификация не пропустит её потерю.
     let ca = if first_install {
-        ensure_ca(paths)?
+        ensure_ca(paths, hooks)?
     } else {
         load_ca(paths)?
     };
     hooks.after(Step::Ca);
-    ensure_hub_cert(env, paths, &ca)?;
+    ensure_hub_cert(env, paths, &ca, hooks)?;
     hooks.after(Step::HubCert);
     write_config(env, paths, url)?;
     hooks.after(Step::Config);
 
-    if state == InstallState::Consistent {
+    // По базе, а не по классификации: оборванная после commit установка уже инициализирована.
+    if classify::installed(pool).await? {
         backup_before_migration(pool, paths).await?;
         hooks.after(Step::Backup);
     }
@@ -281,18 +324,15 @@ fn database_url(env: &BootstrapEnv, paths: &AioPaths) -> Result<reqwest::Url, Bo
 
 async fn wait_for_database(url: &str, env: &BootstrapEnv) -> Result<PgPool, BootstrapError> {
     let deadline = Instant::now() + env.database_wait;
-    let mut retry = tokio::time::interval(std::time::Duration::from_millis(500));
     loop {
-        retry.tick().await;
-        let left = deadline
-            .saturating_duration_since(Instant::now())
-            .max(std::time::Duration::from_secs(1));
-        if let Ok(Ok(pool)) = timeout(left, crate::db::connect(url)).await {
-            return Ok(pool);
-        }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(BootstrapError::DbUnreachable);
         }
+        if let Ok(Ok(pool)) = timeout(deadline - now, crate::db::connect(url)).await {
+            return Ok(pool);
+        }
+        sleep_until((Instant::now() + Duration::from_millis(500)).min(deadline)).await;
     }
 }
 
@@ -311,7 +351,7 @@ fn layout(paths: &AioPaths) -> io::Result<()> {
     fsx::ensure_dir(&paths.worker_conf, 0o700)
 }
 
-fn ensure_ca(paths: &AioPaths) -> Result<canterlot_pki::Ca, BootstrapError> {
+fn ensure_ca(paths: &AioPaths, hooks: &dyn StepHooks) -> Result<canterlot_pki::Ca, BootstrapError> {
     let tls = paths.tls_dir();
     let io = |error: io::Error| BootstrapError::io("ca", &error);
     if fsx::exists(&tls.join("ca.crt")).map_err(io)?
@@ -322,12 +362,15 @@ fn ensure_ca(paths: &AioPaths) -> Result<canterlot_pki::Ca, BootstrapError> {
     let ca =
         canterlot_pki::new_ca().map_err(|error| BootstrapError::failed("ca", error.to_string()))?;
     fsx::write_atomic(&tls.join("ca.key"), ca.key_pem().as_bytes(), 0o600).map_err(io)?;
+    hooks.after(Step::CaKey);
     fsx::write_atomic(&tls.join("ca.crt"), ca.cert_pem.as_bytes(), 0o644).map_err(io)?;
     Ok(ca)
 }
 
 fn load_ca(paths: &AioPaths) -> Result<canterlot_pki::Ca, BootstrapError> {
     let tls = paths.tls_dir();
+    fsx::ensure_mode(&tls.join("ca.key"), 0o600)
+        .map_err(|error| BootstrapError::io("ca", &error))?;
     let read = |name: &str| {
         fs::read_to_string(tls.join(name)).map_err(|error| BootstrapError::io("ca", &error))
     };
@@ -354,7 +397,9 @@ fn ensure_hub_cert(
     env: &BootstrapEnv,
     paths: &AioPaths,
     ca: &canterlot_pki::Ca,
+    hooks: &dyn StepHooks,
 ) -> Result<(), BootstrapError> {
+    let io = |error: io::Error| BootstrapError::io("hub_cert", &error);
     let cert_path = paths.tls_dir().join("hub.crt");
     let key_path = paths.tls_dir().join("hub.key");
     let names = hub_names(env);
@@ -363,12 +408,12 @@ fn ensure_hub_cert(
         fs::read_to_string(&key_path),
     ) && canterlot_pki::hub_cert_matches(ca, &cert, &key, &names)
     {
-        return Ok(());
+        return fsx::ensure_mode(&key_path, 0o400).map_err(io);
     }
     let (cert, key) = canterlot_pki::issue_hub_cert(ca, &names)
         .map_err(|error| BootstrapError::failed("hub_cert", error.to_string()))?;
-    let io = |error: io::Error| BootstrapError::io("hub_cert", &error);
     fsx::write_atomic(&key_path, key.as_bytes(), 0o400).map_err(io)?;
+    hooks.after(Step::HubKey);
     fsx::write_atomic(&cert_path, cert.as_bytes(), 0o644).map_err(io)
 }
 
@@ -388,14 +433,35 @@ fn write_config(env: &BootstrapEnv, paths: &AioPaths, url: &str) -> Result<(), B
     .map_err(io)
 }
 
+/// Файлы, которые `init` сам пишет в тома, где пишет и другой uid. Только им и корню тома
+/// он меняет владельца: обходить такие тома от root нельзя.
+const WORKER_FILES: [&str; 3] = ["worker.toml", "token", "ca.pem"];
+const DATA_FILES: [&str; 1] = ["installation-id"];
+
 /// `hub-etc` и `hub-data` читает `serve` от uid 980, `worker-conf` — воркер. Повторяется
 /// каждый запуск, поэтому смена `CANTERLOT_UID` доходит до тома. Ключ УЦ хабу не нужен и
 /// остаётся у root. `worker-home` готовит `worker-init`.
 fn apply_ownership(env: &BootstrapEnv, paths: &AioPaths) -> io::Result<()> {
+    // Без root владельца сменить нельзя: так идут только тесты, команда требует root.
+    if !fsx::running_as_root() {
+        return Ok(());
+    }
+    // `hub-etc` хаб монтирует только на чтение: пишет в него один root.
     let ca_key = paths.tls_dir().join("ca.key");
-    fsx::own_tree(&paths.etc, HUB_UID, HUB_GID, &[&ca_key])?;
+    fsx::own_tree(&paths.etc, HUB_UID, HUB_GID, &[&ca_key], &mut |_| {})?;
     fsx::own(&ca_key, 0, 0)?;
-    fsx::own_tree(&paths.data, HUB_UID, HUB_GID, &[])?;
+    // В `hub-data` пишет сам хаб, и uid у него постоянный: обход нужен, только пока корень
+    // тома чужой (первая установка, перенесённый том).
+    let data = fs::symlink_metadata(&paths.data)?;
+    if (data.uid(), data.gid()) != (HUB_UID, HUB_GID) {
+        fsx::own_tree(&paths.data, HUB_UID, HUB_GID, &[], &mut |_| {})?;
+    }
+    fsx::own_listed(&paths.data, &DATA_FILES, HUB_UID, HUB_GID)?;
     fsx::own(&paths.proxy_secret_file(), HUB_UID, HUB_GID)?;
-    fsx::own_tree(&paths.worker_conf, env.worker_uid, env.worker_gid, &[])
+    fsx::own_listed(
+        &paths.worker_conf,
+        &WORKER_FILES,
+        env.worker_uid,
+        env.worker_gid,
+    )
 }

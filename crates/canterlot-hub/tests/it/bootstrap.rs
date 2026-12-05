@@ -1,7 +1,14 @@
 use std::{
-    collections::BTreeMap, fs, net::IpAddr, os::unix::fs::MetadataExt, panic::AssertUnwindSafe,
-    path::Path, time::Duration,
+    collections::BTreeMap,
+    fs,
+    net::IpAddr,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    panic::AssertUnwindSafe,
+    path::Path,
+    time::Duration,
 };
+
+use std::sync::Mutex;
 
 use canterlot_hub::{
     bootstrap::{
@@ -392,10 +399,16 @@ async fn san_change_reissues_only_hub_cert(pool: PgPool) -> TestResult {
     let mut fx = fx(&pool);
     bootstrap(&fx).await?;
     let before = files(&fx);
+    let ca = ca_files(&fx);
     let new = env_with(&[("CANTERLOT_GRPC_PUBLIC", "hub.example.internal:7443")])?;
     fx.env.grpc_public = new.grpc_public;
     bootstrap(&fx).await?;
     let after = files(&fx);
+    assert_eq!(ca_files(&fx), ca);
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        before.keys().collect::<Vec<_>>()
+    );
     let changed: Vec<&str> = after
         .iter()
         .filter(|(path, stamp)| before.get(*path) != Some(stamp))
@@ -443,7 +456,8 @@ async fn ownership_follows_worker_uid(pool: PgPool) -> TestResult {
     fx.env.worker_uid = 1000;
     fx.env.worker_gid = 1000;
     bootstrap(&fx).await?;
-    fs::write(fx.paths.worker_conf.join("probe"), "x")?;
+    fs::write(fx.paths.worker_conf.join("token"), "x")?;
+    fs::write(fx.paths.worker_conf.join("foreign"), "x")?;
     fx.env.worker_uid = 1001;
     fx.env.worker_gid = 1002;
     bootstrap(&fx).await?;
@@ -452,12 +466,315 @@ async fn ownership_follows_worker_uid(pool: PgPool) -> TestResult {
         (meta.uid(), meta.gid())
     };
     assert_eq!(owner(&fx.paths.worker_conf), (1001, 1002));
-    assert_eq!(owner(&fx.paths.worker_conf.join("probe")), (1001, 1002));
+    assert_eq!(owner(&fx.paths.worker_conf.join("token")), (1001, 1002));
+    // Чужих файлов тома воркера `init` не трогает.
+    assert_eq!(owner(&fx.paths.worker_conf.join("foreign")), (0, 0));
     assert_eq!(owner(&fx.paths.hub_toml()), (980, 980));
     assert_eq!(owner(&fx.paths.database_url_file()), (980, 980));
     assert_eq!(owner(&fx.paths.data), (980, 980));
     assert_eq!(owner(&fx.paths.proxy_secret_file()), (980, 980));
     assert_eq!(owner(&fx.paths.tls_dir().join("ca.key")), (0, 0));
+    Ok(())
+}
+
+fn ca_files(fx: &Fx) -> (Vec<u8>, Vec<u8>) {
+    let tls = fx.paths.tls_dir();
+    (
+        fs::read(tls.join("ca.crt")).unwrap(),
+        fs::read(tls.join("ca.key")).unwrap(),
+    )
+}
+
+/// Подготовка пустых томов и базы не должна меняться отказом.
+async fn untouched_refusal(pool: &PgPool, fx: &Fx, code: &str) {
+    refusal(pool, fx, code).await;
+    assert!(!fx.paths.manifest().exists());
+}
+
+async fn survivors_are_not_a_fresh_install(pool: PgPool) -> TestResult {
+    for leftover in ["ca.key", "ca.crt", "pending", "data-identity", "owner"] {
+        restore(pool.clone()).await;
+        let fx = fx(&pool);
+        let put = |path: std::path::PathBuf| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "leftover").unwrap();
+        };
+        match leftover {
+            "pending" => put(fx.paths.pending_manifest()),
+            "data-identity" => put(fx.paths.data_identity()),
+            "owner" => {
+                sqlx::query("insert into owners (id) values ($1)")
+                    .bind(Uuid::now_v7())
+                    .execute(&pool)
+                    .await?;
+            }
+            name => put(fx.paths.tls_dir().join(name)),
+        }
+        assert_eq!(
+            state(&pool, &fx).await,
+            broken(BrokenReason::DataWithoutIdentity),
+            "{leftover}"
+        );
+        untouched_refusal(&pool, &fx, "data_without_identity").await;
+    }
+    Ok(())
+}
+
+/// Пометка обрыва не отменяет свидетельств, которых до commit быть не может.
+async fn stale_marker_does_not_hide_contradictions(pool: PgPool) -> TestResult {
+    for leftover in [
+        "data-identity",
+        "data-file",
+        "owner",
+        "ca-crt-only",
+        "pending-no-ca",
+    ] {
+        restore(pool.clone()).await;
+        let fx = fx(&pool);
+        crash_after(&fx, Step::Ca).await;
+        match leftover {
+            "data-identity" => fs::write(fx.paths.data_identity(), Uuid::now_v7().to_string())?,
+            "data-file" => fs::write(fx.paths.data.join("blob"), "x")?,
+            "owner" => {
+                sqlx::query("insert into owners (id) values ($1)")
+                    .bind(Uuid::now_v7())
+                    .execute(&pool)
+                    .await?;
+            }
+            "ca-crt-only" => fs::remove_file(fx.paths.tls_dir().join("ca.key"))?,
+            _ => {
+                fs::remove_file(fx.paths.tls_dir().join("ca.key"))?;
+                fs::remove_file(fx.paths.tls_dir().join("ca.crt"))?;
+                fs::create_dir_all(fx.paths.pending_manifest().parent().unwrap())?;
+                fs::write(
+                    fx.paths.pending_manifest(),
+                    format!(
+                        "installation_id = \"{}\"\nrestore_generation = \"{}\"\nrestore_in_progress = false\n",
+                        Uuid::now_v7(),
+                        Uuid::now_v7()
+                    ),
+                )?;
+            }
+        }
+        let found = state(&pool, &fx).await;
+        assert!(
+            matches!(found, InstallState::Broken(_)),
+            "{leftover}: {found:?}"
+        );
+        let before = files(&fx);
+        assert!(bootstrap(&fx).await.is_err(), "{leftover}");
+        assert_eq!(files(&fx), before, "{leftover}");
+        assert_eq!(count(&pool, "installation").await, 0);
+    }
+    Ok(())
+}
+
+async fn crash_between_key_and_certificate_recovers(pool: PgPool) -> TestResult {
+    for step in [Step::CaKey, Step::HubKey] {
+        restore(pool.clone()).await;
+        let fx = fx(&pool);
+        crash_after(&fx, step).await;
+        assert_eq!(state(&pool, &fx).await, InstallState::InterruptedFresh);
+        bootstrap(&fx).await?;
+        assert_eq!(state(&pool, &fx).await, InstallState::Consistent);
+        let (cert, key) = ca_files(&fx);
+        let ca = canterlot_pki::Ca::from_pem(String::from_utf8(cert)?, String::from_utf8(key)?)?;
+        assert!(canterlot_pki::hub_cert_matches(
+            &ca,
+            &fs::read_to_string(fx.paths.tls_dir().join("hub.crt"))?,
+            &fs::read_to_string(fx.paths.tls_dir().join("hub.key"))?,
+            &["hub", "hub-upstream", "localhost"].map(String::from),
+        ));
+    }
+    Ok(())
+}
+
+struct Trace<'a> {
+    run: u8,
+    log: &'a Mutex<Vec<(u8, Step)>>,
+}
+
+impl StepHooks for Trace<'_> {
+    fn after(&self, step: Step) {
+        self.log.lock().unwrap().push((self.run, step));
+    }
+}
+
+/// Два `init` разом: второй ждёт, пока первый снимет пометку.
+async fn concurrent_runs_are_serialised(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    let log = Mutex::new(Vec::new());
+    let (first, second) = (Trace { run: 1, log: &log }, Trace { run: 2, log: &log });
+    let (a, b) = tokio::join!(
+        run_steps(&fx.env, &fx.paths, &first),
+        run_steps(&fx.env, &fx.paths, &second)
+    );
+    a?;
+    b?;
+    let sections: Vec<u8> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, step)| matches!(step, Step::Classify | Step::Install))
+        .map(|(run, _)| *run)
+        .collect();
+    assert!(
+        sections == [1, 1, 2, 2] || sections == [2, 2, 1, 1],
+        "{sections:?}"
+    );
+    assert_eq!(count(&pool, "installation").await, 1);
+    assert_eq!(state(&pool, &fx).await, InstallState::Consistent);
+    Ok(())
+}
+
+/// Дамп перед миграцией решается по базе: после commit она уже инициализирована.
+async fn committed_database_is_backed_up_before_migrations(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    let steps = |log: &Mutex<Vec<(u8, Step)>>| {
+        log.lock()
+            .unwrap()
+            .iter()
+            .map(|(_, step)| *step)
+            .collect::<Vec<_>>()
+    };
+    crash_after(&fx, Step::InstallCommitted).await;
+    let log = Mutex::new(Vec::new());
+    run_steps(&fx.env, &fx.paths, &Trace { run: 1, log: &log }).await?;
+    let seen = steps(&log);
+    let at = |step| seen.iter().position(|seen| *seen == step);
+    assert!(at(Step::Backup).is_some(), "{seen:?}");
+    assert!(at(Step::Backup) < at(Step::Migrations));
+
+    restore(pool.clone()).await;
+    let fresh = self::fx(&pool);
+    let log = Mutex::new(Vec::new());
+    run_steps(&fresh.env, &fresh.paths, &Trace { run: 1, log: &log }).await?;
+    assert!(!steps(&log).contains(&Step::Backup));
+    Ok(())
+}
+
+async fn foreign_ca_key_is_refused(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    let other = canterlot_pki::new_ca()?;
+    let key = fx.paths.tls_dir().join("ca.key");
+    fs::remove_file(&key)?;
+    fs::write(&key, other.key_pem())?;
+    assert_eq!(state(&pool, &fx).await, broken(BrokenReason::CaMismatch));
+    refusal(&pool, &fx, "ca_mismatch").await;
+    Ok(())
+}
+
+fn past_validity(params: &mut rcgen::CertificateParams) {
+    params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+}
+
+async fn expired_certificates(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    let tls = fx.paths.tls_dir();
+    let (ca_cert, ca_key) = ca_files(&fx);
+    let (ca_cert, ca_key) = (String::from_utf8(ca_cert)?, String::from_utf8(ca_key)?);
+    let issuer = rcgen::Issuer::from_ca_cert_pem(&ca_cert, rcgen::KeyPair::from_pem(&ca_key)?)?;
+    let names = ["hub", "hub-upstream", "localhost"].map(String::from);
+    let mut params = rcgen::CertificateParams::new(names.to_vec())?;
+    past_validity(&mut params);
+    let key = rcgen::KeyPair::generate()?;
+    let expired = params.signed_by(&key, &issuer)?.pem();
+    for (name, text) in [("hub.crt", &expired), ("hub.key", &key.serialize_pem())] {
+        fs::remove_file(tls.join(name))?;
+        fs::write(tls.join(name), text)?;
+    }
+    bootstrap(&fx).await?;
+    assert_ne!(fs::read_to_string(tls.join("hub.crt"))?, expired);
+    assert_eq!(cert_names(&fx), names);
+
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    past_validity(&mut params);
+    let key = rcgen::KeyPair::from_pem(&ca_key)?;
+    let old_ca = params.self_signed(&key)?.pem();
+    fs::write(tls.join("ca.crt"), old_ca)?;
+    assert_eq!(state(&pool, &fx).await, broken(BrokenReason::CaExpired));
+    refusal(&pool, &fx, "ca_expired").await;
+    Ok(())
+}
+
+async fn private_key_permissions_are_repaired(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    let keys = ["ca.key", "hub.key"].map(|name| fx.paths.tls_dir().join(name));
+    for key in &keys {
+        fs::set_permissions(key, fs::Permissions::from_mode(0o644))?;
+    }
+    bootstrap(&fx).await?;
+    assert_eq!(
+        keys.map(|key| fs::metadata(key).unwrap().mode() & 0o777),
+        [0o600, 0o400]
+    );
+    Ok(())
+}
+
+async fn ipv6_spellings_keep_the_certificate(pool: PgPool) -> TestResult {
+    let mut fx = fx(&pool);
+    let public = env_with(&[("CANTERLOT_GRPC_PUBLIC", "[2001:0DB8:0:0::0001]:7443")])?.grpc_public;
+    assert_eq!(public.as_ref().unwrap().to_string(), "[2001:db8::1]:7443");
+    fx.env.grpc_public = public;
+    bootstrap(&fx).await?;
+    let first = fs::read(fx.paths.tls_dir().join("hub.crt"))?;
+    bootstrap(&fx).await?;
+    assert_eq!(fs::read(fx.paths.tls_dir().join("hub.crt"))?, first);
+    Ok(())
+}
+
+/// Срок ожидания базы точен: после него не начинается новая попытка.
+async fn no_connection_attempt_after_the_deadline(pool: PgPool) -> TestResult {
+    let mut fx = fx(&pool);
+    fx.env.database_wait = Duration::ZERO;
+    assert!(matches!(
+        bootstrap(&fx).await,
+        Err(BootstrapError::DbUnreachable)
+    ));
+    Ok(())
+}
+
+/// Отказ так, как его видит `docker compose logs`: одна строка stderr.
+async fn cli_refusals_are_one_line(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    let run = |command: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_canterlot-hub"))
+            .args(["bootstrap", command, "--root"])
+            .arg(fx._dir.path())
+            .args(["--database", fx.env.database.as_str()])
+            .env_clear()
+            .output()
+    };
+    let check = |output: std::process::Output, start: &str| {
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        let line = stderr.lines().last().unwrap().to_owned();
+        assert!(line.starts_with(start), "{stderr}");
+        assert!(
+            line.ends_with("see docs/deploy/compose.md#restore"),
+            "{line}"
+        );
+    };
+    fs::remove_dir_all(&fx.paths.etc)?;
+    fs::create_dir(&fx.paths.etc)?;
+    check(
+        run("run")?,
+        "bootstrap failed at classify: db_without_manifest:",
+    );
+    fs::create_dir_all(fx.paths.pg_data.join("18/docker"))?;
+    fs::write(fx.paths.pg_data.join("18/docker/PG_VERSION"), "18\n")?;
+    fs::remove_file(fx.paths.pg_password_file())?;
+    check(
+        run("secrets")?,
+        "bootstrap failed at secrets: secret_missing_pg:",
+    );
     Ok(())
 }
 
@@ -487,6 +804,17 @@ async fn bootstrap_cases() {
         san_change_reissues_only_hub_cert,
         unreachable_database_is_named,
         ownership_follows_worker_uid,
+        survivors_are_not_a_fresh_install,
+        stale_marker_does_not_hide_contradictions,
+        crash_between_key_and_certificate_recovers,
+        concurrent_runs_are_serialised,
+        committed_database_is_backed_up_before_migrations,
+        foreign_ca_key_is_refused,
+        expired_certificates,
+        private_key_permissions_are_repaired,
+        ipv6_spellings_keep_the_certificate,
+        no_connection_attempt_after_the_deadline,
+        cli_refusals_are_one_line,
     );
 }
 
@@ -531,14 +859,27 @@ fn environment_defaults_and_values() -> TestResult {
     assert_eq!((env.worker_uid, env.worker_gid), (1001, 1002));
     assert_eq!(
         caddy_upstream_ip(env.upstream_subnet),
-        "198.51.100.26".parse::<IpAddr>()?
+        Some("198.51.100.26".parse::<IpAddr>()?)
     );
+    for unsupported in ["192.0.2.0/29", "2001:db8::/64"] {
+        assert_eq!(
+            caddy_upstream_ip(unsupported.parse()?),
+            None,
+            "{unsupported}"
+        );
+    }
+    // Правило десятого адреса только у `upstream`.
+    let core = env_with(&[("CANTERLOT_CORE_SUBNET", "192.0.2.0/29")])?;
+    assert_eq!(core.core_subnet, "192.0.2.0/29".parse()?);
 
     for (name, value) in [
         ("CANTERLOT_ORIGIN", "chat.example.com"),
         ("CANTERLOT_ORIGIN", "ftp://chat.example.com"),
         ("CANTERLOT_ORIGIN", "https://chat.example.com/app"),
         ("CANTERLOT_ORIGIN", "https://user@chat.example.com"),
+        ("CANTERLOT_ORIGIN", "https://chat.exam\nple.com"),
+        ("CANTERLOT_ORIGIN", "https://chat\t.example.com"),
+        ("CANTERLOT_ORIGIN", "https://my_host.example.com"),
         ("CANTERLOT_TLS", "on"),
         ("CANTERLOT_OWNER_LOGIN", "a b"),
         ("CANTERLOT_GRPC_PUBLIC", "hub.example.internal"),

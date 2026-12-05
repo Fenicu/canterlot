@@ -66,7 +66,14 @@ enum Command {
 
 /// Настройки берутся из переменных окружения, пути томов фиксированы.
 #[derive(clap::Args)]
-struct BootstrapArgs {}
+struct BootstrapArgs {
+    /// Тома каталогами внутри этого пути вместо путей контейнера: только для тестов.
+    #[arg(long, hide = true)]
+    root: Option<PathBuf>,
+    /// Адрес базы без пароля вместо `postgres://canterlot@postgres/canterlot`: для тестов.
+    #[arg(long, hide = true)]
+    database: Option<String>,
+}
 
 #[derive(Subcommand)]
 enum BootstrapCommand {
@@ -268,23 +275,31 @@ fn init_logging() {
 
 async fn bootstrap_command(command: &BootstrapCommand) -> Result<(), String> {
     use canterlot_hub::bootstrap::{self, AioPaths, BootstrapEnv, NoHooks};
-    let name = match command {
-        BootstrapCommand::Secrets(BootstrapArgs {}) => "secrets",
-        BootstrapCommand::Run(BootstrapArgs {}) => "run",
+    let (name, args) = match command {
+        BootstrapCommand::Secrets(args) => ("secrets", args),
+        BootstrapCommand::Run(args) => ("run", args),
     };
-    if !rustix::process::geteuid().is_root() {
+    if args.root.is_none() && !rustix::process::geteuid().is_root() {
         return Err(format!("bootstrap failed at {name}: root_required"));
     }
     init_logging();
-    let paths = AioPaths::default();
-    match command {
+    let paths = args
+        .root
+        .as_deref()
+        .map_or_else(AioPaths::default, AioPaths::under);
+    let result = match command {
         BootstrapCommand::Secrets(_) => bootstrap::create_secrets(&paths),
-        BootstrapCommand::Run(_) => match BootstrapEnv::from_env() {
-            Ok(env) => bootstrap::run_steps(&env, &paths, &NoHooks).await,
-            Err(error) => Err(error),
-        },
-    }
-    .map_err(|error| error.to_string())
+        BootstrapCommand::Run(_) => {
+            let mut env = BootstrapEnv::from_env().map_err(|error| error.to_string())?;
+            if let Some(database) = &args.database {
+                env.database = database
+                    .parse()
+                    .map_err(|_| "bootstrap failed at run: database_url_invalid".to_owned())?;
+            }
+            bootstrap::run_steps(&env, &paths, &NoHooks).await
+        }
+    };
+    result.map_err(|error| error.to_string())
 }
 
 async fn run(args: Args) -> Result<(), String> {

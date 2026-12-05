@@ -1,7 +1,7 @@
 //! Первая установка: пометка, строка установки и владелец одной транзакцией, манифест
 //! после commit, пометка снимается последней.
 
-use std::{fs, io};
+use std::io;
 
 use sqlx::PgPool;
 
@@ -52,5 +52,5 @@ pub async fn install(
         0o644,
     )
     .map_err(io)?;
-    fs::remove_file(paths.pending_marker()).map_err(io)
+    fsx::remove_durable(&paths.pending_marker()).map_err(io)
 }
