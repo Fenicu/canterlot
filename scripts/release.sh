@@ -620,7 +620,7 @@ site_values() {
 }
 
 preconditions() {
-    local branch head ver att key value bad=() deny dir free
+    local branch head ver att key value bad=() deny dir free tool missing=()
     [[ $(git rev-parse --absolute-git-dir) == "$(cd "$(git rev-parse --git-common-dir)" && pwd)" ]] \
         || refuse "run from the main checkout, not from a linked worktree"
     branch=$(git symbolic-ref -q --short HEAD || true)
@@ -661,6 +661,14 @@ preconditions() {
         free=$(df -Pk "$dir" | awk 'NR == 2 {print int($4 / 1024)}')
         ((free >= MIN_FREE_MB)) || refuse "only $free MB free on the file system of $dir (need $MIN_FREE_MB MB)"
     done
+    # Образы compose-установки собираются, проверяются стендом и отправляются с этой машины:
+    # без программ стенда выпуск остановился бы уже после тега и push.
+    if [[ $(phase_status compose-check) != "done" ]]; then
+        for tool in docker jq python3 node espeak-ng regctl gh; do
+            command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+        done
+        ((${#missing[@]} == 0)) || refuse "tools missing on this machine: ${missing[*]} (needed to build, check and push the compose images)"
+    fi
     log "preconditions OK: main checkout on main, clean, version $VER, gate attestation for $head, site values set, disk space"
 }
 

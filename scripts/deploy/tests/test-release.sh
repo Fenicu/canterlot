@@ -1348,6 +1348,31 @@ assert_eq "$(LC_ALL=C sort "${FAKE_ROOT}/state/anon-heads" 2>/dev/null | paste -
 teardown_case
 case_end
 
+case_begin "a missing host tool stops the release before the tag and the push"
+setup_release compose-tools
+cat >"${FAKE_ROOT}/hide-tool.sh" <<'HIDE'
+command() { if [ "${1:-}" = -v ] && [ "${2:-}" = "${HIDE_TOOL:-}" ]; then return 1; fi; builtin command "$@"; }
+HIDE
+for tool in docker jq python3 node espeak-ng regctl gh; do
+    BASH_ENV="${FAKE_ROOT}/hide-tool.sh" HIDE_TOOL="${tool}" run_release ship "${RVER}"
+    assert_eq "${RREL_RC}" "2" "[${tool}] refused"
+    assert_contains "${FAKE_ROOT}/release.out" "tools missing on this machine: ${tool}" "[${tool}] the tool is named"
+    assert_eq "$(calls_count 'git tag')$(calls_count 'git push')" "00" "[${tool}] no tag, no push"
+done
+[ ! -e "${RDIR}/release-${RVER}.state" ] && case_ok "no state written" || case_fail "state written"
+teardown_case
+# После compose-check эти программы стенду уже не нужны: --continue не держится за них.
+setup_release compose-tools-continue
+cutover_plan "rehearse fail fail_codes=unknown" "rehearse pass" "execute done"
+run_release ship "${RVER}"
+cat >"${FAKE_ROOT}/hide-tool.sh" <<'HIDE'
+command() { if [ "${1:-}" = -v ] && [ "${2:-}" = "${HIDE_TOOL:-}" ]; then return 1; fi; builtin command "$@"; }
+HIDE
+BASH_ENV="${FAKE_ROOT}/hide-tool.sh" HIDE_TOOL=espeak-ng run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "--continue past the compose check does not need espeak-ng"
+teardown_case
+case_end
+
 # Настоящий publish-release.sh по dist после выпуска стенда: Forgejo — подмена curl, GitHub —
 # fake-bin/gh.
 setup_publish() {

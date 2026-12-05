@@ -235,6 +235,10 @@ echo '{"cases":[]}' >"$4"
 if [ -e "${FAKE_ROOT}/state/compose-check-fail" ]; then echo "case fresh_bootstrap failed (fixture)"; exit 1; fi
 echo "all cases passed"
 EOF
+    # Программы сквозной проверки compose, которых может не быть там, где идут тесты.
+    printf '#!/bin/sh\nexit 0\n' >"${FAKE_ROOT}/fake-bin/node"
+    printf '#!/bin/sh\nexit 0\n' >"${FAKE_ROOT}/fake-bin/espeak-ng"
+    chmod +x "${FAKE_ROOT}/fake-bin/node" "${FAKE_ROOT}/fake-bin/espeak-ng"
     chmod +x "${FAKE_ROOT}/gitbin/git" "${FAKE_ROOT}/fake-bin/cargo" "${r}"/scripts/*.sh "${r}"/scripts/deploy/*.sh \
         "${r}/scripts/compose-e2e/run.sh"
 }
