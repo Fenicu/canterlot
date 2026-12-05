@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Проверки образа с пакетом модели: скрипт копирования в том speech-models и
+# scripts/speech/publish-model-image.sh с подставным docker. Настоящий docker не нужен,
+# реестр не вызывается.
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/../../.."
+copy=docker/compose/speech/model-image/copy-model.sh
+publish=scripts/speech/publish-model-image.sh
+
+tmp=$(mktemp -d /tmp/canterlot-aio-speech-model-test.XXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+mkdir -p "$tmp/bin"
+
+fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
+ok() { printf 'ok %s\n' "$*"; }
+
+out=$tmp/out
+err=$tmp/err
+status=0
+id=gigaam-ml2-int8
+
+# Пакет из двух файлов с манифестом того же вида, что у настоящего.
+make_package() {
+    local dir=$1 word=$2 sha_a sha_b
+    mkdir -p "$dir"
+    printf 'encoder %s\n' "$word" >"$dir/whole.int8.onnx"
+    printf 'weights %s\n' "$word" >"$dir/weights.bin"
+    sha_a=$(sha256sum "$dir/whole.int8.onnx" | cut -d' ' -f1)
+    sha_b=$(sha256sum "$dir/weights.bin" | cut -d' ' -f1)
+    printf '{"files":{"whole.int8.onnx":"%s","weights.bin":"%s"}}\n' "$sha_a" "$sha_b" \
+        >"$dir/manifest.json"
+}
+
+source_dir=
+target=
+run_copy() {
+    status=0
+    env -i PATH="$PATH" CANTERLOT_SPEECH_MODEL_BAKED="$id" CANTERLOT_MODEL_SOURCE="$source_dir" \
+        CANTERLOT_MODEL_TARGET="$target" "$@" >"$out" 2>"$err" || status=$?
+}
+
+no_leftovers() {
+    local left
+    left=$(find "$target" -mindepth 1 -maxdepth 1 ! -name "$id" -printf '%f ')
+    [[ -z "$left" ]] || fail "в томе остались: $left"
+}
+
+same_package() {
+    diff -r "$source_dir" "$target/$id" || fail "пакет в томе не совпадает с образом"
+}
+
+copy_into_empty_volume() {
+    source_dir=$tmp/copy/model target=$tmp/copy/target
+    make_package "$source_dir" one
+    mkdir -p "$target"
+    # Права из экспорта не должны закрыть пакет от пользователя службы.
+    chmod 0600 "$source_dir"/*
+    run_copy sh "$copy"
+    [[ $status -eq 0 ]] || fail "копирование отказало: $(cat "$err")"
+    same_package
+    no_leftovers
+    [[ "$(stat -c %a "$target/$id")" == 755 ]] || fail "каталог пакета не 0755"
+    [[ "$(stat -c %a "$target/$id/weights.bin")" == 644 ]] || fail "файл пакета не 0644"
+    ok copy_into_empty_volume
+}
+
+copy_does_nothing_on_same_manifest() {
+    local before after
+    before=$(stat -c '%n %i %y' "$target/$id" "$target/$id"/*)
+    run_copy sh "$copy"
+    [[ $status -eq 0 ]] || fail "повторный запуск отказал: $(cat "$err")"
+    after=$(stat -c '%n %i %y' "$target/$id" "$target/$id"/*)
+    [[ "$before" == "$after" ]] || fail "при том же манифесте пакет переписан"
+    grep -qF "up to date" "$out" || fail "нет сообщения об актуальном пакете: $(cat "$out")"
+    ok copy_does_nothing_on_same_manifest
+}
+
+copy_replaces_on_changed_manifest() {
+    printf 'stale\n' >"$target/$id/old-file"
+    # Прерванный прошлый запуск оставляет недокопированный каталог.
+    mkdir -p "$target/$id.partial" "$target/$id.old"
+    printf 'half\n' >"$target/$id.partial/weights.bin"
+    rm -rf -- "$source_dir"
+    make_package "$source_dir" two
+    run_copy sh "$copy"
+    [[ $status -eq 0 ]] || fail "обновление отказало: $(cat "$err")"
+    same_package
+    no_leftovers
+    ok copy_replaces_on_changed_manifest
+}
+
+copy_takes_the_model_id_from_compose() {
+    run_copy CANTERLOT_SPEECH_MODEL="$id" sh "$copy"
+    [[ $status -eq 0 ]] || fail "id из окружения отказал: $(cat "$err")"
+    run_copy sh "$copy" "$id"
+    [[ $status -eq 0 ]] || fail "id аргументом отказал: $(cat "$err")"
+    run_copy CANTERLOT_SPEECH_MODEL=parakeet sh "$copy"
+    [[ $status -ne 0 ]] || fail "образ с $id принял чужой id"
+    grep -qF "this image carries $id, not parakeet" "$err" || fail "сообщение: $(cat "$err")"
+    [[ ! -e "$target/parakeet" ]] || fail "создан каталог чужой модели"
+    ok copy_takes_the_model_id_from_compose
+}
+
+# Подставной docker записывает вызовы и состав контекста сборки.
+cat >"$tmp/bin/docker" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$DOCKER_LOG"
+if [ "$1" = build ]; then
+    for last; do :; done
+    (cd "$last" && find . -type f | LC_ALL=C sort) >"$CONTEXT_LOG"
+fi
+STUB
+chmod 0755 "$tmp/bin/docker"
+
+docker_log=$tmp/docker
+context_log=$tmp/context
+package=$tmp/publish/package
+list=$tmp/publish/speech-models.json
+make_package "$package" product
+printf 'note\n' >"$package/reference.json"
+jq --arg sha "$(sha256sum "$package/manifest.json" | cut -d' ' -f1)" \
+    '.models[0].manifest_sha256 = $sha' docker/compose/speech/speech-models.json >"$list"
+
+run_publish() {
+    : >"$docker_log"
+    : >"$context_log"
+    status=0
+    env -i PATH="$tmp/bin:$PATH" TMPDIR="$tmp/publish" DOCKER_LOG="$docker_log" \
+        CONTEXT_LOG="$context_log" SPEECH_MODELS_JSON="$list" \
+        bash "$publish" "$@" >"$out" 2>"$err" || status=$?
+}
+
+publish_local_builds_without_push() {
+    run_publish --package "$package" --local aio-test-speech-model
+    [[ $status -eq 0 ]] || fail "--local отказал: $(cat "$err")"
+    grep -qE '^build .*-t aio-test-speech-model ' "$docker_log" \
+        || fail "образ не собран с тегом: $(cat "$docker_log")"
+    grep -qF -- "--build-arg MODEL_ID=$id" "$docker_log" || fail "id модели не передан в сборку"
+    ! grep -qE '^(push|login)' "$docker_log" || fail "--local обращается к реестру"
+    # В образ идут только манифест и файлы из него.
+    diff "$context_log" - <<'EOF' || fail "лишнее или недостающее в контексте сборки"
+./Dockerfile
+./copy-model.sh
+./model/manifest.json
+./model/weights.bin
+./model/whole.int8.onnx
+EOF
+    [[ -z "$(find "$tmp/publish" -maxdepth 1 -name 'canterlot-speech-model.*')" ]] \
+        || fail "временный контекст не убран"
+    ok publish_local_builds_without_push
+}
+
+publish_push_pushes_the_model_tag() {
+    local image=ghcr.io/fenicu/canterlot-speech-model:$id
+    run_publish --package "$package" --push
+    [[ $status -eq 0 ]] || fail "--push отказал: $(cat "$err")"
+    grep -qF -- "-t $image " "$docker_log" || fail "образ не собран как $image"
+    [[ "$(tail -n 1 "$docker_log")" == "push $image" ]] \
+        || fail "последним вызовом не push: $(cat "$docker_log")"
+    ok publish_push_pushes_the_model_tag
+}
+
+publish_needs_an_explicit_mode() {
+    local args
+    for args in "--package $package" "--local x" "--package $package --local x --push"; do
+        # shellcheck disable=SC2086 # аргументы разделяются намеренно
+        run_publish $args
+        [[ $status -eq 2 ]] || fail "«$args» не отказал с usage: $status $(cat "$err")"
+        [[ ! -s "$docker_log" ]] || fail "docker вызван при «$args»"
+    done
+    ok publish_needs_an_explicit_mode
+}
+
+publish_refuses_a_package_that_does_not_match() {
+    local bad=$tmp/publish/bad
+    make_package "$bad" other
+    run_publish --package "$bad" --push
+    [[ $status -ne 0 ]] || fail "чужой манифест принят"
+    grep -qF "speech-models.json expects" "$err" || fail "сообщение: $(cat "$err")"
+    [[ ! -s "$docker_log" ]] || fail "docker вызван с чужим пакетом"
+    rm -rf -- "$bad"
+    cp -r "$package" "$bad"
+    printf 'corrupt\n' >"$bad/weights.bin"
+    run_publish --package "$bad" --push
+    [[ $status -ne 0 ]] || fail "повреждённый файл принят"
+    grep -qF "weights.bin" "$err" || fail "сообщение не называет файл: $(cat "$err")"
+    [[ ! -s "$docker_log" ]] || fail "docker вызван с повреждённым пакетом"
+    ok publish_refuses_a_package_that_does_not_match
+}
+
+copy_into_empty_volume
+copy_does_nothing_on_same_manifest
+copy_replaces_on_changed_manifest
+copy_takes_the_model_id_from_compose
+publish_local_builds_without_push
+publish_push_pushes_the_model_tag
+publish_needs_an_explicit_mode
+publish_refuses_a_package_that_does_not_match

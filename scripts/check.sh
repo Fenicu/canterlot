@@ -377,13 +377,13 @@ else
     printf 'web image: skipped (no changes)\n'
 fi
 
-# --- образ speech ---
-# Тест точки входа подставляет службу и не требует docker: ~секунда.
+# --- образ speech и образ модели ---
+# Тесты точки входа и копирования пакета подставляют службу и docker: ~секунда.
 want_speech_image=$unknown
 ((all)) && want_speech_image=1
 while IFS= read -r path; do
     case "$path" in
-        docker/compose/speech/*)
+        docker/compose/speech/* | scripts/speech/publish-model-image.sh)
             want_speech_image=1
             ;;
     esac
@@ -391,6 +391,7 @@ done <<<"$changed"
 if ((want_speech_image)); then
     stage "speech image"
     bash docker/compose/speech/test-entrypoint.sh
+    bash docker/compose/speech/test-model-image.sh
     stage_done "speech image"
 else
     printf 'speech image: skipped (no changes)\n'
