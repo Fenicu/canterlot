@@ -482,6 +482,10 @@ async fn apply(
                 "idempotency_conflict",
                 "Ключ идемпотентности уже использован с другим запросом".into(),
             ),
+            E::CodexSandboxUnavailable => err(
+                "codex_sandbox_unavailable",
+                "Песочница Codex недоступна на этой машине: смените режим сессии".into(),
+            ),
             E::NotFound | E::ModelUnknown | E::EffortNotAllowed | E::PermissionModeUnknown => {
                 return Err(Status::internal("settings apply failed"));
             }

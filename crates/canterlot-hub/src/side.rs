@@ -54,6 +54,9 @@ pub enum SideError {
     UnsupportedHarness,
     #[error("worker capability missing")]
     CapabilityMissing,
+    /// Копия всегда `read_only`, а песочница Codex на машине не работает.
+    #[error("codex sandbox unavailable")]
+    CodexSandboxUnavailable,
     #[error("conversation is already a side chat")]
     ParentIsSide,
     #[error("parent has no native session yet")]
@@ -90,6 +93,29 @@ pub async fn parent_busy(conn: &mut PgConnection, parent_id: Uuid) -> Result<boo
     .fetch_optional(&mut *conn)
     .await?;
     Ok(row.is_some_and(|(harness, state)| live_fork_harness(&harness) && state != "idle"))
+}
+
+/// Копия разговора `parent_id` не запустится: она `read_only`, а у Codex на его машине нет песочницы.
+pub(crate) async fn codex_sandbox_missing(
+    conn: &mut PgConnection,
+    parent_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "select c.harness, h.sandbox_unavailable
+           from conversations c
+           left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness
+          where c.id=$1",
+    )
+    .bind(parent_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.is_some_and(|(harness, reason)| {
+        crate::conversations::needs_missing_sandbox(
+            &harness,
+            "read_only",
+            reason.as_deref().unwrap_or_default(),
+        )
+    }))
 }
 
 fn assemble_instruction(text: String) -> String {
@@ -205,6 +231,10 @@ pub async fn create(
                     conversation_id: existing,
                     created: false,
                 });
+            }
+            // Уже заведённая копия выше возвращается: история в ней остаётся доступной.
+            if codex_sandbox_missing(&mut *conn, parent_id).await? {
+                return Err(SideError::CodexSandboxUnavailable);
             }
             // Пока откат родителя не засеян, форкать нечего, но копию завести можно: она
             // стартует, когда свежая сессия получит историю.

@@ -256,6 +256,11 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "none",
     message: "Режим разрешений отсутствует в каталоге",
   },
+  codex_sandbox_unavailable: {
+    action: "none",
+    message:
+      "Песочница Codex недоступна на этой машине: режим «только чтение» и боковой чат выключены",
+  },
   settings_midsession_unsupported: {
     action: "none",
     message: "Смена настроек во время исполнения не поддерживается",

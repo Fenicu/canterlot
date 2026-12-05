@@ -156,6 +156,9 @@ pub struct HarnessView {
     pub min_version: Option<String>,
     /// Команда обновления для способа установки; хаб её не выполняет.
     pub update_command: Option<String>,
+    /// Почему песочница харнесса не работает на машине (сейчас только Codex): код вроде
+    /// `bwrap_namespace_denied`; `null`, если работает или воркер старый.
+    pub sandbox_unavailable: Option<String>,
     /// Команды и навыки, которые CLI может выполнить; пусто без `slash_catalog_v1`.
     #[schema(value_type=Vec<CatalogView>)]
     pub catalog: Value,
@@ -294,6 +297,7 @@ pub(crate) async fn load_stored(
                     latest_version: version("latest_version")?,
                     min_version: version("min_version")?,
                     update_command: version("update_command")?,
+                    sandbox_unavailable: version("sandbox_unavailable")?,
                     catalog: h.try_get("catalog")?,
                 })
             })

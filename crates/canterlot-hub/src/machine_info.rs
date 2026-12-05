@@ -49,6 +49,7 @@ fn replace_nul(report: &mut MachineReport) {
             &mut harness.latest_version,
             &mut harness.min_version,
             &mut harness.update_command,
+            &mut harness.sandbox_unavailable,
         ]);
         texts.extend(&mut harness.permission_modes);
         for entry in &mut harness.catalog {
@@ -137,8 +138,8 @@ pub async fn apply_report_with_capabilities(
             .map(|e| json!({"name":e.name,"description":e.description,"kind":e.kind,"argument_hint":e.argument_hint}))
             .collect();
         let account = reported_account(&previous_accounts, h);
-        sqlx::query("insert into machine_harnesses(machine_id,harness,provider,title,images,settings_midsession,permission_modes,models,settings_midsession_effort,installed_version,latest_version,min_version,update_command,catalog,goals,account) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)")
-  .bind(machine_id).bind(&h.harness).bind(&h.provider).bind(&h.title).bind(h.images).bind(h.settings_midsession).bind(json!(h.permission_modes)).bind(json!(models)).bind(h.settings_midsession_effort.unwrap_or(true)).bind(&h.installed_version).bind(&h.latest_version).bind(&h.min_version).bind(&h.update_command).bind(json!(catalog)).bind(h.goals).bind(account).execute(&mut *conn).await?;
+        sqlx::query("insert into machine_harnesses(machine_id,harness,provider,title,images,settings_midsession,permission_modes,models,settings_midsession_effort,installed_version,latest_version,min_version,update_command,catalog,goals,account,sandbox_unavailable) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)")
+  .bind(machine_id).bind(&h.harness).bind(&h.provider).bind(&h.title).bind(h.images).bind(h.settings_midsession).bind(json!(h.permission_modes)).bind(json!(models)).bind(h.settings_midsession_effort.unwrap_or(true)).bind(&h.installed_version).bind(&h.latest_version).bind(&h.min_version).bind(&h.update_command).bind(json!(catalog)).bind(h.goals).bind(account).bind(&h.sandbox_unavailable).execute(&mut *conn).await?;
     }
     let mut released = Vec::new();
     for (harness, provider, old_account) in &previous_accounts {

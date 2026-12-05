@@ -90,6 +90,9 @@ pub enum CreateError {
     EffortNotAllowed,
     #[error("permission mode unknown")]
     PermissionModeUnknown,
+    /// Режим `read_only` без песочницы Codex на машине не запустить.
+    #[error("codex sandbox unavailable")]
+    CodexSandboxUnavailable,
     #[error("profile unknown")]
     ProfileUnknown,
     #[error("resume harness unsupported")]
@@ -1416,6 +1419,12 @@ fn worktree_row(id: Uuid, root: &str, source: &str, base: &str) -> (String, Valu
     (path, row)
 }
 
+/// Сессии Codex в `read_only` нужна его песочница. `reason` — `sandbox_unavailable` харнесса на
+/// машине: воркер при непустом и сам убирает режим из каталога, но отказ называет причину.
+pub(crate) fn needs_missing_sandbox(harness: &str, mode: &str, reason: &str) -> bool {
+    harness == "codex" && mode == "read_only" && !reason.is_empty()
+}
+
 pub(crate) async fn create_in_tx(
     conn: &mut PgConnection,
     req: NewConversation,
@@ -1474,6 +1483,9 @@ pub(crate) async fn create_in_tx(
         .as_deref()
         .filter(|mode| !mode.is_empty())
         .unwrap_or(DEFAULT_PERMISSION_MODE);
+    if needs_missing_sandbox(&req.harness, permission, h.try_get("sandbox_unavailable")?) {
+        return Err(CreateError::CodexSandboxUnavailable);
+    }
     if !h
         .try_get::<Value, _>("permission_modes")?
         .as_array()
@@ -1885,6 +1897,8 @@ pub enum SettingsError {
     EffortNotAllowed,
     #[error("permission mode unknown")]
     PermissionModeUnknown,
+    #[error("codex sandbox unavailable")]
+    CodexSandboxUnavailable,
     #[error("preset unknown")]
     PresetUnknown,
     #[error("settings midsession unsupported")]
@@ -1926,7 +1940,7 @@ pub async fn change_settings(
     let request = json!({"id": id, "settings": patch});
     Ok(idempotency::run_in_tx(pool, owner_id, key, "change_settings", &request, Some(id), move |conn| Box::pin(async move {
         sqlx::query("select q.conversation_id from queue_state q join conversations c on c.id=q.conversation_id where c.id=$1 and c.owner_id=$2 for update of q").bind(id).bind(owner_id).fetch_optional(&mut *conn).await?.ok_or(SettingsError::NotFound)?;
-                let row = sqlx::query("select c.*, m.capabilities, h.models, h.permission_modes, h.settings_midsession, h.settings_midsession_effort from conversations c join machines m on m.id=c.machine_id left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness where c.id=$1 and c.owner_id=$2 for no key update of c").bind(id).bind(owner_id).fetch_optional(&mut *conn).await?.ok_or(SettingsError::NotFound)?;
+                let row = sqlx::query("select c.*, m.capabilities, h.models, h.permission_modes, h.sandbox_unavailable, h.settings_midsession, h.settings_midsession_effort from conversations c join machines m on m.id=c.machine_id left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness where c.id=$1 and c.owner_id=$2 for no key update of c").bind(id).bind(owner_id).fetch_optional(&mut *conn).await?.ok_or(SettingsError::NotFound)?;
                 if !row.try_get::<Vec<String>, _>("capabilities")?.iter().any(|v| v == "pilot_v1") { return Err(SettingsError::CapabilityMissing); }
         let mut pending: Value = row.try_get("pending_settings")?;
         let effort_patched = patch.effort.is_some();
@@ -1955,6 +1969,7 @@ pub async fn change_settings(
         // Модель уже убрана из каталога, но сессия на ней живёт: выбрать её заново нельзя, менять остальное можно.
         if listed.is_none() && pending.get("model").is_some() { return Err(SettingsError::ModelUnknown); }
         if let Some(m) = listed && !m["efforts"].as_array().is_some_and(|v| v.iter().any(|v| v == &effort)) { return Err(SettingsError::EffortNotAllowed); }
+        if needs_missing_sandbox(&row.try_get::<String, _>("harness")?, &permission, row.try_get::<Option<&str>, _>("sandbox_unavailable")?.unwrap_or_default()) { return Err(SettingsError::CodexSandboxUnavailable); }
         let modes: Option<Value> = row.try_get("permission_modes")?;
         if (pending.get("permission_mode").is_some() || !permission.is_empty()) && !modes.as_ref().and_then(Value::as_array).is_some_and(|v| v.iter().any(|v| v == &permission)) { return Err(SettingsError::PermissionModeUnknown); }
         let live = executions::live(conn, id).await?.is_some();

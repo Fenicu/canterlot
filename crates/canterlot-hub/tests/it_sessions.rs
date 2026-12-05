@@ -14,6 +14,8 @@ mod support;
 mod activity;
 #[path = "it/blocks.rs"]
 mod blocks;
+#[path = "it/codex_sandbox.rs"]
+mod codex_sandbox;
 #[path = "it/compaction.rs"]
 mod compaction;
 #[path = "it/composer_drafts.rs"]

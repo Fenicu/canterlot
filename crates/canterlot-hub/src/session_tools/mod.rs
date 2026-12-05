@@ -121,6 +121,8 @@ pub enum ToolErrorCode {
     RemoteWorkDisabled,
     /// Машина — раннер: сессий на ней нет, задачи (`job_run`) идут.
     MachineIsRunner,
+    /// Песочница Codex на машине запуска не работает: `read_only` не запустить.
+    CodexSandboxUnavailable,
     /// Служебный разговор облачных карточек не чат: в него нельзя писать.
     SystemConversation,
     /// `machine: "auto"` без `source`: хаб размещает только задачи с исходниками.
@@ -168,7 +170,7 @@ pub enum ToolErrorCode {
 }
 
 impl ToolErrorCode {
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::UnknownTool,
         Self::SessionNotFound,
         Self::ReadOnlySession,
@@ -182,6 +184,7 @@ impl ToolErrorCode {
         Self::DomainMismatch,
         Self::RemoteWorkDisabled,
         Self::MachineIsRunner,
+        Self::CodexSandboxUnavailable,
         Self::SystemConversation,
         Self::SourceRequired,
         Self::NoRunnerCanSatisfy,
@@ -237,6 +240,7 @@ impl ToolErrorCode {
             Self::DomainMismatch => "domain_mismatch",
             Self::RemoteWorkDisabled => "remote_work_disabled",
             Self::MachineIsRunner => "machine_is_runner",
+            Self::CodexSandboxUnavailable => "codex_sandbox_unavailable",
             Self::SystemConversation => "system_conversation",
             Self::SourceRequired => "source_required",
             Self::NoRunnerCanSatisfy => "no_runner_can_satisfy",
@@ -295,6 +299,9 @@ impl ToolErrorCode {
                 "The owner has not allowed other machines to start work on this machine"
             }
             Self::MachineIsRunner => "This machine is a runner: sessions do not start on it",
+            Self::CodexSandboxUnavailable => {
+                "The Codex sandbox is unavailable on this machine, so read_only cannot run"
+            }
             Self::SystemConversation => {
                 "This is a system conversation: messages and starts are refused"
             }
@@ -368,6 +375,9 @@ impl ToolErrorCode {
             }
             Self::RemoteWorkDisabled => {
                 "Start the session on your own machine, or ask the owner to switch on remote work for that machine in the app."
+            }
+            Self::CodexSandboxUnavailable => {
+                "Pass permission_mode ask or bypass, or use another harness or machine."
             }
             Self::MachineIsRunner => {
                 "Start the session on a worker machine, or run the command there with job_run and machine set to the runner."

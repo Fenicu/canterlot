@@ -1742,6 +1742,31 @@ async fn codex_child_without_a_mode_gets_the_strictest_equivalent(pool: PgPool) 
     );
 }
 
+/// Без песочницы Codex режим `read_only` не запустить: ни явно, ни по умолчанию от `ask`.
+async fn codex_read_only_child_is_refused_without_sandbox(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    sqlx::query(
+        "update machine_harnesses set permission_modes='[\"owner\",\"ask\",\"bypass\"]',
+           sandbox_unavailable='bwrap_namespace_denied' where harness='codex'",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.set_modes(f.parent, "bypass", json!({})).await;
+    let explicit = json!({"harness":"codex","brief":"b","permission_mode":"read_only"});
+    assert_eq!(code(f.spawn(explicit).await), Code::CodexSandboxUnavailable);
+    f.set_modes(f.parent, "ask", json!({})).await;
+    let by_default = json!({"harness":"codex","brief":"b"});
+    assert_eq!(
+        code(f.spawn(by_default).await),
+        Code::CodexSandboxUnavailable
+    );
+    assert!(f.child().await.is_none());
+    f.set_modes(f.parent, "bypass", json!({})).await;
+    let (_, answer) = f.started(json!({"harness":"codex","brief":"b"})).await;
+    assert_eq!(answer["permission_mode"], "bypass");
+}
+
 async fn approved_wider_child_is_rechecked_against_a_narrowed_parent(pool: PgPool) {
     let f = Fx::new(pool).await;
     f.set_modes(f.parent, "ask", json!({})).await;
@@ -2124,6 +2149,7 @@ async fn attachments_preset_and_plan_cases() {
         foreign_attachment_is_refused_for_spawn,
         codex_ask_from_an_ask_parent_needs_the_owner,
         codex_child_without_a_mode_gets_the_strictest_equivalent,
+        codex_read_only_child_is_refused_without_sandbox,
         approved_wider_child_is_rechecked_against_a_narrowed_parent,
         child_cannot_start_with_the_owner_preset,
         direct_spawn_links_the_plan_task,

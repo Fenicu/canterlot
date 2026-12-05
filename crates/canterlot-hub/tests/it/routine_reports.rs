@@ -305,6 +305,37 @@ async fn worker_stops_copies(pool: &PgPool) {
 
 /// Пока откат родителя не засеян, копия отчёта не форкается: форк унёс бы либо откаченный
 /// разговор, либо пустую новую сессию.
+/// Копия отчёта тоже `read_only`: без песочницы Codex запуск отказывает, копии нет.
+#[tokio::test]
+async fn a_codex_report_is_refused_without_the_sandbox() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = session(&f);
+    with_native(&f).await;
+    let schedule = make_schedule(&f, "Стендап").await;
+    sqlx::query("update conversations set harness='codex' where id=$1")
+        .bind(f.seed.conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,images,settings_midsession,
+                                       permission_modes,models,sandbox_unavailable)
+         values($1,'codex','codex','Codex',true,true,'[\"bypass\"]','[]','bwrap_namespace_denied')",
+    )
+    .bind(f.seed.machine_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let now = Utc::now();
+    make_due(&pool, schedule, now - TimeDelta::seconds(30)).await;
+    scheduler(&f).tick(now).await.unwrap();
+    let run = latest_run(&pool, schedule).await;
+    let detail = wait_run(&pool, run, "failed").await;
+    assert_eq!(detail["reason"], "codex_sandbox_unavailable", "{detail}");
+    assert!(copies(&pool, f.seed.conversation_id).await.is_empty());
+}
+
 #[tokio::test]
 async fn a_report_waits_while_the_parent_rewind_is_not_seeded() {
     let pool = canterlot_hub::testkit::db().await;

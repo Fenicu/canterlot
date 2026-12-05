@@ -136,6 +136,7 @@ error_codes! {
     ModelUnknown => "model_unknown", 422, Browser, Never, "Модель отсутствует в каталоге харнесса";
     EffortNotAllowed => "effort_not_allowed", 422, Browser, Never, "Усилие недоступно для модели";
     PermissionModeUnknown => "permission_mode_unknown", 422, Browser, Never, "Режим разрешений отсутствует в каталоге";
+    CodexSandboxUnavailable => "codex_sandbox_unavailable", 409, Browser, Never, "Песочница Codex недоступна на этой машине: режим «только чтение» и боковой чат выключены";
     SettingsMidsessionUnsupported => "settings_midsession_unsupported", 422, Browser, Never, "Смена настроек во время исполнения не поддерживается";
     ProfileUnknown => "profile_unknown", 422, Browser, Never, "Пресет инструкций не найден";
     WorkdirNotAllowed => "workdir_not_allowed", 422, Browser, Never, "Рабочий каталог вне разрешённых корней";
@@ -314,6 +315,7 @@ impl From<crate::side::SideError> for ApiError {
             E::NotFound => Self::new(ErrorCode::NotFound),
             E::UnsupportedHarness => refusal("unsupported_harness"),
             E::CapabilityMissing => Self::new(ErrorCode::CapabilityMissing),
+            E::CodexSandboxUnavailable => Self::new(ErrorCode::CodexSandboxUnavailable),
             E::ParentIsSide => refusal("side_of_side"),
             E::NoNativeId => refusal("side_not_started"),
             E::ParentBusy => refusal("side_parent_busy"),
@@ -362,6 +364,7 @@ impl From<crate::conversations::SettingsError> for ApiError {
             E::CapabilityMissing => ErrorCode::CapabilityMissing,
             E::EffortNotAllowed => ErrorCode::EffortNotAllowed,
             E::PermissionModeUnknown => ErrorCode::PermissionModeUnknown,
+            E::CodexSandboxUnavailable => ErrorCode::CodexSandboxUnavailable,
             E::PresetUnknown => ErrorCode::ProfileUnknown,
             E::MidsessionUnsupported => ErrorCode::SettingsMidsessionUnsupported,
             E::IdempotencyConflict => ErrorCode::IdempotencyConflict,
@@ -743,6 +746,7 @@ impl From<crate::conversations::CreateError> for ApiError {
             E::ModelUnknown => ErrorCode::ModelUnknown,
             E::EffortNotAllowed => ErrorCode::EffortNotAllowed,
             E::PermissionModeUnknown => ErrorCode::PermissionModeUnknown,
+            E::CodexSandboxUnavailable => ErrorCode::CodexSandboxUnavailable,
             E::ProfileUnknown => ErrorCode::ProfileUnknown,
             E::WorkdirNotAllowed => ErrorCode::WorkdirNotAllowed,
             E::ResumeHarnessUnsupported => ErrorCode::ResumeHarnessUnsupported,

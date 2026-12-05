@@ -19689,6 +19689,7 @@
           "model_unknown",
           "effort_not_allowed",
           "permission_mode_unknown",
+          "codex_sandbox_unavailable",
           "settings_midsession_unsupported",
           "profile_unknown",
           "workdir_not_allowed",
@@ -20718,6 +20719,13 @@
           },
           "provider": {
             "type": "string"
+          },
+          "sandbox_unavailable": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Почему песочница харнесса не работает на машине (сейчас только Codex): код вроде\n`bwrap_namespace_denied`; `null`, если работает или воркер старый."
           },
           "settings_midsession": {
             "type": "boolean"

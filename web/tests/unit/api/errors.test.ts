@@ -67,6 +67,7 @@ const ALL_ERROR_CODES: ErrorCode[] = [
   "model_unknown",
   "effort_not_allowed",
   "permission_mode_unknown",
+  "codex_sandbox_unavailable",
   "settings_midsession_unsupported",
   "profile_unknown",
   "workdir_not_allowed",
@@ -155,7 +156,7 @@ describe("api/errors", () => {
   });
 
   it("error_actions_cover_every_code_in_the_api_error_table", () => {
-    expect(ALL_ERROR_CODES.length).toBe(102);
+    expect(ALL_ERROR_CODES.length).toBe(103);
 
     for (const code of ALL_ERROR_CODES) {
       const err = new ApiError(

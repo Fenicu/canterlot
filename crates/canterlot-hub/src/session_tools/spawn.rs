@@ -420,6 +420,7 @@ fn create_error(error: CreateError) -> ToolError {
         }
         CreateError::MachineIsRunner => ToolErrorCode::MachineIsRunner,
         CreateError::CapabilityMissing => ToolErrorCode::CapabilityMissing,
+        CreateError::CodexSandboxUnavailable => ToolErrorCode::CodexSandboxUnavailable,
         CreateError::HarnessUnknown => ToolErrorCode::HarnessUnknown,
         CreateError::ModelUnknown => ToolErrorCode::ModelUnknown,
         CreateError::EffortNotAllowed => ToolErrorCode::EffortNotAllowed,
@@ -444,6 +445,8 @@ fn create_error(error: CreateError) -> ToolError {
 pub(crate) struct Catalog {
     models: Vec<Value>,
     modes: Vec<Value>,
+    /// `sandbox_unavailable` харнесса: пусто — песочница работает.
+    sandbox_unavailable: String,
 }
 
 impl Catalog {
@@ -452,18 +455,20 @@ impl Catalog {
         machine: Uuid,
         harness: &str,
     ) -> Result<Self, ToolError> {
-        let row: Option<(Value, Value)> = sqlx::query_as(
-            "select models,permission_modes from machine_harnesses
+        let row: Option<(Value, Value, String)> = sqlx::query_as(
+            "select models,permission_modes,sandbox_unavailable from machine_harnesses
              where machine_id=$1 and harness=$2",
         )
         .bind(machine)
         .bind(harness)
         .fetch_optional(conn)
         .await?;
-        let (models, modes) = row.ok_or_else(|| ToolError::new(ToolErrorCode::HarnessUnknown))?;
+        let (models, modes, sandbox_unavailable) =
+            row.ok_or_else(|| ToolError::new(ToolErrorCode::HarnessUnknown))?;
         Ok(Self {
             models: models.as_array().cloned().unwrap_or_default(),
             modes: modes.as_array().cloned().unwrap_or_default(),
+            sandbox_unavailable,
         })
     }
 
@@ -814,6 +819,9 @@ pub(crate) async fn validate(
         args.permission_mode.as_deref(),
         remote,
     )?;
+    if conversations::needs_missing_sandbox(&harness, &mode, &catalog.sandbox_unavailable) {
+        return Err(ToolError::new(ToolErrorCode::CodexSandboxUnavailable));
+    }
     if !catalog.has_mode(&mode) {
         return Err(invalid());
     }

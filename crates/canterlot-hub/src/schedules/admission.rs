@@ -1394,6 +1394,13 @@ async fn start_report_copy(
     if source.native.is_none() && !source.rewinding {
         return Err(Skip::new(RunState::Failed, "no_native_session"));
     }
+    // Копия отчёта `read_only`: без песочницы Codex она не запустится.
+    if crate::side::codex_sandbox_missing(tx, parent_id)
+        .await
+        .map_err(db)?
+    {
+        return Err(Skip::new(RunState::Failed, "codex_sandbox_unavailable"));
+    }
     let copy = crate::side::insert_copy_in_tx(tx, schedule.owner_id, parent_id, &parent, "report")
         .await
         .map_err(|error| {
