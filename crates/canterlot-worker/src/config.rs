@@ -56,6 +56,30 @@ pub struct WorkerConfig {
     /// подключается вовсе.
     #[serde(default)]
     pub shutdown_inhibit: bool,
+    /// `[container]`: воркер работает в контейнере, и его остановка забирает все процессы.
+    #[serde(default)]
+    pub container: ContainerConfig,
+}
+
+/// `[container]`. Без `enabled` воркер ведёт себя как нативный: перезапуск не трогает
+/// сопровождения и задачи.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContainerConfig {
+    pub enabled: bool,
+    /// Сколько после сигнала остановки ждать записи итогов; меньше `stop_grace_period`
+    /// compose (60 с), после него контейнер убивают.
+    #[serde(with = "humantime_serde")]
+    pub drain_timeout: Duration,
+}
+
+impl Default for ContainerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            drain_timeout: Duration::from_secs(45),
+        }
+    }
 }
 
 /// `[runners]`: носитель ведёт перечисленные раннеры, если хаб тоже назвал их своими.

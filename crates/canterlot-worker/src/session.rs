@@ -662,6 +662,8 @@ pub struct Worker {
     store: StoreThread,
     state: watch::Sender<SessionState>,
     runtime_dir: Option<PathBuf>,
+    /// Оболочка задач на месте; `None` — этот же исполняемый файл.
+    job_shim_exe: Option<PathBuf>,
     manager: Option<ExecutionManager>,
     relay: Option<mpsc::Receiver<SjRelay>>,
     limits_cache: LimitsCache,
@@ -875,6 +877,7 @@ impl Worker {
             store: StoreThread::new(store),
             state: watch::channel(SessionState::Disconnected).0,
             runtime_dir,
+            job_shim_exe: None,
             manager: None,
             relay: None,
         }
@@ -896,6 +899,12 @@ impl Worker {
         source: std::sync::Arc<dyn crate::machine::metrics::MetricsSource>,
     ) -> Self {
         self.metrics = source;
+        self
+    }
+
+    /// Тестовый шов: в тестах «этот же исполняемый файл» — бинарник тестов.
+    pub fn with_job_shim_exe(mut self, exe: impl Into<PathBuf>) -> Self {
+        self.job_shim_exe = Some(exe.into());
         self
     }
 
@@ -1162,7 +1171,9 @@ impl Worker {
             self.config.data_dir.clone(),
             self.config.execution.allowed_workdir_roots.clone(),
             self.config.jobs.clone(),
-            std::env::current_exe().unwrap_or_default(),
+            self.job_shim_exe
+                .clone()
+                .unwrap_or_else(|| std::env::current_exe().unwrap_or_default()),
             lease_socket,
         ));
         if let Some(jobs) = manager.jobs() {
@@ -1205,6 +1216,8 @@ impl Worker {
                 _ => {}
             }
         }
+        // До проверки владения: она отличает остановку с контейнером от гибели сопровождения.
+        manager.set_container(self.config.container.clone());
         manager
             .startup_verify()
             .await
@@ -1216,6 +1229,19 @@ impl Worker {
             manager.shared(),
             manager.shared().shutdown.clone(),
         )));
+        // В контейнере сигнал остановки сначала заканчивает сессии и задачи; соединение с хабом
+        // тем временем живёт, и итоги уходят сразу, если он отвечает.
+        let mut _container_drain = None;
+        if self.config.container.enabled {
+            let (drained, after_drain) = watch::channel(false);
+            let drain = manager.container_drain();
+            let mut signal = std::mem::replace(&mut shutdown, after_drain);
+            _container_drain = Some(AbortOnDrop(tokio::spawn(async move {
+                stopped(&mut signal).await;
+                drain.await;
+                let _ = drained.send(true);
+            })));
+        }
         self.manager = Some(manager);
         self.relay = Some(relay);
         let hub_url =

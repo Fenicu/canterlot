@@ -153,6 +153,7 @@ impl Fixture {
             hub_dial: None,
             runners: Default::default(),
             shutdown_inhibit: false,
+            container: Default::default(),
         };
         let mut fixture = Self {
             pool: pool.clone(),

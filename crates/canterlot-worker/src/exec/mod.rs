@@ -356,6 +356,10 @@ pub(crate) struct Shared {
     pub held_starts: Mutex<Vec<Command>>,
     /// Хаб последнего рукопожатия принимает `stopped(machine_shutdown)`.
     pub hub_shutdown_stop: AtomicBool,
+    /// `[container]`; ставит сеанс. Без него остановка воркера процессы не трогает.
+    pub container: OnceCell<crate::config::ContainerConfig>,
+    /// Контейнер останавливается: новые задачи на месте ждут следующего запуска.
+    pub container_stopping: AtomicBool,
     #[cfg(feature = "fault-injection")]
     pub fail_actor: Mutex<usize>,
     #[cfg(feature = "fault-injection")]
@@ -629,6 +633,92 @@ pub struct ExecutionManager {
     shutdown: watch::Sender<bool>,
 }
 
+/// Сколько из срока остановки контейнера остаётся после принудительного конца сопровождения:
+/// на запись итога в журнал и выход воркера.
+const CONTAINER_RECORD_RESERVE: Duration = Duration::from_secs(5);
+/// Повтор остановки: старт, бывший в полёте на момент сигнала, получает её после присоединения.
+const CONTAINER_RESEND: Duration = Duration::from_secs(1);
+
+/// Контейнер уходит вместе со всеми процессами. Приём новой работы закрыт, исполнения
+/// останавливаются с итогом `machine_shutdown`, задачи на месте получают тот же код. Готово,
+/// когда итоги записаны в локальные журналы: подтверждения хаба не ждём, факты уйдут после
+/// перезапуска обычным повтором.
+async fn drain_container(shared: Arc<Shared>) {
+    let Some(config) = shared.container.get().cloned() else {
+        return;
+    };
+    shared.container_stopping.store(true, Ordering::SeqCst);
+    shared.machine_shutdown.store(true, Ordering::SeqCst);
+    let budget = config.drain_timeout;
+    let deadline = tokio::time::Instant::now() + budget;
+    let stop_by = deadline
+        .checked_sub(CONTAINER_RECORD_RESERVE.min(budget / 2))
+        .unwrap_or(deadline);
+    tracing::info!(
+        kind = "container_drain",
+        budget_ms = budget.as_millis() as u64,
+        "worker is stopping; ending sessions and jobs"
+    );
+    let jobs = async {
+        if let Some(jobs) = shared.jobs.get() {
+            jobs.drain().await;
+        }
+    };
+    let manager = ShutdownDrain {
+        shared: shared.clone(),
+    }
+    .manager();
+    let executions = async {
+        let mut sent: Option<tokio::time::Instant> = None;
+        while executions_open(&shared).await {
+            if sent.is_none_or(|at| at.elapsed() >= CONTAINER_RESEND) {
+                let left = stop_by.saturating_duration_since(tokio::time::Instant::now());
+                manager.machine_shutdown(left).await;
+                sent = Some(tokio::time::Instant::now());
+            }
+            tokio::time::sleep(SHUTDOWN_POLL).await;
+        }
+    };
+    let drained = tokio::time::timeout_at(deadline, async { tokio::join!(jobs, executions) }).await;
+    match drained {
+        Ok(_) => tracing::info!(kind = "container_drained", "outcomes are recorded"),
+        Err(_) => tracing::warn!(
+            kind = "container_drain_overdue",
+            "not every outcome was recorded before the deadline"
+        ),
+    }
+}
+
+/// Есть ли живое исполнение, журнал которого ещё не закрыт. Потерянные не в счёт: их
+/// сопровождения уже нет.
+async fn executions_open(shared: &Arc<Shared>) -> bool {
+    let records = shared
+        .store
+        .call(|store| Ok(open(store)?.ownership().unreleased()))
+        .await;
+    let Ok(records) = records else {
+        return false;
+    };
+    let live: Vec<PathBuf> = {
+        let infos = shared.infos.lock().expect("infos lock");
+        records
+            .into_iter()
+            .filter(|record| {
+                Uuid::parse_str(&record.execution_id)
+                    .ok()
+                    .and_then(|id| infos.get(&id))
+                    .is_none_or(|info| {
+                        !info.retired && !info.lost_journal && info.state != "owner_lost"
+                    })
+            })
+            .map(|record| PathBuf::from(record.exec_dir))
+            .collect()
+    };
+    tokio::task::spawn_blocking(move || live.iter().any(|dir| lost::closed_reason(dir).is_none()))
+        .await
+        .unwrap_or(false)
+}
+
 /// Менеджер над тем же общим состоянием для стока выключения. Свой канал остановки у него
 /// пустой: его `Drop` не останавливает акторов настоящего менеджера.
 struct ShutdownDrain {
@@ -738,6 +828,15 @@ impl ExecutionManager {
             self.route(command).await?;
         }
         Ok(())
+    }
+
+    pub fn set_container(&self, config: crate::config::ContainerConfig) {
+        let _ = self.shared.container.set(config);
+    }
+
+    /// Остановка контейнера, не зависящая от хаба: см. [`drain_container`].
+    pub fn container_drain(&self) -> impl Future<Output = ()> + Send + 'static {
+        drain_container(self.shared.clone())
     }
 
     /// Возможность `shutdown_stop_v1` из ответа хаба на рукопожатие.
@@ -900,6 +999,8 @@ impl ExecutionManager {
                 machine_shutdown: AtomicBool::new(false),
                 held_starts: Mutex::default(),
                 hub_shutdown_stop: AtomicBool::new(false),
+                container: OnceCell::new(),
+                container_stopping: AtomicBool::new(false),
                 #[cfg(feature = "fault-injection")]
                 fail_actor: Mutex::new(0),
                 #[cfg(feature = "fault-injection")]
@@ -1369,7 +1470,18 @@ impl ExecutionManager {
                 manager::close_never_started(&self.shared, record, lost, start).await?;
                 continue;
             }
+            // Контейнер остановили вместе с сопровождением, уже закрывшим журнал: это не
+            // его гибель, итог известен. Перезагрузка хоста после остановки ничего не меняет.
+            let stopped_with_container = verified.is_err()
+                && !lost
+                && self.shared.container.get().is_some_and(|c| c.enabled)
+                && lost::closed_reason(std::path::Path::new(&record.exec_dir)).as_deref()
+                    == Some(lost::MACHINE_SHUTDOWN.outcome());
             match verified {
+                Err(_) if stopped_with_container => {
+                    tracing::info!(execution_id = %id, kind = "machine_shutdown_recovered", "execution ended with the previous container");
+                    lost::watch(&self.shared, record, Some(lost::MACHINE_SHUTDOWN));
+                }
                 Ok(linked) => {
                     if lost {
                         let seq =
@@ -1517,6 +1629,12 @@ impl ExecutionManager {
         if let Kind::RevokeSecret(request) = kind {
             let request = request.clone();
             self.revoke_secret(command, request);
+            return Ok(());
+        }
+        // Команда остаётся в хранилище неподтверждённой: сеанс доиграет её после перезапуска.
+        if matches!(kind, Kind::StartInPlaceJob(_))
+            && self.shared.container_stopping.load(Ordering::SeqCst)
+        {
             return Ok(());
         }
         if matches!(kind, Kind::StartInPlaceJob(_) | Kind::CancelInPlaceJob(_)) {

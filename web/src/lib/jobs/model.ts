@@ -192,6 +192,8 @@ export function reasonText(reason: string | null | undefined): string {
       return 'отменена агентом';
     case 'launch_interrupted':
       return 'запуск прерван сбоем машины';
+    case 'machine_shutdown':
+      return 'остановлена выключением машины';
     case 'staging_failed':
       return 'не удалось подвезти код';
     default:

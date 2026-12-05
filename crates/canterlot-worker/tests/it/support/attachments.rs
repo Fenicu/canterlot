@@ -191,6 +191,7 @@ impl Fixture {
             hub_dial: None,
             runners: Default::default(),
             shutdown_inhibit: false,
+            container: Default::default(),
         };
         let conversation = testkit::seed_conversation(pool, owner, machine.machine_id).await;
         sqlx::query("update conversations set workdir=$2,harness='synthetic' where id=$1")

@@ -78,6 +78,7 @@ async fn fixture(
         hub_dial: None,
         runners: Default::default(),
         shutdown_inhibit: false,
+        container: Default::default(),
     };
     (directory, secrets_guard, config, store)
 }

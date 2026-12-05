@@ -98,6 +98,7 @@ describe('job text', () => {
     expect(reasonText('canceled_by_owner')).toBe('отменена владельцем');
     expect(reasonText('canceled_by_caller')).toBe('отменена агентом');
     expect(reasonText('launch_interrupted')).toBe('запуск прерван сбоем машины');
+    expect(reasonText('machine_shutdown')).toBe('остановлена выключением машины');
     expect(reasonText('workdir_refused')).toBe('Каталог не подходит');
     expect(reasonText('mode_too_narrow')).toBe('Отказ: режим не позволяет');
     expect(reasonText(null)).toBe('');

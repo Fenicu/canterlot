@@ -201,6 +201,8 @@ pub struct JobManager {
     rt: JobsRuntime,
     sink: Arc<dyn JobSink>,
     enabled: AtomicBool,
+    /// Контейнер останавливается: наблюдатели обрывают свои попытки.
+    draining: AtomicBool,
     tracked: Mutex<HashSet<(String, u32)>>,
     uploading: Mutex<HashSet<(String, u32)>>,
     chunks: broadcast::Sender<JobLogChunk>,
@@ -219,6 +221,7 @@ impl JobManager {
             rt,
             sink,
             enabled: AtomicBool::new(false),
+            draining: AtomicBool::new(false),
             tracked: Mutex::default(),
             uploading: Mutex::default(),
             chunks: broadcast::channel(64).0,
@@ -449,6 +452,38 @@ impl JobManager {
         });
     }
 
+    /// Остановка контейнера: обрывает незаконченные попытки и возвращается, когда у каждой
+    /// итог записан на диск. Хаб не нужен: факт уйдёт из файлов после перезапуска.
+    pub async fn drain(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+        loop {
+            let progressed = self.progress.notified();
+            let data_dir = self.rt.data_dir.clone();
+            let open = tokio::task::spawn_blocking(move || {
+                list_attempts(&data_dir)
+                    .into_iter()
+                    .any(|(job_id, attempt)| {
+                        !attempt_dir(&data_dir, &job_id, attempt)
+                            .join(state::RESULT)
+                            .exists()
+                    })
+            })
+            .await
+            .unwrap_or(false);
+            if !open {
+                return;
+            }
+            tokio::select! {
+                _ = progressed => {}
+                _ = tokio::time::sleep(self.rt.poll_interval) => {}
+            }
+        }
+    }
+
+    fn draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
+
     /// Отчёт при подключении: каждая попытка, которую воркер помнит, с последним состоянием.
     pub async fn report(&self) -> JobsReport {
         let data_dir = self.rt.data_dir.clone();
@@ -590,6 +625,7 @@ fn outcome_name(outcome: JobOutcome) -> &'static str {
         JobOutcome::TimedOut => "timed_out",
         JobOutcome::Canceled => "canceled",
         JobOutcome::LaunchInterrupted => "launch_interrupted",
+        JobOutcome::MachineShutdown => "machine_shutdown",
         JobOutcome::WorkdirRefused => "workdir_refused",
         JobOutcome::Unspecified => "unspecified",
     }
@@ -603,6 +639,7 @@ fn outcome_code(name: &str) -> JobOutcome {
         JobOutcome::Canceled,
         JobOutcome::LaunchInterrupted,
         JobOutcome::WorkdirRefused,
+        JobOutcome::MachineShutdown,
     ]
     .into_iter()
     .find(|outcome| outcome_name(*outcome) == name)
@@ -718,6 +755,15 @@ impl Watcher {
     /// Оболочка ещё не записала `pid`: команда заведомо не запускалась.
     async fn before_pid(&mut self, spec: &Spec) -> Step {
         let cancel = self.cancel_requested();
+        if self.manager.draining() && !cancel {
+            // Метка не даст оболочке запустить команду, а без `pid` её и не было.
+            let _ = touch(&self.dir.join(state::MACHINE_SHUTDOWN));
+            let _ = touch(&self.dir.join(ABANDONED));
+            if read_leader(&self.dir).is_none() {
+                self.finish(JobOutcome::MachineShutdown, None, None).await;
+            }
+            return Step::Continue;
+        }
         if self.child.is_none() && self.launched_at.is_none() {
             if cancel {
                 self.finish(JobOutcome::Canceled, None, None).await;
@@ -804,6 +850,13 @@ impl Watcher {
             self.finish_by_exit(spec, code, at).await;
             return Step::Continue;
         }
+        if self.manager.draining() {
+            // Метка раньше сигнала: смерть команды от него не должна читаться как её сбой.
+            if touch(&self.dir.join(state::MACHINE_SHUTDOWN)).is_ok() {
+                self.cancel_group(leader).await;
+            }
+            return Step::Continue;
+        }
         if !state::is_same_process(leader) && state::session_members(leader).is_empty() {
             // Оболочка исчезла, не записав код выхода: убита снаружи или упала.
             self.finish(JobOutcome::Failed, None, None).await;
@@ -875,6 +928,13 @@ impl Watcher {
     /// Записывает итог на диск; факт и загрузка журнала идут следующим шагом.
     async fn finish(&mut self, outcome: JobOutcome, exit_code: Option<i32>, at: Option<u64>) {
         self.stream_final();
+        let outcome = if outcome != JobOutcome::Succeeded
+            && self.dir.join(state::MACHINE_SHUTDOWN).exists()
+        {
+            JobOutcome::MachineShutdown
+        } else {
+            outcome
+        };
         let view = LogView::open(&self.dir);
         let finished_at = at.unwrap_or_else(now_ms);
         let duration = read_started(&self.dir)

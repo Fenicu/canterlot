@@ -725,6 +725,9 @@ enum JobOutcome {
   // Занятая попытка не дошла до записи `pid`: команда заведомо не запускалась.
   JOB_OUTCOME_LAUNCH_INTERRUPTED = 5;
   JOB_OUTCOME_WORKDIR_REFUSED = 6;
+  // Воркер в контейнере остановлен вместе с задачей (`[container]`). Хаб прежнего выпуска
+  // читает незнакомое значение как обычный `failed`.
+  JOB_OUTCOME_MACHINE_SHUTDOWN = 7;
 }
 
 // Итог попытки. Для `canceled` он подтверждает, что группа процессов исчезла.

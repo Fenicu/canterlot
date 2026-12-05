@@ -612,6 +612,7 @@ impl ProtocolHub {
             hub_dial,
             runners: Default::default(),
             shutdown_inhibit: false,
+            container: Default::default(),
             ca_cert,
             token_file,
             machine_id: Uuid::now_v7(),

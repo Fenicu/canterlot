@@ -49,6 +49,7 @@ fn finished_state(outcome: i32) -> (State, Option<&'static str>) {
         JobOutcome::Canceled => (State::Canceled, None),
         JobOutcome::LaunchInterrupted => (State::Failed, Some("launch_interrupted")),
         JobOutcome::WorkdirRefused => (State::Failed, Some("workdir_refused")),
+        JobOutcome::MachineShutdown => (State::Failed, Some("machine_shutdown")),
         JobOutcome::Failed | JobOutcome::Unspecified => (State::Failed, None),
     }
 }

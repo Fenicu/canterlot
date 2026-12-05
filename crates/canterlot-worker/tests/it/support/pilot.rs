@@ -519,6 +519,7 @@ impl Pilot {
             hub_dial: None,
             runners: Default::default(),
             shutdown_inhibit: false,
+            container: Default::default(),
             secrets,
             memory: Default::default(),
             jobs: Default::default(),

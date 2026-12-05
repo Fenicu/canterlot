@@ -45,6 +45,12 @@ pub(super) struct Exit {
     outcome: &'static str,
 }
 
+impl Exit {
+    pub(super) fn outcome(self) -> &'static str {
+        self.outcome
+    }
+}
+
 pub(super) const SUPERVISOR_DIED: Exit = Exit {
     state: "failed",
     outcome: "supervisor_died",
@@ -57,6 +63,29 @@ pub(super) const MACHINE_REBOOTED: Exit = Exit {
     state: "stopped",
     outcome: "machine_rebooted",
 };
+
+/// Итог исполнения, остановленного вместе с контейнером: сопровождение успело закрыть свой
+/// журнал и убито уже после этого.
+pub(super) const MACHINE_SHUTDOWN: Exit = Exit {
+    state: "stopped",
+    outcome: "machine_shutdown",
+};
+
+/// Причина, с которой сопровождение закрыло свой журнал; `None`, пока журнал открыт или
+/// не читается. Закрытие — всегда последняя запись.
+pub(super) fn closed_reason(exec_dir: &Path) -> Option<String> {
+    let journal = Journal::open_read_only(&exec_dir.join("sj")).ok()?;
+    let last = journal.last_seq();
+    let record = journal
+        .read_from(last, MAX_EVENT_BATCH_BYTES)
+        .ok()?
+        .into_iter()
+        .find(|record| record.seq == last)?;
+    match RecordBody::decode(record.payload.as_slice()).ok()?.body? {
+        Body::JournalClosed(closed) => Some(closed.reason),
+        _ => None,
+    }
+}
 
 struct Drain {
     journal: ReadOnlyJournal,

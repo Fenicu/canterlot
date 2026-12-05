@@ -57,6 +57,9 @@ const WAIT: Duration = Duration::from_secs(60);
 type Identity = (u32, u64);
 type ProcessHistory = Arc<Mutex<BTreeSet<(Identity, bool)>>>;
 
+#[path = "container_shutdown.rs"]
+mod container_shutdown;
+
 fn hub_timers() -> HubTimers {
     HubTimers {
         dispatch_sweep: Duration::from_millis(20),
@@ -420,6 +423,7 @@ impl Fixture {
             hub_dial: None,
             runners: Default::default(),
             shutdown_inhibit: false,
+            container: Default::default(),
         };
         let owner = hub.installation.owner_id;
         let conversation = testkit::seed_conversation(pool, owner, machine.machine_id).await;
@@ -500,6 +504,7 @@ impl Fixture {
         let runtime_dir = self.runtime_dir();
         let worker = Worker::new(self.config.clone(), store)
             .with_runtime_dir(runtime_dir)
+            .with_job_shim_exe(env!("CARGO_BIN_EXE_canterlot-worker"))
             .with_session_probe(self.session_probe.clone());
         let state = worker.state();
         let (stop, shutdown) = watch::channel(false);
