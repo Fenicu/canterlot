@@ -1495,6 +1495,8 @@ async fn truncated_dump_rejected() -> TestResult {
         error,
         "bootstrap failed at backup: pg_restore_failed status=1"
     );
+    // Тот же отказ дал бы и сбой на оглавлении: оно прошло, не прошло только полное чтение.
+    assert_eq!(fs::read_to_string(&log)?, "--list 0\n/dev/null 1\n");
     assert!(dumps(&fx).is_empty(), "{:?}", dumps(&fx));
     assert!(!fx.paths.backups.join("attempt.json").exists());
     assert!(
