@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 async-trait = "0.1.92"
+canterlot-dbtools = { path = "../canterlot-dbtools" }
 canterlot-pki = { path = "../canterlot-pki" }
 canterlot-proto = { path = "../canterlot-proto" }
 chrono = { version = "0.4.45", features = ["serde"] }

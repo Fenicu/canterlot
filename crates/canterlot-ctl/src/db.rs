@@ -2,13 +2,10 @@
 //! сверка миграций. Живая база `canterlot` никогда не удаляется: удалить можно только
 //! служебную базу отката, а её имя проверяет конструктор `ScratchDb`.
 
-use std::{
-    collections::BTreeMap,
-    fs,
-    io::ErrorKind,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, path::Path};
 
+use async_trait::async_trait;
+use canterlot_dbtools::DumpTools;
 use serde::Deserialize;
 
 use crate::{
@@ -90,41 +87,54 @@ fn pg_tool(layout: &Layout, tool: &str, args: &[&str]) -> Cmd {
     compose(layout, &all)
 }
 
-/// Файл рядом с дампом, в который он пишется до проверки.
-pub fn partial_path(dump: &Path) -> PathBuf {
-    let mut name = dump.file_name().unwrap_or_default().to_os_string();
-    name.push(".partial");
-    dump.with_file_name(name)
+pub use canterlot_dbtools::partial_path;
+
+/// Инструменты дампа установщика: `pg_dump` и `pg_restore` в контейнере postgres.
+struct ComposeDump<'a> {
+    runner: &'a dyn Runner,
+    layout: &'a Layout,
 }
 
-fn remove_if_exists(path: &Path) -> Result<(), CtlError> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
+#[async_trait]
+impl DumpTools for ComposeDump<'_> {
+    type Error = CtlError;
+
+    async fn dump(&self, archive: &Path) -> Result<(), CtlError> {
+        let inner = pg_tool(self.layout, "pg_dump", &["-Fc", "-d", LIVE_DB]);
+        run_ok(self.runner, "pg_dump", redirect(archive, false, inner)).await?;
+        Ok(())
+    }
+
+    async fn list(&self, archive: &Path) -> Result<Vec<u8>, CtlError> {
+        let inner = pg_tool(self.layout, "pg_restore", &["--list"]);
+        let out = run_ok(
+            self.runner,
+            "pg_restore --list",
+            redirect(archive, true, inner),
+        )
+        .await?;
+        Ok(out.stdout)
+    }
+
+    async fn read(&self, archive: &Path) -> Result<(), CtlError> {
+        let inner = pg_tool(self.layout, "pg_restore", &["-f", "/dev/null"]);
+        run_ok(
+            self.runner,
+            "pg_restore read",
+            redirect(archive, true, inner),
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn without_migrations(&self) -> CtlError {
+        CtlError::BadOutput("dump table of contents has no _sqlx_migrations".into())
     }
 }
 
-/// `pg_dump -Fc` живой базы в `dump`: сначала в `.partial`, после проверки чтения —
-/// переименование. Неудача удаляет недописанный файл, чтобы не держать занятое место.
+/// `pg_dump -Fc` живой базы в `dump`, порядок — [`canterlot_dbtools::dump_verified`].
 pub async fn dump(runner: &dyn Runner, layout: &Layout, dump: &Path) -> Result<(), CtlError> {
-    let partial = partial_path(dump);
-    remove_if_exists(&partial)?;
-    let inner = pg_tool(layout, "pg_dump", &["-Fc", "-d", LIVE_DB]);
-    let result = async {
-        run_ok(runner, "pg_dump", redirect(&partial, false, inner)).await?;
-        verify_dump(runner, layout, &partial).await
-    }
-    .await;
-    if let Err(err) = result {
-        remove_if_exists(&partial)?;
-        return Err(err);
-    }
-    fs::rename(&partial, dump)?;
-    if let Some(parent) = dump.parent() {
-        fs::File::open(parent)?.sync_all()?;
-    }
-    Ok(())
+    canterlot_dbtools::dump_verified(&ComposeDump { runner, layout }, dump).await
 }
 
 /// Дамп читается целиком, и в его оглавлении есть таблица миграций.
@@ -133,28 +143,7 @@ pub async fn verify_dump(
     layout: &Layout,
     dump: &Path,
 ) -> Result<(), CtlError> {
-    let list = run_ok(
-        runner,
-        "pg_restore --list",
-        redirect(dump, true, pg_tool(layout, "pg_restore", &["--list"])),
-    )
-    .await?;
-    if !String::from_utf8_lossy(&list.stdout).contains("_sqlx_migrations") {
-        return Err(CtlError::BadOutput(
-            "dump table of contents has no _sqlx_migrations".into(),
-        ));
-    }
-    run_ok(
-        runner,
-        "pg_restore read",
-        redirect(
-            dump,
-            true,
-            pg_tool(layout, "pg_restore", &["-f", "/dev/null"]),
-        ),
-    )
-    .await?;
-    Ok(())
+    canterlot_dbtools::verify(&ComposeDump { runner, layout }, dump).await
 }
 
 /// Восстановление дампа в уже созданную служебную базу; живая база не затрагивается.
@@ -386,6 +375,8 @@ pub fn compare_migrations(manifest_json: &str, applied: &[String]) -> Result<(),
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn manifest(rows: &[(i64, &str)]) -> String {
