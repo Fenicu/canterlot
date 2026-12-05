@@ -384,8 +384,9 @@ async fn origin_change_rewrites_only_hub_toml(pool: PgPool) -> TestResult {
     fx.env.origin = new.origin;
     bootstrap(&fx).await?;
     let mut after = files(&fx);
-    before.remove("etc/hub/hub.toml");
-    after.remove("etc/hub/hub.toml");
+    for changed in ["etc/hub/hub.toml", "data/bootstrap-state.json"] {
+        assert_ne!(before.remove(changed), after.remove(changed), "{changed}");
+    }
     assert_eq!(after, before);
     let config = HubConfig::load(fx.paths.hub_toml())?;
     assert_eq!(
@@ -472,6 +473,10 @@ async fn ownership_follows_worker_uid(pool: PgPool) -> TestResult {
             "{name}"
         );
     }
+    assert_eq!(
+        owner(&fx.paths.data.join("bootstrap-state.json")),
+        (980, 980)
+    );
     // Чужих файлов тома воркера `init` не трогает.
     assert_eq!(owner(&fx.paths.worker_conf.join("foreign")), (0, 0));
     assert_eq!(owner(&fx.paths.hub_toml()), (980, 980));
@@ -974,6 +979,166 @@ fn cli_run(fx: &Fx, origin: &str) -> (bool, String) {
     )
 }
 
+fn signin_lines(log: &str) -> Vec<&str> {
+    log.lines()
+        .filter(|line| line.starts_with("canterlot: sign-in link:"))
+        .collect()
+}
+
+/// Строки со ссылкой одного успешного запуска.
+fn signin_run(fx: &Fx, origin: &str) -> Vec<String> {
+    let (ok, log) = cli_run(fx, origin);
+    assert!(ok, "{log}");
+    signin_lines(&log).into_iter().map(String::from).collect()
+}
+
+/// Токен из строки; ссылка должна вести на `origin`.
+fn linked_token(line: &str, origin: &str) -> String {
+    line.split_whitespace()
+        .find_map(|word| word.strip_prefix(&format!("{origin}/recover#")))
+        .unwrap_or_else(|| panic!("no link on {origin}: {line}"))
+        .to_owned()
+}
+
+async fn redeem(pool: &PgPool, token: &str) -> Option<Uuid> {
+    let mut conn = pool.acquire().await.unwrap();
+    canterlot_hub::owner_auth::recovery::redeem(&mut conn, token)
+        .await
+        .unwrap()
+}
+
+async fn owner_id(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar("select owner_id from installation")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn add_password(pool: &PgPool) {
+    sqlx::query("insert into owner_passwords (owner_id, phc) values ($1, 'synthetic')")
+        .bind(owner_id(pool).await)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn add_passkey(pool: &PgPool) {
+    sqlx::query(
+        "insert into owner_passkeys (id, owner_id, credential_id, passkey, name)
+         values ($1, $2, '\x01'::bytea, '{}'::jsonb, 'synthetic')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(owner_id(pool).await)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn recorded_origin(fx: &Fx) -> String {
+    let text = fs::read_to_string(fx.paths.data.join("bootstrap-state.json")).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    value["last_origin"].as_str().unwrap().to_owned()
+}
+
+async fn signin_link_when_no_credential(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    let lines = signin_run(&fx, ORIGIN);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let minutes: f64 = sqlx::query_scalar(
+        "select extract(epoch from expires_at-created_at)::float8/60 from owner_recovery_tokens",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!((9.9..=10.1).contains(&minutes), "{minutes}");
+    assert_eq!(
+        redeem(&pool, &linked_token(&lines[0], ORIGIN)).await,
+        Some(owner_id(&pool).await)
+    );
+    assert_eq!(recorded_origin(&fx), ORIGIN);
+    // Пока входа нет, каждый запуск даёт свежую ссылку.
+    assert_eq!(signin_run(&fx, ORIGIN).len(), 1);
+    Ok(())
+}
+
+async fn no_signin_link_with_password(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    sqlx::query("delete from owner_recovery_tokens")
+        .execute(&pool)
+        .await?;
+    add_password(&pool).await;
+    assert_eq!(signin_run(&fx, ORIGIN), Vec::<String>::new());
+    // С паролем смена адреса не мешает войти, даже если есть и ключи доступа.
+    add_passkey(&pool).await;
+    assert_eq!(
+        signin_run(&fx, "https://chat.example.com"),
+        Vec::<String>::new()
+    );
+    assert_eq!(count(&pool, "owner_recovery_tokens").await, 0);
+    // Адрес запоминается и без ссылки: иначе позже сравнивать было бы не с чем.
+    assert_eq!(recorded_origin(&fx), "https://chat.example.com");
+    Ok(())
+}
+
+async fn signin_link_after_origin_change(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    assert_eq!(signin_run(&fx, ORIGIN).len(), 1);
+    add_passkey(&pool).await;
+    assert_eq!(signin_run(&fx, ORIGIN), Vec::<String>::new());
+
+    let moved = "https://chat.example.com";
+    let lines = signin_run(&fx, moved);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(
+        redeem(&pool, &linked_token(&lines[0], moved)).await,
+        Some(owner_id(&pool).await)
+    );
+    assert_eq!(recorded_origin(&fx), moved);
+    assert_eq!(signin_run(&fx, moved), Vec::<String>::new());
+    Ok(())
+}
+
+async fn printed_recovery_command_runs(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    let lines = signin_run(&fx, ORIGIN);
+    let (_, command) = lines[0].split_once("run: ").expect(&lines[0]);
+    assert_eq!(
+        command,
+        format!(
+            "docker compose exec hub canterlot-hub auth recovery-link --config {}",
+            fx.paths.hub_toml().display()
+        )
+    );
+    let args = command
+        .strip_prefix("docker compose exec hub canterlot-hub ")
+        .unwrap()
+        .split(' ');
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_canterlot-hub"))
+        .args(args)
+        .env_clear()
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    assert_eq!(
+        redeem(&pool, &linked_token(stdout.trim_end(), ORIGIN)).await,
+        Some(owner_id(&pool).await)
+    );
+    Ok(())
+}
+
+/// Строка из `docker compose logs init` рассчитана на копирование как есть.
+#[test]
+fn recovery_command_in_the_container_is_the_documented_one() {
+    assert_eq!(
+        canterlot_hub::bootstrap::recovery_command(&AioPaths::default()),
+        "docker compose exec hub canterlot-hub auth recovery-link --config /etc/canterlot/hub/hub.toml"
+    );
+}
+
 /// `bootstrap run` по этапам: классификация, первая установка и её обрыв, потеря томов,
 /// повторные запуски и смена настроек. Перед каждым случаем база возвращается к пустой.
 #[tokio::test]
@@ -1016,6 +1181,10 @@ async fn bootstrap_cases() {
         worker_lost_volume_rotates,
         worker_revoked_stays_revoked,
         worker_conf_symlinks_are_not_followed,
+        signin_link_when_no_credential,
+        no_signin_link_with_password,
+        signin_link_after_origin_change,
+        printed_recovery_command_runs,
     );
 }
 

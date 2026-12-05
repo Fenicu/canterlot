@@ -18,11 +18,13 @@ mod config;
 mod fresh;
 mod fsx;
 mod secrets;
+mod signin;
 mod worker;
 
 pub use classify::{BrokenReason, InstallState, classify};
 pub use config::{BootstrapEnv, HostPort, TlsMode, caddy_upstream_ip, render_hub_toml};
 pub use secrets::create_secrets;
+pub use signin::recovery_command;
 
 /// Пользователь, от которого образ хаба выполняет `serve`.
 pub const HUB_UID: u32 = 980;
@@ -272,22 +274,13 @@ async fn run_on(
     hooks.after(Step::Worker);
     apply_ownership(env, paths).map_err(|error| BootstrapError::io("ownership", &error))?;
     hooks.after(Step::Ownership);
-    signin_step(pool, env, paths).await?;
+    signin::announce(pool, env, paths).await?;
     hooks.after(Step::Signin);
     Ok(())
 }
 
 /// Место для проверенного дампа перед миграцией инициализированной базы. Пока пусто.
 async fn backup_before_migration(_pool: &PgPool, _paths: &AioPaths) -> Result<(), BootstrapError> {
-    Ok(())
-}
-
-/// Место для ссылки первого входа. Пока пусто.
-async fn signin_step(
-    _pool: &PgPool,
-    _env: &BootstrapEnv,
-    _paths: &AioPaths,
-) -> Result<(), BootstrapError> {
     Ok(())
 }
 
@@ -430,7 +423,7 @@ fn write_config(env: &BootstrapEnv, paths: &AioPaths, url: &str) -> Result<(), B
 /// Файлы, которые `init` сам пишет в тома, где пишет и другой uid. Только им и корню тома
 /// он меняет владельца: обходить такие тома от root нельзя.
 const WORKER_FILES: [&str; 3] = ["worker.toml", "token", "ca.pem"];
-const DATA_FILES: [&str; 1] = ["installation-id"];
+const DATA_FILES: [&str; 2] = ["installation-id", signin::STATE_FILE];
 
 /// `hub-etc` и `hub-data` читает `serve` от uid 980, `worker-conf` — воркер. Повторяется
 /// каждый запуск, поэтому смена `CANTERLOT_UID` доходит до тома. Ключ УЦ хабу не нужен и
