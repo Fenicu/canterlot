@@ -5,7 +5,7 @@
   import { intents } from '#lib/ops/intent.js';
   import { stopSession } from '#lib/screens/chat/controls.js';
   import { isTouchPrimary } from '#lib/composer/sendRules.js';
-  import { PERMISSION_MODES, effortLabel, permissionHint, permissionLabel, permissionValue } from '#lib/format/labels.js';
+  import { PERMISSION_MODES, effortLabel, permissionLabel, permissionPickerHint, permissionValue } from '#lib/format/labels.js';
   import { catalogModelLabel } from '#lib/format/modelResolution.js';
   import ModelResolutionNote from './ModelResolutionNote.svelte';
   import { onMount, untrack } from 'svelte';
@@ -443,7 +443,7 @@
             <Select id="sheet-effort" label="Усилие" options={effortOptions} bind:value={effort} onchange={() => void saveEffort(effort)} />
           </div>
           <ModelResolutionNote entry={harness?.models.find((entry) => entry.id === model)} />
-          <Select id="sheet-permission" label="Режим разрешений" hint={permissionHint(permission, harness?.provider ?? item.harness?.provider)} options={permissionOptions} bind:value={permission} onchange={() => void savePermission(permission)} />
+          <Select id="sheet-permission" label="Режим разрешений" hint={permissionPickerHint(permission, harness?.provider ?? item.harness?.provider, harness?.sandbox_unavailable)} options={permissionOptions} bind:value={permission} onchange={() => void savePermission(permission)} />
           <Toggle block label="Автопродолжение после лимитов" bind:checked={crunch} />
           {#if crunch}
             <Textarea id="sheet-resume" label="Текст продолжения" rows={2} bind:value={resumeText} onblur={() => void saveCrunch()} />

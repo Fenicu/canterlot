@@ -41,7 +41,7 @@
 		PERMISSION_MODES,
 		effortLabel,
 		modelLabel,
-		permissionHint,
+		permissionPickerHint,
 		permissionLabel,
 		modelImagesNote,
 		permissionValue,
@@ -380,7 +380,7 @@
 				options={permissionOptions}
 				bind:value={selectedPermission}
 				disabled={locked}
-				hint={[permissionHint(selectedPermission, provider), pending?.permission_mode ? 'Применится со следующего хода' : ''].filter(Boolean).join(' ')}
+				hint={[permissionPickerHint(selectedPermission, provider, harness?.sandbox_unavailable), pending?.permission_mode ? 'Применится со следующего хода' : ''].filter(Boolean).join(' ')}
 				error={permissionError ?? undefined}
 			/>
 		</div>

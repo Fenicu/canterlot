@@ -166,6 +166,7 @@ export function detailText(raw: string | null | undefined, now: number = Date.no
 const REFUSAL_TEXT: Record<string, string> = {
   not_in_whitelist: 'не в белом списке владельца',
   permission_mode_too_wide: 'режим разрешений шире родительского',
+  codex_sandbox_unavailable: 'песочница Codex недоступна на машине запуска',
   machine_unavailable: 'машина недоступна',
   capability_missing: 'требуется обновление воркера',
   no_executor_available: 'нет доступного исполнителя',

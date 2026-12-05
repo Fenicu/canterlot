@@ -8,7 +8,7 @@
   import type { components } from '#lib/api/generated/openapi.js';
   import { browserRuntime } from '#lib/app/browser.js';
   import type { Runtime } from '#lib/app/runtime.js';
-  import { DEFAULT_PERMISSION_MODE, permissionHint, permissionLabel } from '#lib/format/labels.js';
+  import { DEFAULT_PERMISSION_MODE, permissionLabel, permissionPickerHint } from '#lib/format/labels.js';
   import { unconfirmed } from '#lib/ops/journal.js';
   import { limitThresholds } from '#lib/stores/limitThresholds.svelte.js';
   import AttachmentTile from '#lib/timeline/AttachmentTile.svelte';
@@ -195,7 +195,7 @@
       <Segmented name="branch-harness" label="Агент" options={harnesses.map((item) => ({ value: item.id, label: item.title }))} bind:value={harness} />
       <ModelPickers {models} {harness} bind:modelId bind:effort />
       {#if permissionOptions.length > 0}
-        <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={permissionHint(permission, selectedHarness?.provider ?? 'claude')} />
+        <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={permissionPickerHint(permission, selectedHarness?.provider ?? 'claude', selectedHarness?.sandbox_unavailable)} />
       {/if}
       <Select label="Инструкции" options={presetOptions} bind:value={profile} hint={selectedPreset?.description} />
       {#if error}<p class="error" role="alert">{error}</p>{/if}

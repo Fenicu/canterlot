@@ -4,7 +4,7 @@
   import { errorText } from '#lib/api/errors.js';
   import { ApiError } from '#lib/api/http.js';
   import { catalogModelLabel } from '#lib/format/modelResolution.js';
-  import { DEFAULT_PERMISSION_MODE, effortLabel, permissionHint, permissionLabel } from '#lib/format/labels.js';
+  import { DEFAULT_PERMISSION_MODE, effortLabel, permissionLabel, permissionPickerHint } from '#lib/format/labels.js';
   import type { Runtime } from '#lib/app/runtime.js';
   import type { SchedulesStore } from '#lib/stores/schedules.svelte.js';
   import Button from '#lib/ui/Button.svelte';
@@ -334,7 +334,7 @@
       {/if}
       <Select label="Инструкции" options={presetOptions} bind:value={presetId} hint={presets.find((item) => item.id === presetId)?.description} />
       {#if permissionOptions.length > 0}
-        <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={permissionHint(permission, selectedHarness?.provider ?? 'claude')} />
+        <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={permissionPickerHint(permission, selectedHarness?.provider ?? 'claude', selectedHarness?.sandbox_unavailable)} />
       {/if}
       <Select label="Группа" options={groupOptions} bind:value={groupId} />
     {:else}

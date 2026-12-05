@@ -89,6 +89,20 @@ export function permissionHint(value: Value, provider: Value): string {
   return lookup(PERMISSION_HINTS[family] ?? {}, permissionValue(value)) ?? "";
 }
 
+const CODEX_SANDBOX_NOTE =
+  "Песочница Codex недоступна на этой машине, поэтому режим «только чтение» выключен.";
+
+/** Подсказка выбора режима: у выбранного режима своя, плюс почему на машине нет «только чтения». */
+export function permissionPickerHint(
+  value: Value,
+  provider: Value,
+  sandboxUnavailable: string | null | undefined,
+): string {
+  return [permissionHint(value, provider), sandboxUnavailable ? CODEX_SANDBOX_NOTE : ""]
+    .filter(Boolean)
+    .join(" ");
+}
+
 /** Каталог машины пуст: у агента нет ни одной доступной модели. */
 export const NO_MODELS_HINT =
   "Этому агенту на машине недоступна ни одна модель: проверьте его вход и список провайдеров.";

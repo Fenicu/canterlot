@@ -12,7 +12,7 @@
   import { browserRuntime } from '#lib/app/browser.js';
   import { catalogModelLabel } from '#lib/format/modelResolution.js';
   import ModelPickers from './ModelPickers.svelte';
-  import { DEFAULT_PERMISSION_MODE, effortLabel, permissionHint, permissionLabel } from '#lib/format/labels.js';
+  import { DEFAULT_PERMISSION_MODE, effortLabel, permissionLabel, permissionPickerHint } from '#lib/format/labels.js';
   import Button from '#lib/ui/Button.svelte';
   import Segmented from '#lib/ui/Segmented.svelte';
   import Select from '#lib/ui/Select.svelte';
@@ -357,7 +357,7 @@
       <ModelPickers {models} {harness} bind:modelId bind:effort />
     {/if}
     {#if permissionOptions.length > 0}
-      <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={permissionHint(permission, provider)} />
+      <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={permissionPickerHint(permission, provider, selectedHarness?.sandbox_unavailable)} />
     {/if}
     <Select label="Инструкции" options={presetOptions} bind:value={profile} hint={selectedPreset?.description} />
     <Toggle block label="Кранч" hint="Продолжать после восстановления лимитов" bind:checked={crunch} />
