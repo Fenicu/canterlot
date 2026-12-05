@@ -1,0 +1,42 @@
+закоммить в main и запушить
+открой pull request с этим патчем
+посмотри логи nginx за последний час
+запусти session spawn с задачей bugfix
+поправь JSON в docker compose
+создай ветку feature oauth и заребейзь её на main
+смерджи develop в main через rebase
+откати последний коммит и запушь с флагом force
+покажи git diff по файлу README
+запусти cargo test для пакета canterlot speech
+подними docker compose и покажи логи воркера
+проверь статус NETCONF сессии на роутере
+прокинуть VPN до офиса не получается
+отправь JSON с полями session id и route в POST запросе
+закрой issue про пустой pull request
+напиши unit тест для функции session spawn
+обнови dockerfile и пересобери image
+прочитай конфиг nginx и поправь upstream
+закоммить изменения в CHANGELOG и запушить тег
+открой терминал и запусти make lint
+посмотри метрики prometheus за сегодня
+поправь YAML манифеста и примени через kubectl
+сделай cherry pick коммита из ветки hotfix
+покажи вывод команды git status и git log
+запусти end to end тесты для PWA
+проверь DNS запись для api сервера
+обнови зависимости через npm install
+задекодить base64 токен из секрета
+создай milestone и привяжи к нему pull request
+сделай squash коммитов перед мерджем в main
+посмотри трейсы в jaeger по service worker
+проверь health check эндпоинта dictation
+перезапусти systemd юнит canterlot speech
+залей артефакты сборки в registry
+исправь flaky тест в gate пайплайне
+покажи diff последнего force push
+выкати релиз через скрипт release ship
+замерджи staging в production после code review
+пришли curl запросом JSON на webhook
+проверь latency gRPC между хабом и воркером
+настрой port forwarding для postgres
+выведи список docker volume и удали лишние
