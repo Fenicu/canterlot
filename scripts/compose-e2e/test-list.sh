@@ -40,6 +40,18 @@ status=0
 "$here/run.sh" --images /dev/null --report /dev/null --case no_such_case >/dev/null 2>&1 || status=$?
 [[ "$status" == 2 ]] || fail "an unknown case must exit 2, got $status"
 
+# build-dist.sh: справка и отказ от непустого каталога наступают до аренды и сборки.
+help=$("$here/build-dist.sh" --help) || fail "build-dist.sh --help failed"
+[[ "$help" == *"build-dist.sh <out-dir>"* ]] || fail "build-dist.sh --help shows no usage:
+$help"
+busy=$(mktemp -d "${TMPDIR:-/tmp}/aio-test-list.XXXXXX")
+trap 'rm -rf -- "$busy"' EXIT
+touch "$busy/keep"
+status=0
+said=$("$here/build-dist.sh" "$busy" 2>&1) || status=$?
+[[ "$status" == 1 && "$said" == *"is not empty"* ]] || fail "a non-empty out dir must be refused, got $status: $said"
+[[ "$(ls -A "$busy")" == keep ]] || fail "build-dist.sh touched the refused directory"
+
 python3 -B -c 'import ast, pathlib, sys
 for path in sys.argv[1:]:
     ast.parse(pathlib.Path(path).read_text(), path)' "$here"/*.py

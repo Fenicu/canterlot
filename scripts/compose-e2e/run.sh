@@ -5,7 +5,12 @@
 #   canterlot-worker lease run --kind gate --label compose-e2e -- \
 #       scripts/compose-e2e/run.sh --images images.json --report report.json
 #
-#   --images F           images.json кандидата (docker/compose/build-images.sh)
+# Образы кандидата без тега: dist из рабочей копии, затем сборка образов.
+#
+#   scripts/compose-e2e/build-dist.sh /tmp/aio-e2e-dist
+#   docker/compose/build-images.sh --prefix aio-test --out images.json /tmp/aio-e2e-dist X.Y.Z
+#
+#   --images F          images.json кандидата (docker/compose/build-images.sh)
 #   --report F           куда писать JSON-отчёт; журналы упавших случаев — рядом в *-logs/
 #   --case NAME          только этот случай (повторяемый)
 #   --previous-images F  images.json прежнего выпуска для случаев обновления
