@@ -23,6 +23,7 @@ uid_change
 offline_first_start
 partial_loss_hub_etc
 partial_loss_pg_secret
+origin_change
 update_between_releases
 update_retry_after_failure"
 

@@ -610,6 +610,52 @@ def partial_loss_pg_secret(ctx):
     return {"line": lines[0].strip()}
 
 
+@case("origin_change", "origin")
+def origin_change(ctx):
+    def start():
+        stack = ctx.new_stack("origin")
+        stack.up(timeout=900)
+
+    stack = ctx.stack("origin", start)
+    stack.wait_hub()
+    stack.sign_in()
+    # Владелец только с ключом входа (Review Focus 5): без этого init печатает ссылку на
+    # каждом запуске и смена адреса ничего не доказала бы. Ключ — строка в базе: init
+    # смотрит лишь на её наличие.
+    stack.sql("insert into owner_passkeys (id, owner_id, credential_id, passkey, name) "
+              "select gen_random_uuid(), id, '\\x00'::bytea, '{}'::jsonb, 'e2e' from owners")
+    again = stack.compose("run", "--rm", "-T", "init", timeout=300)
+    check(d.SIGNIN_PREFIX not in again.stdout + again.stderr,
+          "init printed a link to a passkey owner although the origin did not change")
+    before = identity(stack)
+    hub_before = stack.inspect("hub", "{{.Id}}")
+
+    old = stack.origin
+    # Меняется только CANTERLOT_ORIGIN; TLS off допускает localhost и 127.0.0.1.
+    stack.origin = f"http://127.0.0.1:{stack.port}"
+    stack.write_env()
+    stack.up(timeout=600)
+    lines = stack.read_init_link()
+    check(len(lines) == 1 and stack.init_link.startswith(stack.origin + "/"),
+          f"init printed {len(lines)} sign-in lines for {stack.origin} (was {old})")
+    check(identity(stack) == before, "installation identity changed")
+    stack.api = d.Api(stack.origin)
+    stack.wait_hub()
+    status = stack.api.sign_in(stack.init_link)
+    if status == 200:
+        return {"hub_recreated": stack.inspect("hub", "{{.Id}}") != hub_before}
+    # Для отчёта: прежний ли это процесс хаба и помогает ли его пересоздание.
+    kept = stack.inspect("hub", "{{.Id}}") == hub_before
+    stack.up("--force-recreate", "--no-deps", "hub", timeout=600)
+    stack.wait_hub()
+    wait_for("hub healthy", lambda: stack.inspect("hub", "{{.State.Health.Status}}") == "healthy", 180, 2)
+    after = d.Api(stack.origin).sign_in(stack.init_link)
+    raise Failure(
+        f"init printed a fresh link for {stack.origin}, but the running hub answered it with HTTP {status}"
+        f" (hub container {'was not recreated by `up -d`' if kept else 'was recreated'}); after"
+        f" `up -d --force-recreate hub` the same link gives HTTP {after}")
+
+
 # --- обновление ---
 
 
