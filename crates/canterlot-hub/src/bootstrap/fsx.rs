@@ -117,11 +117,14 @@ pub fn read_short(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     Ok((data.len() as u64 <= limit).then_some(data))
 }
 
-/// Как [`write_atomic`], но файл с тем же содержимым не переписывается.
+/// Как [`write_atomic`], но файл с тем же содержимым не переписывается. Читается не больше
+/// ожидаемой длины и байта сверх неё: в томе другого uid может лежать что угодно.
 pub fn write_if_changed(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
-    if let Some(mut file) = open_plain(path)? {
+    if let Some(file) = open_plain(path)? {
         let mut current = Vec::new();
-        file.read_to_end(&mut current)?;
+        (&file)
+            .take(contents.len() as u64 + 1)
+            .read_to_end(&mut current)?;
         if current == contents {
             if file.metadata()?.mode() & 0o7777 != mode {
                 file.set_permissions(Permissions::from_mode(mode))?;

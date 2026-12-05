@@ -1000,6 +1000,26 @@ async fn worker_conf_symlinks_are_not_followed(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+/// Том пишет и uid воркера: огромный разреженный файл на месте любого из трёх не должен
+/// читаться в память целиком ради сравнения.
+async fn worker_conf_huge_leftovers_are_replaced(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    let ca = fs::read(fx.paths.worker_conf.join("ca.pem"))?;
+    let config = fs::read(fx.paths.worker_conf.join("worker.toml"))?;
+    for name in WORKER_FILE_NAMES {
+        fs::File::options()
+            .write(true)
+            .open(fx.paths.worker_conf.join(name))?
+            .set_len(1 << 43)?;
+    }
+    bootstrap(&fx).await?;
+    assert_eq!(fs::read(fx.paths.worker_conf.join("ca.pem"))?, ca);
+    assert_eq!(fs::read(fx.paths.worker_conf.join("worker.toml"))?, config);
+    assert!(verified(&pool, &slot_token(&fx)).await.is_some());
+    Ok(())
+}
+
 const ORIGIN: &str = "http://localhost:8480";
 
 /// `bootstrap run` так, как его видит `docker compose logs init`.
@@ -1226,6 +1246,7 @@ async fn bootstrap_cases() {
         worker_lost_volume_rotates,
         worker_revoked_stays_revoked,
         worker_conf_symlinks_are_not_followed,
+        worker_conf_huge_leftovers_are_replaced,
         signin_link_when_no_credential,
         no_signin_link_with_password,
         signin_link_after_origin_change,
