@@ -1595,6 +1595,66 @@ async fn lost_dump_of_a_half_done_attempt_is_refused() -> TestResult {
     Ok(())
 }
 
+/// Первая из двух миграций прошла, вторая упала, а том `backups` (или только запись о
+/// попытке) пропал. Повтор не вправе принять промежуточную схему за исходную и снять с неё
+/// «проверенный» дамп: откатываться тогда было бы не к чему.
+#[tokio::test]
+async fn lost_backups_of_a_half_done_attempt_are_refused() -> TestResult {
+    let (pool, fx) = installed().await;
+    upgrade(&fx, &[FIRST, BROKEN_SECOND]).await.unwrap_err();
+    let original = dumps(&fx)[0].clone();
+    fs::remove_dir_all(&fx.paths.backups)?;
+    for _ in 0..2 {
+        let error = upgrade(&fx, &[FIRST, SECOND])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(&format!(
+                "bootstrap failed at backup: backup_unusable dump={original} "
+            )),
+            "{error}"
+        );
+        assert!(
+            error.ends_with("see docs/deploy/compose.md#restore"),
+            "{error}"
+        );
+        assert!(dumps(&fx).is_empty(), "{:?}", dumps(&fx));
+        assert!(!has_table(&pool, "aio_second").await);
+    }
+    Ok(())
+}
+
+/// Пропала только запись в `backups`, а дамп цел: повтор берёт его, а не снимает новый.
+#[tokio::test]
+async fn lost_attempt_record_keeps_the_original_dump() -> TestResult {
+    let (_pool, mut fx) = installed().await;
+    upgrade(&fx, &[FIRST, BROKEN_SECOND]).await.unwrap_err();
+    let original = dumps(&fx);
+    let record = attempt(&fx);
+    fs::remove_file(fx.paths.backups.join("attempt.json"))?;
+    fx.env.pg_tools.pg_dump = vec!["false".into()];
+    upgrade(&fx, &[FIRST, SECOND]).await?;
+    assert_eq!(dumps(&fx), original);
+    assert_eq!(attempt(&fx)["from"], record["from"]);
+    assert_eq!(attempt(&fx)["dump"], record["dump"]);
+    Ok(())
+}
+
+/// Оконченная попытка потерей `backups` следующему обновлению не мешает.
+#[tokio::test]
+async fn lost_backups_after_a_successful_start_do_not_block() -> TestResult {
+    let (pool, fx) = installed().await;
+    upgrade(&fx, &[FIRST]).await?;
+    record_start(&fx.paths.started_marker(), 900_001)?;
+    upgrade(&fx, &[FIRST]).await?;
+    fs::remove_dir_all(&fx.paths.backups)?;
+    upgrade(&fx, &[FIRST, SECOND]).await?;
+    assert_eq!(dumps(&fx).len(), 1);
+    assert!(has_table(&pool, "aio_second").await);
+    Ok(())
+}
+
 #[tokio::test]
 async fn prune_only_after_successful_start() -> TestResult {
     let (_pool, fx) = installed().await;
@@ -1881,7 +1941,12 @@ async fn database_behind_the_attempt_is_dumped_anew() -> TestResult {
     let first = dumps(&fx);
     let mut record = attempt(&fx);
     record["from"] = "900000".into();
-    fs::write(fx.paths.backups.join("attempt.json"), record.to_string())?;
+    for path in [
+        fx.paths.backups.join("attempt.json"),
+        fx.paths.attempt_copy(),
+    ] {
+        fs::write(path, record.to_string())?;
+    }
     upgrade(&fx, &[FIRST]).await?;
     assert_eq!(dumps(&fx).len(), 2);
     assert_ne!(attempt(&fx)["dump"], first[0].as_str());

@@ -1,5 +1,6 @@
 //! Проверенный дамп перед миграцией инициализированной базы и учёт попытки обновления в
-//! `backups/attempt.json`.
+//! `backups/attempt.json` и его копии в `hub-etc`. Копия главная: том `backups` может
+//! потеряться вместе с дампом, и без неё повтор принял бы промежуточную схему за исходную.
 //!
 //! Попытка открыта (`migrating`), пока хаб не стартовал на целевой или на нынешней схеме.
 //! Повтор открытой попытки берёт её дамп и не снимает новый: база может стоять на
@@ -195,8 +196,16 @@ fn attempt_path(paths: &AioPaths) -> PathBuf {
     paths.backups.join("attempt.json")
 }
 
+/// Копия в `hub-etc`; запись в `backups` — только когда копии нет.
 fn read_attempt(paths: &AioPaths) -> Result<Option<Attempt>, BootstrapError> {
-    let Some(text) = fsx::read_plain(&attempt_path(paths)).map_err(io_error)? else {
+    match read_record(&paths.attempt_copy())? {
+        Some(attempt) => Ok(Some(attempt)),
+        None => read_record(&attempt_path(paths)),
+    }
+}
+
+fn read_record(path: &Path) -> Result<Option<Attempt>, BootstrapError> {
+    let Some(text) = fsx::read_plain(path).map_err(io_error)? else {
         return Ok(None);
     };
     let invalid = || BootstrapError::Restore {
@@ -212,10 +221,15 @@ fn read_attempt(paths: &AioPaths) -> Result<Option<Attempt>, BootstrapError> {
         .ok_or_else(invalid)
 }
 
+/// Обе записи ложатся на диск до первой миграции.
 fn write_attempt(paths: &AioPaths, attempt: &Attempt) -> Result<(), BootstrapError> {
     let text = serde_json::to_string(attempt)
         .map_err(|_| BootstrapError::failed("backup", "attempt_encode"))?;
-    fsx::write_atomic(&attempt_path(paths), format!("{text}\n").as_bytes(), 0o600).map_err(io_error)
+    let text = format!("{text}\n");
+    for path in [attempt_path(paths), paths.attempt_copy()] {
+        fsx::write_atomic(&path, text.as_bytes(), 0o600).map_err(io_error)?;
+    }
+    Ok(())
 }
 
 /// Отметка успешного старта хаба на схеме `schema`.

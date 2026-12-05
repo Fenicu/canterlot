@@ -106,6 +106,11 @@ impl AioPaths {
     pub fn started_marker(&self) -> PathBuf {
         self.data.join("started-schema")
     }
+    /// Копия `backups/attempt.json` в `hub-etc`, который пишет только root: потеря тома
+    /// `backups` между повторами обновления не должна стирать память о начатой попытке.
+    pub fn attempt_copy(&self) -> PathBuf {
+        self.etc.join("update-attempt.json")
+    }
     pub fn pg_password_file(&self) -> PathBuf {
         self.pg_secret.join("password")
     }
