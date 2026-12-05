@@ -141,6 +141,7 @@ publish_local_builds_without_push() {
     # В образ идут только манифест и файлы из него.
     diff "$context_log" - <<'EOF' || fail "лишнее или недостающее в контексте сборки"
 ./Dockerfile
+./GIGAAM-LICENSE
 ./copy-model.sh
 ./model/manifest.json
 ./model/weights.bin
@@ -149,6 +150,28 @@ EOF
     [[ -z "$(find "$tmp/publish" -maxdepth 1 -name 'canterlot-speech-model.*')" ]] \
         || fail "временный контекст не убран"
     ok publish_local_builds_without_push
+}
+
+# MIT требует отдавать веса вместе с текстом лицензии. Она лежит вне /model/, чтобы не
+# менять пакет, его манифест и копирование в том.
+publish_ships_the_model_license() {
+    local image_dir=docker/compose/speech/model-image
+    grep -qxF 'COPY GIGAAM-LICENSE /licenses/GigaAM-LICENSE' "$image_dir/Dockerfile" \
+        || fail "образ не кладёт лицензию в /licenses/"
+    grep -qF 'Permission is hereby granted' "$image_dir/GIGAAM-LICENSE" 2>/dev/null \
+        || fail "в репозитории нет текста лицензии GigaAM"
+
+    # Копия скрипта и каталога образа без лицензии.
+    local bare=$tmp/publish/repo
+    mkdir -p "$bare/scripts/speech" "$bare/$image_dir"
+    cp "$publish" "$bare/scripts/speech/"
+    cp "$image_dir/Dockerfile" "$image_dir/copy-model.sh" "$bare/$image_dir/"
+    local publish=$bare/scripts/speech/publish-model-image.sh
+    run_publish --package "$package" --push
+    [[ $status -ne 0 ]] || fail "образ без лицензии принят"
+    grep -qF "GIGAAM-LICENSE" "$err" || fail "сообщение не называет лицензию: $(cat "$err")"
+    [[ ! -s "$docker_log" ]] || fail "docker вызван без лицензии"
+    ok publish_ships_the_model_license
 }
 
 publish_push_pushes_the_model_tag() {
@@ -194,6 +217,7 @@ copy_does_nothing_on_same_manifest
 copy_replaces_on_changed_manifest
 copy_takes_the_model_id_from_compose
 publish_local_builds_without_push
+publish_ships_the_model_license
 publish_push_pushes_the_model_tag
 publish_needs_an_explicit_mode
 publish_refuses_a_package_that_does_not_match

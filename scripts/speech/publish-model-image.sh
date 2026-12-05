@@ -51,6 +51,9 @@ fi
 id=$(jq -er .default "$list") || die "no default model in $list"
 expected=$(jq -er --arg id "$id" '.models[] | select(.id == $id) | .manifest_sha256' "$list") \
     || die "no manifest sha256 for $id in $list"
+# Веса GigaAM под MIT: образ без текста лицензии не публикуется.
+license=$image_dir/GIGAAM-LICENSE
+[[ -s "$license" ]] || die "no license text: $license"
 manifest=$package/manifest.json
 [[ -f "$manifest" ]] || die "no manifest.json in $package"
 actual=$(sha256sum "$manifest" | cut -d' ' -f1)
@@ -60,7 +63,7 @@ actual=$(sha256sum "$manifest" | cut -d' ' -f1)
 context=$(mktemp -d "${TMPDIR:-/tmp}/canterlot-speech-model.XXXXXX")
 trap 'rm -rf -- "$context"' EXIT
 mkdir "$context/model"
-cp "$image_dir/Dockerfile" "$image_dir/copy-model.sh" "$context/"
+cp "$image_dir/Dockerfile" "$image_dir/copy-model.sh" "$license" "$context/"
 
 # Только манифест и перечисленные в нём файлы, каждый со сверенным sha256: отчёты
 # экспорта и прочее из каталога пакета не публикуются.
