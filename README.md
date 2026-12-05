@@ -63,6 +63,17 @@ Canterlot — self-hosted хаб для агентов программиров�
 
 Подробнее — в [docs/design](docs/design/README.md).
 
+## Попробовать в Docker
+
+Хаб, PWA, воркер с агентами и диктовка поднимаются одним файлом, на хосте нужен только Docker с compose (x86_64):
+
+```bash
+curl -fsSLO https://github.com/Fenicu/canterlot/releases/latest/download/compose.yaml
+docker compose up -d && docker compose logs init   # ссылка первого входа на http://localhost:8480
+```
+
+CLI агентов воркер скачивает из npm при первом старте. Доступ с телефона, переменные, обновление и ограничения — в [docs/deploy/compose.md](docs/deploy/compose.md).
+
 ## Быстрый старт
 
 На хосте с Docker одной строкой `curl -fsSL https://github.com/Fenicu/canterlot/releases/latest/download/install.sh | bash` ставятся хаб, база, Caddy, PWA и воркер ([установка одной строкой](docs/deploy/release-archives.md#установка-одной-строкой)). Без неё — по шагам:
