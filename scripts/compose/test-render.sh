@@ -51,10 +51,18 @@ for dir in local release; do
     fi
 done
 grep -q "image: sha256:$(hex 1)\$" "$tmp/local/compose.yaml" || fail 'local: hub не по id'
-grep -q "image: ghcr.io/fenicu/canterlot-hub@sha256:$(hex 11)\$" "$tmp/release/compose.yaml" \
-    || fail 'release: hub не по digest'
-grep -q "image: ghcr.io/fenicu/canterlot-speech@sha256:$(hex 14)\$" "$tmp/release/compose.yaml" \
-    || fail 'release: speech не по digest'
+# Реестр выбирается переменной, digest один в обоих реестрах.
+registry="\${CANTERLOT_REGISTRY:-ghcr.io/fenicu}"
+grep -qF "image: $registry/canterlot-hub@sha256:$(hex 11)" "$tmp/release/compose.yaml" \
+    || fail 'release: hub не по digest из выбираемого реестра'
+grep -qF "image: $registry/canterlot-speech@sha256:$(hex 14)" "$tmp/release/compose.yaml" \
+    || fail 'release: speech не по digest из выбираемого реестра'
+grep -qF "image: $registry/canterlot-speech-model:\${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}" "$tmp/release/compose.yaml" \
+    || fail 'release: образ модели не из выбираемого реестра'
+grep -qx '#CANTERLOT_REGISTRY=ghcr.io/fenicu' "$tmp/release/env.example" || fail 'env.example: нет CANTERLOT_REGISTRY'
+if grep -q CANTERLOT_REGISTRY "$tmp/local/compose.yaml"; then
+    fail 'local: образы по локальным id не должны зависеть от реестра'
+fi
 if grep -q "sha256:$(hex 1)" "$tmp/release/compose.yaml"; then
     fail 'release: остался локальный id'
 fi
@@ -175,6 +183,27 @@ if config release >"$tmp/release.json"; then
 else
     fail 'release: compose config упал'
 fi
+
+# Оба реестра выпуска: по умолчанию GHCR, с CANTERLOT_REGISTRY — реестр проекта; digest тот же.
+product_images() {
+    jq -r '[.services | to_entries[] | select(.value.image | test("canterlot-")) | "\(.key)=\(.value.image)"] | sort | .[]' "$1"
+}
+expected_images() {
+    local registry=$1 service name n
+    for service in hub:hub:11 init:hub:11 secrets:hub:11 web:web:12 worker:worker:13 worker-init:worker:13 speech:speech:14; do
+        IFS=: read -r service name n <<<"$service"
+        printf '%s=%s/canterlot-%s@sha256:%s\n' "$service" "$registry" "$name" "$(hex "$n")"
+    done
+    printf 'speech-model=%s/canterlot-speech-model:gigaam-ml2-int8\n' "$registry"
+}
+for registry in '' git.fenicu.com/fenicu; do
+    if CANTERLOT_REGISTRY=$registry config release >"$tmp/registry.json"; then
+        diff <(product_images "$tmp/registry.json") <(expected_images "${registry:-ghcr.io/fenicu}" | LC_ALL=C sort) \
+            || fail "release, CANTERLOT_REGISTRY='$registry': образы не те"
+    else
+        fail "release, CANTERLOT_REGISTRY='$registry': compose config упал"
+    fi
+done
 
 if CANTERLOT_GRPC_BIND=127.0.0.1:17443 config local -f compose.yaml -f compose.grpc.yaml >"$tmp/grpc.json"; then
     jq -e '[.services.hub.ports[] | "\(.host_ip):\(.published)->\(.target)"] == ["127.0.0.1:17443->7443"]' \

@@ -9,8 +9,10 @@
 # images.json — вывод docker/compose/build-images.sh: { "<имя>": { "id": "sha256:…" } }
 # для hub, web, worker и speech; после публикации у каждого образа ещё "digest".
 # Без --release образы ссылаются на локальные id (проверки и e2e до публикации), с
-# --release — на `<registry>/canterlot-<имя>@<digest>`. Образ модели диктовки идёт по
-# тегу модели: `<repo>:${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}`.
+# --release — на `${CANTERLOT_REGISTRY:-<registry>}/canterlot-<имя>@<digest>`: реестр
+# выбирается при запуске, digest одинаков во всех реестрах выпуска. Образ модели диктовки
+# идёт по тегу модели: `<repo>:${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}`, где repo —
+# canterlot-speech-model того же реестра или --speech-model-repo.
 set -euo pipefail
 export LC_ALL=C
 
@@ -35,7 +37,7 @@ out=""
 release=0
 version=""
 registry="ghcr.io/fenicu"
-model_repo="ghcr.io/fenicu/canterlot-speech-model"
+model_repo=""
 while (($#)); do
     case "$1" in
         --images) images=${2:?}; shift ;;
@@ -57,9 +59,17 @@ fi
 if [[ -e "$out" ]] && [[ -n "$(ls -A "$out")" ]]; then
     die "output directory $out is not empty"
 fi
-for value in "$registry" "$model_repo"; do
+for value in "$registry" "${model_repo:-$registry}"; do
     [[ "$value" =~ ^[a-z0-9][a-z0-9._/:-]*$ ]] || die "invalid image repository '$value'"
 done
+
+# Реестр в файле выпуска — переменная compose со значением по умолчанию.
+if ((release)); then
+    prefix="\${CANTERLOT_REGISTRY:-$registry}"
+else
+    prefix=$registry
+fi
+model_repo=${model_repo:-$prefix/canterlot-speech-model}
 
 declare -A ref
 for name in "${names[@]}"; do
@@ -73,7 +83,7 @@ for name in "${names[@]}"; do
     [[ -n "$value" ]] || die "image $name has no $field in $images"
     [[ "$value" =~ ^sha256:[0-9a-f]{64}$ ]] || die "image $name: $field is not sha256:<hex>: $value"
     if ((release)); then
-        ref[$name]="$registry/canterlot-$name@$value"
+        ref[$name]="$prefix/canterlot-$name@$value"
     else
         ref[$name]=$value
     fi

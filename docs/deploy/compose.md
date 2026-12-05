@@ -94,6 +94,7 @@ CANTERLOT_OPENCODE_DEFAULT_MODEL=openrouter/anthropic/claude-sonnet-4.5
 | --- | --- | --- |
 | `COMPOSE_PROJECT_NAME` | `canterlot-aio` | имя проекта compose и приставка имён томов. Другое имя — это другая, пустая установка |
 | `COMPOSE_FILE` | не задана | список файлов через двоеточие, чтобы включить `compose.grpc.yaml` и `compose.sandbox.yaml` |
+| `CANTERLOT_REGISTRY` | `ghcr.io/fenicu` | реестр образов выпуска: `ghcr.io/fenicu` для всех или `git.fenicu.com/fenicu` — собственный реестр проекта, где выпуски появляются первыми |
 | `CANTERLOT_ORIGIN` | `http://localhost:8480` | адрес PWA вида `scheme://host[:port]`: разрешённый origin, область cookie, сайт Caddy и RP ID ключей входа |
 | `CANTERLOT_TLS` | `off` | `off` (HTTP, только `localhost` и `127.0.0.1`), `acme` или `internal` |
 | `CANTERLOT_ACME_EMAIL` | пусто | необязательная почта учётной записи ACME |
