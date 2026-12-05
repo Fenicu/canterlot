@@ -23,6 +23,19 @@ pub fn migration_manifest_json() -> String {
     serde_json::json!({ "migrations": rows }).to_string()
 }
 
+/// Успешно применённые версии по возрастанию; пустой список — схемы ещё нет.
+pub async fn applied_versions(pool: &sqlx::PgPool) -> Result<Vec<i64>, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar("select to_regclass('_sqlx_migrations') is not null")
+        .fetch_one(pool)
+        .await?;
+    if !exists {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar("select version from _sqlx_migrations where success order by version")
+        .fetch_all(pool)
+        .await
+}
+
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;

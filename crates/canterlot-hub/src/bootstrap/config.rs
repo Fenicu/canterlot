@@ -8,7 +8,7 @@ use std::{
 use ipnet::IpNet;
 use reqwest::Url;
 
-use super::{AioPaths, BootstrapError};
+use super::{AioPaths, BootstrapError, PgTools};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsMode {
@@ -48,6 +48,8 @@ pub struct BootstrapEnv {
     /// База без пароля; пароль берётся из `pg-secret`.
     pub database: Url,
     pub database_wait: Duration,
+    /// Клиент PostgreSQL для дампа перед миграцией.
+    pub pg_tools: PgTools,
 }
 
 impl BootstrapEnv {
@@ -118,6 +120,7 @@ impl BootstrapEnv {
             database: Url::parse("postgres://canterlot@postgres/canterlot")
                 .map_err(|_| invalid("database"))?,
             database_wait: Duration::from_secs(60),
+            pg_tools: PgTools::default(),
         })
     }
 }
@@ -212,7 +215,11 @@ pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
          socket = {socket}\n\
          \n\
          [enroll]\n\
-         grpc_endpoint = {endpoint}\n",
+         grpc_endpoint = {endpoint}\n\
+         \n\
+         [deployment]\n\
+         kind = \"compose\"\n\
+         started_file = {started}\n",
         database_url = path(paths.database_url_file()),
         cert = path(paths.tls_dir().join("hub.crt")),
         key = path(paths.tls_dir().join("hub.key")),
@@ -227,5 +234,6 @@ pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
         dictation = env.dictation,
         socket = path(env.speech_socket.clone()),
         endpoint = text(&grpc_public),
+        started = path(paths.started_marker()),
     )
 }

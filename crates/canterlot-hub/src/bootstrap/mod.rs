@@ -10,9 +10,10 @@ use std::{
     time::Duration,
 };
 
-use sqlx::{Connection, PgPool};
+use sqlx::{Connection, PgPool, migrate::Migrator};
 use tokio::time::{Instant, sleep_until, timeout};
 
+mod backup;
 mod classify;
 mod config;
 mod fresh;
@@ -21,6 +22,7 @@ mod secrets;
 mod signin;
 mod worker;
 
+pub use backup::{PgTools, record_start};
 pub use classify::{BrokenReason, InstallState, classify};
 pub use config::{BootstrapEnv, HostPort, TlsMode, caddy_upstream_ip, render_hub_toml};
 pub use secrets::create_secrets;
@@ -99,6 +101,11 @@ impl AioPaths {
     pub fn data_identity(&self) -> PathBuf {
         self.data.join("installation-id")
     }
+    /// Версия схемы, на которой хаб последний раз стартовал. Пишет `serve`, читает
+    /// следующий `bootstrap`: у хаба нет доступа к тому `backups`.
+    pub fn started_marker(&self) -> PathBuf {
+        self.data.join("started-schema")
+    }
     pub fn pg_password_file(&self) -> PathBuf {
         self.pg_secret.join("password")
     }
@@ -151,6 +158,9 @@ pub enum BootstrapError {
         step: &'static str,
         reason: BrokenReason,
     },
+    /// Отказ, из которого выводит только восстановление из дампа.
+    #[error("bootstrap failed at {step}: {reason}; see docs/deploy/compose.md#restore")]
+    Restore { step: &'static str, reason: String },
     #[error("bootstrap failed at database: db_unreachable")]
     DbUnreachable,
     #[error("bootstrap failed at {step}: {detail}")]
@@ -193,6 +203,16 @@ pub async fn run_steps(
     paths: &AioPaths,
     hooks: &dyn StepHooks,
 ) -> Result<(), BootstrapError> {
+    run_steps_with(env, paths, hooks, &crate::db::MIGRATOR).await
+}
+
+/// [`run_steps`] с другим набором миграций: тесты изображают им обновление выпуска.
+pub async fn run_steps_with(
+    env: &BootstrapEnv,
+    paths: &AioPaths,
+    hooks: &dyn StepHooks,
+    migrator: &Migrator,
+) -> Result<(), BootstrapError> {
     let url = database_url(env, paths)?;
     let pool = wait_for_database(url.as_str(), env).await?;
     hooks.after(Step::Database);
@@ -211,7 +231,7 @@ pub async fn run_steps(
     let lock = locked
         .await
         .map_err(|error| BootstrapError::db("lock", &error))?;
-    let result = run_on(&pool, url.as_str(), env, paths, hooks).await;
+    let result = run_on(&pool, &url, env, paths, hooks, migrator).await;
     // Ошибка закрытия не меняет исхода: сервер снимет блокировку с разрывом соединения.
     let _ = lock.close().await;
     pool.close().await;
@@ -220,10 +240,11 @@ pub async fn run_steps(
 
 async fn run_on(
     pool: &PgPool,
-    url: &str,
+    url: &reqwest::Url,
     env: &BootstrapEnv,
     paths: &AioPaths,
     hooks: &dyn StepHooks,
+    migrator: &Migrator,
 ) -> Result<(), BootstrapError> {
     // До первой записи: отказ не должен менять ни одного тома.
     let state = classify(pool, paths).await?;
@@ -253,15 +274,15 @@ async fn run_on(
     hooks.after(Step::Ca);
     ensure_hub_cert(env, paths, &ca, hooks)?;
     hooks.after(Step::HubCert);
-    write_config(env, paths, url)?;
+    write_config(env, paths, url.as_str())?;
     hooks.after(Step::Config);
 
     // По базе, а не по классификации: оборванная после commit установка уже инициализирована.
     if classify::installed(pool).await? {
-        backup_before_migration(pool, paths).await?;
+        backup::before_migration(pool, url, &env.pg_tools, paths, migrator).await?;
         hooks.after(Step::Backup);
     }
-    crate::db::MIGRATOR.run(pool).await.map_err(|error| {
+    migrator.run(pool).await.map_err(|error| {
         BootstrapError::failed("migrations", crate::db::migration_error_code(&error))
     })?;
     hooks.after(Step::Migrations);
@@ -276,11 +297,6 @@ async fn run_on(
     hooks.after(Step::Ownership);
     signin::announce(pool, env, paths).await?;
     hooks.after(Step::Signin);
-    Ok(())
-}
-
-/// Место для проверенного дампа перед миграцией инициализированной базы. Пока пусто.
-async fn backup_before_migration(_pool: &PgPool, _paths: &AioPaths) -> Result<(), BootstrapError> {
     Ok(())
 }
 

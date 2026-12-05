@@ -12,14 +12,18 @@ use std::sync::Mutex;
 
 use canterlot_hub::{
     bootstrap::{
-        AioPaths, BootstrapEnv, BootstrapError, BrokenReason, InstallState, NoHooks, Step,
-        StepHooks, TlsMode, caddy_upstream_ip, classify, create_secrets, render_hub_toml,
-        run_steps,
+        AioPaths, BootstrapEnv, BootstrapError, BrokenReason, InstallState, NoHooks, PgTools, Step,
+        StepHooks, TlsMode, caddy_upstream_ip, classify, create_secrets, record_start,
+        render_hub_toml, run_steps, run_steps_with,
     },
-    config::HubConfig,
+    config::{DeploymentKind, HubConfig},
+    db::MIGRATOR,
 };
 use futures_util::FutureExt;
-use sqlx::{ConnectOptions, PgPool};
+use sqlx::{
+    ConnectOptions, PgPool, SqlSafeStr,
+    migrate::{Migration, MigrationType, Migrator},
+};
 use uuid::Uuid;
 
 use crate::support::cases::{Snapshot, restore, run_cases};
@@ -38,6 +42,46 @@ fn env_with(extra: &[(&str, &str)]) -> Result<BootstrapEnv, BootstrapError> {
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect();
     BootstrapEnv::from_lookup(|name| vars.get(name).cloned())
+}
+
+/// `pg_dump` из PATH, если он не старше сервера (гейт); иначе тот, что лежит в контейнере
+/// тестовой базы из `scripts/test-db.sh`.
+fn pg_tools(database: &reqwest::Url) -> PgTools {
+    let major = std::process::Command::new("pg_dump")
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|output| String::from_utf8(output.stdout).ok())
+        .and_then(|text| {
+            let version = text.split_whitespace().nth(2)?;
+            version.split('.').next()?.parse::<u32>().ok()
+        });
+    if major.is_some_and(|major| major >= 18) {
+        return PgTools::default();
+    }
+    let container = match database.port() {
+        Some(55440) | None => "canterlot-test-pg".to_owned(),
+        Some(port) => format!("canterlot-test-pg-{port}"),
+    };
+    let tool = |name: &str| {
+        [
+            "docker",
+            "exec",
+            "-i",
+            "-e",
+            "PGDATABASE",
+            &container,
+            name,
+            "-U",
+            "canterlot",
+        ]
+        .map(String::from)
+        .to_vec()
+    };
+    PgTools {
+        pg_dump: tool("pg_dump"),
+        pg_restore: tool("pg_restore"),
+    }
 }
 
 /// Тома во временном каталоге, база — клон теста.
@@ -68,6 +112,7 @@ fn fx(pool: &PgPool) -> Fx {
     fs::write(paths.pg_password_file(), password).unwrap();
     create_secrets(&paths).unwrap();
     let mut env = env_with(&[]).unwrap();
+    env.pg_tools = pg_tools(&url);
     env.database = url;
     env.database_wait = Duration::from_secs(20);
     // Тесты идут не от root: владельцем остаётся тот, кто запустил.
@@ -1307,5 +1352,343 @@ fn cli_bootstrap_requires_root() -> TestResult {
             format!("bootstrap failed at {command}: root_required\n")
         );
     }
+    Ok(())
+}
+
+// Дамп перед миграцией и учёт попытки обновления. Эти случаи меняют схему, поэтому
+// каждый берёт свою базу.
+
+/// Миграции бинаря плюс тестовые: так выглядит обновление на следующий выпуск.
+fn migrator_with(extra: &[(i64, &'static str)]) -> Migrator {
+    let mut all = MIGRATOR.migrations.to_vec();
+    for (version, sql) in extra {
+        all.push(Migration::new(
+            *version,
+            "test".into(),
+            MigrationType::Simple,
+            (*sql).into_sql_str(),
+            false,
+        ));
+    }
+    Migrator::with_migrations(all)
+}
+
+const FIRST: (i64, &str) = (900_001, "create table aio_first (id int)");
+const SECOND: (i64, &str) = (900_002, "create table aio_second (id int)");
+const BROKEN_SECOND: (i64, &str) = (900_002, "select 1/0");
+
+async fn upgrade(fx: &Fx, extra: &[(i64, &'static str)]) -> Result<(), BootstrapError> {
+    run_steps_with(&fx.env, &fx.paths, &NoHooks, &migrator_with(extra)).await
+}
+
+/// Первая установка текущим бинарём.
+async fn installed() -> (PgPool, Fx) {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = fx(&pool);
+    bootstrap(&fx).await.unwrap();
+    (pool, fx)
+}
+
+fn schema_of_binary() -> i64 {
+    MIGRATOR
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .unwrap()
+}
+
+/// Всё, что лежит в `backups`, кроме записи о попытке.
+fn dumps(fx: &Fx) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(&fx.paths.backups)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name != "attempt.json")
+        .collect();
+    names.sort();
+    names
+}
+
+fn attempt(fx: &Fx) -> serde_json::Value {
+    let text = fs::read_to_string(fx.paths.backups.join("attempt.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+async fn has_table(pool: &PgPool, table: &str) -> bool {
+    sqlx::query_scalar("select to_regclass($1) is not null")
+        .bind(table)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Оглавление дампа тем же `pg_restore`, которым пользуется `bootstrap`.
+fn table_of_contents(fx: &Fx, dump: &str) -> String {
+    let tool = &fx.env.pg_tools.pg_restore;
+    let output = std::process::Command::new(&tool[0])
+        .args(&tool[1..])
+        .arg("--list")
+        .stdin(fs::File::open(fx.paths.backups.join(dump)).unwrap())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn backup_before_migration_verified() -> TestResult {
+    let (pool, fx) = installed().await;
+    assert!(dumps(&fx).is_empty(), "nothing to migrate, nothing to dump");
+    upgrade(&fx, &[FIRST]).await?;
+
+    let from = schema_of_binary();
+    let files = dumps(&fx);
+    assert_eq!(files.len(), 1, "{files:?}");
+    let name = &files[0];
+    let stamp = name
+        .strip_prefix(&format!("pre-{from}-to-900001-"))
+        .and_then(|rest| rest.strip_suffix(".dump"))
+        .unwrap_or_else(|| panic!("unexpected dump name {name}"));
+    chrono::NaiveDateTime::parse_from_str(stamp, "%Y%m%dT%H%M%SZ")?;
+    let mode = fs::metadata(fx.paths.backups.join(name))?
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(
+        attempt(&fx),
+        serde_json::json!({
+            "from": from.to_string(),
+            "to": "900001",
+            "dump": name,
+            "state": "migrating",
+        })
+    );
+    let contents = table_of_contents(&fx, name);
+    assert!(contents.contains("_sqlx_migrations"), "{contents}");
+    assert!(
+        !contents.contains("aio_first"),
+        "dumped after the migration"
+    );
+    assert!(has_table(&pool, "aio_first").await);
+    Ok(())
+}
+
+/// Обрезан хвост данных: оглавление читается, и отличить дамп можно только полным чтением.
+#[tokio::test]
+async fn truncated_dump_rejected() -> TestResult {
+    let (pool, mut fx) = installed().await;
+    let cut = "t=$(mktemp) && \"$@\" >\"$t\" && head -c $(($(stat -c %s \"$t\") - 200)) \"$t\"; \
+               code=$?; rm -f \"$t\"; exit $code";
+    let mut tool = vec!["sh".to_owned(), "-c".into(), cut.into(), "sh".into()];
+    tool.extend(fx.env.pg_tools.pg_dump.clone());
+    fx.env.pg_tools.pg_dump = tool;
+    // Коды выхода pg_restore: оглавление обязано пройти, отказ — только на полном чтении.
+    let log = fx._dir.path().join("pg_restore.log");
+    let record = "log=$1; shift; \"$@\"; code=$?; for last; do :; done; \
+                  echo \"$last $code\" >>\"$log\"; exit $code";
+    let mut tool = ["sh", "-c", record, "sh"].map(String::from).to_vec();
+    tool.push(log.display().to_string());
+    tool.extend(fx.env.pg_tools.pg_restore.clone());
+    fx.env.pg_tools.pg_restore = tool;
+
+    let error = upgrade(&fx, &[FIRST]).await.unwrap_err().to_string();
+    assert_eq!(
+        error,
+        "bootstrap failed at backup: pg_restore_failed status=1"
+    );
+    assert!(dumps(&fx).is_empty(), "{:?}", dumps(&fx));
+    assert!(!fx.paths.backups.join("attempt.json").exists());
+    assert!(
+        !has_table(&pool, "aio_first").await,
+        "migrated without a dump"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_dump_stops_the_migration() -> TestResult {
+    let (pool, mut fx) = installed().await;
+    fx.env.pg_tools.pg_dump = vec!["false".into()];
+    let error = upgrade(&fx, &[FIRST]).await.unwrap_err().to_string();
+    assert_eq!(error, "bootstrap failed at backup: pg_dump_failed status=1");
+    assert!(dumps(&fx).is_empty());
+    assert!(!has_table(&pool, "aio_first").await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_after_second_migration_failure_keeps_original_dump() -> TestResult {
+    let (pool, mut fx) = installed().await;
+    let error = upgrade(&fx, &[FIRST, BROKEN_SECOND]).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("bootstrap failed at migrations:"),
+        "{error}"
+    );
+    assert!(
+        has_table(&pool, "aio_first").await,
+        "the first one is applied"
+    );
+    let original = dumps(&fx);
+    assert_eq!(original.len(), 1);
+    let bytes = fs::read(fx.paths.backups.join(&original[0]))?;
+    let record = attempt(&fx);
+
+    // Повтор не вправе снимать новый дамп: нерабочий pg_dump это доказывает.
+    fx.env.pg_tools.pg_dump = vec!["false".into()];
+    upgrade(&fx, &[FIRST, BROKEN_SECOND]).await.unwrap_err();
+    assert_eq!(dumps(&fx), original);
+    assert_eq!(attempt(&fx), record);
+
+    // Исправленный выпуск идёт по той же попытке: откатываться нужно к исходной схеме.
+    upgrade(&fx, &[FIRST, SECOND, (900_003, "select 1")]).await?;
+    assert_eq!(dumps(&fx), original);
+    assert_eq!(fs::read(fx.paths.backups.join(&original[0]))?, bytes);
+    assert_eq!(attempt(&fx)["from"], record["from"]);
+    assert_eq!(attempt(&fx)["dump"], record["dump"]);
+    assert_eq!(attempt(&fx)["to"], "900003");
+    assert!(has_table(&pool, "aio_second").await);
+    Ok(())
+}
+
+/// Прежний хаб поработал между попытками: в базе появились записи, которых нет в дампе.
+#[tokio::test]
+async fn successful_start_ends_the_attempt() -> TestResult {
+    let (_pool, fx) = installed().await;
+    upgrade(&fx, &[(900_001, "select 1/0")]).await.unwrap_err();
+    let first = dumps(&fx);
+    record_start(&fx.paths.started_marker(), schema_of_binary())?;
+    upgrade(&fx, &[FIRST]).await?;
+    let both = dumps(&fx);
+    assert_eq!(both.len(), 2, "{both:?}");
+    assert!(both.contains(&first[0]));
+    assert_ne!(attempt(&fx)["dump"], first[0].as_str());
+    assert!(
+        !fx.paths.started_marker().exists(),
+        "a marker older than the attempt must not finish it"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_dump_of_a_half_done_attempt_is_refused() -> TestResult {
+    let (pool, fx) = installed().await;
+    upgrade(&fx, &[FIRST, BROKEN_SECOND]).await.unwrap_err();
+    fs::remove_file(fx.paths.backups.join(&dumps(&fx)[0]))?;
+    let error = upgrade(&fx, &[FIRST, SECOND])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("bootstrap failed at backup: backup_unusable"),
+        "{error}"
+    );
+    assert!(
+        error.ends_with("see docs/deploy/compose.md#restore"),
+        "{error}"
+    );
+    assert!(
+        dumps(&fx).is_empty(),
+        "no snapshot of an intermediate schema"
+    );
+    assert!(!has_table(&pool, "aio_second").await);
+    Ok(())
+}
+
+#[tokio::test]
+async fn prune_only_after_successful_start() -> TestResult {
+    let (_pool, fx) = installed().await;
+    let old: Vec<String> = (1..=6)
+        .map(|day| format!("pre-{}-to-{}-2026010{day}T000000Z.dump", 10 - day, 11 - day))
+        .collect();
+    for name in &old {
+        fs::write(fx.paths.backups.join(name), "old")?;
+    }
+    upgrade(&fx, &[FIRST]).await?;
+    assert_eq!(dumps(&fx).len(), 7);
+    // Миграции прошли, но хаб не стартовал: старые дампы остаются.
+    upgrade(&fx, &[FIRST]).await?;
+    assert_eq!(dumps(&fx).len(), 7);
+    assert_eq!(attempt(&fx)["state"], "migrating");
+
+    record_start(&fx.paths.started_marker(), 900_001)?;
+    upgrade(&fx, &[FIRST]).await?;
+    assert_eq!(attempt(&fx)["state"], "complete");
+    let kept = dumps(&fx);
+    assert_eq!(kept.len(), 5, "{kept:?}");
+    assert!(kept.contains(&attempt(&fx)["dump"].as_str().unwrap().to_owned()));
+    // Порядок по времени в имени, а не по версиям в начале имени.
+    for name in &old[..2] {
+        assert!(!kept.contains(name), "{kept:?}");
+    }
+    for name in &old[2..] {
+        assert!(kept.contains(name), "{kept:?}");
+    }
+    Ok(())
+}
+
+/// Конфиг, написанный `bootstrap`, на свободных портах loopback.
+fn serving_config(fx: &Fx) -> std::path::PathBuf {
+    let text = fs::read_to_string(fx.paths.hub_toml())
+        .unwrap()
+        .replace("\"0.0.0.0:7443\"", "\"127.0.0.1:0\"")
+        .replace("\"0.0.0.0:8080\"", "\"127.0.0.1:0\"");
+    let path = fx._dir.path().join("serving.toml");
+    fs::write(&path, text).unwrap();
+    path
+}
+
+/// `serve` пишет отметку, по которой следующий `bootstrap` закрывает попытку обновления.
+#[tokio::test]
+async fn serve_records_successful_start() -> TestResult {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let (_pool, fx) = installed().await;
+    let mut hub = tokio::process::Command::new(env!("CARGO_BIN_EXE_canterlot-hub"))
+        .args(["serve", "--config"])
+        .arg(serving_config(&fx))
+        .env_clear()
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut lines = BufReader::new(hub.stderr.take().unwrap()).lines();
+    let seen = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut seen = Vec::new();
+        while let Some(line) = lines.next_line().await? {
+            let recorded = line.contains("start_recorded");
+            seen.push(line);
+            if recorded {
+                return Ok::<_, std::io::Error>(seen);
+            }
+        }
+        Err(std::io::Error::other(seen.join("\n")))
+    })
+    .await??;
+    assert!(!seen.is_empty());
+    assert_eq!(
+        fs::read_to_string(fx.paths.started_marker())?,
+        format!("{}\n", schema_of_binary())
+    );
+    hub.kill().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn compose_config_names_the_deployment() -> TestResult {
+    let (_pool, fx) = installed().await;
+    let config = HubConfig::load(fx.paths.hub_toml())?;
+    assert_eq!(config.deployment.kind, DeploymentKind::Compose);
+    assert_eq!(
+        config.deployment.started_file,
+        Some(fx.paths.started_marker())
+    );
+
+    // Без таблицы установка считается ручной, а отметку писать некуда.
+    let text = fs::read_to_string(fx.paths.hub_toml())?;
+    let bare = &text[..text.find("[deployment]").unwrap()];
+    let path = fx._dir.path().join("manual.toml");
+    fs::write(&path, bare)?;
+    let config = HubConfig::load(&path)?;
+    assert_eq!(config.deployment.kind, DeploymentKind::Manual);
+    assert_eq!(config.deployment.started_file, None);
     Ok(())
 }

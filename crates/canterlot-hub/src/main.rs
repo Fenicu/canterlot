@@ -648,6 +648,7 @@ async fn serve(
         provider_status,
         dictation,
         runners,
+        deployment,
         ..
     } = config;
     if let Some(http) = &http_config {
@@ -841,6 +842,18 @@ async fn serve(
         http_root.cancel();
         result.map_err(|_| "http_server_error".to_owned())
     };
+    // Серверы настроены и HTTP слушает: дальше `serve` только обслуживает.
+    if let Some(started_file) = &deployment.started_file {
+        let schema = db::MIGRATOR
+            .iter()
+            .map(|migration| migration.version)
+            .max()
+            .unwrap_or(0);
+        // Без отметки следующее обновление взяло бы дамп прежней попытки: это отказ.
+        canterlot_hub::bootstrap::record_start(started_file, schema)
+            .map_err(|error| format!("started_file_error: {error}"))?;
+        tracing::info!(kind = "start_recorded", schema, "successful start recorded");
+    }
     let (grpc_result, http_result) = tokio::join!(grpc_serving, http_serving);
     background
         .stop()

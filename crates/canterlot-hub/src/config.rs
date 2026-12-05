@@ -62,6 +62,9 @@ pub struct HubConfig {
     /// `[runners.cloud]`: облачные окна раннеров. Нет таблицы — облако выключено.
     #[serde(default)]
     pub runners: RunnersConfig,
+    /// `[deployment]`: чем поставлен хаб.
+    #[serde(default)]
+    pub deployment: DeploymentConfig,
     /// Свои цены моделей: сильнее таблицы `pricing.rs`.
     #[serde(default)]
     pub pricing: BTreeMap<String, PriceConfig>,
@@ -110,6 +113,31 @@ impl PriceConfig {
             Err("цены — конечные неотрицательные числа, доллары за 1 млн токенов".into())
         }
     }
+}
+
+/// `[deployment]`: способ установки. Таблицу пишет `canterlot-hub bootstrap`; вручную и
+/// установщиком она не задаётся.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeploymentConfig {
+    pub kind: DeploymentKind,
+    /// Файл, куда `serve` после старта записывает версию схемы. По нему `bootstrap`
+    /// закрывает попытку обновления.
+    pub started_file: Option<PathBuf>,
+}
+
+/// Чем поставлен хаб: PWA подбирает по этому способ обновления.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, serde::Serialize, utoipa::ToSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DeploymentKind {
+    /// Compose из опубликованных образов (all-in-one).
+    Compose,
+    /// Установщик `canterlot`.
+    Installer,
+    #[default]
+    Manual,
 }
 
 /// `[dictation]`: живая диктовка в PWA через службу распознавания речи.
@@ -264,6 +292,11 @@ impl HubConfig {
             if path.is_relative() {
                 *path = base.join(&*path);
             }
+        }
+        if let Some(started) = &mut config.deployment.started_file
+            && started.is_relative()
+        {
+            *started = base.join(&*started);
         }
         if let Some(http) = &mut config.http {
             if let Some(secret) = &mut http.proxy_secret_file
