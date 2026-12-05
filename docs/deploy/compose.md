@@ -41,9 +41,19 @@ docker compose exec hub canterlot-hub auth recovery-link --config /etc/canterlot
 ```bash
 docker compose exec worker claude                      # затем /login
 docker compose exec worker codex login --device-auth
-docker compose exec worker opencode auth login
 docker compose exec worker pi                          # затем /login
 ```
+
+У OpenCode под управлением воркера своя база, и обычный `opencode auth login` в контейнере до неё не доходит. Вход делается в базу воркера, когда нет идущих сессий OpenCode:
+
+```bash
+docker compose exec worker sh -c 'd=$HOME/.local/state/canterlot-worker/opencode
+XDG_DATA_HOME=$d/data XDG_STATE_HOME=$d/state XDG_CACHE_HOME=$d/cache \
+  opencode auth login --standalone'
+docker compose restart worker
+```
+
+`--standalone` обязателен: без него команда идёт через фоновую службу OpenCode. Проверить входы можно той же командой с `auth list` вместо `auth login`.
 
 Если `CANTERLOT_UID` не 1000, вызывайте через точку входа образа, например `docker compose exec worker /usr/local/lib/canterlot/entrypoint.sh claude`: она заводит запись о пользователе, без которой часть программ не стартует.
 
