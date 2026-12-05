@@ -47,7 +47,7 @@ python_syntax() {
     done
 }
 log "static checks in the background: shellcheck, python syntax, pipe-lint (SIGPIPE, wait loops, && break, source, self-match, run_write)"
-static_check shellcheck shellcheck scripts/check-proxy.sh scripts/release.sh scripts/deploy/*.sh scripts/deploy/tests/*.sh scripts/deploy/tests/fake-bin/*
+static_check shellcheck shellcheck scripts/check-proxy.sh scripts/release.sh scripts/publish-release.sh scripts/compose/release-assets.sh scripts/deploy/*.sh scripts/deploy/tests/*.sh scripts/deploy/tests/fake-bin/*
 static_check python-syntax python_syntax
 static_check pipe-lint python3 -I scripts/deploy/tests/pipe-lint.py
 

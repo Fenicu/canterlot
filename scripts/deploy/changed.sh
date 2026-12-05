@@ -9,11 +9,13 @@
 # 0 — гнать наборы, 1 — пропустить.
 #
 # scripts/build-release.sh в наборах подменён, а scripts/gate.sh они не запускают,
-# поэтому эти два в список не входят.
+# поэтому эти два в список не входят. Скрипты публикации и compose-установки, которые
+# зовёт ship, наборы гоняют настоящими.
 
 deploy_path() {
     case "$1" in
-        scripts/deploy/* | scripts/release.sh | scripts/check-proxy.sh | scripts/check-version.sh | scripts/lease.sh)
+        scripts/deploy/* | scripts/release.sh | scripts/check-proxy.sh | scripts/check-version.sh | scripts/lease.sh | \
+            scripts/publish-release.sh | scripts/compose/* | docker/compose/build-*.sh)
             return 0
             ;;
     esac

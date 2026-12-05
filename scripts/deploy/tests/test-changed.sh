@@ -67,6 +67,15 @@ git -C "$repo" add scripts/release.sh
 git -C "$repo" commit -qm release
 expect 0 "scripts/release.sh changed: run" in_repo "$repo" deploy_tests_needed fast HEAD~1
 
+# Скрипты, которые ship зовёт сам (test-release гоняет настоящие).
+for path in scripts/publish-release.sh scripts/compose/release-assets.sh scripts/compose/render.sh \
+    docker/compose/build-images.sh docker/compose/build-context.sh; do
+    mkdir -p "${repo}/${path%/*}"
+    printf '#!/bin/sh\n' >"${repo}/${path}"
+    expect 0 "${path} changed: run" in_repo "$repo" deploy_tests_needed fast HEAD
+    rm -f "${repo}/${path}"
+done
+
 git -C "$repo" tag v1.0.0
 # Коммит после тега: HEAD сам не помечен, база — этот тег.
 printf 'after\n' >>"${repo}/README.md"
