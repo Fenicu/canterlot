@@ -11,7 +11,7 @@ use std::{
 use url::Url;
 
 use crate::{
-    cli::{TlsMode, Version},
+    cli::{AioTls, TlsMode, Version},
     error::CtlError,
     state::InstallState,
     worker::{DetectedAgent, Harness, MachineIds},
@@ -64,8 +64,9 @@ pub fn endpoint_host(endpoint: &str) -> String {
         .to_owned()
 }
 
-/// CSP выпуска собран для примера `chat.example.com`; подставляем хост своего PWA.
-pub fn csp_for_origin(csp_txt: &str, origin: &str) -> Result<String, CtlError> {
+/// CSP выпуска собрана для примера `chat.example.com`. Проверки общие для установщика
+/// и образа web: кавычки, переводы строк и скобки сломали бы Caddyfile.
+fn validate_csp(csp_txt: &str) -> Result<&str, CtlError> {
     let csp = csp_txt.trim();
     if !csp.contains(CSP_SAMPLE_WSS) {
         return Err(CtlError::Other(format!(
@@ -78,7 +79,20 @@ pub fn csp_for_origin(csp_txt: &str, origin: &str) -> Result<String, CtlError> {
             "csp_invalid: release CSP has characters not allowed in the Caddyfile".into(),
         ));
     }
+    Ok(csp)
+}
+
+/// CSP выпуска собран для примера `chat.example.com`; подставляем хост своего PWA.
+pub fn csp_for_origin(csp_txt: &str, origin: &str) -> Result<String, CtlError> {
+    let csp = validate_csp(csp_txt)?;
     Ok(csp.replace(CSP_SAMPLE_WSS, &format!("wss://{}", host_of(origin))))
+}
+
+/// CSP для образа web: адрес сайта известен только в контейнере, поэтому в файл встаёт
+/// подстановка Caddy, а не конкретный хост.
+pub fn aio_csp(csp_txt: &str) -> Result<String, CtlError> {
+    let csp = validate_csp(csp_txt)?;
+    Ok(csp.replace(CSP_SAMPLE_WSS, "wss://{$CANTERLOT_SITE}"))
 }
 
 fn hub_volumes(out: &mut String, release: &str, manifest_rw: bool) {
@@ -167,7 +181,7 @@ pub fn render_caddyfile(s: &InstallState, csp: &str) -> String {
     if let Some(ip) = &site_ip {
         let _ = writeln!(globals, "    default_sni {ip}");
     }
-    let (client_ip, preamble) = match s.tls {
+    let (client_ip, lead) = match s.tls {
         Some(TlsMode::External) => {
             // Внешнему прокси доверяем ровно по его адресу; strict берёт адрес справа,
             // то есть дописанный самим прокси, а не присланный клиентом.
@@ -186,79 +200,113 @@ pub fn render_caddyfile(s: &InstallState, csp: &str) -> String {
             // Порт опубликован на всех интерфейсах: фаервол обходится напрямую,
             // поэтому отсекаем чужие пиры здесь. abort идёт первой директивой
             // внутри route — снаружи Caddy поставил бы её после хендлеров.
-            (
-                "{client_ip}",
-                format!(
-                    "    @notfront not remote_ip {front}\n    route {{\n        abort @notfront\n"
-                ),
-            )
+            let _ = writeln!(out, "    @notfront not remote_ip {front}");
+            ("{client_ip}", "        abort @notfront\n".to_owned())
         }
         Some(TlsMode::SelfSigned) => {
             if !globals.is_empty() {
                 let _ = write!(out, "{{\n{globals}}}\n\n");
             }
             let _ = write!(out, "{host} {{\n    tls internal\n");
-            ("{remote_host}", "    route {\n".to_owned())
+            ("{remote_host}", String::new())
         }
         Some(TlsMode::Acme) | None => {
             if !globals.is_empty() {
                 let _ = write!(out, "{{\n{globals}}}\n\n");
             }
             let _ = writeln!(out, "{host} {{");
-            ("{remote_host}", "    route {\n".to_owned())
+            ("{remote_host}", String::new())
         }
     };
-    out.push_str(&preamble);
     // Порядок директив — канонический блок docs/pwa.md; матчер обслуживания стоит до @api,
     // чтобы во время обновления API отвечал 503, а статика продолжала раздаваться.
-    let _ = write!(
-        out,
-        r#"        request_header -Remote-*
+    out.push_str(&route_body(csp, "hub:8080", client_ip, &lead));
+    out.push_str("}\n");
+    out
+}
+
+/// Caddyfile одноразового образа web: три режима TLS из одного источника с установщиком.
+/// Имя сайта и ACME-почту Caddy подставляет из окружения, CSP приходит из выпуска.
+pub fn render_aio_caddyfile(mode: AioTls, csp: &str) -> String {
+    let mut out = String::new();
+    match mode {
+        AioTls::Off => {
+            // HTTP без автоматического HTTPS: Caddy слушает :80, порт публикует compose.
+            out.push_str("{\n    auto_https off\n    admin off\n}\n\n:80 {\n");
+        }
+        AioTls::Acme => {
+            // Пустая почта в кавычках — допустимый токен: без адреса Caddy не просит
+            // контакт у ACME, а голый `email` без аргумента был бы ошибкой разбора.
+            out.push_str(
+                "{\n    admin off\n    email \"{$CANTERLOT_ACME_EMAIL}\"\n}\n\n{$CANTERLOT_SITE} {\n",
+            );
+        }
+        AioTls::Internal => {
+            // default_sni нужен клиентам, которые приходят по IP без SNI: иначе
+            // внутреннему УЦ нечего выбрать для рукопожатия.
+            out.push_str(
+                "{\n    admin off\n    default_sni {$CANTERLOT_SITE}\n}\n\n{$CANTERLOT_SITE} {\n    tls internal\n",
+            );
+        }
+    }
+    out.push_str(&route_body(csp, "hub-upstream:8080", "{remote_host}", ""));
+    out.push_str("}\n");
+    out
+}
+
+/// Тело маршрута за обратным прокси, общее для установщика и образа web. Отличаются только
+/// адрес хаба, источник адреса клиента и первая директива `route` (`lead`).
+const ROUTE_BODY: &str = r#"    route {
+__LEAD__        request_header -Remote-*
         request_header -X-Forwarded-*
         request_header -X-Canterlot-Proxy
         request_header -X-Canterlot-Client-Ip
-        header Content-Security-Policy "{csp}"
+        header Content-Security-Policy "__CSP__"
         header X-Content-Type-Options "nosniff"
-        @maint {{
+        @maint {
             path /api/*
-            file {{
+            file {
                 root /srv/canterlot-web
                 try_files /maintenance
-            }}
-        }}
-        handle @maint {{
+            }
+        }
+        handle @maint {
             header Content-Type "application/json"
-            respond `{{"error":"maintenance"}}` 503
-        }}
+            respond `{"error":"maintenance"}` 503
+        }
         @api path /api/* /healthz
-        handle @api {{
+        handle @api {
             encode zstd gzip
-            reverse_proxy hub:8080 {{
-                header_up X-Canterlot-Proxy {{file./run/secrets/canterlot-proxy}}
-                header_up X-Canterlot-Client-Ip {client_ip}
-            }}
-        }}
-        @share {{
+            reverse_proxy __UPSTREAM__ {
+                header_up X-Canterlot-Proxy {file./run/secrets/canterlot-proxy}
+                header_up X-Canterlot-Client-Ip __CLIENT_IP__
+            }
+        }
+        @share {
             method POST
             path /_share
-        }}
-        handle @share {{
+        }
+        handle @share {
             redir * /share?error=sw_inactive 303
-        }}
-        handle {{
+        }
+        handle {
             @fresh path /manifest.webmanifest
             header @fresh Cache-Control "no-cache"
             root * /srv/canterlot-web/build
-            try_files {{path}} /200.html
-            file_server {{
+            try_files {path} /200.html
+            file_server {
                 precompressed zstd br gzip
-            }}
-        }}
-    }}
-}}
-"#
-    );
-    out
+            }
+        }
+    }
+"#;
+
+fn route_body(csp: &str, upstream: &str, client_ip: &str, lead: &str) -> String {
+    ROUTE_BODY
+        .replace("__LEAD__", lead)
+        .replace("__UPSTREAM__", upstream)
+        .replace("__CLIENT_IP__", client_ip)
+        .replace("__CSP__", csp)
 }
 
 /// Строка TOML с экранированием.

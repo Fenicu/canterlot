@@ -164,6 +164,15 @@ async fn run(cli: Cli) -> Result<bool, CtlError> {
             Ok(true)
         }
         Command::HostAgent => Err(CtlError::NotImplemented("host-agent")),
+        Command::AioCaddyfile(args) => {
+            let csp_txt = std::fs::read_to_string(&args.csp_file)?;
+            let csp = canterlot_ctl::render::aio_csp(&csp_txt)?;
+            print!(
+                "{}",
+                canterlot_ctl::render::render_aio_caddyfile(args.mode, &csp)
+            );
+            Ok(true)
+        }
     }
 }
 

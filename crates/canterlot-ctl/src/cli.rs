@@ -67,6 +67,14 @@ pub enum TlsMode {
     SelfSigned,
 }
 
+/// Режим TLS одноразового образа web; имена совпадают с `CANTERLOT_TLS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
+pub enum AioTls {
+    Off,
+    Acme,
+    Internal,
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "canterlot", disable_version_flag = true)]
 pub struct Cli {
@@ -91,6 +99,9 @@ pub enum Command {
     #[command(subcommand)]
     Tls(TlsCommand),
     HostAgent,
+    /// Служебная команда сборки образа web: печатает Caddyfile режима в stdout.
+    #[command(name = "aio-caddyfile", hide = true)]
+    AioCaddyfile(AioCaddyfileArgs),
 }
 
 impl Default for Command {
@@ -124,6 +135,15 @@ pub struct InstallArgs {
     /// Каталог уже скачанного выпуска: сеть не используется, версия берётся из каталога.
     #[arg(long, conflicts_with = "version")]
     pub from_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args, Clone, PartialEq)]
+pub struct AioCaddyfileArgs {
+    #[arg(long, value_enum)]
+    pub mode: AioTls,
+    /// Файл CSP выпуска (`canterlot-csp-X.txt`): пример домена заменяется адресом сайта.
+    #[arg(long)]
+    pub csp_file: PathBuf,
 }
 
 #[derive(Debug, Args, Clone, PartialEq)]
@@ -250,6 +270,24 @@ mod tests {
                 .command(),
             Command::Tls(TlsCommand::AddName {
                 name: "hub.example.internal".into()
+            })
+        );
+
+        // Служебная команда сборки образа web не показывается в помощи, но разбирается.
+        assert_eq!(
+            Cli::try_parse_from([
+                "canterlot",
+                "aio-caddyfile",
+                "--mode",
+                "internal",
+                "--csp-file",
+                "/srv/csp.txt",
+            ])
+            .unwrap()
+            .command(),
+            Command::AioCaddyfile(AioCaddyfileArgs {
+                mode: AioTls::Internal,
+                csp_file: PathBuf::from("/srv/csp.txt"),
             })
         );
     }
