@@ -5,7 +5,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
@@ -35,9 +35,9 @@ pub enum InstallationError {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
-    installation_id: Uuid,
-    restore_generation: Uuid,
+pub(crate) struct Manifest {
+    pub(crate) installation_id: Uuid,
+    pub(crate) restore_generation: Uuid,
     restore_in_progress: bool,
 }
 
@@ -56,39 +56,81 @@ pub async fn init(pool: &PgPool, manifest: &Path) -> Result<Installation, Instal
                 return Err(InstallationError::AlreadyInitialized);
             }
             refuse_existing_manifest(&manifest)?;
-            let installation = Installation {
-                installation_id: Uuid::now_v7(),
-                restore_generation: Uuid::now_v7(),
-                owner_id: Uuid::now_v7(),
-            };
-            sqlx::query("insert into owners (id) values ($1)")
-                .bind(installation.owner_id)
-                .execute(&mut *conn)
-                .await?;
-            crate::presets::seed_in_tx(&mut *conn, installation.owner_id)
-                .await
-                .map_err(|error| match error {
-                    crate::presets::PresetError::Db(error) => {
-                        InstallationError::Db(error)
-                    }
-                    _ => InstallationError::Db(sqlx::Error::Protocol(
-                        "preset seed failed".into(),
-                    )),
-                })?;
-            sqlx::query(
-                "insert into installation (installation_id, restore_generation, owner_id) values ($1, $2, $3)",
-            )
-            .bind(installation.installation_id)
-            .bind(installation.restore_generation)
-            .bind(installation.owner_id)
-            .execute(&mut *conn)
-            .await?;
+            let installation = insert(conn).await?;
             write_manifest(&manifest, &installation)?;
             // При сбое commit манифест сохраняется: повторный init требует административной сверки.
             Ok(installation)
         })
     })
     .await
+}
+
+/// Установка и владелец в уже открытой транзакции с заблокированной таблицей.
+async fn insert(conn: &mut PgConnection) -> Result<Installation, InstallationError> {
+    let installation = Installation {
+        installation_id: Uuid::now_v7(),
+        restore_generation: Uuid::now_v7(),
+        owner_id: Uuid::now_v7(),
+    };
+    sqlx::query("insert into owners (id) values ($1)")
+        .bind(installation.owner_id)
+        .execute(&mut *conn)
+        .await?;
+    crate::presets::seed_in_tx(&mut *conn, installation.owner_id)
+        .await
+        .map_err(|error| match error {
+            crate::presets::PresetError::Db(error) => InstallationError::Db(error),
+            _ => InstallationError::Db(sqlx::Error::Protocol("preset seed failed".into())),
+        })?;
+    sqlx::query(
+        "insert into installation (installation_id, restore_generation, owner_id) values ($1, $2, $3)",
+    )
+    .bind(installation.installation_id)
+    .bind(installation.restore_generation)
+    .bind(installation.owner_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(installation)
+}
+
+/// Установка для `bootstrap`: до commit манифест лежит под временным именем `pending`.
+/// На место его ставит [`publish_manifest`] после commit, поэтому сбой commit не оставляет
+/// манифест без строки в базе, а обрыв после commit восстанавливается переименованием.
+pub(crate) async fn init_pending(
+    pool: &PgPool,
+    pending: &Path,
+) -> Result<Installation, InstallationError> {
+    match fs::remove_file(pending) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        _ => {}
+    }
+    let pending = pending.to_owned();
+    crate::db::in_tx(pool, move |conn| {
+        Box::pin(async move {
+            sqlx::query("lock table installation in exclusive mode")
+                .execute(&mut *conn)
+                .await?;
+            let initialized: bool = sqlx::query_scalar("select exists(select 1 from installation)")
+                .fetch_one(&mut *conn)
+                .await?;
+            if initialized {
+                return Err(InstallationError::AlreadyInitialized);
+            }
+            let installation = insert(conn).await?;
+            write_manifest(&pending, &installation)?;
+            Ok(installation)
+        })
+    })
+    .await
+}
+
+pub(crate) fn publish_manifest(pending: &Path, manifest: &Path) -> Result<(), InstallationError> {
+    refuse_existing_manifest(manifest)?;
+    fs::rename(pending, manifest)?;
+    if let Some(parent) = manifest.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 pub async fn check(pool: &PgPool, manifest: &Path) -> Result<Installation, InstallationError> {
@@ -110,7 +152,7 @@ pub fn check_manifest(manifest: &Path) -> Result<(), InstallationError> {
     read_manifest(manifest).map(|_| ())
 }
 
-fn read_manifest(manifest: &Path) -> Result<Manifest, InstallationError> {
+pub(crate) fn read_manifest(manifest: &Path) -> Result<Manifest, InstallationError> {
     let text = fs::read_to_string(manifest).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             InstallationError::ManifestMissing

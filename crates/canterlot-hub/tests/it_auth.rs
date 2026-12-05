@@ -31,6 +31,8 @@ mod auth_stepup;
 mod auth_ws;
 #[path = "it/bookmarks.rs"]
 mod bookmarks;
+#[path = "it/bootstrap.rs"]
+mod bootstrap;
 #[path = "it/config.rs"]
 mod config;
 #[path = "it/contract_coverage.rs"]

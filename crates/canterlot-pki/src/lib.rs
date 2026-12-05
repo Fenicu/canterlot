@@ -11,7 +11,7 @@ use rcgen::{
 };
 use sha2::{Digest, Sha256};
 use time::{Duration, OffsetDateTime};
-use x509_parser::{extensions::GeneralName, prelude::FromDer as _};
+use x509_parser::{certificate::X509Certificate, extensions::GeneralName, prelude::FromDer as _};
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
@@ -127,41 +127,44 @@ pub fn pem_der(text: &str) -> Result<Vec<u8>, PkiError> {
         .map_err(|_| PkiError("bad certificate PEM".into()))
 }
 
+/// Имена SAN сертификата (DNS и IP) в порядке записи.
+pub fn cert_names(cert_pem: &str) -> Option<Vec<String>> {
+    let der = pem_der(cert_pem).ok()?;
+    let (_, cert) = X509Certificate::from_der(&der).ok()?;
+    let san = cert.subject_alternative_name().ok()??;
+    san.value
+        .general_names
+        .iter()
+        .map(|name| match name {
+            GeneralName::DNSName(name) => Some((*name).to_owned()),
+            GeneralName::IPAddress(bytes) => <[u8; 4]>::try_from(*bytes)
+                .map(IpAddr::from)
+                .or_else(|_| <[u8; 16]>::try_from(*bytes).map(IpAddr::from))
+                .ok()
+                .map(|ip| ip.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Годен ли записанный сертификат хаба: подписан этим УЦ, парный ключу и несёт ровно
 /// эти имена (порядок не важен).
 pub fn hub_cert_matches(ca: &Ca, cert_pem: &str, key_pem: &str, names: &[String]) -> bool {
-    let check = || -> Option<bool> {
+    let signed_pair = || -> Option<()> {
         let der = pem_der(cert_pem).ok()?;
-        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(&der).ok()?;
-        let (_, ca_cert) =
-            x509_parser::certificate::X509Certificate::from_der(&ca.cert_der).ok()?;
+        let (_, cert) = X509Certificate::from_der(&der).ok()?;
+        let (_, ca_cert) = X509Certificate::from_der(&ca.cert_der).ok()?;
         let key = KeyPair::from_pem(key_pem).ok()?;
-        if key.subject_public_key_info() != cert.public_key().raw {
-            return Some(false);
-        }
-        cert.verify_signature(Some(ca_cert.public_key())).ok()?;
-        let san = cert.subject_alternative_name().ok()??;
-        let mut actual: Vec<String> = san
-            .value
-            .general_names
-            .iter()
-            .map(|name| match name {
-                GeneralName::DNSName(name) => (*name).to_owned(),
-                GeneralName::IPAddress(bytes) => <[u8; 4]>::try_from(*bytes)
-                    .map(|v4| IpAddr::from(v4).to_string())
-                    .or_else(|_| {
-                        <[u8; 16]>::try_from(*bytes).map(|v6| IpAddr::from(v6).to_string())
-                    })
-                    .unwrap_or_default(),
-                _ => String::new(),
-            })
-            .collect();
-        let mut wanted = names.to_vec();
-        actual.sort();
-        wanted.sort();
-        Some(actual == wanted)
+        (key.subject_public_key_info() == cert.public_key().raw).then_some(())?;
+        cert.verify_signature(Some(ca_cert.public_key())).ok()
     };
-    check().unwrap_or(false)
+    let Some(mut actual) = cert_names(cert_pem) else {
+        return false;
+    };
+    let mut wanted = names.to_vec();
+    actual.sort();
+    wanted.sort();
+    actual == wanted && signed_pair().is_some()
 }
 
 #[cfg(test)]

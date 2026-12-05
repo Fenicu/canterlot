@@ -1,0 +1,401 @@
+//! Первичная настройка и ежезапускная сверка all-in-one установки в compose
+//! (`canterlot-hub bootstrap`). Выполняется одноразовым контейнером `init` от root,
+//! каждый шаг идемпотентен. Манифест никогда не восстанавливается из базы
+//! (docs/design/recovery.md, R1).
+
+use std::{fs, io, path::PathBuf};
+
+use sqlx::PgPool;
+use tokio::time::{Instant, timeout};
+
+mod classify;
+mod config;
+mod fresh;
+mod fsx;
+mod secrets;
+
+pub use classify::{BrokenReason, InstallState, classify};
+pub use config::{BootstrapEnv, HostPort, TlsMode, caddy_upstream_ip, render_hub_toml};
+pub use secrets::create_secrets;
+
+/// Пользователь, от которого образ хаба выполняет `serve`.
+pub const HUB_UID: u32 = 980;
+pub const HUB_GID: u32 = 980;
+
+/// Где в контейнере лежат тома. Все пути — поля, чтобы тесты работали во временном каталоге.
+#[derive(Debug, Clone)]
+pub struct AioPaths {
+    pub etc: PathBuf,
+    pub data: PathBuf,
+    pub backups: PathBuf,
+    pub worker_conf: PathBuf,
+    /// Том `pg-secret`: пароль PostgreSQL в файле `password`.
+    pub pg_secret: PathBuf,
+    /// Том `proxy-secret`: секрет прокси в файле `secret`.
+    pub proxy_secret: PathBuf,
+    /// Том PostgreSQL, только на чтение: по нему видно, есть ли уже кластер.
+    pub pg_data: PathBuf,
+}
+
+impl Default for AioPaths {
+    fn default() -> Self {
+        Self {
+            etc: "/etc/canterlot".into(),
+            data: "/var/lib/canterlot/hub".into(),
+            backups: "/var/lib/canterlot/backups".into(),
+            worker_conf: "/worker-conf".into(),
+            pg_secret: "/run/secrets/pg".into(),
+            proxy_secret: "/run/secrets/proxy".into(),
+            pg_data: "/var/lib/postgresql".into(),
+        }
+    }
+}
+
+impl AioPaths {
+    pub fn hub_dir(&self) -> PathBuf {
+        self.etc.join("hub")
+    }
+    pub fn hub_toml(&self) -> PathBuf {
+        self.hub_dir().join("hub.toml")
+    }
+    pub fn database_url_file(&self) -> PathBuf {
+        self.hub_dir().join("db.url")
+    }
+    pub fn tls_dir(&self) -> PathBuf {
+        self.hub_dir().join("tls")
+    }
+    pub fn manifest(&self) -> PathBuf {
+        self.etc.join("manifest/installation.toml")
+    }
+    /// Манифест, записанный до commit и ещё не вставший на место.
+    pub fn pending_manifest(&self) -> PathBuf {
+        self.etc.join("manifest/installation.toml.pending")
+    }
+    /// Пометка незаконченной первой установки.
+    pub fn pending_marker(&self) -> PathBuf {
+        self.etc.join("bootstrap.pending")
+    }
+    /// `installation_id` внутри `hub-data`: по нему видно потерю этого тома.
+    pub fn data_identity(&self) -> PathBuf {
+        self.data.join("installation-id")
+    }
+    pub fn pg_password_file(&self) -> PathBuf {
+        self.pg_secret.join("password")
+    }
+    pub fn proxy_secret_file(&self) -> PathBuf {
+        self.proxy_secret.join("secret")
+    }
+}
+
+/// Граница, после которой тест может уронить прогон.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Database,
+    Classify,
+    Marker,
+    Ca,
+    HubCert,
+    Config,
+    Backup,
+    Migrations,
+    /// Транзакция установки зафиксирована, манифест ещё не переименован.
+    InstallCommitted,
+    Install,
+    Worker,
+    Ownership,
+    Signin,
+}
+
+pub trait StepHooks: Sync {
+    fn after(&self, step: Step);
+}
+
+pub struct NoHooks;
+
+impl StepHooks for NoHooks {
+    fn after(&self, _step: Step) {}
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum BootstrapError {
+    #[error("bootstrap failed at environment: invalid {0}")]
+    Env(&'static str),
+    #[error("bootstrap failed at {step}: {}: {}; see docs/deploy/compose.md#restore", .reason.code(), .reason.hint())]
+    Broken {
+        step: &'static str,
+        reason: BrokenReason,
+    },
+    #[error("bootstrap failed at database: db_unreachable")]
+    DbUnreachable,
+    #[error("bootstrap failed at {step}: {detail}")]
+    Failed { step: &'static str, detail: String },
+}
+
+impl BootstrapError {
+    fn failed(step: &'static str, detail: impl Into<String>) -> Self {
+        Self::Failed {
+            step,
+            detail: detail.into(),
+        }
+    }
+
+    /// Только SQLSTATE и класс: текст драйвера может нести значения строк.
+    fn db(step: &'static str, error: &sqlx::Error) -> Self {
+        let info = crate::dberr::describe(error);
+        Self::failed(
+            step,
+            format!(
+                "db_error class={} sqlstate={}",
+                info.class,
+                info.sqlstate.as_deref().unwrap_or("none")
+            ),
+        )
+    }
+
+    fn io(step: &'static str, error: &io::Error) -> Self {
+        Self::failed(step, format!("io_error: {error}"))
+    }
+}
+
+/// `bootstrap run`: шаги по порядку, каждый идемпотентен.
+pub async fn run_steps(
+    env: &BootstrapEnv,
+    paths: &AioPaths,
+    hooks: &dyn StepHooks,
+) -> Result<(), BootstrapError> {
+    let url = database_url(env, paths)?;
+    let pool = wait_for_database(url.as_str(), env).await?;
+    hooks.after(Step::Database);
+    let result = run_on(&pool, url.as_str(), env, paths, hooks).await;
+    pool.close().await;
+    result
+}
+
+async fn run_on(
+    pool: &PgPool,
+    url: &str,
+    env: &BootstrapEnv,
+    paths: &AioPaths,
+    hooks: &dyn StepHooks,
+) -> Result<(), BootstrapError> {
+    // До первой записи: отказ не должен менять ни одного тома.
+    let state = classify(pool, paths).await?;
+    if let InstallState::Broken(reason) = state {
+        return Err(BootstrapError::Broken {
+            step: "classify",
+            reason,
+        });
+    }
+    require_proxy_secret(paths)?;
+    hooks.after(Step::Classify);
+    tracing::info!(kind = "bootstrap_state", state = ?state, "installation classified");
+
+    layout(paths).map_err(|error| BootstrapError::io("layout", &error))?;
+    let first_install = state != InstallState::Consistent;
+    if first_install {
+        fresh::mark(paths).map_err(|error| BootstrapError::io("marker", &error))?;
+        hooks.after(Step::Marker);
+    }
+
+    // УЦ создаётся только в первой установке: классификация не пропустит её потерю.
+    let ca = if first_install {
+        ensure_ca(paths)?
+    } else {
+        load_ca(paths)?
+    };
+    hooks.after(Step::Ca);
+    ensure_hub_cert(env, paths, &ca)?;
+    hooks.after(Step::HubCert);
+    write_config(env, paths, url)?;
+    hooks.after(Step::Config);
+
+    if state == InstallState::Consistent {
+        backup_before_migration(pool, paths).await?;
+        hooks.after(Step::Backup);
+    }
+    crate::db::MIGRATOR.run(pool).await.map_err(|error| {
+        BootstrapError::failed("migrations", crate::db::migration_error_code(&error))
+    })?;
+    hooks.after(Step::Migrations);
+    if first_install {
+        fresh::install(pool, paths, hooks).await?;
+    }
+    hooks.after(Step::Install);
+
+    worker_step(pool, env, paths).await?;
+    hooks.after(Step::Worker);
+    apply_ownership(env, paths).map_err(|error| BootstrapError::io("ownership", &error))?;
+    hooks.after(Step::Ownership);
+    signin_step(pool, env, paths).await?;
+    hooks.after(Step::Signin);
+    Ok(())
+}
+
+/// Место для проверенного дампа перед миграцией инициализированной базы. Пока пусто.
+async fn backup_before_migration(_pool: &PgPool, _paths: &AioPaths) -> Result<(), BootstrapError> {
+    Ok(())
+}
+
+/// Место для машины compose-воркера и файлов в `worker-conf`. Пока пусто.
+async fn worker_step(
+    _pool: &PgPool,
+    _env: &BootstrapEnv,
+    _paths: &AioPaths,
+) -> Result<(), BootstrapError> {
+    Ok(())
+}
+
+/// Место для ссылки первого входа. Пока пусто.
+async fn signin_step(
+    _pool: &PgPool,
+    _env: &BootstrapEnv,
+    _paths: &AioPaths,
+) -> Result<(), BootstrapError> {
+    Ok(())
+}
+
+fn read_secret(path: PathBuf, name: &'static str) -> Result<String, BootstrapError> {
+    let missing = || BootstrapError::Broken {
+        step: "secrets",
+        reason: BrokenReason::SecretMissing(name),
+    };
+    match fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => Ok(text.trim().to_owned()),
+        Ok(_) => Err(missing()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(missing()),
+        Err(error) => Err(BootstrapError::io("secrets", &error)),
+    }
+}
+
+fn require_proxy_secret(paths: &AioPaths) -> Result<(), BootstrapError> {
+    read_secret(paths.proxy_secret_file(), "proxy").map(drop)
+}
+
+fn database_url(env: &BootstrapEnv, paths: &AioPaths) -> Result<reqwest::Url, BootstrapError> {
+    let password = read_secret(paths.pg_password_file(), "pg")?;
+    let mut url = env.database.clone();
+    url.set_password(Some(&password))
+        .map_err(|()| BootstrapError::failed("database", "database_url_invalid"))?;
+    Ok(url)
+}
+
+async fn wait_for_database(url: &str, env: &BootstrapEnv) -> Result<PgPool, BootstrapError> {
+    let deadline = Instant::now() + env.database_wait;
+    let mut retry = tokio::time::interval(std::time::Duration::from_millis(500));
+    loop {
+        retry.tick().await;
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .max(std::time::Duration::from_secs(1));
+        if let Ok(Ok(pool)) = timeout(left, crate::db::connect(url)).await {
+            return Ok(pool);
+        }
+        if Instant::now() >= deadline {
+            return Err(BootstrapError::DbUnreachable);
+        }
+    }
+}
+
+/// Каталоги томов. Секретные файлы защищены своими правами.
+fn layout(paths: &AioPaths) -> io::Result<()> {
+    for dir in [
+        &paths.etc,
+        &paths.hub_dir(),
+        &paths.tls_dir(),
+        &paths.etc.join("manifest"),
+        &paths.data,
+    ] {
+        fsx::ensure_dir(dir, 0o755)?;
+    }
+    fsx::ensure_dir(&paths.backups, 0o700)?;
+    fsx::ensure_dir(&paths.worker_conf, 0o700)
+}
+
+fn ensure_ca(paths: &AioPaths) -> Result<canterlot_pki::Ca, BootstrapError> {
+    let tls = paths.tls_dir();
+    let io = |error: io::Error| BootstrapError::io("ca", &error);
+    if fsx::exists(&tls.join("ca.crt")).map_err(io)?
+        && fsx::exists(&tls.join("ca.key")).map_err(io)?
+    {
+        return load_ca(paths);
+    }
+    let ca =
+        canterlot_pki::new_ca().map_err(|error| BootstrapError::failed("ca", error.to_string()))?;
+    fsx::write_atomic(&tls.join("ca.key"), ca.key_pem().as_bytes(), 0o600).map_err(io)?;
+    fsx::write_atomic(&tls.join("ca.crt"), ca.cert_pem.as_bytes(), 0o644).map_err(io)?;
+    Ok(ca)
+}
+
+fn load_ca(paths: &AioPaths) -> Result<canterlot_pki::Ca, BootstrapError> {
+    let tls = paths.tls_dir();
+    let read = |name: &str| {
+        fs::read_to_string(tls.join(name)).map_err(|error| BootstrapError::io("ca", &error))
+    };
+    canterlot_pki::Ca::from_pem(read("ca.crt")?, read("ca.key")?)
+        .map_err(|error| BootstrapError::failed("ca", error.to_string()))
+}
+
+/// Имена gRPC-сертификата: сервис compose, его адрес в `upstream`, localhost и то имя,
+/// под которым хаб видят другие машины.
+fn hub_names(env: &BootstrapEnv) -> Vec<String> {
+    let mut names: Vec<String> = ["hub", "hub-upstream", "localhost"]
+        .map(String::from)
+        .to_vec();
+    if let Some(public) = &env.grpc_public {
+        let host = public.host.to_ascii_lowercase();
+        if !names.contains(&host) {
+            names.push(host);
+        }
+    }
+    names
+}
+
+fn ensure_hub_cert(
+    env: &BootstrapEnv,
+    paths: &AioPaths,
+    ca: &canterlot_pki::Ca,
+) -> Result<(), BootstrapError> {
+    let cert_path = paths.tls_dir().join("hub.crt");
+    let key_path = paths.tls_dir().join("hub.key");
+    let names = hub_names(env);
+    if let (Ok(cert), Ok(key)) = (
+        fs::read_to_string(&cert_path),
+        fs::read_to_string(&key_path),
+    ) && canterlot_pki::hub_cert_matches(ca, &cert, &key, &names)
+    {
+        return Ok(());
+    }
+    let (cert, key) = canterlot_pki::issue_hub_cert(ca, &names)
+        .map_err(|error| BootstrapError::failed("hub_cert", error.to_string()))?;
+    let io = |error: io::Error| BootstrapError::io("hub_cert", &error);
+    fsx::write_atomic(&key_path, key.as_bytes(), 0o400).map_err(io)?;
+    fsx::write_atomic(&cert_path, cert.as_bytes(), 0o644).map_err(io)
+}
+
+fn write_config(env: &BootstrapEnv, paths: &AioPaths, url: &str) -> Result<(), BootstrapError> {
+    let io = |error: io::Error| BootstrapError::io("config", &error);
+    fsx::write_if_changed(
+        &paths.database_url_file(),
+        format!("{url}\n").as_bytes(),
+        0o400,
+    )
+    .map_err(io)?;
+    fsx::write_atomic(
+        &paths.hub_toml(),
+        render_hub_toml(env, paths).as_bytes(),
+        0o644,
+    )
+    .map_err(io)
+}
+
+/// `hub-etc` и `hub-data` читает `serve` от uid 980, `worker-conf` — воркер. Повторяется
+/// каждый запуск, поэтому смена `CANTERLOT_UID` доходит до тома. Ключ УЦ хабу не нужен и
+/// остаётся у root. `worker-home` готовит `worker-init`.
+fn apply_ownership(env: &BootstrapEnv, paths: &AioPaths) -> io::Result<()> {
+    let ca_key = paths.tls_dir().join("ca.key");
+    fsx::own_tree(&paths.etc, HUB_UID, HUB_GID, &[&ca_key])?;
+    fsx::own(&ca_key, 0, 0)?;
+    fsx::own_tree(&paths.data, HUB_UID, HUB_GID, &[])?;
+    fsx::own(&paths.proxy_secret_file(), HUB_UID, HUB_GID)?;
+    fsx::own_tree(&paths.worker_conf, env.worker_uid, env.worker_gid, &[])
+}

@@ -1,0 +1,220 @@
+use std::{
+    fmt,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::PathBuf,
+    time::Duration,
+};
+
+use ipnet::IpNet;
+use reqwest::Url;
+
+use super::{AioPaths, BootstrapError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsMode {
+    Off,
+    Acme,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostPort {
+    pub host: String,
+    pub port: u16,
+}
+
+impl fmt::Display for HostPort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.contains(':') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BootstrapEnv {
+    pub origin: Url,
+    pub tls: TlsMode,
+    pub owner_login: String,
+    pub grpc_public: Option<HostPort>,
+    pub upstream_subnet: IpNet,
+    pub core_subnet: IpNet,
+    pub dictation: bool,
+    pub speech_socket: PathBuf,
+    pub worker_uid: u32,
+    pub worker_gid: u32,
+    /// База без пароля; пароль берётся из `pg-secret`.
+    pub database: Url,
+    pub database_wait: Duration,
+}
+
+impl BootstrapEnv {
+    pub fn from_env() -> Result<Self, BootstrapError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Пустое значение равно отсутствующему: compose передаёт незаданные переменные пустыми.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, BootstrapError> {
+        let get = |name: &str| {
+            lookup(name)
+                .map(|value| value.trim().to_owned())
+                .filter(|value| !value.is_empty())
+        };
+        let value = |name: &str, default: &str| get(name).unwrap_or_else(|| default.to_owned());
+        let invalid = BootstrapError::Env;
+
+        let origin = parse_origin(&value("CANTERLOT_ORIGIN", "http://localhost:8480"))
+            .ok_or(invalid("CANTERLOT_ORIGIN"))?;
+        let tls = match value("CANTERLOT_TLS", "off").as_str() {
+            "off" => TlsMode::Off,
+            "acme" => TlsMode::Acme,
+            "internal" => TlsMode::Internal,
+            _ => return Err(invalid("CANTERLOT_TLS")),
+        };
+        let owner_login = value("CANTERLOT_OWNER_LOGIN", "owner");
+        if owner_login
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(invalid("CANTERLOT_OWNER_LOGIN"));
+        }
+        let grpc_public = get("CANTERLOT_GRPC_PUBLIC")
+            .map(|value| parse_host_port(&value).ok_or(invalid("CANTERLOT_GRPC_PUBLIC")))
+            .transpose()?;
+        let subnet = |name: &'static str, default: &str| {
+            parse_subnet(&value(name, default)).ok_or(invalid(name))
+        };
+        let upstream_subnet = subnet("CANTERLOT_UPSTREAM_SUBNET", "172.30.232.0/24")?;
+        let core_subnet = subnet("CANTERLOT_CORE_SUBNET", "172.30.233.0/24")?;
+        let dictation = match value("CANTERLOT_DICTATION", "on").as_str() {
+            "on" => true,
+            "off" => false,
+            _ => return Err(invalid("CANTERLOT_DICTATION")),
+        };
+        // Воркер не работает от root: агенты в режиме bypass получили бы хост через тома.
+        let id = |name: &'static str| {
+            value(name, "1000")
+                .parse::<u32>()
+                .ok()
+                .filter(|id| *id != 0 && *id != u32::MAX)
+                .ok_or(invalid(name))
+        };
+        Ok(Self {
+            origin,
+            tls,
+            owner_login,
+            grpc_public,
+            upstream_subnet,
+            core_subnet,
+            dictation,
+            speech_socket: "/run/canterlot-speech/speech.sock".into(),
+            worker_uid: id("CANTERLOT_UID")?,
+            worker_gid: id("CANTERLOT_GID")?,
+            database: Url::parse("postgres://canterlot@postgres/canterlot")
+                .map_err(|_| invalid("database"))?,
+            database_wait: Duration::from_secs(60),
+        })
+    }
+}
+
+/// Только `scheme://host[:port]`: так же выглядит заголовок `Origin` браузера.
+fn parse_origin(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    let plain = matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none();
+    plain.then_some(url)
+}
+
+fn parse_host_port(value: &str) -> Option<HostPort> {
+    if !crate::enroll::valid_endpoint(value) {
+        return None;
+    }
+    let (host, port) = value.rsplit_once(':')?;
+    Some(HostPort {
+        host: host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned(),
+        port: port.parse().ok()?,
+    })
+}
+
+/// IPv4-подсеть, в которой есть адрес `.10` для Caddy.
+fn parse_subnet(value: &str) -> Option<IpNet> {
+    let IpNet::V4(net) = value.parse().ok()? else {
+        return None;
+    };
+    (net.prefix_len() <= 28).then(|| IpNet::V4(net.trunc()))
+}
+
+/// Статический адрес Caddy в сети `upstream`: десятый адрес подсети. То же правило держит
+/// compose-файл.
+pub fn caddy_upstream_ip(subnet: IpNet) -> IpAddr {
+    match subnet.network() {
+        IpAddr::V4(network) => Ipv4Addr::from(u32::from(network).wrapping_add(10)).into(),
+        IpAddr::V6(network) => Ipv6Addr::from(u128::from(network).wrapping_add(10)).into(),
+    }
+}
+
+/// `hub.toml` целиком: файл пересоздаётся при каждом запуске, руками его не правят.
+pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
+    let text = |value: &str| toml::Value::String(value.to_owned()).to_string();
+    let path = |value: PathBuf| text(&value.to_string_lossy());
+    let caddy = caddy_upstream_ip(env.upstream_subnet);
+    let prefix = if caddy.is_ipv4() { 32 } else { 128 };
+    let grpc_public = env
+        .grpc_public
+        .as_ref()
+        .map_or_else(|| "hub:7443".to_owned(), ToString::to_string);
+    format!(
+        "# Файл пересоздаётся при каждом запуске `canterlot-hub bootstrap`: правки руками\n\
+         # пропадут. Настройки задаются переменными в `.env`.\n\
+         database_url_file = {database_url}\n\
+         grpc_listen = \"0.0.0.0:7443\"\n\
+         tls_cert = {cert}\n\
+         tls_key = {key}\n\
+         tls_ca = {ca}\n\
+         manifest = {manifest}\n\
+         \n\
+         [http]\n\
+         listen = \"0.0.0.0:8080\"\n\
+         trusted_proxies = [{proxy}]\n\
+         owner_login = {owner}\n\
+         allowed_origins = [{origin}]\n\
+         proxy_secret_file = {secret}\n\
+         \n\
+         [attachments]\n\
+         blob_dir = {blobs}\n\
+         \n\
+         [auth.geoip]\n\
+         path = {geoip}\n\
+         \n\
+         [dictation]\n\
+         enabled = {dictation}\n\
+         socket = {socket}\n\
+         \n\
+         [enroll]\n\
+         grpc_endpoint = {endpoint}\n",
+        database_url = path(paths.database_url_file()),
+        cert = path(paths.tls_dir().join("hub.crt")),
+        key = path(paths.tls_dir().join("hub.key")),
+        ca = path(paths.tls_dir().join("ca.crt")),
+        manifest = path(paths.manifest()),
+        proxy = text(&format!("{caddy}/{prefix}")),
+        owner = text(&env.owner_login),
+        origin = text(&env.origin.origin().ascii_serialization()),
+        secret = path(paths.proxy_secret_file()),
+        blobs = path(paths.data.join("attachments")),
+        geoip = path(paths.data.join("geoip/dbip-city-lite.mmdb")),
+        dictation = env.dictation,
+        socket = path(env.speech_socket.clone()),
+        endpoint = text(&grpc_public),
+    )
+}

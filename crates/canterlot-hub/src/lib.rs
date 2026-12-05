@@ -12,6 +12,7 @@ pub mod background_tasks;
 pub mod billing;
 pub mod blocks;
 pub mod bookmarks;
+pub mod bootstrap;
 pub mod branches;
 pub mod bus;
 pub mod cache_hint;
