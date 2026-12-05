@@ -188,21 +188,24 @@ with open(out, "wb") as file:
     login)
         temp_config
         read -r password || true
-        [ "${password}" = "${FAKE_GH_TOKEN:-fixture-gh-token-not-a-secret}" ] || { echo "unauthorized" >&2; exit 1; }
-        : >"${DOCKER_CONFIG}/fake-login"
+        # У каждого реестра свой токен: git.fenicu.com — из файла Forgejo, ghcr.io — от gh.
+        want=fixture-gh-token-not-a-secret
+        [ "$2" != git.fenicu.com ] || want=fixture-forgejo-token
+        [ "${password}" = "${want}" ] || { echo "unauthorized" >&2; exit 1; }
+        : >"${DOCKER_CONFIG}/fake-login-$2"
         echo "Login Succeeded"
         exit 0
         ;;
     logout)
         temp_config
-        rm -f "${DOCKER_CONFIG}/fake-login"
+        rm -f "${DOCKER_CONFIG}/fake-login-$2"
         echo "Removing login credentials for ${2:-}"
         exit 0
         ;;
     pull)
         # Только без входа: временный конфиг, в котором никто не входил.
         temp_config
-        [ ! -f "${DOCKER_CONFIG}/fake-login" ] || { echo "fake-docker: pull must be anonymous" >&2; exit 99; }
+        ! compgen -G "${DOCKER_CONFIG}/fake-login-*" >/dev/null || { echo "fake-docker: pull must be anonymous" >&2; exit 99; }
         pkg="${2##*/}"
         pkg="${pkg%%@*}"
         pkg="${pkg%%:*}"
@@ -219,7 +222,12 @@ with open(out, "wb") as file:
         ;;
     push)
         temp_config
-        [ -f "${DOCKER_CONFIG}/fake-login" ] || { echo "denied: not logged in" >&2; exit 1; }
+        [ -f "${DOCKER_CONFIG}/fake-login-${2%%/*}" ] || { echo "denied: not logged in" >&2; exit 1; }
+        # state/forgejo-no-package-scope — у токена Forgejo нет write:package.
+        if [ "${2%%/*}" = git.fenicu.com ] && [ -e "${FAKE_ROOT}/state/forgejo-no-package-scope" ]; then
+            echo "unauthorized: reqPackageAccess" >&2
+            exit 1
+        fi
         name="${2##*/canterlot-}"
         name="${name%%:*}"
         [ ! -e "${FAKE_ROOT}/state/push-fail-${name}" ] || { echo "push failed (fixture)" >&2; exit 1; }

@@ -9,8 +9,8 @@
 #       изменённый CHANGES.rst, он входит в коммит. Ничего не пушит.
 #   scripts/release.sh ship X.Y.Z [--continue] [--full]
 #       тег, push main + тег одной атомарной операцией, сборка, проверка dist, образы
-#       compose-установки (сборка, проверка слоёв, сквозная проверка стенда, push в ghcr.io,
-#       compose-файлы по digest в файлы выпуска), stage, репетиция, боевой прогон по её
+#       compose-установки (сборка, проверка слоёв, сквозная проверка стенда, push в реестр
+#       проекта и копия в ghcr.io, compose-файлы по digest в файлы выпуска), stage, репетиция, боевой прогон по её
 #       токену, check-proxy без входа, публикация, перевод latest у образов, раздел
 #       журнала выката. Путь выбирается автоматически (scripts/deploy/fastpath.sh,
 #       по git diff между развёрнутым и целевым релизом): без новых миграций и без правок
@@ -26,10 +26,12 @@
 #       первой незавершённой фазы. Боевой прогон не повторяется, кроме доказанного
 #       отказа на воротах чтения до любой записи: его --continue повторяет свежей
 #       репетицией и тем же путём, не больше двух раз за выпуск.
-#       Образы ghcr.io/fenicu/canterlot-{hub,web,worker,speech}:X.Y.Z отправляются по id,
-#       прошедшим проверки; --continue сверяет digest в реестре с записанным и при
-#       расхождении отказывает. Вход в ghcr.io — токеном gh владельца (нужно право
-#       write:packages) во временный конфиг, который удаляется после фазы.
+#       Образы canterlot-{hub,web,worker,speech}:X.Y.Z отправляются по id, прошедшим
+#       проверки, сначала в git.fenicu.com/fenicu, затем те же манифесты копируются в
+#       ghcr.io/fenicu: digest в обоих один. --continue сверяет digest в обоих реестрах с
+#       записанным и при расхождении отказывает. Вход — токеном Forgejo из
+#       FORGEJO_TOKEN_FILE (нужны write:repository и write:package) и токеном gh владельца
+#       (write:packages) во временный конфиг, который удаляется после фазы.
 #
 # Коды выхода: 0 — выпуск опубликован; 1 — остановка (причина в файле итога);
 # 2 — отказ предусловий или аргументов; 3 — уже идёт другой выпуск или есть
@@ -41,7 +43,8 @@
 # CANTERLOT_DIST_ROOT (dist, .superpowers/deploy/dist), RELEASE_RETRY_DELAY (пауза
 # перед повтором репетиции, 120 с), RELEASE_MIN_FREE_MB (свободное место, 10240 МБ),
 # CANTERLOT_RELEASE_SECRET_DIR (где лежит временный вход в реестр, XDG_RUNTIME_DIR),
-# CANTERLOT_GITHUB_REPO (откуда берётся прежний выпуск для проверки обновления).
+# CANTERLOT_GITHUB_REPO (откуда берётся прежний выпуск для проверки обновления),
+# FORGEJO_TOKEN_FILE (файл токена Forgejo, ~/.config/forgejo/canterlot-release.token).
 # Секреты не печатаются и не передаются аргументами; конфиги и site.env не меняются.
 # shellcheck disable=SC2016 # обратные кавычки в printf — разметка Markdown журнала
 set -euo pipefail
@@ -75,8 +78,13 @@ TOKEN_CODES=" token_expired token_plan_changed "
 # Сколько раз --continue может повторить доказанный отказ боевого прогона на воротах
 # чтения (до любой записи) за один выпуск.
 READGATE_RETRY_LIMIT=2
-# Образы compose-установки: <REGISTRY>/canterlot-<имя>:X.Y.Z, latest двигает только promote.
-REGISTRY=ghcr.io/fenicu
+# Образы compose-установки: <реестр>/canterlot-<имя>:X.Y.Z. Основной реестр — Forgejo проекта,
+# зеркало — GHCR; манифесты и digest в них одни и те же. latest двигает только promote.
+REGISTRY=git.fenicu.com/fenicu
+MIRROR_REGISTRY=ghcr.io/fenicu
+# Тем же файлом пользуется publish-release.sh. Здесь он не читается в переменные и не печатается.
+FORGEJO_TOKEN_PATH=${FORGEJO_TOKEN_FILE:-${HOME:-}/.config/forgejo/canterlot-release.token}
+FORGEJO_SCOPE_HINT="the token in FORGEJO_TOKEN_FILE needs the write:package scope besides write:repository"
 IMAGE_NAMES=(hub web worker speech)
 GITHUB_REPO=${CANTERLOT_GITHUB_REPO:-Fenicu/canterlot}
 
@@ -403,6 +411,8 @@ append_journal() {
             for p in "${IMAGE_NAMES[@]}"; do
                 st=$(state_get "image_${p}_digest")
                 [[ -z $st ]] || printf -- '- `%s@%s`\n' "$(image_repo "$p")" "$st"
+                st=$(state_get "image_${p}_mirror_digest")
+                [[ -z $st ]] || printf -- '- `%s@%s`\n' "$(image_repo "$p" "$MIRROR_REGISTRY")" "$st"
             done
         fi
         printf '\n### Logs\n'
@@ -674,6 +684,11 @@ preconditions() {
         done
         ((${#missing[@]} == 0)) || refuse "tools missing on this machine: ${missing[*]} (needed to build, check and push the compose images)"
     fi
+    # Токеном Forgejo отправляются образы и публикуется выпуск: проверяется только наличие файла.
+    if [[ $(phase_status promote) != "done" ]]; then
+        [[ -s $FORGEJO_TOKEN_PATH ]] \
+            || refuse "no Forgejo token file $FORGEJO_TOKEN_PATH (FORGEJO_TOKEN_FILE): the images and the release are published with it"
+    fi
     log "preconditions OK: main checkout on main, clean, version $VER, gate attestation for $head, site values set, disk space"
 }
 
@@ -795,7 +810,8 @@ phase_dist() {
 
 # --- образы compose-установки --------------------------------------------------------
 
-image_repo() { printf '%s/canterlot-%s' "$REGISTRY" "$1"; }
+# <реестр>/canterlot-<имя>; без второго аргумента — основной реестр.
+image_repo() { printf '%s/canterlot-%s' "${2:-$REGISTRY}" "$1"; }
 
 # images.json из состояния: id собранных образов и, после push, digest реестра.
 write_images_json() {
@@ -866,15 +882,18 @@ previous_compose_tag() {
 # Образы прежнего выпуска по digest из его compose.yaml и их локальные id — стенду для
 # случаев обновления.
 prepare_previous_images() {
-    local tag=$1 clog=$2 out="$STATE_DIR/images-$VER.previous.json" dir name ref id json='{}'
+    local tag=$1 clog=$2 out="$STATE_DIR/images-$VER.previous.json" dir name pattern digest ref id json='{}'
     dir="$PULL_CONFIG/previous"
     mkdir -p "$dir"
     gh release download "$tag" --repo "$GITHUB_REPO" --pattern compose.yaml --dir "$dir" >>"$clog" 2>&1 \
         || finish failed_before_cutover 1 "cannot download compose.yaml of the previous release $tag, see $clog; nothing was pushed"
     for name in "${IMAGE_NAMES[@]}"; do
-        ref=$(sed -n "s|^[[:space:]]*image:[[:space:]]*\($(image_repo "$name")@sha256:[0-9a-f]\{64\}\)[[:space:]]*\$|\1|p" "$dir/compose.yaml" | sort -u)
-        [[ $ref =~ ^[^[:space:]]+@sha256:[0-9a-f]{64}$ ]] \
+        # compose.yaml выпуска пишет реестр переменной: image: ${CANTERLOT_REGISTRY:-…}/canterlot-<имя>@sha256:…
+        pattern='^[[:space:]]*image:[[:space:]]*\${CANTERLOT_REGISTRY:-[^}]*}/canterlot-'"$name"'@\(sha256:[0-9a-f]\{64\}\)[[:space:]]*$'
+        digest=$(sed -n "s|$pattern|\1|p" "$dir/compose.yaml" | sort -u)
+        [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] \
             || finish failed_before_cutover 1 "compose.yaml of $tag does not pin the $name image by one digest; nothing was pushed"
+        ref="$(image_repo "$name" "$MIRROR_REGISTRY")@$digest"
         anonymous_docker pull "$ref" >>"$clog" 2>&1 \
             || finish failed_before_cutover 1 "cannot pull $ref of the previous release $tag without a login, see $clog; nothing was pushed"
         id=$(anonymous_docker image inspect --format '{{.Id}}' "$ref") || id=""
@@ -896,15 +915,16 @@ phase_compose_check() {
     PULL_CONFIG=$(mktemp -d "${TMPDIR:-/tmp}/canterlot-pull.XXXXXX") \
         || finish failed_before_cutover 1 "cannot create a temporary directory for pulls without a login"
     # Непустой auths: docker не берёт учётные данные из связки ключей пользователя.
-    printf '{"auths":{"%s":{}}}\n' "${REGISTRY%%/*}" >"$PULL_CONFIG/config.json"
+    printf '{"auths":{"%s":{}}}\n' "${MIRROR_REGISTRY%%/*}" >"$PULL_CONFIG/config.json"
     # Образ модели стенд берёт с этой машины. Он тянется здесь без входа, чтобы выпуск не
     # держался за чей-то docker login: закрытый пакет виден сразу.
     model=$(speech_model_default) || model=""
     [[ -n $model ]] || finish failed_before_cutover 1 "docker/compose/speech/speech-models.json has no default model"
-    ref="$REGISTRY/canterlot-speech-model:$model"
+    # Стенд тянет модель из реестра по умолчанию, как и пользователь.
+    ref="$MIRROR_REGISTRY/canterlot-speech-model:$model"
     log "compose-check: pull $ref without a login (log $clog)"
     anonymous_docker pull "$ref" >>"$clog" 2>&1 || finish failed_before_cutover 1 \
-        "cannot pull $ref without a login (denied, or the registry did not answer: see $clog): make the package public at https://github.com/users/${REGISTRY#*/}/packages/container/canterlot-speech-model/settings, then scripts/release.sh ship $VER --continue; nothing was pushed"
+        "cannot pull $ref without a login (denied, or the registry did not answer: see $clog): make the package public at https://github.com/users/${MIRROR_REGISTRY#*/}/packages/container/canterlot-speech-model/settings, then scripts/release.sh ship $VER --continue; nothing was pushed"
     previous=$(previous_compose_tag) || finish failed_before_cutover 1 \
         "cannot list the GitHub releases of $GITHUB_REPO, so the previous compose release is unknown; nothing was pushed"
     if [[ -n $previous ]]; then
@@ -944,41 +964,47 @@ registry_docker() {
 }
 registry_regctl() { env DOCKER_CONFIG="$REGISTRY_DIR" REGCTL_CONFIG="$REGISTRY_DIR/regctl.json" regctl "$@"; }
 
-# Вход в реестр на время фазы: свои конфиги docker и regctl во временном каталоге (убирают
-# цикл фаз и on_exit). Токен gh идёт только по конвейеру — не аргументом, не в лог и не в
+# Вход в оба реестра на время фазы: свои конфиги docker и regctl во временном каталоге (убирают
+# цикл фаз и on_exit). Токены идут только по конвейеру — не аргументом, не в лог и не в
 # конфиг пользователя.
 registry_open() {
-    local host=${REGISTRY%%/*} user base
+    local ghcr=${MIRROR_REGISTRY%%/*} forgejo=${REGISTRY%%/*} user base
     [[ -z $REGISTRY_DIR ]] || return 0
     gh_has_write_packages || finish "$(stop_status)" 1 \
-        "the gh token has no write:packages scope, which $host needs: the owner runs 'gh auth refresh -s write:packages', then scripts/release.sh ship $VER --continue"
+        "the gh token has no write:packages scope, which $ghcr needs: the owner runs 'gh auth refresh -s write:packages', then scripts/release.sh ship $VER --continue"
     user=$(gh api user --jq .login) || user=""
-    [[ $user =~ ^[A-Za-z0-9-]+$ ]] || finish "$(stop_status)" 1 "cannot read the gh user name (gh api user) for the login to $host"
+    [[ $user =~ ^[A-Za-z0-9-]+$ ]] || finish "$(stop_status)" 1 "cannot read the gh user name (gh api user) for the login to $ghcr"
+    [[ -s $FORGEJO_TOKEN_PATH ]] || finish "$(stop_status)" 1 "no Forgejo token file $FORGEJO_TOKEN_PATH (FORGEJO_TOKEN_FILE)"
     DOCKER_ENDPOINT=$(docker_endpoint)
     base=${CANTERLOT_RELEASE_SECRET_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}}
     REGISTRY_DIR=$(mktemp -d "$base/canterlot-registry.XXXXXX") \
         || finish "$(stop_status)" 1 "cannot create a temporary directory in $base"
     # Непустой auths: docker не уносит этот вход в связку ключей пользователя.
-    printf '{"auths":{"%s":{}}}\n' "$host" >"$REGISTRY_DIR/config.json"
-    gh auth token --hostname github.com | registry_docker login "$host" -u "$user" --password-stdin \
-        || finish "$(stop_status)" 1 "docker login to $host failed"
-    gh auth token --hostname github.com | registry_regctl registry login "$host" -u "$user" --pass-stdin \
-        || finish "$(stop_status)" 1 "regctl login to $host failed"
+    printf '{"auths":{"%s":{},"%s":{}}}\n' "$forgejo" "$ghcr" >"$REGISTRY_DIR/config.json"
+    tr -d '\r\n' <"$FORGEJO_TOKEN_PATH" | registry_docker login "$forgejo" -u "${REGISTRY#*/}" --password-stdin \
+        || finish "$(stop_status)" 1 "docker login to $forgejo failed: $FORGEJO_SCOPE_HINT"
+    tr -d '\r\n' <"$FORGEJO_TOKEN_PATH" | registry_regctl registry login "$forgejo" -u "${REGISTRY#*/}" --pass-stdin \
+        || finish "$(stop_status)" 1 "regctl login to $forgejo failed: $FORGEJO_SCOPE_HINT"
+    gh auth token --hostname github.com | registry_docker login "$ghcr" -u "$user" --password-stdin \
+        || finish "$(stop_status)" 1 "docker login to $ghcr failed"
+    gh auth token --hostname github.com | registry_regctl registry login "$ghcr" -u "$user" --pass-stdin \
+        || finish "$(stop_status)" 1 "regctl login to $ghcr failed"
 }
 # Выход — из временного конфига: ~/.docker со входом пользователя не трогается ни при
 # входе, ни при выходе.
 registry_close() {
     [[ -n $REGISTRY_DIR ]] || return 0
     registry_docker logout "${REGISTRY%%/*}" >/dev/null 2>&1 || true
+    registry_docker logout "${MIRROR_REGISTRY%%/*}" >/dev/null 2>&1 || true
     rm -rf -- "$REGISTRY_DIR"
     REGISTRY_DIR=""
 }
 
-# Тег X.Y.Z образа в реестре указывает на записанный digest; иначе стоп.
+# Тег X.Y.Z образа в реестре указывает на digest из ключа состояния; иначе стоп.
 verify_remote_digest() {
-    local name=$1 want have ref
-    ref="$(image_repo "$name"):$VER"
-    want=$(state_get "image_${name}_digest")
+    local ref want have
+    ref="$(image_repo "$1" "$2"):$VER"
+    want=$(state_get "$3")
     [[ -n $want ]] || finish "$(stop_status)" 1 "the state has no digest for $ref"
     have=$(registry_regctl image digest "$ref") || finish "$(stop_status)" 1 "cannot read the digest of $ref from the registry"
     [[ $have == "$want" ]] || finish "$(stop_status)" 1 \
@@ -987,7 +1013,10 @@ verify_remote_digest() {
 verify_remote_digests() {
     local name
     registry_open
-    for name in "${IMAGE_NAMES[@]}"; do verify_remote_digest "$name"; done
+    for name in "${IMAGE_NAMES[@]}"; do
+        verify_remote_digest "$name" "$REGISTRY" "image_${name}_digest"
+        verify_remote_digest "$name" "$MIRROR_REGISTRY" "image_${name}_mirror_digest"
+    done
 }
 
 # GHCR на первой отправке в ещё не созданный пакет принимает слои и отвечает denied на
@@ -995,9 +1024,11 @@ verify_remote_digests() {
 # PUSHED_DIGEST — digest манифеста из строки «<тег>: digest: … size: …» самого push: тег в
 # реестре изменяем, и прочитанный по нему позже digest может быть уже чужим.
 PUSHED_DIGEST=""
+PUSH_REFUSED=0
 push_image() {
     local ref=$1 plog=$2 last="$2.last" rc=0
     PUSHED_DIGEST=""
+    PUSH_REFUSED=0
     registry_docker push "$ref" >"$last" 2>&1 || rc=$?
     cat "$last" >>"$plog"
     if ((rc != 0)) && grep -q denied "$last"; then
@@ -1006,23 +1037,28 @@ push_image() {
         registry_docker push "$ref" >"$last" 2>&1 || rc=$?
         cat "$last" >>"$plog"
     fi
+    if ((rc != 0)) && grep -qiE 'denied|unauthorized|reqPackageAccess' "$last"; then PUSH_REFUSED=1; fi
     ((rc != 0)) || PUSHED_DIGEST=$(sed -n "s/^${ref##*:}: digest: \(sha256:[0-9a-f]\{64\}\) size: .*/\1/p" "$last" | sed -n '$p')
     rm -f "$last"
     return "$rc"
 }
 
-# Тега точно нет: реестр отвечает «не найдено». Отказ в чтении (401/403) бывает и про ещё не
+# Отказ в чтении или записи, а не «не найдено» и не сбой сети.
+refused_by_registry() { grep -qiE '\[http 40[13]\]|unauthorized|denied|reqPackageAccess' "$1"; }
+
+# Тега точно нет: реестр отвечает «не найдено». GHCR отказывает в чтении (401/403) и про ещё не
 # созданный пакет, поэтому тогда спрашивается GitHub; всё прочее (сеть, 5xx) — не ответ.
 tag_absent() {
-    local name=$1 err=$2 out
+    local name=$1 registry=$2 err=$3 out
     grep -qiE '\[http 404\]|not found|manifest unknown|name unknown' "$err" && return 0
-    grep -qiE '\[http 40[13]\]|unauthorized|denied' "$err" || return 1
-    ! out=$(gh api "users/${REGISTRY#*/}/packages/container/canterlot-$name" 2>&1) && [[ $out == *"HTTP 404"* ]]
+    [[ $registry == "$MIRROR_REGISTRY" ]] && refused_by_registry "$err" || return 1
+    ! out=$(gh api "users/${MIRROR_REGISTRY#*/}/packages/container/canterlot-$name" 2>&1) && [[ $out == *"HTTP 404"* ]]
 }
 
-# Тег X.Y.Z без записанного digest (прерывание после push, убранное в сторону состояние).
-# Принимается только проверенный образ: в хранилище containerd id и есть digest манифеста, в
-# обычном — digest config манифеста. 0 — принят и записан, 1 — тега нет; иначе стоп.
+# Тег X.Y.Z в основном реестре без записанного digest (прерывание после push, убранное в
+# сторону состояние). Принимается только проверенный образ: в хранилище containerd id и есть
+# digest манифеста, в обычном — digest config манифеста. 0 — принят и записан, 1 — тега нет;
+# иначе стоп.
 adopt_existing_tag() {
     local name=$1 plog=$2 err="$2.head" repo_ref ref id have config
     repo_ref=$(image_repo "$name")
@@ -1030,8 +1066,10 @@ adopt_existing_tag() {
     id=$(state_get "image_${name}_id")
     if ! have=$(registry_regctl image digest "$ref" 2>"$err"); then
         cat "$err" >>"$plog"
-        tag_absent "$name" "$err" || finish failed_before_cutover 1 \
-            "cannot tell whether $ref already exists, see $plog; nothing is pushed over it"
+        if ! tag_absent "$name" "$REGISTRY" "$err"; then
+            ! refused_by_registry "$err" || finish failed_before_cutover 1 "${REGISTRY%%/*} refused to read $ref, see $plog: $FORGEJO_SCOPE_HINT"
+            finish failed_before_cutover 1 "cannot tell whether $ref already exists, see $plog; nothing is pushed over it"
+        fi
         rm -f "$err"
         return 1
     fi
@@ -1046,8 +1084,50 @@ adopt_existing_tag() {
     state_set "image_${name}_digest" "$have"
 }
 
-# Отправка по id: это ровно те образы, что прошли scan и compose-check. Digest пишется
-# после каждого образа, так что --continue сверяет уже отправленные и досылает остальные.
+# Копия манифеста по digest; как и push, повторяется один раз на denied первой отправки в пакет.
+copy_image() {
+    local src=$1 dst=$2 plog=$3 last="$3.last" rc=0
+    registry_regctl image copy "$src" "$dst" >"$last" 2>&1 || rc=$?
+    cat "$last" >>"$plog"
+    if ((rc != 0)) && grep -q denied "$last"; then
+        log "copy to $dst was denied, as GHCR does on the first push of a new package: one more try"
+        rc=0
+        registry_regctl image copy "$src" "$dst" >>"$plog" 2>&1 || rc=$?
+    fi
+    rm -f "$last"
+    return "$rc"
+}
+
+# Тот же манифест в зеркале: копия по digest, чтобы digest совпал. Чужой тег не перезаписывается.
+mirror_image() {
+    local name=$1 plog=$2 err="$2.head" want src dst have
+    if [[ -n $(state_get "image_${name}_mirror_digest") ]]; then
+        verify_remote_digest "$name" "$MIRROR_REGISTRY" "image_${name}_mirror_digest"
+        return 0
+    fi
+    want=$(state_get "image_${name}_digest")
+    src="$(image_repo "$name")@$want"
+    dst="$(image_repo "$name" "$MIRROR_REGISTRY"):$VER"
+    if have=$(registry_regctl image digest "$dst" 2>"$err"); then
+        [[ $have == "$want" ]] || finish failed_before_cutover 1 \
+            "$dst already exists as $have, which differs from $want in ${REGISTRY%%/*}: it is not overwritten; find out where it came from and delete that package version, or release the next patch version"
+    else
+        cat "$err" >>"$plog"
+        tag_absent "$name" "$MIRROR_REGISTRY" "$err" || finish failed_before_cutover 1 \
+            "cannot tell whether $dst already exists, see $plog; nothing is copied over it"
+        log "mirror $src to $dst (log $plog)"
+        copy_image "$src" "$dst" "$plog" || finish failed_before_cutover 1 "regctl image copy to $dst failed, see $plog"
+        have=$(registry_regctl image digest "$dst") || finish failed_before_cutover 1 "cannot read the digest of $dst from the registry"
+        [[ $have == "$want" ]] || finish failed_before_cutover 1 \
+            "$dst in the mirror is $have and differs from $want in ${REGISTRY%%/*}: nothing is recorded"
+    fi
+    rm -f "$err"
+    state_set "image_${name}_mirror_digest" "$have"
+}
+
+# Отправка по id: это ровно те образы, что прошли scan и compose-check. Сначала все четыре — в
+# основной реестр, затем те же манифесты — в зеркало. Digest пишется после каждого образа, так
+# что --continue сверяет уже отправленные и досылает остальные.
 phase_push_images() {
     local plog="$STATE_DIR/push-images-$VER.log" name ref digest
     state_set log_push-images "$plog"
@@ -1055,7 +1135,7 @@ phase_push_images() {
     : >>"$plog"
     for name in "${IMAGE_NAMES[@]}"; do
         if [[ -n $(state_get "image_${name}_digest") ]]; then
-            verify_remote_digest "$name"
+            verify_remote_digest "$name" "$REGISTRY" "image_${name}_digest"
             continue
         fi
         ! adopt_existing_tag "$name" "$plog" || continue
@@ -1063,51 +1143,69 @@ phase_push_images() {
         log "push $ref (log $plog)"
         registry_docker tag "$(state_get "image_${name}_id")" "$ref" >>"$plog" 2>&1 \
             || finish failed_before_cutover 1 "the local $name image $(state_get "image_${name}_id") cannot be tagged, see $plog; keep $STATE (it records the digests of the images already pushed). If the image was pruned, load exactly that image back and --continue; a rebuild gets another id, then release the next patch version"
-        push_image "$ref" "$plog" || finish failed_before_cutover 1 "docker push $ref failed, see $plog"
+        if ! push_image "$ref" "$plog"; then
+            ((PUSH_REFUSED == 0)) || finish failed_before_cutover 1 "${REGISTRY%%/*} refused docker push $ref, see $plog: $FORGEJO_SCOPE_HINT"
+            finish failed_before_cutover 1 "docker push $ref failed, see $plog"
+        fi
         [[ -n $PUSHED_DIGEST ]] || finish failed_before_cutover 1 "docker push $ref reported no digest, see $plog"
         digest=$(registry_regctl image digest "$ref") || finish failed_before_cutover 1 "cannot read the digest of $ref from the registry"
         [[ $digest == "$PUSHED_DIGEST" ]] || finish failed_before_cutover 1 \
             "$ref in the registry is $digest, but the push of the checked image reported $PUSHED_DIGEST: the tag changed between the push and the lookup; nothing is recorded"
         state_set "image_${name}_digest" "$PUSHED_DIGEST"
     done
+    for name in "${IMAGE_NAMES[@]}"; do mirror_image "$name" "$plog"; done
     write_images_json || finish failed_before_cutover 1 "cannot write $STATE_DIR/images-$VER.json"
     phase_set push-images "done"
 }
 
 # compose.yaml выпуска тянет образы без входа, а все прочие обращения здесь — с входом.
-# Поэтому до боевого прогона манифесты спрашиваются без учётных данных: пустые HOME и конфиги
-# docker и regctl. Новый пакет GHCR появляется закрытым после первой отправки.
+# Поэтому до боевого прогона манифесты спрашиваются в обоих реестрах без учётных данных: пустые
+# HOME и конфиги docker и regctl. Новый пакет GHCR появляется закрытым после первой отправки;
+# в Forgejo пакет виден так же, как его владелец.
 require_anonymous_pull() {
-    local alog=$1 model=$2 anon name i pages=""
+    local alog=$1 model=$2 anon name registry ref closed="" pages=""
     local -a refs=()
-    for name in "${IMAGE_NAMES[@]}"; do
-        refs+=("canterlot-$name" "$(image_repo "$name")@$(state_get "image_${name}_digest")")
+    for registry in "$REGISTRY" "$MIRROR_REGISTRY"; do
+        for name in "${IMAGE_NAMES[@]}"; do
+            refs+=("$(image_repo "$name" "$registry")@$(state_get "image_${name}_digest")")
+        done
+        refs+=("$registry/canterlot-speech-model:$model")
     done
-    refs+=(canterlot-speech-model "$REGISTRY/canterlot-speech-model:$model")
     anon=$(mktemp -d "${TMPDIR:-/tmp}/canterlot-anonymous.XXXXXX") \
         || finish failed_before_cutover 1 "cannot create a temporary directory for the anonymous check"
-    for ((i = 0; i < ${#refs[@]}; i += 2)); do
+    for ref in "${refs[@]}"; do
         if ! env -u DOCKER_AUTH_CONFIG HOME="$anon" XDG_CONFIG_HOME="$anon" DOCKER_CONFIG="$anon" REGCTL_CONFIG="$anon/regctl.json" \
-            regctl manifest head "${refs[i + 1]}" >>"$alog" 2>&1; then
-            pages+=" https://github.com/users/${REGISTRY#*/}/packages/container/${refs[i]}/settings"
+            regctl manifest head "$ref" >>"$alog" 2>&1; then
+            closed+=" $ref"
+            if [[ $ref == "$MIRROR_REGISTRY/"* ]]; then
+                name=${ref#"$MIRROR_REGISTRY/"}
+                name=${name%%[@:]*}
+                pages+=" https://github.com/users/${MIRROR_REGISTRY#*/}/packages/container/$name/settings"
+            elif [[ $pages != *"/-/packages"* ]]; then
+                pages+=" (on ${REGISTRY%%/*} a package is as visible as its owner) https://${REGISTRY%%/*}/${REGISTRY#*/}/-/packages"
+            fi
         fi
     done
     rm -rf -- "$anon"
-    [[ -z $pages ]] || finish failed_before_cutover 1 \
-        "these GHCR packages cannot be read without a login (private, or the registry did not answer: see $alog): make each public on its settings page, then scripts/release.sh ship $VER --continue:$pages"
+    [[ -z $closed ]] || finish failed_before_cutover 1 \
+        "cannot be read without a login (private, or the registry did not answer: see $alog):$closed. Make them public:$pages, then scripts/release.sh ship $VER --continue"
 }
 
 # Compose-файлы по digest — в файлы выпуска. Образ модели диктовки публикуется отдельно и
-# один раз на модель: без него compose.yaml выпуска не поднимется, поэтому он проверяется.
+# один раз на модель: без него compose.yaml выпуска не поднимется, поэтому он проверяется в
+# обоих реестрах.
 phase_stage_assets() {
-    local alog="$STATE_DIR/stage-assets-$VER.log" model ref
+    local alog="$STATE_DIR/stage-assets-$VER.log" model ref registry
     state_set log_stage-assets "$alog"
     registry_open
     model=$(speech_model_default) || model=""
     [[ -n $model ]] || finish failed_before_cutover 1 "docker/compose/speech/speech-models.json has no default model"
-    ref="$REGISTRY/canterlot-speech-model:$model"
-    registry_regctl manifest head "$ref" >"$alog" 2>&1 || finish failed_before_cutover 1 \
-        "$ref is not in the registry (see $alog): publish it once with scripts/speech/publish-model-image.sh --package <dir> --push, then --continue"
+    : >"$alog"
+    for registry in "$REGISTRY" "$MIRROR_REGISTRY"; do
+        ref="$registry/canterlot-speech-model:$model"
+        registry_regctl manifest head "$ref" >>"$alog" 2>&1 || finish failed_before_cutover 1 \
+            "$ref is not in the registry (see $alog): publish it once with scripts/speech/publish-model-image.sh --package <dir> --push (it fills both registries), then --continue"
+    done
     require_anonymous_pull "$alog" "$model"
     write_images_json || finish failed_before_cutover 1 "cannot write $STATE_DIR/images-$VER.json"
     bash scripts/compose/release-assets.sh --dist "$DIST_ROOT/$SHA12" --images "$STATE_DIR/images-$VER.json" --version "$VER" >>"$alog" 2>&1 \
@@ -1115,15 +1213,18 @@ phase_stage_assets() {
     phase_set stage-assets "done"
 }
 
-# Единственное место, где двигается latest: после публикации выпуска, копией по digest.
+# Единственное место, где двигается latest: после публикации выпуска, копией по digest в
+# обоих реестрах.
 phase_promote() {
-    local plog="$STATE_DIR/promote-$VER.log" name repo_ref
+    local plog="$STATE_DIR/promote-$VER.log" name registry repo_ref
     state_set log_promote "$plog"
     verify_remote_digests
-    for name in "${IMAGE_NAMES[@]}"; do
-        repo_ref=$(image_repo "$name")
-        registry_regctl image copy "$repo_ref@$(state_get "image_${name}_digest")" "$repo_ref:latest" >>"$plog" 2>&1 \
-            || finish promote_failed 1 "cannot move $repo_ref:latest, see $plog; the release is published, --continue repeats the promote"
+    for registry in "$REGISTRY" "$MIRROR_REGISTRY"; do
+        for name in "${IMAGE_NAMES[@]}"; do
+            repo_ref=$(image_repo "$name" "$registry")
+            registry_regctl image copy "$repo_ref@$(state_get "image_${name}_digest")" "$repo_ref:latest" >>"$plog" 2>&1 \
+                || finish promote_failed 1 "cannot move $repo_ref:latest, see $plog; the release is published, --continue repeats the promote"
+        done
     done
     phase_set promote "done"
 }

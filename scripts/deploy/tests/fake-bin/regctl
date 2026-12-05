@@ -1,31 +1,41 @@
 #!/usr/bin/env bash
-# Подмена regctl: реестр — файлы state/images/registry, которые пишет fake-bin/docker push.
-# Настоящая сеть недостижима. Вход только во временный REGCTL_CONFIG.
+# Подмена regctl: реестры — файлы state/images/registry (по полному имени с хостом), их
+# пишет fake-bin/docker push и «image copy». Настоящая сеть недостижима. Вход — только во
+# временный REGCTL_CONFIG, свой на каждый хост.
 set -euo pipefail
 [ -n "${FAKE_ROOT:-}" ] || { echo "fake-regctl: FAKE_ROOT unset" >&2; exit 99; }
 echo "regctl $*" >>"${FAKE_ROOT}/state/calls.log"
 registry="${FAKE_ROOT}/state/images/registry"
-mkdir -p "${registry}"
+manifests="${FAKE_ROOT}/state/images/manifests"
+mkdir -p "${registry}" "${manifests}"
 esc() { printf '%s' "$1" | tr '/:@' '___'; }
+# ghcr или forgejo — для пометок сценария по реестру.
+side() { case "${1%%/*}" in ghcr.io) echo ghcr ;; git.fenicu.com) echo forgejo ;; *) echo "fake-regctl: unknown registry $1" >&2; exit 99 ;; esac; }
+# canterlot-<имя> из ссылки без хоста, тега и digest.
+package() { local p="${1##*/}"; p="${p%%@*}"; printf '%s' "${p%%:*}"; }
 case "${REGCTL_CONFIG:-}" in
     "${FAKE_ROOT}"/*) ;;
     *) echo "fake-regctl: needs a temporary REGCTL_CONFIG under FAKE_ROOT, got '${REGCTL_CONFIG:-}'" >&2; exit 99 ;;
 esac
-logged_in() { [ -s "${REGCTL_CONFIG}" ] || { echo "unauthorized: not logged in" >&2; exit 1; }; }
+logged_in() { grep -qx "${1%%/*}" "${REGCTL_CONFIG}" 2>/dev/null || { echo "request failed: unauthorized [http 401]: not logged in to ${1%%/*}" >&2; exit 1; }; }
 case "${1:-} ${2:-}" in
     "registry login")
         read -r password || true
-        [ "${password}" = "${FAKE_GH_TOKEN:-fixture-gh-token-not-a-secret}" ] || { echo "unauthorized" >&2; exit 1; }
-        echo logged-in >"${REGCTL_CONFIG}"
+        want=fixture-gh-token-not-a-secret
+        [ "$3" != git.fenicu.com ] || want=fixture-forgejo-token
+        [ "${password}" = "${want}" ] || { echo "unauthorized" >&2; exit 1; }
+        echo "$3" >>"${REGCTL_CONFIG}"
         ;;
     "image digest")
-        logged_in
-        # state/remote-digest-<имя> — чужое содержимое под тем же тегом.
-        name="${3##*/canterlot-}"
-        name="${name%%:*}"
-        # state/head-denied-<имя> — отказ в чтении (GHCR так отвечает и про несозданный пакет),
+        logged_in "$3"
+        s="$(side "$3")"
+        pkg="$(package "$3")"
+        name="${pkg#canterlot-}"
+        # state/head-denied-<имя> — GHCR отказывает в чтении ещё не созданного пакета (так же он
+        # отвечает про чужой), state/forgejo-head-denied-<имя> — Forgejo без прав на пакеты,
         # state/head-error-<имя> — реестр недоступен.
-        if [ -e "${FAKE_ROOT}/state/head-denied-${name}" ] && [ ! -f "${registry}/$(esc "$3")" ]; then
+        if { [ "${s}" = ghcr ] && [ -e "${FAKE_ROOT}/state/head-denied-${name}" ] && [ ! -f "${registry}/$(esc "$3")" ]; } \
+            || { [ "${s}" = forgejo ] && [ -e "${FAKE_ROOT}/state/forgejo-head-denied-${name}" ]; }; then
             echo "failed to get digest: request failed: unauthorized [http 403]: denied" >&2
             exit 1
         fi
@@ -33,7 +43,10 @@ case "${1:-} ${2:-}" in
             echo "failed to get digest: dial tcp: i/o timeout" >&2
             exit 1
         fi
-        if [ -f "${FAKE_ROOT}/state/remote-digest-${name}" ]; then
+        # state/remote-digest-<имя> (оба реестра) и remote-digest-ghcr-<имя> — чужое содержимое под тегом.
+        if [ -f "${FAKE_ROOT}/state/remote-digest-${s}-${name}" ]; then
+            cat "${FAKE_ROOT}/state/remote-digest-${s}-${name}"
+        elif [ -f "${FAKE_ROOT}/state/remote-digest-${name}" ] && [ -f "${registry}/$(esc "$3")" ]; then
             cat "${FAKE_ROOT}/state/remote-digest-${name}"
         else
             cat "${registry}/$(esc "$3")" 2>/dev/null || { echo "failed to get digest: request failed: not found [http 404]: " >&2; exit 1; }
@@ -41,6 +54,8 @@ case "${1:-} ${2:-}" in
         fi
         ;;
     "manifest head")
+        s="$(side "$3")"
+        pkg="$(package "$3")"
         if [ ! -s "${REGCTL_CONFIG}" ]; then
             # Без входа: ни конфига docker с auth, ни DOCKER_AUTH_CONFIG, HOME пустой.
             if [ -n "${DOCKER_AUTH_CONFIG:-}" ] || [ -e "${DOCKER_CONFIG:-/nonexistent}/config.json" ] \
@@ -49,35 +64,49 @@ case "${1:-} ${2:-}" in
                 exit 99
             fi
             echo "$3" >>"${FAKE_ROOT}/state/anon-heads"
-            pkg="${3##*/}"
-            pkg="${pkg%%@*}"
-            pkg="${pkg%%:*}"
-            # state/private-<пакет> — пакет закрыт.
-            if [ -e "${FAKE_ROOT}/state/private-${pkg}" ]; then
+            # state/private-<ghcr|forgejo>-<пакет> — пакет закрыт.
+            if [ -e "${FAKE_ROOT}/state/private-${s}-${pkg}" ]; then
                 echo "request failed: unauthorized [http 401]: " >&2
                 exit 1
             fi
         else
-            logged_in
+            logged_in "$3"
         fi
-        if [[ "$3" == *canterlot-speech-model:* ]] && [ -e "${FAKE_ROOT}/state/model-missing" ]; then
+        if [ "${pkg}" = canterlot-speech-model ] \
+            && { [ -e "${FAKE_ROOT}/state/model-missing" ] || [ -e "${FAKE_ROOT}/state/model-missing-${s}" ]; }; then
             echo "request failed: not found [http 404]" >&2
             exit 1
         fi
         echo "Docker-Content-Digest: sha256:$(printf '%064d' 7)"
         ;;
     "manifest get")
-        logged_in
+        logged_in "$7"
         # manifest get --platform linux/amd64 --format raw-body <репозиторий>@<digest>
         [ "$3 $4 $5 $6" = "--platform linux/amd64 --format raw-body" ] || { echo "fake-regctl: manifest get: $*" >&2; exit 99; }
         digest="${7##*@}"
-        config="$(cat "${FAKE_ROOT}/state/images/manifests/${digest#sha256:}" 2>/dev/null)" || { echo "request failed: not found [http 404]: " >&2; exit 1; }
+        config="$(cat "${manifests}/${digest#sha256:}" 2>/dev/null)" || { echo "request failed: not found [http 404]: " >&2; exit 1; }
         printf '{"schemaVersion":2,"config":{"digest":"%s"},"layers":[]}\n' "${config}"
         ;;
     "image copy")
-        logged_in
-        [ ! -e "${FAKE_ROOT}/state/copy-fail" ] || { echo "copy failed (fixture)" >&2; exit 1; }
-        printf '%s' "${3##*@}" >"${registry}/$(esc "$4")"
+        logged_in "$3"
+        logged_in "$4"
+        digest="${3##*@}"
+        name="$(package "$4")"
+        name="${name#canterlot-}"
+        if [[ "$4" == *:latest ]]; then
+            # state/copy-fail — не переводится latest.
+            [ ! -e "${FAKE_ROOT}/state/copy-fail" ] || { echo "copy failed (fixture)" >&2; exit 1; }
+        else
+            # Копия в зеркало: первый раз в новый пакет GHCR отказывает на манифесте.
+            if [ -e "${FAKE_ROOT}/state/mirror-deny-once-${name}" ] || [ -e "${FAKE_ROOT}/state/mirror-deny-${name}" ]; then
+                rm -f "${FAKE_ROOT}/state/mirror-deny-once-${name}"
+                echo "failed to put manifest: request failed: unauthorized [http 403]: denied" >&2
+                exit 1
+            fi
+            # state/mirror-wrong-<имя> — в зеркале оказался другой манифест.
+            [ ! -e "${FAKE_ROOT}/state/mirror-wrong-${name}" ] || digest="sha256:$(printf '%064d' 4)"
+        fi
+        printf '%s' "${digest}" >"${registry}/$(esc "$4")"
         ;;
     *) echo "fake-regctl: unknown: $*" >&2; exit 99 ;;
 esac

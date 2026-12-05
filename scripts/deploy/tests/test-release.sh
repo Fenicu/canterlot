@@ -889,13 +889,15 @@ case_end
 # build-images.sh, scan-layers.py, render.sh и release-assets.sh, подменённые docker, regctl, gh.
 IMAGES=(hub web worker speech)
 FIXTURE_TOKEN=fixture-gh-token-not-a-secret
+FORGEJO_REG=git.fenicu.com/fenicu
+GHCR_REG=ghcr.io/fenicu
 calls() { cat "${FAKE_ROOT}/state/calls.log"; }
 dist_dir() { printf '%s' "${RDIR}/dist/$(git -C "${RREPO}" rev-parse --short=12 HEAD)"; }
 # Вход временный и убран, токен-заглушка не попала ни в один файл выпуска и ни в вывод.
 assert_no_token() {
     local found
-    found="$(grep -rlF "${FIXTURE_TOKEN}" "${RDIR}" "${FAKE_ROOT}/release.out" "${FAKE_ROOT}/state/calls.log" 2>/dev/null || true)"
-    assert_eq "${found}" "" "the token is in no log, state, result or output"
+    found="$(grep -rlF -e "${FIXTURE_TOKEN}" -e fixture-forgejo-token "${RDIR}" "${FAKE_ROOT}/release.out" "${FAKE_ROOT}/state/calls.log" 2>/dev/null || true)"
+    assert_eq "${found}" "" "neither token is in a log, state, result or output"
     assert_eq "$(ls -A "${CANTERLOT_RELEASE_SECRET_DIR}")" "" "the temporary registry login is removed"
 }
 
@@ -911,8 +913,9 @@ for p in tag push build dist images scan compose-check push-images stage-assets 
     assert_eq "$(rstate "phase_${p}")" "done" "state: phase ${p} done"
 done
 in_order "${FAKE_ROOT}/state/calls.log" "build-release v${RVER}" "docker local build" "docker local image save" "compose-e2e --images" \
-    "gh auth status" "docker local push" "regctl manifest head ghcr.io/fenicu/canterlot-speech-model:gigaam-ml2-int8" \
-    "stage " "--rehearse" "--execute" "check-proxy" "publish-release" "regctl image copy" \
+    "gh auth status" "docker local push git.fenicu.com/" "regctl image copy git.fenicu.com/fenicu/canterlot-hub@" \
+    "regctl manifest head git.fenicu.com/fenicu/canterlot-speech-model:gigaam-ml2-int8" \
+    "stage " "--rehearse" "--execute" "check-proxy" "publish-release" "canterlot-hub:latest" \
     && case_ok "phases in order" || case_fail "phases out of order"
 for n in "${IMAGES[@]}"; do
     ID="$(rstate "image_${n}_id")"
@@ -920,12 +923,13 @@ for n in "${IMAGES[@]}"; do
     [[ "${ID}" =~ ^sha256:[0-9a-f]{64}$ && "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ && "${ID}" != "${DIGEST}" ]] \
         && case_ok "state: image_${n}_id and image_${n}_digest" || case_fail "state: ${n} id [${ID}] digest [${DIGEST}]"
     assert_eq "$(jq -r --arg n "${n}" '.[$n].id' "${FAKE_ROOT}/state/compose-e2e-images.json")" "${ID}" "the compose check got the ${n} image of this build"
-    assert_contains "${FAKE_ROOT}/state/calls.log" "docker local tag ${ID} ghcr.io/fenicu/canterlot-${n}:${RVER}" "the ${n} image is pushed by the id that was scanned and checked"
+    assert_contains "${FAKE_ROOT}/state/calls.log" "docker local tag ${ID} ${FORGEJO_REG}/canterlot-${n}:${RVER}" "the ${n} image is pushed by the id that was scanned and checked"
 done
 assert_eq "$(jq -r '[.[] | has("digest")] | any' "${FAKE_ROOT}/state/compose-e2e-images.json")" "false" "no digest before the push"
 assert_eq "$(jq -r '.speech.digest' "${RDIR}/images-${RVER}.json")" "$(rstate image_speech_digest)" "images.json carries the digests after the push"
 assert_eq "$(calls_count 'docker local image save')" "4" "all four images scanned"
-assert_contains "${RDIR}/pilot-deploy-log.md" "ghcr.io/fenicu/canterlot-hub@$(rstate image_hub_digest)" "journal: the published digests"
+assert_contains "${RDIR}/pilot-deploy-log.md" "${FORGEJO_REG}/canterlot-hub@$(rstate image_hub_digest)" "journal: the published digests"
+assert_contains "${RDIR}/pilot-deploy-log.md" "${GHCR_REG}/canterlot-hub@$(rstate image_hub_mirror_digest)" "journal: the mirrored digests"
 assert_eq "$(paste -sd' ' "${FAKE_ROOT}/state/logins-at-cutover")" "0 0" "no registry login on disk during the rehearsal and the real run"
 assert_no_token
 teardown_case
@@ -936,12 +940,14 @@ setup_release compose-latest
 cutover_plan "${HAPPY_PLAN[@]}"
 run_release ship "${RVER}"
 assert_eq "${RREL_RC}" "0" "exit 0"
-assert_eq "$(calls | grep -c ':latest' || true)" "4" "four calls mention latest"
-assert_eq "$(calls | grep ':latest' | grep -c '^regctl image copy ghcr.io/fenicu/canterlot-[a-z]*@sha256:' || true)" "4" "all four are copies by digest"
+assert_eq "$(calls | grep -c ':latest' || true)" "8" "eight calls mention latest: four images in two registries"
+assert_eq "$(calls | grep ':latest' | grep -cE '^regctl image copy (git\.fenicu\.com|ghcr\.io)/fenicu/canterlot-[a-z]*@sha256:' || true)" "8" "all are copies by digest"
 for n in "${IMAGES[@]}"; do
-    assert_contains "${FAKE_ROOT}/state/calls.log" "regctl image copy ghcr.io/fenicu/canterlot-${n}@$(rstate "image_${n}_digest") ghcr.io/fenicu/canterlot-${n}:latest" "${n}: latest points at the released digest"
+    for reg in "${FORGEJO_REG}" "${GHCR_REG}"; do
+        assert_contains "${FAKE_ROOT}/state/calls.log" "regctl image copy ${reg}/canterlot-${n}@$(rstate "image_${n}_digest") ${reg}/canterlot-${n}:latest" "${n}: latest in ${reg%%/*} points at the released digest"
+    done
 done
-in_order "${FAKE_ROOT}/state/calls.log" "publish-release" "regctl image copy" && case_ok "latest after the publication" || case_fail "latest before the publication"
+in_order "${FAKE_ROOT}/state/calls.log" "publish-release" "canterlot-hub:latest" && case_ok "latest after the publication" || case_fail "latest before the publication"
 assert_eq "$(calls | grep -c 'docker local push ' || true)" "4" "four pushes, none of latest"
 teardown_case
 setup_release compose-latest-withheld
@@ -970,7 +976,7 @@ rm -f "${FAKE_ROOT}/state/copy-fail"
 : >"${FAKE_ROOT}/state/calls.log"
 run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "0" "continue: exit 0"
-assert_eq "$(calls | grep -c 'regctl image copy' || true)" "4" "continue: latest moved"
+assert_eq "$(calls | grep -c 'regctl image copy' || true)" "8" "continue: latest moved in both registries"
 assert_eq "$(calls_count 'cutover ')$(calls_count publish-release)$(calls_count 'docker local push')" "000" "continue: nothing else re-run"
 assert_eq "$(rres status)" "done" "result: done"
 assert_no_token
@@ -991,7 +997,7 @@ printf 'sha256:%064d\n' 9 >"${FAKE_ROOT}/state/remote-digest-hub"
 run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "1" "continue refuses"
 assert_contains "${FAKE_ROOT}/release.out" "does not match the recorded digest" "the mismatch is named"
-assert_contains "${FAKE_ROOT}/release.out" "canterlot-hub:${RVER}" "the image is named"
+assert_contains "${FAKE_ROOT}/release.out" "${FORGEJO_REG}/canterlot-hub:${RVER}" "the image is named"
 assert_eq "$(calls_count 'docker local push')$(calls_count 'stage ')$(calls_count 'cutover ')" "000" "nothing pushed, staged or deployed"
 rm -f "${FAKE_ROOT}/state/remote-digest-hub"
 : >"${FAKE_ROOT}/state/calls.log"
@@ -1037,7 +1043,7 @@ for f in compose.yaml compose.grpc.yaml compose.sandbox.yaml env.example; do
     [ -f "${D}/publish/${f}" ] && case_ok "publish/${f}" || case_fail "no publish/${f}"
 done
 for n in "${IMAGES[@]}"; do
-    assert_contains "${D}/publish/compose.yaml" "image: ghcr.io/fenicu/canterlot-${n}@$(rstate "image_${n}_digest")" "compose.yaml pins ${n} by the registry digest"
+    assert_contains "${D}/publish/compose.yaml" "image: \${CANTERLOT_REGISTRY:-ghcr.io/fenicu}/canterlot-${n}@$(rstate "image_${n}_digest")" "compose.yaml pins ${n} by the registry digest"
 done
 assert_contains "${D}/publish/compose.yaml" "canterlot ${RVER}" "compose.yaml names the release"
 teardown_case
@@ -1082,7 +1088,7 @@ for variant in none inactive-only; do
     assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/push-images" "[${variant}] stopped before the push"
     assert_contains "${FAKE_ROOT}/release.out" "write:packages" "[${variant}] the scope is named"
     assert_contains "${FAKE_ROOT}/release.out" "gh auth refresh -s write:packages" "[${variant}] the command is named"
-    assert_eq "$(calls_count 'docker local push')$(calls_count 'docker local login')$(calls_count 'gh auth token')" "000" "[${variant}] no token read, no login, no push"
+    assert_eq "$(calls_count 'docker local push')$(calls_count 'docker local login')$(calls_count 'gh auth token')" "000" "[${variant}] no token read, no login, no push to either registry"
     assert_no_token
     if [ "${variant}" = none ]; then
         rm -f "${FAKE_ROOT}/state/gh-scopes"
@@ -1148,9 +1154,20 @@ run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "0" "--continue after the model is published"
 assert_no_token
 teardown_case
+for side in forgejo ghcr; do
+    setup_release "compose-model-${side}"
+    cutover_plan "${HAPPY_PLAN[@]}"
+    : >"${FAKE_ROOT}/state/model-missing-${side}"
+    run_release ship "${RVER}"
+    assert_eq "${RREL_RC}/$(rres phase)" "1/stage-assets" "[${side}] the model must be in both registries"
+    reg="${GHCR_REG}"
+    [ "${side}" = ghcr ] || reg="${FORGEJO_REG}"
+    assert_contains "${FAKE_ROOT}/release.out" "${reg}/canterlot-speech-model:gigaam-ml2-int8" "[${side}] the registry is named"
+    teardown_case
+done
 case_end
 
-pushes_of() { grep -c "^docker local push ghcr.io/fenicu/canterlot-$1:" "${FAKE_ROOT}/state/calls.log" || true; }
+pushes_of() { grep -c "^docker local push git.fenicu.com/fenicu/canterlot-$1:" "${FAKE_ROOT}/state/calls.log" || true; }
 
 case_begin "a denied push of a new package is retried exactly once"
 setup_release compose-deny-once
@@ -1186,15 +1203,19 @@ cutover_plan "${HAPPY_PLAN[@]}"
 run_release ship "${RVER}"
 assert_contains "${FAKE_ROOT}/state/calls.log" "docker local login ghcr.io -u fixture-owner --password-stdin" "docker logs in as the gh user"
 assert_contains "${FAKE_ROOT}/state/calls.log" "regctl registry login ghcr.io -u fixture-owner --pass-stdin" "regctl logs in as the gh user"
-LOGINS="$(calls_count 'docker local login ghcr.io')"
-[ "${LOGINS}" -ge 1 ] && case_ok "logged in ${LOGINS} times" || case_fail "never logged in"
-assert_eq "$(calls_count 'docker local logout ghcr.io')" "${LOGINS}" "as many logouts as logins"
+assert_contains "${FAKE_ROOT}/state/calls.log" "docker local login git.fenicu.com -u fenicu --password-stdin" "docker logs in to Forgejo from stdin"
+assert_contains "${FAKE_ROOT}/state/calls.log" "regctl registry login git.fenicu.com -u fenicu --pass-stdin" "regctl logs in to Forgejo from stdin"
+for host in git.fenicu.com ghcr.io; do
+    LOGINS="$(calls_count "docker local login ${host}")"
+    [ "${LOGINS}" -ge 1 ] && case_ok "logged in to ${host} ${LOGINS} times" || case_fail "never logged in to ${host}"
+    assert_eq "$(calls_count "docker local logout ${host}")" "${LOGINS}" "as many logouts from ${host} as logins"
+done
 teardown_case
 setup_release compose-logout-fail
 cutover_plan "${HAPPY_PLAN[@]}"
 : >"${FAKE_ROOT}/state/push-fail-web"
 run_release ship "${RVER}"
-assert_eq "$(calls_count 'docker local login ghcr.io')/$(calls_count 'docker local logout ghcr.io')" "1/1" "logged out when the phase stops"
+assert_eq "$(calls_count 'docker local login ')/$(calls_count 'docker local logout ')" "2/2" "logged out of both when the phase stops"
 assert_no_token
 teardown_case
 case_end
@@ -1215,7 +1236,7 @@ case_end
 # Тег, который уже есть в реестре без записанного digest (прерывание после push, убранное в
 # сторону состояние): принять можно только ту самую проверенную сборку.
 foreign_tag() {
-    local ref="ghcr.io/fenicu/canterlot-$1:${RVER}" digest
+    local ref="${2:-${FORGEJO_REG}}/canterlot-$1:${RVER}" digest
     digest="$(printf 'sha256:%064d' 8)"
     mkdir -p "${FAKE_ROOT}/state/images/registry" "${FAKE_ROOT}/state/images/manifests"
     printf '%s' "${digest}" >"${FAKE_ROOT}/state/images/registry/$(printf '%s' "${ref}" | tr '/:@' '___')"
@@ -1265,7 +1286,7 @@ setup_release compose-head-denied-new
 cutover_plan "${HAPPY_PLAN[@]}"
 for n in "${IMAGES[@]}"; do : >"${FAKE_ROOT}/state/head-denied-${n}"; done
 run_release ship "${RVER}"
-assert_eq "${RREL_RC}/$(rres status)" "0/done" "a refused read of a package GitHub does not have: pushed"
+assert_eq "${RREL_RC}/$(rres status)" "0/done" "a refused read of a GHCR package GitHub does not have: mirrored"
 assert_contains "${FAKE_ROOT}/state/calls.log" "gh api users/fenicu/packages/container/canterlot-hub" "GitHub was asked about the package"
 teardown_case
 setup_release compose-head-denied-exists
@@ -1273,8 +1294,8 @@ cutover_plan "${HAPPY_PLAN[@]}"
 : >"${FAKE_ROOT}/state/head-denied-hub"
 : >"${FAKE_ROOT}/state/package-hub"
 run_release ship "${RVER}"
-assert_eq "${RREL_RC}/$(rres phase)" "1/push-images" "a refused read of an existing package stops"
-assert_eq "$(calls_count 'docker local push')" "0" "nothing pushed"
+assert_eq "${RREL_RC}/$(rres phase)" "1/push-images" "a refused read of an existing GHCR package stops"
+assert_eq "$(calls | grep -c "^regctl image copy .*${GHCR_REG}/canterlot-hub" || true)$(rstate image_hub_mirror_digest)" "0" "nothing copied over it"
 teardown_case
 case_end
 
@@ -1328,23 +1349,132 @@ case_end
 case_begin "images that cannot be pulled anonymously stop before the cutover and name the settings pages"
 setup_release compose-private
 cutover_plan "${HAPPY_PLAN[@]}"
-: >"${FAKE_ROOT}/state/private-canterlot-hub"
-: >"${FAKE_ROOT}/state/private-canterlot-speech-model"
+: >"${FAKE_ROOT}/state/private-ghcr-canterlot-hub"
+: >"${FAKE_ROOT}/state/private-ghcr-canterlot-speech-model"
+: >"${FAKE_ROOT}/state/private-forgejo-canterlot-web"
 DOCKER_AUTH_CONFIG='{"auths":{"ghcr.io":{}}}' run_release ship "${RVER}"
 assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/stage-assets" "stopped before the cutover"
 for pkg in canterlot-hub canterlot-speech-model; do
     assert_contains "${FAKE_ROOT}/release.out" "https://github.com/users/fenicu/packages/container/${pkg}/settings" "the settings page of ${pkg}"
 done
 assert_not_contains "${FAKE_ROOT}/release.out" "container/canterlot-web/settings" "public packages are not listed"
+assert_contains "${FAKE_ROOT}/release.out" "${FORGEJO_REG}/canterlot-web@" "the closed image of the project registry is named"
+assert_contains "${FAKE_ROOT}/release.out" "https://git.fenicu.com/fenicu/-/packages" "where to look on the project registry"
 assert_contains "${FAKE_ROOT}/release.out" "--continue" "says how to go on"
 assert_eq "$(calls_count 'stage ')$(calls_count 'cutover ')" "00" "nothing staged or deployed"
 [ ! -e "$(dist_dir)/publish/compose.yaml" ] && case_ok "no compose.yaml rendered" || case_fail "rendered despite private packages"
-rm -f "${FAKE_ROOT}/state/private-canterlot-hub" "${FAKE_ROOT}/state/private-canterlot-speech-model" "${FAKE_ROOT}/state/anon-heads"
+rm -f "${FAKE_ROOT}"/state/private-* "${FAKE_ROOT}/state/anon-heads"
 run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}/$(rres status)" "0/done" "--continue after the visibility change"
-WANT="$( { for n in "${IMAGES[@]}"; do echo "ghcr.io/fenicu/canterlot-${n}@$(rstate "image_${n}_digest")"; done
-    echo ghcr.io/fenicu/canterlot-speech-model:gigaam-ml2-int8; } | LC_ALL=C sort | paste -sd' ')"
-assert_eq "$(LC_ALL=C sort "${FAKE_ROOT}/state/anon-heads" 2>/dev/null | paste -sd' ')" "${WANT}" "anonymous: the four recorded digests and the speech model"
+WANT="$( for reg in "${FORGEJO_REG}" "${GHCR_REG}"; do
+    for n in "${IMAGES[@]}"; do echo "${reg}/canterlot-${n}@$(rstate "image_${n}_digest")"; done
+    echo "${reg}/canterlot-speech-model:gigaam-ml2-int8"; done | LC_ALL=C sort | paste -sd' ')"
+assert_eq "$(LC_ALL=C sort "${FAKE_ROOT}/state/anon-heads" 2>/dev/null | paste -sd' ')" "${WANT}" "anonymous: the four recorded digests and the speech model in both registries"
+teardown_case
+case_end
+
+# ---------------------------------------------------------------- два реестра
+case_begin "images go to the project registry first and are mirrored to GHCR with the same digest"
+setup_release compose-mirror
+cutover_plan "${HAPPY_PLAN[@]}"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "exit 0"
+assert_eq "$(calls | grep -c '^docker local push git\.fenicu\.com/' || true)/$(calls | grep -c '^docker local push ghcr' || true)" "4/0" "docker pushes only to the project registry"
+for n in "${IMAGES[@]}"; do
+    D="$(rstate "image_${n}_digest")"
+    assert_eq "$(rstate "image_${n}_mirror_digest")" "${D}" "${n}: both digests recorded and equal"
+    assert_contains "${FAKE_ROOT}/state/calls.log" "regctl image copy ${FORGEJO_REG}/canterlot-${n}@${D} ${GHCR_REG}/canterlot-${n}:${RVER}" "${n}: mirrored by digest"
+done
+LAST_PUSH="$(grep -n '^docker local push' "${FAKE_ROOT}/state/calls.log" | tail -1 | cut -d: -f1)"
+FIRST_COPY="$(grep -n "^regctl image copy .* ${GHCR_REG}/" "${FAKE_ROOT}/state/calls.log" | head -1 | cut -d: -f1)"
+[ -n "${FIRST_COPY}" ] && [ "${LAST_PUSH}" -lt "${FIRST_COPY}" ] && case_ok "all four are in the project registry before the mirror" || case_fail "mirroring started early"
+assert_no_token
+teardown_case
+case_end
+
+case_begin "a mirror that is not the same manifest stops, and a foreign tag there is not overwritten"
+setup_release compose-mirror-wrong
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/mirror-wrong-web"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/push-images" "stopped"
+assert_contains "${FAKE_ROOT}/release.out" "differs from" "the difference is named"
+assert_eq "$(rstate image_web_mirror_digest)" "" "the wrong digest is not recorded"
+assert_eq "$(calls_count 'stage ')$(calls_count 'cutover ')" "00" "nothing staged or deployed"
+teardown_case
+setup_release compose-mirror-foreign
+cutover_plan "${HAPPY_PLAN[@]}"
+foreign_tag hub "${GHCR_REG}"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres phase)" "1/push-images" "a foreign image under the mirror tag stops"
+assert_eq "$(calls | grep -c "^regctl image copy .* ${GHCR_REG}/canterlot-hub:${RVER}" || true)" "0" "it is not overwritten"
+teardown_case
+case_end
+
+case_begin "a denied mirror copy is retried exactly once"
+setup_release compose-mirror-deny-once
+cutover_plan "${HAPPY_PLAN[@]}"
+for n in "${IMAGES[@]}"; do : >"${FAKE_ROOT}/state/mirror-deny-once-${n}"; done
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)" "0/done" "one denial per new GHCR package"
+assert_eq "$(calls | grep -c "^regctl image copy .* ${GHCR_REG}/canterlot-hub:${RVER}" || true)" "2" "copied twice"
+teardown_case
+setup_release compose-mirror-deny-always
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/mirror-deny-hub"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres phase)" "1/push-images" "a lasting denial stops"
+assert_eq "$(calls | grep -c "^regctl image copy .* ${GHCR_REG}/canterlot-hub:${RVER}" || true)" "2" "one retry, no more"
+teardown_case
+case_end
+
+case_begin "--continue verifies the mirror tag too, and resumes an unfinished mirror without pushing again"
+setup_release compose-mirror-resume
+cutover_plan "rehearse fail fail_codes=unknown" "rehearse pass" "execute done"
+run_release ship "${RVER}"
+printf 'sha256:%064d\n' 9 >"${FAKE_ROOT}/state/remote-digest-ghcr-worker"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres status)" "1/failed_before_cutover" "a changed mirror tag refuses"
+assert_contains "${FAKE_ROOT}/release.out" "${GHCR_REG}/canterlot-worker:${RVER}" "the mirror is named"
+assert_eq "$(calls_count 'cutover ')" "0" "no rehearsal, no cutover"
+teardown_case
+setup_release compose-mirror-partial
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/mirror-deny-worker"
+run_release ship "${RVER}"
+assert_eq "$(rres phase)" "push-images" "stopped in the mirror"
+rm -f "${FAKE_ROOT}/state/mirror-deny-worker"
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "--continue succeeds"
+assert_eq "$(calls_count 'docker local push')" "0" "nothing pushed again"
+assert_eq "$(calls | grep -c "^regctl image copy .* ${GHCR_REG}/canterlot-[a-z]*:${RVER}" || true)" "2" "only the missing mirrors"
+teardown_case
+case_end
+
+case_begin "the Forgejo token comes from its file by stdin; a missing file or scope stops clearly"
+setup_release compose-forgejo-scope
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/forgejo-no-package-scope"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/push-images" "a refused push stops"
+assert_contains "${FAKE_ROOT}/release.out" "write:package" "the scope is named"
+assert_contains "${FAKE_ROOT}/release.out" "FORGEJO_TOKEN_FILE" "and where the token comes from"
+assert_no_token
+rm -f "${FAKE_ROOT}/state/forgejo-no-package-scope"
+: >"${FAKE_ROOT}/state/forgejo-head-denied-hub"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres phase)" "1/push-images" "a refused read stops"
+assert_contains "${RDIR}/release-${RVER}.result" "write:package" "the result names the scope"
+assert_eq "$(calls_count 'gh api users/')" "0" "GitHub is not asked about the project registry"
+teardown_case
+setup_release compose-forgejo-nofile
+cutover_plan "${HAPPY_PLAN[@]}"
+FORGEJO_TOKEN_FILE="${FAKE_ROOT}/absent" run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "2" "no token file: refused"
+assert_contains "${FAKE_ROOT}/release.out" "${FAKE_ROOT}/absent" "the path is named"
+assert_eq "$(calls_count 'git tag')$(calls_count 'git push')" "00" "before the tag and the push"
 teardown_case
 case_end
 
@@ -1372,10 +1502,11 @@ previous_compose() {
             [ "${n}" != web ] || k=2
             [ "${n}" != worker ] || k=3
             [ "${n}" != speech ] || k=4
-            printf '  s%s:\n    image: ghcr.io/fenicu/canterlot-%s@sha256:%s%063d\n' "${i}" "${n}" "$2" "${k}"
+            # shellcheck disable=SC2016 # подстановка compose, а не оболочки
+            printf '  s%s:\n    image: ${CANTERLOT_REGISTRY:-ghcr.io/fenicu}/canterlot-%s@sha256:%s%063d\n' "${i}" "${n}" "$2" "${k}"
         done
         # shellcheck disable=SC2016 # подстановка compose, а не оболочки
-        printf '  speech-model:\n    image: ghcr.io/fenicu/canterlot-speech-model:${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}\n'
+        printf '  speech-model:\n    image: ${CANTERLOT_REGISTRY:-ghcr.io/fenicu}/canterlot-speech-model:${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}\n'
     } >"${dir}/compose.yaml"
 }
 

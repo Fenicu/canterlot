@@ -294,6 +294,10 @@ make_release_repo() {
     # Временный вход в реестр — под FAKE_ROOT, а не в каталоге пользователя.
     export CANTERLOT_RELEASE_SECRET_DIR="${FAKE_ROOT}/secrets"
     mkdir -p "${CANTERLOT_RELEASE_SECRET_DIR}"
+    # Токен Forgejo — только заглушка: без этой переменной выпуск взял бы настоящий файл
+    # пользователя.
+    export FORGEJO_TOKEN_FILE="${FAKE_ROOT}/forgejo-token"
+    echo fixture-forgejo-token >"${FORGEJO_TOKEN_FILE}"
     write_release_fakes "${RREPO}"
     export PATH="${FAKE_ROOT}/gitbin:${PATH}"
     (
