@@ -100,10 +100,6 @@ pub(crate) async fn init_pending(
     pool: &PgPool,
     pending: &Path,
 ) -> Result<Installation, InstallationError> {
-    match fs::remove_file(pending) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-        _ => {}
-    }
     let pending = pending.to_owned();
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
@@ -115,6 +111,12 @@ pub(crate) async fn init_pending(
                 .await?;
             if initialized {
                 return Err(InstallationError::AlreadyInitialized);
+            }
+            // Остаток незафиксированной попытки убирается только под блокировкой и при
+            // пустой таблице: иначе это может быть единственный манифест.
+            match fs::remove_file(&pending) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
             }
             let installation = insert(conn).await?;
             write_manifest(&pending, &installation)?;
@@ -198,4 +200,24 @@ fn write_manifest(path: &Path, installation: &Installation) -> Result<(), Instal
     })?;
     directory.sync_all()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Чужой подготовленный манифест не удаляется: он может быть единственным.
+    #[tokio::test]
+    async fn init_pending_keeps_the_staged_manifest_of_an_initialized_database() {
+        let pool = crate::testkit::db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let pending = dir.path().join("installation.toml.pending");
+        init_pending(&pool, &pending).await.unwrap();
+        let staged = fs::read(&pending).unwrap();
+        assert!(matches!(
+            init_pending(&pool, &pending).await,
+            Err(InstallationError::AlreadyInitialized)
+        ));
+        assert_eq!(fs::read(&pending).unwrap(), staged);
+    }
 }
