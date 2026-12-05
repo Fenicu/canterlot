@@ -1692,3 +1692,48 @@ async fn compose_config_names_the_deployment() -> TestResult {
     assert_eq!(config.deployment.started_file, None);
     Ok(())
 }
+
+/// База, мигрированная выпуском новее этого бинаря: ни `bootstrap`, ни `serve` её не
+/// трогают и называют обе версии схемы.
+#[tokio::test]
+async fn older_binary_refuses() -> TestResult {
+    let (pool, fx) = installed().await;
+    upgrade(&fx, &[FIRST]).await?;
+    let (from, to) = (900_001, schema_of_binary());
+    let versions = format!("schema_newer_than_binary from={from} to={to}");
+    let before = files(&fx);
+
+    let error = bootstrap(&fx).await.unwrap_err().to_string();
+    assert_eq!(
+        error,
+        format!("bootstrap failed at schema: {versions}; see docs/deploy/compose.md#restore")
+    );
+    assert_eq!(files(&fx), before, "a refusal must not change any volume");
+
+    let serve = |config: &Path| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_canterlot-hub"))
+            .args(["serve", "--config"])
+            .arg(config)
+            .env_clear()
+            .output()
+    };
+    let compose = serving_config(&fx);
+    let text = fs::read_to_string(&compose)?;
+    let manual = fx._dir.path().join("manual.toml");
+    fs::write(&manual, &text[..text.find("[deployment]").unwrap()])?;
+    for (config, line) in [
+        (
+            &compose,
+            format!("{versions}; see docs/deploy/compose.md#restore"),
+        ),
+        (&manual, versions.clone()),
+    ] {
+        let output = serve(config)?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr)?;
+        assert_eq!(stderr.lines().last(), Some(line.as_str()), "{stderr}");
+    }
+    assert!(!fx.paths.started_marker().exists());
+    assert_eq!(count(&pool, "aio_first").await, 0);
+    Ok(())
+}

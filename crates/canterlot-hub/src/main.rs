@@ -4,7 +4,7 @@ use std::{fs, io::Write, path::PathBuf, process::ExitCode};
 
 use canterlot_hub::{
     background::{Background, BackgroundDeps},
-    config::HubConfig,
+    config::{DeploymentKind, HubConfig},
     db, dispatcher, enroll, grpc, http, ingest, installation, machines, presets,
     session::Registry,
 };
@@ -404,6 +404,17 @@ async fn run(args: Args) -> Result<(), String> {
                 .init();
             config.log_startup_warnings();
             installation::check_manifest(&config.manifest).map_err(|error| error.to_string())?;
+            if let Some(newer) = db::schema_newer_than(&pool, &db::MIGRATOR)
+                .await
+                .map_err(|_| "db_error".to_owned())?
+            {
+                return Err(match config.deployment.kind {
+                    DeploymentKind::Compose => {
+                        format!("{newer}; see docs/deploy/compose.md#restore")
+                    }
+                    DeploymentKind::Installer | DeploymentKind::Manual => newer.to_string(),
+                });
+            }
             db::MIGRATOR
                 .run(&pool)
                 .await
@@ -901,6 +912,8 @@ mod tests {
             "tracing_subscriber::fmt::layer",
             "tracing_subscriber::filter::filter_fn",
             "installation::check_manifest",
+            // Только чтение `_sqlx_migrations`: классификатору выката знать о нём не нужно.
+            "db::schema_newer_than",
             "db::migration_error_code",
             "sqlx::query_scalar",
             "installation::check",

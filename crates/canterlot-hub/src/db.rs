@@ -36,6 +36,36 @@ pub async fn applied_versions(pool: &sqlx::PgPool) -> Result<Vec<i64>, sqlx::Err
         .await
 }
 
+/// База мигрирована выпуском новее бинаря.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("schema_newer_than_binary from={from} to={to}")]
+pub struct SchemaNewer {
+    /// Старшая версия схемы в базе.
+    pub from: i64,
+    /// Старшая версия, известная бинарю.
+    pub to: i64,
+}
+
+/// Есть ли среди применённых миграций неизвестные `migrator`. Миграция sqlx отказала бы на
+/// них сама, но не назвала бы обеих версий.
+pub async fn schema_newer_than(
+    pool: &sqlx::PgPool,
+    migrator: &sqlx::migrate::Migrator,
+) -> Result<Option<SchemaNewer>, sqlx::Error> {
+    let applied = applied_versions(pool).await?;
+    let unknown = applied
+        .iter()
+        .any(|version| !migrator.iter().any(|known| known.version == *version));
+    Ok(unknown.then(|| SchemaNewer {
+        from: applied.last().copied().unwrap_or(0),
+        to: migrator
+            .iter()
+            .map(|migration| migration.version)
+            .max()
+            .unwrap_or(0),
+    }))
+}
+
 use std::time::Duration;
 
 use futures_util::future::BoxFuture;

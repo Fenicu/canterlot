@@ -255,6 +255,16 @@ async fn run_on(
         });
     }
     require_proxy_secret(paths)?;
+    // Тоже до первой записи: прежний выпуск не должен переписывать тома нового.
+    if let Some(newer) = crate::db::schema_newer_than(pool, migrator)
+        .await
+        .map_err(|error| BootstrapError::db("schema", &error))?
+    {
+        return Err(BootstrapError::Restore {
+            step: "schema",
+            reason: newer.to_string(),
+        });
+    }
     hooks.after(Step::Classify);
     tracing::info!(kind = "bootstrap_state", state = ?state, "installation classified");
 
