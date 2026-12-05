@@ -921,6 +921,41 @@ push_image() {
     return "$rc"
 }
 
+# Тега точно нет: реестр отвечает «не найдено». Отказ в чтении (401/403) бывает и про ещё не
+# созданный пакет, поэтому тогда спрашивается GitHub; всё прочее (сеть, 5xx) — не ответ.
+tag_absent() {
+    local name=$1 err=$2 out
+    grep -qiE '\[http 404\]|not found|manifest unknown|name unknown' "$err" && return 0
+    grep -qiE '\[http 40[13]\]|unauthorized|denied' "$err" || return 1
+    ! out=$(gh api "users/${REGISTRY#*/}/packages/container/canterlot-$name" 2>&1) && [[ $out == *"HTTP 404"* ]]
+}
+
+# Тег X.Y.Z без записанного digest (прерывание после push, убранное в сторону состояние).
+# Принимается только проверенный образ: в хранилище containerd id и есть digest манифеста, в
+# обычном — digest config манифеста. 0 — принят и записан, 1 — тега нет; иначе стоп.
+adopt_existing_tag() {
+    local name=$1 plog=$2 err="$2.head" repo_ref ref id have config
+    repo_ref=$(image_repo "$name")
+    ref="$repo_ref:$VER"
+    id=$(state_get "image_${name}_id")
+    if ! have=$(registry_regctl image digest "$ref" 2>"$err"); then
+        cat "$err" >>"$plog"
+        tag_absent "$name" "$err" || finish failed_before_cutover 1 \
+            "cannot tell whether $ref already exists, see $plog; nothing is pushed over it"
+        rm -f "$err"
+        return 1
+    fi
+    rm -f "$err"
+    if [[ $have != "$id" ]]; then
+        config=$(registry_regctl manifest get --platform linux/amd64 --format raw-body "$repo_ref@$have" 2>>"$plog" \
+            | jq -r '.config.digest // empty') || config=""
+        [[ $config == "$id" ]] || finish failed_before_cutover 1 \
+            "$ref already exists as $have, which is not the checked image $id: it is not overwritten; find out where it came from and delete that package version, or release the next patch version"
+    fi
+    log "$ref already holds the checked image ($have): not pushed again"
+    state_set "image_${name}_digest" "$have"
+}
+
 # Отправка по id: это ровно те образы, что прошли scan и compose-check. Digest пишется
 # после каждого образа, так что --continue сверяет уже отправленные и досылает остальные.
 phase_push_images() {
@@ -933,10 +968,11 @@ phase_push_images() {
             verify_remote_digest "$name"
             continue
         fi
+        ! adopt_existing_tag "$name" "$plog" || continue
         ref="$(image_repo "$name"):$VER"
         log "push $ref (log $plog)"
         registry_docker tag "$(state_get "image_${name}_id")" "$ref" >>"$plog" 2>&1 \
-            || finish failed_before_cutover 1 "the local $name image $(state_get "image_${name}_id") cannot be tagged, see $plog; if it was pruned, move $STATE aside and run ship again"
+            || finish failed_before_cutover 1 "the local $name image $(state_get "image_${name}_id") cannot be tagged, see $plog; keep $STATE (it records the digests of the images already pushed). If the image was pruned, load exactly that image back and --continue; a rebuild gets another id, then release the next patch version"
         push_image "$ref" "$plog" || finish failed_before_cutover 1 "docker push $ref failed, see $plog"
         [[ -n $PUSHED_DIGEST ]] || finish failed_before_cutover 1 "docker push $ref reported no digest, see $plog"
         digest=$(registry_regctl image digest "$ref") || finish failed_before_cutover 1 "cannot read the digest of $ref from the registry"

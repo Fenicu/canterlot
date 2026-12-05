@@ -1212,6 +1212,90 @@ assert_eq "$(calls_count 'stage ')$(calls_count 'cutover ')$(calls_count 'regctl
 teardown_case
 case_end
 
+# Тег, который уже есть в реестре без записанного digest (прерывание после push, убранное в
+# сторону состояние): принять можно только ту самую проверенную сборку.
+foreign_tag() {
+    local ref="ghcr.io/fenicu/canterlot-$1:${RVER}" digest
+    digest="$(printf 'sha256:%064d' 8)"
+    mkdir -p "${FAKE_ROOT}/state/images/registry" "${FAKE_ROOT}/state/images/manifests"
+    printf '%s' "${digest}" >"${FAKE_ROOT}/state/images/registry/$(printf '%s' "${ref}" | tr '/:@' '___')"
+    printf 'sha256:%064d' 6 >"${FAKE_ROOT}/state/images/manifests/${digest#sha256:}"
+}
+
+case_begin "an interrupted push is resumed by verifying the existing tag, not by pushing over it"
+for store in classic containerd; do
+    setup_release "compose-adopt-${store}"
+    cutover_plan "${HAPPY_PLAN[@]}"
+    [ "${store}" = classic ] || : >"${FAKE_ROOT}/state/containerd-store"
+    : >"${FAKE_ROOT}/state/push-then-fail-hub"
+    run_release ship "${RVER}"
+    assert_eq "$(rres phase)/$(rstate image_hub_digest)" "push-images/" "[${store}] accepted by the registry, no digest recorded"
+    rm -f "${FAKE_ROOT}/state/push-then-fail-hub"
+    : >"${FAKE_ROOT}/state/calls.log"
+    run_release ship "${RVER}" --continue
+    assert_eq "${RREL_RC}/$(rres status)" "0/done" "[${store}] --continue succeeds"
+    assert_eq "$(pushes_of hub)" "0" "[${store}] hub is not pushed again"
+    assert_eq "$(pushes_of web)" "1" "[${store}] the others are pushed"
+    [[ "$(rstate image_hub_digest)" =~ ^sha256:[0-9a-f]{64}$ ]] && case_ok "[${store}] the verified digest is recorded" || case_fail "[${store}] no digest"
+    teardown_case
+done
+setup_release compose-conflict
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/push-then-fail-hub"
+run_release ship "${RVER}"
+rm -f "${FAKE_ROOT}/state/push-then-fail-hub"
+foreign_tag hub
+: >"${FAKE_ROOT}/state/calls.log"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/push-images" "a foreign image under the tag stops"
+assert_contains "${FAKE_ROOT}/release.out" "is not the checked image" "the conflict is named"
+assert_eq "$(calls_count 'docker local push')$(rstate image_hub_digest)" "0" "nothing pushed over it, nothing recorded"
+teardown_case
+case_end
+
+case_begin "a tag lookup that fails is not taken for an absent tag"
+setup_release compose-head-error
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/head-error-hub"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres phase)" "1/push-images" "an unreachable registry stops"
+assert_eq "$(calls_count 'docker local push')" "0" "nothing pushed"
+teardown_case
+setup_release compose-head-denied-new
+cutover_plan "${HAPPY_PLAN[@]}"
+for n in "${IMAGES[@]}"; do : >"${FAKE_ROOT}/state/head-denied-${n}"; done
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)" "0/done" "a refused read of a package GitHub does not have: pushed"
+assert_contains "${FAKE_ROOT}/state/calls.log" "gh api users/fenicu/packages/container/canterlot-hub" "GitHub was asked about the package"
+teardown_case
+setup_release compose-head-denied-exists
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/head-denied-hub"
+: >"${FAKE_ROOT}/state/package-hub"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres phase)" "1/push-images" "a refused read of an existing package stops"
+assert_eq "$(calls_count 'docker local push')" "0" "nothing pushed"
+teardown_case
+case_end
+
+case_begin "a pruned local image keeps the recorded digests of the images already pushed"
+setup_release compose-pruned
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/push-fail-worker"
+run_release ship "${RVER}"
+HUB_DIGEST="$(rstate image_hub_digest)"
+rm -f "${FAKE_ROOT}/state/push-fail-worker"
+ID="$(rstate image_worker_id)"
+rm -f "${FAKE_ROOT}/state/images/ids/${ID#sha256:}"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}/$(rres phase)" "1/push-images" "stopped"
+assert_contains "${RDIR}/release-${RVER}.result" "keep " "the advice is to keep the state"
+assert_not_contains "${RDIR}/release-${RVER}.result" "aside and run ship again" "no advice that throws the digests away"
+assert_contains "${RDIR}/release-${RVER}.result" "next patch version" "the way out is named"
+assert_eq "$(rstate image_hub_digest)" "${HUB_DIGEST}" "the recorded digest is still there"
+teardown_case
+case_end
+
 # Настоящий publish-release.sh по dist после выпуска стенда: Forgejo — подмена curl, GitHub —
 # fake-bin/gh.
 setup_publish() {

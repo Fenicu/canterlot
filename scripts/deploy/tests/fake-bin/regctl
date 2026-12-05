@@ -23,6 +23,16 @@ case "${1:-} ${2:-}" in
         # state/remote-digest-<имя> — чужое содержимое под тем же тегом.
         name="${3##*/canterlot-}"
         name="${name%%:*}"
+        # state/head-denied-<имя> — отказ в чтении (GHCR так отвечает и про несозданный пакет),
+        # state/head-error-<имя> — реестр недоступен.
+        if [ -e "${FAKE_ROOT}/state/head-denied-${name}" ] && [ ! -f "${registry}/$(esc "$3")" ]; then
+            echo "failed to get digest: request failed: unauthorized [http 403]: denied" >&2
+            exit 1
+        fi
+        if [ -e "${FAKE_ROOT}/state/head-error-${name}" ]; then
+            echo "failed to get digest: dial tcp: i/o timeout" >&2
+            exit 1
+        fi
         if [ -f "${FAKE_ROOT}/state/remote-digest-${name}" ]; then
             cat "${FAKE_ROOT}/state/remote-digest-${name}"
         else
@@ -37,6 +47,14 @@ case "${1:-} ${2:-}" in
             exit 1
         fi
         echo "Docker-Content-Digest: sha256:$(printf '%064d' 7)"
+        ;;
+    "manifest get")
+        logged_in
+        # manifest get --platform linux/amd64 --format raw-body <репозиторий>@<digest>
+        [ "$3 $4 $5 $6" = "--platform linux/amd64 --format raw-body" ] || { echo "fake-regctl: manifest get: $*" >&2; exit 99; }
+        digest="${7##*@}"
+        config="$(cat "${FAKE_ROOT}/state/images/manifests/${digest#sha256:}" 2>/dev/null)" || { echo "request failed: not found [http 404]: " >&2; exit 1; }
+        printf '{"schemaVersion":2,"config":{"digest":"%s"},"layers":[]}\n' "${config}"
         ;;
     "image copy")
         logged_in

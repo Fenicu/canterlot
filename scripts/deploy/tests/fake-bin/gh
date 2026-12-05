@@ -19,6 +19,16 @@ case "${1:-} ${2:-}" in
         ;;
     "auth token") printf '%s\n' "${token}" ;;
     "api user") echo fixture-owner ;;
+    "api users/"*)
+        # Пакет GHCR: есть, если лежит state/package-<имя>.
+        name="${2##*/canterlot-}"
+        if [ -e "${FAKE_ROOT}/state/package-${name}" ]; then
+            printf '{"name":"canterlot-%s","visibility":"private"}\n' "${name}"
+        else
+            echo "gh: Package not found. (HTTP 404)" >&2
+            exit 1
+        fi
+        ;;
     "api "*) cat "${FAKE_ROOT}/state/gh-sha" ;;
     "release view")
         [ -d "${release}" ] || { echo "release not found" >&2; exit 1; }
