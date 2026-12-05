@@ -25,6 +25,7 @@ cat >"$tmp/bin/caddy" <<'STUB'
 printf 'args=%s\n' "$*" >"$CAPTURE"
 printf 'site=%s\n' "${CANTERLOT_SITE-<unset>}" >>"$CAPTURE"
 printf 'ca=%s\n' "${CANTERLOT_INTERNAL_CA_FILE-<unset>}" >>"$CAPTURE"
+printf 'email=%s\n' "${CANTERLOT_ACME_EMAIL-<unset>}" >>"$CAPTURE"
 exit 0
 STUB
 chmod 0755 "$tmp/bin/caddy"
@@ -81,13 +82,6 @@ entrypoint_acme_sets_site() {
     ok entrypoint_acme_sets_site
 }
 
-entrypoint_origin_with_path_sets_host() {
-    run CANTERLOT_TLS=acme CANTERLOT_ORIGIN=https://canterlot.lan/app
-    [[ $status -eq 0 ]] || fail "origin с путём отказал: $(cat "$err")"
-    expect_site canterlot.lan
-    ok entrypoint_origin_with_path_sets_host
-}
-
 entrypoint_origin_with_trailing_slash_sets_host() {
     run CANTERLOT_TLS=acme CANTERLOT_ORIGIN=https://canterlot.lan/
     [[ $status -eq 0 ]] || fail "origin со слешем отказал: $(cat "$err")"
@@ -129,13 +123,98 @@ entrypoint_refuses_origin_without_scheme() {
     ok entrypoint_refuses_origin_without_scheme
 }
 
+# Отказ: код не ноль, названа переменная, caddy не запущен.
+expect_refusal() {
+    local what=$1 message=$2
+    [[ $status -ne 0 ]] || fail "$what: значение принято: $(cat "$capture")"
+    grep -qF -- "$message" "$err" || fail "$what: нет «$message»: $(cat "$err")"
+    [[ ! -s "$capture" ]] || fail "$what: caddy запущен при отказе"
+}
+
+# Caddy раскрывает `{$CANTERLOT_SITE}` до разбора файла: кавычки, скобки и пробелы в
+# значении меняли бы конфигурацию. Принимается только scheme://host[:port], как у хаба.
+entrypoint_refuses_malformed_origins() {
+    local mode origin
+    for mode in acme internal; do
+        for origin in \
+            'https://canterlot.lan {' 'https://canter lot.lan' $'https://canterlot.lan\n:80' \
+            $'https://canterlot.lan\ttls' 'https://canterlot.lan"' "https://canterlot.lan'" \
+            'https://canterlot.lan`' 'https://canterlot.lan}' 'https://{$HOME}' \
+            'https://canterlot.lan,example.org' 'https://*.lan' 'https://' 'https:///' \
+            'https://.lan' 'https://-x.lan' 'https://a..lan' 'https://canterlot.lan:' \
+            'https://canterlot.lan:0' 'https://canterlot.lan:65536' 'https://canterlot.lan:84a' \
+            'https://canterlot.lan:443:1' 'https://[2001:db8::1' 'https://[2001:db8::g]' \
+            'https://[canterlot.lan]' 'https://[2001:db8::1]x' 'https://owner@canterlot.lan' \
+            'https://canterlot.lan/app' 'https://canterlot.lan//' 'https://canterlot.lan?x=1' \
+            'https://canterlot.lan#x' 'https://canterlot.lan\' 'https://сайт.рф'; do
+            run CANTERLOT_TLS="$mode" CANTERLOT_ORIGIN="$origin"
+            expect_refusal "$mode $(printf %q "$origin")" 'CANTERLOT_ORIGIN must be scheme://host[:port]'
+        done
+    done
+    run CANTERLOT_TLS=acme CANTERLOT_ORIGIN=ftp://canterlot.lan
+    expect_refusal ftp 'CANTERLOT_ORIGIN must use http or https'
+    ok entrypoint_refuses_malformed_origins
+}
+
+entrypoint_refuses_scheme_that_contradicts_tls_mode() {
+    run CANTERLOT_TLS=off CANTERLOT_ORIGIN=https://localhost:8480
+    expect_refusal off 'CANTERLOT_TLS=off needs an http origin'
+    run CANTERLOT_TLS=acme CANTERLOT_ORIGIN=http://canterlot.lan
+    expect_refusal acme 'CANTERLOT_TLS=acme needs an https origin'
+    run CANTERLOT_TLS=internal CANTERLOT_ORIGIN=http://canterlot.lan
+    expect_refusal internal 'CANTERLOT_TLS=internal needs an https origin'
+    ok entrypoint_refuses_scheme_that_contradicts_tls_mode
+}
+
+entrypoint_exports_canonical_host() {
+    local origin site
+    while read -r origin site; do
+        run CANTERLOT_TLS=internal CANTERLOT_ORIGIN="$origin"
+        [[ $status -eq 0 ]] || fail "$origin отказал: $(cat "$err")"
+        expect_site "$site"
+    done <<'CASES'
+HTTPS://Canterlot.LAN:8443/ canterlot.lan
+https://192.0.2.10 192.0.2.10
+https://my_host-1.example.internal. my_host-1.example.internal.
+https://[2001:DB8::1]:8443 [2001:db8::1]
+CASES
+    # Пробелы по краям хаб отбрасывает; образ web делает так же.
+    run CANTERLOT_TLS=internal CANTERLOT_ORIGIN='  https://canterlot.lan '
+    [[ $status -eq 0 ]] || fail "пробелы по краям: $(cat "$err")"
+    expect_site canterlot.lan
+    ok entrypoint_exports_canonical_host
+}
+
+# Почта тоже подставляется в Caddyfile до разбора.
+entrypoint_restricts_acme_email() {
+    local email
+    for email in 'owner@example.com"' 'ow ner@example.com' $'owner@example.com\n}' \
+        '{$HOME}@example.com' 'owner@exa{mple.com' 'owner' 'owner@' '@example.com' \
+        'a@b@example.com' 'owner@example.com\'; do
+        run CANTERLOT_TLS=acme CANTERLOT_ORIGIN=https://canterlot.lan CANTERLOT_ACME_EMAIL="$email"
+        expect_refusal "email $(printf %q "$email")" 'CANTERLOT_ACME_EMAIL must be a plain email address'
+    done
+    for email in '' 'Owner.Name+acme_1@mail.example-host.com'; do
+        run CANTERLOT_TLS=acme CANTERLOT_ORIGIN=https://canterlot.lan CANTERLOT_ACME_EMAIL="$email"
+        [[ $status -eq 0 ]] || fail "почта «$email» отклонена: $(cat "$err")"
+        expect_line "email=$email" "$capture"
+    done
+    # Вне acme почта в файл не подставляется и запуску не мешает.
+    run CANTERLOT_ACME_EMAIL='not an email'
+    [[ $status -eq 0 ]] || fail "off отказал из-за почты: $(cat "$err")"
+    ok entrypoint_restricts_acme_email
+}
+
 entrypoint_off_refuses_lan_origin
 entrypoint_off_accepts_loopback_origin
 entrypoint_off_is_the_default
 entrypoint_acme_sets_site
-entrypoint_origin_with_path_sets_host
 entrypoint_origin_with_trailing_slash_sets_host
 entrypoint_internal_exports_root_ca_path
 entrypoint_internal_with_path_sets_host
 entrypoint_refuses_unknown_tls_mode
 entrypoint_refuses_origin_without_scheme
+entrypoint_refuses_malformed_origins
+entrypoint_refuses_scheme_that_contradicts_tls_mode
+entrypoint_exports_canonical_host
+entrypoint_restricts_acme_email

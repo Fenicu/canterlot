@@ -3,45 +3,86 @@
 # адрес сайта из CANTERLOT_ORIGIN. Три файла Caddyfile.{off,acme,internal} печатает
 # `canterlot aio-caddyfile`, поэтому установщик и образ делят один источник разметки.
 #
+# Caddy раскрывает `{$ПЕРЕМЕННАЯ}` до разбора файла, поэтому всё, что туда подставляется,
+# сначала проверяется по списку допустимых символов: кавычки, скобки и пробелы меняли бы
+# саму конфигурацию.
+#
 # Окружение (контракт с compose.yaml):
 #   CANTERLOT_TLS     off | acme | internal, по умолчанию off;
-#   CANTERLOT_ORIGIN  origin PWA со схемой, по умолчанию http://localhost:8480;
-#   CANTERLOT_ACME_EMAIL  необязательная почта ACME; Caddy читает её сам.
+#   CANTERLOT_ORIGIN  origin PWA вида scheme://host[:port], по умолчанию
+#                     http://localhost:8480; off требует http, остальные режимы — https;
+#   CANTERLOT_ACME_EMAIL  необязательная почта ACME.
 set -eu
+# Диапазоны в шаблонах case — только ASCII, какая бы локаль ни пришла из окружения.
+LC_ALL=C
 
-mode=${CANTERLOT_TLS:-off}
+die() {
+    echo "canterlot-web: $*" >&2
+    exit 1
+}
+
+# Пробелы по краям отбрасывает и хаб.
+trim() {
+    value=${1#"${1%%[![:space:]]*}"}
+    printf '%s' "${value%"${value##*[![:space:]]}"}"
+}
+
+mode=$(trim "${CANTERLOT_TLS-}")
+mode=${mode:-off}
 case $mode in
     off | acme | internal) ;;
-    *)
-        echo "canterlot-web: CANTERLOT_TLS must be off, acme or internal, got '$mode'" >&2
-        exit 1
-        ;;
+    *) die "CANTERLOT_TLS must be off, acme or internal, got '$mode'" ;;
 esac
 
-origin=${CANTERLOT_ORIGIN:-http://localhost:8480}
+given=$(trim "${CANTERLOT_ORIGIN-}")
+given=${given:-http://localhost:8480}
+invalid_origin() {
+    die "CANTERLOT_ORIGIN must be scheme://host[:port], got '$given'"
+}
+origin=$(printf '%s' "$given" | tr 'A-Z' 'a-z')
 case $origin in
-    *://*) rest=${origin#*://} ;;
+    http://*) scheme=http ;;
+    https://*) scheme=https ;;
+    *://*) die "CANTERLOT_ORIGIN must use http or https, got '$given'" ;;
+    *) die "CANTERLOT_ORIGIN must include a scheme, got '$given'" ;;
+esac
+authority=${origin#*://}
+authority=${authority%/}
+
+# Хост проверяется целиком: путь, запрос, учётные данные и всё прочее в него не входит
+# и поэтому отвергается списком символов.
+case $authority in
+    \[*\]*)
+        site=${authority%%]*}]
+        address=${site#[}
+        address=${address%]}
+        case $address in
+            *[!0-9a-f:.]*) invalid_origin ;;
+            *:*) ;;
+            *) invalid_origin ;;
+        esac
+        ;;
     *)
-        echo "canterlot-web: CANTERLOT_ORIGIN must include a scheme, got '$origin'" >&2
-        exit 1
+        site=${authority%%:*}
+        case $site in
+            '' | .* | -* | *..* | *[!a-z0-9._-]*) invalid_origin ;;
+        esac
         ;;
 esac
-# В адресе сайта Caddy нужен только хост: порт публикует compose, путь и слеш к сайту
-# не относятся. Учётные данные из origin тоже отбрасываются.
-rest=${rest%%/*}
-case $rest in
-    *@*) rest=${rest##*@} ;;
+tail=${authority#"$site"}
+case $tail in
+    '') ;;
+    :*)
+        port=${tail#:}
+        case $port in
+            '' | *[!0-9]* | ??????*) invalid_origin ;;
+        esac
+        if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+            invalid_origin
+        fi
+        ;;
+    *) invalid_origin ;;
 esac
-case $rest in
-    \[*\]:*) site=${rest%%]:*}] ;;
-    \[*\]*) site=$rest ;;
-    *:*) site=${rest%%:*} ;;
-    *) site=$rest ;;
-esac
-if [ -z "$site" ]; then
-    echo "canterlot-web: CANTERLOT_ORIGIN has no host, got '$origin'" >&2
-    exit 1
-fi
 
 if [ "$mode" = off ]; then
     case $site in
@@ -49,14 +90,31 @@ if [ "$mode" = off ]; then
         *)
             # Вне localhost защищённые cookie и WebAuthn требуют HTTPS; молча выдать
             # HTTP значило бы сломать вход без объяснения причины.
-            echo "canterlot-web: CANTERLOT_TLS=off needs a localhost origin" >&2
-            exit 1
+            die "CANTERLOT_TLS=off needs a localhost origin"
             ;;
     esac
+    [ "$scheme" = http ] || die "CANTERLOT_TLS=off needs an http origin, got '$given'"
+else
+    [ "$scheme" = https ] || die "CANTERLOT_TLS=$mode needs an https origin, got '$given'"
 fi
 
 CANTERLOT_SITE=$site
 export CANTERLOT_SITE
+
+if [ "$mode" = acme ]; then
+    # Само значение не печатается: это личный адрес.
+    email=$(trim "${CANTERLOT_ACME_EMAIL-}")
+    if [ -n "$email" ]; then
+        bad_email="CANTERLOT_ACME_EMAIL must be a plain email address"
+        case $email in
+            *[!A-Za-z0-9._%+@-]* | *@*@*) die "$bad_email" ;;
+            ?*@?*) ;;
+            *) die "$bad_email" ;;
+        esac
+    fi
+    CANTERLOT_ACME_EMAIL=$email
+    export CANTERLOT_ACME_EMAIL
+fi
 
 if [ "$mode" = internal ]; then
     # Внутренний УЦ Caddy хранит корневой сертификат в caddy-data; путь не зависит от

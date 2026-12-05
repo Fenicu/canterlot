@@ -14,13 +14,19 @@
 | Переменная | Значение |
 |---|---|
 | `CANTERLOT_TLS` | `off` (по умолчанию), `acme` или `internal` |
-| `CANTERLOT_ORIGIN` | origin PWA со схемой, по умолчанию `http://localhost:8480`; в Caddy уходит только хост |
+| `CANTERLOT_ORIGIN` | origin PWA вида `scheme://host[:port]`, по умолчанию `http://localhost:8480` |
 | `CANTERLOT_ACME_EMAIL` | необязательная почта ACME, читает сам Caddy |
-| `CANTERLOT_SITE` | выставляет точка входа: хост без схемы, порта, пути и слеша |
+| `CANTERLOT_SITE` | выставляет точка входа: хост без схемы и порта, строчными буквами |
 | `CANTERLOT_INTERNAL_CA_FILE` | выставляет точка входа в режиме `internal`: `/data/caddy/pki/authorities/local/root.crt` в томе `caddy-data` |
 
 В режиме `off` точка входа отказывает, если `CANTERLOT_ORIGIN` не `localhost` и не
 `127.0.0.1`: защищённые cookie и WebAuthn на другом хосте требуют HTTPS.
+
+Caddy раскрывает эти переменные до разбора файла, поэтому точка входа принимает только
+простые значения и иначе не стартует: в origin нет пути (кроме завершающего слеша),
+запроса, учётных данных, пробелов и кавычек, имя вне ASCII пишется в punycode; в режиме
+`off` схема `http`, в `acme` и `internal` — `https`; почта в режиме `acme` состоит из
+латинских букв, цифр и знаков `._%+-` вокруг одного `@`.
 
 Прокси идёт только на `hub-upstream:8080` (адрес `upstream`-сети), присланные клиентом
 заголовки `Remote-*`, `X-Forwarded-*` и `X-Canterlot-*` срезаются (остаётся только метка

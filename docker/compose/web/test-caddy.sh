@@ -129,6 +129,24 @@ other_client_markers_are_stripped() {
     ok other_client_markers_are_stripped
 }
 
+# В образе точку входа исполняет busybox ash, а не sh хоста: разбор проверяется и им.
+entrypoint_parses_the_same_under_busybox() {
+    docker exec "$web" sh -c 'mkdir -p /tmp/stub && printf "#!/bin/sh\necho \"\$CANTERLOT_SITE\"\n" >/tmp/stub/caddy && chmod 755 /tmp/stub/caddy'
+    parse() {
+        docker exec -e CANTERLOT_TLS=acme -e CANTERLOT_ORIGIN="$1" -e CANTERLOT_ACME_EMAIL="$2" "$web" \
+            sh -c 'PATH=/tmp/stub:$PATH sh /canterlot-entrypoint.sh' 2>"$tmp/headers"
+    }
+    local site origin
+    site=$(parse 'HTTPS://[2001:DB8::1]:8443/' owner@example.com) || fail "busybox: $(cat "$tmp/headers")"
+    [[ $site == '[2001:db8::1]' ]] || fail "busybox: site=$site"
+    for origin in 'https://canterlot.lan {' $'https://canterlot.lan\n:80' 'https://{$HOME}' \
+        'https://canterlot.lan"' 'https://canterlot.lan:65536' 'https://canterlot.lan/app'; do
+        ! parse "$origin" '' >/dev/null || fail "busybox принял $(printf %q "$origin")"
+    done
+    ! parse https://canterlot.lan 'a@example.com }' >/dev/null || fail "busybox принял почту с пробелом"
+    ok entrypoint_parses_the_same_under_busybox
+}
+
 # Правка общего маршрута касается и установщика: Caddy должен принимать все эталоны.
 every_golden_caddyfile_adapts() {
     local file mode
@@ -150,4 +168,5 @@ authenticated_request_reaches_the_hub
 mutating_pwa_request_keeps_the_client_marker
 client_headers_of_the_family_are_stripped
 other_client_markers_are_stripped
+entrypoint_parses_the_same_under_busybox
 every_golden_caddyfile_adapts
