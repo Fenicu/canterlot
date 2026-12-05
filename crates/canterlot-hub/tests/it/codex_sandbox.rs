@@ -11,7 +11,7 @@ use canterlot_hub::{
     executions,
     http::{self, AppState},
     model::ExecutionState,
-    session::{CAPABILITY_SEND_NOW_V1, CAPABILITY_SIDE_CHAT_V1, TestLease},
+    session::{CAPABILITY_GOALS_V1, CAPABILITY_SEND_NOW_V1, CAPABILITY_SIDE_CHAT_V1, TestLease},
     testkit::{self, TestClient},
 };
 use canterlot_proto::worker::v1::{HarnessInfo, MachineReport, ModelInfo};
@@ -81,6 +81,7 @@ impl Fixture {
                 "instructions_v1".to_owned(),
                 CAPABILITY_SIDE_CHAT_V1.to_owned(),
                 CAPABILITY_SEND_NOW_V1.to_owned(),
+                CAPABILITY_GOALS_V1.to_owned(),
             ],
         );
         let fixture = Self {
@@ -517,6 +518,30 @@ impl Fixture {
     }
 
     /// Ввод владельца: id ввода и его команды.
+    /// Команда управления целью через боевой роутер.
+    async fn goal(&self, id: Uuid, action: &str, objective: Option<&str>) -> (u16, Value) {
+        let body = match objective {
+            Some(objective) => json!({"action":action,"objective":objective}),
+            None => json!({"action":action}),
+        };
+        self.send(
+            Method::POST,
+            &format!("/api/v1/conversations/{id}/goal"),
+            Some(body),
+        )
+        .await
+    }
+
+    async fn goal_commands(&self, id: Uuid) -> i64 {
+        sqlx::query_scalar(
+            "select count(*) from commands where conversation_id=$1 and kind='goal_command'",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+    }
+
     async fn input(&self, id: Uuid) -> (Uuid, Uuid) {
         let (status, body) = self.say(id).await;
         assert_eq!(status, 201, "{body}");
@@ -788,4 +813,30 @@ async fn running_codex_input_waits_for_a_switch_to_read_only() {
         rejection_after_the_loss_keeps_the_switch,
         other_switches_are_delivered_as_before,
     );
+}
+
+/// Цель запускает ходы сама, поэтому постановка и возобновление не должны уходить в прежнем,
+/// более широком режиме; снятие и пауза сужают работу и проходят.
+#[tokio::test]
+async fn codex_goal_refused_while_the_switch_to_read_only_cannot_apply() {
+    let f = Fixture::new(testkit::db().await).await;
+    let id = f.running("codex", "bypass").await;
+    f.switch(id, "read_only").await;
+    f.report(REASON).await;
+
+    for (action, objective) in [("set", Some("цель")), ("resume", None)] {
+        let (status, body) = f.goal(id, action, objective).await;
+        assert_eq!(status, 409, "{action}: {body}");
+        assert_eq!(body["error"]["code"], CODE, "{action}: {body}");
+    }
+    assert_eq!(f.goal_commands(id).await, 0, "команда цели не создана");
+
+    for action in ["clear", "pause"] {
+        let (status, body) = f.goal(id, action, None).await;
+        assert_eq!(status, 200, "{action}: {body}");
+    }
+
+    f.switch(id, "bypass").await;
+    let (status, body) = f.goal(id, "set", Some("цель")).await;
+    assert_eq!(status, 200, "{body}");
 }

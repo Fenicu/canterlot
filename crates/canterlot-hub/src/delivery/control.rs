@@ -568,6 +568,20 @@ pub async fn request_goal(
                     reason: "no_live_execution",
                 });
             };
+            // Цель запускает ходы сама: в прежнем, более широком режиме они пошли бы мимо
+            // переключения в `read_only`, которое машина не применит.
+            if matches!(
+                action,
+                canterlot_proto::goals::GoalAction::Set
+                    | canterlot_proto::goals::GoalAction::Resume
+            ) && crate::conversations::read_only_switch_blocked_in_tx(
+                &mut *conn,
+                conversation_id,
+            )
+            .await?
+            {
+                return Err(ControlError::CodexSandboxUnavailable);
+            }
             if crate::rewinds::live_fenced(&mut *conn, conversation_id).await? {
                 return Err(ControlError::InvalidRequest {
                     reason: "rewind_retiring",
