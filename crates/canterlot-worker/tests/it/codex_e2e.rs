@@ -431,6 +431,7 @@ fn model_list_catalog() -> CodexCatalog {
     CodexCatalog {
         version: canterlot_worker::adapter::codex::version::CliVersion::Verified("0.164.0".into()),
         models: model_entries(&result),
+        sandbox_unavailable: "",
     }
 }
 

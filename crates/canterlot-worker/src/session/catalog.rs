@@ -241,20 +241,24 @@ impl Probe {
                 }),
                 Err(reason) => Err(format!("{reason:?}")),
             },
-            Self::Codex(cfg) => match codex::discover_with_cache(cfg, Some(&cache)).await {
-                Ok(catalog) => Ok(Slot::Codex {
-                    latest: latest_version(
-                        npm,
-                        cli_versions::npm_package("codex"),
-                        &npm_cache,
-                        now,
-                        container,
-                    )
-                    .await,
-                    catalog,
-                }),
-                Err(reason) => Err(format!("{reason:?}")),
-            },
+            Self::Codex(cfg) => {
+                match codex::discover_with_cache(cfg, Some(&cache), &data_dir.join("sandbox-probe"))
+                    .await
+                {
+                    Ok(catalog) => Ok(Slot::Codex {
+                        latest: latest_version(
+                            npm,
+                            cli_versions::npm_package("codex"),
+                            &npm_cache,
+                            now,
+                            container,
+                        )
+                        .await,
+                        catalog,
+                    }),
+                    Err(reason) => Err(format!("{reason:?}")),
+                }
+            }
             Self::OpenCode(cfg) => {
                 match opencode::discover_with_cache(
                     cfg,

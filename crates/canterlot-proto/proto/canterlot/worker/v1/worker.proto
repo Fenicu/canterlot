@@ -1148,6 +1148,10 @@ message HarnessInfo {
   bool goals = 14;
   // Учётная запись лимитов харнесса (`account` в worker.toml); пусто — «owner».
   string account = 15;
+  // Почему песочница харнесса не работает на машине (сейчас только Codex): пусто — работает
+  // (и у старого воркера). Непусто — короткий код (`bwrap_namespace_denied` и т. д.,
+  // docs/configuration.md), а `read_only` из `permission_modes` убран.
+  string sandbox_unavailable = 16;
 }
 
 // Строка меню slash-команд: имя, короткое описание, вид и подсказка аргумента.

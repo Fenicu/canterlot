@@ -149,6 +149,7 @@ impl OpenCodeCatalog {
             settings_midsession: true,
             settings_midsession_effort: true,
             goals: false,
+            sandbox_unavailable: "",
             permission_modes: vec!["owner", "ask", "bypass", "read_only"],
             models: self
                 .models

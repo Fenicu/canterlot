@@ -151,6 +151,7 @@ pub fn build_report_with_extras(
                         .map(|entries| proto_catalog(entries))
                         .unwrap_or_default(),
                     permission_modes: c.permission_modes.iter().map(|s| (*s).into()).collect(),
+                    sandbox_unavailable: c.sandbox_unavailable.into(),
                     models: c
                         .models
                         .iter()

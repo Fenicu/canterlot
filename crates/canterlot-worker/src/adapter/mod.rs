@@ -880,6 +880,8 @@ pub struct HarnessCatalog {
     pub models: Vec<ModelCatalog>,
     /// Харнесс умеет ставить и снимать цель; OpenCode — нет.
     pub goals: bool,
+    /// Почему песочница харнесса не работает (сейчас только Codex); пусто — работает.
+    pub sandbox_unavailable: &'static str,
 }
 // Первая модель харнесса — выбор формы по умолчанию. `haiku[1m]` CLI отказывает в
 // `set_model`, поэтому у Haiku варианта 1M нет. Обычные варианты убраны из каталога,
@@ -917,6 +919,7 @@ pub fn catalog_with(
             settings_midsession: true,
             settings_midsession_effort: true,
             goals: true,
+            sandbox_unavailable: "",
             permission_modes: vec!["owner", "ask", "bypass", "read_only"],
             models: CLAUDE_MODELS
                 .iter()
@@ -942,7 +945,12 @@ pub fn catalog_with(
             settings_midsession: true,
             settings_midsession_effort: true,
             goals: true,
-            permission_modes: vec!["owner", "ask", "bypass", "read_only"],
+            sandbox_unavailable: catalog.sandbox_unavailable,
+            // Без песочницы режим «только чтение» не исполним: его не предлагают.
+            permission_modes: ["owner", "ask", "bypass", "read_only"]
+                .into_iter()
+                .filter(|mode| *mode != "read_only" || catalog.sandbox_unavailable.is_empty())
+                .collect(),
             models: catalog.models(),
         });
     }
@@ -958,6 +966,7 @@ pub fn catalog_with(
             settings_midsession: true,
             settings_midsession_effort: true,
             goals: false,
+            sandbox_unavailable: "",
             permission_modes: vec!["owner", "ask", "bypass", "read_only"],
             models: catalog
                 .models
@@ -994,6 +1003,7 @@ pub fn catalog_with(
             settings_midsession: true,
             settings_midsession_effort: true,
             goals: false,
+            sandbox_unavailable: "",
             permission_modes: vec!["owner", "ask", "bypass", "read_only"],
             models: vec![
                 ModelCatalog {
@@ -1266,6 +1276,7 @@ mod harness_list_tests {
         let codex = codex::CodexCatalog {
             version: version(),
             models: vec![],
+            sandbox_unavailable: "",
         };
         let opencode = opencode::OpenCodeCatalog {
             version: version(),

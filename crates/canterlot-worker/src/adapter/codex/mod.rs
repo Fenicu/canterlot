@@ -9,6 +9,7 @@ pub mod process;
 pub mod replay;
 pub mod requests;
 pub mod rpc;
+pub mod sandbox;
 pub mod seen;
 pub mod thread;
 pub mod version;
@@ -52,6 +53,8 @@ use uuid::Uuid;
 pub struct CodexCatalog {
     pub version: version::CliVersion,
     pub models: Vec<ModelEntry>,
+    /// Почему песочница не работает на этой машине (`sandbox`); пусто — работает.
+    pub sandbox_unavailable: &'static str,
 }
 
 impl CodexCatalog {
@@ -77,15 +80,17 @@ pub enum DiscoverError {
     Probe(probe::ProbeError),
 }
 
-// `codex --version` и model/list без запроса к модели; три попытки за минуту.
+// `codex --version`, model/list без запроса к модели (три попытки за минуту) и проба песочницы.
 pub async fn discover(cfg: &CodexConfig) -> Result<CodexCatalog, DiscoverError> {
-    discover_with_cache(cfg, None).await
+    discover_with_cache(cfg, None, &std::env::temp_dir()).await
 }
 
-/// То же с общим на процессы файлом кэша версии.
+/// То же с общим на процессы файлом кэша версии; `sandbox_scratch` — каталог пробы песочницы,
+/// вне временных каталогов системы: там Codex отказывается заводить свои помощники.
 pub async fn discover_with_cache(
     cfg: &CodexConfig,
     cache: Option<&std::path::Path>,
+    sandbox_scratch: &std::path::Path,
 ) -> Result<CodexCatalog, DiscoverError> {
     let version = version::check_with_cache(
         &cfg.executable,
@@ -106,9 +111,19 @@ pub async fn discover_with_cache(
         .await
         {
             Ok(pages) => {
+                let sandbox_unavailable =
+                    sandbox::probe(&cfg.executable, sandbox_scratch, sandbox::PROBE_TIMEOUT).await;
+                if !sandbox_unavailable.is_empty() {
+                    tracing::warn!(
+                        kind = "codex_sandbox_unavailable",
+                        reason = sandbox_unavailable,
+                        "Codex sandbox is unavailable; read_only is not offered"
+                    );
+                }
                 return Ok(CodexCatalog {
                     version,
                     models: pages.iter().flat_map(model_entries).collect(),
+                    sandbox_unavailable,
                 });
             }
             Err(error) => {

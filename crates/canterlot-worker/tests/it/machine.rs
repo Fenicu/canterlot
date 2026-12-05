@@ -517,6 +517,7 @@ fn card_container_mode_no_npm() {
         permission_modes: vec![],
         models: vec![],
         goals: true,
+        sandbox_unavailable: "",
     }];
     let report = build_report_with_versions(&config, &catalog, &versions);
     assert_eq!(report.containment, "container");

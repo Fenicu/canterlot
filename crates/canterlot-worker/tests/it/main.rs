@@ -85,6 +85,7 @@ mod codex_presets;
 mod codex_process;
 mod codex_requests;
 mod codex_review_findings;
+mod codex_sandbox;
 mod codex_version_reap;
 mod codexbar_limits;
 mod codexbar_logging;
