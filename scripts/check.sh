@@ -355,5 +355,24 @@ else
     printf 'install.sh: skipped (no changes)\n'
 fi
 
+# --- точка входа образа web ---
+# Тест подставляет caddy и не требует docker: ~секунда.
+want_web_entrypoint=$unknown
+((all)) && want_web_entrypoint=1
+while IFS= read -r path; do
+    case "$path" in
+        docker/compose/web/entrypoint.sh | docker/compose/web/test-entrypoint.sh)
+            want_web_entrypoint=1
+            ;;
+    esac
+done <<<"$changed"
+if ((want_web_entrypoint)); then
+    stage "web entrypoint"
+    bash docker/compose/web/test-entrypoint.sh
+    stage_done "web entrypoint"
+else
+    printf 'web entrypoint: skipped (no changes)\n'
+fi
+
 bash scripts/list-quarantine.sh
 printf '\nготово за %ds\n' $((SECONDS - started))

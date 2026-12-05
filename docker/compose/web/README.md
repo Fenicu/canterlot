@@ -1,0 +1,44 @@
+# Образ web: Caddyfile и точка входа
+
+Образ собирается из `caddy:2.11-alpine`: бинарник `canterlot`, PWA и этот каталог.
+При сборке `canterlot aio-caddyfile` печатает три файла:
+
+- `/etc/caddy/Caddyfile.off` — HTTP на `:80`, только для localhost-origin;
+- `/etc/caddy/Caddyfile.acme` — автоматический HTTPS для домена из `CANTERLOT_ORIGIN`;
+- `/etc/caddy/Caddyfile.internal` — `tls internal` для имени или адреса в локальной сети.
+
+`entrypoint.sh` выбирает файл по `CANTERLOT_TLS` и передаёт Caddy адрес сайта.
+
+## Контракт окружения
+
+| Переменная | Значение |
+|---|---|
+| `CANTERLOT_TLS` | `off` (по умолчанию), `acme` или `internal` |
+| `CANTERLOT_ORIGIN` | origin PWA со схемой, по умолчанию `http://localhost:8480`; в Caddy уходит только хост |
+| `CANTERLOT_ACME_EMAIL` | необязательная почта ACME, читает сам Caddy |
+| `CANTERLOT_SITE` | выставляет точка входа: хост без схемы, порта, пути и слеша |
+| `CANTERLOT_INTERNAL_CA_FILE` | выставляет точка входа в режиме `internal`: `/data/caddy/pki/authorities/local/root.crt` в томе `caddy-data` |
+
+В режиме `off` точка входа отказывает, если `CANTERLOT_ORIGIN` не `localhost` и не
+`127.0.0.1`: защищённые cookie и WebAuthn на другом хосте требуют HTTPS.
+
+Прокси идёт только на `hub-upstream:8080` (адрес `upstream`-сети), заголовки
+`Remote-*`, `X-Forwarded-*` и `X-Canterlot-*` срезаются, секрет прокси добавляется из
+`/run/secrets/canterlot-proxy`. CSP приходит из выпуска, в нём пример `chat.example.com`
+заменяется на `{$CANTERLOT_SITE}` и раскрывается Caddy при старте.
+
+## compose.grpc.yaml
+
+Необязательный override публикует gRPC второй машине. Единственное изменение — порт у
+`hub`; без файла gRPC наружу не выходит. Шаблон рендерит сборка релиза:
+
+```yaml
+services:
+  hub:
+    ports:
+      - "${CANTERLOT_GRPC_BIND}:7443"
+```
+
+`CANTERLOT_GRPC_BIND` — адрес и порт на хосте (по умолчанию пусто, то есть выключено).
+Рекламируемое имя `CANTERLOT_GRPC_PUBLIC` уходит в SAN сертификата хаба и в код
+присоединения; оно может отличаться от bind-адреса.
