@@ -1412,7 +1412,7 @@ FAKECURL
 run_publish() {
     PUB_RC=0
     (cd "${RREPO}" && FORGEJO_API=https://forge.test/api FORGEJO_TOKEN_FILE="${FAKE_ROOT}/forgejo-token" CANTERLOT_DIST_ROOT="${RDIR}/dist" \
-        CANTERLOT_GITHUB_REPO=fixture/canterlot bash ${PUB_BASH_FLAGS:-} scripts/publish-release.real.sh "v${RVER}") >"${FAKE_ROOT}/publish.out" 2>&1 || PUB_RC=$?
+        CANTERLOT_GITHUB_REPO=fixture/canterlot bash ${PUB_BASH_FLAGS:+"${PUB_BASH_FLAGS}"} scripts/publish-release.real.sh "v${RVER}") >"${FAKE_ROOT}/publish.out" 2>&1 || PUB_RC=$?
 }
 
 case_begin "publish-release.sh uploads exactly the inventory and verifies the remote content on resume"
@@ -1490,9 +1490,9 @@ for service in forgejo gh; do
                 assert_eq "$(compared "${name}")" "1" "[${service}] ${name}: compared, not trusted by name"
             done
             assert_eq "${uploads}" "$((TOTAL - 3))" "[${service}] only the missing ones uploaded"
-            for f in $(cat "${D}/assets.inventory"); do
+            while read -r f; do
                 cmp -s "${D}/publish/${f}" "${store}/${f}" || case_fail "[${service}] ${f} differs after the resume"
-            done
+            done <"${D}/assets.inventory"
         else
             [ "${PUB_RC}" != "0" ] && case_ok "[${service}] different bytes stop the publication" || case_fail "[${service}] different bytes accepted"
             assert_contains "${FAKE_ROOT}/publish.out" "${HAD[1]}" "[${service}] the differing asset is named"
