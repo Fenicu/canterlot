@@ -265,7 +265,8 @@ grep -q '^\[limits\]' "${FAKE_ROOT}/good.toml" && grep -q '^\[live\]' "${FAKE_RO
 if "${CHECK[@]}" "${FAKE_ROOT}/good.toml" >"${FAKE_ROOT}/good.log" 2>&1; then case_ok "doc example accepted"; else case_fail "doc example rejected"; cat "${FAKE_ROOT}/good.log"; fi
 printf '[asr]\nmodel_dir = "m"\nmanifest_sha256 = "%s"\nonnxruntime = "libonnxruntime.so"\n[vad]\npath = "v.gguf"\nsha256 = "%s"\n' "${HEX}" "${HEX}" >"${FAKE_ROOT}/minimal.toml"
 "${CHECK[@]}" "${FAKE_ROOT}/minimal.toml" >/dev/null 2>&1 && case_ok "minimal config (defaults) accepted" || case_fail "minimal config rejected"
-sed 's/^threads = 4 .*/thread = 4/' "${FAKE_ROOT}/good.toml" >"${FAKE_ROOT}/unknown.toml"
+sed 's/^threads = [0-9][0-9]* .*/thread = 4/' "${FAKE_ROOT}/good.toml" >"${FAKE_ROOT}/unknown.toml"
+grep -q '^thread = 4$' "${FAKE_ROOT}/unknown.toml" || case_fail "unknown.toml: no threads line in the doc example"
 sed '/^\[vad\]/,/^$/{/^sha256/d}' "${FAKE_ROOT}/good.toml" >"${FAKE_ROOT}/nosha.toml"
 sed "0,/^manifest_sha256 = \"${HEX}\"/s//manifest_sha256 = \"abc\"/" "${FAKE_ROOT}/good.toml" >"${FAKE_ROOT}/shortsha.toml"
 printf '[asr]\nmodel_dir = "m"\nmanifest_sha256 = "%s"\nonnxruntime = "libonnxruntime.so"\n' "${HEX}" >"${FAKE_ROOT}/novad.toml"
