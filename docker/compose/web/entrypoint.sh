@@ -1,6 +1,6 @@
 #!/bin/sh
 # Точка входа образа web: выбирает испечённый Caddyfile по CANTERLOT_TLS и передаёт Caddy
-# адрес сайта из CANTERLOT_ORIGIN. Три файла Caddyfile.{off,acme,internal} печатает
+# адрес сайта и источник WebSocket из CANTERLOT_ORIGIN. Три файла Caddyfile.{off,acme,internal} печатает
 # `canterlot aio-caddyfile`, поэтому установщик и образ делят один источник разметки.
 #
 # Caddy раскрывает `{$ПЕРЕМЕННАЯ}` до разбора файла, поэтому всё, что туда подставляется,
@@ -70,6 +70,7 @@ case $authority in
         ;;
 esac
 tail=${authority#"$site"}
+port=
 case $tail in
     '') ;;
     :*)
@@ -98,8 +99,21 @@ else
     [ "$scheme" = https ] || die "CANTERLOT_TLS=$mode needs an https origin, got '$given'"
 fi
 
+# Адрес сайта Caddy — без порта: порт публикует compose. Источнику WebSocket в CSP нужны
+# схема и опубликованный порт, как в origin браузера: без нулей впереди и порта по умолчанию.
+while [ "${port#0}" != "$port" ]; do
+    port=${port#0}
+done
+case $scheme:$port in
+    http: | http:80) ws=ws://$site ;;
+    https: | https:443) ws=wss://$site ;;
+    http:*) ws=ws://$site:$port ;;
+    *) ws=wss://$site:$port ;;
+esac
+
 CANTERLOT_SITE=$site
-export CANTERLOT_SITE
+CANTERLOT_WS_ORIGIN=$ws
+export CANTERLOT_SITE CANTERLOT_WS_ORIGIN
 
 if [ "$mode" = acme ]; then
     # Само значение не печатается: это личный адрес.

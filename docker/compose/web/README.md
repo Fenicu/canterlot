@@ -7,7 +7,8 @@
 - `/etc/caddy/Caddyfile.acme` — автоматический HTTPS для домена из `CANTERLOT_ORIGIN`;
 - `/etc/caddy/Caddyfile.internal` — `tls internal` для имени или адреса в локальной сети.
 
-`entrypoint.sh` выбирает файл по `CANTERLOT_TLS` и передаёт Caddy адрес сайта.
+`entrypoint.sh` выбирает файл по `CANTERLOT_TLS` и передаёт Caddy адрес сайта и источник
+WebSocket.
 
 ## Контракт окружения
 
@@ -17,6 +18,7 @@
 | `CANTERLOT_ORIGIN` | origin PWA вида `scheme://host[:port]`, по умолчанию `http://localhost:8480` |
 | `CANTERLOT_ACME_EMAIL` | необязательная почта ACME, читает сам Caddy |
 | `CANTERLOT_SITE` | выставляет точка входа: хост без схемы и порта, строчными буквами |
+| `CANTERLOT_WS_ORIGIN` | выставляет точка входа: источник WebSocket для CSP со схемой и портом (`ws://localhost:8480`, `wss://host:8443`) |
 | `CANTERLOT_INTERNAL_CA_FILE` | выставляет точка входа в режиме `internal`: `/data/caddy/pki/authorities/local/root.crt` в томе `caddy-data` |
 
 В режиме `off` точка входа отказывает, если `CANTERLOT_ORIGIN` не `localhost` и не
@@ -31,8 +33,9 @@ Caddy раскрывает эти переменные до разбора фа�
 Прокси идёт только на `hub-upstream:8080` (адрес `upstream`-сети), присланные клиентом
 заголовки `Remote-*`, `X-Forwarded-*` и `X-Canterlot-*` срезаются (остаётся только метка
 CSRF `X-Canterlot-Client: 1`), секрет прокси добавляется из
-`/run/secrets/proxy/secret`: том `proxy-secret` монтируется в `/run/secrets/proxy`. CSP приходит из выпуска, в нём пример `chat.example.com`
-заменяется на `{$CANTERLOT_SITE}` и раскрывается Caddy при старте.
+`/run/secrets/proxy/secret`: том `proxy-secret` монтируется в `/run/secrets/proxy`. CSP приходит из выпуска, в нём пример
+`wss://chat.example.com` заменяется на `{$CANTERLOT_WS_ORIGIN}` и раскрывается Caddy при
+старте.
 
 ## Проверки
 

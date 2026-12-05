@@ -92,6 +92,14 @@ authenticated_request_reaches_the_hub() {
     ok authenticated_request_reaches_the_hub
 }
 
+# По умолчанию PWA живёт на http://localhost:8480: CSP называет ws и этот порт.
+csp_names_the_websocket_origin_with_its_port() {
+    fetch http://localhost/ >/dev/null || fail "статика не отдаётся: $(cat "$tmp/headers")"
+    grep -i 'Content-Security-Policy:' "$tmp/headers" | grep -qF "connect-src 'self' ws://localhost:8480" \
+        || fail "CSP без ws://localhost:8480: $(grep -i 'Content-Security-Policy:' "$tmp/headers")"
+    ok csp_names_the_websocket_origin_with_its_port
+}
+
 # Изменяющий запрос PWA: без `X-Canterlot-Client: 1` хаб отвечает origin_rejected.
 mutating_pwa_request_keeps_the_client_marker() {
     local body
@@ -165,6 +173,7 @@ every_golden_caddyfile_adapts() {
 }
 
 authenticated_request_reaches_the_hub
+csp_names_the_websocket_origin_with_its_port
 mutating_pwa_request_keeps_the_client_marker
 client_headers_of_the_family_are_stripped
 other_client_markers_are_stripped

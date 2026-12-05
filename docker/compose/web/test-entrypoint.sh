@@ -25,6 +25,7 @@ cat >"$tmp/bin/caddy" <<'STUB'
 printf 'args=%s\n' "$*" >"$CAPTURE"
 printf 'site=%s\n' "${CANTERLOT_SITE-<unset>}" >>"$CAPTURE"
 printf 'ca=%s\n' "${CANTERLOT_INTERNAL_CA_FILE-<unset>}" >>"$CAPTURE"
+printf 'ws=%s\n' "${CANTERLOT_WS_ORIGIN-<unset>}" >>"$CAPTURE"
 printf 'email=%s\n' "${CANTERLOT_ACME_EMAIL-<unset>}" >>"$CAPTURE"
 exit 0
 STUB
@@ -205,6 +206,27 @@ entrypoint_restricts_acme_email() {
     ok entrypoint_restricts_acme_email
 }
 
+# Источник WebSocket для CSP сохраняет опубликованный порт и берёт схему от origin.
+entrypoint_exports_websocket_origin() {
+    local mode origin ws
+    while read -r mode origin ws; do
+        run CANTERLOT_TLS="$mode" CANTERLOT_ORIGIN="$origin"
+        [[ $status -eq 0 ]] || fail "$origin отказал: $(cat "$err")"
+        expect_line "ws=$ws" "$capture"
+    done <<'CASES'
+off http://localhost:8480 ws://localhost:8480
+off http://127.0.0.1:80/ ws://127.0.0.1
+acme https://canterlot.lan:8443 wss://canterlot.lan:8443
+acme HTTPS://Canterlot.LAN:443 wss://canterlot.lan
+internal https://canterlot.lan:08443 wss://canterlot.lan:8443
+internal https://canterlot.lan:80 wss://canterlot.lan:80
+internal https://[2001:db8::1]:8443 wss://[2001:db8::1]:8443
+CASES
+    run
+    expect_line "ws=ws://localhost:8480" "$capture"
+    ok entrypoint_exports_websocket_origin
+}
+
 entrypoint_off_refuses_lan_origin
 entrypoint_off_accepts_loopback_origin
 entrypoint_off_is_the_default
@@ -218,3 +240,4 @@ entrypoint_refuses_malformed_origins
 entrypoint_refuses_scheme_that_contradicts_tls_mode
 entrypoint_exports_canonical_host
 entrypoint_restricts_acme_email
+entrypoint_exports_websocket_origin

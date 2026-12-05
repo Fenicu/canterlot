@@ -93,11 +93,12 @@ pub fn csp_for_origin(csp_txt: &str, origin: &str) -> Result<String, CtlError> {
     Ok(csp.replace(CSP_SAMPLE_WSS, &format!("wss://{}", host_of(origin))))
 }
 
-/// CSP для образа web: адрес сайта известен только в контейнере, поэтому в файл встаёт
-/// подстановка Caddy, а не конкретный хост.
+/// CSP для образа web: адрес известен только в контейнере, поэтому в файл встаёт
+/// подстановка Caddy. Это источник целиком, со схемой и портом: точка входа выводит его из
+/// origin (`ws://localhost:8480`, `wss://host:8443`).
 pub fn aio_csp(csp_txt: &str) -> Result<String, CtlError> {
     let csp = validate_csp(csp_txt)?;
-    Ok(csp.replace(CSP_SAMPLE_WSS, "wss://{$CANTERLOT_SITE}"))
+    Ok(csp.replace(CSP_SAMPLE_WSS, "{$CANTERLOT_WS_ORIGIN}"))
 }
 
 fn hub_volumes(out: &mut String, release: &str, manifest_rw: bool) {

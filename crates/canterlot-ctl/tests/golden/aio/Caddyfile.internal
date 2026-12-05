@@ -12,7 +12,7 @@
         request_header -X-Canterlot-*
         @pwa vars {vars.canterlot_client} 1
         request_header @pwa X-Canterlot-Client 1
-        header Content-Security-Policy "default-src 'self'; connect-src 'self' wss://{$CANTERLOT_SITE}"
+        header Content-Security-Policy "default-src 'self'; connect-src 'self' {$CANTERLOT_WS_ORIGIN}"
         header X-Content-Type-Options "nosniff"
         @maint {
             path /api/*

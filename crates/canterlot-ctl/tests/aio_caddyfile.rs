@@ -8,7 +8,8 @@ use canterlot_ctl::{
 };
 
 const CSP_TXT: &str = "default-src 'self'; connect-src 'self' wss://chat.example.com\n";
-const AIO_CSP: &str = "default-src 'self'; connect-src 'self' wss://{$CANTERLOT_SITE}";
+// Схема и порт известны только в контейнере: весь источник WebSocket — одна переменная.
+const AIO_CSP: &str = "default-src 'self'; connect-src 'self' {$CANTERLOT_WS_ORIGIN}";
 
 fn golden(mode: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
