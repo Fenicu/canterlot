@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Сквозная проверка compose-установки против заглушки провайдера. Тяжёлая: не входит в
+# гейт, запускается перед публикацией выпуска и по запросу, под арендой gate:
+#
+#   canterlot-worker lease run --kind gate --label compose-e2e -- \
+#       scripts/compose-e2e/run.sh --images images.json --report report.json
+#
+#   --images F           images.json кандидата (docker/compose/build-images.sh)
+#   --report F           куда писать JSON-отчёт; журналы упавших случаев — рядом в *-logs/
+#   --case NAME          только этот случай (повторяемый)
+#   --previous-images F  images.json прежнего выпуска для случаев обновления
+#   --allow-skip NAME    пропуск этого случая не проваливает прогон (повторяемый)
+#   --list               имена случаев
+#
+# Код выхода 0 — все выбранные случаи прошли. Пропущенный случай успехом не считается.
+#
+# Нужны docker с compose, jq, python3, node (случаи обновления берут команды из
+# web/src/lib/updates/compose.ts) и espeak-ng для клипа диктовки.
+# Окружение:
+#   E2E_NPM_CACHE                     кэш локального реестра npm (/tmp/aio-test-npm-cache);
+#   CANTERLOT_E2E_SPEECH_MODEL_REPO   репозиторий образа модели диктовки, по умолчанию
+#                                     ghcr.io/fenicu/canterlot-speech-model;
+#   E2E_KEEP=1                        не гасить стенды и не удалять рабочий каталог;
+#   E2E_TRACE=1                       печатать длительность каждой команды docker compose.
+set -euo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+exec python3 -B -u "$here/checks.py" "$@"

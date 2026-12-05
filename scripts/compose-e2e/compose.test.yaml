@@ -1,0 +1,53 @@
+# Override сквозной проверки поверх compose-файлов выпуска (scripts/compose-e2e/run.sh).
+# Воркер лишается выхода наружу: остаётся сеть core, где рядом стоят заглушка провайдера
+# и локальный реестр npm, наполненный npm-cache.sh из lock-файлов выпуска.
+# E2E_SCRIPTS (этот каталог), E2E_NPM_CACHE и E2E_NPM_REGISTRY задаёт `.env` стенда.
+x-python: &python
+  # Заглушке и реестру нужна только стандартная библиотека.
+  image: python:3.13-slim-bookworm@sha256:a5a7017efc5969e00ae2b91c8eb0631049a569652aa4ffc4501769049ae45c72
+  user: "65534:65534"
+  # Python первым процессом не обрабатывает SIGTERM: без init остановка стенда ждала бы
+  # весь срок и убивала бы службы.
+  init: true
+  networks: [core]
+  restart: unless-stopped
+
+services:
+  worker:
+    networks: !override [core]
+    environment:
+      # Заглушка стоит и мёртвым прокси: всё, что CLI шлёт мимо провайдера, получает
+      # отказ и видно в её журнале.
+      HTTP_PROXY: http://stub:8090
+      HTTPS_PROXY: http://stub:8090
+      NO_PROXY: hub,stub,npm,localhost,127.0.0.1
+      npm_config_registry: ${E2E_NPM_REGISTRY:-http://npm:4873/}
+      npm_config_update_notifier: "false"
+      npm_config_fetch_retries: "1"
+    depends_on:
+      stub:
+        condition: service_healthy
+      npm:
+        condition: service_healthy
+
+  stub:
+    <<: *python
+    command: ["python3", "-u", "-B", "/e2e/stub.py"]
+    volumes:
+      - ${E2E_SCRIPTS:?}:/e2e:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8090/healthz', timeout=3)"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  npm:
+    <<: *python
+    command: ["python3", "-u", "-m", "http.server", "4873", "--directory", "/registry"]
+    volumes:
+      - ${E2E_NPM_CACHE:?}:/registry:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('127.0.0.1', 4873), 3).close()"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
