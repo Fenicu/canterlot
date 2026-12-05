@@ -318,6 +318,7 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
         },
         defaults: { crunch_resume_text: 'продолжи с места остановки' },
         sessions: { trash_retention_secs: 86_400 },
+        deployment: api.deployment,
         limit_thresholds: api.limitThresholds()
       }
     });
@@ -2387,7 +2388,7 @@ export async function seedSecondaryScreens(page: Page, api: FakeHubApi, ids: { m
   const machine = api.machines.get(ids.machine)!;
   Object.assign(machine, { os: 'Linux · x86_64', availability: 'available', heartbeat_age_ms: 2000, availability_since: new Date(Date.now() - 3_600_000).toISOString(), metrics: { ...metrics, observed_at: new Date().toISOString() }, warnings: ['disk_usage_high'] });
   const historyRequests: URLSearchParams[] = [];
-  await page.route('**/api/v1/config', r => r.fulfill({ json: { version: hubVersion, schema_version: 1, auth: {}, machines: { disk_warn_pct: 85, disk_warn_free_gb: 30, disk_critical_free_gb: 10, metrics_stale_after_secs: 90 }, limits: { max_attachment_bytes: 104_857_600, max_attachments_per_input: 10, upload_chunk_bytes: 8_388_608, max_input_text_bytes: 262_144, queue_limit: 100 }, defaults: { crunch_resume_text: 'продолжи с места остановки' }, sessions: { trash_retention_secs: 86_400 }, limit_thresholds: api.limitThresholds() } }));
+  await page.route('**/api/v1/config', r => r.fulfill({ json: { version: hubVersion, schema_version: 1, auth: {}, machines: { disk_warn_pct: 85, disk_warn_free_gb: 30, disk_critical_free_gb: 10, metrics_stale_after_secs: 90 }, limits: { max_attachment_bytes: 104_857_600, max_attachments_per_input: 10, upload_chunk_bytes: 8_388_608, max_input_text_bytes: 262_144, queue_limit: 100 }, defaults: { crunch_resume_text: 'продолжи с места остановки' }, sessions: { trash_retention_secs: 86_400 }, deployment: api.deployment, limit_thresholds: api.limitThresholds() } }));
   await page.route('**/api/v1/limits/history?*', r => {
     const query = new URL(r.request().url()).searchParams; historyRequests.push(query);
     const provider = query.get('provider') ?? 'claude';

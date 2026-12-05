@@ -176,6 +176,7 @@ pub async fn test_app_deps(
         dictation: Default::default(),
         dictation_timers: Default::default(),
         passwords: test_passwords(),
+        deployment: Default::default(),
         shutdown: tokio_util::sync::CancellationToken::new(),
     };
     (deps, directory)
@@ -442,6 +443,7 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
                 dictation,
                 dictation_timers,
                 passwords: test_passwords(),
+                deployment: Default::default(),
                 shutdown: root.clone(),
             });
             (

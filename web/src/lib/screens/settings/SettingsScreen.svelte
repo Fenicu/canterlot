@@ -39,6 +39,7 @@
   import RoutingScreen from './RoutingScreen.svelte';
   import SchedulesScreen from './SchedulesScreen.svelte';
   import UpdatesScreen from './UpdatesScreen.svelte';
+  import ComposeUpdate from './ComposeUpdate.svelte';
   import SignInSettings from '../signin/SignInSettings.svelte';
   import { SETTINGS_CATEGORIES, settingsCategory, type SettingsCategory } from './settingsNav.js';
   import { motionPref, reasoningPref, saveMotion, saveReasoningPref, type MotionPref, type ReasoningPref } from './preferences.js';
@@ -221,6 +222,7 @@
             </div>
             {#if checked && updateState === 'idle'}<p class="note" role="status">{checked.result === 'current' ? `Новой версии нет · проверено ${fmt.whenAt(checked.at, today)}` : 'Не удалось проверить: нет связи с сервером'}</p>{/if}
           </div>
+          {#if config}<ComposeUpdate deployment={config.deployment} current={config.version} />{/if}
           <a class="link-row" href={resolve('/changes')}><span>История изменений</span><Icon name="chevron" /></a>
           <a class="link-row" href={resolve('/machines')}><span>Машины</span><Icon name="chevron" /></a>
         {:else if category === 'updates'}

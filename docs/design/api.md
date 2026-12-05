@@ -261,7 +261,7 @@
 | `GET /healthz` | Живость процесса |
 | `GET /readyz` | База отвечает, установка совпадает с манифестом, фоновые службы готовы |
 | `GET /api/v1/me` | `{owner_id, login, session_id}` владельца и его сеанса |
-| `GET /api/v1/config` | Версия хаба, лимиты, действующие пороги окраски (`warn_remaining_pct`, `danger_remaining_pct`), резерв (`reserve_remaining_pct` и совместимый `weekly_reserve_pct`), путь и протокол WSS; `auth` пуст (`{}`) один выпуск ради старых вкладок |
+| `GET /api/v1/config` | Версия хаба, лимиты, действующие пороги окраски (`warn_remaining_pct`, `danger_remaining_pct`), резерв (`reserve_remaining_pct` и совместимый `weekly_reserve_pct`), путь и протокол WSS; `deployment` — чем поставлен хаб: `compose`, `installer` или `manual` (из `[deployment] kind`, по умолчанию `manual`); `auth` пуст (`{}`) один выпуск ради старых вкладок |
 | `GET /api/v1/openapi.json` | Документ OpenAPI |
 | `GET /api/v1/conversations/{id}/scheduled` | Отложенные сообщения разговора |
 | `POST /api/v1/conversations/{id}/scheduled` | Запланировать обычный ввод |

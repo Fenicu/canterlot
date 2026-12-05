@@ -847,6 +847,7 @@ async fn serve(
             dictation,
             dictation_timers: Default::default(),
             passwords: Default::default(),
+            deployment: deployment.kind,
             shutdown: http_root.clone(),
         });
         let result = http::serve(app, listener, http_root.clone().cancelled_owned()).await;

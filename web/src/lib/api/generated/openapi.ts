@@ -3338,6 +3338,11 @@ export interface components {
             activity: components["schemas"]["ActivityConfigView"];
             auth: components["schemas"]["AuthView"];
             defaults: components["schemas"]["DefaultsView"];
+            /**
+             * @description Чем поставлен хаб (`[deployment] kind`): для `compose` PWA показывает команды
+             *     обновления.
+             */
+            deployment: components["schemas"]["DeploymentKind"];
             limit_thresholds: components["schemas"]["LimitThresholdsView"];
             limits: components["schemas"]["LimitsView"];
             machines: components["schemas"]["MachinesView"];
@@ -3626,6 +3631,11 @@ export interface components {
             outcome: components["schemas"]["DeleteRequested"];
             window: components["schemas"]["CloudWindowView"];
         };
+        /**
+         * @description Чем поставлен хаб: PWA подбирает по этому способ обновления.
+         * @enum {string}
+         */
+        DeploymentKind: "compose" | "installer" | "manual";
         /** @description Состояние службы распознавания речи для кнопки микрофона. */
         DictationStatus: {
             /** @description Можно начинать диктовку: включена в конфигурации и служба здорова. */

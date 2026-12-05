@@ -18,7 +18,7 @@ use axum::{
 };
 use canterlot_hub::{
     background::{Background, BackgroundDeps},
-    config::{ActivityConfig, HttpConfig, HubTimers, LimitsConfig, MachinesConfig},
+    config::{ActivityConfig, DeploymentKind, HttpConfig, HubTimers, LimitsConfig, MachinesConfig},
     dberr,
     http::{
         self, AppState, UPLOAD_CHUNK_BYTES,
@@ -1805,6 +1805,7 @@ async fn config_endpoint_matches_proto_limits_and_config_structs(pool: PgPool) {
             "defaults": {"crunch_resume_text": "Продолжай работу."},
             "auth": {},
             "sessions": {"trash_retention_secs": 86_400},
+            "deployment": "manual",
         })
     );
     assert_eq!(UPLOAD_CHUNK_BYTES, 8 * 1024 * 1024);
@@ -1822,6 +1823,14 @@ async fn config_auth_is_empty_even_with_a_stale_logout_url(pool: PgPool) {
     let h = harness_with(pool, http, None).await;
     let with: Value = me_path(&h, "/api/v1/config").await.json();
     assert_eq!(with["auth"], json!({}));
+}
+
+async fn config_names_the_deployment(pool: PgPool) {
+    let (mut deps, dir) = test_app_deps(pool, test_http_config(), None).await;
+    deps.deployment = DeploymentKind::Compose;
+    let h = harness_from(deps, dir).await;
+    let config: Value = me_path(&h, "/api/v1/config").await.json();
+    assert_eq!(config["deployment"], "compose");
 }
 
 async fn config_exposes_reserve_and_warning_thresholds(pool: PgPool) {
@@ -2543,6 +2552,7 @@ async fn config_and_replay_cases() {
     run_cases!(pool.clone(), before = restore;
         config_endpoint_matches_proto_limits_and_config_structs,
         config_auth_is_empty_even_with_a_stale_logout_url,
+        config_names_the_deployment,
         config_exposes_reserve_and_warning_thresholds,
         api_responses_carry_no_store_and_server_time,
         openapi_is_served_and_committed_file_matches_generated,

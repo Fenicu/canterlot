@@ -18336,7 +18336,8 @@
           "limit_thresholds",
           "defaults",
           "auth",
-          "sessions"
+          "sessions",
+          "deployment"
         ],
         "properties": {
           "activity": {
@@ -18347,6 +18348,10 @@
           },
           "defaults": {
             "$ref": "#/components/schemas/DefaultsView"
+          },
+          "deployment": {
+            "$ref": "#/components/schemas/DeploymentKind",
+            "description": "Чем поставлен хаб (`[deployment] kind`): для `compose` PWA показывает команды\nобновления."
           },
           "limit_thresholds": {
             "$ref": "#/components/schemas/LimitThresholdsView"
@@ -19425,6 +19430,15 @@
             "$ref": "#/components/schemas/CloudWindowView"
           }
         }
+      },
+      "DeploymentKind": {
+        "type": "string",
+        "description": "Чем поставлен хаб: PWA подбирает по этому способ обновления.",
+        "enum": [
+          "compose",
+          "installer",
+          "manual"
+        ]
       },
       "DictationStatus": {
         "type": "object",

@@ -380,6 +380,8 @@ export class FakeHubApi {
 	readonly spawnWhitelistKeys: string[] = [];
 	/** `null`: пороги лимитов по умолчанию, как у хаба. */
 	limitSettings: components['schemas']['LimitSettings'] | null = null;
+	/** Чем «поставлен» хаб: поле `deployment` ответа `/api/v1/config`. */
+	deployment: components['schemas']['DeploymentKind'] = 'manual';
 	promptSuggestionsEnabled = true;
 	claudeAutoMemory: 'on' | 'off' = 'on';
 	/** Общая память владельца: записи обоих доменов, домен хранится в самой записи, как у хаба. */

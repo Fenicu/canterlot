@@ -20,7 +20,7 @@ use super::{
     error::{ApiError, ErrorEnvelope},
     openapi,
 };
-use crate::{dberr, delivery::QUEUE_LIMIT, installation};
+use crate::{config::DeploymentKind, dberr, delivery::QUEUE_LIMIT, installation};
 
 const READY_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -229,6 +229,9 @@ pub struct ConfigView {
     pub defaults: DefaultsView,
     pub auth: AuthView,
     pub sessions: SessionsView,
+    /// Чем поставлен хаб (`[deployment] kind`): для `compose` PWA показывает команды
+    /// обновления.
+    pub deployment: DeploymentKind,
 }
 
 /// Лимиты и пороги, которыми клиент проверяет ввод до отправки.
@@ -284,6 +287,7 @@ async fn config(o: Owner, State(state): State<AppState>) -> Result<Json<ConfigVi
         sessions: SessionsView {
             trash_retention_secs: state.scheduler.trash_retention().as_secs(),
         },
+        deployment: state.deployment,
     }))
 }
 
