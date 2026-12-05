@@ -82,6 +82,8 @@ if ((!unknown)); then
             docs/api/* | scripts/* | .config/*) want_rust=1; want_web=1 ;;
             web/*) want_web=1 ;;
             crates/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | .cargo/*) want_rust=1 ;;
+            # cli_manifest_matches_docs сверяет закрепление CLI с таблицей в документации.
+            cli/* | docs/configuration.md) want_rust=1 ;;
         esac
     done <<<"$changed"
 fi
@@ -395,6 +397,29 @@ if ((want_speech_image)); then
     stage_done "speech image"
 else
     printf 'speech image: skipped (no changes)\n'
+fi
+
+# --- образы compose-установки ---
+# hadolint по Dockerfile, рендер compose-файлов с `docker compose config` и самотест скана
+# слоёв (сборка образов FROM scratch, если есть docker). Без docker и compose тесты
+# говорят, что пропустили; hadolint ставится закреплённой версией.
+want_compose_images=$unknown
+((all)) && want_compose_images=1
+while IFS= read -r path; do
+    case "$path" in
+        docker/compose/* | scripts/compose/* | cli/* | scripts/install-tools.sh) want_compose_images=1 ;;
+    esac
+done <<<"$changed"
+if ((want_compose_images)); then
+    stage "образы compose"
+    hadolint_bin=$(bash scripts/install-tools.sh hadolint)
+    "$hadolint_bin" --config docker/compose/.hadolint.yaml docker/compose/*/Dockerfile \
+        docker/compose/speech/model-image/Dockerfile
+    bash scripts/compose/test-render.sh
+    python3 scripts/compose/test-scan-layers.py -q
+    stage_done "образы compose"
+else
+    printf 'compose images: skipped (no changes)\n'
 fi
 
 bash scripts/list-quarantine.sh
