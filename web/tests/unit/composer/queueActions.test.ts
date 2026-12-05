@@ -238,6 +238,17 @@ describe("timeline/QueueActions sendNow", () => {
     expect(sendNowCaption("no_running_turn")).toBe("Ход уже кончился: сообщение уйдёт следующим");
     expect(sendNowCaption("capability_missing")).toBeNull();
 
+    // Переключение в «только чтение» нечем применить: хаб отвечает кодом, без details.reason.
+    const unsandboxed = await sendNow(input, "conv-2", {
+      clientSendNow: async () => {
+        throw new ApiError(409, "codex_sandbox_unavailable", "Конфликт", "browser", "never", "c");
+      },
+    });
+    expect(unsandboxed).toEqual({ reason: "codex_sandbox_unavailable" });
+    expect(sendNowCaption("codex_sandbox_unavailable")).toBe(
+      "Песочница Codex недоступна: выберите другой режим разрешений",
+    );
+
     const idless: InputView = freshInput("k2", "Черновик", Date.now());
     expect(await sendNow(idless, "conv-1")).toBe("noop");
   });

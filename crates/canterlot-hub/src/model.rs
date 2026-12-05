@@ -257,6 +257,11 @@ pub enum HoldReason {
     RewindPrefaceTooLarge {
         input_id: Uuid,
     },
+    /// Владелец переключил сессию Codex в `read_only`, а на машине нет песочницы: ввод
+    /// не уходит в прежнем, более широком режиме.
+    CodexSandboxUnavailable {
+        input_id: Uuid,
+    },
 }
 
 impl HoldReason {
@@ -283,6 +288,7 @@ impl HoldReason {
             Self::SideParentBusy => "side_parent_busy",
             Self::RewindRetiring => "rewind_retiring",
             Self::RewindPrefaceTooLarge { .. } => "rewind_preface_too_large",
+            Self::CodexSandboxUnavailable { .. } => "codex_sandbox_unavailable",
         }
     }
 }
@@ -306,6 +312,9 @@ impl FromStr for HoldReason {
             "rewind_retiring" => Ok(Self::RewindRetiring),
             "rewind_preface_too_large" => {
                 Err(ModelError::MissingReasonData("rewind_preface_too_large"))
+            }
+            "codex_sandbox_unavailable" => {
+                Err(ModelError::MissingReasonData("codex_sandbox_unavailable"))
             }
             _ => Err(ModelError::UnknownValue {
                 kind: "hold reason",
@@ -358,6 +367,9 @@ pub enum HoldView {
     RewindPrefaceTooLarge {
         input_id: Uuid,
     },
+    CodexSandboxUnavailable {
+        input_id: Uuid,
+    },
     MachineNotReconciled,
     CapabilityMissing {
         input_id: Uuid,
@@ -406,6 +418,9 @@ impl From<HoldReason> for HoldView {
             HoldReason::RewindRetiring => Self::RewindRetiring,
             HoldReason::RewindPrefaceTooLarge { input_id } => {
                 Self::RewindPrefaceTooLarge { input_id }
+            }
+            HoldReason::CodexSandboxUnavailable { input_id } => {
+                Self::CodexSandboxUnavailable { input_id }
             }
         }
     }

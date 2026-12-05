@@ -950,3 +950,25 @@ describe("chat/pauseCards", () => {
     expect(crunch[0]!.actions).toEqual([]);
   });
 });
+
+describe("переключение в «только чтение» без песочницы Codex", () => {
+  it("называет причину, показывает сообщение и предлагает отменить его", () => {
+    const held = inputView("inp-held", "прочитай только это");
+    const [card] = pauseHoldCards(
+      {
+        pause_reasons: [],
+        hold_reasons: [{ reason: "codex_sandbox_unavailable", input_id: "inp-held" }],
+        queued: 1,
+      },
+      { provider: "codex", crunch: false, resumeText: null, liveExecution: true, now: NOW, inputs: [held] },
+    );
+    expect(card!.title).toBe("Сообщение ждёт: песочница Codex недоступна");
+    expect(card!.body).toEqual([
+      "«прочитай только это»",
+      "Вы переключили сессию в режим «только чтение», а песочница Codex на этой машине не работает. Выберите другой режим в настройках сессии или дождитесь, пока песочница заработает.",
+    ]);
+    expect(card!.actions).toEqual([
+      { id: "cancel_input", label: "Отменить сообщение", inputId: "inp-held" },
+    ]);
+  });
+});

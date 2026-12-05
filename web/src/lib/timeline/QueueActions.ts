@@ -214,6 +214,7 @@ const SEND_NOW_REASONS = new Set([
   "capability_missing",
   "rewind_retiring",
   "rewind_unseeded",
+  "codex_sandbox_unavailable",
 ]);
 
 /**
@@ -237,7 +238,11 @@ export async function sendNow(
     return "requested";
   } catch (err) {
     if (err instanceof NetworkError) return { reason: "network" };
-    const reason = refusalReason(err);
+    // Песочницу Codex хаб называет самим кодом отказа, без `details.reason`.
+    const reason =
+      err instanceof ApiError && err.code === "codex_sandbox_unavailable"
+        ? err.code
+        : refusalReason(err);
     return { reason: SEND_NOW_REASONS.has(reason) ? reason : "unknown" };
   }
 }
@@ -268,6 +273,8 @@ export function sendNowCaption(reason: string): string | null {
     case "rewind_retiring":
     case "rewind_unseeded":
       return REASON_TEXT[reason];
+    case "codex_sandbox_unavailable":
+      return "Песочница Codex недоступна: выберите другой режим разрешений";
     case "network":
       return "Нет связи с хабом, повторите";
     default:

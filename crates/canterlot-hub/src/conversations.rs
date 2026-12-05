@@ -1425,6 +1425,43 @@ pub(crate) fn needs_missing_sandbox(harness: &str, mode: &str, reason: &str) -> 
     harness == "codex" && mode == "read_only" && !reason.is_empty()
 }
 
+/// Переключение в `read_only`, которое машина без песочницы не применит: `current` —
+/// действующий режим, `asked` — ожидающий. Отбросить такую просьбу, как прочие недоступные
+/// настройки, значило бы оставить сессию шире, чем просил владелец.
+fn read_only_switch_blocked(
+    harness: &str,
+    current: &str,
+    asked: Option<&str>,
+    reason: &str,
+) -> bool {
+    current != "read_only" && asked.is_some_and(|mode| needs_missing_sandbox(harness, mode, reason))
+}
+
+/// То же по текущим записям разговора и отчёту его машины.
+pub(crate) async fn read_only_switch_blocked_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "select c.harness, c.permission_mode, c.pending_settings->>'permission_mode',
+                h.sandbox_unavailable
+           from conversations c
+           left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness
+          where c.id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.is_some_and(|(harness, current, asked, reason)| {
+        read_only_switch_blocked(
+            &harness,
+            &current,
+            asked.as_deref(),
+            reason.as_deref().unwrap_or_default(),
+        )
+    }))
+}
+
 pub(crate) async fn create_in_tx(
     conn: &mut PgConnection,
     req: NewConversation,
@@ -2051,6 +2088,9 @@ async fn apply_sent_settings(
     let mut permission: String = row.try_get("permission_mode")?;
     let mut profile: String = row.try_get("instruction_profile")?;
     let mut revision: Option<i64> = row.try_get("instruction_preset_revision")?;
+    // Отказ команде, ушедшей до потери песочницы, не снимает `read_only`: следующий ввод
+    // подождёт, а не уйдёт в прежнем режиме.
+    let keep_read_only = !promote && read_only_switch_blocked_in_tx(&mut *conn, id).await?;
     let mut sent_keys = Vec::new();
     for (key, effective) in [
         ("model", &mut model),
@@ -2058,6 +2098,9 @@ async fn apply_sent_settings(
         ("permission_mode", &mut permission),
     ] {
         if let Some(value) = sent.get(key).and_then(Value::as_str) {
+            if keep_read_only && key == "permission_mode" && value == "read_only" {
+                continue;
+            }
             sent_keys.push(key);
             if promote {
                 *effective = value.to_owned();
@@ -2097,7 +2140,8 @@ async fn apply_sent_settings(
         .ok_or(sqlx::Error::RowNotFound)?
         .settings;
     let mut payload = serde_json::to_value(view).map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
-    if let Some(reason) = rejected {
+    // Без отброшенных ключей сообщать владельцу нечего: он увидит удержание очереди.
+    if let Some(reason) = rejected.filter(|_| !sent_keys.is_empty()) {
         payload["rejected"] = json!({"keys":sent_keys,"reason":reason});
     }
     append(
@@ -2111,17 +2155,28 @@ async fn apply_sent_settings(
     .await
 }
 
+/// Отбрасывает ожидающие настройки, которых нет в каталоге машины, и отдаёт оставшиеся с их
+/// ревизией. Третье значение — среди них переключение в `read_only`, которое машина не
+/// применит (`read_only_switch_blocked`): оно не отбрасывается, а вызывающий не выдаёт ввод.
+/// Признак читается той же строкой, что и каталог: отчёт машины не вклинится между ними.
 pub(crate) async fn revalidate_pending_in_tx(
     conn: &mut PgConnection,
     id: Uuid,
     correlation: Uuid,
-) -> Result<(Value, i64), sqlx::Error> {
-    let row = sqlx::query("select c.owner_id,c.model,c.effort,c.permission_mode,c.pending_settings,c.settings_rev,h.models,h.permission_modes from conversations c left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness where c.id=$1 for no key update of c").bind(id).fetch_one(&mut *conn).await?;
+) -> Result<(Value, i64, bool), sqlx::Error> {
+    let row = sqlx::query("select c.owner_id,c.harness,c.model,c.effort,c.permission_mode,c.pending_settings,c.settings_rev,h.models,h.permission_modes,h.sandbox_unavailable from conversations c left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness where c.id=$1 for no key update of c").bind(id).fetch_one(&mut *conn).await?;
     let mut pending: Value = row.try_get("pending_settings")?;
     let rev = row.try_get("settings_rev")?;
     if pending.as_object().is_none_or(|p| p.is_empty()) {
-        return Ok((pending, rev));
+        return Ok((pending, rev, false));
     }
+    let blocked = read_only_switch_blocked(
+        &row.try_get::<String, _>("harness")?,
+        &row.try_get::<String, _>("permission_mode")?,
+        pending.get("permission_mode").and_then(Value::as_str),
+        row.try_get::<Option<&str>, _>("sandbox_unavailable")?
+            .unwrap_or_default(),
+    );
     let owner: Uuid = row.try_get("owner_id")?;
     let effective_model: String = row.try_get("model")?;
     let effective_effort: String = row.try_get("effort")?;
@@ -2183,6 +2238,7 @@ pub(crate) async fn revalidate_pending_in_tx(
         }
     }
     if let Some(mode) = pending.get("permission_mode").and_then(Value::as_str)
+        && !blocked
         && !modes
             .as_ref()
             .and_then(Value::as_array)
@@ -2239,13 +2295,17 @@ pub(crate) async fn revalidate_pending_in_tx(
         .and_then(|v| v.iter().find(|m| m["id"] == model))
         .and_then(|m| m["efforts"].as_array())
         .is_some_and(|v| v.iter().any(|e| e == effort));
-    let valid_permission = permission.is_empty()
+    let valid_permission = blocked
+        || permission.is_empty()
         || modes
             .as_ref()
             .and_then(Value::as_array)
             .is_some_and(|v| v.iter().any(|m| m == permission));
     if !valid_model || !valid_permission {
         for key in ["model", "effort", "permission_mode"] {
+            if blocked && key == "permission_mode" {
+                continue;
+            }
             if pending
                 .as_object_mut()
                 .expect("settings")
@@ -2259,7 +2319,7 @@ pub(crate) async fn revalidate_pending_in_tx(
     if !rejected.is_empty() {
         reject_pending_in_tx(conn, owner, id, &pending, &rejected, correlation).await?;
     }
-    Ok((pending, rev))
+    Ok((pending, rev, blocked))
 }
 
 /// Записывает очищенные ожидающие настройки и сообщает, какие ключи отброшены.
@@ -2300,7 +2360,7 @@ pub(crate) async fn promote_pending_for_launch_in_tx(
     id: Uuid,
     correlation: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let (pending, _) = revalidate_pending_in_tx(conn, id, correlation).await?;
+    let (pending, _, _) = revalidate_pending_in_tx(conn, id, correlation).await?;
     let value = |key: &str| pending.get(key).and_then(Value::as_str);
     let (model, effort, permission) = (value("model"), value("effort"), value("permission_mode"));
     if model.is_none() && effort.is_none() && permission.is_none() {

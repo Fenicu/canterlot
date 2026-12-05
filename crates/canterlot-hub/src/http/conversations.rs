@@ -439,7 +439,7 @@ async fn cancel_input(
     Ok(Json(result))
 }
 
-#[utoipa::path(post,path="/api/v1/conversations/{id}/inputs/{input_id}/send-now",tag="conversations",params(("id"=Uuid,Path),("input_id"=Uuid,Path),("Idempotency-Key"=String,Header)),responses((status=200,description="Ожидающий ввод влит в идущий ход",body=crate::delivery::control::SendNowOutcome),(status=409,description="Конфликт состояния, причина в details.reason",body=super::error::ErrorEnvelope)))]
+#[utoipa::path(post,path="/api/v1/conversations/{id}/inputs/{input_id}/send-now",tag="conversations",params(("id"=Uuid,Path),("input_id"=Uuid,Path),("Idempotency-Key"=String,Header)),responses((status=200,description="Ожидающий ввод влит в идущий ход",body=crate::delivery::control::SendNowOutcome),(status=409,description="Конфликт состояния, причина в details.reason; codex_sandbox_unavailable — переключение в read_only нечем применить",body=super::error::ErrorEnvelope)))]
 async fn send_now(
     State(s): State<AppState>,
     o: Owner,

@@ -116,6 +116,20 @@ pub async fn dispatch_next(
             .save(&mut *conn, &slot, live.map(|(id, _, _)| id), correlation_id)
             .await?;
     }
+    // Удержание о переключении в `read_only` снимается, как только повод пропал (выбран другой
+    // режим, песочница вернулась), даже если выдачу держит что-то ещё. Ставит его проверка
+    // головы очереди ниже.
+    let sandbox_hold =
+        |reason: &HoldReason| matches!(reason, HoldReason::CodexSandboxUnavailable { .. });
+    if queue.hold_reasons.0.iter().any(sandbox_hold)
+        && !crate::conversations::read_only_switch_blocked_in_tx(&mut *conn, conversation_id)
+            .await?
+    {
+        queue.hold_reasons.0.retain(|reason| !sandbox_hold(reason));
+        queue
+            .save(&mut *conn, &slot, live.map(|(id, _, _)| id), correlation_id)
+            .await?;
+    }
     if queue.closed {
         reasons.push(BlockReason::Closed);
     }
@@ -172,6 +186,7 @@ pub async fn dispatch_next(
                     | HoldReason::AttachmentsPending { .. }
                     // Перепроверяется ниже на самой голове очереди: правка или отмена снимают.
                     | HoldReason::RewindPrefaceTooLarge { .. }
+                    | HoldReason::CodexSandboxUnavailable { .. }
             )
         })
         .cloned()
@@ -210,10 +225,11 @@ pub async fn dispatch_next(
     .bind(conversation_id)
     .fetch_optional(&mut *conn)
     .await?;
-    // Удержание о непомещающемся вводе относится только к нему самому.
+    // Удержания о самом вводе относятся только к нему.
     let head_id = head.map(|(id, _, _)| id);
     let stale = |reason: &HoldReason| {
-        matches!(reason, HoldReason::RewindPrefaceTooLarge { input_id } if Some(*input_id) != head_id)
+        matches!(reason, HoldReason::RewindPrefaceTooLarge { input_id }
+            | HoldReason::CodexSandboxUnavailable { input_id } if Some(*input_id) != head_id)
     };
     if queue.hold_reasons.0.iter().any(stale) {
         queue.hold_reasons.0.retain(|reason| !stale(reason));
@@ -229,9 +245,22 @@ pub async fn dispatch_next(
             input_id,
         }]));
     }
-    let (mut pending, rev) =
+    let (mut pending, rev, switch_blocked) =
         crate::conversations::revalidate_pending_in_tx(&mut *conn, conversation_id, correlation_id)
             .await?;
+    // Владелец просил `read_only`, а применить его нечем: ввод ждёт в очереди, переключение —
+    // в настройках.
+    if switch_blocked {
+        let hold = HoldReason::CodexSandboxUnavailable { input_id };
+        if !queue.hold_reasons.0.contains(&hold) {
+            queue.hold_reasons.0.push(hold.clone());
+            queue
+                .save(&mut *conn, &slot, live.map(|(id, _, _)| id), correlation_id)
+                .await?;
+        }
+        return Ok(DispatchOutcome::Blocked(vec![BlockReason::Held(vec![hold])]));
+    }
+    queue.hold_reasons.0.retain(|reason| !sandbox_hold(reason));
     // Снимок инструкций рядом со ссылкой: текст текущей версии пресета.
     if let Some(profile) = pending
         .get("instruction_profile")

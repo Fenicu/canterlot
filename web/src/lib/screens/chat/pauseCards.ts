@@ -458,6 +458,23 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
         break;
       }
 
+      case "codex_sandbox_unavailable": {
+        const excerpt = inputExcerpt(inputsById.get(h.input_id)?.text);
+        cards.push({
+          key: `hold:codex_sandbox_unavailable:${h.input_id}`,
+          tone: "warning",
+          title: "Сообщение ждёт: песочница Codex недоступна",
+          body: [
+            ...(excerpt ? [`«${excerpt}»`] : []),
+            "Вы переключили сессию в режим «только чтение», а песочница Codex на этой машине не работает. Выберите другой режим в настройках сессии или дождитесь, пока песочница заработает.",
+          ],
+          actions: [
+            { id: "cancel_input", label: ACTION_LABELS.cancel_input, inputId: h.input_id },
+          ],
+        });
+        break;
+      }
+
       case "attachments_pending": {
         const body: string[] = [];
         if (h.machine_reason === "hub_unreachable") {

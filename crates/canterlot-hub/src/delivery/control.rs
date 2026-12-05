@@ -82,6 +82,8 @@ pub enum ControlError {
     IdempotencyConflict,
     #[error("invalid request: {reason}")]
     InvalidRequest { reason: &'static str },
+    #[error("codex sandbox unavailable")]
+    CodexSandboxUnavailable,
     #[error(transparent)]
     Db(#[from] sqlx::Error),
 }
@@ -1358,6 +1360,12 @@ pub(crate) async fn request_send_now_in_tx(
             return Err(ControlError::InvalidRequest {
                 reason: "capability_missing",
             });
+        }
+        // Идущий ход шире, чем просил владелец: вливать в него нельзя, пока переключение в
+        // `read_only` не применить.
+        if crate::conversations::read_only_switch_blocked_in_tx(&mut *conn, conversation_id).await?
+        {
+            return Err(ControlError::CodexSandboxUnavailable);
         }
         // Открытый запрос или сжатие: вливать некуда, отказ с подписью.
         let open_requests: i64 = sqlx::query_scalar(crate::requests::LIVE_OPEN_REQUESTS)

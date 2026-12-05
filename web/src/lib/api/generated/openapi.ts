@@ -4102,6 +4102,11 @@ export interface components {
             /** @enum {string} */
             reason: "rewind_preface_too_large";
         } | {
+            /** Format: uuid */
+            input_id: string;
+            /** @enum {string} */
+            reason: "codex_sandbox_unavailable";
+        } | {
             /** @enum {string} */
             reason: "machine_not_reconciled";
         } | {
@@ -10686,7 +10691,7 @@ export interface operations {
                     "application/json": components["schemas"]["SendNowOutcome"];
                 };
             };
-            /** @description Конфликт состояния, причина в details.reason */
+            /** @description Конфликт состояния, причина в details.reason; codex_sandbox_unavailable — переключение в read_only нечем применить */
             409: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */

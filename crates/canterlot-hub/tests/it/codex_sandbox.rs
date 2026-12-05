@@ -1,10 +1,17 @@
 //! Машина, где песочница Codex не работает: хаб отказывает тому, что без неё невозможно, —
 //! сессии Codex в `read_only` и боковому чату (он всегда `read_only`). Прочее идёт как было.
 
+use crate::support::cases::run_cases;
 use axum::http::Method;
 use canterlot_hub::{
+    delivery::{
+        dispatch::{DispatchOutcome, GateInputs, dispatch_next},
+        receipts::{InputReceipt, apply_input_receipt},
+    },
+    executions,
     http::{self, AppState},
-    session::{CAPABILITY_SIDE_CHAT_V1, TestLease},
+    model::ExecutionState,
+    session::{CAPABILITY_SEND_NOW_V1, CAPABILITY_SIDE_CHAT_V1, TestLease},
     testkit::{self, TestClient},
 };
 use canterlot_proto::worker::v1::{HarnessInfo, MachineReport, ModelInfo};
@@ -73,6 +80,7 @@ impl Fixture {
                 "pilot_v1".to_owned(),
                 "instructions_v1".to_owned(),
                 CAPABILITY_SIDE_CHAT_V1.to_owned(),
+                CAPABILITY_SEND_NOW_V1.to_owned(),
             ],
         );
         let fixture = Self {
@@ -477,4 +485,307 @@ async fn pending_switch_to_read_only_is_not_dropped_when_the_sandbox_is_lost() {
         assert_eq!(status, 201, "{mode}: {body}");
         assert_eq!(f.dispatched_mode(id).await, "read_only");
     }
+}
+
+/// Живое исполнение и всё, что нужно, чтобы выдавать ему вводы.
+impl Fixture {
+    /// Работающая сессия, заведённая, пока песочница на машине ещё работала.
+    async fn running(&self, harness: &str, mode: &str) -> Uuid {
+        self.report("").await;
+        let id = self.conversation(harness, mode).await;
+        let execution = executions::start(&self.pool, self.owner, id, Uuid::now_v7())
+            .await
+            .unwrap()
+            .execution_id;
+        for state in [ExecutionState::Starting, ExecutionState::Running] {
+            executions::set_state(&self.pool, execution, state, None, Uuid::now_v7())
+                .await
+                .unwrap();
+        }
+        id
+    }
+
+    async fn switch(&self, id: Uuid, mode: &str) {
+        let (status, body) = self
+            .send(
+                Method::PATCH,
+                &format!("/api/v1/conversations/{id}/settings"),
+                Some(json!({"permission_mode":mode})),
+            )
+            .await;
+        assert_eq!(status, 200, "{mode}: {body}");
+    }
+
+    /// Ввод владельца: id ввода и его команды.
+    async fn input(&self, id: Uuid) -> (Uuid, Uuid) {
+        let (status, body) = self.say(id).await;
+        assert_eq!(status, 201, "{body}");
+        let field = |name: &str| body[name].as_str().unwrap().parse().unwrap();
+        (field("input_id"), field("command_id"))
+    }
+
+    async fn dispatch(&self, id: Uuid) -> DispatchOutcome {
+        dispatch_next(
+            &self.pool,
+            id,
+            GateInputs {
+                machine_available: true,
+                machine_reconciled: true,
+                session_capabilities: vec!["pilot_v1".into()],
+            },
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn input_state(&self, input: Uuid) -> String {
+        sqlx::query_scalar("select state from inputs where id=$1")
+            .bind(input)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    /// Настройки, с которыми команда доставки ушла машине.
+    async fn sent_settings(&self, command: Uuid) -> Value {
+        sqlx::query_scalar::<_, Option<Value>>(
+            "select payload->'settings' from commands where id=$1",
+        )
+        .bind(command)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap()
+        .unwrap_or(Value::Null)
+    }
+
+    /// Действующий режим сессии и то, что ждёт применения.
+    async fn modes(&self, id: Uuid) -> (String, Value) {
+        sqlx::query_as("select permission_mode,pending_settings from conversations where id=$1")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn holds(&self, id: Uuid) -> Vec<Value> {
+        let (status, body) = self
+            .send(Method::GET, &format!("/api/v1/conversations/{id}"), None)
+            .await;
+        assert_eq!(status, 200, "{body}");
+        body["holds"].as_array().unwrap().clone()
+    }
+
+    async fn accept(&self, command: Uuid) {
+        for receipt in [
+            InputReceipt::Stored,
+            InputReceipt::TransmissionStarted,
+            InputReceipt::Accepted,
+        ] {
+            apply_input_receipt(&self.pool, command, 1, receipt, Uuid::now_v7())
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Работающая сессия, переключённая в `read_only`, после чего песочница пропала.
+    async fn lost_before_read_only(&self, mode: &str) -> (Uuid, Uuid, Uuid) {
+        let id = self.running("codex", mode).await;
+        self.switch(id, "read_only").await;
+        self.report(REASON).await;
+        let (input, command) = self.input(id).await;
+        (id, input, command)
+    }
+}
+
+fn held(input: Uuid) -> Value {
+    json!({"reason":CODE,"input_id":input})
+}
+
+fn dispatched(outcome: &DispatchOutcome) -> bool {
+    matches!(outcome, DispatchOutcome::Dispatched { .. })
+}
+
+/// Ввод работающей сессии не уходит в прежнем, более широком режиме, а переключение ждёт.
+async fn input_is_held_while_the_switch_to_read_only_cannot_apply(f: &Fixture) {
+    for (mode, stale_model) in [
+        ("bypass", false),
+        ("ask", false),
+        ("owner", false),
+        ("bypass", true),
+    ] {
+        let (id, input, command) = f.lost_before_read_only(mode).await;
+        // Заодно пропала выбранная модель: её отбрасывают, но не вместе с `read_only`.
+        if stale_model {
+            sqlx::query(
+                "update conversations set pending_settings=pending_settings||'{\"model\":\"gone\"}'
+                  where id=$1",
+            )
+            .bind(id)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        }
+        let outcome = f.dispatch(id).await;
+        assert!(!dispatched(&outcome), "{mode}: {outcome:?}");
+        assert_eq!(f.input_state(input).await, "queued", "{mode}");
+        assert_eq!(f.sent_settings(command).await, Value::Null, "{mode}");
+        let (current, pending) = f.modes(id).await;
+        assert_eq!(current, mode);
+        assert_eq!(pending, json!({"permission_mode":"read_only"}), "{mode}");
+        assert!(f.holds(id).await.contains(&held(input)), "{mode}");
+        // Повторный обход ничего не меняет.
+        assert!(!dispatched(&f.dispatch(id).await), "{mode}");
+        assert_eq!(f.modes(id).await.1["permission_mode"], "read_only");
+    }
+}
+
+async fn another_mode_releases_the_held_input(f: &Fixture) {
+    let (id, input, command) = f.lost_before_read_only("ask").await;
+    assert!(!dispatched(&f.dispatch(id).await));
+    f.switch(id, "bypass").await;
+    let outcome = f.dispatch(id).await;
+    assert!(dispatched(&outcome), "{outcome:?}");
+    assert_eq!(f.sent_settings(command).await["permission_mode"], "bypass");
+    assert!(!f.holds(id).await.contains(&held(input)));
+    f.accept(command).await;
+    assert_eq!(f.modes(id).await, ("bypass".to_owned(), json!({})));
+}
+
+async fn returned_sandbox_releases_the_held_input_in_read_only(f: &Fixture) {
+    let (id, input, command) = f.lost_before_read_only("bypass").await;
+    assert!(!dispatched(&f.dispatch(id).await));
+    f.report("").await;
+    let outcome = f.dispatch(id).await;
+    assert!(dispatched(&outcome), "{outcome:?}");
+    assert_eq!(
+        f.sent_settings(command).await["permission_mode"],
+        "read_only"
+    );
+    assert!(!f.holds(id).await.contains(&held(input)));
+    f.accept(command).await;
+    assert_eq!(f.modes(id).await.0, "read_only");
+}
+
+/// Выбранный другой режим снимает удержание сразу, даже пока выдаче мешает что-то ещё.
+async fn hold_goes_away_while_something_else_blocks_delivery(f: &Fixture) {
+    let (id, input, _) = f.lost_before_read_only("bypass").await;
+    assert!(!dispatched(&f.dispatch(id).await));
+    f.switch(id, "bypass").await;
+    let outcome = dispatch_next(
+        &f.pool,
+        id,
+        GateInputs {
+            machine_available: false,
+            machine_reconciled: false,
+            session_capabilities: Vec::new(),
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(!dispatched(&outcome), "{outcome:?}");
+    assert!(!f.holds(id).await.contains(&held(input)));
+}
+
+async fn cancelled_input_takes_its_hold_away(f: &Fixture) {
+    let (id, input, _) = f.lost_before_read_only("bypass").await;
+    assert!(!dispatched(&f.dispatch(id).await));
+    let (status, body) = f
+        .send(
+            Method::POST,
+            &format!("/api/v1/inputs/{input}/cancel"),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(f.dispatch(id).await, DispatchOutcome::Empty);
+    assert!(!f.holds(id).await.contains(&held(input)));
+    // Переключение остаётся: следующий ввод так же ждёт.
+    let (next, _) = f.input(id).await;
+    assert!(!dispatched(&f.dispatch(id).await));
+    assert!(f.holds(id).await.contains(&held(next)));
+}
+
+/// «Отправить сейчас» влило бы ввод в ход, идущий в прежнем режиме.
+async fn send_now_is_refused_while_the_switch_cannot_apply(f: &Fixture) {
+    let id = f.running("codex", "bypass").await;
+    let (_, first) = f.input(id).await;
+    assert!(dispatched(&f.dispatch(id).await));
+    f.accept(first).await;
+    f.switch(id, "read_only").await;
+    f.report(REASON).await;
+    let (input, _) = f.input(id).await;
+
+    let path = format!("/api/v1/conversations/{id}/inputs/{input}/send-now");
+    let (status, body) = f.send(Method::POST, &path, None).await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"]["code"], CODE, "{body}");
+    assert_eq!(f.input_state(input).await, "queued");
+
+    f.switch(id, "bypass").await;
+    let (status, body) = f.send(Method::POST, &path, None).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// Команда с `read_only` ушла до пропажи песочницы и вернулась отказом настроек: переключение
+/// не теряется, и следующий ввод не идёт в прежнем режиме.
+async fn rejection_after_the_loss_keeps_the_switch(f: &Fixture) {
+    let id = f.running("codex", "bypass").await;
+    f.switch(id, "read_only").await;
+    let (_, command) = f.input(id).await;
+    assert!(dispatched(&f.dispatch(id).await));
+    f.report(REASON).await;
+    apply_input_receipt(
+        &f.pool,
+        command,
+        1,
+        InputReceipt::RejectedBeforeTransmission {
+            reason: "settings_unavailable".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(f.modes(id).await.1["permission_mode"], "read_only");
+    let (next, _) = f.input(id).await;
+    assert!(!dispatched(&f.dispatch(id).await));
+    assert!(f.holds(id).await.contains(&held(next)));
+}
+
+/// Переключение не в `read_only`, другой харнесс и сессия, уже стоящая в `read_only`,
+/// получают ввод как прежде.
+async fn other_switches_are_delivered_as_before(f: &Fixture) {
+    for (harness, mode, asked) in [
+        ("codex", "ask", "bypass"),
+        ("claude_code", "bypass", "read_only"),
+    ] {
+        let id = f.running(harness, mode).await;
+        f.switch(id, asked).await;
+        f.report(REASON).await;
+        let (_, command) = f.input(id).await;
+        let outcome = f.dispatch(id).await;
+        assert!(dispatched(&outcome), "{harness}: {outcome:?}");
+        assert_eq!(f.sent_settings(command).await["permission_mode"], asked);
+    }
+    let id = f.running("codex", "read_only").await;
+    f.report(REASON).await;
+    let (_, command) = f.input(id).await;
+    assert!(dispatched(&f.dispatch(id).await));
+    assert_eq!(f.sent_settings(command).await, Value::Null);
+}
+
+#[tokio::test]
+async fn running_codex_input_waits_for_a_switch_to_read_only() {
+    let f = Fixture::new(testkit::db().await).await;
+    run_cases!(&f;
+        input_is_held_while_the_switch_to_read_only_cannot_apply,
+        another_mode_releases_the_held_input,
+        returned_sandbox_releases_the_held_input_in_read_only,
+        hold_goes_away_while_something_else_blocks_delivery,
+        cancelled_input_takes_its_hold_away,
+        send_now_is_refused_while_the_switch_cannot_apply,
+        rejection_after_the_loss_keeps_the_switch,
+        other_switches_are_delivered_as_before,
+    );
 }

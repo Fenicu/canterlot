@@ -683,6 +683,9 @@ impl From<ControlError> for ApiError {
             ControlError::NotFound => ApiError::new(ErrorCode::NotFound),
             ControlError::IdempotencyConflict => ApiError::new(ErrorCode::IdempotencyConflict),
             ControlError::InvalidRequest { reason } => refusal(reason),
+            ControlError::CodexSandboxUnavailable => {
+                ApiError::new(ErrorCode::CodexSandboxUnavailable)
+            }
             ControlError::Db(error) => error.into(),
         }
     }

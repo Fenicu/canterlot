@@ -6385,7 +6385,7 @@
             }
           },
           "409": {
-            "description": "Конфликт состояния, причина в details.reason",
+            "description": "Конфликт состояния, причина в details.reason; codex_sandbox_unavailable — переключение в read_only нечем применить",
             "headers": {
               "X-Server-Time-Ms": {
                 "schema": {
@@ -21166,6 +21166,25 @@
                 "type": "string",
                 "enum": [
                   "rewind_preface_too_large"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "input_id",
+              "reason"
+            ],
+            "properties": {
+              "input_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "reason": {
+                "type": "string",
+                "enum": [
+                  "codex_sandbox_unavailable"
                 ]
               }
             }

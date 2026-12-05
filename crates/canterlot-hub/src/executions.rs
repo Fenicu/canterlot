@@ -633,7 +633,7 @@ async fn refuse_missing_sandbox(
     let mode = if fork || asked.as_deref() == Some("read_only") {
         "read_only".to_owned()
     } else {
-        let (pending, _) =
+        let (pending, _, _) =
             crate::conversations::revalidate_pending_in_tx(conn, conversation_id, correlation_id)
                 .await?;
         match pending["permission_mode"].as_str() {
