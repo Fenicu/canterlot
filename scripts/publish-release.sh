@@ -12,7 +12,8 @@
 #
 # Каталог сборок можно указать в CANTERLOT_DIST_ROOT (по умолчанию в этой рабочей копии).
 # Токен Forgejo с правом write:repository читается из FORGEJO_TOKEN_FILE
-# (по умолчанию ~/.config/forgejo/canterlot-release.token) и никуда не печатается.
+# (по умолчанию ~/.config/forgejo/canterlot-release.token), никуда не печатается и не
+# попадает в аргументы команд.
 # GitHub: репозиторий из CANTERLOT_GITHUB_REPO (по умолчанию Fenicu/canterlot, пустое значение
 # выключает шаг), вход — через `gh`. Тег приходит туда push-зеркалом Forgejo: скрипт запускает
 # синхронизацию и ждёт тег до GITHUB_TAG_WAIT секунд (по умолчанию 180).
@@ -85,10 +86,13 @@ if ((dry_run)); then
 fi
 
 [[ -s "$token_file" ]] || { echo "нет токена $token_file" >&2; exit 1; }
-auth=(-H "Authorization: token $(tr -d '\n' <"$token_file")")
-
 work=$(mktemp -d "${TMPDIR:-/tmp}/canterlot-publish.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
+# Заголовок с токеном — только в файле 0600 своего каталога, curl читает его сам (-H @файл):
+# аргументы командной строки видны всем в ps. Трассировка при этом выключена.
+set +x
+(umask 077 && { printf 'Authorization: token ' && tr -d '\n' <"$token_file" && printf '\n'; } >"$work/auth")
+auth=(-H "@$work/auth")
 # Имя совпало — этого мало: опубликованный файл обязан быть тем же самым.
 differs() {
     echo "$1: опубликованный $2 отличается от $out/$2; разберитесь и удалите его из выпуска руками, затем повторите" >&2

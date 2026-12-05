@@ -1340,18 +1340,30 @@ setup_publish() {
 #!/usr/bin/env bash
 # Forgejo выпуска: файлы лежат в state/forgejo.
 store="${FAKE_ROOT}/state/forgejo"
-url="" out="" file=""
+printf '%s\n' "$*" >>"${FAKE_ROOT}/state/curl-argv"
+url="" out="" file="" authorized=no
+# Заголовок — строкой или файлом (-H @файл), как у настоящего curl.
+header() {
+    local line="$1"
+    if [[ "${line}" == @* ]]; then
+        [ "$(stat -c %a "${line#@}")" = 600 ] || echo "mode of ${line#@}" >>"${FAKE_ROOT}/state/curl-bad-mode"
+        line="$(cat "${line#@}")"
+    fi
+    [ "${line}" != "Authorization: token fixture-forgejo-token" ] || authorized=yes
+}
 while (($#)); do
     case "$1" in
         -o) out="$2"; shift ;;
         -F) file="${2#attachment=@}"; shift ;;
-        -H | -X | -d) shift ;;
+        -H) header "$2"; shift ;;
+        -X | -d) shift ;;
         -*) ;;
         *) url="$1" ;;
     esac
     shift
 done
 echo "forgejo ${url}" >>"${FAKE_ROOT}/state/calls.log"
+[ "${authorized}" = yes ] || { echo "fake-forgejo: 401 for ${url}" >&2; exit 22; }
 case "${url}" in
     */releases/tags/*)
         for f in "${store}"/*; do
@@ -1370,7 +1382,7 @@ FAKECURL
 run_publish() {
     PUB_RC=0
     (cd "${RREPO}" && FORGEJO_API=https://forge.test/api FORGEJO_TOKEN_FILE="${FAKE_ROOT}/forgejo-token" CANTERLOT_DIST_ROOT="${RDIR}/dist" \
-        CANTERLOT_GITHUB_REPO=fixture/canterlot bash scripts/publish-release.real.sh "v${RVER}") >"${FAKE_ROOT}/publish.out" 2>&1 || PUB_RC=$?
+        CANTERLOT_GITHUB_REPO=fixture/canterlot bash ${PUB_BASH_FLAGS:-} scripts/publish-release.real.sh "v${RVER}") >"${FAKE_ROOT}/publish.out" 2>&1 || PUB_RC=$?
 }
 
 case_begin "publish-release.sh uploads exactly the inventory and verifies the remote content on resume"
@@ -1396,6 +1408,23 @@ echo other >"${FAKE_ROOT}/state/gh-release/env.example"
 run_publish
 [ "${PUB_RC}" != "0" ] && case_ok "a differing asset on GitHub refuses" || case_fail "a differing GitHub asset was accepted by name"
 assert_contains "${FAKE_ROOT}/publish.out" "env.example" "the asset is named"
+teardown_case
+case_end
+
+case_begin "the Forgejo token never reaches a command line, an xtrace or a left-over file"
+setup_publish publish-token
+PUB_BASH_FLAGS=-x run_publish
+assert_eq "${PUB_RC}" "0" "exit 0, every Forgejo request carried the token"
+[ "${PUB_RC}" = "0" ] || tail -20 "${FAKE_ROOT}/publish.out"
+assert_not_contains "${FAKE_ROOT}/publish.out" "fixture-forgejo-token" "the token is in no output, even under bash -x"
+# Второй прогон скачивает уже опубликованное: и там токен не в аргументах и не в выводе.
+PUB_BASH_FLAGS=-x run_publish
+assert_eq "${PUB_RC}" "0" "resume: exit 0"
+assert_not_contains "${FAKE_ROOT}/publish.out" "fixture-forgejo-token" "resume: the token is in no output"
+[ -s "${FAKE_ROOT}/state/curl-argv" ] && case_ok "curl calls recorded" || case_fail "no curl call recorded"
+assert_not_contains "${FAKE_ROOT}/state/curl-argv" "fixture-forgejo-token" "the token is on no curl command line"
+[ ! -e "${FAKE_ROOT}/state/curl-bad-mode" ] && case_ok "the header file is 0600" || case_fail "header file mode"
+assert_eq "$(grep -rl fixture-forgejo-token "${TMPDIR}" 2>/dev/null || true)" "" "no copy of the token is left behind"
 teardown_case
 case_end
 
