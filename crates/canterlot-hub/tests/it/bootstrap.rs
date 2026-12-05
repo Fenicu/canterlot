@@ -575,3 +575,26 @@ fn hub_toml_says_it_is_regenerated_and_can_disable_dictation() -> TestResult {
     );
     Ok(())
 }
+
+/// Команда рассчитана на контейнер `init`: без root она не смогла бы раздать тома и
+/// отказывается до первой записи.
+#[test]
+fn cli_bootstrap_requires_root() -> TestResult {
+    if fs::metadata(tempfile::tempdir()?.path())?.uid() == 0 {
+        eprintln!("skipped: cli_bootstrap_requires_root needs an unprivileged user");
+        return Ok(());
+    }
+    for command in ["secrets", "run"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_canterlot-hub"))
+            .args(["bootstrap", command])
+            .env_clear()
+            .output()?;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(output.stderr)?,
+            format!("bootstrap failed at {command}: root_required\n")
+        );
+    }
+    Ok(())
+}

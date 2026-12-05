@@ -52,11 +52,28 @@ enum Command {
     },
     /// Закрытая проверка готовности: один JSON-отчёт и код выхода.
     Probe(ConfigArgs),
+    /// Первичная настройка all-in-one установки в compose (контейнеры `secrets` и `init`).
+    Bootstrap {
+        #[command(subcommand)]
+        command: BootstrapCommand,
+    },
     /// Общая память агентов.
     Memory {
         #[command(subcommand)]
         command: MemoryCommand,
     },
+}
+
+/// Настройки берутся из переменных окружения, пути томов фиксированы.
+#[derive(clap::Args)]
+struct BootstrapArgs {}
+
+#[derive(Subcommand)]
+enum BootstrapCommand {
+    /// Пароль PostgreSQL и секрет прокси, до старта базы.
+    Secrets(BootstrapArgs),
+    /// Классификация установки, конфигурация, миграции и первая установка.
+    Run(BootstrapArgs),
 }
 
 #[derive(Subcommand)]
@@ -216,6 +233,16 @@ async fn main() -> ExitCode {
     if let Command::Probe(config) = &args.command {
         return ExitCode::from(canterlot_hub::probe::run(&config.config).await);
     }
+    // Конфигурацию `bootstrap` пишет сам, поэтому идёт мимо общего пути с `--config`.
+    if let Command::Bootstrap { command } = &args.command {
+        return match bootstrap_command(command).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(line) => {
+                eprintln!("{line}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(code) => {
@@ -223,6 +250,41 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn init_logging() {
+    tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(std::io::stderr)
+                .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
+                    metadata.target().starts_with("canterlot_hub")
+                })),
+        )
+        .init();
+}
+
+async fn bootstrap_command(command: &BootstrapCommand) -> Result<(), String> {
+    use canterlot_hub::bootstrap::{self, AioPaths, BootstrapEnv, NoHooks};
+    let name = match command {
+        BootstrapCommand::Secrets(BootstrapArgs {}) => "secrets",
+        BootstrapCommand::Run(BootstrapArgs {}) => "run",
+    };
+    if !rustix::process::geteuid().is_root() {
+        return Err(format!("bootstrap failed at {name}: root_required"));
+    }
+    init_logging();
+    let paths = AioPaths::default();
+    match command {
+        BootstrapCommand::Secrets(_) => bootstrap::create_secrets(&paths),
+        BootstrapCommand::Run(_) => match BootstrapEnv::from_env() {
+            Ok(env) => bootstrap::run_steps(&env, &paths, &NoHooks).await,
+            Err(error) => Err(error),
+        },
+    }
+    .map_err(|error| error.to_string())
 }
 
 async fn run(args: Args) -> Result<(), String> {
@@ -244,7 +306,9 @@ async fn run(args: Args) -> Result<(), String> {
             )
             .map_err(|_| "output_error".to_owned());
         }
-        Command::Probe(_) => unreachable!("handled in main before run"),
+        Command::Probe(_) | Command::Bootstrap { .. } => {
+            unreachable!("handled in main before run")
+        }
         Command::Init(config) | Command::Serve(config) => config,
         Command::Machine { command } => match command {
             MachineCommand::Add { config, .. }
@@ -344,7 +408,9 @@ async fn run(args: Args) -> Result<(), String> {
                 .map_err(|_| "presets_seed_error".to_owned())?;
             serve(pool.clone(), config, installation).await?;
         }
-        Command::Probe(_) => unreachable!("handled in main before run"),
+        Command::Probe(_) | Command::Bootstrap { .. } => {
+            unreachable!("handled in main before run")
+        }
         Command::Openapi | Command::Migrations { .. } => {
             unreachable!("handled before the config is loaded")
         }
