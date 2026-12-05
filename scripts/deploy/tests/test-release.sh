@@ -940,15 +940,15 @@ setup_release compose-latest
 cutover_plan "${HAPPY_PLAN[@]}"
 run_release ship "${RVER}"
 assert_eq "${RREL_RC}" "0" "exit 0"
-assert_eq "$(calls | grep -c ':latest' || true)" "8" "eight calls mention latest: four images in two registries"
-assert_eq "$(calls | grep ':latest' | grep -cE '^regctl image copy (git\.fenicu\.com|ghcr\.io)/fenicu/canterlot-[a-z]*@sha256:' || true)" "8" "all are copies by digest"
+# В Forgejo пишет только docker, в GHCR latest переводится копией по digest.
+assert_eq "$(calls | grep -c "^docker local push ${FORGEJO_REG}/canterlot-[a-z]*:latest" || true)" "4" "latest of the project registry is pushed by docker"
+assert_eq "$(calls | grep -c "^regctl image copy ${GHCR_REG}/canterlot-[a-z]*@sha256:[0-9a-f]* ${GHCR_REG}/canterlot-[a-z]*:latest" || true)" "4" "latest of the mirror is a copy by digest"
+assert_eq "$(calls | grep -c "^regctl image copy [^ ]* git\.fenicu\.com/" || true)" "0" "regctl writes nothing to the project registry"
 for n in "${IMAGES[@]}"; do
-    for reg in "${FORGEJO_REG}" "${GHCR_REG}"; do
-        assert_contains "${FAKE_ROOT}/state/calls.log" "regctl image copy ${reg}/canterlot-${n}@$(rstate "image_${n}_digest") ${reg}/canterlot-${n}:latest" "${n}: latest in ${reg%%/*} points at the released digest"
-    done
+    assert_contains "${FAKE_ROOT}/state/calls.log" "docker local tag $(rstate "image_${n}_id") ${FORGEJO_REG}/canterlot-${n}:latest" "${n}: the checked image becomes latest"
 done
 in_order "${FAKE_ROOT}/state/calls.log" "publish-release" "canterlot-hub:latest" && case_ok "latest after the publication" || case_fail "latest before the publication"
-assert_eq "$(calls | grep -c 'docker local push ' || true)" "4" "four pushes, none of latest"
+assert_eq "$(calls | grep -c "^docker local push [^ ]*:${RVER}" || true)/$(calls | grep -c '^docker local push [^ ]*:latest' || true)" "4/4" "four version pushes and four of latest"
 teardown_case
 setup_release compose-latest-withheld
 cutover_plan "rehearse pass" "execute done soft_failures=1 soft_by_kind=pwa:1"
@@ -976,11 +976,27 @@ rm -f "${FAKE_ROOT}/state/copy-fail"
 : >"${FAKE_ROOT}/state/calls.log"
 run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "0" "continue: exit 0"
-assert_eq "$(calls | grep -c 'regctl image copy' || true)" "8" "continue: latest moved in both registries"
-assert_eq "$(calls_count 'cutover ')$(calls_count publish-release)$(calls_count 'docker local push')" "000" "continue: nothing else re-run"
+assert_eq "$(calls | grep -c '^regctl image copy .*:latest' || true)/$(calls | grep -c '^docker local push .*:latest' || true)" "4/4" "continue: latest moved in both registries"
+assert_eq "$(calls_count 'cutover ')$(calls_count publish-release)$(calls_count "docker local push .*:${RVER}")" "000" "continue: nothing else re-run"
 assert_eq "$(rres status)" "done" "result: done"
 assert_no_token
 teardown_case
+case_end
+
+case_begin "latest of the project registry must be the released manifest"
+for fault in latest-fail latest-differs; do
+    setup_release "compose-${fault}"
+    cutover_plan "${HAPPY_PLAN[@]}"
+    : >"${FAKE_ROOT}/state/${fault}"
+    run_release ship "${RVER}"
+    assert_eq "${RREL_RC}/$(rres status)/$(rres published)" "1/promote_failed/yes" "[${fault}] published, latest not accepted"
+    assert_contains "${FAKE_ROOT}/release.out" "canterlot-hub:latest" "[${fault}] the tag is named"
+    assert_eq "$(calls | grep -c "^regctl image copy .*:latest" || true)" "0" "[${fault}] the mirror latest is not moved after it"
+    rm -f "${FAKE_ROOT}/state/${fault}"
+    run_release ship "${RVER}" --continue
+    assert_eq "${RREL_RC}/$(rres status)" "0/done" "[${fault}] --continue finishes the promote"
+    teardown_case
+done
 case_end
 
 case_begin "resume_verifies_remote_digest: a pushed tag that changed in the registry refuses --continue"
@@ -1197,14 +1213,25 @@ assert_eq "$(pushes_of hub)" "1" "another failure is not retried"
 teardown_case
 case_end
 
+case_begin "the Forgejo user comes from CANTERLOT_FORGEJO_USER"
+setup_release compose-forgejo-user
+cutover_plan "${HAPPY_PLAN[@]}"
+CANTERLOT_FORGEJO_USER=release-bot run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "exit 0"
+assert_contains "${FAKE_ROOT}/state/calls.log" "docker local login git.fenicu.com -u release-bot --password-stdin" "docker"
+assert_contains "${FAKE_ROOT}/state/calls.log" "regctl registry login git.fenicu.com -u release-bot --pass-stdin" "regctl"
+teardown_case
+case_end
+
 case_begin "the registry login is the gh user and every login is logged out, also when the phase fails"
 setup_release compose-logout
 cutover_plan "${HAPPY_PLAN[@]}"
 run_release ship "${RVER}"
 assert_contains "${FAKE_ROOT}/state/calls.log" "docker local login ghcr.io -u fixture-owner --password-stdin" "docker logs in as the gh user"
 assert_contains "${FAKE_ROOT}/state/calls.log" "regctl registry login ghcr.io -u fixture-owner --pass-stdin" "regctl logs in as the gh user"
-assert_contains "${FAKE_ROOT}/state/calls.log" "docker local login git.fenicu.com -u fenicu --password-stdin" "docker logs in to Forgejo from stdin"
-assert_contains "${FAKE_ROOT}/state/calls.log" "regctl registry login git.fenicu.com -u fenicu --pass-stdin" "regctl logs in to Forgejo from stdin"
+assert_contains "${FAKE_ROOT}/state/calls.log" "docker local login git.fenicu.com -u Fenicu --password-stdin" "docker logs in to Forgejo from stdin"
+assert_contains "${FAKE_ROOT}/state/calls.log" "regctl registry login git.fenicu.com -u Fenicu --pass-stdin" "regctl logs in to Forgejo from stdin"
+assert_eq "$(calls_count 'gh api user')" "$(calls_count 'docker local login ghcr.io')" "the gh user is asked only for GHCR"
 for host in git.fenicu.com ghcr.io; do
     LOGINS="$(calls_count "docker local login ${host}")"
     [ "${LOGINS}" -ge 1 ] && case_ok "logged in to ${host} ${LOGINS} times" || case_fail "never logged in to ${host}"
@@ -1379,13 +1406,13 @@ setup_release compose-mirror
 cutover_plan "${HAPPY_PLAN[@]}"
 run_release ship "${RVER}"
 assert_eq "${RREL_RC}" "0" "exit 0"
-assert_eq "$(calls | grep -c '^docker local push git\.fenicu\.com/' || true)/$(calls | grep -c '^docker local push ghcr' || true)" "4/0" "docker pushes only to the project registry"
+assert_eq "$(calls | grep -c "^docker local push git\.fenicu\.com/.*:${RVER}" || true)/$(calls | grep -c '^docker local push ghcr' || true)" "4/0" "docker pushes only to the project registry"
 for n in "${IMAGES[@]}"; do
     D="$(rstate "image_${n}_digest")"
     assert_eq "$(rstate "image_${n}_mirror_digest")" "${D}" "${n}: both digests recorded and equal"
     assert_contains "${FAKE_ROOT}/state/calls.log" "regctl image copy ${FORGEJO_REG}/canterlot-${n}@${D} ${GHCR_REG}/canterlot-${n}:${RVER}" "${n}: mirrored by digest"
 done
-LAST_PUSH="$(grep -n '^docker local push' "${FAKE_ROOT}/state/calls.log" | tail -1 | cut -d: -f1)"
+LAST_PUSH="$(grep -n "^docker local push [^ ]*:${RVER}" "${FAKE_ROOT}/state/calls.log" | tail -1 | cut -d: -f1)"
 FIRST_COPY="$(grep -n "^regctl image copy .* ${GHCR_REG}/" "${FAKE_ROOT}/state/calls.log" | head -1 | cut -d: -f1)"
 [ -n "${FIRST_COPY}" ] && [ "${LAST_PUSH}" -lt "${FIRST_COPY}" ] && case_ok "all four are in the project registry before the mirror" || case_fail "mirroring started early"
 assert_no_token

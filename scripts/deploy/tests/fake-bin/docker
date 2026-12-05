@@ -250,6 +250,12 @@ with open(out, "wb") as file:
         fi
         mkdir -p "${images}/manifests"
         printf '%s' "${config}" >"${images}/manifests/${digest#sha256:}"
+        # state/latest-fail — не отправляется latest; state/latest-differs — под latest
+        # оказался другой манифест.
+        if [[ "$2" == *:latest ]]; then
+            [ ! -e "${FAKE_ROOT}/state/latest-fail" ] || { echo "push failed (fixture)" >&2; exit 1; }
+            [ ! -e "${FAKE_ROOT}/state/latest-differs" ] || digest="sha256:$(printf '%064d' 3)"
+        fi
         printf '%s' "${digest}" >"${images}/registry/$(esc "$2")"
         echo "The push refers to repository [${2%:*}]"
         # state/push-then-fail-<имя> — реестр принял образ, а ответ не дошёл (обрыв).

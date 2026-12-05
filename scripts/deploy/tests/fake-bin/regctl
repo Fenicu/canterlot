@@ -90,6 +90,12 @@ case "${1:-} ${2:-}" in
     "image copy")
         logged_in "$3"
         logged_in "$4"
+        # Forgejo за Caddy не принимает от regctl загрузку блобов (416, а одним куском —
+        # обрыв потока): писать туда можно только docker push.
+        if [ "$(side "$4")" = forgejo ]; then
+            echo "failed to copy: request failed: unexpected http status code: Requested Range Not Satisfiable [http 416]" >&2
+            exit 1
+        fi
         digest="${3##*@}"
         name="$(package "$4")"
         name="${name#canterlot-}"

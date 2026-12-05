@@ -297,6 +297,7 @@ make_release_repo() {
     # Токен Forgejo — только заглушка: без этой переменной выпуск взял бы настоящий файл
     # пользователя.
     export FORGEJO_TOKEN_FILE="${FAKE_ROOT}/forgejo-token"
+    unset CANTERLOT_FORGEJO_USER
     echo fixture-forgejo-token >"${FORGEJO_TOKEN_FILE}"
     write_release_fakes "${RREPO}"
     export PATH="${FAKE_ROOT}/gitbin:${PATH}"

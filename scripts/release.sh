@@ -30,7 +30,8 @@
 #       проверки, сначала в git.fenicu.com/fenicu, затем те же манифесты копируются в
 #       ghcr.io/fenicu: digest в обоих один. --continue сверяет digest в обоих реестрах с
 #       записанным и при расхождении отказывает. Вход — токеном Forgejo из
-#       FORGEJO_TOKEN_FILE (нужны write:repository и write:package) и токеном gh владельца
+#       FORGEJO_TOKEN_FILE (нужны write:repository и write:package; в git.fenicu.com пишет
+#       только docker: загрузки regctl реестр не принимает) и токеном gh владельца
 #       (write:packages) во временный конфиг, который удаляется после фазы.
 #
 # Коды выхода: 0 — выпуск опубликован; 1 — остановка (причина в файле итога);
@@ -44,7 +45,8 @@
 # перед повтором репетиции, 120 с), RELEASE_MIN_FREE_MB (свободное место, 10240 МБ),
 # CANTERLOT_RELEASE_SECRET_DIR (где лежит временный вход в реестр, XDG_RUNTIME_DIR),
 # CANTERLOT_GITHUB_REPO (откуда берётся прежний выпуск для проверки обновления),
-# FORGEJO_TOKEN_FILE (файл токена Forgejo, ~/.config/forgejo/canterlot-release.token).
+# FORGEJO_TOKEN_FILE (файл токена Forgejo, ~/.config/forgejo/canterlot-release.token),
+# CANTERLOT_FORGEJO_USER (имя для входа в реестр Forgejo, Fenicu).
 # Секреты не печатаются и не передаются аргументами; конфиги и site.env не меняются.
 # shellcheck disable=SC2016 # обратные кавычки в printf — разметка Markdown журнала
 set -euo pipefail
@@ -80,10 +82,14 @@ TOKEN_CODES=" token_expired token_plan_changed "
 READGATE_RETRY_LIMIT=2
 # Образы compose-установки: <реестр>/canterlot-<имя>:X.Y.Z. Основной реестр — Forgejo проекта,
 # зеркало — GHCR; манифесты и digest в них одни и те же. latest двигает только promote.
+# В основной реестр пишет только docker push: на загрузки regctl он отвечает 416, поэтому
+# regctl там лишь читает, а копирует только в зеркало.
 REGISTRY=git.fenicu.com/fenicu
 MIRROR_REGISTRY=ghcr.io/fenicu
 # Тем же файлом пользуется publish-release.sh. Здесь он не читается в переменные и не печатается.
 FORGEJO_TOKEN_PATH=${FORGEJO_TOKEN_FILE:-${HOME:-}/.config/forgejo/canterlot-release.token}
+# У токена нет read:user, поэтому имя не спрашивается у API.
+FORGEJO_USER=${CANTERLOT_FORGEJO_USER:-Fenicu}
 FORGEJO_SCOPE_HINT="the token in FORGEJO_TOKEN_FILE needs the write:package scope besides write:repository"
 IMAGE_NAMES=(hub web worker speech)
 GITHUB_REPO=${CANTERLOT_GITHUB_REPO:-Fenicu/canterlot}
@@ -981,9 +987,9 @@ registry_open() {
         || finish "$(stop_status)" 1 "cannot create a temporary directory in $base"
     # Непустой auths: docker не уносит этот вход в связку ключей пользователя.
     printf '{"auths":{"%s":{},"%s":{}}}\n' "$forgejo" "$ghcr" >"$REGISTRY_DIR/config.json"
-    tr -d '\r\n' <"$FORGEJO_TOKEN_PATH" | registry_docker login "$forgejo" -u "${REGISTRY#*/}" --password-stdin \
+    tr -d '\r\n' <"$FORGEJO_TOKEN_PATH" | registry_docker login "$forgejo" -u "$FORGEJO_USER" --password-stdin \
         || finish "$(stop_status)" 1 "docker login to $forgejo failed: $FORGEJO_SCOPE_HINT"
-    tr -d '\r\n' <"$FORGEJO_TOKEN_PATH" | registry_regctl registry login "$forgejo" -u "${REGISTRY#*/}" --pass-stdin \
+    tr -d '\r\n' <"$FORGEJO_TOKEN_PATH" | registry_regctl registry login "$forgejo" -u "$FORGEJO_USER" --pass-stdin \
         || finish "$(stop_status)" 1 "regctl login to $forgejo failed: $FORGEJO_SCOPE_HINT"
     gh auth token --hostname github.com | registry_docker login "$ghcr" -u "$user" --password-stdin \
         || finish "$(stop_status)" 1 "docker login to $ghcr failed"
@@ -1213,18 +1219,28 @@ phase_stage_assets() {
     phase_set stage-assets "done"
 }
 
-# Единственное место, где двигается latest: после публикации выпуска, копией по digest в
-# обоих реестрах.
+# Единственное место, где двигается latest. В основном реестре это docker push проверенного
+# образа (regctl туда не пишет), в зеркале — копия по digest. Оба обязаны указывать на digest
+# выпуска.
 phase_promote() {
-    local plog="$STATE_DIR/promote-$VER.log" name registry repo_ref
+    local plog="$STATE_DIR/promote-$VER.log" name ref digest have
     state_set log_promote "$plog"
     verify_remote_digests
-    for registry in "$REGISTRY" "$MIRROR_REGISTRY"; do
-        for name in "${IMAGE_NAMES[@]}"; do
-            repo_ref=$(image_repo "$name" "$registry")
-            registry_regctl image copy "$repo_ref@$(state_get "image_${name}_digest")" "$repo_ref:latest" >>"$plog" 2>&1 \
-                || finish promote_failed 1 "cannot move $repo_ref:latest, see $plog; the release is published, --continue repeats the promote"
-        done
+    for name in "${IMAGE_NAMES[@]}"; do
+        ref="$(image_repo "$name"):latest"
+        digest=$(state_get "image_${name}_digest")
+        registry_docker tag "$(state_get "image_${name}_id")" "$ref" >>"$plog" 2>&1 || finish promote_failed 1 \
+            "the local $name image $(state_get "image_${name}_id") cannot be tagged $ref, see $plog; the release is published, load that image back and --continue"
+        push_image "$ref" "$plog" || finish promote_failed 1 \
+            "cannot move $ref, see $plog; the release is published, --continue repeats the promote"
+        have=$(registry_regctl image digest "$ref") || finish promote_failed 1 "cannot read the digest of $ref from the registry"
+        [[ $PUSHED_DIGEST == "$digest" && $have == "$digest" ]] || finish promote_failed 1 \
+            "$ref is $have and the push reported ${PUSHED_DIGEST:-no digest}, but the release is $digest; --continue repeats the promote"
+    done
+    for name in "${IMAGE_NAMES[@]}"; do
+        ref=$(image_repo "$name" "$MIRROR_REGISTRY")
+        registry_regctl image copy "$ref@$(state_get "image_${name}_digest")" "$ref:latest" >>"$plog" 2>&1 \
+            || finish promote_failed 1 "cannot move $ref:latest, see $plog; the release is published, --continue repeats the promote"
     done
     phase_set promote "done"
 }
