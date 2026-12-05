@@ -127,6 +127,13 @@ stage "состав гейта"
 bash scripts/gate-coverage.sh
 stage_done "состав гейта"
 
+# docs/deploy/compose.md против env.example и ссылок из сообщений программы. Доли секунды,
+# поэтому в каждом режиме: якоря называют исходники Rust, а переменные — шаблоны compose.
+stage "документация compose"
+python3 scripts/compose/check-docs.py
+python3 scripts/compose/test-check-docs.py -q
+stage_done "документация compose"
+
 if ((all)); then
     stage "версия"
     bash scripts/check-version.sh
