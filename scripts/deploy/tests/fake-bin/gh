@@ -19,6 +19,11 @@ case "${1:-} ${2:-}" in
         ;;
     "auth token") printf '%s\n' "${token}" ;;
     "api user") echo fixture-owner ;;
+    "api repos/"*"/releases?"*)
+        # Список выпусков GitHub: state/gh-releases.json; state/gh-api-error — сбой.
+        [ ! -e "${FAKE_ROOT}/state/gh-api-error" ] || { echo "gh: HTTP 502" >&2; exit 1; }
+        cat "${FAKE_ROOT}/state/gh-releases.json" 2>/dev/null || echo '[]'
+        ;;
     "api users/"*)
         # Пакет GHCR: есть, если лежит state/package-<имя>.
         name="${2##*/canterlot-}"
@@ -44,7 +49,7 @@ case "${1:-} ${2:-}" in
         cp "$4" "${release}/"
         ;;
     "release download")
-        pattern="" dir=""
+        pattern="" dir="" tag="$3"
         shift 3
         while (($#)); do
             case "$1" in
@@ -53,7 +58,12 @@ case "${1:-} ${2:-}" in
             esac
             shift
         done
-        cp "${release}/${pattern}" "${dir}/"
+        # Прежние выпуски — в state/gh-previous/<тег>/.
+        if [ -f "${FAKE_ROOT}/state/gh-previous/${tag}/${pattern}" ]; then
+            cp "${FAKE_ROOT}/state/gh-previous/${tag}/${pattern}" "${dir}/"
+        else
+            cp "${release}/${pattern}" "${dir}/"
+        fi
         ;;
     *) echo "fake-gh: unknown: $*" >&2; exit 99 ;;
 esac

@@ -199,6 +199,24 @@ with open(out, "wb") as file:
         echo "Removing login credentials for ${2:-}"
         exit 0
         ;;
+    pull)
+        # Только без входа: временный конфиг, в котором никто не входил.
+        temp_config
+        [ ! -f "${DOCKER_CONFIG}/fake-login" ] || { echo "fake-docker: pull must be anonymous" >&2; exit 99; }
+        pkg="${2##*/}"
+        pkg="${pkg%%@*}"
+        pkg="${pkg%%:*}"
+        # state/pull-denied-<пакет> — реестр не отдаёт образ без входа.
+        if [ -e "${FAKE_ROOT}/state/pull-denied-${pkg}" ]; then
+            echo "Error response from daemon: error from registry: denied" >&2
+            exit 1
+        fi
+        id="$(sha "pulled $2")"
+        : >"${images}/ids/${id#sha256:}"
+        printf '%s' "${id}" >"${images}/tags/$(esc "$2")"
+        echo "Status: Downloaded newer image for $2"
+        exit 0
+        ;;
     push)
         temp_config
         [ -f "${DOCKER_CONFIG}/fake-login" ] || { echo "denied: not logged in" >&2; exit 1; }

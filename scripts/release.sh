@@ -40,7 +40,8 @@
 # .superpowers/deploy), CANTERLOT_GATE_DIR (аттестации гейта, .superpowers/gate),
 # CANTERLOT_DIST_ROOT (dist, .superpowers/deploy/dist), RELEASE_RETRY_DELAY (пауза
 # перед повтором репетиции, 120 с), RELEASE_MIN_FREE_MB (свободное место, 10240 МБ),
-# CANTERLOT_RELEASE_SECRET_DIR (где лежит временный вход в реестр, XDG_RUNTIME_DIR).
+# CANTERLOT_RELEASE_SECRET_DIR (где лежит временный вход в реестр, XDG_RUNTIME_DIR),
+# CANTERLOT_GITHUB_REPO (откуда берётся прежний выпуск для проверки обновления).
 # Секреты не печатаются и не передаются аргументами; конфиги и site.env не меняются.
 # shellcheck disable=SC2016 # обратные кавычки в printf — разметка Markdown журнала
 set -euo pipefail
@@ -77,6 +78,7 @@ READGATE_RETRY_LIMIT=2
 # Образы compose-установки: <REGISTRY>/canterlot-<имя>:X.Y.Z, latest двигает только promote.
 REGISTRY=ghcr.io/fenicu
 IMAGE_NAMES=(hub web worker speech)
+GITHUB_REPO=${CANTERLOT_GITHUB_REPO:-Fenicu/canterlot}
 
 head_version() {
     python3 -I -c 'import sys, tomllib
@@ -194,6 +196,8 @@ PUBLISHED=no
 # Временный вход в реестр этого запуска (registry_open) и адрес демона docker.
 REGISTRY_DIR=""
 DOCKER_ENDPOINT=""
+# Конфиг docker без учётных данных фазы compose-check.
+PULL_CONFIG=""
 
 state_get() { kv "$STATE" "$1"; }
 # Запись ключа на месте (или в конец), атомарно через временный файл рядом.
@@ -533,6 +537,7 @@ on_exit() {
     restore_log_streams
     set +e
     registry_close
+    [[ -z $PULL_CONFIG ]] || rm -rf -- "$PULL_CONFIG"
     [[ -z $WARM_PID || -z $SIGNALED ]] || log "warm-up of the spec_compat build cancelled by SIG$SIGNALED"
     warm_cancel
     # Остановка по сигналу — только выход самого обработчика (130 или 143): после отложенного
@@ -836,13 +841,91 @@ phase_scan() {
     phase_set scan "done"
 }
 
+# Адрес демона из конфига пользователя: во временных конфигах нет контекстов docker.
+docker_endpoint() {
+    printf '%s' "${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}"
+}
+speech_model_default() { jq -r '.default // empty' docker/compose/speech/speech-models.json; }
+
+# docker без чьих-либо учётных данных: образы тянутся так же, как у пользователя.
+anonymous_docker() {
+    env -u DOCKER_CONTEXT -u DOCKER_AUTH_CONFIG DOCKER_CONFIG="$PULL_CONFIG" ${DOCKER_ENDPOINT:+DOCKER_HOST="$DOCKER_ENDPOINT"} docker "$@"
+}
+
+# Последний опубликованный выпуск ниже этого, в котором есть compose.yaml; пусто —
+# compose-выпусков ещё не было. Сбой запроса — не «первый выпуск».
+previous_compose_tag() {
+    local releases tags
+    releases=$(gh api "repos/$GITHUB_REPO/releases?per_page=100") || return 1
+    tags=$(jq -r '.[] | select((.draft or .prerelease) | not) | select(any(.assets[]; .name == "compose.yaml")) | .tag_name' <<<"$releases") \
+        || return 1
+    { grep -xE 'v[0-9]+\.[0-9]+\.[0-9]+' <<<"$tags" || true; echo "$TAG"; } | sort -Vu \
+        | awk -v t="$TAG" '$0 == t { found = 1 } !found { prev = $0 } END { print prev }'
+}
+
+# Образы прежнего выпуска по digest из его compose.yaml и их локальные id — стенду для
+# случаев обновления.
+prepare_previous_images() {
+    local tag=$1 clog=$2 out="$STATE_DIR/images-$VER.previous.json" dir name ref id json='{}'
+    dir="$PULL_CONFIG/previous"
+    mkdir -p "$dir"
+    gh release download "$tag" --repo "$GITHUB_REPO" --pattern compose.yaml --dir "$dir" >>"$clog" 2>&1 \
+        || finish failed_before_cutover 1 "cannot download compose.yaml of the previous release $tag, see $clog; nothing was pushed"
+    for name in "${IMAGE_NAMES[@]}"; do
+        ref=$(sed -n "s|^[[:space:]]*image:[[:space:]]*\($(image_repo "$name")@sha256:[0-9a-f]\{64\}\)[[:space:]]*\$|\1|p" "$dir/compose.yaml" | sort -u)
+        [[ $ref =~ ^[^[:space:]]+@sha256:[0-9a-f]{64}$ ]] \
+            || finish failed_before_cutover 1 "compose.yaml of $tag does not pin the $name image by one digest; nothing was pushed"
+        anonymous_docker pull "$ref" >>"$clog" 2>&1 \
+            || finish failed_before_cutover 1 "cannot pull $ref of the previous release $tag without a login, see $clog; nothing was pushed"
+        id=$(anonymous_docker image inspect --format '{{.Id}}' "$ref") || id=""
+        [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] || finish failed_before_cutover 1 "no local image id for $ref; nothing was pushed"
+        json=$(jq --arg n "$name" --arg id "$id" --arg d "${ref##*@}" '.[$n] = { id: $id, digest: $d }' <<<"$json")
+    done
+    printf '%s\n' "$json" >"$out.tmp" && mv -f "$out.tmp" "$out"
+}
+
 phase_compose_check() {
     local harness=scripts/compose-e2e/run.sh clog="$STATE_DIR/compose-check-$VER.log" report="$STATE_DIR/compose-e2e-$VER.json"
+    local model ref previous
+    local -a extra=() run=()
     [[ -f $harness ]] || finish failed_before_cutover 1 "$harness is missing: this commit has no compose end-to-end check; nothing was pushed"
     write_images_json || finish failed_before_cutover 1 "cannot write $STATE_DIR/images-$VER.json"
     state_set log_compose-check "$clog"
-    log "compose-check: $harness (log $clog, report $report)"
-    bash "$harness" --images "$STATE_DIR/images-$VER.json" --report "$report" >"$clog" 2>&1 \
+    : >"$clog"
+    DOCKER_ENDPOINT=$(docker_endpoint)
+    PULL_CONFIG=$(mktemp -d "${TMPDIR:-/tmp}/canterlot-pull.XXXXXX") \
+        || finish failed_before_cutover 1 "cannot create a temporary directory for pulls without a login"
+    # Непустой auths: docker не берёт учётные данные из связки ключей пользователя.
+    printf '{"auths":{"%s":{}}}\n' "${REGISTRY%%/*}" >"$PULL_CONFIG/config.json"
+    # Образ модели стенд берёт с этой машины. Он тянется здесь без входа, чтобы выпуск не
+    # держался за чей-то docker login: закрытый пакет виден сразу.
+    model=$(speech_model_default) || model=""
+    [[ -n $model ]] || finish failed_before_cutover 1 "docker/compose/speech/speech-models.json has no default model"
+    ref="$REGISTRY/canterlot-speech-model:$model"
+    log "compose-check: pull $ref without a login (log $clog)"
+    anonymous_docker pull "$ref" >>"$clog" 2>&1 || finish failed_before_cutover 1 \
+        "cannot pull $ref without a login (denied, or the registry did not answer: see $clog): make the package public at https://github.com/users/${REGISTRY#*/}/packages/container/canterlot-speech-model/settings, then scripts/release.sh ship $VER --continue; nothing was pushed"
+    previous=$(previous_compose_tag) || finish failed_before_cutover 1 \
+        "cannot list the GitHub releases of $GITHUB_REPO, so the previous compose release is unknown; nothing was pushed"
+    if [[ -n $previous ]]; then
+        log "compose-check: the update cases start from $previous"
+        prepare_previous_images "$previous" "$clog"
+        extra=(--previous-images "$STATE_DIR/images-$VER.previous.json")
+    else
+        log "compose-check: no published compose release yet, the two update cases are skipped by name"
+        extra=(--allow-skip update_between_releases --allow-skip update_retry_after_failure)
+    fi
+    rm -rf -- "$PULL_CONFIG"
+    PULL_CONFIG=""
+    run=(env -u CANTERLOT_E2E_SPEECH_MODEL_REPO bash "$harness" --images "$STATE_DIR/images-$VER.json" --report "$report" "${extra[@]}")
+    log "compose-check: $harness under a gate lease (log $clog, report $report)"
+    # Стенд тяжёлый и аренду сам не берёт.
+    (
+        # shellcheck disable=SC1091 # путь к scripts/lease.sh задаётся рабочей копией
+        source "$repo/scripts/lease.sh"
+        lease_self_wrap gate compose-e2e "${run[@]}"
+        exec "${run[@]}"
+    ) >>"$clog" 2>&1 \
         || finish failed_before_cutover 1 "the compose end-to-end check failed, see $clog and $report; nothing was pushed"
     phase_set compose-check "done"
 }
@@ -871,8 +954,7 @@ registry_open() {
         "the gh token has no write:packages scope, which $host needs: the owner runs 'gh auth refresh -s write:packages', then scripts/release.sh ship $VER --continue"
     user=$(gh api user --jq .login) || user=""
     [[ $user =~ ^[A-Za-z0-9-]+$ ]] || finish "$(stop_status)" 1 "cannot read the gh user name (gh api user) for the login to $host"
-    # Адрес демона берётся из прежнего конфига: во временном нет контекстов docker.
-    DOCKER_ENDPOINT=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}
+    DOCKER_ENDPOINT=$(docker_endpoint)
     base=${CANTERLOT_RELEASE_SECRET_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}}
     REGISTRY_DIR=$(mktemp -d "$base/canterlot-registry.XXXXXX") \
         || finish "$(stop_status)" 1 "cannot create a temporary directory in $base"
@@ -1021,7 +1103,7 @@ phase_stage_assets() {
     local alog="$STATE_DIR/stage-assets-$VER.log" model ref
     state_set log_stage-assets "$alog"
     registry_open
-    model=$(jq -r '.default // empty' docker/compose/speech/speech-models.json) || model=""
+    model=$(speech_model_default) || model=""
     [[ -n $model ]] || finish failed_before_cutover 1 "docker/compose/speech/speech-models.json has no default model"
     ref="$REGISTRY/canterlot-speech-model:$model"
     registry_regctl manifest head "$ref" >"$alog" 2>&1 || finish failed_before_cutover 1 \

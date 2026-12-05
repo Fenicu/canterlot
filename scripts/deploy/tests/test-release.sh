@@ -1129,7 +1129,7 @@ rm -f "${FAKE_ROOT}/state/compose-check-fail"
 : >"${FAKE_ROOT}/state/calls.log"
 run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "0" "--continue after a fixed check"
-assert_eq "$(calls_count 'docker local build')/$(calls_count 'compose-e2e')" "0/1" "the same images are checked again"
+assert_eq "$(calls_count 'docker local build')/$(calls_count '^compose-e2e ')" "0/1" "the same images are checked again"
 teardown_case
 case_end
 
@@ -1345,6 +1345,121 @@ assert_eq "${RREL_RC}/$(rres status)" "0/done" "--continue after the visibility 
 WANT="$( { for n in "${IMAGES[@]}"; do echo "ghcr.io/fenicu/canterlot-${n}@$(rstate "image_${n}_digest")"; done
     echo ghcr.io/fenicu/canterlot-speech-model:gigaam-ml2-int8; } | LC_ALL=C sort | paste -sd' ')"
 assert_eq "$(LC_ALL=C sort "${FAKE_ROOT}/state/anon-heads" 2>/dev/null | paste -sd' ')" "${WANT}" "anonymous: the four recorded digests and the speech model"
+teardown_case
+case_end
+
+# ---------------------------------------------------------------- compose-check и стенд e2e
+harness_call() { grep '^compose-e2e ' "${FAKE_ROOT}/state/calls.log" || true; }
+SKIPS="--allow-skip update_between_releases --allow-skip update_retry_after_failure"
+# Выпуски GitHub: «тег вид» (compose — с compose.yaml, plain — без, draft, pre).
+gh_releases() {
+    local spec out='[]'
+    for spec in "$@"; do
+        out="$(jq -c --arg tag "${spec%%:*}" --arg kind "${spec#*:}" '. + [{tag_name: $tag, draft: ($kind == "draft"), prerelease: ($kind == "pre"),
+            assets: (if $kind == "plain" then [{name: "install.sh"}] else [{name: "install.sh"}, {name: "compose.yaml"}] end)}]' <<<"${out}")"
+    done
+    printf '%s\n' "${out}" >"${FAKE_ROOT}/state/gh-releases.json"
+}
+# compose.yaml прежнего выпуска: digest образов начинаются с цифры $2; hub — в трёх службах.
+previous_compose() {
+    local dir="${FAKE_ROOT}/state/gh-previous/$1" n i=0
+    mkdir -p "${dir}"
+    {
+        echo 'services:'
+        for n in hub web worker speech hub; do
+            i=$((i + 1))
+            local k=1
+            [ "${n}" != web ] || k=2
+            [ "${n}" != worker ] || k=3
+            [ "${n}" != speech ] || k=4
+            printf '  s%s:\n    image: ghcr.io/fenicu/canterlot-%s@sha256:%s%063d\n' "${i}" "${n}" "$2" "${k}"
+        done
+        # shellcheck disable=SC2016 # подстановка compose, а не оболочки
+        printf '  speech-model:\n    image: ghcr.io/fenicu/canterlot-speech-model:${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}\n'
+    } >"${dir}/compose.yaml"
+}
+
+case_begin "compose-check on the first compose release allows exactly the two update cases to be skipped"
+for variant in none plain; do
+    setup_release "compose-first-${variant}"
+    cutover_plan "${HAPPY_PLAN[@]}"
+    [ "${variant}" = none ] || gh_releases v1.0.0:plain v0.9.0:plain
+    run_release ship "${RVER}"
+    assert_eq "${RREL_RC}" "0" "[${variant}] exit 0"
+    assert_contains "${FAKE_ROOT}/state/calls.log" "${SKIPS}" "[${variant}] both update cases allowed to be skipped"
+    assert_eq "$(harness_call | grep -c -- '--previous-images' || true)" "0" "[${variant}] no previous images"
+    assert_eq "$(harness_call | grep -o -- '--allow-skip' | wc -l)" "2" "[${variant}] nothing else may be skipped"
+    assert_eq "$(calls_count 'docker local pull')" "1" "[${variant}] only the model is pulled"
+    teardown_case
+done
+case_end
+
+case_begin "compose-check passes the images of the previous compose release, taken by the digests of its compose.yaml"
+setup_release compose-previous
+cutover_plan "${HAPPY_PLAN[@]}"
+gh_releases v2.0.0:compose v1.0.9:draft v1.0.8:plain v1.0.7:pre v1.0.5:compose v0.9.0:compose
+previous_compose v1.0.5 5
+previous_compose v0.9.0 9
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "exit 0"
+[ "${RREL_RC}" = "0" ] || tail -20 "${FAKE_ROOT}/release.out"
+assert_contains "${FAKE_ROOT}/state/calls.log" "gh release download v1.0.5 " "the newest published compose release below this one"
+assert_eq "$(harness_call | grep -c -- '--previous-images' || true)" "1" "previous images passed"
+assert_eq "$(harness_call | grep -c -- '--allow-skip' || true)" "0" "no case may be skipped"
+k=0
+for n in "${IMAGES[@]}"; do
+    k=$((k + 1))
+    DIGEST="$(printf 'sha256:5%063d' "${k}")"
+    assert_contains "${FAKE_ROOT}/state/calls.log" "docker local pull ghcr.io/fenicu/canterlot-${n}@${DIGEST}" "${n} pulled by the released digest"
+    assert_eq "$(jq -r --arg n "${n}" '.[$n].id' "${FAKE_ROOT}/state/compose-e2e-previous.json" 2>/dev/null)" \
+        "sha256:$(printf '%s' "pulled ghcr.io/fenicu/canterlot-${n}@${DIGEST}" | sha256sum | cut -d' ' -f1)" "${n}: the local image id"
+done
+teardown_case
+case_end
+
+case_begin "compose-check does not take a failure to read the previous release for the first release"
+for variant in api-error no-digest; do
+    setup_release "compose-previous-${variant}"
+    cutover_plan "${HAPPY_PLAN[@]}"
+    gh_releases v1.0.0:compose
+    previous_compose v1.0.0 5
+    [ "${variant}" != api-error ] || : >"${FAKE_ROOT}/state/gh-api-error"
+    [ "${variant}" != no-digest ] || sed -i '/canterlot-worker@/d' "${FAKE_ROOT}/state/gh-previous/v1.0.0/compose.yaml"
+    run_release ship "${RVER}"
+    assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/compose-check" "[${variant}] stopped"
+    assert_eq "$(harness_call | grep -c . || true)$(calls_count 'docker local push')" "00" "[${variant}] harness not run, nothing pushed"
+    teardown_case
+done
+case_end
+
+case_begin "a denied pull of the speech model image stops compose-check and names the package"
+setup_release compose-model-denied
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/pull-denied-canterlot-speech-model"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/compose-check" "stopped at the compose check"
+assert_contains "${FAKE_ROOT}/release.out" "cannot pull ghcr.io/fenicu/canterlot-speech-model:gigaam-ml2-int8 without a login" "the reason"
+assert_contains "${FAKE_ROOT}/release.out" "https://github.com/users/fenicu/packages/container/canterlot-speech-model/settings" "the settings page"
+assert_eq "$(harness_call | grep -c . || true)$(calls_count 'docker local push')" "00" "harness not run, nothing pushed"
+rm -f "${FAKE_ROOT}/state/pull-denied-canterlot-speech-model"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "--continue after the package is public"
+teardown_case
+case_end
+
+case_begin "the harness runs under a gate lease with the released model repository"
+setup_release compose-lease
+cutover_plan "${HAPPY_PLAN[@]}"
+CANTERLOT_E2E_SPEECH_MODEL_REPO=ghcr.io/other/model run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "exit 0"
+assert_contains "${FAKE_ROOT}/state/calls.log" "canterlot-worker lease run --kind gate --label compose-e2e --" "under a gate lease"
+in_order "${FAKE_ROOT}/state/calls.log" "canterlot-worker lease run" "compose-e2e --images" && case_ok "the lease wraps the harness" || case_fail "harness outside the lease"
+assert_eq "$(cat "${FAKE_ROOT}/state/compose-e2e-env")" "model-repo=" "an override of the model repository does not reach the harness"
+teardown_case
+setup_release compose-lease-held
+cutover_plan "${HAPPY_PLAN[@]}"
+CANTERLOT_LEASE_HELD=outer run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(calls_count 'canterlot-worker lease run')" "0/0" "inside a lease no second one is taken"
 teardown_case
 case_end
 

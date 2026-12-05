@@ -231,6 +231,11 @@ EOF
 echo "compose-e2e $*" >>"${FAKE_ROOT}/state/calls.log"
 [ "${1:-}" = --images ] && [ "${3:-}" = --report ] || exit 2
 cp "$2" "${FAKE_ROOT}/state/compose-e2e-images.json" || exit 2
+echo "model-repo=${CANTERLOT_E2E_SPEECH_MODEL_REPO:-}" >"${FAKE_ROOT}/state/compose-e2e-env"
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+    [ "${args[i]}" != --previous-images ] || cp "${args[i + 1]}" "${FAKE_ROOT}/state/compose-e2e-previous.json" || exit 2
+done
 echo '{"cases":[]}' >"$4"
 if [ -e "${FAKE_ROOT}/state/compose-check-fail" ]; then echo "case fresh_bootstrap failed (fixture)"; exit 1; fi
 echo "all cases passed"
@@ -238,7 +243,18 @@ EOF
     # Программы сквозной проверки compose, которых может не быть там, где идут тесты.
     printf '#!/bin/sh\nexit 0\n' >"${FAKE_ROOT}/fake-bin/node"
     printf '#!/bin/sh\nexit 0\n' >"${FAKE_ROOT}/fake-bin/espeak-ng"
-    chmod +x "${FAKE_ROOT}/fake-bin/node" "${FAKE_ROOT}/fake-bin/espeak-ng"
+    # Аренда тяжёлых задач: настоящий canterlot-worker здесь недопустим — прогон тестов сам
+    # идёт под арендой, и ожидание gate изнутри неё не кончилось бы.
+    cat >"${FAKE_ROOT}/fake-bin/canterlot-worker" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-} ${2:-}" != "lease --help" ] || exit 0
+[ "${1:-} ${2:-}" = "lease run" ] || { echo "fake canterlot-worker: $*" >&2; exit 99; }
+echo "canterlot-worker $*" >>"${FAKE_ROOT}/state/calls.log"
+while [ "$1" != -- ]; do shift; done
+shift
+CANTERLOT_LEASE_HELD=fixture exec "$@"
+EOF
+    chmod +x "${FAKE_ROOT}/fake-bin/node" "${FAKE_ROOT}/fake-bin/espeak-ng" "${FAKE_ROOT}/fake-bin/canterlot-worker"
     chmod +x "${FAKE_ROOT}/gitbin/git" "${FAKE_ROOT}/fake-bin/cargo" "${r}"/scripts/*.sh "${r}"/scripts/deploy/*.sh \
         "${r}/scripts/compose-e2e/run.sh"
 }
@@ -272,6 +288,9 @@ make_release_repo() {
     cp "${REPO_ROOT}"/scripts/compose/*.sh "${REPO_ROOT}/scripts/compose/scan-layers.py" "${RREPO}/scripts/compose/"
     cp -r "${REPO_ROOT}/docker/compose" "${RREPO}/docker/"
     cp -r "${REPO_ROOT}/cli" "${RREPO}/"
+    cp "${REPO_ROOT}/scripts/lease.sh" "${RREPO}/scripts/"
+    export CANTERLOT_WORKER_BIN="${FAKE_ROOT}/fake-bin/canterlot-worker"
+    unset CANTERLOT_LEASE_HELD CANTERLOT_NO_LEASE CANTERLOT_LEASE_DRY CANTERLOT_E2E_SPEECH_MODEL_REPO
     # Временный вход в реестр — под FAKE_ROOT, а не в каталоге пользователя.
     export CANTERLOT_RELEASE_SECRET_DIR="${FAKE_ROOT}/secrets"
     mkdir -p "${CANTERLOT_RELEASE_SECRET_DIR}"
