@@ -1,60 +1,18 @@
 //! Собственный УЦ установки и сертификат gRPC хаба. Ключ УЦ живёт только в
 //! `/etc/canterlot/ca/` (root, 0600) и в контейнеры не монтируется.
 
-use std::{fmt::Write as _, fs, net::IpAddr};
-
-use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, SanType,
-};
-use sha2::{Digest, Sha256};
-use time::{Duration, OffsetDateTime};
+use std::{fs, net::IpAddr};
 
 use crate::{error::CtlError, fsx, layout::Layout};
 
-const CA_DAYS: i64 = 3650;
-const HUB_DAYS: i64 = 730;
+pub use canterlot_pki::{Ca, pin_of};
 
-pub struct Ca {
-    pub cert_der: Vec<u8>,
-    pub cert_pem: String,
-    key_pem: String,
-}
-
-impl std::fmt::Debug for Ca {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Ключ не попадает ни в журналы, ни в отладочный вывод.
-        f.debug_struct("Ca")
-            .field("cert_pem", &self.cert_pem)
-            .finish_non_exhaustive()
-    }
-}
-
-fn tls_error(err: rcgen::Error) -> CtlError {
+fn tls_error(err: canterlot_pki::PkiError) -> CtlError {
     CtlError::Other(format!("tls_error: {err}"))
 }
 
-fn ca_params() -> CertificateParams {
-    let mut params = CertificateParams::default();
-    let mut name = DistinguishedName::new();
-    name.push(DnType::CommonName, "canterlot installation CA");
-    params.distinguished_name = name;
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    let now = OffsetDateTime::now_utc();
-    params.not_before = now - Duration::days(1);
-    params.not_after = now + Duration::days(CA_DAYS);
-    params
-}
-
 pub fn new_ca() -> Result<Ca, CtlError> {
-    let key = KeyPair::generate().map_err(tls_error)?;
-    let cert = ca_params().self_signed(&key).map_err(tls_error)?;
-    Ok(Ca {
-        cert_der: cert.der().to_vec(),
-        cert_pem: cert.pem(),
-        key_pem: key.serialize_pem(),
-    })
+    canterlot_pki::new_ca().map_err(tls_error)
 }
 
 /// SAN хаба: известные установщику имена и адреса плюс `localhost` и `127.0.0.1`
@@ -75,72 +33,23 @@ pub fn hub_names(known: &[String]) -> Vec<String> {
 
 /// Возвращает (сертификат PEM, ключ PEM) хаба, подписанный УЦ.
 pub fn issue_hub_cert(ca: &Ca, names: &[String]) -> Result<(String, String), CtlError> {
-    let ca_key = KeyPair::from_pem(&ca.key_pem).map_err(tls_error)?;
-    let issuer = Issuer::from_ca_cert_pem(&ca.cert_pem, ca_key).map_err(tls_error)?;
-    let mut params = CertificateParams::default();
-    let mut dn = DistinguishedName::new();
-    dn.push(
-        DnType::CommonName,
-        names.first().map(String::as_str).unwrap_or("canterlot-hub"),
-    );
-    params.distinguished_name = dn;
-    params.subject_alt_names = names
-        .iter()
-        .map(|name| match name.parse::<IpAddr>() {
-            Ok(ip) => Ok(SanType::IpAddress(ip)),
-            Err(_) => name.clone().try_into().map(SanType::DnsName),
-        })
-        .collect::<Result<_, _>>()
-        .map_err(tls_error)?;
-    params.is_ca = IsCa::ExplicitNoCa;
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    params.use_authority_key_identifier_extension = true;
-    let now = OffsetDateTime::now_utc();
-    params.not_before = now - Duration::days(1);
-    params.not_after = now + Duration::days(HUB_DAYS);
-    let key = KeyPair::generate().map_err(tls_error)?;
-    let cert = params.signed_by(&key, &issuer).map_err(tls_error)?;
-    Ok((cert.pem(), key.serialize_pem()))
+    canterlot_pki::issue_hub_cert(ca, names).map_err(tls_error)
 }
 
 pub fn load_ca(layout: &Layout) -> Result<Ca, CtlError> {
     let dir = layout.ca_dir();
     let cert_pem = fs::read_to_string(dir.join("ca.crt"))?;
     let key_pem = fs::read_to_string(dir.join("ca.key"))?;
-    let parsed = pem_der(&cert_pem)?;
-    Ok(Ca {
-        cert_der: parsed,
-        cert_pem,
-        key_pem,
-    })
-}
-
-fn pem_der(pem: &str) -> Result<Vec<u8>, CtlError> {
-    let (_, parsed) = x509_parser::pem::parse_x509_pem(pem.as_bytes())
-        .map_err(|_| CtlError::Other("tls_error: bad certificate PEM".into()))?;
-    Ok(parsed.contents)
+    Ca::from_pem(cert_pem, key_pem).map_err(tls_error)
 }
 
 /// Записывает УЦ, только если его ещё нет: повторная установка не меняет доверие воркеров.
 pub fn save_ca(layout: &Layout, ca: &Ca) -> Result<(), CtlError> {
     let dir = layout.ca_dir();
     fsx::ensure_dir(&layout.root, &dir, 0o700)?;
-    fsx::write_new(&dir.join("ca.key"), ca.key_pem.as_bytes(), 0o600)?;
+    fsx::write_new(&dir.join("ca.key"), ca.key_pem().as_bytes(), 0o600)?;
     fsx::write_new(&dir.join("ca.crt"), ca.cert_pem.as_bytes(), 0o644)?;
     Ok(())
-}
-
-/// Отпечаток УЦ в форме `--pin`: `sha256:` и hex SHA-256 от DER.
-pub fn pin_of(der: &[u8]) -> String {
-    let mut out = String::from("sha256:");
-    for byte in Sha256::digest(der) {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 /// Имя или адрес для SAN: DNS-имя из букв, цифр, точек и дефисов или IP-адрес.
@@ -275,7 +184,7 @@ mod tests {
             / 86_400;
         assert!(ca_years >= 3650, "CA lifetime {ca_years} days");
 
-        let der = pem_der(&cert_pem).unwrap();
+        let der = canterlot_pki::pem_der(&cert_pem).unwrap();
         let (_, cert) = X509Certificate::from_der(&der).unwrap();
         cert.verify_signature(Some(ca_cert.public_key())).unwrap();
         assert_eq!(cert.issuer(), ca_cert.subject());
