@@ -208,9 +208,9 @@ services:
       timeout: 10s
       start_period: 40s
       retries: 6
-    # Запас над измеренным пиком 2,1–2,8 ГиБ; CPU — по числу потоков.
+    # Запас над измеренным пиком 2,1–2,8 ГиБ. Предела cpus нет: нагрузку ограничивают потоки,
+    # а предел больше числа процессоров хоста Docker отклоняет, и служба не создаётся.
     mem_limit: @SPEECH_MEM_LIMIT@
-    cpus: ${CANTERLOT_SPEECH_THREADS:-4}
     depends_on:
       speech-model:
         condition: service_completed_successfully

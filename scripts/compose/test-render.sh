@@ -140,6 +140,9 @@ check_base() {
         "$json" >/dev/null || fail "$label: метки пересоздания hub не совпадают с окружением init"
     # serve не читает CANTERLOT_*: настройки приходят ему только из hub.toml.
     jq -e '.services.hub.environment == null' "$json" >/dev/null || fail "$label: окружение hub не пустое"
+    # Docker не создаёт контейнер с пределом cpus больше числа процессоров хоста, поэтому
+    # по умолчанию предела нет ни у одной службы.
+    jq -e '[.services[] | select(.cpus != null)] == []' "$json" >/dev/null || fail "$label: предел cpus по умолчанию"
 }
 hub_marker=io.github.fenicu.canterlot.hub-toml.
 
@@ -207,7 +210,7 @@ if COMPOSE_PROJECT_NAME=second CANTERLOT_UPSTREAM_NET=172.31.50 CANTERLOT_CORE_S
     CANTERLOT_SPEECH_THREADS=8 config local >"$tmp/second.json"; then
     jq -e '.name == "second" and .services.web.networks.upstream.ipv4_address == "172.31.50.10" and .networks.upstream.ipam.config[0].subnet == "172.31.50.0/24" and .networks.core.ipam.config[0].subnet == "172.31.51.0/24" and .services.init.environment.CANTERLOT_UPSTREAM_SUBNET == "172.31.50.0/24" and .services.init.environment.CANTERLOT_CORE_SUBNET == "172.31.51.0/24"' \
         "$tmp/second.json" >/dev/null || fail 'второй стек: сети'
-    jq -e '.services.worker.user == "1001:1002" and .services.init.environment.CANTERLOT_UID == "1001" and .services.speech.cpus == 8' \
+    jq -e '.services.worker.user == "1001:1002" and .services.init.environment.CANTERLOT_UID == "1001" and .services.speech.environment.CANTERLOT_SPEECH_THREADS == "8" and .services.speech.cpus == null' \
         "$tmp/second.json" >/dev/null || fail 'второй стек: uid или потоки'
     jq -e '[.services.web.ports[] | .published] | sort == ["9443","9480"]' "$tmp/second.json" >/dev/null \
         || fail 'второй стек: порты'
