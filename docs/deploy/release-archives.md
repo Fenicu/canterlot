@@ -2,6 +2,8 @@
 
 В [выпусках на GitHub](https://github.com/Fenicu/canterlot/releases) лежат собранные хаб, воркер и PWA. Хаб и воркер собраны для x86_64 под glibc 2.41 и новее (Debian 13, Ubuntu 25.04 и новее). Подробности каждого шага — в [pilot.md](pilot.md), ключи конфигурации — в [конфигурации](../configuration.md). Собрать всё из исходников можно по [development.md](../development.md).
 
+Чтобы попробовать canterlot целиком в контейнерах, вместе с воркером, есть отдельная поставка: [установка в Docker Compose](compose.md).
+
 Понадобятся:
 
 - PostgreSQL 18 с базой в UTF-8;
