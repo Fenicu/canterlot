@@ -1381,6 +1381,11 @@ fn hub_toml_says_it_is_regenerated_and_can_disable_dictation() -> TestResult {
     assert!(text.starts_with("# Файл пересоздаётся при каждом запуске"));
     let value: toml::Value = toml::from_str(&text)?;
     assert_eq!(value["dictation"]["enabled"].as_bool(), Some(false));
+    // Том speech-run: служба compose-сборки создаёт сокет ровно здесь.
+    assert_eq!(
+        value["dictation"]["socket"].as_str(),
+        Some("/run/canterlot-speech/speech.sock")
+    );
     assert_eq!(
         value["manifest"].as_str(),
         Some("/etc/canterlot/manifest/installation.toml")
