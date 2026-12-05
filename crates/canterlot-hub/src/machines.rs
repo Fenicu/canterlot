@@ -17,17 +17,65 @@ pub enum RotateTokenError {
     Database(#[from] sqlx::Error),
 }
 
+/// Место воркера compose-установки в `machines.slot`: такая машина в базе одна.
+pub const SLOT_AIO_WORKER: &str = "aio-worker";
+
 pub async fn add(pool: &PgPool, owner_id: Uuid, name: &str) -> Result<NewMachine, sqlx::Error> {
+    insert(pool, owner_id, name, None).await
+}
+
+/// Машина на назначенном месте: строка, место и токен одной транзакцией. Занятое место
+/// отвергается уникальностью `machines.slot`.
+pub async fn add_with_slot(
+    pool: &PgPool,
+    owner_id: Uuid,
+    name: &str,
+    slot: &'static str,
+) -> Result<NewMachine, sqlx::Error> {
+    insert(pool, owner_id, name, Some(slot)).await
+}
+
+/// Машина, занимающая место, в том числе отозванная.
+pub async fn find_slot(
+    pool: &PgPool,
+    owner_id: Uuid,
+    slot: &str,
+) -> Result<Option<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("select id from machines where owner_id = $1 and slot = $2")
+        .bind(owner_id)
+        .bind(slot)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Действует ли этот токен именно у этой машины.
+pub async fn token_is_current(
+    pool: &PgPool,
+    machine_id: Uuid,
+    token: &str,
+) -> Result<bool, sqlx::Error> {
+    let digest = Sha256::digest(token.as_bytes());
+    let mut conn = pool.acquire().await?;
+    credential_active(&mut conn, machine_id, digest.as_slice()).await
+}
+
+async fn insert(
+    pool: &PgPool,
+    owner_id: Uuid,
+    name: &str,
+    slot: Option<&'static str>,
+) -> Result<NewMachine, sqlx::Error> {
     let token = new_token()?;
     let digest = Sha256::digest(token.as_bytes());
     let machine_id = Uuid::now_v7();
     let name = name.to_owned();
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
-            sqlx::query("insert into machines (id, owner_id, name) values ($1, $2, $3)")
+            sqlx::query("insert into machines (id, owner_id, name, slot) values ($1, $2, $3, $4)")
                 .bind(machine_id)
                 .bind(owner_id)
                 .bind(name)
+                .bind(slot)
                 .execute(&mut *conn)
                 .await?;
             sqlx::query(
@@ -208,6 +256,15 @@ pub async fn rotate_token(
         })
     })
     .await
+}
+
+/// Новый токен действующей машины. Отозванная остаётся отозванной: `MachineRevoked`,
+/// `revoked_at` не снимается.
+pub async fn rotate_token_keep_revoked(
+    pool: &PgPool,
+    machine_id: Uuid,
+) -> Result<Option<String>, RotateTokenError> {
+    rotate_token(pool, machine_id, false, false).await
 }
 
 async fn rotate_token_in_tx(

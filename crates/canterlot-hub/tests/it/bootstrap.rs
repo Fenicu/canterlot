@@ -456,7 +456,6 @@ async fn ownership_follows_worker_uid(pool: PgPool) -> TestResult {
     fx.env.worker_uid = 1000;
     fx.env.worker_gid = 1000;
     bootstrap(&fx).await?;
-    fs::write(fx.paths.worker_conf.join("token"), "x")?;
     fs::write(fx.paths.worker_conf.join("foreign"), "x")?;
     fx.env.worker_uid = 1001;
     fx.env.worker_gid = 1002;
@@ -466,7 +465,13 @@ async fn ownership_follows_worker_uid(pool: PgPool) -> TestResult {
         (meta.uid(), meta.gid())
     };
     assert_eq!(owner(&fx.paths.worker_conf), (1001, 1002));
-    assert_eq!(owner(&fx.paths.worker_conf.join("token")), (1001, 1002));
+    for name in WORKER_FILE_NAMES {
+        assert_eq!(
+            owner(&fx.paths.worker_conf.join(name)),
+            (1001, 1002),
+            "{name}"
+        );
+    }
     // Чужих файлов тома воркера `init` не трогает.
     assert_eq!(owner(&fx.paths.worker_conf.join("foreign")), (0, 0));
     assert_eq!(owner(&fx.paths.hub_toml()), (980, 980));
@@ -778,6 +783,197 @@ async fn cli_refusals_are_one_line(pool: PgPool) -> TestResult {
     Ok(())
 }
 
+fn slot_token(fx: &Fx) -> String {
+    fs::read_to_string(fx.paths.worker_conf.join("token")).unwrap()
+}
+
+async fn slot_machines(pool: &PgPool) -> Vec<Uuid> {
+    sqlx::query_scalar("select id from machines where slot = 'aio-worker'")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// (всего выдано токенов, действующих).
+async fn credentials(pool: &PgPool) -> (i64, i64) {
+    sqlx::query_as(
+        "select count(*), count(*) filter (where revoked_at is null) from machine_credentials",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn verified(pool: &PgPool, token: &str) -> Option<Uuid> {
+    canterlot_hub::machines::verify(pool, token).await.unwrap()
+}
+
+const WORKER_FILE_NAMES: [&str; 3] = ["worker.toml", "token", "ca.pem"];
+
+async fn worker_slot_created_once(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    let machines = slot_machines(&pool).await;
+    assert_eq!(machines.len(), 1);
+    assert_eq!(count(&pool, "machines").await, 1);
+    let token = slot_token(&fx);
+    assert_eq!(verified(&pool, &token).await, Some(machines[0]));
+    let mode = |name: &str| {
+        fs::metadata(fx.paths.worker_conf.join(name))
+            .unwrap()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(
+        WORKER_FILE_NAMES.map(mode),
+        [0o644, 0o600, 0o644],
+        "worker.toml, token, ca.pem"
+    );
+    assert_eq!(
+        fs::read(fx.paths.worker_conf.join("ca.pem"))?,
+        fs::read(fx.paths.tls_dir().join("ca.crt"))?
+    );
+    let before = files(&fx);
+    bootstrap(&fx).await?;
+    assert_eq!(slot_machines(&pool).await, machines);
+    assert_eq!(slot_token(&fx), token);
+    assert_eq!(credentials(&pool).await, (1, 1));
+    assert_eq!(
+        WORKER_FILE_NAMES.map(|name| files(&fx)[&format!("worker-conf/{name}")]),
+        WORKER_FILE_NAMES.map(|name| before[&format!("worker-conf/{name}")])
+    );
+    Ok(())
+}
+
+async fn worker_delivery_recovers_by_rotation(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    crash_after(&fx, Step::WorkerCommitted).await;
+    let machines = slot_machines(&pool).await;
+    assert_eq!(machines.len(), 1);
+    for name in WORKER_FILE_NAMES {
+        assert!(!fx.paths.worker_conf.join(name).exists(), "{name}");
+    }
+    bootstrap(&fx).await?;
+    assert_eq!(slot_machines(&pool).await, machines);
+    assert_eq!(count(&pool, "machines").await, 1);
+    assert_eq!(verified(&pool, &slot_token(&fx)).await, Some(machines[0]));
+    assert_eq!(credentials(&pool).await, (2, 1));
+    Ok(())
+}
+
+async fn worker_lost_volume_rotates(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    let machines = slot_machines(&pool).await;
+    let first = slot_token(&fx);
+    fs::remove_dir_all(&fx.paths.worker_conf)?;
+    bootstrap(&fx).await?;
+    let second = slot_token(&fx);
+    assert_ne!(second, first);
+    assert_eq!(slot_machines(&pool).await, machines);
+    assert_eq!(verified(&pool, &first).await, None);
+    assert_eq!(verified(&pool, &second).await, Some(machines[0]));
+
+    // Негодный токен в томе равен потерянному.
+    fs::write(fx.paths.worker_conf.join("token"), "garbage")?;
+    bootstrap(&fx).await?;
+    assert_eq!(verified(&pool, &slot_token(&fx)).await, Some(machines[0]));
+    assert_eq!(credentials(&pool).await, (3, 1));
+
+    // Слишком открытые права воркер не примет: токен тот же, права исправлены.
+    let token = fx.paths.worker_conf.join("token");
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o644))?;
+    let kept = slot_token(&fx);
+    bootstrap(&fx).await?;
+    assert_eq!(slot_token(&fx), kept);
+    assert_eq!(fs::metadata(&token)?.mode() & 0o777, 0o600);
+    Ok(())
+}
+
+async fn worker_revoked_stays_revoked(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    let machine = slot_machines(&pool).await[0];
+    assert!(canterlot_hub::machines::revoke(&pool, machine).await?);
+    let revoked_at = || async {
+        sqlx::query_scalar::<_, String>("select revoked_at::text from machine_credentials")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let at = revoked_at().await;
+
+    fs::remove_dir_all(&fx.paths.worker_conf)?;
+    let (ok, log) = cli_run(&fx, ORIGIN);
+    assert!(ok, "{log}");
+    assert!(log.contains("compose worker is revoked"), "{log}");
+    for name in WORKER_FILE_NAMES {
+        assert!(!fx.paths.worker_conf.join(name).exists(), "{name}");
+    }
+    assert_eq!(slot_machines(&pool).await, [machine]);
+    assert_eq!(count(&pool, "machines").await, 1);
+    assert_eq!(credentials(&pool).await, (1, 0));
+    assert_eq!(revoked_at().await, at);
+
+    // Отзыв при целом томе тоже не снимается и файлы не переписываются.
+    fs::write(fx.paths.worker_conf.join("token"), "left over")?;
+    bootstrap(&fx).await?;
+    assert_eq!(slot_token(&fx), "left over");
+    assert_eq!(credentials(&pool).await, (1, 0));
+    Ok(())
+}
+
+/// Том `worker-conf` пишет и uid воркера: подложенная ссылка не разыменовывается.
+async fn worker_conf_symlinks_are_not_followed(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    let outside = fx._dir.path().join("outside");
+    fs::create_dir(&outside)?;
+    let mut planted = Vec::new();
+    for name in WORKER_FILE_NAMES {
+        let path = fx.paths.worker_conf.join(name);
+        let target = outside.join(name);
+        // Цель повторяет настоящее содержимое: пройдя по ссылке, `init` счёл бы файл годным.
+        fs::copy(&path, &target)?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640))?;
+        fs::remove_file(&path)?;
+        std::os::unix::fs::symlink(&target, &path)?;
+        planted.push((path, target.clone(), fs::read(&target)?));
+    }
+    bootstrap(&fx).await?;
+    for (path, target, contents) in planted {
+        assert!(fs::symlink_metadata(&path)?.is_file(), "{path:?}");
+        assert_eq!(fs::read(&target)?, contents, "{target:?}");
+        assert_eq!(fs::metadata(&target)?.mode() & 0o777, 0o640, "{target:?}");
+    }
+    assert!(verified(&pool, &slot_token(&fx)).await.is_some());
+    Ok(())
+}
+
+const ORIGIN: &str = "http://localhost:8480";
+
+/// `bootstrap run` так, как его видит `docker compose logs init`.
+fn cli_run(fx: &Fx, origin: &str) -> (bool, String) {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_canterlot-hub"));
+    command
+        .args(["bootstrap", "run", "--root"])
+        .arg(fx._dir.path())
+        .args(["--database", fx.env.database.as_str()])
+        .env_clear()
+        .env("CANTERLOT_ORIGIN", origin);
+    // От root нулевой uid воркера отвергается, и действует значение по умолчанию.
+    if fx.env.worker_uid != 0 {
+        command
+            .env("CANTERLOT_UID", fx.env.worker_uid.to_string())
+            .env("CANTERLOT_GID", fx.env.worker_gid.to_string());
+    }
+    let output = command.output().unwrap();
+    (
+        output.status.success(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
 /// `bootstrap run` по этапам: классификация, первая установка и её обрыв, потеря томов,
 /// повторные запуски и смена настроек. Перед каждым случаем база возвращается к пустой.
 #[tokio::test]
@@ -815,6 +1011,11 @@ async fn bootstrap_cases() {
         ipv6_spellings_keep_the_certificate,
         no_connection_attempt_after_the_deadline,
         cli_refusals_are_one_line,
+        worker_slot_created_once,
+        worker_delivery_recovers_by_rotation,
+        worker_lost_volume_rotates,
+        worker_revoked_stays_revoked,
+        worker_conf_symlinks_are_not_followed,
     );
 }
 

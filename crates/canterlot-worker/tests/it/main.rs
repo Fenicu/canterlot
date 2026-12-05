@@ -89,6 +89,7 @@ mod codex_sandbox;
 mod codex_version_reap;
 mod codexbar_limits;
 mod codexbar_logging;
+mod compose_delivery;
 #[cfg(feature = "synthetic-adapter")]
 mod containment;
 mod delegated_mcp;

@@ -106,6 +106,17 @@ pub fn read_plain(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
+/// Обычный файл не длиннее `limit` байт; `None` — файла нет, по пути не обычный файл или
+/// он длиннее. Для томов, где пишет и другой uid: чужое содержимое там не ошибка.
+pub fn read_short(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let Some(file) = open_plain(path)? else {
+        return Ok(None);
+    };
+    let mut data = Vec::new();
+    file.take(limit + 1).read_to_end(&mut data)?;
+    Ok((data.len() as u64 <= limit).then_some(data))
+}
+
 /// Как [`write_atomic`], но файл с тем же содержимым не переписывается.
 pub fn write_if_changed(path: &Path, contents: &[u8], mode: u32) -> io::Result<()> {
     if let Some(mut file) = open_plain(path)? {

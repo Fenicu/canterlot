@@ -18,6 +18,7 @@ mod config;
 mod fresh;
 mod fsx;
 mod secrets;
+mod worker;
 
 pub use classify::{BrokenReason, InstallState, classify};
 pub use config::{BootstrapEnv, HostPort, TlsMode, caddy_upstream_ip, render_hub_toml};
@@ -122,6 +123,8 @@ pub enum Step {
     /// Транзакция установки зафиксирована, манифест ещё не переименован.
     InstallCommitted,
     Install,
+    /// Машина compose-воркера или новый токен зафиксированы, файлы ещё не записаны.
+    WorkerCommitted,
     Worker,
     Ownership,
     Signin,
@@ -265,7 +268,7 @@ async fn run_on(
     }
     hooks.after(Step::Install);
 
-    worker_step(pool, env, paths).await?;
+    worker::deliver(pool, paths, hooks).await?;
     hooks.after(Step::Worker);
     apply_ownership(env, paths).map_err(|error| BootstrapError::io("ownership", &error))?;
     hooks.after(Step::Ownership);
@@ -276,15 +279,6 @@ async fn run_on(
 
 /// Место для проверенного дампа перед миграцией инициализированной базы. Пока пусто.
 async fn backup_before_migration(_pool: &PgPool, _paths: &AioPaths) -> Result<(), BootstrapError> {
-    Ok(())
-}
-
-/// Место для машины compose-воркера и файлов в `worker-conf`. Пока пусто.
-async fn worker_step(
-    _pool: &PgPool,
-    _env: &BootstrapEnv,
-    _paths: &AioPaths,
-) -> Result<(), BootstrapError> {
     Ok(())
 }
 
