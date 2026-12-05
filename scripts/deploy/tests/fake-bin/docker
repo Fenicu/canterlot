@@ -193,6 +193,12 @@ with open(out, "wb") as file:
         echo "Login Succeeded"
         exit 0
         ;;
+    logout)
+        temp_config
+        rm -f "${DOCKER_CONFIG}/fake-login"
+        echo "Removing login credentials for ${2:-}"
+        exit 0
+        ;;
     push)
         temp_config
         [ -f "${DOCKER_CONFIG}/fake-login" ] || { echo "denied: not logged in" >&2; exit 1; }

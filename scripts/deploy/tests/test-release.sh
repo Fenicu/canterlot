@@ -1180,6 +1180,25 @@ assert_eq "$(pushes_of hub)" "1" "another failure is not retried"
 teardown_case
 case_end
 
+case_begin "the registry login is the gh user and every login is logged out, also when the phase fails"
+setup_release compose-logout
+cutover_plan "${HAPPY_PLAN[@]}"
+run_release ship "${RVER}"
+assert_contains "${FAKE_ROOT}/state/calls.log" "docker local login ghcr.io -u fixture-owner --password-stdin" "docker logs in as the gh user"
+assert_contains "${FAKE_ROOT}/state/calls.log" "regctl registry login ghcr.io -u fixture-owner --pass-stdin" "regctl logs in as the gh user"
+LOGINS="$(calls_count 'docker local login ghcr.io')"
+[ "${LOGINS}" -ge 1 ] && case_ok "logged in ${LOGINS} times" || case_fail "never logged in"
+assert_eq "$(calls_count 'docker local logout ghcr.io')" "${LOGINS}" "as many logouts as logins"
+teardown_case
+setup_release compose-logout-fail
+cutover_plan "${HAPPY_PLAN[@]}"
+: >"${FAKE_ROOT}/state/push-fail-web"
+run_release ship "${RVER}"
+assert_eq "$(calls_count 'docker local login ghcr.io')/$(calls_count 'docker local logout ghcr.io')" "1/1" "logged out when the phase stops"
+assert_no_token
+teardown_case
+case_end
+
 # Настоящий publish-release.sh по dist после выпуска стенда: Forgejo — подмена curl, GitHub —
 # fake-bin/gh.
 setup_publish() {

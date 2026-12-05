@@ -857,10 +857,12 @@ registry_regctl() { env DOCKER_CONFIG="$REGISTRY_DIR" REGCTL_CONFIG="$REGISTRY_D
 # цикл фаз и on_exit). Токен gh идёт только по конвейеру — не аргументом, не в лог и не в
 # конфиг пользователя.
 registry_open() {
-    local host=${REGISTRY%%/*} user=${REGISTRY#*/} base
+    local host=${REGISTRY%%/*} user base
     [[ -z $REGISTRY_DIR ]] || return 0
     gh_has_write_packages || finish "$(stop_status)" 1 \
         "the gh token has no write:packages scope, which $host needs: the owner runs 'gh auth refresh -s write:packages', then scripts/release.sh ship $VER --continue"
+    user=$(gh api user --jq .login) || user=""
+    [[ $user =~ ^[A-Za-z0-9-]+$ ]] || finish "$(stop_status)" 1 "cannot read the gh user name (gh api user) for the login to $host"
     # Адрес демона берётся из прежнего конфига: во временном нет контекстов docker.
     DOCKER_ENDPOINT=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}' 2>/dev/null || true)}
     base=${CANTERLOT_RELEASE_SECRET_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}}
@@ -873,8 +875,12 @@ registry_open() {
     gh auth token --hostname github.com | registry_regctl registry login "$host" -u "$user" --pass-stdin \
         || finish "$(stop_status)" 1 "regctl login to $host failed"
 }
+# Выход — из временного конфига: ~/.docker со входом пользователя не трогается ни при
+# входе, ни при выходе.
 registry_close() {
-    [[ -z $REGISTRY_DIR ]] || rm -rf -- "$REGISTRY_DIR"
+    [[ -n $REGISTRY_DIR ]] || return 0
+    registry_docker logout "${REGISTRY%%/*}" >/dev/null 2>&1 || true
+    rm -rf -- "$REGISTRY_DIR"
     REGISTRY_DIR=""
 }
 

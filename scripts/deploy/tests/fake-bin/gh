@@ -18,6 +18,7 @@ case "${1:-} ${2:-}" in
         fi
         ;;
     "auth token") printf '%s\n' "${token}" ;;
+    "api user") echo fixture-owner ;;
     "api "*) cat "${FAKE_ROOT}/state/gh-sha" ;;
     "release view")
         [ -d "${release}" ] || { echo "release not found" >&2; exit 1; }
