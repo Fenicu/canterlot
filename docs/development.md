@@ -142,6 +142,8 @@ cargo nextest run --workspace --exclude canterlot-speech --all-features
 sqlx и `testkit::db()` называют тестовые базы по пути теста, поэтому две копии на одном сервере удаляли бы базы друг друга.
 `down` и `psql` принимают ту же переменную.
 
+Тесты дампа перед миграцией (`it/bootstrap.rs`) берут `pg_dump` и `pg_restore` из `PATH`, если они не старше сервера (PostgreSQL 18, как в гейте); иначе запускают клиент внутри контейнера тестовой базы через `docker exec`, поэтому база должна быть поднята `scripts/test-db.sh`.
+
 ```bash
 scripts/test-db.sh psql
 scripts/test-db.sh down
