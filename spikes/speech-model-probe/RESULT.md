@@ -141,5 +141,94 @@ hidden 320 (совпадают). Мел — те же параметры (n_fft 
    `ConvInteger` без реализации — та же болезнь, что фронт ML2,
    решение то же); whole квантовать отдельно (здесь квантован только
    step: 948→240 МБ).
-6.
-...[truncated 3077 chars]
+6. `docs/` и конфиг (S): `dictation.md` §3.4 (состав пакета v4:
+   `*_encoder.onnx`, `*_stream_frontend.onnx`, `*_stream_step.onnx`,
+   `*_advance.onnx`, `*_e2e_decoder/joint.onnx`, токенизаторы,
+   `streaming.json`), `configuration.md` (пример `speech.toml` для v4),
+   `docs/deploy/pilot.md` §12.4 (экспорт и публикация пакета v4).
+
+### Parakeet: что вернуть
+
+Старый движок (коммит до `ad20aa809`) — `native.rs` на transcribe-cpp
+0.4.2: Parakeet Q8_0 + Silero VAD, оконный живой хвост (tentative каждые
+500 мс нового звука, только на GPU: `live.set_tentative(l.mode ==
+Mode::Gpu)`). Чтобы предложить Parakeet рядом с ML2 в compose-стеке:
+
+1. ASR-бэкенд (L): вернуть `NativeLoader`/`NativeAsr` на transcribe-cpp
+   рядом с GigaAM-бэкендом — выбор движка по конфигу (`native.rs`,
+   `engine.rs`, `server.rs`, `config.rs`: секция `[model]` с gguf-путём
+   вместо `[asr]` с `model_dir`). Два движка в одном бинарнике: фичи
+   `transcribe-cpp` + `ort` рядом, рост времени сборки и образа.
+2. Оконный хвост на CPU (M): окно считается полным проходом Parakeet
+   по всему сегменту — на CPU это ~1–2 с на окно против 320 мс шага
+   GigaAM; либо оставить «без хвоста на CPU» как было, и тогда Parakeet
+   в compose — только итог по сегментам.
+3. Словарь замен (S, общий): кириллицу Parakeet («сешн спон», «Мэйн»)
+   словарь закроет так же, как кириллицу ML2; мусорные латинские куски
+   («EQS», «WuD») не закроет ничто.
+4. Пакет и образ (S): GGUF 706 МБ + Silero VAD рядом с int8-пакетом ML2
+   в speech-образе: +0.7 ГБ к образу, отдельный каталог моделей,
+   отдельный sha256 в `speech.toml`.
+
+## Сколько стоит предложить каждую модель в compose-стеке
+
+| Модель | Правки движка | Пакет и сборка | Образ | Лимит памяти |
+| --- | --- | --- | --- | --- |
+| ML2 int8 (дефолт, уже есть) | 0 (закрыто #454) | готов, 1.5 ГБ, файлы-only OCI `canterlot-speech-model:<model_id>` | speech-образ +1.5 ГБ | 3 ГБ (пик 2.0–3.1) |
+| ML2 fp32 | 0, но без хвоста и с RSS 3.5–3.9 ГБ | тот же экспорт | тот же | 4.5 ГБ — не лезет в типовой контейнер, не предлагать |
+| Parakeet Q8_0 | L (второй бэкенд) + M (окно на CPU) | GGUF 706 МБ + VAD, sha в конфиге | +0.7 ГБ | 1.5 ГБ (пик 1.2) |
+| v4 | M (пп. 1–4 выше) + M (пакет) + S (доки) | экспорт + квантование с исключением 8 Conv, ~1.4 ГБ int8 | +1.4 ГБ | 2.5 ГБ (пик 1.7 int8 / 2.4 fp32) |
+
+Хостинг пакетов — как в T12: файлы-only OCI-образы
+`ghcr.io/fenicu/canterlot-speech-model:<model_id>` с пином по digest
+и записью manifest sha256 в репозитории; релизные сборки экспорт не
+перезапускают. Вторая модель в стеке — второй том модели + выбор
+в `compose.yaml` и рендер `speech.toml` (S).
+
+## Прямой ответ
+
+- Предлагать: **ML2 int8** (единственная). Дефолт — она же.
+- Не предлагать: **v4** (хуже IT, больше пакет, порт M+M+S ради русского
+  слабее) и **Parakeet** (хуже точность везде, хвоста нет, латиница —
+  мусор; цена L+M за текст хуже дефолта).
+- Если места мало: ML2 int8 всё равно (1.5 ГБ) — Parakeet не замена,
+  это другая, худшая диктовка, а не «та же, но меньше».
+
+## Точные команды таймируемых прогонов
+
+Gate (клипы + v4 + v4rss), 1315 с:
+
+```bash
+canterlot-worker lease run --kind gate --label speech-model-probe -- \
+  bash spikes/speech-model-probe/run-timed.sh gate
+```
+
+`load1` на старте секций: clips 21.07; v4 2.89, v4-stream-fp32-t4 2.89,
+v4-stream-int8-t4 1.18, v4-stream-fp32-t8 1.22, v4-stream-int8-t8 1.17;
+v4rss 1.14, mel dump 1.14, v4-ort-fp32-t4 1.13, v4-ort-int8-t4 2.35,
+v4-ort-fp32-t8 2.66, v4-ort-int8-t8 4.70; везде `nproc=36`.
+
+Build (WER всех моделей + IT), 2960 с:
+
+```bash
+canterlot-worker lease run --kind build --label speech-model-probe-wer -- \
+  bash spikes/speech-model-probe/run-timed.sh wer
+```
+
+`load1`: wer start 19.69; ml2-fp32 fleurs 19.69; ml2-int8 fleurs 14.71;
+parakeet fleurs 10.32; ml2-fp32 golos 16.91; ml2-int8 golos 14.01;
+parakeet golos 14.50; ml2-fp32 podlodka 11.90; ml2-int8 podlodka 9.01;
+parakeet podlodka 8.59; ml2-fp32 IT 9.46; ml2-int8 IT 9.16;
+parakeet IT 8.48; везде `nproc=36` (нагрузка влияет только на скорость,
+текст от неё не зависит).
+
+Сводка и скоринг (без lease):
+
+```bash
+./spikes/speech-model-probe/run.sh score
+python3 spikes/speech-model-probe/scripts/summarize.py --out <results>
+```
+
+Все числа выше — медианы трёх повторов `probe --realtime --json`
+(клипы) и `bench`/`bench_old` (WER/IT), плюс `v4-ort-*.json` (чистый ORT
+без torch) и `v4-stream-*.log`.
