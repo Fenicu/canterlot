@@ -1019,7 +1019,7 @@ rm -f "${FAKE_ROOT}/state/remote-digest-hub"
 : >"${FAKE_ROOT}/state/calls.log"
 run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "0" "matching digests: continue succeeds"
-assert_eq "$(calls_count 'docker local push')" "2" "only the missing worker and speech are pushed"
+assert_eq "$(calls_count "docker local push .*:${RVER}")" "2" "only the missing worker and speech are pushed"
 assert_eq "$(calls_count 'docker local build')$(calls_count 'compose-e2e')" "00" "images are not rebuilt or rechecked"
 teardown_case
 
@@ -1183,7 +1183,8 @@ for side in forgejo ghcr; do
 done
 case_end
 
-pushes_of() { grep -c "^docker local push git.fenicu.com/fenicu/canterlot-$1:" "${FAKE_ROOT}/state/calls.log" || true; }
+# Отправки самой версии (latest — отдельно, фаза promote).
+pushes_of() { grep -c "^docker local push git.fenicu.com/fenicu/canterlot-$1:${RVER}" "${FAKE_ROOT}/state/calls.log" || true; }
 
 case_begin "a denied push of a new package is retried exactly once"
 setup_release compose-deny-once
@@ -1475,7 +1476,7 @@ rm -f "${FAKE_ROOT}/state/mirror-deny-worker"
 : >"${FAKE_ROOT}/state/calls.log"
 run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "0" "--continue succeeds"
-assert_eq "$(calls_count 'docker local push')" "0" "nothing pushed again"
+assert_eq "$(calls_count "docker local push .*:${RVER}")" "0" "nothing pushed again"
 assert_eq "$(calls | grep -c "^regctl image copy .* ${GHCR_REG}/canterlot-[a-z]*:${RVER}" || true)" "2" "only the missing mirrors"
 teardown_case
 case_end
