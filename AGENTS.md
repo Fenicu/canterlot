@@ -17,7 +17,8 @@ canterlot is a self-hosted control plane for AI coding agents (Claude Code, Code
 | `web/` | Static SvelteKit PWA; `testing/fake-hub` is the mock hub, `e2e/` is a Playwright harness for one-off checks and README screenshots |
 | `scripts/` | Checks, gate, release, deploy tooling (`scripts/deploy/`) |
 | `docs/` | `development.md` (dev details), `configuration.md`, `design/` (state machines, API contract), `deploy/`, `api/` (generated contracts), `adr/` |
-| `docker/`, `spikes/` | Gate and release-build images; stage-0 prototypes (not product code) |
+| `docker/`, `spikes/` | Gate and release-build images, compose-install images and templates (`docker/compose/`); stage-0 prototypes (not product code) |
+| `cli/` | Agent CLI pins for the compose worker image (`cli-manifest.json`, npm locks); kept equal to `docs/configuration.md` by `cli_manifest_matches_docs` |
 
 Local, untracked: `.superpowers/` (gate attestations, deploy state, specs, carry notes), `target/`, `web/node_modules`, `web/build`, `web/e2e/tmp/`.
 
