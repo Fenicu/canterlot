@@ -70,6 +70,17 @@ while read -r image; do
     esac
 done < <(sed -n 's/^ *image: *//p' "$tmp/release/compose.yaml")
 
+# Обновление заменяет compose.yaml, поэтому файл не предлагает раскомментировать в нём свои
+# монтирования хоста, а отсылает к compose.override.yaml.
+for dir in local release; do
+    if grep -nE '^[[:space:]]*#[[:space:]]*-[[:space:]]+[~./$][^[:space:]]*:/' "$tmp/$dir/compose.yaml"; then
+        fail "$dir: в compose.yaml закомментированные монтирования хоста"
+    fi
+    grep -q 'compose\.override\.yaml' "$tmp/$dir/compose.yaml" \
+        && grep -q 'docs/deploy/compose\.md' "$tmp/$dir/compose.yaml" \
+        || fail "$dir: compose.yaml не отсылает к compose.override.yaml и docs/deploy/compose.md"
+done
+
 # --- docker compose config ---
 compose=()
 if docker compose version >/dev/null 2>&1; then

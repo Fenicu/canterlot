@@ -162,10 +162,8 @@ services:
       - worker-conf:/worker-conf:ro
       - worker-home:/home/canterlot
       - ${CANTERLOT_PROJECTS:-./projects}:/workspace
-      # Необязательно: git-идентичность и ключи хоста. Агент в режиме bypass может их
-      # прочитать, поэтому монтируйте только то, что готовы ему доверить.
-      # - ~/.gitconfig:/home/canterlot/.gitconfig:ro
-      # - ~/.ssh:/home/canterlot/.ssh:ro
+      # Git-настройки и ключи ssh хоста подключайте не здесь (обновление заменяет этот файл),
+      # а в compose.override.yaml: см. docs/deploy/compose.md.
     depends_on:
       init:
         condition: service_completed_successfully
