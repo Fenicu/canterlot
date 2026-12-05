@@ -35,7 +35,14 @@ case "${1:-} ${2:-}" in
         if [[ " $* " == *" --json "* ]]; then ls -A "${release}"; fi
         ;;
     "release create") mkdir -p "${release}" ;;
-    "release upload") cp "$4" "${release}/" ;;
+    "release upload")
+        # state/gh-fail-after — после стольких загрузок соединение рвётся.
+        if [ -f "${FAKE_ROOT}/state/gh-fail-after" ] && [ "$(find "${release}" -type f | wc -l)" -ge "$(cat "${FAKE_ROOT}/state/gh-fail-after")" ]; then
+            echo "upload interrupted (fixture)" >&2
+            exit 1
+        fi
+        cp "$4" "${release}/"
+        ;;
     "release download")
         pattern="" dir=""
         shift 3

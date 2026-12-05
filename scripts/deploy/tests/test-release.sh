@@ -1393,7 +1393,14 @@ case "${url}" in
             [ -e "${f}" ] && printf '{"name":"%s","browser_download_url":"https://forge.test/dl/%s"}\n' "${f##*/}" "${f##*/}"
         done | jq -s '{id: 1, assets: .}'
         ;;
-    */assets\?name=*) cp "${file}" "${store}/${url##*name=}" ;;
+    */assets\?name=*)
+        # state/forgejo-fail-after — после стольких загрузок соединение рвётся.
+        if [ -f "${FAKE_ROOT}/state/forgejo-fail-after" ] && [ "$(find "${store}" -type f | wc -l)" -ge "$(cat "${FAKE_ROOT}/state/forgejo-fail-after")" ]; then
+            echo "fake-forgejo: upload interrupted" >&2
+            exit 22
+        fi
+        cp "${file}" "${store}/${url##*name=}"
+        ;;
     https://forge.test/dl/*) cp "${store}/${url##*/}" "${out}" ;;
     */push_mirrors-sync) ;;
     *) echo "fake-forgejo: unknown ${url}" >&2; exit 22 ;;
@@ -1449,6 +1456,52 @@ assert_not_contains "${FAKE_ROOT}/state/curl-argv" "fixture-forgejo-token" "the 
 [ ! -e "${FAKE_ROOT}/state/curl-bad-mode" ] && case_ok "the header file is 0600" || case_fail "header file mode"
 assert_eq "$(grep -rl fixture-forgejo-token "${TMPDIR}" 2>/dev/null || true)" "" "no copy of the token is left behind"
 teardown_case
+case_end
+
+# Загрузка оборвалась на середине: повтор сверяет уже лежащее, досылает недостающее и
+# останавливается на файле с другим содержимым.
+case_begin "an interrupted partial upload is resumed: published files compared, missing uploaded, different bytes stop"
+for service in forgejo gh; do
+    for outcome in resume differs; do
+        setup_publish "publish-partial-${service}-${outcome}"
+        D="$(dist_dir)"
+        store="${FAKE_ROOT}/state/forgejo"
+        [ "${service}" = forgejo ] || store="${FAKE_ROOT}/state/gh-release"
+        echo 3 >"${FAKE_ROOT}/state/${service}-fail-after"
+        run_publish
+        [ "${PUB_RC}" != "0" ] && case_ok "[${service}/${outcome}] the interrupted publication fails" || case_fail "[${service}/${outcome}] interrupted run succeeded"
+        mapfile -t HAD < <(find "${store}" -type f -printf '%f\n' | LC_ALL=C sort)
+        assert_eq "${#HAD[@]}" "3" "[${service}/${outcome}] three assets stored before the break"
+        TOTAL="$(wc -l <"${D}/assets.inventory")"
+        rm -f "${FAKE_ROOT}/state/${service}-fail-after"
+        [ "${outcome}" = resume ] || printf 'cut' >"${store}/${HAD[1]}"
+        : >"${FAKE_ROOT}/state/calls.log"
+        run_publish
+        if [ "${service}" = forgejo ]; then
+            uploads="$(calls_count 'assets?name=')"
+            compared() { calls_count "forgejo https://forge.test/dl/$1\$"; }
+        else
+            uploads="$(calls_count 'gh release upload')"
+            compared() { calls_count "gh release download .*--pattern $1 "; }
+        fi
+        if [ "${outcome}" = resume ]; then
+            assert_eq "${PUB_RC}" "0" "[${service}] resume: exit 0"
+            for name in "${HAD[@]}"; do
+                assert_eq "$(compared "${name}")" "1" "[${service}] ${name}: compared, not trusted by name"
+            done
+            assert_eq "${uploads}" "$((TOTAL - 3))" "[${service}] only the missing ones uploaded"
+            for f in $(cat "${D}/assets.inventory"); do
+                cmp -s "${D}/publish/${f}" "${store}/${f}" || case_fail "[${service}] ${f} differs after the resume"
+            done
+        else
+            [ "${PUB_RC}" != "0" ] && case_ok "[${service}] different bytes stop the publication" || case_fail "[${service}] different bytes accepted"
+            assert_contains "${FAKE_ROOT}/publish.out" "${HAD[1]}" "[${service}] the differing asset is named"
+            assert_eq "${uploads}" "0" "[${service}] nothing uploaded after the difference"
+            assert_eq "$(cat "${store}/${HAD[1]}")" "cut" "[${service}] the published asset is not replaced"
+        fi
+        teardown_case
+    done
+done
 case_end
 
 case_begin "publish-release.sh refuses a dist without the asset inventory"
