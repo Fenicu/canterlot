@@ -1737,3 +1737,33 @@ async fn older_binary_refuses() -> TestResult {
     assert_eq!(count(&pool, "aio_first").await, 0);
     Ok(())
 }
+
+/// Прежний хаб перезапустился, пока `init` обновлял: его отметка относится к схеме, с
+/// которой база уже ушла, и не разрешает снять дамп промежуточной.
+#[tokio::test]
+async fn start_on_a_left_schema_keeps_the_attempt() -> TestResult {
+    let (_pool, mut fx) = installed().await;
+    upgrade(&fx, &[FIRST, BROKEN_SECOND]).await.unwrap_err();
+    let original = dumps(&fx);
+    record_start(&fx.paths.started_marker(), schema_of_binary())?;
+    fx.env.pg_tools.pg_dump = vec!["false".into()];
+    upgrade(&fx, &[FIRST, SECOND]).await?;
+    assert_eq!(dumps(&fx), original);
+    Ok(())
+}
+
+/// Базу вернули на схему старше той, с которой начиналась попытка: её дамп не про эту базу.
+#[tokio::test]
+async fn database_behind_the_attempt_is_dumped_anew() -> TestResult {
+    let (_pool, fx) = installed().await;
+    upgrade(&fx, &[(900_001, "select 1/0")]).await.unwrap_err();
+    let first = dumps(&fx);
+    let mut record = attempt(&fx);
+    record["from"] = "900000".into();
+    fs::write(fx.paths.backups.join("attempt.json"), record.to_string())?;
+    upgrade(&fx, &[FIRST]).await?;
+    assert_eq!(dumps(&fx).len(), 2);
+    assert_ne!(attempt(&fx)["dump"], first[0].as_str());
+    assert_eq!(attempt(&fx)["from"], schema_of_binary().to_string());
+    Ok(())
+}

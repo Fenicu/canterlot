@@ -1,9 +1,9 @@
 //! Проверенный дамп перед миграцией инициализированной базы и учёт попытки обновления в
 //! `backups/attempt.json`.
 //!
-//! Попытка открыта (`migrating`), пока хаб не стартовал после неё. Повтор открытой попытки
-//! берёт её дамп и не снимает новый: база может стоять на промежуточной схеме, а
-//! откатываться нужно к исходной. Об успешном старте говорит отметка, которую `serve`
+//! Попытка открыта (`migrating`), пока хаб не стартовал на целевой или на нынешней схеме.
+//! Повтор открытой попытки берёт её дамп и не снимает новый: база может стоять на
+//! промежуточной схеме, а откатываться нужно к исходной. Об успешном старте говорит отметка, которую `serve`
 //! пишет в `hub-data` ([`record_start`]): тома `backups` у хаба нет. Следующий `bootstrap`
 //! закрывает по ней попытку и только тогда убирает лишние дампы.
 
@@ -228,7 +228,8 @@ fn read_start(paths: &AioPaths) -> Result<Option<i64>, BootstrapError> {
     Ok(text.and_then(|text| text.trim().parse().ok()))
 }
 
-/// Отметка относится к тому, что было до попытки: убирается до записи о ней.
+/// Отметка относится к тому, что было до попытки. Убирается после записи о ней: обрыв
+/// между ними даст лишний дамп, а в обратном порядке ожила бы прежняя запись.
 fn forget_start(paths: &AioPaths) -> Result<(), BootstrapError> {
     if fsx::exists(&paths.started_marker()).map_err(io_error)? {
         fsx::remove_durable(&paths.started_marker()).map_err(io_error)?;
@@ -307,9 +308,12 @@ pub(super) async fn before_migration(
                     attempt.state = AttemptState::Complete;
                     write_attempt(paths, &attempt)?;
                 }
-                // Хаб стартовал на прежней: он работал и писал в базу, попытка кончилась.
-                Some(_) => {}
-                None => open = Some(attempt.clone()),
+                // Хаб стартовал на нынешней схеме: он работал и писал в базу, попытка
+                // кончилась.
+                Some(schema) if schema >= from => {}
+                // Отметки нет, или база с тех пор ушла дальше неё (прежний хаб
+                // перезапустился посреди обновления): схема может быть промежуточной.
+                _ => open = Some(attempt.clone()),
             }
         }
         if attempt.state == AttemptState::Complete
@@ -324,7 +328,8 @@ pub(super) async fn before_migration(
     }
 
     let tool = HubDump { tools, database };
-    if let Some(mut attempt) = open {
+    // База позади начала попытки: её откатили дальше, и тот дамп не про неё.
+    if let Some(mut attempt) = open.filter(|open| open.from.parse().is_ok_and(|f: i64| f <= from)) {
         match canterlot_dbtools::verify(&tool, &paths.backups.join(&attempt.dump)).await {
             Ok(()) => {
                 tracing::info!(
@@ -333,8 +338,8 @@ pub(super) async fn before_migration(
                     "retrying the update with its original dump"
                 );
                 attempt.to = to.to_string();
-                forget_start(paths)?;
-                return write_attempt(paths, &attempt);
+                write_attempt(paths, &attempt)?;
+                return forget_start(paths);
             }
             // Ни одна миграция не прошла: схема та же, и новый дамп ничего не теряет.
             Err(_) if attempt.from == from.to_string() => {}
@@ -356,7 +361,6 @@ pub(super) async fn before_migration(
     let name = dump_name(paths, from, to, Utc::now()).map_err(io_error)?;
     canterlot_dbtools::dump_verified(&tool, &paths.backups.join(&name)).await?;
     tracing::info!(kind = "backup_dumped", dump = %name, from, to, "database dumped and verified");
-    forget_start(paths)?;
     write_attempt(
         paths,
         &Attempt {
@@ -365,5 +369,6 @@ pub(super) async fn before_migration(
             dump: name,
             state: AttemptState::Migrating,
         },
-    )
+    )?;
+    forget_start(paths)
 }
