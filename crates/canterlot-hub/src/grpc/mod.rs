@@ -92,6 +92,7 @@ pub const KNOWN_OPTIONAL_CAPABILITIES: &[&str] = &[
     crate::session::CAPABILITY_FORGET_CONVERSATION_V1,
     crate::session::CAPABILITY_GOALS_V1,
     crate::memory::CAPABILITY_MEMORY_SCOPE_V1,
+    crate::session::CAPABILITY_MCP_SERVERS_V1,
 ];
 
 #[tonic::async_trait]

@@ -245,6 +245,7 @@ struct Supervisor {
     compact_v1: bool,
     send_now_v1: bool,
     background_v1: bool,
+    mcp_servers_v1: bool,
     session_tools_v1: bool,
     /// Хаб включил подсказки и знает запись `PromptSuggested`.
     prompt_suggestions: bool,
@@ -479,6 +480,7 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         turn_started: None,
         pilot_v1: false,
         todo_v1: false,
+        mcp_servers_v1: false,
         compact_v1: false,
         send_now_v1: false,
         background_v1: false,
@@ -1489,6 +1491,31 @@ impl Supervisor {
         Ok(())
     }
 
+    fn on_mcp_servers(
+        &mut self,
+        servers: Vec<canterlot_proto::worker::v1::McpServerStatus>,
+    ) -> Result<(), SupervisorError> {
+        if !self.mcp_servers_v1 {
+            return Ok(());
+        }
+        let servers = servers
+            .into_iter()
+            .take(64)
+            .map(|server| canterlot_proto::worker::v1::McpServerStatus {
+                name: server.name.chars().take(128).collect(),
+                status: server.status.chars().take(64).collect(),
+            })
+            .collect();
+        self.record(Body::McpServersChanged(
+            canterlot_proto::worker::v1::McpServersChanged {
+                execution_id: self.spec.execution_id.to_string(),
+                generation: self.spec.generation,
+                servers,
+            },
+        ))?;
+        Ok(())
+    }
+
     fn on_todo(
         &mut self,
         lane: Option<Uuid>,
@@ -2029,6 +2056,7 @@ impl Supervisor {
         self.compact_v1 = start.compact_v1;
         self.send_now_v1 = start.send_now_v1;
         self.background_v1 = start.background_v1;
+        self.mcp_servers_v1 = start.mcp_servers_v1;
         self.session_tools_v1 = start.session_tools_v1;
         self.prompt_suggestions = start.prompt_suggestions && !start.isolate_mcp;
         self.workdir = Some(PathBuf::from(&start.workdir));
@@ -3009,6 +3037,7 @@ impl Supervisor {
             }
             AdapterEvent::Media { block_id, source } => self.on_media(block_id, source)?,
             AdapterEvent::TodoUpdated { lane, items } => self.on_todo(lane, items)?,
+            AdapterEvent::McpServers { servers } => self.on_mcp_servers(servers)?,
             AdapterEvent::PromptSuggested { text } => self.on_prompt_suggestion(text)?,
             AdapterEvent::BackgroundWork { tasks, wake_turn } => {
                 self.on_background(tasks, wake_turn)?
@@ -4360,6 +4389,7 @@ mod tests {
             turn_started: None,
             pilot_v1: false,
             todo_v1: false,
+            mcp_servers_v1: false,
             compact_v1: true,
             send_now_v1: true,
             background_v1: false,

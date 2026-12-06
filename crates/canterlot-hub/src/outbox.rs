@@ -237,6 +237,13 @@ fn to_proto_with_capability(
     {
         return Err(OutboxError::CapabilityMissing);
     }
+    // Воркер без `mcp_servers_v1` взял бы список из worker.toml и дал делегату не тот набор.
+    if row.kind == "start_execution"
+        && row.payload.get("delegate_mcp_servers").is_some()
+        && !has(crate::session::CAPABILITY_MCP_SERVERS_V1)
+    {
+        return Err(OutboxError::CapabilityMissing);
+    }
     // Воркер без `remote_spawn_v1` не сверил бы каталоги с каноническими: хаб проверил их по тексту.
     if row.kind == "start_execution"
         && remote_flag(&row.payload)
@@ -477,6 +484,17 @@ pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxErro
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
+            delegate_mcp: row
+                .payload
+                .get("delegate_mcp_servers")
+                .and_then(Value::as_array)
+                .map(|names| canterlot_proto::worker::v1::McpDelegation {
+                    names: names
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                }),
             prompt_suggestions: row
                 .payload
                 .get("prompt_suggestions")

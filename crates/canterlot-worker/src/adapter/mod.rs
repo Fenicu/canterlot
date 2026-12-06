@@ -633,6 +633,10 @@ pub enum AdapterEvent {
     Limits {
         call_id: Uuid,
     },
+    /// Какие MCP-серверы CLI подключил: имя и слово статуса самого CLI.
+    McpServers {
+        servers: Vec<canterlot_proto::worker::v1::McpServerStatus>,
+    },
     /// Полный список задач агента. `lane` — блок вызова субагента, у основного агента `None`.
     TodoUpdated {
         lane: Option<Uuid>,
@@ -703,6 +707,10 @@ impl fmt::Debug for AdapterEvent {
                 .field("request_id", request_id)
                 .field("kind", kind)
                 .field("payload", &"[REDACTED]")
+                .finish(),
+            Self::McpServers { servers } => f
+                .debug_struct("McpServers")
+                .field("count", &servers.len())
                 .finish(),
             Self::RequestClosed { request_id, .. } => f
                 .debug_struct("RequestClosed")

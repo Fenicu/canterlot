@@ -128,7 +128,45 @@ message ControlUp {
     // Только при согласованной возможности instructions_write_v1: список, чтение и запись
     // файлов инструкций проекта.
     ProjectInstructionsReply project_instructions = 22;
+    // Только при согласованной возможности mcp_servers_v1: настроенные MCP-серверы
+    // каждого CLI на машине. Список читается по запросу и нигде не хранится.
+    McpServersOverview mcp_servers = 23;
   }
+}
+
+// Запрос списка настроенных MCP-серверов; ответ приходит `McpServersOverview` с тем же
+// `request_id`. Секреты конфигураций не покидают машину.
+message RequestMcpServers {
+  string request_id = 1;
+}
+
+message McpServerInfo {
+  string name = 1;
+  // user, project, local, plugin, managed — слово самого CLI.
+  string scope = 2;
+  // stdio, http или sse.
+  string transport = 3;
+  // Только имя файла команды stdio, без аргументов.
+  string command = 4;
+  // Только хост удалённого сервера, без схемы, учётных данных, пути и запроса.
+  string host = 5;
+  bool enabled = 6;
+}
+
+message McpCliServers {
+  // claude_code, codex, opencode или pi.
+  string harness = 1;
+  bool installed = 2;
+  // config — список разобран из пользовательской конфигурации.
+  string source = 3;
+  // Короткий код ошибки чтения; пусто при успехе.
+  string error = 4;
+  repeated McpServerInfo servers = 5;
+}
+
+message McpServersOverview {
+  string request_id = 1;
+  repeated McpCliServers clis = 2;
 }
 
 // Задача владельца: `spec_json` — те же поля, что у `job_run` (`shell`, `labels`, `source`,
@@ -186,6 +224,8 @@ message ControlDown {
     // Только при согласованной возможности instructions_write_v1: список, чтение и
     // запись файлов инструкций проекта.
     ProjectInstructionsRequest project_instructions = 19;
+    // Только при согласованной возможности mcp_servers_v1.
+    RequestMcpServers request_mcp_servers = 20;
   }
 }
 
@@ -578,6 +618,14 @@ message StartExecution {
   // машины. Воркер отказывает (`workdir_not_canonical`), если каталог запуска или источник
   // рабочей копии не равен своему каноническому виду.
   bool remote = 17;
+  // Только при согласованной возможности mcp_servers_v1: действующий список серверов
+  // владельца для делегата. Отсутствие — воркер берёт `[execution].delegate_mcp_servers`;
+  // пустой список — владелец снял все переключатели.
+  McpDelegation delegate_mcp = 18;
+}
+
+message McpDelegation {
+  repeated string names = 1;
 }
 
 // Изолированная рабочая копия git: путь воркер строит сам из корня рабочих копий.
@@ -677,7 +725,22 @@ message RecordBody {
     RunnerPrepareFailed runner_prepare_failed = 58;
     // Только при согласованной возможности forget_conversation_v1.
     ConversationForgotten conversation_forgotten = 59;
+    // Только при согласованной возможности mcp_servers_v1: какие MCP-серверы CLI
+    // этой сессии подключил. Полный снимок, новая запись заменяет прежнюю.
+    McpServersChanged mcp_servers_changed = 60;
   }
+}
+
+message McpServerStatus {
+  string name = 1;
+  // Слово CLI как есть; PWA переводит его в свой статус и показывает сырым в подсказке.
+  string status = 2;
+}
+
+message McpServersChanged {
+  string execution_id = 1;
+  uint64 generation = 2;
+  repeated McpServerStatus servers = 3;
 }
 
 message RunnerPrepareFailed {

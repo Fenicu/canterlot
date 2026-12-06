@@ -255,6 +255,28 @@ export function putMachineRemoteWork(
   );
 }
 
+// Настроенные MCP-серверы машины и выбор «Давать делегатам».
+export function getMachineMcpServers(
+  machineId: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["get__api_v1_machines__id__mcp_servers"]>>> {
+  return http("GET", `/api/v1/machines/${id(machineId)}/mcp-servers`, undefined, opts);
+}
+
+export function putMachineMcpDelegation(
+  machineId: string,
+  body: Body<operations["put__api_v1_machines__id__mcp_servers_delegation"]>,
+  key: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["put__api_v1_machines__id__mcp_servers_delegation"]>>> {
+  return http(
+    "PUT",
+    `/api/v1/machines/${id(machineId)}/mcp-servers/delegation`,
+    body,
+    keyed(key, opts),
+  );
+}
+
 // Коды привязки: список ожидающих, выдача, перевыпуск и отзыв.
 export function pendingMachines(
   opts?: RequestOptions,

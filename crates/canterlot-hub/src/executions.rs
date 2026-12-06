@@ -464,6 +464,15 @@ pub async fn start_in_tx_with_native(
         || row.try_get::<i32, _>("spawn_depth")? > 0;
     if delegated {
         payload["isolate_mcp"] = json!(true);
+        // null — владелец не трогал переключатели: воркер берёт worker.toml.
+        let delegate: Option<Vec<String>> =
+            sqlx::query_scalar("select delegate_mcp_servers from machines where id=$1")
+                .bind(machine_id)
+                .fetch_one(&mut *conn)
+                .await?;
+        if let Some(names) = delegate {
+            payload["delegate_mcp_servers"] = json!(names);
+        }
     }
     // Агентское расписание: хаб отнёс каталог к области памяти по тексту пути, поэтому воркер
     // сверяет его с каноническим видом так же, как для запуска с другой машины.

@@ -1931,7 +1931,11 @@ impl Actor {
             .lock()
             .expect("adapter config lock")
             .clone();
-        let delegate_mcp_servers = self.shared.config.delegate_mcp_servers.clone();
+        let delegate_mcp_servers = start
+            .delegate_mcp
+            .as_ref()
+            .map(|delegation| delegation.names.clone())
+            .unwrap_or_else(|| self.shared.config.delegate_mcp_servers.clone());
         let prepared = tokio::task::spawn_blocking(move || {
             let spec = supervisor_spec_toml(&SupervisorSpecParams {
                 execution_id: id,
@@ -2101,6 +2105,7 @@ impl Actor {
                 background_v1: start.capabilities.iter().any(|c| c == "background_v1"),
                 session_tools_v1: start.capabilities.iter().any(|c| c == "session_tools_v1"),
                 isolate_mcp: start.isolate_mcp,
+                mcp_servers_v1: start.capabilities.iter().any(|c| c == "mcp_servers_v1"),
                 send_now_v1: start.capabilities.iter().any(|c| c == "send_now_v1"),
                 prompt_suggestions: prompt_suggestions_enabled(start),
                 fork_from_native: start.fork_from_native.clone(),

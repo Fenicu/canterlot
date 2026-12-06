@@ -705,6 +705,8 @@ XDG_DATA_HOME="$data/data" XDG_STATE_HOME="$data/state" XDG_CACHE_HOME="$data/ca
 cargo test -p canterlot-worker --features opencode-live --test it opencode_live:: -- --ignored --test-threads=1
 ```
 
+Список `[execution].delegate_mcp_servers` теперь запасной: пока владелец не трогал переключатели «Давать делегатам» на карточке машины, воркер берёт его; после первого переключения хаб хранит список на машине и передаёт его с каждым запуском делегата, без перезапуска воркера. `canterlot` остаётся всегда и в переключателях не участвует. Настроенные MCP-серверы для карточки машины воркер читает по запросу (`mcp_servers_v1`) из пользовательских конфигураций CLI: Claude Code `~/.claude.json`, Codex `$CODEX_HOME/config.toml`, OpenCode `opencode.json` или `opencode.jsonc`, Pi `$PI_CODING_AGENT_DIR/mcp.json`. Наружу уходят только имя, область, транспорт, имя файла команды, хост URL и выключатель; секреты конфигураций не читаются в ответ и не логируются.
+
 Изоляцию MCP делегированных сессий (D24) без настоящих CLI, в том числе список `delegate_mcp_servers`, проверяют `delegated_mcp.rs`, `codex_home.rs`, `claude_code_e2e.rs` и `opencode_adapter.rs` на поддельных файлах владельца. На настоящих `claude` и `codex` её проверяет `delegated_mcp_live.rs`: поддельный дом владельца с сервером `nanokvm`, входа в аккаунт и платных запросов нет, настоящие `~/.claude` и `~/.codex` не открываются. Для OpenCode то же делает тест `delegated_session_never_starts_owner_or_project_servers` в `opencode_live.rs`.
 
 ```bash

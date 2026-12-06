@@ -40,6 +40,31 @@
 	);
 	const summary = $derived(info ? summarizeRun(info, chat.detail?.harness as { title?: string; provider?: string } | undefined, sessionModel) : null);
 
+	type McpServer = { name: string; status: string };
+	const mcpServers = $derived(
+		(((chat.detail as { mcp_servers?: McpServer[] | null } | null)?.mcp_servers ?? []) as McpServer[])
+	);
+	function mcpStatus(raw: string): string {
+		switch (raw.toLowerCase()) {
+			case 'connected':
+			case 'ready':
+			case 'ok':
+				return 'Подключён';
+			case 'failed':
+			case 'error':
+				return 'Ошибка';
+			case 'needs_auth':
+			case 'login':
+			case 'unauthorized':
+				return 'Нужен вход';
+			case 'disconnected':
+			case 'stopped':
+				return 'Отключён';
+			default:
+				return 'Неизвестно';
+		}
+	}
+
 	// Collect blocks for export that belong to this run
 	const runBlocks = $derived.by(() => {
 		const list = [...chat.blocks.values()];
@@ -166,6 +191,18 @@
 		{:else if error}
 			<p class="error-msg">{error}</p>
 		{:else if summary}
+			{#if mcpServers.length}
+				<h3>MCP-серверы</h3>
+				<ul class="mcp-list">
+					{#each mcpServers as server (server.name)}
+						<li><span>{server.name}</span><span class="mcp-status" title={server.status}>{mcpStatus(server.status)}</span></li>
+					{/each}
+				</ul>
+			{:else}
+				<h3>MCP-серверы</h3>
+				<p class="meta">CLI не сообщает список</p>
+			{/if}
+
 			<div class="info-header-meta">
 				<p class="meta">
 					{#if summary.pending}
@@ -320,6 +357,9 @@
 {/if}
 
 <style>
+	.mcp-list { list-style: none; margin: 0 0 var(--s4); padding: 0; display: grid; gap: var(--s2); }
+	.mcp-list li { display: flex; justify-content: space-between; gap: var(--s3); }
+	.mcp-status { color: var(--muted); }
 	.info-sheet-body {
 		display: flex;
 		flex-direction: column;

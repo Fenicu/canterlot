@@ -24,6 +24,8 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(owner_overview))
         .routes(routes!(owner_file))
         .routes(routes!(write_owner_file))
+        .routes(routes!(mcp_servers))
+        .routes(routes!(set_mcp_delegation))
         .routes(routes!(set_remote_work))
 }
 
@@ -525,6 +527,177 @@ async fn suggest(
         workdirs: s.registry.suggest_workdirs(id, &p.path, SUGGEST_WAIT).await,
     }))
 }
+fn mcp_harness(value: &str) -> Option<&'static str> {
+    match value {
+        "claude_code" => Some("claude_code"),
+        "codex" => Some("codex"),
+        "opencode" => Some("opencode"),
+        "pi" => Some("pi"),
+        _ => None,
+    }
+}
+
+fn mcp_scope(value: &str) -> Option<&'static str> {
+    match value {
+        "user" => Some("user"),
+        "project" => Some("project"),
+        "local" => Some("local"),
+        "plugin" => Some("plugin"),
+        "managed" => Some("managed"),
+        _ => None,
+    }
+}
+
+fn mcp_transport(value: &str) -> Option<&'static str> {
+    match value {
+        "stdio" => Some("stdio"),
+        "http" => Some("http"),
+        "sse" => Some("sse"),
+        _ => None,
+    }
+}
+
+fn bounded(value: &str, max: usize) -> String {
+    value
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max)
+        .collect()
+}
+
+/// Снимок воркера проходит через тот же список полей ещё раз: наружу не уходит ничего
+/// сверх имени, области, транспорта, файла команды, хоста и выключателя.
+fn mcp_servers_view(reply: &canterlot_proto::worker::v1::McpServersOverview) -> Vec<McpCliView> {
+    let mut clis = Vec::new();
+    for cli in &reply.clis {
+        let Some(harness) = mcp_harness(&cli.harness) else {
+            continue;
+        };
+        let mut servers = Vec::new();
+        for server in cli.servers.iter().take(500) {
+            let name = bounded(&server.name, 128);
+            if name.is_empty() {
+                continue;
+            }
+            let Some(scope) = mcp_scope(&server.scope) else {
+                continue;
+            };
+            let Some(transport) = mcp_transport(&server.transport) else {
+                continue;
+            };
+            servers.push(McpServerView {
+                name,
+                scope: scope.into(),
+                transport: transport.into(),
+                command: bounded(&server.command, 255),
+                host: bounded(&server.host, 255),
+                enabled: server.enabled,
+            });
+        }
+        clis.push(McpCliView {
+            harness: harness.into(),
+            installed: cli.installed,
+            source: if cli.source == "config" {
+                "config".into()
+            } else {
+                String::new()
+            },
+            error: bounded(&cli.error, 64),
+            servers,
+        });
+    }
+    clis
+}
+
+#[utoipa::path(get,path="/api/v1/machines/{id}/mcp-servers",tag="machines",params(("id"=Uuid,Path)),responses((status=200,description="Настроенные MCP-серверы по CLI и выбор «Давать делегатам»",body=MachineMcpServersView),(status=409,description="Воркер без возможности или машина недоступна")))]
+async fn mcp_servers(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath(id): ApiPath<Uuid>,
+) -> Result<Json<MachineMcpServersView>, ApiError> {
+    let mut conn = s.pool.acquire().await?;
+    require_owned(&mut conn, o.owner_id, id).await?;
+    let delegate: Option<Vec<String>> =
+        sqlx::query_scalar("select delegate_mcp_servers from machines where id=$1")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+    drop(conn);
+    let reply = s
+        .registry
+        .machine_mcp_servers(id, OWNER_WAIT)
+        .await
+        .map_err(map_owner_error)?;
+    Ok(Json(MachineMcpServersView {
+        delegate_mcp_servers: delegate,
+        clis: mcp_servers_view(&reply),
+    }))
+}
+
+#[utoipa::path(put,path="/api/v1/machines/{id}/mcp-servers/delegation",tag="machines",params(("id"=Uuid,Path),("Idempotency-Key"=String,Header)),request_body=McpDelegationBody,responses((status=200,description="Выбор «Давать делегатам» сохранён",body=MachineMcpServersView),(status=409,description="Воркер без возможности, машина недоступна или имя не из списка")))]
+async fn set_mcp_delegation(
+    State(s): State<AppState>,
+    o: Owner,
+    IdempotencyKey(key): IdempotencyKey,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<McpDelegationBody>,
+) -> Result<Json<MachineMcpServersView>, ApiError> {
+    let mut conn = s.pool.acquire().await?;
+    require_owned(&mut conn, o.owner_id, id).await?;
+    drop(conn);
+    // Имена принимаются только из текущего списка машины: старые и чужие не сохраняются.
+    let reply = s
+        .registry
+        .machine_mcp_servers(id, OWNER_WAIT)
+        .await
+        .map_err(map_owner_error)?;
+    let clis = mcp_servers_view(&reply);
+    let mut allowed = Vec::new();
+    for cli in &clis {
+        for server in &cli.servers {
+            if !allowed.contains(&server.name) {
+                allowed.push(server.name.clone());
+            }
+        }
+    }
+    let mut servers: Vec<String> = Vec::new();
+    for name in body.servers {
+        if !allowed.iter().any(|allowed| allowed == &name) {
+            return Err(ApiError::new(ErrorCode::InvalidRequest));
+        }
+        if !servers.contains(&name) {
+            servers.push(name);
+        }
+    }
+    let saved = servers.clone();
+    let outcome = idempotency::run_in_tx(
+        &s.pool,
+        o.owner_id,
+        &key,
+        "put_machine_mcp_delegation",
+        &(id, &servers),
+        None,
+        move |conn| {
+            Box::pin(async move {
+                sqlx::query(
+                    "update machines set delegate_mcp_servers=$2 where id=$1 and owner_id=$3",
+                )
+                .bind(id)
+                .bind(&saved)
+                .bind(o.owner_id)
+                .execute(&mut *conn)
+                .await?;
+                Ok::<_, ApiError>(saved)
+            })
+        },
+    )
+    .await?;
+    Ok(Json(MachineMcpServersView {
+        delegate_mcp_servers: Some(outcome.value),
+        clis,
+    }))
+}
+
 async fn require_owned(conn: &mut PgConnection, owner: Uuid, id: Uuid) -> Result<(), ApiError> {
     let owned: bool =
         sqlx::query_scalar("select exists(select 1 from machines where id=$1 and owner_id=$2)")
@@ -598,6 +771,38 @@ pub struct OwnerMemoryProjectView {
     pub id: String,
     pub files: u64,
     pub has_index: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct McpServerView {
+    pub name: String,
+    pub scope: String,
+    pub transport: String,
+    pub command: String,
+    pub host: String,
+    pub enabled: bool,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct McpCliView {
+    pub harness: String,
+    pub installed: bool,
+    pub source: String,
+    pub error: String,
+    pub servers: Vec<McpServerView>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct MachineMcpServersView {
+    /// `null` — владелец ещё не трогал переключатели, воркер берёт worker.toml.
+    pub delegate_mcp_servers: Option<Vec<String>>,
+    pub clis: Vec<McpCliView>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpDelegationBody {
+    pub servers: Vec<String>,
 }
 
 #[derive(Serialize, ToSchema)]

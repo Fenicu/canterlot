@@ -1995,6 +1995,7 @@ async fn apply_body(
             )
             .await?;
         }
+        Body::McpServersChanged(_) => {}
     }
     Ok(false)
 }
@@ -3408,6 +3409,28 @@ async fn apply_journal_body(
             .map(Some)
             .map_err(pilot_error);
     }
+    if let Body::McpServersChanged(fact) = body {
+        if parse_id(&fact.execution_id)? != run.execution_id {
+            return Err(IngestError::ForeignExecution);
+        }
+        let servers: Vec<serde_json::Value> = fact
+            .servers
+            .iter()
+            .map(|server| {
+                serde_json::json!({
+                    "name": server.name.chars().take(128).collect::<String>(),
+                    "status": server.status.chars().take(64).collect::<String>(),
+                })
+            })
+            .collect();
+        sqlx::query("update conversations set mcp_servers=$2 where id=$1")
+            .bind(run.conversation_id)
+            .bind(serde_json::Value::Array(servers))
+            .execute(&mut *conn)
+            .await?;
+        return Ok(Some(false));
+    }
+
     if let Body::GoalChanged(fact) = body {
         if parse_id(&fact.execution_id)? != run.execution_id {
             return Err(IngestError::ForeignExecution);

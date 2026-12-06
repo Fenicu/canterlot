@@ -243,6 +243,10 @@ impl WorkerControl for HubGrpc {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_INSTRUCTIONS_WRITE_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_project_instructions(machine_id, reply);
                             }
+                            Some(control_up::Msg::McpServers(reply)) => {
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_MCP_SERVERS_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                state.registry.finish_mcp_servers(machine_id, reply);
+                            }
                             Some(control_up::Msg::CjRecords(records)) => {
                                 if Uuid::parse_str(&records.journal_id).ok() != cj_journal {
                                     Err(session_log.error(Status::invalid_argument("invalid_record")))?;

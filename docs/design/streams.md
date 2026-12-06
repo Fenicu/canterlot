@@ -438,3 +438,7 @@ stateDiagram-v2
 **Терминальные состояния**: на хабе `released`, `failed`, `cancelled` (и `ready` до снятия ссылок); на машине `removed`. Поздний chunk после `failed` или `cancelled` отклоняется; повторный `complete` после `ready` возвращает прежний результат; повторная `deliver_input` после `published` возвращает прежнюю квитанцию.
 
 **Проверки**: AT-F-07, AT-F-15…AT-F-17, AT-H-03, AT-H-10.
+
+## MCP-серверы сессии
+
+Адаптер присылает запись `mcp_servers_changed`: полный снимок подключённых CLI серверов (`name`, слово статуса CLI). Запись идёт только при согласованной возможности `mcp_servers_v1`; новая запись заменяет прежнюю. Хаб хранит последний снимок в `conversations.mcp_servers` и отдаёт его в `GET /api/v1/conversations/{id}`; отдельного события PWA не требует. Claude Code даёт список в `system/init`, Codex — в уведомлениях `mcpServer/startupStatus/updated`, OpenCode — в `GET /api/mcp`, Pi — в отчёте гейта о namespace; CLI без отчёта оставляет снимок пустым, и PWA пишет «CLI не сообщает список».

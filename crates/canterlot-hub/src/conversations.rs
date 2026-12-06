@@ -369,6 +369,9 @@ pub struct ConversationDetail {
     /// Лексический и канонический домены разошлись: память сессии выключена.
     #[serde(default)]
     pub memory_conflict: bool,
+    /// Последний снимок подключённых MCP-серверов CLI; `null` — CLI не сообщал.
+    #[serde(default)]
+    pub mcp_servers: Option<serde_json::Value>,
 }
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct GroupCount {
@@ -859,6 +862,11 @@ pub async fn detail(
     let turn_recorded = executions::resumable_native_id(&mut *conn, id)
         .await?
         .is_some();
+    let mcp_servers: Option<serde_json::Value> =
+        sqlx::query_scalar("select mcp_servers from conversations where id=$1")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
     Ok(Some(ConversationDetail {
         attributes: i.attributes,
         model: i.model,
@@ -914,6 +922,7 @@ pub async fn detail(
         memory_conflict: row
             .try_get::<Option<DateTime<Utc>>, _>("memory_domain_conflict_at")?
             .is_some(),
+        mcp_servers,
     }))
 }
 pub async fn recent_workdirs(

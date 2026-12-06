@@ -300,6 +300,23 @@ impl ClaudeCodeAdapter {
                         return;
                     }
                     if value["type"] == "system" && value["subtype"] == "init" {
+                        let statuses: Vec<canterlot_proto::worker::v1::McpServerStatus> =
+                            value["mcp_servers"]
+                                .as_array()
+                                .map(|servers| {
+                                    servers
+                                        .iter()
+                                        .filter_map(|server| {
+                                            Some(canterlot_proto::worker::v1::McpServerStatus {
+                                                name: server["name"].as_str()?.to_owned(),
+                                                status: server["status"].as_str()?.to_owned(),
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                        self.events
+                            .push_back(AdapterEvent::McpServers { servers: statuses });
                         let connected = value["mcp_servers"].as_array().is_some_and(|servers| {
                             servers
                                 .iter()

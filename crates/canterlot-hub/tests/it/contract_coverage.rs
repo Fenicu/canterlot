@@ -362,6 +362,9 @@ fn exempt(method: &str, path: &str) -> bool {
         || (method == "PUT"
             && (path.ends_with("/owner-instructions/file")
                 || path.contains("/instructions/")))
+        // Полная замена списка делегатов идемпотентна сама; проверка имён требует живой машины,
+        // поэтому отдельного фикстура у маршрута нет.
+        || (method == "PUT" && path.ends_with("/mcp-servers/delegation"))
 }
 
 #[tokio::test]

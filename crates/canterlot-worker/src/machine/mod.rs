@@ -26,6 +26,7 @@ pub mod codexbar;
 pub mod hotspots;
 pub mod leaks;
 pub mod limits;
+pub mod mcp_servers;
 pub mod metrics;
 pub(crate) mod nofollow;
 pub mod owner_instructions;

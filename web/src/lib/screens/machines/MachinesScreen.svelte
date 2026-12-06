@@ -29,6 +29,7 @@
   import LeaseQueue from './LeaseQueue.svelte';
   import JobSheet from './JobSheet.svelte';
   import JobsSection from './JobsSection.svelte';
+  import McpSection from './McpSection.svelte';
   import CloudSection from './CloudSection.svelte';
   import { codeHint, sortPending, type PendingMachine } from './pending.js';
   import '../secondary.css';
@@ -214,6 +215,7 @@
           <p class="hint">Чтобы повторить установку, перезапустите воркер: <code>docker compose restart worker</code>. Идущие на машине сессии при этом остановятся</p>
         </section>
       {/if}
+      <McpSection machineId={machine.id} />
       <section class="remote" aria-labelledby="remote-work-label" data-remote-work>
         <label class="switch">
           <input type="checkbox" role="switch" checked={machine.accepts_remote_work === true} disabled={remoteBusy}

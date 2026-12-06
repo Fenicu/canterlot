@@ -1235,6 +1235,7 @@ fn n_minus_one_decoders_skip_new_fields() {
         canterlot_mcp: String::new(),
         disable_claude_auto_memory: true,
         remote: true,
+        delegate_mcp: None,
     };
     assert_eq!(
         OldStartExecution::decode(new.encode_to_vec().as_slice()).unwrap(),
@@ -1439,6 +1440,7 @@ fn start_execution_capabilities_machine_report_os_and_limits_snapshot_roundtrip(
         canterlot_mcp: String::new(),
         disable_claude_auto_memory: true,
         source_workdir: "/h/work/src".into(),
+        mcp_servers_v1: true,
     });
     assert_roundtrip(ipc::CompactRequest {
         command_id: "command".into(),

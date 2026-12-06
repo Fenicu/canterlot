@@ -11795,6 +11795,166 @@
         }
       }
     },
+    "/api/v1/machines/{id}/mcp-servers": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get__api_v1_machines__id__mcp_servers",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Настроенные MCP-серверы по CLI и выбор «Давать делегатам»",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineMcpServersView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Воркер без возможности или машина недоступна",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/machines/{id}/mcp-servers/delegation": {
+      "put": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "put__api_v1_machines__id__mcp_servers_delegation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpDelegationBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Выбор «Давать делегатам» сохранён",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineMcpServersView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Воркер без возможности, машина недоступна или имя не из списка",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/machines/{id}/owner-instructions": {
       "get": {
         "tags": [
@@ -18932,6 +19092,9 @@
                   "null"
                 ]
               },
+              "mcp_servers": {
+                "description": "Последний снимок подключённых MCP-серверов CLI; `null` — CLI не сообщал."
+              },
               "memory_conflict": {
                 "type": "boolean",
                 "description": "Лексический и канонический домены разошлись: память сессии выключена."
@@ -23489,6 +23652,30 @@
           }
         }
       },
+      "MachineMcpServersView": {
+        "type": "object",
+        "required": [
+          "clis"
+        ],
+        "properties": {
+          "clis": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpCliView"
+            }
+          },
+          "delegate_mcp_servers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "`null` — владелец ещё не трогал переключатели, воркер берёт worker.toml."
+          }
+        }
+      },
       "MachineRef": {
         "type": "object",
         "required": [
@@ -23757,6 +23944,82 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "McpCliView": {
+        "type": "object",
+        "required": [
+          "harness",
+          "installed",
+          "source",
+          "error",
+          "servers"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "installed": {
+            "type": "boolean"
+          },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpServerView"
+            }
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "McpDelegationBody": {
+        "type": "object",
+        "required": [
+          "servers"
+        ],
+        "properties": {
+          "servers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpServerView": {
+        "type": "object",
+        "required": [
+          "name",
+          "scope",
+          "transport",
+          "command",
+          "host",
+          "enabled"
+        ],
+        "properties": {
+          "command": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "host": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "transport": {
+            "type": "string"
           }
         }
       },

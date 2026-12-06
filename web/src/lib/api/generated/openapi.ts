@@ -1983,6 +1983,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/machines/{id}/mcp-servers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_machines__id__mcp_servers"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/machines/{id}/mcp-servers/delegation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["put__api_v1_machines__id__mcp_servers_delegation"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/machines/{id}/owner-instructions": {
         parameters: {
             query?: never;
@@ -3441,6 +3473,8 @@ export interface components {
             execution?: components["schemas"]["LiveExecutionView"] | null;
             holds: components["schemas"]["HoldView"][];
             last_activity_at?: string | null;
+            /** @description Последний снимок подключённых MCP-серверов CLI; `null` — CLI не сообщал. */
+            mcp_servers?: unknown;
             /** @description Лексический и канонический домены разошлись: память сессии выключена. */
             memory_conflict?: boolean;
             /** @description Домен общей памяти сессии (`work` или `personal`); `None` — у сессии нет памяти. */
@@ -4767,6 +4801,11 @@ export interface components {
             observed_at?: string | null;
             stale: boolean;
         };
+        MachineMcpServersView: {
+            clis: components["schemas"]["McpCliView"][];
+            /** @description `null` — владелец ещё не трогал переключатели, воркер берёт worker.toml. */
+            delegate_mcp_servers?: string[] | null;
+        };
         MachineRef: {
             /** Format: uuid */
             id: string;
@@ -4852,6 +4891,24 @@ export interface components {
             disk_warn_pct: number;
             /** Format: int64 */
             metrics_stale_after_secs: number;
+        };
+        McpCliView: {
+            error: string;
+            harness: string;
+            installed: boolean;
+            servers: components["schemas"]["McpServerView"][];
+            source: string;
+        };
+        McpDelegationBody: {
+            servers: string[];
+        };
+        McpServerView: {
+            command: string;
+            enabled: boolean;
+            host: string;
+            name: string;
+            scope: string;
+            transport: string;
         };
         MeView: {
             login: string;
@@ -13877,6 +13934,100 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_machines__id__mcp_servers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Настроенные MCP-серверы по CLI и выбор «Давать делегатам» */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MachineMcpServersView"];
+                };
+            };
+            /** @description Воркер без возможности или машина недоступна */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_machines__id__mcp_servers_delegation: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpDelegationBody"];
+            };
+        };
+        responses: {
+            /** @description Выбор «Давать делегатам» сохранён */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MachineMcpServersView"];
+                };
+            };
+            /** @description Воркер без возможности, машина недоступна или имя не из списка */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
             default: {

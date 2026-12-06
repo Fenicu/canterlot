@@ -756,6 +756,66 @@ async fn delegate_mcp_servers_reach_the_supervisor_spec() {
 }
 
 #[tokio::test]
+async fn delegate_start_list_overrides_worker_toml() {
+    let mut env = Env::with_delegates(
+        PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker")),
+        vec!["context7".to_owned()],
+    )
+    .await;
+    env.hub_session();
+    let mut command = start_command(env.execution, 1, env.conversation, "synthetic", &env.work);
+    if let Some(canterlot_proto::worker::v1::command::Kind::StartExecution(start)) =
+        &mut command.kind
+    {
+        start.delegate_mcp = Some(canterlot_proto::worker::v1::McpDelegation {
+            names: vec!["docs".to_owned()],
+        });
+    }
+    env.send(command).await;
+    env.wait_running().await;
+    let spec = fs::read_to_string(
+        env.root
+            .path()
+            .join("store/executions")
+            .join(env.execution.to_string())
+            .join("spec.toml"),
+    )
+    .unwrap();
+    let spec: canterlot_worker::supervisor::SupervisorSpec = toml::from_str(&spec).unwrap();
+    assert_eq!(spec.delegate_mcp_servers, ["docs"]);
+    env.stop().await;
+}
+
+#[tokio::test]
+async fn empty_delegate_start_list_means_no_owner_servers() {
+    let mut env = Env::with_delegates(
+        PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker")),
+        vec!["context7".to_owned()],
+    )
+    .await;
+    env.hub_session();
+    let mut command = start_command(env.execution, 1, env.conversation, "synthetic", &env.work);
+    if let Some(canterlot_proto::worker::v1::command::Kind::StartExecution(start)) =
+        &mut command.kind
+    {
+        start.delegate_mcp = Some(canterlot_proto::worker::v1::McpDelegation { names: vec![] });
+    }
+    env.send(command).await;
+    env.wait_running().await;
+    let spec = fs::read_to_string(
+        env.root
+            .path()
+            .join("store/executions")
+            .join(env.execution.to_string())
+            .join("spec.toml"),
+    )
+    .unwrap();
+    let spec: canterlot_worker::supervisor::SupervisorSpec = toml::from_str(&spec).unwrap();
+    assert!(spec.delegate_mcp_servers.is_empty());
+    env.stop().await;
+}
+
+#[tokio::test]
 async fn execution_probes_carry_supervisor_and_cli_identities() {
     let mut env = Env::new().await;
     env.hub_session();
