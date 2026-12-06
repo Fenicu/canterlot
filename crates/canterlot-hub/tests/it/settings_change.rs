@@ -3,7 +3,11 @@ use std::sync::Arc;
 use axum::http::Method;
 use canterlot_hub::{
     activity::Thresholds,
-    config::{LimitsConfig, SessionToolsConfig},
+    cloud::{
+        self, CloudProvider, CreateInstance, CreateOutcome, DeleteOutcome, Disk, InstanceLookup,
+        InstanceSummary, ListError, OperationState, Price, service::CloudService,
+    },
+    config::{CloudConfig, LimitsConfig, SessionToolsConfig},
     http::{self, AppState},
     scheduler::{ClaimedJob, JobKind},
     session_tools::{self, Caller, ToolContext, settle::SettleConfig},
@@ -16,8 +20,95 @@ use uuid::Uuid;
 
 use crate::support::cases::{Snapshot, restore, run_cases};
 
+/// Провайдер, который не вызывается: тестам бюджета и блока нужен только факт настройки облака.
+struct IdleCloud;
+
+#[async_trait::async_trait]
+impl CloudProvider for IdleCloud {
+    async fn price(
+        &self,
+        _profile: &canterlot_hub::config::CloudProfile,
+        _preemptible: bool,
+    ) -> Result<Price, cloud::yandex::PriceError> {
+        Err(cloud::yandex::PriceError::Invalid)
+    }
+
+    async fn create(&self, _folder_id: &str, _request: &CreateInstance) -> CreateOutcome {
+        unreachable!("budget tests never create cloud machines")
+    }
+
+    async fn operation(&self, _operation_id: &str) -> Result<OperationState, cloud::ProviderError> {
+        Err(cloud::ProviderError::new(
+            cloud::ErrorKind::Unavailable,
+            "idle cloud",
+        ))
+    }
+
+    async fn get(&self, _instance_id: &str) -> Result<InstanceLookup, cloud::ProviderError> {
+        Err(cloud::ProviderError::new(
+            cloud::ErrorKind::NotFound,
+            "idle cloud",
+        ))
+    }
+
+    async fn delete(&self, _instance_id: &str) -> DeleteOutcome {
+        unreachable!("budget tests never delete cloud machines")
+    }
+
+    async fn list_instances(&self, _folder_id: &str) -> Result<Vec<InstanceSummary>, ListError> {
+        Err(ListError::Page {
+            page: 0,
+            error: cloud::ProviderError::new(cloud::ErrorKind::Unavailable, "idle cloud"),
+        })
+    }
+
+    async fn list_disks(&self, _folder_id: &str) -> Result<Vec<Disk>, ListError> {
+        Err(ListError::Page {
+            page: 0,
+            error: cloud::ProviderError::new(cloud::ErrorKind::Unavailable, "idle cloud"),
+        })
+    }
+
+    async fn delete_disk(&self, _disk_id: &str) -> DeleteOutcome {
+        unreachable!("budget tests never delete cloud disks")
+    }
+
+    async fn latest_image(&self, _family: &str) -> Result<String, cloud::ProviderError> {
+        Err(cloud::ProviderError::new(
+            cloud::ErrorKind::Unavailable,
+            "idle cloud",
+        ))
+    }
+}
+
+fn test_cloud_service(
+    pool: &PgPool,
+    registry: &canterlot_hub::session::Registry,
+    machine: Uuid,
+) -> Arc<CloudService> {
+    let config: CloudConfig = toml::from_str(&format!(
+        r#"
+provider = "yandex"
+key_file = "key.json"
+folder_id = "b1g00000000000000000"
+zone = "ru-central1-a"
+subnet_id = "e9b00000000000000000"
+runner_public_key = "ssh-ed25519 AAAA test"
+carrier_machine_id = "{machine}"
+
+[[profile]]
+cores = 2
+memory_gb = 4
+disk_gb = 20
+"#
+    ))
+    .expect("cloud config");
+    CloudService::new(pool.clone(), registry.clone(), Arc::new(IdleCloud), config)
+}
+
 struct Fx {
     pool: PgPool,
+    cloud: Option<Arc<CloudService>>,
     context: ToolContext,
     client: TestClient,
     agent_client: TestClient,
@@ -84,6 +175,7 @@ impl Fx {
         };
         Self {
             pool,
+            cloud: None,
             context,
             client: TestClient::in_process(router.clone()).as_owner(),
             agent_client: TestClient::in_process(router)
@@ -95,6 +187,15 @@ impl Fx {
             execution,
             _dir: dir,
         }
+    }
+
+    /// Та же база, но облако настроено: бюджет и блок доступны агенту.
+    async fn new_cloud(pool: PgPool) -> Self {
+        let mut fx = Self::new(pool).await;
+        let service = test_cloud_service(&fx.pool, &fx.context.registry, fx.machine);
+        fx.context.cloud = Some(service.clone());
+        fx.cloud = Some(service);
+        fx
     }
 
     async fn call(&self, tool: &str, args: Value) -> Result<Value, session_tools::ToolError> {
@@ -329,7 +430,7 @@ impl Fx {
             attempts: 0,
         };
         let mut tx = self.pool.begin().await.unwrap();
-        let outcome = session_tools::jobs::run_in_tx(
+        let outcome = session_tools::jobs::run_in_tx_with_cloud(
             &mut tx,
             &job,
             now,
@@ -338,6 +439,7 @@ impl Fx {
             &self.context.settle,
             &Thresholds::from(&canterlot_hub::config::ActivityConfig::default()),
             None,
+            self.cloud.as_ref(),
             None,
             &LimitsConfig::default(),
             std::time::Duration::from_secs(60),
@@ -756,7 +858,7 @@ async fn settings_read_lists_the_ids(pool: PgPool) {
     let f = Fx::new(pool).await;
     let answer = f.call("settings.read", json!({})).await.unwrap();
     let list = answer["settings"].as_array().unwrap();
-    assert_eq!(list.len(), 11, "{answer}");
+    assert_eq!(list.len(), 13, "{answer}");
     assert!(
         list.iter()
             .any(|item| item["id"] == "provider_billing" && item["title"] == "Оплата подписок"),
@@ -1214,7 +1316,7 @@ async fn schedule_edit_pause_and_resume_apply(pool: PgPool) {
     let error = f
         .call(
             "settings.propose",
-            schedule_proposal(after.clone(), Some(id), 3),
+            schedule_proposal(after.clone(), Some(id), 2),
         )
         .await
         .unwrap_err();
@@ -1447,6 +1549,159 @@ async fn session_report_schedule_is_allowed(pool: PgPool) {
     assert_eq!(list[0]["target"]["kind"], "session_report");
 }
 
+/// Бюджет облака: рост, уменьшение и авторежим применяются тем же путём, что PUT владельца.
+async fn cloud_budget_proposal_applies(pool: PgPool) {
+    let f = Fx::new_cloud(pool).await;
+    let current = f.read_setting("cloud_budget").await;
+    assert_eq!(current["value"]["monthly_budget_kopecks"], 0);
+    assert_eq!(current["value"]["auto_mode"], false);
+    let revision = current["revision"].as_i64().unwrap();
+
+    let (request, payload, _) = f
+        .propose_now(
+            "cloud_budget",
+            json!({"monthly_budget_kopecks": 100_000, "auto_mode": false}),
+        )
+        .await;
+    assert_eq!(payload["setting"], "cloud_budget");
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let view = f.get("/api/v1/cloud/budget").await;
+    assert_eq!(view["monthly_budget_kopecks"], 100_000);
+    assert_eq!(view["auto_mode"], false);
+    assert!(view["revision"].as_i64().unwrap() > revision);
+
+    let (request, _, _) = f
+        .propose_now(
+            "cloud_budget",
+            json!({"monthly_budget_kopecks": 50_000, "auto_mode": true}),
+        )
+        .await;
+    f.allow(request).await;
+    let view = f.get("/api/v1/cloud/budget").await;
+    assert_eq!(view["monthly_budget_kopecks"], 50_000);
+    assert_eq!(view["auto_mode"], true);
+
+    let (request, _, _) = f
+        .propose_now(
+            "cloud_budget",
+            json!({"monthly_budget_kopecks": 50_000, "auto_mode": false}),
+        )
+        .await;
+    f.allow(request).await;
+    assert_eq!(f.get("/api/v1/cloud/budget").await["auto_mode"], false);
+}
+
+/// Отрицательный бюджет отклоняется до карточки.
+async fn cloud_budget_negative_is_refused(pool: PgPool) {
+    let f = Fx::new_cloud(pool).await;
+    let current = f.read_setting("cloud_budget").await;
+    let revision = current["revision"].as_i64().unwrap();
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"cloud_budget","reason":"x","base_revision":revision,
+                   "after":{"monthly_budget_kopecks":-1,"auto_mode":false}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(error.message.contains("negative"), "{}", error.message);
+}
+
+/// Правка владельца между открытием и разрешением закрывает карточку как `setting_changed`.
+async fn cloud_budget_owner_change_closes_as_setting_changed(pool: PgPool) {
+    let f = Fx::new_cloud(pool).await;
+    let current = f.read_setting("cloud_budget").await;
+    let revision = current["revision"].as_i64().unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"cloud_budget","reason":"x","base_revision":revision,
+                   "after":{"monthly_budget_kopecks":100_000,"auto_mode":false}}),
+        )
+        .await;
+    f.put(
+        "/api/v1/cloud/budget",
+        json!({"monthly_budget_kopecks":70_000,"auto_mode":false,"base_revision":revision}),
+    )
+    .await;
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    assert_eq!(
+        f.get("/api/v1/cloud/budget").await["monthly_budget_kopecks"],
+        70_000
+    );
+}
+
+/// Блок снимается только когда он есть; значение до него — код и время.
+async fn cloud_block_clears_only_when_blocked(pool: PgPool) {
+    let f = Fx::new_cloud(pool).await;
+    let empty = f.read_setting("cloud_block").await;
+    assert_eq!(empty["value"], Value::Null);
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"cloud_block","reason":"x","base_revision":empty["revision"],
+                   "after":null}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+
+    sqlx::query(
+        "update cloud_budget set provider_block_code='quota',provider_block_at=clock_timestamp()",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let blocked = f.read_setting("cloud_block").await;
+    assert_eq!(blocked["value"]["code"], "quota");
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"cloud_block","reason":"квота снята","base_revision":blocked["revision"],
+                   "after":null}),
+        )
+        .await;
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let view = f.get("/api/v1/cloud/budget").await;
+    assert_eq!(view["provider_block_code"], Value::Null);
+
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"cloud_block","reason":"x","base_revision":blocked["revision"],
+                   "after":{"code":"quota","at":"2026-12-07T00:00:00Z"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+}
+
+/// Без настроенного облака чтение говорит об этом, а предложение отклоняется.
+async fn cloud_settings_are_refused_when_not_configured(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let answer = f.read_setting("cloud_budget").await;
+    assert_eq!(answer["configured"], false);
+    assert_eq!(answer["value"], Value::Null);
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"cloud_budget","reason":"x","base_revision":0,
+                   "after":{"monthly_budget_kopecks":100_000,"auto_mode":false}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(
+        error.message.contains("not configured"),
+        "{}",
+        error.message
+    );
+}
+
 /// Предложения настроек от агента: одобрение маршрутизации, агент не решает сам, одно
 /// открытое предложение, секрет в пресете, предел в час.
 /// Перед каждым случаем база возвращается к снимку пустой базы.
@@ -1483,5 +1738,10 @@ async fn settings_change_cases() {
         an_owner_only_schedule_cannot_be_edited,
         schedule_guard_rechecks_at_apply,
         session_report_schedule_is_allowed,
+        cloud_budget_proposal_applies,
+        cloud_budget_negative_is_refused,
+        cloud_budget_owner_change_closes_as_setting_changed,
+        cloud_block_clears_only_when_blocked,
+        cloud_settings_are_refused_when_not_configured,
     );
 }

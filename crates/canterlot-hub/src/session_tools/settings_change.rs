@@ -67,6 +67,8 @@ pub enum SettingsProposal {
     DictationTerms(owner_settings::SettingChange),
     Snippet(owner_settings::SettingChange),
     Schedule(owner_settings::SettingChange),
+    CloudBudget(owner_settings::SettingChange),
+    CloudBlock(owner_settings::SettingChange),
 }
 
 /// Описание payload для OpenAPI: точный JSON-контракт карточке #200 задаёт `SettingsProposal`.
@@ -74,8 +76,8 @@ pub enum SettingsProposal {
 pub struct SettingsChangePayload {
     /// `routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,
     /// `limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,
-    /// `agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet` или `schedule` —
-    /// дискриминант `SettingsProposal`.
+    /// `agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet`, `schedule`,
+    /// `cloud_budget` или `cloud_block` — дискриминант `SettingsProposal`.
     pub setting: String,
     pub reason: String,
     pub base_revision: i64,
@@ -109,6 +111,8 @@ impl SettingsProposal {
             Id::DictationTerms => Self::DictationTerms(change),
             Id::Snippet => Self::Snippet(change),
             Id::Schedule => Self::Schedule(change),
+            Id::CloudBudget => Self::CloudBudget(change),
+            Id::CloudBlock => Self::CloudBlock(change),
         }
     }
 
@@ -127,7 +131,9 @@ impl SettingsProposal {
             | Self::ClaudeAutoMemory(change)
             | Self::DictationTerms(change)
             | Self::Snippet(change)
-            | Self::Schedule(change) => change.base_revision,
+            | Self::Schedule(change)
+            | Self::CloudBudget(change)
+            | Self::CloudBlock(change) => change.base_revision,
         }
     }
 }
@@ -547,6 +553,19 @@ pub async fn read_setting(
     let id = setting_id(raw)?;
     let snippet = snippet_id(id, args.snippet_id.as_deref())?;
     let schedule = schedule_id(id, args.schedule_id.as_deref())?;
+    if matches!(
+        id,
+        owner_settings::SettingId::CloudBudget | owner_settings::SettingId::CloudBlock
+    ) && context.cloud.is_none()
+    {
+        return Ok(json!({
+            "setting": id.as_str(),
+            "configured": false,
+            "value": null,
+            "revision": 0,
+            "hint": "the cloud is not configured on this hub",
+        }));
+    }
     let mut conn = context.pool.acquire().await?;
     let current = owner_settings::current(
         &mut conn,
@@ -594,6 +613,15 @@ pub async fn propose_setting(
     if id == owner_settings::SettingId::Schedule && schedule.is_none() && args.base_revision != 0 {
         return Err(invalid(
             "base_revision must be 0 when creating a schedule; read settings.read without schedule_id",
+        ));
+    }
+    if matches!(
+        id,
+        owner_settings::SettingId::CloudBudget | owner_settings::SettingId::CloudBlock
+    ) && context.cloud.is_none()
+    {
+        return Err(invalid(
+            "the cloud is not configured on this hub; ask the owner to enable it in hub.toml",
         ));
     }
     let mut conn = context.pool.acquire().await?;
@@ -747,6 +775,7 @@ fn note_job(request: Uuid, resolution: &Resolution) -> Value {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply(
     conn: &mut PgConnection,
     owner: Uuid,
@@ -755,6 +784,7 @@ async fn apply(
     proposal: SettingsProposal,
     correlation: Uuid,
     limits: &crate::config::LimitsConfig,
+    cloud_configured: bool,
 ) -> Result<Resolution, SubmitError> {
     let base = proposal.base_revision();
     let changed = |current: i64| Resolution {
@@ -856,6 +886,7 @@ async fn apply(
                 owner,
                 parent,
                 limits,
+                cloud_configured,
                 owner_settings::SettingId::ProviderBilling,
                 change,
                 request,
@@ -869,6 +900,7 @@ async fn apply(
                 owner,
                 parent,
                 limits,
+                cloud_configured,
                 owner_settings::SettingId::LimitDisplay,
                 change,
                 request,
@@ -882,6 +914,7 @@ async fn apply(
                 owner,
                 parent,
                 limits,
+                cloud_configured,
                 owner_settings::SettingId::LimitThresholds,
                 change,
                 request,
@@ -895,6 +928,7 @@ async fn apply(
                 owner,
                 parent,
                 limits,
+                cloud_configured,
                 owner_settings::SettingId::OwnerReserve,
                 change,
                 request,
@@ -908,6 +942,7 @@ async fn apply(
                 owner,
                 parent,
                 limits,
+                cloud_configured,
                 owner_settings::SettingId::Hibernate,
                 change,
                 request,
@@ -921,6 +956,7 @@ async fn apply(
                 owner,
                 parent,
                 limits,
+                cloud_configured,
                 owner_settings::SettingId::PromptSuggestions,
                 change,
                 request,
@@ -934,6 +970,7 @@ async fn apply(
                 owner,
                 parent,
                 limits,
+                cloud_configured,
                 owner_settings::SettingId::AgentReminders,
                 change,
                 request,
@@ -947,6 +984,7 @@ async fn apply(
                 owner,
                 parent,
                 limits,
+                cloud_configured,
                 owner_settings::SettingId::ClaudeAutoMemory,
                 change,
                 request,
@@ -960,6 +998,7 @@ async fn apply(
                 owner,
                 parent,
                 limits,
+                cloud_configured,
                 owner_settings::SettingId::DictationTerms,
                 change,
                 request,
@@ -973,6 +1012,7 @@ async fn apply(
                 owner,
                 parent,
                 limits,
+                cloud_configured,
                 owner_settings::SettingId::Snippet,
                 change,
                 request,
@@ -986,7 +1026,36 @@ async fn apply(
                 owner,
                 parent,
                 limits,
+                cloud_configured,
                 owner_settings::SettingId::Schedule,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::CloudBudget(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                parent,
+                limits,
+                cloud_configured,
+                owner_settings::SettingId::CloudBudget,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::CloudBlock(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                parent,
+                limits,
+                cloud_configured,
+                owner_settings::SettingId::CloudBlock,
                 change,
                 request,
                 correlation,
@@ -1008,6 +1077,7 @@ async fn apply_owner_setting(
     owner: Uuid,
     parent: Uuid,
     limits: &crate::config::LimitsConfig,
+    cloud_configured: bool,
     id: owner_settings::SettingId,
     change: owner_settings::SettingChange,
     request: Uuid,
@@ -1015,7 +1085,18 @@ async fn apply_owner_setting(
 ) -> Result<Resolution, SubmitError> {
     let base = change.base_revision;
     Ok(
-        match owner_settings::apply(conn, owner, limits, parent, id, &change, correlation).await? {
+        match owner_settings::apply(
+            conn,
+            owner,
+            limits,
+            parent,
+            cloud_configured,
+            id,
+            &change,
+            correlation,
+        )
+        .await?
+        {
             owner_settings::Applied::Done => Resolution {
                 state: RequestState::DecisionApplied,
                 reason: "allowed",
@@ -1133,6 +1214,7 @@ pub(crate) async fn run_job(
     now: DateTime<Utc>,
     correlation: Uuid,
     limits: &crate::config::LimitsConfig,
+    cloud_configured: bool,
 ) -> Result<JobOutcome, SubmitError> {
     let Ok(ChangeJob { request_id }) = serde_json::from_value(job.payload.clone()) else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
@@ -1192,6 +1274,7 @@ pub(crate) async fn run_job(
                 proposal,
                 correlation,
                 limits,
+                cloud_configured,
             )
             .await?
         }

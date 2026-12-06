@@ -527,7 +527,7 @@ fn instructions_name_prefixed_tools_for_opencode() {
 #[test]
 fn instructions_name_only_tools_served_to_that_provider() {
     // Похожие на инструменты имена, которые на самом деле аргумент или исход вызова.
-    const NOT_TOOLS: [&str; 12] = [
+    const NOT_TOOLS: [&str; 14] = [
         "plan_task",
         "pending_approval",
         // Идентификаторы настроек — значения аргумента, а не инструменты.
@@ -541,6 +541,8 @@ fn instructions_name_only_tools_served_to_that_provider() {
         "claude_auto_memory",
         "dictation_terms",
         "snippet",
+        "cloud_budget",
+        "cloud_block",
     ];
     for (tool_set, provider) in PROVIDERS {
         let text = instructions_of(tool_set, provider);

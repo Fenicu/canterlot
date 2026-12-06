@@ -6602,8 +6602,8 @@ export interface components {
             /**
              * @description `routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,
              *     `limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,
-             *     `agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet` или `schedule` —
-             *     дискриминант `SettingsProposal`.
+             *     `agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet`, `schedule`,
+             *     `cloud_budget` или `cloud_block` — дискриминант `SettingsProposal`.
              */
             setting: string;
             /**

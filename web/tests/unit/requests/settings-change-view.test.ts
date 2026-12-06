@@ -225,7 +225,9 @@ describe('settingsChangeView для открытых настроек', () => {
       ['claude_auto_memory', 'Встроенная память Claude'],
       ['dictation_terms', 'Словарь диктовки'],
       ['snippet', 'Заготовка сообщения'],
-      ['schedule', 'Расписание']
+      ['schedule', 'Расписание'],
+      ['cloud_budget', 'Облачный бюджет'],
+      ['cloud_block', 'Блок облака']
     ]) {
       expect(settingsChangeView({ ...base, setting }).title).toBe(title);
     }
@@ -394,6 +396,52 @@ describe('settingsChangeView для расписания', () => {
     expect(texts).toContainEqual(['changed', 'Состояние: включено → на паузе']);
     expect(view.lines.some((line) => line.mark === 'removed' && line.text.includes('старый текст'))).toBe(true);
     expect(view.lines.some((line) => line.mark === 'added' && line.text.includes('новый текст'))).toBe(true);
+  });
+});
+
+describe('settingsChangeView для облака', () => {
+  it('бюджет в рублях и предупреждение о росте', () => {
+    const view = settingsChangeView({
+      setting: 'cloud_budget',
+      reason: 'x',
+      base_revision: 1,
+      before: { monthly_budget_kopecks: 100_000, auto_mode: false },
+      after: { monthly_budget_kopecks: 250_000, auto_mode: false }
+    });
+    expect(view.title).toBe('Облачный бюджет');
+    const texts = view.lines.map((line) => line.text);
+    expect(texts).toContain('Бюджет в месяц: 1 000,00 ₽ → 2 500,00 ₽');
+    expect(texts.some((text) => text.startsWith('Лимит расходов вырастет на') && text.endsWith('в месяц'))).toBe(true);
+    expect(texts.join(' ')).not.toContain('коп.');
+  });
+
+  it('уменьшение бюджета без предупреждения, включение авторежима с предупреждением', () => {
+    const lower = settingsChangeView({
+      setting: 'cloud_budget',
+      reason: 'x',
+      base_revision: 1,
+      before: { monthly_budget_kopecks: 250_000, auto_mode: false },
+      after: { monthly_budget_kopecks: 100_000, auto_mode: true }
+    });
+    const texts = lower.lines.map((line) => line.text);
+    expect(texts.some((text) => text.startsWith('Лимит расходов вырастет'))).toBe(false);
+    expect(texts).toContain('Автоматические окна: выключены → включены');
+    expect(texts).toContain('Облако будет само открывать окна в пределах бюджета');
+  });
+
+  it('снятие блока показывает код, время и разрешение снова открывать окна', () => {
+    const view = settingsChangeView({
+      setting: 'cloud_block',
+      reason: 'квота снята',
+      base_revision: 1,
+      before: { code: 'quota', at: '2026-12-07T09:30:00Z' },
+      after: null
+    });
+    expect(view.title).toBe('Блок облака');
+    const texts = view.lines.map((line) => line.text);
+    expect(texts).toContain('Блок провайдера: quota');
+    expect(texts.some((text) => text.startsWith('Заблокировано '))).toBe(true);
+    expect(texts).toContain('Облако снова сможет открывать окна');
   });
 });
 

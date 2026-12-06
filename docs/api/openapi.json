@@ -29303,7 +29303,7 @@
           },
           "setting": {
             "type": "string",
-            "description": "`routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,\n`limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,\n`agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet` или `schedule` —\nдискриминант `SettingsProposal`."
+            "description": "`routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,\n`limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,\n`agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet`, `schedule`,\n`cloud_budget` или `cloud_block` — дискриминант `SettingsProposal`."
           },
           "snippet_id": {
             "type": [

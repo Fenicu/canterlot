@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     billing,
+    cloud::{budget, windows},
     config::LimitsConfig,
     dictation::{
         dictionary::{self, TermError, TermsBody},
@@ -51,10 +52,12 @@ pub enum SettingId {
     DictationTerms,
     Snippet,
     Schedule,
+    CloudBudget,
+    CloudBlock,
 }
 
 impl SettingId {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::ProviderBilling,
         Self::LimitDisplay,
         Self::LimitThresholds,
@@ -66,6 +69,8 @@ impl SettingId {
         Self::DictationTerms,
         Self::Snippet,
         Self::Schedule,
+        Self::CloudBudget,
+        Self::CloudBlock,
     ];
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -85,6 +90,8 @@ impl SettingId {
             Self::DictationTerms => "dictation_terms",
             Self::Snippet => "snippet",
             Self::Schedule => "schedule",
+            Self::CloudBudget => "cloud_budget",
+            Self::CloudBlock => "cloud_block",
         }
     }
 
@@ -102,6 +109,8 @@ impl SettingId {
             Self::DictationTerms => "Словарь диктовки",
             Self::Snippet => "Заготовка сообщения",
             Self::Schedule => "Расписание",
+            Self::CloudBudget => "Облачный бюджет",
+            Self::CloudBlock => "Блок облака",
         }
     }
 }
@@ -184,6 +193,21 @@ struct ReserveValue {
 struct SnippetValue {
     title: String,
     body: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloudBudgetValue {
+    monthly_budget_kopecks: i64,
+    auto_mode: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloudBlockValue {
+    code: String,
+    #[serde(with = "crate::activity::time")]
+    at: chrono::DateTime<Utc>,
 }
 
 fn term_error(error: TermError) -> String {
@@ -361,6 +385,25 @@ pub fn canonical(id: SettingId, after: &Value) -> Result<Value, String> {
                 .map_err(|error| format!("schedule: expected the full schedule value: {error}"))?;
             Ok(json(value))
         }
+        SettingId::CloudBudget => {
+            let value: CloudBudgetValue =
+                serde_json::from_value(after.clone()).map_err(|error| {
+                    format!("cloud_budget: expected monthly_budget_kopecks and auto_mode: {error}")
+                })?;
+            if value.monthly_budget_kopecks < 0 {
+                return Err("cloud_budget: monthly_budget_kopecks must not be negative".to_owned());
+            }
+            Ok(json(value))
+        }
+        SettingId::CloudBlock => {
+            if !after.is_null() {
+                return Err(
+                    "cloud_block: the only proposal is null, which clears the provider block"
+                        .to_owned(),
+                );
+            }
+            Ok(Value::Null)
+        }
     }
 }
 
@@ -448,6 +491,21 @@ pub async fn current(
                 }
             }
         },
+        SettingId::CloudBudget => {
+            let value = budget::settings_value(&mut *conn).await?;
+            Current {
+                value: json(CloudBudgetValue {
+                    monthly_budget_kopecks: value.monthly_budget_kopecks,
+                    auto_mode: value.auto_mode,
+                }),
+                revision: value.revision,
+            }
+        }
+        SettingId::CloudBlock => {
+            let block = windows::provider_block(&mut *conn).await?;
+            let value = block.map_or(Value::Null, |(code, at)| json(CloudBlockValue { code, at }));
+            with_revision(value)
+        }
     })
 }
 
@@ -488,6 +546,8 @@ async fn lock_setting(
         SettingId::DictationTerms => "select id from owners where id=$1 for update",
         SettingId::Snippet => unreachable!("snippets lock their own row in update_in_tx"),
         SettingId::Schedule => unreachable!("schedules lock their row in update_in_tx"),
+        SettingId::CloudBudget => unreachable!("cloud budget updates the singleton conditionally"),
+        SettingId::CloudBlock => unreachable!("cloud block is cleared by its own branch"),
     };
     sqlx::query(sql).bind(owner).fetch_all(&mut *conn).await?;
     Ok(())
@@ -586,6 +646,8 @@ async fn write(
         }
         SettingId::Snippet => unreachable!("snippets are written by their own branch"),
         SettingId::Schedule => unreachable!("schedules are written by their own branch"),
+        SettingId::CloudBudget => unreachable!("cloud budget is written by its own branch"),
+        SettingId::CloudBlock => unreachable!("cloud block is cleared by its own branch"),
     }
     Ok(())
 }
@@ -599,17 +661,25 @@ fn snippet_invalid(error: MessageSnippetError) -> Applied {
 
 /// Применение карточки: под замком перечитывает значение, сверяет ревизию и пишет
 /// тем же кодом, что экран PWA.
+#[allow(clippy::too_many_arguments)]
 pub async fn apply(
     conn: &mut PgConnection,
     owner: Uuid,
     config: &LimitsConfig,
     conversation_id: Uuid,
+    cloud_configured: bool,
     id: SettingId,
     change: &SettingChange,
     correlation: Uuid,
 ) -> Result<Applied, sqlx::Error> {
     if id == SettingId::Schedule {
         return apply_schedule(&mut *conn, owner, conversation_id, change, correlation).await;
+    }
+    if id == SettingId::CloudBudget {
+        return apply_cloud_budget(&mut *conn, cloud_configured, change).await;
+    }
+    if id == SettingId::CloudBlock {
+        return apply_cloud_block(&mut *conn, change).await;
     }
     let after = match canonical(id, &change.after) {
         Ok(after) => after,
@@ -729,6 +799,77 @@ pub async fn agent_caller(
             domain,
         }),
     )
+}
+
+async fn apply_cloud_budget(
+    conn: &mut PgConnection,
+    cloud_configured: bool,
+    change: &SettingChange,
+) -> Result<Applied, sqlx::Error> {
+    if !cloud_configured {
+        return Ok(Applied::Invalid(
+            "cloud_budget: the cloud is not configured on this hub".to_owned(),
+        ));
+    }
+    let value: CloudBudgetValue = match serde_json::from_value(change.after.clone()) {
+        Ok(value) => value,
+        Err(error) => {
+            return Ok(Applied::Invalid(format!(
+                "cloud_budget: expected monthly_budget_kopecks and auto_mode: {error}"
+            )));
+        }
+    };
+    if value.monthly_budget_kopecks < 0 {
+        return Ok(Applied::Invalid(
+            "cloud_budget: monthly_budget_kopecks must not be negative".to_owned(),
+        ));
+    }
+    match budget::update_in_tx(
+        conn,
+        &budget::Update {
+            monthly_budget_kopecks: value.monthly_budget_kopecks,
+            auto_mode: value.auto_mode,
+            base_revision: change.base_revision,
+        },
+    )
+    .await
+    {
+        Ok(_) => Ok(Applied::Done),
+        Err(budget::UpdateError::Stale) => {
+            let current = budget::settings_value(&mut *conn).await?.revision;
+            Ok(Applied::SettingChanged { current })
+        }
+        Err(budget::UpdateError::Invalid(field)) => {
+            Ok(Applied::Invalid(format!("cloud_budget: invalid {field}")))
+        }
+        Err(budget::UpdateError::Db(error)) => Err(error),
+    }
+}
+
+async fn apply_cloud_block(
+    conn: &mut PgConnection,
+    change: &SettingChange,
+) -> Result<Applied, sqlx::Error> {
+    if !change.after.is_null() {
+        return Ok(Applied::Invalid(
+            "cloud_block: the only proposal is null, which clears the provider block".to_owned(),
+        ));
+    }
+    // Замок той же строки, что у PUT бюджета и снятия блока.
+    sqlx::query("select 1 from cloud_budget where singleton for update")
+        .execute(&mut *conn)
+        .await?;
+    let Some((code, at)) = windows::provider_block(&mut *conn).await? else {
+        return Ok(Applied::Invalid(
+            "cloud_block: there is no provider block to clear".to_owned(),
+        ));
+    };
+    let current = revision_of(&json(CloudBlockValue { code, at }));
+    if current != change.base_revision {
+        return Ok(Applied::SettingChanged { current });
+    }
+    windows::clear_provider_block(&mut *conn).await?;
+    Ok(Applied::Done)
 }
 
 fn schedule_refusal(error: schedules::ScheduleError) -> String {

@@ -164,6 +164,27 @@ pub async fn settings(conn: &mut PgConnection) -> Result<(i64, bool, Option<Stri
     .await
 }
 
+/// Значение бюджета и его ревизия: ровно то, что принимает `PUT /api/v1/cloud/budget`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsValue {
+    pub monthly_budget_kopecks: i64,
+    pub auto_mode: bool,
+    pub revision: i64,
+}
+
+pub async fn settings_value(conn: &mut PgConnection) -> Result<SettingsValue, sqlx::Error> {
+    let (monthly_budget_kopecks, auto_mode, revision): (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks, auto_mode, revision from cloud_budget where singleton",
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(SettingsValue {
+        monthly_budget_kopecks,
+        auto_mode,
+        revision,
+    })
+}
+
 /// Настройки под замком единственной строки бюджета: остаток и признак перерасхода
 /// считаются по тому же снимку, в котором вставляется окно.
 pub async fn lock_settings(

@@ -31,6 +31,8 @@ export type SettingKind =
   | 'dictation_terms'
   | 'snippet'
   | 'schedule'
+  | 'cloud_budget'
+  | 'cloud_block'
   | 'unknown';
 
 export interface SettingsChangeView extends DiffResult {
@@ -734,6 +736,72 @@ function scheduleDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
   return { lines, unchanged };
 }
 
+function roubles(kopecks: unknown): string {
+  if (typeof kopecks !== 'number' || !Number.isFinite(kopecks)) return 'нет';
+  const amount = new Intl.NumberFormat('ru-RU', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2
+  })
+    .format(kopecks / 100)
+    .replace(/\u00a0/g, ' ');
+  return `${amount} ₽`;
+}
+
+function cloudBudgetDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = record(beforeValue);
+  const after = record(afterValue);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+  const oldBudget = before.monthly_budget_kopecks;
+  const newBudget = after.monthly_budget_kopecks;
+  if (same(oldBudget, newBudget)) {
+    unchanged += 1;
+  } else {
+    lines.push(changed('Бюджет в месяц', roubles(oldBudget), roubles(newBudget)));
+    if (typeof oldBudget === 'number' && typeof newBudget === 'number' && newBudget > oldBudget) {
+      lines.push({
+        mark: 'warning',
+        text: `Лимит расходов вырастет на ${roubles(newBudget - oldBudget)} в месяц`
+      });
+    }
+  }
+  if (same(before.auto_mode, after.auto_mode)) {
+    unchanged += 1;
+  } else {
+    lines.push(
+      changed(
+        'Автоматические окна',
+        onOff(before.auto_mode, 'включены', 'выключены'),
+        onOff(after.auto_mode, 'включены', 'выключены')
+      )
+    );
+    if (after.auto_mode === true) {
+      lines.push({ mark: 'warning', text: 'Облако будет само открывать окна в пределах бюджета' });
+    }
+  }
+  return { lines, unchanged };
+}
+
+function cloudBlockDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = record(beforeValue);
+  const lines: DiffLine[] = [];
+  if (afterValue === null || afterValue === undefined) {
+    const code = text(before.code);
+    if (!code) return { lines: [], unchanged: 1 };
+    lines.push({ mark: 'removed', text: `Блок провайдера: ${code}` });
+    const at = text(before.at);
+    if (at) lines.push({ mark: 'context', text: `Заблокировано ${fireTime(at)}` });
+    lines.push({ mark: 'warning', text: 'Облако снова сможет открывать окна' });
+    return { lines, unchanged: 0 };
+  }
+  const after = record(afterValue);
+  if (same(before.code, after.code) && same(before.at, after.at)) {
+    return { lines: [], unchanged: 1 };
+  }
+  lines.push(changed('Блок провайдера', text(before.code) || 'нет', text(after.code) || 'нет'));
+  return { lines, unchanged: 0 };
+}
+
 const TITLES: Record<SettingKind, string> = {
   routing: 'Политика маршрутизации',
   whitelist: 'Белый список делегирования',
@@ -749,6 +817,8 @@ const TITLES: Record<SettingKind, string> = {
   dictation_terms: 'Словарь диктовки',
   snippet: 'Заготовка сообщения',
   schedule: 'Расписание',
+  cloud_budget: 'Облачный бюджет',
+  cloud_block: 'Блок облака',
   unknown: 'Изменение настройки'
 };
 
@@ -766,7 +836,9 @@ const KINDS: SettingKind[] = [
   'claude_auto_memory',
   'dictation_terms',
   'snippet',
-  'schedule'
+  'schedule',
+  'cloud_budget',
+  'cloud_block'
 ];
 
 export function settingsChangeView(payload: unknown): SettingsChangeView {
@@ -816,6 +888,12 @@ export function settingsChangeView(payload: unknown): SettingsChangeView {
       break;
     case 'schedule':
       diff = scheduleDiff(top.before, top.after);
+      break;
+    case 'cloud_budget':
+      diff = cloudBudgetDiff(top.before, top.after);
+      break;
+    case 'cloud_block':
+      diff = cloudBlockDiff(top.before, top.after);
       break;
     case 'unknown':
       diff = genericDiff(top.before, top.after);
