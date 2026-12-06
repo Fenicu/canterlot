@@ -961,10 +961,17 @@ pub const WORKTREE_OUTCOMES: [&str; 3] = [
     "worktree_failed",
 ];
 
-/// Причина отказа воркера как исход исполнения: причины рабочей копии родитель видит как есть.
+/// Воркер отказал запуску, которому нужна песочница Codex: команда ждала в очереди, пока она
+/// была в отчёте машины, а к воркеру дошла уже без неё. Хаб сам отказывает так же
+/// (`refuse_missing_sandbox`), поэтому исход носит то же имя.
+pub const SANDBOX_OUTCOME: &str = "codex_sandbox_unavailable";
+
+/// Причина отказа воркера как исход исполнения: причины рабочей копии и песочницы Codex
+/// владелец и родитель видят как есть, прочие сворачиваются в `start_rejected`.
 pub fn start_rejected_outcome(reason: &str) -> &'static str {
     WORKTREE_OUTCOMES
         .into_iter()
+        .chain([SANDBOX_OUTCOME])
         .find(|known| *known == reason)
         .unwrap_or("start_rejected")
 }
@@ -979,7 +986,12 @@ fn legal_transition(from: ExecutionState, to: ExecutionState, outcome: Option<&s
             | (
                 Created,
                 Failed,
-                Some("worktree_not_git" | "worktree_base_unknown" | "worktree_failed")
+                Some(
+                    "worktree_not_git"
+                        | "worktree_base_unknown"
+                        | "worktree_failed"
+                        | "codex_sandbox_unavailable"
+                )
             )
             | (Starting, Running | Stopping | OwnerLost, None)
             | (Running, Stopping | OwnerLost, None)

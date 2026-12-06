@@ -147,6 +147,8 @@ const FAILURES: Record<string, string> = {
     "застряло обновление базы Codex: перенесите state_5.sqlite из домашнего каталога canterlot и запустите снова",
   protocol_incompatible: "несовместимый протокол агента",
   start_rejected: "запуск отклонён машиной",
+  codex_sandbox_unavailable:
+    "песочница Codex недоступна на машине: смените режим сессии или проверьте песочницу",
   worktree_not_git: "исходная папка не репозиторий git",
   worktree_base_unknown: "неизвестная база для рабочей копии",
   worktree_failed: "не удалось подготовить рабочую копию",

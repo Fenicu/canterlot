@@ -522,6 +522,8 @@ async fn start_failure_reaches_hub_as_outcome(pool: PgPool) -> TestResult {
         "worktree_not_git",
         "worktree_base_unknown",
         "worktree_failed",
+        // Команда ждала в очереди, пока песочница была в отчёте, а воркер её уже не нашёл.
+        "codex_sandbox_unavailable",
     ] {
         let seed = testkit::seed(&pool).await;
         let execution =
