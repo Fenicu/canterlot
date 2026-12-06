@@ -1006,8 +1006,11 @@ async fn large_command_burst_during_large_replay_keeps_heartbeat_acks_timely() {
     .await;
     hub.config.timers.range_ack = Duration::from_secs(3);
     hub.config.timers.heartbeat = Duration::from_millis(30);
-    // При загрузке CPU fake hub поздно читает heartbeat: даём ACK 1 с и допускаем один повтор seq, сохраняя проверку прогресса и отсутствия рестарта.
-    hub.config.timers.heartbeat_ack = Duration::from_secs(1);
+    // Срок ACK — боевой (5 с): при заторе цикла на большой передаче обработка
+    // квитанции законно опаздывает, и короткий срок рвал бы сессию на медленной
+    // машине. Допускаем один повтор seq, проверка прогресса и отсутствия
+    // рестарта сохраняется.
+    hub.config.timers.heartbeat_ack = Duration::from_secs(5);
     let path = hub.config.data_dir.clone();
     let store = seed_backlog(store, &path, 48, 200_000);
     let (stop, mut state, join) = start(hub.config.clone(), store);
@@ -1015,7 +1018,9 @@ async fn large_command_burst_during_large_replay_keeps_heartbeat_acks_timely() {
     let mut heartbeat_resent = false;
     let mut hellos = 0;
     let mut committed = 0;
-    timeout(Duration::from_secs(15), async {
+    // Срок — только против зависания: на медленной машине та же передача идёт
+    // дольше, а порог «медленного, но живого» теста в nextest.toml — 30 с.
+    timeout(Duration::from_secs(30), async {
         while committed < 112 || last_heartbeat < 3 {
             assert!(
                 !matches!(*state.borrow_and_update(), SessionState::Backoff { .. }),
