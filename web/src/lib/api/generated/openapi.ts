@@ -6586,7 +6586,7 @@ export interface components {
             after: unknown;
             /** Format: int64 */
             base_revision: number;
-            /** @description Текущее значение; у пресета — старый текст, у новой заготовки — `null`. */
+            /** @description Текущее значение; у пресета — старый текст, у новой заготовки или расписания — `null`. */
             before: unknown;
             /**
              * Format: uuid
@@ -6595,9 +6595,14 @@ export interface components {
             preset_id?: string | null;
             reason: string;
             /**
+             * Format: uuid
+             * @description Только для `schedule`: правка этого расписания; без поля создаётся новое.
+             */
+            schedule_id?: string | null;
+            /**
              * @description `routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,
              *     `limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,
-             *     `agent_reminders`, `claude_auto_memory`, `dictation_terms` или `snippet` —
+             *     `agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet` или `schedule` —
              *     дискриминант `SettingsProposal`.
              */
             setting: string;

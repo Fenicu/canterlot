@@ -28,6 +28,10 @@ use crate::{
     message_snippets::{self, MessageSnippetError, NewSnippet, SnippetPatch},
     prompt_suggestions::{self, PromptSuggestionSettings},
     reminders::{self, AgentReminderSettings},
+    schedules::{
+        self,
+        agent::{AgentScheduleContext, ScheduleValue},
+    },
 };
 
 /// Предел уменьшения резерва владельца в одном предложении, процентные пункты.
@@ -46,10 +50,11 @@ pub enum SettingId {
     ClaudeAutoMemory,
     DictationTerms,
     Snippet,
+    Schedule,
 }
 
 impl SettingId {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::ProviderBilling,
         Self::LimitDisplay,
         Self::LimitThresholds,
@@ -60,6 +65,7 @@ impl SettingId {
         Self::ClaudeAutoMemory,
         Self::DictationTerms,
         Self::Snippet,
+        Self::Schedule,
     ];
 
     pub fn parse(text: &str) -> Option<Self> {
@@ -78,6 +84,7 @@ impl SettingId {
             Self::ClaudeAutoMemory => "claude_auto_memory",
             Self::DictationTerms => "dictation_terms",
             Self::Snippet => "snippet",
+            Self::Schedule => "schedule",
         }
     }
 
@@ -94,6 +101,7 @@ impl SettingId {
             Self::ClaudeAutoMemory => "Встроенная память Claude",
             Self::DictationTerms => "Словарь диктовки",
             Self::Snippet => "Заготовка сообщения",
+            Self::Schedule => "Расписание",
         }
     }
 }
@@ -113,6 +121,9 @@ pub struct SettingChange {
     /// Только для `snippet`: правка существующей заготовки.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snippet_id: Option<Uuid>,
+    /// Только для `schedule`: правка существующего расписания.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<Uuid>,
 }
 
 /// Действующее значение и его ревизия. Для новой заготовки — `null` и `0`.
@@ -345,16 +356,22 @@ pub fn canonical(id: SettingId, after: &Value) -> Result<Value, String> {
             }
             Ok(json(value))
         }
+        SettingId::Schedule => {
+            let value: ScheduleValue = serde_json::from_value(after.clone())
+                .map_err(|error| format!("schedule: expected the full schedule value: {error}"))?;
+            Ok(json(value))
+        }
     }
 }
 
-/// Действующее значение настройки; для новой заготовки — `null` и ревизия `0`.
+/// Действующее значение настройки; для новой заготовки или расписания — `null` и ревизия `0`.
 pub async fn current(
     conn: &mut PgConnection,
     owner: Uuid,
     config: &LimitsConfig,
     id: SettingId,
     snippet_id: Option<Uuid>,
+    schedule_id: Option<Uuid>,
 ) -> Result<Current, sqlx::Error> {
     Ok(match id {
         SettingId::ProviderBilling => {
@@ -414,6 +431,23 @@ pub async fn current(
                 }
             }
         },
+        SettingId::Schedule => match schedule_id {
+            None => Current {
+                value: Value::Null,
+                revision: 0,
+            },
+            Some(schedule_id) => {
+                let schedule = schedules::get(&mut *conn, owner, schedule_id)
+                    .await?
+                    .ok_or(sqlx::Error::RowNotFound)?;
+                let value =
+                    ScheduleValue::from_schedule(&mut *conn, owner, &schedule, Utc::now()).await?;
+                Current {
+                    value: json(value),
+                    revision: schedule.revision,
+                }
+            }
+        },
     })
 }
 
@@ -453,6 +487,7 @@ async fn lock_setting(
         // Замена словаря и так берёт строку владельца; берём её до чтения.
         SettingId::DictationTerms => "select id from owners where id=$1 for update",
         SettingId::Snippet => unreachable!("snippets lock their own row in update_in_tx"),
+        SettingId::Schedule => unreachable!("schedules lock their row in update_in_tx"),
     };
     sqlx::query(sql).bind(owner).fetch_all(&mut *conn).await?;
     Ok(())
@@ -550,6 +585,7 @@ async fn write(
             terms::replace(&mut *conn, owner, &body.terms).await?;
         }
         SettingId::Snippet => unreachable!("snippets are written by their own branch"),
+        SettingId::Schedule => unreachable!("schedules are written by their own branch"),
     }
     Ok(())
 }
@@ -567,10 +603,14 @@ pub async fn apply(
     conn: &mut PgConnection,
     owner: Uuid,
     config: &LimitsConfig,
+    conversation_id: Uuid,
     id: SettingId,
     change: &SettingChange,
     correlation: Uuid,
 ) -> Result<Applied, sqlx::Error> {
+    if id == SettingId::Schedule {
+        return apply_schedule(&mut *conn, owner, conversation_id, change, correlation).await;
+    }
     let after = match canonical(id, &change.after) {
         Ok(after) => after,
         Err(message) => return Ok(Applied::Invalid(message)),
@@ -626,7 +666,7 @@ pub async fn apply(
         });
     }
     lock_setting(&mut *conn, owner, id).await?;
-    let current = current(&mut *conn, owner, config, id, None).await?;
+    let current = current(&mut *conn, owner, config, id, None, None).await?;
     if current.revision != change.base_revision {
         return Ok(Applied::SettingChanged {
             current: current.revision,
@@ -643,6 +683,143 @@ pub async fn apply(
     }
     write(&mut *conn, owner, config, id, &after, correlation).await?;
     Ok(Applied::Done)
+}
+
+/// Вызывающая сессия для ограничений расписания: харнесс, действующий режим, машина и домен.
+pub struct AgentCaller {
+    pub harness: String,
+    pub mode: String,
+    pub machine_id: Uuid,
+    pub domain: Option<String>,
+}
+
+impl AgentCaller {
+    pub fn context(&self, owner: Uuid) -> AgentScheduleContext<'_> {
+        AgentScheduleContext {
+            owner,
+            harness: &self.harness,
+            mode: &self.mode,
+            machine_id: self.machine_id,
+            domain: self.domain.as_deref(),
+        }
+    }
+}
+
+type CallerRow = (String, String, Option<String>, Uuid, Option<String>);
+
+pub async fn agent_caller(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    conversation_id: Uuid,
+) -> Result<Option<AgentCaller>, sqlx::Error> {
+    let row: Option<CallerRow> = sqlx::query_as(
+        "select harness,permission_mode,pending_settings->>'permission_mode',machine_id,
+                memory_domain
+           from conversations where id=$1 and owner_id=$2 and trashed_at is null",
+    )
+    .bind(conversation_id)
+    .bind(owner)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(
+        row.map(|(harness, mode, pending, machine_id, domain)| AgentCaller {
+            mode: crate::session_tools::spawn::parent_mode(&mode, pending.as_deref()).to_owned(),
+            harness,
+            machine_id,
+            domain,
+        }),
+    )
+}
+
+fn schedule_refusal(error: schedules::ScheduleError) -> String {
+    match error {
+        schedules::ScheduleError::AgentRefused(message) => message,
+        schedules::ScheduleError::Invalid(code) => format!("schedule: {code}"),
+        schedules::ScheduleError::NotFound => "schedule_not_found".to_owned(),
+        schedules::ScheduleError::StaleRevision => "the schedule changed".to_owned(),
+        other => format!("schedule: {other}"),
+    }
+}
+
+async fn apply_schedule(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    conversation_id: Uuid,
+    change: &SettingChange,
+    correlation: Uuid,
+) -> Result<Applied, sqlx::Error> {
+    let Some(caller) = agent_caller(&mut *conn, owner, conversation_id).await? else {
+        return Ok(Applied::Invalid("conversation_closed".to_owned()));
+    };
+    let value = match schedules::agent::canonical_value(
+        &mut *conn,
+        owner,
+        change.after.clone(),
+        Utc::now(),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(message) => return Ok(Applied::Invalid(message)),
+    };
+    let timezone = value.timezone.clone().unwrap_or_default();
+    let context = caller.context(owner);
+    let now = Utc::now();
+    match change.schedule_id {
+        None => {
+            if change.base_revision != 0 {
+                return Ok(Applied::Invalid(
+                    "schedule: base_revision must be 0 for a new schedule".to_owned(),
+                ));
+            }
+            match schedules::create_in_tx(
+                &mut *conn,
+                owner,
+                value.to_new(timezone.clone()),
+                timezone,
+                value.enabled,
+                now,
+                correlation,
+                Some(&context),
+            )
+            .await
+            {
+                Ok(_) => Ok(Applied::Done),
+                Err(error) => Ok(Applied::Invalid(schedule_refusal(error))),
+            }
+        }
+        Some(schedule_id) => {
+            let patch = value.to_patch(change.base_revision, timezone);
+            match schedules::update_in_tx(
+                &mut *conn,
+                owner,
+                schedule_id,
+                patch,
+                Some(value.enabled),
+                now,
+                correlation,
+                Some(&context),
+            )
+            .await
+            {
+                Ok(_) => Ok(Applied::Done),
+                Err(schedules::ScheduleError::StaleRevision) => {
+                    let revision: Option<i64> = sqlx::query_scalar(
+                        "select revision from schedules where id=$1 and owner_id=$2",
+                    )
+                    .bind(schedule_id)
+                    .bind(owner)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+                    Ok(revision.map_or(
+                        Applied::Invalid("schedule_not_found".to_owned()),
+                        |current| Applied::SettingChanged { current },
+                    ))
+                }
+                Err(error) => Ok(Applied::Invalid(schedule_refusal(error))),
+            }
+        }
+    }
 }
 
 #[cfg(test)]

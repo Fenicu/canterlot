@@ -29280,7 +29280,7 @@
             "format": "int64"
           },
           "before": {
-            "description": "Текущее значение; у пресета — старый текст, у новой заготовки — `null`."
+            "description": "Текущее значение; у пресета — старый текст, у новой заготовки или расписания — `null`."
           },
           "preset_id": {
             "type": [
@@ -29293,9 +29293,17 @@
           "reason": {
             "type": "string"
           },
+          "schedule_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Только для `schedule`: правка этого расписания; без поля создаётся новое."
+          },
           "setting": {
             "type": "string",
-            "description": "`routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,\n`limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,\n`agent_reminders`, `claude_auto_memory`, `dictation_terms` или `snippet` —\nдискриминант `SettingsProposal`."
+            "description": "`routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,\n`limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,\n`agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet` или `schedule` —\nдискриминант `SettingsProposal`."
           },
           "snippet_id": {
             "type": [

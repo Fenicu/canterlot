@@ -22,6 +22,7 @@ struct Fx {
     client: TestClient,
     agent_client: TestClient,
     owner: Uuid,
+    machine: Uuid,
     conversation: Uuid,
     execution: Uuid,
     _dir: tempfile::TempDir,
@@ -39,6 +40,15 @@ impl Fx {
             .execute(&pool)
             .await
             .unwrap();
+        // Расписание агента идёт в домен `work` своего каталога: машина сообщает корни.
+        sqlx::query(
+            "update machines set allowed_roots='[\"/tmp\"]', memory_work_roots='[\"/tmp\"]',
+                    capabilities='{memory_scope_v1}' where id=$1",
+        )
+        .bind(machine)
+        .execute(&pool)
+        .await
+        .unwrap();
         let conversation = testkit::seed_conversation(&pool, owner, machine).await;
         let execution = Uuid::now_v7();
         sqlx::query(
@@ -80,6 +90,7 @@ impl Fx {
                 .with_header("Origin", testkit::TEST_ORIGIN)
                 .with_header("X-Canterlot-Client", "1"),
             owner,
+            machine,
             conversation,
             execution,
             _dir: dir,
@@ -214,6 +225,54 @@ impl Fx {
         .execute(&self.pool)
         .await
         .unwrap();
+    }
+
+    async fn read_schedule(&self, id: Option<Uuid>) -> Value {
+        let args = match id {
+            Some(id) => json!({"setting": "schedule", "schedule_id": id}),
+            None => json!({"setting": "schedule"}),
+        };
+        self.call("settings.read", args)
+            .await
+            .unwrap_or_else(|error| panic!("settings.read schedule: {error:?}"))
+    }
+
+    async fn add_machine(&self, accepts_remote_work: bool) -> Uuid {
+        let machine = Uuid::now_v7();
+        sqlx::query(
+            "insert into machines(id,owner_id,name,allowed_roots,memory_work_roots,
+                                  capabilities,accepts_remote_work)
+             values($1,$2,'test-b','[\"/tmp\"]','[\"/tmp\"]','{memory_scope_v1}',$3)",
+        )
+        .bind(machine)
+        .bind(self.owner)
+        .bind(accepts_remote_work)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        machine
+    }
+
+    async fn set_accepts(&self, machine: Uuid, accepts: bool) {
+        sqlx::query("update machines set accepts_remote_work=$2 where id=$1")
+            .bind(machine)
+            .bind(accepts)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    async fn patch_schedule(&self, id: Uuid, body: Value) -> u16 {
+        let response = self
+            .client
+            .send(
+                Method::PATCH,
+                &format!("/api/v1/schedules/{id}"),
+                Some(&format!("patch-{}", Uuid::now_v7())),
+                Some(body),
+            )
+            .await;
+        response.status.into()
     }
 
     /// Открыть карточку с ревизией, прочитанной сейчас.
@@ -697,7 +756,7 @@ async fn settings_read_lists_the_ids(pool: PgPool) {
     let f = Fx::new(pool).await;
     let answer = f.call("settings.read", json!({})).await.unwrap();
     let list = answer["settings"].as_array().unwrap();
-    assert_eq!(list.len(), 10, "{answer}");
+    assert_eq!(list.len(), 11, "{answer}");
     assert!(
         list.iter()
             .any(|item| item["id"] == "provider_billing" && item["title"] == "Оплата подписок"),
@@ -1039,6 +1098,355 @@ async fn snippet_proposal_creates_and_updates(pool: PgPool) {
     );
 }
 
+fn schedule_value(machine: Uuid, workdir: &str) -> Value {
+    json!({
+        "name": "Ночная проверка",
+        "enabled": true,
+        "cron": "0 3 * * *",
+        "timezone": "Europe/Moscow",
+        "target": {
+            "kind": "new_session",
+            "machine_id": machine,
+            "workdir": workdir,
+            "route": {"task_type": "bugfix"},
+            "permission_mode": "ask",
+        },
+        "prompt": "прогони тесты",
+        "precheck": null,
+        "precheck_timeout_seconds": 60,
+        "catch_up_minutes": 30,
+        "overlap": "skip",
+        "title_template": "{name} · {date}",
+    })
+}
+
+fn schedule_proposal(after: Value, schedule_id: Option<Uuid>, base_revision: i64) -> Value {
+    let mut body = json!({
+        "setting": "schedule",
+        "after": after,
+        "reason": "нужно по ночам",
+        "base_revision": base_revision,
+    });
+    if let Some(id) = schedule_id {
+        body["schedule_id"] = json!(id);
+    }
+    body
+}
+
+/// Расписание создаётся, видно на экране и пишет то же событие, что правка владельцем.
+async fn schedule_create_applies(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let (request, payload) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(schedule_value(f.machine, "/tmp/w"), None, 0),
+        )
+        .await;
+    assert_eq!(payload["setting"], "schedule");
+    assert_eq!(payload["before"], Value::Null);
+    assert_eq!(payload["after"]["name"], "Ночная проверка");
+    assert_eq!(payload["after"]["target"]["route"]["task_type"], "bugfix");
+    assert!(payload.get("schedule_id").is_none(), "{payload}");
+    f.allow(request).await;
+    let list = f.get("/api/v1/schedules").await;
+    let items = list.as_array().unwrap();
+    assert_eq!(items.len(), 1, "{list}");
+    assert_eq!(items[0]["cron"], "0 3 * * *");
+    let events: i64 =
+        sqlx::query_scalar("select count(*) from events where kind='schedule_changed'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 1);
+}
+
+/// Правка меняет поля и пишет событие; пауза и возобновление проходят тем же путём.
+async fn schedule_edit_pause_and_resume_apply(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let (create, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(schedule_value(f.machine, "/tmp/w"), None, 0),
+        )
+        .await;
+    f.allow(create).await;
+    let list = f.get("/api/v1/schedules").await;
+    let id: Uuid = serde_json::from_value(list[0]["id"].clone()).unwrap();
+
+    let current = f.read_schedule(Some(id)).await;
+    assert_eq!(current["value"]["name"], "Ночная проверка");
+    assert_eq!(current["revision"], 1);
+    let mut after = current["value"].clone();
+    after["name"] = json!("Дневная проверка");
+    after["prompt"] = json!("прогони тесты дважды");
+    let (edit, payload) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(after.clone(), Some(id), 1),
+        )
+        .await;
+    assert_eq!(payload["schedule_id"], id.to_string());
+    f.allow(edit).await;
+    let schedule = f.get(&format!("/api/v1/schedules/{id}")).await;
+    assert_eq!(schedule["name"], "Дневная проверка");
+    assert_eq!(schedule["revision"], 2);
+
+    after["enabled"] = json!(false);
+    let (pause, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(after.clone(), Some(id), 2),
+        )
+        .await;
+    f.allow(pause).await;
+    assert_eq!(
+        f.get(&format!("/api/v1/schedules/{id}")).await["enabled"],
+        false
+    );
+
+    // Возобновление проверяет ограничения заново: владелец успел вписать предпроверку.
+    sqlx::query("update schedules set precheck='echo hi' where id=$1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    after["enabled"] = json!(true);
+    let error = f
+        .call(
+            "settings.propose",
+            schedule_proposal(after.clone(), Some(id), 3),
+        )
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("owner-only"), "{}", error.message);
+    sqlx::query("update schedules set precheck=null where id=$1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let (resume, _) = f
+        .proposal("settings.propose", schedule_proposal(after, Some(id), 3))
+        .await;
+    f.allow(resume).await;
+    assert_eq!(
+        f.get(&format!("/api/v1/schedules/{id}")).await["enabled"],
+        true
+    );
+}
+
+/// Правка владельца между открытием и разрешением закрывает карточку как `setting_changed`.
+async fn schedule_owner_change_closes_as_setting_changed(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let (create, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(schedule_value(f.machine, "/tmp/w"), None, 0),
+        )
+        .await;
+    f.allow(create).await;
+    let list = f.get("/api/v1/schedules").await;
+    let id: Uuid = serde_json::from_value(list[0]["id"].clone()).unwrap();
+    let mut after = f.read_schedule(Some(id)).await["value"].clone();
+    after["name"] = json!("Правка агента");
+    let (edit, _) = f
+        .proposal("settings.propose", schedule_proposal(after, Some(id), 1))
+        .await;
+    assert_eq!(
+        f.patch_schedule(id, json!({"base_revision":1,"name":"Правка владельца"}))
+            .await,
+        200
+    );
+    f.allow(edit).await;
+    assert_eq!(f.request_state(edit).await, "setting_changed");
+    assert_eq!(
+        f.get(&format!("/api/v1/schedules/{id}")).await["name"],
+        "Правка владельца"
+    );
+}
+
+/// Каждое ограничение владельца отказывает до карточки.
+async fn schedule_guardrails_refuse_at_open(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let base = schedule_value(f.machine, "/tmp/w");
+    let refuse = |label: &'static str, body: Value| {
+        let f = &f;
+        async move {
+            let error = f.call("settings.propose", body).await.unwrap_err();
+            assert_eq!(
+                error.code.as_str(),
+                "invalid_arguments",
+                "{label}: {error:?}"
+            );
+            assert!(!error.message.is_empty(), "{label}");
+            error.message
+        }
+    };
+
+    // Цель — существующая сессия.
+    let mut existing = base.clone();
+    existing["target"] = json!({"kind": "existing_session", "conversation_id": f.conversation});
+    let message = refuse("existing", schedule_proposal(existing, None, 0)).await;
+    assert!(message.contains("existing_session"), "{message}");
+
+    // Явный исполнитель.
+    let mut executor = base.clone();
+    executor["target"] = json!({
+        "kind": "new_session", "machine_id": f.machine, "workdir": "/tmp/w",
+        "executor": {"harness": "claude_code", "model": "opus", "effort": "high"},
+    });
+    let message = refuse("executor", schedule_proposal(executor, None, 0)).await;
+    assert!(message.contains("executor"), "{message}");
+
+    // Байпас.
+    let mut bypass = base.clone();
+    bypass["target"]["permission_mode"] = json!("bypass");
+    let message = refuse("bypass", schedule_proposal(bypass, None, 0)).await;
+    assert!(message.contains("bypass"), "{message}");
+
+    // Чужой пресет владельца.
+    let mut owner_preset = base.clone();
+    owner_preset["target"]["preset"] = json!("owner");
+    let message = refuse("preset", schedule_proposal(owner_preset, None, 0)).await;
+    assert!(message.contains("owner preset"), "{message}");
+
+    // Режим не назван: умолчание запуска — bypass.
+    let mut missing_mode = base.clone();
+    missing_mode["target"]
+        .as_object_mut()
+        .unwrap()
+        .remove("permission_mode");
+    let message = refuse("missing mode", schedule_proposal(missing_mode, None, 0)).await;
+    assert!(message.contains("permission_mode is required"), "{message}");
+
+    // Режим владельца не переносится на расписание.
+    let mut owner_mode = base.clone();
+    owner_mode["target"]["permission_mode"] = json!("owner");
+    let message = refuse("owner mode", schedule_proposal(owner_mode, None, 0)).await;
+    assert!(message.contains("owner permission mode"), "{message}");
+
+    // Неизвестный тип задачи.
+    let mut unknown_task = base.clone();
+    unknown_task["target"]["route"] = json!({"task_type": "no_such_type"});
+    let message = refuse("unknown task", schedule_proposal(unknown_task, None, 0)).await;
+    assert!(message.contains("unknown routing task type"), "{message}");
+
+    // Предпроверка.
+    let mut precheck = base.clone();
+    precheck["precheck"] = json!("echo hi");
+    let message = refuse("precheck", schedule_proposal(precheck, None, 0)).await;
+    assert!(message.contains("precheck"), "{message}");
+
+    // Секрет в подсказке.
+    let mut secret = base.clone();
+    secret["prompt"] = json!("curl -u admin:S3cr3tPass! https://grafana.internal");
+    let message = refuse("secret", schedule_proposal(secret, None, 0)).await;
+    assert!(message.contains("looks_like_secret"), "{message}");
+
+    // Слишком частый cron.
+    let mut frequent = base.clone();
+    frequent["cron"] = json!("*/30 * * * *");
+    let message = refuse("cron", schedule_proposal(frequent, None, 0)).await;
+    assert!(message.contains("once an hour"), "{message}");
+
+    // Каталог вне корней машины.
+    let mut outside = base.clone();
+    outside["target"]["workdir"] = json!("/srv/elsewhere");
+    let message = refuse("outside", schedule_proposal(outside, None, 0)).await;
+    assert!(message.contains("allowed roots"), "{message}");
+
+    // Машина без допуска удалённой работы.
+    let remote = f.add_machine(false).await;
+    let message = refuse(
+        "remote",
+        schedule_proposal(schedule_value(remote, "/tmp/w"), None, 0),
+    )
+    .await;
+    assert!(message.contains("other machines"), "{message}");
+
+    // Чужой домен памяти: сессия личная, каталог рабочий.
+    sqlx::query("update conversations set memory_domain='personal' where id=$1")
+        .bind(f.conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let message = refuse("domain", schedule_proposal(base.clone(), None, 0)).await;
+    assert!(message.contains("memory domain"), "{message}");
+
+    // Режим шире своего: сессия только читает.
+    sqlx::query(
+        "update conversations set memory_domain='work',permission_mode='read_only' where id=$1",
+    )
+    .bind(f.conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut wide = base.clone();
+    wide["target"]["permission_mode"] = json!("ask");
+    let message = refuse("wide", schedule_proposal(wide, None, 0)).await;
+    assert!(message.contains("permission_mode"), "{message}");
+}
+
+/// Расписание, которое владелец сохранил с нарушением, агенту недоступно целиком.
+async fn an_owner_only_schedule_cannot_be_edited(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let id = Uuid::now_v7();
+    let target = json!({
+        "kind": "new_session", "machine_id": f.machine, "workdir": "/tmp/w",
+        "executor": {"harness": "claude_code", "model": "opus", "effort": "high"},
+    });
+    sqlx::query(
+        "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,next_fire_at)
+         values($1,$2,'Владельца','0 3 * * *','Europe/Moscow',$3,'текст',now() + interval '1 day')",
+    )
+    .bind(id)
+    .bind(f.owner)
+    .bind(target)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut after = f.read_schedule(Some(id)).await["value"].clone();
+    after["name"] = json!("Правка агента");
+    let error = f
+        .call("settings.propose", schedule_proposal(after, Some(id), 1))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(error.message.contains("owner-only"), "{}", error.message);
+}
+
+/// Ограничение проверяется и при применении: допуск машины выключили после открытия карточки.
+async fn schedule_guard_rechecks_at_apply(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let remote = f.add_machine(true).await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(schedule_value(remote, "/tmp/w"), None, 0),
+        )
+        .await;
+    f.set_accepts(remote, false).await;
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_not_applied");
+    let list = f.get("/api/v1/schedules").await;
+    assert_eq!(list.as_array().unwrap().len(), 0);
+}
+
+/// «Отчёт из сессии» разрешён: копия запускается только на чтение и без инструментов canterlot.
+async fn session_report_schedule_is_allowed(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let parent = canterlot_hub::testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
+    let mut value = schedule_value(f.machine, "/tmp/w");
+    value["target"] = json!({"kind": "session_report", "conversation_id": parent});
+    let (request, _) = f
+        .proposal("settings.propose", schedule_proposal(value, None, 0))
+        .await;
+    f.allow(request).await;
+    let list = f.get("/api/v1/schedules").await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["target"]["kind"], "session_report");
+}
+
 /// Предложения настроек от агента: одобрение маршрутизации, агент не решает сам, одно
 /// открытое предложение, секрет в пресете, предел в час.
 /// Перед каждым случаем база возвращается к снимку пустой базы.
@@ -1068,5 +1476,12 @@ async fn settings_change_cases() {
         owner_reserve_decrease_is_capped,
         limit_thresholds_cannot_carry_the_reserve,
         snippet_proposal_creates_and_updates,
+        schedule_create_applies,
+        schedule_edit_pause_and_resume_apply,
+        schedule_owner_change_closes_as_setting_changed,
+        schedule_guardrails_refuse_at_open,
+        an_owner_only_schedule_cannot_be_edited,
+        schedule_guard_rechecks_at_apply,
+        session_report_schedule_is_allowed,
     );
 }

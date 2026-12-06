@@ -66,6 +66,7 @@ pub enum SettingsProposal {
     ClaudeAutoMemory(owner_settings::SettingChange),
     DictationTerms(owner_settings::SettingChange),
     Snippet(owner_settings::SettingChange),
+    Schedule(owner_settings::SettingChange),
 }
 
 /// Описание payload для OpenAPI: точный JSON-контракт карточке #200 задаёт `SettingsProposal`.
@@ -73,12 +74,12 @@ pub enum SettingsProposal {
 pub struct SettingsChangePayload {
     /// `routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,
     /// `limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,
-    /// `agent_reminders`, `claude_auto_memory`, `dictation_terms` или `snippet` —
+    /// `agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet` или `schedule` —
     /// дискриминант `SettingsProposal`.
     pub setting: String,
     pub reason: String,
     pub base_revision: i64,
-    /// Текущее значение; у пресета — старый текст, у новой заготовки — `null`.
+    /// Текущее значение; у пресета — старый текст, у новой заготовки или расписания — `null`.
     pub before: Value,
     /// Предлагаемое значение; у пресета — новый текст. Форма — как у `canterlot_settings`.
     pub after: Value,
@@ -88,6 +89,8 @@ pub struct SettingsChangePayload {
     pub title: Option<String>,
     /// Только для `snippet`: правка этой заготовки; без поля создаётся новая.
     pub snippet_id: Option<Uuid>,
+    /// Только для `schedule`: правка этого расписания; без поля создаётся новое.
+    pub schedule_id: Option<Uuid>,
 }
 
 impl SettingsProposal {
@@ -105,6 +108,7 @@ impl SettingsProposal {
             Id::ClaudeAutoMemory => Self::ClaudeAutoMemory(change),
             Id::DictationTerms => Self::DictationTerms(change),
             Id::Snippet => Self::Snippet(change),
+            Id::Schedule => Self::Schedule(change),
         }
     }
 
@@ -122,7 +126,8 @@ impl SettingsProposal {
             | Self::AgentReminders(change)
             | Self::ClaudeAutoMemory(change)
             | Self::DictationTerms(change)
-            | Self::Snippet(change) => change.base_revision,
+            | Self::Snippet(change)
+            | Self::Schedule(change) => change.base_revision,
         }
     }
 }
@@ -204,7 +209,8 @@ async fn open_proposal(
                 (array_agg(id) filter (where state in ('open','decision_saved')
                     and request_payload->>'setting' = $3
                     and coalesce(request_payload->>'preset_id',
-                                 request_payload->>'snippet_id') is not distinct from $4))[1]
+                                 request_payload->>'snippet_id',
+                                 request_payload->>'schedule_id') is not distinct from $4))[1]
            from requests where conversation_id=$1 and kind='settings_change'",
     )
     .bind(caller.conversation_id)
@@ -213,7 +219,8 @@ async fn open_proposal(
     .bind(
         payload["preset_id"]
             .as_str()
-            .or_else(|| payload["snippet_id"].as_str()),
+            .or_else(|| payload["snippet_id"].as_str())
+            .or_else(|| payload["schedule_id"].as_str()),
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -442,6 +449,7 @@ pub async fn propose_preset(
 struct SettingReadArgs {
     setting: Option<String>,
     snippet_id: Option<String>,
+    schedule_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -452,6 +460,7 @@ struct SettingProposeArgs {
     reason: String,
     base_revision: i64,
     snippet_id: Option<String>,
+    schedule_id: Option<String>,
 }
 
 fn setting_id(raw: &str) -> Result<owner_settings::SettingId, ToolError> {
@@ -476,6 +485,45 @@ fn snippet_id(id: owner_settings::SettingId, raw: Option<&str>) -> Result<Option
     .transpose()
 }
 
+/// `schedule_id` есть только у настройки `schedule`.
+fn schedule_id(
+    id: owner_settings::SettingId,
+    raw: Option<&str>,
+) -> Result<Option<Uuid>, ToolError> {
+    if id != owner_settings::SettingId::Schedule {
+        return match raw {
+            Some(_) => Err(invalid("schedule_id is only for the schedule setting")),
+            None => Ok(None),
+        };
+    }
+    raw.map(|raw| {
+        Uuid::parse_str(raw).map_err(|_| invalid("schedule_id must be a UUID from settings.read"))
+    })
+    .transpose()
+}
+
+fn unknown_setting(error: sqlx::Error) -> ToolError {
+    match error {
+        sqlx::Error::RowNotFound => invalid("not_found"),
+        error => error.into(),
+    }
+}
+
+fn schedule_value(value: &Value) -> Result<crate::schedules::agent::ScheduleValue, ToolError> {
+    serde_json::from_value(value.clone()).map_err(|error| {
+        invalid(format!(
+            "schedule: expected the full schedule value: {error}"
+        ))
+    })
+}
+
+fn schedule_tool_error(error: crate::schedules::ScheduleError) -> ToolError {
+    match error {
+        crate::schedules::ScheduleError::Db(error) => error.into(),
+        other => invalid(format!("schedule: {other}")),
+    }
+}
+
 /// Текущее значение настройки и его ревизия; без `setting` — список видов с названиями.
 pub async fn read_setting(
     context: &ToolContext,
@@ -487,6 +535,9 @@ pub async fn read_setting(
         if args.snippet_id.is_some() {
             return Err(invalid("snippet_id needs setting 'snippet'"));
         }
+        if args.schedule_id.is_some() {
+            return Err(invalid("schedule_id needs setting 'schedule'"));
+        }
         let settings: Vec<Value> = owner_settings::SettingId::ALL
             .iter()
             .map(|id| json!({"id": id.as_str(), "title": id.title()}))
@@ -495,13 +546,18 @@ pub async fn read_setting(
     };
     let id = setting_id(raw)?;
     let snippet = snippet_id(id, args.snippet_id.as_deref())?;
+    let schedule = schedule_id(id, args.schedule_id.as_deref())?;
     let mut conn = context.pool.acquire().await?;
-    let current = owner_settings::current(&mut conn, caller.owner_id, &context.limits, id, snippet)
-        .await
-        .map_err(|error| match error {
-            sqlx::Error::RowNotFound => invalid("snippet_not_found"),
-            error => error.into(),
-        })?;
+    let current = owner_settings::current(
+        &mut conn,
+        caller.owner_id,
+        &context.limits,
+        id,
+        snippet,
+        schedule,
+    )
+    .await
+    .map_err(unknown_setting)?;
     let mut answer = json!({
         "setting": id.as_str(),
         "value": current.value,
@@ -512,6 +568,11 @@ pub async fn read_setting(
             crate::message_snippets::summaries(&mut conn, caller.owner_id).await?,
         )
         .map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
+    }
+    if id == owner_settings::SettingId::Schedule && schedule.is_none() {
+        answer["schedules"] =
+            serde_json::to_value(crate::schedules::summaries(&mut conn, caller.owner_id).await?)
+                .map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
     }
     Ok(answer)
 }
@@ -524,19 +585,75 @@ pub async fn propose_setting(
     let args: SettingProposeArgs = super::parse_arguments("settings.propose", arguments)?;
     let id = setting_id(&args.setting)?;
     let snippet = snippet_id(id, args.snippet_id.as_deref())?;
+    let schedule = schedule_id(id, args.schedule_id.as_deref())?;
     if id == owner_settings::SettingId::Snippet && snippet.is_none() && args.base_revision != 0 {
         return Err(invalid(
             "base_revision must be 0 when creating a snippet; read settings.read without snippet_id",
         ));
     }
-    let after = owner_settings::canonical(id, &args.after).map_err(invalid)?;
+    if id == owner_settings::SettingId::Schedule && schedule.is_none() && args.base_revision != 0 {
+        return Err(invalid(
+            "base_revision must be 0 when creating a schedule; read settings.read without schedule_id",
+        ));
+    }
     let mut conn = context.pool.acquire().await?;
-    let current = owner_settings::current(&mut conn, caller.owner_id, &context.limits, id, snippet)
+    let after = if id == owner_settings::SettingId::Schedule {
+        let value = crate::schedules::agent::canonical_value(
+            &mut conn,
+            caller.owner_id,
+            args.after.clone(),
+            Utc::now(),
+        )
         .await
-        .map_err(|error| match error {
-            sqlx::Error::RowNotFound => invalid("snippet_not_found"),
-            error => error.into(),
-        })?;
+        .map_err(invalid)?;
+        serde_json::to_value(value).map_err(|_| ToolError::new(ToolErrorCode::Internal))?
+    } else {
+        owner_settings::canonical(id, &args.after).map_err(invalid)?
+    };
+    let current = owner_settings::current(
+        &mut conn,
+        caller.owner_id,
+        &context.limits,
+        id,
+        snippet,
+        schedule,
+    )
+    .await
+    .map_err(unknown_setting)?;
+    if id == owner_settings::SettingId::Schedule {
+        let agent_session =
+            owner_settings::agent_caller(&mut conn, caller.owner_id, caller.conversation_id)
+                .await?
+                .ok_or_else(|| invalid("conversation_closed"))?;
+        let schedule_context = agent_session.context(caller.owner_id);
+        let proposed = crate::schedules::agent::ScheduleDraft::from_value(&schedule_value(&after)?);
+        match schedule {
+            Some(_) => {
+                let before = crate::schedules::agent::ScheduleDraft::from_value(&schedule_value(
+                    &current.value,
+                )?);
+                crate::schedules::agent::check_edit(
+                    &mut conn,
+                    &before,
+                    &proposed,
+                    Utc::now(),
+                    &schedule_context,
+                )
+                .await
+                .map_err(schedule_tool_error)?;
+            }
+            None => {
+                crate::schedules::agent::check_new(
+                    &mut conn,
+                    &proposed,
+                    Utc::now(),
+                    &schedule_context,
+                )
+                .await
+                .map_err(schedule_tool_error)?;
+            }
+        }
+    }
     drop(conn);
     if args.base_revision != current.revision {
         return Err(invalid(format!(
@@ -557,7 +674,13 @@ pub async fn propose_setting(
             return Err(invalid(message));
         }
     }
-    if current.value == after {
+    let same = if id == owner_settings::SettingId::Schedule {
+        crate::schedules::agent::without_display(&current.value)
+            == crate::schedules::agent::without_display(&after)
+    } else {
+        current.value == after
+    };
+    if same {
         return Err(identical());
     }
     open_proposal(
@@ -571,6 +694,7 @@ pub async fn propose_setting(
                 reason: args.reason,
                 base_revision: args.base_revision,
                 snippet_id: snippet,
+                schedule_id: schedule,
             },
         ),
     )
@@ -730,6 +854,7 @@ async fn apply(
             return apply_owner_setting(
                 conn,
                 owner,
+                parent,
                 limits,
                 owner_settings::SettingId::ProviderBilling,
                 change,
@@ -742,6 +867,7 @@ async fn apply(
             return apply_owner_setting(
                 conn,
                 owner,
+                parent,
                 limits,
                 owner_settings::SettingId::LimitDisplay,
                 change,
@@ -754,6 +880,7 @@ async fn apply(
             return apply_owner_setting(
                 conn,
                 owner,
+                parent,
                 limits,
                 owner_settings::SettingId::LimitThresholds,
                 change,
@@ -766,6 +893,7 @@ async fn apply(
             return apply_owner_setting(
                 conn,
                 owner,
+                parent,
                 limits,
                 owner_settings::SettingId::OwnerReserve,
                 change,
@@ -778,6 +906,7 @@ async fn apply(
             return apply_owner_setting(
                 conn,
                 owner,
+                parent,
                 limits,
                 owner_settings::SettingId::Hibernate,
                 change,
@@ -790,6 +919,7 @@ async fn apply(
             return apply_owner_setting(
                 conn,
                 owner,
+                parent,
                 limits,
                 owner_settings::SettingId::PromptSuggestions,
                 change,
@@ -802,6 +932,7 @@ async fn apply(
             return apply_owner_setting(
                 conn,
                 owner,
+                parent,
                 limits,
                 owner_settings::SettingId::AgentReminders,
                 change,
@@ -814,6 +945,7 @@ async fn apply(
             return apply_owner_setting(
                 conn,
                 owner,
+                parent,
                 limits,
                 owner_settings::SettingId::ClaudeAutoMemory,
                 change,
@@ -826,6 +958,7 @@ async fn apply(
             return apply_owner_setting(
                 conn,
                 owner,
+                parent,
                 limits,
                 owner_settings::SettingId::DictationTerms,
                 change,
@@ -838,8 +971,22 @@ async fn apply(
             return apply_owner_setting(
                 conn,
                 owner,
+                parent,
                 limits,
                 owner_settings::SettingId::Snippet,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::Schedule(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                parent,
+                limits,
+                owner_settings::SettingId::Schedule,
                 change,
                 request,
                 correlation,
@@ -855,9 +1002,11 @@ async fn apply(
 }
 
 /// Общий исход простой настройки: применение, устаревшая ревизия или отказ проверки.
+#[allow(clippy::too_many_arguments)]
 async fn apply_owner_setting(
     conn: &mut PgConnection,
     owner: Uuid,
+    parent: Uuid,
     limits: &crate::config::LimitsConfig,
     id: owner_settings::SettingId,
     change: owner_settings::SettingChange,
@@ -866,7 +1015,7 @@ async fn apply_owner_setting(
 ) -> Result<Resolution, SubmitError> {
     let base = change.base_revision;
     Ok(
-        match owner_settings::apply(conn, owner, limits, id, &change, correlation).await? {
+        match owner_settings::apply(conn, owner, limits, parent, id, &change, correlation).await? {
             owner_settings::Applied::Done => Resolution {
                 state: RequestState::DecisionApplied,
                 reason: "allowed",

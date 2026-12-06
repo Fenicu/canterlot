@@ -1,7 +1,8 @@
 // Человекочитаемая разница для карточки предложения изменить настройку.
 // Хаб присылает полные значения «до» и «после»; здесь из них собирается только то,
 // что реально изменилось, и считается число неизменённых частей.
-import { effortLabel } from '#lib/format/labels.js';
+import { effortLabel, permissionLabel } from '#lib/format/labels.js';
+import { OVERLAP_OPTIONS, cronHuman, fireTime } from '#lib/screens/settings/schedules.js';
 
 export type DiffMark = 'added' | 'removed' | 'changed' | 'context' | 'warning';
 
@@ -29,6 +30,7 @@ export type SettingKind =
   | 'claude_auto_memory'
   | 'dictation_terms'
   | 'snippet'
+  | 'schedule'
   | 'unknown';
 
 export interface SettingsChangeView extends DiffResult {
@@ -638,6 +640,100 @@ function genericDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
   return presetDiff(before, after);
 }
 
+function scheduleTargetLabel(targetValue: unknown): string {
+  const target = record(targetValue);
+  const route = record(target.route);
+  const task = text(route.task_type);
+  if (task) {
+    const level = text(route.level);
+    return `маршрут: ${task}${level ? ` · ${level}` : ''}`;
+  }
+  if (target.executor) return 'исполнитель задан вручную';
+  if (text(target.kind) === 'session_report') return 'отчёт из сессии';
+  if (text(target.kind) === 'existing_session') return 'сообщение в сессию';
+  return 'без маршрута';
+}
+
+function schedulePresetLabel(value: unknown): string {
+  const preset = text(value);
+  if (preset === 'clean') return 'Без инструкций';
+  if (preset === 'owner') return 'Как у владельца';
+  if (!preset) return 'по умолчанию';
+  return preset;
+}
+
+function schedulePermissionLabel(value: unknown): string {
+  const mode = text(value);
+  return mode ? permissionLabel(mode) : 'по умолчанию сессии';
+}
+
+function overlapLabel(value: unknown): string {
+  const mode = text(value);
+  return OVERLAP_OPTIONS.find((option) => option.value === mode)?.label ?? mode;
+}
+
+function scheduleDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = record(beforeValue);
+  const after = record(afterValue);
+  const creating = beforeValue === null || beforeValue === undefined || Object.keys(before).length === 0;
+  const beforeTarget = record(before.target);
+  const afterTarget = record(after.target);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+  const push = (label: string, oldValue: string, newValue: string, always = false) => {
+    if (!creating && same(oldValue, newValue)) {
+      if (always) lines.push({ mark: 'context', text: `${label}: ${shown(newValue)}` });
+      else unchanged += 1;
+      return;
+    }
+    if (creating) lines.push({ mark: 'added', text: `${label}: ${shown(newValue)}` });
+    else lines.push({ mark: 'changed', text: `${label}: ${shown(oldValue)} → ${shown(newValue)}` });
+  };
+  push('Название', text(before.name), text(after.name));
+  push('Когда', cronHuman(text(before.cron)), cronHuman(text(after.cron)));
+  push('Пояс', text(before.timezone), text(after.timezone));
+  push('Машина', text(before.machine_name), text(after.machine_name), true);
+  push('Рабочий каталог', text(before.workdir), text(after.workdir), true);
+  push(
+    'Маршрут',
+    scheduleTargetLabel(before.target),
+    scheduleTargetLabel(after.target)
+  );
+  push(
+    'Режим разрешений',
+    schedulePermissionLabel(beforeTarget.permission_mode),
+    schedulePermissionLabel(afterTarget.permission_mode),
+    true
+  );
+  push('Пресет', schedulePresetLabel(beforeTarget.preset), schedulePresetLabel(afterTarget.preset));
+  push('Пересечения', overlapLabel(before.overlap), overlapLabel(after.overlap));
+  push(
+    'Состояние',
+    before.enabled === false ? 'на паузе' : 'включено',
+    after.enabled === false ? 'на паузе' : 'включено'
+  );
+  push('Шаблон заголовка', text(before.title_template), text(after.title_template));
+
+  const timezone = text(after.timezone);
+  const fires = list(after.next_fires)
+    .slice(0, 3)
+    .map((iso) => fireTime(text(iso), timezone));
+  if (fires.length > 0) {
+    lines.push({ mark: 'context', text: `Ближайшие запуски: ${fires.join(', ')}` });
+  }
+
+  const oldPrompt = text(before.prompt);
+  const newPrompt = text(after.prompt);
+  lines.push({ mark: 'context', text: 'Подсказка' });
+  if (creating || oldPrompt !== newPrompt) {
+    lines.push(...presetDiff(creating ? '' : oldPrompt, newPrompt).lines);
+  } else {
+    lines.push(...newPrompt.split('\n').map((line): DiffLine => ({ mark: 'context', text: `  ${line}` })));
+    if (newPrompt) unchanged += 1;
+  }
+  return { lines, unchanged };
+}
+
 const TITLES: Record<SettingKind, string> = {
   routing: 'Политика маршрутизации',
   whitelist: 'Белый список делегирования',
@@ -652,6 +748,7 @@ const TITLES: Record<SettingKind, string> = {
   claude_auto_memory: 'Встроенная память Claude',
   dictation_terms: 'Словарь диктовки',
   snippet: 'Заготовка сообщения',
+  schedule: 'Расписание',
   unknown: 'Изменение настройки'
 };
 
@@ -668,7 +765,8 @@ const KINDS: SettingKind[] = [
   'agent_reminders',
   'claude_auto_memory',
   'dictation_terms',
-  'snippet'
+  'snippet',
+  'schedule'
 ];
 
 export function settingsChangeView(payload: unknown): SettingsChangeView {
@@ -715,6 +813,9 @@ export function settingsChangeView(payload: unknown): SettingsChangeView {
       break;
     case 'snippet':
       diff = snippetDiff(top.before, top.after);
+      break;
+    case 'schedule':
+      diff = scheduleDiff(top.before, top.after);
       break;
     case 'unknown':
       diff = genericDiff(top.before, top.after);

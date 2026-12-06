@@ -43,7 +43,7 @@ const DEFAULT_BASE: &str = "HEAD";
 const OWNER_MODE: &str = "owner";
 const MODES: [&str; 4] = ["read_only", "ask", "bypass", OWNER_MODE];
 const REASON_APPLIED: &str = "applied";
-const WIDEST_RANK: u8 = 2;
+pub(crate) const WIDEST_RANK: u8 = 2;
 
 pub(crate) const HINT_STARTED: &str = "Session created. You are subscribed to its completion; the summary arrives in your queue. Do not poll.";
 const HINT_NOT_SUBSCRIBED: &str =
@@ -265,9 +265,9 @@ pub(crate) fn parent_mode<'a>(effective: &'a str, pending: Option<&'a str>) -> &
 }
 
 pub(crate) struct ChildMode {
-    mode: String,
+    pub(crate) mode: String,
     /// Режим по названию не шире родителя, но у CLI потомка сильнее: нужна карточка.
-    wider_than_parent: bool,
+    pub(crate) wider_than_parent: bool,
 }
 
 /// Режим по умолчанию: самый широкий из не сильнее родителя.

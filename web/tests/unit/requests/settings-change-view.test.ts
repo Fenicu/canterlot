@@ -224,7 +224,8 @@ describe('settingsChangeView для открытых настроек', () => {
       ['agent_reminders', 'Напоминания агентам'],
       ['claude_auto_memory', 'Встроенная память Claude'],
       ['dictation_terms', 'Словарь диктовки'],
-      ['snippet', 'Заготовка сообщения']
+      ['snippet', 'Заготовка сообщения'],
+      ['schedule', 'Расписание']
     ]) {
       expect(settingsChangeView({ ...base, setting }).title).toBe(title);
     }
@@ -318,8 +319,7 @@ describe('settingsChangeView для открытых настроек', () => {
     expect(create.lines.some((line) => line.mark === 'added' && line.text.includes('текст'))).toBe(true);
   });
 
-  it('неизвестный вид показывает сырые значения нейтрально', () => {
-    const view = settingsChangeView({
+  it('неизвестный вид показывает сырые значения нейтрально', () => {    const view = settingsChangeView({
       setting: 'future_setting',
       reason: 'x',
       base_revision: 1,
@@ -329,6 +329,71 @@ describe('settingsChangeView для открытых настроек', () => {
     expect(view.setting).toBe('unknown');
     expect(view.title).toBe('Изменение настройки');
     expect(view.lines.length).toBeGreaterThan(0);
+  });
+});
+
+describe('settingsChangeView для расписания', () => {
+  const scheduleValue = (extra: Record<string, unknown> = {}) => ({
+    name: 'Ночная проверка',
+    enabled: true,
+    cron: '0 3 * * *',
+    timezone: 'Europe/Moscow',
+    target: {
+      kind: 'new_session',
+      machine_id: 'm1',
+      workdir: '/tmp/w',
+      route: { task_type: 'bugfix' },
+      permission_mode: 'ask'
+    },
+    prompt: 'прогони тесты',
+    precheck: null,
+    precheck_timeout_seconds: 60,
+    catch_up_minutes: 30,
+    overlap: 'skip',
+    title_template: '{name} · {date}',
+    machine_name: 'test',
+    workdir: '/tmp/w',
+    next_fires: ['2026-12-07T00:00:00.000Z', '2026-12-08T00:00:00.000Z', '2026-12-09T00:00:00.000Z'],
+    ...extra
+  });
+
+  it('новое расписание показывает все поля и ближайшие запуски', () => {
+    const view = settingsChangeView({
+      setting: 'schedule',
+      reason: 'нужно по ночам',
+      base_revision: 0,
+      before: null,
+      after: scheduleValue()
+    });
+    const texts = view.lines.map((line) => line.text);
+    expect(view.title).toBe('Расписание');
+    expect(texts).toContain('Название: Ночная проверка');
+    expect(texts).toContain('Когда: Каждый день в 03:00');
+    expect(texts).toContain('Машина: test');
+    expect(texts).toContain('Рабочий каталог: /tmp/w');
+    expect(texts.some((text) => text.startsWith('Ближайшие запуски:'))).toBe(true);
+    expect(texts).toContain('Подсказка');
+    expect(view.lines.some((line) => line.mark === 'added' && line.text.includes('прогони тесты'))).toBe(true);
+  });
+
+  it('правка показывает изменённые поля, но машину, каталог и режим — всегда', () => {
+    const before = scheduleValue({ name: 'Старое имя', prompt: 'старый текст' });
+    const after = scheduleValue({ name: 'Новое имя', prompt: 'новый текст', enabled: false });
+    const view = settingsChangeView({
+      setting: 'schedule',
+      reason: 'x',
+      base_revision: 4,
+      before,
+      after
+    });
+    const texts = view.lines.map((line) => [line.mark, line.text]);
+    expect(texts).toContainEqual(['changed', 'Название: Старое имя → Новое имя']);
+    expect(texts).toContainEqual(['context', 'Машина: test']);
+    expect(texts).toContainEqual(['context', 'Рабочий каталог: /tmp/w']);
+    expect(texts).toContainEqual(['context', 'Режим разрешений: Спрашивать']);
+    expect(texts).toContainEqual(['changed', 'Состояние: включено → на паузе']);
+    expect(view.lines.some((line) => line.mark === 'removed' && line.text.includes('старый текст'))).toBe(true);
+    expect(view.lines.some((line) => line.mark === 'added' && line.text.includes('новый текст'))).toBe(true);
   });
 });
 

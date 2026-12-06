@@ -15,6 +15,10 @@ use std::str::FromStr;
 pub const MIN_INTERVAL: TimeDelta = TimeDelta::minutes(5);
 /// Горизонт проверки интервала: неделя.
 pub const INTERVAL_HORIZON: TimeDelta = TimeDelta::days(7);
+/// Предел агентских расписаний: не чаще раза в час.
+pub const AGENT_MIN_INTERVAL: TimeDelta = TimeDelta::hours(1);
+/// Сколько ближайших срабатываний смотрит проверка агентского интервала.
+pub const AGENT_INTERVAL_FIRES: usize = 48;
 /// Часовой пояс по умолчанию, если у владельца нет настройки.
 pub const FALLBACK_TZ: Tz = chrono_tz::Europe::Moscow;
 
@@ -205,6 +209,28 @@ impl CronSchedule {
                 break;
             }
             if previous.is_some_and(|prev| at - prev < MIN_INTERVAL) {
+                return Err(CronError::TooFrequent);
+            }
+            previous = Some(at);
+            cursor = at;
+        }
+        Ok(())
+    }
+
+    /// Не чаще раза в час на ближайших срабатываниях: агентское расписание не должно
+    /// запускать сессию каждые несколько минут.
+    pub fn validate_agent_interval(
+        &self,
+        from: DateTime<Utc>,
+        timezone: Tz,
+    ) -> Result<(), CronError> {
+        let mut previous: Option<DateTime<Utc>> = None;
+        let mut cursor = from;
+        for _ in 0..AGENT_INTERVAL_FIRES {
+            let Some(at) = self.next_after(cursor, timezone) else {
+                break;
+            };
+            if previous.is_some_and(|prev| at - prev < AGENT_MIN_INTERVAL) {
                 return Err(CronError::TooFrequent);
             }
             previous = Some(at);

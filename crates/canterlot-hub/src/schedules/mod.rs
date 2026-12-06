@@ -1,6 +1,7 @@
 //! Повторяющиеся запуски по расписанию (план #190, часть A).
 
 pub mod admission;
+pub mod agent;
 pub mod cron;
 pub mod fault;
 
@@ -107,9 +108,10 @@ pub struct ExplicitExecutor {
     pub effort: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlapPolicy {
+    #[default]
     Skip,
     Allow,
 }
@@ -363,6 +365,8 @@ pub enum ScheduleError {
     StaleRevision,
     Invalid(&'static str),
     Conflict(&'static str),
+    /// Отказ агентской карточке: сообщение для модели, экраны владельца его не видят.
+    AgentRefused(String),
     Db(sqlx::Error),
 }
 impl fmt::Display for ScheduleError {
@@ -371,6 +375,7 @@ impl fmt::Display for ScheduleError {
             Self::NotFound => "not_found",
             Self::StaleRevision => "stale_revision",
             Self::Invalid(reason) | Self::Conflict(reason) => reason,
+            Self::AgentRefused(message) => message,
             Self::Db(e) => return fmt::Debug::fmt(&crate::dberr::describe(e), f),
         })
     }
@@ -441,7 +446,7 @@ fn validate_common(
     Ok((parsed, tz))
 }
 
-fn validate_target(target: &ScheduleTarget) -> Result<(), ScheduleError> {
+pub(crate) fn validate_target(target: &ScheduleTarget) -> Result<(), ScheduleError> {
     match target {
         ScheduleTarget::NewSession {
             workdir,
@@ -540,6 +545,63 @@ pub async fn create(
         Some(tz) => tz.to_owned(),
         None => owner_timezone(&mut conn).await?,
     };
+    drop(conn);
+    let body = json!({"owner_id": owner_id, "request": &req, "resolved_timezone": timezone});
+    let hash = idempotency::request_hash("create_schedule", &body);
+    let owned_key = key.to_owned();
+    let value = idempotency::run_in_tx(
+        pool,
+        owner_id,
+        key,
+        "create_schedule",
+        &body,
+        None,
+        move |conn| {
+            Box::pin(async move {
+                match idempotency::lookup(conn, owner_id, &owned_key, "create_schedule", &hash)
+                    .await?
+                {
+                    idempotency::Begin::Replay(value) => {
+                        return serde_json::from_value(value)
+                            .map_err(|e| ScheduleError::Db(sqlx::Error::Decode(Box::new(e))));
+                    }
+                    idempotency::Begin::Conflict => {
+                        return Err(ScheduleError::Conflict("idempotency_conflict"));
+                    }
+                    idempotency::Begin::New => {}
+                }
+                create_in_tx(
+                    conn,
+                    owner_id,
+                    req,
+                    timezone,
+                    true,
+                    now,
+                    correlation_id,
+                    None,
+                )
+                .await
+            })
+        },
+    )
+    .await?
+    .value;
+    Ok(value)
+}
+
+/// Вставка расписания в уже открытой транзакции: та же проверка, что у HTTP-маршрута.
+/// `agent` включает дополнительные ограничения для предложения из карточки.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    req: NewSchedule,
+    timezone: String,
+    enabled: bool,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+    agent: Option<&agent::AgentScheduleContext<'_>>,
+) -> Result<Schedule, ScheduleError> {
     validate_target(&req.target)?;
     let (parsed, tz) = validate_common(
         &req.name,
@@ -557,57 +619,54 @@ pub async fn create(
     let next_fire_at = parsed
         .next_after(now, tz)
         .ok_or(ScheduleError::Invalid("invalid_cron"))?;
-    let body = json!({"owner_id": owner_id, "request": &req, "resolved_timezone": timezone});
-    let hash = idempotency::request_hash("create_schedule", &body);
-    let owned_key = key.to_owned();
-    let value = idempotency::run_in_tx(
-        pool,
-        owner_id,
-        key,
-        "create_schedule",
-        &body,
-        None,
-        move |conn| {
-            Box::pin(async move {
-                match idempotency::lookup(conn, owner_id, &owned_key, "create_schedule", &hash).await? {
-                    idempotency::Begin::Replay(value) => {
-                        return serde_json::from_value(value).map_err(|e| {
-                            ScheduleError::Db(sqlx::Error::Decode(Box::new(e)))
-                        });
-                    }
-                    idempotency::Begin::Conflict => return Err(ScheduleError::Conflict("idempotency_conflict")),
-                    idempotency::Begin::New => {}
-                }
-                let id = Uuid::now_v7();
-                let row: ScheduleRow = sqlx::query_as(
-                    "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,precheck,
-                        precheck_timeout_seconds,catch_up_minutes,overlap,title_template,next_fire_at)
-                     values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) returning *",
-                )
-                .bind(id)
-                .bind(owner_id)
-                .bind(&req.name)
-                .bind(&req.cron)
-                .bind(&timezone)
-                .bind(json!(req.target))
-                .bind(&req.prompt)
-                .bind(req.precheck.as_deref())
-                .bind(req.precheck_timeout_seconds.unwrap_or(60))
-                .bind(req.catch_up_minutes.unwrap_or(30))
-                .bind(req.overlap.unwrap_or(OverlapPolicy::Skip).as_str())
-                .bind(req.title_template.as_deref().unwrap_or(DEFAULT_TITLE_TEMPLATE))
-                .bind(next_fire_at)
-                .fetch_one(&mut *conn)
-                .await?;
-                let schedule = row.into_schedule()?;
-                changed(conn, &schedule, "schedule_changed", correlation_id).await?;
-                Ok::<Schedule, ScheduleError>(schedule)
-            })
-        },
+    if let Some(context) = agent {
+        let draft = agent::ScheduleDraft {
+            name: req.name.clone(),
+            enabled,
+            cron: req.cron.clone(),
+            timezone: timezone.clone(),
+            target: req.target.clone(),
+            prompt: req.prompt.clone(),
+            precheck: req.precheck.clone(),
+            precheck_timeout_seconds: req.precheck_timeout_seconds.unwrap_or(60),
+            catch_up_minutes: req.catch_up_minutes.unwrap_or(30),
+            overlap: req.overlap.unwrap_or(OverlapPolicy::Skip),
+            title_template: req
+                .title_template
+                .clone()
+                .unwrap_or_else(|| DEFAULT_TITLE_TEMPLATE.to_owned()),
+        };
+        agent::check_new(conn, &draft, now, context).await?;
+    }
+    let id = Uuid::now_v7();
+    let row: ScheduleRow = sqlx::query_as(
+        "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,precheck,
+            precheck_timeout_seconds,catch_up_minutes,overlap,title_template,next_fire_at,enabled)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) returning *",
     )
-    .await?
-    .value;
-    Ok(value)
+    .bind(id)
+    .bind(owner_id)
+    .bind(&req.name)
+    .bind(&req.cron)
+    .bind(&timezone)
+    .bind(json!(req.target))
+    .bind(&req.prompt)
+    .bind(req.precheck.as_deref())
+    .bind(req.precheck_timeout_seconds.unwrap_or(60))
+    .bind(req.catch_up_minutes.unwrap_or(30))
+    .bind(req.overlap.unwrap_or(OverlapPolicy::Skip).as_str())
+    .bind(
+        req.title_template
+            .as_deref()
+            .unwrap_or(DEFAULT_TITLE_TEMPLATE),
+    )
+    .bind(next_fire_at)
+    .bind(enabled)
+    .fetch_one(&mut *conn)
+    .await?;
+    let schedule = row.into_schedule()?;
+    changed(conn, &schedule, "schedule_changed", correlation_id).await?;
+    Ok(schedule)
 }
 
 pub async fn get(
@@ -639,6 +698,43 @@ pub async fn list(
     rows.into_iter().map(ScheduleRow::into_schedule).collect()
 }
 
+/// Сводка расписания для списка в инструменте агента: без подсказки и цели.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ScheduleSummary {
+    pub id: Uuid,
+    pub name: String,
+    pub enabled: bool,
+    pub cron: String,
+    pub timezone: String,
+    pub revision: i64,
+}
+
+pub async fn summaries(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<Vec<ScheduleSummary>, sqlx::Error> {
+    let rows: Vec<(Uuid, String, bool, String, String, i64)> = sqlx::query_as(
+        "select id,name,enabled,cron,timezone,revision from schedules
+          where owner_id=$1 order by created_at desc,id desc limit 200",
+    )
+    .bind(owner_id)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(id, name, enabled, cron, timezone, revision)| ScheduleSummary {
+                id,
+                name,
+                enabled,
+                cron,
+                timezone,
+                revision,
+            },
+        )
+        .collect())
+}
+
 /// Правка с проверкой ревизии; смена cron или пояса пересчитывает следующий запуск от now.
 pub async fn update(
     pool: &PgPool,
@@ -659,99 +755,128 @@ pub async fn update(
         None,
         move |conn| {
             Box::pin(async move {
-                let row: Option<ScheduleRow> =
-                    sqlx::query_as("select * from schedules where id=$1 and owner_id=$2 for update")
-                        .bind(id)
-                        .bind(owner_id)
-                        .fetch_optional(&mut *conn)
-                        .await?;
-                let mut schedule = row
-                    .ok_or(ScheduleError::NotFound)?
-                    .into_schedule()?;
-                if schedule.revision != base_revision {
-                    return Err(ScheduleError::StaleRevision);
-                }
-                if let Some(name) = patch.name {
-                    schedule.name = name;
-                }
-                if let Some(precheck) = patch.precheck {
-                    schedule.precheck = precheck;
-                }
-                if let Some(timeout) = patch.precheck_timeout_seconds {
-                    schedule.precheck_timeout_seconds = timeout;
-                }
-                if let Some(catch_up) = patch.catch_up_minutes {
-                    schedule.catch_up_minutes = catch_up;
-                }
-                if let Some(overlap) = patch.overlap {
-                    schedule.overlap = overlap;
-                }
-                if let Some(template) = patch.title_template {
-                    schedule.title_template = template;
-                }
-                if let Some(prompt) = patch.prompt {
-                    schedule.prompt = prompt;
-                }
-                if let Some(target) = patch.target {
-                    validate_target(&target)?;
-                    schedule.target = target;
-                }
-                let cron_changed = patch.cron.is_some();
-                let tz_changed = patch.timezone.is_some();
-                if let Some(cron) = patch.cron {
-                    schedule.cron = cron;
-                }
-                if let Some(timezone) = patch.timezone {
-                    schedule.timezone = timezone;
-                }
-                validate_common(
-                    &schedule.name,
-                    &schedule.cron,
-                    &schedule.timezone,
-                    &schedule.prompt,
-                    schedule.precheck.as_deref(),
-                    schedule.precheck_timeout_seconds,
-                    schedule.catch_up_minutes,
-                    &schedule.title_template,
-                    now,
-                )?;
-                if cron_changed || tz_changed {
-                    let parsed = CronSchedule::parse(&schedule.cron)?;
-                    let tz = cron::timezone(&schedule.timezone)?;
-                    schedule.next_fire_at = parsed
-                        .next_after(now, tz)
-                        .ok_or(ScheduleError::Invalid("invalid_cron"))?;
-                }
-                schedule.revision += 1;
-                schedule.updated_at = Utc::now();
-                sqlx::query(
-                    "update schedules set name=$2,cron=$3,timezone=$4,target=$5,prompt=$6,precheck=$7,
-                        precheck_timeout_seconds=$8,catch_up_minutes=$9,overlap=$10,title_template=$11,
-                        next_fire_at=$12,updated_at=clock_timestamp(),revision=$13 where id=$1",
-                )
-                .bind(id)
-                .bind(&schedule.name)
-                .bind(&schedule.cron)
-                .bind(&schedule.timezone)
-                .bind(json!(schedule.target))
-                .bind(&schedule.prompt)
-                .bind(schedule.precheck.as_deref())
-                .bind(schedule.precheck_timeout_seconds)
-                .bind(schedule.catch_up_minutes)
-                .bind(schedule.overlap.as_str())
-                .bind(&schedule.title_template)
-                .bind(schedule.next_fire_at)
-                .bind(schedule.revision)
-                .execute(&mut *conn)
-                .await?;
-                changed(conn, &schedule, "schedule_changed", correlation_id).await?;
-                Ok::<Schedule, ScheduleError>(schedule)
+                update_in_tx(conn, owner_id, id, patch, None, now, correlation_id, None).await
             })
         },
     )
     .await?
     .value;
     Ok(value)
+}
+
+/// Правка в уже открытой транзакции: та же проверка, что у HTTP-маршрута. `agent` включает
+/// дополнительные ограничения для предложения из карточки; `enabled` меняет паузу вместе
+/// с остальными полями одним событием и одной ревизией.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn update_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    id: Uuid,
+    patch: PatchSchedule,
+    enabled: Option<bool>,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+    agent: Option<&agent::AgentScheduleContext<'_>>,
+) -> Result<Schedule, ScheduleError> {
+    let base_revision = patch.base_revision;
+    let row: Option<ScheduleRow> =
+        sqlx::query_as("select * from schedules where id=$1 and owner_id=$2 for update")
+            .bind(id)
+            .bind(owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let current = row.ok_or(ScheduleError::NotFound)?.into_schedule()?;
+    if current.revision != base_revision {
+        return Err(ScheduleError::StaleRevision);
+    }
+    let mut schedule = current.clone();
+    if let Some(name) = patch.name {
+        schedule.name = name;
+    }
+    if let Some(precheck) = patch.precheck {
+        schedule.precheck = precheck;
+    }
+    if let Some(timeout) = patch.precheck_timeout_seconds {
+        schedule.precheck_timeout_seconds = timeout;
+    }
+    if let Some(catch_up) = patch.catch_up_minutes {
+        schedule.catch_up_minutes = catch_up;
+    }
+    if let Some(overlap) = patch.overlap {
+        schedule.overlap = overlap;
+    }
+    if let Some(template) = patch.title_template {
+        schedule.title_template = template;
+    }
+    if let Some(prompt) = patch.prompt {
+        schedule.prompt = prompt;
+    }
+    if let Some(target) = patch.target {
+        validate_target(&target)?;
+        schedule.target = target;
+    }
+    let cron_changed = patch.cron.is_some();
+    let tz_changed = patch.timezone.is_some();
+    if let Some(cron) = patch.cron {
+        schedule.cron = cron;
+    }
+    if let Some(timezone) = patch.timezone {
+        schedule.timezone = timezone;
+    }
+    let resume = enabled == Some(true) && !schedule.enabled;
+    if let Some(enabled) = enabled {
+        schedule.enabled = enabled;
+    }
+    validate_common(
+        &schedule.name,
+        &schedule.cron,
+        &schedule.timezone,
+        &schedule.prompt,
+        schedule.precheck.as_deref(),
+        schedule.precheck_timeout_seconds,
+        schedule.catch_up_minutes,
+        &schedule.title_template,
+        now,
+    )?;
+    // Возобновление считает следующий запуск от этого момента: иначе просроченный момент
+    // внутри окна catch-up сработал бы сразу после снятия паузы.
+    if cron_changed || tz_changed || resume {
+        let parsed = CronSchedule::parse(&schedule.cron)?;
+        let tz = cron::timezone(&schedule.timezone)?;
+        schedule.next_fire_at = parsed
+            .next_after(now, tz)
+            .ok_or(ScheduleError::Invalid("invalid_cron"))?;
+    }
+    if let Some(context) = agent {
+        let before = agent::ScheduleDraft::from_schedule(&current);
+        let after = agent::ScheduleDraft::from_schedule(&schedule);
+        agent::check_edit(conn, &before, &after, now, context).await?;
+    }
+    schedule.revision += 1;
+    schedule.updated_at = Utc::now();
+    sqlx::query(
+        "update schedules set name=$2,cron=$3,timezone=$4,target=$5,prompt=$6,precheck=$7,
+            precheck_timeout_seconds=$8,catch_up_minutes=$9,overlap=$10,title_template=$11,
+            next_fire_at=$12,updated_at=clock_timestamp(),revision=$13,enabled=$14 where id=$1",
+    )
+    .bind(id)
+    .bind(&schedule.name)
+    .bind(&schedule.cron)
+    .bind(&schedule.timezone)
+    .bind(json!(schedule.target))
+    .bind(&schedule.prompt)
+    .bind(schedule.precheck.as_deref())
+    .bind(schedule.precheck_timeout_seconds)
+    .bind(schedule.catch_up_minutes)
+    .bind(schedule.overlap.as_str())
+    .bind(&schedule.title_template)
+    .bind(schedule.next_fire_at)
+    .bind(schedule.revision)
+    .bind(schedule.enabled)
+    .execute(&mut *conn)
+    .await?;
+    changed(conn, &schedule, "schedule_changed", correlation_id).await?;
+    Ok(schedule)
 }
 
 pub async fn set_enabled(
