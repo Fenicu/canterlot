@@ -1062,6 +1062,57 @@ pub(super) async fn revoke_secret(
     shared.cj(vec![body], terminal_self(command)).await
 }
 
+/// Записи тредов Codex удалённого разговора убираются вне исполнения: итог идёт фактом в CJ,
+/// команда гасится вместе с ним. Повтор команды даёт тот же итог (нет файла — не ошибка).
+pub(super) async fn forget_conversation(
+    shared: &Shared,
+    command: &Command,
+    request: &canterlot_proto::worker::v1::ForgetConversation,
+) -> Result<(), ExecError> {
+    use crate::adapter::codex::seen::{Forgotten, SeenStore};
+    let data_dir = shared.data_dir().await?.clone();
+    let codex = shared
+        .adapters
+        .lock()
+        .expect("adapter config lock")
+        .codex
+        .clone();
+    let thread_ids = request.thread_ids.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        SeenStore::for_worker(codex.as_ref(), &data_dir)
+            .map(|store| store.forget(&thread_ids))
+            .unwrap_or_default()
+    })
+    .await
+    .map_err(|_| ExecError::Shutdown)?;
+    let Forgotten {
+        removed,
+        skipped,
+        failed,
+    } = done;
+    if failed > 0 {
+        tracing::warn!(
+            kind = "forget_conversation_failed",
+            failed,
+            "thread records not removed"
+        );
+    }
+    shared
+        .cj(
+            vec![Body::ConversationForgotten(
+                canterlot_proto::worker::v1::ConversationForgotten {
+                    command_id: command.command_id.clone(),
+                    dispatch_attempt: command.dispatch_attempt,
+                    outcome: if failed > 0 { "failed" } else { "forgotten" }.into(),
+                    removed,
+                    skipped,
+                },
+            )],
+            terminal_self(command),
+        )
+        .await
+}
+
 /// Источник для `StartCli`: канонический путь, который менеджер проверил и из которого
 /// готовил копию. Без проверенного пути (команда пришла повторно после перезапуска актора)
 /// остаётся записанный в команде: пусто лишь у неизолированного запуска.
@@ -2860,6 +2911,7 @@ impl Actor {
             Some(
                 Kind::RemoveWorktree(_)
                 | Kind::RevokeSecret(_)
+                | Kind::ForgetConversation(_)
                 | Kind::StartInPlaceJob(_)
                 | Kind::CancelInPlaceJob(_)
                 // Команды несущей (`runners_v1`) идут мимо исполнений (`Executions::route`) и
@@ -3817,6 +3869,103 @@ mod tests {
             .unwrap();
         assert!(!written.path.exists(), "the configured file is removed");
         let _ = std::fs::remove_dir_all(&shared_base);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forget_conversation_removes_only_the_named_records_and_acknowledges() {
+        use crate::adapter::{
+            InstructionMode,
+            codex::seen::{Seen, SeenStore},
+        };
+        use canterlot_proto::worker::v1::ForgetConversation;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = WorkerStore::open(&root.path().join("store")).unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let home = root.path().join("codex-home");
+        manager.configure_adapters(
+            None,
+            Some(crate::config::CodexConfig {
+                home_dir: Some(home.clone()),
+                ..Default::default()
+            }),
+            None,
+            None,
+        );
+        let seen = SeenStore::beside_home(&home).unwrap();
+        let record = Seen {
+            mode: InstructionMode::Owner,
+            preset_id: None,
+            revision: 1,
+        };
+        for id in ["thread-a", "thread-b", "thread-keep"] {
+            seen.write(id, &record).unwrap();
+        }
+        let outside = root.path().join("outside.json");
+        std::fs::write(&outside, b"{}").unwrap();
+        let request = ForgetConversation {
+            thread_ids: vec![
+                "thread-a".into(),
+                "thread-b".into(),
+                "thread-missing".into(),
+                "../outside".into(),
+            ],
+        };
+        let command = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 3,
+            execution_id: String::new(),
+            kind: Some(Kind::ForgetConversation(request.clone())),
+            ..Default::default()
+        };
+        forget_conversation(&manager.shared, &command, &request)
+            .await
+            .unwrap();
+        assert!(seen.read("thread-a").is_none());
+        assert!(seen.read("thread-b").is_none());
+        assert!(seen.read("thread-keep").is_some(), "unnamed records stay");
+        assert!(
+            outside.exists(),
+            "a path-like id never leaves the directory"
+        );
+
+        // Повтор той же команды идемпотентен и тоже подтверждается.
+        forget_conversation(&manager.shared, &command, &request)
+            .await
+            .unwrap();
+        let id = command.command_id.clone();
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                assert!(store.command_state(&id)?.is_none_or(|state| state.terminal));
+                let acks: Vec<_> = store
+                    .cj_records_from(1, usize::MAX)?
+                    .into_iter()
+                    .filter_map(|record| match record.body?.body? {
+                        Body::ConversationForgotten(fact) => Some(fact),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(acks.len(), 2, "{acks:?}");
+                assert_eq!(acks[0].command_id, id);
+                assert_eq!(acks[0].dispatch_attempt, 3);
+                assert_eq!(acks[0].outcome, "forgotten");
+                assert_eq!((acks[0].removed, acks[0].skipped), (2, 1));
+                assert_eq!((acks[1].removed, acks[1].skipped), (0, 1));
+                Ok(())
+            })
+            .await
+            .unwrap();
         manager.shutdown().await;
         thread.close().await.unwrap();
     }

@@ -81,6 +81,8 @@ pub const CAPABILITY_RUNNERS_V1: &str = "runners_v1";
 /// Хаб принимает `stopped(machine_shutdown)`; без неё задержка выключения ничего не
 /// останавливает (`shutdown.rs`).
 pub const CAPABILITY_SHUTDOWN_STOP_V1: &str = "shutdown_stop_v1";
+/// Воркер умеет `ForgetConversation`: убрать записи тредов Codex удалённого разговора.
+pub const CAPABILITY_FORGET_CONVERSATION_V1: &str = "forget_conversation_v1";
 
 /// Носитель раннеров и его связь с потоком управления; создаётся только с `[[runners.ssh]]`.
 struct RunnersLink {
@@ -160,6 +162,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_REMOTE_SPAWN_V1,
     CAPABILITY_RUNNERS_V1,
     CAPABILITY_SHUTDOWN_STOP_V1,
+    CAPABILITY_FORGET_CONVERSATION_V1,
 ];
 
 /// Возможности, которые воркер объявляет хабу. Без таблицы `[claude_code]` Claude Code

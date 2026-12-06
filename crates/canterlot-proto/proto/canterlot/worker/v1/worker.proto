@@ -313,7 +313,30 @@ message Command {
     // облачный раннер (окно этапа C). Команда уровня машины, долговечная, идемпотентная по
     // `window_id`; хаб считает окно готовым, когда воркер раннера подключился.
     AttachRunner attach_runner = 29;
+    // Только при согласованной возможности forget_conversation_v1. Команда уровня машины
+    // (`execution_id` пуст, поколение 0), идемпотентная: убрать записи тредов Codex удалённого
+    // разговора. Итог — запись `ConversationForgotten`.
+    ForgetConversation forget_conversation = 30;
   }
+}
+
+// Записи тредов Codex (`<home>-threads/<thread>.json`), которые хаб окончательно удалил вместе с
+// разговором. Воркер удаляет только файлы с точными именами из списка внутри своего каталога
+// записей; нет файла — не ошибка. Id разговора не передаётся: его строк на хабе уже нет.
+message ForgetConversation {
+  repeated string thread_ids = 1;
+}
+
+// Итог `ForgetConversation`: `removed` — сколько файлов убрано (нет файла не считается).
+// Отказ в самой команде (`CommandRejected`) возможен только если воркер не может найти каталог.
+message ConversationForgotten {
+  string command_id = 1;
+  uint32 dispatch_attempt = 2;
+  // forgotten | failed
+  string outcome = 3;
+  uint32 removed = 4;
+  // Сколько id не подошли под имя файла и пропущены.
+  uint32 skipped = 5;
 }
 
 // Облачный сервер окна запущен и имеет адрес. Несущая входит на него пользователем `runner`
@@ -636,6 +659,8 @@ message RecordBody {
     // Только при согласованной возможности runners_v1, только от несущей: скрипт подготовки
     // облачного окна вышел не с 0 или не уложился в срок готовности.
     RunnerPrepareFailed runner_prepare_failed = 58;
+    // Только при согласованной возможности forget_conversation_v1.
+    ConversationForgotten conversation_forgotten = 59;
   }
 }
 

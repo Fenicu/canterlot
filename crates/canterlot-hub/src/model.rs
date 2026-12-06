@@ -533,6 +533,7 @@ pub enum CommandKind {
     CleanupSource,
     OwnerJobFinished,
     AttachRunner,
+    ForgetConversation,
 }
 
 impl CommandKind {
@@ -556,6 +557,7 @@ impl CommandKind {
             Self::CleanupSource => "cleanup_source",
             Self::OwnerJobFinished => "owner_job_finished",
             Self::AttachRunner => "attach_runner",
+            Self::ForgetConversation => "forget_conversation",
         }
     }
 }
@@ -583,6 +585,7 @@ impl FromStr for CommandKind {
             "cleanup_source" => Ok(Self::CleanupSource),
             "owner_job_finished" => Ok(Self::OwnerJobFinished),
             "attach_runner" => Ok(Self::AttachRunner),
+            "forget_conversation" => Ok(Self::ForgetConversation),
             _ => Err(ModelError::UnknownValue {
                 kind: "command kind",
                 value: value.into(),

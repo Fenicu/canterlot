@@ -640,6 +640,7 @@ fn to_proto_maps_all_command_variants_and_rejects_unknown_kinds() {
             command::Kind::DeliverDecision(_) => panic!("unexpected decision command"),
             command::Kind::RemoveWorktree(_) => panic!("unexpected worktree command"),
             command::Kind::RevokeSecret(_) => panic!("unexpected secret command"),
+            command::Kind::ForgetConversation(_) => panic!("unexpected forget command"),
             command::Kind::GoalCommand(_) => assert_eq!(kind, "goal_command"),
             command::Kind::StartInPlaceJob(_) | command::Kind::CancelInPlaceJob(_) => {
                 panic!("unexpected in-place job command")
@@ -1638,6 +1639,48 @@ async fn worktree_commands_need_the_capability() {
     assert_eq!(remove.path, "/data/worktrees/one");
     assert!(!remove.force);
     let broken = row("remove_worktree", json!({"path": "/data/worktrees/one"}));
+    assert!(matches!(
+        to_proto_for_session(&broken, &registry),
+        Err(OutboxError::InvalidCommand)
+    ));
+}
+
+/// Команда «забудь разговор» уходит только сеансу с `forget_conversation_v1` и не привязана к
+/// исполнению.
+#[tokio::test]
+async fn forget_conversation_needs_the_capability_and_is_machine_level() {
+    use canterlot_hub::outbox::{OutboxError, to_proto_for_session};
+    let machine = Uuid::now_v7();
+    let registry = canterlot_hub::session::Registry::new(Default::default());
+    let row = canterlot_hub::outbox::CommandRow {
+        machine_id: machine,
+        conversation_id: None,
+        execution_id: None,
+        execution_generation: None,
+        ..command_row("forget_conversation", json!({"thread_ids": ["a", "b"]}))
+    };
+    {
+        let _old = registry.connect_for_tests(machine, &["pilot_v1".to_owned()]);
+        assert!(matches!(
+            to_proto_for_session(&row, &registry),
+            Err(OutboxError::CapabilityMissing)
+        ));
+    }
+    let _new = registry.connect_for_tests(
+        machine,
+        &["pilot_v1".to_owned(), "forget_conversation_v1".to_owned()],
+    );
+    let command = to_proto_for_session(&row, &registry).unwrap();
+    assert_eq!(command.execution_id, "");
+    assert_eq!(command.execution_generation, 0);
+    let Some(command::Kind::ForgetConversation(forget)) = command.kind else {
+        panic!("forget_conversation expected");
+    };
+    assert_eq!(forget.thread_ids, ["a", "b"]);
+    let broken = canterlot_hub::outbox::CommandRow {
+        payload: json!({"thread_ids": [1]}),
+        ..row
+    };
     assert!(matches!(
         to_proto_for_session(&broken, &registry),
         Err(OutboxError::InvalidCommand)

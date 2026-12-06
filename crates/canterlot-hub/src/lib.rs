@@ -33,6 +33,7 @@ pub mod events;
 pub mod executions;
 #[cfg(feature = "fault-injection")]
 pub mod fault_injection;
+pub mod forget;
 pub mod goals;
 pub mod groups;
 pub mod grpc;

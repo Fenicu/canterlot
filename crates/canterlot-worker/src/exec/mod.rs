@@ -1560,7 +1560,7 @@ impl ExecutionManager {
             }
             if matches!(
                 command.kind,
-                Some(Kind::RemoveWorktree(_) | Kind::RevokeSecret(_))
+                Some(Kind::RemoveWorktree(_) | Kind::RevokeSecret(_) | Kind::ForgetConversation(_))
             ) {
                 self.route(command).await?;
                 continue;
@@ -1639,6 +1639,11 @@ impl ExecutionManager {
         if let Kind::RevokeSecret(request) = kind {
             let request = request.clone();
             self.revoke_secret(command, request);
+            return Ok(());
+        }
+        if let Kind::ForgetConversation(request) = kind {
+            let request = request.clone();
+            self.forget_conversation(command, request);
             return Ok(());
         }
         // Команда остаётся в хранилище неподтверждённой: сеанс доиграет её после перезапуска.
@@ -1820,6 +1825,24 @@ impl ExecutionManager {
                 tracing::warn!(
                     error_kind = ?std::mem::discriminant(&error),
                     "secret revocation failed"
+                );
+            }
+        });
+    }
+
+    /// Забыть записи тредов удалённого разговора: отдельная задача, как у отзыва секрета.
+    /// Остановка менеджера обрывает её, команда остаётся непогашенной и доигрывается при старте.
+    fn forget_conversation(
+        &self,
+        command: Command,
+        request: canterlot_proto::worker::v1::ForgetConversation,
+    ) {
+        let shared = self.shared.clone();
+        tokio::spawn(async move {
+            if let Err(error) = manager::forget_conversation(&shared, &command, &request).await {
+                tracing::warn!(
+                    error_kind = ?std::mem::discriminant(&error),
+                    "conversation forget failed"
                 );
             }
         });

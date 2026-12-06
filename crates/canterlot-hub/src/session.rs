@@ -74,6 +74,10 @@ pub const CAPABILITY_RUNNERS_V1: &str = "runners_v1";
 pub const CAPABILITY_SHUTDOWN_STOP_V1: &str = "shutdown_stop_v1";
 /// Воркер отвечает на `DeliverInput.merge_branches` пробой `git cherry` в `GitFacts.merges`.
 pub const CAPABILITY_GIT_MERGE_PROBE_V1: &str = "git_merge_probe_v1";
+/// Воркер умеет `ForgetConversation`: убрать записи тредов Codex окончательно удалённого
+/// разговора. Хаб ставит команду только машине, которая это объявила; со старым воркером записи
+/// остаются, как раньше.
+pub const CAPABILITY_FORGET_CONVERSATION_V1: &str = "forget_conversation_v1";
 
 /// Параллельных предпроверок на машину: одна попытка на расписание.
 pub const MAX_PRECHECKS_PER_MACHINE: usize = 4;

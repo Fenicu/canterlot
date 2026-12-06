@@ -2541,6 +2541,40 @@ fn secret_messages_keep_their_wire_shape_and_hide_the_value() {
     assert_eq!(wire[tag + 1], 0x01, "Command.revoke_secret is field 21");
     assert_roundtrip(command);
 
+    // Забыть разговор: поле 30 команды и поле 59 записи журнала.
+    let forget = Command {
+        command_id: "command".into(),
+        kind: Some(command::Kind::ForgetConversation(
+            canterlot_proto::worker::v1::ForgetConversation {
+                thread_ids: vec!["thread".into()],
+            },
+        )),
+        ..Default::default()
+    };
+    let wire = forget.encode_to_vec();
+    assert!(
+        wire.windows(2).any(|pair| pair == [0xF2, 0x01]),
+        "Command.forget_conversation is field 30"
+    );
+    assert_roundtrip(forget);
+    let forgotten = RecordBody {
+        body: Some(record_body::Body::ConversationForgotten(
+            canterlot_proto::worker::v1::ConversationForgotten {
+                command_id: "command".into(),
+                dispatch_attempt: 2,
+                outcome: "forgotten".into(),
+                removed: 1,
+                skipped: 0,
+            },
+        )),
+    };
+    let wire = forgotten.encode_to_vec();
+    assert!(
+        wire.windows(2).any(|pair| pair == [0xDA, 0x03]),
+        "RecordBody.conversation_forgotten is field 59"
+    );
+    assert_roundtrip(forgotten);
+
     let delivered = SecretDelivered {
         request_id: "request".into(),
         conversation_id: "conversation".into(),

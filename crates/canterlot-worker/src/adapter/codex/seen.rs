@@ -40,6 +40,17 @@ impl Seen {
     }
 }
 
+/// Итог `SeenStore::forget`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Forgotten {
+    /// Убрано файлов.
+    pub removed: u32,
+    /// Id не годится в имя файла или имя занято каталогом: не тронуто.
+    pub skipped: u32,
+    /// Не удалось убрать: ошибка файловой системы или подменённый каталог записей.
+    pub failed: u32,
+}
+
 /// Каталог записей одного воркера.
 #[derive(Clone, Debug)]
 pub struct SeenStore {
@@ -54,6 +65,66 @@ impl SeenStore {
         Some(Self {
             dir: home.with_file_name(name),
         })
+    }
+
+    /// Каталог записей воркера без запуска исполнения: `home_dir` из `[codex]` или
+    /// `<data_dir>/codex-home`, как их выбирает `CodexHome::resolve`. Относительный путь адаптер
+    /// не использует (дом отклонён), поэтому и записей там быть не может.
+    pub fn for_worker(
+        config: Option<&crate::config::CodexConfig>,
+        data_dir: &Path,
+    ) -> Option<Self> {
+        let home = config
+            .and_then(|config| config.home_dir.clone())
+            .unwrap_or_else(|| data_dir.join("codex-home"));
+        home.is_absolute()
+            .then(|| Self::beside_home(&home))
+            .flatten()
+    }
+
+    /// Убирает записи названных тредов: только файлы с точным именем `<id>.json` внутри
+    /// каталога записей. Идемпотентно: нет файла или каталога — не ошибка. Id, не годный в имя
+    /// файла (разделитель, `..`, пусто), пропускается и не доходит до файловой системы.
+    /// Ссылка с таким именем снимается сама, цель за пределами каталога не затрагивается;
+    /// каталог записей, подменённый ссылкой, не обходится вовсе.
+    pub fn forget(&self, thread_ids: &[String]) -> Forgotten {
+        let mut done = Forgotten::default();
+        let valid: Vec<&String> = thread_ids
+            .iter()
+            .filter(|id| {
+                let ok = valid_thread_id(id);
+                if !ok {
+                    done.skipped += 1;
+                }
+                ok
+            })
+            .collect();
+        let lost = u32::try_from(valid.len()).unwrap_or(u32::MAX);
+        match std::fs::symlink_metadata(&self.dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return done,
+            _ => {
+                done.failed += lost;
+                return done;
+            }
+        }
+        for id in valid {
+            let Some(path) = self.path(id) else {
+                done.skipped += 1;
+                continue;
+            };
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_dir() => done.skipped += 1,
+                Ok(_) => match std::fs::remove_file(&path) {
+                    Ok(()) => done.removed += 1,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => done.failed += 1,
+                },
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => done.failed += 1,
+            }
+        }
+        done
     }
 
     fn path(&self, thread_id: &str) -> Option<PathBuf> {
@@ -108,4 +179,117 @@ fn valid_thread_id(thread_id: &str) -> bool {
         && thread_id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn seen() -> Seen {
+        Seen {
+            mode: InstructionMode::Owner,
+            preset_id: None,
+            revision: 1,
+        }
+    }
+
+    fn store(root: &Path) -> SeenStore {
+        SeenStore::beside_home(&root.join("codex-home")).expect("store beside home")
+    }
+
+    fn ids(list: &[&str]) -> Vec<String> {
+        list.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn forget_removes_exactly_the_named_records() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        for id in ["thread-a", "thread-b", "thread-keep"] {
+            store.write(id, &seen()).unwrap();
+        }
+        let done = store.forget(&ids(&["thread-a", "thread-b"]));
+        assert_eq!((done.removed, done.skipped, done.failed), (2, 0, 0));
+        assert!(store.read("thread-a").is_none());
+        assert!(store.read("thread-b").is_none());
+        assert!(store.read("thread-keep").is_some(), "other records stay");
+    }
+
+    #[test]
+    fn forget_ignores_missing_records_and_a_missing_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        let done = store.forget(&ids(&["never-written"]));
+        assert_eq!((done.removed, done.skipped, done.failed), (0, 0, 0));
+        store.write("thread-a", &seen()).unwrap();
+        let done = store.forget(&ids(&["thread-a", "thread-a", "thread-b"]));
+        // Повтор того же id и отсутствующий файл идемпотентны.
+        assert_eq!((done.removed, done.failed), (1, 0));
+    }
+
+    #[test]
+    fn forget_skips_ids_that_are_not_plain_file_names() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        store.write("thread-a", &seen()).unwrap();
+        // Файл рядом с каталогом записей и в его родителе: до них добраться нельзя.
+        let outside = root.path().join("codex-home-threads").join("..");
+        let victim = root.path().join("victim.json");
+        std::fs::write(&victim, b"{}").unwrap();
+        let hostile = ids(&[
+            "../victim",
+            "a/b",
+            "thread-a/../../victim",
+            "..",
+            ".",
+            "",
+            "a\\b",
+            "thread a",
+            "/etc/passwd",
+        ]);
+        let done = store.forget(&hostile);
+        assert_eq!((done.removed, done.failed), (0, 0));
+        assert_eq!(usize::try_from(done.skipped).unwrap(), hostile.len());
+        assert!(victim.exists(), "{outside:?} is untouched");
+        assert!(store.read("thread-a").is_some());
+    }
+
+    #[test]
+    fn forget_never_follows_a_symlink_out_of_the_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        store.write("thread-a", &seen()).unwrap();
+        let target = root.path().join("target.json");
+        std::fs::write(&target, b"{}").unwrap();
+        let dir = root.path().join("codex-home-threads");
+        symlink(&target, dir.join("thread-link.json")).unwrap();
+        let done = store.forget(&ids(&["thread-link"]));
+        assert_eq!(done.failed, 0);
+        assert!(target.exists(), "the link target outside is never touched");
+        assert!(
+            std::fs::symlink_metadata(dir.join("thread-link.json")).is_err(),
+            "only the link itself is unlinked"
+        );
+
+        // Каталог записей, подменённый ссылкой, не обходится вовсе.
+        let moved = root.path().join("elsewhere");
+        std::fs::rename(&dir, &moved).unwrap();
+        symlink(&moved, &dir).unwrap();
+        let done = store.forget(&ids(&["thread-a"]));
+        assert_eq!((done.removed, done.failed), (0, 1));
+        assert!(moved.join("thread-a.json").exists());
+    }
+
+    #[test]
+    fn forget_leaves_a_directory_with_a_record_name_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let store = store(root.path());
+        store.write("thread-a", &seen()).unwrap();
+        let dir = root.path().join("codex-home-threads");
+        std::fs::create_dir(dir.join("thread-dir.json")).unwrap();
+        let done = store.forget(&ids(&["thread-dir"]));
+        assert_eq!((done.removed, done.skipped, done.failed), (0, 1, 0));
+        assert!(dir.join("thread-dir.json").is_dir());
+    }
 }

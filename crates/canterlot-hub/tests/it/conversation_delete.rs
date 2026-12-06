@@ -15,6 +15,7 @@ use canterlot_hub::{
 };
 use canterlot_proto::worker::v1::*;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use sqlx::PgPool;
 use support::*;
 use uuid::Uuid;
@@ -1720,6 +1721,236 @@ async fn deleting_a_conversation_removes_scheduled_message_text_from_idempotency
     .await
     .unwrap();
     assert_eq!(left, 0, "no scheduled text survives the conversation");
+}
+
+/// Команда «забудь разговор» на машине: строки и возможность для проверок ниже.
+const FORGET_CAPABILITY: &str = "forget_conversation_v1";
+
+async fn make_codex(f: &Fixture, conversation: Uuid, capabilities: &str, threads: &[&str]) {
+    sqlx::query("update conversations set harness='codex' where id=$1")
+        .bind(conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update machines set capabilities=$2::text[] where id=$1")
+        .bind(f.machine)
+        .bind(capabilities)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for (generation, thread) in threads.iter().enumerate() {
+        sqlx::query(
+            "insert into executions(id,conversation_id,generation,state,outcome,native_conversation_id)
+             values($1,$2,$3,'stopped','user_stop',nullif($4,''))",
+        )
+        .bind(Uuid::now_v7())
+        .bind(conversation)
+        .bind(i64::try_from(generation).unwrap() + 1)
+        .bind(*thread)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn forget_commands(f: &Fixture) -> Vec<(Option<Uuid>, Value, String)> {
+    sqlx::query_as(
+        "select conversation_id, payload, delivery_state from commands
+          where machine_id=$1 and kind='forget_conversation' order by created_at",
+    )
+    .bind(f.machine)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap()
+}
+
+/// Окончательное удаление разговора Codex ставит машине с возможностью одну команду с
+/// родными id тредов; ни id разговора, ни привязки к его строкам в ней нет: строки
+/// разговора исчезнут, а команда должна пережить их.
+async fn final_delete_asks_a_capable_machine_to_forget_the_threads(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    make_codex(
+        &f,
+        f.conversation,
+        &format!("{{pilot_v1,{FORGET_CAPABILITY}}}"),
+        &["thread-b", "thread-a", "", "thread-a"],
+    )
+    .await;
+    assert_eq!(trash(&f, f.conversation, "trash-1").await.status, 204);
+    assert!(
+        forget_commands(&f).await.is_empty(),
+        "the trash is reversible: nothing is forgotten yet"
+    );
+    assert_eq!(purge(&f, f.conversation, "purge-1").await.status, 204);
+    let commands = forget_commands(&f).await;
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    let (conversation, payload, state) = &commands[0];
+    assert_eq!(*conversation, None);
+    assert_eq!(state, "pending");
+    assert_eq!(payload, &json!({"thread_ids": ["thread-a", "thread-b"]}));
+    assert!(!payload.to_string().contains(&f.conversation.to_string()));
+}
+
+async fn a_machine_without_the_capability_is_not_asked_to_forget(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    make_codex(&f, f.conversation, "{pilot_v1}", &["thread-a"]).await;
+    assert_eq!(delete(&f, f.conversation, "delete-1").await.status, 204);
+    assert!(forget_commands(&f).await.is_empty());
+}
+
+async fn other_harnesses_and_threadless_conversations_leave_nothing_to_forget(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    let capabilities = format!("{{pilot_v1,{FORGET_CAPABILITY}}}");
+    make_codex(&f, f.conversation, &capabilities, &["thread-a"]).await;
+    sqlx::query("update conversations set harness='claude_code' where id=$1")
+        .bind(f.conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(delete(&f, f.conversation, "delete-1").await.status, 204);
+    let empty = f.conversation().await;
+    make_codex(&f, empty, &capabilities, &[]).await;
+    assert_eq!(delete(&f, empty, "delete-2").await.status, 204);
+    assert!(forget_commands(&f).await.is_empty());
+}
+
+async fn a_revoked_machine_is_dropped_and_its_pending_command_closes(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    let capabilities = format!("{{pilot_v1,{FORGET_CAPABILITY}}}");
+    make_codex(&f, f.conversation, &capabilities, &["thread-a"]).await;
+    // Команда уже ждёт машину, потом её отзывают: ждать больше некого.
+    assert_eq!(delete(&f, f.conversation, "delete-1").await.status, 204);
+    assert_eq!(forget_commands(&f).await.len(), 1);
+    sqlx::query("insert into machine_credentials(machine_id,token_sha256) values($1,$2)")
+        .bind(f.machine)
+        .bind(vec![7u8; 32])
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert!(machines::revoke(&f.pool, f.machine).await.unwrap());
+    let commands = forget_commands(&f).await;
+    assert_eq!(commands[0].2, "completed");
+    // Новая просьба на отозванную машину не ставится вовсе.
+    let second = f.conversation().await;
+    make_codex(&f, second, &capabilities, &["thread-z"]).await;
+    assert_eq!(delete(&f, second, "delete-2").await.status, 204);
+    assert_eq!(forget_commands(&f).await.len(), 1, "no new command");
+}
+
+/// Команда отдельных разговоров одной машины не склеивается: у каждого свой набор тредов.
+async fn each_deleted_conversation_gets_its_own_command(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    let capabilities = format!("{{pilot_v1,{FORGET_CAPABILITY}}}");
+    make_codex(&f, f.conversation, &capabilities, &["thread-a"]).await;
+    let second = f.conversation().await;
+    make_codex(&f, second, &capabilities, &["thread-z"]).await;
+    assert_eq!(delete(&f, f.conversation, "delete-1").await.status, 204);
+    assert_eq!(delete(&f, second, "delete-2").await.status, 204);
+    let mut ids: Vec<Value> = forget_commands(&f)
+        .await
+        .into_iter()
+        .map(|(_, payload, _)| payload["thread_ids"].clone())
+        .collect();
+    ids.sort_by_key(Value::to_string);
+    assert_eq!(ids, vec![json!(["thread-a"]), json!(["thread-z"])]);
+}
+
+/// Итог воркера закрывает свою команду; чужая попытка и повтор ничего не меняют.
+async fn the_workers_report_closes_the_forget_command(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    make_codex(
+        &f,
+        f.conversation,
+        &format!("{{pilot_v1,{FORGET_CAPABILITY}}}"),
+        &["thread-a"],
+    )
+    .await;
+    assert_eq!(delete(&f, f.conversation, "delete-1").await.status, 204);
+    sqlx::query("insert into machine_credentials(machine_id,token_sha256) values($1,$2)")
+        .bind(f.machine)
+        .bind(sha2::Sha256::digest(f.machine.as_bytes()).to_vec())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let command: Uuid =
+        sqlx::query_scalar("select id from commands where kind='forget_conversation'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let report = |attempt: u32, outcome: &str, removed: u32| {
+        let pool = f.pool.clone();
+        let machine = f.machine;
+        let outcome = outcome.to_owned();
+        async move {
+            Ingest::new(pool)
+                .apply_batch(
+                    machine,
+                    sha2::Sha256::digest(machine.as_bytes()).as_slice(),
+                    JournalKind::Cj,
+                    &JournalRecords {
+                        journal_id: Uuid::now_v7().to_string(),
+                        records: vec![JournalRecord {
+                            seq: 1,
+                            body: Some(RecordBody {
+                                body: Some(record_body::Body::ConversationForgotten(
+                                    ConversationForgotten {
+                                        command_id: command.to_string(),
+                                        dispatch_attempt: attempt,
+                                        outcome,
+                                        removed,
+                                        skipped: 0,
+                                    },
+                                )),
+                            }),
+                        }],
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let state = || async {
+        sqlx::query_as::<_, (String, Option<Value>)>(
+            "select delivery_state, result from commands where id=$1",
+        )
+        .bind(command)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+    };
+    let attempt: i32 = sqlx::query_scalar("select dispatch_attempt from commands where id=$1")
+        .bind(command)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    // Чужая попытка не закрывает команду.
+    report(u32::try_from(attempt).unwrap() + 1, "forgotten", 1).await;
+    assert_eq!(state().await.0, "pending");
+    report(u32::try_from(attempt).unwrap(), "forgotten", 1).await;
+    let (delivery, result) = state().await;
+    let result = result.unwrap();
+    assert_eq!(delivery, "completed");
+    assert_eq!(result["outcome"], "forgotten");
+    assert_eq!(result["removed"], 1);
+    // Повтор итога не переписывает закрытую команду.
+    report(u32::try_from(attempt).unwrap(), "failed", 0).await;
+    assert_eq!(state().await.1.unwrap()["outcome"], "forgotten");
+}
+
+/// Команда «забудь разговор»: когда ставится, кому и что в ней.
+/// Перед каждым случаем база возвращается к снимку пустой базы.
+#[tokio::test]
+async fn forget_command_cases() {
+    let pool = canterlot_hub::testkit::db().await;
+    Snapshot::take(&pool).await;
+    run_cases!(pool.clone(), before = restore;
+        final_delete_asks_a_capable_machine_to_forget_the_threads,
+        a_machine_without_the_capability_is_not_asked_to_forget,
+        other_harnesses_and_threadless_conversations_leave_nothing_to_forget,
+        a_revoked_machine_is_dropped_and_its_pending_command_closes,
+        each_deleted_conversation_gets_its_own_command,
+        the_workers_report_closes_the_forget_command,
+    );
 }
 
 /// Удаление разговора: ни строки в ссылающихся таблицах, имена и итоги в других

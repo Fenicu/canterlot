@@ -1882,6 +1882,18 @@ async fn apply_body(
             crate::secrets::apply_remove_failed_in_tx(conn, machine_id, fact, correlation_id)
                 .await?;
         }
+        Body::ConversationForgotten(fact) => {
+            crate::forget::apply_forgotten_in_tx(
+                conn,
+                machine_id,
+                parse_id(&fact.command_id)?,
+                attempt(fact.dispatch_attempt)?,
+                &fact.outcome,
+                fact.removed,
+                fact.skipped,
+            )
+            .await?;
+        }
         Body::WorktreeRemoved(fact) => {
             use crate::session_tools::accept::{Removal, apply_removal_in_tx};
             let removal = match fact.outcome.as_str() {

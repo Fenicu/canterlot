@@ -169,6 +169,8 @@ pub async fn revoke_jobs_in_tx(
         != 0;
     if revoked {
         notify_revoke(&mut *conn, machine_id).await?;
+        // Забыть удалённые разговоры некому: машина команду уже не получит.
+        crate::forget::drop_for_machine_in_tx(&mut *conn, machine_id).await?;
     }
     lose_jobs_in_tx(&mut *conn, machine_id, jobs).await?;
     Ok(revoked)

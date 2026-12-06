@@ -260,6 +260,12 @@ fn to_proto_with_capability(
     if row.kind == "revoke_secret" && !has(crate::session::CAPABILITY_SECRET_REQUESTS_V2) {
         return Err(OutboxError::CapabilityMissing);
     }
+    // Старый воркер отклонил бы неизвестный вид команды, а записи тредов остались бы: такую
+    // команду не выпускаем из хаба.
+    if row.kind == "forget_conversation" && !has(crate::session::CAPABILITY_FORGET_CONVERSATION_V1)
+    {
+        return Err(OutboxError::CapabilityMissing);
+    }
     // Команды задач на месте уходят и переигрываются только на соединении с возможностью.
     if matches!(
         row.kind.as_str(),
@@ -619,6 +625,20 @@ pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxErro
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
         }),
+        "forget_conversation" => {
+            let thread_ids = row
+                .payload
+                .get("thread_ids")
+                .and_then(Value::as_array)
+                .ok_or(OutboxError::InvalidCommand)?
+                .iter()
+                .map(|id| id.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+                .ok_or(OutboxError::InvalidCommand)?;
+            command::Kind::ForgetConversation(canterlot_proto::worker::v1::ForgetConversation {
+                thread_ids,
+            })
+        }
         "start_inplace_job" => {
             use canterlot_proto::worker::v1::{JobEnvVar, JobLease, StartInPlaceJob};
             let env = row
@@ -793,6 +813,7 @@ pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxErro
     let (execution_id, execution_generation) = if matches!(
         row.kind.as_str(),
         "revoke_secret"
+            | "forget_conversation"
             | "start_inplace_job"
             | "cancel_inplace_job"
             | "stage_source"

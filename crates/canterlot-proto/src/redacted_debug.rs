@@ -80,6 +80,10 @@ impl fmt::Debug for command::Kind {
             }
             // Адрес и открытый ключ: секретов в команде нет.
             Self::AttachRunner(input) => f.debug_tuple("AttachRunner").field(input).finish(),
+            // Только опознавательные id тредов: ни путей, ни текста разговора.
+            Self::ForgetConversation(input) => {
+                f.debug_tuple("ForgetConversation").field(input).finish()
+            }
         }
     }
 }
