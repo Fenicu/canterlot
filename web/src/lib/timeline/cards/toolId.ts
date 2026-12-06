@@ -17,6 +17,8 @@ const CANTERLOT_TOOLS: Record<string, string> = {
   settings_propose_routing: 'settings_propose_routing',
   settings_propose_whitelist: 'settings_propose_whitelist',
   settings_propose_preset: 'settings_propose_preset',
+  canterlot_settings: 'settings',
+  settings_propose: 'settings_propose',
   sessions_list: 'sessions_list',
   session_inspect: 'session_inspect',
   session_send: 'session_send',
