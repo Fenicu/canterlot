@@ -455,9 +455,10 @@ impl Env {
                 if wanted(&self.bodies) {
                     return true;
                 }
-                if !self.pump(Duration::from_secs(5)).await {
-                    return wanted(&self.bodies);
-                }
+                // Тишина реле — не вердикт: под нагрузкой первое событие идёт
+                // дольше интервала опроса, поэтому молчание только продолжает
+                // ожидание до общего срока.
+                self.pump(Duration::from_secs(5)).await;
             }
         })
         .await;
