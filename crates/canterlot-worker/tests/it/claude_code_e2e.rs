@@ -1638,6 +1638,113 @@ async fn late_delivery_proof_after_undetermined_is_reported() {
     f.close().await;
 }
 
+/// Кадры CLI, который сам ведёт пробуждающий ход, когда ему пишут сообщение: `queued`
+/// с UUID ввода, кадры пробуждающего хода, затем (после прерывания) `started` сообщения.
+fn message_queued_behind_wake_turn() -> Vec<Value> {
+    let lifecycle =
+        |state| json!({"type":"command_lifecycle","state":state,"command_uuid":"@input"});
+    let init = json!({"type":"system","subtype":"init","session_id":"x","model":"claude-haiku-test","permissionMode":"default","mcp_servers":[{"name":"canterlot","status":"connected"}]});
+    let stream = |id: &str| json!({"type":"stream_event","parent_tool_use_id":null,"event":{"type":"message_start","message":{"id":id,"model":"claude-haiku-test","usage":{}}}});
+    vec![
+        lifecycle("queued"),
+        stream("w1"),
+        // Двойник ждёт запроса прерывания и отвечает квитанцией.
+        json!("@control"),
+        json!({"type":"result","subtype":"error_during_execution","is_error":true,
+            "terminal_reason":"aborted_streaming","user_message_uuids":null,"modelUsage":{},
+            "origin":{"kind":"task-notification","producer":"session-task","runId":"r1"}}),
+        lifecycle("started"),
+        init,
+        stream("m2"),
+        json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":["@input"],"modelUsage":{}}),
+    ]
+}
+
+/// Сообщение стоит в очереди CLI за его пробуждающим ходом: передача не держит сопровождение
+/// до доказательства. Прерывание уходит сразу, а доказательство приходит позже событием.
+#[tokio::test]
+async fn transmit_behind_a_wake_turn_leaves_the_adapter_free_for_an_interrupt() {
+    let _sigint =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).unwrap();
+    let id = Uuid::now_v7();
+    // Срок передачи короче срока ожидания теста: прежняя передача держалась бы весь срок
+    // и возвращала бы `Undetermined`, потому что двойник ждёт прерывания.
+    let mut f = Fake::with_timers(
+        vec![message_queued_behind_wake_turn()],
+        Duration::from_secs(2),
+        WAIT,
+    );
+    f.start().await;
+    let outcome = tokio::time::timeout(WAIT, f.adapter.transmit(&tx(id), &f.group))
+        .await
+        .unwrap();
+    assert!(
+        matches!(outcome, TransmitOutcome::Transmitting),
+        "the message is queued in the CLI behind its own turn, got {outcome:?}"
+    );
+    assert!(matches!(
+        tokio::time::timeout(WAIT, f.adapter.interrupt())
+            .await
+            .unwrap(),
+        adapter::InterruptOutcome::Acknowledged
+    ));
+    let mut events = Vec::new();
+    loop {
+        let event = f.event().await;
+        let done = matches!(event, AdapterEvent::RunFinished { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    let accepted = events
+        .iter()
+        .filter(|e| matches!(e, AdapterEvent::InputAccepted { command_id } if *command_id == id))
+        .count();
+    assert_eq!(accepted, 1, "the started frame proves delivery: {events:?}");
+    f.close().await;
+}
+
+/// Без прерывания: пробуждающий ход кончается сам, и CLI берёт сообщение в работу. Приём
+/// доказан кадром `started`, ход сообщения кончается своим итогом, неподтверждённого приёма нет.
+#[tokio::test]
+async fn message_queued_behind_a_wake_turn_is_proven_when_the_cli_starts_it() {
+    let id = Uuid::now_v7();
+    let mut frames = message_queued_behind_wake_turn();
+    frames.retain(|frame| frame != "@control");
+    let mut f = Fake::new(vec![frames]);
+    f.start().await;
+    let outcome = tokio::time::timeout(WAIT, f.adapter.transmit(&tx(id), &f.group))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            outcome,
+            TransmitOutcome::Transmitting | TransmitOutcome::Accepted(_)
+        ),
+        "got {outcome:?}"
+    );
+    let mut events = Vec::new();
+    loop {
+        let event = f.event().await;
+        let done = matches!(event, AdapterEvent::RunFinished { .. });
+        events.push(event);
+        if done {
+            break;
+        }
+    }
+    let accepted: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e, AdapterEvent::InputAccepted { command_id } if *command_id == id))
+        .collect();
+    assert_eq!(accepted.len(), 1, "{events:?}");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AdapterEvent::RunFinished { input_command_id, .. } if *input_command_id == id
+    )));
+    f.close().await;
+}
+
 #[tokio::test]
 async fn graceful_close_sends_sigterm_before_sigkill() {
     // Двойник не выходит по EOF (как CLI с фоновой командой): мягкая остановка

@@ -103,6 +103,12 @@ pub struct InputQueue {
     control_timeout: Duration,
     fifo: VecDeque<Queued>,
     active: Option<ActiveTurn>,
+    /// CLI подтвердил кадром `queued`, что принял сообщение активного хода в свою очередь;
+    /// `started` ещё не было.
+    queued_seen: bool,
+    /// После `queued` и до `started` CLI прислал `init` или кадр модели: он ведёт ход,
+    /// который начал сам, а сообщение ждёт его конца.
+    behind_cli_turn: bool,
     /// Команда, на которую приписан пробуждающий ход: его тоже можно прервать.
     adopted: Option<Uuid>,
     control: Option<PendingControl>,
@@ -141,6 +147,8 @@ impl InputQueue {
             control_timeout: CONTROL_TIMEOUT,
             fifo: VecDeque::new(),
             active: None,
+            queued_seen: false,
+            behind_cli_turn: false,
             adopted: None,
             control: None,
             interrupt_request: None,
@@ -387,6 +395,8 @@ impl InputQueue {
                         attempt: queued.attempt,
                         delivery_proven: false,
                     });
+                    self.queued_seen = false;
+                    self.behind_cli_turn = false;
                     self.interrupt = Interrupt::None;
                     return Next::Write(message);
                 }
@@ -450,6 +460,17 @@ impl InputQueue {
 
     /// Доказательство доставки, конец хода, ответы на управляющие запросы.
     pub fn on_parsed(&mut self, parsed: &Parsed) -> Option<Proof> {
+        // Обычный ход идёт `queued`, `started`, `init`, кадры модели. `init` или модель
+        // раньше `started` значат чужой ход: CLI держит сообщение за ним (запись
+        // `background_race.jsonl`: `queued`, `init`, ход, `result`, только потом `started`).
+        if self.queued_seen
+            && matches!(
+                parsed,
+                Parsed::Init { .. } | Parsed::Event(AdapterEvent::Phase { .. })
+            )
+        {
+            self.behind_cli_turn = true;
+        }
         match parsed {
             Parsed::AnswerFrame { user_message_uuids } => {
                 if let Some(turn) = self.active.as_mut()
@@ -513,6 +534,12 @@ impl InputQueue {
                     });
                 }
                 return None;
+            }
+            // `queued` не доказывает приём, но говорит, что сообщение лежит в очереди CLI.
+            Parsed::CommandLifecycle { command_id, state }
+                if state == "queued" && self.is_active(*command_id) =>
+            {
+                self.queued_seen = true;
             }
             // Судьбу влитого сообщения CLI сообщает дважды: кадром жизненного цикла и
             // списком `cancelled` квитанции прерывания. Отказ отдаётся по первому из них.
@@ -581,6 +608,17 @@ impl InputQueue {
             _ => {}
         }
         None
+    }
+
+    /// Сообщение активного хода записано, CLI принял его в очередь (`queued`), но не начал
+    /// (`started` нет), а до этого CLI прислал `init` или кадры модели: оно ждёт конца хода,
+    /// который CLI ведёт сам. Ответ на него придёт не раньше конца этого хода, и ждать
+    /// доказательства в `transmit` незачем.
+    pub fn queued_behind_cli_turn(&self, command_id: Uuid) -> bool {
+        self.behind_cli_turn
+            && self
+                .active
+                .is_some_and(|turn| turn.command_id == command_id && !turn.delivery_proven)
     }
 
     /// Запрос прерывания строкой stdin: `None`, если хода нет и прерывать нечего.

@@ -1118,6 +1118,14 @@ impl ClaudeCodeAdapter {
             if self.eof || self.exited {
                 return TransmitOutcome::Undetermined;
             }
+            // CLI ведёт свой ход и держит сообщение в очереди: ждать доказательства здесь
+            // значило бы держать сопровождение, а с ним и прерывание, до конца этого хода.
+            if written
+                && !queue.is_proven(input.command_id)
+                && queue.queued_behind_cli_turn(input.command_id)
+            {
+                return TransmitOutcome::Transmitting;
+            }
             // Ответ раньше init не отвергается: init может прийти следом, дольше срока его не ждут.
             if !queue.is_proven(input.command_id)
                 && let Next::Write(line) = queue.next(weekly)
@@ -1533,13 +1541,16 @@ impl Adapter for ClaudeCodeAdapter {
         let outcome = self
             .deliver_queued(&input, None, &mut restart_later, false)
             .await;
-        if matches!(outcome, TransmitOutcome::Undetermined) {
+        if matches!(
+            outcome,
+            TransmitOutcome::Undetermined | TransmitOutcome::Transmitting
+        ) {
             self.unconfirmed.insert(input.command_id);
         }
         match outcome {
-            TransmitOutcome::Accepted(_) | TransmitOutcome::Undetermined => {
-                GoalCommandOutcome::Applied
-            }
+            TransmitOutcome::Accepted(_)
+            | TransmitOutcome::Undetermined
+            | TransmitOutcome::Transmitting => GoalCommandOutcome::Applied,
             TransmitOutcome::Rejected(_) => GoalCommandOutcome::Failed,
         }
     }
@@ -1694,7 +1705,10 @@ impl Adapter for ClaudeCodeAdapter {
     }
     async fn transmit(&mut self, input: &Transmission, group: &dyn Containment) -> TransmitOutcome {
         let outcome = self.transmit_once(input, group).await;
-        if matches!(outcome, TransmitOutcome::Undetermined) {
+        if matches!(
+            outcome,
+            TransmitOutcome::Undetermined | TransmitOutcome::Transmitting
+        ) {
             self.unconfirmed.insert(input.command_id);
         }
         outcome

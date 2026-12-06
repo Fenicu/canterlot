@@ -2653,6 +2653,13 @@ impl Supervisor {
                     self.active_turn = None;
                     self.ready = true;
                 }
+                TransmitOutcome::Transmitting => {
+                    // CLI держит сообщение в очереди за своим ходом: это обычная передача,
+                    // а не неподтверждённый приём. Ход ввода занят, доказательство придёт
+                    // событием; не придёт к концу хода — срок простоя назовёт приём
+                    // неподтверждённым, как у вливания.
+                    self.pending_steers.insert(key, None);
+                }
                 TransmitOutcome::Undetermined => {
                     self.record(Body::AcceptanceUnconfirmed(InputAcceptanceUnconfirmed {
                         command_id: key.0.to_string(),
@@ -2922,9 +2929,24 @@ impl Supervisor {
                         idle.get_or_insert(now);
                     }
                 }
-                for ((command, _), input) in self.inputs.iter_mut() {
-                    if *command == input_command_id && input.state == InputState::Transmitting {
+                // Ввод, который CLI держал за своим ходом, кончился без доказательства: ждать
+                // нечего, и «передаётся» хаб показывал бы до конца исполнения.
+                let mut unproven = Vec::new();
+                for (key, input) in self.inputs.iter_mut() {
+                    if key.0 == input_command_id && input.state == InputState::Transmitting {
                         input.state = InputState::Done;
+                        if !input.accepted && self.pending_steers.remove(key).is_some() {
+                            unproven.push(*key);
+                        }
+                    }
+                }
+                for key in unproven {
+                    if self.reported.insert((key.0, key.1, "unconfirmed")) {
+                        self.record(Body::AcceptanceUnconfirmed(InputAcceptanceUnconfirmed {
+                            command_id: key.0.to_string(),
+                            dispatch_attempt: key.1,
+                            reason: "undetermined".into(),
+                        }))?;
                     }
                 }
                 self.complete_interrupts()?;
@@ -4114,6 +4136,8 @@ mod tests {
         steer_accept: bool,
         steer_transmitting: bool,
         steer_undetermined: bool,
+        /// Адаптер держит переданный ввод за ходом CLI: доказательство придёт позже.
+        transmit_queued: bool,
         refused: Vec<String>,
         compact_calls: usize,
         /// События, которые адаптер уже отдал бы без ожидания.
@@ -4169,6 +4193,9 @@ mod tests {
                 .unwrap()
                 .transmit_calls
                 .push(input.command_id);
+            if self.state.lock().unwrap().transmit_queued {
+                return TransmitOutcome::Transmitting;
+            }
             TransmitOutcome::Accepted(crate::adapter::Proof {
                 command_id: input.command_id,
                 kind: "stub_proof",
@@ -5057,6 +5084,93 @@ mod tests {
             }
         }
         std::fs::set_permissions(&sj, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+    }
+
+    /// CLI держит записанное сообщение за собственным ходом: `transmit` вернулся, не дождавшись
+    /// доказательства, и прерывание уходит в адаптер сразу, а не после срока передачи.
+    #[tokio::test]
+    async fn input_queued_behind_a_cli_turn_lets_an_interrupt_through() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        {
+            let mut state = state.lock().unwrap();
+            state.transmit_queued = true;
+            state.ack_interrupt = true;
+        }
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        assert!(matches!(
+            supervisor.inputs[&first].state,
+            InputState::Transmitting
+        ));
+        assert!(!supervisor.inputs[&first].accepted);
+        assert_eq!(supervisor.active_turn, Some(first.0));
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            bodies.iter().all(|body| !matches!(
+                body,
+                Body::AcceptanceUnconfirmed(_) | Body::InputAccepted(_)
+            )),
+            "not unconfirmed and not yet proven: {bodies:?}"
+        );
+
+        supervisor.on_interrupt("int-1".into(), 1).await.unwrap();
+        assert_eq!(state.lock().unwrap().interrupt_calls, 1);
+        // Прервался пробуждающий ход CLI; ввод ждёт своего хода, это не его прерывание.
+        supervisor
+            .on_adapter_event(AdapterEvent::InterruptedRunEnded)
+            .await
+            .unwrap();
+        assert_eq!(supervisor.active_turn, Some(first.0));
+        // Доказательство приходит, когда CLI берёт сообщение в работу.
+        supervisor
+            .on_adapter_event(AdapterEvent::InputAccepted {
+                command_id: first.0,
+            })
+            .await
+            .unwrap();
+        assert!(supervisor.inputs[&first].accepted);
+        let bodies = shipped_bodies(&mut supervisor);
+        assert_eq!(
+            interrupt_states(&bodies, "int-1"),
+            [
+                InterruptState::SentToAgent as i32,
+                InterruptState::Acknowledged as i32,
+                InterruptState::Completed as i32,
+            ],
+            "{bodies:?}"
+        );
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::InputAccepted(accepted) if accepted.command_id == first.0.to_string()
+        )));
+        assert!(
+            bodies
+                .iter()
+                .all(|body| !matches!(body, Body::AcceptanceUnconfirmed(_))),
+            "{bodies:?}"
+        );
+    }
+
+    /// Ход ввода кончился, а CLI так и не подтвердил, что взял сообщение: хаб не должен видеть
+    /// его «передаваемым» до конца исполнения, приём называется неподтверждённым.
+    #[tokio::test]
+    async fn input_queued_behind_a_cli_turn_that_ends_without_proof_is_unconfirmed() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().transmit_queued = true;
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(supervisor.pending_steers.get(&first), Some(&None));
+        supervisor
+            .on_adapter_event(run_finished(first.0, crate::adapter::RunEnd::Completed))
+            .await
+            .unwrap();
+        assert!(supervisor.pending_steers.is_empty());
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(bodies.iter().any(|body| matches!(
+            body,
+            Body::AcceptanceUnconfirmed(unconfirmed)
+                if unconfirmed.command_id == first.0.to_string()
+        )));
     }
 
     fn interrupt_states(bodies: &[Body], id: &str) -> Vec<i32> {
