@@ -391,25 +391,21 @@ async fn demand_in(
 ) -> Result<crate::cloud::budget::CloudDemand, sqlx::Error> {
     let cloud = env.cloud.expect("a demand is counted for a cloud profile");
     let query = if lock {
-        concat!(
-            "select * from jobs
+        "select * from jobs
               where state = 'waiting_runner' and carrier_id = $1 and labels <@ $2
                 and 'cloud' = any(placement)
                 and (requested_machine_id is null
                      or requested_machine_id = (select cloud_machine_id from cloud_budget
                                                   where singleton))
               order by created_at, id for share"
-        )
     } else {
-        concat!(
-            "select * from jobs
+        "select * from jobs
               where state = 'waiting_runner' and carrier_id = $1 and labels <@ $2
                 and 'cloud' = any(placement)
                 and (requested_machine_id is null
                      or requested_machine_id = (select cloud_machine_id from cloud_budget
                                                   where singleton))
               order by created_at, id"
-        )
     };
     let jobs: Vec<Job> = sqlx::query_as(query)
         .bind(env.carrier)
