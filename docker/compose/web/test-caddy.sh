@@ -139,14 +139,14 @@ other_client_markers_are_stripped() {
 
 # В образе точку входа исполняет busybox ash, а не sh хоста: разбор проверяется и им.
 entrypoint_parses_the_same_under_busybox() {
-    docker exec "$web" sh -c 'mkdir -p /tmp/stub && printf "#!/bin/sh\necho \"\$CANTERLOT_SITE\"\n" >/tmp/stub/caddy && chmod 755 /tmp/stub/caddy'
+    docker exec "$web" sh -c 'mkdir -p /tmp/stub && printf "#!/bin/sh\necho \"\$CANTERLOT_SITE \$CANTERLOT_SNI\"\n" >/tmp/stub/caddy && chmod 755 /tmp/stub/caddy'
     parse() {
         docker exec -e CANTERLOT_TLS=acme -e CANTERLOT_ORIGIN="$1" -e CANTERLOT_ACME_EMAIL="$2" "$web" \
             sh -c 'PATH=/tmp/stub:$PATH sh /canterlot-entrypoint.sh' 2>"$tmp/headers"
     }
     local site origin
     site=$(parse 'HTTPS://[2001:DB8::1]:8443/' owner@example.com) || fail "busybox: $(cat "$tmp/headers")"
-    [[ $site == '[2001:db8::1]' ]] || fail "busybox: site=$site"
+    [[ $site == '[2001:db8::1] 2001:db8::1' ]] || fail "busybox: site=$site"
     for origin in 'https://canterlot.lan {' $'https://canterlot.lan\n:80' 'https://{$HOME}' \
         'https://canterlot.lan"' 'https://canterlot.lan:65536' 'https://canterlot.lan/app'; do
         ! parse "$origin" '' >/dev/null || fail "busybox принял $(printf %q "$origin")"
@@ -163,12 +163,18 @@ every_golden_caddyfile_adapts() {
         docker exec "$web" caddy adapt --adapter caddyfile --config "/tmp/Caddyfile.$mode" \
             >/dev/null 2>"$tmp/headers" || fail "$mode не разбирается: $(cat "$tmp/headers")"
     done
-    for file in off acme internal; do
-        docker exec -e CANTERLOT_SITE=canterlot.example.internal \
-            -e CANTERLOT_WS_ORIGIN=wss://canterlot.example.internal "$web" \
+    validate() {
+        local file=$1 site=$2 sni=$3
+        docker exec -e CANTERLOT_SITE="$site" -e CANTERLOT_SNI="$sni" \
+            -e CANTERLOT_WS_ORIGIN="wss://$site" "$web" \
             caddy validate --adapter caddyfile --config "/etc/caddy/Caddyfile.$file" \
-            >/dev/null 2>"$tmp/headers" || fail "образ web, $file: $(cat "$tmp/headers")"
+            >/dev/null 2>"$tmp/headers" || fail "образ web, $file ($site): $(cat "$tmp/headers")"
+    }
+    for file in off acme internal; do
+        validate "$file" canterlot.example.internal canterlot.example.internal
     done
+    # default_sni получает голый адрес: сайт в скобках, имя без них.
+    validate internal '[2001:db8::1]' 2001:db8::1
     ok every_golden_caddyfile_adapts
 }
 

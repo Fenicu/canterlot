@@ -24,6 +24,7 @@ cat >"$tmp/bin/caddy" <<'STUB'
 #!/bin/sh
 printf 'args=%s\n' "$*" >"$CAPTURE"
 printf 'site=%s\n' "${CANTERLOT_SITE-<unset>}" >>"$CAPTURE"
+printf 'sni=%s\n' "${CANTERLOT_SNI-<unset>}" >>"$CAPTURE"
 printf 'ca=%s\n' "${CANTERLOT_INTERNAL_CA_FILE-<unset>}" >>"$CAPTURE"
 printf 'ws=%s\n' "${CANTERLOT_WS_ORIGIN-<unset>}" >>"$CAPTURE"
 printf 'email=%s\n' "${CANTERLOT_ACME_EMAIL-<unset>}" >>"$CAPTURE"
@@ -48,6 +49,7 @@ expect_line() {
 
 expect_arg() { expect_line "args=$1" "$capture"; }
 expect_site() { expect_line "site=$1" "$capture"; }
+expect_sni() { expect_line "sni=$1" "$capture"; }
 expect_ca() { expect_line "ca=$1" "$capture"; }
 
 entrypoint_off_refuses_lan_origin() {
@@ -227,6 +229,24 @@ CASES
     ok entrypoint_exports_websocket_origin
 }
 
+# default_sni не принимает скобки IPv6: имя для него — голый адрес; для имени и IPv4
+# оно совпадает с адресом сайта.
+entrypoint_exports_bare_sni_for_ipv6() {
+    local origin site sni
+    while read -r origin site sni; do
+        run CANTERLOT_TLS=internal CANTERLOT_ORIGIN="$origin"
+        [[ $status -eq 0 ]] || fail "$origin отказал: $(cat "$err")"
+        expect_site "$site"
+        expect_sni "$sni"
+    done <<'CASES'
+https://[2001:db8::1]:8443 [2001:db8::1] 2001:db8::1
+HTTPS://[2001:DB8::2]/ [2001:db8::2] 2001:db8::2
+https://192.0.2.10 192.0.2.10 192.0.2.10
+https://canterlot.lan canterlot.lan canterlot.lan
+CASES
+    ok entrypoint_exports_bare_sni_for_ipv6
+}
+
 entrypoint_off_refuses_lan_origin
 entrypoint_off_accepts_loopback_origin
 entrypoint_off_is_the_default
@@ -239,5 +259,6 @@ entrypoint_refuses_origin_without_scheme
 entrypoint_refuses_malformed_origins
 entrypoint_refuses_scheme_that_contradicts_tls_mode
 entrypoint_exports_canonical_host
+entrypoint_exports_bare_sni_for_ipv6
 entrypoint_restricts_acme_email
 entrypoint_exports_websocket_origin

@@ -273,9 +273,10 @@ pub fn render_aio_caddyfile(mode: AioTls, csp: &str) -> String {
         }
         AioTls::Internal => {
             // default_sni нужен клиентам, которые приходят по IP без SNI: иначе
-            // внутреннему УЦ нечего выбрать для рукопожатия.
+            // внутреннему УЦ нечего выбрать для рукопожатия. Точка входа кладёт в
+            // CANTERLOT_SNI голый адрес: скобки IPv6 здесь недопустимы.
             out.push_str(
-                "{\n    admin off\n    default_sni {$CANTERLOT_SITE}\n}\n\n{$CANTERLOT_SITE} {\n    tls internal\n",
+                "{\n    admin off\n    default_sni {$CANTERLOT_SNI}\n}\n\n{$CANTERLOT_SITE} {\n    tls internal\n",
             );
         }
     }

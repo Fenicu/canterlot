@@ -7,8 +7,8 @@
 - `/etc/caddy/Caddyfile.acme` — автоматический HTTPS для домена из `CANTERLOT_ORIGIN`;
 - `/etc/caddy/Caddyfile.internal` — `tls internal` для имени или адреса в локальной сети.
 
-`entrypoint.sh` выбирает файл по `CANTERLOT_TLS` и передаёт Caddy адрес сайта и источник
-WebSocket.
+`entrypoint.sh` выбирает файл по `CANTERLOT_TLS` и передаёт Caddy адрес сайта, имя для
+`default_sni` и источник WebSocket.
 
 ## Контракт окружения
 
@@ -18,6 +18,7 @@ WebSocket.
 | `CANTERLOT_ORIGIN` | origin PWA вида `scheme://host[:port]`, по умолчанию `http://localhost:8480` |
 | `CANTERLOT_ACME_EMAIL` | необязательная почта ACME, читает сам Caddy |
 | `CANTERLOT_SITE` | выставляет точка входа: хост без схемы и порта, строчными буквами |
+| `CANTERLOT_SNI` | выставляет точка входа: имя для `default_sni`, у IPv6-адреса без скобок, иначе совпадает с `CANTERLOT_SITE` |
 | `CANTERLOT_WS_ORIGIN` | выставляет точка входа: источник WebSocket для CSP со схемой и портом (`ws://localhost:8480`, `wss://host:8443`) |
 | `CANTERLOT_INTERNAL_CA_FILE` | выставляет точка входа в режиме `internal`: `/data/caddy/pki/authorities/local/root.crt` в томе `caddy-data` |
 

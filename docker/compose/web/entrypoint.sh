@@ -1,6 +1,6 @@
 #!/bin/sh
 # Точка входа образа web: выбирает испечённый Caddyfile по CANTERLOT_TLS и передаёт Caddy
-# адрес сайта и источник WebSocket из CANTERLOT_ORIGIN. Три файла Caddyfile.{off,acme,internal} печатает
+# адрес сайта, имя для default_sni и источник WebSocket из CANTERLOT_ORIGIN. Три файла Caddyfile.{off,acme,internal} печатает
 # `canterlot aio-caddyfile`, поэтому установщик и образ делят один источник разметки.
 #
 # Caddy раскрывает `{$ПЕРЕМЕННАЯ}` до разбора файла, поэтому всё, что туда подставляется,
@@ -61,12 +61,15 @@ case $authority in
             *:*) ;;
             *) invalid_origin ;;
         esac
+        # default_sni не принимает скобки: там нужен голый адрес.
+        sni=$address
         ;;
     *)
         site=${authority%%:*}
         case $site in
             '' | .* | -* | *..* | *[!a-z0-9._-]*) invalid_origin ;;
         esac
+        sni=$site
         ;;
 esac
 tail=${authority#"$site"}
@@ -112,8 +115,9 @@ case $scheme:$port in
 esac
 
 CANTERLOT_SITE=$site
+CANTERLOT_SNI=$sni
 CANTERLOT_WS_ORIGIN=$ws
-export CANTERLOT_SITE CANTERLOT_WS_ORIGIN
+export CANTERLOT_SITE CANTERLOT_SNI CANTERLOT_WS_ORIGIN
 
 if [ "$mode" = acme ]; then
     # Само значение не печатается: это личный адрес.

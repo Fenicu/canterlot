@@ -1,6 +1,6 @@
 {
     admin off
-    default_sni {$CANTERLOT_SITE}
+    default_sni {$CANTERLOT_SNI}
 }
 
 {$CANTERLOT_SITE} {
