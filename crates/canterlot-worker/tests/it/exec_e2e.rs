@@ -67,11 +67,14 @@ fn hub_timers() -> HubTimers {
     }
 }
 
-/// Подтверждения SJ теряются нарочно: воркер повторяет диапазон по `range_ack`, и с
-/// 3 с тест высиживал по 6 с на каждом шаге потока.
-fn lost_ack_timers() -> WorkerTimers {
+/// Для тестов, где подтверждения не теряются: срок диапазона в десятки секунд, чтобы он
+/// не срабатывал. Хаб отменяет приём пачки, когда поток закрыт, а воркер закрывает его
+/// после двух сроков. Под нагрузкой приём пачки в десятки записей идёт дольше этого окна,
+/// откат не оставляет прогресса, и следующая пачка только больше: поток дельт стоит до
+/// `WAIT`. Разрывы потока такие тесты вносят сами.
+fn patient_timers() -> WorkerTimers {
     WorkerTimers {
-        range_ack: Duration::from_millis(500),
+        range_ack: Duration::from_secs(30),
         ..worker_timers()
     }
 }
@@ -1468,16 +1471,10 @@ async fn large_answer_backlog_does_not_starve_control_session() {
 #[tokio::test]
 async fn lost_sj_acks_do_not_duplicate_blocks() {
     let pool = canterlot_hub::testkit::db().await;
-    let fixture = Fixture::new_full_with_timers(
-        &pool,
-        "synthetic",
-        &[],
-        false,
-        true,
-        None,
-        lost_ack_timers(),
-    )
-    .await;
+    // Боевой срок диапазона: с 500 мс под нагрузкой воркер закрывал поток раньше, чем хаб
+    // успевал принять накопившуюся пачку (см. `patient_timers`), а подтверждения тут потеряны
+    // все, и длинный срок оставил бы поток без повтора.
+    let fixture = Fixture::new_full(&pool, "synthetic", &[], false, true, None).await;
     let identities = fixture.identities();
     // Сначала включить потерю, потом взять отметку: хаб решает и пишет каждое
     // подтверждение под одним замком, так что после отметки потеряны все. В обратном
@@ -1581,7 +1578,9 @@ async fn withdrawn_input_is_redispatched_with_new_attempt_and_transmitted_once()
 #[tokio::test]
 async fn transport_errors_never_stop_an_execution() {
     let pool = canterlot_hub::testkit::db().await;
-    let mut fixture = Fixture::new(&pool, "synthetic", &[]).await;
+    let mut fixture =
+        Fixture::new_full_with_timers(&pool, "synthetic", &[], false, true, None, patient_timers())
+            .await;
     let identities = fixture.identities();
     let gates: Vec<_> = (0..5)
         .map(|n| fixture.root.path().join(format!("gate-{n}")))
