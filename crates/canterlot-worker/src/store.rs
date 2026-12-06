@@ -78,6 +78,16 @@ struct ReceiptEntry {
     transmitted: bool,
     #[serde(default)]
     pilot_v1: bool,
+    /// Исполнение, которому принадлежала команда: по нему `ForgetConversation` находит
+    /// квитанции удалённого разговора. У старых записей поля нет; тогда исполнение
+    /// восстанавливается из записи inbox, пока она жива.
+    #[serde(default)]
+    execution_id: Option<String>,
+    /// Надгробие: квитанция удалена вместе с разговором. Пока в `CJ` или inbox есть запись
+    /// этой команды, надгробие не даёт сверке создать квитанцию заново; сама команда
+    /// дубликатом не считается.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    forgotten: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,10 +126,14 @@ pub struct WorkerStore {
     receipts: Journal,
     ownership: OwnershipStore,
     index: HashMap<String, ReceiptEntry>,
+    /// Надгробия удалённых квитанций; живут, пока `CJ` или inbox ещё помнят команду.
+    forgotten: HashMap<String, ReceiptEntry>,
     hub: HubState,
     cancelled_starts: HashSet<Uuid>,
     #[cfg(test)]
     crash_after: Option<tests::AppendPoint>,
+    #[cfg(test)]
+    rewrite_crash: Option<tests::RewritePoint>,
 }
 
 impl WorkerStore {
@@ -206,6 +220,7 @@ impl WorkerStore {
             return Err(StoreError::CjSealed);
         }
         let inbox = open_journal(&data_dir.join("inbox"))?;
+        recover_receipts_rewrite(data_dir)?;
         let receipts = open_journal(&data_dir.join("receipts"))?;
         for (name, journal) in [("inbox", &inbox), ("receipts", &receipts)] {
             if journal.is_sealed().is_some() {
@@ -237,10 +252,13 @@ impl WorkerStore {
             receipts,
             ownership,
             index: HashMap::new(),
+            forgotten: HashMap::new(),
             hub,
             cancelled_starts,
             #[cfg(test)]
             crash_after: tests::take_open_crash_point(),
+            #[cfg(test)]
+            rewrite_crash: None,
         };
         #[cfg(feature = "fault-injection")]
         store.ownership.set_probe(store.probe.clone());
@@ -253,7 +271,7 @@ impl WorkerStore {
         while from_seq <= self.receipts.last_seq() {
             for record in self.receipts.read_from(from_seq, MAX_MESSAGE_BYTES)? {
                 let entry: ReceiptEntry = toml::from_str(std::str::from_utf8(&record.payload)?)?;
-                self.index.insert(entry.command_id.clone(), entry);
+                self.remember_receipt(entry);
                 from_seq = record.seq + 1;
             }
         }
@@ -268,13 +286,14 @@ impl WorkerStore {
             .filter_map(|entry| entry.inbox_seq)
             .max()
             .unwrap_or(0);
-        let mut from_seq = if legacy {
+        let mut from_seq = if legacy || !self.forgotten.is_empty() {
             self.inbox.first_seq()
         } else {
             highest.saturating_add(1).max(self.inbox.first_seq())
         };
         let mut pending = Vec::new();
         let mut inbox_seqs = HashMap::new();
+        let mut inbox_executions: HashMap<(String, u32), Option<String>> = HashMap::new();
         while from_seq <= self.inbox.last_seq() {
             for record in self.inbox.read_from(from_seq, MAX_MESSAGE_BYTES)? {
                 from_seq = record.seq + 1;
@@ -283,10 +302,9 @@ impl WorkerStore {
                     probe.scan_inbox();
                 }
                 let cmd = Command::decode(record.payload.as_slice())?;
-                inbox_seqs.insert(
-                    (receipt_id(&cmd.command_id), cmd.dispatch_attempt),
-                    record.seq,
-                );
+                let key = (receipt_id(&cmd.command_id), cmd.dispatch_attempt);
+                inbox_seqs.insert(key.clone(), record.seq);
+                inbox_executions.insert(key, normalized_execution_id(&cmd.execution_id));
                 pending.push((record.seq, cmd));
             }
         }
@@ -321,14 +339,22 @@ impl WorkerStore {
                 }
             }
         }
+        let fact_ids: HashSet<String> = facts
+            .iter()
+            .map(|(command_id, _, _)| command_id.clone())
+            .collect();
         for (command_id, attempt, class) in facts {
+            if self.forgotten.contains_key(&command_id) {
+                continue;
+            }
             if self
                 .index
                 .get(&command_id)
                 .is_none_or(|entry| entry.attempt < attempt)
             {
+                let key = (command_id.clone(), attempt);
                 let inbox_seq = if class == ReceiptClass::Stored {
-                    inbox_seqs.get(&(command_id.clone(), attempt)).copied()
+                    inbox_seqs.get(&key).copied()
                 } else {
                     self.index
                         .get(&command_id)
@@ -341,6 +367,11 @@ impl WorkerStore {
                         .is_some_and(|entry| entry.transmitted);
                 let terminal = class == ReceiptClass::Rejected;
                 let pilot_v1 = self.pilot_marker(&command_id, attempt).exists();
+                let execution_id = self
+                    .index
+                    .get(&command_id)
+                    .and_then(|entry| entry.execution_id.clone())
+                    .or_else(|| inbox_executions.get(&key).cloned().flatten());
                 self.append_receipt(ReceiptEntry {
                     command_id,
                     attempt,
@@ -349,11 +380,16 @@ impl WorkerStore {
                     terminal,
                     transmitted: was_transmitted,
                     pilot_v1,
+                    execution_id,
+                    forgotten: false,
                 })?;
             }
         }
         for (inbox_seq, cmd) in pending {
             let command_id = receipt_id(&cmd.command_id);
+            if self.forgotten.contains_key(&command_id) {
+                continue;
+            }
             if self
                 .index
                 .get(&command_id)
@@ -371,6 +407,8 @@ impl WorkerStore {
                     class: ReceiptClass::Stored,
                     inbox_seq: Some(inbox_seq),
                     terminal: false,
+                    execution_id: normalized_execution_id(&cmd.execution_id),
+                    forgotten: false,
                 })?;
             } else if let Some(entry) = self.index.get(&command_id)
                 && entry.attempt == cmd.dispatch_attempt
@@ -395,6 +433,24 @@ impl WorkerStore {
         for command_id in transmitted {
             self.record_transmission(&command_id)?;
         }
+        let inbox_ids: HashSet<String> = inbox_seqs
+            .keys()
+            .map(|(command_id, _)| command_id.clone())
+            .collect();
+        let before = self.forgotten.len();
+        self.forgotten.retain(|command_id, _| {
+            fact_ids.contains(command_id) || inbox_ids.contains(command_id)
+        });
+        if self.forgotten.len() != before {
+            // `CJ` и inbox больше не помнят эти команды: надгробия не нужны и уходят с диска.
+            let survivors: Vec<ReceiptEntry> = self
+                .index
+                .values()
+                .cloned()
+                .chain(self.forgotten.values().cloned())
+                .collect();
+            self.rewrite_receipts(&survivors)?;
+        }
         self.release_inbox()?;
         for entry in fs::read_dir(&self.data_dir)? {
             let entry = entry?;
@@ -412,8 +468,34 @@ impl WorkerStore {
     fn append_receipt(&mut self, entry: ReceiptEntry) -> Result<(), StoreError> {
         self.receipts.append(toml::to_string(&entry)?.as_bytes())?;
         self.append_boundary(AppendBoundary::Receipt)?;
-        self.index.insert(entry.command_id.clone(), entry);
+        self.remember_receipt(entry);
         Ok(())
+    }
+
+    fn remember_receipt(&mut self, entry: ReceiptEntry) {
+        if entry.forgotten {
+            self.index.remove(&entry.command_id);
+            self.forgotten.insert(entry.command_id.clone(), entry);
+        } else {
+            self.forgotten.remove(&entry.command_id);
+            self.index.insert(entry.command_id.clone(), entry);
+        }
+    }
+
+    /// Надгробие удалённой квитанции: команда больше не дубликат, но сверка не создаст
+    /// квитанцию заново, пока `CJ` или inbox помнят её.
+    fn forgotten_receipt(command_id: &str, attempt: u32) -> ReceiptEntry {
+        ReceiptEntry {
+            command_id: command_id.to_owned(),
+            attempt,
+            class: ReceiptClass::Stored,
+            inbox_seq: None,
+            terminal: true,
+            transmitted: false,
+            pilot_v1: false,
+            execution_id: None,
+            forgotten: true,
+        }
     }
 
     fn ensure_open(&self) -> Result<(), StoreError> {
@@ -519,6 +601,8 @@ impl WorkerStore {
             terminal: true,
             transmitted,
             pilot_v1: false,
+            execution_id: normalized_execution_id(&cmd.execution_id),
+            forgotten: false,
         })?;
         Ok(Accept::Rejected { cj_seq, reason })
     }
@@ -560,6 +644,8 @@ impl WorkerStore {
             terminal: false,
             transmitted: false,
             pilot_v1,
+            execution_id: normalized_execution_id(&cmd.execution_id),
+            forgotten: false,
         })?;
         if pilot_v1 {
             fs::remove_file(marker)?;
@@ -724,7 +810,8 @@ impl WorkerStore {
                 let mut entry = entry.clone();
                 entry.terminal = true;
                 self.append_receipt(entry)?;
-            } else if !self.index.contains_key(&receipt_id(command_id))
+            } else if !self.forgotten.contains_key(&receipt_id(command_id))
+                && !self.index.contains_key(&receipt_id(command_id))
                 && Uuid::parse_str(command_id).is_ok()
             {
                 // Отмена может прийти раньше самого ввода; сохраняем её после compaction CJ.
@@ -736,6 +823,8 @@ impl WorkerStore {
                     terminal: true,
                     transmitted: false,
                     pilot_v1: false,
+                    execution_id: None,
+                    forgotten: false,
                 })?;
             }
             self.release_inbox()
@@ -744,6 +833,130 @@ impl WorkerStore {
             self.poisoned = true;
         }
         result
+    }
+
+    /// Убирает квитанции исполнений забытого разговора: из индекса и с диска, оставляя
+    /// надгробия до тех пор, пока `CJ` или inbox ещё помнят команды.
+    /// Квитанция самой команды забывания (`keep_command_id`) остаётся, чтобы повтор
+    /// команды после потерянного подтверждения оставался дубликатом и не запускал работу
+    /// заново. Старые записи без `execution_id` сопоставляются по записи inbox, пока она
+    /// жива; без неё квитанция остаётся, как и раньше.
+    pub fn forget_receipts(
+        &mut self,
+        execution_ids: &[String],
+        keep_command_id: &str,
+    ) -> Result<usize, StoreError> {
+        self.ensure_open()?;
+        if execution_ids.is_empty() {
+            return Ok(0);
+        }
+        let wanted: HashSet<String> = execution_ids.iter().map(|id| receipt_id(id)).collect();
+        let keep = receipt_id(keep_command_id);
+        let mut victims = HashSet::new();
+        for (command_id, entry) in &self.index {
+            if command_id == &keep {
+                continue;
+            }
+            if self
+                .receipt_execution_id(entry)?
+                .is_some_and(|id| wanted.contains(&id))
+            {
+                victims.insert(command_id.clone());
+            }
+        }
+        if victims.is_empty() {
+            return Ok(0);
+        }
+        let tombstones: HashMap<String, ReceiptEntry> = victims
+            .iter()
+            .map(|command_id| {
+                let attempt = self.index[command_id].attempt;
+                (
+                    command_id.clone(),
+                    Self::forgotten_receipt(command_id, attempt),
+                )
+            })
+            .collect();
+        let survivors: Vec<ReceiptEntry> = self
+            .index
+            .iter()
+            .filter(|(command_id, _)| !victims.contains(*command_id))
+            .map(|(_, entry)| entry.clone())
+            .chain(self.forgotten.values().cloned())
+            .chain(tombstones.values().cloned())
+            .collect();
+        let result = (|| {
+            self.rewrite_receipts(&survivors)?;
+            self.index
+                .retain(|command_id, _| !victims.contains(command_id));
+            self.forgotten.extend(tombstones);
+            self.release_inbox()
+        })();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result.map(|()| victims.len())
+    }
+
+    /// Исполнение, записанное в квитанции, или найденное в её записи inbox.
+    fn receipt_execution_id(&self, entry: &ReceiptEntry) -> Result<Option<String>, StoreError> {
+        if let Some(execution_id) = &entry.execution_id {
+            return Ok(Some(execution_id.clone()));
+        }
+        let Some(seq) = entry.inbox_seq else {
+            return Ok(None);
+        };
+        if seq < self.inbox.first_seq() {
+            return Ok(None);
+        }
+        let Some(record) = self.inbox.read_from(seq, 0)?.into_iter().next() else {
+            return Ok(None);
+        };
+        if record.seq != seq {
+            return Ok(None);
+        }
+        let command = Command::decode(record.payload.as_slice())?;
+        if receipt_id(&command.command_id) != entry.command_id
+            || command.dispatch_attempt != entry.attempt
+        {
+            return Ok(None);
+        }
+        Ok(normalized_execution_id(&command.execution_id))
+    }
+
+    /// Переписывает журнал квитанций без удалённых записей: новый журнал во временном
+    /// каталоге, fsync, затем обмен каталогов. Сбой на любом шаге оставляет либо старый,
+    /// либо новый журнал; незавершённый обмен дочищает [`recover_receipts_rewrite`] при
+    /// открытии хранилища.
+    fn rewrite_receipts(&mut self, live: &[ReceiptEntry]) -> Result<(), StoreError> {
+        let staging = self.data_dir.join(RECEIPTS_REWRITE);
+        let previous = self.data_dir.join(RECEIPTS_PREVIOUS);
+        remove_dir_if_exists(&staging)?;
+        remove_dir_if_exists(&previous)?;
+        let mut journal = Journal::create(&staging, self.receipts.id(), JournalOptions::default())?;
+        let mut entries: Vec<&ReceiptEntry> = live.iter().collect();
+        entries.sort_by(|left, right| left.command_id.cmp(&right.command_id));
+        for entry in entries {
+            journal.append(toml::to_string(entry)?.as_bytes())?;
+        }
+        drop(journal);
+        #[cfg(test)]
+        self.after_rewrite_step(tests::RewritePoint::BeforeRename);
+        let receipts = self.data_dir.join("receipts");
+        fs::rename(&receipts, &previous)?;
+        sync_data_dir(&self.data_dir)?;
+        #[cfg(test)]
+        self.after_rewrite_step(tests::RewritePoint::AfterOldMoved);
+        fs::rename(&staging, &receipts)?;
+        sync_data_dir(&self.data_dir)?;
+        #[cfg(test)]
+        self.after_rewrite_step(tests::RewritePoint::AfterNewMoved);
+        let new = open_journal(&receipts)?;
+        let old = std::mem::replace(&mut self.receipts, new);
+        drop(old);
+        remove_dir_if_exists(&previous)?;
+        sync_data_dir(&self.data_dir)?;
+        Ok(())
     }
 
     fn release_inbox(&mut self) -> Result<(), StoreError> {
@@ -1024,6 +1237,50 @@ fn machine_time_ms() -> u64 {
 
 fn receipt_id(raw: &str) -> String {
     Uuid::parse_str(raw).map_or_else(|_| raw.to_owned(), |id| id.to_string())
+}
+
+/// Пустое `execution_id` — команда уровня машины, ей нечего забывать вместе с разговором.
+fn normalized_execution_id(raw: &str) -> Option<String> {
+    (!raw.is_empty()).then(|| receipt_id(raw))
+}
+
+/// Каталоги обмена журнала квитанций; имена постоянные, чтобы открытие дочистило сбой.
+const RECEIPTS_REWRITE: &str = "receipts.rewrite";
+const RECEIPTS_PREVIOUS: &str = "receipts.previous";
+
+/// Дочищает незавершённую перезапись журнала квитанций.
+///
+/// Сбой до первого `rename` оставляет старый журнал и временный каталог. Сбой между
+/// `rename`‑ами оставляет оба журнала без `receipts`: новый уже дописан, поэтому он и
+/// выбирается. Сбой после второго `rename` оставляет новый журнал и старый каталог.
+fn recover_receipts_rewrite(data_dir: &Path) -> Result<(), StoreError> {
+    let receipts = data_dir.join("receipts");
+    let staging = data_dir.join(RECEIPTS_REWRITE);
+    let previous = data_dir.join(RECEIPTS_PREVIOUS);
+    if receipts.try_exists()? {
+        remove_dir_if_exists(&staging)?;
+        remove_dir_if_exists(&previous)?;
+    } else if staging.try_exists()? {
+        fs::rename(&staging, &receipts)?;
+        sync_data_dir(data_dir)?;
+        remove_dir_if_exists(&previous)?;
+    } else if previous.try_exists()? {
+        fs::rename(&previous, &receipts)?;
+        sync_data_dir(data_dir)?;
+    }
+    Ok(())
+}
+
+fn remove_dir_if_exists(path: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn sync_data_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
 }
 
 pub(crate) fn open_journal(path: &Path) -> Result<Journal, StoreError> {

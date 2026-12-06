@@ -23,6 +23,14 @@ pub(super) enum AppendPoint {
     InboxCompact,
 }
 
+/// Точки обрыва при перезаписи журнала квитанций.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RewritePoint {
+    BeforeRename,
+    AfterOldMoved,
+    AfterNewMoved,
+}
+
 thread_local! {
     static OPEN_CRASH_AFTER: Cell<Option<AppendPoint>> = const { Cell::new(None) };
 }
@@ -34,6 +42,10 @@ pub(super) fn take_open_crash_point() -> Option<AppendPoint> {
 impl WorkerStore {
     pub(super) fn after_append(&self, point: AppendPoint) {
         assert_ne!(self.crash_after, Some(point), "simulated crash");
+    }
+
+    pub(super) fn after_rewrite_step(&self, point: RewritePoint) {
+        assert_ne!(self.rewrite_crash, Some(point), "simulated rewrite crash");
     }
 }
 
@@ -520,5 +532,308 @@ fn pilot_receipt_survives_crash_before_receipt_append() {
             .unwrap()
             .unwrap()
             .pilot_v1
+    );
+}
+
+fn command_of(execution_id: &str) -> Command {
+    Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        execution_id: execution_id.into(),
+        kind: Some(command::Kind::CancelInput(CancelInput::default())),
+        ..Default::default()
+    }
+}
+
+fn forget_command() -> Command {
+    Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        kind: Some(command::Kind::ForgetConversation(Default::default())),
+        ..Default::default()
+    }
+}
+
+fn accept(store: &mut WorkerStore, command: &Command) {
+    assert!(matches!(
+        store.accept_command(command).unwrap(),
+        Accept::Stored { .. }
+    ));
+}
+
+#[test]
+fn forgetting_a_conversation_keeps_receipts_of_other_conversations() {
+    let dir = private_dir();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    let first = command_of("exec-a");
+    let second = command_of("exec-a");
+    let other = command_of("exec-b");
+    let forget = forget_command();
+    for command in [&first, &second, &other, &forget] {
+        accept(&mut store, command);
+    }
+    assert_eq!(store.accept_command(&first).unwrap(), Accept::Duplicate);
+
+    let removed = store
+        .forget_receipts(&["exec-a".into()], &forget.command_id)
+        .unwrap();
+    assert_eq!(removed, 2);
+    for command in [&first, &second] {
+        assert!(
+            store.command_state(&command.command_id).unwrap().is_none(),
+            "the forgotten conversation's receipt is gone from the index"
+        );
+    }
+    assert!(store.command_state(&other.command_id).unwrap().is_some());
+    assert!(
+        store.command_state(&forget.command_id).unwrap().is_some(),
+        "the forget command's own receipt stays"
+    );
+    assert_eq!(
+        store.accept_command(&other).unwrap(),
+        Accept::Duplicate,
+        "another conversation still deduplicates"
+    );
+    let payloads = store.receipts.read_from(1, usize::MAX).unwrap();
+    assert!(
+        !payloads
+            .iter()
+            .any(|record| String::from_utf8_lossy(&record.payload).contains("exec-a")),
+        "the forgotten execution is gone from disk"
+    );
+
+    drop(store);
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    for command in [&first, &second] {
+        assert!(
+            store.command_state(&command.command_id).unwrap().is_none(),
+            "a forgotten receipt must not come back after a restart"
+        );
+    }
+    assert!(store.command_state(&other.command_id).unwrap().is_some());
+    assert!(store.command_state(&forget.command_id).unwrap().is_some());
+    assert_eq!(store.accept_command(&other).unwrap(), Accept::Duplicate);
+}
+
+#[test]
+fn a_forgotten_command_is_no_longer_a_duplicate() {
+    let dir = private_dir();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    let command = command_of("exec-a");
+    let forget = forget_command();
+    accept(&mut store, &command);
+    accept(&mut store, &forget);
+    assert_eq!(
+        store
+            .forget_receipts(&["exec-a".into()], &forget.command_id)
+            .unwrap(),
+        1
+    );
+    assert!(store.command_state(&command.command_id).unwrap().is_none());
+    assert!(
+        matches!(
+            store.accept_command(&command).unwrap(),
+            Accept::Stored { .. } | Accept::Redelivered { .. }
+        ),
+        "without its receipt the command is not reported as a duplicate"
+    );
+}
+
+#[test]
+fn forgetting_the_same_conversation_twice_removes_nothing_more() {
+    let dir = private_dir();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    let command = command_of("exec-a");
+    let other = command_of("exec-b");
+    let forget = forget_command();
+    for item in [&command, &other, &forget] {
+        accept(&mut store, item);
+    }
+    let first = store
+        .forget_receipts(&["exec-a".into()], &forget.command_id)
+        .unwrap();
+    let second = store
+        .forget_receipts(&["exec-a".into()], &forget.command_id)
+        .unwrap();
+    assert_eq!((first, second), (1, 0));
+    assert!(store.command_state(&other.command_id).unwrap().is_some());
+    assert!(store.command_state(&forget.command_id).unwrap().is_some());
+}
+
+#[test]
+fn an_old_receipt_is_mapped_through_its_inbox_record() {
+    let dir = private_dir();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    let command = command_of("exec-a");
+    accept(&mut store, &command);
+    // Запись старого формата: исполнения в ней ещё нет.
+    let old = ReceiptEntry {
+        command_id: command.command_id.clone(),
+        attempt: command.dispatch_attempt,
+        class: ReceiptClass::Stored,
+        inbox_seq: Some(1),
+        terminal: false,
+        transmitted: false,
+        pilot_v1: false,
+        execution_id: None,
+        forgotten: false,
+    };
+    store
+        .receipts
+        .append(toml::to_string(&old).unwrap().as_bytes())
+        .unwrap();
+    drop(store);
+
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert!(store.command_state(&command.command_id).unwrap().is_some());
+    assert!(
+        store.index[&receipt_id(&command.command_id)]
+            .execution_id
+            .is_none()
+    );
+    let forget = forget_command();
+    accept(&mut store, &forget);
+    let removed = store
+        .forget_receipts(&["exec-a".into()], &forget.command_id)
+        .unwrap();
+    assert_eq!(removed, 1, "the inbox record still names the execution");
+    assert!(store.command_state(&command.command_id).unwrap().is_none());
+}
+
+#[test]
+fn an_old_receipt_without_its_inbox_record_is_kept() {
+    let dir = private_dir();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    let command_id = Uuid::now_v7().to_string();
+    let old = ReceiptEntry {
+        command_id: command_id.clone(),
+        attempt: 1,
+        class: ReceiptClass::Stored,
+        inbox_seq: None,
+        terminal: true,
+        transmitted: false,
+        pilot_v1: false,
+        execution_id: None,
+        forgotten: false,
+    };
+    store
+        .receipts
+        .append(toml::to_string(&old).unwrap().as_bytes())
+        .unwrap();
+    drop(store);
+
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert!(store.command_state(&command_id).unwrap().is_some());
+    let forget = forget_command();
+    accept(&mut store, &forget);
+    assert_eq!(
+        store
+            .forget_receipts(&["exec-a".into()], &forget.command_id)
+            .unwrap(),
+        0
+    );
+    assert!(
+        store.command_state(&command_id).unwrap().is_some(),
+        "a receipt that cannot be mapped is left as before"
+    );
+}
+
+#[test]
+fn a_crash_during_the_receipts_rewrite_keeps_live_receipts() {
+    for point in [
+        RewritePoint::BeforeRename,
+        RewritePoint::AfterOldMoved,
+        RewritePoint::AfterNewMoved,
+    ] {
+        let dir = private_dir();
+        let mut store = WorkerStore::open(dir.path()).unwrap();
+        let forgotten = command_of("exec-a");
+        let kept = command_of("exec-b");
+        let forget = forget_command();
+        for command in [&forgotten, &kept, &forget] {
+            accept(&mut store, command);
+        }
+        let forgotten_id = forgotten.command_id.clone();
+        let kept_id = kept.command_id.clone();
+        let forget_id = forget.command_id.clone();
+        store.rewrite_crash = Some(point);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                store.forget_receipts(&["exec-a".into()], &forget_id)
+            }))
+            .is_err()
+        );
+        drop(store);
+
+        let store = WorkerStore::open(dir.path()).unwrap();
+        assert!(
+            store.command_state(&kept_id).unwrap().is_some(),
+            "a live receipt was lost at {point:?}"
+        );
+        assert!(
+            store.command_state(&forget_id).unwrap().is_some(),
+            "the forget receipt was lost at {point:?}"
+        );
+        assert!(
+            !dir.path().join("receipts.rewrite").exists(),
+            "the rewrite staging stayed at {point:?}"
+        );
+        assert!(
+            !dir.path().join("receipts.previous").exists(),
+            "the previous journal stayed at {point:?}"
+        );
+        if point != RewritePoint::BeforeRename {
+            assert!(
+                store.command_state(&forgotten_id).unwrap().is_none(),
+                "the forgotten receipt came back at {point:?}"
+            );
+        }
+        drop(store);
+
+        let store = WorkerStore::open(dir.path()).unwrap();
+        assert!(
+            store.command_state(&kept_id).unwrap().is_some(),
+            "a second restart lost a live receipt at {point:?}"
+        );
+    }
+}
+
+#[test]
+fn tombstones_leave_the_disk_once_cj_and_inbox_forget_the_commands() {
+    let dir = private_dir();
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    let forgotten = command_of("exec-a");
+    let kept = command_of("exec-b");
+    let forget = forget_command();
+    for command in [&forgotten, &kept, &forget] {
+        accept(&mut store, command);
+    }
+    let forgotten_id = forgotten.command_id.clone();
+    store
+        .forget_receipts(&["exec-a".into()], &forget.command_id)
+        .unwrap();
+    assert!(store.forgotten.contains_key(&receipt_id(&forgotten_id)));
+
+    // Команды погашены, CJ подтверждён и сжат, inbox опустел: надгробию больше нечего
+    // защищать от сверки.
+    store
+        .mark_terminal(&kept.command_id, kept.dispatch_attempt)
+        .unwrap();
+    store
+        .mark_terminal(&forget.command_id, forget.dispatch_attempt)
+        .unwrap();
+    let last = store.cj.last_seq();
+    store.on_cj_ack(last).unwrap();
+    assert_eq!(store.inbox.first_seq(), store.inbox.last_seq() + 1);
+    drop(store);
+
+    let store = WorkerStore::open(dir.path()).unwrap();
+    assert!(store.forgotten.is_empty());
+    let payloads = store.receipts.read_from(1, usize::MAX).unwrap();
+    assert!(
+        !payloads
+            .iter()
+            .any(|record| String::from_utf8_lossy(&record.payload).contains(&forgotten_id)),
+        "the tombstone is gone from disk"
     );
 }

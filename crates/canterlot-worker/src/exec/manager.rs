@@ -1070,6 +1070,24 @@ pub(super) async fn forget_conversation(
     request: &canterlot_proto::worker::v1::ForgetConversation,
 ) -> Result<(), ExecError> {
     use crate::adapter::codex::seen::{Forgotten, SeenStore};
+    // Квитанции команд разговора убираются первыми: если это не удалось, записи тредов
+    // остаются нетронутыми и повтор команды начнёт с того же места.
+    let execution_ids = request.execution_ids.clone();
+    let keep_command_id = command.command_id.clone();
+    let receipts_removed = shared
+        .store
+        .call(move |slot| {
+            let store = open(slot)?;
+            Ok(store.forget_receipts(&execution_ids, &keep_command_id)?)
+        })
+        .await?;
+    if receipts_removed > 0 {
+        tracing::info!(
+            kind = "conversation_receipts_forgotten",
+            receipts_removed,
+            "receipts of a forgotten conversation removed"
+        );
+    }
     let data_dir = shared.data_dir().await?.clone();
     let codex = shared
         .adapters
@@ -3919,6 +3937,7 @@ mod tests {
                 "thread-missing".into(),
                 "../outside".into(),
             ],
+            execution_ids: Vec::new(),
         };
         let command = Command {
             command_id: Uuid::now_v7().to_string(),
@@ -3962,6 +3981,77 @@ mod tests {
                 assert_eq!(acks[0].outcome, "forgotten");
                 assert_eq!((acks[0].removed, acks[0].skipped), (2, 1));
                 assert_eq!((acks[1].removed, acks[1].skipped), (0, 1));
+                Ok(())
+            })
+            .await
+            .unwrap();
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forget_conversation_drops_only_that_conversations_receipts() {
+        use crate::exec::open;
+        use canterlot_proto::worker::v1::ForgetConversation;
+
+        let root = tempfile::tempdir().unwrap();
+        let store = WorkerStore::open(&root.path().join("store")).unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            ExecutionConfig::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let command = |execution_id: &str| Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            execution_id: execution_id.into(),
+            kind: Some(Kind::CancelInput(CancelInput::default())),
+            ..Default::default()
+        };
+        let forgotten = command("exec-a");
+        let kept = command("exec-b");
+        let request = ForgetConversation {
+            thread_ids: Vec::new(),
+            execution_ids: vec!["exec-a".into()],
+        };
+        let forget = Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            kind: Some(Kind::ForgetConversation(request.clone())),
+            ..Default::default()
+        };
+        let commands = vec![forgotten.clone(), kept.clone(), forget.clone()];
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                for command in &commands {
+                    store.accept_command(command)?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        forget_conversation(&manager.shared, &forget, &request)
+            .await
+            .unwrap();
+
+        let ids = (
+            forgotten.command_id.clone(),
+            kept.command_id.clone(),
+            forget.command_id.clone(),
+        );
+        thread
+            .client()
+            .call(move |slot| {
+                let store = open(slot)?;
+                assert!(store.command_state(&ids.0)?.is_none());
+                assert!(store.command_state(&ids.1)?.is_some());
+                assert!(store.command_state(&ids.2)?.is_some());
                 Ok(())
             })
             .await
