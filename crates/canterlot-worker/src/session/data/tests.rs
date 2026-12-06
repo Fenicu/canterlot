@@ -91,7 +91,7 @@ fn full_sj_batch_is_split_to_include_the_data_envelope() {
         delta.append.push_str(&"x".repeat(slack));
     }
     assert_eq!(batch.encoded_len(), MAX_EVENT_BATCH_BYTES);
-    let packed = pack(id, batch.records, hub_of(true)).unwrap();
+    let packed = pack(id, batch.records, hub_of(true), MAX_SJ_BATCH_RECORDS).unwrap();
     assert_eq!(packed.len(), 2);
     let mut seqs = Vec::new();
     for (message, journal, _) in packed {
@@ -115,7 +115,7 @@ fn record_over_the_batch_limit_does_not_fail_the_shared_stream() {
         record(4, MAX_EVENT_BATCH_BYTES * 2),
     ];
     let mut bodies = Vec::new();
-    for (message, journal, last) in pack(id, records, hub_of(true)).unwrap() {
+    for (message, journal, last) in pack(id, records, hub_of(true), MAX_SJ_BATCH_RECORDS).unwrap() {
         assert_eq!(journal, id);
         assert!(message.encoded_len() <= MAX_EVENT_BATCH_BYTES);
         let Some(data_up::Msg::SjRecords(batch)) = message.msg else {
@@ -171,7 +171,15 @@ fn fable_frame_records() -> Vec<JournalRecord> {
 
 #[test]
 fn the_verbatim_fable_frame_never_ships_window_four_to_an_old_hub() {
-    let records = wire_records(pack(Uuid::now_v7(), fable_frame_records(), hub_of(false)).unwrap());
+    let records = wire_records(
+        pack(
+            Uuid::now_v7(),
+            fable_frame_records(),
+            hub_of(false),
+            MAX_SJ_BATCH_RECORDS,
+        )
+        .unwrap(),
+    );
     assert_eq!(
         records.iter().map(|record| record.seq).collect::<Vec<_>>(),
         [1, 2]
@@ -197,6 +205,7 @@ fn an_old_hub_gets_a_placeholder_for_a_fable_observation_and_weekly_for_its_reac
                 limit_observed(3, LimitWindow::Weekly),
             ],
             hub_of(false),
+            MAX_SJ_BATCH_RECORDS,
         )
         .unwrap(),
     );
@@ -243,6 +252,7 @@ fn a_negotiated_hub_keeps_window_four_on_the_wire() {
                 limit_reached(2, LimitWindow::WeeklyFable),
             ],
             hub_of(true),
+            MAX_SJ_BATCH_RECORDS,
         )
         .unwrap(),
     );
@@ -311,6 +321,7 @@ async fn an_old_hub_acks_the_substituted_fable_journal_to_the_end() {
                 hub_of(false),
                 JournalDiagnostics::default(),
                 LiveLimits::default(),
+                BatchLimit::default(),
             ),
         )
         .await;
@@ -404,6 +415,7 @@ fn a_hub_without_suggestions_gets_a_placeholder_with_the_same_seq() {
                 prompt_suggestions: false,
                 credential_expiry: true,
             },
+            MAX_SJ_BATCH_RECORDS,
         )
         .unwrap(),
     );
@@ -437,6 +449,7 @@ fn a_hub_without_credential_expiry_gets_a_placeholder_with_the_same_seq() {
                 prompt_suggestions: true,
                 credential_expiry: false,
             },
+            MAX_SJ_BATCH_RECORDS,
         )
         .unwrap(),
     );
@@ -455,7 +468,15 @@ fn a_hub_without_credential_expiry_gets_a_placeholder_with_the_same_seq() {
 
 #[test]
 fn a_hub_with_suggestions_receives_them_verbatim() {
-    let records = wire_records(pack(Uuid::now_v7(), vec![suggestion(1)], hub_of(true)).unwrap());
+    let records = wire_records(
+        pack(
+            Uuid::now_v7(),
+            vec![suggestion(1)],
+            hub_of(true),
+            MAX_SJ_BATCH_RECORDS,
+        )
+        .unwrap(),
+    );
     let Some(record_body::Body::PromptSuggested(kept)) =
         records[0].body.as_ref().and_then(|body| body.body.as_ref())
     else {
@@ -518,6 +539,7 @@ async fn ship_journal_with_suggestions(hub_records: HubRecords) -> Vec<JournalRe
                 hub_records,
                 JournalDiagnostics::default(),
                 LiveLimits::default(),
+                BatchLimit::default(),
             ),
         )
         .await;
@@ -657,6 +679,7 @@ async fn sj_window_stops_at_eight_and_lost_head_retries_only_once() {
                 hub_of(true),
                 JournalDiagnostics::default(),
                 LiveLimits::default(),
+                BatchLimit::default(),
             ),
         )
         .await;
@@ -687,6 +710,125 @@ async fn sj_window_stops_at_eight_and_lost_head_retries_only_once() {
     while let Ok(event) = hub.events.try_recv() {
         assert!(!matches!(event, Observed::Data(_)));
     }
+    drop(sender);
+    thread.close().await.unwrap();
+}
+
+/// Хаб, у которого коммит пакета длиннее двух окон `range_ack`, а закрытие потока откатывает
+/// транзакцию: пакет больше `max` записей не проходит. Воркер, повторяющий тот же пакет после
+/// каждого таймаута, не продвинулся бы ни на запись; с пределом пакета журнал доходит до конца.
+#[test]
+fn pack_splits_a_relay_batch_by_the_record_limit() {
+    let records: Vec<_> = (1..=7).map(|seq| record(seq, 0)).collect();
+    let packed = pack(Uuid::now_v7(), records, hub_of(true), 3).unwrap();
+    let lasts: Vec<u64> = packed.iter().map(|(_, _, last)| *last).collect();
+    assert_eq!(lasts, vec![3, 6, 7]);
+}
+
+#[test]
+fn batch_limit_halves_on_timeout_and_regrows_one_record_per_limit() {
+    let limit = BatchLimit::default();
+    assert_eq!(limit.records(), MAX_SJ_BATCH_RECORDS);
+    limit.on_timeout(MAX_SJ_BATCH_RECORDS);
+    assert_eq!(limit.records(), 128);
+    // Пакет меньше предела делит пополам себя, а не предел.
+    limit.on_timeout(10);
+    assert_eq!(limit.records(), 5);
+    limit.on_timeout(1);
+    assert_eq!(limit.records(), 1);
+    limit.on_acked(1);
+    assert_eq!(limit.records(), 2);
+    limit.on_acked(1);
+    assert_eq!(limit.records(), 2);
+    limit.on_acked(1);
+    assert_eq!(limit.records(), 3);
+    limit.on_acked(100_000);
+    assert_eq!(limit.records(), MAX_SJ_BATCH_RECORDS);
+}
+
+#[tokio::test]
+async fn a_batch_the_hub_cannot_commit_in_time_shrinks_until_the_journal_gets_through() {
+    const TOTAL: u64 = 40;
+    const MAX_FITS: usize = 5;
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        sj_ack_max_records: Some(MAX_FITS),
+        ..Default::default()
+    })
+    .await;
+    let thread = StoreThread::new(store);
+    let (sender, mut relay) = mpsc::channel(16);
+    let runtime = tempfile::Builder::new()
+        .prefix("cl-rt-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let manager = ExecutionManager::new_with_runtime_dir(
+        Default::default(),
+        thread.client(),
+        sender.clone(),
+        Some(runtime.path().to_path_buf()),
+    );
+    let journal = Uuid::now_v7();
+    let timers = WorkerTimers {
+        range_ack: Duration::from_millis(100),
+        ..Default::default()
+    };
+    // Предел живёт между подключениями, как в `run`.
+    let limit = BatchLimit::default();
+    let mut committed = 0;
+    let mut timeouts = 0;
+    while committed < TOTAL {
+        // Перепривязка: сопровождение снова присылает всё после закоммиченного.
+        assert!(timeouts < 12, "no progress after {timeouts} timeouts");
+        let (tx, mut inbound) = link(&hub).await;
+        sender
+            .send(SjRelay {
+                journal_id: journal,
+                records: (committed + 1..=TOTAL).map(|seq| record(seq, 0)).collect(),
+            })
+            .await
+            .unwrap();
+        let (_stop, mut active) = watch::channel(true);
+        let session = (
+            HashMap::from([(journal, committed)]),
+            true,
+            hub_of(true),
+            JournalDiagnostics::default(),
+            LiveLimits::default(),
+            limit.clone(),
+        );
+        let ship = ship(
+            &tx,
+            &mut inbound,
+            &manager,
+            &mut relay,
+            &timers,
+            &mut active,
+            session,
+        );
+        tokio::pin!(ship);
+        let mut acked = committed;
+        loop {
+            tokio::select! {
+                result = &mut ship => {
+                    assert!(matches!(result, Err(WorkerError::Timeout)), "{result:?}");
+                    timeouts += 1;
+                    break;
+                }
+                event = hub.event() => {
+                    if let Observed::Data(message) = event
+                        && let Some(data_up::Msg::SjRecords(batch)) = message.msg
+                        && batch.records.len() <= MAX_FITS
+                    {
+                        acked = acked.max(batch.records.last().unwrap().seq);
+                        if acked == TOTAL { break; }
+                    }
+                }
+            }
+        }
+        committed = acked;
+    }
+    assert!(timeouts > 0, "the hub never timed a batch out");
+    manager.shutdown().await;
     drop(sender);
     thread.close().await.unwrap();
 }
@@ -745,6 +887,7 @@ async fn another_journal_progress_and_duplicate_acks_do_not_postpone_the_head() 
                 hub_of(true),
                 JournalDiagnostics::default(),
                 LiveLimits::default(),
+                BatchLimit::default(),
             ),
         )
         .await;
@@ -844,6 +987,7 @@ async fn stale_post_reattach_batch_cannot_jump_the_committed_cursor() {
                 hub_of(true),
                 JournalDiagnostics::default(),
                 LiveLimits::default(),
+                BatchLimit::default(),
             ),
         )
         .await;
@@ -896,6 +1040,7 @@ async fn fail_shipped_batch(status: Status) -> (Vec<String>, Result<(), WorkerEr
             hub_of(true),
             diagnostics.clone(),
             LiveLimits::default(),
+            BatchLimit::default(),
         )
     };
     let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
@@ -1045,6 +1190,7 @@ async fn pilot_sj_is_withheld_while_other_sj_ships_and_allowed_prefix_is_contigu
                 hub_of(true),
                 diagnostics,
                 LiveLimits::default(),
+                BatchLimit::default(),
             ),
         );
         let result = tokio::select! {result=ship=>result,_=shutdown_rx.changed()=>Ok(())};
@@ -1156,6 +1302,7 @@ impl Resend {
                     hub_of(true),
                     diagnostics,
                     LiveLimits::default(),
+                    BatchLimit::default(),
                 ),
             );
             let result = tokio::select! {result=ship=>result,_=shutdown_rx.changed()=>Ok(())};

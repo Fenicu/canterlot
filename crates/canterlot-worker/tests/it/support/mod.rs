@@ -43,6 +43,10 @@ pub struct Behavior {
     pub heartbeat_ack: bool,
     pub range_ack: bool,
     pub sj_ack: bool,
+    /// Хаб, у которого коммит пакета длиннее окна подтверждения: пакет больше этого числа
+    /// записей не подтверждается никогда (транзакция откатывается вместе с потоком),
+    /// меньший подтверждается сразу.
+    pub sj_ack_max_records: Option<usize>,
     pub hello_reply: bool,
     pub command_on_first_batch: Option<Command>,
     pub commands_on_first_batch: Vec<Command>,
@@ -68,6 +72,7 @@ impl Default for Behavior {
             heartbeat_ack: true,
             range_ack: true,
             sj_ack: true,
+            sj_ack_max_records: None,
             hello_reply: true,
             command_on_first_batch: None,
             commands_on_first_batch: vec![],
@@ -399,6 +404,7 @@ impl WorkerData for Service {
         let events = self.events.clone();
         let committed = self.committed.clone();
         let sj_ack = self.behavior.sj_ack;
+        let sj_ack_max_records = self.behavior.sj_ack_max_records;
         tokio::spawn(async move {
             loop {
                 let message = tokio::select! {
@@ -407,6 +413,7 @@ impl WorkerData for Service {
                 };
                 if let Some(data_up::Msg::SjRecords(batch)) = &message.msg
                     && sj_ack
+                    && sj_ack_max_records.is_none_or(|max| batch.records.len() <= max)
                 {
                     let ack = JournalRangeAck {
                         journal_id: batch.journal_id.clone(),

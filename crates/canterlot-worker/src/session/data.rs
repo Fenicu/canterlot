@@ -1,4 +1,6 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
+
+use canterlot_proto::limits::MAX_SJ_BATCH_RECORDS;
 
 use super::*;
 use crate::config::WorkerTimers;
@@ -10,6 +12,7 @@ struct Range {
     message: DataUp,
     journal: Uuid,
     last: u64,
+    records: usize,
     deadline: Option<Instant>,
     retried: bool,
 }
@@ -90,6 +93,9 @@ pub(super) async fn run(
     #[cfg(feature = "fault-injection")]
     probe.data_attached();
     hello.stream_kind = StreamKind::Data as i32;
+    // Предел пакета переживает переподключения: следующая попытка после таймаута
+    // начинает с меньшего пакета, а не с того, на котором хаб не уложился в окно.
+    let batch_limit = BatchLimit::default();
     let mut cap = timers.backoff_min;
     let mut live_since = Instant::now();
     loop {
@@ -106,6 +112,7 @@ pub(super) async fn run(
                 hub_records,
                 diagnostics.clone(),
                 live_limits.clone(),
+                batch_limit.clone(),
             ),
         )
         .await
@@ -232,9 +239,10 @@ async fn ship(
         HubRecords,
         JournalDiagnostics,
         crate::machine::limits::LiveLimits,
+        BatchLimit,
     ),
 ) -> Result<(), WorkerError> {
-    let (cursors, pilot, hub_records, diagnostics, live_limits) = session;
+    let (cursors, pilot, hub_records, diagnostics, live_limits, batch_limit) = session;
     let mut withheld = diagnostics.parked();
     let mut pending: VecDeque<Range> = VecDeque::new();
     let mut sent = cursors.clone();
@@ -264,6 +272,12 @@ async fn ship(
                     *previous = ack.up_to_seq;
                     manager.on_sj_ack(journal, ack.up_to_seq);
                     let head_progress = pending.front().is_some_and(|head| head.journal == journal);
+                    let shipped: usize = pending
+                        .iter()
+                        .filter(|p| p.journal == journal && p.last <= ack.up_to_seq)
+                        .map(|p| p.records)
+                        .sum();
+                    batch_limit.on_acked(shipped);
                     pending.retain(|p| p.journal != journal || p.last > ack.up_to_seq);
                     if head_progress {
                         for range in &mut pending { range.deadline = None; range.retried = false; }
@@ -303,22 +317,31 @@ async fn ship(
                         _ => {}
                     }
                 }
-                ready = pack(journal, records, hub_records)?;
+                ready = pack(journal, records, hub_records, batch_limit.records())?;
             }
             permit = tx.reserve(), if retry.is_some() || (!ready.is_empty() && pending.len() < 8) => {
                 let permit = permit.map_err(|_| WorkerError::Transport)?;
                 let message = if let Some(message) = retry.take() { message } else {
                     let (message, journal, last) = ready.pop_front().unwrap();
                     sent.insert(journal, last);
+                    let records = match &message.msg {
+                        Some(data_up::Msg::SjRecords(batch)) => batch.records.len(),
+                        _ => 0,
+                    };
                     let deadline = pending.is_empty().then(|| Instant::now() + timers.range_ack);
-                    pending.push_back(Range { message: message.clone(), journal, last, deadline, retried: false });
+                    pending.push_back(Range { message: message.clone(), journal, last, records, deadline, retried: false });
                     message
                 };
                 permit.send(message);
             }
             _ = async { match deadline { Some(deadline) => sleep_until(deadline).await, None => std::future::pending().await } } => {
                 let head = pending.front_mut().unwrap();
-                if head.retried { return Err(WorkerError::Timeout); }
+                if head.retried {
+                    // Хаб не уложил коммит этого пакета в два окна, а закрытие потока откатит
+                    // его транзакцию: тот же пакет после переподключения упёрся бы в то же.
+                    batch_limit.on_timeout(head.records);
+                    return Err(WorkerError::Timeout);
+                }
                 head.retried = true;
                 head.deadline = Some(Instant::now() + timers.range_ack);
                 retry = Some(head.message.clone());
@@ -329,10 +352,63 @@ async fn ship(
 
 type Batch = (DataUp, Uuid, u64);
 
+/// Сколько записей воркер кладёт в один пакет SJ. Хаб коммитит пакет одной транзакцией и
+/// откатывает её, когда воркер закрыл поток; воркер закрывает поток, если пакет не
+/// подтверждён за два окна `range_ack`. Пакет, чей коммит длиннее двух окон, поэтому
+/// не проходит никогда, а после переподключения копится ещё больший: поток данных
+/// стоял бы вечно. Предел делает так, чтобы повтор был меньше: таймаут вдвое уменьшает
+/// его (до одной записи), подтверждённые записи возвращают по одной на предел, как при
+/// избегании затора в TCP, поэтому у порога, на котором хаб не успевает, воркер не
+/// проводит большинство попыток.
+#[derive(Clone, Debug)]
+pub(super) struct BatchLimit(Arc<std::sync::Mutex<BatchLimitState>>);
+
+#[derive(Debug)]
+struct BatchLimitState {
+    records: usize,
+    credit: usize,
+}
+
+impl Default for BatchLimit {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(BatchLimitState {
+            records: MAX_SJ_BATCH_RECORDS,
+            credit: 0,
+        })))
+    }
+}
+
+impl BatchLimit {
+    pub(super) fn records(&self) -> usize {
+        self.0.lock().expect("batch limit lock").records
+    }
+
+    /// Пакет из `shipped` записей хаб подтвердил.
+    fn on_acked(&self, shipped: usize) {
+        let mut state = self.0.lock().expect("batch limit lock");
+        state.credit += shipped;
+        while state.records < MAX_SJ_BATCH_RECORDS && state.credit >= state.records {
+            state.credit -= state.records;
+            state.records += 1;
+        }
+        if state.records >= MAX_SJ_BATCH_RECORDS {
+            state.credit = 0;
+        }
+    }
+
+    /// Пакет из `head` записей не подтверждён за два окна.
+    fn on_timeout(&self, head: usize) {
+        let mut state = self.0.lock().expect("batch limit lock");
+        state.records = (head.min(state.records) / 2).max(1);
+        state.credit = 0;
+    }
+}
+
 fn pack(
     journal: Uuid,
     records: Vec<JournalRecord>,
     hub_records: HubRecords,
+    max_records: usize,
 ) -> Result<VecDeque<Batch>, WorkerError> {
     if records.len() > 256 {
         return Err(WorkerError::Protocol);
@@ -343,6 +419,18 @@ fn pack(
         records: Vec::new(),
     };
     for record in records {
+        if batch.records.len() >= max_records.max(1) {
+            result.push_back(envelope(
+                journal,
+                std::mem::replace(
+                    &mut batch,
+                    JournalRecords {
+                        journal_id: journal.to_string(),
+                        records: Vec::new(),
+                    },
+                ),
+            )?);
+        }
         batch
             .records
             .push(shippable(journal, compatible_for_hub(record, hub_records)));
