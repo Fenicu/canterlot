@@ -1,0 +1,685 @@
+//! Настройки владельца, которые агент может прочитать и предложить изменить карточкой.
+//!
+//! Чтение и запись идут теми же функциями, что и у экранов PWA: новый вид настройки — это
+//! только ещё одна ветка `SettingId`, проверка формы `canonical` и запись `write`. Значение
+//! в карточке и в ответе `settings.read` — JSON-объект ровно той формы, которую принимает
+//! `settings.propose` в `after`.
+
+use std::collections::BTreeMap;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::{
+    billing,
+    config::LimitsConfig,
+    dictation::{
+        dictionary::{self, TermError, TermsBody},
+        terms,
+    },
+    hibernate::{self, HibernateSettings},
+    limit_display::{self, LimitDisplay, LimitDisplayUpdate},
+    limit_settings,
+    memory::auto_memory::{self, ClaudeAutoMemorySettings},
+    message_snippets::{self, MessageSnippetError, NewSnippet, SnippetPatch},
+    prompt_suggestions::{self, PromptSuggestionSettings},
+    reminders::{self, AgentReminderSettings},
+};
+
+/// Предел уменьшения резерва владельца в одном предложении, процентные пункты.
+pub const RESERVE_MAX_DECREASE: u16 = 5;
+
+/// Вид настройки в инструментах агента; строка — дискриминант `SettingsProposal`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingId {
+    ProviderBilling,
+    LimitDisplay,
+    LimitThresholds,
+    OwnerReserve,
+    Hibernate,
+    PromptSuggestions,
+    AgentReminders,
+    ClaudeAutoMemory,
+    DictationTerms,
+    Snippet,
+}
+
+impl SettingId {
+    pub const ALL: [Self; 10] = [
+        Self::ProviderBilling,
+        Self::LimitDisplay,
+        Self::LimitThresholds,
+        Self::OwnerReserve,
+        Self::Hibernate,
+        Self::PromptSuggestions,
+        Self::AgentReminders,
+        Self::ClaudeAutoMemory,
+        Self::DictationTerms,
+        Self::Snippet,
+    ];
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|id| id.as_str() == text)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ProviderBilling => "provider_billing",
+            Self::LimitDisplay => "limit_display",
+            Self::LimitThresholds => "limit_thresholds",
+            Self::OwnerReserve => "owner_reserve",
+            Self::Hibernate => "hibernate",
+            Self::PromptSuggestions => "prompt_suggestions",
+            Self::AgentReminders => "agent_reminders",
+            Self::ClaudeAutoMemory => "claude_auto_memory",
+            Self::DictationTerms => "dictation_terms",
+            Self::Snippet => "snippet",
+        }
+    }
+
+    /// Название для карточки и пуша — то же, что на экране настроек PWA.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::ProviderBilling => "Оплата подписок",
+            Self::LimitDisplay => "Главный экран",
+            Self::LimitThresholds => "Пороги предупреждений",
+            Self::OwnerReserve => "Резерв владельца",
+            Self::Hibernate => "Усыпление сессий",
+            Self::PromptSuggestions => "Подсказки следующего сообщения",
+            Self::AgentReminders => "Напоминания агентам",
+            Self::ClaudeAutoMemory => "Встроенная память Claude",
+            Self::DictationTerms => "Словарь диктовки",
+            Self::Snippet => "Заготовка сообщения",
+        }
+    }
+}
+
+/// Русское название по строке из payload карточки; `None` — неизвестный будущий вид.
+pub fn title_of(setting: &str) -> Option<&'static str> {
+    SettingId::parse(setting).map(SettingId::title)
+}
+
+/// Полное изменение одной настройки: «до», «после», причина и ревизия, к которой относится «до».
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SettingChange {
+    pub before: Value,
+    pub after: Value,
+    pub reason: String,
+    pub base_revision: i64,
+    /// Только для `snippet`: правка существующей заготовки.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_id: Option<Uuid>,
+}
+
+/// Действующее значение и его ревизия. Для новой заготовки — `null` и `0`.
+#[derive(Clone, Debug)]
+pub struct Current {
+    pub value: Value,
+    pub revision: i64,
+}
+
+/// Итог записи в транзакции применения карточки.
+pub enum Applied {
+    Done,
+    /// Владелец изменил настройку, пока карточка ждала решения.
+    SettingChanged {
+        current: i64,
+    },
+    Invalid(String),
+}
+
+fn encoded(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("a settings value is JSON")
+}
+
+/// Ревизия значения без колонки в базе: первые 8 байт SHA-256 от его JSON.
+pub fn revision_of(value: &Value) -> i64 {
+    let digest = Sha256::digest(encoded(value));
+    let mut head = [0_u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    i64::from_be_bytes(head)
+}
+
+fn with_revision(value: Value) -> Current {
+    Current {
+        revision: revision_of(&value),
+        value,
+    }
+}
+
+fn json(value: impl Serialize) -> Value {
+    serde_json::to_value(value).expect("a settings value is JSON")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ThresholdValue {
+    warn_remaining_pct: u16,
+    danger_remaining_pct: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReserveValue {
+    reserve_remaining_pct: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnippetValue {
+    title: String,
+    body: String,
+}
+
+fn term_error(error: TermError) -> String {
+    match error {
+        TermError::TooMany => "at most 200 pairs".to_owned(),
+        TermError::Empty => "pattern and replacement must not be empty".to_owned(),
+        TermError::TooLong => "pattern and replacement are limited to 100 characters".to_owned(),
+        TermError::Duplicate => "duplicate pattern".to_owned(),
+    }
+}
+
+fn snippet_error(error: &MessageSnippetError) -> String {
+    match error {
+        MessageSnippetError::NotFound => "snippet_not_found".to_owned(),
+        MessageSnippetError::TitleTaken => "another snippet already has this title".to_owned(),
+        MessageSnippetError::LimitReached => "the owner already has 100 snippets".to_owned(),
+        MessageSnippetError::Invalid { field } => format!("invalid field {field}"),
+        MessageSnippetError::RevisionConflict { .. } => "the snippet changed".to_owned(),
+        MessageSnippetError::IdempotencyConflict | MessageSnippetError::Db(_) => {
+            "the snippet could not be saved".to_owned()
+        }
+    }
+}
+
+fn looks_like_secret(what: &str) -> String {
+    format!(
+        "{what}: looks_like_secret; ask the owner for secrets with secret_request instead of putting them in a setting"
+    )
+}
+
+/// Проверка предложенного значения теми же функциями, что у экранов PWA. Возвращает
+/// значение в той форме, которая ляжет в карточку и будет записана.
+pub fn canonical(id: SettingId, after: &Value) -> Result<Value, String> {
+    match id {
+        SettingId::ProviderBilling => {
+            let days: BTreeMap<String, Option<u8>> = serde_json::from_value(after.clone())
+                .map_err(|error| {
+                    format!("provider_billing: expected an object of provider → day 1..31 or null: {error}")
+                })?;
+            for (provider, day) in &days {
+                if !billing::valid(provider, day.map(i32::from)) {
+                    return Err(format!(
+                        "provider_billing: unknown provider '{provider}' or a day outside 1..31"
+                    ));
+                }
+            }
+            for (provider, _) in billing::PROVIDERS {
+                if !days.contains_key(provider) {
+                    return Err(format!(
+                        "provider_billing: after must list every provider; '{provider}' is missing"
+                    ));
+                }
+            }
+            Ok(json(days))
+        }
+        SettingId::LimitDisplay => {
+            if after.get("names").is_none() {
+                return Err(
+                    "limit_display: after must include names; use {} to hide all own names"
+                        .to_owned(),
+                );
+            }
+            let display: LimitDisplay = serde_json::from_value(after.clone()).map_err(|error| {
+                format!("limit_display: expected the full display settings: {error}")
+            })?;
+            let update = LimitDisplayUpdate {
+                view: display.view,
+                order: display.order,
+                hidden: display.hidden,
+                notes: display.notes,
+                names: Some(display.names),
+            };
+            if let Some(field) = update.invalid_field() {
+                return Err(format!("limit_display: invalid field {field}"));
+            }
+            let normalised = LimitDisplay {
+                view: update.view,
+                order: update.order,
+                hidden: update.hidden,
+                notes: update.notes,
+                names: update.names.unwrap_or_default(),
+            }
+            .normalised();
+            Ok(json(normalised))
+        }
+        SettingId::LimitThresholds => {
+            let value: ThresholdValue = serde_json::from_value(after.clone()).map_err(|error| {
+                format!(
+                    "limit_thresholds: expected warn_remaining_pct and danger_remaining_pct: {error}"
+                )
+            })?;
+            if !limit_settings::thresholds_valid(
+                value.warn_remaining_pct,
+                value.danger_remaining_pct,
+            ) {
+                return Err(
+                    "limit_thresholds: each threshold is 0..99 and the red one is not above the yellow one"
+                        .to_owned(),
+                );
+            }
+            Ok(json(value))
+        }
+        SettingId::OwnerReserve => {
+            let value: ReserveValue = serde_json::from_value(after.clone()).map_err(|error| {
+                format!("owner_reserve: expected reserve_remaining_pct: {error}")
+            })?;
+            if !limit_settings::reserve_valid(value.reserve_remaining_pct) {
+                return Err("owner_reserve: reserve_remaining_pct is 0..99".to_owned());
+            }
+            Ok(json(value))
+        }
+        SettingId::Hibernate => {
+            if after.get("idle_minutes").is_none() {
+                return Err(
+                    "hibernate: after must include idle_minutes; null turns hibernation off"
+                        .to_owned(),
+                );
+            }
+            let value: HibernateSettings = serde_json::from_value(after.clone())
+                .map_err(|error| format!("hibernate: expected idle_minutes: {error}"))?;
+            if !hibernate::offered(value.idle_minutes) {
+                return Err(
+                    "hibernate: idle_minutes must be null, 15, 30, 60, 120 or 240".to_owned(),
+                );
+            }
+            Ok(json(value))
+        }
+        SettingId::PromptSuggestions => {
+            let value: PromptSuggestionSettings = serde_json::from_value(after.clone())
+                .map_err(|error| format!("prompt_suggestions: expected enabled: {error}"))?;
+            Ok(json(value))
+        }
+        SettingId::AgentReminders => {
+            let value: AgentReminderSettings =
+                serde_json::from_value(after.clone()).map_err(|error| {
+                    format!("agent_reminders: expected plan_enabled and todo_enabled: {error}")
+                })?;
+            Ok(json(value))
+        }
+        SettingId::ClaudeAutoMemory => {
+            let value: ClaudeAutoMemorySettings =
+                serde_json::from_value(after.clone()).map_err(|error| {
+                    format!("claude_auto_memory: expected claude_auto_memory on or off: {error}")
+                })?;
+            Ok(json(value))
+        }
+        SettingId::DictationTerms => {
+            let body: TermsBody = serde_json::from_value(after.clone())
+                .map_err(|error| format!("dictation_terms: expected terms: {error}"))?;
+            let stored = dictionary::validate(body.terms)
+                .map_err(|error| format!("dictation_terms: {}", term_error(error)))?;
+            for term in &stored {
+                if crate::memory::secrets::scan(&term.pattern).is_some()
+                    || crate::memory::secrets::scan(&term.replacement).is_some()
+                {
+                    return Err(looks_like_secret("dictation_terms"));
+                }
+            }
+            Ok(json(TermsBody { terms: stored }))
+        }
+        SettingId::Snippet => {
+            let value: SnippetValue = serde_json::from_value(after.clone())
+                .map_err(|error| format!("snippet: expected title and body: {error}"))?;
+            message_snippets::validate_fields(&value.title, &value.body)
+                .map_err(|error| format!("snippet: {}", snippet_error(&error)))?;
+            if crate::memory::secrets::scan(&value.title).is_some()
+                || crate::memory::secrets::scan(&value.body).is_some()
+            {
+                return Err(looks_like_secret("snippet"));
+            }
+            Ok(json(value))
+        }
+    }
+}
+
+/// Действующее значение настройки; для новой заготовки — `null` и ревизия `0`.
+pub async fn current(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    config: &LimitsConfig,
+    id: SettingId,
+    snippet_id: Option<Uuid>,
+) -> Result<Current, sqlx::Error> {
+    Ok(match id {
+        SettingId::ProviderBilling => {
+            let view = billing::view(&mut *conn, owner, Utc::now()).await?;
+            let days: BTreeMap<String, Option<u8>> = view
+                .providers
+                .into_iter()
+                .map(|provider| (provider.provider, provider.pay_day))
+                .collect();
+            with_revision(json(days))
+        }
+        SettingId::LimitDisplay => {
+            with_revision(json(limit_display::view(&mut *conn, owner).await?))
+        }
+        SettingId::LimitThresholds => {
+            let settings = limit_settings::effective(&mut *conn, owner, config).await?;
+            with_revision(json(ThresholdValue {
+                warn_remaining_pct: settings.warn_remaining_pct,
+                danger_remaining_pct: settings.danger_remaining_pct,
+            }))
+        }
+        SettingId::OwnerReserve => {
+            let settings = limit_settings::effective(&mut *conn, owner, config).await?;
+            with_revision(json(ReserveValue {
+                reserve_remaining_pct: settings.reserve_remaining_pct,
+            }))
+        }
+        SettingId::Hibernate => with_revision(json(hibernate::settings(&mut *conn, owner).await?)),
+        SettingId::PromptSuggestions => {
+            with_revision(json(prompt_suggestions::settings(&mut *conn, owner).await?))
+        }
+        SettingId::AgentReminders => {
+            with_revision(json(reminders::settings(&mut *conn, owner).await?))
+        }
+        SettingId::ClaudeAutoMemory => {
+            with_revision(json(auto_memory::settings(&mut *conn, owner).await?))
+        }
+        SettingId::DictationTerms => {
+            let terms = terms::load(&mut *conn, owner).await?;
+            with_revision(json(TermsBody { terms }))
+        }
+        SettingId::Snippet => match snippet_id {
+            None => Current {
+                value: Value::Null,
+                revision: 0,
+            },
+            Some(snippet_id) => {
+                let snippet = message_snippets::get(&mut *conn, owner, snippet_id)
+                    .await
+                    .map_err(snippet_db)?;
+                Current {
+                    value: json(SnippetValue {
+                        title: snippet.title,
+                        body: snippet.body,
+                    }),
+                    revision: snippet.revision,
+                }
+            }
+        },
+    })
+}
+
+fn snippet_db(error: MessageSnippetError) -> sqlx::Error {
+    match error {
+        MessageSnippetError::Db(error) => error,
+        MessageSnippetError::NotFound => sqlx::Error::RowNotFound,
+        other => sqlx::Error::InvalidArgument(format!("{other:?}")),
+    }
+}
+
+/// Строка настройки под замком на время транзакции применения: после неё чтение видит
+/// решение владельца, если оно уже зафиксировано.
+async fn lock_setting(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    id: SettingId,
+) -> Result<(), sqlx::Error> {
+    let sql = match id {
+        SettingId::LimitThresholds | SettingId::OwnerReserve => {
+            "select 1 from limit_settings where owner_id=$1 for update"
+        }
+        SettingId::ProviderBilling => "select 1 from provider_billing where owner_id=$1 for update",
+        SettingId::LimitDisplay => "select 1 from limit_display where owner_id=$1 for update",
+        SettingId::Hibernate => "select 1 from hibernate_settings where owner_id=$1 for update",
+        SettingId::PromptSuggestions => {
+            "select 1 from prompt_suggestion_settings where owner_id=$1 for update"
+        }
+        SettingId::AgentReminders => {
+            "select 1 from agent_reminder_settings where owner_id=$1 for update"
+        }
+        SettingId::ClaudeAutoMemory => {
+            "select 1 from claude_auto_memory_settings where owner_id=$1 for update"
+        }
+        // Замена словаря и так берёт строку владельца; берём её до чтения.
+        SettingId::DictationTerms => "select id from owners where id=$1 for update",
+        SettingId::Snippet => unreachable!("snippets lock their own row in update_in_tx"),
+    };
+    sqlx::query(sql).bind(owner).fetch_all(&mut *conn).await?;
+    Ok(())
+}
+
+fn percents(value: &Value) -> Option<u16> {
+    value.as_u64().and_then(|value| u16::try_from(value).ok())
+}
+
+/// Уменьшение резерва ограничено: агент не должен разом снять недельную страховку.
+pub fn reserve_decrease_allowed(before: u16, after: u16) -> Result<(), String> {
+    if after < before && before - after > RESERVE_MAX_DECREASE {
+        return Err(format!(
+            "owner_reserve: one proposal may lower the reserve by at most {RESERVE_MAX_DECREASE} percentage points; {before} → {after} is {}",
+            before - after
+        ));
+    }
+    Ok(())
+}
+
+/// Запись значения в транзакции применения. Форма уже проверена `canonical`.
+async fn write(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    config: &LimitsConfig,
+    id: SettingId,
+    after: &Value,
+    correlation: Uuid,
+) -> Result<(), sqlx::Error> {
+    match id {
+        SettingId::ProviderBilling => {
+            let days: BTreeMap<String, Option<u8>> = serde_json::from_value(after.clone())
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            for (provider, day) in days {
+                billing::replace_in_tx(&mut *conn, owner, &provider, day.map(i32::from)).await?;
+            }
+        }
+        SettingId::LimitDisplay => {
+            let display: LimitDisplay = serde_json::from_value(after.clone())
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            limit_display::replace(
+                &mut *conn,
+                owner,
+                LimitDisplayUpdate {
+                    view: display.view,
+                    order: display.order,
+                    hidden: display.hidden,
+                    notes: display.notes,
+                    names: Some(display.names),
+                },
+            )
+            .await?;
+        }
+        SettingId::LimitThresholds => {
+            let value: ThresholdValue = serde_json::from_value(after.clone())
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            let mut settings = limit_settings::effective(&mut *conn, owner, config).await?;
+            settings.warn_remaining_pct = value.warn_remaining_pct;
+            settings.danger_remaining_pct = value.danger_remaining_pct;
+            limit_settings::save_in_tx(&mut *conn, owner, config, Some(settings), correlation)
+                .await?;
+        }
+        SettingId::OwnerReserve => {
+            let value: ReserveValue = serde_json::from_value(after.clone())
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            let mut settings = limit_settings::effective(&mut *conn, owner, config).await?;
+            settings.reserve_remaining_pct = value.reserve_remaining_pct;
+            limit_settings::save_in_tx(&mut *conn, owner, config, Some(settings), correlation)
+                .await?;
+        }
+        SettingId::Hibernate => {
+            let value: HibernateSettings = serde_json::from_value(after.clone())
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            hibernate::replace_settings_in_tx(&mut *conn, owner, &value).await?;
+        }
+        SettingId::PromptSuggestions => {
+            let value: PromptSuggestionSettings = serde_json::from_value(after.clone())
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            prompt_suggestions::replace_settings_in_tx(&mut *conn, owner, value, correlation)
+                .await?;
+        }
+        SettingId::AgentReminders => {
+            let value: AgentReminderSettings = serde_json::from_value(after.clone())
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            reminders::replace_settings_in_tx(&mut *conn, owner, value).await?;
+        }
+        SettingId::ClaudeAutoMemory => {
+            let value: ClaudeAutoMemorySettings = serde_json::from_value(after.clone())
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            auto_memory::replace_settings_in_tx(&mut *conn, owner, value).await?;
+        }
+        SettingId::DictationTerms => {
+            let body: TermsBody = serde_json::from_value(after.clone())
+                .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+            terms::replace(&mut *conn, owner, &body.terms).await?;
+        }
+        SettingId::Snippet => unreachable!("snippets are written by their own branch"),
+    }
+    Ok(())
+}
+
+fn snippet_invalid(error: MessageSnippetError) -> Applied {
+    match error {
+        MessageSnippetError::Db(_) => Applied::Invalid("the snippet could not be saved".to_owned()),
+        other => Applied::Invalid(format!("snippet: {}", snippet_error(&other))),
+    }
+}
+
+/// Применение карточки: под замком перечитывает значение, сверяет ревизию и пишет
+/// тем же кодом, что экран PWA.
+pub async fn apply(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    config: &LimitsConfig,
+    id: SettingId,
+    change: &SettingChange,
+    correlation: Uuid,
+) -> Result<Applied, sqlx::Error> {
+    let after = match canonical(id, &change.after) {
+        Ok(after) => after,
+        Err(message) => return Ok(Applied::Invalid(message)),
+    };
+    if id == SettingId::Snippet {
+        let value: SnippetValue =
+            serde_json::from_value(after).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        return Ok(match change.snippet_id {
+            None => {
+                if change.base_revision != 0 {
+                    return Ok(Applied::Invalid(
+                        "snippet: base_revision must be 0 for a new snippet".to_owned(),
+                    ));
+                }
+                match message_snippets::create_in_tx(
+                    &mut *conn,
+                    owner,
+                    NewSnippet {
+                        scope: message_snippets::SCOPE_GLOBAL.to_owned(),
+                        project_key: String::new(),
+                        title: value.title,
+                        body: value.body,
+                        position: None,
+                    },
+                    correlation,
+                )
+                .await
+                {
+                    Ok(_) => Applied::Done,
+                    Err(error) => snippet_invalid(error),
+                }
+            }
+            Some(snippet_id) => match message_snippets::update_in_tx(
+                &mut *conn,
+                owner,
+                snippet_id,
+                SnippetPatch {
+                    title: Some(value.title),
+                    body: Some(value.body),
+                    position: None,
+                    base_revision: change.base_revision,
+                },
+                correlation,
+            )
+            .await
+            {
+                Ok(_) => Applied::Done,
+                Err(MessageSnippetError::RevisionConflict { current }) => {
+                    Applied::SettingChanged { current }
+                }
+                Err(error) => snippet_invalid(error),
+            },
+        });
+    }
+    lock_setting(&mut *conn, owner, id).await?;
+    let current = current(&mut *conn, owner, config, id, None).await?;
+    if current.revision != change.base_revision {
+        return Ok(Applied::SettingChanged {
+            current: current.revision,
+        });
+    }
+    if id == SettingId::OwnerReserve {
+        let before = percents(&current.value["reserve_remaining_pct"]);
+        let after = percents(&after["reserve_remaining_pct"]);
+        if let (Some(before), Some(after)) = (before, after)
+            && let Err(message) = reserve_decrease_allowed(before, after)
+        {
+            return Ok(Applied::Invalid(message));
+        }
+    }
+    write(&mut *conn, owner, config, id, &after, correlation).await?;
+    Ok(Applied::Done)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn revision_is_stable_and_depends_on_the_value() {
+        let value = serde_json::json!({"enabled": true});
+        assert_eq!(revision_of(&value), revision_of(&value));
+        assert_ne!(
+            revision_of(&value),
+            revision_of(&serde_json::json!({"enabled": false}))
+        );
+    }
+
+    #[test]
+    fn every_setting_has_a_unique_id_and_a_russian_title() {
+        for (index, id) in SettingId::ALL.into_iter().enumerate() {
+            assert_eq!(SettingId::parse(id.as_str()), Some(id));
+            assert!(!id.title().is_empty());
+            assert_eq!(
+                SettingId::ALL
+                    .iter()
+                    .filter(|other| other.as_str() == id.as_str())
+                    .count(),
+                1
+            );
+            assert_eq!(title_of(id.as_str()), Some(id.title()), "case {index}");
+        }
+    }
+
+    #[test]
+    fn reserve_may_grow_freely_and_fall_by_five_points() {
+        assert!(reserve_decrease_allowed(20, 20).is_ok());
+        assert!(reserve_decrease_allowed(20, 25).is_ok());
+        assert!(reserve_decrease_allowed(20, 15).is_ok());
+        assert!(reserve_decrease_allowed(20, 14).is_err());
+        assert!(reserve_decrease_allowed(0, 0).is_ok());
+        assert!(reserve_decrease_allowed(5, 0).is_ok());
+    }
+}

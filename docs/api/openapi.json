@@ -28699,14 +28699,14 @@
         ],
         "properties": {
           "after": {
-            "description": "Предлагаемое значение; у пресета — новый текст."
+            "description": "Предлагаемое значение; у пресета — новый текст. Форма — как у `canterlot_settings`."
           },
           "base_revision": {
             "type": "integer",
             "format": "int64"
           },
           "before": {
-            "description": "Текущее значение; у пресета — старый текст."
+            "description": "Текущее значение; у пресета — старый текст, у новой заготовки — `null`."
           },
           "preset_id": {
             "type": [
@@ -28721,7 +28721,15 @@
           },
           "setting": {
             "type": "string",
-            "description": "`routing`, `whitelist` или `preset` — дискриминант `SettingsProposal`."
+            "description": "`routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,\n`limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,\n`agent_reminders`, `claude_auto_memory`, `dictation_terms` или `snippet` —\nдискриминант `SettingsProposal`."
+          },
+          "snippet_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Только для `snippet`: правка этой заготовки; без поля создаётся новая."
           },
           "title": {
             "type": [

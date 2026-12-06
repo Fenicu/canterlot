@@ -3,12 +3,13 @@
 //! Значения хранятся строкой на владельца; строки нет — действуют умолчания из `[limits]`
 //! `hub.toml`. Все проценты — остаток, а не расход: «жёлтым, когда осталось меньше 20».
 
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::PgConnection;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::config::LimitsConfig;
+use crate::{config::LimitsConfig, crunch};
 
 /// Остаток ниже этого порога окрашивает полосу в жёлтый.
 pub const WARN_REMAINING_DEFAULT: u16 = 20;
@@ -49,10 +50,8 @@ pub fn default_settings(config: &LimitsConfig) -> LimitSettings {
 
 impl LimitSettings {
     pub fn valid(self) -> bool {
-        self.warn_remaining_pct <= MAX_REMAINING_PCT
-            && self.danger_remaining_pct <= MAX_REMAINING_PCT
-            && self.reserve_remaining_pct <= MAX_REMAINING_PCT
-            && self.danger_remaining_pct <= self.warn_remaining_pct
+        thresholds_valid(self.warn_remaining_pct, self.danger_remaining_pct)
+            && reserve_valid(self.reserve_remaining_pct)
     }
 
     /// Порог расхода недели, с которого включается резерв. `None` — резерва нет.
@@ -68,6 +67,18 @@ impl LimitSettings {
     pub fn reserve_used_pct(self) -> u16 {
         100 - self.reserve_remaining_pct
     }
+}
+
+/// Проверка пары порогов окраски: каждый не больше 99 и красный не выше жёлтого.
+pub fn thresholds_valid(warn_remaining_pct: u16, danger_remaining_pct: u16) -> bool {
+    warn_remaining_pct <= MAX_REMAINING_PCT
+        && danger_remaining_pct <= MAX_REMAINING_PCT
+        && danger_remaining_pct <= warn_remaining_pct
+}
+
+/// Проверка недельного резерва владельца.
+pub fn reserve_valid(reserve_remaining_pct: u16) -> bool {
+    reserve_remaining_pct <= MAX_REMAINING_PCT
 }
 
 async fn stored(
@@ -153,6 +164,26 @@ pub async fn replace(
                 .execute(conn)
                 .await?;
         }
+    }
+    Ok(())
+}
+
+/// Общая запись порогов для экрана и карточки агента: сохраняет значения и, если резерв
+/// поменялся, сразу пересчитывает недельный резерв. Смена одних только цветов резерв
+/// и его гистерезис не трогает.
+pub async fn save_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    config: &LimitsConfig,
+    settings: Option<LimitSettings>,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let before = effective(conn, owner_id, config).await?;
+    replace(conn, owner_id, settings).await?;
+    let after = effective(conn, owner_id, config).await?;
+    if before.reserve_remaining_pct != after.reserve_remaining_pct {
+        // Пересчёт сразу в той же транзакции: сохранение не ждёт следующего показания.
+        crunch::reapply_reserve_in_tx(conn, owner_id, config, Utc::now(), correlation_id).await?;
     }
     Ok(())
 }

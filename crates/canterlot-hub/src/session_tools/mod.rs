@@ -21,6 +21,7 @@ pub mod memory;
 pub mod nudge;
 pub mod origin;
 pub mod outage;
+pub mod owner_settings;
 pub mod paths;
 pub mod plan;
 pub mod probe;
@@ -87,6 +88,8 @@ pub const TOOLS: &[&str] = &[
     "secrets.request",
     "settings.routing",
     "settings.whitelist",
+    "settings.read",
+    "settings.propose",
     "settings.propose_routing",
     "settings.propose_whitelist",
     "settings.propose_preset",
@@ -594,6 +597,8 @@ pub async fn call(
         "secrets.request" => secret::request(context, caller, arguments).await,
         "settings.routing" => settings_change::routing_policy(context, caller, arguments).await,
         "settings.whitelist" => settings_change::whitelist(context, caller, arguments).await,
+        "settings.read" => settings_change::read_setting(context, caller, arguments).await,
+        "settings.propose" => settings_change::propose_setting(context, caller, arguments).await,
         "settings.propose_routing" => {
             settings_change::propose_routing(context, caller, arguments).await
         }

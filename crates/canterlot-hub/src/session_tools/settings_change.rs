@@ -21,7 +21,8 @@ use crate::{
 };
 
 use super::{
-    Caller, ToolContext, ToolError, ToolErrorCode, origin, routing, send, subs, whitelist,
+    Caller, ToolContext, ToolError, ToolErrorCode, origin, owner_settings, routing, send, subs,
+    whitelist,
 };
 
 /// Карточка живёт сутки; просроченное предложение закрывается без применения.
@@ -55,31 +56,73 @@ pub enum SettingsProposal {
         reason: String,
         base_revision: i64,
     },
+    ProviderBilling(owner_settings::SettingChange),
+    LimitDisplay(owner_settings::SettingChange),
+    LimitThresholds(owner_settings::SettingChange),
+    OwnerReserve(owner_settings::SettingChange),
+    Hibernate(owner_settings::SettingChange),
+    PromptSuggestions(owner_settings::SettingChange),
+    AgentReminders(owner_settings::SettingChange),
+    ClaudeAutoMemory(owner_settings::SettingChange),
+    DictationTerms(owner_settings::SettingChange),
+    Snippet(owner_settings::SettingChange),
 }
 
 /// Описание payload для OpenAPI: точный JSON-контракт карточке #200 задаёт `SettingsProposal`.
 #[derive(Debug, ToSchema)]
 pub struct SettingsChangePayload {
-    /// `routing`, `whitelist` или `preset` — дискриминант `SettingsProposal`.
+    /// `routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,
+    /// `limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,
+    /// `agent_reminders`, `claude_auto_memory`, `dictation_terms` или `snippet` —
+    /// дискриминант `SettingsProposal`.
     pub setting: String,
     pub reason: String,
     pub base_revision: i64,
-    /// Текущее значение; у пресета — старый текст.
+    /// Текущее значение; у пресета — старый текст, у новой заготовки — `null`.
     pub before: Value,
-    /// Предлагаемое значение; у пресета — новый текст.
+    /// Предлагаемое значение; у пресета — новый текст. Форма — как у `canterlot_settings`.
     pub after: Value,
     /// Только для `preset`.
     pub preset_id: Option<Uuid>,
     /// Только для `preset`: название, под которым владелец узнает пресет.
     pub title: Option<String>,
+    /// Только для `snippet`: правка этой заготовки; без поля создаётся новая.
+    pub snippet_id: Option<Uuid>,
 }
 
 impl SettingsProposal {
+    /// Новая карточка простой настройки: вид задаёт дискриминант payload.
+    fn setting(id: owner_settings::SettingId, change: owner_settings::SettingChange) -> Self {
+        use owner_settings::SettingId as Id;
+        match id {
+            Id::ProviderBilling => Self::ProviderBilling(change),
+            Id::LimitDisplay => Self::LimitDisplay(change),
+            Id::LimitThresholds => Self::LimitThresholds(change),
+            Id::OwnerReserve => Self::OwnerReserve(change),
+            Id::Hibernate => Self::Hibernate(change),
+            Id::PromptSuggestions => Self::PromptSuggestions(change),
+            Id::AgentReminders => Self::AgentReminders(change),
+            Id::ClaudeAutoMemory => Self::ClaudeAutoMemory(change),
+            Id::DictationTerms => Self::DictationTerms(change),
+            Id::Snippet => Self::Snippet(change),
+        }
+    }
+
     fn base_revision(&self) -> i64 {
         match self {
             Self::Routing { base_revision, .. }
             | Self::Whitelist { base_revision, .. }
             | Self::Preset { base_revision, .. } => *base_revision,
+            Self::ProviderBilling(change)
+            | Self::LimitDisplay(change)
+            | Self::LimitThresholds(change)
+            | Self::OwnerReserve(change)
+            | Self::Hibernate(change)
+            | Self::PromptSuggestions(change)
+            | Self::AgentReminders(change)
+            | Self::ClaudeAutoMemory(change)
+            | Self::DictationTerms(change)
+            | Self::Snippet(change) => change.base_revision,
         }
     }
 }
@@ -160,13 +203,18 @@ async fn open_proposal(
         "select count(*) filter (where created_at > clock_timestamp() - $2::interval),
                 (array_agg(id) filter (where state in ('open','decision_saved')
                     and request_payload->>'setting' = $3
-                    and request_payload->>'preset_id' is not distinct from $4))[1]
+                    and coalesce(request_payload->>'preset_id',
+                                 request_payload->>'snippet_id') is not distinct from $4))[1]
            from requests where conversation_id=$1 and kind='settings_change'",
     )
     .bind(caller.conversation_id)
     .bind(format!("{} seconds", PROPOSAL_WINDOW.num_seconds()))
     .bind(payload["setting"].as_str())
-    .bind(payload["preset_id"].as_str())
+    .bind(
+        payload["preset_id"]
+            .as_str()
+            .or_else(|| payload["snippet_id"].as_str()),
+    )
     .fetch_one(&mut *tx)
     .await?;
     if let Some(open) = open {
@@ -389,6 +437,146 @@ pub async fn propose_preset(
     .await
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingReadArgs {
+    setting: Option<String>,
+    snippet_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingProposeArgs {
+    setting: String,
+    after: Value,
+    reason: String,
+    base_revision: i64,
+    snippet_id: Option<String>,
+}
+
+fn setting_id(raw: &str) -> Result<owner_settings::SettingId, ToolError> {
+    owner_settings::SettingId::parse(raw).ok_or_else(|| {
+        invalid(format!(
+            "unknown setting '{raw}'; call settings.read without `setting` to list the ids"
+        ))
+    })
+}
+
+/// `snippet_id` есть только у настройки `snippet`.
+fn snippet_id(id: owner_settings::SettingId, raw: Option<&str>) -> Result<Option<Uuid>, ToolError> {
+    if id != owner_settings::SettingId::Snippet {
+        return match raw {
+            Some(_) => Err(invalid("snippet_id is only for the snippet setting")),
+            None => Ok(None),
+        };
+    }
+    raw.map(|raw| {
+        Uuid::parse_str(raw).map_err(|_| invalid("snippet_id must be a UUID from settings.read"))
+    })
+    .transpose()
+}
+
+/// Текущее значение настройки и его ревизия; без `setting` — список видов с названиями.
+pub async fn read_setting(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    let args: SettingReadArgs = super::parse_arguments("settings.read", arguments)?;
+    let Some(raw) = args.setting.as_deref() else {
+        if args.snippet_id.is_some() {
+            return Err(invalid("snippet_id needs setting 'snippet'"));
+        }
+        let settings: Vec<Value> = owner_settings::SettingId::ALL
+            .iter()
+            .map(|id| json!({"id": id.as_str(), "title": id.title()}))
+            .collect();
+        return Ok(json!({"settings": settings}));
+    };
+    let id = setting_id(raw)?;
+    let snippet = snippet_id(id, args.snippet_id.as_deref())?;
+    let mut conn = context.pool.acquire().await?;
+    let current = owner_settings::current(&mut conn, caller.owner_id, &context.limits, id, snippet)
+        .await
+        .map_err(|error| match error {
+            sqlx::Error::RowNotFound => invalid("snippet_not_found"),
+            error => error.into(),
+        })?;
+    let mut answer = json!({
+        "setting": id.as_str(),
+        "value": current.value,
+        "revision": current.revision,
+    });
+    if id == owner_settings::SettingId::Snippet && snippet.is_none() {
+        answer["snippets"] = serde_json::to_value(
+            crate::message_snippets::summaries(&mut conn, caller.owner_id).await?,
+        )
+        .map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
+    }
+    Ok(answer)
+}
+
+pub async fn propose_setting(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    let args: SettingProposeArgs = super::parse_arguments("settings.propose", arguments)?;
+    let id = setting_id(&args.setting)?;
+    let snippet = snippet_id(id, args.snippet_id.as_deref())?;
+    if id == owner_settings::SettingId::Snippet && snippet.is_none() && args.base_revision != 0 {
+        return Err(invalid(
+            "base_revision must be 0 when creating a snippet; read settings.read without snippet_id",
+        ));
+    }
+    let after = owner_settings::canonical(id, &args.after).map_err(invalid)?;
+    let mut conn = context.pool.acquire().await?;
+    let current = owner_settings::current(&mut conn, caller.owner_id, &context.limits, id, snippet)
+        .await
+        .map_err(|error| match error {
+            sqlx::Error::RowNotFound => invalid("snippet_not_found"),
+            error => error.into(),
+        })?;
+    drop(conn);
+    if args.base_revision != current.revision {
+        return Err(invalid(format!(
+            "the setting changed (base revision {}, current {}); read canterlot_settings again",
+            args.base_revision, current.revision
+        )));
+    }
+    if id == owner_settings::SettingId::OwnerReserve {
+        let before = current.value["reserve_remaining_pct"]
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok());
+        let next = after["reserve_remaining_pct"]
+            .as_u64()
+            .and_then(|value| u16::try_from(value).ok());
+        if let (Some(before), Some(next)) = (before, next)
+            && let Err(message) = owner_settings::reserve_decrease_allowed(before, next)
+        {
+            return Err(invalid(message));
+        }
+    }
+    if current.value == after {
+        return Err(identical());
+    }
+    open_proposal(
+        context,
+        caller,
+        SettingsProposal::setting(
+            id,
+            owner_settings::SettingChange {
+                before: current.value,
+                after,
+                reason: args.reason,
+                base_revision: args.base_revision,
+                snippet_id: snippet,
+            },
+        ),
+    )
+    .await
+}
+
 /// Вместо команды машине: решение выполнит задание хаба.
 pub(crate) async fn queue_decision_in_tx(
     conn: &mut PgConnection,
@@ -442,6 +630,7 @@ async fn apply(
     request: Uuid,
     proposal: SettingsProposal,
     correlation: Uuid,
+    limits: &crate::config::LimitsConfig,
 ) -> Result<Resolution, SubmitError> {
     let base = proposal.base_revision();
     let changed = |current: i64| Resolution {
@@ -537,12 +726,174 @@ async fn apply(
             }
             "the instruction preset was updated"
         }
+        SettingsProposal::ProviderBilling(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                limits,
+                owner_settings::SettingId::ProviderBilling,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::LimitDisplay(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                limits,
+                owner_settings::SettingId::LimitDisplay,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::LimitThresholds(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                limits,
+                owner_settings::SettingId::LimitThresholds,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::OwnerReserve(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                limits,
+                owner_settings::SettingId::OwnerReserve,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::Hibernate(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                limits,
+                owner_settings::SettingId::Hibernate,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::PromptSuggestions(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                limits,
+                owner_settings::SettingId::PromptSuggestions,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::AgentReminders(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                limits,
+                owner_settings::SettingId::AgentReminders,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::ClaudeAutoMemory(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                limits,
+                owner_settings::SettingId::ClaudeAutoMemory,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::DictationTerms(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                limits,
+                owner_settings::SettingId::DictationTerms,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
+        SettingsProposal::Snippet(change) => {
+            return apply_owner_setting(
+                conn,
+                owner,
+                limits,
+                owner_settings::SettingId::Snippet,
+                change,
+                request,
+                correlation,
+            )
+            .await;
+        }
     };
     Ok(Resolution {
         state: RequestState::DecisionApplied,
         reason: "allowed",
         text: outcome_text(request, "allowed", applied),
     })
+}
+
+/// Общий исход простой настройки: применение, устаревшая ревизия или отказ проверки.
+async fn apply_owner_setting(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    limits: &crate::config::LimitsConfig,
+    id: owner_settings::SettingId,
+    change: owner_settings::SettingChange,
+    request: Uuid,
+    correlation: Uuid,
+) -> Result<Resolution, SubmitError> {
+    let base = change.base_revision;
+    Ok(
+        match owner_settings::apply(conn, owner, limits, id, &change, correlation).await? {
+            owner_settings::Applied::Done => Resolution {
+                state: RequestState::DecisionApplied,
+                reason: "allowed",
+                text: outcome_text(
+                    request,
+                    "allowed",
+                    &format!("the {} setting was updated", id.as_str()),
+                ),
+            },
+            owner_settings::Applied::SettingChanged { current } => Resolution {
+                state: RequestState::SettingChanged,
+                reason: "setting_changed",
+                text: outcome_text(
+                    request,
+                    "not applied",
+                    &format!(
+                        "The setting changed while the card was open (base revision {base}, current {current}). Read it again and propose the change again."
+                    ),
+                ),
+            },
+            owner_settings::Applied::Invalid(message) => Resolution {
+                state: RequestState::DecisionNotApplied,
+                reason: "invalid_value",
+                text: outcome_text(request, "not applied", &message),
+            },
+        },
+    )
 }
 
 /// Только ожидаемое состояние закрывается: открытый запрос ждёт своего срока.
@@ -632,6 +983,7 @@ pub(crate) async fn run_job(
     parent: Uuid,
     now: DateTime<Utc>,
     correlation: Uuid,
+    limits: &crate::config::LimitsConfig,
 ) -> Result<JobOutcome, SubmitError> {
     let Ok(ChangeJob { request_id }) = serde_json::from_value(job.payload.clone()) else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
@@ -690,6 +1042,7 @@ pub(crate) async fn run_job(
                 request_id,
                 proposal,
                 correlation,
+                limits,
             )
             .await?
         }

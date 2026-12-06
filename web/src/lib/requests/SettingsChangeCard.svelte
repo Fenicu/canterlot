@@ -158,6 +158,11 @@
     color: var(--muted);
   }
 
+  .diff-line[data-mark='warning'] {
+    color: var(--warning);
+    font-weight: var(--weight-medium);
+  }
+
   .empty,
   .unchanged {
     margin: var(--s0);

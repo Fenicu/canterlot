@@ -130,6 +130,49 @@ fn validate_body(body: &str) -> Result<(), MessageSnippetError> {
     Ok(())
 }
 
+/// Проверка полей заготовки без записи: ею пользуется и карточка агента до создания.
+pub fn validate_fields(title: &str, body: &str) -> Result<(), MessageSnippetError> {
+    validate_title(title)?;
+    validate_body(body)?;
+    Ok(())
+}
+
+/// Заготовка без текста — для списка в инструменте агента: текст бывает длинным.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct SnippetSummary {
+    pub id: Uuid,
+    /// `global` или `project`.
+    pub scope: String,
+    pub project_key: String,
+    pub title: String,
+    pub revision: i64,
+}
+
+/// Все заготовки владельца, кроме удалённых, в порядке показа по областям.
+pub async fn summaries(
+    conn: &mut PgConnection,
+    owner: Uuid,
+) -> Result<Vec<SnippetSummary>, sqlx::Error> {
+    let rows: Vec<(Uuid, String, String, String, i64)> = sqlx::query_as(
+        "select id, scope, project_key, title, revision from message_snippets
+         where owner_id=$1 and deleted_at is null
+         order by scope, project_key, position, created_at",
+    )
+    .bind(owner)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, scope, project_key, title, revision)| SnippetSummary {
+            id,
+            scope,
+            project_key,
+            title,
+            revision,
+        })
+        .collect())
+}
+
 async fn next_position(
     conn: &mut PgConnection,
     owner: Uuid,
@@ -185,7 +228,7 @@ pub async fn list(
     .await?)
 }
 
-async fn create_in_tx(
+pub(crate) async fn create_in_tx(
     conn: &mut PgConnection,
     owner: Uuid,
     body: NewSnippet,
@@ -284,7 +327,7 @@ pub async fn create(
     Ok(outcome.value)
 }
 
-async fn update_in_tx(
+pub(crate) async fn update_in_tx(
     conn: &mut PgConnection,
     owner: Uuid,
     id: Uuid,

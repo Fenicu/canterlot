@@ -91,8 +91,8 @@ fn session_tools_listed_for_all_three_providers() {
                 "{provider}: {mcp_name} не говорит, когда не звать: {description}"
             );
         }
-        // Два инструмента чтения настроек и три предложения их изменить.
-        let settings_tools = 5;
+        // Два инструмента чтения настроек, два общих предложения и три прежних.
+        let settings_tools = 7;
         // memory_search, memory_get, memory_write, memory_update, memory_delete.
         let memory_tools = 5;
         // job_run, job_status, job_log, job_cancel, jobs_list.
@@ -527,7 +527,21 @@ fn instructions_name_prefixed_tools_for_opencode() {
 #[test]
 fn instructions_name_only_tools_served_to_that_provider() {
     // Похожие на инструменты имена, которые на самом деле аргумент или исход вызова.
-    const NOT_TOOLS: [&str; 2] = ["plan_task", "pending_approval"];
+    const NOT_TOOLS: [&str; 12] = [
+        "plan_task",
+        "pending_approval",
+        // Идентификаторы настроек — значения аргумента, а не инструменты.
+        "provider_billing",
+        "limit_display",
+        "limit_thresholds",
+        "owner_reserve",
+        "hibernate",
+        "prompt_suggestions",
+        "agent_reminders",
+        "claude_auto_memory",
+        "dictation_terms",
+        "snippet",
+    ];
     for (tool_set, provider) in PROVIDERS {
         let text = instructions_of(tool_set, provider);
         let served: Vec<String> = tools_of(tool_set, provider)
@@ -665,7 +679,7 @@ fn no_agent_tool_applies_a_setting_itself() {
             "{hub_name}"
         );
     }
-    assert_eq!(mcp::AGENT_TOOLS.len(), 44);
+    assert_eq!(mcp::AGENT_TOOLS.len(), 46);
 }
 
 /// Клиент сокета отдельным процессом: ждёт строку в stdin, соединяется с секретом,

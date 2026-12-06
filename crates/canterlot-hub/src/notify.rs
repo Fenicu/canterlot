@@ -2379,7 +2379,13 @@ pub fn waiting_text(kind: &str, payload: &Value) -> String {
             None => "Ждёт одобрения запуска".into(),
         },
         "settings_change" => match text_field(payload, &["setting"]) {
-            Some(setting) => format!("Ждёт решения по настройке: {}", clip(setting, 40)),
+            Some(setting) => format!(
+                "Ждёт решения по настройке: {}",
+                clip(
+                    crate::session_tools::owner_settings::title_of(setting).unwrap_or(setting),
+                    40
+                )
+            ),
             None => "Ждёт решения по настройке".into(),
         },
         _ => "Ждёт ответа".into(),

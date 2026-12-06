@@ -86,6 +86,15 @@ impl Default for HibernateSettings {
     }
 }
 
+/// Значения, которые предлагает экран настроек: «Выключено» и минуты простоя.
+pub const OFFERED_MINUTES: [Option<i32>; 6] =
+    [None, Some(15), Some(30), Some(60), Some(120), Some(240)];
+
+/// Агент меняет усыпление только в пределах набора PWA, без произвольных минут.
+pub fn offered(minutes: Option<i32>) -> bool {
+    OFFERED_MINUTES.contains(&minutes)
+}
+
 pub async fn settings(
     conn: &mut PgConnection,
     owner_id: Uuid,

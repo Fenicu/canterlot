@@ -131,6 +131,46 @@ impl Fx {
         response.status.into()
     }
 
+    /// Правка владельца тем же HTTP-маршрутом, что у экрана «Оплата подписок».
+    async fn set_billing(&self, provider: &str, pay_day: Option<i32>) -> u16 {
+        let response = self
+            .client
+            .send(
+                Method::PUT,
+                "/api/v1/provider-billing",
+                Some(&format!("billing-{}", Uuid::now_v7())),
+                Some(json!({"provider": provider, "pay_day": pay_day})),
+            )
+            .await;
+        response.status.into()
+    }
+
+    async fn billing_day(&self, provider: &str) -> Option<i32> {
+        sqlx::query_scalar(
+            "select pay_day::int from provider_billing where owner_id=$1 and provider=$2",
+        )
+        .bind(self.owner)
+        .bind(provider)
+        .fetch_optional(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn read_setting(&self, setting: &str) -> Value {
+        self.call("settings.read", json!({"setting": setting}))
+            .await
+            .unwrap_or_else(|error| panic!("settings.read {setting}: {error:?}"))
+    }
+
+    async fn billing_view(&self) -> Value {
+        let response = self
+            .client
+            .send(Method::GET, "/api/v1/provider-billing", None, None)
+            .await;
+        assert_eq!(u16::from(response.status), 200);
+        serde_json::from_slice(&response.body).unwrap()
+    }
+
     async fn request_state(&self, request: Uuid) -> String {
         sqlx::query_scalar("select state from requests where id=$1")
             .bind(request)
@@ -448,6 +488,165 @@ async fn settings_proposals_are_capped_per_hour(pool: PgPool) {
         .await;
 }
 
+fn billing_after(day: Option<u8>) -> Value {
+    json!({"claude": day, "codex": null, "opencode": null, "kimi": null})
+}
+
+fn billing_proposal(revision: i64, day: Option<u8>) -> Value {
+    json!({
+        "setting": "provider_billing",
+        "after": billing_after(day),
+        "reason": "напомнить об оплате",
+        "base_revision": revision,
+    })
+}
+
+/// Первая открытая настройка: чтение значения и ревизии, карточка, разрешение и запись
+/// тем же маршрутом, который читает экран «Оплата подписок».
+async fn provider_billing_proposal_allow_applies(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let current = f.read_setting("provider_billing").await;
+    assert_eq!(current["setting"], "provider_billing");
+    assert_eq!(current["value"]["claude"], Value::Null);
+    assert_eq!(current["value"]["kimi"], Value::Null);
+    let revision = current["revision"].as_i64().unwrap();
+
+    let (request, payload) = f
+        .proposal("settings.propose", billing_proposal(revision, Some(5)))
+        .await;
+    assert_eq!(payload["setting"], "provider_billing");
+    assert_eq!(payload["before"]["claude"], Value::Null);
+    assert_eq!(payload["after"]["claude"], 5);
+    assert_eq!(payload["base_revision"], revision);
+    assert_eq!(payload["reason"], "напомнить об оплате");
+    assert!(payload.get("snippet_id").is_none(), "{payload}");
+
+    assert_eq!(f.decide(request, "allow").await, 200);
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    f.run_job_by_action("note", Utc::now()).await;
+
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    assert_eq!(f.billing_day("claude").await, Some(5));
+    let view = f.billing_view().await;
+    let claude = view["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["provider"] == "claude")
+        .unwrap();
+    assert_eq!(claude["pay_day"], 5, "{view}");
+    let note = f.notes().await;
+    assert_eq!(note.len(), 1, "{note:?}");
+    assert!(note[0].contains("allowed"), "{}", note[0]);
+}
+
+/// Владелец успел поменять значение: устаревшая ревизия отклоняется ещё при открытии.
+async fn a_stale_settings_revision_is_refused(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let revision = f.read_setting("provider_billing").await["revision"]
+        .as_i64()
+        .unwrap();
+    let error = f
+        .call("settings.propose", billing_proposal(revision + 1, Some(5)))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(error.message.contains("changed"), "{}", error.message);
+    assert_eq!(settings_requests(&f.pool).await, 0);
+}
+
+/// Значение равно текущему: карточка не открывается.
+async fn an_identical_setting_is_refused(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let revision = f.read_setting("provider_billing").await["revision"]
+        .as_i64()
+        .unwrap();
+    let error = f
+        .call("settings.propose", billing_proposal(revision, None))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(error.message.contains("identical"), "{}", error.message);
+    assert_eq!(settings_requests(&f.pool).await, 0);
+}
+
+/// Правка владельца между открытием и разрешением закрывает карточку как `setting_changed`
+/// и оставляет значение владельца.
+async fn owner_change_closes_the_card_as_setting_changed(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let revision = f.read_setting("provider_billing").await["revision"]
+        .as_i64()
+        .unwrap();
+    let (request, _) = f
+        .proposal("settings.propose", billing_proposal(revision, Some(5)))
+        .await;
+    assert_eq!(f.set_billing("claude", Some(7)).await, 200);
+    assert_eq!(f.decide(request, "allow").await, 200);
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    f.run_job_by_action("note", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    assert_eq!(f.billing_day("claude").await, Some(7));
+    let note = f.notes().await;
+    assert!(note[0].contains("not applied"), "{}", note[0]);
+    assert!(note[0].contains("changed"), "{}", note[0]);
+}
+
+/// Часовой предел общий для старых и новых инструментов настроек.
+async fn the_hour_limit_is_shared_with_the_older_tools(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let revision = f.read_setting("provider_billing").await["revision"]
+        .as_i64()
+        .unwrap();
+    for n in 0..4 {
+        let (request, _) = f
+            .proposal(
+                "settings.propose_whitelist",
+                whitelist_args(&format!("model-{n}")),
+            )
+            .await;
+        assert_eq!(f.decide(request, "deny").await, 200);
+        f.run_job_by_action("settings_change", Utc::now()).await;
+        sqlx::query("delete from scheduled_jobs where payload->>'action'='settings_change'")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    }
+    let (last, _) = f
+        .proposal("settings.propose", billing_proposal(revision, Some(5)))
+        .await;
+    assert_eq!(f.decide(last, "deny").await, 200);
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    let error = f
+        .call("settings.propose_whitelist", whitelist_args("one-more"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "rate_limited", "{error:?}");
+    assert_eq!(settings_requests(&f.pool).await, 5);
+}
+
+/// Без `setting` инструмент перечисляет виды, на неизвестный — называет список.
+async fn settings_read_lists_the_ids(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let answer = f.call("settings.read", json!({})).await.unwrap();
+    let list = answer["settings"].as_array().unwrap();
+    assert_eq!(list.len(), 10, "{answer}");
+    assert!(
+        list.iter()
+            .any(|item| item["id"] == "provider_billing" && item["title"] == "Оплата подписок"),
+        "{answer}"
+    );
+    let error = f
+        .call("settings.read", json!({"setting": "unknown_setting"}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(
+        error.message.contains("unknown setting"),
+        "{}",
+        error.message
+    );
+}
+
 /// Предложения настроек от агента: одобрение маршрутизации, агент не решает сам, одно
 /// открытое предложение, секрет в пресете, предел в час.
 /// Перед каждым случаем база возвращается к снимку пустой базы.
@@ -461,5 +660,11 @@ async fn settings_change_cases() {
         a_setting_has_one_open_proposal_per_conversation,
         a_preset_proposal_with_a_secret_is_refused,
         settings_proposals_are_capped_per_hour,
+        provider_billing_proposal_allow_applies,
+        a_stale_settings_revision_is_refused,
+        an_identical_setting_is_refused,
+        owner_change_closes_the_card_as_setting_changed,
+        the_hour_limit_is_shared_with_the_older_tools,
+        settings_read_lists_the_ids,
     );
 }

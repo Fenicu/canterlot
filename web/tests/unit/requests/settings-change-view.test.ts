@@ -211,6 +211,127 @@ describe('settingsChangeView', () => {
   });
 });
 
+describe('settingsChangeView для открытых настроек', () => {
+  it('называет каждую настройку по-русски', () => {
+    const base = { reason: 'Причина', base_revision: 1, before: {}, after: {} };
+    for (const [setting, title] of [
+      ['provider_billing', 'Оплата подписок'],
+      ['limit_display', 'Главный экран'],
+      ['limit_thresholds', 'Пороги предупреждений'],
+      ['owner_reserve', 'Резерв владельца'],
+      ['hibernate', 'Усыпление сессий'],
+      ['prompt_suggestions', 'Подсказки следующего сообщения'],
+      ['agent_reminders', 'Напоминания агентам'],
+      ['claude_auto_memory', 'Встроенная память Claude'],
+      ['dictation_terms', 'Словарь диктовки'],
+      ['snippet', 'Заготовка сообщения']
+    ]) {
+      expect(settingsChangeView({ ...base, setting }).title).toBe(title);
+    }
+  });
+
+  it('оплата подписок: только изменённые дни', () => {
+    const view = settingsChangeView({
+      setting: 'provider_billing',
+      reason: 'x',
+      base_revision: 1,
+      before: { claude: 5, codex: null },
+      after: { claude: 12, codex: null }
+    });
+    expect(view.lines).toEqual([{ mark: 'changed', text: 'Оплата Claude Max: день 5 → день 12' }]);
+    expect(view.unchanged).toBe(1);
+  });
+
+  it('пороги и резерв: проценты и предупреждение об уменьшении', () => {
+    const thresholds = settingsChangeView({
+      setting: 'limit_thresholds',
+      reason: 'x',
+      base_revision: 1,
+      before: { warn_remaining_pct: 20, danger_remaining_pct: 5 },
+      after: { warn_remaining_pct: 25, danger_remaining_pct: 5 }
+    });
+    expect(thresholds.lines.map((line) => line.text)).toEqual(['Жёлтый порог: 20 % → 25 %']);
+    const reserve = settingsChangeView({
+      setting: 'owner_reserve',
+      reason: 'x',
+      base_revision: 1,
+      before: { reserve_remaining_pct: 20 },
+      after: { reserve_remaining_pct: 15 }
+    });
+    expect(reserve.lines.map((line) => [line.mark, line.text])).toEqual([
+      ['changed', 'Резерв владельца: 20 % → 15 %'],
+      ['warning', 'Резерв уменьшится на 5 п. п.']
+    ]);
+  });
+
+  it('усыпление и переключатели читаются словами', () => {
+    const hibernate = settingsChangeView({
+      setting: 'hibernate',
+      reason: 'x',
+      base_revision: 1,
+      before: { idle_minutes: 60 },
+      after: { idle_minutes: null }
+    });
+    expect(hibernate.lines[0]!.text).toBe('Усыпление: 60 мин → выключено');
+    const memory = settingsChangeView({
+      setting: 'claude_auto_memory',
+      reason: 'x',
+      base_revision: 1,
+      before: { claude_auto_memory: 'on' },
+      after: { claude_auto_memory: 'off' }
+    });
+    expect(memory.lines[0]!.text).toBe('Встроенная память Claude: включена → выключена');
+  });
+
+  it('словарь диктовки: добавленные и удалённые пары', () => {
+    const view = settingsChangeView({
+      setting: 'dictation_terms',
+      reason: 'x',
+      base_revision: 1,
+      before: { terms: [{ pattern: 'мейн', replacement: 'main' }] },
+      after: { terms: [{ pattern: 'ветка', replacement: 'branch' }] }
+    });
+    expect(view.lines.map((line) => [line.mark, line.text])).toEqual([
+      ['removed', 'Удалена пара мейн → main'],
+      ['added', 'Добавлена пара ветка → branch']
+    ]);
+  });
+
+  it('заготовка: название строкой и текст до/после блоками', () => {
+    const edit = settingsChangeView({
+      setting: 'snippet',
+      reason: 'x',
+      base_revision: 2,
+      before: { title: 'Старое', body: 'первая' },
+      after: { title: 'Новое', body: 'первая\nвторая' }
+    });
+    expect(edit.lines[0]!.text).toBe('Название: Старое → Новое');
+    expect(edit.lines.some((line) => line.mark === 'added' && line.text.includes('вторая'))).toBe(true);
+    const create = settingsChangeView({
+      setting: 'snippet',
+      reason: 'x',
+      base_revision: 0,
+      before: null,
+      after: { title: 'Новая', body: 'текст' }
+    });
+    expect(create.lines[0]).toEqual({ mark: 'added', text: 'Название: Новая' });
+    expect(create.lines.some((line) => line.mark === 'added' && line.text.includes('текст'))).toBe(true);
+  });
+
+  it('неизвестный вид показывает сырые значения нейтрально', () => {
+    const view = settingsChangeView({
+      setting: 'future_setting',
+      reason: 'x',
+      base_revision: 1,
+      before: { mode: 'a' },
+      after: { mode: 'b' }
+    });
+    expect(view.setting).toBe('unknown');
+    expect(view.title).toBe('Изменение настройки');
+    expect(view.lines.length).toBeGreaterThan(0);
+  });
+});
+
 describe('settingsOutcome', () => {
   it('покрывает все исходы хаба', () => {
     expect(settingsOutcome('allowed')).toMatchObject({ word: 'применено', tone: 'done' });

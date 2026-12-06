@@ -6489,11 +6489,11 @@ export interface components {
         };
         /** @description Описание payload для OpenAPI: точный JSON-контракт карточке #200 задаёт `SettingsProposal`. */
         SettingsChangePayload: {
-            /** @description Предлагаемое значение; у пресета — новый текст. */
+            /** @description Предлагаемое значение; у пресета — новый текст. Форма — как у `canterlot_settings`. */
             after: unknown;
             /** Format: int64 */
             base_revision: number;
-            /** @description Текущее значение; у пресета — старый текст. */
+            /** @description Текущее значение; у пресета — старый текст, у новой заготовки — `null`. */
             before: unknown;
             /**
              * Format: uuid
@@ -6501,8 +6501,18 @@ export interface components {
              */
             preset_id?: string | null;
             reason: string;
-            /** @description `routing`, `whitelist` или `preset` — дискриминант `SettingsProposal`. */
+            /**
+             * @description `routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,
+             *     `limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,
+             *     `agent_reminders`, `claude_auto_memory`, `dictation_terms` или `snippet` —
+             *     дискриминант `SettingsProposal`.
+             */
             setting: string;
+            /**
+             * Format: uuid
+             * @description Только для `snippet`: правка этой заготовки; без поля создаётся новая.
+             */
+            snippet_id?: string | null;
             /** @description Только для `preset`: название, под которым владелец узнает пресет. */
             title?: string | null;
         };

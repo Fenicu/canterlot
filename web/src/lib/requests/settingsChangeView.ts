@@ -3,7 +3,7 @@
 // что реально изменилось, и считается число неизменённых частей.
 import { effortLabel } from '#lib/format/labels.js';
 
-export type DiffMark = 'added' | 'removed' | 'changed' | 'context';
+export type DiffMark = 'added' | 'removed' | 'changed' | 'context' | 'warning';
 
 export interface DiffLine {
   mark: DiffMark;
@@ -15,7 +15,21 @@ export interface DiffResult {
   unchanged: number;
 }
 
-export type SettingKind = 'routing' | 'whitelist' | 'preset' | 'unknown';
+export type SettingKind =
+  | 'routing'
+  | 'whitelist'
+  | 'preset'
+  | 'provider_billing'
+  | 'limit_display'
+  | 'limit_thresholds'
+  | 'owner_reserve'
+  | 'hibernate'
+  | 'prompt_suggestions'
+  | 'agent_reminders'
+  | 'claude_auto_memory'
+  | 'dictation_terms'
+  | 'snippet'
+  | 'unknown';
 
 export interface SettingsChangeView extends DiffResult {
   setting: SettingKind;
@@ -367,22 +381,345 @@ export function presetDiff(beforeText: unknown, afterText: unknown): DiffResult 
   return { lines, unchanged: lines.filter((line) => line.mark === 'context').length };
 }
 
+const SUBSCRIPTION_NAMES: Record<string, string> = {
+  claude: 'Claude Max',
+  codex: 'ChatGPT',
+  opencode: 'OpenCode Go',
+  kimi: 'Kimi'
+};
+
+function subscriptionName(id: string, names: unknown = {}): string {
+  return text(record(names)[id]) || SUBSCRIPTION_NAMES[id] || id;
+}
+
+function onOff(value: unknown, on: string, off: string): string {
+  return value === true ? on : value === false ? off : shown(value);
+}
+
+function payDay(value: unknown): string {
+  return typeof value === 'number' ? `день ${value}` : 'не задан';
+}
+
+function minutesLabel(value: unknown): string {
+  if (value === null || value === undefined) return 'выключено';
+  return typeof value === 'number' ? `${value} мин` : shown(value);
+}
+
+function percent(value: unknown): string {
+  return typeof value === 'number' ? `${value} %` : shown(value);
+}
+
+function ids(value: unknown): string[] {
+  return list(value).map(text).filter((id) => id !== '');
+}
+
+function providerBillingDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = record(beforeValue);
+  const after = record(afterValue);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+  for (const provider of [...new Set([...Object.keys(before), ...Object.keys(after)])]) {
+    if (same(before[provider], after[provider])) {
+      unchanged += 1;
+    } else {
+      lines.push(
+        changed(
+          `Оплата ${subscriptionName(provider)}`,
+          payDay(before[provider]),
+          payDay(after[provider])
+        )
+      );
+    }
+  }
+  return { lines, unchanged };
+}
+
+const DISPLAY_VIEWS: Record<string, string> = {
+  icons: 'значки',
+  line: 'строка',
+  cards: 'карточки',
+  hidden: 'скрыть'
+};
+
+function noteLabel(note: unknown): string {
+  const item = record(note);
+  if (item.enabled === false) return 'выключена';
+  const days = typeof item.days === 'number' ? `, за ${item.days} дн.` : '';
+  return `включена${days}`;
+}
+
+function limitDisplayDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = record(beforeValue);
+  const after = record(afterValue);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+  const compare = (label: string, render: (value: unknown) => string, key: string) => {
+    if (same(before[key], after[key])) {
+      unchanged += 1;
+    } else {
+      lines.push(changed(label, render(before[key]), render(after[key])));
+    }
+  };
+  compare('Вид на главном', (value) => DISPLAY_VIEWS[text(value)] ?? shown(value), 'view');
+  compare(
+    'Порядок подписок',
+    (value) => ids(value).map((id) => subscriptionName(id, after.names)).join(' → '),
+    'order'
+  );
+  compare(
+    'Скрыты подписки',
+    (value) => ids(value).map((id) => subscriptionName(id)).join(', '),
+    'hidden'
+  );
+
+  const oldNotes = record(before.notes);
+  const newNotes = record(after.notes);
+  for (const [key, label] of [
+    ['payment', 'Пометка об оплате'],
+    ['login', 'Пометка о входе'],
+    ['credits', 'Пометка о сбросах Codex']
+  ] as const) {
+    if (same(oldNotes[key], newNotes[key])) {
+      unchanged += 1;
+    } else {
+      lines.push(changed(label, noteLabel(oldNotes[key]), noteLabel(newNotes[key])));
+    }
+  }
+
+  const oldNames = record(before.names);
+  const newNames = record(after.names);
+  for (const id of [...new Set([...Object.keys(oldNames), ...Object.keys(newNames)])]) {
+    const oldName = text(oldNames[id]);
+    const newName = text(newNames[id]);
+    if (oldName === newName) {
+      unchanged += 1;
+    } else {
+      lines.push(changed(`Название ${subscriptionName(id)}`, oldName || 'нет', newName || 'нет'));
+    }
+  }
+  return { lines, unchanged };
+}
+
+function limitThresholdsDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = record(beforeValue);
+  const after = record(afterValue);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+  const compare = (label: string, key: string) => {
+    if (same(before[key], after[key])) {
+      unchanged += 1;
+    } else {
+      lines.push(changed(label, percent(before[key]), percent(after[key])));
+    }
+  };
+  compare('Жёлтый порог', 'warn_remaining_pct');
+  compare('Красный порог', 'danger_remaining_pct');
+  return { lines, unchanged };
+}
+
+function ownerReserveDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = record(beforeValue).reserve_remaining_pct;
+  const after = record(afterValue).reserve_remaining_pct;
+  if (same(before, after)) return { lines: [], unchanged: 1 };
+  const lines: DiffLine[] = [changed('Резерв владельца', percent(before), percent(after))];
+  if (typeof before === 'number' && typeof after === 'number' && after < before) {
+    lines.push({ mark: 'warning', text: `Резерв уменьшится на ${before - after} п. п.` });
+  }
+  return { lines, unchanged: 0 };
+}
+
+function hibernateDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = record(beforeValue).idle_minutes;
+  const after = record(afterValue).idle_minutes;
+  if (same(before, after)) return { lines: [], unchanged: 1 };
+  return { lines: [changed('Усыпление', minutesLabel(before), minutesLabel(after))], unchanged: 0 };
+}
+
+function enabledDiff(
+  beforeValue: unknown,
+  afterValue: unknown,
+  label: string,
+  key = 'enabled'
+): DiffResult {
+  const before = record(beforeValue)[key];
+  const after = record(afterValue)[key];
+  if (same(before, after)) return { lines: [], unchanged: 1 };
+  return {
+    lines: [changed(label, onOff(before, 'включено', 'выключено'), onOff(after, 'включено', 'выключено'))],
+    unchanged: 0
+  };
+}
+
+function agentRemindersDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = record(beforeValue);
+  const after = record(afterValue);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+  for (const [key, label] of [
+    ['plan_enabled', 'Напоминание о задачах плана'],
+    ['todo_enabled', 'Напоминание о списке задач']
+  ] as const) {
+    if (same(before[key], after[key])) {
+      unchanged += 1;
+    } else {
+      lines.push(
+        changed(
+          label,
+          onOff(before[key], 'включено', 'выключено'),
+          onOff(after[key], 'включено', 'выключено')
+        )
+      );
+    }
+  }
+  return { lines, unchanged };
+}
+
+function claudeAutoMemoryDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = record(beforeValue).claude_auto_memory;
+  const after = record(afterValue).claude_auto_memory;
+  if (same(before, after)) return { lines: [], unchanged: 1 };
+  const word = (value: unknown) =>
+    value === 'on' ? 'включена' : value === 'off' ? 'выключена' : shown(value);
+  return { lines: [changed('Встроенная память Claude', word(before), word(after))], unchanged: 0 };
+}
+
+function terms(value: unknown): string[] {
+  return list(value).map((term) => {
+    const item = record(term);
+    return `${text(item.pattern)} → ${text(item.replacement)}`;
+  });
+}
+
+function dictationTermsDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = terms(record(beforeValue).terms);
+  const after = terms(record(afterValue).terms);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+  for (const line of new Set([...before, ...after])) {
+    const was = before.filter((item) => item === line).length;
+    const now = after.filter((item) => item === line).length;
+    unchanged += Math.min(was, now);
+    for (let n = now; n < was; n += 1) lines.push({ mark: 'removed', text: `Удалена пара ${line}` });
+    for (let n = was; n < now; n += 1) lines.push({ mark: 'added', text: `Добавлена пара ${line}` });
+  }
+  return { lines, unchanged };
+}
+
+function snippetDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = record(beforeValue);
+  const after = record(afterValue);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+  const oldTitle = text(before.title);
+  const newTitle = text(after.title);
+  if (oldTitle === newTitle) {
+    if (oldTitle) unchanged += 1;
+  } else if (!oldTitle) {
+    lines.push({ mark: 'added', text: `Название: ${newTitle}` });
+  } else if (!newTitle) {
+    lines.push({ mark: 'removed', text: `Название: ${oldTitle}` });
+  } else {
+    lines.push(changed('Название', oldTitle, newTitle));
+  }
+  const oldBody = text(before.body);
+  const newBody = text(after.body);
+  if (oldBody === newBody) {
+    if (oldBody) unchanged += 1;
+  } else {
+    lines.push(...presetDiff(oldBody, newBody).lines);
+  }
+  return { lines, unchanged };
+}
+
+/** Неизвестный будущий вид: нейтральная разница сырых значений, карточка не ломается. */
+function genericDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = beforeValue === undefined ? '' : JSON.stringify(beforeValue, null, 2);
+  const after = afterValue === undefined ? '' : JSON.stringify(afterValue, null, 2);
+  return presetDiff(before, after);
+}
+
 const TITLES: Record<SettingKind, string> = {
   routing: 'Политика маршрутизации',
   whitelist: 'Белый список делегирования',
   preset: 'Пресет инструкций',
+  provider_billing: 'Оплата подписок',
+  limit_display: 'Главный экран',
+  limit_thresholds: 'Пороги предупреждений',
+  owner_reserve: 'Резерв владельца',
+  hibernate: 'Усыпление сессий',
+  prompt_suggestions: 'Подсказки следующего сообщения',
+  agent_reminders: 'Напоминания агентам',
+  claude_auto_memory: 'Встроенная память Claude',
+  dictation_terms: 'Словарь диктовки',
+  snippet: 'Заготовка сообщения',
   unknown: 'Изменение настройки'
 };
+
+const KINDS: SettingKind[] = [
+  'routing',
+  'whitelist',
+  'preset',
+  'provider_billing',
+  'limit_display',
+  'limit_thresholds',
+  'owner_reserve',
+  'hibernate',
+  'prompt_suggestions',
+  'agent_reminders',
+  'claude_auto_memory',
+  'dictation_terms',
+  'snippet'
+];
 
 export function settingsChangeView(payload: unknown): SettingsChangeView {
   const top = record(payload);
   const raw = text(top.setting);
-  const setting: SettingKind =
-    raw === 'routing' || raw === 'whitelist' || raw === 'preset' ? raw : 'unknown';
+  const setting: SettingKind = (KINDS as string[]).includes(raw) ? (raw as SettingKind) : 'unknown';
   let diff: DiffResult = { lines: [], unchanged: 0 };
-  if (setting === 'routing' || setting === 'unknown') diff = routingDiff(top.before, top.after);
-  else if (setting === 'whitelist') diff = whitelistDiff(top.before, top.after);
-  else if (setting === 'preset') diff = presetDiff(top.before, top.after);
+  switch (setting) {
+    case 'routing':
+      diff = routingDiff(top.before, top.after);
+      break;
+    case 'whitelist':
+      diff = whitelistDiff(top.before, top.after);
+      break;
+    case 'preset':
+      diff = presetDiff(top.before, top.after);
+      break;
+    case 'provider_billing':
+      diff = providerBillingDiff(top.before, top.after);
+      break;
+    case 'limit_display':
+      diff = limitDisplayDiff(top.before, top.after);
+      break;
+    case 'limit_thresholds':
+      diff = limitThresholdsDiff(top.before, top.after);
+      break;
+    case 'owner_reserve':
+      diff = ownerReserveDiff(top.before, top.after);
+      break;
+    case 'hibernate':
+      diff = hibernateDiff(top.before, top.after);
+      break;
+    case 'prompt_suggestions':
+      diff = enabledDiff(top.before, top.after, 'Подсказки следующего сообщения');
+      break;
+    case 'agent_reminders':
+      diff = agentRemindersDiff(top.before, top.after);
+      break;
+    case 'claude_auto_memory':
+      diff = claudeAutoMemoryDiff(top.before, top.after);
+      break;
+    case 'dictation_terms':
+      diff = dictationTermsDiff(top.before, top.after);
+      break;
+    case 'snippet':
+      diff = snippetDiff(top.before, top.after);
+      break;
+    case 'unknown':
+      diff = genericDiff(top.before, top.after);
+      break;
+  }
   const presetName = setting === 'preset' ? text(top.title) : '';
   return {
     setting,
