@@ -503,7 +503,7 @@ impl CloudService {
             let registry = self.registry.clone();
             let created = crate::db::in_tx(&self.pool, move |tx| {
                 Box::pin(async move {
-                    windows::create_in_tx(
+                    windows::create_detailed_in_tx(
                         tx,
                         &config,
                         pricing,
@@ -525,14 +525,14 @@ impl CloudService {
             })
             .await;
             match created {
-                Ok(window_id) => {
+                Ok((window_id, committed)) => {
                     if let Err(error) = crate::notify::enqueue_cloud_alert(
                         &self.pool,
                         &format!("cloud:auto_started:{window_id}"),
                         &json!({
                             "code": "auto_started",
                             "window_id": window_id,
-                            "reservation_kopecks": reservation,
+                            "reservation_kopecks": committed,
                         }),
                     )
                     .await
@@ -660,6 +660,16 @@ impl CloudService {
 
     /// Все статичные раннеры, которые могли бы взять ожидающую работу, недоступны или на
     /// паузе непрерывно десять минут. `unknown` не считается недоступным и сбрасывает период.
+    /// Воркер машины сообщил возможность запускать задачи на месте.
+    async fn reports_job_capability(&self, machine: Uuid) -> Result<bool, sqlx::Error> {
+        sqlx::query_scalar("select $2 = any(capabilities) from machines where id = $1")
+            .bind(machine)
+            .bind(crate::session::CAPABILITY_JOBS_INPLACE_V1)
+            .fetch_optional(&self.pool)
+            .await
+            .map(|capable| capable.unwrap_or(false))
+    }
+
     fn connected(&self, machine: Uuid) -> bool {
         self.registry.availability(machine) != Availability::Unavailable
     }
@@ -1075,7 +1085,13 @@ impl CloudService {
         let mut conn = self.pool.acquire().await?;
         let machine = cloud_machine_id(&mut conn).await?;
         drop(conn);
-        if window.attach_sent_at.is_some() && machine.is_some_and(|id| self.connected(id)) {
+        // Готовность — воркер на связи и сообщил `jobs_inplace_v1`: та же возможность, без
+        // которой расстановка не отдаст ему задачу. Без неё окно ждёт `ready_timeout`, кончается
+        // неудачей и входит в паузу автоматического режима.
+        if window.attach_sent_at.is_some()
+            && let Some(machine) = machine.filter(|id| self.connected(*id))
+            && self.reports_job_capability(machine).await?
+        {
             return self.mark_ready(&window, now).await;
         }
         if let Some(cap) = window.hard_cap_at

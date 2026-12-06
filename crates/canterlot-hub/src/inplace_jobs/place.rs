@@ -252,7 +252,8 @@ async fn decide(
             && !settled
             && !row
             && !candidate.is_cloud
-            && env.cloud.is_some_and(|cloud| candidate.rank <= cloud.rank)
+            // Равный ранг — несущая или раннер впереди: за ничью облако не платят.
+            && env.cloud.is_some_and(|cloud| candidate.rank < cloud.rank)
         {
             settled = true;
             if env.waits_for_cloud(conn, job, hold).await? {
@@ -317,21 +318,58 @@ fn order(all: &mut [Candidate], cloud: Option<&CloudSpec>) {
             candidate.rank = cloud.rank;
         }
     }
-    all.sort_by(|a, b| b.rank.cmp(&a.rank).then(a.id.cmp(&b.id)));
+    // При равном ранге облачная строка после остальных: порядок тот же, что у места облака,
+    // пока строки нет (`decide`).
+    all.sort_by(|a, b| {
+        b.rank
+            .cmp(&a.rank)
+            .then(a.is_cloud.cmp(&b.is_cloud))
+            .then(a.id.cmp(&b.id))
+    });
 }
 
-/// Облачный спрос несущей: ожидающая работа, которую облако возьмёт. Работа без гейта идёт
-/// вся; задача под гейт — только когда расстановка послала бы её в облако при том, что
-/// автоматический режим откроет окно (`Hold::Auto`). Служба и транзакция создания берут
-/// спрос отсюда, поэтому окно открывается только ради задач, которые расстановка отдаст
-/// облаку. Статичные раннеры, чья недоступность нужна для старта, — те, что могли бы взять
-/// ту же работу.
+/// Облачный спрос несущей: множество ожидающих задач, которые облако обслужит. Одна функция
+/// и для расстановки, и для службы, и для транзакции создания, и по одному снимку:
+///
+/// - задача под гейт входит, только если `decide` отдаёт её облаку (`Hold::Auto`): выше
+///   места нет или заняты места, которых она не ждёт, а все статичные раннеры, которые
+///   могли бы взять именно её, наблюдаемо недоступны;
+/// - остальная работа входит, если все статичные раннеры, которые могли бы взять именно её,
+///   наблюдаемо недоступны (раннер на связи или без наблюдения окно не откроет).
+///
+/// Статичные раннеры спроса — объединение раннеров только задач из множества; их непрерывную
+/// недоступность копит служба (`static_runners_down`). Проверок по другому набору раннеров
+/// нигде нет.
 pub async fn cloud_demand(
     conn: &mut PgConnection,
     registry: &Registry,
     carrier: Uuid,
     cloud: &CloudSpec,
     now: DateTime<Utc>,
+) -> Result<crate::cloud::budget::CloudDemand, sqlx::Error> {
+    demand_for(conn, registry, carrier, cloud, now, false).await
+}
+
+/// То же в транзакции создания окна: ждущие задачи спроса берутся `for share`, и отмена или
+/// привязка, которые идут параллельно, либо видны этому чтению, либо ждут вставки окна. Замки
+/// после замков бюджета и слота карточки; ни один путь не берёт строки задач раньше них.
+pub async fn cloud_demand_locked(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    carrier: Uuid,
+    cloud: &CloudSpec,
+    now: DateTime<Utc>,
+) -> Result<crate::cloud::budget::CloudDemand, sqlx::Error> {
+    demand_for(conn, registry, carrier, cloud, now, true).await
+}
+
+async fn demand_for(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    carrier: Uuid,
+    cloud: &CloudSpec,
+    now: DateTime<Utc>,
+    lock: bool,
 ) -> Result<crate::cloud::budget::CloudDemand, sqlx::Error> {
     let mut all = candidates(conn, carrier).await?;
     order(&mut all, Some(cloud));
@@ -342,44 +380,79 @@ pub async fn cloud_demand(
         cloud: Some(cloud),
         now,
     };
-    demand_in(conn, &env, Hold::Auto).await
+    demand_in(conn, &env, Hold::Auto, lock).await
 }
 
 async fn demand_in(
     conn: &mut PgConnection,
     env: &Env<'_>,
     hold: Hold,
+    lock: bool,
 ) -> Result<crate::cloud::budget::CloudDemand, sqlx::Error> {
     let cloud = env.cloud.expect("a demand is counted for a cloud profile");
-    let jobs: Vec<Job> = sqlx::query_as(
-        "select * from jobs
-          where state = 'waiting_runner' and carrier_id = $1 and labels <@ $2
-            and 'cloud' = any(placement)
-            and (requested_machine_id is null
-                 or requested_machine_id = (select cloud_machine_id from cloud_budget
-                                              where singleton))
-          order by created_at, id",
-    )
-    .bind(env.carrier)
-    .bind(&cloud.labels)
-    .fetch_all(&mut *conn)
-    .await?;
+    let query = if lock {
+        concat!(
+            "select * from jobs
+              where state = 'waiting_runner' and carrier_id = $1 and labels <@ $2
+                and 'cloud' = any(placement)
+                and (requested_machine_id is null
+                     or requested_machine_id = (select cloud_machine_id from cloud_budget
+                                                  where singleton))
+              order by created_at, id for share"
+        )
+    } else {
+        concat!(
+            "select * from jobs
+              where state = 'waiting_runner' and carrier_id = $1 and labels <@ $2
+                and 'cloud' = any(placement)
+                and (requested_machine_id is null
+                     or requested_machine_id = (select cloud_machine_id from cloud_budget
+                                                  where singleton))
+              order by created_at, id"
+        )
+    };
+    let jobs: Vec<Job> = sqlx::query_as(query)
+        .bind(env.carrier)
+        .bind(&cloud.labels)
+        .fetch_all(&mut *conn)
+        .await?;
     let mut demand = crate::cloud::budget::CloudDemand::default();
+    let mut down: std::collections::HashMap<Uuid, bool> = std::collections::HashMap::new();
     for job in &jobs {
-        let counted = if job.lease == LEASE_GATE {
-            let toward_cloud = decide(conn, env, job, hold).await? == Verdict::Cloud;
-            if toward_cloud {
-                demand.gate_jobs += 1;
-            }
-            toward_cloud
+        let runners: Vec<Uuid> = env.static_runners(job).map(|runner| runner.id).collect();
+        let gate = job.lease == LEASE_GATE;
+        let served = if gate {
+            decide(conn, env, job, hold).await? == Verdict::Cloud
         } else {
-            true
+            let mut all_down = true;
+            for runner in &runners {
+                let is_down = match down.get(runner) {
+                    Some(is_down) => *is_down,
+                    None => {
+                        let is_down = crate::cloud::budget::runner_is_down(
+                            conn,
+                            env.registry,
+                            *runner,
+                            env.now,
+                        )
+                        .await?;
+                        down.insert(*runner, is_down);
+                        is_down
+                    }
+                };
+                if !is_down {
+                    all_down = false;
+                    break;
+                }
+            }
+            all_down
         };
-        if counted {
+        if served {
             demand.minutes += i64::from(job.expected_minutes);
-            for runner in env.static_runners(job) {
-                if !demand.static_runners.contains(&runner.id) {
-                    demand.static_runners.push(runner.id);
+            demand.gate_jobs += i64::from(gate);
+            for runner in runners {
+                if !demand.static_runners.contains(&runner) {
+                    demand.static_runners.push(runner);
                 }
             }
         }
@@ -387,20 +460,41 @@ async fn demand_in(
     Ok(demand)
 }
 
-/// Ждут ли задачи под гейт облако в этом проходе расстановки.
+/// Профиль идущего окна, записанный в него при создании: не зависит от свежести цены.
+async fn coming_spec(
+    conn: &mut PgConnection,
+    carrier: Uuid,
+) -> Result<Option<CloudSpec>, sqlx::Error> {
+    let row: Option<(i32, Vec<String>)> = sqlx::query_as(
+        "select cloud_rank, cloud_labels from cloud_windows
+          where state = any($1) and cloud_carrier = $2 and cloud_labels is not null
+          order by created_at limit 1",
+    )
+    .bind(crate::cloud::windows::coming_states())
+    .bind(carrier)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.map(|(rank, labels)| CloudSpec { rank, labels }))
+}
+
+/// Ждут ли задачи под гейт облако в этом проходе расстановки. Идущее окно ждут и без свежей
+/// цены; новое окно — только по свежему снимку и тем же условиям, что у службы.
 async fn pass_hold(
     conn: &mut PgConnection,
     env: &Env<'_>,
-    quote: &crate::cloud::budget::Quote,
+    quote: Option<&crate::cloud::budget::Quote>,
 ) -> Result<Hold, sqlx::Error> {
     use crate::cloud::budget;
     if budget::has_window_coming(conn).await? {
         return Ok(Hold::Window);
     }
+    let Some(quote) = quote else {
+        return Ok(Hold::No);
+    };
     if !budget::auto_start_clear(conn).await? {
         return Ok(Hold::No);
     }
-    let demand = demand_in(conn, env, Hold::Auto).await?;
+    let demand = demand_in(conn, env, Hold::Auto, false).await?;
     Ok(if budget::auto_start_allowed(conn, quote, &demand).await? {
         Hold::Auto
     } else {
@@ -680,7 +774,11 @@ pub async fn place_waiting_in_tx(
     }
     let mut all = lock_candidates(conn, carrier).await?;
     let quote = crate::cloud::budget::fresh_quote(conn, carrier).await?;
-    let spec = quote.as_ref().map(CloudSpec::from);
+    // Профиль облака: из свежего снимка, а без него из идущего окна, где он записан.
+    let spec = match &quote {
+        Some(quote) => Some(CloudSpec::from(quote)),
+        None => coming_spec(conn, carrier).await?,
+    };
     order(&mut all, spec.as_ref());
     let env = Env {
         registry,
@@ -699,14 +797,14 @@ pub async fn place_waiting_in_tx(
         if job.state() != State::WaitingRunner {
             continue;
         }
-        let job_hold = match (hold, &quote) {
-            (Some(hold), _) => hold,
-            (None, Some(quote)) if job.lease == LEASE_GATE => {
-                let decided = pass_hold(conn, &env, quote).await?;
+        let job_hold = match hold {
+            Some(hold) => hold,
+            None if job.lease == LEASE_GATE && env.cloud.is_some() => {
+                let decided = pass_hold(conn, &env, quote.as_ref()).await?;
                 hold = Some(decided);
                 decided
             }
-            _ => Hold::No,
+            None => Hold::No,
         };
         if let Verdict::Place(index) = decide(conn, &env, &job, job_hold).await? {
             bind_in_tx(conn, &job, carrier, &all[index], correlation_id).await?;

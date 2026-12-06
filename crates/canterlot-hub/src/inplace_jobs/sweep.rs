@@ -203,8 +203,8 @@ pub async fn waiting_timeout_sweep(
     if timeout.is_zero() {
         return Ok(0);
     }
-    let ids: Vec<Uuid> = sqlx::query_scalar(
-        "select id from jobs
+    let ids: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select id, carrier_id from jobs
          where state='waiting_runner'
            and coalesce(placement_waiting_since, created_at) + make_interval(secs => $1) < $2
          order by created_at, id limit 200",
@@ -214,9 +214,13 @@ pub async fn waiting_timeout_sweep(
     .fetch_all(pool)
     .await?;
     let mut done = 0;
-    for id in ids {
+    for (id, carrier) in ids {
         let ended = crate::db::in_tx(pool, move |conn| {
             Box::pin(async move {
+                // Замки машин несущей раньше строки: порядок расстановки.
+                if let Some(carrier) = carrier {
+                    super::place::lock_candidates(conn, carrier).await?;
+                }
                 let Some(job) = lock_row(conn, id).await? else {
                     return Ok::<_, sqlx::Error>(false);
                 };

@@ -2976,3 +2976,245 @@ async fn a_card_opened_before_the_insert_refuses_the_automatic_create() -> TestR
     assert_eq!(rig.windows_count().await, 0);
     Ok(())
 }
+
+// ───────── Одно множество задач, которые отдаются облаку ─────────
+
+/// Гейт `local,cloud` под облаком выше свободной несущей и обычная задача, подходящая
+/// `unknown`-раннеру: окно нужно гейту, а раннер обычной задачи его не отменяет. Раньше служба
+/// проверяла недоступность по объединению раннеров обеих задач, расстановка держала гейт, а
+/// окно не открывалось.
+#[tokio::test]
+async fn a_mixed_queue_opens_a_window_for_the_gate_and_does_not_wait_on_the_other_jobs_runner()
+-> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = Rig::with_config(pool, |config| config.rank = 20).await;
+    rig.set_budget(1_000_000, true).await;
+    let _carrier = testkit::fake_session(
+        &rig.registry,
+        rig.carrier,
+        &["runners_v1", "jobs_inplace_v1"],
+        true,
+    );
+    rig.placeable(rig.carrier, 10, 2).await;
+    let runner = rig.static_runner("runner-unknown").await;
+    rig.placeable(runner, 30, 1).await;
+    let gate = rig.gate_job(&["local", "cloud"], 12).await;
+    rig.seed_waiting(12).await;
+    rig.service.tick(now_micros()).await;
+    assert_eq!(
+        rig.windows_count().await,
+        1,
+        "the window opens for the gate"
+    );
+    rig.place().await;
+    assert_eq!(
+        rig.job_state(gate).await,
+        "waiting_runner",
+        "the gate waits for it"
+    );
+    Ok(())
+}
+
+/// При равных рангах облака и несущей платить за ничью незачем: задача идёт на несущую, а
+/// окно не открывается, и когда строка облака уже есть.
+#[tokio::test]
+async fn an_equal_rank_prefers_the_carrier_to_the_cloud() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = Rig::with_config(pool, |config| config.rank = 20).await;
+    rig.set_budget(1_000_000, true).await;
+    let _carrier = testkit::fake_session(
+        &rig.registry,
+        rig.carrier,
+        &["runners_v1", "jobs_inplace_v1"],
+        true,
+    );
+    rig.placeable(rig.carrier, 20, 2).await;
+    let job = rig.gate_job(&["local", "cloud"], 12).await;
+    rig.service.tick(now_micros()).await;
+    assert_eq!(
+        rig.windows_count().await,
+        0,
+        "no window is opened for a tie"
+    );
+    assert_eq!(rig.place().await, 1);
+    assert_eq!(rig.job_machine(job).await, Some(rig.carrier));
+    // Строка облака появилась, воркер на связи, ранг тот же: несущая по-прежнему впереди.
+    let cloud = rig.static_runner("cloud-row").await;
+    rig.placeable(cloud, 20, 1).await;
+    sqlx::query("update cloud_budget set cloud_machine_id = $1 where singleton")
+        .bind(cloud)
+        .execute(&rig.pool)
+        .await?;
+    let _session = testkit::fake_session(&rig.registry, cloud, &["jobs_inplace_v1"], true);
+    let second = rig.gate_job(&["local", "cloud"], 12).await;
+    assert_eq!(rig.place().await, 1);
+    assert_eq!(rig.job_machine(second).await, Some(rig.carrier));
+    Ok(())
+}
+
+async fn blocked_backends(pool: &PgPool, at_least: i64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity
+                  where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked >= at_least {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the transaction reaches its lock");
+}
+
+/// Отмена задачи между чтением спроса и вставкой окна: создание держит ждущие задачи спроса
+/// (`for share`), дожидается отмены и после неё видит пустой спрос.
+#[tokio::test]
+async fn a_cancel_racing_the_creation_is_seen_by_the_final_demand_read() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = Rig::new(pool).await;
+    rig.set_budget(1_000_000, true).await;
+    let _carrier = testkit::fake_session(
+        &rig.registry,
+        rig.carrier,
+        &["runners_v1", "jobs_inplace_v1"],
+        true,
+    );
+    let job = rig.gate_job(&["cloud"], 12).await;
+    let mut canceling = rig.pool.begin().await?;
+    sqlx::query("update jobs set state = 'canceled', finished_at = now() where id = $1")
+        .bind(job)
+        .execute(&mut *canceling)
+        .await?;
+    let pricing = rig
+        .service
+        .pricing()
+        .await
+        .map_err(|error| error.to_string())?;
+    let create = tokio::spawn({
+        let (pool, config, registry) = (rig.pool.clone(), rig.config.clone(), rig.registry.clone());
+        let now = now_micros();
+        async move {
+            canterlot_hub::db::in_tx(&pool, move |tx| {
+                Box::pin(async move {
+                    windows::create_in_tx(
+                        tx,
+                        &config,
+                        pricing,
+                        CreateRequest {
+                            trigger: Trigger::Auto,
+                            proposal_id: None,
+                            replaces_window_id: None,
+                            hard_cap_minutes: 90,
+                            consent_over_budget_kopecks: None,
+                            prepare: None,
+                        },
+                        Some(windows::AutoGuard {
+                            registry: &registry,
+                            now,
+                        }),
+                    )
+                    .await
+                })
+            })
+            .await
+        }
+    });
+    blocked_backends(&rig.pool, 1).await;
+    canceling.commit().await?;
+    let outcome = create.await?;
+    assert!(
+        matches!(outcome, Err(CreateRefusal::AutoConditionsChanged)),
+        "{outcome:?}"
+    );
+    assert_eq!(rig.windows_count().await, 0);
+    Ok(())
+}
+
+/// Окно уже создаётся, а снимок цены устарел (хаб перезапущен, провайдер молчит): задача
+/// под гейт всё равно ждёт окно, его профиль взят из самого окна.
+#[tokio::test]
+async fn an_incoming_window_is_waited_for_without_a_fresh_quote() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = Rig::with_config(pool, |config| config.rank = 20).await;
+    rig.set_budget(1_000_000, true).await;
+    let _carrier = testkit::fake_session(
+        &rig.registry,
+        rig.carrier,
+        &["runners_v1", "jobs_inplace_v1"],
+        true,
+    );
+    rig.placeable(rig.carrier, 10, 2).await;
+    let id = rig.insert_window("create_intent", None, 1000).await;
+    sqlx::query(
+        "update cloud_windows set cloud_carrier = $2, cloud_rank = 20,
+           cloud_labels = array['cloud','kernel-6.12'] where id = $1",
+    )
+    .bind(id)
+    .bind(rig.carrier)
+    .execute(&rig.pool)
+    .await?;
+    let job = rig.gate_job(&["local", "cloud"], 12).await;
+    assert_eq!(rig.place().await, 0, "there is no quote at all");
+    assert_eq!(rig.job_state(job).await, "waiting_runner");
+    Ok(())
+}
+
+/// Резерв в пуше об автоматическом старте — тот, что записан окном, а не посчитанный проходом.
+#[tokio::test]
+async fn the_creation_returns_the_committed_reservation() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = Rig::new(pool).await;
+    rig.set_budget(1_000_000, true).await;
+    let _carrier = testkit::fake_session(
+        &rig.registry,
+        rig.carrier,
+        &["runners_v1", "jobs_inplace_v1"],
+        true,
+    );
+    rig.gate_job(&["cloud"], 12).await;
+    let pricing = rig
+        .service
+        .pricing()
+        .await
+        .map_err(|error| error.to_string())?;
+    let (config, registry) = (rig.config.clone(), rig.registry.clone());
+    let now = now_micros();
+    let (id, reservation) = canterlot_hub::db::in_tx(&rig.pool, move |tx| {
+        Box::pin(async move {
+            windows::create_detailed_in_tx(
+                tx,
+                &config,
+                pricing,
+                CreateRequest {
+                    trigger: Trigger::Auto,
+                    proposal_id: None,
+                    replaces_window_id: None,
+                    // Служба считала по большему пределу, чем нужен теперь.
+                    hard_cap_minutes: 240,
+                    consent_over_budget_kopecks: None,
+                    prepare: None,
+                },
+                Some(windows::AutoGuard {
+                    registry: &registry,
+                    now,
+                }),
+            )
+            .await
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    let stored: i64 =
+        sqlx::query_scalar("select reservation_kopecks from cloud_windows where id = $1")
+            .bind(id)
+            .fetch_one(&rig.pool)
+            .await?;
+    assert_eq!(reservation, stored);
+    Ok(())
+}

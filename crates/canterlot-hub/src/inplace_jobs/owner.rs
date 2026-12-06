@@ -277,10 +277,16 @@ pub async fn submit_with_cloud(
                 waiter_instance: None,
                 waiter_seconds: 0.0,
             };
+            // Замки машин раньше записи в счётчик событий и строк задач: порядок расстановки.
+            match target {
+                Some(target) => lock_machine(conn, target).await?,
+                None => {
+                    place::lock_candidates(conn, submitter).await?;
+                }
+            }
             spec::insert_runner_job(conn, &new).await?;
             let correlation = Uuid::now_v7();
             if let Some(target) = target {
-                lock_machine(conn, target).await?;
                 let job = super::load(conn, id).await?.expect("job row inserted");
                 super::emit_changed(conn, &job, correlation).await?;
                 place::bind_explicit_in_tx(conn, &job, submitter, target, correlation).await?;

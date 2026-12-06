@@ -279,6 +279,12 @@ impl Rig {
         machines::request_runner_token(&self.pool, self.carrier, machine, false)
             .await
             .expect("the cloud token is issued while the window serves");
+        // Воркер сообщил возможность запускать задачи: без неё окно не считается готовым.
+        sqlx::query("update machines set capabilities = array['jobs_inplace_v1'] where id = $1")
+            .bind(machine)
+            .execute(&self.pool)
+            .await
+            .unwrap();
         testkit::fake_session(&self.registry, machine, &[], true)
     }
 
@@ -4744,6 +4750,40 @@ async fn a_stalled_price_request_does_not_delay_a_due_deletion() -> TestResult {
     );
     gate.release.notify_one();
     tick.await.unwrap();
+    Ok(())
+}
+
+/// Воркер облачной машины подключился, но возможность `jobs_inplace_v1` не сообщил: окно не
+/// становится готовым, ждёт `ready_timeout` и кончается неудачей (она входит в паузу
+/// автоматического режима), а не держится до предела, пока ждущая задача никуда не идёт.
+#[tokio::test]
+async fn a_worker_without_the_job_capability_never_makes_the_window_ready() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = rig(pool).await;
+    let _carrier = rig.carrier_session();
+    let t0 = now_micros();
+    let id = rig.create(240).await;
+    rig.tick(t0).await;
+    rig.tick(t0 + TimeDelta::seconds(1)).await;
+    let machine = rig.cloud_machine().await;
+    machines::request_runner_token(&rig.pool, rig.carrier, machine, false)
+        .await
+        .expect("the cloud token is issued while the window serves");
+    let _session = testkit::fake_session(&rig.registry, machine, &[], true);
+    rig.tick(t0 + TimeDelta::seconds(2)).await;
+    assert_eq!(
+        rig.state(id).await,
+        "identified",
+        "no capability, no readiness"
+    );
+    assert!(rig.window(id).await.ready_at.is_none());
+    // Возможность сообщена: окно готово.
+    sqlx::query("update machines set capabilities = array['jobs_inplace_v1'] where id = $1")
+        .bind(machine)
+        .execute(&rig.pool)
+        .await?;
+    rig.tick(t0 + TimeDelta::seconds(3)).await;
+    assert_eq!(rig.state(id).await, "ready");
     Ok(())
 }
 

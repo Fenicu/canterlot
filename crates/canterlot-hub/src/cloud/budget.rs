@@ -570,11 +570,7 @@ pub async fn fresh_quote(
 /// Окно уже создано и ещё не готово: облачный раннер на подходе.
 pub async fn has_window_coming(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar("select exists(select 1 from cloud_windows where state = any($1))")
-        .bind(vec![
-            "create_intent".to_owned(),
-            "create_unknown".to_owned(),
-            "identified".to_owned(),
-        ])
+        .bind(windows::coming_states())
         .fetch_one(conn)
         .await
 }

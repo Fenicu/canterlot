@@ -4,7 +4,11 @@
 //!
 //! Порядок блокировок: замок машины (`lock_machine`), затем строки задач по возрастанию,
 //! затем счётчик событий. Любой путь, который может освободить место или занять его
-//! (заявка, итог, отмена, подключение машины), берёт замок машины первым.
+//! (заявка, итог, отмена, подключение машины), берёт замок машины первым. У ждущей раннера
+//! задачи машины ещё нет, и её отмена, закрытие по сроку ожидания и подача задачи владельца
+//! берут замки всех кандидатов несущей (`place::lock_candidates`) раньше строки и события:
+//! иначе расстановка, держащая счётчик событий, ждёт строку, а отмена держит строку и ждёт
+//! счётчик.
 
 pub mod carrier;
 pub mod facts;
@@ -1032,17 +1036,32 @@ pub async fn cancel_in_tx(
     reason: &str,
     correlation_id: Uuid,
 ) -> Result<Option<Job>, sqlx::Error> {
-    let machine: Option<Option<Uuid>> =
-        sqlx::query_scalar("select machine_id from jobs where id=$1")
+    let row: Option<(Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("select machine_id, carrier_id from jobs where id=$1")
             .bind(id)
             .fetch_optional(&mut *conn)
             .await?;
-    let Some(machine) = machine else {
+    let Some((machine, carrier)) = row else {
         return Ok(None);
     };
-    // У ожидающей раннера задачи машины нет: замок машины не нужен, строку держит она сама.
-    if let Some(machine) = machine {
-        lock_machine(conn, machine).await?;
+    match (machine, carrier) {
+        (Some(machine), _) => lock_machine(conn, machine).await?,
+        // У ожидающей раннера задачи машины нет, а расстановка может привязать её в любой
+        // момент: замки машин несущей берутся раньше строки, как у расстановки. Иначе отмена
+        // держит строку и ждёт счётчик событий, который держит расстановка, ждущая эту строку.
+        (None, Some(carrier)) => {
+            place::lock_candidates(conn, carrier).await?;
+            // Пока замков не было, задачу могли привязать: её машина уже под замком
+            // кандидатов, а отозванный раннер берётся отдельно.
+            let bound: Option<Uuid> = sqlx::query_scalar("select machine_id from jobs where id=$1")
+                .bind(id)
+                .fetch_one(&mut *conn)
+                .await?;
+            if let Some(machine) = bound {
+                lock_machine(conn, machine).await?;
+            }
+        }
+        (None, None) => {}
     }
     let Some(job) = lock_row(conn, id).await? else {
         return Ok(None);

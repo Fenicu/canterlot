@@ -3,6 +3,21 @@
 //!
 //! Все деньги в целых копейках. Живое окно одно; создание сериализует замок единственной
 //! строки `cloud_budget`, а частичный уникальный индекс держит то же правило на уровне базы.
+//!
+//! Порядок блокировок (общий с расстановкой и отменой, см. `inplace_jobs`):
+//!
+//! 1. замки машин несущей и её раннеров (`lock_machine`, по возрастанию идентификатора);
+//! 2. строка `cloud_budget` (`for update`), затем замок слота «карточка или окно»
+//!    (`lock_card_slot`);
+//! 3. строки задач: расстановка и отмена берут их `for update`, создание окна — `for share`
+//!    только у ждущих задач облачного спроса;
+//! 4. счётчик событий.
+//!
+//! Создание окна не берёт замков машин и не пишет событий, поэтому в цикл не входит. Ни один
+//! путь не берёт строки ждущих задач раньше строки бюджета или слота карточки: замена
+//! прерванного окна держит строки задач в `retry_pending`, а спрос читает только
+//! `waiting_runner`, и эти строки он не ждёт. Расстановка, отмена ждущей задачи, подача и
+//! перерасстановка по сроку берут замки машин несущей раньше строк (`place::lock_candidates`).
 
 use std::{
     collections::HashMap,
@@ -23,6 +38,13 @@ use super::{
 use crate::config::CloudConfig;
 
 pub type WindowId = Uuid;
+
+/// Окно создано, но облачный раннер ещё не готов: его ждут и задачи, и расстановка.
+pub const COMING: [&str; 3] = ["create_intent", "create_unknown", "identified"];
+
+pub fn coming_states() -> Vec<String> {
+    COMING.iter().map(|state| (*state).to_owned()).collect()
+}
 
 /// Состояния, в которых окно считается живым: сервер может существовать и тарифицироваться.
 /// Живое окно одно, его держит частичный уникальный индекс.
@@ -478,6 +500,20 @@ pub async fn create_in_tx(
     request: CreateRequest,
     auto: Option<AutoGuard<'_>>,
 ) -> Result<WindowId, CreateRefusal> {
+    create_detailed_in_tx(conn, config, pricing, request, auto)
+        .await
+        .map(|(id, _)| id)
+}
+
+/// То же, но вместе с резервом, записанным в окно: пуш и карточка говорят о нём, а не о
+/// числе, посчитанном до транзакции.
+pub async fn create_detailed_in_tx(
+    conn: &mut PgConnection,
+    config: &CloudConfig,
+    pricing: Pricing,
+    request: CreateRequest,
+    auto: Option<AutoGuard<'_>>,
+) -> Result<(WindowId, i64), CreateRefusal> {
     if request.hard_cap_minutes == 0 || request.hard_cap_minutes > MAX_HARD_CAP_MINUTES {
         return Err(CreateRefusal::Invalid("hard_cap_minutes"));
     }
@@ -532,7 +568,7 @@ pub async fn create_in_tx(
             && request.trigger == Trigger::Auto
         {
             let spec = crate::inplace_jobs::place::CloudSpec::from(config);
-            let demand = crate::inplace_jobs::place::cloud_demand(
+            let demand = crate::inplace_jobs::place::cloud_demand_locked(
                 conn,
                 guard.registry,
                 config.carrier_machine_id,
@@ -605,9 +641,10 @@ pub async fn create_in_tx(
                                     compute_kopecks_per_hour, disk_kopecks_per_hour,
                                     price_hourly_kopecks, reservation_kopecks, month,
                                     hard_cap_minutes, drain_grace_minutes, teardown_margin_minutes,
-                                    created_at, profiles, prepare)
+                                    created_at, profiles, prepare,
+                                    cloud_carrier, cloud_rank, cloud_labels)
          values ($1, $2, 'create_intent', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
-                 $15, $16, $17, $18, $19)",
+                 $15, $16, $17, $18, $19, $20, $21, $22)",
     )
     .bind(id)
     .bind(server_name(id))
@@ -633,10 +670,13 @@ pub async fn create_in_tx(
             .as_ref()
             .map(|prepare| serde_json::to_value(prepare).expect("prepare serializes")),
     )
+    .bind(config.carrier_machine_id)
+    .bind(config.rank)
+    .bind(&config.labels)
     .execute(&mut *conn)
     .await?;
     stash_key(id, key);
-    Ok(id)
+    Ok((id, reservation))
 }
 
 /// Замок слота «карточка или окно»: открытие карточки и создание окна идут друг за другом,

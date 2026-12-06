@@ -3025,3 +3025,146 @@ async fn a_gate_job_does_not_wait_for_the_cloud_while_a_lower_runner_is_up() {
     let job = fx.gate(json!({})).await;
     assert_eq!(fx.machine_of(job).await, Some(low));
 }
+
+// ───────── Порядок замков: замки машин → строки задач → счётчик событий ─────────
+
+/// Ждёт, пока запросы других соединений встанут на замках (без сна: уступаем планировщику).
+async fn blocked_backends(pool: &PgPool, at_least: i64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let blocked: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity
+                  where datname = current_database() and cardinality(pg_blocking_pids(pid)) > 0",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if blocked >= at_least {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the transactions reach their locks");
+}
+
+async fn deadlocks(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("select deadlocks from pg_stat_database where datname = current_database()")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Отмена ждущей раннер задачи берёт замки машин несущей раньше строки задачи, как расстановка.
+/// Раньше она держала строку и ждала счётчик событий, который держала расстановка, а та ждала
+/// эту строку. Кто из двоих получит счётчик первым, решает гонка после отпускания, поэтому
+/// круг повторяется: прежний порядок замков ловит взаимную блокировку почти наверняка.
+#[tokio::test]
+async fn cancelling_a_waiting_job_does_not_deadlock_with_the_placement() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut fx = Fx::new(pool).await;
+    let before = deadlocks(&fx.pool).await;
+    for round in 0..8 {
+        let label = format!("round-{round}");
+        let runner = fx.runner(&label, 20, &[&label], 1, false).await;
+        let args = json!({"placement": ["runner"], "labels": [label]});
+        let first = job_id(&fx.auto(args.clone()).await.unwrap());
+        let second = job_id(&fx.auto(args).await.unwrap());
+        fx.connect(runner);
+        // Чужая транзакция держит счётчик событий: расстановка встанет на первой же записи.
+        let mut holder = fx.pool.begin().await.unwrap();
+        let held = fx.job(first).await;
+        inplace_jobs::emit_changed(&mut holder, &held, Uuid::now_v7())
+            .await
+            .unwrap();
+        let placement = tokio::spawn({
+            let (pool, registry, carrier) = (fx.pool.clone(), fx.registry.clone(), fx.carrier);
+            async move { place::place_carrier(&pool, &registry, carrier).await }
+        });
+        blocked_backends(&fx.pool, 1).await;
+        let cancel = tokio::spawn({
+            let pool = fx.pool.clone();
+            async move {
+                canterlot_hub::db::in_tx(&pool, move |conn| {
+                    Box::pin(async move {
+                        inplace_jobs::cancel_in_tx(
+                            conn,
+                            second,
+                            "canceled_by_caller",
+                            Uuid::now_v7(),
+                        )
+                        .await
+                    })
+                })
+                .await
+            }
+        });
+        blocked_backends(&fx.pool, 2).await;
+        holder.commit().await.unwrap();
+        let placed = placement.await.unwrap();
+        let canceled = cancel.await.unwrap();
+        assert!(placed.is_ok(), "round {round}: placement {placed:?}");
+        assert!(canceled.is_ok(), "round {round}: cancel {canceled:?}");
+        assert_eq!(fx.state(second).await, "canceled");
+    }
+    assert_eq!(
+        deadlocks(&fx.pool).await,
+        before,
+        "no deadlock was detected"
+    );
+}
+
+/// Подача задачи владельца берёт замки машин до записи в счётчик событий.
+#[tokio::test]
+async fn an_owner_submission_does_not_deadlock_with_the_placement() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut fx = Fx::new(pool).await;
+    let runner = fx.runner("runner-a", 20, &["kernel-6.12"], 1, false).await;
+    let waiting = job_id(
+        &fx.auto(json!({"placement": ["runner"], "labels": ["kernel-6.12"]}))
+            .await
+            .unwrap(),
+    );
+    fx.connect(runner);
+    let before = deadlocks(&fx.pool).await;
+    // Строку ждущей задачи держит чужая транзакция: расстановка встанет на ней с замками машин.
+    let mut holder = fx.pool.begin().await.unwrap();
+    sqlx::query("select id from jobs where id = $1 for update")
+        .bind(waiting)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let placement = tokio::spawn({
+        let (pool, registry, carrier) = (fx.pool.clone(), fx.registry.clone(), fx.carrier);
+        async move { place::place_carrier(&pool, &registry, carrier).await }
+    });
+    blocked_backends(&fx.pool, 1).await;
+    let submission = tokio::spawn({
+        let (pool, registry, carrier) = (fx.pool.clone(), fx.registry.clone(), fx.carrier);
+        async move {
+            owner::submit(
+                &pool,
+                &registry,
+                carrier,
+                &owner_spec(json!({"placement": ["runner"]})),
+            )
+            .await
+        }
+    });
+    blocked_backends(&fx.pool, 2).await;
+    holder.commit().await.unwrap();
+    placement
+        .await
+        .unwrap()
+        .expect("the placement is not aborted");
+    submission
+        .await
+        .unwrap()
+        .expect("the submission is not aborted");
+    assert_eq!(
+        deadlocks(&fx.pool).await,
+        before,
+        "no deadlock was detected"
+    );
+}
