@@ -9,7 +9,7 @@ use canterlot_worker::adapter::{
     AdapterEvent, InstructionMode, InstructionSpec, InterruptOutcome, LocalFile, SettingsChange,
     SteerOutcome, Transmission, TransmitOutcome,
     claude_code::{
-        input::{InputDriver, InputQueue, LaunchSettings, Next, user_message},
+        input::{CONTROL_TIMEOUT, InputDriver, InputQueue, LaunchSettings, Next, user_message},
         parser::{Parsed, Parser},
         process::{CliProcess, LaunchSpec, SessionArg, StdoutLine},
     },
@@ -713,7 +713,7 @@ async fn one_million_variant_goes_to_set_model_unchanged() {
     })
     .await;
     let mut driver = InputDriver::new(
-        InputQueue::new(launch("ask")).with_control_timeout(Duration::from_secs(1)),
+        InputQueue::new(launch("ask")).with_control_timeout(CONTROL_TIMEOUT),
         Parser::new(),
     );
     let outcome = driver
@@ -756,7 +756,7 @@ async fn model_change_sends_set_model_between_turns_and_rejects_the_input_when_i
     })
     .await;
     let mut driver = InputDriver::new(
-        InputQueue::new(launch("ask")).with_control_timeout(Duration::from_secs(1)),
+        InputQueue::new(launch("ask")).with_control_timeout(CONTROL_TIMEOUT),
         Parser::new(),
     );
     let outcome = driver
@@ -806,10 +806,11 @@ async fn model_change_sends_set_model_between_turns_and_rejects_the_input_when_i
     .unwrap();
     assert!(matches!(outcome, TransmitOutcome::Rejected(ref r) if r == "model_change_failed"));
 
-    // Нет ответа за отведённое время: тот же отказ.
+    // Нет ответа за отведённое время: тот же отказ. Высиживается весь боевой срок,
+    // поэтому внешнее ожидание длиннее него.
     fake.control("none");
     let outcome = tokio::time::timeout(
-        WAIT,
+        CONTROL_TIMEOUT + WAIT,
         driver.transmit(
             &mut fake.cli,
             &with_settings(tx(four, 1, "four"), model("opus")),
@@ -879,7 +880,7 @@ async fn effort_change_goes_to_apply_flag_settings_before_the_next_turn() {
     })
     .await;
     let mut driver = InputDriver::new(
-        InputQueue::new(launch("ask")).with_control_timeout(Duration::from_secs(1)),
+        InputQueue::new(launch("ask")).with_control_timeout(CONTROL_TIMEOUT),
         Parser::new(),
     );
     assert_eq!(driver.queue.validate(Some(&effort("high"))), Ok(()));
