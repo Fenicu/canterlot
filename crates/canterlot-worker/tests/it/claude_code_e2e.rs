@@ -631,13 +631,6 @@ async fn cli_start_failures_have_stable_reasons() {
     }
 }
 
-fn version_count(f: &Fake) -> u32 {
-    std::fs::read_to_string(f.dir.path().join("version-count"))
-        .ok()
-        .and_then(|text| text.trim().parse().ok())
-        .unwrap_or(0)
-}
-
 fn process_alive(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         !matches!(
@@ -650,59 +643,202 @@ fn process_alive(pid: u32) -> bool {
     })
 }
 
-#[tokio::test]
-async fn slow_version_probe_is_retried_not_failed() {
-    let mut f = Fake::new(vec![]);
-    // Первая проба не уложится в срок; вторая ответит сразу.
-    std::fs::write(f.dir.path().join("version-delay"), "300").unwrap();
-    f.adapter.set_cli_version_probe(Duration::from_millis(100));
-    let started = std::time::Instant::now();
-    f.start().await;
-    assert!(
-        started.elapsed() >= Duration::from_millis(90),
-        "the first probe was expected to hit its deadline"
-    );
-    assert_eq!(
-        version_count(&f),
-        2,
-        "the first probe timed out and was retried"
-    );
-    f.close().await;
+fn read_pid(path: &std::path::Path) -> Option<u32> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
 }
 
-#[tokio::test]
-async fn hung_version_probe_fails_with_timeout_and_leaves_no_process() {
+/// Группа процесса из `/proc/<pid>/stat`: пятое поле после имени.
+fn process_group(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(2)?
+        .parse()
+        .ok()
+}
+
+/// Ждёт исчезновения процессов, отдавая очередь рантайму. Часы теста стоят,
+/// поэтому сон здесь ничего бы не сдвинул, а `yield_now` даёт убитым процессам
+/// стать зомби и быть убранными.
+async fn wait_gone(pids: &[u32]) {
+    for _ in 0..100_000 {
+        if !pids.iter().copied().any(process_alive) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("probes {pids:?} survived their timeout");
+}
+
+/// Первая проба блокируется, вторая отвечает сразу. Часы заморожены, поэтому
+/// первая гарантированно не успевает к сроку (процесс не может быть убит раньше,
+/// чем тест увидит его PID), а вторая не соревнуется со сроком: время двигает
+/// только сам тест.
+#[tokio::test(start_paused = true)]
+async fn slow_version_probe_is_retried_not_failed() {
     let _permit = CLI_GATE.lock().await;
     let mut f = Fake::new(vec![]);
-    let marker = f.dir.path().join("probe-pid");
+    let runs = f.dir.path().join("probe-runs");
+    let first = f.dir.path().join("first-probe");
+    let first_pid = f.dir.path().join("first-probe-pid");
     let exe = f.dir.path().join("fake-cli");
     fake_exec::write_executable(
         &exe,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo $$ > '{}'; exec sleep 300; fi\nexit 1\n",
-            marker.display()
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo run >> '{}'; if [ -e '{}' ]; then echo 2.1.311; exit 0; fi; : > '{}'; echo $$ > '{}'; exec sleep 300; fi\nexit 1\n",
+            runs.display(),
+            first.display(),
+            first.display(),
+            first_pid.display()
         ),
         0o700,
     );
     f.adapter.set_cli_version_probe(Duration::from_millis(100));
-    let started = std::time::Instant::now();
-    let error = f.adapter.start(&f.spec, &f.group).await.unwrap_err();
-    assert_eq!(error.to_string(), "cli_version_timeout");
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "the retries are bounded: {:?}",
-        started.elapsed()
+    let (result, pid) = {
+        let start = f.adapter.start(&f.spec, &f.group);
+        tokio::pin!(start);
+        let pid = loop {
+            if let Some(pid) = read_pid(&first_pid) {
+                break pid;
+            }
+            tokio::select! {
+                biased;
+                res = &mut start => match res {
+                    Ok(_) => panic!("the slow probe answered before it blocked"),
+                    Err(error) => panic!("start failed before the first probe blocked: {error}"),
+                },
+                _ = tokio::task::yield_now() => {}
+            }
+        };
+        // Время идёт, пока первая проба жива: её срок истечёт и начнётся вторая.
+        // Как только первая убита, часы снова стоят и вторая отвечает без гонки.
+        let mut first_done = false;
+        let result = loop {
+            if !first_done && !process_alive(pid) {
+                first_done = true;
+            }
+            tokio::select! {
+                biased;
+                res = &mut start => break res,
+                _ = tokio::task::yield_now(), if first_done => {}
+                _ = tokio::time::advance(Duration::from_millis(2)), if !first_done => {}
+            }
+        };
+        (result, pid)
+    };
+    assert!(result.is_ok(), "the second probe answers: {result:?}");
+    assert_eq!(
+        std::fs::read_to_string(&runs).unwrap().lines().count(),
+        2,
+        "the first probe timed out and the second answered"
     );
-    let pid: u32 = std::fs::read_to_string(&marker)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while process_alive(pid) && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(!process_alive(pid), "probe process {pid} survived");
+    wait_gone(&[pid]).await;
+    tokio::time::resume();
+    f.close().await;
+}
+
+/// Проба, убитая по сроку, не оставляет ни обёртку, ни её ребёнка в группе.
+/// Часы заморожены: PID обоих известен тесту до того, как срок может истечь,
+/// поэтому исход не зависит от того, успел ли shell отработать под нагрузкой.
+#[tokio::test(start_paused = true)]
+async fn hung_version_probe_fails_with_timeout_and_leaves_no_process() {
+    let _permit = CLI_GATE.lock().await;
+    let mut f = Fake::new(vec![]);
+    let marker = f.dir.path().join("probe-pid");
+    let child_marker = f.dir.path().join("probe-child-pid");
+    let exe = f.dir.path().join("fake-cli");
+    fake_exec::write_executable(
+        &exe,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo $$ > '{}'; sleep 300 & echo $! > '{}'; wait; fi\nexit 1\n",
+            marker.display(),
+            child_marker.display()
+        ),
+        0o700,
+    );
+    f.adapter.set_cli_version_probe(Duration::from_millis(100));
+    let (error, probe, child) = {
+        let start = f.adapter.start(&f.spec, &f.group);
+        tokio::pin!(start);
+        let (probe, child) = loop {
+            if let (Some(probe), Some(child)) = (read_pid(&marker), read_pid(&child_marker)) {
+                break (probe, child);
+            }
+            tokio::select! {
+                biased;
+                res = &mut start => match res {
+                    Ok(_) => panic!("the probe unexpectedly started"),
+                    Err(error) => panic!("start failed before the probe wrote its pid: {error}"),
+                },
+                _ = tokio::task::yield_now() => {}
+            }
+        };
+        assert!(
+            process_alive(probe),
+            "the probe must be running before its deadline"
+        );
+        assert!(
+            process_alive(child),
+            "the probe's child must be running before the deadline"
+        );
+        assert_eq!(
+            process_group(probe),
+            Some(probe),
+            "the probe leads its own group"
+        );
+        assert_eq!(
+            process_group(child),
+            Some(probe),
+            "the child shares the probe's group"
+        );
+        let error = loop {
+            tokio::select! {
+                biased;
+                res = &mut start => break match res {
+                    Ok(_) => panic!("the hung probe unexpectedly started"),
+                    Err(error) => error,
+                },
+                _ = tokio::time::advance(Duration::from_millis(50)) => {}
+            }
+        };
+        (error, probe, child)
+    };
+    assert_eq!(error.to_string(), "cli_version_timeout");
+    wait_gone(&[probe, child]).await;
+}
+
+/// Повтор пробы ограничен без часов и сна: на таймаут ровно три попытки,
+/// срок повтора вдвое больше первого.
+#[tokio::test]
+async fn version_probe_retries_are_bounded_without_wall_clock() {
+    use canterlot_worker::adapter::cli_version::{self, VersionError};
+    use std::sync::{Arc, Mutex};
+
+    let dir = TempDir::new().unwrap();
+    let exe = dir.path().join("cli");
+    std::fs::write(&exe, b"binary").unwrap();
+    let limits = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&limits);
+    let result = cli_version::cached_check(&exe, Duration::from_millis(10), None, move |limit| {
+        let recorder = Arc::clone(&recorder);
+        async move {
+            recorder.lock().unwrap().push(limit);
+            Err(VersionError::Timeout)
+        }
+    })
+    .await;
+    assert_eq!(result, Err(VersionError::Timeout));
+    assert_eq!(
+        *limits.lock().unwrap(),
+        [
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(20)
+        ],
+        "timeouts are retried exactly three times"
+    );
 }
 
 async fn error_turn(mut frames: Vec<Value>) -> Vec<AdapterEvent> {

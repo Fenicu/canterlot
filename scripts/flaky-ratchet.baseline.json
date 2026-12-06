@@ -277,8 +277,8 @@
       "rust_sleep": 2
     },
     "crates/canterlot-worker/tests/it/claude_code_e2e.rs": {
-      "rust_clock": 15,
-      "rust_sleep": 11
+      "rust_clock": 11,
+      "rust_sleep": 10
     },
     "crates/canterlot-worker/tests/it/claude_code_large_result.rs": {
       "rust_sleep": 2
