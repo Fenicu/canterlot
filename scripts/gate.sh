@@ -167,13 +167,16 @@ step_deploy="${CANTERLOT_GATE_STEP_DEPLOY:-}"
 step_web="${CANTERLOT_GATE_STEP_WEB:-}"
 step_stress="${CANTERLOT_GATE_STEP_STRESS:-}"
 step_needed="${CANTERLOT_GATE_DEPLOY_NEEDED:-}"
+step_release_build="${CANTERLOT_GATE_STEP_RELEASE_BUILD:-}"
+step_release_needed="${CANTERLOT_GATE_RELEASE_BUILD_NEEDED:-}"
 # Конфиг воркера: из него prefer берёт раннеры, а --from-job — data_dir.
 worker_config="${CANTERLOT_WORKER_CONFIG:-$HOME/.config/canterlot/worker.toml}"
 # Подменённый шаг — уже не доказательство качества: такой прогон не имеет права
 # дать аттестацию, которую примет release.sh. Метка живёт и в состоянии, чтобы
 # перезапуск не «отмыл» швы, использованные в первом прогоне.
 seams_active=0
-for seam in "$step_npm" "$step_check" "$step_deploy" "$step_web" "$step_stress" "$step_needed"; do
+for seam in "$step_npm" "$step_check" "$step_deploy" "$step_web" "$step_stress" "$step_needed" \
+    "$step_release_build" "$step_release_needed"; do
     [[ -n "$seam" ]] && seams_active=1
 done
 if ((seams_active)); then
@@ -602,6 +605,31 @@ else
     source scripts/deploy/changed.sh
     deploy_needed() { deploy_tests_needed all; }
 fi
+# Настоящая сборка выпуска нужна, когда с последнего тега менялись её входы (scripts/release-build/,
+# scripts/build-release.sh, docker/release*, служба речи, тулчейн, внешние пакеты Cargo.lock);
+# тот же помощник, что у наборов выката.
+if [[ -n "$step_release_needed" ]]; then
+    release_build_wanted() { [[ "$step_release_needed" == 1 ]]; }
+else
+    if ! declare -F release_build_needed >/dev/null; then
+        # shellcheck disable=SC1091 # путь к scripts/deploy/changed.sh задаётся рабочей копией
+        source scripts/deploy/changed.sh
+    fi
+    release_build_wanted() { release_build_needed ""; }
+fi
+# Причина, по которой настоящая сборка здесь невозможна (пусто — можно). Контейнер гейта (локальный
+# gate-remote.sh и раннер) собирает без docker, а сборочный контейнер туда не вложить: шаг честно
+# пропускается, а собрать вручную можно `scripts/build-release.sh --gate` на машине с docker.
+release_build_unavailable() {
+    local docker=${CANTERLOT_DOCKER:-docker}
+    if [[ "${CANTERLOT_GATE_CONTAINER:-}" == 1 ]]; then
+        printf 'гейт идёт в контейнере без docker\n'
+    elif ! command -v "$docker" >/dev/null 2>&1; then
+        printf 'нет docker (%s)\n' "$docker"
+    elif ! "$docker" info >/dev/null 2>&1; then
+        printf 'docker не отвечает (%s info)\n' "$docker"
+    fi
+}
 
 # Аренда могла ждать долго: начало прогона и HEAD фиксируются после неё.
 sha=$(git rev-parse HEAD)
@@ -673,6 +701,11 @@ if ((rerun)); then
     check_status=$(state_value "$prev" check_exit); check_s=$(state_value "$prev" check_duration_s)
     stress_exit=$(state_value "$prev" stress_exit); stress_s=$(state_value "$prev" stress_duration_s)
     deploy_exit=$(state_value "$prev" deploy_exit); deploy_s=$(state_value "$prev" deploy_duration_s)
+    release_build_exit=$(state_value "$prev" release_build_exit); release_build_s=$(state_value "$prev" release_build_duration_s)
+    release_build_reason=$(state_value "$prev" release_build_reason)
+    # Состояние прогона до появления шага: шаг тогда не шёл.
+    [[ -n "$release_build_exit" ]] || release_build_exit=skipped
+    : "${release_build_s:=0}"
     web_status=$(state_value "$prev" web_exit); web_s=$(state_value "$prev" web_duration_s)
     # Профиль, который шёл в первом проходе, перезапускается и без --stress: иначе
     # упавший нагрузочный шаг тихо стал бы skipped и аттестация скрыла бы провал.
@@ -683,11 +716,12 @@ if ((rerun)); then
 else
     npm_status=0 npm_s=0 check_status=0 check_s=0 stress_exit=skipped stress_s=0 \
         deploy_exit=skipped deploy_s=0 web_status=0 web_s=0
+    release_build_exit=skipped release_build_s=0 release_build_reason=""
 fi
 
 # Что перезапускаем: skip — прошедший шаг берём из состояния, full — весь шаг,
 # tests — только упавшие тесты Rust и наборов выката.
-npm_action=full check_action=full deploy_action=full web_action=full
+npm_action=full check_action=full deploy_action=full web_action=full release_build_action=full
 stress_action=skip
 check_sel="" check_speech_sel="" stress_sel="" deploy_sel=""
 if ((stress_needed)); then
@@ -723,6 +757,10 @@ if ((rerun)); then
     else
         web_action=full
     fi
+    # Сборка выпуска не делится на тесты: прошла или пропущена — берём из состояния, иначе целиком.
+    if [[ "$release_build_exit" == 0 || "$release_build_exit" == skipped ]]; then
+        release_build_action=skip
+    fi
 
     if [[ "$check_action" == tests ]]; then to_rerun+=("${prev_rust[@]}"); fi
     if [[ "$stress_action" == tests ]]; then to_rerun+=("${prev_stress[@]}"); fi
@@ -744,7 +782,7 @@ prev_pass=""
 archive_previous_pass() {
     local n=1 f
     while [[ -e "$log_dir/pass-$n" ]]; do n=$((n + 1)); done
-    for f in npm-ci.log check.log stress.log deploy.log web.log result.txt failures.txt state.tsv deploy; do
+    for f in npm-ci.log check.log stress.log deploy.log release-build.log web.log result.txt failures.txt state.tsv deploy; do
         [[ -e "$log_dir/$f" ]] || continue
         [[ -n "$prev_pass" ]] || { prev_pass=pass-$n; mkdir -p "$log_dir/$prev_pass"; }
         cp -a "$log_dir/$f" "$log_dir/$prev_pass/$f"
@@ -861,6 +899,7 @@ run_gate_step_cmd() {
                     bash scripts/deploy/tests/run.sh
                 fi
                 ;;
+            release_build) bash scripts/build-release.sh --gate ;;
             web) bash scripts/check-web.sh ;;
         esac
     fi
@@ -1132,6 +1171,31 @@ else
     mapfile -t deploy_ids < <(deploy_failures "$log_dir/deploy")
 fi
 
+# --- настоящая сборка выпуска: только когда менялись её входы и есть docker ---
+printf '\n==> scripts/build-release.sh --gate\n'
+if [[ "$release_build_action" == skip ]]; then
+    printf '    release build: переиспользован прошедший шаг (%s%s)\n' "$release_build_exit" "${release_build_reason:+: $release_build_reason}"
+elif ! release_build_wanted; then
+    release_build_exit=skipped release_build_s=0
+    release_build_reason='входы сборки выпуска не менялись с последнего тега'
+    printf '    release build: skipped (%s)\n' "$release_build_reason"
+elif release_build_reason=$(release_build_unavailable) && [[ -n "$release_build_reason" ]]; then
+    release_build_exit=skipped release_build_s=0
+    printf '    release build: skipped, входы сборки выпуска менялись, но собрать нельзя: %s\n' "$release_build_reason"
+    printf '    release build: соберите вручную на машине с docker: scripts/build-release.sh --gate\n'
+else
+    release_build_reason=""
+    s=$SECONDS
+    release_build_exit=0
+    run_gate_step release_build "$step_release_build" full >"$log_dir/release-build.log" 2>&1 || release_build_exit=$?
+    release_build_s=$((SECONDS - s))
+    printf '    release build: %ds, код %s\n' "$release_build_s" "$release_build_exit"
+    if [[ "$release_build_exit" != 0 ]]; then
+        printf '    release build: лог %s/release-build.log, последние строки:\n' "$log_dir"
+        tail -n 15 "$log_dir/release-build.log" | sed 's/^/        /'
+    fi
+fi
+
 # --- вся веб-половина: один прогон ---
 if [[ "$web_action" != skip ]]; then
     printf '\n==> scripts/check-web.sh (%s)\n' "$web_action"
@@ -1182,6 +1246,10 @@ state_add deploy_exit "$deploy_exit"
 state_add deploy_duration_s "$deploy_s"
 state_add deploy_failed "$(step_failure_kind "$deploy_exit" "${deploy_ids[@]}")"
 for id in "${deploy_ids[@]}"; do state_add deploy_fail "$id"; done
+state_add release_build_exit "$release_build_exit"
+state_add release_build_duration_s "$release_build_s"
+state_add release_build_failed "$(step_failure_kind "$release_build_exit")"
+[[ -z "$release_build_reason" ]] || state_add release_build_reason "$release_build_reason"
 state_add web_exit "$web_status"
 state_add web_duration_s "$web_s"
 state_add web_failed "$(step_failure_kind "$web_status")"
@@ -1206,9 +1274,9 @@ mapfile -t stress_summary < <(grep -E 'Summary \[' "$log_dir/stress.log" 2>/dev/
 mapfile -t failed_rust < <(grep -hE '^ +FAIL \[' "$log_dir/check.log" "$log_dir/stress.log" 2>/dev/null | head || true)
 
 {
-    printf '%s npm=%s check=%s %ss stress=%s %ss deploy=%s %ss web=%s %ss\n' \
+    printf '%s npm=%s check=%s %ss stress=%s %ss deploy=%s %ss web=%s %ss release_build=%s %ss\n' \
         "$short" "$npm_status" "$check_status" "$check_s" "$stress_exit" "$stress_s" \
-        "$deploy_exit" "$deploy_s" "$web_status" "$web_s"
+        "$deploy_exit" "$deploy_s" "$web_status" "$web_s" "$release_build_exit" "$release_build_s"
     ((${#rust_summary[@]})) && printf '%s\n' "${rust_summary[@]}"
     ((${#stress_summary[@]})) && printf '%s\n' "${stress_summary[@]}"
     ((${#failed_rust[@]})) && printf '%s\n' "${failed_rust[@]}"
@@ -1232,7 +1300,8 @@ printf 'гейт %s за %ds\n' "$short" "$total_s"
 
 if ((npm_status != 0 || check_status != 0 || web_status != 0)) \
     || [[ "$stress_exit" != 0 && "$stress_exit" != skipped ]] \
-    || [[ "$deploy_exit" != 0 && "$deploy_exit" != skipped ]]; then
+    || [[ "$deploy_exit" != 0 && "$deploy_exit" != skipped ]] \
+    || [[ "$release_build_exit" != 0 && "$release_build_exit" != skipped ]]; then
     printf 'гейт: провал, аттестация не пишется; логи в %s\n' "$log_dir" >&2
     exit 1
 fi
@@ -1295,6 +1364,9 @@ tmp="$attestation.tmp.$$"
     printf 'stress_duration_s=%s\n' "$stress_s"
     printf 'deploy_exit=%s\n' "$deploy_exit"
     printf 'deploy_duration_s=%s\n' "$deploy_s"
+    printf 'release_build_exit=%s\n' "$release_build_exit"
+    printf 'release_build_duration_s=%s\n' "$release_build_s"
+    [[ -z "$release_build_reason" ]] || printf 'release_build_note=%s\n' "$release_build_reason"
     printf 'web_exit=%s\n' "$web_status"
     printf 'web_duration_s=%s\n' "$web_s"
     printf 'logs=%s\n' "$log_dir"

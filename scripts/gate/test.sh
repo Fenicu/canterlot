@@ -28,6 +28,9 @@ export CANTERLOT_WORKER_CONFIG="$tmp/worker.toml"
 shm="$tmp/shm"
 mkdir -p "$shm"
 export CANTERLOT_GATE_SHM="$shm"
+# Настоящая сборка выпуска в тестах не идёт: по умолчанию шаг считается ненужным, а отдельные
+# проверки ниже включают его вместе с подменой команды.
+export CANTERLOT_GATE_RELEASE_BUILD_NEEDED=0
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 out="$tmp/log"
@@ -604,6 +607,87 @@ grep -qF 'check tests [(binary_id(=canterlot-speechx::t) & test(=speech::t))] sp
     || fail "крейт canterlot-speechx принят за речь: $speech_call"
 unset FAKE_CHECK_FAIL
 
+# --- настоящая сборка выпуска: шаг гейта по изменённым входам ---
+# Нужна — идёт `build-release.sh --gate` (в тесте подменена командой); нужна, но docker нет или
+# гейт в контейнере — честный skipped с причиной в состоянии и аттестации; не нужна — skipped.
+# shellcheck disable=SC2016 # подмена исполняется через bash -c, где переменные раскрываются
+fake_rb='echo "release_build $GATE_STEP_MODE" >>"$GATE_FAKE_CALLS"; echo "build log line"; exit "${FAKE_RB_EXIT:-0}"'
+fake_docker_ok="$tmp/fake-docker-ok"
+printf '#!/bin/sh\nexit 0\n' >"$fake_docker_ok"
+chmod 0755 "$fake_docker_ok"
+fake_docker_down="$tmp/fake-docker-down"
+printf '#!/bin/sh\nexit 1\n' >"$fake_docker_down"
+chmod 0755 "$fake_docker_down"
+rb_env=(
+    env CANTERLOT_NO_LEASE=1 CANTERLOT_GATE_DEPLOY_NEEDED=0
+    CANTERLOT_GATE_STEP_NPM="$fake_npm" CANTERLOT_GATE_STEP_CHECK='exit 0'
+    CANTERLOT_GATE_STEP_DEPLOY="$fake_deploy" CANTERLOT_GATE_STEP_WEB="$fake_web"
+    CANTERLOT_GATE_STEP_RELEASE_BUILD="$fake_rb"
+)
+rb_repo() {
+    local dir="$tmp/g-rb-$1"
+    new_gate_repo "$dir"
+    printf '%s' "$dir"
+}
+rb_state() { printf '%s/.superpowers/gate/%s/state.tsv' "$1" "$(git -C "$1" rev-parse --short=8 HEAD)"; }
+# Входы не менялись: шаг не идёт, причина записана.
+g_rb=$(rb_repo none)
+: >"$GATE_FAKE_CALLS"
+run 0 "${rb_env[@]}" CANTERLOT_GATE_RELEASE_BUILD_NEEDED=0 CANTERLOT_DOCKER="$fake_docker_ok" \
+    bash "$g_rb/scripts/gate.sh" --no-attest
+grep -q '^release_build' "$GATE_FAKE_CALLS" && fail 'сборка выпуска пошла без изменённых входов'
+grep -qF $'release_build_exit\tskipped' "$(rb_state "$g_rb")" || fail 'нет release_build_exit=skipped'
+grep -qF $'release_build_reason\tвходы сборки выпуска не менялись' "$(rb_state "$g_rb")" || fail 'нет причины пропуска'
+# Входы менялись, docker есть: идёт, код 0.
+g_rb=$(rb_repo run)
+: >"$GATE_FAKE_CALLS"
+run 0 "${rb_env[@]}" CANTERLOT_GATE_RELEASE_BUILD_NEEDED=1 CANTERLOT_DOCKER="$fake_docker_ok" \
+    bash "$g_rb/scripts/gate.sh" --no-attest
+grep -qF 'release_build full' "$GATE_FAKE_CALLS" || fail 'сборка выпуска не пошла'
+grep -qF $'release_build_exit\t0' "$(rb_state "$g_rb")" || fail 'нет release_build_exit=0'
+grep -q 'release_build=0 ' "$g_rb/.superpowers/gate/$(git -C "$g_rb" rev-parse --short=8 HEAD)/result.txt" \
+    || fail 'result.txt не несёт release_build'
+# Провал сборки проваливает гейт; перезапуск гоняет её заново целиком, а прошедшие шаги не трогает.
+g_rb=$(rb_repo fail)
+export FAKE_RB_EXIT=3
+run 1 "${rb_env[@]}" CANTERLOT_GATE_RELEASE_BUILD_NEEDED=1 CANTERLOT_DOCKER="$fake_docker_ok" \
+    bash "$g_rb/scripts/gate.sh" --no-attest
+grep -qF 'build log line' "$out" || fail 'провал сборки не показал хвост лога'
+grep -qF $'release_build_exit\t3' "$(rb_state "$g_rb")" || fail 'нет release_build_exit=3'
+export FAKE_RB_EXIT=0
+: >"$GATE_FAKE_CALLS"
+run 0 "${rb_env[@]}" CANTERLOT_GATE_RELEASE_BUILD_NEEDED=1 CANTERLOT_DOCKER="$fake_docker_ok" \
+    bash "$g_rb/scripts/gate.sh" --rerun-failed --no-attest
+grep -qF 'release_build full' "$GATE_FAKE_CALLS" || fail 'перезапуск не повторил сборку выпуска'
+if grep -qE '^(npm|deploy|web) ' "$GATE_FAKE_CALLS"; then fail 'перезапуск сборки задел прошедшие шаги'; fi
+unset FAKE_RB_EXIT
+# Нужна, но docker нет или не отвечает: skipped с причиной и подсказкой, гейт не падает.
+for docker_case in "$tmp/no-such-docker:нет docker" "$fake_docker_down:docker не отвечает"; do
+    g_rb=$(rb_repo "nodocker-$(basename "${docker_case%%:*}")")
+    : >"$GATE_FAKE_CALLS"
+    run 0 "${rb_env[@]}" CANTERLOT_GATE_RELEASE_BUILD_NEEDED=1 CANTERLOT_DOCKER="${docker_case%%:*}" \
+        bash "$g_rb/scripts/gate.sh" --no-attest
+    grep -q '^release_build' "$GATE_FAKE_CALLS" && fail "сборка выпуска пошла без docker: ${docker_case#*:}"
+    grep -qF "${docker_case#*:}" "$out" || { cat "$out" >&2; fail "нет причины пропуска: ${docker_case#*:}"; }
+    grep -qF 'scripts/build-release.sh --gate' "$out" || fail 'нет подсказки собрать вручную'
+    grep -qF $'release_build_exit\tskipped' "$(rb_state "$g_rb")" || fail 'пропуск без docker не записан'
+    grep -qF "release_build_reason	${docker_case#*:}" "$(rb_state "$g_rb")" || fail 'причина пропуска не записана в состояние'
+done
+# Гейт в контейнере: то же самое, docker в нём заглушка и не должен считаться рабочим.
+g_rb=$(rb_repo container)
+: >"$GATE_FAKE_CALLS"
+run 0 "${rb_env[@]}" CANTERLOT_GATE_RELEASE_BUILD_NEEDED=1 CANTERLOT_GATE_CONTAINER=1 CANTERLOT_DOCKER="$fake_docker_ok" \
+    bash "$g_rb/scripts/gate.sh" --no-attest
+grep -q '^release_build' "$GATE_FAKE_CALLS" && fail 'сборка выпуска пошла в контейнере гейта'
+grep -qF 'гейт идёт в контейнере без docker' "$out" || fail 'нет причины пропуска в контейнере'
+# Аттестация несёт ключ и причину пропуска (чистый коммит, настоящий путь аттестации).
+g_rb=$(rb_repo attest)
+run 0 "${rb_env[@]}" CANTERLOT_GATE_RELEASE_BUILD_NEEDED=1 CANTERLOT_DOCKER="$tmp/no-such-docker" \
+    bash "$g_rb/scripts/gate.sh"
+att="$g_rb/.superpowers/gate/$(git -C "$g_rb" rev-parse HEAD).ok"
+grep -qx 'release_build_exit=skipped' "$att" || fail 'аттестация без release_build_exit=skipped'
+grep -qx 'release_build_note=нет docker (.*)' "$att" || fail 'аттестация без причины пропуска'
+
 # --- нагрузочный профиль stress: версия X.Y.0, --stress и перезапуск ---
 # Подмена stress пишет свой junit и падает на FAKE_STRESS_FAIL, как настоящий профиль.
 # shellcheck disable=SC2016 # переменные раскрываются внутри bash -c
@@ -779,7 +863,9 @@ fi
 fake_worker="$PWD/scripts/gate/fake-worker"
 fake_docker="$PWD/scripts/gate/fake-docker"
 export FAKE_WORKER_CALLS="$tmp/worker-calls"
-runner_env=(env CANTERLOT_WORKER_BIN="$fake_worker" FAKE_WORKER_OUT="$tmp/worker-out")
+# Гейт на раннере не гоняет локальных шагов: шов сборки выпуска считался бы тестовым швом и помечал
+# бы аттестацию test_seams=1, которой здесь быть не должно.
+runner_env=(env -u CANTERLOT_GATE_RELEASE_BUILD_NEEDED CANTERLOT_WORKER_BIN="$fake_worker" FAKE_WORKER_OUT="$tmp/worker-out")
 reset_worker() {
     : >"$FAKE_WORKER_CALLS"
     rm -rf "$tmp/worker-out"
@@ -975,7 +1061,7 @@ grep -q 'продолжает работать' "$out" || { cat "$out" >&2; fail
 job_id=00000000-0000-4000-8000-0000000000aa
 job_data="$tmp/job-data"
 printf 'data_dir = "%s"\n' "$job_data" >"$tmp/worker-job.toml"
-job_env=(env CANTERLOT_WORKER_CONFIG="$tmp/worker-job.toml" CANTERLOT_WORKER_BIN=/nonexistent/canterlot-worker)
+job_env=(env -u CANTERLOT_GATE_RELEASE_BUILD_NEEDED CANTERLOT_WORKER_CONFIG="$tmp/worker-job.toml" CANTERLOT_WORKER_BIN=/nonexistent/canterlot-worker)
 # put_job_outputs <корень job-outputs> <sha>: зелёный результат раннера для этого sha.
 put_job_outputs() {
     local out_dir="$1/$job_id/.gate-out" sha=$2

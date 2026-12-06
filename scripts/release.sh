@@ -665,7 +665,8 @@ preconditions() {
         fi
         if [[ $key == *_exit && $value != 0 \
             && ! ($key == deploy_exit && $value == skipped) \
-            && ! ($key == stress_exit && $value == skipped) ]]; then
+            && ! ($key == stress_exit && $value == skipped) \
+            && ! ($key == release_build_exit && $value == skipped) ]]; then
             refuse "the gate attestation $att records $key=$value"
         fi
     done <"$att"

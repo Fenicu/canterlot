@@ -41,6 +41,18 @@ grep -q 'Использование' "$out" || fail "--help не печатае�
 run 1 bash "$build" v0.0.0 --local
 grep -q 'локального тега v0.0.0 нет' "$out" || fail "нет отказа для отсутствующего тега"
 
+# --gate: проверочная сборка HEAD без тега (её зовёт гейт). С тегом не сочетается; без docker (или на
+# грязном дереве, тогда отказ раньше) падает, не обращаясь ни к origin, ни к сети.
+run 2 bash "$build" --gate v1.2.3
+grep -q 'не сочетается с тегом' "$out" || { cat "$out" >&2; fail "--gate принял тег"; }
+run 1 env CANTERLOT_DOCKER=/nonexistent/canterlot-docker bash "$build" --gate
+grep -qE 'нет docker|рабочая копия грязная' "$out" || { cat "$out" >&2; fail "--gate без docker не отказал"; }
+if grep -q 'ls-remote\|origin:' "$out"; then fail "--gate обратился к origin"; fi
+# Тег, origin и dist проверочной сборке не нужны, а публикующие шаги в ней не достижимы.
+# shellcheck disable=SC2016 # ищется буквальный текст скрипта
+grep -qF 'if ((gate_build)); then
+    rm -rf -- "$staging"' "$build" || fail "--gate оставляет результат в dist"
+
 tag=$(git tag -l 'v*' --sort=-v:refname | sed -n '1p')
 if [[ -z "$tag" ]]; then
     echo 'пропуск проверок с тегом: в репозитории нет тегов v*'

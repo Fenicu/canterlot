@@ -187,7 +187,8 @@ lease_self_wrap gate gate bash "$(realpath "$0")" "$@"
 2. `scripts/check.sh --all --no-web` — версия, fmt, clippy, nextest и `canterlot-speech`; флаг `--no-web` снимает только веб-этап, остальные шаги не меняются;
 3. `cargo nextest run --profile stress` — нагрузочные тесты с полным числом кругов; шаг идёт при версии `X.Y.0` или с `--stress`, а патч-выпуски его пропускают (`stress_exit=skipped`);
 4. `scripts/deploy/tests/run.sh` — только если с последнего тега `vX.Y.Z` менялась обвязка выката (на коммите, который сам уже помечен тегом, база — предыдущий тег, иначе diff был бы пуст; тега раньше нет — наборы идут); идёт отдельным шагом, чтобы тайминговые наборы не пересекались с тяжёлыми проверками, в аттестацию пишется `deploy_exit=0` или `deploy_exit=skipped`;
-5. `scripts/check-web.sh` — сверка типов API, svelte-check, eslint, token lint, vitest, две сборки PWA и `vitest.build`.
+5. `scripts/build-release.sh --gate` — настоящая контейнерная сборка выпуска на HEAD (те же образ, `in-container.sh` и проверки состава, что у `release.sh ship`), но без тега, `origin` и публикации: результат во временном каталоге проверяется и удаляется, `dist` не остаётся. Шаг идёт только если с последнего тега `vX.Y.Z` (та же база, что у наборов выката) менялись входы сборки: `scripts/release-build/`, `scripts/build-release.sh`, `docker/release*`, `crates/canterlot-speech/` (transcribe.cpp собирается CMake), `rust-toolchain.toml`, `.cargo/` или внешние пакеты `Cargo.lock` (версии крейтов самого репозитория, которые правит подготовка выпуска, не в счёт). Без таких правок в аттестацию пишется `release_build_exit=skipped` и `release_build_note=входы сборки выпуска не менялись с последнего тега`. Если входы менялись, но собрать нельзя — нет docker, он не отвечает на `docker info` или гейт идёт в контейнере (`gate-remote.sh`, гейт на раннере: в нём docker только заглушка базы), — шаг честно пропускается с причиной (`release_build_exit=skipped`, `release_build_note=<причина>`, тот же текст в выводе и в `state.tsv` как `release_build_reason`), и тогда сборку нужно запустить вручную на машине с docker: `scripts/build-release.sh --gate` (чистое дерево, лог `.superpowers/gate/<sha8>/release-build.log` у гейта, у ручного запуска — в stdout). Провал сборки проваливает гейт, а `--rerun-failed` повторяет шаг целиком. `release.sh ship` принимает `release_build_exit=skipped`, а ненулевой код отказывает.
+6. `scripts/check-web.sh` — сверка типов API, svelte-check, eslint, token lint, vitest, две сборки PWA и `vitest.build`.
 
 Гейт гоняет веб ровно один раз и не собирает web отдельным шагом — `check-web.sh` собирает сам.
 
@@ -210,7 +211,12 @@ TMPDIR в памяти нужен из-за fsync: e2e-тест воркера �
 прогона ровно этого HEAD при чистом дереве, берёт ту же аренду `gate` и
 перезапускает только упавшие шаги: прошедшие не вызываются, шаг с
 `*_failed=tests` получает точный фильтр (`binary_id(=…) & test(=…)` для nextest,
-`RUN_SUITES` для наборов выката), шаг с `*_failed=other` идёт целиком.
+`RUN_SUITES` для наборов выката), шаг с `*_failed=other` идёт целиком. Упавшие
+тесты `canterlot-speech` (binary id `canterlot-speech` или `canterlot-speech::<цель>`)
+`check.sh --all` гоняет отдельным запуском после воркспейса, поэтому и перезапуск делит
+выбор: воркспейс идёт как `cargo nextest run --workspace --exclude canterlot-speech`,
+речь — отдельным `cargo nextest run -p canterlot-speech` с тем же профилем; запуск без
+своих упавших тестов пропускается, но второй всё равно идёт, если первый упал.
 У веба идентичностей тестов больше нет, поэтому его провал всегда считается
 `other` и повторяет шаг целиком. Каждая идентичность попадает в `rerun_done`;
 повторный `--rerun-failed` для неё отказывает, а повторное падение проваливает гейт.
@@ -310,7 +316,10 @@ scripts/release.sh ship 1.35.0 --full   # то же без быстрого пу
 ```bash
 scripts/build-release.sh v1.24.0            # сборочная машина (CANTERLOT_BUILD_HOST, по умолчанию canterlot-build)
 scripts/build-release.sh v1.24.0 --local    # та же сборка на местном docker
+scripts/build-release.sh --gate             # проверочная сборка HEAD без тега: ничего не публикуется, dist не остаётся
 ```
+
+`--gate` — тот же контейнер и те же проверки состава, но берёт закоммиченный HEAD (дерево должно быть чистым), версию читает из `Cargo.toml`, не смотрит на `origin` и после проверок удаляет результат; его зовёт гейт, когда менялись входы сборки (см. «Полный гейт»), и руками его запускают, если гейт этот шаг пропустил из-за отсутствия docker.
 
 Тег должен быть локально и на origin. На сборочной машине нужны ssh-доступ (алиас `canterlot-build`), работающий docker и bare-репозиторий `~/canterlot.git`. Скрипт:
 

@@ -5,6 +5,10 @@
 #
 #   scripts/build-release.sh vX.Y.Z            сборка на CANTERLOT_BUILD_HOST (по умолчанию canterlot-build)
 #   scripts/build-release.sh vX.Y.Z --local    та же сборка на локальном docker (для проверки)
+#   scripts/build-release.sh --gate            проверочная сборка HEAD на локальном docker без тега:
+#                                              тот же контейнер и те же проверки состава, но ничего
+#                                              не публикуется и dist не остаётся; её зовёт гейт,
+#                                              когда менялись входы сборки выпуска
 #
 # Почему контейнер: сборочная машина — Arch с glibc 2.44, а прод — Debian 13 с
 # glibc 2.41. Сборка в debian:trixie даёт бинарники, которые запускаются на проде.
@@ -17,7 +21,7 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-    echo "Использование: scripts/build-release.sh vX.Y.Z [--local]" >&2
+    echo "Использование: scripts/build-release.sh vX.Y.Z [--local] | scripts/build-release.sh --gate" >&2
 }
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$repo"
@@ -33,9 +37,13 @@ dockerfile="$repo/docker/release-build/Dockerfile"
 in_container="$repo/scripts/release-build/in-container.sh"
 tag=""
 mode=remote
+gate_build=0
+gate_note=""
+src_prefix=""
 while (($#)); do
     case "$1" in
         --local) mode=local ;;
+        --gate) gate_build=1; mode=local; gate_note=" (проверочная сборка гейта)"; src_prefix="gate-" ;;
         -h | --help) usage; exit 0 ;;
         v[0-9]*.[0-9]*.[0-9]*) tag=$1 ;;
         *) usage; exit 2 ;;
@@ -58,19 +66,33 @@ q() { printf '%q' "$1"; }
 default_native_settings="-DGGML_NATIVE=OFF -DTRANSCRIBE_USE_SYSTEM_BLAS=OFF"
 
 phase "проверка предусловий"
-[[ -n "$tag" ]] || { usage; exit 2; }
-[[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "неверный тег: $tag (ожидался vX.Y.Z)" >&2; exit 2; }
-version=${BASH_REMATCH[1]}
+if ((gate_build)); then
+    # Проверочная сборка берёт HEAD и версию из Cargo.toml; тег, origin и dist ей не нужны.
+    [[ -z "$tag" ]] || { echo "--gate не сочетается с тегом" >&2; usage; exit 2; }
+    version=$(sed -n 's/^version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' "$repo/Cargo.toml" | head -n 1)
+    [[ -n "$version" ]] || die "в Cargo.toml нет версии [workspace.package]"
+    tag="gate-v$version"
+else
+    [[ -n "$tag" ]] || { usage; exit 2; }
+    [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || { echo "неверный тег: $tag (ожидался vX.Y.Z)" >&2; exit 2; }
+    version=${BASH_REMATCH[1]}
+fi
 [[ -f "$dockerfile" && -f "$in_container" ]] || die "в $repo нет docker/release-build/Dockerfile или scripts/release-build/in-container.sh"
 [[ -f "$repo/rust-toolchain.toml" ]] || die "в $repo нет rust-toolchain.toml"
-git -C "$repo" rev-parse --verify --quiet "refs/tags/$tag" >/dev/null \
-    || die "локального тега $tag нет: сначала поставьте и запушьте его"
-commit=$(git -C "$repo" rev-parse --verify "$tag^{commit}")
+if ((gate_build)); then
+    rev=HEAD
+    [[ -z "$(git -C "$repo" status --porcelain)" ]] || die "рабочая копия грязная: проверочная сборка берёт только закоммиченный HEAD"
+else
+    git -C "$repo" rev-parse --verify --quiet "refs/tags/$tag" >/dev/null \
+        || die "локального тега $tag нет: сначала поставьте и запушьте его"
+    rev=$tag
+fi
+commit=$(git -C "$repo" rev-parse --verify "$rev^{commit}")
 commit_time=$(git -C "$repo" log -1 --format=%ct "$commit")
-sha12=$(git -C "$repo" rev-parse --short=12 "$tag^{commit}")
+sha12=$(git -C "$repo" rev-parse --short=12 "$rev^{commit}")
 dist_root=${CANTERLOT_DIST_ROOT:-.superpowers/deploy/dist}
 dist="$dist_root/$sha12"
-[[ ! -e "$dist" ]] || die "каталог $dist уже существует: выпуск уже собран (удалите его вручную, если нужна пересборка)"
+((gate_build)) || [[ ! -e "$dist" ]] || die "каталог $dist уже существует: выпуск уже собран (удалите его вручную, если нужна пересборка)"
 docker_cmd=${CANTERLOT_DOCKER:-docker}
 if [[ "$mode" == local ]]; then
     command -v "$docker_cmd" >/dev/null || die "нет docker ($docker_cmd): --local собирает на этой машине"
@@ -78,27 +100,31 @@ else
     host=${CANTERLOT_BUILD_HOST:-canterlot-build}
     command -v ssh >/dev/null || die "нет ssh"
 fi
-log "выпуск $tag ($sha12), режим $mode"
+log "выпуск $tag ($sha12), режим $mode$gate_note"
 phase_done "предусловия"
 
 # Тег на origin должен указывать на тот же коммит, иначе соберём не то, что опубликуем.
-phase "проверка тега на origin"
-if ! refs=$(git -C "$repo" ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" 2>&1); then
-    die "не удалось прочитать теги origin: $refs"
+if ((gate_build)); then
+    log "проверка тега на origin пропущена: проверочная сборка ничего не публикует"
+else
+    phase "проверка тега на origin"
+    if ! refs=$(git -C "$repo" ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" 2>&1); then
+        die "не удалось прочитать теги origin: $refs"
+    fi
+    remote_commit=""
+    direct_commit=""
+    while read -r oid ref; do
+        [[ -n "${oid:-}" ]] || continue
+        case "$ref" in
+            "refs/tags/$tag^{}") remote_commit=$oid ;;
+            "refs/tags/$tag") direct_commit=$oid ;;
+        esac
+    done <<<"$refs"
+    [[ -n "$remote_commit" ]] || remote_commit=$direct_commit
+    [[ "$remote_commit" == "$commit" ]] || die "на origin тег $tag указывает на '${remote_commit:-ничего}', а локально на $commit"
+    log "origin: $tag -> $commit"
+    phase_done "тег на origin"
 fi
-remote_commit=""
-direct_commit=""
-while read -r oid ref; do
-    [[ -n "${oid:-}" ]] || continue
-    case "$ref" in
-        "refs/tags/$tag^{}") remote_commit=$oid ;;
-        "refs/tags/$tag") direct_commit=$oid ;;
-    esac
-done <<<"$refs"
-[[ -n "$remote_commit" ]] || remote_commit=$direct_commit
-[[ "$remote_commit" == "$commit" ]] || die "на origin тег $tag указывает на '${remote_commit:-ничего}', а локально на $commit"
-log "origin: $tag -> $commit"
-phase_done "тег на origin"
 
 # --- удалённая машина ---
 remote() { ssh -n -o BatchMode=yes -o ConnectTimeout=15 "$host" "$1" </dev/null; }
@@ -142,7 +168,7 @@ if [[ "$mode" == remote ]]; then
 else
     common=$(cd "$repo" && cd "$(git rev-parse --git-common-dir)" && pwd)
     worktree_parent="$common/canterlot-release-build"
-    src="$worktree_parent/src-$sha12"
+    src="$worktree_parent/src-$src_prefix$sha12"
     mkdir -p "$worktree_parent"
     if [[ -e "$src" ]]; then
         git -C "$repo" worktree remove --force "$src" || die "не удалось убрать старую рабочую копию $src"
@@ -165,9 +191,9 @@ phase_done "рабочая копия"
 
 # --- образ ---
 phase "сборочный образ"
-rust_version=$(git -C "$repo" show "$tag:rust-toolchain.toml" | sed -n 's/^channel = "\(.*\)"/\1/p')
+rust_version=$(git -C "$repo" show "$rev:rust-toolchain.toml" | sed -n 's/^channel = "\(.*\)"/\1/p')
 [[ -n "$rust_version" ]] || die "в rust-toolchain.toml тега $tag нет channel"
-image_tag=$({ cat "$dockerfile"; git -C "$repo" show "$tag:rust-toolchain.toml"; } | sha256sum | cut -c1-12)
+image_tag=$({ cat "$dockerfile"; git -C "$repo" show "$rev:rust-toolchain.toml"; } | sha256sum | cut -c1-12)
 image="canterlot-release-build:$image_tag"
 log "образ $image (Rust $rust_version)"
 if [[ "$mode" == remote ]]; then
@@ -323,8 +349,13 @@ done
 log "файлов: $(find "$staging" -type f | wc -l), SHA256SUMS и RELEASE сходятся"
 phase_done "проверка"
 
-mv "$staging" "$dist" || die "не удалось переименовать $staging в $dist"
-log "выпуск готов: $dist"
+if ((gate_build)); then
+    rm -rf -- "$staging"
+    log "проверочная сборка $sha12 прошла: состав и суммы сходятся, результат не сохранён"
+else
+    mv "$staging" "$dist" || die "не удалось переименовать $staging в $dist"
+    log "выпуск готов: $dist"
+fi
 
 # --- уборка ---
 phase "уборка"
@@ -346,4 +377,8 @@ else
 fi
 phase_done "уборка"
 
-printf '\nготово за %ds: %s\n' $((SECONDS - started)) "$dist"
+if ((gate_build)); then
+    printf '\nготово за %ds: проверочная сборка %s\n' $((SECONDS - started)) "$sha12"
+else
+    printf '\nготово за %ds: %s\n' $((SECONDS - started)) "$dist"
+fi

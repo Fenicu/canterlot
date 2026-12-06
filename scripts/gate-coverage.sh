@@ -44,6 +44,10 @@ has "$code" 'bash scripts/check.sh --all --no-web' \
     || fail 'gate.sh не зовёт check.sh --all --no-web'
 has "$code" 'bash scripts/check-web.sh' \
     || fail 'gate.sh не зовёт check-web.sh'
+# Настоящая сборка выпуска — шаг гейта по изменённым входам: тот же сборочный скрипт в проверочном
+# режиме, без тега и публикации (scripts/build-release.sh --gate).
+has "$code" 'bash scripts/build-release.sh --gate' \
+    || fail 'gate.sh не зовёт scripts/build-release.sh --gate'
 # Нагрузочный профиль — отдельный шаг гейта: он идёт при версии X.Y.0 или с --stress.
 has "$code" -- '--profile stress' || fail 'gate.sh не запускает профиль stress'
 has "$code" -- '--stress' || fail 'gate.sh не принимает --stress'
@@ -106,7 +110,7 @@ if has "$container_code" -E 'scripts/check(-web)?\.sh|npm (ci|run)|deploy/tests/
 fi
 # Тестовые швы подменяют или пропускают шаги: в контейнерном пути их быть не должно.
 for f in "$in_container" "$runner_gate" "$gate_remote"; do
-    if has "$(uncommented "$f")" -E 'CANTERLOT_GATE_(STEP_|DEPLOY_NEEDED)'; then
+    if has "$(uncommented "$f")" -E 'CANTERLOT_GATE_(STEP_|DEPLOY_NEEDED|RELEASE_BUILD_NEEDED)'; then
         fail "$f задаёт тестовые швы CANTERLOT_GATE_*: шаги гейта были бы подменены или пропущены"
     fi
 done

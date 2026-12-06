@@ -5,6 +5,7 @@
 #   deploy_tests_needed fast BASE   diff от merge-base BASE плюс неотслеживаемые
 #   deploy_tests_needed all         diff от последнего тега vX.Y.Z, не стоящего на HEAD;
 #                                   такого тега нет — гнать
+#   release_build_needed [BASE]     то же для настоящей сборки выпуска (шаг гейта)
 #
 # 0 — гнать наборы, 1 — пропустить.
 #
@@ -31,22 +32,70 @@ deploy_changed() {
     return 1
 }
 
+# База режима all — последний тег выпуска, который НЕ стоит на самом HEAD. На уже помеченном
+# коммите (ship ставит тег первой фазой; тег руками до гейта) собственный тег дал бы
+# пустой diff, и гейт записал бы deploy_exit=skipped для коммита, меняющего обвязку.
+# Нет родителя или более раннего тега — сравнивать не с чем: код 1.
+release_base() {
+    if git describe --tags --exact-match --match 'v[0-9]*' HEAD >/dev/null 2>&1; then
+        git describe --tags --abbrev=0 --match 'v[0-9]*' 'HEAD^' 2>/dev/null
+    else
+        git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null
+    fi
+}
+
 deploy_tests_needed() {
     local mode=${1:-} base=${2:-} paths
     if [[ "$mode" == all ]]; then
-        # База — последний тег выпуска, который НЕ стоит на самом HEAD. На уже помеченном
-        # коммите (ship ставит тег первой фазой; тег руками до гейта) собственный тег дал бы
-        # пустой diff, и гейт записал бы deploy_exit=skipped для коммита, меняющего обвязку.
-        # Нет родителя или более раннего тега — сравнивать не с чем: гнать.
-        if git describe --tags --exact-match --match 'v[0-9]*' HEAD >/dev/null 2>&1; then
-            base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 'HEAD^' 2>/dev/null) || return 0
-        else
-            base=$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null) || return 0
-        fi
+        base=$(release_base) || return 0
     fi
     [[ -n "$base" ]] || return 0
     paths=$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u) || return 0
     deploy_changed <<<"$paths"
+}
+
+# Входы настоящей сборки выпуска (scripts/build-release.sh в контейнере): сам сборочный
+# инструмент, образ, служба речи (transcribe.cpp собирается CMake) и параметры тулчейна.
+# Cargo.lock отдельно: версия выпуска правит в нём строки своих крейтов в каждом выпуске,
+# а сборку C-зависимостей меняют только чужие пакеты (см. release_lock_changed).
+release_build_path() {
+    case "$1" in
+        scripts/release-build/* | scripts/build-release.sh | docker/release* | \
+            crates/canterlot-speech/* | rust-toolchain.toml | .cargo/*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+# Пакеты Cargo.lock без крейтов самого репозитория (name = "canterlot-…"), чтобы их версия
+# при выпуске не считалась сменой зависимостей.
+release_lock_packages() {
+    awk 'BEGIN { RS = ""; ORS = "\n\n" } $0 !~ /^\[\[package\]\]\nname = "canterlot-/'
+}
+
+# 0 — внешние зависимости в Cargo.lock отличаются от базы (или базу прочесть нельзя).
+release_lock_changed() {
+    local base=$1 before after
+    [[ -f Cargo.lock ]] || return 1
+    before=$(git show "$base:Cargo.lock" 2>/dev/null | release_lock_packages) || return 0
+    after=$(release_lock_packages <Cargo.lock)
+    [[ "$before" != "$after" ]]
+}
+
+# 0 — настоящая сборка выпуска нужна: с последнего тега выпуска (как у наборов выката) менялись
+# её входы или внешние зависимости Rust. Нет тега — нужна.
+#   release_build_needed [BASE]   BASE по умолчанию — release_base
+release_build_needed() {
+    local base=${1:-} path
+    if [[ -z "$base" ]]; then
+        base=$(release_base) || return 0
+    fi
+    while IFS= read -r path; do
+        [[ -n "$path" ]] || continue
+        release_build_path "$path" && return 0
+    done < <({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)
+    release_lock_changed "$base"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
