@@ -859,3 +859,78 @@ async fn an_owner_job_run_on_this_machine_may_still_submit_jobs() {
     assert!(ok, "{err}");
     assert_eq!(fx.hub.specs.lock().unwrap().len(), 3, "{err}");
 }
+
+/// Предпроверка расписания: команду присылает владелец через хаб, но запускает её сам воркер,
+/// поэтому без охраны она подавала бы задачи на другие машины так же, как `job_run` сессии.
+fn precheck_request(
+    dir: &Path,
+    fx: &Fixture,
+    command: &str,
+) -> canterlot_proto::worker::v1::SchedulePrecheck {
+    let shell = format!(
+        "CANTERLOT_JOBS_SOCKET={socket} {command}",
+        socket = quoted(&fx.socket.to_string_lossy()),
+    );
+    canterlot_proto::worker::v1::SchedulePrecheck {
+        attempt_id: Uuid::now_v7().to_string(),
+        workdir: dir.to_string_lossy().into_owned(),
+        command: shell,
+        timeout_seconds: 30,
+    }
+}
+
+async fn run_precheck(
+    dir: &Path,
+    request: canterlot_proto::worker::v1::SchedulePrecheck,
+) -> (i32, String) {
+    use canterlot_proto::worker::v1::precheck_result::Outcome;
+    let result = canterlot_worker::machine::precheck::run_with(
+        request,
+        vec![dir.to_path_buf()],
+        Duration::from_secs(20),
+        None,
+    )
+    .await;
+    match result.outcome.unwrap() {
+        Outcome::Finished(done) => (done.exit_code, done.output_tail),
+        other => panic!("expected a finished precheck: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_schedule_precheck_cannot_submit_jobs() {
+    let fx = Fixture::start();
+    let dir = tempfile::Builder::new()
+        .prefix("precheck-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let binary = quoted(env!("CARGO_BIN_EXE_canterlot-worker"));
+    let source = quoted(&fx.source);
+    let job_run = format!("{binary} job run --title t --source {source} -- true");
+    // Обычная предпроверка не затронута: код выхода и вывод доходят как раньше.
+    let request = precheck_request(dir.path(), &fx, "echo ok; exit 3");
+    let (code, output) = run_precheck(dir.path(), request).await;
+    assert_eq!((code, output.trim()), (3, "ok"));
+    // Предпроверка, которая зовёт `job run`, получает тот же отказ, что и задача на месте.
+    let request = precheck_request(dir.path(), &fx, &format!("{job_run}; echo exit=$?"));
+    let (code, output) = run_precheck(dir.path(), request).await;
+    assert_eq!(code, 0, "{output}");
+    assert!(output.contains("refused: not_allowed"), "{output}");
+    assert!(output.contains("exit=2"), "{output}");
+    // Уход в свою сессию и потомок под `setsid` родства не рвут.
+    let request = precheck_request(
+        dir.path(),
+        &fx,
+        &format!("setsid {job_run} 2>&1; echo exit=$?"),
+    );
+    let (_code, output) = run_precheck(dir.path(), request).await;
+    assert!(output.contains("refused: not_allowed"), "{output}");
+    assert!(
+        fx.hub.specs.lock().unwrap().is_empty(),
+        "the hub must not see a job from inside a precheck"
+    );
+    // Проверка закончилась: терминал владельца проходит, охрана не залипла.
+    let (ok, err) = release(waiting_job_run(&fx)).await;
+    assert!(ok, "{err}");
+    assert_eq!(fx.hub.specs.lock().unwrap().len(), 1, "{err}");
+}

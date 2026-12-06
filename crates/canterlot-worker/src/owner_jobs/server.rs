@@ -163,9 +163,20 @@ fn check(spec: &JobSpec) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// Процесс `pid` — не терминал владельца: он внутри исполнения или чужой задачи на месте.
+/// Процесс `pid` — не терминал владельца: он внутри исполнения, предпроверки расписания или
+/// чужой задачи на месте.
 fn foreign(pid: u32, executions: &[(u32, u64)], store: &Store) -> bool {
     if crate::containment::descends_from_any(pid, executions) {
+        return true;
+    }
+    // Предпроверка расписания: её запускает воркер, и по списку исполнений она не видна.
+    let prechecks = crate::machine::precheck::live_members();
+    if crate::containment::descends_from_any(pid, &prechecks) {
+        tracing::warn!(
+            kind = "owner_job_peer_refused",
+            pid,
+            "jobs socket peer belongs to a schedule precheck"
+        );
         return true;
     }
     match job_origin(store.data_dir(), pid, |job_id| store.was_submitted(job_id)) {

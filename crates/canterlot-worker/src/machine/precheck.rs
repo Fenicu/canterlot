@@ -34,6 +34,40 @@ const MARKER_ENV: &str = "CANTERLOT_PRECHECK_GROUP";
 /// Сколько ждём исчезновения всей области после убийства.
 const SWEEP_DEADLINE: Duration = Duration::from_secs(3);
 
+/// Лидеры работающих предпроверок (pid и время старта): сокет задач владельца считает любой
+/// процесс под ними частью предпроверки и отказывает ему, как процессу внутри исполнения.
+/// Команду присылает хаб, а запускает её сам воркер, поэтому проверки по родству сокета
+/// (`owner_jobs::server`) она иначе не видела бы.
+static LIVE_LEADERS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+/// Участники работающих предпроверок для охраны `jobs.sock`.
+pub fn live_members() -> Vec<(u32, u64)> {
+    LIVE_LEADERS.lock().expect("precheck leaders lock").clone()
+}
+
+/// Запись лидера живёт до конца проверки, включая уборку области: после неё потомков нет.
+struct LeaderEntry((u32, u64));
+
+impl LeaderEntry {
+    fn register(pid: u32, start_ticks: u64) -> Self {
+        let member = (pid, start_ticks);
+        LIVE_LEADERS
+            .lock()
+            .expect("precheck leaders lock")
+            .push(member);
+        Self(member)
+    }
+}
+
+impl Drop for LeaderEntry {
+    fn drop(&mut self) {
+        let mut leaders = LIVE_LEADERS.lock().expect("precheck leaders lock");
+        if let Some(index) = leaders.iter().position(|member| *member == self.0) {
+            leaders.swap_remove(index);
+        }
+    }
+}
+
 /// Уникальная метка одной проверки.
 fn new_marker(attempt_id: &str) -> String {
     use std::sync::atomic::AtomicU64;
@@ -435,6 +469,8 @@ pub async fn run_with(
         return result;
     };
     let leader_start_ticks = crate::containment::start_ticks(pid).unwrap_or(0);
+    // Сразу после запуска: до `exec` команды владельца оболочке нужны миллисекунды.
+    let _leader = LeaderEntry::register(pid, leader_start_ticks);
     let armed = Arc::new(AtomicBool::new(true));
     let mut guard = GroupGuard {
         scope: Some(ScopedGroup {
