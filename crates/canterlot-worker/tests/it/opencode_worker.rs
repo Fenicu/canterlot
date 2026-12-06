@@ -447,7 +447,14 @@ async fn tool_turn_in_owner_mode_yields_a_speed() {
             ),
         ],
     });
-    // Пауза 1,5 с, как в plain_text_turn_yields_a_speed: время блокам ставит хаб при записи.
+    // Честная генерация: время блокам ставит хаб при записи, поэтому пауза 1,5 с идёт только
+    // после того, как хаб записал начало рассуждения. Пауза от кадра двойника под нагрузкой
+    // съедалась задержкой доставки, и генерация выходила ниже порога в 250 мс.
+    let gate = tempfile::tempdir().unwrap();
+    let release = gate.path().join("reasoning-started");
+    script.steps.push(Step::WaitFile {
+        path: release.clone(),
+    });
     script.steps.push(Step::Stall { ms: 1500 });
     script.steps.push(Step::Emit {
         events: vec![
@@ -492,6 +499,18 @@ async fn tool_turn_in_owner_mode_yields_a_speed() {
     .unwrap();
     let execution = stack.execution().await;
     stack.say("Прочитай файл").await;
+    until("reasoning block recorded by the hub", async || {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from blocks where execution_id = $1 and kind = 'reasoning'",
+        )
+        .bind(execution)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            > 0
+    })
+    .await;
+    fs::write(&release, []).unwrap();
     stack.finished_runs(execution, 1).await;
 
     let run: (Option<String>, bool, bool, Uuid) = sqlx::query_as(
@@ -579,7 +598,14 @@ async fn tool_turn_in_bypass_yields_a_speed() {
             ),
         ],
     });
-    // Пауза 1,5 с, как в plain_text_turn_yields_a_speed: время блокам ставит хаб при записи.
+    // Честная генерация: время блокам ставит хаб при записи, поэтому пауза 1,5 с идёт только
+    // после того, как хаб записал начало рассуждения. Пауза от кадра двойника под нагрузкой
+    // съедалась задержкой доставки, и генерация выходила ниже порога в 250 мс.
+    let gate = tempfile::tempdir().unwrap();
+    let release = gate.path().join("reasoning-started");
+    script.steps.push(Step::WaitFile {
+        path: release.clone(),
+    });
     script.steps.push(Step::Stall { ms: 1500 });
     script.steps.push(Step::Emit {
         events: vec![
@@ -617,6 +643,18 @@ async fn tool_turn_in_bypass_yields_a_speed() {
     let stack = Stack::start(pool.clone(), script).await;
     let execution = stack.execution().await;
     stack.say("Прочитай файл").await;
+    until("reasoning block recorded by the hub", async || {
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from blocks where execution_id = $1 and kind = 'reasoning'",
+        )
+        .bind(execution)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+            > 0
+    })
+    .await;
+    fs::write(&release, []).unwrap();
     stack.finished_runs(execution, 1).await;
 
     let run: (Option<String>, bool, bool, Uuid) = sqlx::query_as(
