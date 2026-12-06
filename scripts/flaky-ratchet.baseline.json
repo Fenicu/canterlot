@@ -325,7 +325,7 @@
       "rust_sleep": 23
     },
     "crates/canterlot-worker/tests/it/exec_attachments.rs": {
-      "rust_clock": 2
+      "rust_clock": 1
     },
     "crates/canterlot-worker/tests/it/exec_e2e.rs": {
       "rust_clock": 1,

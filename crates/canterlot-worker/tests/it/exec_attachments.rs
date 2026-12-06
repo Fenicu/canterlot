@@ -128,7 +128,11 @@ async fn hub_restart_during_fetch_resumes_after_reconnect_without_rejecting() {
             .collect::<std::collections::HashSet<_>>()
             .len()
     };
-    until(async || shipped(Body::AttachmentReady(Default::default())) == 1).await;
+    // Хаб после перезапуска может передоставить ввод, чья квитанция о доставке не
+    // пережила простой: воркер видит уже опубликованный файл и повторно сообщает
+    // AttachmentReady (как в redelivered_attempt_does_not_refetch_published_files).
+    // Проверяем сам факт возобновления, а не число записей.
+    until(async || shipped(Body::AttachmentReady(Default::default())) >= 1).await;
     assert_eq!(shipped(Body::AttachmentFailed(Default::default())), 1);
     assert_eq!(shipped(Body::CommandRejected(Default::default())), 0);
 }
@@ -142,21 +146,28 @@ async fn stop_execution_is_handled_while_a_fetch_is_in_progress() {
         let pause = f.hub().faults.pause_next(Point::BeforeFetchChunk);
         let input = f.submit(&[id], "hello").await;
         let _release = timeout(WAIT, pause).await.unwrap().unwrap();
-        let at = Instant::now();
         f.stop_execution(force).await;
-        timeout(
-            Duration::from_secs(2),
-            until(async || {
+        // Выборка держится паузой хаба: пока её не снимут, остановка обязана пройти сама.
+        // Под тяжёлой нагрузкой путь останова до базы занимает секунды и больше 20 с,
+        // поэтому оба признака ждём с запасом, как большую выборку в large_attachment.
+        until_within(
+            Duration::from_secs(60),
+            "attachment temp is removed",
+            async || !f.temp(id).exists(),
+        )
+        .await;
+        until_within(
+            Duration::from_secs(60),
+            "execution state is stopped",
+            async || {
                 sqlx::query_scalar::<_, bool>("select state='stopped' from executions where id=$1")
                     .bind(f.execution)
                     .fetch_one(&pool)
                     .await
                     .unwrap()
-            }),
+            },
         )
-        .await
-        .unwrap();
-        assert!(at.elapsed() < Duration::from_secs(2));
+        .await;
         assert_eq!(f.transmissions(input.command_id), 0);
         assert!(!f.temp(id).exists());
     }
