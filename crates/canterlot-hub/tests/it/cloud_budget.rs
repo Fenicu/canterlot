@@ -203,6 +203,26 @@ impl Rig {
         id
     }
 
+    /// Ожидающая задача под гейт с теми же метками: оценка короткая, как у настоящих гейтов.
+    async fn seed_waiting_gate(&self, minutes: i32) -> Uuid {
+        let id = self.seed_waiting(minutes).await;
+        sqlx::query("update jobs set lease = 'gate' where id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        id
+    }
+
+    /// Раннер недоступен непрерывно: свежие наблюдения каждые две минуты до `minutes`.
+    async fn run_offline(&self, runner: Uuid, t0: DateTime<Utc>, minutes: i64) {
+        for minute in (0..=minutes).step_by(2) {
+            let at = t0 + TimeDelta::minutes(minute);
+            self.observe_at(runner, at).await;
+            self.service.tick(at).await;
+        }
+    }
+
     async fn static_runner(&self, name: &str) -> Uuid {
         let machine = machines::add(&self.pool, self.owner, name).await.unwrap();
         sqlx::query(
@@ -2388,5 +2408,120 @@ async fn every_pass_publishes_the_quote_the_placement_reads() -> TestResult {
     );
     // Чужая несущая снимка не видит.
     assert_eq!(budget::fresh_quote(&mut conn, Uuid::now_v7()).await?, None);
+    Ok(())
+}
+
+/// Гейт идёт 10–15 минут по оценке, но при недоступном раннере владелец хочет его в облаке:
+/// окно открывается ради одной такой задачи, когда раннер недоступен десять минут подряд, и
+/// живёт не меньше `GATE_MIN_CAP_MINUTES`.
+#[tokio::test]
+async fn a_short_gate_job_opens_a_window_with_the_gate_cap_once_the_runner_is_down() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = Rig::new(pool).await;
+    rig.set_budget(1_000_000, true).await;
+    let _carrier = testkit::fake_session(&rig.registry, rig.carrier, &["runners_v1"], true);
+    let runner = rig.static_runner("runner-a").await;
+    rig.seed_waiting_gate(12).await;
+    let t0 = now_micros();
+    rig.run_offline(runner, t0, 9).await;
+    assert!(
+        no_windows(&rig.pool).await?,
+        "ten minutes of downtime not reached"
+    );
+    rig.run_offline(runner, t0 + TimeDelta::minutes(10), 2)
+        .await;
+    let (trigger, cap): (String, i32) = sqlx::query_as(
+        "select trigger, hard_cap_minutes from cloud_windows order by created_at desc limit 1",
+    )
+    .fetch_one(&rig.pool)
+    .await?;
+    assert_eq!(trigger, Trigger::Auto.as_str());
+    assert_eq!(
+        cap,
+        i32::try_from(budget::GATE_MIN_CAP_MINUTES)?,
+        "estimate 12 + 30 is below the gate minimum"
+    );
+    Ok(())
+}
+
+/// Другие условия остаются: бюджет и режим не пускают окно и ради гейта, а короткая работа
+/// без гейта по-прежнему ничего не открывает.
+#[tokio::test]
+async fn short_work_without_the_gate_lease_or_without_budget_opens_no_window() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = Rig::new(pool).await;
+    rig.set_budget(1_000_000, true).await;
+    let _carrier = testkit::fake_session(&rig.registry, rig.carrier, &["runners_v1"], true);
+    let runner = rig.static_runner("runner-a").await;
+    let plain = rig.seed_waiting(12).await;
+    let t0 = now_micros();
+    rig.run_offline(runner, t0, 30).await;
+    assert!(
+        no_windows(&rig.pool).await?,
+        "a 12-minute job without the gate lease"
+    );
+    // Тот же простой, но работа под гейт и автоматика выключена: окна нет.
+    sqlx::query("update jobs set lease = 'gate' where id = $1")
+        .bind(plain)
+        .execute(&rig.pool)
+        .await?;
+    rig.set_budget(1_000_000, false).await;
+    rig.run_offline(runner, t0 + TimeDelta::minutes(32), 30)
+        .await;
+    assert!(no_windows(&rig.pool).await?, "auto mode off");
+    // И карточки нет: короткий гейт часто лишь ждёт занятый раннер.
+    assert_eq!(card_count(&rig.pool).await?, 0);
+    Ok(())
+}
+
+#[derive(Clone, Default)]
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Capture;
+
+    fn make_writer(&'a self) -> Capture {
+        self.clone()
+    }
+}
+
+/// Цену не удалось получить: служба пишет об этом один раз за промежуток отказа, а не на
+/// каждом проходе, снимок для расстановки остаётся без цены (облако не запустимо), а когда
+/// цена вернулась, следующий отказ снова слышен.
+#[tokio::test]
+async fn a_pricing_failure_is_logged_once_per_episode_and_the_quote_has_no_price() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(capture.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let rig = Rig::new(pool).await;
+    rig._fake.control().skus.clear();
+    let t0 = now_micros();
+    for pass in 0..5 {
+        rig.service.tick(t0 + TimeDelta::seconds(10 * pass)).await;
+    }
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone())?;
+    let episode = logs.matches("cloud_auto_pricing").count();
+    assert_eq!(episode, 1, "{logs}");
+    assert_eq!(logs.matches("cloud_profile_unpriced").count(), 0, "{logs}");
+    let mut conn = rig.pool.acquire().await?;
+    let quote = budget::fresh_quote(&mut conn, rig.carrier)
+        .await?
+        .expect("the quote is published without a price");
+    assert_eq!(quote.hourly_kopecks, None);
     Ok(())
 }

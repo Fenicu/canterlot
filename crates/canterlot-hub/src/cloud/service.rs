@@ -16,7 +16,10 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -100,6 +103,9 @@ pub struct CloudService {
     provider: Arc<dyn CloudProvider>,
     config: CloudConfig,
     runtime: Mutex<Runtime>,
+    /// Цену не удалось получить на прошлом проходе автоматики: предупреждение пишется один
+    /// раз за такой промежуток, а не на каждом проходе (раз в `TICK`).
+    pricing_failing: AtomicBool,
 }
 
 /// Принадлежность машины окну по прямому ответу провайдера: в нём есть номер, имя и каталог.
@@ -164,6 +170,7 @@ impl CloudService {
                 first_tick: true,
                 ..Runtime::default()
             }),
+            pricing_failing: AtomicBool::new(false),
         })
     }
 
@@ -179,6 +186,7 @@ impl CloudService {
             first_tick: true,
             ..Runtime::default()
         };
+        self.pricing_failing.store(false, Ordering::Relaxed);
     }
 
     /// Две ставки часа каждого профиля списка по ценам провайдера, в порядке списка, для
@@ -188,7 +196,33 @@ impl CloudService {
         self.pricing_for(self.config.preemptible).await
     }
 
+    /// Цена для прохода автоматики: отказ не пишется в журнал на каждом проходе, о нём один
+    /// раз за промежуток сообщает `note_pricing`.
+    async fn pricing_quiet(&self) -> Result<Pricing, CreateRefusal> {
+        self.priced(self.config.preemptible, false).await
+    }
+
     async fn pricing_for(&self, preemptible: bool) -> Result<Pricing, CreateRefusal> {
+        self.priced(preemptible, true).await
+    }
+
+    /// Предупреждение об отказе цены при проходе: первое после удачной цены, остальные нет.
+    fn note_pricing(&self, pricing: &Result<Pricing, CreateRefusal>) {
+        match pricing {
+            Ok(_) => self.pricing_failing.store(false, Ordering::Relaxed),
+            Err(error) => {
+                if !self.pricing_failing.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        kind = "cloud_auto_pricing",
+                        error = %error,
+                        "no price from the provider; automatic start skipped until it returns"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn priced(&self, preemptible: bool, log: bool) -> Result<Pricing, CreateRefusal> {
         let mut profiles = Vec::new();
         for profile in &self.config.profile {
             let price = self
@@ -196,13 +230,15 @@ impl CloudService {
                 .price(profile, preemptible)
                 .await
                 .map_err(|error| {
-                    tracing::warn!(
-                        kind = "cloud_profile_unpriced",
-                        cores = profile.cores,
-                        memory_gb = profile.memory_gb,
-                        error = %error,
-                        "no price from the provider"
-                    );
+                    if log {
+                        tracing::warn!(
+                            kind = "cloud_profile_unpriced",
+                            cores = profile.cores,
+                            memory_gb = profile.memory_gb,
+                            error = %error,
+                            "no price from the provider"
+                        );
+                    }
                     CreateRefusal::Provider(error)
                 })?;
             profiles.push(PricedProfile {
@@ -373,10 +409,17 @@ impl CloudService {
         }
         // Цена нужна и для снимка расстановки, и для резерва, поэтому берётся до проверки
         // ожидающей работы: задачи под гейт ждут облако, только пока снимок свеж.
-        let pricing = self.pricing().await;
+        let pricing = self.pricing_quiet().await;
+        self.note_pricing(&pricing);
         self.publish_quote(&mut conn, pricing.as_ref().ok()).await?;
-        let waiting = budget::waiting_cloud_minutes(&mut conn, &self.config).await?;
-        if waiting < budget::MIN_WAITING_MINUTES {
+        let demand = budget::waiting_cloud_demand(
+            &mut conn,
+            self.config.carrier_machine_id,
+            &self.config.labels,
+        )
+        .await?;
+        let waiting = demand.minutes;
+        if !demand.opens_window() {
             if budget::episode_active(&mut conn).await? {
                 budget::episode_end(&mut conn).await?;
             }
@@ -385,21 +428,14 @@ impl CloudService {
         if budget::has_live_window(&mut conn).await? || budget::has_open_card(&mut conn).await? {
             return Ok(());
         }
-        let pricing = match pricing {
-            Ok(pricing) => pricing,
-            Err(error) => {
-                tracing::warn!(
-                    kind = "cloud_auto_pricing",
-                    error = %error,
-                    "no price from the provider; automatic start skipped"
-                );
-                return Ok(());
-            }
+        // Отказ цены уже записан в журнал (`note_pricing`); без цены резерва нет.
+        let Ok(pricing) = pricing else {
+            return Ok(());
         };
         let Some(max_hourly) = pricing.max_hourly_kopecks() else {
             return Ok(());
         };
-        let cap = budget::auto_cap(waiting);
+        let cap = demand.cap();
         let reservation = match windows::reservation_for(&self.config, max_hourly, cap) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -471,7 +507,11 @@ impl CloudService {
         }
 
         // Автоматика выключена или резерв не помещается: карточка хаба один раз за эпизод.
-        if (!auto_mode || !fits) && !budget::episode_active(&mut conn).await? {
+        // Короткая работа под гейт карточку не открывает: она часто лишь ждёт занятый раннер.
+        if (!auto_mode || !fits)
+            && waiting >= budget::MIN_WAITING_MINUTES
+            && !budget::episode_active(&mut conn).await?
+        {
             let reason = format!(
                 "Ожидающая облачная работа: {waiting} мин по оценке; автоматический режим {}",
                 if auto_mode {

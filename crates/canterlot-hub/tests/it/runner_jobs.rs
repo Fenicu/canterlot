@@ -2685,10 +2685,11 @@ impl Fx {
             .unwrap();
     }
 
-    /// Задача под гейт с оценкой в час: меньше часа облако не откроет окно.
+    /// Задача под гейт с оценкой в 12 минут, как у настоящих гейтов: облако открывает окно и
+    /// ради такой работы, хотя для остальной нужен час ожидания.
     async fn gate(&self, extra: Value) -> Uuid {
         let mut args = json!({
-            "lease": "gate", "labels": [GATE], "expected_minutes": 60,
+            "lease": "gate", "labels": [GATE], "expected_minutes": 12,
             "placement": ["local", "runner", "cloud"],
         });
         for (key, value) in extra.as_object().unwrap() {
@@ -2908,11 +2909,25 @@ async fn a_gate_job_goes_to_the_carrier_as_soon_as_the_cloud_cannot_start() {
         Some(fx.carrier),
         "no cloud kind"
     );
-    // Облако не откроет окно ради работы короче часа.
+    // Короткий гейт облако ждёт: окно открывается и ради 12 минут работы.
     fx.reset_gate_case().await;
     fx.cloud_startable().await;
-    let short = fx.gate(json!({"expected_minutes": 30})).await;
-    assert_eq!(fx.machine_of(short).await, Some(fx.carrier), "short work");
+    let short = fx.gate(json!({"expected_minutes": 12})).await;
+    assert_eq!(
+        fx.state(short).await,
+        "waiting_runner",
+        "short gate work waits"
+    );
+    assert_eq!(fx.place().await, 0);
+    // Та же работа без гейта не ждёт: для неё порог в час остаётся.
+    let plain = fx
+        .gate(json!({"lease": "build", "expected_minutes": 12}))
+        .await;
+    assert_eq!(
+        fx.machine_of(plain).await,
+        Some(fx.carrier),
+        "non-gate short work"
+    );
 }
 
 #[tokio::test]

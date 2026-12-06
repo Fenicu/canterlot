@@ -21,6 +21,12 @@ pub const UNAVAILABLE_FOR: TimeDelta = TimeDelta::minutes(10);
 pub const MIN_WAITING_MINUTES: i64 = 60;
 /// Жёсткий предел автоматического окна.
 pub const AUTO_MAX_CAP_MINUTES: u32 = 240;
+/// Наименьший предел окна, открытого ради задач под гейт. Холодная облачная машина сначала
+/// собирает образ гейта (около 10 минут через прокси выхода) и слабее раннера владельца, так
+/// что гейт идёт вдвое-втрое дольше своей оценки: для оценки 15 минут это 10 + 45 минут, плюс
+/// запас на простой до удаления. Оценка с запасом (`ожидание + 30`) для задачи на 10–15 минут
+/// дала бы 40–45 минут, и окно кончалось бы раньше гейта.
+pub const GATE_MIN_CAP_MINUTES: u32 = 90;
 
 /// Профиль в настройках бюджета: размеры машины и две ставки часа у провайдера на момент
 /// чтения. Цена часа работающей машины — их сумма.
@@ -366,23 +372,58 @@ async fn owner_of(conn: &mut PgConnection, carrier: Uuid) -> Result<Uuid, sqlx::
         .await
 }
 
+/// Ожидающая облачная работа: сколько минут по оценке и сколько в ней задач под гейт.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloudDemand {
+    pub minutes: i64,
+    pub gate_jobs: i64,
+}
+
+impl CloudDemand {
+    /// Автоматический режим открывает окно ради этой работы: её не меньше
+    /// `MIN_WAITING_MINUTES` или в ней есть хотя бы одна задача под гейт. Гейт короткий
+    /// (10–15 минут), но владелец решил, что при недоступном раннере он идёт в облако.
+    pub fn opens_window(&self) -> bool {
+        self.minutes >= MIN_WAITING_MINUTES || self.gate_jobs > 0
+    }
+
+    /// Предел автоматического окна: оценка с запасом, но не выше потолка; для гейта не ниже
+    /// `GATE_MIN_CAP_MINUTES`.
+    pub fn cap(&self) -> u32 {
+        let estimate = u32::try_from(self.minutes.saturating_add(30)).unwrap_or(u32::MAX);
+        let estimate = if self.gate_jobs > 0 {
+            estimate.max(GATE_MIN_CAP_MINUTES)
+        } else {
+            estimate
+        };
+        AUTO_MAX_CAP_MINUTES.min(estimate)
+    }
+}
+
 /// Сумма минут ожидающей облачной работы. Метки, вид места и названная машина проверяются
 /// так же, как при размещении; работа других несущих не считается.
 pub async fn waiting_cloud_minutes(
     conn: &mut PgConnection,
     config: &CloudConfig,
 ) -> Result<i64, sqlx::Error> {
-    waiting_cloud_minutes_for(conn, config.carrier_machine_id, &config.labels).await
+    Ok(
+        waiting_cloud_demand(conn, config.carrier_machine_id, &config.labels)
+            .await?
+            .minutes,
+    )
 }
 
-/// То же по несущей и меткам облака: расстановка берёт их из снимка, а не из настройки.
-pub async fn waiting_cloud_minutes_for(
+/// Ожидающая облачная работа по несущей и меткам облака: расстановка берёт их из снимка, а
+/// служба из настройки.
+pub async fn waiting_cloud_demand(
     conn: &mut PgConnection,
     carrier: Uuid,
     cloud_labels: &[String],
-) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar(
-        "select coalesce(sum(expected_minutes), 0)::bigint from jobs
+) -> Result<CloudDemand, sqlx::Error> {
+    let (minutes, gate_jobs): (i64, i64) = sqlx::query_as(
+        "select coalesce(sum(expected_minutes), 0)::bigint,
+                count(*) filter (where lease = 'gate')
+           from jobs
           where state = 'waiting_runner' and carrier_id = $1 and labels <@ $2
             and 'cloud' = any(placement)
             and (requested_machine_id is null
@@ -392,13 +433,8 @@ pub async fn waiting_cloud_minutes_for(
     .bind(carrier)
     .bind(cloud_labels)
     .fetch_one(conn)
-    .await
-}
-
-/// Предел окна автоматического режима: оценка ожидающей работы с запасом, но не выше потолка.
-pub fn auto_cap(waiting_minutes: i64) -> u32 {
-    let estimate = u32::try_from(waiting_minutes.saturating_add(30)).unwrap_or(u32::MAX);
-    AUTO_MAX_CAP_MINUTES.min(estimate)
+    .await?;
+    Ok(CloudDemand { minutes, gate_jobs })
 }
 
 /// Настройки владельца разрешают автоматическое окно: режим включён, бюджет положителен,
@@ -577,9 +613,9 @@ pub async fn has_window_coming(conn: &mut PgConnection) -> Result<bool, sqlx::Er
 }
 
 /// Запустится ли облако для ожидающей работы: окно уже идёт или автоматический режим откроет
-/// его по тем же условиям, что и служба (`auto_allowed`, `backoff_holds`, `auto_cap`), кроме
+/// его по тем же условиям, что и служба (`auto_allowed`, `backoff_holds`, `CloudDemand`), кроме
 /// непрерывной недоступности статичных раннеров: её ждёт сама расстановка, пока облако
-/// запустимо. Работа короче `MIN_WAITING_MINUTES` окна не открывает.
+/// запустимо. Работа короче `MIN_WAITING_MINUTES` окна не открывает, если в ней нет задач под гейт.
 pub async fn startable(conn: &mut PgConnection, quote: &Quote) -> Result<bool, sqlx::Error> {
     if has_window_coming(conn).await? {
         return Ok(true);
@@ -587,13 +623,13 @@ pub async fn startable(conn: &mut PgConnection, quote: &Quote) -> Result<bool, s
     let Some(hourly) = quote.hourly_kopecks else {
         return Ok(false);
     };
-    let waiting = waiting_cloud_minutes_for(conn, quote.carrier, &quote.labels).await?;
-    if waiting < MIN_WAITING_MINUTES {
+    let demand = waiting_cloud_demand(conn, quote.carrier, &quote.labels).await?;
+    if !demand.opens_window() {
         return Ok(false);
     }
     let Ok(reservation) = windows::reservation_for_terms(
         hourly,
-        auto_cap(waiting),
+        demand.cap(),
         quote.drain_grace_minutes,
         quote.teardown_margin_minutes,
     ) else {

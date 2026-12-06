@@ -525,8 +525,13 @@ pub async fn create_in_tx(
         if let Some(guard) = auto.as_ref()
             && request.trigger == Trigger::Auto
             && (!auto_mode
-                || super::budget::waiting_cloud_minutes(conn, config).await?
-                    < super::budget::MIN_WAITING_MINUTES
+                || !super::budget::waiting_cloud_demand(
+                    conn,
+                    config.carrier_machine_id,
+                    &config.labels,
+                )
+                .await?
+                .opens_window()
                 || !super::budget::static_runners_down(conn, guard.registry, config, now).await?)
         {
             return Err(CreateRefusal::AutoConditionsChanged);
