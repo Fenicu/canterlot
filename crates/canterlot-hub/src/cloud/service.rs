@@ -42,12 +42,15 @@ use super::{
 use crate::{
     cloud::budget,
     config::{CLOUD_ROOT_DIR, CloudConfig},
+    inplace_jobs::place::{self, CloudSpec},
     session::{Availability, Registry},
     session_tools::cloud_propose::{self, Source},
 };
 
 /// Как часто служба проходит по окнам.
 const TICK: Duration = Duration::from_secs(10);
+/// Сколько проход автоматики ждёт цены у провайдера: дольше — отказ цены на этот проход.
+const PRICING_TIMEOUT: Duration = Duration::from_secs(5);
 /// Раннер `cloud` отключён столько при подключённой несущей: окно удаляется.
 const DISCONNECTED_AFTER: TimeDelta = TimeDelta::minutes(10);
 /// Машину работающего окна служба опрашивает не чаще: так замечается прерывание.
@@ -326,11 +329,8 @@ impl CloudService {
         {
             warn_db("cloud_auto_reset", &error);
         }
-        if runtime.reconciled
-            && let Err(error) = self.evaluate(now).await
-        {
-            warn_db("cloud_auto", &error);
-        }
+        // Окна идут раньше расчёта автоматики: запрос цены у провайдера не должен задерживать
+        // снос платной машины и предел окна.
         let windows = match self.live_windows().await {
             Ok(windows) => windows,
             Err(error) => {
@@ -344,6 +344,34 @@ impl CloudService {
             if let Err(error) = self.step(&mut runtime, window, now).await {
                 warn_db("cloud_window_step", &error);
             }
+        }
+        // Окна, которые появились до расчёта автоматики (замена прерванного), свой первый шаг
+        // делают на следующем проходе, как и раньше.
+        let known: HashSet<Uuid> = match self.live_windows().await {
+            Ok(windows) => windows.iter().map(|window| window.id).collect(),
+            Err(error) => {
+                warn_db("cloud_windows_load", &error);
+                live
+            }
+        };
+        if runtime.reconciled
+            && let Err(error) = self.evaluate(now).await
+        {
+            warn_db("cloud_auto", &error);
+        }
+        // Окно, которое автоматика создала только что, делает первый шаг в этом же проходе.
+        match self.live_windows().await {
+            Ok(windows) => {
+                for window in windows
+                    .into_iter()
+                    .filter(|window| !known.contains(&window.id))
+                {
+                    if let Err(error) = self.step(&mut runtime, window, now).await {
+                        warn_db("cloud_window_step", &error);
+                    }
+                }
+            }
+            Err(error) => warn_db("cloud_windows_load", &error),
         }
         runtime.first_tick = false;
     }
@@ -391,6 +419,14 @@ impl CloudService {
     /// Один проход автоматического режима, карточки хаба и денежных оповещений. Все условия
     /// проверяются под обычными чтениями; создание идёт через ту же транзакцию `create_in_tx`.
     async fn evaluate(&self, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+        // Цена нужна и для снимка расстановки, и для резерва. Запрос к провайдеру идёт без
+        // соединения с базой и под своим сроком: медленный ответ не держит соединение и не
+        // растягивает проход, в котором ждут шаги окон.
+        let pricing = match tokio::time::timeout(PRICING_TIMEOUT, self.pricing_quiet()).await {
+            Ok(pricing) => pricing,
+            Err(_) => Err(CreateRefusal::Invalid("price_timeout")),
+        };
+        self.note_pricing(&pricing);
         let mut conn = self.pool.acquire().await?;
         let (budget_kopecks, auto_mode, block) = budget::settings(&mut conn).await?;
         drop(conn);
@@ -407,15 +443,18 @@ impl CloudService {
         {
             warn_db("cloud_auto_failed_push", &error);
         }
-        // Цена нужна и для снимка расстановки, и для резерва, поэтому берётся до проверки
-        // ожидающей работы: задачи под гейт ждут облако, только пока снимок свеж.
-        let pricing = self.pricing_quiet().await;
-        self.note_pricing(&pricing);
+        // Снимок для расстановки кладётся на каждом проходе: без цены он остаётся, но облако
+        // по нему не запустимо.
         self.publish_quote(&mut conn, pricing.as_ref().ok()).await?;
-        let demand = budget::waiting_cloud_demand(
+        // Спрос считает то же решение, что и расстановка: гейт, которого она не отдаст
+        // облаку, окна не открывает.
+        let spec = CloudSpec::from(&self.config);
+        let demand = place::cloud_demand(
             &mut conn,
+            &self.registry,
             self.config.carrier_machine_id,
-            &self.config.labels,
+            &spec,
+            now,
         )
         .await?;
         let waiting = demand.minutes;
@@ -425,7 +464,7 @@ impl CloudService {
             }
             return Ok(());
         }
-        if budget::has_live_window(&mut conn).await? || budget::has_open_card(&mut conn).await? {
+        if !budget::auto_start_clear(&mut conn).await? {
             return Ok(());
         }
         // Отказ цены уже записан в журнал (`note_pricing`); без цены резерва нет.
@@ -448,7 +487,13 @@ impl CloudService {
 
         if budget::auto_allowed(auto_mode, budget_kopecks, block.as_deref(), fits)
             // Недоступность раннеров отмечается и во время паузы: период непрерывный.
-            && self.all_static_runners_down(&mut conn, now).await?
+            && budget::static_runners_down(
+                &mut conn,
+                &self.registry,
+                &demand.static_runners,
+                now,
+            )
+            .await?
         {
             if budget::backoff_holds(backoff.as_ref(), now) {
                 return Ok(());
@@ -615,14 +660,6 @@ impl CloudService {
 
     /// Все статичные раннеры, которые могли бы взять ожидающую работу, недоступны или на
     /// паузе непрерывно десять минут. `unknown` не считается недоступным и сбрасывает период.
-    async fn all_static_runners_down(
-        &self,
-        conn: &mut sqlx::PgConnection,
-        now: DateTime<Utc>,
-    ) -> Result<bool, sqlx::Error> {
-        budget::static_runners_down(conn, &self.registry, &self.config, now).await
-    }
-
     fn connected(&self, machine: Uuid) -> bool {
         self.registry.availability(machine) != Availability::Unavailable
     }

@@ -312,71 +312,53 @@ pub async fn reset_unavailable(pool: &PgPool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-/// Все статичные раннеры, которые могли бы взять ожидающую облачную работу, недоступны или на
-/// паузе непрерывно [`UNAVAILABLE_FOR`]. `unknown` не считается недоступным и сбрасывает
-/// период: без свежего наблюдения недоступность не доказана.
+/// Раннер недоступен или на паузе: `offline` по наблюдению или выключатель закрыт. `unknown`
+/// и `online` недоступностью не считаются. Одно правило и для службы (десять минут подряд), и
+/// для расстановки (ждать облако, пока срок копится).
+pub async fn runner_is_down(
+    conn: &mut PgConnection,
+    registry: &crate::session::Registry,
+    machine: Uuid,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let (availability, _) =
+        crate::machines::runner_availability_of(conn, registry, machine, now).await?;
+    let paused: bool =
+        sqlx::query_scalar("select not accepts_remote_work from machines where id = $1")
+            .bind(machine)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(availability == RunnerAvailability::Offline || paused)
+}
+
+/// Все названные статичные раннеры, которые могли бы взять ожидающую облачную работу,
+/// недоступны или на паузе непрерывно [`UNAVAILABLE_FOR`]. `unknown` не считается
+/// недоступным и сбрасывает период: без свежего наблюдения недоступность не доказана.
+/// Набор раннеров даёт `CloudDemand::static_runners`: тот же, что у расстановки.
 pub async fn static_runners_down(
     conn: &mut PgConnection,
     registry: &crate::session::Registry,
-    config: &CloudConfig,
+    runners: &[Uuid],
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
-    for machine in static_candidates(conn, config).await? {
-        let (availability, _) =
-            crate::machines::runner_availability_of(conn, registry, machine, now).await?;
-        let paused: bool =
-            sqlx::query_scalar("select not accepts_remote_work from machines where id = $1")
-                .bind(machine)
-                .fetch_one(&mut *conn)
-                .await?;
-        let down = availability == RunnerAvailability::Offline || paused;
-        if !track_unavailable(conn, machine, down, now).await? {
+    for machine in runners {
+        let down = runner_is_down(conn, registry, *machine, now).await?;
+        if !track_unavailable(conn, *machine, down, now).await? {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// Кандидаты статичных раннеров, которые могли бы взять ожидающую облачную работу: метки
-/// задачи — подмножество меток раннера, место допускает `runner`, а названная машина — сам
-/// раннер (или не названа). Облачная строка исключена: у неё свой вид места.
-pub async fn static_candidates(
-    conn: &mut PgConnection,
-    config: &CloudConfig,
-) -> Result<Vec<Uuid>, sqlx::Error> {
-    let cloud: Option<Uuid> =
-        sqlx::query_scalar("select cloud_machine_id from cloud_budget where singleton")
-            .fetch_one(&mut *conn)
-            .await?;
-    sqlx::query_scalar(
-        "select distinct m.id from machines m
-           join jobs j on j.state = 'waiting_runner' and j.labels <@ m.labels
-          where m.role = 'runner' and m.owner_id = $1
-            and ($2::uuid is null or m.id <> $2)
-            and j.carrier_id = $3 and j.labels <@ $4
-            and 'runner' = any(j.placement)
-            and (j.requested_machine_id is null or j.requested_machine_id = m.id)",
-    )
-    .bind(owner_of(conn, config.carrier_machine_id).await?)
-    .bind(cloud)
-    .bind(config.carrier_machine_id)
-    .bind(&config.labels)
-    .fetch_all(&mut *conn)
-    .await
-}
-
-async fn owner_of(conn: &mut PgConnection, carrier: Uuid) -> Result<Uuid, sqlx::Error> {
-    sqlx::query_scalar("select owner_id from machines where id = $1")
-        .bind(carrier)
-        .fetch_one(conn)
-        .await
-}
-
-/// Ожидающая облачная работа: сколько минут по оценке и сколько в ней задач под гейт.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ожидающая облачная работа, которую облако возьмёт: сколько минут по оценке, сколько в ней
+/// задач под гейт и какие статичные раннеры могли бы взять ту же работу. Считается общим
+/// решением расстановки (`place::cloud_demand`): задача под гейт входит, только если
+/// расстановка пошлёт её в облако, а не станет ждать занятое место или пойдёт на несущую.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CloudDemand {
     pub minutes: i64,
     pub gate_jobs: i64,
+    pub static_runners: Vec<Uuid>,
 }
 
 impl CloudDemand {
@@ -400,41 +382,26 @@ impl CloudDemand {
     }
 }
 
-/// Сумма минут ожидающей облачной работы. Метки, вид места и названная машина проверяются
-/// так же, как при размещении; работа других несущих не считается.
+/// Сумма минут всей ожидающей облачной работы, гейты тоже. Метки, вид места и названная
+/// машина проверяются так же, как при размещении; работа других несущих не считается. Спрос
+/// автоматического режима считает `place::cloud_demand`: гейты входят в него по решению
+/// расстановки.
 pub async fn waiting_cloud_minutes(
     conn: &mut PgConnection,
     config: &CloudConfig,
 ) -> Result<i64, sqlx::Error> {
-    Ok(
-        waiting_cloud_demand(conn, config.carrier_machine_id, &config.labels)
-            .await?
-            .minutes,
-    )
-}
-
-/// Ожидающая облачная работа по несущей и меткам облака: расстановка берёт их из снимка, а
-/// служба из настройки.
-pub async fn waiting_cloud_demand(
-    conn: &mut PgConnection,
-    carrier: Uuid,
-    cloud_labels: &[String],
-) -> Result<CloudDemand, sqlx::Error> {
-    let (minutes, gate_jobs): (i64, i64) = sqlx::query_as(
-        "select coalesce(sum(expected_minutes), 0)::bigint,
-                count(*) filter (where lease = 'gate')
-           from jobs
+    sqlx::query_scalar(
+        "select coalesce(sum(expected_minutes), 0)::bigint from jobs
           where state = 'waiting_runner' and carrier_id = $1 and labels <@ $2
             and 'cloud' = any(placement)
             and (requested_machine_id is null
                  or requested_machine_id = (select cloud_machine_id from cloud_budget
                                               where singleton))",
     )
-    .bind(carrier)
-    .bind(cloud_labels)
+    .bind(config.carrier_machine_id)
+    .bind(&config.labels)
     .fetch_one(conn)
-    .await?;
-    Ok(CloudDemand { minutes, gate_jobs })
+    .await
 }
 
 /// Настройки владельца разрешают автоматическое окно: режим включён, бюджет положителен,
@@ -612,21 +579,36 @@ pub async fn has_window_coming(conn: &mut PgConnection) -> Result<bool, sqlx::Er
         .await
 }
 
-/// Запустится ли облако для ожидающей работы: окно уже идёт или автоматический режим откроет
-/// его по тем же условиям, что и служба (`auto_allowed`, `backoff_holds`, `CloudDemand`), кроме
-/// непрерывной недоступности статичных раннеров: её ждёт сама расстановка, пока облако
-/// запустимо. Работа короче `MIN_WAITING_MINUTES` окна не открывает, если в ней нет задач под гейт.
-pub async fn startable(conn: &mut PgConnection, quote: &Quote) -> Result<bool, sqlx::Error> {
-    if has_window_coming(conn).await? {
-        return Ok(true);
+/// Поздний снос закрытого окна ещё идёт: новое окно не создаётся.
+pub async fn has_late_cleanup(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("select exists(select 1 from cloud_windows where state = 'late_cleanup')")
+        .fetch_one(conn)
+        .await
+}
+
+/// Ничто не мешает создать окно: нет живого окна, открытой карточки и позднего сноса. Те же
+/// отказы, что у `create_in_tx` и карточки (`LiveWindowExists`, `LateCleanup`, `OpenCard`).
+pub async fn auto_start_clear(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    Ok(!has_live_window(conn).await?
+        && !has_open_card(conn).await?
+        && !has_late_cleanup(conn).await?)
+}
+
+/// Настройки и деньги позволяют автоматическое окно ради этого спроса: он открывает окно,
+/// цена известна, режим включён, бюджет и резерв позволяют, блока и паузы после неудачи нет.
+/// Служба проверяет те же предикаты (`auto_allowed`, `backoff_holds`, `CloudDemand`) на своих
+/// значениях; недоступность статичных раннеров и препятствия `auto_start_clear` — отдельно.
+pub async fn auto_start_allowed(
+    conn: &mut PgConnection,
+    quote: &Quote,
+    demand: &CloudDemand,
+) -> Result<bool, sqlx::Error> {
+    if !demand.opens_window() {
+        return Ok(false);
     }
     let Some(hourly) = quote.hourly_kopecks else {
         return Ok(false);
     };
-    let demand = waiting_cloud_demand(conn, quote.carrier, &quote.labels).await?;
-    if !demand.opens_window() {
-        return Ok(false);
-    }
     let Ok(reservation) = windows::reservation_for_terms(
         hourly,
         demand.cap(),

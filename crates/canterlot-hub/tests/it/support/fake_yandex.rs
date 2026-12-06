@@ -372,6 +372,8 @@ pub struct FakeState {
     pub list_page_cap: Option<usize>,
     /// Ворота одного ответа: медленный провайдер, которого отпускает тест.
     pub gate: Option<Arc<ResponseGate>>,
+    /// Ворота ловят только запросы с этим началом пути; без значения — первый любой.
+    pub gate_path: Option<String>,
     /// То же для каталога SKU.
     pub sku_page_cap: Option<usize>,
     pub list_fail_page: Option<FailPage>,
@@ -420,6 +422,7 @@ impl FakeState {
             retry_after: None,
             list_page_cap: None,
             gate: None,
+            gate_path: None,
             sku_page_cap: None,
             list_fail_page: None,
             repeat_page_token: false,
@@ -943,13 +946,20 @@ async fn dispatch(state: Arc<Mutex<FakeState>>, kill: Kill, request: Request) ->
         });
         let action = route(&mut st, &method, &path, &query, body, auth.as_deref());
         // Ворота снимаются первым же запросом: тест отпускает ответ, когда сам решит.
-        (action, st.gate.clone())
+        let gate = st
+            .gate_path
+            .as_deref()
+            .is_none_or(|prefix| path.starts_with(prefix))
+            .then(|| st.gate.clone())
+            .flatten();
+        (action, gate)
     };
 
     if let Some(gate) = action.1 {
         {
             let mut st = state.lock().unwrap();
             st.gate = None;
+            st.gate_path = None;
         }
         gate.waiting.notify_one();
         gate.release.notified().await;

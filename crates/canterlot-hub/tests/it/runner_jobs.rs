@@ -2753,6 +2753,23 @@ impl Fx {
         .unwrap();
     }
 
+    /// Раннер наблюдаемо недоступен: свежее наблюдение «не отвечает». Без наблюдения он
+    /// `unknown`, и служба недоступности не засчитает.
+    async fn observed_offline(&self, runner: Uuid) {
+        sqlx::query(
+            "insert into runner_observations (machine_id, reachable, consecutive_failures,
+                                              observed_at, carrier_id)
+             values ($1, false, 3, now(), $2)
+             on conflict (machine_id) do update set reachable=false, consecutive_failures=3,
+               observed_at=now()",
+        )
+        .bind(runner)
+        .bind(self.carrier)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
     async fn machine_of(&self, id: Uuid) -> Option<Uuid> {
         self.job(id).await.machine_id
     }
@@ -2798,6 +2815,7 @@ async fn a_gate_job_waits_for_the_cloud_while_it_can_start_and_comes_back_for_th
     let mut fx = Fx::new(pool).await;
     fx.carrier_ranked(10).await;
     let top = fx.runner("workstation", 30, &[GATE], 1, false).await;
+    fx.observed_offline(top).await;
     fx.cloud_startable().await;
     let waiting = fx.gate(json!({})).await;
     assert_eq!(fx.state(waiting).await, "waiting_runner");
@@ -2818,7 +2836,8 @@ async fn a_gate_job_goes_to_the_carrier_as_soon_as_the_cloud_cannot_start() {
     let pool = canterlot_hub::testkit::db().await;
     let mut fx = Fx::new(pool).await;
     fx.carrier_ranked(10).await;
-    fx.runner("workstation", 30, &[GATE], 1, false).await;
+    let top = fx.runner("workstation", 30, &[GATE], 1, false).await;
+    fx.observed_offline(top).await;
 
     type Break =
         for<'a> fn(&'a Fx) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
@@ -2888,6 +2907,7 @@ async fn a_gate_job_goes_to_the_carrier_as_soon_as_the_cloud_cannot_start() {
     ];
     for (name, break_it) in cases {
         fx.reset_gate_case().await;
+        fx.observed_offline(top).await;
         fx.cloud_startable().await;
         let waiting = fx.gate(json!({})).await;
         assert_eq!(

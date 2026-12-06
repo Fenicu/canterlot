@@ -239,6 +239,8 @@ pub async fn open_in_tx(
         return Err(CardError::InvalidHours);
     }
     let hours = hard_cap.div_ceil(60);
+    // Карточка и окно не создаются одновременно: проверки ниже идут под замком слота.
+    windows::lock_card_slot(conn).await?;
     if budget::has_live_window(conn).await? {
         return Err(CardError::LiveWindow);
     }

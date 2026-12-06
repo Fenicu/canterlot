@@ -4711,6 +4711,42 @@ async fn idle_counts_only_takeable_work_and_the_cloud_row_is_a_cloud_placement()
     }
 }
 
+/// Зависший запрос цены не задерживает удаление платной машины: окна идут раньше расчёта
+/// автоматики, и к тому времени, как проход дошёл до цены, снос уже начат.
+#[tokio::test]
+async fn a_stalled_price_request_does_not_delay_a_due_deletion() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = rig(pool).await;
+    let _carrier = rig.carrier_session();
+    let t0 = now_micros();
+    let (id, _session, at) = rig.drive_to_ready(240, t0).await;
+    rig.tick(at + TimeDelta::minutes(1)).await;
+    assert!(rig.window(id).await.idle_since.is_some());
+    // Служба после перезапуска: цен в памяти нет, первый расчёт идёт к провайдеру.
+    let service = rig.restarted();
+    let gate = ResponseGate::new();
+    {
+        let mut state = rig.fake.control();
+        state.gate = Some(gate.clone());
+        state.gate_path = Some("/billing".to_owned());
+    }
+    let waiting = gate.waiting.notified();
+    let due = at + TimeDelta::minutes(17);
+    let tick = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move { service.tick(due).await }
+    });
+    waiting.await;
+    assert_eq!(
+        rig.window(id).await.state,
+        "deleting",
+        "the deletion starts while the price request is still stalled"
+    );
+    gate.release.notify_one();
+    tick.await.unwrap();
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_disconnected_runner_is_deleted_after_ten_minutes_only_while_the_carrier_is_connected()
 -> TestResult {

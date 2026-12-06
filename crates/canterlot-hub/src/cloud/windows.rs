@@ -498,6 +498,10 @@ pub async fn create_in_tx(
     )
     .fetch_one(&mut *conn)
     .await?;
+    // Окно и карточка не создаются одновременно: проверки «нет карточки» и «нет окна» идут
+    // под одним замком (`lock_card_slot`), который берёт и открытие карточки.
+    lock_card_slot(conn).await?;
+    let mut hard_cap_minutes = request.hard_cap_minutes;
     // Провайдер заблокировал аккаунт правилом против злоупотреблений: новые серверы
     // создавать бесполезно и дорого, пока владелец не снимет блок.
     if let Some(code) = block {
@@ -521,20 +525,35 @@ pub async fn create_in_tx(
     } else {
         // Автоматический режим проверяет свои условия ещё раз здесь, под тем же замком, что и
         // вставка: между чтением настроек службой и этой транзакцией владелец мог выключить
-        // режим, очередь могла опустеть, а раннер — вернуться на связь.
+        // режим, очередь могла опустеть, раннер — вернуться на связь, а карточка — открыться.
+        // Спрос читается здесь же тем же решением, что у службы и расстановки, и от него
+        // зависят предел и резерв: очередь могла сжаться с 240 минут до одного короткого гейта.
         if let Some(guard) = auto.as_ref()
             && request.trigger == Trigger::Auto
-            && (!auto_mode
-                || !super::budget::waiting_cloud_demand(
+        {
+            let spec = crate::inplace_jobs::place::CloudSpec::from(config);
+            let demand = crate::inplace_jobs::place::cloud_demand(
+                conn,
+                guard.registry,
+                config.carrier_machine_id,
+                &spec,
+                now,
+            )
+            .await?;
+            if !auto_mode
+                || !demand.opens_window()
+                || super::budget::has_open_card(conn).await?
+                || !super::budget::static_runners_down(
                     conn,
-                    config.carrier_machine_id,
-                    &config.labels,
+                    guard.registry,
+                    &demand.static_runners,
+                    now,
                 )
                 .await?
-                .opens_window()
-                || !super::budget::static_runners_down(conn, guard.registry, config, now).await?)
-        {
-            return Err(CreateRefusal::AutoConditionsChanged);
+            {
+                return Err(CreateRefusal::AutoConditionsChanged);
+            }
+            hard_cap_minutes = demand.cap();
         }
         if auto.is_none() && request.trigger == Trigger::Auto {
             return Err(CreateRefusal::AutoConditionsChanged);
@@ -562,7 +581,7 @@ pub async fn create_in_tx(
         return Err(CreateRefusal::Invalid("profiles"));
     };
     let max_hourly = top.hourly_kopecks();
-    let reservation = reservation_for(config, max_hourly, request.hard_cap_minutes)?;
+    let reservation = reservation_for(config, max_hourly, hard_cap_minutes)?;
     let month = month_of(now);
     let spent = spent_in_month(&mut *conn, &month, now).await?;
     let remaining = budget.saturating_sub(spent);
@@ -603,7 +622,7 @@ pub async fn create_in_tx(
     .bind(max_hourly)
     .bind(reservation)
     .bind(&month)
-    .bind(i32::try_from(request.hard_cap_minutes).expect("bounded by MAX_HARD_CAP_MINUTES"))
+    .bind(i32::try_from(hard_cap_minutes).expect("bounded by MAX_HARD_CAP_MINUTES"))
     .bind(drain_grace)
     .bind(teardown_margin)
     .bind(now)
@@ -618,6 +637,16 @@ pub async fn create_in_tx(
     .await?;
     stash_key(id, key);
     Ok(id)
+}
+
+/// Замок слота «карточка или окно»: открытие карточки и создание окна идут друг за другом,
+/// иначе обе проверки («карточки нет», «окна нет») проходят вместе и получаются оба. Берётся
+/// после замка бюджета; открытие карточки берёт только его, поэтому цикла нет.
+pub async fn lock_card_slot(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('canterlot:cloud:card_slot', 0))")
+        .execute(conn)
+        .await?;
+    Ok(())
 }
 
 /// Имя машины окна и её загрузочного диска: `canterlot-runner-<uuid>`.
