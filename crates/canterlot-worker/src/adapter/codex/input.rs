@@ -4,6 +4,7 @@
 use super::rpc::RpcError;
 use super::thread::{OwnerDefaults, PermissionMode, turn_policy};
 use crate::adapter::{AdapterEvent, LocalFile, SettingsChange, Transmission, limit_note};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fmt;
@@ -26,7 +27,7 @@ pub struct CurrentSettings {
 }
 
 // Запись model/list для проверки настроек.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelEntry {
     pub id: String,
     pub title: String,

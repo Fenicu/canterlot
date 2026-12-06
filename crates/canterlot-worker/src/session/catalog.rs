@@ -18,7 +18,7 @@ use crate::{
         HarnessCatalog,
         claude_code::version::{self as claude_version, CliVersion},
         cli_version,
-        codex::{self, CodexCatalog},
+        codex::{self, CodexCatalog, input::ModelEntry as CodexModel},
         opencode::{self, OpenCodeCatalog, catalog::ModelEntry},
         pi::{self, PiCatalog},
     },
@@ -413,6 +413,8 @@ pub(super) struct Catalogs {
     codex_sandbox: watch::Sender<&'static str>,
     npm: LatestVersions,
     slash: Arc<CatalogCache>,
+    /// Смена набора моделей Codex, которую проба принесла, но ещё не подтвердила.
+    codex_pending: Mutex<Option<PendingModels>>,
 }
 
 impl Catalogs {
@@ -423,6 +425,7 @@ impl Catalogs {
             codex_sandbox: watch::channel("").0,
             npm: LatestVersions::default(),
             slash: Arc::new(CatalogCache::default()),
+            codex_pending: Mutex::new(None),
         }
     }
 
@@ -473,6 +476,7 @@ impl Catalogs {
 
     pub(super) fn publish(&self, config: &WorkerConfig, state: CatalogState) {
         remember_opencode(config, state.opencode.as_ref());
+        remember_codex(config, state.codex.as_ref());
         *self.state.lock().expect("catalog lock") = state;
         self.emit(config);
     }
@@ -480,6 +484,9 @@ impl Catalogs {
     pub(super) fn insert(&self, config: &WorkerConfig, slot: Slot) {
         if let Slot::OpenCode { catalog, .. } = &slot {
             remember_opencode(config, Some(catalog));
+        }
+        if let Slot::Codex { catalog, .. } = &slot {
+            remember_codex(config, Some(catalog));
         }
         self.state.lock().expect("catalog lock").set(slot);
         self.emit(config);
@@ -501,6 +508,36 @@ impl Catalogs {
             .codex
             .as_ref()
             .is_some_and(|catalog| codex::sandbox::is_transient(catalog.sandbox_unavailable))
+    }
+
+    /// Ждёт ли смена набора моделей Codex подтверждения следующей пробой.
+    fn codex_models_pending(&self) -> bool {
+        self.codex_pending.lock().expect("pending lock").is_some()
+    }
+
+    /// Не принимает смену набора моделей Codex, пока её не подтвердили
+    /// `MODELS_CONFIRMATIONS` проб подряд: слот получает принятые модели, версия и
+    /// вердикт песочницы из пробы остаются. Принятыми считаются модели нынешнего
+    /// каталога, а на старте воркера, когда каталога ещё нет, — записанные на диск.
+    /// Без них (первый запуск) принимается всё. Истина — `true`, если слот придержан.
+    pub(super) fn hold_codex_models(&self, config: &WorkerConfig, slot: &mut Slot) -> bool {
+        let Slot::Codex { catalog, .. } = slot else {
+            return false;
+        };
+        let accepted = {
+            let state = self.state.lock().expect("catalog lock");
+            state.codex.as_ref().map(|known| known.models.clone())
+        }
+        .or_else(|| codex::recall_models(&config.data_dir));
+        let Some(accepted) = accepted else {
+            return false;
+        };
+        let mut pending = self.codex_pending.lock().expect("pending lock");
+        if judge_models(&accepted, &catalog.models, &mut pending) {
+            catalog.models = accepted;
+            return true;
+        }
+        false
     }
 
     /// Провайдеры, из-за пропажи которых эту повторную пробу надо отложить.
@@ -577,6 +614,19 @@ fn remember_opencode(config: &WorkerConfig, catalog: Option<&OpenCodeCatalog>) {
     }
 }
 
+/// Принятый каталог Codex оставляет запись о моделях: после перезапуска воркера по ней
+/// отличают смену набора от неполного ответа первой пробы.
+fn remember_codex(config: &WorkerConfig, catalog: Option<&CodexCatalog>) {
+    let Some(catalog) = catalog else { return };
+    if let Err(error) = codex::remember_models(&config.data_dir, &catalog.models) {
+        tracing::warn!(
+            kind = "codex_models_marker_failed",
+            reason = %error,
+            "cannot remember the accepted Codex models"
+        );
+    }
+}
+
 pub(super) fn retry_delays() -> Vec<Duration> {
     RETRY_DELAYS.to_vec()
 }
@@ -609,7 +659,8 @@ pub(super) async fn retry_until_discovered(
             result = probe.discover(&config.data_dir, &catalogs, config.container.enabled) => result,
         };
         match result {
-            Ok(slot) => {
+            Ok(mut slot) => {
+                catalogs.hold_codex_models(&config, &mut slot);
                 let version = slot.version_label().to_owned();
                 log_no_models(&probe, &slot);
                 catalogs.insert(&config, slot);
@@ -777,6 +828,49 @@ fn judge_reprobe<'a>(current: &'a [ModelEntry], new: &[ModelEntry], losses: u32)
     }
 }
 
+/// Столько проб подряд должны вернуть один и тот же иной набор моделей Codex.
+const MODELS_CONFIRMATIONS: u32 = 3;
+/// Через сколько перепроверять набор моделей, который ещё не подтверждён.
+const MODELS_RECHECK: Duration = MachineConfig::MIN_CATALOG_REFRESH_INTERVAL;
+
+/// Набор моделей Codex, отличный от принятого, и сколько проб подряд его вернули.
+struct PendingModels {
+    ids: BTreeSet<String>,
+    seen: u32,
+}
+
+/// `model/list` Codex не отмечает, откуда список. Пока ответ облака не получен (сеть после
+/// загрузки машины ещё не поднялась, вход не прочитан), app-server отдаёт встроенный
+/// список своей версии: в нём модели, которых у аккаунта нет, а владелец получал «модели
+/// добавлены» и через период «модели удалены». Поэтому иной набор идентификаторов
+/// принимается, только когда его вернули `MODELS_CONFIRMATIONS` проб подряд с разрывом в
+/// минуту; настоящая смена пройдёт, но чуть позже. Отличия названий и уровней рассуждения
+/// у тех же моделей принимаются сразу. Истина — набор придержан.
+fn judge_models(
+    accepted: &[CodexModel],
+    new: &[CodexModel],
+    pending: &mut Option<PendingModels>,
+) -> bool {
+    let ids = |entries: &[CodexModel]| -> BTreeSet<String> {
+        entries.iter().map(|entry| entry.id.clone()).collect()
+    };
+    let found = ids(new);
+    if found == ids(accepted) {
+        *pending = None;
+        return false;
+    }
+    let seen = match pending {
+        Some(known) if known.ids == found => known.seen + 1,
+        _ => 1,
+    };
+    if seen >= MODELS_CONFIRMATIONS {
+        *pending = None;
+        return false;
+    }
+    *pending = Some(PendingModels { ids: found, seen });
+    true
+}
+
 /// Метаданные наблюдаемых файлов, содержимое не читается. Путь берётся разрешённый (голое
 /// имя ищется в `PATH`) вместе с inode: переставленная ссылка на файл того же размера и
 /// времени тоже замена.
@@ -824,6 +918,10 @@ pub(super) async fn refresh_loop(
     if matches!(probe, Probe::Codex(_)) && catalogs.codex_sandbox_unanswered() {
         next_periodic = retry_soon(&mut quick, schedule.interval);
     }
+    // Стартовая проба могла принести набор моделей, который ещё надо подтвердить.
+    if catalogs.codex_models_pending() {
+        next_periodic = tokio::time::Instant::now() + schedule.interval.min(MODELS_RECHECK);
+    }
     loop {
         let fire = tokio::select! {
             _ = super::stopped(&mut shutdown) => return,
@@ -847,7 +945,7 @@ pub(super) async fn refresh_loop(
             result = discover() => result,
         };
         match result {
-            Ok(slot) => {
+            Ok(mut slot) => {
                 if let Some(lost) = catalogs.held_back(&slot, losses) {
                     losses += 1;
                     next_periodic = tokio::time::Instant::now()
@@ -862,6 +960,14 @@ pub(super) async fn refresh_loop(
                     continue;
                 }
                 losses = 0;
+                if catalogs.hold_codex_models(&config, &mut slot) {
+                    next_periodic =
+                        tokio::time::Instant::now() + schedule.interval.min(MODELS_RECHECK);
+                    tracing::warn!(
+                        kind = "codex_models_unconfirmed",
+                        "Codex model list differs from the accepted one; keeping the accepted models until it repeats"
+                    );
+                }
                 if matches!(&slot, Slot::Codex { catalog, .. }
                     if codex::sandbox::is_transient(catalog.sandbox_unavailable))
                 {
@@ -909,7 +1015,7 @@ mod tests {
         cli_version::CliVersion,
         pi::{PiCatalog, PiInstall, PiModel},
     };
-    use crate::config::PiConfig;
+    use crate::config::{CodexConfig, PiConfig};
     use crate::machine::cli_versions::InstallMethod;
     use std::{
         collections::VecDeque,
@@ -985,6 +1091,8 @@ data_dir = "{0}/store"
 executable = "/opt/pi"
 [opencode]
 executable = "/opt/opencode"
+[codex]
+executable = "/opt/codex"
 "#,
             root.display()
         ))
@@ -1509,6 +1617,264 @@ executable = "/opt/opencode"
             codex_sandbox_of(&reports.borrow_and_update()),
             "bwrap_namespace_denied"
         );
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Модели аккаунта владельца и встроенный список CLI, который app-server отдаёт, пока ответ
+    /// облака не получен: тот же набор плюс модели, которых у аккаунта нет.
+    const ACCOUNT: [&str; 2] = ["gpt-6.2-sol", "gpt-6-sol"];
+    const BUNDLED: [&str; 5] = [
+        "gpt-6.2-sol",
+        "gpt-6-sol",
+        "gpt-5.5",
+        "gpt-5.6-sol",
+        "gpt-5.6-terra",
+    ];
+    const WITH_NEW: [&str; 3] = ["gpt-6.2-sol", "gpt-6-sol", "gpt-6.3-sol"];
+
+    /// Страница `model/list` в форме ответа Codex, разобранная тем же кодом, что и проба.
+    fn codex_entries(ids: &[&str]) -> Vec<CodexModel> {
+        let data: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                serde_json::json!({
+                    "id": id,
+                    "model": id,
+                    "displayName": id,
+                    "hidden": false,
+                    "isDefault": index == 0,
+                    "supportedReasoningEfforts": [
+                        {"reasoningEffort": "low", "description": ""},
+                        {"reasoningEffort": "high", "description": ""},
+                    ],
+                    "inputModalities": ["text", "image"],
+                })
+            })
+            .collect();
+        codex::input::model_entries(&serde_json::json!({"data": data, "nextCursor": null}))
+    }
+
+    fn models_slot(ids: &[&str], version: &str) -> Slot {
+        Slot::Codex {
+            catalog: CodexCatalog {
+                version: CliVersion::Verified(version.into()),
+                models: codex_entries(ids),
+                sandbox_unavailable: "",
+            },
+            latest: String::new(),
+        }
+    }
+
+    fn codex_ids(slot: &Slot) -> Vec<&str> {
+        let Slot::Codex { catalog, .. } = slot else {
+            panic!("not a Codex slot")
+        };
+        catalog
+            .models
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect()
+    }
+
+    /// Отчёт содержит такие модели Codex и сообщил о смене ровно столько раз, сколько ждали.
+    fn assert_codex(
+        reports: &mut watch::Receiver<Arc<MachineReport>>,
+        reported: bool,
+        expected: &[&str],
+        step: &str,
+    ) {
+        assert_eq!(
+            reports.has_changed().expect("report watch open"),
+            reported,
+            "{step}"
+        );
+        assert_eq!(
+            models_of(&reports.borrow_and_update(), "codex"),
+            expected,
+            "{step}"
+        );
+    }
+
+    /// Первая проба после загрузки машины вернула встроенный список, следующая — настоящий:
+    /// владелец не получает ни «добавлены», ни «удалены».
+    #[tokio::test(start_paused = true)]
+    async fn a_transient_bundled_list_is_never_reported() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        let catalogs = Arc::new(Catalogs::new());
+        catalogs.insert(&config, models_slot(&ACCOUNT, "0.172.0"));
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+
+        let mut rig = rig(
+            &[],
+            vec![
+                Ok(models_slot(&BUNDLED, "0.172.0")),
+                Ok(models_slot(&ACCOUNT, "0.172.0")),
+            ],
+        );
+        rig.refresh.probe = Probe::Codex(CodexConfig::default());
+        let schedule = Schedule {
+            interval: Duration::from_secs(600),
+            watch_interval: Duration::from_secs(30),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(refresh_loop(
+            rig.refresh,
+            schedule,
+            catalogs.clone(),
+            config.clone(),
+            shutdown,
+        ));
+        tokio::task::yield_now().await;
+
+        // Шаг времени, число проб после него.
+        for (seconds, probes) in [(600, 1), (59, 1), (1, 2), (599, 2)] {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(rig.probes.load(Ordering::SeqCst), probes);
+            assert_codex(&mut reports, false, &ACCOUNT, "after a probe");
+        }
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Настоящая смена набора проходит с третьей пробы подряд: и новая модель, и пропавшая.
+    #[tokio::test(start_paused = true)]
+    async fn a_real_change_of_codex_models_is_reported_on_the_third_probe() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        let catalogs = Arc::new(Catalogs::new());
+        catalogs.insert(&config, models_slot(&ACCOUNT, "0.172.0"));
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+
+        let mut answers = Vec::new();
+        for ids in [&WITH_NEW[..], &ACCOUNT[..]] {
+            answers.extend((0..3).map(|_| Ok(models_slot(ids, "0.172.0"))));
+        }
+        let mut rig = rig(&[], answers);
+        rig.refresh.probe = Probe::Codex(CodexConfig::default());
+        let schedule = Schedule {
+            interval: Duration::from_secs(600),
+            watch_interval: Duration::from_secs(30),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(refresh_loop(
+            rig.refresh,
+            schedule,
+            catalogs.clone(),
+            config.clone(),
+            shutdown,
+        ));
+        tokio::task::yield_now().await;
+
+        // Шаг времени, число проб после него, ушёл ли отчёт и какие модели в нём.
+        for (seconds, probes, reported, expected) in [
+            (600, 1, false, &ACCOUNT[..]),
+            (60, 2, false, &ACCOUNT[..]),
+            (60, 3, true, &WITH_NEW[..]),
+            (599, 3, false, &WITH_NEW[..]),
+            (1, 4, false, &WITH_NEW[..]),
+            (60, 5, false, &WITH_NEW[..]),
+            (60, 6, true, &ACCOUNT[..]),
+        ] {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(rig.probes.load(Ordering::SeqCst), probes);
+            assert_codex(&mut reports, reported, expected, "after a probe");
+        }
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Первая проба после перезапуска воркера не имеет прежнего каталога в памяти: сверяется
+    /// с записью на диске, придерживает чужой набор, но версию и вердикт песочницы берёт сразу.
+    #[test]
+    fn the_first_probe_after_start_is_judged_by_the_remembered_models() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+
+        // Первый запуск без записи: принимается всё.
+        let first = Catalogs::new();
+        let mut slot = models_slot(&BUNDLED, "0.172.0");
+        assert!(!first.hold_codex_models(&config, &mut slot));
+        first.insert(&config, slot);
+
+        // Перезапуск воркера: каталога в памяти нет, запись на диске есть.
+        let catalogs = Catalogs::new();
+        let mut slot = models_slot(&BUNDLED, "0.173.0");
+        assert!(!catalogs.hold_codex_models(&config, &mut slot));
+        catalogs.insert(&config, models_slot(&ACCOUNT, "0.172.0"));
+
+        let catalogs = Catalogs::new();
+        let mut slot = models_slot(&BUNDLED, "0.173.0");
+        assert!(catalogs.hold_codex_models(&config, &mut slot));
+        assert_eq!(codex_ids(&slot), ACCOUNT);
+        let Slot::Codex { catalog, .. } = &slot else {
+            unreachable!()
+        };
+        assert_eq!(catalog.version.label(), "0.173.0");
+        assert!(catalogs.codex_models_pending());
+
+        // Настоящий список вернулся: ожидание сброшено, счёт идёт заново.
+        let mut slot = models_slot(&ACCOUNT, "0.173.0");
+        assert!(!catalogs.hold_codex_models(&config, &mut slot));
+        assert!(!catalogs.codex_models_pending());
+        for _ in 0..2 {
+            let mut slot = models_slot(&BUNDLED, "0.173.0");
+            assert!(catalogs.hold_codex_models(&config, &mut slot));
+        }
+        let mut slot = models_slot(&BUNDLED, "0.173.0");
+        assert!(!catalogs.hold_codex_models(&config, &mut slot));
+        assert_eq!(codex_ids(&slot), BUNDLED);
+    }
+
+    /// Стартовая проба принесла иной набор: повтор идёт через минуту, а не через период.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_first_probe_is_rechecked_within_a_minute() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        codex::remember_models(&config.data_dir, &codex_entries(&ACCOUNT)).unwrap();
+
+        let catalogs = Arc::new(Catalogs::new());
+        let mut slot = models_slot(&BUNDLED, "0.172.0");
+        assert!(catalogs.hold_codex_models(&config, &mut slot));
+        let mut state = CatalogState::default();
+        state.set(slot);
+        catalogs.publish(&config, state);
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+
+        let mut rig = rig(&[], vec![Ok(models_slot(&ACCOUNT, "0.172.0"))]);
+        rig.refresh.probe = Probe::Codex(CodexConfig::default());
+        let schedule = Schedule {
+            interval: Duration::from_secs(600),
+            watch_interval: Duration::from_secs(30),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(refresh_loop(
+            rig.refresh,
+            schedule,
+            catalogs.clone(),
+            config.clone(),
+            shutdown,
+        ));
+        tokio::task::yield_now().await;
+
+        for (seconds, probes) in [(59, 0), (1, 1)] {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(rig.probes.load(Ordering::SeqCst), probes);
+            assert_codex(&mut reports, false, &ACCOUNT, "after a probe");
+        }
 
         task.abort();
         let _ = task.await;

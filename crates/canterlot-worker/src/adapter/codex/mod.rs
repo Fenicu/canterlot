@@ -74,6 +74,20 @@ impl CodexCatalog {
     }
 }
 
+/// Файл с принятыми моделями Codex в каталоге данных воркера.
+const MODELS_MEMORY: &str = ".codex-models.json";
+
+/// Принятые модели прошлого запуска воркера: после перезагрузки машины первая проба
+/// может вернуть чужой список, и сравнивать её не с чем, кроме этой записи.
+pub fn recall_models(data_dir: &std::path::Path) -> Option<Vec<ModelEntry>> {
+    crate::jobs::state::read_json(&data_dir.join(MODELS_MEMORY))
+}
+
+/// Записать принятые модели; сбой записи не мешает работе.
+pub fn remember_models(data_dir: &std::path::Path, models: &[ModelEntry]) -> std::io::Result<()> {
+    crate::jobs::state::write_json(&data_dir.join(MODELS_MEMORY), &models)
+}
+
 #[derive(Debug)]
 pub enum DiscoverError {
     Version(version::VersionError),

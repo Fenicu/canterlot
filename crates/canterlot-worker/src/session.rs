@@ -1030,7 +1030,9 @@ impl Worker {
                 )
                 .await
             {
-                Ok(slot) => {
+                Ok(mut slot) => {
+                    // Первая проба после загрузки машины может вернуть встроенный список Codex.
+                    self.catalogs.hold_codex_models(&self.config, &mut slot);
                     let version = slot.version_label().to_owned();
                     catalog::log_no_models(&probe, &slot);
                     catalogs.set(slot);
