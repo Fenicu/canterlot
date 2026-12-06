@@ -2642,6 +2642,10 @@ mod tests {
             waiting_text("settings_change", &json!({"setting":"routing"})),
             "Ждёт решения по настройке: routing"
         );
+        assert_eq!(
+            waiting_text("settings_change", &json!({"setting":"provider_billing"})),
+            "Ждёт решения по настройке: Оплата подписок"
+        );
     }
 
     #[test]
