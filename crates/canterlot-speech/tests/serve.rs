@@ -583,7 +583,9 @@ async fn health_command_exit_codes() {
 async fn idle_unload_is_a_clean_exit_without_running_atexit_handlers() {
     // Ложный движок регистрирует atexit с abort, как деструкторы ggml-cuda после
     // остановки рантайма CUDA: выход движка их запускать не должен.
-    let svc = Service::launch("atexit_abort", "idle_unload = \"1s\"", "");
+    // Срок выгрузки с запасом в секунды: под нагрузкой проверка статуса после
+    // загрузки не должна успеть обогнать таймер.
+    let svc = Service::launch("atexit_abort", "idle_unload = \"5s\"", "");
     let mut s = svc.start().await;
     send_audio(&mut s, &[(true, 3)]).await;
     send_json(&mut s, r#"{"type":"finish"}"#).await;
@@ -617,7 +619,9 @@ async fn idle_unload_is_a_clean_exit_without_running_atexit_handlers() {
 
 #[tokio::test]
 async fn warm_loads_and_unloads_after_idle() {
-    let svc = Service::launch("load=500", "idle_unload = \"300ms\"", "");
+    // Срок выгрузки с запасом в секунды: под нагрузкой проверка статуса после
+    // загрузки не должна успеть обогнать таймер.
+    let svc = Service::launch("load=500", "idle_unload = \"5s\"", "");
     let reply = svc.warm().await;
     assert_eq!(reply["ok"], true);
     assert_eq!(reply["engine"], "cold", "warm не ждёт загрузки: {reply}");
