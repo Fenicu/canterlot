@@ -219,7 +219,7 @@ pub async fn update(
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|_| "geoip_dir_error")?;
-    let client = reqwest::Client::builder()
+    let client = crate::tls::client_builder()
         .user_agent("canterlot-hub")
         .connect_timeout(Duration::from_secs(30))
         .timeout(Duration::from_secs(1800))

@@ -1608,7 +1608,7 @@ impl std::fmt::Debug for Sender {
 
 impl Sender {
     pub fn new(config: &GotifyConfig) -> Result<Self, &'static str> {
-        let client = reqwest::Client::builder()
+        let client = crate::tls::client_builder()
             .timeout(Duration::from_secs(10))
             .connect_timeout(Duration::from_secs(5))
             .redirect(reqwest::redirect::Policy::none())

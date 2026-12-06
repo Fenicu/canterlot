@@ -42,6 +42,7 @@ fn user_layout() -> Layout {
 }
 
 fn main() {
+    canterlot_ctl::tls::install_crypto_provider();
     let cli = Cli::parse();
     match run(cli) {
         Ok(true) => {}

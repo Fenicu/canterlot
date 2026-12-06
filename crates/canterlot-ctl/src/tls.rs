@@ -1,11 +1,28 @@
 //! Собственный УЦ установки и сертификат gRPC хаба. Ключ УЦ живёт только в
 //! `/etc/canterlot/ca/` (root, 0600) и в контейнеры не монтируется.
 
-use std::{fs, net::IpAddr};
+use std::{fs, net::IpAddr, sync::Once};
 
 use crate::{error::CtlError, fsx, layout::Layout};
 
 pub use canterlot_pki::{Ca, pin_of};
+
+static INSTALL_PROVIDER: Once = Once::new();
+
+/// Ставит `aws-lc-rs` провайдером процесса: с `prefer-post-quantum` клиент
+/// привязки предлагает `X25519MLKEM768` первой группой. Вызов идемпотентен.
+pub fn install_crypto_provider() {
+    INSTALL_PROVIDER.call_once(|| {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    });
+}
+
+/// Клиент `reqwest` с провайдером TLS процесса: у возможностей `*-no-provider`
+/// своего провайдера нет, без установленного reqwest паникует.
+pub fn client() -> reqwest::Client {
+    install_crypto_provider();
+    reqwest::Client::new()
+}
 
 fn tls_error(err: canterlot_pki::PkiError) -> CtlError {
     CtlError::Other(format!("tls_error: {err}"))

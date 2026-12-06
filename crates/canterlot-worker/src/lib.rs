@@ -29,6 +29,7 @@ pub mod shutdown;
 pub mod status;
 pub mod store;
 pub mod supervisor;
+pub mod tls;
 pub mod watchdog;
 pub mod worktree;
 

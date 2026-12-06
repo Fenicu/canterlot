@@ -122,7 +122,7 @@ impl LatestVersions {
             package.replacen('/', "%2F", 1)
         );
         let fetched = tokio::time::timeout(FETCH_TIMEOUT, async {
-            let client = reqwest::Client::builder()
+            let client = crate::tls::client_builder()
                 .timeout(FETCH_TIMEOUT)
                 .build()
                 .ok()?;

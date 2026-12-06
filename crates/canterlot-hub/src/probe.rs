@@ -49,7 +49,7 @@ async fn check(path: &Path) -> Result<Verdict, ()> {
     let listen = config.http.ok_or(())?.listen;
     let url = format!("http://{}/readyz", local(listen));
     // Прокси из окружения не должен подменять обращение к локальному хабу.
-    let client = reqwest::Client::builder()
+    let client = crate::tls::client_builder()
         .no_proxy()
         .timeout(PROBE_TIMEOUT)
         .build()

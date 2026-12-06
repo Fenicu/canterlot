@@ -1774,3 +1774,95 @@ async fn reconcile_cases() {
         precheck_waiter_follows_the_lease_across_stream_replacement,
     );
 }
+
+/// TLS хаба предлагает постквантовую гибридную группу X25519MLKEM768 и сохраняет
+/// классический запасной путь X25519 для старых клиентов. Клиент здесь ограничен
+/// одной группой: так видно, что сервер её действительно принимает.
+#[tokio::test]
+async fn tls_negotiates_x25519_mlkem768_and_falls_back_to_x25519() {
+    use rustls::{
+        NamedGroup,
+        crypto::{SupportedKxGroup, aws_lc_rs::kx_group},
+        pki_types::{CertificateDer, ServerName, pem::PemObject},
+    };
+
+    async fn negotiated(host: &Host, group: &'static dyn SupportedKxGroup) -> NamedGroup {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![group];
+        let ca = CertificateDer::pem_slice_iter(host.pki.ca_pem.as_bytes())
+            .next()
+            .expect("CA PEM")
+            .expect("CA DER");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca).expect("CA root");
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let tcp = tokio::net::TcpStream::connect(host.address).await.unwrap();
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost".to_owned()).unwrap(), tcp)
+            .await
+            .expect("TLS handshake");
+        stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .expect("negotiated group")
+            .name()
+    }
+
+    let pool = canterlot_hub::testkit::db().await;
+    let host = Host::start(pool, timers()).await;
+    assert_eq!(
+        negotiated(&host, kx_group::X25519MLKEM768).await,
+        NamedGroup::X25519MLKEM768
+    );
+    assert_eq!(
+        negotiated(&host, kx_group::X25519).await,
+        NamedGroup::X25519
+    );
+}
+
+/// Ручная проверка тем же клиентом, что и аудит: `openssl s_client` с постквантовой
+/// группой первой должен получить её в ответ. Запуск: `cargo nextest run
+/// -p canterlot-hub --test it_sessions --run-ignored ignored-only -E 'test(tls_openssl)'`.
+#[tokio::test]
+#[ignore = "нужен openssl 3.5+ и вывод s_client, см. doc-комментарий"]
+async fn tls_openssl_s_client_reports_post_quantum_group() {
+    let pool = canterlot_hub::testkit::db().await;
+    let host = Host::start(pool, timers()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &host.pki.ca_pem).unwrap();
+    let output = tokio::process::Command::new("openssl")
+        .args([
+            "s_client",
+            "-connect",
+            &format!("127.0.0.1:{}", host.address.port()),
+            "-servername",
+            "localhost",
+            "-CAfile",
+            ca.to_str().unwrap(),
+            "-groups",
+            "X25519MLKEM768:X25519",
+            "-tls1_3",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .expect("openssl s_client");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let line = text
+        .lines()
+        .find(|line| line.contains("Negotiated TLS1.3 group:"))
+        .unwrap_or_else(|| panic!("no negotiated group in:\n{text}"));
+    assert!(line.contains("X25519MLKEM768"), "unexpected group: {line}");
+    eprintln!("{line}");
+}

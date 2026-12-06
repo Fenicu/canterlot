@@ -277,7 +277,7 @@ impl YandexClient {
             *url = url.trim().trim_end_matches('/').to_owned();
         }
         let key = ServiceKey::load(&config.key_file)?;
-        let http = reqwest::Client::builder()
+        let http = crate::tls::client_builder()
             .timeout(config.request_timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()

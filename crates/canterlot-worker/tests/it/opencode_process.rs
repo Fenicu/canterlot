@@ -182,7 +182,10 @@ mod fake {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let client = reqwest::Client::builder().no_proxy().build().unwrap();
+            let client = canterlot_worker::tls::client_builder()
+                .no_proxy()
+                .build()
+                .unwrap();
             let mut request = client.get(url);
             if let Some(password) = password {
                 request = request.basic_auth("opencode", Some(password));

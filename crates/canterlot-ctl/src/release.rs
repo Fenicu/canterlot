@@ -100,7 +100,7 @@ pub async fn resolve(src: &ReleaseSource, want: Option<&Version>) -> Result<Vers
     if let Some(version) = want {
         return Ok(version.clone());
     }
-    let client = reqwest::Client::new();
+    let client = crate::tls::client();
     let latest: Latest = client
         .get(src.latest_url()?)
         .send()
@@ -142,7 +142,7 @@ pub async fn fetch(
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     }
-    let client = reqwest::Client::new();
+    let client = crate::tls::client();
     // Все файлы берутся из одного заранее разрешённого тега, даже если «последний» изменился.
     let tag = format!("v{}", v.as_str());
     let mut files = BTreeMap::new();

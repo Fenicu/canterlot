@@ -670,7 +670,7 @@ async fn emit_changed(conn: &mut PgConnection, status: &Status) -> Result<(), sq
 }
 
 pub fn client() -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
+    crate::tls::client_builder()
         .user_agent("canterlot-hub")
         .timeout(FETCH_TIMEOUT)
         .redirect(reqwest::redirect::Policy::limited(3))

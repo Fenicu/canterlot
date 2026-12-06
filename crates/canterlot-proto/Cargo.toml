@@ -12,7 +12,7 @@ workspace = true
 [dependencies]
 prost = "0.14.4"
 serde = { version = "1.0.229", features = ["derive"] }
-tonic = { version = "0.14.6", features = ["tls-ring"] }
+tonic = { version = "0.14.6", features = ["tls-aws-lc"] }
 tonic-prost = "0.14.6"
 
 [dev-dependencies]

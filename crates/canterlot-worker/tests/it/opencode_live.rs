@@ -2189,7 +2189,10 @@ async fn real_server_schema_matches_the_manifest() {
         .read_line(&mut line)
         .unwrap();
     let ready: Value = serde_json::from_str(&line).unwrap();
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = canterlot_worker::tls::client_builder()
+        .no_proxy()
+        .build()
+        .unwrap();
     let bytes = client
         .get(format!("{}/openapi.json", ready["url"].as_str().unwrap()))
         .basic_auth("opencode", Some(password))

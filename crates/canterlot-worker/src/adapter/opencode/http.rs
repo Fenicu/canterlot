@@ -126,7 +126,7 @@ impl Http {
     /// Сборка клиента читает системные сертификаты: не на цикле супервизора.
     pub async fn new(base: String, password: String) -> Result<Self, HttpError> {
         let client = tokio::task::spawn_blocking(|| {
-            Client::builder()
+            crate::tls::client_builder()
                 .no_proxy()
                 .connect_timeout(CONNECT)
                 .pool_idle_timeout(POOL_IDLE)

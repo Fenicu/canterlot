@@ -215,6 +215,7 @@ enum LeaseKind {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    canterlot_worker::tls::install_crypto_provider();
     if let Some(code) = capabilities() {
         return code;
     }

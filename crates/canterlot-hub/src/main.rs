@@ -235,6 +235,7 @@ enum AuthCommand {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    canterlot_hub::tls::install_crypto_provider();
     let args = Args::parse();
     // Проба не открывает базу: иначе она не смогла бы проверить готовность самой базы.
     if let Command::Probe(config) = &args.command {

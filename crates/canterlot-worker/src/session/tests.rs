@@ -992,3 +992,17 @@ async fn handled_command_is_not_routed_twice_after_reconnect() {
     stop.send_replace(true);
     join.await.unwrap().unwrap();
 }
+
+/// Клиент воркера строит TLS через провайдер процесса, а провайдер aws-lc-rs
+/// предлагает X25519MLKEM768 первым: иначе воркер отправил бы классический ключ
+/// и хаб согласовал бы X25519, хотя обе стороны умеют постквантовую группу.
+#[test]
+fn hub_client_provider_offers_post_quantum_hybrid_first() {
+    crate::tls::install_crypto_provider();
+    let installed =
+        rustls::crypto::CryptoProvider::get_default().expect("process-wide Rustls provider");
+    assert_eq!(
+        installed.kx_groups.first().map(|group| group.name()),
+        Some(rustls::NamedGroup::X25519MLKEM768)
+    );
+}
