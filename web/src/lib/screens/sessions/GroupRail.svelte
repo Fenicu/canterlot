@@ -82,7 +82,7 @@
     <a class="item" href={resolve('/machines')} aria-current={section === 'machines' ? 'page' : undefined}><span class="icon"><Icon name="server" /></span><span class="label">Машины</span></a>
     <a class="item" href={resolve('/limits')} aria-current={section === 'limits' ? 'page' : undefined}><span class="icon"><Icon name="gauge" /></span><span class="label">Лимиты</span></a>
     <!-- Настройки — последними, под «Лимитами»: постоянный вход в левом нижнем углу стола. -->
-    <a class="item" href={resolve('/settings')} aria-current={section === 'settings' ? 'page' : undefined} data-rail-settings><span class="icon"><Icon name="sliders" /></span><span class="label">Настройки</span></a>
+    <a class="item" href={resolve('/settings')} aria-current={section === 'settings' ? 'page' : undefined} data-rail-settings><span class="icon"><Icon name="settings" /></span><span class="label">Настройки</span></a>
   </nav>
 </div>
 

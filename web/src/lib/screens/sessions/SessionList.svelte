@@ -454,7 +454,7 @@
       <div class="menu-slot" use:dismissable={{ onclose: () => { menu = false; }, keep: (target) => target.closest('[aria-label="Ещё"]') !== null }}>
         <Menu label="Ещё">
           <!-- На столе настройки живут внизу полосы разделов; в «Ещё» они только без полосы. -->
-          {#if !rail}<MenuItem icon="sliders" href={resolve('/settings')} onclick={() => { menu = false; }}>Настройки</MenuItem>{/if}
+          {#if !rail}<MenuItem icon="settings" href={resolve('/settings')} onclick={() => { menu = false; }}>Настройки</MenuItem>{/if}
           <MenuItem icon={theme.effective === 'dark' ? 'sun' : 'moon'} onclick={() => { theme.toggle(); menu = false; }}>{theme.effective === 'dark' ? 'Светлая тема' : 'Тёмная тема'}</MenuItem>
           <MenuItem icon="folder" onclick={() => { groupsOpen = true; menu = false; }}>Группы</MenuItem>
           <MenuItem icon="archive" onclick={() => { tab = { kind: 'archive' }; menu = false; }}>Архив</MenuItem>
