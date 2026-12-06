@@ -98,16 +98,6 @@ slow-timeout = { period = "30s", terminate-after = 8 }
 filter = 'test(=exec_e2e::transport_errors_never_stop_an_execution)'
 retries = 2
 
-# QUARANTINE: 05.12 гейт на mainpc при load1 1,2 упал в случае
-# a_branch_racing_an_uncommitted_rewind_is_created_before_it («ветка не ждёт откат источника»,
-# rewind.rs:2398); на c91dc284 тот же код прошёл. Проба finished_or_blocked считает ожиданием
-# любой замок в базе (pg_stat_activity, wait_event_type='Lock'), а не только запрос ветки:
-# фоновой работе хаба, вставшей на замки незафиксированного отката, хватит, чтобы случай упал.
-# Чинить пробу (ждать замка именно от запроса ветки), затем снять карантин.
-[[profile.default.overrides]]
-filter = 'test(=rewind::rewind_concurrency_branch)'
-retries = 2
-
 # QUARANTINE: два падения — 18.11 (проверка слияния #190A) и 26.11 — speech
 # dictation_buffers_while_loading_and_finishes_with_final под нагрузкой: утверждение видело
 # «cold» вместо «warm»; отдельно 5/5 оба раза. Причина не найдена, тест не трогаем,

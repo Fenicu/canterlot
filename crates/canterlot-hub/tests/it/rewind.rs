@@ -2198,16 +2198,30 @@ async fn holds_of(pool: &PgPool, conversation: Uuid) -> String {
         .unwrap()
 }
 
-/// Ждёт сигнала: другая сторона либо закончила, либо упёрлась в замок этой базы.
-async fn finished_or_blocked(pool: &PgPool, done: &AtomicBool) {
+/// Номер серверного процесса транзакции: по нему проба отличает ожидание запроса под
+/// проверкой от любого другого ожидания в той же базе.
+async fn backend_pid(tx: &mut sqlx::Transaction<'static, sqlx::Postgres>) -> i32 {
+    sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap()
+}
+
+/// Ждёт сигнала: другая сторона либо закончила, либо встала на замок, который держит
+/// транзакция `holder` (её `backend_pid`). Чужое ожидание в базе (фоновая работа хаба,
+/// другой замок) сигналом не считается: иначе случай, который ждёт «не встанет», видит
+/// «встало» раньше, чем запрос дошёл до конца.
+async fn finished_or_blocked(pool: &PgPool, done: &AtomicBool, holder: i32) {
     for _ in 0..200_000 {
         if done.load(Ordering::SeqCst) {
             return;
         }
         let blocked: bool = sqlx::query_scalar(
             "select exists(select 1 from pg_stat_activity
-              where datname=current_database() and wait_event_type='Lock')",
+              where datname=current_database() and wait_event_type='Lock'
+                and pid<>$1 and $1 = any(pg_blocking_pids(pid)))",
         )
+        .bind(holder)
         .fetch_one(pool)
         .await
         .unwrap();
@@ -2320,7 +2334,8 @@ async fn a_copy_start_in_transport_does_not_block_the_rewind(pool: PgPool) {
 async fn a_side_start_racing_an_uncommitted_rewind_forks_the_old_session(pool: PgPool) {
     let (rig, _, _, second) = two_turns(pool).await;
     let side_id = rig.side().await;
-    let rewind = uncommitted_rewind(&rig, rig.feed_seq(second.input).await).await;
+    let mut rewind = uncommitted_rewind(&rig, rig.feed_seq(second.input).await).await;
+    let rewind_pid = backend_pid(&mut rewind).await;
     let done = AtomicBool::new(false);
     let submit = async {
         canterlot_hub::conversations::submit_message_with_device(
@@ -2344,7 +2359,7 @@ async fn a_side_start_racing_an_uncommitted_rewind_forks_the_old_session(pool: P
         done.store(true, Ordering::SeqCst);
     };
     let release = async {
-        finished_or_blocked(rig.pool(), &done).await;
+        finished_or_blocked(rig.pool(), &done, rewind_pid).await;
         let finished = done.load(Ordering::SeqCst);
         rewind.commit().await.unwrap();
         finished
@@ -2363,7 +2378,8 @@ async fn a_branch_racing_an_uncommitted_rewind_is_created_before_it(pool: PgPool
         .execute(rig.pool())
         .await
         .unwrap();
-    let rewind = uncommitted_rewind(&rig, rig.feed_seq(second.input).await).await;
+    let mut rewind = uncommitted_rewind(&rig, rig.feed_seq(second.input).await).await;
+    let rewind_pid = backend_pid(&mut rewind).await;
     let done = AtomicBool::new(false);
     let branch =
         |key: &'static str| {
@@ -2389,7 +2405,7 @@ async fn a_branch_racing_an_uncommitted_rewind_is_created_before_it(pool: PgPool
         response
     };
     let release = async {
-        finished_or_blocked(rig.pool(), &done).await;
+        finished_or_blocked(rig.pool(), &done, rewind_pid).await;
         let finished = done.load(Ordering::SeqCst);
         rewind.commit().await.unwrap();
         finished
@@ -2455,6 +2471,7 @@ async fn a_branch_never_takes_a_history_cut_after_its_check(pool: PgPool) {
         .unwrap();
     // Проверка сообщения блоков не читает, а история читает: она встаёт на замке таблицы.
     let mut rewind = uncommitted_rewind(&rig, rig.feed_seq(first.input).await).await;
+    let rewind_pid = backend_pid(&mut rewind).await;
     sqlx::query("lock table blocks in access exclusive mode")
         .execute(&mut *rewind)
         .await
@@ -2477,7 +2494,7 @@ async fn a_branch_never_takes_a_history_cut_after_its_check(pool: PgPool) {
         response
     };
     let release = async {
-        finished_or_blocked(rig.pool(), &done).await;
+        finished_or_blocked(rig.pool(), &done, rewind_pid).await;
         let waited = !done.load(Ordering::SeqCst);
         rewind.commit().await.unwrap();
         waited
@@ -2688,6 +2705,7 @@ async fn an_undo_waits_for_a_rename_and_keeps_it(pool: PgPool) {
     let (rig, first) = Rig::titled(pool).await;
     let rewind = rig.rewind(first.input).await;
     let mut rename = rig.pool().begin().await.unwrap();
+    let rename_pid = backend_pid(&mut rename).await;
     sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
         .bind(rig.id)
         .execute(&mut *rename)
@@ -2705,7 +2723,7 @@ async fn an_undo_waits_for_a_rename_and_keeps_it(pool: PgPool) {
         response
     };
     let release = async {
-        finished_or_blocked(rig.pool(), &done).await;
+        finished_or_blocked(rig.pool(), &done, rename_pid).await;
         rename.commit().await.unwrap();
     };
     let (response, ()) = tokio::join!(undo, release);
@@ -2719,6 +2737,7 @@ async fn undo_takes_the_conversation_row_before_its_event(pool: PgPool) {
     let (rig, first) = Rig::titled(pool).await;
     let rewind = rig.rewind(first.input).await;
     let mut secret = rig.pool().begin().await.unwrap();
+    let secret_pid = backend_pid(&mut secret).await;
     sqlx::query("select id from conversations where id=$1 for no key update")
         .bind(rig.id)
         .execute(&mut *secret)
@@ -2731,7 +2750,7 @@ async fn undo_takes_the_conversation_row_before_its_event(pool: PgPool) {
         response
     };
     let transition = async {
-        finished_or_blocked(rig.pool(), &done).await;
+        finished_or_blocked(rig.pool(), &done, secret_pid).await;
         // Отмена повторяет транзакцию после взаимной блокировки, поэтому проверяется причина:
         // пока она ждёт строку, счётчик событий свободен.
         sqlx::query("select scope from scope_counters where scope=$1 for update nowait")
@@ -2759,6 +2778,7 @@ async fn a_terminal_fact_takes_the_conversation_row_before_its_events(pool: PgPo
         .unwrap();
     rig.set_state(old, ExecutionState::Stopping, None).await;
     let mut secret = rig.pool().begin().await.unwrap();
+    let secret_pid = backend_pid(&mut secret).await;
     sqlx::query("select id from conversations where id=$1 for no key update")
         .bind(rig.id)
         .execute(&mut *secret)
@@ -2778,7 +2798,7 @@ async fn a_terminal_fact_takes_the_conversation_row_before_its_events(pool: PgPo
         result
     };
     let transition = async {
-        finished_or_blocked(rig.pool(), &done).await;
+        finished_or_blocked(rig.pool(), &done, secret_pid).await;
         append_to(&mut secret, rig.id).await?;
         secret.commit().await
     };
