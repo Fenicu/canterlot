@@ -20,14 +20,17 @@ backpressure, задержку heartbeat и поведение при закры
 
 ## Решение и версии
 
-Использовать `tonic` с TLS на rustls и провайдером ring. Генерация выполняется
-через `tonic-prost-build`, кодек через `tonic-prost`, сообщения через `prost`.
+Использовать `tonic` с TLS на rustls и провайдером `aws-lc-rs`. Только этот
+провайдер умеет ML-KEM, а возможность `prefer-post-quantum` ставит гибридную
+группу `X25519MLKEM768` первой; классические группы остаются запасными для
+старых клиентов. Генерация выполняется через `tonic-prost-build`, кодек через
+`tonic-prost`, сообщения через `prost`.
 Зависимости добавлены командами `cargo add` без выбора старых версий; полное
 разрешение находится в [Cargo.lock](../../spikes/grpc-probe/Cargo.lock).
 
 | Крейт | Версия в замере | Возможности / назначение |
 | --- | --- | --- |
-| `tonic` | 0.14.6 | стандартные `transport`, `codegen`, `router` и `tls-ring` |
+| `tonic` | 0.14.6 | стандартные `transport`, `codegen`, `router` и `tls-aws-lc` |
 | `tonic-prost` | 0.14.6 | Protobuf-кодек, стандартные возможности |
 | `tonic-prost-build` | 0.14.6 | build dependency, стандартные `transport`, `cleanup-markdown` |
 | `prost` | 0.14.4 | стандартные `derive`, `std` |
@@ -35,13 +38,16 @@ backpressure, задержку heartbeat и поведение при закры
 | `tokio-stream` | 0.1.19 | `net`, ограниченная очередь через `ReceiverStream` |
 | `tokio-util` | 0.7.20 | `rt`, отмена нагрузки и тестового TCP I/O |
 | `async-stream` | 0.3.6 | ленивый поток ответов без отдельной неограниченной очереди |
-| `rcgen` | 0.14.10 | только `crypto`, `pem`, `ring`; генерация тестовой CA |
+| `rcgen` | 0.14.10 | только `crypto`, `pem`, `ring`; генерация тестовой CA (`ring` здесь не TLS-провайдер) |
 | `uuid` | 1.29.0 | `v7`, временный credential стенда |
 | `serde`, `serde_json` | 1.0.229, 1.0.154 | `derive` у serde; результаты измерений |
 
 В TLS-дереве разрешены `rustls` 0.23.46, `tokio-rustls` 0.26.6,
-`ring` 0.17.14; HTTP/2 использует `h2` 0.4.20. `cargo tree -e features -i rustls`
-подтверждает провайдер `ring`; `aws-lc-rs` не включён. Стенд собран Rust 1.99.1,
+`aws-lc-rs`; HTTP/2 использует `h2` 0.4.20. `cargo tree -e features -i rustls`
+для хаба, воркера и установщика подтверждает возможности `aws_lc_rs` и
+`prefer-post-quantum` и не содержит `ring` в rustls. `ring` 0.17.14 остаётся
+прямой зависимостью хаба для ed25519-ключей раннеров и `rcgen` для генерации
+сертификатов, но TLS через него больше не идёт. Стенд собран Rust 1.99.1,
 edition 2024, Cargo 1.99.1 и `protoc` 36.2. Для рабочего транспорта необходимы
 первые четыре крейта и асинхронная среда; генератор CA, JSON-замеры и
 инъекция отказа I/O относятся к прототипу.
