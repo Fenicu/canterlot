@@ -712,18 +712,16 @@ async fn slow_version_probe_is_retried_not_failed() {
                 _ = tokio::task::yield_now() => {}
             }
         };
-        // Время идёт, пока первая проба жива: её срок истечёт и начнётся вторая.
-        // Как только первая убита, часы снова стоят и вторая отвечает без гонки.
-        let mut first_done = false;
+        // Спавн и взвод таймера в `check_within` идут без await: к тому моменту,
+        // как тест прочитал PID, срок уже взведён. Двигаем часы один раз за срок
+        // и замораживаем их, иначе SIGKILL первой пробы (её смерть ждёт ядро, а не
+        // тест) тянул бы виртуальное время за собой и съел 200-мс срок второй.
+        tokio::time::advance(Duration::from_millis(101)).await;
         let result = loop {
-            if !first_done && !process_alive(pid) {
-                first_done = true;
-            }
             tokio::select! {
                 biased;
                 res = &mut start => break res,
-                _ = tokio::task::yield_now(), if first_done => {}
-                _ = tokio::time::advance(Duration::from_millis(2)), if !first_done => {}
+                _ = tokio::task::yield_now() => {}
             }
         };
         (result, pid)
