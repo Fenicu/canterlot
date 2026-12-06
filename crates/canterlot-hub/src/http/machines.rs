@@ -817,6 +817,7 @@ fn owner_write_error(code: &str, current_digest: &str) -> ApiError {
         "outside_root" => ApiError::new(ErrorCode::OutsideRoot),
         "parent_missing" => ApiError::new(ErrorCode::ParentMissing),
         "create_not_allowed" => ApiError::new(ErrorCode::CreateNotAllowed),
+        "busy" => ApiError::new(ErrorCode::TooManyRequests),
         "invalid" => ApiError::new(ErrorCode::InvalidRequest),
         _ => ApiError::new(ErrorCode::Internal),
     }
@@ -831,7 +832,7 @@ fn map_owner_write_error(error: crate::session::OwnerReadError) -> ApiError {
     }
 }
 
-#[utoipa::path(put,path="/api/v1/machines/{id}/owner-instructions/file",tag="machines",params(("id"=Uuid,Path)),request_body=OwnerWriteBody,responses((status=200,description="Файл инструкций владельца записан",body=OwnerWriteView),(status=409,description="Файл изменился на машине, воркер без возможности или машина недоступна")))]
+#[utoipa::path(put,path="/api/v1/machines/{id}/owner-instructions/file",tag="machines",params(("id"=Uuid,Path)),request_body=OwnerWriteBody,responses((status=200,description="Файл инструкций владельца записан",body=OwnerWriteView),(status=409,description="Файл изменился на машине, воркер без возможности или машина недоступна",body=crate::http::error::ErrorEnvelope)))]
 async fn write_owner_file(
     State(s): State<AppState>,
     o: Owner,

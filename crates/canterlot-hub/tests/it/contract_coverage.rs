@@ -83,6 +83,22 @@ fn is_name(span: &str) -> bool {
 const METHODS: [&str; 6] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 
 #[test]
+fn instruction_puts_document_the_error_envelope() {
+    let document = openapi_document();
+    for path in [
+        "/api/v1/machines/{id}/owner-instructions/file",
+        "/api/v1/conversations/{id}/instructions/{file_id}",
+    ] {
+        let schema = &document["paths"][path]["put"]["responses"]["409"]["content"]["application/json"]
+            ["schema"]["$ref"];
+        assert_eq!(
+            schema, "#/components/schemas/ErrorEnvelope",
+            "{path}: 409 must carry details.current_digest"
+        );
+    }
+}
+
+#[test]
 fn distinct_rust_views_publish_unique_schema_names() {
     use utoipa::ToSchema;
 

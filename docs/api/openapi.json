@@ -6551,6 +6551,13 @@
                 },
                 "description": "Часы хаба: целые миллисекунды Unix"
               }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
             }
           },
           "default": {
@@ -6637,6 +6644,13 @@
                   "minimum": 0
                 },
                 "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
               }
             }
           },
@@ -12001,6 +12015,13 @@
                   "minimum": 0
                 },
                 "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
               }
             }
           },

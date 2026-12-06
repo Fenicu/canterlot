@@ -53,6 +53,7 @@ fn refusal(code: &str, current_digest: &str) -> ApiError {
         "outside_root" => ApiError::new(ErrorCode::OutsideRoot),
         "parent_missing" => ApiError::new(ErrorCode::ParentMissing),
         "create_not_allowed" => ApiError::new(ErrorCode::CreateNotAllowed),
+        "busy" => ApiError::new(ErrorCode::TooManyRequests),
         "invalid" => ApiError::new(ErrorCode::InvalidRequest),
         _ => ApiError::new(ErrorCode::Internal),
     }
@@ -80,9 +81,12 @@ fn valid_file_id(file_id: &str) -> bool {
 }
 
 fn reason(reason: &str) -> String {
-    matches!(reason, "symlink" | "outside_root")
-        .then(|| reason.to_owned())
-        .unwrap_or_default()
+    matches!(
+        reason,
+        "symlink" | "outside_root" | "too_large" | "not_regular" | "unreadable" | "parent_missing"
+    )
+    .then(|| reason.to_owned())
+    .unwrap_or_default()
 }
 
 #[derive(Serialize, ToSchema)]
@@ -176,7 +180,7 @@ async fn list(
     }))
 }
 
-#[utoipa::path(get,path="/api/v1/conversations/{id}/instructions/{file_id}",tag="conversations",params(("id"=Uuid,Path),("file_id"=String,Path)),responses((status=200,description="Содержимое файла инструкций проекта",body=ProjectFileView),(status=409,description="Файл изменился на машине, воркер без возможности или машина недоступна")))]
+#[utoipa::path(get,path="/api/v1/conversations/{id}/instructions/{file_id}",tag="conversations",params(("id"=Uuid,Path),("file_id"=String,Path)),responses((status=200,description="Содержимое файла инструкций проекта",body=ProjectFileView),(status=409,description="Файл изменился на машине, воркер без возможности или машина недоступна",body=crate::http::error::ErrorEnvelope)))]
 async fn read(
     State(s): State<AppState>,
     o: Owner,
@@ -218,7 +222,7 @@ async fn read(
     }))
 }
 
-#[utoipa::path(put,path="/api/v1/conversations/{id}/instructions/{file_id}",tag="conversations",params(("id"=Uuid,Path),("file_id"=String,Path)),request_body=ProjectWriteBody,responses((status=200,description="Файл инструкций проекта записан",body=ProjectWriteView),(status=409,description="Файл изменился на машине, воркер без возможности или машина недоступна")))]
+#[utoipa::path(put,path="/api/v1/conversations/{id}/instructions/{file_id}",tag="conversations",params(("id"=Uuid,Path),("file_id"=String,Path)),request_body=ProjectWriteBody,responses((status=200,description="Файл инструкций проекта записан",body=ProjectWriteView),(status=409,description="Файл изменился на машине, воркер без возможности или машина недоступна",body=crate::http::error::ErrorEnvelope)))]
 async fn write(
     State(s): State<AppState>,
     o: Owner,

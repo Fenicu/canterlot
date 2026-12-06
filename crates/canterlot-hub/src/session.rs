@@ -1051,15 +1051,25 @@ impl Registry {
         }
     }
 
+    /// Возможность и отправитель — из одной живой записи под одним замком:
+    /// переподключение между отдельными проверками не должно пропустить запись
+    /// в старый поток.
     fn write_sender(&self, machine_id: Uuid) -> Result<mpsc::Sender<ControlDown>, OwnerReadError> {
-        if self.session_info(machine_id).is_none() {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries
+            .get_mut(&machine_id)
+            .ok_or(OwnerReadError::Unavailable)?;
+        if self.refresh(entry) == Availability::Unavailable {
             return Err(OwnerReadError::Unavailable);
         }
-        if !self.has_capability(machine_id, CAPABILITY_INSTRUCTIONS_WRITE_V1) {
+        if !entry
+            .capabilities
+            .iter()
+            .any(|capability| capability == CAPABILITY_INSTRUCTIONS_WRITE_V1)
+        {
             return Err(OwnerReadError::CapabilityMissing);
         }
-        self.command_sender(machine_id)
-            .ok_or(OwnerReadError::Unavailable)
+        Ok(entry.commands.clone())
     }
 
     /// Запись глобального файла инструкций владельца; содержимое хаб не хранит.
