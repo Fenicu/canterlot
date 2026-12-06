@@ -922,8 +922,16 @@ async fn cancel_before_transmission_wins_and_after_loses() {
     harness.attach_and_ship(0).await;
     harness.start_cli("synthetic").await;
     let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    // Первый ход держится дольше любого ожидания теста: отмена второго обязана
+    // застать его в очереди, даже если обработка управления отстаёт под
+    // нагрузкой на целый ход. Фиксированные 800 мс здесь падали: управление
+    // успевало дойти лишь после конца хода и отмены уже проигрывали.
     harness
-        .deliver(first, 1, &script(r#"{"delta":"a"},{"delay_ms":800}"#))
+        .deliver(first, 1, &script(r#"{"delta":"a"},{"delay_ms":60000}"#))
+        .await;
+    // Сигнал, что первый ход занял слот: второй встанет за ним в очередь.
+    harness
+        .wait_records("first transmitting", |b| transmissions(b, first) > 0)
         .await;
     harness.deliver(second, 1, "queued").await;
     harness
@@ -945,21 +953,26 @@ async fn cancel_before_transmission_wins_and_after_loses() {
                 .any(|x| matches!(x, Body::CancelLost(f) if f.command_id == first.to_string()))
         })
         .await;
-    harness.deliver(second, 2, "later attempt").await;
-    let bodies = harness
-        .wait_records("first finished", |b| run_finished(b, first))
-        .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    harness.pump(Duration::from_millis(200)).await;
-    let bodies2: Vec<_> = harness.records.values().cloned().collect();
-    assert!(bodies2.len() >= bodies.len());
+    let ack = harness.deliver(second, 2, "later attempt").await;
     assert_eq!(
-        transmissions(&bodies2, second),
+        ack.result, "duplicate",
+        "a cancelled input stays cancelled for later attempts"
+    );
+    let bodies: Vec<_> = harness.records.values().cloned().collect();
+    // Первый ход всё ещё идёт (конца хода в записях нет), поэтому слот никому
+    // не отдавался: отсутствие передачи второго выводится из записей, а не
+    // из паузы.
+    assert!(
+        !run_finished(&bodies, first),
+        "the first turn still holds the slot"
+    );
+    assert_eq!(
+        transmissions(&bodies, second),
         0,
         "a cancelled input is never transmitted, later attempts included"
     );
     assert!(
-        !bodies2
+        !bodies
             .iter()
             .any(|b| matches!(b, Body::CancelWon(f) if f.command_id == first.to_string()))
     );
@@ -973,8 +986,15 @@ async fn withdraw_after_transmission_is_refused_too_late() {
     harness.attach_and_ship(0).await;
     harness.start_cli("synthetic").await;
     let (first, second) = (Uuid::now_v7(), Uuid::now_v7());
+    // Первый ход держится дольше любого ожидания теста: отзыв второго обязан
+    // застать его в очереди, даже если обработка управления отстаёт под
+    // нагрузкой на целый ход.
     harness
-        .deliver(first, 1, &script(r#"{"delta":"a"},{"delay_ms":800}"#))
+        .deliver(first, 1, &script(r#"{"delta":"a"},{"delay_ms":60000}"#))
+        .await;
+    // Сигнал, что первый ход занял слот: второй встанет за ним в очередь.
+    harness
+        .wait_records("first transmitting", |b| transmissions(b, first) > 0)
         .await;
     harness.deliver(second, 1, "queued").await;
     harness
@@ -991,9 +1011,14 @@ async fn withdraw_after_transmission_is_refused_too_late() {
         }))
         .await;
     harness.wait_records("withdrawn", |b| b.iter().any(|x| matches!(x, Body::InputWithdrawn(f) if f.command_id == second.to_string() && f.dispatch_attempt == 1))).await;
-    let bodies = harness
-        .wait_records("first finished", |b| run_finished(b, first))
-        .await;
+    let bodies: Vec<_> = harness.records.values().cloned().collect();
+    // Первый ход всё ещё идёт (конца хода в записях нет), поэтому слот никому
+    // не отдавался: отсутствие передачи второго выводится из записей, а не
+    // из ожидания конца хода.
+    assert!(
+        !run_finished(&bodies, first),
+        "the first turn still holds the slot"
+    );
     assert_eq!(transmissions(&bodies, second), 0);
     assert!(
         !bodies
