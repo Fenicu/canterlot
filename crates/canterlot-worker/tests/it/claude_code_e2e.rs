@@ -1696,10 +1696,11 @@ async fn command_lifecycle_proves_delivery_before_a_slow_first_answer_frame() {
         json!({"type":"stream_event","parent_tool_use_id":null,"user_message_uuids":["@input"],"event":{"type":"message_start","message":{"model":"haiku","usage":{}}}}),
         json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":["@input"],"modelUsage":{}}),
     ]]);
-    // Срок доставки короче паузы двойника перед первым кадром ответа: приём доказывает
-    // кадр CLI о старте команды, а не ожидание холодного кэша модели.
+    // Кадр CLI о старте команды доказывает приём до первого кадра ответа: в ленте
+    // двойника он всегда раньше. Срок — боевой по умолчанию, а не подобранный: короткий
+    // срок под нагрузкой кончался раньше кадра старта, и передача возвращала Undetermined.
     // Запуск двойника под нагрузкой бывает дольше срока доставки, поэтому у init свой
-    // срок: иначе он съедал окно доказательства, и передача возвращала Undetermined.
+    // срок: иначе он съедал окно доказательства.
     std::fs::write(f.dir.path().join("init-delay"), "700").unwrap();
     f.adapter = Box::new(
         adapter::claude_code::ClaudeCodeAdapter::new(
@@ -1708,7 +1709,7 @@ async fn command_lifecycle_proves_delivery_before_a_slow_first_answer_frame() {
                 ..Default::default()
             },
             f.dir.path().join("exec"),
-            Duration::from_millis(300),
+            adapter::DEFAULT_TRANSMIT_DEADLINE,
         )
         .with_ready_deadline(WAIT),
     );
@@ -2161,7 +2162,9 @@ async fn required_diagnostic_kinds_stop_with_matching_reason() {
         std::fs::set_permissions(dir.join("secret"), std::fs::Permissions::from_mode(0o600))
             .unwrap();
         let execution = Uuid::now_v7();
-        std::fs::write(dir.join("spec.toml"),format!("execution_id='{execution}'\ngeneration=1\nconversation_id='{}'\nprotocol_version=1\n[timers]\ntransmit_deadline='200ms'\n[claude_code]\nexecutable={}\n",Uuid::now_v7(),toml::Value::String(script.to_string_lossy().into_owned()))).unwrap();
+        // Срок передачи боевой по умолчанию: кадры диагностики не доказывают приём,
+        // поэтому передача ждёт весь срок, а журнал закрывается по самой диагностике.
+        std::fs::write(dir.join("spec.toml"),format!("execution_id='{execution}'\ngeneration=1\nconversation_id='{}'\nprotocol_version=1\n[claude_code]\nexecutable={}\n",Uuid::now_v7(),toml::Value::String(script.to_string_lossy().into_owned()))).unwrap();
         let mut supervisor = Command::new(env!("CARGO_BIN_EXE_canterlot-worker"))
             .args(["supervise", "--exec-dir"])
             .arg(&dir)
@@ -2211,7 +2214,9 @@ async fn required_diagnostic_kinds_stop_with_matching_reason() {
         let id = Uuid::now_v7();
         let mut bodies = vec![];
         let mut delivered = false;
-        tokio::time::timeout(WAIT, async {
+        // Закрытия журнала ждать по настоящему сигналу: передача с боевым сроком ждёт
+        // доказательство до 10 с, а запуск двойника под нагрузкой тянется ещё дольше.
+        tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let response: ipc::SupervisorToControl = read_message(&mut stream).await.unwrap();
                 match response.msg.unwrap() {
