@@ -121,6 +121,19 @@ impl Drop for JobsGate {
     }
 }
 
+/// Сколько запросов инструкций одного семейства ждёт обработки. Хаб держит не
+/// больше четырёх на машину, поэтому очередь не растёт без предела.
+const MAX_PENDING_INSTRUCTIONS: usize = 8;
+
+/// Не вытеснять уже стоящий запрос: при полной очереди новый получает `busy`.
+fn push_bounded<T>(queue: &mut std::collections::VecDeque<T>, item: T, max: usize) -> bool {
+    if queue.len() >= max {
+        return false;
+    }
+    queue.push_back(item);
+    true
+}
+
 /// Воркер понимает `StartExecution.remote` и отказывает пути, не равному своему
 /// каноническому виду (`workdir_not_canonical`).
 pub const CAPABILITY_REMOTE_SPAWN_V1: &str = "remote_spawn_v1";
@@ -2004,14 +2017,18 @@ impl Worker {
         type OwnerFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
         let mut owner_operation: Option<OwnerFuture> = None;
         // Запись инструкций: только при согласованной instructions_write_v1.
-        let mut owner_write_next: Option<canterlot_proto::worker::v1::WriteOwnerInstructions> =
-            None;
-        let mut owner_write_outbound: Option<ControlUp> = None;
+        let mut owner_write_next: std::collections::VecDeque<
+            canterlot_proto::worker::v1::WriteOwnerInstructions,
+        > = std::collections::VecDeque::new();
+        let mut owner_write_outbound: std::collections::VecDeque<ControlUp> =
+            std::collections::VecDeque::new();
         type OwnerWriteFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
         let mut owner_write_operation: Option<OwnerWriteFuture> = None;
-        let mut project_next: Option<canterlot_proto::worker::v1::ProjectInstructionsRequest> =
-            None;
-        let mut project_outbound: Option<ControlUp> = None;
+        let mut project_next: std::collections::VecDeque<
+            canterlot_proto::worker::v1::ProjectInstructionsRequest,
+        > = std::collections::VecDeque::new();
+        let mut project_outbound: std::collections::VecDeque<ControlUp> =
+            std::collections::VecDeque::new();
         type ProjectFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
         let mut project_operation: Option<ProjectFuture> = None;
         // Отчёт сторожа: первый вскоре после подключения, затем раз в 5 минут и сразу,
@@ -2192,8 +2209,7 @@ impl Worker {
                 }));
             }
             if owner_write_operation.is_none()
-                && owner_write_outbound.is_none()
-                && let Some(request) = owner_write_next.take()
+                && let Some(request) = owner_write_next.pop_front()
             {
                 let owner_config = self.config.clone();
                 owner_write_operation = Some(Box::pin(async move {
@@ -2242,8 +2258,7 @@ impl Worker {
                 }));
             }
             if project_operation.is_none()
-                && project_outbound.is_none()
-                && let Some(request) = project_next.take()
+                && let Some(request) = project_next.pop_front()
             {
                 project_operation = Some(Box::pin(async move {
                     tokio::task::spawn_blocking(move || {
@@ -2446,8 +2461,8 @@ impl Worker {
                 || suggest_outbound.is_some()
                 || histories_outbound.is_some()
                 || owner_outbound.is_some()
-                || owner_write_outbound.is_some()
-                || project_outbound.is_some()
+                || !owner_write_outbound.is_empty()
+                || !project_outbound.is_empty()
                 || !probe_outbound.is_empty()
                 || !precheck_outbound.is_empty()
                 || lease_outbound.is_some()
@@ -2485,8 +2500,24 @@ impl Worker {
                         Some(control_down::Msg::SuggestWorkdirs(request)) if suggest_enabled => {suggest_next = Some(request);}
                         Some(control_down::Msg::ListClaudeHistories(request)) if histories_enabled => {histories_next = Some(request);}
                         Some(control_down::Msg::ReadOwner(request)) if owner_enabled => {owner_next = Some(request);}
-                        Some(control_down::Msg::WriteOwner(request)) if write_enabled => {owner_write_next = Some(request);}
-                        Some(control_down::Msg::ProjectInstructions(request)) if write_enabled => {project_next = Some(request);}
+                        Some(control_down::Msg::WriteOwner(request)) if write_enabled => {
+                            let request_id = request.request_id.clone();
+                            let kind = request.kind.clone();
+                            if !push_bounded(&mut owner_write_next, request, MAX_PENDING_INSTRUCTIONS) {
+                                owner_write_outbound.push_back(ControlUp { msg: Some(control_up::Msg::OwnerWrite(
+                                    canterlot_proto::worker::v1::OwnerWriteResult { request_id, kind, code: "busy".into(), ..Default::default() },
+                                )) });
+                            }
+                        }
+                        Some(control_down::Msg::ProjectInstructions(request)) if write_enabled => {
+                            let request_id = request.request_id.clone();
+                            let op = request.op;
+                            if !push_bounded(&mut project_next, request, MAX_PENDING_INSTRUCTIONS) {
+                                project_outbound.push_back(ControlUp { msg: Some(control_up::Msg::ProjectInstructions(
+                                    canterlot_proto::worker::v1::ProjectInstructionsReply { request_id, op, code: "busy".into(), ..Default::default() },
+                                )) });
+                            }
+                        }
                         Some(control_down::Msg::ProbePath(request)) if probe_enabled => {
                             if let Err(request) = probe_queue.submit(request) {
                                 let request_id = request.request_id;
@@ -2638,8 +2669,8 @@ impl Worker {
                     else if let Some(message)=suggest_outbound.take() {message}
                     else if let Some(message)=histories_outbound.take() {message}
                     else if let Some(message)=owner_outbound.take() {message}
-                    else if let Some(message)=owner_write_outbound.take() {message}
-                    else if let Some(message)=project_outbound.take() {message}
+                    else if let Some(message)=owner_write_outbound.pop_front() {message}
+                    else if let Some(message)=project_outbound.pop_front() {message}
                     else if let Some(message)=probe_outbound.pop_front() {message}
                     else if let Some(message)=precheck_outbound.pop_front() {message}
                     else if let Some(message)=lease_outbound.take() {message}
@@ -2729,10 +2760,10 @@ impl Worker {
                     owner_operation=None;owner_outbound=Some(owned);
                 }
                 written=async{owner_write_operation.as_mut().unwrap().await}, if owner_write_operation.is_some()=>{
-                    owner_write_operation=None;owner_write_outbound=Some(written);
+                    owner_write_operation=None;owner_write_outbound.push_back(written);
                 }
                 project=async{project_operation.as_mut().unwrap().await}, if project_operation.is_some()=>{
-                    project_operation=None;project_outbound=Some(project);
+                    project_operation=None;project_outbound.push_back(project);
                 }
                 changed = async { lease_updates.as_mut().unwrap().changed().await }, if lease_updates.is_some() => {
                     match changed {

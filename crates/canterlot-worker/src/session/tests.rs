@@ -1006,3 +1006,12 @@ fn hub_client_provider_offers_post_quantum_hybrid_first() {
         Some(rustls::NamedGroup::X25519MLKEM768)
     );
 }
+
+#[test]
+fn instruction_queue_does_not_displace_a_waiting_request() {
+    let mut queue = std::collections::VecDeque::new();
+    assert!(super::push_bounded(&mut queue, 1, 2));
+    assert!(super::push_bounded(&mut queue, 2, 2));
+    assert!(!super::push_bounded(&mut queue, 3, 2));
+    assert_eq!(queue.into_iter().collect::<Vec<_>>(), vec![1, 2]);
+}

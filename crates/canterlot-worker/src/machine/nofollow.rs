@@ -10,7 +10,7 @@ use std::{
 };
 
 use rustix::{
-    fs::{FileType, Mode, OFlags},
+    fs::{FileType, Gid, Mode, OFlags, RenameFlags},
     io::Errno,
 };
 
@@ -52,7 +52,8 @@ pub(crate) fn open_file(dir: &OwnedFd, name: &str) -> Result<File, Errno> {
 }
 
 /// Создать файл с новым именем: без ссылок, без перезаписи существующего.
-pub(crate) fn create_file(dir: &OwnedFd, name: &str, mode: u32) -> Result<File, Errno> {
+/// Права ставит вызывающий через `fchmod` уже по дескриптору: umask не подменит режим.
+pub(crate) fn create_file(dir: &OwnedFd, name: &str) -> Result<File, Errno> {
     if name.is_empty() || name == "." || name == ".." || name.contains('/') {
         return Err(Errno::INVAL);
     }
@@ -60,9 +61,30 @@ pub(crate) fn create_file(dir: &OwnedFd, name: &str, mode: u32) -> Result<File, 
         dir,
         name,
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(mode),
+        Mode::from_raw_mode(0o600),
     )
     .map(File::from)
+}
+
+/// Точный режим временного файла; ошибка отменяет замену до rename.
+pub(crate) fn set_mode(file: &File, mode: u32) -> Result<(), Errno> {
+    rustix::fs::fchmod(file, Mode::from_raw_mode(mode))
+}
+
+/// Группа владельца временного файла; ошибка отменяет замену до rename.
+pub(crate) fn set_group(file: &File, gid: u32) -> Result<(), Errno> {
+    rustix::fs::fchown(file, None, Some(Gid::from_raw(gid)))
+}
+
+/// Переименовать без замены: существующая цель даёт `EEXIST`, а не перезапись.
+pub(crate) fn rename_noreplace(dir: &OwnedFd, from: &str, to: &str) -> Result<(), Errno> {
+    rustix::fs::renameat_with(
+        dir,
+        Path::new(from),
+        dir,
+        Path::new(to),
+        RenameFlags::NOREPLACE,
+    )
 }
 
 /// Переименовать запись внутри каталога-дескриптора: цель не разыменовывается.

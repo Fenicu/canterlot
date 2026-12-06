@@ -26,7 +26,7 @@
 use super::nofollow;
 use canterlot_proto::worker::v1::{
     OwnerFileMeta, OwnerInstructionsFile, OwnerInstructionsOverview, OwnerMemoryFile,
-    OwnerMemoryProject, ProjectFile,
+    OwnerMemoryProject,
 };
 use sha2::{Digest as _, Sha256};
 use std::ffi::OsString;
@@ -53,12 +53,6 @@ pub const CODE_PARENT_MISSING: &str = "parent_missing";
 pub const CODE_CREATE_NOT_ALLOWED: &str = "create_not_allowed";
 pub const CODE_IO: &str = "io";
 pub const CODE_INVALID: &str = "invalid";
-
-/// Имена проектных файлов инструкций; у проекта их три в каждом каталоге цепочки.
-const PROJECT_NAMES: &[&str] = &["CLAUDE.md", "AGENTS.md", "AGENTS.override.md"];
-/// Сколько каталогов выше рабочего просматривается: защита от бесконечной цепочки
-/// при повреждённом пути. Репозиторий рядом, поэтому лимита хватает с запасом.
-const MAX_PROJECT_DEPTH: usize = 64;
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -236,6 +230,8 @@ pub(crate) enum ReadOutcome {
     },
     Absent,
     Symlink,
+    /// Обычный файл, но не текст: не UTF-8 или с NUL.
+    NotText,
 }
 
 /// Все проверки файла — только по дескриптору: обычный файл, единственная
@@ -271,8 +267,10 @@ fn open_checked(
     }
     // Открывается проверенный раскрытый родитель, финал от его дескриптора:
     // родитель, подменённый ссылкой после проверки, за базу не выведет.
-    let Ok(parent_fd) = nofollow::open_dir(&parent_canon) else {
-        return Err(ReadOutcome::Absent);
+    let parent_fd = match nofollow::open_dir(parent) {
+        Ok(fd) => fd,
+        Err(error) if nofollow::is_link_error(error) => return Err(ReadOutcome::Symlink),
+        Err(_) => return Err(ReadOutcome::Absent),
     };
     let file = match nofollow::open_file(&parent_fd, name) {
         Ok(file) => file,
@@ -307,7 +305,7 @@ pub(crate) fn read_text(expected: &Path, base: &Path) -> ReadOutcome {
         return ReadOutcome::Absent;
     }
     if capped.contains(&0) {
-        return ReadOutcome::Absent;
+        return ReadOutcome::NotText;
     }
     let truncated = capped.len() > MAX_OWNER_FILE_BYTES;
     let served = capped.len().min(MAX_OWNER_FILE_BYTES);
@@ -323,7 +321,7 @@ pub(crate) fn read_text(expected: &Path, base: &Path) -> ReadOutcome {
                 Err(_) => return ReadOutcome::Absent,
             }
         }
-        Err(_) => return ReadOutcome::Absent,
+        Err(_) => return ReadOutcome::NotText,
     };
     let mut text = text;
     if truncated {
@@ -341,10 +339,10 @@ pub(crate) fn read_text(expected: &Path, base: &Path) -> ReadOutcome {
 /// Текущее состояние файла назначения: только обычный файл с одной жёсткой ссылкой
 /// и владельцем-процессом. Ссылка и всё остальное — отказ с кодом.
 pub(crate) struct Located {
-    parent_fd: std::os::fd::OwnedFd,
-    name: String,
-    existing: Option<std::fs::File>,
-    meta: Option<std::fs::Metadata>,
+    pub(crate) parent_fd: std::os::fd::OwnedFd,
+    pub(crate) name: String,
+    pub(crate) existing: Option<std::fs::File>,
+    pub(crate) meta: Option<std::fs::Metadata>,
 }
 
 pub(crate) fn locate(
@@ -375,7 +373,19 @@ pub(crate) fn locate(
     if !inside(&parent_canon, &base_canon) {
         return Err(CODE_OUTSIDE_ROOT);
     }
-    let parent_fd = nofollow::open_dir(&parent_canon).map_err(|_| CODE_OUTSIDE_ROOT)?;
+    // Открываем названный путь, а не раскрытый: ссылка в настроенном каталоге
+    // не должна увести запись в чужое место.
+    let parent_fd = match nofollow::open_dir(parent) {
+        Ok(fd) => fd,
+        Err(error) if nofollow::is_link_error(error) => {
+            return Err(if strict_parent {
+                CODE_OUTSIDE_ROOT
+            } else {
+                CODE_SYMLINK
+            });
+        }
+        Err(_) => return Err(CODE_OUTSIDE_ROOT),
+    };
     match nofollow::open_file(&parent_fd, name) {
         Ok(file) => {
             let Some(meta) = verified_meta(&file) else {
@@ -399,15 +409,18 @@ pub(crate) fn locate(
     }
 }
 
-/// Отпечаток прочитанного файла: те же байты, что отдаёт чтение (не больше лимита).
-fn existing_digest(file: &mut std::fs::File) -> Result<String, &'static str> {
+/// Отпечаток прочитанного файла: все байты до лимита. Файл, выросший за лимит,
+/// нельзя безопасно заменить: его хвост потерялся бы, поэтому отказ до сравнения.
+pub(crate) fn existing_digest(file: &mut std::fs::File) -> Result<String, &'static str> {
     use std::io::Read as _;
     let mut capped = Vec::new();
     file.take(MAX_OWNER_FILE_BYTES as u64 + 1)
         .read_to_end(&mut capped)
         .map_err(|_| CODE_IO)?;
-    let served = capped.len().min(MAX_OWNER_FILE_BYTES);
-    Ok(content_digest(&capped[..served]))
+    if capped.len() > MAX_OWNER_FILE_BYTES {
+        return Err(CODE_TOO_LARGE);
+    }
+    Ok(content_digest(&capped))
 }
 
 pub(crate) fn new_file_mode(meta: Option<&std::fs::Metadata>) -> u32 {
@@ -416,38 +429,77 @@ pub(crate) fn new_file_mode(meta: Option<&std::fs::Metadata>) -> u32 {
         .unwrap_or(0o644)
 }
 
-fn atomic_replace(
-    parent_fd: &std::os::fd::OwnedFd,
-    name: &str,
-    mode: u32,
-    bytes: &[u8],
-) -> Result<(), &'static str> {
-    atomic_replace_with(parent_fd, name, mode, bytes, false)
+/// Записи инструкций в процессе сериализуются: проверка отпечатка и rename
+/// должны идти без вклинивания другой записи этого же воркера.
+static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    /// Тестовый шов: выполнить действие между первой проверкой отпечатка и финальной.
+    static BEFORE_FINAL_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-fn atomic_replace_with(
+fn run_before_final_check() {
+    #[cfg(test)]
+    {
+        let hook = BEFORE_FINAL_CHECK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+fn digest_at(parent_fd: &std::os::fd::OwnedFd, name: &str) -> Option<String> {
+    let mut file = nofollow::open_file(parent_fd, name).ok()?;
+    let _ = verified_meta(&file)?;
+    existing_digest(&mut file).ok()
+}
+
+fn atomic_write(
     parent_fd: &std::os::fd::OwnedFd,
     name: &str,
     mode: u32,
+    group: Option<u32>,
     bytes: &[u8],
+    create: bool,
     fail_before_rename: bool,
 ) -> Result<(), &'static str> {
     use std::io::Write as _;
     // Временный файл в том же каталоге: rename атомарен, а неудача убирает его.
     let temporary = format!(".canterlot-{}.tmp", uuid::Uuid::now_v7());
+    let mut created = false;
     let result = (|| {
-        let mut file = nofollow::create_file(parent_fd, &temporary, mode).map_err(|_| CODE_IO)?;
+        let mut file = nofollow::create_file(parent_fd, &temporary).map_err(|_| CODE_IO)?;
+        created = true;
+        // Права и группа ставятся по дескриптору: umask не подменит режим.
+        nofollow::set_mode(&file, mode).map_err(|_| CODE_IO)?;
+        if let Some(gid) = group {
+            nofollow::set_group(&file, gid).map_err(|_| CODE_IO)?;
+        }
         file.write_all(bytes).map_err(|_| CODE_IO)?;
         file.sync_all().map_err(|_| CODE_IO)?;
         drop(file);
         if fail_before_rename {
             return Err(CODE_IO);
         }
-        nofollow::rename_at(parent_fd, &temporary, name).map_err(|_| CODE_IO)?;
+        if create {
+            match nofollow::rename_noreplace(parent_fd, &temporary, name) {
+                Ok(()) => {}
+                Err(error) if error == rustix::io::Errno::EXIST => {
+                    return Err(CODE_CHANGED_ON_DISK);
+                }
+                Err(_) => return Err(CODE_IO),
+            }
+        } else {
+            nofollow::rename_at(parent_fd, &temporary, name).map_err(|_| CODE_IO)?;
+        }
         nofollow::sync_dir(parent_fd).map_err(|_| CODE_IO)?;
         Ok(())
     })();
-    if result.is_err() {
+    // Убираем только созданный нами временный файл: неудачный O_EXCL не должен
+    // трогать чужую запись с тем же именем.
+    if created && result.is_err() {
         nofollow::unlink_at(parent_fd, &temporary);
     }
     result
@@ -479,7 +531,7 @@ impl WriteOutcome {
 }
 
 /// Общая запись после проверки цели: конфликт по отпечатку, атомарная замена,
-/// сохранение режима, отказ на создание там, где нельзя.
+/// сохранение режима и группы, отказ на создание там, где нельзя.
 pub(crate) fn write_at(
     expected: &Path,
     base: &Path,
@@ -489,6 +541,9 @@ pub(crate) fn write_at(
     allow_create: bool,
 ) -> WriteOutcome {
     let display = expected.to_string_lossy().into_owned();
+    let _guard = WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut located = match locate(expected, base, strict_parent) {
         Ok(located) => located,
         Err(code) => return WriteOutcome::refused(display, code, DIGEST_ABSENT.into()),
@@ -503,12 +558,50 @@ pub(crate) fn write_at(
     if current != base_digest {
         return WriteOutcome::refused(display, CODE_CHANGED_ON_DISK, current);
     }
-    if located.existing.is_none() && !allow_create {
+    use std::os::unix::fs::MetadataExt as _;
+    let create = located.existing.is_none();
+    if create && !allow_create {
         return WriteOutcome::refused(display, CODE_CREATE_NOT_ALLOWED, current);
     }
-    let mode = new_file_mode(located.meta.as_ref());
-    if let Err(code) = atomic_replace(&located.parent_fd, &located.name, mode, bytes) {
-        return WriteOutcome::refused(display, code, current);
+    run_before_final_check();
+
+    // Финальная проверка прямо перед rename: внешняя запись после первой проверки
+    // должна дать changed_on_disk, а не потеряться.
+    let (mode, group) = if create {
+        (new_file_mode(None), None)
+    } else {
+        let Some(mut file) = nofollow::open_file(&located.parent_fd, &located.name).ok() else {
+            return WriteOutcome::refused(display, CODE_CHANGED_ON_DISK, DIGEST_ABSENT.into());
+        };
+        let Some(meta) = verified_meta(&file) else {
+            return WriteOutcome::refused(display, CODE_NOT_REGULAR, current);
+        };
+        let fresh = match existing_digest(&mut file) {
+            Ok(digest) => digest,
+            Err(code) => return WriteOutcome::refused(display, code, current),
+        };
+        if fresh != current {
+            return WriteOutcome::refused(display, CODE_CHANGED_ON_DISK, fresh);
+        }
+        (new_file_mode(Some(&meta)), Some(meta.gid()))
+    };
+
+    match atomic_write(
+        &located.parent_fd,
+        &located.name,
+        mode,
+        group,
+        bytes,
+        create,
+        false,
+    ) {
+        Ok(()) => {}
+        Err(CODE_CHANGED_ON_DISK) => {
+            let now = digest_at(&located.parent_fd, &located.name)
+                .unwrap_or_else(|| DIGEST_ABSENT.to_owned());
+            return WriteOutcome::refused(display, CODE_CHANGED_ON_DISK, now);
+        }
+        Err(code) => return WriteOutcome::refused(display, code, current),
     }
     let (size, mtime_ms) = match nofollow::open_file(&located.parent_fd, &located.name)
         .ok()
@@ -931,343 +1024,6 @@ pub fn read_one(
         kind: kind.into(),
         ..Default::default()
     }
-}
-
-/// Кандидат проектного файла: путь собран воркером из рабочего каталога, не из запроса.
-struct Candidate {
-    file_id: String,
-    path: String,
-    expected: PathBuf,
-    dir: PathBuf,
-    present: bool,
-    can_create: bool,
-    size: u64,
-    mtime_ms: u64,
-    digest: String,
-    reason: String,
-}
-
-fn project_file(candidate: &Candidate) -> ProjectFile {
-    ProjectFile {
-        file_id: candidate.file_id.clone(),
-        path: candidate.path.clone(),
-        present: candidate.present,
-        can_create: candidate.can_create,
-        size: candidate.size,
-        mtime_ms: candidate.mtime_ms,
-        digest: candidate.digest.clone(),
-        reason: candidate.reason.clone(),
-    }
-}
-
-/// Абсолютный путь без разрешения ссылок: цепочка строится по тому пути, который
-/// назвала сессия, а ссылку в ней ловит проверка канонического родителя.
-fn normalized_absolute(raw: &str) -> Option<PathBuf> {
-    if raw.contains('\0') {
-        return None;
-    }
-    let path = Path::new(raw);
-    if !path.is_absolute() {
-        return None;
-    }
-    let mut out = PathBuf::from("/");
-    for component in path.components() {
-        match component {
-            std::path::Component::RootDir => {
-                out.clear();
-                out.push("/");
-            }
-            std::path::Component::Normal(part) => out.push(part),
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::Prefix(_) => return None,
-        }
-    }
-    Some(out)
-}
-
-/// Корень репозитория — ближайший каталог с `.git` (файл или каталог).
-fn repository_root(workdir: &Path) -> PathBuf {
-    let mut current = workdir;
-    loop {
-        if current.join(".git").exists() {
-            return current.to_path_buf();
-        }
-        match current.parent() {
-            Some(parent) => current = parent,
-            None => return workdir.to_path_buf(),
-        }
-    }
-}
-
-fn read_state(expected: &Path, dir: &Path) -> Result<Option<(u64, u64, String)>, &'static str> {
-    match read_text(expected, dir) {
-        ReadOutcome::Text {
-            size,
-            mtime,
-            digest,
-            ..
-        } => Ok(Some((size, mtime, digest))),
-        ReadOutcome::Absent => Ok(None),
-        ReadOutcome::Symlink => Err(CODE_SYMLINK),
-    }
-}
-
-fn build_candidates(raw: &str) -> Result<(String, Vec<Candidate>), &'static str> {
-    let workdir = normalized_absolute(raw).ok_or(CODE_OUTSIDE_ROOT)?;
-    let root = repository_root(&workdir);
-    let mut dirs = Vec::new();
-    let mut current = workdir.clone();
-    loop {
-        dirs.push(current.clone());
-        if current == root {
-            break;
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        current = parent.to_path_buf();
-        if dirs.len() >= MAX_PROJECT_DEPTH {
-            return Err(CODE_OUTSIDE_ROOT);
-        }
-    }
-    let root_display = root.to_string_lossy().into_owned();
-    let mut files = Vec::new();
-    for dir in dirs {
-        // Ссылка в цепочке увела бы кандидата из ожидаемого каталога.
-        let dir_is_real = std::fs::canonicalize(&dir)
-            .map(|canon| canon == dir)
-            .unwrap_or(false);
-        for name in PROJECT_NAMES {
-            let expected = dir.join(name);
-            let Some(relative) = expected
-                .strip_prefix(&root)
-                .ok()
-                .and_then(|path| path.to_str())
-            else {
-                continue;
-            };
-            let file_id = content_digest(expected.to_string_lossy().as_bytes());
-            let create_here = dir == workdir || dir == root;
-            let (present, size, mtime_ms, digest, reason) = if !dir_is_real {
-                (
-                    false,
-                    0,
-                    0,
-                    DIGEST_ABSENT.to_owned(),
-                    CODE_OUTSIDE_ROOT.to_owned(),
-                )
-            } else {
-                match read_state(&expected, &dir) {
-                    Ok(Some((size, mtime, digest))) => (true, size, mtime, digest, String::new()),
-                    Ok(None) => (false, 0, 0, DIGEST_ABSENT.to_owned(), String::new()),
-                    Err(CODE_SYMLINK) => (
-                        false,
-                        0,
-                        0,
-                        DIGEST_ABSENT.to_owned(),
-                        REASON_SYMLINK.to_owned(),
-                    ),
-                    Err(code) => (false, 0, 0, DIGEST_ABSENT.to_owned(), code.to_owned()),
-                }
-            };
-            files.push(Candidate {
-                file_id,
-                path: relative.to_owned(),
-                expected,
-                dir: dir.clone(),
-                present,
-                can_create: !present && create_here && dir_is_real,
-                size,
-                mtime_ms,
-                digest,
-                reason,
-            });
-        }
-    }
-    Ok((root_display, files))
-}
-
-/// Список проектных файлов: в рабочем каталоге и выше до корня репозитория.
-pub fn project_listing(raw_workdir: &str) -> (String, Vec<ProjectFile>, &'static str) {
-    match build_candidates(raw_workdir) {
-        Ok((root, files)) => (root, files.iter().map(project_file).collect::<Vec<_>>(), ""),
-        Err(code) => (String::new(), Vec::new(), code),
-    }
-}
-
-pub struct ProjectRead {
-    pub file: Option<ProjectFile>,
-    pub content: String,
-    pub truncated: bool,
-    pub code: &'static str,
-}
-
-/// Чтение одного проектного файла по идентификатору из списка.
-pub fn project_read(raw_workdir: &str, file_id: &str) -> ProjectRead {
-    let (_, files) = match build_candidates(raw_workdir) {
-        Ok(value) => value,
-        Err(code) => {
-            return ProjectRead {
-                file: None,
-                content: String::new(),
-                truncated: false,
-                code,
-            };
-        }
-    };
-    let Some(candidate) = files.iter().find(|file| file.file_id == file_id) else {
-        return ProjectRead {
-            file: None,
-            content: String::new(),
-            truncated: false,
-            code: CODE_OUTSIDE_ROOT,
-        };
-    };
-    if candidate.reason == CODE_OUTSIDE_ROOT {
-        return ProjectRead {
-            file: Some(project_file(candidate)),
-            content: String::new(),
-            truncated: false,
-            code: CODE_OUTSIDE_ROOT,
-        };
-    }
-    match read_text(&candidate.expected, &candidate.dir) {
-        ReadOutcome::Text {
-            text,
-            size,
-            mtime,
-            truncated,
-            digest,
-        } => ProjectRead {
-            file: Some(ProjectFile {
-                present: true,
-                size,
-                mtime_ms: mtime,
-                digest,
-                reason: String::new(),
-                ..project_file(candidate)
-            }),
-            content: text,
-            truncated,
-            code: "",
-        },
-        ReadOutcome::Symlink => ProjectRead {
-            file: Some(ProjectFile {
-                present: false,
-                digest: DIGEST_ABSENT.into(),
-                reason: REASON_SYMLINK.into(),
-                ..project_file(candidate)
-            }),
-            content: String::new(),
-            truncated: false,
-            code: CODE_SYMLINK,
-        },
-        ReadOutcome::Absent => ProjectRead {
-            file: Some(project_file(candidate)),
-            content: String::new(),
-            truncated: false,
-            code: if candidate.reason.is_empty() {
-                ""
-            } else {
-                CODE_OUTSIDE_ROOT
-            },
-        },
-    }
-}
-
-pub struct ProjectWrite {
-    pub file: Option<ProjectFile>,
-    pub code: &'static str,
-    pub current_digest: String,
-}
-
-/// Запись проектного файла: создавать можно только в рабочем каталоге и корне.
-pub fn project_write_bytes(
-    raw_workdir: &str,
-    file_id: &str,
-    content: &[u8],
-    base_digest: &str,
-) -> ProjectWrite {
-    let (_, files) = match build_candidates(raw_workdir) {
-        Ok(value) => value,
-        Err(code) => {
-            return ProjectWrite {
-                file: None,
-                code,
-                current_digest: DIGEST_ABSENT.into(),
-            };
-        }
-    };
-    let Some(candidate) = files.iter().find(|file| file.file_id == file_id) else {
-        return ProjectWrite {
-            file: None,
-            code: CODE_OUTSIDE_ROOT,
-            current_digest: DIGEST_ABSENT.into(),
-        };
-    };
-    if candidate.reason == CODE_OUTSIDE_ROOT {
-        return ProjectWrite {
-            file: None,
-            code: CODE_OUTSIDE_ROOT,
-            current_digest: DIGEST_ABSENT.into(),
-        };
-    }
-    if content.len() > MAX_OWNER_FILE_BYTES {
-        return ProjectWrite {
-            file: None,
-            code: CODE_TOO_LARGE,
-            current_digest: DIGEST_ABSENT.into(),
-        };
-    }
-    let text = match std::str::from_utf8(content) {
-        Ok(text) if !content.contains(&0) => text,
-        _ => {
-            return ProjectWrite {
-                file: None,
-                code: CODE_NOT_UTF8,
-                current_digest: DIGEST_ABSENT.into(),
-            };
-        }
-    };
-    let outcome = write_at(
-        &candidate.expected,
-        &candidate.dir,
-        true,
-        base_digest,
-        text.as_bytes(),
-        candidate.can_create,
-    );
-    if !outcome.ok {
-        return ProjectWrite {
-            file: None,
-            code: outcome.code,
-            current_digest: outcome.current_digest,
-        };
-    }
-    ProjectWrite {
-        file: Some(ProjectFile {
-            present: true,
-            size: outcome.size,
-            mtime_ms: outcome.mtime_ms,
-            digest: outcome.digest.clone(),
-            reason: String::new(),
-            ..project_file(candidate)
-        }),
-        code: "",
-        current_digest: String::new(),
-    }
-}
-
-pub fn project_write(
-    raw_workdir: &str,
-    file_id: &str,
-    content: &str,
-    base_digest: &str,
-) -> ProjectWrite {
-    project_write_bytes(raw_workdir, file_id, content.as_bytes(), base_digest)
 }
 
 #[cfg(test)]
@@ -1695,7 +1451,7 @@ mod tests {
         let parent = std::fs::canonicalize(&r.codex_home).unwrap();
         let fd = nofollow::open_dir(&parent).unwrap();
         assert_eq!(
-            atomic_replace_with(&fd, "AGENTS.md", 0o644, b"x", true),
+            atomic_write(&fd, "AGENTS.md", 0o644, None, b"x", false, true),
             Err(CODE_IO)
         );
         let leftovers: Vec<_> = std::fs::read_dir(&parent)
@@ -1740,9 +1496,96 @@ mod tests {
         assert_eq!(mode, 0o600);
     }
 
+    #[test]
+    fn create_race_cannot_overwrite_a_file_that_appeared() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = setup(dir.path());
+        let target = r.codex_home.join("AGENTS.override.md");
+        let raced = target.clone();
+        BEFORE_FINAL_CHECK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&raced, "raced").unwrap();
+            }));
+        });
+        let outcome = write_global(KIND_CODEX_OVERRIDE, "mine", DIGEST_ABSENT, &r);
+        assert_eq!(outcome.code, CODE_CHANGED_ON_DISK);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "raced");
+    }
+
+    #[test]
+    fn update_race_keeps_the_newer_text() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let r = setup(dir.path());
+        let target = r.codex_home.join("AGENTS.md");
+        let raced = target.clone();
+        BEFORE_FINAL_CHECK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                std::fs::write(&raced, "newer").unwrap();
+            }));
+        });
+        let digest = content_digest(b"# codex");
+        let outcome = write_global(KIND_CODEX_GLOBAL, "mine", &digest, &r);
+        assert_eq!(outcome.code, CODE_CHANGED_ON_DISK);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "newer");
+        let _ = std::fs::metadata(&target).unwrap().gid();
+    }
+
+    #[test]
+    fn a_file_grown_past_the_limit_is_refused_before_the_digest_compare() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = setup(dir.path());
+        let big = "x".repeat(MAX_OWNER_FILE_BYTES + 100);
+        std::fs::write(r.codex_home.join("AGENTS.md"), &big).unwrap();
+        let base = content_digest(&big.as_bytes()[..MAX_OWNER_FILE_BYTES]);
+        let outcome = write_global(KIND_CODEX_GLOBAL, "small", &base, &r);
+        assert_eq!(outcome.code, CODE_TOO_LARGE);
+        assert_eq!(
+            std::fs::read_to_string(r.codex_home.join("AGENTS.md")).unwrap(),
+            big
+        );
+    }
+
+    #[test]
+    fn a_symlinked_config_directory_is_refused_for_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = setup(dir.path());
+        let real = dir.path().join("real-codex");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("AGENTS.md"), "# codex").unwrap();
+        std::fs::remove_dir_all(&r.codex_home).unwrap();
+        symlink(&real, &r.codex_home).unwrap();
+        let outcome = write_global(KIND_CODEX_GLOBAL, "x", DIGEST_ABSENT, &r);
+        assert_eq!(outcome.code, CODE_SYMLINK);
+        assert_eq!(
+            std::fs::read_to_string(real.join("AGENTS.md")).unwrap(),
+            "# codex"
+        );
+    }
+
+    #[test]
+    fn write_keeps_the_original_group() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let r = setup(dir.path());
+        let path = r.codex_home.join("AGENTS.md");
+        let before = std::fs::metadata(&path).unwrap().gid();
+        let digest = content_digest(b"# codex");
+        let outcome = write_global(KIND_CODEX_GLOBAL, "# changed", &digest, &r);
+        assert!(outcome.ok, "{}", outcome.code);
+        assert_eq!(std::fs::metadata(&path).unwrap().gid(), before);
+    }
+
     fn project(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
         let root = dir.join("repo");
-        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let status = std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(&root)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init");
         let workdir = root.join("a/b");
         std::fs::create_dir_all(&workdir).unwrap();
         (root, workdir)
@@ -1792,18 +1635,12 @@ mod tests {
         std::fs::write(real.join("CLAUDE.md"), "real").unwrap();
         symlink(&real, root.join("link")).unwrap();
         let workdir = root.join("link");
-        let (_, files) = project_instructions::list(workdir.to_str().unwrap()).unwrap();
-        assert!(
-            files.iter().any(|file| file.reason == CODE_OUTSIDE_ROOT),
-            "{files:?}"
+        assert_eq!(
+            project_instructions::list(workdir.to_str().unwrap()).unwrap_err(),
+            CODE_OUTSIDE_ROOT
         );
-        let id = files
-            .iter()
-            .find(|file| file.path == "link/CLAUDE.md")
-            .unwrap()
-            .file_id
-            .clone();
-        let read = project_instructions::read(workdir.to_str().unwrap(), &id);
+        let read =
+            project_instructions::read(workdir.to_str().unwrap(), &content_digest(b"anything"));
         assert_eq!(read.code, CODE_OUTSIDE_ROOT);
     }
 
