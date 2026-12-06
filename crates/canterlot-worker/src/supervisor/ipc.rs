@@ -83,6 +83,25 @@ pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         ) == 0
 }
 
+/// Временное имя рядом с боевым: суффикс `.tmp` короче `.sock`, поэтому путь не растёт
+/// и укладывается в `SUN_LEN`. `None` — боевой путь сам кончается на `.tmp`.
+fn staging_path(socket: &Path) -> Result<Option<PathBuf>, IpcError> {
+    let staged = socket.with_extension("tmp");
+    if staged == socket {
+        return Ok(None);
+    }
+    validate_socket_path(&staged)?;
+    Ok(Some(staged))
+}
+
+fn remove_socket(socket: &Path) -> Result<(), IpcError> {
+    match fs::remove_file(socket) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub struct IpcServer {
     listener: UnixListener,
     socket: PathBuf,
@@ -121,19 +140,43 @@ impl IpcServer {
         uid: u32,
     ) -> Result<IpcServer, IpcError> {
         validate_socket_path(socket)?;
-        let metadata = fs::metadata(socket.parent().ok_or(IpcError::Directory)?)?;
+        let parent = socket.parent().ok_or(IpcError::Directory)?;
+        let metadata = fs::metadata(parent)?;
         if metadata.permissions().mode() & 0o077 != 0
             || metadata.uid() != rustix::process::getuid().as_raw()
         {
             return Err(IpcError::Directory);
         }
-        match fs::remove_file(socket) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        let staged = staging_path(socket)?;
+        remove_socket(socket)?;
+        if let Some(staged) = &staged {
+            remove_socket(staged)?;
         }
-        let listener = UnixListener::bind(socket)?;
-        fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+        let listener = match staged {
+            Some(staged) => {
+                // `bind` создаёт файл раньше `listen`: соединение в этом окне получает
+                // `ECONNREFUSED`. Слушаем под временным именем и публикуем переименованием,
+                // когда сокет уже принимает.
+                let listener = UnixListener::bind(&staged)?;
+                if let Err(error) = fs::set_permissions(&staged, fs::Permissions::from_mode(0o600))
+                {
+                    let _ = fs::remove_file(&staged);
+                    return Err(error.into());
+                }
+                #[cfg(feature = "fault-injection")]
+                crate::fault_injection::hold_before_socket_publish(socket).await;
+                if let Err(error) = fs::rename(&staged, socket) {
+                    let _ = fs::remove_file(&staged);
+                    return Err(error.into());
+                }
+                listener
+            }
+            None => {
+                let listener = UnixListener::bind(socket)?;
+                fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+                listener
+            }
+        };
         let metadata = fs::symlink_metadata(socket)?;
         Ok(IpcServer {
             listener,

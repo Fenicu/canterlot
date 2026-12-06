@@ -520,6 +520,40 @@ async fn attach_requires_the_secret_and_same_uid() {
     harness.shutdown().await;
 }
 
+/// Файл `ipc.sock` появляется только после `listen`: между `bind` и `listen` он уже
+/// виден, а `connect` получает `ECONNREFUSED`. Проверка держит сопровождение перед
+/// публикацией и убеждается, что боевого имени ещё нет, а после публикации оно принимает.
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn socket_is_published_only_after_it_accepts() {
+    let mut harness = Harness::start(&[("CANTERLOT_FAULT_HOLD_AT", "before_socket_publish")]).await;
+    let socket = harness.exec_dir.join("ipc.sock");
+    let staged = harness.exec_dir.join("ipc.tmp");
+    timeout(WAIT, async {
+        let mut tick = tokio::time::interval(Duration::from_millis(5));
+        loop {
+            tick.tick().await;
+            if staged.exists() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the supervisor never staged the socket");
+    assert!(
+        !socket.exists(),
+        "ipc.sock must not be visible before the listener accepts connections"
+    );
+    fs::write(harness.exec_dir.join("fault_release"), b"release").unwrap();
+    let attached = harness.attach().await;
+    assert_eq!(attached.pid, harness.child.id().unwrap());
+    assert!(socket.exists());
+    harness
+        .send(down::Msg::ShipFrom(ShipFrom { committed_seq: 0 }))
+        .await;
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn ipc_server_rejects_other_uid_and_open_directories() {
     use canterlot_worker::supervisor::ipc::IpcServer;

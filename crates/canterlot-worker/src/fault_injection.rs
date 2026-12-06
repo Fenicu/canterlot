@@ -108,6 +108,22 @@ impl From<&canterlot_proto::worker::v1::JournalRecord> for RecordTrace {
     }
 }
 
+/// Держит сопровождение перед публикацией IPC-сокета под боевым именем, пока тест не
+/// создаст `fault_release` рядом с сокетом: так проверяется, что файл виден только уже
+/// принимающим, а не между `bind` и `listen`.
+pub async fn hold_before_socket_publish(socket: &std::path::Path) {
+    if std::env::var("CANTERLOT_FAULT_HOLD_AT").as_deref() != Ok("before_socket_publish") {
+        return;
+    }
+    let Some(parent) = socket.parent() else {
+        return;
+    };
+    let release = parent.join("fault_release");
+    while !release.exists() {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 fn push<T>(history: &mut Vec<T>, entry: T) {
     if history.len() == 1024 {
         history.remove(0);
