@@ -372,6 +372,15 @@ pub async fn waiting_cloud_minutes(
     conn: &mut PgConnection,
     config: &CloudConfig,
 ) -> Result<i64, sqlx::Error> {
+    waiting_cloud_minutes_for(conn, config.carrier_machine_id, &config.labels).await
+}
+
+/// То же по несущей и меткам облака: расстановка берёт их из снимка, а не из настройки.
+pub async fn waiting_cloud_minutes_for(
+    conn: &mut PgConnection,
+    carrier: Uuid,
+    cloud_labels: &[String],
+) -> Result<i64, sqlx::Error> {
     sqlx::query_scalar(
         "select coalesce(sum(expected_minutes), 0)::bigint from jobs
           where state = 'waiting_runner' and carrier_id = $1 and labels <@ $2
@@ -380,10 +389,64 @@ pub async fn waiting_cloud_minutes(
                  or requested_machine_id = (select cloud_machine_id from cloud_budget
                                               where singleton))",
     )
-    .bind(config.carrier_machine_id)
-    .bind(&config.labels)
+    .bind(carrier)
+    .bind(cloud_labels)
     .fetch_one(conn)
     .await
+}
+
+/// Предел окна автоматического режима: оценка ожидающей работы с запасом, но не выше потолка.
+pub fn auto_cap(waiting_minutes: i64) -> u32 {
+    let estimate = u32::try_from(waiting_minutes.saturating_add(30)).unwrap_or(u32::MAX);
+    AUTO_MAX_CAP_MINUTES.min(estimate)
+}
+
+/// Настройки владельца разрешают автоматическое окно: режим включён, бюджет положителен,
+/// провайдер не блокирует, резерв помещается в остаток.
+pub fn auto_allowed(
+    auto_mode: bool,
+    budget_kopecks: i64,
+    block: Option<&str>,
+    reservation_fits: bool,
+) -> bool {
+    auto_mode && budget_kopecks > 0 && block.is_none() && reservation_fits
+}
+
+/// Пауза после неудачного автоматического окна ещё идёт.
+pub fn backoff_holds(backoff: Option<&AutoBackoff>, now: DateTime<Utc>) -> bool {
+    backoff.is_some_and(|backoff| now < backoff.retry_at)
+}
+
+/// Снимок облачного профиля для расстановки: см. `0161_cloud_quote.sql`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Quote {
+    pub carrier: Uuid,
+    pub rank: i32,
+    pub labels: Vec<String>,
+    /// Самая дорогая ставка часа по профилям; `None`, пока цену не удалось получить.
+    pub hourly_kopecks: Option<i64>,
+    pub drain_grace_minutes: u64,
+    pub teardown_margin_minutes: u64,
+}
+
+/// Положить снимок: время берётся из часов базы, как и при чтении.
+pub async fn publish_quote(conn: &mut PgConnection, quote: &Quote) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update cloud_budget
+            set quote_carrier = $1, quote_rank = $2, quote_labels = $3, quote_hourly_kopecks = $4,
+                quote_drain_minutes = $5, quote_teardown_minutes = $6,
+                quote_at = clock_timestamp()
+          where singleton",
+    )
+    .bind(quote.carrier)
+    .bind(quote.rank)
+    .bind(&quote.labels)
+    .bind(quote.hourly_kopecks)
+    .bind(i64::try_from(quote.drain_grace_minutes).unwrap_or(i64::MAX))
+    .bind(i64::try_from(quote.teardown_margin_minutes).unwrap_or(i64::MAX))
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Первая пауза автоматического режима после окна, которое само закончилось, не став готовым.
@@ -469,6 +532,80 @@ pub async fn has_live_window(conn: &mut PgConnection) -> Result<bool, sqlx::Erro
         .bind(windows::live_states())
         .fetch_one(conn)
         .await
+}
+
+/// Свежий снимок облачного профиля несущей. Старше `OBSERVATION_FRESH` — нет снимка: служба
+/// остановилась, облако убрали из настройки или провайдер не отвечает, окно не откроется.
+pub async fn fresh_quote(
+    conn: &mut PgConnection,
+    carrier: Uuid,
+) -> Result<Option<Quote>, sqlx::Error> {
+    type Row = (Uuid, i32, Vec<String>, Option<i64>, i64, i64);
+    let row: Option<Row> = sqlx::query_as(
+        "select quote_carrier, quote_rank, quote_labels, quote_hourly_kopecks,
+                quote_drain_minutes, quote_teardown_minutes
+           from cloud_budget
+          where singleton and quote_carrier = $1
+            and quote_at > clock_timestamp() - make_interval(secs => $2)",
+    )
+    .bind(carrier)
+    .bind(crate::machines::OBSERVATION_FRESH.num_seconds() as f64)
+    .fetch_optional(conn)
+    .await?;
+    Ok(
+        row.map(|(carrier, rank, labels, hourly, drain, teardown)| Quote {
+            carrier,
+            rank,
+            labels,
+            hourly_kopecks: hourly,
+            drain_grace_minutes: u64::try_from(drain).unwrap_or(0),
+            teardown_margin_minutes: u64::try_from(teardown).unwrap_or(0),
+        }),
+    )
+}
+
+/// Окно уже создано и ещё не готово: облачный раннер на подходе.
+pub async fn has_window_coming(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("select exists(select 1 from cloud_windows where state = any($1))")
+        .bind(vec![
+            "create_intent".to_owned(),
+            "create_unknown".to_owned(),
+            "identified".to_owned(),
+        ])
+        .fetch_one(conn)
+        .await
+}
+
+/// Запустится ли облако для ожидающей работы: окно уже идёт или автоматический режим откроет
+/// его по тем же условиям, что и служба (`auto_allowed`, `backoff_holds`, `auto_cap`), кроме
+/// непрерывной недоступности статичных раннеров: её ждёт сама расстановка, пока облако
+/// запустимо. Работа короче `MIN_WAITING_MINUTES` окна не открывает.
+pub async fn startable(conn: &mut PgConnection, quote: &Quote) -> Result<bool, sqlx::Error> {
+    if has_window_coming(conn).await? {
+        return Ok(true);
+    }
+    let Some(hourly) = quote.hourly_kopecks else {
+        return Ok(false);
+    };
+    let waiting = waiting_cloud_minutes_for(conn, quote.carrier, &quote.labels).await?;
+    if waiting < MIN_WAITING_MINUTES {
+        return Ok(false);
+    }
+    let Ok(reservation) = windows::reservation_for_terms(
+        hourly,
+        auto_cap(waiting),
+        quote.drain_grace_minutes,
+        quote.teardown_margin_minutes,
+    ) else {
+        return Ok(false);
+    };
+    let (budget_kopecks, auto_mode, block) = settings(conn).await?;
+    let fits = reservation <= remaining_in_month(conn).await?;
+    if !auto_allowed(auto_mode, budget_kopecks, block.as_deref(), fits) {
+        return Ok(false);
+    }
+    let now = Utc::now();
+    Ok(!backoff_holds(auto_backoff(conn, now).await?.as_ref(), now))
 }
 
 /// Открытая карточка облачного окна уже есть?

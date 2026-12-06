@@ -2365,3 +2365,28 @@ async fn runners_list_shows_live_window_cost_and_budget_remainder() -> TestResul
     assert!(windows[0]["uptime_seconds"].as_i64().unwrap() >= 0);
     Ok(())
 }
+
+/// Расстановка задач под гейт читает снимок профиля: служба кладёт его на каждом проходе,
+/// даже когда ожидающей работы нет и окно не нужно.
+#[tokio::test]
+async fn every_pass_publishes_the_quote_the_placement_reads() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = Rig::with_config(pool, |config| config.rank = 20).await;
+    let mut conn = rig.pool.acquire().await?;
+    assert_eq!(budget::fresh_quote(&mut conn, rig.carrier).await?, None);
+    rig.service.tick(now_micros()).await;
+    let quote = budget::fresh_quote(&mut conn, rig.carrier)
+        .await?
+        .expect("a fresh quote after a pass");
+    assert_eq!(quote.rank, 20);
+    assert_eq!(quote.labels, rig.config.labels);
+    assert_eq!(quote.hourly_kopecks, Some(HOURLY));
+    assert_eq!(quote.drain_grace_minutes, rig.config.drain_grace_minutes());
+    assert_eq!(
+        quote.teardown_margin_minutes,
+        rig.config.teardown_margin_minutes()
+    );
+    // Чужая несущая снимка не видит.
+    assert_eq!(budget::fresh_quote(&mut conn, Uuid::now_v7()).await?, None);
+    Ok(())
+}

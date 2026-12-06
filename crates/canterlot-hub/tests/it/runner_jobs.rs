@@ -8,6 +8,7 @@
 use std::{sync::Arc, time::Duration};
 
 use canterlot_hub::{
+    cloud::budget,
     config::{LimitsConfig, SessionToolsConfig},
     executions,
     inplace_jobs::{self, carrier, facts, owner, place, sweep},
@@ -2665,4 +2666,327 @@ async fn pending_jobs_end_lost_when_there_is_no_retry_and_canceled_on_cancel() {
     assert_eq!(fx.state(orphan).await, "retry_pending");
     machines::revoke(&fx.pool, fx.carrier).await.unwrap();
     assert_eq!(fx.state(orphan).await, "lost");
+}
+
+// ───────── Порядок мест для задач под гейт ─────────
+
+/// Облако в тесте: метка общая для всех мест, ранг 20 между раннером 30 и несущей 10.
+const GATE: &str = "gate";
+
+impl Fx {
+    /// Несущая берёт задачи под гейт: метка и ранг из её строки.
+    async fn carrier_ranked(&self, rank: i32) {
+        sqlx::query("update machines set rank=$2, labels=array[$3] where id=$1")
+            .bind(self.carrier)
+            .bind(rank)
+            .bind(GATE)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Задача под гейт с оценкой в час: меньше часа облако не откроет окно.
+    async fn gate(&self, extra: Value) -> Uuid {
+        let mut args = json!({
+            "lease": "gate", "labels": [GATE], "expected_minutes": 60,
+            "placement": ["local", "runner", "cloud"],
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            args[key] = value.clone();
+        }
+        job_id(&self.auto(args).await.unwrap())
+    }
+
+    /// Облако, которое запустится: настроено, автоматика включена, бюджет есть.
+    async fn cloud_startable(&self) {
+        self.cloud_quote(&[GATE], Some(1806)).await;
+        sqlx::query(
+            "update cloud_budget set monthly_budget_kopecks=1000000, auto_mode=true,
+               provider_block_code=null, provider_block_at=null where singleton",
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        sqlx::query("delete from cloud_windows")
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Снимок профиля, как его кладёт служба облачных окон на каждом проходе.
+    async fn cloud_quote(&self, labels: &[&str], hourly: Option<i64>) {
+        let mut conn = self.pool.acquire().await.unwrap();
+        budget::publish_quote(
+            &mut conn,
+            &budget::Quote {
+                carrier: self.carrier,
+                rank: 20,
+                labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+                hourly_kopecks: hourly,
+                drain_grace_minutes: 15,
+                teardown_margin_minutes: 15,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// Прошлое автоматическое окно кончилось, не став готовым: пауза ещё идёт.
+    async fn failed_auto_window(&self) {
+        sqlx::query(
+            "insert into cloud_windows (id, name, state, trigger, folder_id, preemptible,
+                                         host_key_public, compute_kopecks_per_hour,
+                                         disk_kopecks_per_hour, price_hourly_kopecks,
+                                         reservation_kopecks, final_cost_kopecks, month,
+                                         hard_cap_minutes, created_at, profiles, create_called_at,
+                                         delete_reason, delete_confirmed_at)
+             values ($1, 'canterlot-runner-' || $1::text, 'ended', 'auto', 'folder', true,
+                     'ssh-ed25519 AAAA', 1646, 160, 1806, 5000, 0,
+                     to_char(now() at time zone 'Europe/Moscow', 'YYYY-MM'), 60, now(),
+                     $2::jsonb, now(), 'ready_timeout', now())",
+        )
+        .bind(Uuid::now_v7())
+        .bind(r#"[{"cores":32,"memory_gb":64,"disk_gb":80,"compute_kopecks_per_hour":1646,"disk_kopecks_per_hour":160}]"#)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    async fn machine_of(&self, id: Uuid) -> Option<Uuid> {
+        self.job(id).await.machine_id
+    }
+
+    /// Между случаями таблицы: ни задач, ни окон, ни снимка, ни состояния бюджета.
+    async fn reset_gate_case(&self) {
+        sqlx::query("delete from jobs")
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query("delete from cloud_windows")
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update cloud_budget set monthly_budget_kopecks=0, auto_mode=false,
+               provider_block_code=null, provider_block_at=null, quote_at=null where singleton",
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_gate_job_waits_for_a_busy_top_runner_instead_of_taking_the_carrier() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut fx = Fx::new(pool).await;
+    fx.carrier_ranked(10).await;
+    let top = fx.runner("workstation", 30, &[GATE], 1, true).await;
+    let first = fx.gate(json!({})).await;
+    assert_eq!(fx.machine_of(first).await, Some(top));
+    // Раннер на связи, но место занято: ждать его, а не идти на свободную несущую.
+    let second = fx.gate(json!({})).await;
+    assert_eq!(fx.state(second).await, "waiting_runner");
+    assert_eq!(fx.place().await, 0);
+    assert_eq!(fx.machine_of(second).await, None);
+}
+
+#[tokio::test]
+async fn a_gate_job_waits_for_the_cloud_while_it_can_start_and_comes_back_for_the_runner() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut fx = Fx::new(pool).await;
+    fx.carrier_ranked(10).await;
+    let top = fx.runner("workstation", 30, &[GATE], 1, false).await;
+    fx.cloud_startable().await;
+    let waiting = fx.gate(json!({})).await;
+    assert_eq!(fx.state(waiting).await, "waiting_runner");
+    assert_eq!(fx.place().await, 0);
+    assert_eq!(
+        fx.state(waiting).await,
+        "waiting_runner",
+        "the carrier is last"
+    );
+    // Окно ещё не готово, а верхний раннер вернулся: берёт он.
+    fx.connect(top);
+    assert_eq!(fx.place().await, 1);
+    assert_eq!(fx.machine_of(waiting).await, Some(top));
+}
+
+#[tokio::test]
+async fn a_gate_job_goes_to_the_carrier_as_soon_as_the_cloud_cannot_start() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut fx = Fx::new(pool).await;
+    fx.carrier_ranked(10).await;
+    fx.runner("workstation", 30, &[GATE], 1, false).await;
+
+    type Break =
+        for<'a> fn(&'a Fx) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>>;
+    let cases: Vec<(&str, Break)> = vec![
+        ("auto mode off", |fx| {
+            Box::pin(async move {
+                sqlx::query("update cloud_budget set auto_mode=false where singleton")
+                    .execute(&fx.pool)
+                    .await
+                    .unwrap();
+            })
+        }),
+        ("budget exhausted", |fx| {
+            Box::pin(async move {
+                sqlx::query("update cloud_budget set monthly_budget_kopecks=0 where singleton")
+                    .execute(&fx.pool)
+                    .await
+                    .unwrap();
+            })
+        }),
+        ("reservation does not fit", |fx| {
+            Box::pin(async move {
+                sqlx::query("update cloud_budget set monthly_budget_kopecks=100 where singleton")
+                    .execute(&fx.pool)
+                    .await
+                    .unwrap();
+            })
+        }),
+        ("provider block", |fx| {
+            Box::pin(async move {
+                sqlx::query(
+                    "update cloud_budget set provider_block_code='quota',
+                       provider_block_at=now() where singleton",
+                )
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+            })
+        }),
+        ("active backoff", |fx| {
+            Box::pin(async move { fx.failed_auto_window().await })
+        }),
+        ("labels not covered", |fx| {
+            Box::pin(async move { fx.cloud_quote(&["other"], Some(1806)).await })
+        }),
+        ("no price", |fx| {
+            Box::pin(async move { fx.cloud_quote(&[GATE], None).await })
+        }),
+        ("cloud not configured", |fx| {
+            Box::pin(async move {
+                sqlx::query("update cloud_budget set quote_at=null where singleton")
+                    .execute(&fx.pool)
+                    .await
+                    .unwrap();
+            })
+        }),
+        ("stale snapshot", |fx| {
+            Box::pin(async move {
+                sqlx::query(
+                    "update cloud_budget set quote_at=now() - interval '1 hour' where singleton",
+                )
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+            })
+        }),
+    ];
+    for (name, break_it) in cases {
+        fx.reset_gate_case().await;
+        fx.cloud_startable().await;
+        let waiting = fx.gate(json!({})).await;
+        assert_eq!(
+            fx.state(waiting).await,
+            "waiting_runner",
+            "{name}: starts waiting"
+        );
+        break_it(&fx).await;
+        assert_eq!(fx.place().await, 1, "{name}");
+        assert_eq!(fx.machine_of(waiting).await, Some(fx.carrier), "{name}");
+    }
+
+    // Облако допускает задачу только видом места `cloud`: без него идти на несущую сразу.
+    fx.reset_gate_case().await;
+    fx.cloud_startable().await;
+    let local_only = fx.gate(json!({"placement": ["local", "runner"]})).await;
+    assert_eq!(
+        fx.machine_of(local_only).await,
+        Some(fx.carrier),
+        "no cloud kind"
+    );
+    // Облако не откроет окно ради работы короче часа.
+    fx.reset_gate_case().await;
+    fx.cloud_startable().await;
+    let short = fx.gate(json!({"expected_minutes": 30})).await;
+    assert_eq!(fx.machine_of(short).await, Some(fx.carrier), "short work");
+}
+
+#[tokio::test]
+async fn jobs_without_the_gate_lease_keep_the_first_free_place_by_rank() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut fx = Fx::new(pool).await;
+    fx.carrier_ranked(10).await;
+    let top = fx.runner("workstation", 30, &[GATE], 1, true).await;
+    fx.cloud_startable().await;
+    let first = fx.gate(json!({"lease": "build"})).await;
+    assert_eq!(fx.machine_of(first).await, Some(top));
+    // Верхний раннер занят: сборка идёт на несущую, а не ждёт его.
+    let second = fx.gate(json!({"lease": "build"})).await;
+    assert_eq!(fx.machine_of(second).await, Some(fx.carrier));
+    // Раннер недоступен, облако запустилось бы: сборка тоже не ждёт.
+    fx.reset_gate_case().await;
+    sqlx::query("update machines set accepts_remote_work=false where id=$1")
+        .bind(top)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    fx.cloud_startable().await;
+    let third = fx.gate(json!({"lease": "none"})).await;
+    assert_eq!(fx.machine_of(third).await, Some(fx.carrier));
+}
+
+#[tokio::test]
+async fn the_carrier_rank_comes_from_its_own_row() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut fx = Fx::new(pool).await;
+    fx.carrier_ranked(40).await;
+    fx.runner("workstation", 30, &[GATE], 1, true).await;
+    let job = fx.gate(json!({"lease": "build"})).await;
+    assert_eq!(fx.machine_of(job).await, Some(fx.carrier));
+    // По умолчанию несущая последняя.
+    fx.reset_gate_case().await;
+    fx.carrier_ranked(0).await;
+    let job = fx.gate(json!({"lease": "build"})).await;
+    assert_ne!(fx.machine_of(job).await, Some(fx.carrier));
+}
+
+#[tokio::test]
+async fn a_gate_job_waits_for_a_busy_cloud_machine_and_a_runner_below_the_cloud_is_not_waited_for()
+{
+    let pool = canterlot_hub::testkit::db().await;
+    let mut fx = Fx::new(pool).await;
+    fx.carrier_ranked(10).await;
+    fx.runner("workstation", 30, &[GATE], 1, false).await;
+    let cloud = fx.runner("cloud-runner", 20, &[GATE], 1, true).await;
+    sqlx::query("update cloud_budget set cloud_machine_id=$1 where singleton")
+        .bind(cloud)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let first = fx.gate(json!({})).await;
+    assert_eq!(fx.machine_of(first).await, Some(cloud));
+    // Облачная машина на связи и занята: ждать её, не идти на несущую.
+    let second = fx.gate(json!({})).await;
+    assert_eq!(fx.state(second).await, "waiting_runner");
+    assert_eq!(fx.place().await, 0);
+    // Не-гейт берёт первое свободное место.
+    let build = fx.gate(json!({"lease": "build"})).await;
+    assert_eq!(fx.machine_of(build).await, Some(fx.carrier));
+}
+
+#[tokio::test]
+async fn a_gate_job_does_not_wait_for_the_cloud_while_a_lower_runner_is_up() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut fx = Fx::new(pool).await;
+    fx.carrier_ranked(10).await;
+    fx.runner("workstation", 30, &[GATE], 1, false).await;
+    // Раннер ниже облака на связи: служба окно не откроет, и задача идёт к нему.
+    let low = fx.runner("spare", 15, &[GATE], 1, true).await;
+    fx.cloud_startable().await;
+    let job = fx.gate(json!({})).await;
+    assert_eq!(fx.machine_of(job).await, Some(low));
 }

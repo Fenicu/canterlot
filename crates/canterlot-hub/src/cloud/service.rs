@@ -371,6 +371,10 @@ impl CloudService {
         {
             warn_db("cloud_auto_failed_push", &error);
         }
+        // Цена нужна и для снимка расстановки, и для резерва, поэтому берётся до проверки
+        // ожидающей работы: задачи под гейт ждут облако, только пока снимок свеж.
+        let pricing = self.pricing().await;
+        self.publish_quote(&mut conn, pricing.as_ref().ok()).await?;
         let waiting = budget::waiting_cloud_minutes(&mut conn, &self.config).await?;
         if waiting < budget::MIN_WAITING_MINUTES {
             if budget::episode_active(&mut conn).await? {
@@ -381,7 +385,7 @@ impl CloudService {
         if budget::has_live_window(&mut conn).await? || budget::has_open_card(&mut conn).await? {
             return Ok(());
         }
-        let pricing = match self.pricing().await {
+        let pricing = match pricing {
             Ok(pricing) => pricing,
             Err(error) => {
                 tracing::warn!(
@@ -395,8 +399,7 @@ impl CloudService {
         let Some(max_hourly) = pricing.max_hourly_kopecks() else {
             return Ok(());
         };
-        let estimate = u32::try_from(waiting.saturating_add(30)).unwrap_or(u32::MAX);
-        let cap = budget::AUTO_MAX_CAP_MINUTES.min(estimate);
+        let cap = budget::auto_cap(waiting);
         let reservation = match windows::reservation_for(&self.config, max_hourly, cap) {
             Ok(reservation) => reservation,
             Err(error) => {
@@ -407,14 +410,11 @@ impl CloudService {
         let remaining = budget::remaining_in_month(&mut conn).await?;
         let fits = reservation <= remaining;
 
-        if auto_mode
-            && budget_kopecks > 0
-            && block.is_none()
-            && fits
+        if budget::auto_allowed(auto_mode, budget_kopecks, block.as_deref(), fits)
             // Недоступность раннеров отмечается и во время паузы: период непрерывный.
             && self.all_static_runners_down(&mut conn, now).await?
         {
-            if backoff.is_some_and(|backoff| now < backoff.retry_at) {
+            if budget::backoff_holds(backoff.as_ref(), now) {
                 return Ok(());
             }
             drop(conn);
@@ -513,6 +513,27 @@ impl CloudService {
             }
         }
         Ok(())
+    }
+
+    /// Снимок профиля для расстановки: цена, сроки резерва, ранг и метки места. Без цены
+    /// снимок всё равно кладётся, но облако по нему не запустится.
+    async fn publish_quote(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        pricing: Option<&Pricing>,
+    ) -> Result<(), sqlx::Error> {
+        budget::publish_quote(
+            conn,
+            &budget::Quote {
+                carrier: self.config.carrier_machine_id,
+                rank: self.config.rank,
+                labels: self.config.labels.clone(),
+                hourly_kopecks: pricing.and_then(Pricing::max_hourly_kopecks),
+                drain_grace_minutes: self.config.drain_grace_minutes(),
+                teardown_margin_minutes: self.config.teardown_margin_minutes(),
+            },
+        )
+        .await
     }
 
     /// Пуш о неудачном автоматическом окне, один на окно: отметка в `alert_state` окна и строка

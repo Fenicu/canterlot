@@ -23,7 +23,11 @@ pub const PLACEMENT_LOCAL: &str = "local";
 pub const PLACEMENT_RUNNER: &str = "runner";
 pub const PLACEMENT_CLOUD: &str = "cloud";
 
-/// Кандидат на размещение: сама несущая (ранг 0) или её раннер.
+/// Задача под гейт идёт по местам в порядке рангов и ждёт верхнее, пока оно занято или
+/// облако ещё может запуститься; остальные виды лизинга берут первое свободное место.
+const LEASE_GATE: &str = "gate";
+
+/// Кандидат на размещение: сама несущая или её раннер; ранг у обоих из своей строки.
 #[derive(sqlx::FromRow, Debug, Clone)]
 pub(crate) struct Candidate {
     id: Uuid,
@@ -41,15 +45,6 @@ impl Candidate {
         self.id == carrier
     }
 
-    /// Ранг размещения: несущая всегда 0, раннер — из своей строки.
-    fn placement_rank(&self, carrier: Uuid) -> i32 {
-        if self.is_carrier(carrier) {
-            0
-        } else {
-            self.rank
-        }
-    }
-
     fn capable(&self) -> bool {
         self.capabilities
             .iter()
@@ -58,6 +53,24 @@ impl Candidate {
 
     fn has_labels(&self, wanted: &[String]) -> bool {
         wanted.iter().all(|label| self.labels.contains(label))
+    }
+
+    /// Задача может идти на это место: возможность, вид места (или названная машина) и метки.
+    fn can_take_kind(&self, carrier: Uuid, job: &Job) -> bool {
+        // Названная машина берёт только свою задачу, виды места на неё не действуют.
+        let allowed = match job.requested_machine_id {
+            Some(requested) => self.id == requested,
+            None => self.allowed_by(carrier, &job.placement),
+        };
+        self.capable() && allowed && self.has_labels(&job.labels)
+    }
+
+    /// Место берёт новую работу сейчас: подходит задаче, на связи и не на паузе. Несущая
+    /// берёт свою работу и на паузе выключателя.
+    fn takes(&self, carrier: Uuid, job: &Job, registry: &Registry) -> bool {
+        self.can_take_kind(carrier, job)
+            && registry.availability(self.id) == Availability::Available
+            && (self.is_carrier(carrier) || self.accepts_remote_work)
     }
 
     fn allowed_by(&self, carrier: Uuid, placement: &[String]) -> bool {
@@ -69,6 +82,39 @@ impl Candidate {
             PLACEMENT_RUNNER
         };
         placement.iter().any(|allowed| allowed == kind)
+    }
+}
+
+/// Облако как место для задач под гейт: снимок службы и запустимость окна.
+struct CloudOutlook {
+    quote: crate::cloud::budget::Quote,
+    startable: bool,
+}
+
+impl CloudOutlook {
+    /// `None`, пока облако не настроено или снимок устарел: облака в порядке нет.
+    async fn load(conn: &mut PgConnection, carrier: Uuid) -> Result<Option<Self>, sqlx::Error> {
+        let Some(quote) = crate::cloud::budget::fresh_quote(conn, carrier).await? else {
+            return Ok(None);
+        };
+        let startable = crate::cloud::budget::startable(conn, &quote).await?;
+        Ok(Some(Self { quote, startable }))
+    }
+
+    /// Задача ждёт облако: оно запустится, подходит ей по виду места и меткам, а статичный
+    /// раннер, который она могла бы взять, не на связи. Раннер на связи значит, что служба
+    /// окно не откроет (`static_runners_down`), и ждать облако незачем.
+    fn holds(&self, job: &Job, all: &[Candidate], registry: &Registry, carrier: Uuid) -> bool {
+        self.startable
+            && job.requested_machine_id.is_none()
+            && job.placement.iter().any(|kind| kind == PLACEMENT_CLOUD)
+            && job
+                .labels
+                .iter()
+                .all(|label| self.quote.labels.contains(label))
+            && !all.iter().any(|other| {
+                !other.is_carrier(carrier) && !other.is_cloud && other.takes(carrier, job, registry)
+            })
     }
 }
 
@@ -343,11 +389,9 @@ pub async fn place_waiting_in_tx(
         return Ok(0);
     }
     let mut all = lock_candidates(conn, carrier).await?;
-    all.sort_by(|a, b| {
-        b.placement_rank(carrier)
-            .cmp(&a.placement_rank(carrier))
-            .then(a.id.cmp(&b.id))
-    });
+    all.sort_by(|a, b| b.rank.cmp(&a.rank).then(a.id.cmp(&b.id)));
+    // Облако задач под гейт: снимок и запустимость считаются один раз за проход.
+    let mut cloud: Option<Option<CloudOutlook>> = None;
     let mut placed = 0;
     for id in waiting {
         let Some(job) = lock_row(conn, id).await? else {
@@ -356,9 +400,28 @@ pub async fn place_waiting_in_tx(
         if job.state() != State::WaitingRunner {
             continue;
         }
+        let gate = job.lease == LEASE_GATE;
         let mut chosen = None;
         let mut local_ok = None;
+        // Место облака в порядке уже учтено: его строка встретилась или запустимость решена.
+        let mut cloud_settled = false;
         for candidate in &all {
+            if gate && !cloud_settled && !candidate.is_cloud {
+                let outlook = match &cloud {
+                    Some(outlook) => outlook,
+                    None => cloud.insert(CloudOutlook::load(conn, carrier).await?),
+                };
+                // Облачной строки нет (окна не было): его место по рангу из снимка.
+                if let Some(outlook) = outlook
+                    && !all.iter().any(|other| other.is_cloud)
+                    && candidate.rank <= outlook.quote.rank
+                {
+                    cloud_settled = true;
+                    if outlook.holds(&job, &all, registry, carrier) {
+                        break;
+                    }
+                }
+            }
             // Рабочий каталог на несущей обязан остаться в домене исходников.
             if candidate.is_carrier(carrier) {
                 if local_ok.is_none() {
@@ -376,25 +439,35 @@ pub async fn place_waiting_in_tx(
                     continue;
                 }
             }
-            // Названная машина берёт только свою задачу, виды места на неё не действуют.
-            let allowed = match job.requested_machine_id {
-                Some(requested) => candidate.id == requested,
-                None => candidate.allowed_by(carrier, &job.placement),
-            };
-            if !candidate.capable()
-                || !allowed
-                || !candidate.has_labels(&job.labels)
-                || registry.availability(candidate.id) != Availability::Available
-            {
-                continue;
-            }
-            // Пауза раннера: выключатель закрывает новые привязки. Несущая берёт свою работу.
-            if !candidate.is_carrier(carrier) && !candidate.accepts_remote_work {
+            if !candidate.takes(carrier, &job, registry) {
+                // Облачная строка осталась от прошлого окна или выключена: место облака по
+                // рангу строки, ждать ли новое окно, решает снимок.
+                if gate
+                    && candidate.is_cloud
+                    && !cloud_settled
+                    && candidate.can_take_kind(carrier, &job)
+                {
+                    cloud_settled = true;
+                    let outlook = match &cloud {
+                        Some(outlook) => outlook,
+                        None => cloud.insert(CloudOutlook::load(conn, carrier).await?),
+                    };
+                    if outlook
+                        .as_ref()
+                        .is_some_and(|outlook| outlook.holds(&job, &all, registry, carrier))
+                    {
+                        break;
+                    }
+                }
                 continue;
             }
             if occupied_in_tx(conn, candidate.id).await?
                 >= max_running_in_tx(conn, candidate.id).await?
             {
+                // Место на связи, но занято: задача под гейт ждёт его, а не уходит ниже.
+                if gate {
+                    break;
+                }
                 continue;
             }
             chosen = Some(candidate);
