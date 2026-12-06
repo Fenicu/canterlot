@@ -1063,10 +1063,9 @@
 
 ## Значки
 
-Геометрия значков в `web/src/lib/ui/icons.ts`, взятая из наборов; пакеты в сборку не входят, значок переводится в строку пути скриптом `web/scripts/lucide-icon.mjs` и лежит в исходниках.
+Геометрия значков в `web/src/lib/ui/icons.ts` взята из Lucide: исходники лежат в `web/scripts/lucide/`, сопоставление имён — в `web/scripts/lucide-icons.json`, строки пути собирает `web/scripts/lucide-icon.mjs`; пакет в сборку не входит.
 
 | Набор | Версия | Лицензия | Источник |
 | --- | --- | --- | --- |
-| Lucide: `brain`, `hammer`, `wifi`, `wifi-off` | 1.77.0 (`lucide-static`), версия закреплена в скрипте | `ISC`, Copyright (c) Lucide Icons and Contributors | [github.com/lucide-icons/lucide](https://github.com/lucide-icons/lucide) |
-| Lucide: `paperclip`, `mic`, `wrench`, `heart` | взяты раньше, версия не записана | `ISC`, Copyright (c) Lucide Icons and Contributors | [github.com/lucide-icons/lucide](https://github.com/lucide-icons/lucide) |
+| Lucide: все значки `web/src/lib/ui/icons.ts` | 1.77.0 (`lucide-static`), версия закреплена в скрипте | `ISC`, Copyright (c) Lucide Icons and Contributors | [github.com/lucide-icons/lucide](https://github.com/lucide-icons/lucide) |
 

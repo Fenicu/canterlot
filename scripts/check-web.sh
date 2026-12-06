@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Проверка веба.
-#   scripts/check-web.sh                 сверка сгенерированных типов API, svelte-check, eslint, токены,
-#                                        vitest и проверки собранных артефактов;
+#   scripts/check-web.sh                 сверка геометрии значков Lucide, сгенерированных типов API,
+#                                        svelte-check, eslint, токены, vitest и проверки собранных артефактов;
 #   scripts/check-web.sh --fast          то же, vitest только по изменённым файлам;
 #                                        проверки собранных артефактов — только если была сборка;
 #   scripts/check-web.sh --fast --base REF  сравнивать с REF (по умолчанию main)
@@ -84,6 +84,11 @@ if [[ ! -d node_modules || package-lock.json -nt node_modules/.package-lock.json
     npm ci
 fi
 npx --no-install svelte-kit sync
+
+# Реестр значков сверяется с закреплёнными исходниками Lucide без сети: путь, поправленный
+# руками, или значок без сопоставления валят проверку.
+printf '\n==> значки Lucide\n'
+node scripts/lucide-icon.mjs --check
 
 # Сгенерированные типы сверяются с docs/api: в быстром режиме, только когда менялся контракт или сами типы.
 api_changed=1

@@ -302,11 +302,10 @@ doc.append('')
 
 # Section: Значки
 doc.append('## Значки\n')
-doc.append('Геометрия значков в `web/src/lib/ui/icons.ts`, взятая из наборов; пакеты в сборку не входят, значок переводится в строку пути скриптом `web/scripts/lucide-icon.mjs` и лежит в исходниках.\n')
+doc.append('Геометрия значков в `web/src/lib/ui/icons.ts` взята из Lucide: исходники лежат в `web/scripts/lucide/`, сопоставление имён — в `web/scripts/lucide-icons.json`, строки пути собирает `web/scripts/lucide-icon.mjs`; пакет в сборку не входит.\n')
 doc.append('| Набор | Версия | Лицензия | Источник |')
 doc.append('| --- | --- | --- | --- |')
-doc.append('| Lucide: `brain`, `hammer`, `wifi`, `wifi-off` | 1.77.0 (`lucide-static`), версия закреплена в скрипте | `ISC`, Copyright (c) Lucide Icons and Contributors | [github.com/lucide-icons/lucide](https://github.com/lucide-icons/lucide) |')
-doc.append('| Lucide: `paperclip`, `mic`, `wrench`, `heart` | взяты раньше, версия не записана | `ISC`, Copyright (c) Lucide Icons and Contributors | [github.com/lucide-icons/lucide](https://github.com/lucide-icons/lucide) |')
+doc.append('| Lucide: все значки `web/src/lib/ui/icons.ts` | 1.77.0 (`lucide-static`), версия закреплена в скрипте | `ISC`, Copyright (c) Lucide Icons and Contributors | [github.com/lucide-icons/lucide](https://github.com/lucide-icons/lucide) |')
 doc.append('')
 
 output_path = 'docs/licenses/THIRD_PARTY.md'

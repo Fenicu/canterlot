@@ -59,7 +59,7 @@ describe('registry geometry comes from the pinned Lucide files', () => {
     ['wifi-off', 'wifiOff']
   ] as const) {
     it(`${key}_is_the_mechanical_conversion_of_${file}_svg`, () => {
-      const svg = readFileSync(`tests/unit/fixtures/lucide/${file}.svg`, 'utf8');
+      const svg = readFileSync(`scripts/lucide/${file}.svg`, 'utf8');
       expect(svg).toContain(`lucide-static v${LUCIDE_VERSION} - ISC`);
       expect(icons[key]).toBe(lucidePath(svg));
     });
