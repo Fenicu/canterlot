@@ -252,11 +252,16 @@ async fn dictation_buffers_while_loading_and_finishes_with_final() {
         "{seqs:?}"
     );
 
+    // Клиент видит конец соединения раньше, чем служба пишет итог диктовки в
+    // журнал и обновляет статус: писатель закрывает сокет сам. Под нагрузкой
+    // этот разрыв виден (8 из 200 запусков), поэтому ждём запись, а не читаем журнал
+    // сразу. Статус выставляется до записи, так что после неё health уже точный.
+    svc.wait_log("kind=\"dictation_finished\"", 1).await;
     let h = svc.health().await;
     assert_eq!(h["engine"], "warm");
     assert_eq!(h["mode"], "gpu");
     let logs = svc.logs();
-    assert!(logs.contains("kind=\"dictation_finished\"") && logs.contains("outcome=\"finish\""));
+    assert!(logs.contains("outcome=\"finish\""), "{logs}");
     assert!(
         !logs.contains(fin["text"].as_str().unwrap()),
         "текст не попадает в лог"

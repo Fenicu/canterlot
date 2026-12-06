@@ -89,11 +89,3 @@ slow-timeout = { period = "30s", terminate-after = 8 }
 # ничего не перезапускается. Запись помечается строкой с причиной (слово в верхнем регистре, см. выше), её показывает
 # scripts/list-quarantine.sh. Правила карантина идут выше; в вебе карантин
 # ведётся такими же пометками в спеках Playwright.
-
-# QUARANTINE: два падения — 18.11 (проверка слияния #190A) и 26.11 — speech
-# dictation_buffers_while_loading_and_finishes_with_final под нагрузкой: утверждение видело
-# «cold» вместо «warm»; отдельно 5/5 оба раза. Причина не найдена, тест не трогаем,
-# повтор разрешён только этому тесту.
-[[profile.default.overrides]]
-filter = 'test(=dictation_buffers_while_loading_and_finishes_with_final)'
-retries = 2
