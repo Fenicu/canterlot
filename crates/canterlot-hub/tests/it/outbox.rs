@@ -1657,7 +1657,10 @@ async fn forget_conversation_needs_the_capability_and_is_machine_level() {
         conversation_id: None,
         execution_id: None,
         execution_generation: None,
-        ..command_row("forget_conversation", json!({"thread_ids": ["a", "b"]}))
+        ..command_row(
+            "forget_conversation",
+            json!({"thread_ids": ["a", "b"], "execution_ids": ["e"]}),
+        )
     };
     {
         let _old = registry.connect_for_tests(machine, &["pilot_v1".to_owned()]);
@@ -1677,6 +1680,7 @@ async fn forget_conversation_needs_the_capability_and_is_machine_level() {
         panic!("forget_conversation expected");
     };
     assert_eq!(forget.thread_ids, ["a", "b"]);
+    assert_eq!(forget.execution_ids, ["e"]);
     let broken = canterlot_hub::outbox::CommandRow {
         payload: json!({"thread_ids": [1]}),
         ..row

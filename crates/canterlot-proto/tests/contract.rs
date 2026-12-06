@@ -2547,6 +2547,7 @@ fn secret_messages_keep_their_wire_shape_and_hide_the_value() {
         kind: Some(command::Kind::ForgetConversation(
             canterlot_proto::worker::v1::ForgetConversation {
                 thread_ids: vec!["thread".into()],
+                execution_ids: vec!["execution".into()],
             },
         )),
         ..Default::default()

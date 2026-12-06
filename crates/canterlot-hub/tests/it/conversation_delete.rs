@@ -1726,7 +1726,12 @@ async fn deleting_a_conversation_removes_scheduled_message_text_from_idempotency
 /// Команда «забудь разговор» на машине: строки и возможность для проверок ниже.
 const FORGET_CAPABILITY: &str = "forget_conversation_v1";
 
-async fn make_codex(f: &Fixture, conversation: Uuid, capabilities: &str, threads: &[&str]) {
+async fn make_codex(
+    f: &Fixture,
+    conversation: Uuid,
+    capabilities: &str,
+    threads: &[&str],
+) -> Vec<Uuid> {
     sqlx::query("update conversations set harness='codex' where id=$1")
         .bind(conversation)
         .execute(&f.pool)
@@ -1738,19 +1743,23 @@ async fn make_codex(f: &Fixture, conversation: Uuid, capabilities: &str, threads
         .execute(&f.pool)
         .await
         .unwrap();
+    let mut executions = Vec::new();
     for (generation, thread) in threads.iter().enumerate() {
+        let execution = Uuid::now_v7();
         sqlx::query(
             "insert into executions(id,conversation_id,generation,state,outcome,native_conversation_id)
              values($1,$2,$3,'stopped','user_stop',nullif($4,''))",
         )
-        .bind(Uuid::now_v7())
+        .bind(execution)
         .bind(conversation)
         .bind(i64::try_from(generation).unwrap() + 1)
         .bind(*thread)
         .execute(&f.pool)
         .await
         .unwrap();
+        executions.push(execution);
     }
+    executions
 }
 
 async fn forget_commands(f: &Fixture) -> Vec<(Option<Uuid>, Value, String)> {
@@ -1769,7 +1778,7 @@ async fn forget_commands(f: &Fixture) -> Vec<(Option<Uuid>, Value, String)> {
 /// разговора исчезнут, а команда должна пережить их.
 async fn final_delete_asks_a_capable_machine_to_forget_the_threads(pool: PgPool) {
     let f = Fixture::new(pool).await;
-    make_codex(
+    let executions = make_codex(
         &f,
         f.conversation,
         &format!("{{pilot_v1,{FORGET_CAPABILITY}}}"),
@@ -1787,7 +1796,11 @@ async fn final_delete_asks_a_capable_machine_to_forget_the_threads(pool: PgPool)
     let (conversation, payload, state) = &commands[0];
     assert_eq!(*conversation, None);
     assert_eq!(state, "pending");
-    assert_eq!(payload, &json!({"thread_ids": ["thread-a", "thread-b"]}));
+    let execution_ids: Vec<String> = executions.iter().map(Uuid::to_string).collect();
+    assert_eq!(
+        payload,
+        &json!({"thread_ids": ["thread-a", "thread-b"], "execution_ids": execution_ids})
+    );
     assert!(!payload.to_string().contains(&f.conversation.to_string()));
 }
 
@@ -1798,20 +1811,30 @@ async fn a_machine_without_the_capability_is_not_asked_to_forget(pool: PgPool) {
     assert!(forget_commands(&f).await.is_empty());
 }
 
-async fn other_harnesses_and_threadless_conversations_leave_nothing_to_forget(pool: PgPool) {
+async fn every_conversation_with_executions_asks_to_forget_its_commands(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let capabilities = format!("{{pilot_v1,{FORGET_CAPABILITY}}}");
-    make_codex(&f, f.conversation, &capabilities, &["thread-a"]).await;
+    // Квитанции есть у команд любого харнесса, поэтому команда ставится и не-Codex
+    // разговору; родных id тредов у него нет.
+    let executions = make_codex(&f, f.conversation, &capabilities, &["thread-a"]).await;
     sqlx::query("update conversations set harness='claude_code' where id=$1")
         .bind(f.conversation)
         .execute(&f.pool)
         .await
         .unwrap();
     assert_eq!(delete(&f, f.conversation, "delete-1").await.status, 204);
+    let commands = forget_commands(&f).await;
+    assert_eq!(commands.len(), 1);
+    let execution_ids: Vec<String> = executions.iter().map(Uuid::to_string).collect();
+    assert_eq!(
+        commands[0].1,
+        json!({"thread_ids": [], "execution_ids": execution_ids})
+    );
+    // Разговор без исполнений не получал команд: забывать нечего.
     let empty = f.conversation().await;
     make_codex(&f, empty, &capabilities, &[]).await;
     assert_eq!(delete(&f, empty, "delete-2").await.status, 204);
-    assert!(forget_commands(&f).await.is_empty());
+    assert_eq!(forget_commands(&f).await.len(), 1);
 }
 
 async fn a_revoked_machine_is_dropped_and_its_pending_command_closes(pool: PgPool) {
@@ -1946,7 +1969,7 @@ async fn forget_command_cases() {
     run_cases!(pool.clone(), before = restore;
         final_delete_asks_a_capable_machine_to_forget_the_threads,
         a_machine_without_the_capability_is_not_asked_to_forget,
-        other_harnesses_and_threadless_conversations_leave_nothing_to_forget,
+        every_conversation_with_executions_asks_to_forget_its_commands,
         a_revoked_machine_is_dropped_and_its_pending_command_closes,
         each_deleted_conversation_gets_its_own_command,
         the_workers_report_closes_the_forget_command,

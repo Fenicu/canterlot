@@ -635,8 +635,19 @@ pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxErro
                 .map(|id| id.as_str().map(str::to_owned))
                 .collect::<Option<Vec<_>>>()
                 .ok_or(OutboxError::InvalidCommand)?;
+            let execution_ids = match row.payload.get("execution_ids") {
+                None => Vec::new(),
+                Some(value) => value
+                    .as_array()
+                    .ok_or(OutboxError::InvalidCommand)?
+                    .iter()
+                    .map(|id| id.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or(OutboxError::InvalidCommand)?,
+            };
             command::Kind::ForgetConversation(canterlot_proto::worker::v1::ForgetConversation {
                 thread_ids,
+                execution_ids,
             })
         }
         "start_inplace_job" => {
