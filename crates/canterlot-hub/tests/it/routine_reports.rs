@@ -529,6 +529,132 @@ async fn run_makes_a_pending_card_then_the_report_then_deletes_the_copy() {
 // и запуск `failed` с причиной; копия убирается.
 // ---------------------------------------------------------------------------
 
+/// Родитель — Codex с рабочей песочницей: отчёт принимается, а отчёт машины о песочнице
+/// потом меняет сам тест.
+async fn codex_parent(f: &Fixture) {
+    sqlx::query("update conversations set harness='codex' where id=$1")
+        .bind(f.seed.conversation_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,images,settings_midsession,
+                                       permission_modes,models,sandbox_unavailable)
+         values($1,'codex','codex','Codex',true,true,'[\"bypass\"]','[]','')",
+    )
+    .bind(f.seed.machine_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
+async fn card_error(pool: &PgPool, schedule: Uuid) -> (String, Option<String>) {
+    sqlx::query_as("select state,error from routine_reports where schedule_id=$1")
+        .bind(schedule)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Копия ждала отката родителя, а песочница пропала: отказ хаба при запуске виден карточке
+/// сразу, без двух часов ожидания и без чужой причины.
+#[tokio::test]
+async fn a_report_copy_refused_for_the_sandbox_fails_the_card_at_once() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = session(&f);
+    with_native(&f).await;
+    codex_parent(&f).await;
+    let rewind = Uuid::now_v7();
+    sqlx::query(
+        "insert into conversation_rewinds
+           (id,conversation_id,input_id,cut_input_id,from_seq,fence_generation,excerpt,
+            restore_text,state,created_seq)
+         values($1,$2,$3,$3,1,1,'','','pending',2)",
+    )
+    .bind(rewind)
+    .bind(f.seed.conversation_id)
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let schedule = make_schedule(&f, "Стендап").await;
+    fire(&f, schedule).await;
+    assert_eq!(open_cards(&pool, schedule).await[0].state, "pending");
+
+    sqlx::query("update machine_harnesses set sandbox_unavailable='bwrap_namespace_denied'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state,native_conversation_id)
+         values($1,$2,2,'stopped','seeded-native')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(f.seed.conversation_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    testkit::seed_recorded_turn(&pool, f.seed.conversation_id).await;
+    sqlx::query("update conversation_rewinds set state='seeded' where id=$1")
+        .bind(rewind)
+        .execute(&pool)
+        .await
+        .unwrap();
+    canterlot_hub::side::sweep(&pool, Utc::now()).await.unwrap();
+    sweep(&f).await;
+    let (state, error) = card_error(&pool, schedule).await;
+    assert_eq!(state, "failed");
+    assert_eq!(error.as_deref(), Some("codex_sandbox_unavailable"));
+}
+
+/// Воркер отказал запуску копии из-за песочницы: исход исполнения называет причину карточки.
+#[tokio::test]
+async fn a_report_copy_refused_by_the_worker_for_the_sandbox_names_that_reason() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = session(&f);
+    with_native(&f).await;
+    let schedule = make_schedule(&f, "Стендап").await;
+    fire(&f, schedule).await;
+    let copy = copies(&pool, f.seed.conversation_id).await[0].0;
+    sqlx::query(
+        "update executions set state='failed',outcome='codex_sandbox_unavailable'
+          where conversation_id=$1",
+    )
+    .bind(copy)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sweep(&f).await;
+    let (state, error) = card_error(&pool, schedule).await;
+    assert_eq!(state, "failed");
+    assert_eq!(error.as_deref(), Some("codex_sandbox_unavailable"));
+}
+
+/// Любой другой отказ запуска копии остаётся общим сбоем копии.
+#[tokio::test]
+async fn a_report_copy_that_failed_for_another_reason_stays_a_copy_failure() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = session(&f);
+    with_native(&f).await;
+    let schedule = make_schedule(&f, "Стендап").await;
+    fire(&f, schedule).await;
+    let copy = copies(&pool, f.seed.conversation_id).await[0].0;
+    sqlx::query(
+        "update executions set state='failed',outcome='start_rejected' where conversation_id=$1",
+    )
+    .bind(copy)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sweep(&f).await;
+    let (state, error) = card_error(&pool, schedule).await;
+    assert_eq!(state, "failed");
+    assert_eq!(error.as_deref(), Some("copy_failed"));
+}
+
 // ---------------------------------------------------------------------------
 // Допуск: перекрытие и лимиты пропускают запуск, не оставляя ни карточки, ни копии.
 // ---------------------------------------------------------------------------

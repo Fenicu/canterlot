@@ -134,6 +134,9 @@ pub fn error_message(reason: &str) -> String {
         "turn_timeout" => "Копия не закончила отчёт за 60 минут",
         "parent_busy_timeout" => "Сессия была занята больше двух часов, отчёт не начался",
         "copy_not_started" => "Копия не начала работу за два часа",
+        "codex_sandbox_unavailable" => {
+            "Песочница Codex недоступна на машине: отчёт собирает копия в режиме «только чтение»"
+        }
         "empty_report" => "Копия закончила работу без текста ответа",
         "input_rejected" => "Копия отклонила запрос отчёта",
         "create_failed" | "submit_failed" => "Не удалось запустить копию сессии",
@@ -519,6 +522,9 @@ struct Facts {
     run_unsuccessful: bool,
     live: bool,
     ever_started: bool,
+    /// Запуск копии отказан из-за песочницы Codex: хаб записал причину на ввод копии, либо
+    /// воркер закончил исполнение исходом `codex_sandbox_unavailable`.
+    sandbox_refused: bool,
     /// Последний ответ копии после ввода отчёта; читается только у завершённого хода.
     text: Option<String>,
 }
@@ -532,6 +538,7 @@ async fn observe(conn: &mut PgConnection, card: &CardRow) -> Result<Facts, sqlx:
         run_unsuccessful: false,
         live: false,
         ever_started: false,
+        sandbox_refused: false,
         text: None,
     };
     let Some(copy_id) = card.copy_id else {
@@ -585,6 +592,14 @@ async fn observe(conn: &mut PgConnection, card: &CardRow) -> Result<Facts, sqlx:
             .bind(copy_id)
             .fetch_one(&mut *conn)
             .await?;
+    facts.sandbox_refused = sqlx::query_scalar(
+        "select exists(select 1 from inputs where conversation_id=$1 and reject_reason=$2)
+             or exists(select 1 from executions where conversation_id=$1 and outcome=$2)",
+    )
+    .bind(copy_id)
+    .bind(crate::executions::SANDBOX_OUTCOME)
+    .fetch_one(&mut *conn)
+    .await?;
     if run_completed {
         let query = format!(
             "select content from blocks
@@ -624,6 +639,10 @@ fn decide(card: &CardRow, facts: &Facts, now: DateTime<Utc>) -> Verdict {
             Some(text) => Verdict::Ready(clip(text.trim())),
             None => Verdict::Failed("empty_report"),
         };
+    }
+    // Копии нечем запуститься: ждать два часа или называть это общим сбоем незачем.
+    if facts.sandbox_refused {
+        return Verdict::Failed("codex_sandbox_unavailable");
     }
     if !facts.live && facts.ever_started {
         return Verdict::Failed("copy_failed");

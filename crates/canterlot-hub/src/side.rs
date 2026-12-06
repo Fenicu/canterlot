@@ -773,6 +773,21 @@ async fn release_one(pool: &PgPool, id: Uuid, owner_id: Uuid) -> Result<(), sqlx
             let _ = tx.rollback().await;
             Err(error)
         }
+        // Копию запустить нечем, а владелец отказ не увидит: у ввода копии отчёта остаётся
+        // причина, по ней карточка рутины падает сразу, а не через два часа ожидания.
+        Err(executions::ExecutionError::CodexSandboxUnavailable) => {
+            sqlx::query(
+                "update inputs set reject_reason=$2
+                  where conversation_id=$1 and state='queued'
+                    and exists(select 1 from conversations
+                                where id=$1 and side_kind='report')",
+            )
+            .bind(id)
+            .bind(executions::SANDBOX_OUTCOME)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await
+        }
         _ => tx.commit().await,
     }
 }

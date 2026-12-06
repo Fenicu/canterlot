@@ -1168,6 +1168,7 @@ fn schedule_failure_text(reason: &str) -> String {
         "copy_failed" | "copy_lost" => "копия сессии не дожила до конца отчёта",
         "turn_timeout" => "копия не закончила отчёт за 60 минут",
         "parent_busy_timeout" | "copy_not_started" => "копия не начала работу за два часа",
+        "codex_sandbox_unavailable" => "на машине недоступна песочница Codex, копия не запустилась",
         "empty_report" => "копия закончила без текста ответа",
         "input_rejected" => "копия отклонила запрос отчёта",
         other => return format!("внутренняя ошибка ({other})"),
