@@ -3596,7 +3596,8 @@ impl Supervisor {
         }
         let reason = match &self.lifecycle {
             Lifecycle::Stopping(_) => "execution_stopped",
-            // Журнал закрыт: записать отказ некуда, команду закроет итог исполнения.
+            // Журнал закрыт: записать отказ некуда. Команда остаётся у хаба сохранённой на
+            // машине и после итога исполнения ничего не держит (откат смотрит только живые).
             Lifecycle::Draining { .. } => return Ok(()),
             _ if GoalAction::parse(&command.action).is_none()
                 || (GoalAction::parse(&command.action) == Some(GoalAction::Set)
@@ -5355,6 +5356,37 @@ mod tests {
                 (stopping.command_id, "execution_stopped".to_owned()),
             ]
         );
+    }
+
+    /// Журнал закрыт (`Draining`), а воркер ещё передал команду цели: адаптер её не получает,
+    /// в закрытый SJ ничего не дописывается, и сопровождение не падает. Хаб отказа не ждёт:
+    /// неподтверждённая команда цели держит откат только до конца исполнения.
+    #[tokio::test]
+    async fn a_goal_command_after_the_journal_closed_touches_neither_adapter_nor_sj() {
+        use canterlot_proto::worker::ipc::GoalRequest;
+        let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor
+            .begin_stop(StopCause::StorageFailure, false)
+            .unwrap();
+        supervisor.adapter_exited = true;
+        supervisor.finish_stop().unwrap();
+        assert!(matches!(supervisor.lifecycle, Lifecycle::Draining { .. }));
+        let next = supervisor.sj.next_seq();
+        for action in ["set", "clear", "teleport"] {
+            supervisor
+                .on_goal_command(GoalRequest {
+                    action: action.into(),
+                    objective: "late".into(),
+                    command_id: Uuid::now_v7().to_string(),
+                    dispatch_attempt: 1,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(supervisor.sj.next_seq(), next, "nothing is appended");
+        assert_eq!(state.lock().unwrap().goal_calls, 0);
+        assert!(goal_rejections(&shipped_bodies(&mut supervisor)).is_empty());
     }
 
     #[tokio::test]
