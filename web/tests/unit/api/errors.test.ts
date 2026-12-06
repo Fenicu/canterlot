@@ -117,6 +117,14 @@ const ALL_ERROR_CODES: ErrorCode[] = [
   "subject_exists",
   "domain_full",
   "bad_level",
+  "changed_on_disk",
+  "too_large",
+  "invalid_encoding",
+  "symlink",
+  "not_regular",
+  "outside_root",
+  "parent_missing",
+  "create_not_allowed",
 ];
 
 const VALID_ACTIONS: ErrorAction[] = [
@@ -156,7 +164,7 @@ describe("api/errors", () => {
   });
 
   it("error_actions_cover_every_code_in_the_api_error_table", () => {
-    expect(ALL_ERROR_CODES.length).toBe(103);
+    expect(ALL_ERROR_CODES.length).toBe(111);
 
     for (const code of ALL_ERROR_CODES) {
       const err = new ApiError(

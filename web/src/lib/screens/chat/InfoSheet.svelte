@@ -3,11 +3,13 @@
 	import { ApiError } from '#lib/api/http.js';
 	import { onMount } from 'svelte';
 	import type { ChatStore } from '#lib/stores/chat.svelte.js';
-	import { getRun } from '#lib/api/client.js';
+	import { getProjectInstruction, getProjectInstructions, getRun, putProjectInstruction } from '#lib/api/client.js';
+	import InstructionsEditor, { type InstructionFile } from '#lib/screens/presets/InstructionsEditor.svelte';
 	import type { RunInfo } from '#lib/stores/run.js';
 	import { summarizeRun } from './info';
 	import ExportActions from './ExportActions.svelte';
 	import Sheet from '#lib/ui/Sheet.svelte';
+	import Button from '#lib/ui/Button.svelte';
 
 	let {
 		chat,
@@ -23,6 +25,14 @@
 	let loading = $state(true);
 	let error = $state<string | null>(null);
 	let missing = $state(false);
+	let project = $state<{
+		root: string;
+		files: { file_id: string; path: string; present: boolean; can_create: boolean; size: number; mtime: string | null; digest: string; reason: string }[];
+	} | null>(null);
+	let projectError = $state('');
+	let projectLoading = $state(true);
+	let projectHidden = $state(false);
+	let projectEditor = $state<{ fileId: string; title: string; path: string; initial: InstructionFile } | null>(null);
 
 	const sessionModel = $derived(
 		((chat.settings as { effective?: { model?: string } } | null)?.effective?.model ||
@@ -49,8 +59,75 @@
 		}
 	}
 
+	async function loadProject(): Promise<void> {
+		projectLoading = true;
+		projectError = '';
+		try {
+			const response = await getProjectInstructions(chat.id);
+			project = {
+				root: response.data.root,
+				files: response.data.files.map((file) => ({
+					file_id: file.file_id,
+					path: file.path,
+					present: file.present,
+					can_create: file.can_create,
+					size: file.size,
+					mtime: file.mtime ?? null,
+					digest: file.digest,
+					reason: file.reason
+				}))
+			};
+		} catch (err: unknown) {
+			if (err instanceof ApiError && err.code === 'capability_missing') projectHidden = true;
+			else if (err instanceof ApiError && err.code === 'machine_offline') projectError = 'Машина недоступна';
+			else projectError = errorText(err, 'Не удалось прочитать инструкции проекта');
+		} finally {
+			projectLoading = false;
+		}
+	}
+
+	async function openProject(file: { file_id: string; path: string }): Promise<void> {
+		projectError = '';
+		try {
+			const response = await getProjectInstruction(chat.id, file.file_id);
+			projectEditor = {
+				fileId: file.file_id,
+				title: file.path,
+				path: response.data.path,
+				initial: {
+					content: response.data.content,
+					digest: response.data.digest,
+					present: response.data.present,
+					truncated: response.data.truncated
+				}
+			};
+		} catch (err: unknown) {
+			projectError = errorText(err, 'Не удалось открыть файл');
+		}
+	}
+
+	async function reloadProject(fileId: string): Promise<InstructionFile> {
+		const response = await getProjectInstruction(chat.id, fileId);
+		return {
+			content: response.data.content,
+			digest: response.data.digest,
+			present: response.data.present,
+			truncated: response.data.truncated
+		};
+	}
+
+	async function saveProject(fileId: string, content: string, baseDigest: string): Promise<void> {
+		await putProjectInstruction(chat.id, fileId, { base_digest: baseDigest, content });
+	}
+
+	function doneProject(): void {
+		projectEditor = null;
+		void loadProject();
+	}
+
 	onMount(() => {
 		void loadRunInfo();
+		void loadProject();
 
 		// Listen for run_finished event to reload live
 		const unsubscribe = chat.timeline?.entries ? () => {} : () => {};
@@ -199,8 +276,48 @@
 
 			<ExportActions blocks={runBlocks} />
 		{/if}
+
+		{#if !projectHidden}
+			<div class="rule"></div>
+			{#if projectLoading}
+				<p class="meta">Читаю инструкции проекта…</p>
+			{:else if projectError}
+				<p class="error-msg" role="alert">{projectError}</p>
+			{:else if project}
+				<div class="section-heading">Инструкции проекта</div>
+				<p class="meta" data-role="project-root">{project.root}</p>
+				<ul class="project-files">
+					{#each project.files as file (file.file_id)}
+						<li data-role="project-file">
+							<span class="project-path">{file.path}</span>
+							{#if file.present}
+								<Button onclick={() => void openProject(file)}>Открыть</Button>
+							{:else if file.can_create}
+								<Button onclick={() => void openProject(file)}>Создать</Button>
+							{:else if file.reason === 'symlink'}
+								<span class="meta">ссылка</span>
+							{:else}
+								<span class="meta">нет</span>
+							{/if}
+						</li>
+					{/each}
+				</ul>
+			{/if}
+		{/if}
 	</div>
 </Sheet>
+
+{#if projectEditor}
+	<InstructionsEditor
+		title={`Инструкция: ${projectEditor.title}`}
+		path={projectEditor.path}
+		initial={projectEditor.initial}
+		reload={() => reloadProject(projectEditor!.fileId)}
+		save={(content, baseDigest) => saveProject(projectEditor!.fileId, content, baseDigest)}
+		onclose={() => (projectEditor = null)}
+		ondone={doneProject}
+	/>
+{/if}
 
 <style>
 	.info-sheet-body {
@@ -281,6 +398,26 @@
 	}
 	.error-msg {
 		color: var(--danger);
+		font-size: var(--fs-meta);
+	}
+	.project-files {
+		display: flex;
+		flex-direction: column;
+		gap: var(--s2);
+		margin: 0;
+		padding: 0;
+		list-style: none;
+	}
+	.project-files li {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		gap: var(--s3);
+	}
+	.project-path {
+		min-width: 0;
+		overflow-wrap: anywhere;
+		font-family: var(--font-mono);
 		font-size: var(--fs-meta);
 	}
 </style>

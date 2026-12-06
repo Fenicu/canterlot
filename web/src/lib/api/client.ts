@@ -578,6 +578,70 @@ export function getOwnerFile(
   );
 }
 
+export function putOwnerFile(
+  machineId: string,
+  body: Body<operations["put__api_v1_machines__id__owner_instructions_file"]>,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<Ok<operations["put__api_v1_machines__id__owner_instructions_file"]>>
+> {
+  return http(
+    "PUT",
+    `/api/v1/machines/${id(machineId)}/owner-instructions/file`,
+    body,
+    opts,
+  );
+}
+
+export function getProjectInstructions(
+  conversationId: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<Ok<operations["get__api_v1_conversations__id__instructions"]>>
+> {
+  return http(
+    "GET",
+    `/api/v1/conversations/${id(conversationId)}/instructions`,
+    undefined,
+    opts,
+  );
+}
+
+export function getProjectInstruction(
+  conversationId: string,
+  fileId: string,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<
+    Ok<operations["get__api_v1_conversations__id__instructions__file_id_"]>
+  >
+> {
+  return http(
+    "GET",
+    `/api/v1/conversations/${id(conversationId)}/instructions/${id(fileId)}`,
+    undefined,
+    opts,
+  );
+}
+
+export function putProjectInstruction(
+  conversationId: string,
+  fileId: string,
+  body: Body<operations["put__api_v1_conversations__id__instructions__file_id_"]>,
+  opts?: RequestOptions,
+): Promise<
+  HttpResponse<
+    Ok<operations["put__api_v1_conversations__id__instructions__file_id_"]>
+  >
+> {
+  return http(
+    "PUT",
+    `/api/v1/conversations/${id(conversationId)}/instructions/${id(fileId)}`,
+    body,
+    opts,
+  );
+}
+
 export function getLimits(
   opts?: RequestOptions,
 ): Promise<HttpResponse<Ok<operations["get__api_v1_limits"]>>> {

@@ -31,6 +31,7 @@ pub(crate) mod nofollow;
 pub mod owner_instructions;
 pub mod precheck;
 pub mod probe;
+pub mod project_instructions;
 pub mod share;
 pub mod slash_catalog;
 pub mod watch;

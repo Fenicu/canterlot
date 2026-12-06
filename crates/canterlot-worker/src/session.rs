@@ -137,6 +137,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     "session_tools_v1",
     "owner_exit_v1",
     "owner_instructions_v1",
+    "instructions_write_v1",
     "claude_histories_v1",
     "send_now_v1",
     "guarded_interrupt_v1",
@@ -1792,6 +1793,10 @@ impl Worker {
             .capabilities
             .iter()
             .any(|cap| cap == "owner_instructions_v1");
+        let write_enabled = accepted
+            .capabilities
+            .iter()
+            .any(|cap| cap == "instructions_write_v1");
         // Без таблицы `[claude_code]` прямой запрос истории не принимается, что бы ни
         // согласовал хаб.
         let histories_enabled = self.config.claude_code.is_some()
@@ -1998,6 +2003,17 @@ impl Worker {
         let mut owner_outbound: Option<ControlUp> = None;
         type OwnerFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
         let mut owner_operation: Option<OwnerFuture> = None;
+        // Запись инструкций: только при согласованной instructions_write_v1.
+        let mut owner_write_next: Option<canterlot_proto::worker::v1::WriteOwnerInstructions> =
+            None;
+        let mut owner_write_outbound: Option<ControlUp> = None;
+        type OwnerWriteFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
+        let mut owner_write_operation: Option<OwnerWriteFuture> = None;
+        let mut project_next: Option<canterlot_proto::worker::v1::ProjectInstructionsRequest> =
+            None;
+        let mut project_outbound: Option<ControlUp> = None;
+        type ProjectFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
+        let mut project_operation: Option<ProjectFuture> = None;
         // Отчёт сторожа: первый вскоре после подключения, затем раз в 5 минут и сразу,
         // когда свободное место пересекло порог вниз.
         let mut watch_at = Instant::now() + WATCH_FIRST_DELAY;
@@ -2175,6 +2191,138 @@ impl Worker {
                     })
                 }));
             }
+            if owner_write_operation.is_none()
+                && owner_write_outbound.is_none()
+                && let Some(request) = owner_write_next.take()
+            {
+                let owner_config = self.config.clone();
+                owner_write_operation = Some(Box::pin(async move {
+                    tokio::task::spawn_blocking(move || {
+                        let home =
+                            std::env::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
+                        let env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+                            ["HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR"]
+                                .into_iter()
+                                .filter_map(|key| {
+                                    std::env::var_os(key).map(|value| (key.into(), value))
+                                })
+                                .collect();
+                        let roots = owner_roots(&owner_config, &home, &env);
+                        let outcome = crate::machine::owner_instructions::write_global(
+                            &request.kind,
+                            &request.content,
+                            &request.base_digest,
+                            &roots,
+                        );
+                        ControlUp {
+                            msg: Some(control_up::Msg::OwnerWrite(
+                                canterlot_proto::worker::v1::OwnerWriteResult {
+                                    request_id: request.request_id,
+                                    kind: request.kind,
+                                    path: outcome.path,
+                                    ok: outcome.ok,
+                                    digest: outcome.digest,
+                                    size: outcome.size,
+                                    mtime_ms: outcome.mtime_ms,
+                                    code: outcome.code.into(),
+                                    current_digest: outcome.current_digest,
+                                },
+                            )),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| ControlUp {
+                        msg: Some(control_up::Msg::OwnerWrite(
+                            canterlot_proto::worker::v1::OwnerWriteResult {
+                                code: "io".into(),
+                                ..Default::default()
+                            },
+                        )),
+                    })
+                }));
+            }
+            if project_operation.is_none()
+                && project_outbound.is_none()
+                && let Some(request) = project_next.take()
+            {
+                project_operation = Some(Box::pin(async move {
+                    tokio::task::spawn_blocking(move || {
+                        use canterlot_proto::worker::v1::{
+                            ProjectInstructionsOp, ProjectInstructionsReply,
+                        };
+                        let op = ProjectInstructionsOp::try_from(request.op)
+                            .unwrap_or(ProjectInstructionsOp::Unspecified);
+                        let reply = match op {
+                            ProjectInstructionsOp::List => {
+                                match crate::machine::project_instructions::list(&request.workdir) {
+                                    Ok((root, files)) => ProjectInstructionsReply {
+                                        request_id: request.request_id,
+                                        op: request.op,
+                                        root,
+                                        files,
+                                        ..Default::default()
+                                    },
+                                    Err(code) => ProjectInstructionsReply {
+                                        request_id: request.request_id,
+                                        op: request.op,
+                                        code: code.into(),
+                                        ..Default::default()
+                                    },
+                                }
+                            }
+                            ProjectInstructionsOp::Read => {
+                                let read = crate::machine::project_instructions::read(
+                                    &request.workdir,
+                                    &request.file_id,
+                                );
+                                ProjectInstructionsReply {
+                                    request_id: request.request_id,
+                                    op: request.op,
+                                    file: read.file,
+                                    content: read.content,
+                                    truncated: read.truncated,
+                                    code: read.code.into(),
+                                    ..Default::default()
+                                }
+                            }
+                            ProjectInstructionsOp::Write => {
+                                let written = crate::machine::project_instructions::write(
+                                    &request.workdir,
+                                    &request.file_id,
+                                    &request.base_digest,
+                                    &request.content,
+                                );
+                                ProjectInstructionsReply {
+                                    request_id: request.request_id,
+                                    op: request.op,
+                                    file: written.file,
+                                    code: written.code.into(),
+                                    current_digest: written.current_digest,
+                                    ..Default::default()
+                                }
+                            }
+                            ProjectInstructionsOp::Unspecified => ProjectInstructionsReply {
+                                request_id: request.request_id,
+                                op: request.op,
+                                code: "invalid".into(),
+                                ..Default::default()
+                            },
+                        };
+                        ControlUp {
+                            msg: Some(control_up::Msg::ProjectInstructions(reply)),
+                        }
+                    })
+                    .await
+                    .unwrap_or_else(|_| ControlUp {
+                        msg: Some(control_up::Msg::ProjectInstructions(
+                            canterlot_proto::worker::v1::ProjectInstructionsReply {
+                                code: "io".into(),
+                                ..Default::default()
+                            },
+                        )),
+                    })
+                }));
+            }
             if probe_operation.is_none()
                 && let Some(request) = probe_queue.start_next()
             {
@@ -2298,6 +2446,8 @@ impl Worker {
                 || suggest_outbound.is_some()
                 || histories_outbound.is_some()
                 || owner_outbound.is_some()
+                || owner_write_outbound.is_some()
+                || project_outbound.is_some()
                 || !probe_outbound.is_empty()
                 || !precheck_outbound.is_empty()
                 || lease_outbound.is_some()
@@ -2335,6 +2485,8 @@ impl Worker {
                         Some(control_down::Msg::SuggestWorkdirs(request)) if suggest_enabled => {suggest_next = Some(request);}
                         Some(control_down::Msg::ListClaudeHistories(request)) if histories_enabled => {histories_next = Some(request);}
                         Some(control_down::Msg::ReadOwner(request)) if owner_enabled => {owner_next = Some(request);}
+                        Some(control_down::Msg::WriteOwner(request)) if write_enabled => {owner_write_next = Some(request);}
+                        Some(control_down::Msg::ProjectInstructions(request)) if write_enabled => {project_next = Some(request);}
                         Some(control_down::Msg::ProbePath(request)) if probe_enabled => {
                             if let Err(request) = probe_queue.submit(request) {
                                 let request_id = request.request_id;
@@ -2486,6 +2638,8 @@ impl Worker {
                     else if let Some(message)=suggest_outbound.take() {message}
                     else if let Some(message)=histories_outbound.take() {message}
                     else if let Some(message)=owner_outbound.take() {message}
+                    else if let Some(message)=owner_write_outbound.take() {message}
+                    else if let Some(message)=project_outbound.take() {message}
                     else if let Some(message)=probe_outbound.pop_front() {message}
                     else if let Some(message)=precheck_outbound.pop_front() {message}
                     else if let Some(message)=lease_outbound.take() {message}
@@ -2573,6 +2727,12 @@ impl Worker {
                 }
                 owned=async{owner_operation.as_mut().unwrap().await}, if owner_operation.is_some()=>{
                     owner_operation=None;owner_outbound=Some(owned);
+                }
+                written=async{owner_write_operation.as_mut().unwrap().await}, if owner_write_operation.is_some()=>{
+                    owner_write_operation=None;owner_write_outbound=Some(written);
+                }
+                project=async{project_operation.as_mut().unwrap().await}, if project_operation.is_some()=>{
+                    project_operation=None;project_outbound=Some(project);
                 }
                 changed = async { lease_updates.as_mut().unwrap().changed().await }, if lease_updates.is_some() => {
                     match changed {

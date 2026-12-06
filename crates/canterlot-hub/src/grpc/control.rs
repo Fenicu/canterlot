@@ -235,6 +235,14 @@ impl WorkerControl for HubGrpc {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OWNER_INSTRUCTIONS_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_owner_file(machine_id, reply);
                             }
+                            Some(control_up::Msg::OwnerWrite(reply)) => {
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_INSTRUCTIONS_WRITE_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                state.registry.finish_owner_write(machine_id, reply);
+                            }
+                            Some(control_up::Msg::ProjectInstructions(reply)) => {
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_INSTRUCTIONS_WRITE_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                state.registry.finish_project_instructions(machine_id, reply);
+                            }
                             Some(control_up::Msg::CjRecords(records)) => {
                                 if Uuid::parse_str(&records.journal_id).ok() != cj_journal {
                                     Err(session_log.error(Status::invalid_argument("invalid_record")))?;

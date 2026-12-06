@@ -56,6 +56,7 @@ pub const CAPABILITY_GOALS_V1: &str = canterlot_proto::goals::CAPABILITY_GOALS_V
 pub const CAPABILITY_EXEC_V1: &str = "exec_v1";
 pub const CAPABILITY_WORKDIR_SUGGEST_V1: &str = "workdir_suggest_v1";
 pub const CAPABILITY_OWNER_INSTRUCTIONS_V1: &str = "owner_instructions_v1";
+pub const CAPABILITY_INSTRUCTIONS_WRITE_V1: &str = "instructions_write_v1";
 pub const CAPABILITY_CLAUDE_HISTORIES_V1: &str = "claude_histories_v1";
 pub const CAPABILITY_PATH_PROBE_V1: &str = "path_probe_v1";
 pub const CAPABILITY_WATCHDOG_V1: &str = "watchdog_v1";
@@ -172,6 +173,9 @@ type OwnerOverviewWaiters =
     Waiters<oneshot::Sender<canterlot_proto::worker::v1::OwnerInstructionsOverview>>;
 type OwnerFileWaiters =
     Waiters<oneshot::Sender<canterlot_proto::worker::v1::OwnerInstructionsFile>>;
+type OwnerWriteWaiters = Waiters<oneshot::Sender<canterlot_proto::worker::v1::OwnerWriteResult>>;
+type ProjectWaiters =
+    Waiters<oneshot::Sender<canterlot_proto::worker::v1::ProjectInstructionsReply>>;
 
 #[derive(Clone)]
 pub struct Registry {
@@ -185,6 +189,8 @@ pub struct Registry {
     app_probes: Arc<Mutex<HashMap<Uuid, AppProbeState>>>,
     owner_overview: OwnerOverviewWaiters,
     owner_files: OwnerFileWaiters,
+    owner_writes: OwnerWriteWaiters,
+    projects: ProjectWaiters,
 }
 
 /// Снимает ожидание и на сроке, и при обрыве HTTP-запроса.
@@ -252,6 +258,8 @@ impl Registry {
             app_probes: Arc::default(),
             owner_overview: Arc::default(),
             owner_files: Arc::default(),
+            owner_writes: Arc::default(),
+            projects: Arc::default(),
         }
     }
 
@@ -1037,6 +1045,143 @@ impl Registry {
             .owner_files
             .lock()
             .expect("owner file waiters lock")
+            .remove(&(machine_id, request_id));
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(reply);
+        }
+    }
+
+    fn write_sender(&self, machine_id: Uuid) -> Result<mpsc::Sender<ControlDown>, OwnerReadError> {
+        if self.session_info(machine_id).is_none() {
+            return Err(OwnerReadError::Unavailable);
+        }
+        if !self.has_capability(machine_id, CAPABILITY_INSTRUCTIONS_WRITE_V1) {
+            return Err(OwnerReadError::CapabilityMissing);
+        }
+        self.command_sender(machine_id)
+            .ok_or(OwnerReadError::Unavailable)
+    }
+
+    /// Запись глобального файла инструкций владельца; содержимое хаб не хранит.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn owner_write(
+        &self,
+        machine_id: Uuid,
+        kind: &str,
+        base_digest: &str,
+        content: &str,
+        wait: std::time::Duration,
+    ) -> Result<canterlot_proto::worker::v1::OwnerWriteResult, OwnerReadError> {
+        let sender = self.write_sender(machine_id)?;
+        let request_id = Uuid::now_v7();
+        let key = (machine_id, request_id);
+        let (answer, answered) = oneshot::channel();
+        {
+            let mut waiters = self.owner_writes.lock().expect("owner write waiters lock");
+            let busy = waiters.keys().filter(|(id, _)| *id == machine_id).count();
+            if busy >= MAX_OWNER_READS_PER_MACHINE {
+                return Err(OwnerReadError::Unavailable);
+            }
+            waiters.insert(key, answer);
+        }
+        let _slot = waiter_slot(self.owner_writes.clone(), key, "owner write waiters lock");
+        let message = ControlDown {
+            msg: Some(control_down::Msg::WriteOwner(
+                canterlot_proto::worker::v1::WriteOwnerInstructions {
+                    request_id: request_id.to_string(),
+                    kind: kind.to_owned(),
+                    base_digest: base_digest.to_owned(),
+                    content: content.to_owned(),
+                },
+            )),
+        };
+        if sender.try_send(message).is_err() {
+            return Err(OwnerReadError::Unavailable);
+        }
+        tokio::time::timeout(wait, answered)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(OwnerReadError::Unavailable)
+    }
+
+    /// Список, чтение или запись файла инструкций проекта сессии.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn project_instructions(
+        &self,
+        machine_id: Uuid,
+        op: canterlot_proto::worker::v1::ProjectInstructionsOp,
+        workdir: &str,
+        file_id: &str,
+        base_digest: &str,
+        content: &str,
+        wait: std::time::Duration,
+    ) -> Result<canterlot_proto::worker::v1::ProjectInstructionsReply, OwnerReadError> {
+        let sender = self.write_sender(machine_id)?;
+        let request_id = Uuid::now_v7();
+        let key = (machine_id, request_id);
+        let (answer, answered) = oneshot::channel();
+        {
+            let mut waiters = self.projects.lock().expect("project waiters lock");
+            let busy = waiters.keys().filter(|(id, _)| *id == machine_id).count();
+            if busy >= MAX_OWNER_READS_PER_MACHINE {
+                return Err(OwnerReadError::Unavailable);
+            }
+            waiters.insert(key, answer);
+        }
+        let _slot = waiter_slot(self.projects.clone(), key, "project waiters lock");
+        let message = ControlDown {
+            msg: Some(control_down::Msg::ProjectInstructions(
+                canterlot_proto::worker::v1::ProjectInstructionsRequest {
+                    request_id: request_id.to_string(),
+                    op: op as i32,
+                    workdir: workdir.to_owned(),
+                    file_id: file_id.to_owned(),
+                    base_digest: base_digest.to_owned(),
+                    content: content.to_owned(),
+                },
+            )),
+        };
+        if sender.try_send(message).is_err() {
+            return Err(OwnerReadError::Unavailable);
+        }
+        tokio::time::timeout(wait, answered)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(OwnerReadError::Unavailable)
+    }
+
+    pub fn finish_owner_write(
+        &self,
+        machine_id: Uuid,
+        reply: canterlot_proto::worker::v1::OwnerWriteResult,
+    ) {
+        let Ok(request_id) = Uuid::parse_str(&reply.request_id) else {
+            return;
+        };
+        let waiter = self
+            .owner_writes
+            .lock()
+            .expect("owner write waiters lock")
+            .remove(&(machine_id, request_id));
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(reply);
+        }
+    }
+
+    pub fn finish_project_instructions(
+        &self,
+        machine_id: Uuid,
+        reply: canterlot_proto::worker::v1::ProjectInstructionsReply,
+    ) {
+        let Ok(request_id) = Uuid::parse_str(&reply.request_id) else {
+            return;
+        };
+        let waiter = self
+            .projects
+            .lock()
+            .expect("project waiters lock")
             .remove(&(machine_id, request_id));
         if let Some(waiter) = waiter {
             let _ = waiter.send(reply);

@@ -449,6 +449,14 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "none",
     message: "Уровень проекта требует проект",
   },
+  changed_on_disk: { action: 'none', message: 'Файл изменился на машине' },
+  too_large: { action: 'none', message: 'Файл больше 256 КиБ' },
+  invalid_encoding: { action: 'none', message: 'Файл не в кодировке UTF-8' },
+  symlink: { action: 'none', message: 'Файл — ссылка' },
+  not_regular: { action: 'none', message: 'Не обычный файл' },
+  outside_root: { action: 'none', message: 'Файл вне разрешённого каталога' },
+  parent_missing: { action: 'none', message: 'Каталог файла не существует' },
+  create_not_allowed: { action: 'none', message: 'Здесь нельзя создать файл' },
 };
 
 export interface DescribedError {

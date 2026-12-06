@@ -341,6 +341,11 @@ fn exempt(method: &str, path: &str) -> bool {
         || (method == "DELETE"
             && path.starts_with("/api/v1/machines/")
             && path.ends_with("/pending"))
+        // Запись инструкций охраняет `base_digest`: после успешной записи повтор с тем же
+        // телом получает `changed_on_disk`, а не вторую запись, поэтому ключ повтора не нужен.
+        || (method == "PUT"
+            && (path.ends_with("/owner-instructions/file")
+                || path.contains("/instructions/")))
 }
 
 #[tokio::test]

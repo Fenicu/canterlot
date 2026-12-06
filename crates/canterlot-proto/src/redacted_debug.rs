@@ -311,6 +311,47 @@ impl fmt::Debug for crate::worker::v1::OwnerInstructionsFile {
     }
 }
 
+impl fmt::Debug for crate::worker::v1::WriteOwnerInstructions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteOwnerInstructions")
+            .field("request_id", &self.request_id)
+            .field("kind", &self.kind)
+            .field("base_digest", &self.base_digest)
+            .field("content_bytes", &self.content.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::ProjectInstructionsRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProjectInstructionsRequest")
+            .field("request_id", &self.request_id)
+            .field("op", &self.op)
+            .field("workdir_bytes", &self.workdir.len())
+            .field("file_id", &self.file_id)
+            .field("base_digest", &self.base_digest)
+            .field("content_bytes", &self.content.len())
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::ProjectInstructionsReply {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProjectInstructionsReply")
+            .field("request_id", &self.request_id)
+            .field("op", &self.op)
+            .field("root_bytes", &self.root.len())
+            .field("files", &self.files.len())
+            .field(
+                "present",
+                &self.file.as_ref().is_some_and(|file| file.present),
+            )
+            .field("content_bytes", &self.content.len())
+            .field("code", &self.code)
+            .finish()
+    }
+}
+
 impl fmt::Debug for crate::worker::v1::BlockDelta {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BlockDelta")

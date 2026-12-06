@@ -127,6 +127,14 @@ error_codes! {
     EnrollEndpointMissing => "enroll_endpoint_missing", 409, Browser, Never, "В настройках хаба не задан адрес для новых машин [enroll] grpc_endpoint";
     SystemConversation => "system_conversation", 409, Browser, Never, "Служебный разговор: сообщения и запуски в нём запрещены";
     MachineOffline => "machine_offline", 409, Delivery, AfterCondition, "Машина не на связи";
+    ChangedOnDisk => "changed_on_disk", 409, Browser, AfterCondition, "Файл изменился на машине";
+    TooLarge => "too_large", 413, Browser, Never, "Файл больше 256 КиБ";
+    InvalidEncoding => "invalid_encoding", 422, Browser, Never, "Файл не в кодировке UTF-8";
+    Symlink => "symlink", 409, Browser, Never, "Файл — ссылка";
+    NotRegular => "not_regular", 409, Browser, Never, "Не обычный файл";
+    OutsideRoot => "outside_root", 409, Browser, Never, "Файл вне разрешённого каталога";
+    ParentMissing => "parent_missing", 409, Browser, Never, "Каталог файла не существует";
+    CreateNotAllowed => "create_not_allowed", 409, Browser, Never, "Создавать файл можно только в рабочем каталоге или корне репозитория";
     NotOpen => "not_open", 409, Browser, Never, "Запрос секрета уже закрыт";
     NotDelivered => "not_delivered", 409, Browser, Never, "Значение ещё не доставлено";
     Limit => "limit", 409, Browser, AfterCondition, "Слишком много запросов секрета, ответьте на открытые";
@@ -482,6 +490,10 @@ pub struct ErrorDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub limit: Option<u32>,
+    /// Текущий отпечаток файла (`changed_on_disk`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub current_digest: Option<String>,
 }
 
 impl ErrorDetails {

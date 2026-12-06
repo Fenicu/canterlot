@@ -1,7 +1,7 @@
 use super::{
     AppState,
     auth::{IdempotencyKey, Owner},
-    error::{ApiError, ErrorCode},
+    error::{ApiError, ErrorCode, ErrorDetails},
     extract::{ApiJson, ApiPath, ApiQuery},
 };
 use crate::{conversations, idempotency, machine_info::MissingHarnessView};
@@ -23,6 +23,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(claude_histories))
         .routes(routes!(owner_overview))
         .routes(routes!(owner_file))
+        .routes(routes!(write_owner_file))
         .routes(routes!(set_remote_work))
 }
 
@@ -82,6 +83,8 @@ async fn set_remote_work(
 const SUGGEST_WAIT: Duration = Duration::from_secs(3);
 /// Чтение файла владельца: воркер читает с диска, срок с запасом.
 const OWNER_WAIT: Duration = Duration::from_secs(5);
+/// Предел содержимого инструкции; воркер проверяет его же.
+const MAX_OWNER_WRITE_BYTES: usize = 256 * 1024;
 /// История читается с диска машины; срок с запасом к листингу каталогов.
 const HISTORY_WAIT: Duration = Duration::from_secs(4);
 #[derive(Serialize, ToSchema)]
@@ -601,6 +604,8 @@ pub struct OwnerMemoryProjectView {
 pub struct OwnerOverviewView {
     pub files: Vec<OwnerFileView>,
     pub memory_projects: Vec<OwnerMemoryProjectView>,
+    /// Живой воркер умеет записывать инструкции (instructions_write_v1).
+    pub can_write: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -620,6 +625,8 @@ pub struct OwnerFileContent {
     pub mtime: Option<String>,
     pub truncated: bool,
     pub content: String,
+    /// SHA-256 показанного содержимого или `absent`.
+    pub digest: String,
     pub files: Vec<OwnerMemoryFileView>,
     /// Почему файл не показан при `present = false`: пусто или `symlink`.
     pub reason: String,
@@ -663,6 +670,9 @@ async fn owner_overview(
     let mut conn = s.pool.acquire().await?;
     require_owned(&mut conn, o.owner_id, id).await?;
     drop(conn);
+    let can_write = s
+        .registry
+        .has_capability(id, crate::session::CAPABILITY_INSTRUCTIONS_WRITE_V1);
     let reply = s
         .registry
         .owner_overview(id, OWNER_WAIT)
@@ -698,6 +708,7 @@ async fn owner_overview(
     Ok(Json(OwnerOverviewView {
         files,
         memory_projects,
+        can_write,
     }))
 }
 
@@ -757,8 +768,100 @@ async fn owner_file(
         mtime: owner_mtime(reply.mtime_ms),
         truncated: reply.truncated,
         content: reply.content,
+        digest: if reply.digest.is_empty() {
+            "absent".into()
+        } else {
+            reply.digest
+        },
         files,
         reason: owner_reason(&reply.reason),
+    }))
+}
+
+fn valid_write_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "claude_user" | "claude_home" | "codex_global" | "codex_override" | "opencode_global"
+    )
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerWriteBody {
+    pub kind: String,
+    pub base_digest: String,
+    pub content: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct OwnerWriteView {
+    pub kind: String,
+    pub path: String,
+    pub present: bool,
+    pub size: u64,
+    pub mtime: Option<String>,
+    pub digest: String,
+}
+
+/// Отказ записи из кода воркера; неизвестный код — внутренняя ошибка.
+fn owner_write_error(code: &str, current_digest: &str) -> ApiError {
+    match code {
+        "changed_on_disk" => ApiError::new(ErrorCode::ChangedOnDisk).with_details(ErrorDetails {
+            current_digest: Some(current_digest.to_owned()),
+            ..Default::default()
+        }),
+        "too_large" => ApiError::new(ErrorCode::TooLarge),
+        "invalid_encoding" => ApiError::new(ErrorCode::InvalidEncoding),
+        "symlink" => ApiError::new(ErrorCode::Symlink),
+        "not_regular" => ApiError::new(ErrorCode::NotRegular),
+        "outside_root" => ApiError::new(ErrorCode::OutsideRoot),
+        "parent_missing" => ApiError::new(ErrorCode::ParentMissing),
+        "create_not_allowed" => ApiError::new(ErrorCode::CreateNotAllowed),
+        "invalid" => ApiError::new(ErrorCode::InvalidRequest),
+        _ => ApiError::new(ErrorCode::Internal),
+    }
+}
+
+fn map_owner_write_error(error: crate::session::OwnerReadError) -> ApiError {
+    match error {
+        crate::session::OwnerReadError::CapabilityMissing => {
+            ApiError::new(ErrorCode::CapabilityMissing)
+        }
+        crate::session::OwnerReadError::Unavailable => ApiError::new(ErrorCode::MachineOffline),
+    }
+}
+
+#[utoipa::path(put,path="/api/v1/machines/{id}/owner-instructions/file",tag="machines",params(("id"=Uuid,Path)),request_body=OwnerWriteBody,responses((status=200,description="Файл инструкций владельца записан",body=OwnerWriteView),(status=409,description="Файл изменился на машине, воркер без возможности или машина недоступна")))]
+async fn write_owner_file(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<OwnerWriteBody>,
+) -> Result<Json<OwnerWriteView>, ApiError> {
+    let mut conn = s.pool.acquire().await?;
+    require_owned(&mut conn, o.owner_id, id).await?;
+    drop(conn);
+    if !valid_write_kind(&body.kind) {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    }
+    if body.content.len() > MAX_OWNER_WRITE_BYTES {
+        return Err(ApiError::new(ErrorCode::TooLarge));
+    }
+    let reply = s
+        .registry
+        .owner_write(id, &body.kind, &body.base_digest, &body.content, OWNER_WAIT)
+        .await
+        .map_err(map_owner_write_error)?;
+    if !reply.ok {
+        return Err(owner_write_error(&reply.code, &reply.current_digest));
+    }
+    Ok(Json(OwnerWriteView {
+        kind: reply.kind,
+        path: reply.path,
+        present: true,
+        size: reply.size,
+        mtime: owner_mtime(reply.mtime_ms),
+        digest: reply.digest,
     }))
 }
 

@@ -122,6 +122,12 @@ message ControlUp {
     // владельца из терминала (`canterlot-worker job run`), без разговора. Непостоянное
     // сообщение: ответ приходит `OwnerJobAccepted` или `OwnerJobRefused` с тем же `request_id`.
     OwnerJobSubmit owner_job_submit = 20;
+    // Только при согласованной возможности instructions_write_v1: результат записи
+    // глобального файла инструкций.
+    OwnerWriteResult owner_write = 21;
+    // Только при согласованной возможности instructions_write_v1: список, чтение и запись
+    // файлов инструкций проекта.
+    ProjectInstructionsReply project_instructions = 22;
   }
 }
 
@@ -174,6 +180,12 @@ message ControlDown {
     // Только при согласованной возможности runners_v1: ответ на `OwnerJobSubmit`.
     OwnerJobAccepted owner_job_accepted = 16;
     OwnerJobRefused owner_job_refused = 17;
+    // Только при согласованной возможности instructions_write_v1: запись глобального
+    // файла инструкций владельца.
+    WriteOwnerInstructions write_owner = 18;
+    // Только при согласованной возможности instructions_write_v1: список, чтение и
+    // запись файлов инструкций проекта.
+    ProjectInstructionsRequest project_instructions = 19;
   }
 }
 
@@ -1542,6 +1554,77 @@ message OwnerInstructionsFile {
   string content = 8;
   repeated OwnerMemoryFile files = 9;
   string reason = 10;
+  // SHA-256 показанного содержимого в нижнем hex; "absent", если файла нет.
+  string digest = 11;
+}
+
+// Запись глобального файла инструкций владельца. Запрос называет вид, путь
+// строит воркер; base_digest — отпечаток из чтения ("absent" — файла не было).
+message WriteOwnerInstructions {
+  string request_id = 1;
+  string kind = 2;
+  string base_digest = 3;
+  string content = 4;
+}
+
+message OwnerWriteResult {
+  string request_id = 1;
+  string kind = 2;
+  string path = 3;
+  bool ok = 4;
+  string digest = 5;
+  uint64 size = 6;
+  uint64 mtime_ms = 7;
+  // Пусто при успехе; иначе changed_on_disk, too_large, invalid_encoding, symlink,
+  // not_regular, outside_root, parent_missing, create_not_allowed, invalid, io.
+  string code = 8;
+  string current_digest = 9;
+}
+
+// Список, чтение и запись файлов инструкций проекта в рабочем каталоге сессии.
+enum ProjectInstructionsOp {
+  PROJECT_INSTRUCTIONS_OP_UNSPECIFIED = 0;
+  PROJECT_INSTRUCTIONS_OP_LIST = 1;
+  PROJECT_INSTRUCTIONS_OP_READ = 2;
+  PROJECT_INSTRUCTIONS_OP_WRITE = 3;
+}
+
+message ProjectInstructionsRequest {
+  string request_id = 1;
+  ProjectInstructionsOp op = 2;
+  // Рабочий каталог сессии; хаб берёт его из разговора, не из запроса клиента.
+  string workdir = 3;
+  // Идентификатор из списка; путь клиент не называет.
+  string file_id = 4;
+  string base_digest = 5;
+  string content = 6;
+}
+
+message ProjectFile {
+  string file_id = 1;
+  // Путь относительно корня репозитория (без репозитория — рабочего каталога).
+  string path = 2;
+  bool present = 3;
+  // Файла нет, и создавать его здесь можно (рабочий каталог или корень репозитория).
+  bool can_create = 4;
+  uint64 size = 5;
+  uint64 mtime_ms = 6;
+  string digest = 7;
+  // Пусто, "symlink" или "outside_root".
+  string reason = 8;
+}
+
+message ProjectInstructionsReply {
+  string request_id = 1;
+  ProjectInstructionsOp op = 2;
+  string root = 3;
+  repeated ProjectFile files = 4;
+  ProjectFile file = 5;
+  string content = 6;
+  bool truncated = 7;
+  // Пусто при успехе; иначе коды как у OwnerWriteResult.
+  string code = 8;
+  string current_digest = 9;
 }
 
 message ModelUsage {

@@ -51,6 +51,42 @@ pub(crate) fn open_file(dir: &OwnedFd, name: &str) -> Result<File, Errno> {
     .map(File::from)
 }
 
+/// Создать файл с новым именем: без ссылок, без перезаписи существующего.
+pub(crate) fn create_file(dir: &OwnedFd, name: &str, mode: u32) -> Result<File, Errno> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+        return Err(Errno::INVAL);
+    }
+    rustix::fs::openat(
+        dir,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(mode),
+    )
+    .map(File::from)
+}
+
+/// Переименовать запись внутри каталога-дескриптора: цель не разыменовывается.
+pub(crate) fn rename_at(dir: &OwnedFd, from: &str, to: &str) -> Result<(), Errno> {
+    rustix::fs::renameat(dir, Path::new(from), dir, Path::new(to))
+}
+
+/// Убрать временную запись; ошибка уборки не должна скрывать исходную.
+pub(crate) fn unlink_at(dir: &OwnedFd, name: &str) {
+    let _ = rustix::fs::unlinkat(dir, Path::new(name), rustix::fs::AtFlags::empty());
+}
+
+/// Сбросить каталог на диск после rename. Дескриптор каталога открыт с `O_PATH`,
+/// а `fsync` на нём не работает: переоткрываем его для чтения.
+pub(crate) fn sync_dir(dir: &OwnedFd) -> Result<(), Errno> {
+    let fd = rustix::fs::openat(
+        dir,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    rustix::fs::fsync(&fd)
+}
+
 /// Ссылка на месте каталога или файла.
 pub(crate) fn is_link_error(error: Errno) -> bool {
     error == Errno::LOOP || error == Errno::NOTDIR

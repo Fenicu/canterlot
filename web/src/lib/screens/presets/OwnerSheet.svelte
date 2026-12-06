@@ -1,12 +1,13 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import { getOwnerFile, getOwnerOverview } from '#lib/api/client.js';
+  import { getOwnerFile, getOwnerOverview, putOwnerFile } from '#lib/api/client.js';
   import { ApiError } from '#lib/api/http.js';
   import { sharedMarkdown } from '#lib/render/markdown.js';
   import Html from '#lib/render/Html.svelte';
   import Button from '#lib/ui/Button.svelte';
   import Select from '#lib/ui/Select.svelte';
   import Sheet from '#lib/ui/Sheet.svelte';
+  import InstructionsEditor, { type InstructionFile } from './InstructionsEditor.svelte';
   import { formatOwnerMtime, formatSize, memoryProjects, OWNER_KIND_META, ownerHarnessSummary } from './presetsModel.js';
 
   let {
@@ -26,7 +27,10 @@
   let overview = $state<{
     files: { kind: string; harness: string; path: string; present: boolean; size: number; mtime: string | null; reason: string }[];
     memory_projects: { id: string; files: number; has_index: boolean }[];
+    can_write: boolean;
   } | null>(null);
+  let editor = $state<{ kind: string; title: string; path: string; initial: InstructionFile } | null>(null);
+  let editError = $state('');
   let expanded = $state<string | null>(null);
   let contents = $state<
     Record<string, { loading: boolean; error: string; text: string; truncated: boolean; files?: { name: string; size: number; mtime: string | null }[] }>
@@ -55,7 +59,7 @@
         reason: f.reason,
       }));
       const memory_projects = [...response.data.memory_projects];
-      overview = { files, memory_projects };
+      overview = { files, memory_projects, can_write: response.data.can_write };
       const first = memory_projects[0];
       if (memory_projects.length === 1 && first) projectId = first.id;
     } catch (err) {
@@ -117,6 +121,48 @@
     contents = { ...contents };
   }
 
+  async function openGlobal(file: { kind: string; path: string }): Promise<void> {
+    editError = '';
+    try {
+      const response = await getOwnerFile(machineId, { kind: file.kind });
+      const meta = OWNER_KIND_META[file.kind];
+      editor = {
+        kind: file.kind,
+        title: meta?.title ?? file.kind,
+        path: response.data.path,
+        initial: {
+          content: response.data.content,
+          digest: response.data.digest,
+          present: response.data.present,
+          truncated: response.data.truncated,
+        },
+      };
+    } catch {
+      editError = 'Не удалось открыть файл';
+    }
+  }
+
+  async function reloadGlobal(kind: string): Promise<InstructionFile> {
+    const response = await getOwnerFile(machineId, { kind });
+    return {
+      content: response.data.content,
+      digest: response.data.digest,
+      present: response.data.present,
+      truncated: response.data.truncated,
+    };
+  }
+
+  async function saveGlobal(kind: string, content: string, baseDigest: string): Promise<void> {
+    await putOwnerFile(machineId, { kind, base_digest: baseDigest, content });
+  }
+
+  function doneGlobal(): void {
+    editor = null;
+    expanded = null;
+    contents = {};
+    void loadOverview();
+  }
+
   $effect(() => {
     void machineId;
     void loadOverview();
@@ -153,7 +199,12 @@
         <p class="note">{meta?.note ?? ''}</p>
         <p class="path">{file.path}</p>
         {#if file.present}
-          <Button onclick={() => void toggle(file.kind)}>{expanded === file.kind ? 'Скрыть' : 'Посмотреть'}</Button>
+          <div class="buttons">
+            <Button onclick={() => void toggle(file.kind)}>{expanded === file.kind ? 'Скрыть' : 'Посмотреть'}</Button>
+            {#if overview.can_write}
+              <Button onclick={() => void openGlobal(file)}>Изменить</Button>
+            {/if}
+          </div>
           {#if expanded === file.kind}
             {@const state = contents[file.kind]}
             {#if !state || state.loading}
@@ -165,7 +216,10 @@
               {#if state.truncated}<p class="note">Показан первый кусок файла.</p>{/if}
             {/if}
           {/if}
+        {:else if overview.can_write && file.reason !== 'symlink'}
+          <Button onclick={() => void openGlobal(file)}>Создать</Button>
         {/if}
+        {#if editError}<p class="error" role="alert">{editError}</p>{/if}
       </section>
     {/each}
     <section data-owner-memory>
@@ -220,6 +274,18 @@
   {/if}
 </Sheet>
 
+{#if editor}
+  <InstructionsEditor
+    title={`Инструкция: ${editor.title}`}
+    path={editor.path}
+    initial={editor.initial}
+    reload={() => reloadGlobal(editor!.kind)}
+    save={(content, baseDigest) => saveGlobal(editor!.kind, content, baseDigest)}
+    onclose={() => (editor = null)}
+    ondone={doneGlobal}
+  />
+{/if}
+
 <style>
   /* Карточки приподняты над листом; поля и кнопки внутри них берут фон выбора, как в настройках сессии. */
   .summary { list-style: none; margin: var(--s6) 0 var(--s4); padding: var(--s6); background: var(--raised); border-radius: var(--radius-card); display: flex; flex-direction: column; gap: var(--s1); font-size: var(--fs-meta); color: var(--secondary); }
@@ -233,6 +299,7 @@
   .path { overflow-wrap: anywhere; }
   .md { align-self: stretch; max-height: 40vh; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
   .files { align-self: stretch; list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--s2); }
+  .buttons { display: flex; flex-wrap: wrap; gap: var(--s3); }
   .link { background: none; border: 0; padding: 0; color: var(--accent); font: inherit; cursor: pointer; text-align: left; }
   .error { color: var(--danger); }
 </style>

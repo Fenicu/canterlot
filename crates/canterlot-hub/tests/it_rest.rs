@@ -49,6 +49,9 @@ mod file_probe;
 mod git_facts;
 #[path = "it/held_delivery.rs"]
 mod held_delivery;
+#[path = "it/instructions.rs"]
+mod instructions;
+
 #[path = "it/hibernate.rs"]
 mod hibernate;
 #[path = "it/hub_cli.rs"]

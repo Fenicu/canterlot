@@ -6425,6 +6425,243 @@
         }
       }
     },
+    "/api/v1/conversations/{id}/instructions": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "get__api_v1_conversations__id__instructions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Файлы инструкций проекта",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectListView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Воркер без возможности или машина недоступна",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conversations/{id}/instructions/{file_id}": {
+      "get": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "get__api_v1_conversations__id__instructions__file_id_",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Содержимое файла инструкций проекта",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectFileView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Файл изменился на машине, воркер без возможности или машина недоступна",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "conversations"
+        ],
+        "operationId": "put__api_v1_conversations__id__instructions__file_id_",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "file_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectWriteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Файл инструкций проекта записан",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectWriteView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Файл изменился на машине, воркер без возможности или машина недоступна",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/conversations/{id}/interrupt": {
       "post": {
         "tags": [
@@ -11678,6 +11915,85 @@
           },
           "409": {
             "description": "Воркер без возможности или машина недоступна",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "put__api_v1_machines__id__owner_instructions_file",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerWriteBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Файл инструкций владельца записан",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnerWriteView"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Файл изменился на машине, воркер без возможности или машина недоступна",
             "headers": {
               "X-Server-Time-Ms": {
                 "schema": {
@@ -19694,6 +20010,14 @@
           "enroll_endpoint_missing",
           "system_conversation",
           "machine_offline",
+          "changed_on_disk",
+          "too_large",
+          "invalid_encoding",
+          "symlink",
+          "not_regular",
+          "outside_root",
+          "parent_missing",
+          "create_not_allowed",
           "not_open",
           "not_delivered",
           "limit",
@@ -19767,6 +20091,10 @@
           "class": {
             "type": "string",
             "description": "Класс находки детектора секретов (`looks_like_secret`); значение не возвращается."
+          },
+          "current_digest": {
+            "type": "string",
+            "description": "Текущий отпечаток файла (`changed_on_disk`)."
           },
           "current_revision": {
             "type": "integer",
@@ -24423,12 +24751,17 @@
           "size",
           "truncated",
           "content",
+          "digest",
           "files",
           "reason"
         ],
         "properties": {
           "content": {
             "type": "string"
+          },
+          "digest": {
+            "type": "string",
+            "description": "SHA-256 показанного содержимого или `absent`."
           },
           "files": {
             "type": "array",
@@ -24627,9 +24960,14 @@
         "type": "object",
         "required": [
           "files",
-          "memory_projects"
+          "memory_projects",
+          "can_write"
         ],
         "properties": {
+          "can_write": {
+            "type": "boolean",
+            "description": "Живой воркер умеет записывать инструкции (instructions_write_v1)."
+          },
           "files": {
             "type": "array",
             "items": {
@@ -24822,6 +25160,61 @@
           }
         },
         "additionalProperties": false
+      },
+      "OwnerWriteBody": {
+        "type": "object",
+        "required": [
+          "kind",
+          "base_digest",
+          "content"
+        ],
+        "properties": {
+          "base_digest": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "OwnerWriteView": {
+        "type": "object",
+        "required": [
+          "kind",
+          "path",
+          "present",
+          "size",
+          "digest"
+        ],
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "mtime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "present": {
+            "type": "boolean"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
       },
       "PartView": {
         "type": "object",
@@ -25947,6 +26340,166 @@
           "memory_gb": {
             "type": "integer",
             "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "ProjectEntryView": {
+        "type": "object",
+        "required": [
+          "file_id",
+          "path",
+          "present",
+          "can_create",
+          "size",
+          "digest",
+          "reason"
+        ],
+        "properties": {
+          "can_create": {
+            "type": "boolean"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "file_id": {
+            "type": "string"
+          },
+          "mtime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "present": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ProjectFileView": {
+        "type": "object",
+        "required": [
+          "file_id",
+          "path",
+          "present",
+          "size",
+          "digest",
+          "content",
+          "truncated",
+          "reason"
+        ],
+        "properties": {
+          "content": {
+            "type": "string"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "file_id": {
+            "type": "string"
+          },
+          "mtime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "present": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ProjectListView": {
+        "type": "object",
+        "required": [
+          "root",
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectEntryView"
+            }
+          },
+          "root": {
+            "type": "string",
+            "description": "Абсолютный корень репозитория или рабочий каталог без репозитория."
+          }
+        }
+      },
+      "ProjectWriteBody": {
+        "type": "object",
+        "required": [
+          "base_digest",
+          "content"
+        ],
+        "properties": {
+          "base_digest": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProjectWriteView": {
+        "type": "object",
+        "required": [
+          "file_id",
+          "path",
+          "present",
+          "size",
+          "digest"
+        ],
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "file_id": {
+            "type": "string"
+          },
+          "mtime": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "present": {
+            "type": "boolean"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
             "minimum": 0
           }
         }
