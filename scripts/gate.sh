@@ -689,7 +689,7 @@ fi
 # tests — только упавшие тесты Rust и наборов выката.
 npm_action=full check_action=full deploy_action=full web_action=full
 stress_action=skip
-check_sel="" stress_sel="" deploy_sel=""
+check_sel="" check_speech_sel="" stress_sel="" deploy_sel=""
 if ((stress_needed)); then
     if ((!rerun)); then
         stress_action=full
@@ -760,10 +760,18 @@ nextest_quote() {
     s=${s//\"/\\\"}
     printf '%s' "$s"
 }
+# canterlot-speech идёт отдельным запуском (check.sh и воркспейс его исключает), поэтому упавшие
+# тесты речи (binary id `canterlot-speech` или `canterlot-speech::<цель>`) уходят в свой фильтр:
+# в воркспейсном запуске они не нашлись бы, а `--no-tests=fail` провалил бы и перезапуск остальных.
 if [[ "$check_action" == tests ]]; then
     for id in "${prev_rust[@]}"; do
         IFS='|' read -r _ binary name <<<"$id"
-        check_sel+="${check_sel:+ | }(binary_id(=$(nextest_quote "$binary")) & test(=$(nextest_quote "$name")))"
+        one="(binary_id(=$(nextest_quote "$binary")) & test(=$(nextest_quote "$name")))"
+        if [[ "$binary" == canterlot-speech || "$binary" == canterlot-speech::* ]]; then
+            check_speech_sel+="${check_speech_sel:+ | }$one"
+        else
+            check_sel+="${check_sel:+ | }$one"
+        fi
     done
 fi
 if [[ "$stress_action" == tests ]]; then
@@ -793,9 +801,15 @@ run_gate_step() {
 run_gate_step_cmd() {
     local kind=$1 cmd=$2 mode=$3
     shift 3
-    local selection="$*"
+    local selection="$*" speech_selection=""
+    # Шаг check получает два фильтра: воркспейс и canterlot-speech (второй пуст, если речь не падала).
+    if [[ "$kind" == check ]]; then
+        selection="${1:-}"
+        speech_selection="${2:-}"
+    fi
     if [[ -n "$cmd" ]]; then
         GATE_STEP_KIND="$kind" GATE_STEP_MODE="$mode" GATE_STEP_SELECTION="$selection" \
+            GATE_STEP_SELECTION_SPEECH="$speech_selection" \
             bash -c "$cmd" gate "$@"
     else
         case "$kind" in
@@ -807,9 +821,19 @@ run_gate_step_cmd() {
                         source ~/.cargo/env 2>/dev/null || true
                         # shellcheck disable=SC2030 # намеренный экспорт внутри шага; его читает и шаг stress
                         export DATABASE_URL="${DATABASE_URL:-postgres://canterlot:canterlot@127.0.0.1:${CANTERLOT_TEST_PG_PORT}/canterlot}"
-                        cargo nextest run --workspace --exclude canterlot-speech --all-features \
-                            --profile default --test-threads "${CANTERLOT_TEST_THREADS:-$(nproc)}" \
-                            -E "$1" --no-tests=fail
+                        rc=0
+                        # Воркспейс и речь — два запуска, как в check.sh; оба идут, даже если первый упал.
+                        if [[ -n "${1:-}" ]]; then
+                            cargo nextest run --workspace --exclude canterlot-speech --all-features \
+                                --profile default --test-threads "${CANTERLOT_TEST_THREADS:-$(nproc)}" \
+                                -E "$1" --no-tests=fail || rc=$?
+                        fi
+                        if [[ -n "${2:-}" ]]; then
+                            cargo nextest run -p canterlot-speech \
+                                --profile default --test-threads "${CANTERLOT_TEST_THREADS:-$(nproc)}" \
+                                -E "$2" --no-tests=fail || rc=$?
+                        fi
+                        exit "$rc"
                     )
                 else
                     bash scripts/check.sh --all --no-web
@@ -1058,7 +1082,7 @@ if [[ "$check_action" != skip ]]; then
     check_status=0
     # Чужой отчёт прежнего прогона не должен сойти за отчёт этого (например, если упал fmt).
     rm -f "$junit"
-    run_gate_step check "$step_check" "$check_action" "$check_sel" >"$log_dir/check.log" 2>&1 || check_status=$?
+    run_gate_step check "$step_check" "$check_action" "$check_sel" "$check_speech_sel" >"$log_dir/check.log" 2>&1 || check_status=$?
     check_s=$((SECONDS - s))
     printf '    check.sh --all --no-web: %ds, код %s\n' "$check_s" "$check_status"
     mapfile -t check_ids < <(rust_failures "$junit" "$log_dir/check.log")

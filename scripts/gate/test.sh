@@ -551,6 +551,59 @@ sed -n '/отчёт о нестабильных тестах/,$p' "$out" >"$tmp/
 grep -qF 'rust|crate-a|mod::flaky' "$tmp/flaky-report" || fail 'старое состояние: тест пропал из отчёта'
 [[ -d "$g9dir/pass-1" ]] || fail 'повторный перезапуск не сохранил проход'
 
+# --- перезапуск тестов речи отдельно от воркспейса ---
+# canterlot-speech идёт отдельным запуском (воркспейс его исключает), поэтому упавшие тесты
+# речи уходят в свой фильтр: GATE_STEP_SELECTION — воркспейс, GATE_STEP_SELECTION_SPEECH — речь.
+# Подмена в полном режиме печатает падения из FAKE_CHECK_FAIL («бинарник тест» через `;`),
+# в режиме tests записывает оба фильтра и проходит.
+fake_speech_check="$tmp/fake-speech-check.sh"
+cat >"$fake_speech_check" <<'FAKE'
+#!/usr/bin/env bash
+echo "check $GATE_STEP_MODE [$GATE_STEP_SELECTION] speech [$GATE_STEP_SELECTION_SPEECH]" >>"$GATE_FAKE_CALLS"
+mkdir -p target/nextest/default
+if [[ "$GATE_STEP_MODE" == tests ]]; then
+    exit 0
+fi
+IFS=';' read -ra failing <<<"$FAKE_CHECK_FAIL"
+for item in "${failing[@]}"; do
+    echo "        FAIL [   0.028s] (1/9) $item"
+done
+exit 1
+FAKE
+speech_env=(
+    env CANTERLOT_NO_LEASE=1 CANTERLOT_GATE_DEPLOY_NEEDED=0
+    CANTERLOT_GATE_STEP_NPM="$fake_npm" CANTERLOT_GATE_STEP_CHECK="bash $fake_speech_check"
+    CANTERLOT_GATE_STEP_DEPLOY="$fake_deploy" CANTERLOT_GATE_STEP_WEB="$fake_web"
+)
+speech_case() {
+    local name=$1 failing=$2
+    local dir="$tmp/g-speech-$name"
+    new_gate_repo "$dir"
+    export FAKE_CHECK_FAIL=$failing
+    run 1 "${speech_env[@]}" bash "$dir/scripts/gate.sh" --no-attest
+    : >"$GATE_FAKE_CALLS"
+    run 0 "${speech_env[@]}" bash "$dir/scripts/gate.sh" --rerun-failed --no-attest
+    [[ $(grep -c '^check ' "$GATE_FAKE_CALLS") == 1 ]] || fail "$name: перезапуск не вызвал check ровно один раз"
+    speech_call=$(grep '^check ' "$GATE_FAKE_CALLS")
+}
+# Только речь: воркспейсный фильтр пуст, речь получает свой.
+speech_case speech-only 'canterlot-speech::silero speech::vad_loads'
+grep -qF 'check tests [] speech [(binary_id(=canterlot-speech::silero) & test(=speech::vad_loads))]' <<<"$speech_call" \
+    || fail "только речь: неверные фильтры: $speech_call"
+# Только воркспейс: фильтр речи пуст.
+speech_case workspace-only 'crate-a mod::flaky'
+grep -qF 'check tests [(binary_id(=crate-a) & test(=mod::flaky))] speech []' <<<"$speech_call" \
+    || fail "только воркспейс: неверные фильтры: $speech_call"
+# Оба: каждый тест попадает ровно в свой фильтр; библиотечный binary id речи без `::`.
+speech_case both 'crate-a mod::flaky;canterlot-speech speech::lib_case;canterlot-speech::silero speech::vad_loads'
+grep -qF 'check tests [(binary_id(=crate-a) & test(=mod::flaky))] speech [(binary_id(=canterlot-speech) & test(=speech::lib_case)) | (binary_id(=canterlot-speech::silero) & test(=speech::vad_loads))]' <<<"$speech_call" \
+    || fail "оба набора: неверные фильтры: $speech_call"
+# Крейт, чьё имя лишь начинается с canterlot-speech, речью не считается.
+speech_case lookalike 'canterlot-speechx::t speech::t'
+grep -qF 'check tests [(binary_id(=canterlot-speechx::t) & test(=speech::t))] speech []' <<<"$speech_call" \
+    || fail "крейт canterlot-speechx принят за речь: $speech_call"
+unset FAKE_CHECK_FAIL
+
 # --- нагрузочный профиль stress: версия X.Y.0, --stress и перезапуск ---
 # Подмена stress пишет свой junit и падает на FAKE_STRESS_FAIL, как настоящий профиль.
 # shellcheck disable=SC2016 # переменные раскрываются внутри bash -c
