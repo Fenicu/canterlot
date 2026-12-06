@@ -157,6 +157,53 @@ async fn remote_start_refuses_a_workdir_that_is_not_its_canonical_form() {
     env.wait_running().await;
 }
 
+/// Команда `start_execution` легла в очередь хаба, пока песочницы Codex ещё не было в
+/// отчёте, а к воркеру дошла после её пропажи: старт отказывает тем же кодом, что и хаб,
+/// и сопровождение не запускается.
+#[tokio::test]
+async fn codex_start_that_needs_a_missing_sandbox_is_refused_before_spawn() {
+    let env = Env::new().await;
+    env.manager()
+        .configure_adapters(None, Some(Default::default()), None, None);
+    let (_verdict, rx) = tokio::sync::watch::channel("bwrap_namespace_denied");
+    env.manager().set_codex_sandbox(rx);
+    let conversation = Uuid::now_v7();
+    let read_only = Uuid::now_v7();
+    let side = Uuid::now_v7();
+    let mut first = start_command(read_only, 1, conversation, "codex", &env.work);
+    if let Some(Kind::StartExecution(start)) = first.kind.as_mut() {
+        start.permission_mode = "read_only".into();
+    }
+    let mut copy = start_command(side, 2, Uuid::now_v7(), "codex", &env.work);
+    if let Some(Kind::StartExecution(start)) = copy.kind.as_mut() {
+        start.permission_mode = "ask".into();
+        start.fork_from_native = "parent-thread".into();
+    }
+    env.send(first).await;
+    env.send(copy).await;
+    let cj = env
+        .wait_cj("two sandbox refusals", |cj| rejected_reasons(cj).len() >= 2)
+        .await;
+    assert_eq!(
+        rejected_reasons(&cj),
+        ["codex_sandbox_unavailable", "codex_sandbox_unavailable"]
+    );
+    for id in [read_only, side] {
+        assert!(
+            env.ownership(id).await.is_none(),
+            "a refused start must not create a supervisor"
+        );
+        assert!(
+            !env.root
+                .path()
+                .join("store/executions")
+                .join(id.to_string())
+                .exists(),
+            "a refused start must not prepare an execution directory"
+        );
+    }
+}
+
 #[tokio::test]
 async fn remote_start_refuses_a_worktree_source_that_is_not_canonical() {
     let env = Env::new().await;

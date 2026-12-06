@@ -900,6 +900,18 @@ fn validated_matches_request(start: &StartExecution, validated: &Validated) -> b
         }
 }
 
+/// Отказ запуска Codex, которому нужна песочница, когда её на машине нет. Нужна она в
+/// `read_only` и любой боковой копии: адаптер форкает копию в `read_only` при любом режиме
+/// разговора. `verdict` — `sandbox_unavailable` каталога; непустым считается и ответ «не знаю»
+/// (срок или сбой пробы): хаб при нём тоже не предлагает `read_only` и отказывает запуску, а
+/// воркер повторяет пробу и на следующем запуске вердикт уже будет ясным. Код тот же, что у
+/// отказа хаба: хаб запись об отказе воркера принимает как есть.
+pub(super) fn sandbox_refusal(start: &StartExecution, verdict: &str) -> Option<&'static str> {
+    let needs = start.harness == "codex"
+        && (start.permission_mode == "read_only" || !start.fork_from_native.is_empty());
+    (needs && !verdict.is_empty()).then_some("codex_sandbox_unavailable")
+}
+
 pub(super) async fn validate(
     shared: &Shared,
     command: &Command,
@@ -933,6 +945,16 @@ pub(super) async fn validate(
                 .is_none())
     {
         return Ok(Err("harness_unavailable"));
+    }
+    // Команда могла встать в очередь хаба, пока песочница была в отчёте машины, и дойти уже без
+    // неё: хаб решает по последнему отчёту, а воркер знает вердикт сейчас.
+    let verdict = shared
+        .codex_sandbox
+        .get()
+        .map(|verdict| *verdict.borrow())
+        .unwrap_or_default();
+    if let Some(reason) = sandbox_refusal(start, verdict) {
+        return Ok(Err(reason));
     }
     let workdir = start.workdir.clone();
     let roots = shared.config.allowed_workdir_roots.clone();
@@ -3392,6 +3414,65 @@ mod tests {
     use canterlot_proto::worker::v1::{
         AdapterDiagnostic, DeliverInput, InputCancelLost, JournalRecord, RecordBody,
     };
+
+    /// Песочница нужна Codex в `read_only` и любой боковой копии (её адаптер форкает в
+    /// `read_only` при любом режиме разговора); остальным запускам вердикт не мешает.
+    #[test]
+    fn only_a_codex_start_that_needs_the_sandbox_is_refused_without_it() {
+        let start = |harness: &str, mode: &str, fork: &str| StartExecution {
+            harness: harness.into(),
+            permission_mode: mode.into(),
+            fork_from_native: fork.into(),
+            ..Default::default()
+        };
+        let broken = "bwrap_namespace_denied";
+        let refused = |start: &StartExecution, verdict| sandbox_refusal(start, verdict);
+        assert_eq!(
+            refused(&start("codex", "read_only", ""), broken),
+            Some("codex_sandbox_unavailable")
+        );
+        // Возобновление несёт нативный id, но режим тот же.
+        let mut resume = start("codex", "read_only", "");
+        resume.native_conversation_id = "thread-1".into();
+        assert_eq!(refused(&resume, broken), Some("codex_sandbox_unavailable"));
+        for mode in ["ask", "bypass", "owner", ""] {
+            assert_eq!(refused(&start("codex", mode, ""), broken), None, "{mode}");
+        }
+        for mode in ["read_only", "ask", "bypass"] {
+            assert_eq!(
+                refused(&start("codex", mode, "parent-thread"), broken),
+                Some("codex_sandbox_unavailable"),
+                "side copy in {mode}"
+            );
+        }
+        // Работающая песочница и другие харнессы запуск не задерживают.
+        assert_eq!(refused(&start("codex", "read_only", ""), ""), None);
+        assert_eq!(refused(&start("codex", "read_only", "p"), ""), None);
+        assert_eq!(
+            refused(&start("claude_code", "read_only", "p"), broken),
+            None
+        );
+        assert_eq!(refused(&start("opencode", "read_only", ""), broken), None);
+    }
+
+    /// Ответ «не знаю» (срок или сбой пробы) хаб тоже считает отсутствием песочницы и не
+    /// предлагает `read_only`; воркер с ним согласен и не пускает запуск, который это
+    /// решение обошёл через очередь.
+    #[test]
+    fn a_transient_probe_verdict_also_refuses() {
+        let start = StartExecution {
+            harness: "codex".into(),
+            permission_mode: "read_only".into(),
+            ..Default::default()
+        };
+        for verdict in ["sandbox_probe_timeout", "sandbox_probe_failed"] {
+            assert_eq!(
+                sandbox_refusal(&start, verdict),
+                Some("codex_sandbox_unavailable"),
+                "{verdict}"
+            );
+        }
+    }
 
     /// Рабочий каталог запуска — символическая ссылка: в `StartCli` уходит канонический
     /// путь, из которого менеджер готовил копию, а не записанная в команде ссылка.

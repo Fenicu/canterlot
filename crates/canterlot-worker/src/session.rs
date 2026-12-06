@@ -1172,6 +1172,7 @@ impl Worker {
                     .saturating_mul(3600),
             ),
         });
+        manager.set_codex_sandbox(self.catalogs.codex_sandbox());
         manager.configure_adapters(
             self.config.claude_code.clone(),
             self.config.codex.clone(),

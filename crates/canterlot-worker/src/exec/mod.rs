@@ -309,6 +309,9 @@ pub(crate) struct AdapterConfig {
 
 pub(crate) struct Shared {
     pub adapters: Mutex<AdapterConfig>,
+    /// Вердикт пробы песочницы Codex из каталога машины (пусто — работает); ставит сеанс.
+    /// Без него запуск не отказывает.
+    pub codex_sandbox: OnceCell<watch::Receiver<&'static str>>,
     pub route_lock: tokio::sync::Mutex<()>,
     pub config: ExecutionConfig,
     pub attachment_config: WorkerAttachmentsConfig,
@@ -830,6 +833,12 @@ impl ExecutionManager {
         Ok(())
     }
 
+    /// Вердикт пробы песочницы Codex: запуск, которому она нужна, при непустом вердикте
+    /// отказывает `codex_sandbox_unavailable` ещё до сопровождения.
+    pub fn set_codex_sandbox(&self, verdict: watch::Receiver<&'static str>) {
+        let _ = self.shared.codex_sandbox.set(verdict);
+    }
+
     pub fn set_container(&self, config: crate::config::ContainerConfig) {
         let _ = self.shared.container.set(config);
     }
@@ -963,6 +972,7 @@ impl ExecutionManager {
                 route_lock: tokio::sync::Mutex::new(()),
                 config,
                 adapters: Mutex::default(),
+                codex_sandbox: OnceCell::new(),
                 fetch_slots: Arc::new(tokio::sync::Semaphore::new(
                     attachment_config.fetch_parallelism.clamp(1, 2),
                 )),

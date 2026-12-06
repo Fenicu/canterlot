@@ -408,6 +408,9 @@ pub(super) fn spawn_catalog_probe(
 pub(super) struct Catalogs {
     state: Mutex<CatalogState>,
     report: watch::Sender<Arc<MachineReport>>,
+    /// Вердикт пробы песочницы Codex из того же каталога, что и отчёт: запуск сверяется с ним,
+    /// а не с отчётом, который воркер ещё мог не отправить.
+    codex_sandbox: watch::Sender<&'static str>,
     npm: LatestVersions,
     slash: Arc<CatalogCache>,
 }
@@ -417,6 +420,7 @@ impl Catalogs {
         Self {
             state: Mutex::new(CatalogState::default()),
             report: watch::channel(Arc::new(MachineReport::default())).0,
+            codex_sandbox: watch::channel("").0,
             npm: LatestVersions::default(),
             slash: Arc::new(CatalogCache::default()),
         }
@@ -424,6 +428,11 @@ impl Catalogs {
 
     pub(super) fn subscribe(&self) -> watch::Receiver<Arc<MachineReport>> {
         self.report.subscribe()
+    }
+
+    /// Вердикт песочницы Codex; пусто — работает или Codex на машине нет.
+    pub(super) fn codex_sandbox(&self) -> watch::Receiver<&'static str> {
+        self.codex_sandbox.subscribe()
     }
 
     /// Есть ли в отфильтрованном каталоге Pi модели этого провайдера.
@@ -537,6 +546,14 @@ impl Catalogs {
     fn emit(&self, config: &WorkerConfig) {
         let report = {
             let state = self.state.lock().expect("catalog lock");
+            // Под той же блокировкой, что и отчёт: вердикт запуска не расходится с отчётом хабу.
+            self.codex_sandbox.send_replace(
+                state
+                    .codex
+                    .as_ref()
+                    .map(|catalog| catalog.sandbox_unavailable)
+                    .unwrap_or_default(),
+            );
             crate::machine::build_report_with_extras(
                 config,
                 &state.harnesses(config),
@@ -1357,6 +1374,21 @@ executable = "/opt/opencode"
         }
         task.abort();
         let _ = task.await;
+    }
+
+    /// Запуск сверяется с вердиктом каталога, а не с отчётом, который воркер ещё мог не
+    /// отправить: канал вердикта меняется вместе с каталогом.
+    #[test]
+    fn the_codex_sandbox_verdict_follows_the_catalog() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        let catalogs = Catalogs::new();
+        let verdict = catalogs.codex_sandbox();
+        assert_eq!(*verdict.borrow(), "");
+        catalogs.insert(&config, codex_slot("bwrap_namespace_denied"));
+        assert_eq!(*verdict.borrow(), "bwrap_namespace_denied");
+        catalogs.insert(&config, codex_slot(""));
+        assert_eq!(*verdict.borrow(), "");
     }
 
     /// Таймаут и сбой самой пробы — не ответ о машине: они повторяются скоро и с растущей
