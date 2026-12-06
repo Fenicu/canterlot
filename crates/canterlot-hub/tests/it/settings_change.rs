@@ -171,6 +171,74 @@ impl Fx {
         serde_json::from_slice(&response.body).unwrap()
     }
 
+    async fn get(&self, path: &str) -> Value {
+        let response = self.client.send(Method::GET, path, None, None).await;
+        assert_eq!(
+            u16::from(response.status),
+            200,
+            "{path}: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        serde_json::from_slice(&response.body).unwrap()
+    }
+
+    async fn put(&self, path: &str, body: Value) -> Value {
+        let response = self
+            .client
+            .send(
+                Method::PUT,
+                path,
+                Some(&format!("put-{}", Uuid::now_v7())),
+                Some(body),
+            )
+            .await;
+        assert_eq!(
+            u16::from(response.status),
+            200,
+            "{path}: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        serde_json::from_slice(&response.body).unwrap()
+    }
+
+    /// Разрешить карточку и довести задание применения до конца. Задание считается
+    /// выполненным только планировщиком, а его в тесте нет: убираем строку сами.
+    async fn allow(&self, request: Uuid) {
+        assert_eq!(self.decide(request, "allow").await, 200);
+        self.run_job_by_action("settings_change", Utc::now()).await;
+        self.run_job_by_action("note", Utc::now()).await;
+        sqlx::query(
+            "delete from scheduled_jobs
+              where payload->>'action' in ('settings_change','note')",
+        )
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
+    /// Открыть карточку с ревизией, прочитанной сейчас.
+    async fn propose_now(&self, setting: &str, after: Value) -> (Uuid, Value, Value) {
+        let current = self.read_setting(setting).await;
+        let revision = current["revision"].as_i64().unwrap();
+        let (request, payload) = self
+            .proposal(
+                "settings.propose",
+                json!({"setting": setting, "after": after, "reason": "нужно", "base_revision": revision}),
+            )
+            .await;
+        (request, payload, current)
+    }
+
+    async fn read_snippet(&self, snippet: Option<Uuid>) -> Value {
+        let args = match snippet {
+            Some(id) => json!({"setting": "snippet", "snippet_id": id}),
+            None => json!({"setting": "snippet"}),
+        };
+        self.call("settings.read", args)
+            .await
+            .unwrap_or_else(|error| panic!("settings.read snippet: {error:?}"))
+    }
+
     async fn request_state(&self, request: Uuid) -> String {
         sqlx::query_scalar("select state from requests where id=$1")
             .bind(request)
@@ -647,6 +715,330 @@ async fn settings_read_lists_the_ids(pool: PgPool) {
     );
 }
 
+/// Главный экран: предлагается полное значение, применяется тем же PUT, что у PWA.
+async fn limit_display_proposal_allow_applies(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let mut after = f.read_setting("limit_display").await["value"].clone();
+    assert_eq!(after["view"], "icons");
+    after["view"] = json!("line");
+    after["hidden"] = json!(["kimi"]);
+    let (request, _, _) = f.propose_now("limit_display", after.clone()).await;
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let view = f.get("/api/v1/limit-display").await;
+    assert_eq!(view["view"], "line");
+    assert_eq!(view["hidden"], json!(["kimi"]));
+}
+
+/// Смена порогов окраски не трогает недельный резерв владельца.
+async fn limit_thresholds_leave_the_reserve_alone(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let saved = f
+        .put(
+            "/api/v1/limit-settings",
+            json!({"settings":{"warn_remaining_pct":20,"danger_remaining_pct":5,"reserve_remaining_pct":30}}),
+        )
+        .await;
+    assert_eq!(saved["settings"]["reserve_remaining_pct"], 30);
+
+    let current = f.read_setting("limit_thresholds").await;
+    assert_eq!(
+        current["value"],
+        json!({"warn_remaining_pct":20,"danger_remaining_pct":5})
+    );
+    let (request, payload, _) = f
+        .propose_now(
+            "limit_thresholds",
+            json!({"warn_remaining_pct":25,"danger_remaining_pct":5}),
+        )
+        .await;
+    assert!(payload.get("reserve_remaining_pct").is_none(), "{payload}");
+    f.allow(request).await;
+    let view = f.get("/api/v1/limit-settings").await;
+    assert_eq!(view["settings"]["warn_remaining_pct"], 25);
+    assert_eq!(view["settings"]["reserve_remaining_pct"], 30);
+}
+
+/// Подсказки следующего сообщения: выключение стирает показанную подсказку и пишет
+/// то же событие, что PUT владельца.
+async fn prompt_suggestions_proposal_applies_with_the_pwa_event(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    sqlx::query(
+        "insert into prompt_suggestions(conversation_id, execution_id, generation, text)
+         values($1,$2,1,'показанная подсказка')",
+    )
+    .bind(f.conversation)
+    .bind(f.execution)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let (request, _, current) = f
+        .propose_now("prompt_suggestions", json!({"enabled": false}))
+        .await;
+    assert_eq!(current["value"], json!({"enabled": true}));
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    assert_eq!(
+        f.get("/api/v1/prompt-suggestion-settings").await["enabled"],
+        false
+    );
+    let events: i64 = sqlx::query_scalar(
+        "select count(*) from events where conversation_id=$1
+           and kind='prompt_suggestion_changed'",
+    )
+    .bind(f.conversation)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+    let left: i64 = sqlx::query_scalar("select count(*) from prompt_suggestions")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// Напоминания агентам: обе галочки в одном значении.
+async fn agent_reminders_proposal_allow_applies(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let (request, _, _) = f
+        .propose_now(
+            "agent_reminders",
+            json!({"plan_enabled": false, "todo_enabled": true}),
+        )
+        .await;
+    f.allow(request).await;
+    let view = f.get("/api/v1/agent-reminder-settings").await;
+    assert_eq!(view["plan_enabled"], false);
+    assert_eq!(view["todo_enabled"], true);
+}
+
+/// Встроенная память Claude: переключатель on/off.
+async fn claude_auto_memory_proposal_allow_applies(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let (request, _, current) = f
+        .propose_now("claude_auto_memory", json!({"claude_auto_memory": "off"}))
+        .await;
+    assert_eq!(current["value"]["claude_auto_memory"], "on");
+    f.allow(request).await;
+    assert_eq!(
+        f.get("/api/v1/claude-auto-memory-settings").await["claude_auto_memory"],
+        "off"
+    );
+}
+
+/// Словарь диктовки: замена списка целиком и отказ на секрете ещё до карточки.
+async fn dictation_terms_proposal_applies_and_refuses_secrets(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let (request, _, _) = f
+        .propose_now(
+            "dictation_terms",
+            json!({"terms":[{"pattern":"мейн","replacement":"main"}]}),
+        )
+        .await;
+    f.allow(request).await;
+    let view = f.get("/api/v1/dictation/terms").await;
+    assert_eq!(
+        view["terms"],
+        json!([{"pattern":"мейн","replacement":"main"}])
+    );
+
+    let current = f.read_setting("dictation_terms").await;
+    let revision = current["revision"].as_i64().unwrap();
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"dictation_terms","reason":"x","base_revision":revision,
+                   "after":{"terms":[{"pattern":"grafana","replacement":"curl -u admin:S3cr3tPass! https://grafana.internal"}]}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(
+        error.message.contains("looks_like_secret"),
+        "{}",
+        error.message
+    );
+}
+
+/// Усыпление: только значения экрана PWA, произвольные минуты отклоняются.
+async fn hibernate_proposal_applies_only_offered_values(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let (request, _, current) = f
+        .propose_now("hibernate", json!({"idle_minutes": 120}))
+        .await;
+    assert_eq!(current["value"]["idle_minutes"], 60);
+    f.allow(request).await;
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        120
+    );
+
+    let current = f.read_setting("hibernate").await;
+    let revision = current["revision"].as_i64().unwrap();
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"hibernate","after":{"idle_minutes":45},"reason":"x","base_revision":revision}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(error.message.contains("idle_minutes"), "{}", error.message);
+}
+
+/// Резерв владельца: рост свободен, уменьшение — не больше пяти пунктов за предложение.
+async fn owner_reserve_decrease_is_capped(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    f.put(
+        "/api/v1/limit-settings",
+        json!({"settings":{"warn_remaining_pct":20,"danger_remaining_pct":5,"reserve_remaining_pct":30}}),
+    )
+    .await;
+    let current = f.read_setting("owner_reserve").await;
+    assert_eq!(current["value"]["reserve_remaining_pct"], 30);
+    let revision = current["revision"].as_i64().unwrap();
+
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"owner_reserve","after":{"reserve_remaining_pct":24},"reason":"x","base_revision":revision}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(error.message.contains("at most 5"), "{}", error.message);
+
+    // Ровно пять пунктов и рост проходят.
+    let (request, _, _) = f
+        .propose_now("owner_reserve", json!({"reserve_remaining_pct":25}))
+        .await;
+    f.allow(request).await;
+    assert_eq!(
+        f.get("/api/v1/limit-settings").await["settings"]["reserve_remaining_pct"],
+        25
+    );
+    let (request, _, _) = f
+        .propose_now("owner_reserve", json!({"reserve_remaining_pct":40}))
+        .await;
+    f.allow(request).await;
+    assert_eq!(
+        f.get("/api/v1/limit-settings").await["settings"]["reserve_remaining_pct"],
+        40
+    );
+}
+
+/// Через пороги окраски резерв не провести: такого поля у значения нет.
+async fn limit_thresholds_cannot_carry_the_reserve(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    f.put(
+        "/api/v1/limit-settings",
+        json!({"settings":{"warn_remaining_pct":20,"danger_remaining_pct":5,"reserve_remaining_pct":30}}),
+    )
+    .await;
+    let current = f.read_setting("limit_thresholds").await;
+    let revision = current["revision"].as_i64().unwrap();
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"limit_thresholds","reason":"x","base_revision":revision,
+                   "after":{"warn_remaining_pct":25,"danger_remaining_pct":5,"reserve_remaining_pct":0}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(
+        error.message.contains("reserve_remaining_pct") || error.message.contains("unknown"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        f.get("/api/v1/limit-settings").await["settings"]["reserve_remaining_pct"],
+        30
+    );
+}
+
+/// Заготовка: создание без `snippet_id`, правка с ним, устаревшая ревизия и секрет.
+async fn snippet_proposal_creates_and_updates(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let fresh = f.read_snippet(None).await;
+    assert_eq!(fresh["value"], Value::Null);
+    assert_eq!(fresh["revision"], 0);
+    assert_eq!(fresh["snippets"], json!([]));
+    let (request, payload) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"snippet","reason":"новая","base_revision":0,
+                   "after":{"title":"Проверка","body":"запусти тесты"}}),
+        )
+        .await;
+    assert_eq!(payload["before"], Value::Null);
+    assert!(payload.get("snippet_id").is_none(), "{payload}");
+    f.allow(request).await;
+
+    let list = f.get("/api/v1/message-snippets").await;
+    let snippet = &list.as_array().unwrap()[0];
+    assert_eq!(snippet["title"], "Проверка");
+    assert_eq!(snippet["body"], "запусти тесты");
+    assert_eq!(snippet["revision"], 1);
+    let id: Uuid = serde_json::from_value(snippet["id"].clone()).unwrap();
+
+    let read = f.read_snippet(Some(id)).await;
+    assert_eq!(
+        read["value"],
+        json!({"title":"Проверка","body":"запусти тесты"})
+    );
+    assert_eq!(read["revision"], 1);
+    let (request, payload) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"snippet","snippet_id":id,"reason":"правка","base_revision":1,
+                   "after":{"title":"Проверка","body":"запусти тесты дважды"}}),
+        )
+        .await;
+    assert_eq!(payload["snippet_id"], id.to_string());
+    assert_eq!(
+        payload["before"],
+        json!({"title":"Проверка","body":"запусти тесты"})
+    );
+    f.allow(request).await;
+    let list = f.get("/api/v1/message-snippets").await;
+    assert_eq!(list[0]["body"], "запусти тесты дважды");
+    assert_eq!(list[0]["revision"], 2);
+
+    // Устаревшая ревизия и секрет отклоняются до карточки.
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"snippet","snippet_id":id,"reason":"x","base_revision":1,
+                   "after":{"title":"Проверка","body":"третья правка"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"snippet","reason":"x","base_revision":0,
+                   "after":{"title":"Секрет","body":"curl -u admin:S3cr3tPass! https://grafana.internal"}}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.message.contains("looks_like_secret"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        f.get("/api/v1/message-snippets")
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 /// Предложения настроек от агента: одобрение маршрутизации, агент не решает сам, одно
 /// открытое предложение, секрет в пресете, предел в час.
 /// Перед каждым случаем база возвращается к снимку пустой базы.
@@ -666,5 +1058,15 @@ async fn settings_change_cases() {
         owner_change_closes_the_card_as_setting_changed,
         the_hour_limit_is_shared_with_the_older_tools,
         settings_read_lists_the_ids,
+        limit_display_proposal_allow_applies,
+        limit_thresholds_leave_the_reserve_alone,
+        prompt_suggestions_proposal_applies_with_the_pwa_event,
+        agent_reminders_proposal_allow_applies,
+        claude_auto_memory_proposal_allow_applies,
+        dictation_terms_proposal_applies_and_refuses_secrets,
+        hibernate_proposal_applies_only_offered_values,
+        owner_reserve_decrease_is_capped,
+        limit_thresholds_cannot_carry_the_reserve,
+        snippet_proposal_creates_and_updates,
     );
 }

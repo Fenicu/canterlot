@@ -432,6 +432,10 @@ async fn lock_setting(
     owner: Uuid,
     id: SettingId,
 ) -> Result<(), sqlx::Error> {
+    if id == SettingId::PromptSuggestions {
+        // PUT настройки подсказок держит один и тот же advisory-замок без строки.
+        return prompt_suggestions::lock_for_update(&mut *conn).await;
+    }
     let sql = match id {
         SettingId::LimitThresholds | SettingId::OwnerReserve => {
             "select 1 from limit_settings where owner_id=$1 for update"
@@ -439,9 +443,7 @@ async fn lock_setting(
         SettingId::ProviderBilling => "select 1 from provider_billing where owner_id=$1 for update",
         SettingId::LimitDisplay => "select 1 from limit_display where owner_id=$1 for update",
         SettingId::Hibernate => "select 1 from hibernate_settings where owner_id=$1 for update",
-        SettingId::PromptSuggestions => {
-            "select 1 from prompt_suggestion_settings where owner_id=$1 for update"
-        }
+        SettingId::PromptSuggestions => unreachable!("prompt suggestions lock the advisory first"),
         SettingId::AgentReminders => {
             "select 1 from agent_reminder_settings where owner_id=$1 for update"
         }

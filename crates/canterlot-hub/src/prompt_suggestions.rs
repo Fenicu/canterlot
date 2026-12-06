@@ -45,6 +45,11 @@ async fn lock_for_settings(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
+/// Тот же исключительный замок, что у PUT настройки: карточка читает значение уже под ним.
+pub async fn lock_for_update(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    lock_for_settings(conn).await
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, ToSchema, sqlx::FromRow)]
 pub struct PromptSuggestionView {
     /// Предсказанное следующее сообщение владельца, не длиннее 2 КиБ.
