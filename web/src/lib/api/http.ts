@@ -256,6 +256,10 @@ const BOOKMARK_WRITE =
   /^\/api\/v1\/conversations\/[^/]+\/bookmarks\/(?:input|block)\/[^/]+$/;
 // Прогрев идемпотентен сам и ограничен слотом на владельца: ключ повтора не нужен.
 const DICTATION_WARM = /^\/api\/v1\/dictation\/warm$/;
+// Запись инструкций охраняет base_digest: повтор после успеха даёт changed_on_disk,
+// а не вторую запись, поэтому ключ идемпотентности не нужен.
+const OWNER_FILE_PUT = /^\/api\/v1\/machines\/[^/]+\/owner-instructions\/file$/;
+const PROJECT_FILE_PUT = /^\/api\/v1\/conversations\/[^/]+\/instructions\/[^/]+$/;
 
 export function requestPathname(path: string): string {
   const bare = path.split("#")[0]?.split("?")[0] ?? path;
@@ -281,6 +285,8 @@ function isMutationExempt(method: HttpMethod, path: string): boolean {
   if (method === "PUT" && DRAFT_PUT.test(pathname)) return true;
   if ((method === "PUT" || method === "DELETE") && BOOKMARK_WRITE.test(pathname)) return true;
   if (method === "POST" && DICTATION_WARM.test(pathname)) return true;
+  if (method === "PUT" && (OWNER_FILE_PUT.test(pathname) || PROJECT_FILE_PUT.test(pathname)))
+    return true;
   return false;
 }
 

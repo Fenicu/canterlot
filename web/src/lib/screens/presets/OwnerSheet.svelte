@@ -29,7 +29,7 @@
     memory_projects: { id: string; files: number; has_index: boolean }[];
     can_write: boolean;
   } | null>(null);
-  let editor = $state<{ kind: string; title: string; path: string; initial: InstructionFile } | null>(null);
+  let editor = $state<{ machine: string; kind: string; title: string; path: string; initial: InstructionFile } | null>(null);
   let editError = $state('');
   let expanded = $state<string | null>(null);
   let contents = $state<
@@ -41,6 +41,7 @@
   const machineName = $derived(machines.find((m) => m.id === machineId)?.name ?? '');
 
   async function loadOverview(): Promise<void> {
+    if (editor && editor.machine !== machineId) editor = null;
     loading = true;
     error = '';
     overview = null;
@@ -123,10 +124,14 @@
 
   async function openGlobal(file: { kind: string; path: string }): Promise<void> {
     editError = '';
+    const machine = machineId;
     try {
-      const response = await getOwnerFile(machineId, { kind: file.kind });
+      const response = await getOwnerFile(machine, { kind: file.kind });
+      // Пока шёл ответ, владелец мог выбрать другую машину: чужой файл не открываем.
+      if (machine !== machineId) return;
       const meta = OWNER_KIND_META[file.kind];
       editor = {
+        machine,
         kind: file.kind,
         title: meta?.title ?? file.kind,
         path: response.data.path,
@@ -142,8 +147,8 @@
     }
   }
 
-  async function reloadGlobal(kind: string): Promise<InstructionFile> {
-    const response = await getOwnerFile(machineId, { kind });
+  async function reloadGlobal(machine: string, kind: string): Promise<InstructionFile> {
+    const response = await getOwnerFile(machine, { kind });
     return {
       content: response.data.content,
       digest: response.data.digest,
@@ -152,8 +157,13 @@
     };
   }
 
-  async function saveGlobal(kind: string, content: string, baseDigest: string): Promise<void> {
-    await putOwnerFile(machineId, { kind, base_digest: baseDigest, content });
+  async function saveGlobal(
+    machine: string,
+    kind: string,
+    content: string,
+    baseDigest: string,
+  ): Promise<void> {
+    await putOwnerFile(machine, { kind, base_digest: baseDigest, content });
   }
 
   function doneGlobal(): void {
@@ -279,8 +289,9 @@
     title={`Инструкция: ${editor.title}`}
     path={editor.path}
     initial={editor.initial}
-    reload={() => reloadGlobal(editor!.kind)}
-    save={(content, baseDigest) => saveGlobal(editor!.kind, content, baseDigest)}
+    reload={() => reloadGlobal(editor!.machine, editor!.kind)}
+    save={(content, baseDigest) =>
+      saveGlobal(editor!.machine, editor!.kind, content, baseDigest)}
     onclose={() => (editor = null)}
     ondone={doneGlobal}
   />
