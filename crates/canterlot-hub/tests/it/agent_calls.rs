@@ -1077,3 +1077,141 @@ async fn agent_call_is_capped_per_machine() {
     }
     fx.agent("presets.list", json!({}), &Uuid::now_v7()).await;
 }
+
+/// Пресеты общие для владельца, но сессия чужого домена для агента не существует: в сводках
+/// `presets.list` у созданного или правленного ею пресета нет её id и названия. Сессия без
+/// домена тоже невидима, своя и сессии своего домена названы.
+#[tokio::test]
+async fn preset_summaries_hide_sessions_of_another_domain() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let seeded = |domain: Option<&'static str>, title: &'static str| {
+        let fx = &fx;
+        async move {
+            let id = testkit::seed_conversation(&fx.pool, fx.owner, fx.machine).await;
+            sqlx::query("update conversations set memory_domain=$2,title=$3 where id=$1")
+                .bind(id)
+                .bind(domain)
+                .bind(title)
+                .execute(&fx.pool)
+                .await
+                .unwrap();
+            id
+        }
+    };
+    sqlx::query("update conversations set memory_domain='work' where id=$1")
+        .bind(fx.conversation)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let personal = seeded(Some("personal"), "Личная сессия-автор").await;
+    let unclassified = seeded(None, "Сессия без домена").await;
+    let colleague = seeded(Some("work"), "Рабочая сессия-автор").await;
+    let by_agent = |conversation: Uuid, title: &'static str| {
+        let fx = &fx;
+        async move {
+            presets::create(
+                &fx.pool,
+                fx.owner,
+                &Uuid::now_v7().to_string(),
+                presets::NewPreset {
+                    title: title.to_owned(),
+                    description: None,
+                    text: "текст".to_owned(),
+                    purpose: canterlot_hub::presets::PresetPurpose::Instructions,
+                },
+                presets::Actor::Agent {
+                    conversation_id: conversation,
+                },
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap()
+            .summary
+            .id
+        }
+    };
+    let from_personal = by_agent(personal, "Из личного").await;
+    let from_unclassified = by_agent(unclassified, "Без домена").await;
+    let from_colleague = by_agent(colleague, "Из рабочего").await;
+    // Правка сессией чужого домена пресета своей: last_edit тоже без её имени.
+    presets::update(
+        &fx.pool,
+        fx.owner,
+        from_colleague.parse().unwrap(),
+        &Uuid::now_v7().to_string(),
+        presets::PresetPatch {
+            title: Some("Из рабочего".to_owned()),
+            description: None,
+            text: Some("правка".to_owned()),
+            base_revision: 1,
+        },
+        presets::Actor::Agent {
+            conversation_id: personal,
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+
+    let response = fx.agent("presets.list", json!({}), &Uuid::now_v7()).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    for hidden in ["Личная сессия-автор", "Сессия без домена"] {
+        assert!(
+            !response.result_json.contains(hidden),
+            "{hidden}: {}",
+            response.result_json
+        );
+    }
+    for id in [personal, unclassified] {
+        assert!(!response.result_json.contains(&id.to_string()), "{id}");
+    }
+    let body: Value = serde_json::from_str(&response.result_json).unwrap();
+    let find = |id: &str| {
+        body["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|preset| preset["id"] == id)
+            .cloned()
+            .unwrap()
+    };
+    for id in [&from_personal, &from_unclassified] {
+        let preset = find(id);
+        assert_eq!(preset["created"]["by"], "agent", "{preset}");
+        assert!(preset["created"]["conversation_id"].is_null(), "{preset}");
+        assert!(
+            preset["created"]["conversation_title"].is_null(),
+            "{preset}"
+        );
+    }
+    let shared = find(&from_colleague);
+    assert_eq!(shared["created"]["conversation_id"], colleague.to_string());
+    assert_eq!(
+        shared["created"]["conversation_title"],
+        "Рабочая сессия-автор"
+    );
+    assert_eq!(shared["last_edit"]["by"], "agent", "{shared}");
+    assert!(shared["last_edit"]["conversation_id"].is_null(), "{shared}");
+    assert!(
+        shared["last_edit"]["conversation_title"].is_null(),
+        "{shared}"
+    );
+
+    // Чтение одного пресета по id скрывает так же.
+    let response = fx
+        .agent(
+            "presets.list",
+            json!({"id": from_personal}),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    assert!(!response.result_json.contains("Личная сессия-автор"));
+    let body: Value = serde_json::from_str(&response.result_json).unwrap();
+    assert!(
+        body["preset"]["created"]["conversation_id"].is_null(),
+        "{body}"
+    );
+    assert_eq!(body["preset"]["text"], "текст");
+}

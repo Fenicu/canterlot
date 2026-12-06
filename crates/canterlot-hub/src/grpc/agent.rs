@@ -296,19 +296,21 @@ async fn list(
         .acquire()
         .await
         .map_err(|_| Status::internal("database"))?;
-    let summaries = crate::presets::list(&mut conn, owner)
+    let mut summaries = crate::presets::list(&mut conn, owner)
         .await
         .map_err(|_| Status::internal("database"))?;
+    hide_foreign_authors(&mut conn, conversation, summaries.iter_mut()).await?;
     let (applied, pending) = applied_and_pending(&mut conn, owner, conversation).await?;
     if let Some(id) = args.id {
         let reference = match crate::presets::PresetRef::parse(&id) {
             Ok(reference) => reference,
             Err(_) => return Ok(err("preset_not_found", "Пресет не найден".into())),
         };
-        let preset = match crate::presets::get(&mut conn, owner, &reference).await {
+        let mut preset = match crate::presets::get(&mut conn, owner, &reference).await {
             Ok(preset) => preset,
             Err(error) => return preset_error(error),
         };
+        hide_foreign_authors(&mut conn, conversation, [&mut preset.summary]).await?;
         return Ok(ok(serde_json::json!({
             "presets": summaries,
             "applied": applied,
@@ -321,6 +323,41 @@ async fn list(
         "applied": applied,
         "pending": pending,
     })))
+}
+
+/// Пресеты общие для владельца, а сессии чужого домена памяти (и сессии без домена) агенту не
+/// видны (`session_tools::access`): у их авторства остаётся `by`, а id и название сессии
+/// убираются. Владелец в PWA видит авторов полностью.
+async fn hide_foreign_authors<'a>(
+    conn: &mut sqlx::PgConnection,
+    viewer: Uuid,
+    summaries: impl IntoIterator<Item = &'a mut crate::presets::PresetSummary>,
+) -> Result<(), Status> {
+    let mut origins: Vec<&mut crate::presets::PresetOrigin> = summaries
+        .into_iter()
+        .flat_map(|summary| std::iter::once(&mut summary.created).chain(summary.last_edit.as_mut()))
+        .filter(|origin| origin.conversation_id.is_some())
+        .collect();
+    if origins.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = origins
+        .iter()
+        .filter_map(|origin| origin.conversation_id)
+        .collect();
+    let hidden = crate::session_tools::access::hidden_from_in_tx(conn, viewer, &ids)
+        .await
+        .map_err(|_| Status::internal("database"))?;
+    for origin in &mut origins {
+        if origin
+            .conversation_id
+            .is_some_and(|id| hidden.contains(&id))
+        {
+            origin.conversation_id = None;
+            origin.conversation_title = None;
+        }
+    }
+    Ok(())
 }
 
 async fn save(
