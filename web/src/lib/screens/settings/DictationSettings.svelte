@@ -13,6 +13,7 @@
     type DictationTerm
   } from '#lib/dictation/terms.js';
   import Button from '#lib/ui/Button.svelte';
+  import Icon from '#lib/ui/Icon.svelte';
   import Toggle from '#lib/ui/Toggle.svelte';
   import { dictationEnabled, saveDictationEnabled } from './preferences.js';
 
@@ -143,7 +144,7 @@
               value={term.pattern}
               oninput={(event) => (terms[index]!.pattern = (event.currentTarget as HTMLInputElement).value)}
             />
-            <span class="arrow" aria-hidden="true">→</span>
+            <span class="arrow" aria-hidden="true"><Icon name="arrowRight" /></span>
             <input
               class="field"
               data-term-replacement
@@ -216,7 +217,8 @@
   .terms { display: flex; flex-direction: column; gap: var(--s3); list-style: none; margin: var(--s0); padding: var(--s0); }
   .terms li { display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto; align-items: center; gap: var(--s3); }
   .field { white-space: nowrap; width: 100%; min-width: 0; min-height: var(--target); padding: var(--s5) var(--s8); border: var(--s0); border-radius: var(--radius-pill); background: var(--raised); color: var(--text); font: inherit; font-size: var(--fs-meta); }
-  .arrow { color: var(--muted); }
+  .arrow { display: inline-flex; align-items: center; color: var(--muted); }
+  .arrow :global(svg) { width: var(--icon-small); height: var(--icon-small); }
   .remove { white-space: nowrap; min-height: var(--target); padding: var(--s4) var(--s5); border: var(--s0); border-radius: var(--radius-pill); background: var(--transparent); color: var(--secondary); font-size: var(--fs-sm); }
   .actions { display: flex; flex-wrap: wrap; justify-content: flex-start; gap: var(--s4); }
   .frequent { display: flex; flex-direction: column; gap: var(--s4); padding: var(--s5); border-radius: var(--radius); background: var(--raised); }

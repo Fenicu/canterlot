@@ -77,7 +77,7 @@
 	{/if}
 
 	<nav class="breadcrumb" aria-label="Путь делегирования">
-		<p class="path"><a href={resolve(`c/${chat.id}`)}>{model.breadcrumb[0]}</a><span aria-hidden="true">→</span><span>{model.breadcrumb[1]}</span></p>
+		<p class="path"><a href={resolve(`c/${chat.id}`)}>{model.breadcrumb[0]}</a><span class="arrow" aria-hidden="true"><Icon name="arrowRight" /></span><span>{model.breadcrumb[1]}</span></p>
 		<p class="live-line">
 			<span class="live-dot" class:active={model.running}></span>
 			{model.status}
@@ -196,6 +196,7 @@
 		gap: var(--s3);
 		margin: 0;
 	}
+	.path .arrow :global(svg) { width: var(--icon-small); height: var(--icon-small); }
 	.breadcrumb a {
 		display: inline-flex;
 		align-items: center;

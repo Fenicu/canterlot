@@ -6,6 +6,7 @@
   import type { Tone } from '../copy';
   import { planTaskName, updateTail, type PlanUpdateData } from '../defs/plan';
   import type { CardProps } from '../types';
+  import Icon from '#lib/ui/Icon.svelte';
   import { livePlan, liveTask } from './livePlan';
   import PlanLink from './PlanLink.svelte';
   import PlanStateWord from './PlanStateWord.svelte';
@@ -39,7 +40,7 @@
         {#if data.unchanged || !data.to}
           <span class="tail">{updateTail(data, running)}</span>
         {:else}
-          {#if data.from && data.from !== data.to}<PlanStateWord state={data.from} /><span class="arrow">→</span>{/if}<PlanStateWord state={data.to} arriving={fresh} />
+          {#if data.from && data.from !== data.to}<PlanStateWord state={data.from} /><span class="arrow" aria-hidden="true"><Icon name="arrowRight" /></span>{/if}<PlanStateWord state={data.to} arriving={fresh} />
         {/if}
       </span>
     {/if}
@@ -69,7 +70,8 @@
   .colon { flex: none; }
   .move { display: inline-flex; flex: none; align-items: baseline; gap: var(--s2); max-width: 60%; }
   .tail { min-width: 0; overflow: hidden; color: var(--secondary); text-overflow: ellipsis; white-space: nowrap; }
-  .arrow { color: var(--muted); }
+  .arrow { display: inline-flex; align-self: center; align-items: center; color: var(--muted); }
+  .arrow :global(svg) { width: var(--icon-small); height: var(--icon-small); }
   .meta { color: var(--secondary); overflow-wrap: anywhere; }
   .warn { color: var(--warning); }
   .danger { color: var(--danger); }

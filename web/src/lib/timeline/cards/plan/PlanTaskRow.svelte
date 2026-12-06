@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { PlanTaskState } from '#lib/stores/plan.svelte.js';
+  import Icon from '#lib/ui/Icon.svelte';
   import PlanLink from './PlanLink.svelte';
   import PlanStateWord from './PlanStateWord.svelte';
 
@@ -35,7 +36,7 @@
   <PlanLink {orchestratorId} {number}>{name}</PlanLink>
   {#if shown && (moved || shown !== quietState)}
     <span class="states" data-role="plan-row-state">
-      <PlanStateWord state={shown} />{#if moved && live}<span class="arrow" aria-hidden="true">→</span><span class="sr-only">, сейчас </span><PlanStateWord state={live} />{/if}
+      <PlanStateWord state={shown} />{#if moved && live}<span class="arrow" aria-hidden="true"><Icon name="arrowRight" /></span><span class="sr-only">, сейчас </span><PlanStateWord state={live} />{/if}
     </span>
   {/if}
 </li>
@@ -44,5 +45,6 @@
   .row { display: flex; align-items: baseline; gap: var(--s3); min-width: 0; }
   .prefix { flex: none; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
   .states { display: inline-flex; flex: none; align-items: baseline; gap: var(--s2); margin-inline-start: auto; padding-inline-start: var(--s3); }
-  .arrow { color: var(--muted); }
+  .arrow { display: inline-flex; align-self: center; align-items: center; color: var(--muted); }
+  .arrow :global(svg) { width: var(--icon-small); height: var(--icon-small); }
 </style>

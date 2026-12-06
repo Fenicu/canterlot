@@ -1,6 +1,7 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
   import BottomNav from '#lib/ui/BottomNav.svelte';
+  import Icon from '#lib/ui/Icon.svelte';
   let { current, create = true, createHref = '' }: { current: 'sessions' | 'machines' | 'limits' | 'presets' | 'settings'; create?: boolean; createHref?: string } = $props();
 </script>
 
@@ -14,7 +15,7 @@
       { href: '/limits', label: 'Лимиты', current: current === 'limits' }
     ]}
   />
-  {#if create}<a class="fab" href={resolve((createHref || '/new') as '/new')} aria-label="Новая сессия"><span aria-hidden="true">+</span></a>{/if}
+  {#if create}<a class="fab" href={resolve((createHref || '/new') as '/new')} aria-label="Новая сессия"><Icon name="plus" /></a>{/if}
 </div>
 
 <style>
@@ -34,4 +35,5 @@
     font-size: var(--fs-title);
     flex-shrink: 0;
   }
+  .fab :global(svg) { width: var(--fs-title); height: var(--fs-title); }
 </style>
