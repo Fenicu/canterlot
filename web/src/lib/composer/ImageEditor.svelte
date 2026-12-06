@@ -5,10 +5,12 @@
   import { loadImage, type LoadedImage } from '#lib/composer/imageEdit/decode.js';
   import {
     MARK_COLORS,
+    addArrow,
     addStroke,
     clampRect,
     createEdit,
     fitImage,
+    isArrowDrag,
     outputPlan,
     resizeRect,
     setCrop,
@@ -16,6 +18,7 @@
     toImagePoint,
     toScreenPoint,
     undo,
+    type Arrow,
     type CropHandle,
     type Edit,
     type MarkColor,
@@ -23,6 +26,7 @@
     type Rect,
     type Size
   } from '#lib/composer/imageEdit/model.js';
+  import { cropTransform, drawMarks } from '#lib/composer/imageEdit/marks.js';
 
   let {
     file,
@@ -45,7 +49,7 @@
   let view = $state<Rect>({ x: 0, y: 0, width: 0, height: 0 });
   let edit = $state<Edit>(createEdit({ width: 1, height: 1 }));
   let draft = $state<Rect | null>(null);
-  let tool = $state<'crop' | 'pencil'>('crop');
+  let tool = $state<'crop' | 'pencil' | 'arrow'>('crop');
   let color = $state<MarkColor>('red');
   let busy = $state(true);
   let fitted = $state(false);
@@ -64,6 +68,8 @@
   let backdrop = '';
   let dpr = 1;
   let active: { color: MarkColor; points: Point[] } | null = null;
+  // Стрелка тянется одним указателем: второй палец её не перебивает.
+  let pulling: { pointerId: number; arrow: Arrow } | null = null;
   let drag: {
     mode: 'move' | 'resize' | 'new';
     handle?: CropHandle;
@@ -108,27 +114,6 @@
     return null;
   }
 
-  function strokePath(ctx: CanvasRenderingContext2D, points: Point[], offset?: Point): void {
-    if (points.length === 0) return;
-    const first = toScreenPoint(
-      { x: points[0]!.x - (offset?.x ?? 0), y: points[0]!.y - (offset?.y ?? 0) },
-      view,
-      image
-    );
-    ctx.beginPath();
-    ctx.moveTo(first.x, first.y);
-    for (const point of points.slice(1)) {
-      const at = toScreenPoint(
-        { x: point.x - (offset?.x ?? 0), y: point.y - (offset?.y ?? 0) },
-        view,
-        image
-      );
-      ctx.lineTo(at.x, at.y);
-    }
-    if (points.length === 1) ctx.lineTo(first.x + 0.01, first.y + 0.01);
-    ctx.stroke();
-  }
-
   function draw(): void {
     const ctx = canvas?.getContext('2d');
     if (!ctx || !loaded || !image.width || canvas.width === 0) return;
@@ -137,19 +122,22 @@
     ctx.fillRect(0, 0, canvas.width / dpr, canvas.height / dpr);
     ctx.drawImage(loaded.source, view.x, view.y, view.width, view.height);
 
-    const strokes = active ? [...edit.strokes, active] : edit.strokes;
-    const scale = view.width / image.width;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.lineWidth = strokeWidth(image) * scale;
-    for (const stroke of strokes) {
-      ctx.strokeStyle = outline;
-      ctx.lineWidth = strokeWidth(image) * scale + 2;
-      strokePath(ctx, stroke.points);
-      ctx.strokeStyle = paint[stroke.color];
-      ctx.lineWidth = strokeWidth(image) * scale;
-      strokePath(ctx, stroke.points);
-    }
+    const width = strokeWidth(image);
+    // Недотянутая стрелка не рисуется: на отпускании она тоже не сохранится.
+    const arrow = pulling && isArrowDrag(pulling.arrow.from, pulling.arrow.to, width) ? pulling.arrow : null;
+    drawMarks(
+      ctx,
+      {
+        strokes: active ? [...edit.strokes, active] : edit.strokes,
+        arrows: arrow ? [...edit.arrows, arrow] : edit.arrows
+      },
+      { colors: paint, outline },
+      {
+        map: (point) => toScreenPoint(point, view, image),
+        scale: view.width / image.width
+      },
+      width
+    );
 
     if (tool === 'crop') {
       const rect = shownCrop();
@@ -280,7 +268,7 @@
     draft = null;
   }
 
-  function setTool(next: 'crop' | 'pencil'): void {
+  function setTool(next: 'crop' | 'pencil' | 'arrow'): void {
     if (next !== tool && tool === 'crop' && draft) commitCrop();
     tool = next;
     draw();
@@ -290,8 +278,14 @@
     if (!loaded || busy || exporting) return;
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     event.preventDefault();
+    if (tool === 'arrow' && pulling) return;
     canvas.setPointerCapture(event.pointerId);
     const point = local(event);
+    if (tool === 'arrow') {
+      const start = toImagePoint(point, view, image);
+      pulling = { pointerId: event.pointerId, arrow: { color, from: start, to: start } };
+      return;
+    }
     if (tool === 'pencil') {
       active = { color, points: [toImagePoint(point, view, image)] };
       draw();
@@ -324,8 +318,14 @@
   }
 
   function move(event: PointerEvent): void {
-    if (!drag && !active) return;
+    if (!drag && !active && !pulling) return;
     const point = local(event);
+    if (pulling) {
+      if (event.pointerId !== pulling.pointerId) return;
+      pulling.arrow = { ...pulling.arrow, to: toImagePoint(point, view, image) };
+      draw();
+      return;
+    }
     if (active) {
       active.points.push(toImagePoint(point, view, image));
       draw();
@@ -355,6 +355,18 @@
   }
 
   function up(event: PointerEvent): void {
+    if (pulling) {
+      if (event.pointerId !== pulling.pointerId) return;
+      const { arrow } = pulling;
+      pulling = null;
+      if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+      // Отмена жеста системой (pointercancel) стрелку не сохраняет.
+      if (event.type === 'pointerup' && isArrowDrag(arrow.from, arrow.to, strokeWidth(image))) {
+        edit = addArrow(edit, arrow);
+      }
+      draw();
+      return;
+    }
     if (canvas.hasPointerCapture(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
     if (active) {
       if (active.points.length > 0) edit = addStroke(edit, active);
@@ -397,31 +409,13 @@
         plan.width,
         plan.height
       );
-      const scale = (plan.width / edit.crop.width + plan.height / edit.crop.height) / 2;
-      for (const stroke of edit.strokes) {
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.strokeStyle = outline;
-        ctx.lineWidth = strokeWidth(image) * scale + 2;
-        ctx.beginPath();
-        stroke.points.forEach((point, index) => {
-          const x = (point.x - edit.crop.x) * (plan.width / edit.crop.width);
-          const y = (point.y - edit.crop.y) * (plan.height / edit.crop.height);
-          if (index === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
-        ctx.strokeStyle = paint[stroke.color];
-        ctx.lineWidth = strokeWidth(image) * scale;
-        ctx.beginPath();
-        stroke.points.forEach((point, index) => {
-          const x = (point.x - edit.crop.x) * (plan.width / edit.crop.width);
-          const y = (point.y - edit.crop.y) * (plan.height / edit.crop.height);
-          if (index === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
-      }
+      drawMarks(
+        ctx,
+        edit,
+        { colors: paint, outline },
+        cropTransform(edit.crop, { width: plan.width, height: plan.height }),
+        strokeWidth(image)
+      );
       const blob = await new Promise<Blob | null>((resolve) =>
         out.toBlob(resolve, plan.mime, plan.quality)
       );
@@ -473,13 +467,21 @@
       onclick={() => setTool('pencil')}
     />
     <IconButton
+      icon="arrow"
+      label="Стрелка"
+      title="Стрелка"
+      pressed={tool === 'arrow'}
+      active={tool === 'arrow'}
+      onclick={() => setTool('arrow')}
+    />
+    <IconButton
       icon="undo"
       label="Отменить действие"
       title="Отменить действие"
       inert={edit.history.length === 0}
       onclick={undoLast}
     />
-    <div class="palette" role="group" aria-label="Цвет карандаша">
+    <div class="palette" role="group" aria-label="Цвет линии">
       {#each MARK_COLORS as name (name)}
         <button
           type="button"
@@ -490,7 +492,7 @@
           aria-pressed={color === name}
           onclick={() => {
             color = name;
-            setTool('pencil');
+            setTool(tool === 'arrow' ? 'arrow' : 'pencil');
           }}
         ></button>
       {/each}
@@ -504,7 +506,7 @@
   >
     <canvas
       bind:this={canvas}
-      aria-label="Снимок с рамкой обрезки и рисунками от руки"
+      aria-label="Снимок с рамкой обрезки, рисунками от руки и стрелками"
       onpointerdown={down}
       onpointermove={move}
       onpointerup={up}

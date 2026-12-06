@@ -80,4 +80,20 @@ describe('composer/image editor toolbar', () => {
     expect(green.getAttribute('aria-pressed')).toBe('true');
     expect(button('Карандаш').getAttribute('aria-pressed')).toBe('true');
   });
+
+  it('adds an arrow tool next to the pencil that keeps its pressed state when a colour is chosen', () => {
+    show();
+    const arrow = button('Стрелка');
+    expect(arrow.getAttribute('title')).toBe('Стрелка');
+    expect(arrow.querySelector('path')?.getAttribute('d')).toBe(icons.arrow);
+    expect(arrow.previousElementSibling).toBe(button('Карандаш'));
+
+    click(arrow);
+    expect(arrow.getAttribute('aria-pressed')).toBe('true');
+    expect(button('Карандаш').getAttribute('aria-pressed')).toBe('false');
+
+    click(document.querySelector<HTMLButtonElement>('dialog.editor .palette button.blue')!);
+    expect(arrow.getAttribute('aria-pressed')).toBe('true');
+    expect(button('Карандаш').getAttribute('aria-pressed')).toBe('false');
+  });
 });

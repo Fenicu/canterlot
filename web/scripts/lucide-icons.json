@@ -27,6 +27,7 @@
   "archive": "archive",
   "edit": "pencil",
   "crop": "crop",
+  "arrow": "move-up-right",
   "undo": "undo-2",
   "retry": "rotate-ccw",
   "clock": "clock",

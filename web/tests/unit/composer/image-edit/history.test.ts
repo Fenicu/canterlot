@@ -13,7 +13,7 @@ const stroke = {
 
 describe('image edit undo stack', () => {
 	it('starts with the whole image as the crop and an empty history', () => {
-		expect(createEdit(bounds)).toEqual({ crop: full, strokes: [], history: [] });
+		expect(createEdit(bounds)).toEqual({ crop: full, strokes: [], arrows: [], history: [] });
 	});
 
 	it('commits a clamped crop as one undoable action', () => {

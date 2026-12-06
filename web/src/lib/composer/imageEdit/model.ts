@@ -23,17 +23,30 @@ export interface Stroke {
   points: Point[];
 }
 
+/** Прямая стрелка: наконечник на конце `to`. Координаты в пикселях исходника, как у штриха. */
+export interface Arrow {
+  color: MarkColor;
+  from: Point;
+  to: Point;
+}
+
 /** Каждое действие знает, как откатить только его. */
-export type EditAction = { kind: "crop"; previous: Rect } | { kind: "stroke" };
+export type EditAction = { kind: "crop"; previous: Rect } | { kind: "stroke" } | { kind: "arrow" };
 
 export interface Edit {
   crop: Rect;
   strokes: Stroke[];
+  arrows: Arrow[];
   history: EditAction[];
 }
 
 export function createEdit(image: Size): Edit {
-  return { crop: { x: 0, y: 0, width: image.width, height: image.height }, strokes: [], history: [] };
+  return {
+    crop: { x: 0, y: 0, width: image.width, height: image.height },
+    strokes: [],
+    arrows: [],
+    history: [],
+  };
 }
 
 export function setCrop(edit: Edit, rect: Rect, bounds: Size): Edit {
@@ -60,12 +73,59 @@ export function addStroke(edit: Edit, stroke: Stroke): Edit {
   };
 }
 
+export function addArrow(edit: Edit, arrow: Arrow): Edit {
+  return {
+    ...edit,
+    arrows: [...edit.arrows, arrow],
+    history: [...edit.history, { kind: "arrow" }],
+  };
+}
+
 export function undo(edit: Edit): Edit {
   const last = edit.history.at(-1);
   if (!last) return edit;
   const history = edit.history.slice(0, -1);
   if (last.kind === "crop") return { ...edit, crop: last.previous, history };
+  if (last.kind === "arrow") return { ...edit, arrows: edit.arrows.slice(0, -1), history };
   return { ...edit, strokes: edit.strokes.slice(0, -1), history };
+}
+
+/** Короче этого (в толщинах линии) жест считается случайным касанием, а не стрелкой. */
+const ARROW_MIN_LENGTH = 3;
+/** Длина наконечника в толщинах линии; у короткой стрелки ограничена третью её длины. */
+const ARROW_HEAD_LENGTH = 5;
+/** Полуширина наконечника относительно его длины: чуть шире линии даже у короткой стрелки. */
+const ARROW_HEAD_HALF_WIDTH = 0.6;
+
+export function isArrowDrag(from: Point, to: Point, width: number): boolean {
+  return Math.hypot(to.x - from.x, to.y - from.y) >= width * ARROW_MIN_LENGTH;
+}
+
+export interface ArrowGeometry {
+  /** Острие, затем два угла основания. */
+  head: [Point, Point, Point];
+  /** Конец линии: центр основания наконечника, чтобы круглый конец не торчал за острие. */
+  shaftEnd: Point;
+  headLength: number;
+}
+
+export function arrowGeometry(from: Point, to: Point, width: number): ArrowGeometry {
+  const length = Math.hypot(to.x - from.x, to.y - from.y);
+  // Нулевая стрелка: направление не определено, наконечник вырождается в точку.
+  const dx = length > 0 ? (to.x - from.x) / length : 0;
+  const dy = length > 0 ? (to.y - from.y) / length : 0;
+  const headLength = Math.min(width * ARROW_HEAD_LENGTH, length / 3);
+  const half = headLength * ARROW_HEAD_HALF_WIDTH;
+  const base = { x: to.x - dx * headLength, y: to.y - dy * headLength };
+  return {
+    head: [
+      { x: to.x, y: to.y },
+      { x: base.x - dy * half, y: base.y + dx * half },
+      { x: base.x + dy * half, y: base.y - dx * half },
+    ],
+    shaftEnd: base,
+    headLength,
+  };
 }
 
 function clamp(value: number, min: number, max: number): number {
