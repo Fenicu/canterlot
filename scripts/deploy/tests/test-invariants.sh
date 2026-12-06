@@ -69,6 +69,39 @@ if LEASE_OUT="$(find_control_worker)"; then
 else
     case_ok "lease client is skipped, not a control worker"
 fi
+# Релей MCP сессии тоже пропускается.
+setsid bash -c "exec -a '${FAKE_ROOT}/worker/opt/canterlot/releases/aaaaaaaaaaaa/bin/canterlot-worker' '${FAKE_ROOT}/worker/opt/canterlot/releases/aaaaaaaaaaaa/bin/canterlot-worker' mcp-relay --socket '${FAKE_ROOT}/relay.sock'" >/dev/null 2>&1 <&- &
+sleep 0.2
+if RELAY_OUT="$(find_control_worker)"; then
+    case_fail "mcp-relay was reported as a control worker: ${RELAY_OUT}"
+else
+    case_ok "mcp-relay is skipped, not a control worker"
+fi
+# Оболочка задачи на месте (`job_run`) и её хранитель живут своей сессией и переживают
+# перезапуск воркера, как сопровождение: выкат, запущенный внутри задачи, не отказывает
+# сам себе (выкаты 1.46.0 и 1.54.1).
+for shim_args in "job-shim '${FAKE_ROOT}/worker/data/jobs/x'" "job-shim --kept '${FAKE_ROOT}/worker/data/jobs/x'"; do
+    setsid bash -c "exec -a '${FAKE_ROOT}/worker/opt/canterlot/releases/aaaaaaaaaaaa/bin/canterlot-worker' '${FAKE_ROOT}/worker/opt/canterlot/releases/aaaaaaaaaaaa/bin/canterlot-worker' ${shim_args}" >/dev/null 2>&1 <&- &
+done
+sleep 0.2
+if SHIM_OUT="$(find_control_worker)"; then
+    case_fail "job-shim was reported as a control worker: ${SHIM_OUT}"
+else
+    case_ok "in-place job shim and keeper are skipped, not control workers"
+fi
+# Слово job-shim не на месте подкоманды ничего не пропускает.
+setsid bash -c "exec -a '${FAKE_ROOT}/worker/opt/canterlot/releases/aaaaaaaaaaaa/bin/canterlot-worker' '${FAKE_ROOT}/worker/opt/canterlot/releases/aaaaaaaaaaaa/bin/canterlot-worker' run --label job-shim" >/dev/null 2>&1 <&- &
+sleep 0.2
+if DECOY_OUT="$(find_control_worker)"; then
+    case "${DECOY_OUT}" in
+        "worker process "*"(argv[1]=run, matched by exe)") case_ok "run with a job-shim argument is still a control worker" ;;
+        *) case_fail "unexpected scan result for the job-shim decoy: ${DECOY_OUT}" ;;
+    esac
+else
+    case_fail "run with a job-shim argument was skipped"
+fi
+DECOY_PID="$(printf '%s' "${DECOY_OUT:-}" | sed -n 's/^worker process \([0-9]*\).*/\1/p')"
+[ -n "${DECOY_PID}" ] && kill "${DECOY_PID}" 2>/dev/null || true
 teardown_case
 case_end
 
