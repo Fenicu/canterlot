@@ -678,11 +678,14 @@ impl Server {
             }
         };
         drop(slot);
-        log_unload("idle", engine.shutdown(UNLOAD_WAIT).await);
+        let result = engine.shutdown(UNLOAD_WAIT).await;
+        // Статус раньше записи: тот, кто дождался `engine_unloaded` в журнале,
+        // должен увидеть в health уже холодный движок.
         self.set_status(|s| {
             s.warm = false;
             s.mode = None;
         });
+        log_unload("idle", result);
     }
 
     fn set_status(&self, f: impl FnOnce(&mut Status)) {

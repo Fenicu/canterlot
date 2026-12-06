@@ -465,6 +465,8 @@ async fn stuck_native_run_is_killed_after_grace() {
     send_json(&mut s, r#"{"type":"cancel"}"#).await;
     read_all(&mut s).await;
     svc.wait_log("reason=\"cancel_grace\"", 1).await;
+    // `engine_killed` пишется раньше, чем сбрасывается статус; итог диктовки — после.
+    svc.wait_log("kind=\"dictation_finished\"", 1).await;
     let pid = spawned_pids(&svc.logs())[0];
     assert!(!pid_alive(pid), "зависший движок убит");
     assert_eq!(svc.health().await["engine"], "cold");
@@ -765,6 +767,7 @@ async fn direct_cold_start_uses_the_load_deadline() {
     assert_eq!(read_one(&mut s).await["state"], "listening");
     send_json(&mut s, r#"{"type":"finish"}"#).await;
     assert_eq!(read_all(&mut s).await.last().unwrap()["type"], "final");
+    svc.wait_log("kind=\"dictation_finished\"", 1).await;
     let logs = svc.logs();
     assert_eq!(spawned_pids(&logs).len(), 1);
     assert!(!logs.contains("reason=\"start_timeout\""), "{logs}");
@@ -793,6 +796,7 @@ async fn joined_cold_start_reads_audio_during_a_long_load() {
         2,
         "звук, прочитанный во время загрузки, не потерян: {fin}"
     );
+    svc.wait_log("kind=\"dictation_finished\"", 1).await;
     let logs = svc.logs();
     assert_eq!(spawned_pids(&logs).len(), 1);
     assert!(!logs.contains("reason=\"start_timeout\""), "{logs}");
@@ -808,6 +812,7 @@ async fn current_stream_error_still_commits_the_full_pass() {
     let fin = msgs.last().unwrap();
     assert_eq!(fin["type"], "final", "{msgs:?}");
     assert_eq!(fin["text"], "s1000", "полный проход состоялся: {msgs:?}");
+    svc.wait_log("kind=\"dictation_finished\"", 1).await;
     assert!(
         !svc.logs().contains("reason=\"stream_failed\""),
         "ошибка потока не убивает движок"
@@ -827,6 +832,7 @@ async fn stale_stream_error_does_not_discard_the_queued_commit() {
         fin["text"], "s1000",
         "поздняя ошибка не отменила итог: {msgs:?}"
     );
+    svc.wait_log("kind=\"dictation_finished\"", 1).await;
     assert!(
         !svc.logs().contains("reason=\"stream_failed\""),
         "поздняя ошибка закрытого потока не убивает движок"
