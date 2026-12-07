@@ -205,7 +205,10 @@ describe('RequestsModel', () => {
     const decision: DecisionBody = { kind: 'permission', behavior: 'allow' };
     const submitPromise = model.submitDecision('req-retry', decision, journal);
 
-    await vi.waitFor(() => expect(keysUsed.length).toBe(1));
+    // Ждём взведённый таймер повтора, а не сам вызов send: между ними журнал ещё пишет
+    // отказ в IndexedDB, и сдвиг часов раньше этой записи не находит таймера.
+    await vi.waitFor(() => expect(env.scheduled).toHaveLength(1));
+    expect(keysUsed.length).toBe(1);
     const firstKey = keysUsed[0];
 
     // Advance timer for retry backoff (attempts 1 -> backoff is 1000ms)
