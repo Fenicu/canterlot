@@ -24,6 +24,8 @@
   const answered = $derived(data.task?.revision ?? null);
   const since = $derived(!running && answered !== null && now && now.revision > answered && after && now.state !== after ? now.state : null);
   const status = $derived(since ? `сейчас ${STATE_WORD[since]}` : (word?.word ?? ''));
+  // Две длинные пары слов не помещаются раньше коротких: порог, за которым «было →» уходит, у них свой.
+  const long = $derived(data.from && data.to ? STATE_WORD[data.from].length + STATE_WORD[data.to].length > 16 : false);
   const findingsKey = $derived(`plan-findings:${call.block.id}`);
   const findingsOpen = $derived(env.folds.isOpen(findingsKey));
   const SHOWN = 2;
@@ -37,13 +39,15 @@
     {#if data.error}
       <span class="line">{line}</span>
     {:else}
-      <span class="name"><PlanLink orchestratorId={call.conversationId} number={data.number}>{name}</PlanLink><span class="colon">:</span></span>
-      <span class="move" data-role="plan-update-move">
-        {#if data.unchanged || !data.to}
-          <span class="tail">{updateTail(data, running)}</span>
-        {:else}
-          {#if data.from && data.from !== data.to}<PlanStateWord state={data.from} /><span class="arrow" aria-hidden="true"><Icon name="arrowRight" /></span>{/if}<PlanStateWord state={data.to} arriving={fresh} />
-        {/if}
+      <span class="edit">
+        <span class="name"><PlanLink orchestratorId={call.conversationId} number={data.number}>{name}</PlanLink><span class="colon">:</span></span>
+        <span class="move" data-role="plan-update-move" data-tail={data.unchanged || !data.to ? '' : undefined}>
+          {#if data.unchanged || !data.to}
+            <span class="tail">{updateTail(data, running)}</span>
+          {:else}
+            {#if data.from && data.from !== data.to}<span class="was" data-long={long ? '' : undefined}><PlanStateWord state={data.from} /><span class="arrow" aria-hidden="true"><Icon name="arrowRight" /></span></span>{/if}<span class="to"><PlanStateWord state={data.to} arriving={fresh} /></span>
+          {/if}
+        </span>
       </span>
     {/if}
   {/snippet}
@@ -67,10 +71,18 @@
 <style>
   p { margin: var(--s0); }
   .line { min-width: 0; overflow: hidden; color: var(--text); text-overflow: ellipsis; white-space: nowrap; }
-  /* Название сжимается первым: переход состояния остаётся виден целиком. */
+  /* Название сжимается первым, но номер и начало названия остаются. Когда переходу мало и этого, уходит «было →»,
+     потом обрезается и новое состояние: за свои края шапка не рисует, слово состояния карточки не закрыто. */
+  .edit { display: flex; flex: 1 1 auto; align-items: baseline; gap: var(--s3); min-width: 0; container-type: inline-size; }
   .name { display: flex; flex: 0 1 auto; min-width: 0; color: var(--text); }
   .colon { flex: none; }
-  .move { display: inline-flex; flex: none; align-items: baseline; gap: var(--s2); max-width: 60%; }
+  .move { display: inline-flex; flex: none; align-items: baseline; gap: var(--s2); max-width: calc(100% - 10ch - var(--s3)); overflow: hidden; }
+  .move[data-tail] { max-width: 60%; }
+  .was { display: inline-flex; flex: 0 1 auto; align-items: baseline; gap: var(--s2); min-width: 0; overflow: hidden; }
+  .to { display: flex; flex: none; min-width: 0; max-width: 100%; }
+  .was :global(.state), .to :global(.state) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  @container (max-width: 14em) { .was { display: none; } }
+  @container (max-width: 19em) { .was[data-long] { display: none; } }
   .tail { min-width: 0; overflow: hidden; color: var(--secondary); text-overflow: ellipsis; white-space: nowrap; }
   .arrow { display: inline-flex; align-self: center; align-items: center; color: var(--muted); }
   .arrow :global(svg) { width: var(--icon-small); height: var(--icon-small); }
