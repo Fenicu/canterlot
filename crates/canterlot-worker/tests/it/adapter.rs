@@ -212,10 +212,21 @@ async fn adapter_child() {
     } else {
         worker
     };
+    // Короткий срок передачи нужен только случаям, которые проверяют его истечение; остальным
+    // он лишь мешал под нагрузкой.
+    let transmit = if matches!(
+        case.as_str(),
+        "acceptance_requires_the_cli_frame_not_the_write"
+            | "slow_cli_start_waits_for_the_ready_deadline"
+    ) {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(5)
+    };
     let make = |profile: &str| {
         SyntheticAdapter::new(profile)
             .with_executable(executable.clone())
-            .with_transmit_deadline(Duration::from_millis(250))
+            .with_transmit_deadline(transmit)
             .with_ready_deadline(Duration::from_secs(5))
     };
     let mut adapter = make(if case == "synthetic_codex_profile_has_provider_codex" {
@@ -383,40 +394,25 @@ async fn adapter_child() {
                 adapter.transmit(&transmission, &group).await,
                 TransmitOutcome::Accepted(_)
             ));
-            // Вычерпываем ход и запрос отложенного перезапуска вместе с хвостовой фазой
-            // старого CLI: дальше события должен дать только сам перезапуск.
-            while tokio::time::timeout(Duration::from_millis(100), adapter.next_event())
-                .await
-                .is_ok()
-            {}
+            // Перезапуск применяется только после запроса: тишина в 100 мс под нагрузкой
+            // наступала раньше него, и apply_deferred ничего не перезапускал.
+            while !matches!(event(&mut adapter).await, AdapterEvent::DeferredRestartDue) {}
             tokio::time::timeout(Duration::from_secs(5), adapter.apply_deferred(&group))
                 .await
                 .expect("apply_deferred completes");
+            // Фаза ожидания ввода, оставшаяся от старого CLI, не считается: нужна та, что
+            // идёт после перезапуска.
             let mut restarted = false;
-            let mut ready = false;
             loop {
-                let Ok(event) =
-                    tokio::time::timeout(Duration::from_millis(500), adapter.next_event()).await
-                else {
-                    break;
-                };
-                match event {
+                match event(&mut adapter).await {
                     AdapterEvent::CliRestarted { .. } => restarted = true,
                     AdapterEvent::Phase {
                         phase: Phase::AwaitingInput,
                         ..
-                    } => {
-                        ready = true;
-                        break;
-                    }
+                    } if restarted => break,
                     _ => {}
                 }
             }
-            assert!(restarted, "the deferred restart must start a new CLI");
-            assert!(
-                ready,
-                "after the deferred restart the adapter must announce awaiting input"
-            );
         }
         "slow_cli_start_waits_for_the_ready_deadline" => {
             assert!(matches!(
