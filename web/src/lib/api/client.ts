@@ -263,6 +263,59 @@ export function getMachineMcpServers(
   return http("GET", `/api/v1/machines/${id(machineId)}/mcp-servers`, undefined, opts);
 }
 
+export function addMachineMcpServer(
+  machineId: string,
+  body: Body<operations["post__api_v1_machines__id__mcp_servers"]>,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["post__api_v1_machines__id__mcp_servers"]>>> {
+  return http("POST", `/api/v1/machines/${id(machineId)}/mcp-servers`, body, opts);
+}
+
+export function editMachineMcpServer(
+  machineId: string,
+  name: string,
+  body: Body<operations["put__api_v1_machines__id__mcp_servers__name_"]>,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["put__api_v1_machines__id__mcp_servers__name_"]>>> {
+  return http(
+    "PUT",
+    `/api/v1/machines/${id(machineId)}/mcp-servers/${encodeURIComponent(name)}`,
+    body,
+    opts,
+  );
+}
+
+export function removeMachineMcpServer(
+  machineId: string,
+  name: string,
+  harnesses: string[],
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["delete__api_v1_machines__id__mcp_servers__name_"]>>> {
+  return http(
+    "DELETE",
+    withQuery(`/api/v1/machines/${id(machineId)}/mcp-servers/${encodeURIComponent(name)}`, {
+      harnesses: harnesses.join(','),
+    }),
+    undefined,
+    opts,
+  );
+}
+
+export function setMachineMcpServerEnabled(
+  machineId: string,
+  name: string,
+  harness: string,
+  enabled: boolean,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["put__api_v1_machines__id__mcp_servers__name__enabled"]>>> {
+  return http(
+    "PUT",
+    `/api/v1/machines/${id(machineId)}/mcp-servers/${encodeURIComponent(name)}/enabled`,
+    { harness, enabled },
+    opts,
+  );
+}
+
 export function putMachineMcpDelegation(
   machineId: string,
   body: Body<operations["put__api_v1_machines__id__mcp_servers_delegation"]>,

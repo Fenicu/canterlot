@@ -1992,7 +1992,7 @@ export interface paths {
         };
         get: operations["get__api_v1_machines__id__mcp_servers"];
         put?: never;
-        post?: never;
+        post: operations["post__api_v1_machines__id__mcp_servers"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2008,6 +2008,38 @@ export interface paths {
         };
         get?: never;
         put: operations["put__api_v1_machines__id__mcp_servers_delegation"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/machines/{id}/mcp-servers/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["put__api_v1_machines__id__mcp_servers__name_"];
+        post?: never;
+        delete: operations["delete__api_v1_machines__id__mcp_servers__name_"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/machines/{id}/mcp-servers/{name}/enabled": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["put__api_v1_machines__id__mcp_servers__name__enabled"];
         post?: never;
         delete?: never;
         options?: never;
@@ -4893,20 +4925,49 @@ export interface components {
             metrics_stale_after_secs: number;
         };
         McpCliView: {
+            digest: string;
             error: string;
             harness: string;
             installed: boolean;
             servers: components["schemas"]["McpServerView"][];
             source: string;
         };
+        McpConfigBody: {
+            command?: string[];
+            env?: components["schemas"]["McpSecretPairBody"][];
+            harnesses: string[];
+            headers?: components["schemas"]["McpSecretPairBody"][];
+            name?: string;
+            transport: string;
+            url?: string;
+        };
+        McpConfigOutcome: {
+            code: string;
+            harness: string;
+        };
+        McpConfigResponse: {
+            results: components["schemas"]["McpConfigOutcome"][];
+        };
         McpDelegationBody: {
             servers: string[];
+        };
+        McpEnabledBody: {
+            enabled: boolean;
+            harness: string;
+        };
+        McpSecretPairBody: {
+            keep?: boolean;
+            key: string;
+            value?: string;
         };
         McpServerView: {
             command: string;
             enabled: boolean;
+            env_keys: string[];
+            header_keys: string[];
             host: string;
             name: string;
+            needs_auth: boolean;
             scope: string;
             transport: string;
         };
@@ -13992,6 +14053,54 @@ export interface operations {
             };
         };
     };
+    post__api_v1_machines__id__mcp_servers: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpConfigBody"];
+            };
+        };
+        responses: {
+            /** @description Сервер добавлен в выбранные CLI */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConfigResponse"];
+                };
+            };
+            /** @description Воркер без возможности или машина недоступна */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     put__api_v1_machines__id__mcp_servers_delegation: {
         parameters: {
             query?: never;
@@ -14021,6 +14130,151 @@ export interface operations {
                 };
             };
             /** @description Воркер без возможности, машина недоступна или имя не из списка */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_machines__id__mcp_servers__name_: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpConfigBody"];
+            };
+        };
+        responses: {
+            /** @description Сервер изменён в выбранных CLI */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConfigResponse"];
+                };
+            };
+            /** @description Конфиг изменился, воркер без возможности или машина недоступна */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete__api_v1_machines__id__mcp_servers__name_: {
+        parameters: {
+            query: {
+                harnesses: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Сервер удалён из выбранных CLI */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConfigResponse"];
+                };
+            };
+            /** @description Воркер без возможности или машина недоступна */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_machines__id__mcp_servers__name__enabled: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["McpEnabledBody"];
+            };
+        };
+        responses: {
+            /** @description Выключатель сервера сохранён */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["McpConfigResponse"];
+                };
+            };
+            /** @description Воркер без возможности или машина недоступна */
             409: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */
