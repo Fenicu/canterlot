@@ -102,7 +102,16 @@ const BUILTIN: Record<string, string> = {
   glob: 'file.search',
   list: 'file.search',
   // Pi: JavaScript, из которого модель зовёт другие инструменты.
-  codemode: 'script.run'
+  codemode: 'script.run',
+  // OpenCode Code Mode: тот же скрипт, но без вложенных блоков.
+  execute: 'script.code',
+  // OpenCode запускает субагента своим инструментом с описанием задачи.
+  subagent: 'agent.task',
+  // Pi спрашивает владельца через гейт; форма та же, что у вопроса Claude Code.
+  ask_user: 'question.ask',
+  // Codex рисует картинку и кладёт её медиа на блок вызова.
+  image_generation: 'image.generation',
+  imagegeneration: 'image.generation'
 };
 
 function canterlot(tool: string): string | null {
@@ -125,7 +134,7 @@ function mcpParts(raw: string): { server: string; tool: string } | null {
 }
 
 /** Известные серверы, чьё имя OpenCode склеивает с инструментом через `_`. */
-const OPENCODE_SERVERS = ['canterlot', 'taiga', 'context7', 'forgejo', 'meeting-pipeline', 'meeting_pipeline'];
+const OPENCODE_SERVERS = ['canterlot', 'taiga', 'context7', 'forgejo', 'meeting-pipeline', 'meeting_pipeline', 'GitLab', 'gitlab', 'wiki'];
 
 /** Сервер Agent F: `agent-f` или `agent_f`, за которым может идти метка второго браузера. */
 const AGENT_F_SERVER = /^agent[-_]f(?:[-_][a-z0-9_-]+)?$/i;
@@ -165,6 +174,8 @@ function fromServer(server: string, tool: string): string | null {
   if (name === 'taiga') return `taiga.${tool.replace(/^taiga_/, '')}`;
   if (name === 'context7') return `context7.${tool}`;
   if (name === 'forgejo') return `forgejo.${tool}`;
+  if (name === 'gitlab') return `gitlab.${tool}`;
+  if (name === 'wiki') return `wiki.${tool}`;
   if (name === 'meeting-pipeline' || name === 'meeting_pipeline') return `meeting.${tool}`;
   if (isAgentFServer(name)) return `browser.${tool}`;
   return null;

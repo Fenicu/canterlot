@@ -8,6 +8,7 @@ import type { BlockModel } from '#lib/stores/blocks.js';
 import AcceptCard from './AcceptCard.svelte';
 import AlarmListCard from './AlarmListCard.svelte';
 import BrowserCard from './BrowserCard.svelte';
+import GitlabCard from './GitlabCard.svelte';
 import FindCard from './FindCard.svelte';
 import JobLogCard from './JobLogCard.svelte';
 import JobRunCard from './JobRunCard.svelte';
@@ -48,12 +49,14 @@ import * as sessions from './defs/sessions';
 import { find, read } from './defs/explore';
 import { edit, patch, write } from './defs/files';
 import { forgejo } from './defs/forgejo';
+import { gitlab } from './defs/gitlab';
 import { script } from './defs/script';
 import { share } from './defs/share';
 import { shell } from './defs/shell';
 import { todo } from './defs/todo';
 import { context7, question, quiet, skill, subagent, taiga } from './defs/tools';
 import { fetchPage, search } from './defs/web';
+import { wiki } from './defs/wiki';
 import { safeLink, sessionLink } from './links';
 import { outcomeWord, type Outcome } from './outcome';
 import { toolFamily, toolId } from './toolId';
@@ -243,6 +246,8 @@ const FAMILIES: Record<string, AnyCard> = {
   taiga: card({ ...taiga, link: (_call, data) => (data.url ? { text: data.ref ? `#${data.ref}` : 'Taiga', href: data.url, external: true } : null) }, TaigaCard),
   context7: card(context7),
   forgejo: card(forgejo, ForgejoCard),
+  gitlab: card(gitlab, GitlabCard),
+  wiki: card(wiki),
   meeting: card(meeting, MeetingCard)
 };
 
