@@ -127,18 +127,27 @@ async fn write_right(conn: &mut PgConnection, caller: &Caller) -> Result<WriteRi
     .await?;
     let (mode, pending) = row.unwrap_or_default();
     // Владелец мог уже выбрать другой режим для следующего ввода: тогда режим идущего хода
-    // знает только его команда. Неподтверждённая доставка считается идущим ходом, пока
-    // стоит её пауза.
+    // знает только его команда. Неподтверждённая доставка может быть идущим ходом, и
+    // действия владельца с очередью его не кончают: нужен конец хода от сопровождения
+    // (`runs`, не принудительное закрытие) или принятый следующий ввод того же исполнения.
     let sent: Vec<String> = sqlx::query_scalar(
         "select c.payload->'settings'->>'permission_mode' from commands c
           where c.conversation_id = $1 and c.execution_id = $2 and c.kind = 'deliver_input'
             and c.payload->'settings'->>'permission_mode' is not null
             and (c.delivery_state in ('pending', 'stored_on_machine')
-              or (c.last_status = 'acceptance_undetermined' and exists(
-                    select 1 from inputs i
-                      join queue_state q on q.conversation_id = i.conversation_id
-                     where i.command_id = c.id and q.pause_reasons @> jsonb_build_array(
-                       jsonb_build_object('reason', 'unconfirmed_delivery', 'input_id', i.id)))))",
+              or exists(
+                   select 1 from inputs i
+                    where i.command_id = c.id and i.state = 'acceptance_unconfirmed'
+                      and not exists(
+                            select 1 from runs r
+                             where r.input_command_id = c.id and r.finished_at is not null
+                               and not r.forced_close)
+                      and not exists(
+                            select 1 from inputs later
+                              join commands n on n.id = later.command_id
+                             where later.conversation_id = i.conversation_id
+                               and later.input_seq > i.input_seq and later.state = 'accepted'
+                               and n.execution_id = c.execution_id)))",
     )
     .bind(caller.conversation_id)
     .bind(caller.execution_id)

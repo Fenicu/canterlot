@@ -424,66 +424,93 @@ async fn bypass_changes_a_foreign_entry(pool: PgPool) {
     assert_eq!(archived["status"], json!("archived"));
 }
 
-/// Идущий ход в `read_only` не получает прав `bypass` только потому, что владелец уже
-/// выбрал `bypass` для следующего ввода: оба поля разговора показывают `bypass`, а режим
-/// хода знает лишь отправленная команда. То же после неподтверждённой доставки: ход
-/// мог идти.
-async fn in_flight_read_only_turn_keeps_its_narrow_rights(pool: PgPool) {
-    let fx = Fx::new(pool).await;
-    let author = fx.session(Some("work"), Some(WORK_A)).await;
-    let id = fx.write(&author, "Foreign rule", "old", "project").await;
+/// Ход в `read_only`, ушедший из разговора `bypass`: владелец уже выбрал `bypass` для
+/// следующего ввода, оба поля разговора показывают `bypass`, а режим хода знает лишь
+/// отправленная команда.
+struct NarrowTurn {
+    caller: Caller,
+    command_id: Uuid,
+    input_id: Uuid,
+    change: Value,
+}
 
-    testkit::seed_catalog(&fx.pool, fx.seed.machine_id).await;
-    sqlx::query(r#"update machine_harnesses set permission_modes='["bypass","read_only"]'"#)
+impl NarrowTurn {
+    async fn start(fx: &Fx, author: &Caller, subject: &str) -> Self {
+        let id = fx.write(author, subject, "old", "project").await;
+        let mut caller = fx.session(Some("work"), Some(WORK_A)).await;
+        sqlx::query(
+            "update conversations set permission_mode='bypass', model='synthetic-small',
+               effort='low' where id=$1",
+        )
+        .bind(caller.conversation_id)
         .execute(&fx.pool)
         .await
         .unwrap();
-    let mut caller = fx.session(Some("work"), Some(WORK_A)).await;
-    sqlx::query(
-        "update conversations set permission_mode='bypass', model='synthetic-small',
-           effort='low' where id=$1",
-    )
-    .bind(caller.conversation_id)
-    .execute(&fx.pool)
-    .await
-    .unwrap();
-    let execution = executions::start(
-        &fx.pool,
-        fx.seed.owner_id,
-        caller.conversation_id,
-        Uuid::now_v7(),
-    )
-    .await
-    .unwrap();
-    for state in [ExecutionState::Starting, ExecutionState::Running] {
-        executions::set_state(
+        let execution = executions::start(
             &fx.pool,
-            execution.execution_id,
-            state,
-            None,
+            fx.seed.owner_id,
+            caller.conversation_id,
             Uuid::now_v7(),
         )
         .await
         .unwrap();
+        for state in [ExecutionState::Starting, ExecutionState::Running] {
+            executions::set_state(
+                &fx.pool,
+                execution.execution_id,
+                state,
+                None,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap();
+        }
+        caller.execution_id = execution.execution_id;
+        switch_mode(fx, &caller, "read_only").await;
+        submit::submit_input(
+            &fx.pool,
+            submit::SubmitInput {
+                owner_id: fx.seed.owner_id,
+                conversation_id: caller.conversation_id,
+                idempotency_key: Uuid::now_v7().to_string(),
+                content: vec![submit::ContentBlock::Text {
+                    text: "look only".into(),
+                }],
+                received_at: chrono::Utc::now(),
+                correlation_id: Uuid::now_v7(),
+                origin: None,
+            },
+        )
+        .await
+        .unwrap();
+        let (command_id, input_id) = dispatch_head(fx, &caller).await;
+        switch_mode(fx, &caller, "bypass").await;
+        Self {
+            caller,
+            command_id,
+            input_id,
+            change: json!({"id": id, "expected_version": 1, "body": "overwritten"}),
+        }
     }
-    caller.execution_id = execution.execution_id;
-    switch_mode(&fx, &caller, "read_only").await;
-    submit::submit_input(
-        &fx.pool,
-        submit::SubmitInput {
-            owner_id: fx.seed.owner_id,
-            conversation_id: caller.conversation_id,
-            idempotency_key: "turn".into(),
-            content: vec![submit::ContentBlock::Text {
-                text: "look only".into(),
-            }],
-            received_at: chrono::Utc::now(),
-            correlation_id: Uuid::now_v7(),
-            origin: None,
-        },
-    )
-    .await
-    .unwrap();
+
+    async fn refused(&self, fx: &Fx, when: &str) {
+        let refused = error(
+            fx.call(&self.caller, "memory.update", self.change.clone())
+                .await,
+        );
+        assert_eq!(refused.code, Code::ReadOnlySession, "{when}");
+    }
+
+    async fn allowed(&self, fx: &Fx, when: &str) {
+        let updated = fx
+            .call(&self.caller, "memory.update", self.change.clone())
+            .await
+            .unwrap_or_else(|refused| panic!("{when}: {refused:?}"));
+        assert_eq!(updated["version"], json!(2), "{when}");
+    }
+}
+
+async fn dispatch_head(fx: &Fx, caller: &Caller) -> (Uuid, Uuid) {
     let gate = dispatch::GateInputs {
         machine_available: true,
         machine_reconciled: true,
@@ -492,25 +519,98 @@ async fn in_flight_read_only_turn_keeps_its_narrow_rights(pool: PgPool) {
     let outcome = dispatch::dispatch_next(&fx.pool, caller.conversation_id, gate, Uuid::now_v7())
         .await
         .unwrap();
-    let dispatch::DispatchOutcome::Dispatched { command_id, .. } = outcome else {
+    let dispatch::DispatchOutcome::Dispatched {
+        command_id,
+        input_id,
+        ..
+    } = outcome
+    else {
         panic!("{outcome:?}");
     };
-    switch_mode(&fx, &caller, "bypass").await;
-    let change = json!({"id": id, "expected_version": 1, "body": "overwritten"});
-    let refused = error(fx.call(&caller, "memory.update", change.clone()).await);
-    assert_eq!(refused.code, Code::ReadOnlySession);
+    (command_id, input_id)
+}
 
-    receipts::apply_input_receipt(
-        &fx.pool,
-        command_id,
-        1,
+async fn receipt(fx: &Fx, command_id: Uuid, receipt: receipts::InputReceipt) {
+    receipts::apply_input_receipt(&fx.pool, command_id, 1, receipt, Uuid::now_v7())
+        .await
+        .unwrap();
+}
+
+/// Идущий ход в `read_only` не получает прав `bypass`. Неподтверждённая доставка хода не
+/// кончает, и решения владельца об очереди тоже: узкий режим действует, пока ход
+/// доказанно не кончился или его не сменил принятый следующий ввод.
+async fn in_flight_read_only_turn_keeps_its_narrow_rights(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let author = fx.session(Some("work"), Some(WORK_A)).await;
+    testkit::seed_catalog(&fx.pool, fx.seed.machine_id).await;
+    sqlx::query(r#"update machine_harnesses set permission_modes='["bypass","read_only"]'"#)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+    let continued = NarrowTurn::start(&fx, &author, "First foreign rule").await;
+    continued.refused(&fx, "in flight").await;
+    receipt(
+        &fx,
+        continued.command_id,
         receipts::InputReceipt::AcceptanceUndetermined,
+    )
+    .await;
+    continued.refused(&fx, "unconfirmed delivery").await;
+    canterlot_hub::delivery::control::continue_queue(
+        &fx.pool,
+        fx.seed.owner_id,
+        continued.caller.conversation_id,
+        "continue",
         Uuid::now_v7(),
     )
     .await
     .unwrap();
-    let refused = error(fx.call(&caller, "memory.update", change).await);
-    assert_eq!(refused.code, Code::ReadOnlySession, "unconfirmed delivery");
+    continued.refused(&fx, "after continue queue").await;
+    // Сопровождение сообщило о конце хода.
+    sqlx::query(
+        "insert into runs(input_command_id, execution_id, conversation_id, started_at, finished_at)
+         values ($1, $2, $3, now(), now())",
+    )
+    .bind(continued.command_id)
+    .bind(continued.caller.execution_id)
+    .bind(continued.caller.conversation_id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    continued.allowed(&fx, "the turn finished").await;
+
+    let retried = NarrowTurn::start(&fx, &author, "Second foreign rule").await;
+    receipt(
+        &fx,
+        retried.command_id,
+        receipts::InputReceipt::AcceptanceUndetermined,
+    )
+    .await;
+    conversations::submit_message(
+        &fx.pool,
+        conversations::SubmitMessage {
+            owner_id: fx.seed.owner_id,
+            conversation_id: retried.caller.conversation_id,
+            key: "retry".into(),
+            content: vec![submit::ContentBlock::Text {
+                text: "again".into(),
+            }],
+            attachment_ids: Vec::new(),
+            retry_of: Some(retried.input_id),
+            received_at: chrono::Utc::now(),
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    retried.refused(&fx, "after retry as new").await;
+    let (next, _) = dispatch_head(&fx, &retried.caller).await;
+    retried
+        .refused(&fx, "the next input is not accepted yet")
+        .await;
+    receipt(&fx, next, receipts::InputReceipt::Accepted).await;
+    retried.allowed(&fx, "a later input was accepted").await;
 }
 
 async fn switch_mode(fx: &Fx, caller: &Caller, mode: &str) {
