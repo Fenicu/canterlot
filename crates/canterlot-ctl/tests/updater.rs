@@ -369,6 +369,37 @@ fn preflight_refuses_a_sticky_target_but_allows_its_retry() {
     );
 }
 
+#[test]
+fn sticky_block_lifts_when_the_failed_target_is_running() {
+    // Прогон на 1.3.0 потерял helper и стал липким, но стек поднялся на 1.3.0 сам.
+    let installed = Version::parse("1.3.0").unwrap();
+    let hub = installed.clone();
+    let mut record = RunRecord::new("run-1", "1.2.0", "1.3.0");
+    record.state = RunState::Failed;
+    record.files_replaced = true;
+    record.sticky_no_restore = true;
+    let next = Version::parse("1.3.1").unwrap();
+    preflight::check_versions(&installed, &hub, &next, Some(&record)).unwrap();
+
+    // Пока на хосте не та версия, что в записи, запрет остаётся.
+    let mut other = record.clone();
+    other.target = "1.2.0".into();
+    assert_eq!(
+        preflight::check_versions(&installed, &hub, &next, Some(&other))
+            .unwrap_err()
+            .code,
+        "no_restore"
+    );
+    // Хаб ещё старой версии: это половинчатое обновление, а не снятый запрет.
+    let old_hub = Version::parse("1.2.0").unwrap();
+    assert_eq!(
+        preflight::check_versions(&installed, &old_hub, &next, Some(&record))
+            .unwrap_err()
+            .code,
+        "half_updated"
+    );
+}
+
 fn service(_name: &str, image: &str, env: Value, bind: &str) -> Value {
     json!({
         "image": image,

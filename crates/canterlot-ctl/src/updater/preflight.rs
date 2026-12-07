@@ -332,6 +332,8 @@ pub fn check_versions(
         && record.state == crate::updater::record::State::Failed
         && record.sticky_no_restore
         && record.target != target.as_str()
+        // Упавшая цель уже работает на хосте: ручное вмешательство удалось, запрет снят.
+        && !(record.target == installed.as_str() && installed == hub)
     {
         // Цель после точки невозврата отказала: новая цель без ручного вмешательства запрещена.
         return Err(Refusal::with_detail(
