@@ -179,6 +179,10 @@ describe('plan_archive', () => {
     const running = card<PlanArchiveData>(made('mcp__canterlot__plan_archive', { numbers: [4, 5] }, null, { working: true }))!;
     expect(running.line).toBe('План: архив 2 задачи');
   });
+
+  it('an_unreadable_answer_falls_back', () => {
+    expect(resolveCard(made('mcp__canterlot__plan_archive', { numbers: [4] }, 'not json'), NOW)).toBeNull();
+  });
 });
 
 describe('plan errors', () => {

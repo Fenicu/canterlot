@@ -298,6 +298,9 @@ describe('share, limits, web, tools', () => {
     expect(toolId('subagent')).toBe('agent.task');
     const resolved = resolveCard(made('subagent', { agent: 'general', description: 'Проверить ленту', prompt: 'Прочитай карточки и скажи, что сломано' }, 'Готово'), NOW)!;
     expect(resolved.line).toBe('Субагент: Проверить ленту');
+    const failed = made('subagent', { agent: 'general', description: 'Проверить ленту', prompt: '…' }, 'boom');
+    failed.state = 'error';
+    expect(resolveCard(failed, NOW)!.word).toMatchObject({ word: 'ошибка' });
   });
 
   it('pi_ask_user_reads_the_header_and_the_numbered_answer', () => {
@@ -307,6 +310,7 @@ describe('share, limits, web, tools', () => {
     expect(resolved.data).toMatchObject({ questions: [{ question: 'Продолжать проверку?', answer: 'Да' }] });
     const headerOnly = resolveCard(made('ask_user', { questions: [{ header: 'Какой браузер?', options: [] }] }, ''), NOW)!;
     expect(headerOnly.line).toBe('Спросила: Какой браузер?');
+    expect(resolveCard(made('ask_user', { questions: 'не список' }, 'text'), NOW)).toBeNull();
   });
 });
 
