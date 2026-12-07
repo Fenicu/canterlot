@@ -577,6 +577,61 @@ async fn last_activity_is_truncated_to_the_minute_and_streaming_emits_no_list_ev
     );
 }
 
+async fn working_ms_alone_emits_derived_changed_no_more_than_once_a_minute(pool: PgPool) {
+    let (s, e) = running(&pool).await;
+    let command = turn(&pool, &s, e, Utc::now() - TimeDelta::minutes(10), None).await;
+    assert_eq!(refresh(&pool, s.conversation_id).await, Refresh::Changed);
+    let emitted = count(
+        &pool,
+        "select count(*) from events where kind='derived_changed'",
+    )
+    .await;
+    // Десять секунд работы — меньше шага события: строка обновляется молча.
+    sqlx::query(
+        "update runs set started_at = started_at - interval '10 seconds' where input_command_id=$1",
+    )
+    .bind(command)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(refresh(&pool, s.conversation_id).await, Refresh::Unchanged);
+    assert_eq!(
+        count(
+            &pool,
+            "select count(*) from events where kind='derived_changed'"
+        )
+        .await,
+        emitted
+    );
+    // Ещё пятьдесят — минута набежала, список должен узнать новое значение.
+    sqlx::query(
+        "update runs set started_at = started_at - interval '50 seconds' where input_command_id=$1",
+    )
+    .bind(command)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(refresh(&pool, s.conversation_id).await, Refresh::Changed);
+    assert_eq!(
+        count(
+            &pool,
+            "select count(*) from events where kind='derived_changed'"
+        )
+        .await,
+        emitted + 2
+    );
+    let working: i64 = sqlx::query_scalar(
+        "select (payload->>'working_ms')::bigint from events where kind='derived_changed' order by scope_seq desc limit 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        working >= 60_000,
+        "payload carries the fresh value: {working}"
+    );
+}
+
 async fn answer_block(
     pool: &PgPool,
     s: &testkit::Seed,
@@ -964,6 +1019,7 @@ async fn derived_notice_cases() {
         missed_notice_is_repaired_by_the_lag_sweep,
         derived_changed_carries_queue_summary_and_last_activity_and_copies_it_to_conversations,
         settings_crunch_or_queue_change_alone_emits_derived_changed_in_both_scopes,
+        working_ms_alone_emits_derived_changed_no_more_than_once_a_minute,
         last_activity_is_truncated_to_the_minute_and_streaming_emits_no_list_event_for_it,
         preview_is_the_plain_last_answer_of_the_finished_turn_in_event_and_list,
         preview_backfill_goes_in_bounded_batches_without_events,

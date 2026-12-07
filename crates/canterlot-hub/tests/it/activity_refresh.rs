@@ -31,6 +31,37 @@ async fn unchanged_refresh_advances_repair_watermark_without_events() {
     assert_eq!(count(&pool, "select count(*) from events").await, events);
 }
 #[tokio::test]
+async fn block_updates_do_not_stand_in_for_stream_progress() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (s, execution) = running(&pool).await;
+    let mark: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("select last_event_at from executions where id=$1")
+            .bind(execution)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query("insert into blocks(block_id,execution_id,conversation_id,kind,state,rev,created_seq,created_at,updated_at) values($1,$2,$3,'text','streaming',1,1,clock_timestamp(),clock_timestamp()+interval '1 minute')")
+        .bind(Uuid::now_v7())
+        .bind(execution)
+        .bind(s.conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let inputs = activity::load_inputs(
+        &mut conn,
+        s.conversation_id,
+        Utc::now(),
+        Duration::from_secs(90),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        inputs.last_event_at, mark,
+        "progress comes from the execution mark written by ingest, not from a block scan"
+    );
+}
+#[tokio::test]
 async fn mark_read_uses_configured_activity_thresholds() {
     let pool = canterlot_hub::testkit::db().await;
     let (s, _) = running(&pool).await;

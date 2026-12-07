@@ -726,14 +726,8 @@ pub async fn load_inputs(
         last_event_at = e
             .try_get::<Option<DateTime<Utc>>, _>("last_event_at")?
             .or(Some(e.try_get("updated_at")?));
-        // Потоковые блоки — тоже свидетельство прогресса, даже если запись журнала
-        // не дошла до `last_event_at`.
-        let block_progress: Option<DateTime<Utc>> =
-            sqlx::query_scalar("select max(updated_at) from blocks where execution_id=$1")
-                .bind(id)
-                .fetch_one(&mut *conn)
-                .await?;
-        last_event_at = last_event_at.max(block_progress);
+        // Потоковые блоки обновляют `executions.last_event_at` тем же приёмом журнала:
+        // отметить прогресс по блокам здесь значило бы прочитать все строки исполнения.
         let detail: Option<Value> = e.try_get("phase_detail")?;
         let metrics:Option<(Value, DateTime<Utc>)>=sqlx::query_as("select mm.executions, mm.observed_at from machine_metrics mm join conversations c on c.machine_id=mm.machine_id where c.id=$1 and mm.observed_at <= $2 and mm.observed_at > $2 - $3 * interval '1 second'")
             .bind(conversation_id).bind(now).bind(stale_after.as_secs_f64()).fetch_optional(&mut *conn).await?;
@@ -952,6 +946,11 @@ pub async fn refresh_with_metrics(
     .await
 }
 
+/// Рабочее время открытого хода растёт на каждом пересчёте, и без порога каждое
+/// обновление списка (15 с) и debounce события слали бы `derived_changed` вдвоём.
+/// Список показывает время крупными шагами, поэтому хватает шага в минуту.
+const WORKING_MS_EVENT_STEP: i64 = 60_000;
+
 async fn refresh_at(
     pool: &PgPool,
     conversation_id: Uuid,
@@ -1078,7 +1077,14 @@ async fn refresh_at(
         {
             since = turn_started_at;
         }
-        if old_state == activity.state.as_str()
+        // В событие уходит текущее значение, а в строке хранится отправленное: иначе
+        // каждое прибавление миллисекунд считалось бы изменением.
+        let working_ms_moved = old
+            .try_get::<i64, _>("working_ms")?
+            .abs_diff(working_ms)
+            >= WORKING_MS_EVENT_STEP.unsigned_abs();
+        if !working_ms_moved
+            && old_state == activity.state.as_str()
             && old.try_get::<DateTime<Utc>, _>("activity_since")? == since
             && old.try_get::<Value, _>("activity_evidence")? == evidence
             && old.try_get::<i32, _>("unread_count")? == unread as i32
@@ -1117,8 +1123,8 @@ async fn refresh_at(
     .bind(snooze_cleared)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("insert into conversation_derived(conversation_id,activity_state,activity_evidence,activity_since,unread_count,queue_queued,pause_reasons,hold_reasons,last_activity_at,effective_model,effective_effort,effective_permission_mode,crunch_enabled,effective_model_resolved,preview,preview_turn_at,snoozed_until,effective_model_previous) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) on conflict(conversation_id) do update set effective_model_resolved=excluded.effective_model_resolved,effective_model_previous=excluded.effective_model_previous,preview=excluded.preview,preview_turn_at=excluded.preview_turn_at,snoozed_until=excluded.snoozed_until, activity_state=excluded.activity_state,activity_evidence=excluded.activity_evidence,activity_since=excluded.activity_since,unread_count=excluded.unread_count,queue_queued=excluded.queue_queued,pause_reasons=excluded.pause_reasons,hold_reasons=excluded.hold_reasons,last_activity_at=excluded.last_activity_at,effective_model=excluded.effective_model,effective_effort=excluded.effective_effort,effective_permission_mode=excluded.effective_permission_mode,crunch_enabled=excluded.crunch_enabled,updated_at=clock_timestamp()")
-        .bind(conversation_id).bind(activity.state.as_str()).bind(&evidence).bind(since).bind(unread as i32).bind(inputs.queue.queued as i32).bind(&pauses).bind(&holds).bind(last_activity).bind(&model).bind(&effort).bind(&permission).bind(crunch).bind(&resolved).bind(&preview).bind(turn_at).bind(snoozed_until).bind(&previous_resolved).execute(&mut *conn).await?;
+    sqlx::query("insert into conversation_derived(conversation_id,activity_state,activity_evidence,activity_since,unread_count,queue_queued,pause_reasons,hold_reasons,last_activity_at,effective_model,effective_effort,effective_permission_mode,crunch_enabled,effective_model_resolved,preview,preview_turn_at,snoozed_until,effective_model_previous,working_ms) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) on conflict(conversation_id) do update set effective_model_resolved=excluded.effective_model_resolved,effective_model_previous=excluded.effective_model_previous,preview=excluded.preview,preview_turn_at=excluded.preview_turn_at,snoozed_until=excluded.snoozed_until, activity_state=excluded.activity_state,activity_evidence=excluded.activity_evidence,activity_since=excluded.activity_since,unread_count=excluded.unread_count,queue_queued=excluded.queue_queued,pause_reasons=excluded.pause_reasons,hold_reasons=excluded.hold_reasons,last_activity_at=excluded.last_activity_at,effective_model=excluded.effective_model,effective_effort=excluded.effective_effort,effective_permission_mode=excluded.effective_permission_mode,crunch_enabled=excluded.crunch_enabled,working_ms=excluded.working_ms,updated_at=clock_timestamp()")
+        .bind(conversation_id).bind(activity.state.as_str()).bind(&evidence).bind(since).bind(unread as i32).bind(inputs.queue.queued as i32).bind(&pauses).bind(&holds).bind(last_activity).bind(&model).bind(&effort).bind(&permission).bind(crunch).bind(&resolved).bind(&preview).bind(turn_at).bind(snoozed_until).bind(&previous_resolved).bind(working_ms).execute(&mut *conn).await?;
     // Конкретная модель приходит, только когда известна: без неё объект настроек прежний.
     let mut settings = json!({"model":model,"effort":effort,"permission_mode":permission});
     if !resolved.is_empty() {
@@ -1241,7 +1247,9 @@ async fn evaluate_subscriptions(
 /// ставшая `idle` корневая сессия идёт в обход столько же, сколько живёт свежесть пуша.
 /// Превью старых сессий обход не пересчитывает: его тихо дописывает `backfill_previews`.
 async fn sweep(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
-    sqlx::query_scalar("select c.id from conversations c left join conversation_derived d on d.conversation_id=c.id where d.conversation_id is null or d.activity_state in ('working','stalled','waiting_for_user') or exists(select 1 from session_subscriptions s where s.target_id=c.id and s.closed_at is null) or exists(select 1 from alarms a where a.state='armed' and a.condition->'session_ids' ? c.id::text) or exists(select 1 from plan_tasks p where p.executor_conversation_id=c.id and p.state='in_progress') or exists(select 1 from hung_rescues h where h.conversation_id=c.id and h.parent_note is not null) or exists(select 1 from nudge_rules nr where nr.conversation_id=c.id and nr.state in ('watching','pending')) or exists(select 1 from executions e where e.conversation_id=c.id and e.state in ('created','starting','running','stopping')) or d.updated_at < (select max(e.committed_at) from events e where e.scope='conversation:'||c.id::text and e.kind not in ('block_delta','derived_changed','scheduled_changed','alarm_changed')) or (c.parent_conversation_id is null and d.activity_state='idle' and d.updated_at > now()-interval '10 minutes' and exists(select 1 from push_settings ps where ps.turn_finished)) order by c.id").fetch_all(pool).await
+    // Сверка с журналом событий нужна только свежим разговорам: события старше срока
+    // хранения (7 дней) уже удалены, и запрос по старой сессии ничего не докажет.
+    sqlx::query_scalar("select c.id from conversations c left join conversation_derived d on d.conversation_id=c.id where d.conversation_id is null or d.activity_state in ('working','stalled','waiting_for_user') or exists(select 1 from session_subscriptions s where s.target_id=c.id and s.closed_at is null) or exists(select 1 from alarms a where a.state='armed' and a.condition->'session_ids' ? c.id::text) or exists(select 1 from plan_tasks p where p.executor_conversation_id=c.id and p.state='in_progress') or exists(select 1 from hung_rescues h where h.conversation_id=c.id and h.parent_note is not null) or exists(select 1 from nudge_rules nr where nr.conversation_id=c.id and nr.state in ('watching','pending')) or exists(select 1 from executions e where e.conversation_id=c.id and e.state in ('created','starting','running','stopping')) or (d.updated_at > now()-interval '7 days' and d.updated_at < (select max(e.committed_at) from events e where e.scope='conversation:'||c.id::text and e.kind not in ('block_delta','derived_changed','scheduled_changed','alarm_changed'))) or (c.parent_conversation_id is null and d.activity_state='idle' and d.updated_at > now()-interval '10 minutes' and exists(select 1 from push_settings ps where ps.turn_finished)) order by c.id").fetch_all(pool).await
 }
 
 /// Сколько сессий за один обход получают превью, посчитанное до этого релиза.
@@ -1449,6 +1457,60 @@ mod tests {
     use super::*;
     use crate::notify::{self, PushSettings};
     use chrono::TimeDelta;
+
+    /// Сверка с журналом событий нужна только свежим разговорам: у старой сессии
+    /// (глубже срока хранения событий) запрос по событиям ничего не решает.
+    #[tokio::test]
+    async fn sweep_skips_the_event_probe_for_conversations_older_than_retention() {
+        let pool = crate::testkit::db().await;
+        let old = crate::testkit::seed(&pool).await;
+        let fresh = crate::testkit::seed(&pool).await;
+        let thresholds = Thresholds::from(&ActivityConfig::default());
+        for id in [old.conversation_id, fresh.conversation_id] {
+            refresh(&pool, id, Utc::now(), &thresholds, Uuid::now_v7())
+                .await
+                .unwrap();
+        }
+        sqlx::query(
+            "update conversation_derived set updated_at=clock_timestamp()-interval '8 days'
+             where conversation_id=$1",
+        )
+        .bind(old.conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "update conversation_derived set updated_at=clock_timestamp()-interval '1 day'
+             where conversation_id=$1",
+        )
+        .bind(fresh.conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let mut tx = crate::db::begin(&pool).await.unwrap();
+        for id in [old.conversation_id, fresh.conversation_id] {
+            events::append(
+                &mut tx,
+                NewEvent {
+                    scope: Scope::Conversation { id },
+                    kind: "conversation_updated",
+                    conversation_id: Some(id),
+                    execution_id: None,
+                    payload: json!({}),
+                    correlation_id: Uuid::now_v7(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let swept = sweep(&pool).await.unwrap();
+        assert!(
+            !swept.contains(&old.conversation_id),
+            "an eight-day-old session was probed: {swept:?}"
+        );
+        assert!(swept.contains(&fresh.conversation_id), "{swept:?}");
+    }
 
     /// Обход обязан видеть недавно осевшую корневую сессию столько же, сколько живёт
     /// свежесть пуша: иначе после перезапуска хаба итог в окне десяти минут теряется.
