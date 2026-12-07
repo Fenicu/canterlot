@@ -85,6 +85,8 @@ pub const CAPABILITY_SHUTDOWN_STOP_V1: &str = "shutdown_stop_v1";
 pub const CAPABILITY_FORGET_CONVERSATION_V1: &str = "forget_conversation_v1";
 /// Воркер отдаёт настроенные MCP-серверы CLI по запросу и присылает подключённые.
 pub const CAPABILITY_MCP_SERVERS_V1: &str = "mcp_servers_v1";
+/// Воркер правит пользовательские MCP-конфигурации по команде владельца.
+pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
 
 /// Носитель раннеров и его связь с потоком управления; создаётся только с `[[runners.ssh]]`.
 struct RunnersLink {
@@ -175,6 +177,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_GOALS_V1,
     CAPABILITY_MEMORY_SCOPE_V1,
     CAPABILITY_MCP_SERVERS_V1,
+    CAPABILITY_MCP_CONFIG_V1,
     CAPABILITY_JOBS_INPLACE_V1,
     CAPABILITY_REMOTE_SPAWN_V1,
     CAPABILITY_RUNNERS_V1,
@@ -1817,6 +1820,10 @@ impl Worker {
             .capabilities
             .iter()
             .any(|cap| cap == CAPABILITY_MCP_SERVERS_V1);
+        let mcp_config_enabled = accepted
+            .capabilities
+            .iter()
+            .any(|cap| cap == CAPABILITY_MCP_CONFIG_V1);
         // Без таблицы `[claude_code]` прямой запрос истории не принимается, что бы ни
         // согласовал хаб.
         let histories_enabled = self.config.claude_code.is_some()
@@ -2043,6 +2050,11 @@ impl Worker {
         let mut mcp_outbound: Option<ControlUp> = None;
         type McpFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
         let mut mcp_operation: Option<McpFuture> = None;
+        // Правки конфигураций идут по одной на машину: файлы и команды CLI не любят гонок.
+        let mut mcp_config_queue: VecDeque<McpConfigRequest> = VecDeque::new();
+        let mut mcp_config_outbound: Option<ControlUp> = None;
+        type McpConfigFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
+        let mut mcp_config_operation: Option<McpConfigFuture> = None;
         // Отчёт сторожа: первый вскоре после подключения, затем раз в 5 минут и сразу,
         // когда свободное место пересекло порог вниз.
         let mut watch_at = Instant::now() + WATCH_FIRST_DELAY;
@@ -2391,6 +2403,49 @@ impl Worker {
                     })
                 }));
             }
+            if mcp_config_operation.is_none()
+                && mcp_config_outbound.is_none()
+                && let Some(request) = mcp_config_queue.pop_front()
+            {
+                let mcp_config = self.config.clone();
+                mcp_config_operation = Some(Box::pin(async move {
+                    let fallback_id = request.request_id.clone();
+                    let fallback_harness = request.harness.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let home =
+                            std::env::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
+                        let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = [
+                            "HOME",
+                            "CODEX_HOME",
+                            "XDG_CONFIG_HOME",
+                            "CLAUDE_CONFIG_DIR",
+                            "PI_CODING_AGENT_DIR",
+                        ]
+                        .into_iter()
+                        .filter_map(|key| std::env::var_os(key).map(|value| (key.into(), value)))
+                        .collect();
+                        let roots = crate::machine::mcp_servers::McpRoots::from_env(
+                            &mcp_config,
+                            &home,
+                            &env,
+                        );
+                        ControlUp {
+                            msg: Some(control_up::Msg::McpConfigResult(
+                                crate::machine::mcp_config::apply(&roots, &request),
+                            )),
+                        }
+                    })
+                    .await
+                    .unwrap_or(ControlUp {
+                        msg: Some(control_up::Msg::McpConfigResult(McpConfigResult {
+                            request_id: fallback_id,
+                            harness: fallback_harness,
+                            code: "not_applied".into(),
+                            detail: String::new(),
+                        })),
+                    })
+                }));
+            }
             if probe_operation.is_none()
                 && let Some(request) = probe_queue.start_next()
             {
@@ -2517,6 +2572,7 @@ impl Worker {
                 || !owner_write_outbound.is_empty()
                 || !project_outbound.is_empty()
                 || mcp_outbound.is_some()
+                || mcp_config_outbound.is_some()
                 || !probe_outbound.is_empty()
                 || !precheck_outbound.is_empty()
                 || lease_outbound.is_some()
@@ -2573,6 +2629,9 @@ impl Worker {
                             }
                         }
                         Some(control_down::Msg::RequestMcpServers(request)) if mcp_enabled => {mcp_next = Some(request);}
+                        Some(control_down::Msg::McpConfig(request)) if mcp_config_enabled => {
+                            if mcp_config_queue.len() < 8 { mcp_config_queue.push_back(request); }
+                        }
                         Some(control_down::Msg::ProbePath(request)) if probe_enabled => {
                             if let Err(request) = probe_queue.submit(request) {
                                 let request_id = request.request_id;
@@ -2727,6 +2786,7 @@ impl Worker {
                     else if let Some(message)=owner_write_outbound.pop_front() {message}
                     else if let Some(message)=project_outbound.pop_front() {message}
                     else if let Some(message)=mcp_outbound.take() {message}
+                    else if let Some(message)=mcp_config_outbound.take() {message}
                     else if let Some(message)=probe_outbound.pop_front() {message}
                     else if let Some(message)=precheck_outbound.pop_front() {message}
                     else if let Some(message)=lease_outbound.take() {message}
@@ -2823,6 +2883,9 @@ impl Worker {
                 }
                 reply=async{mcp_operation.as_mut().unwrap().await}, if mcp_operation.is_some()=>{
                     mcp_operation=None;mcp_outbound=Some(reply);
+                }
+                reply=async{mcp_config_operation.as_mut().unwrap().await}, if mcp_config_operation.is_some()=>{
+                    mcp_config_operation=None;mcp_config_outbound=Some(reply);
                 }
                 changed = async { lease_updates.as_mut().unwrap().changed().await }, if lease_updates.is_some() => {
                     match changed {

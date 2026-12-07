@@ -64,6 +64,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".canterlot.worker.v1.SuggestWorkdirs",
             ".canterlot.worker.v1.WorkdirSuggestions",
             ".canterlot.worker.v1.ReadOwnerInstructions",
+            ".canterlot.worker.v1.McpConfigRequest",
+            ".canterlot.worker.v1.McpSecretPair",
             ".canterlot.worker.v1.OwnerInstructionsOverview",
             ".canterlot.worker.v1.OwnerInstructionsFile",
             ".canterlot.worker.v1.WriteOwnerInstructions",

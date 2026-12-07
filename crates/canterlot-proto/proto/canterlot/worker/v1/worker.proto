@@ -131,6 +131,8 @@ message ControlUp {
     // Только при согласованной возможности mcp_servers_v1: настроенные MCP-серверы
     // каждого CLI на машине. Список читается по запросу и нигде не хранится.
     McpServersOverview mcp_servers = 23;
+    // Только при согласованной возможности mcp_config_v1: итог одной правки конфигурации.
+    McpConfigResult mcp_config_result = 24;
   }
 }
 
@@ -151,6 +153,11 @@ message McpServerInfo {
   // Только хост удалённого сервера, без схемы, учётных данных, пути и запроса.
   string host = 5;
   bool enabled = 6;
+  // Сервер требует входа через браузер; разрешено только удаление.
+  bool needs_auth = 7;
+  // Ключи env и заголовков без значений: форма правки показывает их и «значение скрыто».
+  repeated string env_keys = 8;
+  repeated string header_keys = 9;
 }
 
 message McpCliServers {
@@ -162,11 +169,49 @@ message McpCliServers {
   // Короткий код ошибки чтения; пусто при успехе.
   string error = 4;
   repeated McpServerInfo servers = 5;
+  // SHA-256 файла конфигурации, как его увидел листинг; правка сверяет его.
+  string digest = 6;
 }
 
 message McpServersOverview {
   string request_id = 1;
   repeated McpCliServers clis = 2;
+}
+
+// Одна правка конфигурации MCP. Значения env и заголовков идут только здесь и не
+// пишутся в журнал, события или базу хаба.
+message McpConfigRequest {
+  string request_id = 1;
+  // claude_code, codex, opencode или pi.
+  string harness = 2;
+  // add, edit, remove или enable.
+  string action = 3;
+  string name = 4;
+  string digest = 5;
+  // stdio или http/sse.
+  string transport = 6;
+  // argv локальной команды: первый элемент — команда.
+  repeated string command = 7;
+  string url = 8;
+  repeated McpSecretPair env = 9;
+  repeated McpSecretPair headers = 10;
+  // Для action = enable.
+  bool enabled = 11;
+}
+
+message McpSecretPair {
+  string key = 1;
+  // Пусто и keep = true — оставить прежнее значение из конфига.
+  string value = 2;
+  bool keep = 3;
+}
+
+message McpConfigResult {
+  string request_id = 1;
+  string harness = 2;
+  // ok, config_changed, not_applied, unsupported, invalid_arguments, ...
+  string code = 3;
+  string detail = 4;
 }
 
 // Задача владельца: `spec_json` — те же поля, что у `job_run` (`shell`, `labels`, `source`,
@@ -226,6 +271,8 @@ message ControlDown {
     ProjectInstructionsRequest project_instructions = 19;
     // Только при согласованной возможности mcp_servers_v1.
     RequestMcpServers request_mcp_servers = 20;
+    // Только при согласованной возможности mcp_config_v1: одна правка конфигурации MCP.
+    McpConfigRequest mcp_config = 21;
   }
 }
 

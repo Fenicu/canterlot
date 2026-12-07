@@ -1,0 +1,858 @@
+//! Правка пользовательских MCP-конфигураций CLI с машины.
+//!
+//! Один запрос — одна конфигурация одного CLI. Значения env и заголовков живут
+//! только в этом запросе и в файле: ни журнал, ни диагностика, ни `Debug` их не
+//! печатают. Claude Code правится только своими командами (`add-json -`,
+//! `remove`), остальные — атомарной записью пользовательского файла.
+
+use std::{
+    fs,
+    io::Write as _,
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
+    path::Path,
+    process::{Command, Stdio},
+};
+
+use canterlot_proto::worker::v1::{McpConfigRequest, McpConfigResult, McpSecretPair};
+use serde_json::{Map, Value};
+
+use super::mcp_servers::McpRoots;
+
+/// Имя сервера: то же, что принимает CLI.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "canterlot"
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn key_valid(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn result(request: &McpConfigRequest, code: &str, detail: &str) -> McpConfigResult {
+    McpConfigResult {
+        request_id: request.request_id.clone(),
+        harness: request.harness.clone(),
+        code: code.into(),
+        detail: detail.into(),
+    }
+}
+
+/// Применяет операцию и сам проверяет, что она легла в конфигурацию.
+pub fn apply(roots: &McpRoots, request: &McpConfigRequest) -> McpConfigResult {
+    if !valid_name(&request.name) {
+        return result(request, "invalid_arguments", "invalid server name");
+    }
+    let outcome = match request.harness.as_str() {
+        "claude_code" => claude(roots, request),
+        "codex" => codex(roots, request),
+        "opencode" => opencode(roots, request),
+        "pi" => pi(roots, request),
+        _ => return result(request, "unsupported", "unknown harness"),
+    };
+    match outcome {
+        Ok(()) => result(request, "ok", ""),
+        Err(code) => result(request, code, ""),
+    }
+}
+
+fn code(request: &McpConfigRequest) -> Result<&str, &'static str> {
+    match request.action.as_str() {
+        "add" | "edit" | "remove" | "enable" => Ok(request.action.as_str()),
+        _ => Err("invalid_arguments"),
+    }
+}
+
+fn digest_of(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    Some(super::mcp_servers::digest(&bytes))
+}
+
+fn check_digest(path: &Path, expected: &str) -> Result<(), &'static str> {
+    let actual = digest_of(path).unwrap_or_default();
+    if actual == expected {
+        Ok(())
+    } else {
+        Err("config_changed")
+    }
+}
+
+fn read_text(path: &Path) -> Result<String, &'static str> {
+    match fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes).map_err(|_| "config_invalid"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(_) => Err("config_unreadable"),
+    }
+}
+
+fn reject_special(path: &Path) -> Result<u32, &'static str> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("config_not_regular");
+            }
+            if meta.uid() != rustix::process::getuid().as_raw() {
+                return Err("config_not_owned");
+            }
+            Ok(meta.permissions().mode() & 0o777)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0o600),
+        Err(_) => Err("config_unreadable"),
+    }
+}
+
+/// Атомарная запись: временный файл рядом, тот же режим, fsync файла и каталога.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
+    let mode = reject_special(path)?;
+    let dir = path.parent().ok_or("config_unreadable")?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let temporary = dir.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+    let create = || -> std::io::Result<fs::File> {
+        let mut options = fs::OpenOptions::new();
+        options
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        options.open(&temporary)
+    };
+    let mut file = create().map_err(|_| "config_unreadable")?;
+    let written = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err("config_write_failed");
+    }
+    Ok(())
+}
+
+fn pairs(
+    existing: Option<&Map<String, Value>>,
+    pairs: &[McpSecretPair],
+) -> Result<Map<String, Value>, &'static str> {
+    let mut out = Map::new();
+    for pair in pairs {
+        if !key_valid(&pair.key) {
+            return Err("invalid_arguments");
+        }
+        if pair.keep {
+            let Some(value) = existing.and_then(|map| map.get(&pair.key)) else {
+                return Err("invalid_arguments");
+            };
+            out.insert(pair.key.clone(), value.clone());
+        } else {
+            out.insert(pair.key.clone(), Value::String(pair.value.clone()));
+        }
+    }
+    Ok(out)
+}
+
+fn claude(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static str> {
+    let action = code(request)?;
+    if action == "enable" {
+        return Err("unsupported");
+    }
+    let path = &roots.claude_state;
+    check_digest(path, &request.digest)?;
+    let state = read_json(path)?;
+    let current = state
+        .as_ref()
+        .and_then(|v| v.get("mcpServers"))
+        .and_then(Value::as_object)
+        .and_then(|servers| servers.get(&request.name))
+        .and_then(Value::as_object);
+    let exe = roots.claude_executable.as_deref().ok_or("unsupported")?;
+    if action == "remove" {
+        run_claude(exe, &["mcp", "remove", "-s", "user", &request.name], None)?;
+        return verify_absent(path, &request.name);
+    }
+    if current.is_some_and(needs_auth) {
+        return Err("needs_auth");
+    }
+    let entry = claude_entry(request, current)?;
+    if action == "edit" && current.is_some() {
+        let old = Value::Object(current.cloned().unwrap_or_default());
+        run_claude(exe, &["mcp", "remove", "-s", "user", &request.name], None)?;
+        if let Err(error) = run_claude(
+            exe,
+            &["mcp", "add-json", "-s", "user", &request.name, "-"],
+            Some(serde_json::to_vec(&entry).map_err(|_| "config_invalid")?),
+        ) {
+            let _ = run_claude(
+                exe,
+                &["mcp", "add-json", "-s", "user", &request.name, "-"],
+                Some(serde_json::to_vec(&old).map_err(|_| "config_invalid")?),
+            );
+            return Err(error);
+        }
+    } else {
+        run_claude(
+            exe,
+            &["mcp", "add-json", "-s", "user", &request.name, "-"],
+            Some(serde_json::to_vec(&entry).map_err(|_| "config_invalid")?),
+        )?;
+    }
+    verify_present(path, &request.name)
+}
+
+fn needs_auth(entry: &Map<String, Value>) -> bool {
+    entry.get("oauth").and_then(Value::as_bool).unwrap_or(false)
+        || entry.get("auth").and_then(Value::as_str) == Some("oauth")
+}
+
+fn claude_entry(
+    request: &McpConfigRequest,
+    current: Option<&Map<String, Value>>,
+) -> Result<Value, &'static str> {
+    let mut entry = Map::new();
+    if request.transport == "stdio" {
+        let command = request.command.first().ok_or("invalid_arguments")?;
+        entry.insert("type".into(), Value::String("stdio".into()));
+        entry.insert("command".into(), Value::String(command.clone()));
+        entry.insert(
+            "args".into(),
+            Value::Array(
+                request.command[1..]
+                    .iter()
+                    .map(|arg| Value::String(arg.clone()))
+                    .collect(),
+            ),
+        );
+        let env = pairs(
+            current
+                .and_then(|c| c.get("env"))
+                .and_then(Value::as_object),
+            &request.env,
+        )?;
+        if !env.is_empty() {
+            entry.insert("env".into(), Value::Object(env));
+        }
+    } else {
+        if request.url.is_empty() {
+            return Err("invalid_arguments");
+        }
+        entry.insert(
+            "type".into(),
+            Value::String(
+                if request.transport == "sse" {
+                    "sse"
+                } else {
+                    "http"
+                }
+                .into(),
+            ),
+        );
+        entry.insert("url".into(), Value::String(request.url.clone()));
+        let headers = pairs(
+            current
+                .and_then(|c| c.get("headers"))
+                .and_then(Value::as_object),
+            &request.headers,
+        )?;
+        if !headers.is_empty() {
+            entry.insert("headers".into(), Value::Object(headers));
+        }
+    }
+    Ok(Value::Object(entry))
+}
+
+fn run_claude(exe: &Path, args: &[&str], stdin: Option<Vec<u8>>) -> Result<(), &'static str> {
+    let mut command = Command::new(exe);
+    command
+        .args(args)
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().map_err(|_| "cli_failed")?;
+    if let Some(bytes) = stdin {
+        let mut pipe = child.stdin.take().ok_or("cli_failed")?;
+        pipe.write_all(&bytes).map_err(|_| "cli_failed")?;
+    }
+    let status = child.wait().map_err(|_| "cli_failed")?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("cli_failed")
+    }
+}
+
+fn read_json(path: &Path) -> Result<Option<Value>, &'static str> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|_| "config_invalid")
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err("config_unreadable"),
+    }
+}
+
+fn verify_present(path: &Path, name: &str) -> Result<(), &'static str> {
+    let state = read_json(path)?;
+    let present = state
+        .and_then(|v| v.get("mcpServers").cloned())
+        .and_then(|v| v.get(name).cloned())
+        .is_some();
+    if present { Ok(()) } else { Err("not_applied") }
+}
+
+fn verify_absent(path: &Path, name: &str) -> Result<(), &'static str> {
+    let state = read_json(path)?;
+    let present = state
+        .and_then(|v| v.get("mcpServers").cloned())
+        .and_then(|v| v.get(name).cloned())
+        .is_some();
+    if present { Err("not_applied") } else { Ok(()) }
+}
+
+fn codex(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static str> {
+    let action = code(request)?;
+    let path = &roots.codex_config;
+    check_digest(path, &request.digest)?;
+    let mut doc: toml_edit::DocumentMut = read_text(path)?.parse().map_err(|_| "config_invalid")?;
+    let servers = doc
+        .entry("mcp_servers")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_mut()
+        .ok_or("config_invalid")?;
+    if action == "remove" {
+        servers.remove(&request.name);
+    } else if action == "enable" {
+        let table = servers
+            .get_mut(&request.name)
+            .and_then(toml_edit::Item::as_table_mut)
+            .ok_or("invalid_arguments")?;
+        table["enabled"] = toml_edit::value(request.enabled);
+    } else {
+        let old = servers
+            .get(&request.name)
+            .and_then(toml_edit::Item::as_table);
+        let mut table = old.cloned().unwrap_or_default();
+        table.remove("command");
+        table.remove("args");
+        table.remove("env");
+        table.remove("url");
+        table.remove("http_headers");
+        if request.transport == "stdio" {
+            let command = request.command.first().ok_or("invalid_arguments")?;
+            table["command"] = toml_edit::value(command.clone());
+            let mut args = toml_edit::Array::new();
+            for arg in &request.command[1..] {
+                args.push(arg.clone());
+            }
+            table["args"] = toml_edit::Item::Value(toml_edit::Value::Array(args));
+            let env = pairs_toml(
+                old.and_then(|t| t.get("env"))
+                    .and_then(toml_edit::Item::as_table),
+                &request.env,
+            )?;
+            if !env.is_empty() {
+                table["env"] = toml_edit::Item::Table(env);
+            }
+        } else {
+            if request.url.is_empty() {
+                return Err("invalid_arguments");
+            }
+            table["url"] = toml_edit::value(request.url.clone());
+            let headers = pairs_toml(
+                old.and_then(|t| t.get("http_headers"))
+                    .and_then(toml_edit::Item::as_table),
+                &request.headers,
+            )?;
+            if !headers.is_empty() {
+                table["http_headers"] = toml_edit::Item::Table(headers);
+            }
+        }
+        servers[&request.name] = toml_edit::Item::Table(table);
+    }
+    write_atomic(path, doc.to_string().as_bytes())?;
+    verify_after(path, request)
+}
+
+fn pairs_toml(
+    existing: Option<&toml_edit::Table>,
+    pairs: &[McpSecretPair],
+) -> Result<toml_edit::Table, &'static str> {
+    let mut out = toml_edit::Table::new();
+    for pair in pairs {
+        if !key_valid(&pair.key) {
+            return Err("invalid_arguments");
+        }
+        let value = if pair.keep {
+            existing
+                .and_then(|table| table.get(&pair.key))
+                .and_then(toml_edit::Item::as_str)
+                .ok_or("invalid_arguments")?
+                .to_owned()
+        } else {
+            pair.value.clone()
+        };
+        out[&pair.key] = toml_edit::value(value);
+    }
+    Ok(out)
+}
+
+fn opencode(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static str> {
+    let action = code(request)?;
+    let json = roots.opencode_dir.join("opencode.json");
+    let jsonc = roots.opencode_dir.join("opencode.jsonc");
+    let path = if json.exists() { json } else { jsonc };
+    if path.extension().and_then(|e| e.to_str()) == Some("jsonc") {
+        return Err("jsonc_unsupported");
+    }
+    check_digest(&path, &request.digest)?;
+    let text = read_text(&path)?;
+    if super::mcp_servers::strip_jsonc(&text) != text {
+        return Err("jsonc_unsupported");
+    }
+    let mut root: Value = if text.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str(&text).map_err(|_| "config_invalid")?
+    };
+    let object = root.as_object_mut().ok_or("config_invalid")?;
+    let mcp = object
+        .entry("mcp")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or("config_invalid")?;
+    let servers = if mcp.get("servers").is_some_and(Value::is_object) {
+        mcp.get_mut("servers")
+            .and_then(Value::as_object_mut)
+            .ok_or("config_invalid")?
+    } else if mcp.is_empty() {
+        // Пустой `mcp` — новый вид; старый вид уже содержит записи серверов.
+        mcp.insert("servers".into(), Value::Object(Map::new()));
+        mcp.get_mut("servers")
+            .and_then(Value::as_object_mut)
+            .ok_or("config_invalid")?
+    } else {
+        mcp
+    };
+    if action == "remove" {
+        servers.remove(&request.name);
+    } else if action == "enable" {
+        let entry = servers
+            .get_mut(&request.name)
+            .and_then(Value::as_object_mut)
+            .ok_or("invalid_arguments")?;
+        entry.insert("disabled".into(), Value::Bool(!request.enabled));
+    } else {
+        if servers
+            .get(&request.name)
+            .is_some_and(|v| v.as_object().is_some_and(needs_auth))
+        {
+            return Err("needs_auth");
+        }
+        let old = servers.get(&request.name).and_then(Value::as_object);
+        let mut entry = old.cloned().unwrap_or_default();
+        entry.remove("command");
+        entry.remove("environment");
+        entry.remove("url");
+        entry.remove("headers");
+        if request.transport == "stdio" {
+            entry.insert("type".into(), Value::String("local".into()));
+            entry.insert(
+                "command".into(),
+                Value::Array(
+                    request
+                        .command
+                        .iter()
+                        .map(|arg| Value::String(arg.clone()))
+                        .collect(),
+                ),
+            );
+            let env = pairs(
+                old.and_then(|e| e.get("environment"))
+                    .and_then(Value::as_object),
+                &request.env,
+            )?;
+            if !env.is_empty() {
+                entry.insert("environment".into(), Value::Object(env));
+            }
+        } else {
+            if request.url.is_empty() {
+                return Err("invalid_arguments");
+            }
+            entry.insert("type".into(), Value::String("remote".into()));
+            entry.insert("url".into(), Value::String(request.url.clone()));
+            let headers = pairs(
+                old.and_then(|e| e.get("headers"))
+                    .and_then(Value::as_object),
+                &request.headers,
+            )?;
+            if !headers.is_empty() {
+                entry.insert("headers".into(), Value::Object(headers));
+            }
+        }
+        servers.insert(request.name.clone(), Value::Object(entry));
+    }
+    write_atomic(&path, format!("{root}\n").as_bytes())?;
+    verify_after(&path, request)
+}
+
+fn pi(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static str> {
+    let action = code(request)?;
+    let path = roots.pi_agent_dir.join("mcp.json");
+    check_digest(&path, &request.digest)?;
+    let text = read_text(&path)?;
+    let mut root: Value = if text.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_json::from_str(&text).map_err(|_| "config_invalid")?
+    };
+    let object = root.as_object_mut().ok_or("config_invalid")?;
+    let servers = object
+        .entry("mcpServers")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or("config_invalid")?;
+    if action == "remove" {
+        servers.remove(&request.name);
+    } else if action == "enable" {
+        let entry = servers
+            .get_mut(&request.name)
+            .and_then(Value::as_object_mut)
+            .ok_or("invalid_arguments")?;
+        entry.insert("enabled".into(), Value::Bool(request.enabled));
+    } else {
+        if servers
+            .get(&request.name)
+            .is_some_and(|v| v.as_object().is_some_and(needs_auth))
+        {
+            return Err("needs_auth");
+        }
+        let old = servers.get(&request.name).and_then(Value::as_object);
+        let mut entry = old.cloned().unwrap_or_default();
+        entry.remove("command");
+        entry.remove("args");
+        entry.remove("env");
+        entry.remove("url");
+        entry.remove("headers");
+        if request.transport == "stdio" {
+            let command = request.command.first().ok_or("invalid_arguments")?;
+            entry.insert("command".into(), Value::String(command.clone()));
+            entry.insert(
+                "args".into(),
+                Value::Array(
+                    request.command[1..]
+                        .iter()
+                        .map(|arg| Value::String(arg.clone()))
+                        .collect(),
+                ),
+            );
+            let env = pairs(
+                old.and_then(|e| e.get("env")).and_then(Value::as_object),
+                &request.env,
+            )?;
+            if !env.is_empty() {
+                entry.insert("env".into(), Value::Object(env));
+            }
+        } else {
+            if request.url.is_empty() {
+                return Err("invalid_arguments");
+            }
+            entry.insert("url".into(), Value::String(request.url.clone()));
+            let headers = pairs(
+                old.and_then(|e| e.get("headers"))
+                    .and_then(Value::as_object),
+                &request.headers,
+            )?;
+            if !headers.is_empty() {
+                entry.insert("headers".into(), Value::Object(headers));
+            }
+        }
+        servers.insert(request.name.clone(), Value::Object(entry));
+    }
+    write_atomic(&path, format!("{root}\n").as_bytes())?;
+    verify_after(&path, request)
+}
+
+/// После записи список читается заново: операция не считается сделанной без подтверждения.
+fn verify_after(path: &Path, request: &McpConfigRequest) -> Result<(), &'static str> {
+    let bytes = fs::read(path).map_err(|_| "not_applied")?;
+    let text = String::from_utf8(bytes).map_err(|_| "not_applied")?;
+    let present = match request.harness.as_str() {
+        "codex" => text
+            .parse::<toml::Table>()
+            .ok()
+            .and_then(|t| t.get("mcp_servers").cloned())
+            .and_then(|v| v.as_table().cloned())
+            .is_some_and(|t| t.contains_key(&request.name)),
+        "opencode" => serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("mcp").cloned())
+            .and_then(|v| {
+                v.get("servers")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .or_else(|| v.as_object().cloned())
+            })
+            .is_some_and(|m| m.contains_key(&request.name)),
+        "pi" => serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|v| v.get("mcpServers").cloned())
+            .and_then(|v| v.as_object().cloned())
+            .is_some_and(|m| m.contains_key(&request.name)),
+        _ => false,
+    };
+    if request.action == "remove" {
+        if present { Err("not_applied") } else { Ok(()) }
+    } else if present {
+        Ok(())
+    } else {
+        Err("not_applied")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::mcp_servers::{McpRoots, digest};
+    use std::fs;
+    use std::path::PathBuf;
+
+    const TOKEN: &str = "FAKE-CONFIG-TOKEN-7b3e";
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("canterlot-mcp-config-{}", uuid::Uuid::now_v7()));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn roots(dir: &Temp) -> McpRoots {
+        McpRoots::all_for_tests(
+            dir.path().join("claude/.claude.json"),
+            dir.path().join("codex/config.toml"),
+            dir.path().join("opencode"),
+            dir.path().join("pi"),
+        )
+    }
+
+    fn write(path: &Path, text: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, text).unwrap();
+    }
+
+    fn req(harness: &str, action: &str, name: &str, digest: String) -> McpConfigRequest {
+        McpConfigRequest {
+            request_id: uuid::Uuid::now_v7().to_string(),
+            harness: harness.into(),
+            action: action.into(),
+            name: name.into(),
+            digest,
+            transport: "stdio".into(),
+            command: vec!["npx".into(), "-y".into()],
+            url: String::new(),
+            env: Vec::new(),
+            headers: Vec::new(),
+            enabled: true,
+        }
+    }
+
+    fn filedigest(path: &Path) -> String {
+        digest(&fs::read(path).unwrap())
+    }
+
+    #[test]
+    fn codex_edit_keeps_comments_and_kept_unknown_secret() {
+        let dir = Temp::new();
+        let roots = roots(&dir);
+        let path = &roots.codex_config;
+        write(
+            path,
+            "# owner comment\n[mcp_servers.keep]\ncommand = \"true\"\n",
+        );
+        let add_req = McpConfigRequest {
+            env: vec![McpSecretPair {
+                key: "TOKEN".into(),
+                value: TOKEN.into(),
+                keep: false,
+            }],
+            ..req("codex", "add", "docs", filedigest(path))
+        };
+        assert_eq!(apply(&roots, &add_req).code, "ok");
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains("# owner comment"), "{text}");
+        assert!(text.contains("TOKEN"));
+        assert!(text.contains(TOKEN));
+        // Правка с keep сохраняет прежнее значение, хотя форма его не присылала.
+        let edit = McpConfigRequest {
+            env: vec![McpSecretPair {
+                key: "TOKEN".into(),
+                value: String::new(),
+                keep: true,
+            }],
+            ..req("codex", "edit", "docs", filedigest(path))
+        };
+        assert_eq!(apply(&roots, &edit).code, "ok");
+        assert!(fs::read_to_string(path).unwrap().contains(TOKEN));
+    }
+
+    #[test]
+    fn stale_digest_is_refused_without_touching_the_file() {
+        let dir = Temp::new();
+        let roots = roots(&dir);
+        let path = &roots.codex_config;
+        write(path, "model = \"x\"\n");
+        let before = fs::read_to_string(path).unwrap();
+        let stale = req("codex", "add", "docs", "stale".into());
+        assert_eq!(apply(&roots, &stale).code, "config_changed");
+        assert_eq!(fs::read_to_string(path).unwrap(), before);
+    }
+
+    #[test]
+    fn pi_add_and_remove_only_touch_the_target_entry() {
+        let dir = Temp::new();
+        let roots = roots(&dir);
+        let path = roots.pi_agent_dir.join("mcp.json");
+        write(&path, r#"{"mcpServers":{"keep":{"command":"true"}}}"#);
+        let add = McpConfigRequest {
+            transport: "http".into(),
+            url: "https://mcp.example.test/v1".into(),
+            headers: vec![McpSecretPair {
+                key: "Authorization".into(),
+                value: TOKEN.into(),
+                keep: false,
+            }],
+            ..req("pi", "add", "remote", filedigest(&path))
+        };
+        assert_eq!(apply(&roots, &add).code, "ok");
+        let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["mcpServers"]["keep"]["command"], "true");
+        assert_eq!(
+            value["mcpServers"]["remote"]["headers"]["Authorization"],
+            TOKEN
+        );
+        let remove = req("pi", "remove", "remote", filedigest(&path));
+        assert_eq!(apply(&roots, &remove).code, "ok");
+        let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(value["mcpServers"].get("remote").is_none());
+    }
+
+    #[test]
+    fn opencode_writes_new_shape_and_uses_disabled_flag() {
+        let dir = Temp::new();
+        let roots = roots(&dir);
+        let path = roots.opencode_dir.join("opencode.json");
+        write(&path, "{}");
+        let add = McpConfigRequest {
+            command: vec!["npx".into(), "server".into()],
+            ..req("opencode", "add", "docs", filedigest(&path))
+        };
+        assert_eq!(apply(&roots, &add).code, "ok");
+        let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["mcp"]["servers"]["docs"]["type"], "local");
+        let disable = McpConfigRequest {
+            enabled: false,
+            ..req("opencode", "enable", "docs", filedigest(&path))
+        };
+        assert_eq!(apply(&roots, &disable).code, "ok");
+        let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["mcp"]["servers"]["docs"]["disabled"], true);
+    }
+
+    #[test]
+    fn request_debug_never_prints_secret_values() {
+        let request = McpConfigRequest {
+            command: vec!["npx".into(), "--token".into(), TOKEN.into()],
+            url: format!("https://user:{TOKEN}@mcp.example.test/v1?token={TOKEN}"),
+            env: vec![McpSecretPair {
+                key: "API_KEY".into(),
+                value: TOKEN.into(),
+                keep: false,
+            }],
+            headers: vec![McpSecretPair {
+                key: "Authorization".into(),
+                value: format!("Bearer {TOKEN}"),
+                keep: false,
+            }],
+            ..req("codex", "add", "docs", "d".into())
+        };
+        let text = format!("{request:?}");
+        assert!(!text.contains(TOKEN), "{text}");
+        assert!(text.contains("API_KEY"));
+    }
+
+    #[test]
+    fn claude_command_never_puts_a_token_on_argv() {
+        let dir = Temp::new();
+        let mut roots = roots(&dir);
+        let state = roots.claude_state.clone();
+        write(&state, r#"{"mcpServers":{}}"#);
+        let argv = dir.path().join("argv");
+        let stdin = dir.path().join("stdin");
+        let script = dir.path().join("fake-claude");
+        write(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat > '{}'\nprintf '{{\"mcpServers\":{{\"docs\":' > '{}'\ncat '{}' >> '{}'\nprintf '}}}}' >> '{}'\n",
+                argv.display(),
+                stdin.display(),
+                state.display(),
+                stdin.display(),
+                state.display(),
+                state.display()
+            ),
+        );
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        roots.claude_executable = Some(script);
+        let add_req = McpConfigRequest {
+            env: vec![McpSecretPair {
+                key: "API_KEY".into(),
+                value: TOKEN.into(),
+                keep: false,
+            }],
+            ..req("claude_code", "add", "docs", filedigest(&state))
+        };
+        assert_eq!(apply(&roots, &add_req).code, "ok");
+        let cli_argv = fs::read_to_string(&argv).unwrap();
+        assert!(!cli_argv.contains(TOKEN), "token on argv: {cli_argv}");
+        assert!(cli_argv.contains("add-json"));
+        assert!(fs::read_to_string(&stdin).unwrap().contains(TOKEN));
+        assert!(fs::read_to_string(&state).unwrap().contains(TOKEN));
+    }
+}

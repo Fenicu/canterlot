@@ -35,6 +35,7 @@ pub struct McpRoots {
     pub codex_config: PathBuf,
     pub opencode_dir: PathBuf,
     pub pi_agent_dir: PathBuf,
+    pub claude_executable: Option<PathBuf>,
     pub claude: bool,
     pub codex: bool,
     pub opencode: bool,
@@ -86,6 +87,7 @@ impl McpRoots {
             codex_config: codex_home.join("config.toml"),
             opencode_dir,
             pi_agent_dir,
+            claude_executable: config.claude_code.as_ref().map(|c| c.executable.clone()),
             claude: config.claude_code.is_some(),
             codex: config.codex.is_some(),
             opencode: config.opencode.is_some(),
@@ -105,6 +107,7 @@ impl McpRoots {
             codex_config,
             opencode_dir,
             pi_agent_dir,
+            claude_executable: None,
             claude: true,
             codex: true,
             opencode: true,
@@ -117,6 +120,7 @@ impl McpRoots {
 struct Parsed {
     servers: Vec<McpServerInfo>,
     error: &'static str,
+    digest: String,
 }
 
 fn clean(value: &str, max: usize) -> String {
@@ -219,7 +223,24 @@ fn info(name: &str, scope: &str, server: &Value, local: bool) -> McpServerInfo {
         } else {
             url_host(server)
         },
+        env_keys: keys_of(
+            server
+                .get("env")
+                .or_else(|| server.get("environment"))
+                .and_then(Value::as_object),
+        ),
+        header_keys: keys_of(
+            server
+                .get("headers")
+                .or_else(|| server.get("http_headers"))
+                .and_then(Value::as_object),
+        ),
         // OpenCode выключает сервер полем `disabled: true`, остальные CLI — `enabled: false`.
+        needs_auth: server
+            .get("oauth")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || server.get("auth").and_then(Value::as_str) == Some("oauth"),
         enabled: match server.get("disabled").and_then(Value::as_bool) {
             Some(disabled) => !disabled,
             None => server
@@ -230,10 +251,27 @@ fn info(name: &str, scope: &str, server: &Value, local: bool) -> McpServerInfo {
     }
 }
 
+fn keys_of(map: Option<&serde_json::Map<String, Value>>) -> Vec<String> {
+    map.map(|map| map.keys().take(32).cloned().collect())
+        .unwrap_or_default()
+}
+
 fn parsed(mut servers: Vec<McpServerInfo>, error: &'static str) -> Parsed {
     servers.sort_by(|a, b| a.name.cmp(&b.name));
     servers.truncate(MAX_SERVERS);
-    Parsed { servers, error }
+    Parsed {
+        servers,
+        error,
+        digest: String::new(),
+    }
+}
+
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Claude Code: верхний `mcpServers` — пользовательская область, `projects.*.mcpServers`
@@ -244,8 +282,13 @@ fn read_claude(path: &Path) -> Parsed {
         Ok(None) => return parsed(Vec::new(), ""),
         Err(error) => return parsed(Vec::new(), error),
     };
+    let mut result = parsed(Vec::new(), "");
+    result.digest = digest(&bytes);
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        return parsed(Vec::new(), "config_invalid");
+        return Parsed {
+            error: "config_invalid",
+            ..result
+        };
     };
     let mut out = BTreeMap::new();
     object_servers(
@@ -277,7 +320,11 @@ fn read_claude(path: &Path) -> Parsed {
             );
         }
     }
-    parsed(out.into_values().collect(), "")
+    Parsed {
+        servers: out.into_values().collect(),
+        error: "",
+        digest: result.digest,
+    }
 }
 
 /// Codex: `$CODEX_HOME/config.toml`, таблица `mcp_servers`. Значения не копируются.
@@ -287,11 +334,19 @@ fn read_codex(path: &Path) -> Parsed {
         Ok(None) => return parsed(Vec::new(), ""),
         Err(error) => return parsed(Vec::new(), error),
     };
+    let mut result = parsed(Vec::new(), "");
+    result.digest = digest(&bytes);
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return parsed(Vec::new(), "config_invalid");
+        return Parsed {
+            error: "config_invalid",
+            ..result
+        };
     };
     let Ok(config) = text.parse::<toml::Table>() else {
-        return parsed(Vec::new(), "config_invalid");
+        return Parsed {
+            error: "config_invalid",
+            ..result
+        };
     };
     let Some(servers) = config.get("mcp_servers").and_then(toml::Value::as_table) else {
         return parsed(Vec::new(), "");
@@ -319,13 +374,20 @@ fn read_codex(path: &Path) -> Parsed {
         if let Some(enabled) = table.get("enabled").and_then(toml::Value::as_bool) {
             object.insert("enabled".into(), Value::Bool(enabled));
         }
+        if let Some(auth) = table.get("auth").and_then(toml::Value::as_str) {
+            object.insert("auth".into(), Value::String(auth.into()));
+        }
         out.push(info(&name, "user", &Value::Object(object), false));
     }
-    parsed(out, "")
+    Parsed {
+        servers: out,
+        error: "",
+        digest: result.digest,
+    }
 }
 
 /// JSONC без комментариев и висячих запятых: OpenCode принимает `opencode.jsonc`.
-fn jsonc(text: &str) -> String {
+pub(crate) fn strip_jsonc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut string = false;
@@ -387,11 +449,19 @@ fn read_opencode(dir: &Path) -> Parsed {
     let Some(bytes) = bytes else {
         return parsed(Vec::new(), "");
     };
+    let mut result = parsed(Vec::new(), "");
+    result.digest = digest(&bytes);
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return parsed(Vec::new(), "config_invalid");
+        return Parsed {
+            error: "config_invalid",
+            ..result
+        };
     };
-    let Ok(value) = serde_json::from_str::<Value>(&jsonc(text)) else {
-        return parsed(Vec::new(), "config_invalid");
+    let Ok(value) = serde_json::from_str::<Value>(&strip_jsonc(text)) else {
+        return Parsed {
+            error: "config_invalid",
+            ..result
+        };
     };
     let Some(mcp) = value.get("mcp") else {
         return parsed(Vec::new(), "");
@@ -414,7 +484,11 @@ fn read_opencode(dir: &Path) -> Parsed {
         }
         out.push(info(&name, "user", server, false));
     }
-    parsed(out, "")
+    Parsed {
+        servers: out,
+        error: "",
+        digest: result.digest,
+    }
 }
 
 /// Pi: `$PI_CODING_AGENT_DIR/mcp.json`, таблица `mcpServers`. Проектный `.pi/mcp.json`
@@ -425,8 +499,13 @@ fn read_pi(path: &Path) -> Parsed {
         Ok(None) => return parsed(Vec::new(), ""),
         Err(error) => return parsed(Vec::new(), error),
     };
+    let mut result = parsed(Vec::new(), "");
+    result.digest = digest(&bytes);
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        return parsed(Vec::new(), "config_invalid");
+        return Parsed {
+            error: "config_invalid",
+            ..result
+        };
     };
     let mut out = BTreeMap::new();
     object_servers(
@@ -436,7 +515,11 @@ fn read_pi(path: &Path) -> Parsed {
         false,
         &std::collections::HashSet::new(),
     );
-    parsed(out.into_values().collect(), "")
+    Parsed {
+        servers: out.into_values().collect(),
+        error: "",
+        digest: result.digest,
+    }
 }
 
 fn cli(harness: &str, instaled: bool, parsed: Parsed) -> McpCliServers {
@@ -446,6 +529,7 @@ fn cli(harness: &str, instaled: bool, parsed: Parsed) -> McpCliServers {
         source: "config".into(),
         error: parsed.error.into(),
         servers: parsed.servers,
+        digest: parsed.digest,
     }
 }
 

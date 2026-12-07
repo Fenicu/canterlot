@@ -755,3 +755,37 @@ impl fmt::Debug for crate::enroll::v1::JoinResponse {
             .finish()
     }
 }
+
+impl fmt::Debug for crate::worker::v1::McpSecretPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpSecretPair")
+            .field("key", &self.key)
+            .field("value_bytes", &self.value.len())
+            .field("keep", &self.keep)
+            .finish()
+    }
+}
+
+impl fmt::Debug for crate::worker::v1::McpConfigRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpConfigRequest")
+            .field("request_id", &self.request_id)
+            .field("harness", &self.harness)
+            .field("action", &self.action)
+            .field("name", &self.name)
+            .field("digest", &self.digest)
+            .field("transport", &self.transport)
+            .field("command_items", &self.command.len())
+            .field("url_bytes", &self.url.len())
+            .field(
+                "env_keys",
+                &self.env.iter().map(|p| &p.key).collect::<Vec<_>>(),
+            )
+            .field(
+                "header_keys",
+                &self.headers.iter().map(|p| &p.key).collect::<Vec<_>>(),
+            )
+            .field("enabled", &self.enabled)
+            .finish()
+    }
+}
