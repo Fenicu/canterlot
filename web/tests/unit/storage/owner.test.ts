@@ -23,7 +23,7 @@ describe("storage/owner", () => {
       "canterlot:draft:alice:conv-1",
       JSON.stringify({ text: "Draft for alice" }),
     );
-    localStorage.setItem("canterlot:other_key", "keep_me");
+    localStorage.setItem("other_key", "keep_me");
 
     // Mock caches if available or stub it
     const mockCacheDelete = vi.fn().mockResolvedValue(true);
@@ -51,7 +51,7 @@ describe("storage/owner", () => {
 
     // Check localStorage draft keys purged, other keys kept
     expect(localStorage.getItem("canterlot:draft:alice:conv-1")).toBeNull();
-    expect(localStorage.getItem("canterlot:other_key")).toBe("keep_me");
+    expect(localStorage.getItem("other_key")).toBe("keep_me");
 
     // Check IndexedDB stores were cleared
     const dbBob = await openDb("bob");
@@ -67,12 +67,24 @@ describe("storage/owner", () => {
     await db.put("drafts", "conv-1", { text: "secret" });
     localStorage.setItem("canterlot.theme", "dark");
     localStorage.setItem("canterlot.enter", "newline");
+    localStorage.setItem("canterlot.palette", "aquamarine");
+    localStorage.setItem("canterlot.kids", "{}");
+    localStorage.setItem("canterlot.todo-open", "t1");
+    localStorage.setItem("canterlot.list-tab", "archived");
+    localStorage.setItem("canterlot.updates.dismissed.alice", "{}");
+    localStorage.setItem("canterlot:draft:alice:conv-1", "{}");
     localStorage.setItem("canterlot.draft-tail.conv-1", '{"text":"secret"}');
 
     const changed = await bindOwner({ owner_id: "bob" });
     expect(changed).toBe("changed");
     expect(localStorage.getItem("canterlot.theme")).toBeNull();
     expect(localStorage.getItem("canterlot.enter")).toBeNull();
+    expect(localStorage.getItem("canterlot.palette")).toBeNull();
+    expect(localStorage.getItem("canterlot.kids")).toBeNull();
+    expect(localStorage.getItem("canterlot.todo-open")).toBeNull();
+    expect(localStorage.getItem("canterlot.list-tab")).toBeNull();
+    expect(localStorage.getItem("canterlot.updates.dismissed.alice")).toBeNull();
+    expect(localStorage.getItem("canterlot:draft:alice:conv-1")).toBeNull();
     expect(localStorage.getItem("canterlot.draft-tail.conv-1")).toBeNull();
     expect(
       await (await openDb("alice")).get("drafts", "conv-1"),

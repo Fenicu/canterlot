@@ -167,7 +167,8 @@ export class TimelineModel {
 			this.#entries.set(combined);
 			this.tailDetached = false;
 			this.newerCount = 0;
-			if (trimmed) this.#onTrim();
+			// Хвост заменён целиком: даже без обрезки окна блоки вне его больше не нужны.
+			this.#onTrim();
 			return;
 		}
 		const merged =

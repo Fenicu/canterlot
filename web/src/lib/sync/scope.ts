@@ -58,10 +58,17 @@ export class ScopeSync {
   }
   flushNow(): void { this.batcher.flushNow(); }
   /** Хранилище потеряло часть событий: состояние берётся заново из снимка. */
-  refresh(): void { this.resync(); }
+  refresh(quiet = false): void { this.resync(quiet); }
   incompatible(): void {
     this.unsubscribe(); this.epoch++; this.cancelRetry?.(); this.cancelRetry = undefined;
     this.batcher.flushNow(); this.state.status = 'incompatible';
+  }
+  /** Хаб закрыл подписку причиной, которой эта сборка не знает: вслепую не переподписываемся. */
+  degrade(): void {
+    this.unsubscribe(); this.epoch++; this.loading = false; this.recovering = false;
+    this.cancelRetry?.(); this.cancelRetry = undefined; this.waitingSnapshot = false;
+    this.buffer = []; this.buffered.clear(); this.bytes = 0;
+    this.state.status = 'degraded';
   }
   onTransportOpen(): void {
     this.connected = true;
@@ -124,11 +131,14 @@ export class ScopeSync {
       this.resync();
     }
   }
-  private resync(): void {
+  private resync(quiet = false): void {
     if (!this.started || this.terminal || this.loading || (this.cancelRetry && this.waitingSnapshot)) return;
     this.cancelRetry?.(); this.cancelRetry = undefined;
     this.unsubscribe(); this.epoch++; this.recovering = false; this.buffer = []; this.buffered.clear(); this.bytes = 0;
     const now = this.env.now();
+    // Тихий снимок — обновление данных экрана, а не восстановление после сбоя:
+    // он не копит бюджет повторных снимков и не уводит область в degraded.
+    if (quiet) { void this.snapshot(); return; }
     this.resyncTimes = this.resyncTimes.filter(at => now - at < 60_000);
     this.resyncTimes.push(now); this.env.onResync?.();
     const count = this.resyncTimes.length;

@@ -20,12 +20,12 @@ export function parseServerFrame(text: string): ServerOp | { op: 'unknown' } {
     let valid = false;
     switch (f.op) {
       case 'pong': valid = Number.isFinite(f.t); break;
-      case 'close': valid = f.reason === 'reauth' || f.reason === 'revoked'; break;
+      case 'close': valid = typeof f.reason === 'string'; break;
       case 'subscribed': valid = id && typeof f.scope === 'string' && isSeq(f.head); break;
       case 'unsubscribed': valid = id; break;
       case 'lagged': valid = id && isSeq(f.cursor); break;
-      case 'resync_required': valid = id && ['cursor_too_old', 'cursor_ahead'].includes(f.reason); break;
-      case 'error': valid = (f.id === undefined || id) && ['bad_scope', 'forbidden', 'too_many_subscriptions', 'bad_message'].includes(f.code); break;
+      case 'resync_required': valid = id && typeof f.reason === 'string'; break;
+      case 'error': valid = (f.id === undefined || id) && typeof f.code === 'string'; break;
       case 'event': {
         const e = f.event;
         valid = id && e && typeof e.v === 'number' && typeof e.scope === 'string' && isSeq(e.scope_seq) && isSeq(e.scope_seq_from)

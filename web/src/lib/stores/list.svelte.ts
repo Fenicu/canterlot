@@ -163,7 +163,7 @@ export class ListStore {
   truncated = $state(false);
   unknownKinds = $state(0);
 
-  #sub: { release(): void; resync(): void; readonly status: ScopeStatus } | null = null;
+  #sub: { release(): void; resync(quiet?: boolean): void; readonly status: ScopeStatus } | null = null;
   #onDeleted: ((id: string) => void)[] = [];
   #onBookmark: ((change: BookmarkChange) => void)[] = [];
   #onSnippet: ((payload: { snippet: unknown; deleted: boolean }) => void)[] = [];
@@ -236,9 +236,12 @@ export class ListStore {
     this.#sub = null;
   }
 
-  /** Заново взять снимок: карточка облачного окна живёт вне событий списка. */
-  refresh(): void {
-    this.#sub?.resync();
+  /**
+   * Заново взять снимок: карточка облачного окна живёт вне событий списка.
+   * `quiet` — обновление карточки, а не восстановление: бюджет повторных снимков не тратится.
+   */
+  refresh(quiet = false): void {
+    this.#sub?.resync(quiet);
   }
 
   async search(q: string, filter: ListFilter = "all"): Promise<ListRow[]> {

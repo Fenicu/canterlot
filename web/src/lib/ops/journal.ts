@@ -242,6 +242,9 @@ export class OpJournal {
   }
 
   settle(key: string): void {
+    // Строку сняли заранее или её никогда не было: трогать хранилище незачем,
+    // иначе каждый ввод каждой страницы оставляет вечную метку в #stopped.
+    if (!this.ops.has(key)) return;
     this.#stop(key);
   }
 

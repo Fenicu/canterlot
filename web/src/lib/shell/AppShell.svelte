@@ -21,6 +21,7 @@
   import { trackViewport } from './viewport';
   import { trackTypedText } from './unsaved';
   import { installation, register } from '#lib/pwa/register.js';
+  import { loadLazy, UPDATE_CHECK_EVENT } from '#lib/pwa/lazy.js';
   import type { UpdateController } from '#lib/pwa/update.js';
   import { announce } from '#lib/a11y/announce.js';
   import { clearOwnerPreferences, followSignout, purgeLocal, watchSignout } from '#lib/pwa/signout.js';
@@ -110,28 +111,28 @@
     if (mode !== 'desktop') return;
     const shown = pane.shown;
     if (shown === 'delegation' && !DelegationPanelComponent) {
-      import('#lib/screens/chat/DelegationPanel.svelte').then((m) => {
-        DelegationPanelComponent = m.default;
+      void loadLazy(() => import('#lib/screens/chat/DelegationPanel.svelte'), (value) => {
+        DelegationPanelComponent = value;
       });
     }
     if (shown === 'settings' && !SettingsPanelComponent) {
-      import('#lib/screens/chat/SessionSettings.svelte').then((m) => {
-        SettingsPanelComponent = m.default;
+      void loadLazy(() => import('#lib/screens/chat/SessionSettings.svelte'), (value) => {
+        SettingsPanelComponent = value;
       });
     }
     if (shown === 'messages' && !MessagesPanelComponent) {
-      import('#lib/screens/chat/OwnerMessagesPanel.svelte').then((m) => {
-        MessagesPanelComponent = m.default;
+      void loadLazy(() => import('#lib/screens/chat/OwnerMessagesPanel.svelte'), (value) => {
+        MessagesPanelComponent = value;
       });
     }
     if (shown === 'search' && !SearchPanelComponent) {
-      import('#lib/search/SearchPanel.svelte').then((m) => {
-        SearchPanelComponent = m.default;
+      void loadLazy(() => import('#lib/search/SearchPanel.svelte'), (value) => {
+        SearchPanelComponent = value;
       });
     }
     if (shown === 'alarms' && !AlarmsPanelComponent) {
-      import('#lib/screens/chat/AlarmsPanel.svelte').then((m) => {
-        AlarmsPanelComponent = m.default;
+      void loadLazy(() => import('#lib/screens/chat/AlarmsPanel.svelte'), (value) => {
+        AlarmsPanelComponent = value;
       });
     }
   });
@@ -186,10 +187,11 @@
     void goto(resolve('/c/[id]', { id: card.conversation_id }));
   }
   // Решение по карточке меняет её состояние вне событий списка: пока она открыта, снимок списка
-  // перечитывается, чтобы баннер не висел над уже решённой карточкой.
+  // перечитывается, чтобы баннер не висел над уже решённой карточкой. Это обновление, а не
+  // восстановление: оно не тратит бюджет повторных снимков и не включает красный баннер.
   $effect(() => {
     if (!runtime || runtime.list.cloudCards.length === 0) return;
-    const timer = window.setInterval(() => runtime?.list.refresh(), 60_000);
+    const timer = window.setInterval(() => runtime?.list.refresh(true), 60_000);
     return () => window.clearInterval(timer);
   });
 
@@ -232,6 +234,7 @@
     const incompatible = () => update?.incompatible();
     const checkUpdate = () => { void update?.check().catch(() => undefined); };
     window.addEventListener('canterlot:incompatible', incompatible);
+    window.addEventListener(UPDATE_CHECK_EVENT, checkUpdate);
     window.addEventListener('focus', checkUpdate);
     window.addEventListener('pageshow', checkUpdate);
     window.addEventListener('online', checkUpdate);
@@ -288,6 +291,7 @@
       window.removeEventListener('pageshow', retryRuntime);
       document.removeEventListener('visibilitychange', retryRuntime);
       window.removeEventListener('canterlot:incompatible', incompatible);
+      window.removeEventListener(UPDATE_CHECK_EVENT, checkUpdate);
       window.removeEventListener('focus', checkUpdate);
       window.removeEventListener('pageshow', checkUpdate);
       window.removeEventListener('online', checkUpdate);

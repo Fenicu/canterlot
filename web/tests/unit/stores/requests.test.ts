@@ -170,6 +170,57 @@ describe('RequestsModel', () => {
     expect(model.items.get('req-1')!.winnerDecision).toEqual(decision);
   });
 
+  it('restores_a_queued_decision_as_sending_after_reload', async () => {
+    const db = await openDb('owner-1');
+    const env = new TestEnv();
+    const journal = new OpJournal(db, vi.fn(), env);
+    const decision: DecisionBody = { kind: 'permission', behavior: 'allow' };
+    const op = await journal.begin(
+      'other',
+      { requestId: 'req-1', conversationId: 'conv-1', decision },
+      { conversationId: 'conv-1', persist: true },
+    );
+
+    const model = new RequestsModel('conv-1');
+    model.items.set('req-1', {
+      id: 'req-1',
+      conversationId: 'conv-1',
+      kind: 'permission',
+      state: 'open',
+      payload: { command: 'ls' },
+    });
+
+    model.restoreQueued(journal);
+
+    const item = model.items.get('req-1')!;
+    expect(item.state).toBe('sending');
+    expect(item.opKey).toBe(op.key);
+  });
+
+  it('leaves_a_decision_that_reached_the_hub_open', async () => {
+    const db = await openDb('owner-1');
+    const env = new TestEnv();
+    const journal = new OpJournal(db, vi.fn(), env);
+    const op = await journal.begin(
+      'other',
+      { requestId: 'req-1', conversationId: 'conv-1', decision: { kind: 'permission', behavior: 'allow' } },
+      { conversationId: 'conv-1', persist: true },
+    );
+    op.state = 'committed';
+    const model = new RequestsModel('conv-1');
+    model.items.set('req-1', {
+      id: 'req-1',
+      conversationId: 'conv-1',
+      kind: 'permission',
+      state: 'open',
+      payload: { command: 'ls' },
+    });
+
+    model.restoreQueued(journal);
+
+    expect(model.items.get('req-1')!.state).toBe('open');
+  });
+
   it('op_journal_retries_unknown_decision_with_same_idempotency_key', async () => {
     const db = await openDb('owner-1');
     const env = new TestEnv();

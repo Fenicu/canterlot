@@ -555,6 +555,13 @@ describe("ops/journal", () => {
     expect(refused).toEqual([]);
   });
 
+  it("settle_of_an_unknown_key_does_not_touch_storage", () => {
+    const ops = journal(async () => undefined);
+    const remove = vi.spyOn(db, "delete");
+    ops.settle("never-seen");
+    expect(remove).not.toHaveBeenCalled();
+  });
+
   it("settle_removes_the_record_when_the_server_item_with_the_key_arrives", async () => {
     const ops = journal(async () => ({ id: "inp-1" }));
     const op = await ops.begin(

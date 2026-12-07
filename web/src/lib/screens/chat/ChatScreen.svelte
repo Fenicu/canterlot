@@ -26,6 +26,7 @@
 	import DelegationSheet from './DelegationSheet.svelte';
 	import WorktreeNotice from './WorktreeNotice.svelte';
 	import ConfirmDialog from '#lib/ui/ConfirmDialog.svelte';
+	import { loadLazy } from '#lib/pwa/lazy.js';
 	import { ACCEPT_LABEL, acceptView, type AcceptDetail } from './accept';
 	import { branchingAllowed } from './branch.js';
 	import { rewindingAllowed } from './rewind.js';
@@ -151,35 +152,35 @@
 	});
 
 	$effect(() => {
-		if (showSettings && !SessionSettings) import('./SessionSettings.svelte').then((m) => { SessionSettings = m.default; });
+		if (showSettings && !SessionSettings) void loadLazy(() => import('./SessionSettings.svelte'), (value) => { SessionSettings = value; });
 	});
 	$effect(() => {
-		if (showDiagnostics && !Diagnostics) import('./Diagnostics.svelte').then((m) => { Diagnostics = m.default; });
+		if (showDiagnostics && !Diagnostics) void loadLazy(() => import('./Diagnostics.svelte'), (value) => { Diagnostics = value; });
 	});
 	$effect(() => {
-		if (infoRunId && !InfoSheet) import('./InfoSheet.svelte').then((m) => { InfoSheet = m.default; });
+		if (infoRunId && !InfoSheet) void loadLazy(() => import('./InfoSheet.svelte'), (value) => { InfoSheet = value; });
 	});
 	$effect(() => {
-		if (branchFrom && !BranchSheet) import('./BranchSheet.svelte').then((m) => { BranchSheet = m.default; });
-		if (rewindTo && !RewindSheet) import('./RewindSheet.svelte').then((m) => { RewindSheet = m.default; });
-		if (showMessages && !OwnerMessagesSheet) import('./OwnerMessagesSheet.svelte').then((m) => { OwnerMessagesSheet = m.default; });
+		if (branchFrom && !BranchSheet) void loadLazy(() => import('./BranchSheet.svelte'), (value) => { BranchSheet = value; });
+		if (rewindTo && !RewindSheet) void loadLazy(() => import('./RewindSheet.svelte'), (value) => { RewindSheet = value; });
+		if (showMessages && !OwnerMessagesSheet) void loadLazy(() => import('./OwnerMessagesSheet.svelte'), (value) => { OwnerMessagesSheet = value; });
 	});
 	$effect(() => {
-		if (showBookmarks && !BookmarksSheet) import('./BookmarksSheet.svelte').then((m) => { BookmarksSheet = m.default; });
+		if (showBookmarks && !BookmarksSheet) void loadLazy(() => import('./BookmarksSheet.svelte'), (value) => { BookmarksSheet = value; });
 	});
 	$effect(() => {
-		if (showAlarms && !AlarmsSheet) import('./AlarmsSheet.svelte').then((m) => { AlarmsSheet = m.default; });
-		if (showNudge && !NudgeSheet) import('./NudgeSheet.svelte').then((m) => { NudgeSheet = m.default; });
-		if (showRoute && !RouteSheet) import('./RouteSheet.svelte').then((m) => { RouteSheet = m.default; });
-		if (showGoal && !GoalSheet) import('./GoalSheet.svelte').then((m) => { GoalSheet = m.default; });
-		if (showSide && !SideChat) import('./SideChat.svelte').then((m) => { SideChat = m.default; });
+		if (showAlarms && !AlarmsSheet) void loadLazy(() => import('./AlarmsSheet.svelte'), (value) => { AlarmsSheet = value; });
+		if (showNudge && !NudgeSheet) void loadLazy(() => import('./NudgeSheet.svelte'), (value) => { NudgeSheet = value; });
+		if (showRoute && !RouteSheet) void loadLazy(() => import('./RouteSheet.svelte'), (value) => { RouteSheet = value; });
+		if (showGoal && !GoalSheet) void loadLazy(() => import('./GoalSheet.svelte'), (value) => { GoalSheet = value; });
+		if (showSide && !SideChat) void loadLazy(() => import('./SideChat.svelte'), (value) => { SideChat = value; });
 	});
 	$effect(() => {
-		if (pane.docked && !DockPanel) import('./DelegationPanel.svelte').then((m) => { DockPanel = m.default; });
+		if (pane.docked && !DockPanel) void loadLazy(() => import('./DelegationPanel.svelte'), (value) => { DockPanel = value; });
 	});
 	// Список задач показывается не в каждом ходу: панель догружается вместе с ним.
 	$effect(() => {
-		if (todos && todos.items.length > 0 && !TodoPanel) import('./TodoPanel.svelte').then((m) => { TodoPanel = m.default; });
+		if (todos && todos.items.length > 0 && !TodoPanel) void loadLazy(() => import('./TodoPanel.svelte'), (value) => { TodoPanel = value; });
 	});
 	const listRow = $derived(runtime?.list.items.get(chat.id) ?? null);
 	const childSessions = $derived(

@@ -5,6 +5,18 @@ import { closeOpenJournals } from "#lib/ops/journal.js";
 
 const OWNER_STORAGE_KEY = "canterlot:current_owner";
 const ownerCleanup = new Set<() => void>();
+
+/**
+ * Локальные настройки принадлежат владельцу: палитра, свёрнутые группы, открытая задача,
+ * вкладка списка и закрытые обновления не должны переезжать к другому человеку.
+ */
+export function clearOwnerPreferences(storage: Storage): void {
+  const keys = Array.from({ length: storage.length }, (_, i) => storage.key(i));
+  for (const key of keys)
+    if (key?.startsWith("canterlot.") || key?.startsWith("canterlot:"))
+      storage.removeItem(key);
+}
+
 export function onOwnerRetired(cleanup: () => void): () => void {
   ownerCleanup.add(cleanup);
   return () => ownerCleanup.delete(cleanup);
@@ -62,23 +74,7 @@ export async function bindOwner(
   }
 
   if (typeof localStorage !== "undefined") {
-    const toRemove: string[] = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const key = localStorage.key(i);
-      if (
-        key?.startsWith("canterlot:draft:") ||
-        key?.startsWith("canterlot.draft-tail.") ||
-        key === "canterlot.theme" ||
-        key === "canterlot.enter" ||
-        key === "canterlot.collapsed" ||
-        key === "canterlot.motion"
-      ) {
-        toRemove.push(key);
-      }
-    }
-    for (const k of toRemove) {
-      localStorage.removeItem(k);
-    }
+    clearOwnerPreferences(localStorage);
     localStorage.setItem(OWNER_STORAGE_KEY, newOwnerId);
   }
 

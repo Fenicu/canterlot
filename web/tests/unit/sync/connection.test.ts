@@ -33,6 +33,29 @@ test('close_4401_reconnects_immediately_without_backoff_and_keeps_cursors', asyn
   h.hub.chaos.close4401(); await h.clock.advanceAsync(0);
   expect(h.wire.opens).toBe(2); expect(h.subscription.cursor).toBe('1'); expect(h.manager.status.attempt).toBe(0); h.manager.dispose();
 });
+test('an_unknown_close_reason_degrades_the_scopes_instead_of_dropping_the_frame', async () => {
+  const clock = new FakeClock();
+  let handlers: TransportHandlers | undefined;
+  const transport = {
+    on(h: TransportHandlers) { handlers = h; return () => { handlers = undefined; }; },
+    open() { handlers?.open(); },
+    close() { handlers?.close({ code: 1000, reason: '', opened: true }); },
+    send() { return true; },
+  };
+  const manager = new ConnectionManager({ transport, lifecycle: new TestLifecycle(), now: clock.now, schedule: clock.schedule, rng: clock.rng,
+    probeAuth: async () => 'ok' });
+  const subscription = manager.subscribe(chat, {
+    loadSnapshot: async () => ({ data: null, cursor: '0' }), applySnapshot: vi.fn(), applyEvents: vi.fn(),
+    fetchRange: async () => ({ events: [], head: '0' })
+  });
+  await clock.advanceAsync(0);
+
+  handlers!.message('{"op":"close","reason":"future_reason"}');
+
+  expect(subscription.status).toBe('degraded');
+  expect(manager.status.phase).toBe('live');
+  manager.dispose();
+});
 test('silent_dead_socket_after_resume_is_detected_by_ping_deadline_and_reconnected_from_cursor', async () => {
   const h = await connectionHarness(); append(h.hub, 1); h.hub.flush(); await h.clock.advanceAsync(16);
   const other = h.manager.subscribe('machines', { ...h.applier, loadSnapshot: async () => ({ data: null, cursor: '0' }) });

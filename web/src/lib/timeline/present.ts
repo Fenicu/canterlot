@@ -47,6 +47,8 @@ export function deliveryLabel(
       return "Отклонено";
     case "cancelled":
       return "Отменено";
+    case "unknown":
+      return "Неизвестно";
   }
 }
 
@@ -66,6 +68,8 @@ export function deliveryIndex(state: InputUiState): number {
     case "accepted":
     case "cancelled":
       return 4;
+    case "unknown":
+      return 1;
   }
 }
 

@@ -75,7 +75,7 @@ export class MachinesStore {
 	unknownKinds = $state(0);
 	/** Живые записи ленты обновлений приходят в области машин, без опроса ленты. */
 	onUpdate: ((item: UpdateItem) => void) | null = null;
-	#sub: { release(): void; readonly status: ScopeStatus } | null = null;
+	#sub: { release(): void; resync(): void; readonly status: ScopeStatus } | null = null;
 
 	constructor(
 		private deps: {
@@ -165,7 +165,11 @@ export class MachinesStore {
 		}
 		if (kind === 'machine_report_updated' && event.kind === 'machine_report_updated') {
 			const machine = this.items.get(event.payload.machine_id);
-			if (!machine) return;
+			if (!machine) {
+				// Отчёт новой машины: её ещё нет в окне, полный снимок покажет каталог и сессии.
+				this.#sub?.resync();
+				return;
+			}
 			machine.worker_version = event.payload.worker_version;
 			machine.capabilities = event.payload.capabilities;
 			machine.limits_ok = event.payload.limits_ok;
@@ -173,6 +177,8 @@ export class MachinesStore {
 			// Хаб без поля не знает о не установленных CLI: прежний перечень тогда пуст.
 			machine.missing_harnesses = event.payload.missing_harnesses ?? [];
 			this.items.set(machine.id, { ...machine });
+			// Событие несёт лишь часть полей: каталог, новые CLI и слэш-команды приходят со снимком.
+			this.#sub?.resync();
 			return;
 		}
 		if (kind === 'machine_metrics' && event.kind === 'machine_metrics') {

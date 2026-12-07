@@ -102,6 +102,21 @@ test('too_many_subscriptions_error_is_surfaced_without_reconnecting', async () =
   const h = await harness(); h.sync.onFrame({ op: 'error', id: h.id, code: 'too_many_subscriptions' });
   await h.clock.advanceAsync(60_000); expect(h.sync.status).toBe('degraded'); expect(h.wire.opens).toBe(1); h.dispose();
 });
+test('an_unknown_error_code_degrades_the_scope_instead_of_leaving_it_subscribing', async () => {
+  const h = await harness();
+  h.sync.onFrame({ op: 'error', id: h.id, code: 'future_code' } as never);
+  expect(h.sync.status).toBe('degraded');
+  expect(h.wire.opens).toBe(1);
+  h.dispose();
+});
+test('an_unknown_resync_reason_still_loads_a_snapshot', async () => {
+  const h = await harness();
+  h.sync.onFrame({ op: 'resync_required', id: h.id, reason: 'future_reason', oldest_available_seq: '1' } as never);
+  await h.clock.advanceAsync(0);
+  expect(h.applier.loadSnapshot).toHaveBeenCalledTimes(2);
+  expect(h.sync.status).toBe('live');
+  h.dispose();
+});
 test('merged_event_age_uses_committed_at_from_of_the_oldest_source', async () => {
   const h = await harness(); await h.clock.advanceAsync(100);
   h.sync.onFrame({ op: 'event', id: h.id, event: { ...event('2', '1'), committed_at: new Date(90).toISOString() } });
@@ -167,8 +182,25 @@ test('a_transient_snapshot_failure_is_still_retried', async () => {  const h = a
   expect(vi.mocked(h.applier.loadSnapshot).mock.calls.length).toBeGreaterThan(1);
   h.dispose();
 });
-test('refresh_from_the_store_loads_a_fresh_snapshot_and_resubscribes', async () => {
+test('a_quiet_refresh_does_not_spend_the_resync_budget', async () => {
   const h = await harness();
+  vi.mocked(h.applier.loadSnapshot).mockClear();
+  for (let i = 0; i < 3; i++) {
+    h.sync.refresh(true);
+    await h.clock.advanceAsync(0);
+  }
+  expect(h.sync.status).toBe('live');
+
+  h.hub.chaos.forceResync('cursor_too_old');
+  await h.clock.advanceAsync(0);
+  expect(h.sync.status).toBe('live');
+  h.hub.chaos.forceResync('cursor_too_old');
+  await h.clock.advanceAsync(400);
+  expect(h.sync.status).toBe('live');
+  expect(vi.mocked(h.applier.loadSnapshot).mock.calls.length).toBe(5);
+  h.dispose();
+});
+test('refresh_from_the_store_loads_a_fresh_snapshot_and_resubscribes', async () => {  const h = await harness();
   h.sync.refresh(); await h.clock.advanceAsync(0);
   expect(h.applier.loadSnapshot).toHaveBeenCalledTimes(2); expect(h.sync.status).toBe('live'); h.dispose();
 });

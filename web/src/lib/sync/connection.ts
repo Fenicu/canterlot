@@ -143,7 +143,10 @@ export class ConnectionManager {
     if (op.op === 'unknown') return;
     if (op.op === 'close') {
       if (op.reason === 'revoked') { this.revoke(); return; }
-      this.restart(); return;
+      if (op.reason === 'reauth') { this.restart(); return; }
+      // Неизвестная причина: рвать рабочий сокет наугад нельзя, но и делать вид, что область жива, тоже.
+      for (const slot of this.scopes.values()) slot.sync.degrade();
+      return;
     }
     if (op.op === 'pong' && op.t === this.ping?.t) { this.cancelPing?.(); this.cancelPing = undefined; this.ping = undefined; }
     for (const slot of this.scopes.values()) slot.sync.onFrame(op);
@@ -177,7 +180,7 @@ export class ConnectionManager {
     }
     this.schedule(() => this.tick(), 1000);
   }
-  subscribe(scope: ScopeName, applier: ScopeApplier): { release(): void; resync(): void; readonly status: ScopeStatus; readonly cursor: string } {
+  subscribe(scope: ScopeName, applier: ScopeApplier): { release(): void; resync(quiet?: boolean): void; readonly status: ScopeStatus; readonly cursor: string } {
     if (this.disposed) throw new Error('connection_disposed');
     let slot = this.scopes.get(scope);
     // Отпущенный слот с чужим получателем доставлял бы события уже закрытому хранилищу.
@@ -205,7 +208,7 @@ export class ConnectionManager {
     const current = slot; let released = false;
     return {
       get status() { return current.sync.status; }, get cursor() { return current.sync.cursor; },
-      resync: () => { if (!released && !this.disposed) current.sync.refresh(); },
+      resync: (quiet = false) => { if (!released && !this.disposed) current.sync.refresh(quiet); },
       release: () => {
         if (released || this.disposed) return;
         released = true; current.refs--;

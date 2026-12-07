@@ -208,7 +208,7 @@ let svgPurify: DOMPurifyInstance | undefined;
 export function sanitizeSvg(markup: string): string {
   if (typeof window === 'undefined') return '';
   if (!svgPurify) svgPurify = createDOMPurify(window);
-  return svgPurify.sanitize(markup, {
+  const clean = svgPurify.sanitize(markup, {
     USE_PROFILES: { svg: true, svgFilters: true },
     ADD_ATTR: [
       'id', 'class', 'viewBox', 'width', 'height', 'x', 'y', 'x1', 'x2', 'y1', 'y2',
@@ -223,6 +223,16 @@ export function sanitizeSvg(markup: string): string {
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: true
   });
+  // Ссылку с target браузер открывает как чужую вкладку: opener ей не нужен ни в каком случае.
+  const doc = new DOMParser().parseFromString(clean, 'image/svg+xml');
+  if (doc.querySelector('parsererror')) return clean;
+  let changed = false;
+  for (const anchor of doc.querySelectorAll('a[target]')) {
+    if (anchor.getAttribute('rel') === 'noopener noreferrer') continue;
+    anchor.setAttribute('rel', 'noopener noreferrer');
+    changed = true;
+  }
+  return changed ? new XMLSerializer().serializeToString(doc.documentElement) : clean;
 }
 
 type MermaidModule = typeof import('mermaid');

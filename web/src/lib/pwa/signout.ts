@@ -1,6 +1,6 @@
 import type { Idb } from "#lib/storage/idb.js";
 import { purgeAllStores, retireStorage } from "#lib/storage/idb.js";
-import { retireOwner } from "#lib/storage/owner.js";
+import { retireOwner, clearOwnerPreferences } from "#lib/storage/owner.js";
 import { stopDraftWriters } from "#lib/drafts/store.js";
 import { stopDraftSyncs } from "#lib/drafts/sync.js";
 import { closeOpenJournals } from "#lib/ops/journal.js";
@@ -104,9 +104,4 @@ export async function followSignout(deps: {
   deps.reload();
 }
 
-export function clearOwnerPreferences(storage: Storage): void {
-  const keys = Array.from({ length: storage.length }, (_, i) => storage.key(i));
-  for (const key of keys)
-    if (key?.startsWith("canterlot.") || key?.startsWith("canterlot:"))
-      storage.removeItem(key);
-}
+export { clearOwnerPreferences } from "#lib/storage/owner.js";

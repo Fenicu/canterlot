@@ -199,6 +199,24 @@ export class RequestsModel {
     }
   }
 
+  /**
+   * После перезагрузки журнал ещё держит решение, а снимок показывает запрос открытым:
+   * карточка должна оставаться в «отправляю», иначе второй ответ обгонит первый.
+   */
+  restoreQueued(journal: Pick<OpJournal, 'ops'>): void {
+    for (const op of journal.ops.values()) {
+      if (op.kind !== 'other' || op.state === 'committed' || op.state === 'refused') continue;
+      const body = asRecord(op.body);
+      const id = typeof body.requestId === 'string' ? body.requestId : '';
+      if (!id || body.decision === undefined) continue;
+      const item = this.items.get(id);
+      if (!item || item.state !== 'open') continue;
+      item.state = 'sending';
+      item.opKey = op.key;
+      item.retry = unconfirmed(op) ? op.lastFailure : undefined;
+    }
+  }
+
   /** Строка истории: та же запись запроса, что и в снимке, только с местом в ленте. */
   ingestHistory(row: { id: string; request_kind: string; state: string; request_payload: unknown; created_at?: string; decision_payload?: unknown }): RequestItem {
     this.ingestSnapshot([{ ...row, kind: row.request_kind }]);

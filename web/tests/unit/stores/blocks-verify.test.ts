@@ -180,8 +180,41 @@ describe("block verification", () => {
     expect(blocks.get(BLOCK)!.text).toBe(text);
   });
 
-  it("refetches_the_block_when_the_omitted_final_checksum_does_not_match", async () => {
+  it("a_replayed_omitted_final_does_not_reverify_a_block_that_is_already_final", async () => {
     const blocks = new Map<string, BlockModel>();
+    const text = "готово";
+    const checksum = await sha256Hex(text);
+    const io: BlockIO = {
+      sha256Hex,
+      fetchContent: () => {
+        throw new Error("no_refetch");
+      },
+    };
+    await drive(
+      blocks,
+      [started(), delta(0, 1, text), final(text, checksum, false)],
+      io,
+    );
+    let fetched = 0;
+    let hashes = 0;
+    const sync = await drive(blocks, [noTextFinal("не тот")], {
+      sha256Hex: () => {
+        hashes++;
+        return Promise.resolve("00");
+      },
+      fetchContent: () => {
+        fetched++;
+        throw new Error("no_refetch");
+      },
+    });
+    expect(fetched).toBe(0);
+    expect(hashes).toBe(0);
+    expect(sync.diagnostics).toEqual([]);
+    expect(blocks.get(BLOCK)!.checksum).toBe(checksum);
+    expect(blocks.get(BLOCK)!.text).toBe(text);
+  });
+
+  it("refetches_the_block_when_the_omitted_final_checksum_does_not_match", async () => {    const blocks = new Map<string, BlockModel>();
     const assembled = "черновик";
     const stored = "готовый ответ";
     const checksum = await sha256Hex(stored);

@@ -11,7 +11,9 @@ export type InputUiState =
 	| 'accepted'
 	| 'acceptance_unconfirmed'
 	| 'cancelled'
-	| 'rejected';
+	| 'rejected'
+	/** Хаб прислал состояние, которого эта сборка не знает. */
+	| 'unknown';
 
 export type InputPlacement = 'strip' | 'feed' | 'none';
 

@@ -141,4 +141,18 @@ describe("sanitizeSvg", () => {
     expect(clean).not.toContain("script");
     expect(clean).not.toContain("onclick");
   });
+
+  it("forces rel on every anchor that opens a new context", () => {
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">' +
+      '<a href="https://example.test/x" target="_blank"><text>внешняя</text></a>' +
+      '<a href="/qr#token"><text>своя</text></a></svg>';
+    const clean = sanitizeSvg(svg);
+    const doc = new DOMParser().parseFromString(clean, "image/svg+xml");
+    const anchors = [...doc.querySelectorAll("a")];
+    expect(anchors.find((node) => node.getAttribute("target"))?.getAttribute("rel")).toBe(
+      "noopener noreferrer",
+    );
+    expect(anchors.find((node) => !node.getAttribute("target"))?.getAttribute("rel")).toBeNull();
+  });
 });

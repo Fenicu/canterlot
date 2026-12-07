@@ -409,6 +409,8 @@ function applyFinal(
   if (ev.kind !== "block_final") return [];
   const payload = ev.payload;
   const block = ensure(blocks, payload.block_id);
+  // Финальное тело уже стоит: повтор финала (в том числе без текста) его не сверяет и не догружает.
+  if (block.state === "final") return [];
   block.finishedAt = at(ev);
   block.checksum = payload.checksum;
   // Хаб оставляет сводку начала блока, если финал своей не принёс.

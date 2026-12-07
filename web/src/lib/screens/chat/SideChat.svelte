@@ -42,6 +42,8 @@
 	let error = $state<string | null>(null);
 	let opening = $state(false);
 	let closing = $state(false);
+	/** Лист закрыли, пока хаб создавал копию: пришедшую аренду нужно сразу отпустить. */
+	let alive = true;
 
 	async function send(text: string) {
 		const id = chat?.id;
@@ -64,8 +66,15 @@
 		try {
 			const response = await createSideChat(parent.id);
 			const id = response.data.conversation_id;
-			lease = leaseChatSession(id);
-			chat = await lease.chat;
+			const next = leaseChatSession(id);
+			lease = next;
+			const opened = await next.chat;
+			if (!alive) {
+				next.release();
+				if (lease === next) lease = null;
+				return;
+			}
+			chat = opened;
 		} catch (err: unknown) {
 			error = errorText(err, 'Не удалось открыть боковой чат');
 		} finally {
@@ -92,14 +101,20 @@
 
 	// Открытие и закрытие листа не останавливают копию: отпускается только подписка ленты.
 	onMount(() => {
+		alive = true;
 		void open();
 		return () => {
+			alive = false;
 			lease?.release();
 			lease = null;
 		};
 	});
 
-	onDestroy(() => lease?.release());
+	onDestroy(() => {
+		alive = false;
+		lease?.release();
+		lease = null;
+	});
 
 	let sentSerial = -1;
 	$effect(() => {

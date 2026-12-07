@@ -690,6 +690,28 @@ describe("записи незнакомого вида", () => {
   });
 });
 
+describe("неизвестное состояние ввода", () => {
+  it("не выдаёт его за очередь", () => {
+    const chat = chatOf();
+    apply(
+      chat,
+      ev(
+        "input_queued",
+        {
+          input_id: "i1",
+          input_seq: "1",
+          idempotency_key: "k1",
+          state: "queued",
+          content: [{ type: "text", text: "привет" }],
+        },
+        "1",
+      ),
+      ev("input_state_changed", { input_id: "i1", state: "future_state" }, "2"),
+    );
+    expect(chat.inputs.get("k1")?.state).toBe("unknown");
+  });
+});
+
 describe("отправленный ввод после пропущенного input_queued", () => {
   const committed = (key: string) => ({
     key,
@@ -752,5 +774,91 @@ describe("отправленный ввод после пропущенного 
 
     expect(chat.inputs.has("k-saving")).toBe(true);
     expect(chat.inputs.has("k-queued")).toBe(true);
+  });
+});
+
+describe("замена хвоста ленты", () => {
+  const call = "00000000-0000-4000-8000-00000000c001";
+  const child = "00000000-0000-4000-8000-00000000c002";
+
+  it("освобождает блоки субагента, на которые больше не ссылается окно", () => {
+    const chat = chatOf();
+    snapshot(chat, {
+      history: {
+        items: [
+          {
+            ...blockItem(1),
+            id: call,
+            block_kind: "tool_call",
+            tool_name: "Agent",
+            content: "",
+            content_bytes: 0,
+          } as HistoryItem,
+          {
+            ...blockItem(2),
+            id: child,
+            parent_block_id: call,
+            content: "ответ субагента",
+          } as HistoryItem,
+        ],
+      },
+    });
+    expect(chat.blocks.has(call)).toBe(true);
+    expect(chat.blocks.has(child)).toBe(true);
+
+    snapshot(chat, { history: { items: [] } });
+
+    expect(chat.blocks.has(call)).toBe(false);
+    expect(chat.blocks.has(child)).toBe(false);
+  });
+
+  it("замена тела блоком истории снимает ожидающие дельты и старую догрузку", () => {
+    const chat = chatOf();
+    const id = "00000000-0000-4000-8000-00000000c003";
+    apply(
+      chat,
+      ev(
+        "block_started",
+        {
+          block_id: id,
+          rev: 0,
+          kind: "text",
+          input_command_id: null,
+          parent_block_id: null,
+          agent: "a",
+          model: "m",
+          tool_name: null,
+          summary: null,
+          approved_by: null,
+        },
+        "1",
+      ),
+      ev("block_delta", { block_id: id, base_rev: 0, rev: 1, append: "A" }, "2"),
+    );
+    const block = chat.blocks.get(id)!;
+    // Так выглядит блок после дыры: дельта ждёт догрузки тела.
+    block.pending.push({ base: 5, rev: 6, append: "B" });
+    block.state = "stale";
+    block.sawGap = true;
+    expect(block.pending).toHaveLength(1);
+    const ticket = block.ticket;
+
+    snapshot(chat, {
+      history: {
+        items: [
+          {
+            ...blockItem(1),
+            id,
+            content: "тело из истории",
+            rev: 6,
+            state: "streaming",
+          } as HistoryItem,
+        ],
+      },
+    });
+
+    expect(block.body).toBe("тело из истории");
+    expect(block.pending).toEqual([]);
+    expect(block.ticket).toBeGreaterThan(ticket);
   });
 });

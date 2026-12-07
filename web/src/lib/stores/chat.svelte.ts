@@ -23,7 +23,6 @@ import {
   type BlockPage,
 } from "./blocks";
 import { utf8Length } from "./blocks";
-import { isSubagentCall } from "#lib/timeline/rows.js";
 import type { ModelDirection } from "#lib/format/modelResolution.js";
 import {
   assignFeedSeq,
@@ -313,12 +312,13 @@ const SERVER_STATES = new Set<InputUiState>([
   "acceptance_unconfirmed",
   "cancelled",
   "rejected",
+  "unknown",
 ]);
 
 function asState(value: string): InputUiState {
   return SERVER_STATES.has(value as InputUiState)
     ? (value as InputUiState)
-    : "queued";
+    : "unknown";
 }
 
 /** Состояния, в которых сообщение уже отправлено, но ход по нему ещё не принят. */
@@ -753,8 +753,6 @@ export class ChatStore {
       if (entry.kind === "block") keep.push(entry.block.id);
     for (const entry of this.#laneLive.get())
       if (entry.kind === "block") keep.push(entry.block.id);
-    for (const block of this.blocks.values())
-      if (isSubagentCall(block)) keep.push(block.id);
     pruneBlocks(this.blocks, keep);
   }
 
@@ -2067,6 +2065,8 @@ export class ChatStore {
     if (data.nudge_events) this.nudgeEvents = data.nudge_events;
     if (data.continuation !== undefined) this.continuation = data.continuation ?? null;
     if (data.open_requests) this.requests.reconcileSnapshot(data.open_requests);
+    // Решение, записанное до перезагрузки, ещё в журнале: карточка не должна снова стать открытой.
+    this.requests.restoreQueued(this.deps.ops);
     // Секретные запросы приходят списком: история их не знает и событий прошлого не повторяет.
     void this.loadSecretRequests().catch(() => undefined);
     if (data.todos) this.todos.ingestSnapshot(data.todos);
@@ -2311,6 +2311,10 @@ export class ChatStore {
         block.state === "stale" ||
         block.body === "");
     if (replace) {
+      // Тело из истории полнее прежнего: догрузка, начатая за него, уже не та, а ожидающие
+      // дельты легли бы поверх нового тела и удвоили текст.
+      ++block.ticket;
+      block.pending.length = 0;
       block.body = item.content;
       block.bytes = utf8Length(item.content);
       block.rev = item.rev;
