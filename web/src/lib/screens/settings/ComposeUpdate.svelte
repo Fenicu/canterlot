@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from 'svelte';
   import type { components } from '#lib/api/generated/openapi.js';
   import { errorText } from '#lib/api/errors.js';
+  import { NetworkError } from '#lib/api/http.js';
   import { COPY_DONE, COPY_FAILED } from '#lib/render/copy.js';
   import { composeUpdateCommand, releaseNumber, RELEASES_URL } from '#lib/updates/compose.js';
   import {
@@ -132,18 +133,29 @@
     if (!latest || applying) return;
     applying = true;
     actionError = '';
-    const next: PendingApply = { version: latest.version, started_at: new Date().toISOString() };
+    // Повтор той же заявки идёт с прежним ключом: хаб вернёт тот же ход, а не заведёт второй.
+    const retry = pending && pending.version === latest.version ? pending : null;
+    const next: PendingApply = retry ?? {
+      version: latest.version,
+      started_at: new Date().toISOString(),
+      idempotency_key: crypto.randomUUID()
+    };
     if (store) writePendingApply(store, next);
     pending = next;
     try {
-      await client.apply(latest.version, crypto.randomUUID());
+      await client.apply(latest.version, next.idempotency_key);
       confirming = false;
       onapplied?.(next);
       pollOutcome();
     } catch (err) {
       actionError = errorText(err, 'Не удалось запустить обновление');
-      if (store) clearPendingApply(store);
-      pending = null;
+      if (err instanceof NetworkError) {
+        // Связь пропала, но заявка могла дойти: ключ остаётся, ход читается дальше.
+        pollOutcome();
+      } else {
+        if (store) clearPendingApply(store);
+        pending = null;
+      }
     } finally {
       applying = false;
     }

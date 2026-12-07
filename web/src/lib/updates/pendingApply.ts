@@ -14,6 +14,8 @@ export const HOST_INSTRUCTIONS =
 export interface PendingApply {
 	version: string;
 	started_at: string;
+	/** Ключ повтора: с ним хаб узнаёт повторную заявку и не заводит второй ход. */
+	idempotency_key: string;
 }
 
 export interface PendingStorage {
@@ -37,9 +39,12 @@ export function readPendingApply(storage: PendingStorage): PendingApply | null {
 		if (!isRecord(parsed)) return null;
 		const version = parsed.version;
 		const startedAt = parsed.started_at;
+		const key = parsed.idempotency_key;
 		if (typeof version !== 'string' || !/^\d+\.\d+\.\d+$/.test(version)) return null;
 		if (typeof startedAt !== 'string' || !Number.isFinite(Date.parse(startedAt))) return null;
-		return { version, started_at: startedAt };
+		// Без ключа повтор после сетевого сбоя завёл бы второй ход: такую запись не берём.
+		if (typeof key !== 'string' || key.length === 0) return null;
+		return { version, started_at: startedAt, idempotency_key: key };
 	} catch {
 		return null;
 	}

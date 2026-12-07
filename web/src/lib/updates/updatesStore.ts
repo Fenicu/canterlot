@@ -8,32 +8,13 @@ import { compareVersions } from '#lib/version.js';
 export type UpdatesView = components['schemas']['UpdatesView'];
 export type LatestRelease = components['schemas']['LatestRelease'];
 export type ApplyView = components['schemas']['ApplyView'];
+export type RunView = components['schemas']['RunView'];
 
 export const DISMISSED_KEY = 'canterlot.update-dismissed';
 
 export interface DismissStorage {
 	getItem(key: string): string | null;
 	setItem(key: string, value: string): void;
-}
-
-export interface ApplyRun {
-	run_id: string;
-}
-
-/** Запись хода обновления: поля схемы 1, знакомые PWA. */
-export interface UpdateRun {
-	schema?: number;
-	id?: string;
-	from?: string;
-	target?: string;
-	state?: string;
-	helper?: string | null;
-	steps?: { at: string; text: string }[];
-	outcome?: string | null;
-	error_code?: string | null;
-	sticky_no_restore?: boolean;
-	started_at?: string;
-	finished_at?: string | null;
 }
 
 export interface HubReleaseApi {
@@ -67,10 +48,6 @@ export function hubReleaseApi(): HubReleaseApi {
 			).data;
 		}
 	};
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /** Выпуск новее установленного: назад кнопка не ведёт. */
@@ -165,17 +142,16 @@ export function isDismissed(storage: DismissStorage, version: string): boolean {
 
 const ACTIVE_STATES = new Set(['downloading', 'verifying', 'applying', 'waiting_init', 'restoring']);
 
-/** Запись хода из ответа хаба; незнакомая форма не должна ломать экран. */
-export function runOf(view: UpdatesView | null): UpdateRun | null {
-	const run: unknown = view?.updater?.run;
-	return isRecord(run) ? (run as UpdateRun) : null;
+/** Запись хода из ответа хаба; отсутствие записи — это не ход. */
+export function runOf(view: UpdatesView | null): RunView | null {
+	return view?.updater?.run ?? null;
 }
 
-export function runActive(run: UpdateRun | null): boolean {
+export function runActive(run: RunView | null): boolean {
 	return !!run?.state && ACTIVE_STATES.has(run.state);
 }
 
-export function runSettled(run: UpdateRun | null): boolean {
+export function runSettled(run: RunView | null): boolean {
 	return !!run && !runActive(run);
 }
 
@@ -191,7 +167,7 @@ const STATE_TEXT: Record<string, string> = {
 	failed: 'Обновление остановлено'
 };
 
-export function runStateText(run: UpdateRun | null): string {
+export function runStateText(run: RunView | null): string {
 	if (!run?.state) return '';
 	return STATE_TEXT[run.state] ?? `Состояние обновления: ${run.state}`;
 }
@@ -206,20 +182,31 @@ const ERROR_TEXT: Record<string, string> = {
 	low_disk: 'Не хватает места для обновления',
 	verify_failed: 'Файлы выпуска не прошли проверку',
 	file_dropped: 'В новом выпуске нет файла, который использует установка',
-	pull_failed: 'Файлы выпуска не скачались, прежняя версия осталась',
+	updater_rejected: 'Обновлялка не приняла заявку: версии протокола не совпадают',
+	pull_failed: 'Не удалось скачать новые образы: прежняя версия осталась',
 	timeout: 'Обновление не уложилось в 30 минут и остановлено',
 	helper_lost: 'Помощник обновления пропал: итог неизвестен, повторите обновление',
-	restore_failed: 'Не удалось вернуть прежнюю версию: посмотрите журнал на хосте'
+	restore_failed: 'Не удалось вернуть прежнюю версию: посмотрите журнал на хосте',
+	file_missing: 'В выпуске не нашёлся файл, нужный установке',
+	hub_unhealthy: 'Новый хаб не запустился или не отвечает',
+	service_failed: 'Одна из служб установки не запустилась',
+	init_not_started: 'Подготовка новой версии так и не началась',
+	init_exit_3: 'Подготовка новой версии не удалась до миграций: прежняя версия возвращена',
+	init_failed: 'Подготовка новой версии завершилась с ошибкой'
 };
 
 /** Итог словами: без машинных кодов, с версией, если она известна. */
-export function runOutcomeText(run: UpdateRun | null): string {
+export function runOutcomeText(run: RunView | null): string {
 	if (!run) return '';
 	if (run.outcome === 'done') {
 		return run.target ? `Установлена версия ${run.target}` : 'Обновление завершено';
 	}
-	const code = run.error_code ?? run.outcome ?? '';
-	if (code && ERROR_TEXT[code]) return ERROR_TEXT[code];
+	if (run.error_code) {
+		return (
+			ERROR_TEXT[run.error_code] ??
+			`Обновление остановлено: неизвестная причина «${run.error_code}»`
+		);
+	}
 	if (run.outcome === 'restored') return 'Прежняя версия возвращена';
 	if (run.outcome === 'failed') return 'Обновление не удалось. Подробности в журнале обновлялки';
 	return runStateText(run);

@@ -9,8 +9,9 @@ import {
 	isUpdateNewer,
 	readDismissedVersion,
 	runOf,
+	runOutcomeText,
 	unavailableReasonText,
-	type UpdateRun
+	type RunView
 } from '#lib/updates/updatesStore.js';
 
 type UpdatesView = components['schemas']['UpdatesView'];
@@ -28,6 +29,24 @@ const view = (latest: UpdatesView['latest'], updater: UpdatesView['updater'] = {
 function memory() {
 	const map = new Map<string, string>();
 	return { map, getItem: (key: string) => map.get(key) ?? null, setItem: (key: string, value: string) => { map.set(key, value); } };
+}
+
+function runView(overrides: Partial<RunView> = {}): RunView {
+	return {
+		schema: 1,
+		id: 'run-1',
+		from: '1.2.2',
+		target: '1.3.0',
+		state: 'applying',
+		helper: null,
+		steps: [],
+		outcome: null,
+		error_code: null,
+		sticky_no_restore: false,
+		started_at: '2026-12-07T10:00:00.000Z',
+		finished_at: null,
+		...overrides
+	};
 }
 
 describe('состояние обновления установки', () => {
@@ -71,10 +90,44 @@ describe('состояние обновления установки', () => {
 		expect(isUpdateNewer(view({ version: '1.3.0', published_at: '', notes_markdown: '' }))).toBe(true);
 	});
 
-	it('run_record_is_read_tolerantly', () => {
-		const run: UpdateRun = { state: 'applying', from: '1.2.2', target: '1.3.0', steps: [] };
-		expect(runOf(view(null, { available: true, reason: null, run: run as unknown as Record<string, never> }))).toEqual(run);
+	it('run_record_is_read_from_the_view', () => {
+		const run = runView();
+		expect(runOf(view(null, { available: true, reason: null, run }))).toEqual(run);
 		expect(runOf(view(null))).toBeNull();
-		expect(runOf(view(null, { available: true, reason: null, run: 'unknown' as unknown as Record<string, never> }))).toBeNull();
+	});
+
+	it('pull_failed_is_shown_as_a_failure_with_its_sentence', () => {
+		expect(runOutcomeText(runView({ outcome: 'restored', error_code: 'pull_failed' }))).toBe(
+			'Не удалось скачать новые образы: прежняя версия осталась'
+		);
+	});
+
+	it('unknown_run_code_falls_back_to_a_sentence_naming_the_code', () => {
+		const text = runOutcomeText(runView({ outcome: 'failed', error_code: 'mystery_code' }));
+		expect(text).toContain('mystery_code');
+		expect(text).not.toBe('Обновление не удалось. Подробности в журнале обновлялки');
+	});
+
+	it('every_known_run_code_has_a_plain_sentence', () => {
+		const restored = new Set(['pull_failed', 'init_exit_3']);
+		for (const code of [
+			'pull_failed',
+			'timeout',
+			'helper_lost',
+			'restore_failed',
+			'file_missing',
+			'hub_unhealthy',
+			'service_failed',
+			'init_not_started',
+			'init_exit_3',
+			'init_failed'
+		]) {
+			const text = runOutcomeText(
+				runView({ outcome: restored.has(code) ? 'restored' : 'failed', error_code: code })
+			);
+			expect(text.length).toBeGreaterThan(0);
+			expect(text).not.toContain(code);
+			expect(text).not.toBe('Обновление не удалось. Подробности в журнале обновлялки');
+		}
 	});
 });

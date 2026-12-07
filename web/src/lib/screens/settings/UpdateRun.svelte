@@ -3,13 +3,13 @@
     runOutcomeText,
     runSettled,
     runStateText,
-    type UpdateRun
+    type RunView
   } from '#lib/updates/updatesStore.js';
   import { HOST_INSTRUCTIONS, pendingPhase, UPDATE_DOCS_URL, type PendingApply } from '#lib/updates/pendingApply.js';
 
   // Ход обновления из хаба или местная заявка, пока хаб перезапускается.
   let { run = null, pending = null, now = Date.now() }: {
-    run?: UpdateRun | null;
+    run?: RunView | null;
     pending?: PendingApply | null;
     now?: number;
   } = $props();

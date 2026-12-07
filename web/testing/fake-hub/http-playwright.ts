@@ -1512,6 +1512,29 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
       return;
     }
     api.hubReleaseApplyCalls.push({ version: body.version, key });
+    // Ход обновления в форме схемы 1: PWA читает его из того же ответа, что и настоящий хаб.
+    api.hubRelease = {
+      ...api.hubRelease,
+      updater: {
+        ...api.hubRelease.updater,
+        available: true,
+        reason: null,
+        run: {
+          schema: 1,
+          id: 'run-local',
+          from: api.hubRelease.current,
+          target: body.version,
+          state: 'applying',
+          helper: null,
+          steps: [],
+          outcome: null,
+          error_code: null,
+          sticky_no_restore: false,
+          started_at: new Date().toISOString(),
+          finished_at: null
+        }
+      }
+    };
     await route.fulfill({ status: 202, headers: headers(), json: { run_id: 'run-local' } });
   });
 

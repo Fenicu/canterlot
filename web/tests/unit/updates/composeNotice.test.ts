@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import type { components } from '#lib/api/generated/openapi.js';
+import { NetworkError } from '#lib/api/http.js';
 import ComposeUpdate from '#lib/screens/settings/ComposeUpdate.svelte';
 import { readPendingApply, PENDING_KEY, type PendingStorage } from '#lib/updates/pendingApply.js';
 import type { HubReleaseApi } from '#lib/updates/updatesStore.js';
@@ -89,6 +90,27 @@ describe('settings/compose update release notice', () => {
 		expect(apply.mock.calls[0]?.[1]).toEqual(expect.any(String));
 		expect(storage.map.get(PENDING_KEY)).toContain('1.3.0');
 		expect(readPendingApply(storage)?.version).toBe('1.3.0');
+	});
+
+	it('retry_after_network_error_sends_the_same_idempotency_key', async () => {
+		const apply = vi
+			.fn<(version: string, key: string) => Promise<{ run_id: string }>>()
+			.mockRejectedValueOnce(new NetworkError('hub_unavailable'))
+			.mockResolvedValueOnce({ run_id: 'run-1' });
+		show({
+			updates: view({ updater: { available: true, reason: null, run: null } }),
+			api: { get: async () => view(), check: async () => view(), apply },
+			storage: memory()
+		});
+		button('Обновить установку')!.click();
+		flushSync();
+		button('Продолжить')!.click();
+		await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+		await vi.waitFor(() => expect(document.body.textContent).toContain('Хаб недоступен'));
+		button('Продолжить')!.click();
+		await vi.waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+		expect(apply.mock.calls[0]?.[1]).toBeTruthy();
+		expect(apply.mock.calls[1]?.[1]).toBe(apply.mock.calls[0]?.[1]);
 	});
 
 	it('unavailable_reason_is_shown', () => {
