@@ -196,45 +196,6 @@ async fn answer(
     }))
 }
 
-/// Пауза `user_stop`, которую поставил `session_interrupt` этого же родителя, снимается его
-/// следующим сообщением, как продолжение очереди владельцем. Пауза остаётся, если в очереди
-/// есть другая причина или последней остановкой либо продолжением распорядился владелец.
-/// Вызывается под очередью цели.
-async fn lift_interrupt_pause(
-    conn: &mut PgConnection,
-    caller: &Caller,
-    sender: Uuid,
-    target: Uuid,
-) -> Result<(), ToolError> {
-    let ours: bool = sqlx::query_scalar(
-        "select exists(
-           select 1 from conversations c join queue_state q on q.conversation_id=c.id
-           where c.id=$1 and c.owner_id=$2 and c.parent_conversation_id=$3
-             and q.pause_reasons='[{\"reason\":\"user_stop\"}]'::jsonb
-             and (select k.key from idempotency_keys k
-                  where k.owner_id=$2 and k.conversation_id=$1
-                    and k.operation in ('request_stop','request_stop_execution','continue_queue')
-                  order by k.created_at desc, k.key desc limit 1) like $4)",
-    )
-    .bind(target)
-    .bind(caller.owner_id)
-    .bind(sender)
-    .bind(format!("{}%", super::control::INTERRUPT_KEY_PREFIX))
-    .fetch_one(&mut *conn)
-    .await?;
-    if ours {
-        crate::delivery::control::continue_queue_in_tx(
-            conn,
-            caller.owner_id,
-            target,
-            caller.call_id,
-        )
-        .await
-        .map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
-    }
-    Ok(())
-}
-
 pub async fn send(
     context: &ToolContext,
     caller: &Caller,
@@ -303,7 +264,6 @@ async fn send_in_tx(
     if domains.len() != 2 || !access::same_domain(domains[0].as_deref(), domains[1].as_deref()) {
         return Err(ToolError::new(ToolErrorCode::SessionNotFound));
     }
-    lift_interrupt_pause(conn, caller, sender.id, target_id).await?;
     let now = Utc::now();
     let depth = access::current_depth(conn, sender.id).await?;
     if args.attachment_ids.is_empty()

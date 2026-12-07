@@ -396,6 +396,61 @@ async fn send_queues_for_a_stopped_target_and_says_so(pool: PgPool) {
     );
 }
 
+/// Остановка владельцем переживает прерывание и сообщение родителя: прерывание хода
+/// очередь не возобновляет (delivery.md, Q-5).
+async fn parent_interrupt_and_send_keep_the_owners_stop(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    sqlx::query("update conversations set parent_conversation_id=$2, spawn_depth=1 where id=$1")
+        .bind(f.b)
+        .bind(f.a)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let live = executions::start(&f.pool, f.owner, f.b, Uuid::now_v7())
+        .await
+        .unwrap();
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        executions::set_state(&f.pool, live.execution_id, state, None, Uuid::now_v7())
+            .await
+            .unwrap();
+    }
+    let stopped = canterlot_hub::delivery::control::request_stop_execution(
+        &f.pool,
+        f.owner,
+        f.b,
+        false,
+        "owner-stop",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        stopped,
+        canterlot_hub::delivery::control::StopExecutionOutcome::Requested { .. }
+    ));
+    let interrupted = f
+        .call(f.a, "sessions.interrupt", json!({"session_id": f.b}))
+        .await
+        .unwrap();
+    assert_eq!(interrupted["status"], "interrupted");
+    let sent = f.send(f.a, f.b, "продолжай").await.unwrap();
+    assert_eq!(sent["target_paused"], true, "{sent}");
+    assert!(
+        sent["hint"]
+            .as_str()
+            .unwrap()
+            .contains("paused by the owner"),
+        "{sent}"
+    );
+    let pauses: Value =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(f.b)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(pauses, json!([{"reason": "user_stop"}]));
+}
+
 async fn send_dedups_within_window(pool: PgPool) {
     let f = Fx::new(pool).await;
     let first = f.send(f.a, f.b, "одно и то же").await.unwrap();
@@ -1076,6 +1131,7 @@ async fn send_and_dedup_cases() {
         send_marks_origin_and_prefix,
         send_refuses_itself_strangers_and_bad_arguments,
         send_queues_for_a_stopped_target_and_says_so,
+        parent_interrupt_and_send_keep_the_owners_stop,
         send_dedups_within_window,
         dedup_ends_when_the_first_input_is_finished,
         dedup_does_not_spend_the_rate_limit_and_rearms_with_the_input_still_queued,
