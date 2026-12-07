@@ -1,0 +1,671 @@
+//! Проверки перед обновлением: сам updater и его окружение, версии, воспроизведение
+//! запуска владельца и свободное место. Всё, что не совпало, — отказ с машинным кодом;
+//! установка до отказа не меняется.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::{
+    cli::Version,
+    updater::{
+        docker::{Compose, Container, Docker},
+        record::RunRecord,
+    },
+};
+
+/// Коды отказа API. Набор зафиксирован контрактом с хабом.
+pub mod codes {
+    pub const RUNNING: &str = "running";
+    pub const HALF_UPDATED: &str = "half_updated";
+    pub const DOWNGRADE_REFUSED: &str = "downgrade_refused";
+    pub const UNKNOWN_RELEASE: &str = "unknown_release";
+    pub const NO_RESTORE: &str = "no_restore";
+    pub const ENVIRONMENT_MISMATCH: &str = "environment_mismatch";
+    pub const LOW_DISK: &str = "low_disk";
+    pub const VERIFY_FAILED: &str = "verify_failed";
+    pub const FILE_DROPPED: &str = "file_dropped";
+    pub const UNAVAILABLE: &str = "unavailable";
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub code: &'static str,
+    /// Имена, а не значения: в окружении и путях бывают секреты.
+    pub detail: Option<String>,
+}
+
+impl Refusal {
+    pub fn new(code: &'static str) -> Self {
+        Self { code, detail: None }
+    }
+
+    pub fn with_detail(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: Some(detail.into()),
+        }
+    }
+}
+
+/// Итог самопроверки. Недоступность — это не ошибка процесса: `serve` продолжает
+/// отвечать `/status`, а `/apply` отказывает кодом `unavailable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfCheck {
+    pub available: bool,
+    pub reason: Option<String>,
+    pub installed: Option<Version>,
+    pub self_id: String,
+    pub self_image: String,
+    pub project: String,
+    pub install_host: PathBuf,
+    pub workdir: PathBuf,
+    pub config_files: Vec<PathBuf>,
+    pub env_file: Option<PathBuf>,
+    /// Домашний каталог хоста: по нему compose раскрывает `~` в путях томов.
+    pub home: Option<PathBuf>,
+}
+
+impl SelfCheck {
+    fn unavailable(reason: &str) -> Self {
+        Self {
+            available: false,
+            reason: Some(reason.into()),
+            installed: None,
+            self_id: String::new(),
+            self_image: String::new(),
+            project: String::new(),
+            install_host: PathBuf::new(),
+            workdir: PathBuf::new(),
+            config_files: Vec::new(),
+            env_file: None,
+            home: None,
+        }
+    }
+
+    pub fn refusal(&self) -> Refusal {
+        Refusal::with_detail(
+            codes::UNAVAILABLE,
+            self.reason.as_deref().unwrap_or("unavailable"),
+        )
+    }
+}
+
+pub async fn self_check(docker: &Docker, install: &Path) -> SelfCheck {
+    let hostname = std::env::var("HOSTNAME").ok();
+    let home = std::env::var_os("CANTERLOT_HOST_HOME").map(PathBuf::from);
+    self_check_with(docker, install, hostname.as_deref(), home.as_deref()).await
+}
+
+/// `hostname` — имя контейнера, в котором работает этот процесс; `home` — домашний
+/// каталог владельца на хосте. Оба значения приходят из окружения compose, не от хаба.
+pub async fn self_check_with(
+    docker: &Docker,
+    install: &Path,
+    hostname: Option<&str>,
+    home: Option<&Path>,
+) -> SelfCheck {
+    // Версию читаем до Docker: она ещё пригодится в отчёте о недоступности.
+    let installed = compose_header_version(install.join("compose.yaml"));
+    let info = match docker.info().await {
+        Ok(info) => info,
+        Err(_) => {
+            return SelfCheck {
+                installed,
+                ..SelfCheck::unavailable("docker_unavailable")
+            };
+        }
+    };
+    if info.os_type != "linux" {
+        return SelfCheck::unavailable("not_linux");
+    }
+    if !matches!(info.architecture.as_str(), "x86_64" | "amd64") {
+        return SelfCheck::unavailable("unsupported_arch");
+    }
+    if info
+        .security_options
+        .iter()
+        .any(|option| option.eq_ignore_ascii_case("name=rootless"))
+    {
+        return SelfCheck::unavailable("rootless_docker");
+    }
+    if info
+        .security_options
+        .iter()
+        .any(|option| option.contains("userns"))
+    {
+        return SelfCheck::unavailable("userns_remap");
+    }
+    if info
+        .operating_system
+        .to_ascii_lowercase()
+        .contains("docker desktop")
+    {
+        return SelfCheck::unavailable("docker_desktop");
+    }
+    let version = match docker.version().await {
+        Ok(version) => version,
+        Err(_) => return SelfCheck::unavailable("docker_version_unavailable"),
+    };
+    if version.server.os != "linux" {
+        return SelfCheck::unavailable("not_linux");
+    }
+    let (Some(server), Some(min), Some(client)) = (
+        api_version(&version.server.api_version),
+        api_version(&version.server.min_api_version),
+        api_version(&version.client.api_version),
+    ) else {
+        return SelfCheck::unavailable("docker_api_unknown");
+    };
+    if server < min || server > client {
+        return SelfCheck::unavailable("docker_api_unsupported");
+    }
+    let Some(hostname) = hostname.filter(|name| !name.is_empty()) else {
+        return SelfCheck::unavailable("hostname_unknown");
+    };
+    let containers = match docker.inspect(hostname).await {
+        Ok(containers) => containers,
+        Err(_) => return SelfCheck::unavailable("self_container_missing"),
+    };
+    let Some(own) = containers.into_iter().find(|container| {
+        container
+            .config
+            .labels
+            .get("com.docker.compose.service")
+            .is_some_and(|service| service == "updater")
+    }) else {
+        return SelfCheck::unavailable("self_container_missing");
+    };
+    let label = |name: &str| own.config.labels.get(name).cloned().unwrap_or_default();
+    let project = label("com.docker.compose.project");
+    if project.is_empty() {
+        return SelfCheck::unavailable("compose_labels_missing");
+    }
+    let workdir = PathBuf::from(label("com.docker.compose.project.working_dir"));
+    let config_files: Vec<PathBuf> = label("com.docker.compose.project.config_files")
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if workdir.as_os_str().is_empty() || config_files.is_empty() {
+        return SelfCheck::unavailable("compose_labels_missing");
+    }
+    let Some(install_host) = own
+        .mounts
+        .iter()
+        .find(|mount| mount.destination == "/install")
+        .map(|mount| PathBuf::from(&mount.source))
+    else {
+        return SelfCheck::unavailable("install_not_mounted");
+    };
+    if install_host.as_os_str().is_empty() || !install_host.is_absolute() {
+        return SelfCheck::unavailable("install_not_mounted");
+    }
+    if trim_slashes(&workdir) != trim_slashes(&install_host) {
+        return SelfCheck::unavailable("working_dir_mismatch");
+    }
+    let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
+        return SelfCheck::unavailable("host_home_missing");
+    };
+    let env_file = {
+        let raw = label("com.docker.compose.project.environment_file");
+        let first = raw.split(',').map(str::trim).find(|part| !part.is_empty());
+        first.map(PathBuf::from)
+    };
+    SelfCheck {
+        available: true,
+        reason: None,
+        installed,
+        self_id: own.id,
+        self_image: own.config.image,
+        project,
+        install_host,
+        workdir,
+        config_files,
+        env_file,
+        home: Some(home.to_path_buf()),
+    }
+}
+
+fn trim_slashes(path: &Path) -> String {
+    path.to_string_lossy().trim_end_matches('/').to_owned()
+}
+
+/// Сравнимая версия API Docker: `1.47` → (1, 47).
+fn api_version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.split('.');
+    Some((
+        parts.next()?.parse().ok()?,
+        parts.next().unwrap_or("0").parse().ok()?,
+    ))
+}
+
+/// Версия из первой строки файла выпуска: `# canterlot X.Y.Z: …`.
+pub fn header_version(text: &str) -> Option<Version> {
+    let first = text.lines().next()?;
+    let rest = first.strip_prefix("# canterlot ")?;
+    let token = rest
+        .split(|ch: char| ch.is_whitespace() || ch == ':')
+        .next()?;
+    Version::parse(token).ok()
+}
+
+pub fn compose_header_version(path: impl AsRef<Path>) -> Option<Version> {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| header_version(&text))
+}
+
+/// Правила версий и повторной попытки. `installed` — файл установки, `hub` — версия
+/// работающего хаба, `target` — запрошенная цель.
+pub fn check_versions(
+    installed: &Version,
+    hub: &Version,
+    target: &Version,
+    previous: Option<&RunRecord>,
+) -> Result<(), Refusal> {
+    let retry = previous.is_some_and(|record| record.target == target.as_str());
+    if installed != hub && !retry {
+        return Err(Refusal::with_detail(
+            codes::HALF_UPDATED,
+            format!("installed {} but the hub runs {}", installed, hub),
+        ));
+    }
+    if target.key() <= installed.key() {
+        return Err(Refusal::with_detail(
+            codes::DOWNGRADE_REFUSED,
+            format!("installed {}, requested {}", installed, target),
+        ));
+    }
+    if let Some(record) = previous
+        && record.sticky_no_restore
+        && record.target != target.as_str()
+    {
+        // Цель после точки невозврата отказала: новая цель без ручного вмешательства запрещена.
+        return Err(Refusal::with_detail(
+            codes::NO_RESTORE,
+            format!(
+                "target {} failed after migrations; retry it or fix the host",
+                record.target
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Воспроизведённый запуск владельца: compose-файлы, окружение и контейнеры проекта.
+#[derive(Debug, Clone)]
+pub struct Environment {
+    pub compose: Compose,
+    pub containers: Vec<Container>,
+    pub services: BTreeMap<String, ServiceConfig>,
+}
+
+impl Environment {
+    pub fn postgres(&self) -> Option<&Container> {
+        self.containers.iter().find(|container| {
+            container
+                .config
+                .labels
+                .get("com.docker.compose.service")
+                .is_some_and(|service| service == "postgres")
+        })
+    }
+
+    /// Образы сервисов из нового compose-файла, без повторов.
+    pub fn images(&self) -> Vec<String> {
+        let mut images: Vec<String> = self
+            .services
+            .values()
+            .map(|service| service.image.clone())
+            .filter(|image| !image.is_empty())
+            .collect();
+        images.sort();
+        images.dedup();
+        images
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ComposeConfig {
+    #[serde(default)]
+    pub services: BTreeMap<String, ServiceConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ServiceConfig {
+    #[serde(default)]
+    pub image: String,
+    #[serde(default)]
+    pub environment: Option<Value>,
+    #[serde(default)]
+    pub volumes: Vec<VolumeConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct VolumeConfig {
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub target: String,
+}
+
+/// Запускает `docker compose config` в одноразовом контейнере: serve видит файлы только
+/// в `/install`, а владельцу нужны пути хоста и его `HOME`. Вывод наружу не печатается.
+pub async fn reproduce(
+    docker: &Docker,
+    check: &SelfCheck,
+    state: &Path,
+) -> Result<Environment, Refusal> {
+    let ids = docker
+        .project_ids(&check.project, true)
+        .await
+        .map_err(|_| Refusal::with_detail(codes::ENVIRONMENT_MISMATCH, "project_unreadable"))?;
+    let containers = docker
+        .inspect_many(&ids)
+        .await
+        .map_err(|_| Refusal::with_detail(codes::ENVIRONMENT_MISMATCH, "project_unreadable"))?;
+    let compose = Compose {
+        project: check.project.clone(),
+        workdir: check.workdir.clone(),
+        files: check.config_files.clone(),
+        env_file: check.env_file.clone(),
+        home: check.home.clone(),
+    };
+    let args = config_helper_argv(check, state);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = docker
+        .run(crate::updater::docker::Invocation::args(&refs))
+        .await
+        .map_err(|_| Refusal::with_detail(codes::ENVIRONMENT_MISMATCH, "compose_config_failed"))?;
+    if !output.succeeded() {
+        return Err(Refusal::with_detail(
+            codes::ENVIRONMENT_MISMATCH,
+            "compose_config_failed",
+        ));
+    }
+    let config: ComposeConfig = serde_json::from_str(&output.stdout).map_err(|_| {
+        Refusal::with_detail(codes::ENVIRONMENT_MISMATCH, "compose_config_unreadable")
+    })?;
+    let differences = compare(&config, &containers);
+    if !differences.is_empty() {
+        return Err(Refusal::with_detail(
+            codes::ENVIRONMENT_MISMATCH,
+            differences.join(", "),
+        ));
+    }
+    Ok(Environment {
+        compose,
+        containers,
+        services: config.services,
+    })
+}
+
+/// argv одноразового контейнера, который печатает нормализованный compose-файл.
+pub fn config_helper_argv(check: &SelfCheck, _state: &Path) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--read-only",
+        "--security-opt",
+        "no-new-privileges",
+        "--cap-drop",
+        "ALL",
+        "--entrypoint",
+        "docker",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect();
+    if let Some(home) = &check.home {
+        args.push("-e".into());
+        args.push(format!("HOME={}", home.display()));
+    }
+    let install = check.install_host.display();
+    args.push("-v".into());
+    args.push(format!("{install}:{install}:rw"));
+    if let Some(env_file) = &check.env_file
+        && !env_file.starts_with(&check.install_host)
+    {
+        args.push("-v".into());
+        args.push(format!("{}:{}:ro", env_file.display(), env_file.display()));
+    }
+    args.push("-w".into());
+    args.push(check.workdir.display().to_string());
+    args.push(check.self_image.clone());
+    args.extend(check.compose_args(&["config", "--format", "json"]));
+    args
+}
+
+impl SelfCheck {
+    fn compose_args(&self, tail: &[&str]) -> Vec<String> {
+        let compose = Compose {
+            project: self.project.clone(),
+            workdir: self.workdir.clone(),
+            files: self.config_files.clone(),
+            env_file: self.env_file.clone(),
+            home: self.home.clone(),
+        };
+        compose.args(tail)
+    }
+}
+
+fn compare(config: &ComposeConfig, containers: &[Container]) -> Vec<String> {
+    let mut running: BTreeMap<&str, &Container> = BTreeMap::new();
+    for container in containers {
+        if let Some(service) = container.config.labels.get("com.docker.compose.service") {
+            running.insert(service, container);
+        }
+    }
+    let mut differences = BTreeSet::new();
+    // Сам updater не сравнивается: его окружение задаёт этот же файл, а образ меняется обновлением.
+    for (name, service) in &config.services {
+        if name == "updater" {
+            continue;
+        }
+        let Some(container) = running.get(name.as_str()) else {
+            differences.insert(format!("{name}:service"));
+            continue;
+        };
+        if service.image != container.config.image {
+            differences.insert(format!("{name}:image"));
+        }
+        compare_binds(name, service, container, &mut differences);
+        compare_environment(name, service, container, &mut differences);
+    }
+    for name in running.keys() {
+        if *name != "updater" && !config.services.contains_key(*name) {
+            differences.insert(format!("{name}:service"));
+        }
+    }
+    differences.into_iter().collect()
+}
+
+fn compare_binds(
+    name: &str,
+    service: &ServiceConfig,
+    container: &Container,
+    differences: &mut BTreeSet<String>,
+) {
+    let mounted: BTreeMap<&str, &str> = container
+        .mounts
+        .iter()
+        .filter(|mount| mount.kind == "bind")
+        .map(|mount| (mount.destination.as_str(), mount.source.as_str()))
+        .collect();
+    for volume in &service.volumes {
+        if volume.kind != "bind" {
+            continue;
+        }
+        match mounted.get(volume.target.as_str()) {
+            Some(source) if *source == volume.source => {}
+            _ => {
+                differences.insert(format!("{name}:{}", volume.target));
+            }
+        }
+    }
+}
+
+fn compare_environment(
+    name: &str,
+    service: &ServiceConfig,
+    container: &Container,
+    differences: &mut BTreeSet<String>,
+) {
+    let declared = declared_environment(service);
+    let actual: BTreeSet<&str> = container.config.env.iter().map(String::as_str).collect();
+    for (key, value) in declared {
+        let expected = format!("{key}={value}");
+        if !actual.contains(expected.as_str()) {
+            differences.insert(format!("{name}:{key}"));
+        }
+    }
+}
+
+fn declared_environment(service: &ServiceConfig) -> Vec<(String, String)> {
+    let mut declared = Vec::new();
+    match &service.environment {
+        Some(Value::Object(map)) => {
+            for (key, value) in map {
+                match value {
+                    Value::Null => {}
+                    Value::String(text) => declared.push((key.clone(), text.clone())),
+                    other => declared.push((key.clone(), other.to_string())),
+                }
+            }
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                if let Some(text) = item.as_str()
+                    && let Some((key, value)) = text.split_once('=')
+                {
+                    declared.push((key.to_owned(), value.to_owned()));
+                }
+            }
+        }
+        _ => {}
+    }
+    declared
+}
+
+/// Место на диске: образы новой версии, текущая база с запасом 20 % и 1 ГиБ сверху.
+pub async fn check_disk(
+    docker: &Docker,
+    check: &SelfCheck,
+    env: &Environment,
+    images: &[String],
+) -> Result<(), Refusal> {
+    let info = docker
+        .info()
+        .await
+        .map_err(|_| Refusal::with_detail(codes::LOW_DISK, "disk_unreadable"))?;
+    let root = info.docker_root_dir;
+    if root.is_empty() {
+        return Err(Refusal::with_detail(codes::LOW_DISK, "disk_unreadable"));
+    }
+    let backups_volume = format!("{}_backups", check.project);
+    let backups = docker
+        .volume_mountpoint(&backups_volume)
+        .await
+        .map_err(|_| Refusal::with_detail(codes::LOW_DISK, "disk_unreadable"))?;
+    let mut args: Vec<String> = [
+        "run",
+        "--rm",
+        "--network",
+        "none",
+        "--read-only",
+        "--entrypoint",
+        "df",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect();
+    for path in [&root, &backups] {
+        args.push("-v".into());
+        args.push(format!("{path}:{path}:ro"));
+    }
+    args.push(check.self_image.clone());
+    args.extend(["-P", "-B1", root.as_str(), backups.as_str()].map(str::to_owned));
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = docker
+        .run(crate::updater::docker::Invocation::args(&refs))
+        .await
+        .map_err(|_| Refusal::with_detail(codes::LOW_DISK, "disk_unreadable"))?;
+    if !output.succeeded() {
+        return Err(Refusal::with_detail(codes::LOW_DISK, "disk_unreadable"));
+    }
+    let Some(free) = min_available(&output.stdout) else {
+        return Err(Refusal::with_detail(codes::LOW_DISK, "disk_unreadable"));
+    };
+    let db_bytes = database_bytes(docker, env).await;
+    let mut image_bytes = 0u64;
+    for image in images {
+        let size = match docker.manifest_size(image).await {
+            Some(size) => Some(size),
+            None => docker.local_image_size(image).await,
+        };
+        image_bytes = image_bytes.saturating_add(size.unwrap_or(0));
+    }
+    let needed = image_bytes
+        .saturating_add(db_bytes.saturating_mul(12) / 10)
+        .saturating_add(1024 * 1024 * 1024);
+    if free < needed {
+        return Err(Refusal::with_detail(
+            codes::LOW_DISK,
+            format!("{free} bytes free, at least {needed} needed"),
+        ));
+    }
+    Ok(())
+}
+
+/// Минимум колонки Available по всем строкам `df -P -B1`.
+fn min_available(stdout: &str) -> Option<u64> {
+    let mut values = stdout
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.split_whitespace().nth(3))
+        .filter_map(|value| value.parse::<u64>().ok());
+    let mut minimum = values.next()?;
+    for value in values {
+        minimum = minimum.min(value);
+    }
+    Some(minimum)
+}
+
+async fn database_bytes(docker: &Docker, env: &Environment) -> u64 {
+    let Some(postgres) = env.postgres() else {
+        return 0;
+    };
+    let id = postgres.id.as_str();
+    let output = docker
+        .run(crate::updater::docker::Invocation::args(&[
+            "exec",
+            id,
+            "du",
+            "-sb",
+            "/var/lib/postgresql",
+        ]))
+        .await;
+    let Ok(output) = output else {
+        return 0;
+    };
+    if !output.succeeded() {
+        return 0;
+    }
+    output
+        .stdout
+        .split_whitespace()
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
