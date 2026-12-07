@@ -64,6 +64,13 @@ pub async fn run(config: HelperConfig) -> Result<RunRecord, CtlError> {
     }
     let target = Version::parse(&run.target)?;
     let from = Version::parse(&run.from)?;
+    // serve мог умереть между `docker run` и записью id: свой контейнер helper знает
+    // из HOSTNAME, и тогда запись не выглядит осиротевшей для следующего `serve`.
+    if run.helper.is_none() {
+        run.helper = std::env::var("HOSTNAME")
+            .ok()
+            .filter(|hostname| !hostname.is_empty());
+    }
     run.state = State::Applying;
     step(&config, &mut run, "helper started")?;
 

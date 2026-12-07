@@ -1517,3 +1517,38 @@ async fn missing_verified_file_fails_without_touching_install() {
         compose_file("1.0.0")
     );
 }
+
+#[tokio::test]
+async fn helper_records_its_own_container_when_serve_did_not() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    let mut record = RunRecord::new("run-helper", "1.0.0", "1.1.0");
+    record.state = RunState::Applying;
+    record.helper = None;
+    run_record::save(state.path(), &record).unwrap();
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(&["up", "-d"], FakeOutput::ok(""));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[
+            ("init", "exited", 0, ""),
+            ("hub", "running", 0, "healthy"),
+        ])),
+    );
+    fake.on(&["images"], FakeOutput::ok(""));
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    let hostname = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|name| !name.is_empty());
+    assert_eq!(record.helper, hostname);
+}

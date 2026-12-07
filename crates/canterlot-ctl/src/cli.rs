@@ -241,7 +241,7 @@ pub struct HelperArgs {
     #[arg(long)]
     pub workdir: PathBuf,
     /// Файлы выпуска из метки compose, через `:` (в путях двоеточий не бывает).
-    #[arg(long, value_delimiter = ':')]
+    #[arg(long, value_delimiter = ':', required = true)]
     pub config_files: Vec<PathBuf>,
     #[arg(long)]
     pub env_file: Option<PathBuf>,
