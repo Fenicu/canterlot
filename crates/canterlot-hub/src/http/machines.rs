@@ -26,6 +26,10 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(write_owner_file))
         .routes(routes!(mcp_servers))
         .routes(routes!(set_mcp_delegation))
+        .routes(routes!(add_mcp_server))
+        .routes(routes!(edit_mcp_server))
+        .routes(routes!(remove_mcp_server))
+        .routes(routes!(set_mcp_server_enabled))
         .routes(routes!(set_remote_work))
 }
 
@@ -87,6 +91,8 @@ const SUGGEST_WAIT: Duration = Duration::from_secs(3);
 const OWNER_WAIT: Duration = Duration::from_secs(5);
 /// Предел содержимого инструкции; воркер проверяет его же.
 const MAX_OWNER_WRITE_BYTES: usize = 256 * 1024;
+/// Правка может запускать команду Claude Code: срок с запасом.
+const MCP_CONFIG_WAIT: Duration = Duration::from_secs(30);
 /// История читается с диска машины; срок с запасом к листингу каталогов.
 const HISTORY_WAIT: Duration = Duration::from_secs(4);
 #[derive(Serialize, ToSchema)]
@@ -592,6 +598,9 @@ fn mcp_servers_view(reply: &canterlot_proto::worker::v1::McpServersOverview) -> 
                 command: bounded(&server.command, 255),
                 host: bounded(&server.host, 255),
                 enabled: server.enabled,
+                needs_auth: server.needs_auth,
+                env_keys: server.env_keys.clone(),
+                header_keys: server.header_keys.clone(),
             });
         }
         clis.push(McpCliView {
@@ -604,6 +613,7 @@ fn mcp_servers_view(reply: &canterlot_proto::worker::v1::McpServersOverview) -> 
             },
             error: bounded(&cli.error, 64),
             servers,
+            digest: cli.digest.clone(),
         });
     }
     clis
@@ -698,6 +708,309 @@ async fn set_mcp_delegation(
     }))
 }
 
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpSecretPairBody {
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub keep: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpConfigBody {
+    #[serde(default)]
+    pub name: String,
+    pub harnesses: Vec<String>,
+    pub transport: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub env: Vec<McpSecretPairBody>,
+    #[serde(default)]
+    pub headers: Vec<McpSecretPairBody>,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpEnabledBody {
+    pub harness: String,
+    pub enabled: bool,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct McpRemoveParams {
+    pub harnesses: String,
+}
+
+fn valid_mcp_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "canterlot"
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn valid_mcp_harness(harness: &str) -> bool {
+    matches!(harness, "claude_code" | "codex" | "opencode" | "pi")
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct McpConfigOutcome {
+    pub harness: String,
+    pub code: String,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct McpConfigResponse {
+    pub results: Vec<McpConfigOutcome>,
+}
+
+/// Проверки до отправки: имя, транспорт и аргументы. Значения секретов не проверяются
+/// и никуда не пишутся, кроме запроса воркеру.
+fn validate_config_body(body: &McpConfigBody) -> Result<(), ApiError> {
+    if !valid_mcp_name(&body.name) {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    }
+    if !matches!(body.transport.as_str(), "stdio" | "http" | "sse") {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    }
+    if body.transport == "stdio" && body.command.is_empty() {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    }
+    if body.transport != "stdio" && body.url.is_empty() {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    }
+    Ok(())
+}
+
+fn proto_pairs(pairs: &[McpSecretPairBody]) -> Vec<canterlot_proto::worker::v1::McpSecretPair> {
+    pairs
+        .iter()
+        .map(|pair| canterlot_proto::worker::v1::McpSecretPair {
+            key: pair.key.clone(),
+            value: pair.value.clone(),
+            keep: pair.keep,
+        })
+        .collect()
+}
+
+async fn apply_mcp(
+    s: &AppState,
+    owner: Uuid,
+    machine: Uuid,
+    action: &str,
+    name: String,
+    body: &McpConfigBody,
+) -> Result<Json<McpConfigResponse>, ApiError> {
+    let mut conn = s.pool.acquire().await?;
+    require_owned(&mut conn, owner, machine).await?;
+    drop(conn);
+    validate_config_body(body)?;
+    let listing = s
+        .registry
+        .machine_mcp_servers(machine, OWNER_WAIT)
+        .await
+        .map_err(map_owner_error)?;
+    let mut results = Vec::new();
+    for harness in &body.harnesses {
+        if !valid_mcp_harness(harness) {
+            results.push(McpConfigOutcome {
+                harness: harness.clone(),
+                code: "unsupported".into(),
+            });
+            continue;
+        }
+        let cli = listing.clis.iter().find(|cli| &cli.harness == harness);
+        let Some(cli) = cli else {
+            results.push(McpConfigOutcome {
+                harness: harness.clone(),
+                code: "unsupported".into(),
+            });
+            continue;
+        };
+        if !cli.installed {
+            results.push(McpConfigOutcome {
+                harness: harness.clone(),
+                code: "not_installed".into(),
+            });
+            continue;
+        }
+        let exists = cli.servers.iter().any(|server| server.name == name);
+        if action == "add" && exists {
+            results.push(McpConfigOutcome {
+                harness: harness.clone(),
+                code: "exists".into(),
+            });
+            continue;
+        }
+        if action != "add" && !exists {
+            results.push(McpConfigOutcome {
+                harness: harness.clone(),
+                code: "not_found".into(),
+            });
+            continue;
+        }
+        let request = canterlot_proto::worker::v1::McpConfigRequest {
+            request_id: Uuid::now_v7().to_string(),
+            harness: harness.clone(),
+            action: action.into(),
+            name: name.clone(),
+            digest: cli.digest.clone(),
+            transport: body.transport.clone(),
+            command: body.command.clone(),
+            url: body.url.clone(),
+            env: proto_pairs(&body.env),
+            headers: proto_pairs(&body.headers),
+            enabled: true,
+        };
+        let outcome = s
+            .registry
+            .apply_mcp_config(machine, request, MCP_CONFIG_WAIT)
+            .await
+            .map_err(map_owner_error)?;
+        results.push(McpConfigOutcome {
+            harness: harness.clone(),
+            code: outcome.code,
+        });
+    }
+    Ok(Json(McpConfigResponse { results }))
+}
+
+#[utoipa::path(post,path="/api/v1/machines/{id}/mcp-servers",tag="machines",params(("id"=Uuid,Path)),request_body=McpConfigBody,responses((status=200,description="Сервер добавлен в выбранные CLI",body=McpConfigResponse),(status=409,description="Воркер без возможности или машина недоступна")))]
+async fn add_mcp_server(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<McpConfigBody>,
+) -> Result<Json<McpConfigResponse>, ApiError> {
+    let name = body.name.clone();
+    apply_mcp(&s, o.owner_id, id, "add", name, &body).await
+}
+
+#[utoipa::path(put,path="/api/v1/machines/{id}/mcp-servers/{name}",tag="machines",params(("id"=Uuid,Path),("name"=String,Path)),request_body=McpConfigBody,responses((status=200,description="Сервер изменён в выбранных CLI",body=McpConfigResponse),(status=409,description="Конфиг изменился, воркер без возможности или машина недоступна")))]
+async fn edit_mcp_server(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath((id, name)): ApiPath<(Uuid, String)>,
+    ApiJson(mut body): ApiJson<McpConfigBody>,
+) -> Result<Json<McpConfigResponse>, ApiError> {
+    body.name = name.clone();
+    apply_mcp(&s, o.owner_id, id, "edit", name, &body).await
+}
+
+#[utoipa::path(delete,path="/api/v1/machines/{id}/mcp-servers/{name}",tag="machines",params(("id"=Uuid,Path),("name"=String,Path),McpRemoveParams),responses((status=200,description="Сервер удалён из выбранных CLI",body=McpConfigResponse),(status=409,description="Воркер без возможности или машина недоступна")))]
+async fn remove_mcp_server(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath((id, name)): ApiPath<(Uuid, String)>,
+    ApiQuery(p): ApiQuery<McpRemoveParams>,
+) -> Result<Json<McpConfigResponse>, ApiError> {
+    let body = McpConfigBody {
+        name: name.clone(),
+        harnesses: p.harnesses.split(',').map(str::to_owned).collect(),
+        transport: "stdio".into(),
+        command: Vec::new(),
+        url: String::new(),
+        env: Vec::new(),
+        headers: Vec::new(),
+    };
+    // validate_config_body не нужен: удалению не нужны транспорт и команда.
+    let mut conn = s.pool.acquire().await?;
+    require_owned(&mut conn, o.owner_id, id).await?;
+    drop(conn);
+    let listing = s
+        .registry
+        .machine_mcp_servers(id, OWNER_WAIT)
+        .await
+        .map_err(map_owner_error)?;
+    let mut results = Vec::new();
+    for harness in &body.harnesses {
+        let cli = listing.clis.iter().find(|cli| &cli.harness == harness);
+        let Some(cli) = cli else {
+            results.push(McpConfigOutcome {
+                harness: harness.clone(),
+                code: "unsupported".into(),
+            });
+            continue;
+        };
+        if !cli.servers.iter().any(|server| server.name == name) {
+            results.push(McpConfigOutcome {
+                harness: harness.clone(),
+                code: "not_found".into(),
+            });
+            continue;
+        }
+        let request = canterlot_proto::worker::v1::McpConfigRequest {
+            request_id: Uuid::now_v7().to_string(),
+            harness: harness.clone(),
+            action: "remove".into(),
+            name: name.clone(),
+            digest: cli.digest.clone(),
+            ..Default::default()
+        };
+        let outcome = s
+            .registry
+            .apply_mcp_config(id, request, MCP_CONFIG_WAIT)
+            .await
+            .map_err(map_owner_error)?;
+        results.push(McpConfigOutcome {
+            harness: harness.clone(),
+            code: outcome.code,
+        });
+    }
+    Ok(Json(McpConfigResponse { results }))
+}
+
+#[utoipa::path(put,path="/api/v1/machines/{id}/mcp-servers/{name}/enabled",tag="machines",params(("id"=Uuid,Path),("name"=String,Path)),request_body=McpEnabledBody,responses((status=200,description="Выключатель сервера сохранён",body=McpConfigResponse),(status=409,description="Воркер без возможности или машина недоступна")))]
+async fn set_mcp_server_enabled(
+    State(s): State<AppState>,
+    o: Owner,
+    ApiPath((id, name)): ApiPath<(Uuid, String)>,
+    ApiJson(body): ApiJson<McpEnabledBody>,
+) -> Result<Json<McpConfigResponse>, ApiError> {
+    let mut conn = s.pool.acquire().await?;
+    require_owned(&mut conn, o.owner_id, id).await?;
+    drop(conn);
+    if !valid_mcp_harness(&body.harness) {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    }
+    let listing = s
+        .registry
+        .machine_mcp_servers(id, OWNER_WAIT)
+        .await
+        .map_err(map_owner_error)?;
+    let Some(cli) = listing.clis.iter().find(|cli| cli.harness == body.harness) else {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    };
+    let request = canterlot_proto::worker::v1::McpConfigRequest {
+        request_id: Uuid::now_v7().to_string(),
+        harness: body.harness.clone(),
+        action: "enable".into(),
+        name,
+        digest: cli.digest.clone(),
+        enabled: body.enabled,
+        ..Default::default()
+    };
+    let outcome = s
+        .registry
+        .apply_mcp_config(id, request, MCP_CONFIG_WAIT)
+        .await
+        .map_err(map_owner_error)?;
+    Ok(Json(McpConfigResponse {
+        results: vec![McpConfigOutcome {
+            harness: body.harness,
+            code: outcome.code,
+        }],
+    }))
+}
+
 async fn require_owned(conn: &mut PgConnection, owner: Uuid, id: Uuid) -> Result<(), ApiError> {
     let owned: bool =
         sqlx::query_scalar("select exists(select 1 from machines where id=$1 and owner_id=$2)")
@@ -781,6 +1094,9 @@ pub struct McpServerView {
     pub command: String,
     pub host: String,
     pub enabled: bool,
+    pub needs_auth: bool,
+    pub env_keys: Vec<String>,
+    pub header_keys: Vec<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -790,6 +1106,7 @@ pub struct McpCliView {
     pub source: String,
     pub error: String,
     pub servers: Vec<McpServerView>,
+    pub digest: String,
 }
 
 #[derive(Serialize, ToSchema)]

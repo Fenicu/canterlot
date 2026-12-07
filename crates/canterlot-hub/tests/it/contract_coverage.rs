@@ -365,6 +365,9 @@ fn exempt(method: &str, path: &str) -> bool {
         // Полная замена списка делегатов идемпотентна сама; проверка имён требует живой машины,
         // поэтому отдельного фикстура у маршрута нет.
         || (method == "PUT" && path.ends_with("/mcp-servers/delegation"))
+        // Правки MCP несут секреты в теле: ключ идемпотентности хранил бы тело в базе.
+        || (method == "POST" && path.ends_with("/mcp-servers"))
+        || (matches!(method, "PUT" | "DELETE") && path.contains("/mcp-servers/"))
 }
 
 #[tokio::test]

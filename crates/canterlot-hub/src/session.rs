@@ -11,9 +11,9 @@ use std::{
 use canterlot_proto::{
     limits::{MAX_CLAUDE_HISTORIES, MAX_WORKDIR_SUGGESTIONS},
     worker::v1::{
-        ClaudeHistories, ClaudeHistory, ControlDown, ListClaudeHistories, McpServersOverview,
-        ProbePath, ReadOwnerInstructions, RequestMcpServers, SuggestWorkdirs, WorkdirSuggestions,
-        control_down,
+        ClaudeHistories, ClaudeHistory, ControlDown, ListClaudeHistories, McpConfigRequest,
+        McpConfigResult, McpServersOverview, ProbePath, ReadOwnerInstructions, RequestMcpServers,
+        SuggestWorkdirs, WorkdirSuggestions, control_down,
     },
 };
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
@@ -60,6 +60,7 @@ pub const CAPABILITY_OWNER_INSTRUCTIONS_V1: &str = "owner_instructions_v1";
 pub const CAPABILITY_INSTRUCTIONS_WRITE_V1: &str = "instructions_write_v1";
 /// Воркер отдаёт настроенные MCP-серверы CLI и присылает подключённые серверы сессии.
 pub const CAPABILITY_MCP_SERVERS_V1: &str = "mcp_servers_v1";
+pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
 pub const CAPABILITY_CLAUDE_HISTORIES_V1: &str = "claude_histories_v1";
 pub const CAPABILITY_PATH_PROBE_V1: &str = "path_probe_v1";
 pub const CAPABILITY_WATCHDOG_V1: &str = "watchdog_v1";
@@ -180,6 +181,7 @@ type OwnerWriteWaiters = Waiters<oneshot::Sender<canterlot_proto::worker::v1::Ow
 type ProjectWaiters =
     Waiters<oneshot::Sender<canterlot_proto::worker::v1::ProjectInstructionsReply>>;
 type McpServersWaiters = Waiters<oneshot::Sender<McpServersOverview>>;
+type McpConfigWaiters = Waiters<oneshot::Sender<McpConfigResult>>;
 
 #[derive(Clone)]
 pub struct Registry {
@@ -196,6 +198,7 @@ pub struct Registry {
     owner_writes: OwnerWriteWaiters,
     projects: ProjectWaiters,
     mcp_servers: McpServersWaiters,
+    mcp_config: McpConfigWaiters,
 }
 
 /// Снимает ожидание и на сроке, и при обрыве HTTP-запроса.
@@ -266,6 +269,7 @@ impl Registry {
             owner_writes: Arc::default(),
             projects: Arc::default(),
             mcp_servers: Arc::default(),
+            mcp_config: Arc::default(),
         }
     }
 
@@ -969,6 +973,65 @@ impl Registry {
             .ok()
             .and_then(Result::ok)
             .ok_or(OwnerReadError::Unavailable)
+    }
+
+    /// Одна правка конфигурации: ждёт живой воркер и его подтверждение.
+    pub async fn apply_mcp_config(
+        &self,
+        machine_id: Uuid,
+        request: McpConfigRequest,
+        wait: std::time::Duration,
+    ) -> Result<McpConfigResult, OwnerReadError> {
+        if self.session_info(machine_id).is_none() {
+            return Err(OwnerReadError::Unavailable);
+        }
+        if !self.has_capability(machine_id, CAPABILITY_MCP_CONFIG_V1) {
+            return Err(OwnerReadError::CapabilityMissing);
+        }
+        let sender = self
+            .command_sender(machine_id)
+            .ok_or(OwnerReadError::Unavailable)?;
+        let Ok(request_id) = Uuid::parse_str(&request.request_id) else {
+            return Err(OwnerReadError::Unavailable);
+        };
+        let key = (machine_id, request_id);
+        let (answer, answered) = oneshot::channel();
+        {
+            let mut waiters = self.mcp_config.lock().expect("mcp config waiters lock");
+            let busy = waiters.keys().filter(|(id, _)| *id == machine_id).count();
+            if busy >= MAX_OWNER_READS_PER_MACHINE {
+                return Err(OwnerReadError::Unavailable);
+            }
+            waiters.insert(key, answer);
+        }
+        let _slot = waiter_slot(self.mcp_config.clone(), key, "mcp config waiters lock");
+        if sender
+            .try_send(ControlDown {
+                msg: Some(control_down::Msg::McpConfig(request)),
+            })
+            .is_err()
+        {
+            return Err(OwnerReadError::Unavailable);
+        }
+        tokio::time::timeout(wait, answered)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(OwnerReadError::Unavailable)
+    }
+
+    pub fn finish_mcp_config(&self, machine_id: Uuid, reply: McpConfigResult) {
+        let Ok(request_id) = Uuid::parse_str(&reply.request_id) else {
+            return;
+        };
+        let waiter = self
+            .mcp_config
+            .lock()
+            .expect("mcp config waiters lock")
+            .remove(&(machine_id, request_id));
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(reply);
+        }
     }
 
     pub fn finish_mcp_servers(
