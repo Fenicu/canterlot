@@ -319,7 +319,7 @@ pub(super) fn spawn_actor(shared: &Arc<Shared>, id: Uuid, start: Start) {
         .insert(id, sender);
     let actor = Actor::new(shared.clone(), id, generation, receiver);
     let task = tokio::spawn(actor.run(start));
-    shared.tasks.lock().expect("tasks lock").push(task);
+    shared.track_task(task);
 }
 
 /// Сокеты и каталоги прерванных запусков: только то, на что нет записи принадлежности.

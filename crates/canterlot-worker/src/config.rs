@@ -354,7 +354,9 @@ pub struct SupervisorPeriods {
 impl Default for SupervisorPeriods {
     fn default() -> Self {
         Self {
-            group_record: Duration::from_secs(5),
+            // Снимок — запасной путь для потомков, потерявших метку: обычный поиск
+            // идёт по метке, сессии и родству. Реже сканируем /proc: 15 с вместо 5 с.
+            group_record: Duration::from_secs(15),
             socket_check: Duration::from_secs(5),
         }
     }
@@ -1078,7 +1080,7 @@ mod tests {
                 Duration::from_secs(5),
                 Duration::from_secs(5),
                 Duration::from_secs(2),
-                Duration::from_secs(5),
+                Duration::from_secs(15),
                 Duration::from_secs(5),
             ]
         );

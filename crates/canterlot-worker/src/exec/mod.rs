@@ -490,7 +490,20 @@ fn rejection(no_space: bool) -> StorageRejection {
     }
 }
 
+/// Выбрасывает завершённые задачи из списка ожидания.
+fn retain_unfinished(tasks: &mut Vec<JoinHandle<()>>) {
+    tasks.retain(|task| !task.is_finished());
+}
+
 impl Shared {
+    /// Держит только незавершённые задачи: законченную уже нечего ждать, а список
+    /// иначе растёт на каждое исполнение и уборку.
+    pub(crate) fn track_task(&self, task: JoinHandle<()>) {
+        let mut tasks = self.tasks.lock().expect("tasks lock");
+        retain_unfinished(&mut tasks);
+        tasks.push(task);
+    }
+
     pub(crate) fn remember_ownership(&self, record: &canterlot_proto::worker::ipc::Ownership) {
         let Ok(id) = Uuid::parse_str(&record.execution_id) else {
             return;
@@ -1359,7 +1372,7 @@ impl ExecutionManager {
                 }
             }
         });
-        self.shared.tasks.lock().expect("tasks lock").push(task);
+        self.shared.track_task(task);
     }
 
     pub async fn startup_verify(&self) -> Result<Vec<Uuid>, ExecError> {
@@ -1879,7 +1892,7 @@ impl ExecutionManager {
                 .expect("worktree jobs lock")
                 .remove(&key);
         });
-        self.shared.tasks.lock().expect("tasks lock").push(task);
+        self.shared.track_task(task);
     }
 
     fn spawn_actor(&self, id: Uuid, start: Start) {
@@ -1946,6 +1959,28 @@ mod tests {
             })
             .map(|entry| entry.file_name())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn finished_tasks_do_not_accumulate_in_the_shared_list() {
+        let mut tasks: Vec<JoinHandle<()>> = Vec::new();
+        for _ in 0..3 {
+            tasks.push(tokio::spawn(async {}));
+        }
+        for _ in 0..10 {
+            if tasks.iter().all(JoinHandle::is_finished) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let (release, pending) = tokio::sync::oneshot::channel::<()>();
+        tasks.push(tokio::spawn(async move {
+            let _ = pending.await;
+        }));
+        retain_unfinished(&mut tasks);
+        assert_eq!(tasks.len(), 1);
+        assert!(!tasks[0].is_finished());
+        let _ = release.send(());
     }
 
     #[test]
