@@ -274,6 +274,9 @@ pub struct SyntheticAdapter {
     profile: String,
     executable: Option<PathBuf>,
     transmit_deadline: Duration,
+    /// Срок запуска CLI до кадра `ready`, как у настоящих адаптеров: срок передачи для него
+    /// слишком короткий.
+    ready_deadline: Duration,
     close_grace: Duration,
     stdin: Option<ChildStdin>,
     frames: Option<mpsc::Receiver<(u64, Frame)>>,
@@ -301,6 +304,7 @@ impl SyntheticAdapter {
             profile: profile.into(),
             executable: None,
             transmit_deadline: DEFAULT_TRANSMIT_DEADLINE,
+            ready_deadline: DEFAULT_TRANSMIT_DEADLINE,
             close_grace: Duration::from_secs(1),
             stdin: None,
             frames: None,
@@ -329,6 +333,10 @@ impl SyntheticAdapter {
     }
     pub fn with_transmit_deadline(mut self, deadline: Duration) -> Self {
         self.transmit_deadline = deadline;
+        self
+    }
+    pub fn with_ready_deadline(mut self, deadline: Duration) -> Self {
+        self.ready_deadline = deadline;
         self
     }
     pub fn with_close_grace(mut self, grace: Duration) -> Self {
@@ -438,7 +446,10 @@ impl SyntheticAdapter {
             })
             .await?;
         }
-        let ready = tokio::time::timeout(self.transmit_deadline, self.frame()).await;
+        // Запуск ждёт срок готовности, а не передачи: отладочный бинарник под нагрузкой диска
+        // стартует дольше короткого срока передачи, и CLI считался сломанным.
+        let wait = self.ready_deadline.max(self.transmit_deadline);
+        let ready = tokio::time::timeout(wait, self.frame()).await;
         match ready {
             Ok(Some(Frame::Ready(native_conversation_id))) => {
                 Ok((pid, member.start_ticks, native_conversation_id))

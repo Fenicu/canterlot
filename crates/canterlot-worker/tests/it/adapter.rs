@@ -63,6 +63,7 @@ cases!(
     unsupported_setting_is_rejected_before_any_byte_reaches_the_cli,
     read_attachment_step_echoes_the_file_sha256,
     deferred_restart_announces_ready,
+    slow_cli_start_waits_for_the_ready_deadline,
 );
 
 #[test]
@@ -199,10 +200,23 @@ async fn adapter_child() {
         disable_claude_auto_memory: false,
         fork: None,
     };
+    let worker = PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker"));
+    // CLI, который запускается дольше срока передачи: так стартует отладочный бинарник
+    // под нагрузкой диска.
+    let executable = if case == "slow_cli_start_waits_for_the_ready_deadline" {
+        crate::fake_exec::write_executable(
+            &directory.path().join("slow-cli"),
+            format!("#!/bin/sh\nsleep 0.6\nexec '{}' \"$@\"\n", worker.display()),
+            0o700,
+        )
+    } else {
+        worker
+    };
     let make = |profile: &str| {
         SyntheticAdapter::new(profile)
-            .with_executable(PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker")))
+            .with_executable(executable.clone())
             .with_transmit_deadline(Duration::from_millis(250))
+            .with_ready_deadline(Duration::from_secs(5))
     };
     let mut adapter = make(if case == "synthetic_codex_profile_has_provider_codex" {
         "synthetic-codex"
@@ -403,6 +417,12 @@ async fn adapter_child() {
                 ready,
                 "after the deferred restart the adapter must announce awaiting input"
             );
+        }
+        "slow_cli_start_waits_for_the_ready_deadline" => {
+            assert!(matches!(
+                adapter.transmit(&input("after a slow start"), &group).await,
+                TransmitOutcome::Accepted(_)
+            ));
         }
         name if PILOT_CASES.contains(&name) => {
             pilot_case(name, &mut adapter, &group, &directory, &input).await;

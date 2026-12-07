@@ -1259,7 +1259,9 @@ pub fn registry_with(profile: &str, ctx: &AdapterContext) -> Option<Box<dyn Adap
         "synthetic" | "synthetic-exit-on-interrupt" | "synthetic-codex"
     ) {
         return Some(Box::new(
-            synthetic::SyntheticAdapter::new(profile).with_transmit_deadline(ctx.transmit_deadline),
+            synthetic::SyntheticAdapter::new(profile)
+                .with_transmit_deadline(ctx.transmit_deadline)
+                .with_ready_deadline(ctx.ready_deadline),
         ));
     }
     None
