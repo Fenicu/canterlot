@@ -201,7 +201,7 @@ if config local -f compose.yaml -f compose.updater.yaml >"$tmp/updater.json"; th
         "$tmp/updater.json" >/dev/null || fail 'updater: образ не из локального id'
     jq -e '.services.updater.command == ["canterlot","updater","serve"]' "$tmp/updater.json" >/dev/null \
         || fail 'updater: команда'
-    jq -e '.services.updater.user == "0:0" and .services.updater.read_only == true' "$tmp/updater.json" >/dev/null \
+    jq -e '.services.updater.user == "0:980" and .services.updater.read_only == true' "$tmp/updater.json" >/dev/null \
         || fail 'updater: пользователь или корень только для чтения'
     jq -e '.services.updater.cap_drop == ["ALL"] and .services.updater.ports == null' "$tmp/updater.json" >/dev/null \
         || fail 'updater: права или порты'

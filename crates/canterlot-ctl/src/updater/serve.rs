@@ -21,7 +21,7 @@ use crate::{
     tls,
     updater::{
         HELPER_STATE, RELEASE_FILES,
-        docker::{Compose, Docker, Invocation},
+        docker::{Docker, Invocation},
         preflight::{self, ComposeConfig, Refusal, SelfCheck, codes},
         record::{self, RunRecord, State},
     },
@@ -286,7 +286,7 @@ impl Serve {
         let environment =
             preflight::reproduce(&self.config.docker, &self.check, &self.config.state, !retry)
                 .await?;
-        let (stack, updater_image) = self.new_stack(&release_dir).await?;
+        let (stack, updater_image) = self.new_stack(&release_dir, target).await?;
         let mut images = stack;
         images.push(updater_image.clone());
         images.sort();
@@ -355,43 +355,43 @@ impl Serve {
         listed
     }
 
-    /// Образы нового стека и образ нового updater из проверенных файлов.
-    async fn new_stack(&self, release_dir: &Path) -> Result<(Vec<String>, String), Refusal> {
-        let base = release_dir.join("compose.yaml");
-        let mut images = Vec::new();
-        if base.is_file() {
-            let config = self.stack_config(&base).await?;
-            images = config
-                .services
-                .values()
-                .map(|service| service.image.clone())
-                .filter(|image| !image.is_empty())
-                .collect();
+    /// Проверяет проверенные файлы выпуска вместе с остальными файлами установки:
+    /// база и оверлеи Compose имеют смысл только вместе, а `~` и относительные пути
+    /// раскрываются от каталога проекта владельца.
+    async fn new_stack(
+        &self,
+        release_dir: &Path,
+        target: &Version,
+    ) -> Result<(Vec<String>, String), Refusal> {
+        let mut files = Vec::new();
+        for path in &self.check.config_files {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                return Err(Refusal::with_detail(
+                    codes::ENVIRONMENT_MISMATCH,
+                    "config_path",
+                ));
+            };
+            if RELEASE_FILES.contains(&name) {
+                if !release_dir.join(name).is_file() {
+                    return Err(Refusal::with_detail(codes::FILE_DROPPED, name));
+                }
+                files.push(
+                    Path::new(crate::updater::HELPER_STATE)
+                        .join(format!("release-{}", target))
+                        .join(name),
+                );
+            } else {
+                files.push(path.clone());
+            }
         }
-        let updater_file = release_dir.join("compose.updater.yaml");
-        if !updater_file.is_file() {
-            return Err(Refusal::with_detail(
-                codes::FILE_DROPPED,
-                "compose.updater.yaml",
-            ));
-        }
-        let updater = self.stack_config(&updater_file).await?;
-        let image = updater
-            .services
-            .get("updater")
-            .map(|service| service.image.clone())
-            .filter(|image| !image.is_empty())
-            .ok_or_else(|| Refusal::with_detail(codes::VERIFY_FAILED, "updater_image"))?;
-        Ok((images, image))
-    }
-
-    async fn stack_config(&self, file: &Path) -> Result<ComposeConfig, Refusal> {
         let mut args: Vec<String> = [
             "run",
             "--rm",
             "--network",
             "none",
             "--read-only",
+            "--tmpfs",
+            "/tmp",
             "--security-opt",
             "no-new-privileges",
             "--cap-drop",
@@ -408,13 +408,9 @@ impl Serve {
         }
         let install = self.check.install_host.display();
         args.push("-v".into());
-        args.push(format!("{install}:{install}:rw"));
+        args.push(format!("{install}:{install}:ro"));
         args.push("-v".into());
-        args.push(format!(
-            "{}:{}:ro",
-            self.config.state.display(),
-            self.config.state.display()
-        ));
+        args.push(format!("{}:/state:ro", self.check.state_volume));
         if let Some(env_file) = &self.check.env_file
             && !env_file.starts_with(&self.check.install_host)
         {
@@ -424,14 +420,18 @@ impl Serve {
         args.push("-w".into());
         args.push(self.check.workdir.display().to_string());
         args.push(self.check.self_image.clone());
-        let compose = Compose {
-            project: self.check.project.clone(),
-            workdir: self.check.workdir.clone(),
-            files: vec![file.to_path_buf()],
-            env_file: self.check.env_file.clone(),
-            home: self.check.home.clone(),
-        };
-        args.extend(compose.args(&["config", "--format", "json"]));
+        args.extend(["compose", "-p", &self.check.project].map(str::to_owned));
+        args.push("--project-directory".into());
+        args.push(self.check.workdir.display().to_string());
+        for file in &files {
+            args.push("-f".into());
+            args.push(file.display().to_string());
+        }
+        if let Some(env_file) = &self.check.env_file {
+            args.push("--env-file".into());
+            args.push(env_file.display().to_string());
+        }
+        args.extend(["config", "--format", "json"].map(str::to_owned));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = self
             .config
@@ -447,9 +447,22 @@ impl Serve {
                 "compose_config_failed",
             ));
         }
-        serde_json::from_str(&output.stdout).map_err(|_| {
+        let config: ComposeConfig = serde_json::from_str(&output.stdout).map_err(|_| {
             Refusal::with_detail(codes::ENVIRONMENT_MISMATCH, "compose_config_unreadable")
-        })
+        })?;
+        let updater = config
+            .services
+            .get("updater")
+            .map(|service| service.image.clone())
+            .filter(|image| !image.is_empty())
+            .ok_or_else(|| Refusal::with_detail(codes::VERIFY_FAILED, "updater_image"))?;
+        let images = config
+            .services
+            .values()
+            .map(|service| service.image.clone())
+            .filter(|image| !image.is_empty())
+            .collect();
+        Ok((images, updater))
     }
 
     async fn helper_name(&self, target: &Version) -> String {
@@ -633,7 +646,7 @@ pub fn helper_argv(check: &SelfCheck, name: &str, run: &str, updater_image: &str
     args.push("-v".into());
     args.push(format!("{install}:{install}"));
     args.push("-v".into());
-    args.push(format!("{}_updater-state:{HELPER_STATE}", check.project));
+    args.push(format!("{}:{HELPER_STATE}", check.state_volume));
     if let Some(home) = &check.home {
         args.push("-e".into());
         args.push(format!("HOME={}", home.display()));
@@ -686,6 +699,7 @@ pub async fn run(config: Config) -> Result<(), CtlError> {
         let _ = std::os::unix::fs::chown(&config.run_dir, None, Some(crate::updater::HUB_GID));
     }
     let listener = crate::updater::serve::api::bind_socket(&config.socket_path())?;
+    crate::updater::serve::api::verify_socket(&config.socket_path(), crate::updater::HUB_GID)?;
     crate::updater::serve::api::serve(listener, serve).await
 }
 

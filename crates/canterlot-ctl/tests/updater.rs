@@ -181,7 +181,21 @@ fn self_json(install: &Path, _home: &str) -> Value {
             "Env": ["HOME=/root"]
         },
         "State": {"Status": "running", "Running": true},
-        "Mounts": [{"Type": "bind", "Source": install.display().to_string(), "Destination": "/install"}]
+        "Mounts": [
+            {"Type": "bind", "Source": install.display().to_string(), "Destination": "/install"},
+            {
+                "Type": "volume",
+                "Name": "custom-state-vol",
+                "Source": "/var/lib/docker/volumes/canterlot-aio_updater-state/_data",
+                "Destination": "/state"
+            },
+            {
+                "Type": "volume",
+                "Name": "custom-run-vol",
+                "Source": "/var/lib/docker/volumes/canterlot-aio_updater-run/_data",
+                "Destination": "/run/updater"
+            }
+        ]
     })
 }
 
@@ -201,6 +215,8 @@ fn self_check_fixture(install: &Path) -> SelfCheck {
         ],
         env_file: Some(install.join(".env")),
         home: Some(PathBuf::from("/home/owner")),
+        state_volume: "custom-state-vol".into(),
+        run_volume: "custom-run-vol".into(),
     }
 }
 
@@ -535,7 +551,10 @@ fn script_stack(fake: &FakeDocker, install: &Path) {
         &["run", "--rm", "--network", "none", "--read-only", "--entrypoint", "df"],
         FakeOutput::ok("Filesystem 1-blocks Used Available Capacity Mounted on\n/dev/sda 100 1 500000000000 1% /srv/docker\n"),
     );
-    fake.on(&["run", "--rm"], FakeOutput::ok(stack_config(NEW_UPDATER)));
+    fake.on(
+        &["run", "--rm"],
+        FakeOutput::ok(stack_config(NEW_UPDATER)).compose_config_requires_base(),
+    );
     fake.on(
         &["manifest", "inspect"],
         FakeOutput::ok(
@@ -631,6 +650,34 @@ async fn apply_downloads_verifies_and_hands_off_to_helper() {
     );
     let release_dir = state.path().join("release-1.1.0");
     assert!(release_dir.join("compose.yaml").is_file());
+
+    // Проверка нового стека видит файлы в томе состояния, а не по пути `/state` хоста,
+    // и монтирует каталог установки только на чтение.
+    let configs = fake.calls_starting(&["run", "--rm"]);
+    let new_stack = configs
+        .iter()
+        .find(|call| {
+            call.argv
+                .iter()
+                .any(|arg| arg.contains("/state/release-1.1.0/compose.yaml"))
+        })
+        .unwrap_or_else(|| panic!("no combined new-stack config call: {configs:#?}"));
+    let joined = new_stack.argv.join(" ");
+    assert!(joined.contains("custom-state-vol:/state:ro"), "{joined}");
+    assert!(
+        joined.contains(&format!(
+            "{}:{}:ro",
+            install.path().display(),
+            install.path().display()
+        )),
+        "{joined}"
+    );
+    assert!(!joined.contains("/state:/state"), "{joined}");
+    assert!(joined.contains("--project-directory"), "{joined}");
+    assert!(
+        joined.contains("/state/release-1.1.0/compose.updater.yaml"),
+        "{joined}"
+    );
 
     let run = fake.calls_starting(&["run", "-d"]);
     assert_eq!(run.len(), 1, "{:?}", fake.calls());
@@ -1558,4 +1605,86 @@ async fn helper_records_its_own_container_when_serve_did_not() {
         .ok()
         .filter(|name| !name.is_empty());
     assert_eq!(record.helper, hostname);
+}
+
+#[test]
+fn run_record_keeps_request_identity_and_mutation_phase() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rec = RunRecord::new("run-id", "1.0.0", "1.1.0");
+    rec.request_id = Some("click-1".into());
+    rec.phase = Some("replacing".into());
+    rec.files_replaced = true;
+    rec.repositories = vec!["registry.example/canterlot-hub".into()];
+    record::save(dir.path(), &rec).unwrap();
+    let loaded = record::load(dir.path()).unwrap().unwrap();
+    assert_eq!(loaded.request_id.as_deref(), Some("click-1"));
+    assert_eq!(loaded.phase.as_deref(), Some("replacing"));
+    assert!(loaded.files_replaced);
+    assert_eq!(loaded.repositories, ["registry.example/canterlot-hub"]);
+}
+
+#[test]
+fn request_id_map_remembers_the_newest_and_is_capped() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(
+        record::request_run(dir.path(), "missing")
+            .unwrap()
+            .is_none()
+    );
+    record::remember_request(dir.path(), "a", "run-a").unwrap();
+    assert_eq!(
+        record::request_run(dir.path(), "a").unwrap().as_deref(),
+        Some("run-a")
+    );
+    for n in 0..(record::REQUESTS_CAP + 5) {
+        record::remember_request(dir.path(), &format!("r{n}"), &format!("run-{n}")).unwrap();
+    }
+    // Старые записи вытесняются, новые остаются.
+    assert!(record::request_run(dir.path(), "a").unwrap().is_none());
+    let newest = record::REQUESTS_CAP - 1 + 5;
+    assert_eq!(
+        record::request_run(dir.path(), &format!("r{newest}"))
+            .unwrap()
+            .as_deref(),
+        Some(format!("run-{newest}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn self_check_requires_state_and_run_volumes() {
+    let install = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join("compose.yaml"), compose_file("1.2.0")).unwrap();
+    let fake = FakeDocker::new();
+    fake.on(&["info"], FakeOutput::ok(info_json(&[])));
+    fake.on(&["version"], FakeOutput::ok(version_json()));
+    let mut own = self_json(install.path(), "/home/owner");
+    own["Mounts"] = json!([{
+        "Type": "bind",
+        "Source": install.path().display().to_string(),
+        "Destination": "/install"
+    }]);
+    fake.on(&["inspect"], FakeOutput::ok(json!([own]).to_string()));
+    let check = preflight::self_check_with(
+        &fake.docker(),
+        install.path(),
+        Some("self-host"),
+        Some(Path::new("/home/owner")),
+    )
+    .await;
+    assert!(!check.available);
+    assert_eq!(check.reason.as_deref(), Some("state_volume_missing"));
+}
+
+#[tokio::test]
+async fn socket_permissions_are_verified() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::Builder::new()
+        .prefix("u4perm")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let path = dir.path().join("updater.sock");
+    let _listener = api::bind_socket(&path).unwrap();
+    let gid = std::fs::metadata(&path).unwrap().gid();
+    api::verify_socket(&path, gid).unwrap();
+    assert!(api::verify_socket(&path, gid ^ 1).is_err());
 }

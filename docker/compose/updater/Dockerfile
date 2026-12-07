@@ -36,7 +36,7 @@ RUN chmod 0644 /usr/share/keyrings/docker.asc \
 RUN groupadd --system --gid 980 canterlot \
     && useradd --system --uid 980 --gid 980 --home-dir /var/lib/canterlot/hub --no-create-home \
         --shell /usr/sbin/nologin canterlot \
-    && install -d -m 0750 -o 0 -g 980 /run/updater \
+    && install -d -m 2750 -o 0 -g 980 /run/updater \
     && install -d -m 0755 /state /install
 
 COPY --chmod=0755 bin/canterlot /usr/local/bin/canterlot

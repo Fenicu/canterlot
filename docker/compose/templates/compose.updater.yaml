@@ -10,7 +10,7 @@ services:
   updater:
     image: @IMAGE_UPDATER@
     command: ["canterlot", "updater", "serve"]
-    user: "0:0"
+    user: "0:980"
     read_only: true
     cap_drop: [ALL]
     security_opt:

@@ -52,6 +52,27 @@ pub fn bind_socket(path: &Path) -> Result<UnixListener, CtlError> {
     Ok(listener)
 }
 
+/// Права сокета — единственная аутентификация хаба: проверяются при старте и ошибка
+/// останавливает процесс, иначе хаб молча не подключится.
+pub fn verify_socket(path: &Path, expected_gid: u32) -> Result<(), CtlError> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() {
+        return Err(CtlError::Other(format!(
+            "socket_not_socket: {}",
+            path.display()
+        )));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o660 || meta.gid() != expected_gid {
+        return Err(CtlError::Other(format!(
+            "socket_permissions: mode {mode:o}, gid {} (expected 0660, gid {expected_gid})",
+            meta.gid()
+        )));
+    }
+    Ok(())
+}
+
 pub async fn serve(listener: UnixListener, serve: Arc<Serve>) -> Result<(), CtlError> {
     loop {
         let (stream, _) = listener.accept().await?;

@@ -18,6 +18,8 @@ use crate::error::CtlError;
 pub const SCHEMA: u32 = 1;
 /// Потолок журнала прогона: он остаётся на томе обновлений до следующего прогона.
 pub const LOG_CAP: usize = 256 * 1024;
+/// Сколько принятых запросов помнить для идемпотентности повторной доставки.
+pub const REQUESTS_CAP: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
@@ -110,7 +112,20 @@ pub struct RunRecord {
     pub from: String,
     /// Целевая версия обновления.
     pub target: String,
+    /// Идентификатор запроса хаба: повторная доставка возвращает тот же прогон.
+    #[serde(default)]
+    pub request_id: Option<String>,
     pub state: State,
+    /// Фаза изменений файлов; пишется до необратимого шага, чтобы её прочитал следующий процесс.
+    #[serde(default)]
+    pub phase: Option<String>,
+    /// Файлы установки уже заменялись в этом прогоне: повтор после сбоя проходит preflight
+    /// как продолжение, а не как новый прогон по старым файлам.
+    #[serde(default)]
+    pub files_replaced: bool,
+    /// Репозитории образов установки: по ним helper чистит только свои старые образы.
+    #[serde(default)]
+    pub repositories: Vec<String>,
     /// Контейнер helper, если `serve` уже его запустил.
     #[serde(default)]
     pub helper: Option<String>,
@@ -137,7 +152,11 @@ impl RunRecord {
             id: id.into(),
             from: from.into(),
             target: target.into(),
+            request_id: None,
             state: State::Idle,
+            phase: None,
+            files_replaced: false,
+            repositories: Vec::new(),
             helper: None,
             steps: Vec::new(),
             outcome: None,
@@ -211,6 +230,51 @@ pub fn append_log(state: &Path, id: &str, text: &str) -> Result<(), CtlError> {
     let mut kept = existing[cut..].to_vec();
     kept.extend_from_slice(line.as_bytes());
     crate::fsx::write_atomic_mode(&path, &kept, 0o600)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RequestEntry {
+    id: String,
+    run: String,
+}
+
+fn requests_path(state: &Path) -> PathBuf {
+    state.join("requests.json")
+}
+
+/// Принятый запрос → прогон. Хранится ограниченный хвост: повторная доставка после
+/// перезапуска не должна начинать второй прогон.
+pub fn request_run(state: &Path, request_id: &str) -> Result<Option<String>, CtlError> {
+    let entries = load_requests(state)?;
+    Ok(entries
+        .into_iter()
+        .rev()
+        .find(|entry| entry.id == request_id)
+        .map(|entry| entry.run))
+}
+
+pub fn remember_request(state: &Path, request_id: &str, run_id: &str) -> Result<(), CtlError> {
+    fs::create_dir_all(state)?;
+    let mut entries = load_requests(state)?;
+    entries.retain(|entry| entry.id != request_id);
+    entries.push(RequestEntry {
+        id: request_id.to_owned(),
+        run: run_id.to_owned(),
+    });
+    if entries.len() > REQUESTS_CAP {
+        let extra = entries.len() - REQUESTS_CAP;
+        entries.drain(..extra);
+    }
+    let bytes = serde_json::to_vec_pretty(&entries)?;
+    crate::fsx::write_atomic_mode(&requests_path(state), &bytes, 0o600)
+}
+
+fn load_requests(state: &Path) -> Result<Vec<RequestEntry>, CtlError> {
+    match fs::read(requests_path(state)) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn is_char_boundary(bytes: &[u8], at: usize) -> bool {

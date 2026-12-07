@@ -32,6 +32,8 @@ pub struct FakeOutput {
     pub times: Option<u32>,
     /// Файл блокировки, который в этот момент обязан быть занят (`serve` держит flock).
     pub lock_busy: Option<PathBuf>,
+    /// `compose config` без базового compose.yaml отвергается, как настоящий Compose.
+    pub compose_config_requires_base: bool,
 }
 
 impl FakeOutput {
@@ -68,6 +70,11 @@ impl FakeOutput {
 
     pub fn lock_busy(mut self, path: impl Into<PathBuf>) -> Self {
         self.lock_busy = Some(path.into());
+        self
+    }
+
+    pub fn compose_config_requires_base(mut self) -> Self {
+        self.compose_config_requires_base = true;
         self
     }
 }
@@ -169,6 +176,7 @@ impl FakeDocker {
                         "delay": script.output.delay,
                         "times": script.output.times,
                         "lock_busy": script.output.lock_busy.as_ref().map(|p| p.display().to_string()),
+                        "compose_config_requires_base": script.output.compose_config_requires_base,
                         "writes": script.output.writes.iter().map(|(path, content)| json!({
                             "path": path.display().to_string(),
                             "content": content,
@@ -270,6 +278,12 @@ for index, candidate in enumerate(script):
 if entry is None:
     sys.stderr.write("fake docker: no scripted response for %s\n" % " ".join(argv))
     sys.exit(127)
+if entry.get("compose_config_requires_base"):
+    files = [argv[i + 1] for i, arg in enumerate(argv[:-1]) if arg == "-f"]
+    bases = [os.path.basename(path) for path in files]
+    if "compose.yaml" not in bases:
+        sys.stderr.write("service \"hub\" has neither an image nor a build context specified\n")
+        sys.exit(1)
 if entry.get("lock_busy"):
     import fcntl
     probe = open(entry["lock_busy"], "w")

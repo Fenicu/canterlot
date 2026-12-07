@@ -69,6 +69,10 @@ pub struct SelfCheck {
     pub env_file: Option<PathBuf>,
     /// Домашний каталог хоста: по нему compose раскрывает `~` в путях томов.
     pub home: Option<PathBuf>,
+    /// Настоящее имя тома состояния: его монтирует проверка вместо пути `/state` хоста.
+    pub state_volume: String,
+    /// Настоящее имя тома сокета.
+    pub run_volume: String,
 }
 
 impl SelfCheck {
@@ -85,6 +89,8 @@ impl SelfCheck {
             config_files: Vec::new(),
             env_file: None,
             home: None,
+            state_volume: String::new(),
+            run_volume: String::new(),
         }
     }
 
@@ -213,6 +219,19 @@ pub async fn self_check_with(
     if trim_slashes(&workdir) != trim_slashes(&install_host) {
         return SelfCheck::unavailable("working_dir_mismatch");
     }
+    let volume = |destination: &str| {
+        own.mounts
+            .iter()
+            .find(|mount| mount.destination == destination && mount.kind == "volume")
+            .map(|mount| mount.name.clone())
+            .filter(|name| !name.is_empty())
+    };
+    let Some(state_volume) = volume("/state") else {
+        return SelfCheck::unavailable("state_volume_missing");
+    };
+    let Some(run_volume) = volume("/run/updater") else {
+        return SelfCheck::unavailable("run_volume_missing");
+    };
     // Файлы выпуска лежат в каталоге установки; иначе helper не смонтирует их по тем же путям.
     if config_files
         .iter()
@@ -240,6 +259,8 @@ pub async fn self_check_with(
         config_files,
         env_file,
         home: Some(home.to_path_buf()),
+        state_volume,
+        run_volume,
     }
 }
 
@@ -450,7 +471,7 @@ pub fn config_helper_argv(check: &SelfCheck, _state: &Path) -> Vec<String> {
     }
     let install = check.install_host.display();
     args.push("-v".into());
-    args.push(format!("{install}:{install}:rw"));
+    args.push(format!("{install}:{install}:ro"));
     if let Some(env_file) = &check.env_file
         && !env_file.starts_with(&check.install_host)
     {

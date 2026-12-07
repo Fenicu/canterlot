@@ -454,6 +454,8 @@ pub struct Mount {
     #[serde(rename = "Type", default)]
     pub kind: String,
     #[serde(default)]
+    pub name: String,
+    #[serde(default)]
     pub source: String,
     #[serde(default)]
     pub destination: String,
