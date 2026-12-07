@@ -432,6 +432,8 @@ pub fn config_helper_argv(check: &SelfCheck, _state: &Path) -> Vec<String> {
         "--network",
         "none",
         "--read-only",
+        "--tmpfs",
+        "/tmp",
         "--security-opt",
         "no-new-privileges",
         "--cap-drop",

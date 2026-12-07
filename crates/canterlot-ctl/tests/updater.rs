@@ -642,6 +642,10 @@ async fn apply_downloads_verifies_and_hands_off_to_helper() {
     assert!(argv.contains(&"--network".to_owned()));
     assert!(argv.contains(&"none".to_owned()));
     assert!(argv.contains(&"--read-only".to_owned()));
+    assert!(
+        argv.windows(2).any(|pair| pair == ["--tmpfs", "/tmp"]),
+        "{argv:?}"
+    );
     assert!(argv.contains(&NEW_UPDATER.to_owned()), "{argv:?}");
     assert!(argv.iter().any(|arg| arg == "--name"));
     assert!(

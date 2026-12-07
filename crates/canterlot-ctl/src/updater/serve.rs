@@ -621,6 +621,9 @@ pub fn helper_argv(check: &SelfCheck, name: &str, run: &str, updater_image: &str
         "CHOWN",
         "--cap-add",
         "FOWNER",
+        // compose и Docker CLI пишут временные файлы; корень образа только для чтения.
+        "--tmpfs",
+        "/tmp",
     ]
     .iter()
     .map(|arg| (*arg).to_owned())
