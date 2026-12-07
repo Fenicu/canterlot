@@ -2,7 +2,11 @@ use std::{future::Future, sync::mpsc, time::Duration};
 
 use tokio::time::Instant;
 
-const STALL: Duration = Duration::from_secs(30);
+/// Предохранитель от зависания, а не срок поведения: он считает всё реальное время теста. Тест
+/// с воркером делает десятки fsync в журнале на общем диске /tmp, а когда диск забит сборками,
+/// одна запись стоит больше 17 с: 30 с роняли разом все такие тесты прогона. 120 с меньше
+/// `terminate-after` nextest (180 с), так что зависание по-прежнему называется этой паникой.
+const STALL: Duration = Duration::from_secs(120);
 
 /// Выполняет тест на остановленных часах tokio: виртуальное время идёт только по `Timeline::at`.
 /// Пока держится блокирующая задача, tokio не двигает часы сам, даже когда рантайм ждёт сеть или поток
@@ -14,7 +18,7 @@ pub async fn run<F: Future>(body: F) -> F::Output {
     tokio::pin!(body);
     let output = tokio::select! {
         output = &mut body => output,
-        _ = stalled => panic!("the test made no progress for {STALL:?} of real time"),
+        _ = stalled => panic!("the test did not finish within {STALL:?} of real time"),
     };
     drop(release);
     output
