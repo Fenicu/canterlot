@@ -512,7 +512,11 @@ impl Pump {
         self.queue.capacity(1, true).await?;
         let n = self.queue.batch_capacity().max(1) as i64;
         let sub = &self.subscriptions[id];
-        let result = events::read_after(&self.state.pool, &sub.scope, sub.cursor, n).await?;
+        let result = if sub.omit_final_text {
+            events::read_after(&self.state.pool, &sub.scope, sub.cursor, n).await?
+        } else {
+            events::read_after_hydrated(&self.state.pool, &sub.scope, sub.cursor, n).await?
+        };
         match result {
             ReadAfter::ResyncRequired {
                 oldest_available_seq,
@@ -523,8 +527,8 @@ impl Pump {
                 self.subscriptions.remove(id);
                 self.queue.control(json!({"op":"resync_required","id":id,"reason":"cursor_too_old","oldest_available_seq":oldest_available_seq.to_string()})).await?;
             }
-            ReadAfter::Events(mut batch) => {
-                let omit_final_text = {
+            ReadAfter::Events(batch) => {
+                {
                     let sub = self.subscriptions.get_mut(id).expect("subscription");
                     let now = Instant::now();
                     if let Some(last) = batch.last() {
@@ -539,10 +543,6 @@ impl Pump {
                     } else {
                         sub.next_read = now + self.state.http.ws.poll_interval;
                     }
-                    sub.omit_final_text
-                };
-                if !omit_final_text {
-                    events::hydrate_block_final_text(&self.state.pool, &mut batch).await?;
                 }
                 for event in events::project_for_client(batch) {
                     let out = self
@@ -591,23 +591,43 @@ impl Pump {
                     _ => return Err(PumpError::Disconnected),
                 },
                 _=session_check.tick() => self.session_live().await?,
-                notice=notices.recv() => {
-                    let now=Instant::now();
-                    // Уведомление о сеансах, переподключение слушателя или потеря уведомлений: перепроверка.
-                    if notice.as_ref().map_or(true, |n| n.scope=="*" || n.scope==crate::owner_auth::BUS_SCOPE) {
-                        self.session_live().await?;
-                    }
-                    match notice {
-                        Ok(n) => for sub in self.subscriptions.values_mut().filter(|s| n.scope=="*" || s.scope.key()==n.scope) {
-                            sub.next_read=now;
-                        },
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => for sub in self.subscriptions.values_mut() {sub.next_read=now;},
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return Err(PumpError::Disconnected),
+                wake=read_or_notice(deadline.map(|at| at.saturating_duration_since(Instant::now())), &mut notices) => match wake {
+                    ReadOrNotice::Read => self.tick().await?,
+                    ReadOrNotice::Notice(notice) => {
+                        let now=Instant::now();
+                        // Уведомление о сеансах, переподключение слушателя или потеря уведомлений: перепроверка.
+                        if notice.as_ref().map_or(true, |n| n.scope=="*" || n.scope==crate::owner_auth::BUS_SCOPE) {
+                            self.session_live().await?;
+                        }
+                        match notice {
+                            Ok(n) => for sub in self.subscriptions.values_mut().filter(|s| n.scope=="*" || s.scope.key()==n.scope) {
+                                sub.next_read=now;
+                            },
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => for sub in self.subscriptions.values_mut() {sub.next_read=now;},
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return Err(PumpError::Disconnected),
+                        }
                     }
                 },
-                ()=async {match deadline {Some(at)=>tokio::time::sleep_until(at.into()).await,None=>std::future::pending().await}} => self.tick().await?,
             }
         }
+    }
+}
+
+enum ReadOrNotice {
+    Read,
+    Notice(Result<Arc<crate::bus::Notice>, tokio::sync::broadcast::error::RecvError>),
+}
+
+/// Выбор между просроченным чтением и уведомлением. Чтение стоит первым при `biased`:
+/// непрерывный поток уведомлений, даже о чужих областях, иначе держал бы его без предела.
+async fn read_or_notice(
+    wait: Option<Duration>,
+    notices: &mut tokio::sync::broadcast::Receiver<Arc<crate::bus::Notice>>,
+) -> ReadOrNotice {
+    tokio::select! {
+        biased;
+        ()=async {match wait {Some(wait)=>tokio::time::sleep(wait).await,None=>std::future::pending().await}} => ReadOrNotice::Read,
+        notice=notices.recv() => ReadOrNotice::Notice(notice),
     }
 }
 
@@ -762,6 +782,26 @@ pub async fn handle_socket(state: AppState, owner: Owner, socket: WebSocket) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_due_read_wins_over_a_ready_notice() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel(4);
+        tx.send(Arc::new(crate::bus::Notice {
+            scope: "conversation:other".into(),
+            kind: "phase_changed".into(),
+            scope_seq: 1,
+        }))
+        .unwrap();
+        // Просроченное чтение не ждёт, пока разберут чужое уведомление.
+        assert!(matches!(
+            read_or_notice(Some(Duration::ZERO), &mut rx).await,
+            ReadOrNotice::Read
+        ));
+        assert!(matches!(
+            read_or_notice(None, &mut rx).await,
+            ReadOrNotice::Notice(Ok(_))
+        ));
+    }
 
     fn queue(
         messages: usize,
