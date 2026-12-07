@@ -95,7 +95,7 @@ CANTERLOT_OPENCODE_DEFAULT_MODEL=openrouter/anthropic/claude-sonnet-4.5
 | Переменная | По умолчанию | Что задаёт |
 | --- | --- | --- |
 | `COMPOSE_PROJECT_NAME` | `canterlot-aio` | имя проекта compose и приставка имён томов. Другое имя — это другая, пустая установка |
-| `COMPOSE_FILE` | не задана | список файлов через двоеточие, чтобы включить `compose.grpc.yaml` и `compose.sandbox.yaml` |
+| `COMPOSE_FILE` | не задана | список файлов через двоеточие, чтобы включить `compose.grpc.yaml`, `compose.sandbox.yaml` и `compose.updater.yaml` |
 | `CANTERLOT_REGISTRY` | `ghcr.io/fenicu` | реестр образов выпуска: `ghcr.io/fenicu` для всех или `git.fenicu.com/fenicu` — собственный реестр проекта, где выпуски появляются первыми |
 | `CANTERLOT_ORIGIN` | `http://localhost:8480` | адрес PWA вида `scheme://host[:port]`: разрешённый origin, область cookie, сайт Caddy и RP ID ключей входа |
 | `CANTERLOT_TLS` | `off` | `off` (HTTP, только `localhost` и `127.0.0.1`), `acme` или `internal` |
@@ -268,14 +268,62 @@ test -f compose.yaml &&
 done) &&
 mkdir -p "release-$V" &&
 (cd "release-$V" &&
-  curl --fail-early -fsSL --remote-name-all "$url/compose.yaml" "$url/compose.grpc.yaml" "$url/compose.sandbox.yaml" "$url/SHA256SUMS" &&
-  for f in compose.yaml compose.grpc.yaml compose.sandbox.yaml; do grep " [ *]$f\$" SHA256SUMS | sha256sum -c - || exit 1; done) &&
-cp "release-$V/compose.yaml" "release-$V/compose.grpc.yaml" "release-$V/compose.sandbox.yaml" . &&
+  curl --fail-early -fsSL --remote-name-all "$url/compose.yaml" "$url/compose.grpc.yaml" "$url/compose.sandbox.yaml" "$url/compose.updater.yaml" "$url/SHA256SUMS" &&
+  for f in compose.yaml compose.grpc.yaml compose.sandbox.yaml compose.updater.yaml; do grep " [ *]$f\$" SHA256SUMS | sha256sum -c - || exit 1; done) &&
+cp "release-$V/compose.yaml" "release-$V/compose.grpc.yaml" "release-$V/compose.sandbox.yaml" "release-$V/compose.updater.yaml" . &&
 docker compose pull &&
 docker compose up -d
 ```
 
 Одного `docker compose pull` недостаточно: образы в `compose.yaml` закреплены по digest, и новую версию приносит только новый файл. `.env` и `compose.override.yaml` команды не меняют. На время обновления стек недоступен, идущие сессии и задачи воркера заканчиваются с итогом `machine_shutdown`; сессия продолжается следующим сообщением. Новые закреплённые версии CLI воркер скачивает при старте.
+
+### Обновление кнопкой
+
+Если в `COMPOSE_FILE` есть `compose.updater.yaml`, тот же выпуск можно поставить из PWA одной кнопкой. Команда выше остаётся запасным путём и работает всегда.
+
+**Контейнер `updater` равносилен root на хосте.** Ему смонтированы сокет Docker и каталог установки, поэтому он может запускать любые контейнеры и менять ваши файлы. Воркер этого сокета не видит; связь идёт только через unix-сокет `updater.sock`, доступный хабу (группа 980), а TCP-портов у обновления нет. Включайте файл, только если такой уровень доступа приемлем.
+
+Включить (файл берётся из **действующей** версии, а не из последней):
+
+```bash
+V=$(sed -n '1s/^# canterlot \([0-9][0-9.]*\).*/\1/p' compose.yaml)
+url=https://github.com/Fenicu/canterlot/releases/download/v$V
+tmp=$(mktemp -d)
+curl --fail-early -fsSL -o "$tmp/compose.updater.yaml" "$url/compose.updater.yaml" -o "$tmp/SHA256SUMS" "$url/SHA256SUMS"
+(cd "$tmp" && grep " [ *]compose.updater.yaml\$" SHA256SUMS | sha256sum -c -) &&
+install -m 0644 "$tmp/compose.updater.yaml" .
+rm -rf -- "$tmp"
+```
+
+Добавьте `compose.updater.yaml` в `COMPOSE_FILE` рядом с остальными файлами, например:
+
+```dotenv
+COMPOSE_FILE=compose.yaml:compose.grpc.yaml:compose.sandbox.yaml:compose.updater.yaml
+```
+
+и выполните `docker compose up -d`. Отключить: уберите файл из `COMPOSE_FILE` и выполните `docker compose up -d --remove-orphans`. Тома `<проект>_updater-run` и `<проект>_updater-state` при этом остаются; их можно удалить вручную, когда журналы больше не нужны.
+
+Кнопка доступна только на rootful Docker Engine для Linux x86_64. Если Docker работает без root или с userns-remap, хаб показывает причину, а обновление отказывает; команда выше при этом работает.
+
+Что делает кнопка: хаб проверяет, что выпуск новее и его файлы сходятся с `SHA256SUMS`; `updater` скачивает файлы в том состояния, сверяет их и передаёт пересоздание стека отдельному одноразовому контейнеру. Тот сохраняет прежние файлы как `<файл>.<версия>.prev`, ставит новые, выполняет `docker compose pull` и `docker compose up -d`. Стек на несколько минут останавливается, идущие сессии прерываются. `.env` и `compose.override.yaml` не меняются.
+
+| Итог | Что произошло | Что делать |
+| --- | --- | --- |
+| `done` | Новый выпуск запустился, хаб отвечает | ничего |
+| `restored`, `pull_failed` | Новые образы не скачались; файлы вернулись, старый выпуск работает | проверить сеть и реестр, повторить |
+| `restored`, код из журнала `init` | `init` отказал до миграций; файлы вернулись, старый выпуск работает | исправить причину из `docker compose logs init` и повторить |
+| `failed`, `timeout` | `up -d` не уложился в 30 минут | смотреть журнал; автоматического отката нет |
+| `failed`, `helper_lost` | Контейнер обновления пропал (перезагрузка, нехватка памяти) | смотреть журнал; повторить ту же версию |
+| `failed` после миграций | Новый выпуск не поднялся после точки возврата | повтор той же версии или ручное вмешательство; обновление на другую версию отклоняется |
+
+Итог последнего прогона `updater` печатает при старте, поэтому его видно и в `docker compose logs updater`. Запись целиком и журнал helper лежат в томе состояния:
+
+```bash
+docker compose exec updater cat /state/run.json
+docker compose exec updater sh -c 'ls /state/runs && cat /state/runs/*.log'
+```
+
+Если контейнер `updater` не запускается, причина — в `docker compose logs updater`; без него кнопка недоступна, а обновление командой выше работает.
 
 Что делает `init` перед запуском нового хаба:
 

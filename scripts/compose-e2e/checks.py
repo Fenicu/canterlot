@@ -714,7 +714,8 @@ class Update:
             self.ctx.render(self.ctx.images, release)
             sums = "".join(
                 f"{hashlib.sha256((release / n).read_bytes()).hexdigest()}  {n}\n"
-                for n in ("compose.yaml", "compose.grpc.yaml", "compose.sandbox.yaml"))
+                for n in ("compose.yaml", "compose.grpc.yaml", "compose.sandbox.yaml",
+                          "compose.updater.yaml"))
             (release / "SHA256SUMS").write_text(sums)
         version = self.version
         script = d.run(["node", "--input-type=module", "-e",

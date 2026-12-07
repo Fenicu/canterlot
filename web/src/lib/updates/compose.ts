@@ -10,7 +10,7 @@ export function releaseNumber(value: string): string | null {
 }
 
 /** Файлы выпуска: скачиваются, сверяются и ставятся только они, поимённо. */
-const FILES = ['compose.yaml', 'compose.grpc.yaml', 'compose.sandbox.yaml'];
+const FILES = ['compose.yaml', 'compose.grpc.yaml', 'compose.sandbox.yaml', 'compose.updater.yaml'];
 
 /**
  * Порядок из документации: сохранить прежние файлы, скачать файлы выпуска в отдельный

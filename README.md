@@ -72,7 +72,7 @@ curl -fsSLO https://github.com/Fenicu/canterlot/releases/latest/download/compose
 docker compose up -d && docker compose logs init   # ссылка первого входа на http://localhost:8480
 ```
 
-CLI агентов воркер скачивает из npm при первом старте. Доступ с телефона, переменные, обновление и ограничения — в [docs/deploy/compose.md](docs/deploy/compose.md).
+CLI агентов воркер скачивает из npm при первом старте. Доступ с телефона, переменные, обновление (в том числе одной кнопкой с необязательным `compose.updater.yaml`) и ограничения — в [docs/deploy/compose.md](docs/deploy/compose.md).
 
 ## Быстрый старт
 

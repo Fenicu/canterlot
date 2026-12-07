@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { composeUpdateCommand } from '#lib/updates/compose.js';
 
-const FILES = ['compose.yaml', 'compose.grpc.yaml', 'compose.sandbox.yaml'];
+const FILES = ['compose.yaml', 'compose.grpc.yaml', 'compose.sandbox.yaml', 'compose.updater.yaml'];
 
 describe('settings/compose update command', () => {
   let root: string;
