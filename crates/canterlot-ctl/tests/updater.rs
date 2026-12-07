@@ -1840,6 +1840,36 @@ async fn retry_of_same_target_keeps_original_previous_version() {
 }
 
 #[tokio::test]
+async fn sticky_failed_up_without_init_reports_init_failed() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    let mut record = helper_run_record(state.path());
+    record.sticky_no_restore = true;
+    run_record::save(state.path(), &record).unwrap();
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(&["up", "-d"], FakeOutput::fail(1, "create failed"));
+    // init не создан вовсе: код `init_exit_3` здесь был бы выдумкой.
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[("hub", "running", 0, "starting")])),
+    );
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("init_failed"));
+    assert!(record.sticky_no_restore);
+}
+
+#[tokio::test]
 async fn up_ok_without_init_entry_is_failed_and_sticky() {
     let install = helper_install();
     let state = tempfile::tempdir().unwrap();
@@ -2546,6 +2576,124 @@ async fn preflight_refuses_port_bind_and_unset_environment_changes() {
     assert!(detail.contains("hub:port/80/tcp"), "{detail}");
     assert!(detail.contains("hub:/var/run/docker.sock"), "{detail}");
     assert!(detail.contains("hub:A"), "{detail}");
+}
+
+#[tokio::test]
+async fn preflight_ignores_one_off_containers() {
+    let install = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join("compose.yaml"), compose_file("1.2.0")).unwrap();
+    std::fs::write(install.path().join("compose.updater.yaml"), "").unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    let check = self_check_fixture(install.path());
+    let oneoff = json!({
+        "Id": "pg-run-id",
+        "Name": "/canterlot-aio-postgres-run-abc",
+        "Config": {
+            "Image": "postgres@sha256:ffff",
+            "Labels": {
+                "com.docker.compose.service": "postgres",
+                "com.docker.compose.project": "canterlot-aio",
+                "com.docker.compose.oneoff": "True"
+            },
+            "Env": []
+        },
+        "State": {"Status": "exited", "Running": false, "ExitCode": 0},
+        "Mounts": [{"Type": "bind", "Source": "/tmp/elsewhere", "Destination": "/workspace"}]
+    });
+    let fake = FakeDocker::new();
+    fake.on(
+        &["ps", "-a", "--filter"],
+        FakeOutput::ok("self-id\nhub-id\npg-id\npg-run-id\n"),
+    );
+    fake.on(
+        &["inspect", "--type", "container"],
+        FakeOutput::ok(
+            json!([
+                self_json(install.path(), "/home/owner"),
+                // Оставшийся `docker compose run postgres`: тот же сервис, чужое окружение.
+                oneoff,
+                container(
+                    "hub",
+                    "hub-id",
+                    "registry.example/hub@sha256:bbbb",
+                    &["A=1"],
+                    "/home/owner/projects"
+                ),
+                plain_container("postgres", "pg-id", "postgres@sha256:eeee", &[])
+            ])
+            .to_string(),
+        ),
+    );
+    fake.on(
+        &["run", "--rm"],
+        FakeOutput::ok(
+            json!({"services": {
+                "hub": service("hub", "registry.example/hub@sha256:bbbb", json!({"A": "1"}), "/home/owner/projects"),
+                "postgres": {"image": "postgres@sha256:eeee", "environment": {}, "volumes": []},
+                "updater": service("updater", "registry.example/canterlot-updater@sha256:dddd", json!({}), "/home/owner/projects")
+            }})
+            .to_string(),
+        ),
+    );
+    let environment = preflight::reproduce(&fake.docker(), &check, Path::new("/state"), true)
+        .await
+        .unwrap();
+    assert_eq!(
+        environment
+            .postgres()
+            .map(|container| container.id.as_str()),
+        Some("pg-id"),
+        "a one-off run container shadowed the real postgres"
+    );
+}
+
+#[tokio::test]
+async fn doubled_dollars_from_compose_config_are_not_a_mismatch() {
+    // Владелец написал литеральный `$` как `$$`; `docker compose config` печатает его
+    // снова как `$$`, а в окружении контейнера значение уже с одним `$`.
+    let install = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join("compose.yaml"), compose_file("1.2.0")).unwrap();
+    std::fs::write(install.path().join("compose.updater.yaml"), "").unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    let check = self_check_fixture(install.path());
+    let fake = FakeDocker::new();
+    fake.on(
+        &["ps", "-a", "--filter"],
+        FakeOutput::ok("self-id\nhub-id\n"),
+    );
+    fake.on(
+        &["inspect", "--type", "container"],
+        FakeOutput::ok(
+            json!([
+                self_json(install.path(), "/home/owner"),
+                container(
+                    "hub",
+                    "hub-id",
+                    "registry.example/hub@sha256:bbbb",
+                    &["TOKEN=$1", "A=1"],
+                    "/home/owner/projects"
+                )
+            ])
+            .to_string(),
+        ),
+    );
+    fake.on(
+        &["run", "--rm"],
+        FakeOutput::ok(
+            json!({"services": {
+                "hub": {
+                    "image": "registry.example/hub@sha256:bbbb",
+                    "environment": {"A": "1", "TOKEN": "$$1"},
+                    "volumes": [{"type": "bind", "source": "/home/owner/projects", "target": "/workspace"}]
+                },
+                "updater": {"image": "registry.example/canterlot-updater@sha256:dddd", "environment": {}, "volumes": []}
+            }})
+            .to_string(),
+        ),
+    );
+    preflight::reproduce(&fake.docker(), &check, Path::new("/state"), true)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

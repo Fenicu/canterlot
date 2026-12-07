@@ -369,11 +369,12 @@ pub struct Environment {
 impl Environment {
     pub fn postgres(&self) -> Option<&Container> {
         self.containers.iter().find(|container| {
-            container
-                .config
-                .labels
-                .get("com.docker.compose.service")
-                .is_some_and(|service| service == "postgres")
+            !is_oneoff(container)
+                && container
+                    .config
+                    .labels
+                    .get("com.docker.compose.service")
+                    .is_some_and(|service| service == "postgres")
         })
     }
 
@@ -529,6 +530,11 @@ impl SelfCheck {
 fn compare(config: &ComposeConfig, containers: &[Container]) -> Vec<String> {
     let mut running: BTreeMap<&str, &Container> = BTreeMap::new();
     for container in containers {
+        // Контейнер `docker compose run` живёт рядом с настоящим сервисом и мог бы
+        // подменить его в сравнении: у него та же метка сервиса и другое окружение.
+        if is_oneoff(container) {
+            continue;
+        }
         if let Some(service) = container.config.labels.get("com.docker.compose.service") {
             running.insert(service, container);
         }
@@ -680,6 +686,15 @@ fn normalize_ip(ip: &str) -> String {
     }
 }
 
+/// Контейнер разового `docker compose run`: метка `com.docker.compose.oneoff=true`.
+fn is_oneoff(container: &Container) -> bool {
+    container
+        .config
+        .labels
+        .get("com.docker.compose.oneoff")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+}
+
 fn compare_environment(
     name: &str,
     service: &ServiceConfig,
@@ -719,7 +734,9 @@ fn declared_environment(service: &ServiceConfig) -> Vec<(String, Option<String>)
             for (key, value) in map {
                 match value {
                     Value::Null => declared.push((key.clone(), None)),
-                    Value::String(text) => declared.push((key.clone(), Some(text.clone()))),
+                    Value::String(text) => {
+                        declared.push((key.clone(), Some(unescape_dollars(text))))
+                    }
                     other => declared.push((key.clone(), Some(other.to_string()))),
                 }
             }
@@ -729,13 +746,20 @@ fn declared_environment(service: &ServiceConfig) -> Vec<(String, Option<String>)
                 if let Some(text) = item.as_str()
                     && let Some((key, value)) = text.split_once('=')
                 {
-                    declared.push((key.to_owned(), Some(value.to_owned())));
+                    declared.push((key.to_owned(), Some(unescape_dollars(value))));
                 }
             }
         }
         _ => {}
     }
     declared
+}
+
+/// `docker compose config` печатает литеральный `$` снова как `$$`, чтобы вывод можно
+/// было подать на вход: в контейнере значение уже с одним `$`. Без этого владелец с
+/// `$$` в значении получал ложное расхождение окружения.
+fn unescape_dollars(value: &str) -> String {
+    value.replace("$$", "$")
 }
 
 /// Место на диске: образы новой версии, текущая база с запасом 20 % и 1 ГиБ сверху.

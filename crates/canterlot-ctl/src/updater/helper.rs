@@ -441,24 +441,12 @@ async fn decide(
     watch: &UpWatch,
 ) -> Result<RunRecord, CtlError> {
     let (init, init_id) = match current_init(config, compose).await {
-        Err(err) => {
-            eprintln!("DEBUG init read error: {err}");
-            (InitOutcome::Unknown, None)
-        }
+        Err(_) => (InitOutcome::Unknown, None),
         Ok(None) => (InitOutcome::NotStarted, None),
-        Ok(Some(container)) => {
-            eprintln!(
-                "DEBUG init container: {} {} {} {}",
-                container.id,
-                container.state.status,
-                container.state.exit_code,
-                container.state.started_at
-            );
-            (
-                classify_init(&container, watch.before.as_ref(), watch.started),
-                Some(container.id.clone()),
-            )
-        }
+        Ok(Some(container)) => (
+            classify_init(&container, watch.before.as_ref(), watch.started),
+            Some(container.id.clone()),
+        ),
     };
     let sticky = run.sticky_no_restore;
 
@@ -553,12 +541,14 @@ async fn decide(
             Some("init_failed"),
             true,
         ),
-        _ => finish(
+        // `up -d` упал раньше, чем создал init, и цель липкая: отката не будет, а
+        // `init_exit_3` здесь был бы выдуманным кодом выхода никогда не запускавшегося init.
+        (false, InitOutcome::NotStarted) => finish(
             config,
             run,
             State::Failed,
             "failed",
-            Some("init_exit_3"),
+            Some("init_failed"),
             true,
         ),
     }
