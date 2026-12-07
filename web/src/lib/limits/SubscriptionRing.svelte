@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '#lib/ui/Icon.svelte';
   import SubscriptionLogo from './SubscriptionLogo.svelte';
   import type { Pair } from './subscriptions.js';
 
@@ -13,7 +14,7 @@
   </svg>
   <SubscriptionLogo vendor={pair.vendor} name={pair.name} />
   {#if pair.status}<span class="badge status" data-status-tone={pair.status.tone} title="{pair.status.company}: {pair.status.text}">!</span>{/if}
-  {#if pair.reserve}<span class="badge reserve" title="Остаток недели в резерве">р</span>{/if}
+  {#if pair.reserve}<span class="badge reserve" title="Остаток недели в резерве"><Icon name="shield" /></span>{/if}
   {#if pair.estimated}<span class="badge estimated" title="Расход выведен из локальных журналов, а не получен от провайдера">≈</span>{/if}
 </span>
 
@@ -27,8 +28,11 @@
   [data-tone='danger'] .value { stroke: var(--danger); }
   .badge { position: absolute; display: inline-flex; align-items: center; justify-content: center; width: var(--icon-small); height: var(--icon-small); border-radius: var(--radius-round); background: var(--raised); color: var(--text); font-size: var(--fs-xs); font-weight: var(--weight-semibold); line-height: var(--lh-tight); }
   .status { top: var(--s0); right: var(--s0); }
+  /* Знак без выносного элемента сидит в строке выше середины кружка: отступ сверху опускает
+     только глиф, а сам кружок остаётся на месте. */
+  .status, .estimated { padding-block: var(--s2) var(--s0); }
   .status[data-status-tone='warning'] { color: var(--warning); }
   .status[data-status-tone='danger'] { color: var(--danger); }
-  .reserve { right: var(--s0); bottom: var(--s0); color: var(--warning); }
+  .reserve { right: var(--s0); bottom: var(--s0); color: var(--warning); --icon: var(--s6); }
   .estimated { left: var(--s0); bottom: var(--s0); color: var(--muted); }
 </style>
