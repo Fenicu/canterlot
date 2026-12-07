@@ -177,6 +177,87 @@ fn sync_counter_counts_appends_and_ack_replacements() {
     assert_eq!(journal.sync_count(), 4);
 }
 
+/// Хвост из нулей после последней записи — недописанный append после потери питания:
+/// журнал открывается, хвост уходит в карантин, и запись продолжается.
+#[test]
+fn zero_filled_tail_of_the_last_segment_is_torn() {
+    for zeros in [16usize, 64, 4096] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::create(
+            dir.path(),
+            JournalId(uuid::Uuid::now_v7()),
+            JournalOptions::default(),
+        )
+        .unwrap();
+        journal.append(b"one").unwrap();
+        journal.append(b"two").unwrap();
+        let segment = journal.segments.last().unwrap().path.clone();
+        drop(journal);
+        let mut file = fs::OpenOptions::new().append(true).open(&segment).unwrap();
+        file.write_all(&vec![0; zeros]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let (mut journal, report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
+        assert_eq!(journal.last_seq(), 2, "zeros={zeros}");
+        assert_eq!(journal.is_sealed(), None, "zeros={zeros}");
+        assert_eq!(
+            journal.read_from(1, usize::MAX).unwrap().len(),
+            2,
+            "zeros={zeros}"
+        );
+        assert!(report.corrupted_tail.is_some(), "zeros={zeros}");
+        assert_eq!(journal.append(b"three").unwrap(), 3, "zeros={zeros}");
+    }
+}
+
+/// Нули посреди сегмента — порча, а не оборванный хвост: журнал запечатывается.
+#[test]
+fn zeros_in_the_middle_of_a_segment_seal_the_journal() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::create(
+        dir.path(),
+        JournalId(uuid::Uuid::now_v7()),
+        JournalOptions::default(),
+    )
+    .unwrap();
+    journal.append(b"one").unwrap();
+    journal.append(b"two").unwrap();
+    let segment = journal.segments[0].path.clone();
+    drop(journal);
+    let bytes = fs::read(&segment).unwrap();
+    let first_record = 16 + b"one".len();
+    let mut damaged = bytes[..first_record].to_vec();
+    damaged.extend_from_slice(&[0; 16]);
+    damaged.extend_from_slice(&bytes[first_record..]);
+    fs::write(&segment, damaged).unwrap();
+    let (journal, _report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
+    assert_eq!(journal.last_seq(), 1);
+    assert!(journal.is_sealed().is_some());
+}
+
+/// Нули в уже запечатанном сегменте не делают его оборванным: печать остаётся.
+#[test]
+fn zeros_in_a_sealed_journal_keep_it_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::create(
+        dir.path(),
+        JournalId(uuid::Uuid::now_v7()),
+        JournalOptions::default(),
+    )
+    .unwrap();
+    journal.append(b"one").unwrap();
+    let segment = journal.segments[0].path.clone();
+    drop(journal);
+    fs::write(dir.path().join("sealed"), format::encode_ack(2)).unwrap();
+    let mut file = fs::OpenOptions::new().append(true).open(&segment).unwrap();
+    file.write_all(&[0; 64]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let (journal, _report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
+    assert_eq!(journal.last_seq(), 1);
+    assert!(journal.is_sealed().is_some());
+}
+
 #[test]
 fn batch_uses_one_contiguous_write() {
     let dir = tempfile::tempdir().unwrap();

@@ -81,7 +81,13 @@ impl Segment {
                     let torn = format::cut_is_torn(&tail, expected, max_record_bytes);
                     return Ok((segment, stop(offset, torn)));
                 }
-                Scanned::Invalid => return Ok((segment, stop(offset, false))),
+                Scanned::Invalid => {
+                    // Хвост, целиком заполненный нулями, — недописанная запись после потери
+                    // питания: файл вырос, а данные не легли. Это тот же оборванный хвост.
+                    // Нули посреди сегмента (дальше есть ненулевые байты) остаются порчей.
+                    let torn = zero_tail(&mut file, offset)?;
+                    return Ok((segment, stop(offset, torn)));
+                }
             };
             if last_valid_seq.checked_add(1) != Some(record.seq) {
                 return Ok((segment, stop(offset, false)));
@@ -96,6 +102,22 @@ impl Segment {
             offset += RECORD_HEADER_BYTES + u64::from(len);
         }
         Ok((segment, None))
+    }
+}
+
+/// Все ли байты от `offset` до конца файла нулевые. Читает кусками: хвост может быть
+/// большим, а важен только первый ненулевой байт.
+fn zero_tail(file: &mut File, offset: u64) -> io::Result<bool> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(true);
+        }
+        if buffer[..read].iter().any(|byte| *byte != 0) {
+            return Ok(false);
+        }
     }
 }
 
