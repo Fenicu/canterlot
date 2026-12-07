@@ -455,6 +455,7 @@ export function installPage(
   block: BlockModel,
   page: BlockPage,
   fromBytes: number,
+  complete = true,
 ): void {
   if (block.state === "final") return;
   if (block.state === "incomplete" && page.state !== "final") return;
@@ -466,13 +467,14 @@ export function installPage(
       ? utf8Length(page.content)
       : fromBytes + utf8Length(page.content);
   if (page.checksum) block.checksum = page.checksum;
+  const next = page.state === "final" && !complete ? block.state : page.state;
   if (
-    page.state === "final" ||
-    page.state === "incomplete" ||
-    page.state === "streaming" ||
-    page.state === "stale"
+    next === "final" ||
+    next === "incomplete" ||
+    next === "streaming" ||
+    next === "stale"
   ) {
-    block.state = page.state;
+    block.state = next;
   } else if (block.state === "stale") block.state = "streaming";
   if (fromBytes === 0) block.sawGap = false;
   publish(block);
@@ -577,24 +579,48 @@ export class BlockSync {
 
   async #refetch(blockId: string, fromBytes: number): Promise<void> {
     const block = this.blocks.get(blockId);
-    if (!block) return;
+    if (!block || block.state === "final") return;
     const mine = ++block.ticket;
     let offset = fromBytes;
-    let first = true;
+    // Все страницы одного запроса собираются до публикации: первая страница может
+    // уже нести state final, но без остальных тело неполное.
+    const pages: { page: BlockPage; from: number }[] = [];
     for (;;) {
       const page = await this.io.fetchContent(blockId, offset);
       if (block.ticket !== mine) return;
-      installPage(block, page, first ? fromBytes : offset);
-      first = false;
+      pages.push({ page, from: pages.length === 0 ? fromBytes : offset });
       const next = page.next_offset ?? offset + utf8Length(page.content);
       if (next <= offset || next >= page.total_bytes) break;
       offset = next;
     }
     if (block.ticket !== mine) return;
+    for (const { page, from } of pages) installPage(block, page, from, false);
     // Прочитанное с начала тело целое, даже если история показывала только его начало.
     if (fromBytes === 0) block.truncated = false;
     await this.#replay(block);
-    if (block.ticket === mine) trimFinalBody(block);
+    if (block.ticket !== mine) return;
+    const last = pages.at(-1)!.page;
+    if (last.state === "final") {
+      // Финальную страницу публикуем только после сверки всего собранного тела.
+      if (
+        fromBytes === 0 &&
+        block.checksum !== null &&
+        (await this.io.sha256Hex(block.body)) !== block.checksum
+      ) {
+        this.#diag({
+          type: "diag",
+          kind: "block_checksum_mismatch",
+          blockId,
+        });
+        block.state = "stale";
+        block.sawGap = true;
+        publish(block);
+        return;
+      }
+      block.state = "final";
+      publish(block);
+    }
+    trimFinalBody(block);
   }
 
   async #replay(block: BlockModel): Promise<void> {

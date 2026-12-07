@@ -215,4 +215,34 @@ describe("block verification", () => {
       ),
     ).toBe(true);
   });
+
+  it("assembles_every_page_before_publishing_a_refetched_final", async () => {
+    const blocks = new Map<string, BlockModel>();
+    const text = "a".repeat(307_200);
+    const checksum = await sha256Hex(text);
+    await drive(
+      blocks,
+      [started(), delta(0, 1, "черновик"), noTextFinal(checksum)],
+      {
+        sha256Hex,
+        fetchContent: (_blockId, offset) => {
+          const end = offset === 0 ? 262_144 : text.length;
+          return Promise.resolve({
+            content: text.slice(offset, end),
+            offset,
+            next_offset: end < text.length ? end : null,
+            rev: 2,
+            state: "final",
+            total_bytes: text.length,
+            checksum,
+          });
+        },
+      },
+    );
+    const block = blocks.get(BLOCK)!;
+    expect(block.state).toBe("final");
+    expect(block.body).toHaveLength(307_200);
+    expect(block.bytes).toBe(307_200);
+    expect(block.truncated).toBe(false);
+  });
 });
