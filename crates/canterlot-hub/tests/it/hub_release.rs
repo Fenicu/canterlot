@@ -689,6 +689,127 @@ async fn apply_twice_returns_running() {
 }
 
 #[tokio::test]
+async fn refused_update_carries_the_updater_detail() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    fake.set_apply(
+        409,
+        json!({"code": "environment_mismatch", "detail": "worker:/workspace"}),
+    );
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+
+    let refused = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("detail"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(refused.status, 409);
+    let body = refused.json::<Value>();
+    assert_eq!(body["error"]["code"], "environment_mismatch");
+    // Подробность отказа — имена, а не значения: PWA показывает её владельцу.
+    assert_eq!(body["error"]["details"]["detail"], "worker:/workspace");
+}
+
+#[tokio::test]
+async fn prepare_timeout_is_a_distinct_hub_error() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    fake.set_apply(409, json!({"code": "prepare_timeout"}));
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+
+    let refused = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("slow"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(refused.status, 409);
+    assert_eq!(
+        refused.json::<Value>()["error"]["code"],
+        "prepare_timeout",
+        "a preparation timeout must not look like an absent updater"
+    );
+}
+
+#[tokio::test]
+async fn running_refusal_keeps_the_request_for_a_replay() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    fake.set_apply(409, json!({"code": "running"}));
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let body = Some(json!({"version": latest}));
+
+    let busy = owner
+        .send(axum::http::Method::POST, APPLY, Some("busy"), body.clone())
+        .await;
+    assert_eq!(busy.status, 409);
+    assert_eq!(busy.json::<Value>()["error"]["code"], "running");
+    // «Уже идёт» ничего не запустило: заявка остаётся, и повтор после хода уйдёт
+    // с тем же request_id, а не начнётся заново.
+    let pending: Option<String> = sqlx::query_scalar(
+        "select response::text from idempotency_keys where owner_id=$1 and key=$2",
+    )
+    .bind(owner_id(&pool).await)
+    .bind("busy")
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert!(pending.is_some(), "running refusal forgot its request");
+
+    fake.clear_apply();
+    let replay = owner
+        .send(axum::http::Method::POST, APPLY, Some("busy"), body)
+        .await;
+    assert_eq!(replay.status, 202);
+    assert_eq!(fake.apply_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn replay_checks_the_target_before_redispatch() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    fake.set_apply(409, json!({"code": "running"}));
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let body = Some(json!({"version": latest}));
+
+    let busy = owner
+        .send(axum::http::Method::POST, APPLY, Some("stale"), body.clone())
+        .await;
+    assert_eq!(busy.status, 409);
+
+    // Пока шёл чужой ход, вышел выпуск новее: старая заявка при повторе не уходит.
+    let mut parts: Vec<u32> = latest.split('.').map(|p| p.parse().unwrap()).collect();
+    parts[2] += 1;
+    let newer = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+    set_release(&pool, &newer).await;
+    fake.clear_apply();
+
+    let replay = owner
+        .send(axum::http::Method::POST, APPLY, Some("stale"), body)
+        .await;
+    assert_eq!(replay.status, 409);
+    assert_eq!(replay.json::<Value>()["error"]["code"], "not_latest");
+    assert_eq!(fake.apply_requests().len(), 1, "a stale request was sent");
+}
+
+#[tokio::test]
 async fn updater_absent_reports_not_enabled() {
     let dir = tempfile::tempdir().unwrap();
     let pool = testkit::db().await;

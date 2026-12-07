@@ -21099,6 +21099,7 @@
           "low_disk",
           "verify_failed",
           "file_dropped",
+          "prepare_timeout",
           "updater_rejected"
         ]
       },
@@ -21134,6 +21135,10 @@
             "type": "integer",
             "format": "int32",
             "description": "Текущая версия записи памяти (`version_conflict`)."
+          },
+          "detail": {
+            "type": "string",
+            "description": "Подробность отказа обновлялки: имена сервисов, файлов и переменных, без значений."
           },
           "draft": {
             "$ref": "#/components/schemas/DraftView",

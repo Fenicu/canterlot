@@ -11,7 +11,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use super::{
     AppState,
     auth::{IdempotencyKey, Owner},
-    error::{ApiError, ErrorCode},
+    error::{ApiError, ErrorCode, ErrorDetails},
     extract::ApiJson,
 };
 use crate::updates::{
@@ -83,7 +83,16 @@ async fn apply(
         Ok(view) => Ok((StatusCode::ACCEPTED, Json(view))),
         Err(ApplyError::NotLatest) => Err(ApiError::new(ErrorCode::NotLatest)),
         Err(ApplyError::IdempotencyConflict) => Err(ApiError::new(ErrorCode::IdempotencyConflict)),
-        Err(ApplyError::Refused(code)) => Err(ApiError::new(updater_code(&code))),
+        Err(ApplyError::Refused { code, detail }) => {
+            let mut error = ApiError::new(updater_code(&code));
+            if let Some(detail) = detail.filter(|detail| !detail.is_empty()) {
+                error = error.with_details(ErrorDetails {
+                    detail: Some(detail),
+                    ..Default::default()
+                });
+            }
+            Err(error)
+        }
         Err(ApplyError::Updater(ClientError::Absent)) => Err(ApiError::new(ErrorCode::NotEnabled)),
         Err(ApplyError::Updater(ClientError::Unavailable)) => {
             Err(ApiError::new(ErrorCode::Unavailable))
@@ -108,6 +117,7 @@ fn updater_code(code: &str) -> ErrorCode {
         "low_disk" => ErrorCode::LowDisk,
         "verify_failed" => ErrorCode::VerifyFailed,
         "file_dropped" => ErrorCode::FileDropped,
+        "prepare_timeout" => ErrorCode::PrepareTimeout,
         "unavailable" => ErrorCode::Unavailable,
         _ => ErrorCode::Unavailable,
     }

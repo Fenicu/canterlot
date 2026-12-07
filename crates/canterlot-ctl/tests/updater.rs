@@ -735,6 +735,7 @@ fn serve_config(
         docker: fake.docker(),
         host_home: Some(PathBuf::from("/home/owner")),
         hostname: Some("self-host".into()),
+        prepare_timeout: Duration::from_secs(100),
     }
 }
 
@@ -982,6 +983,33 @@ async fn unknown_release_is_refused() {
 }
 
 #[tokio::test]
+async fn prepare_over_its_deadline_is_its_own_refusal() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    // Сервер принимает соединение и молчит: скачивание SHA256SUMS висит до срока.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stalled = tokio::spawn(async move {
+        let _stream = listener.accept().await;
+        std::future::pending::<()>().await;
+    });
+    let source = updater_support::release_source(&format!("http://{addr}"));
+    let mut config = serve_config(&fake, install.path(), state.path(), source, run_dir.path());
+    // Хаб ждёт ответа 120 с: обновлялка обязана ответить раньше своим кодом.
+    config.prepare_timeout = Duration::from_millis(50);
+    let serve = Arc::new(Serve::open(config).await.unwrap());
+
+    let refusal = serve.apply("1.1.0", "1.0.0", "req-slow").await.unwrap_err();
+    assert_eq!(refusal.code, "prepare_timeout", "{refusal:?}");
+    assert!(run_record::load(state.path()).unwrap().is_none());
+    stalled.abort();
+}
+
+#[tokio::test]
 async fn unavailable_updater_refuses_apply() {
     let install = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -1213,6 +1241,43 @@ async fn status_api_and_apply_over_the_unix_socket() {
     let view: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(view["code"], json!("running"));
     serve.wait_prepared(&run_id).await;
+    task.abort();
+}
+
+#[tokio::test]
+async fn refusal_detail_goes_over_the_socket() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start_without_sums("1.1.0", &[]).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let socket_dir = tempfile::Builder::new()
+        .prefix("u4sock")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = socket_dir.path().join("updater.sock");
+    let listener = api::bind_socket(&socket).unwrap();
+    let http = serve.clone();
+    let task = tokio::spawn(async move { api::serve(listener, http).await });
+
+    let request = json!({"version": "1.1.0", "hub_version": "1.0.0", "request_id": "click-detail"})
+        .to_string();
+    let (status, body) = updater_support::unix_request(&socket, "POST", Some(&request)).await;
+    assert_eq!(status, 409, "{body}");
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["code"], json!("unknown_release"));
+    // Хаб передаёт подробность владельцу: здесь это версия, без путей и значений.
+    assert_eq!(view["detail"], json!("1.1.0"));
     task.abort();
 }
 

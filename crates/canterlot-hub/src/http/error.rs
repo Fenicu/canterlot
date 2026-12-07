@@ -204,6 +204,7 @@ error_codes! {
     LowDisk => "low_disk", 409, Browser, AfterCondition, "Не хватает места для обновления";
     VerifyFailed => "verify_failed", 409, Browser, Never, "Файлы выпуска не прошли проверку";
     FileDropped => "file_dropped", 409, Browser, Never, "В новом выпуске нет файла, который использует установка";
+    PrepareTimeout => "prepare_timeout", 409, Browser, AfterCondition, "Подготовка обновления не уложилась в срок";
     UpdaterRejected => "updater_rejected", 409, Browser, Never, "Обновлялка не приняла заявку: версии протокола не совпадают";
 }
 
@@ -507,6 +508,10 @@ pub struct ErrorDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub current_digest: Option<String>,
+    /// Подробность отказа обновлялки: имена сервисов, файлов и переменных, без значений.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub detail: Option<String>,
 }
 
 impl ErrorDetails {

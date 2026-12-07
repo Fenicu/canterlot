@@ -30,6 +30,8 @@ pub mod codes {
     pub const LOW_DISK: &str = "low_disk";
     pub const VERIFY_FAILED: &str = "verify_failed";
     pub const FILE_DROPPED: &str = "file_dropped";
+    /// Подготовка не уложилась в срок ответа хабу.
+    pub const PREPARE_TIMEOUT: &str = "prepare_timeout";
     pub const UNAVAILABLE: &str = "unavailable";
     /// Не тело запроса: неверный `request_id` (не входит в коды `/apply` хаба).
     pub const BAD_REQUEST: &str = "bad_request";
@@ -51,6 +53,15 @@ impl Refusal {
         Self {
             code,
             detail: Some(detail.into()),
+        }
+    }
+
+    /// Строка журнала: код и подробность. Подробность — только имена, без значений
+    /// окружения и путей владельца.
+    pub fn summary(&self) -> String {
+        match &self.detail {
+            Some(detail) => format!("{}: {detail}", self.code),
+            None => self.code.to_owned(),
         }
     }
 }
@@ -847,4 +858,18 @@ async fn database_bytes(docker: &Docker, env: &Environment) -> Result<u64, ()> {
         .next()
         .and_then(|value| value.parse().ok())
         .ok_or(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_summary_names_code_and_detail() {
+        assert_eq!(
+            Refusal::with_detail(codes::ENVIRONMENT_MISMATCH, "worker:/workspace").summary(),
+            "environment_mismatch: worker:/workspace"
+        );
+        assert_eq!(Refusal::new(codes::RUNNING).summary(), "running");
+    }
 }

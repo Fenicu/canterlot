@@ -33,6 +33,9 @@ pub const MAX_COMPOSE_BYTES: usize = 1024 * 1024;
 /// Предел текста helper-контейнера: он живёт до следующего прогона.
 pub const HELPER_START_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Предел синхронной подготовки до ответа: хаб ждёт `/apply` 120 с, после чего
+/// закрывает соединение и отменяет обработчик. Ответить своим кодом нужно раньше.
+pub const PREPARE_TIMEOUT: Duration = Duration::from_secs(100);
 /// Новый код записи: образ helper не скачался уже после ответа хабу.
 pub const PULL_FAILED: &str = "pull_failed";
 /// Как часто сверять жив ли helper незавершённого прогона.
@@ -62,6 +65,8 @@ pub struct Config {
     pub docker: Docker,
     pub host_home: Option<PathBuf>,
     pub hostname: Option<String>,
+    /// Предел синхронной подготовки до ответа хабу; хаб ждёт 120 с.
+    pub prepare_timeout: Duration,
 }
 
 impl Config {
@@ -86,6 +91,7 @@ impl Config {
             docker: Docker::from_path(),
             host_home: std::env::var_os("CANTERLOT_HOST_HOME").map(PathBuf::from),
             hostname: std::env::var("HOSTNAME").ok(),
+            prepare_timeout: PREPARE_TIMEOUT,
         })
     }
 
@@ -267,7 +273,21 @@ impl Serve {
         let from = retry
             .and_then(|record| Version::parse(&record.from).ok())
             .unwrap_or_else(|| installed.clone());
-        let prepared = self.prepare_release(&target, retry.is_some()).await?;
+        let prepared = match tokio::time::timeout(
+            self.config.prepare_timeout,
+            self.prepare_release(&target, retry.is_some(), &check),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            // Хаб уже закрыл бы соединение: отвечаем своим кодом, пока он ещё слушает.
+            Err(_) => {
+                return Err(Refusal::with_detail(
+                    codes::PREPARE_TIMEOUT,
+                    "release preparation did not finish in time",
+                ));
+            }
+        };
 
         let mut run = RunRecord::new(Uuid::now_v7().to_string(), from.as_str(), target.as_str());
         run.request_id = Some(request_id.to_owned());

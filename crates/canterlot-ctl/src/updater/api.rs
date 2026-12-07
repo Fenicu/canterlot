@@ -99,12 +99,17 @@ async fn handle(
                 .await
             {
                 Ok(body) => body.to_bytes(),
-                Err(_) => return Ok(code(StatusCode::BAD_REQUEST, "bad_request")),
+                Err(_) => {
+                    eprintln!("updater: apply refused: bad_request: body too large");
+                    return Ok(code(StatusCode::BAD_REQUEST, "bad_request"));
+                }
             };
             let Ok(request) = serde_json::from_slice::<ApplyRequest>(&body) else {
+                eprintln!("updater: apply refused: bad_request: body is not the frozen schema");
                 return Ok(code(StatusCode::BAD_REQUEST, "bad_request"));
             };
             if !crate::updater::serve::valid_request_id(&request.request_id) {
+                eprintln!("updater: apply refused: bad_request: request_id");
                 return Ok(code(StatusCode::BAD_REQUEST, "bad_request"));
             }
             match serve
@@ -113,9 +118,15 @@ async fn handle(
             {
                 Ok(accepted) => Ok(json(StatusCode::ACCEPTED, &accepted)),
                 Err(refusal) if refusal.code == crate::updater::preflight::codes::BAD_REQUEST => {
+                    // Код и подробность отказа видны в журнале контейнера: хаб передаёт
+                    // их владельцу, но журнал остаётся, даже если ответ потерялся.
+                    eprintln!("updater: apply refused: {}", refusal.summary());
                     Ok(code(StatusCode::BAD_REQUEST, "bad_request"))
                 }
-                Err(refusal) => Ok(refusal_response(&refusal)),
+                Err(refusal) => {
+                    eprintln!("updater: apply refused: {}", refusal.summary());
+                    Ok(refusal_response(&refusal))
+                }
             }
         }
         _ => Ok(code(StatusCode::NOT_FOUND, "not_found")),

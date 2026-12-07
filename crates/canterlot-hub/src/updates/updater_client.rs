@@ -54,8 +54,13 @@ pub struct Status {
 /// Итог `/apply`: запущен новый ход или обновлялка отказала своим кодом.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApplyOutcome {
-    Started { run_id: String },
-    Refused { code: String },
+    Started {
+        run_id: String,
+    },
+    Refused {
+        code: String,
+        detail: Option<String>,
+    },
 }
 
 /// Почему связи с обновлялкой нет.
@@ -95,6 +100,9 @@ struct WireStarted {
 #[derive(Deserialize)]
 struct WireRefusal {
     code: String,
+    /// Имена, а не значения: обновлялка присылает их для владельца.
+    #[serde(default)]
+    detail: Option<String>,
 }
 
 /// Транспорт к сокету обновлялки.
@@ -153,7 +161,10 @@ impl Client {
                 })
                 .map_err(|_| ClientError::Unavailable),
             409 => serde_json::from_slice::<WireRefusal>(&body)
-                .map(|refusal| ApplyOutcome::Refused { code: refusal.code })
+                .map(|refusal| ApplyOutcome::Refused {
+                    code: refusal.code,
+                    detail: refusal.detail,
+                })
                 .map_err(|_| ClientError::Unavailable),
             400 => Err(ClientError::Rejected),
             _ => Err(ClientError::Unavailable),

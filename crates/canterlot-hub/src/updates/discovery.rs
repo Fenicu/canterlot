@@ -73,7 +73,11 @@ pub enum ApplyError {
     /// Обновлялка не включена или недоступна.
     Updater(ClientError),
     /// Обновлялка отказала своим кодом.
-    Refused(String),
+    Refused {
+        code: String,
+        /// Подробность отказа: имена, без значений окружения.
+        detail: Option<String>,
+    },
     /// Сохранённый ответ на прежнюю заявку не разобрать.
     Corrupt,
     Database(sqlx::Error),
@@ -295,6 +299,8 @@ impl Checker {
         if stored != request_id {
             return Err(ApplyError::Corrupt);
         }
+        // Заявка ждала повтора: цель могла устареть, пока шёл чужой ход или лежал хаб.
+        self.check_target(version).await?;
         self.dispatch(owner_id, key, version, request_id).await
     }
 
@@ -315,9 +321,13 @@ impl Checker {
                 self.store_response(owner_id, key, &view).await;
                 Ok(view)
             }
-            Ok(ApplyOutcome::Refused { code }) => {
-                self.forget_pending(owner_id, key).await;
-                Err(ApplyError::Refused(code))
+            Ok(ApplyOutcome::Refused { code, detail }) => {
+                // «Уже идёт» ничего не запустило: заявка остаётся, чтобы повтор после
+                // чужого хода ушёл с тем же request_id. Прочие отказы ничего не начали.
+                if code != "running" {
+                    self.forget_pending(owner_id, key).await;
+                }
+                Err(ApplyError::Refused { code, detail })
             }
             Err(error) => {
                 // Отказ протокола ничего не начал: ключ освобождается. Потерянный ответ

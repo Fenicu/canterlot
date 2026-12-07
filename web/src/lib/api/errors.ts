@@ -505,6 +505,10 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "none",
     message: "В новом выпуске нет файла, который использует установка",
   },
+  prepare_timeout: {
+    action: "none",
+    message: "Подготовка обновления не уложилась в срок",
+  },
   updater_rejected: {
     action: "none",
     message: "Обновлялка не приняла заявку: версии протокола не совпадают",
