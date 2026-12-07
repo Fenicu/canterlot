@@ -278,6 +278,18 @@ export class FakeHubApi {
 	/** Лента обновлений и моделей, которую раздаёт фиктивный хаб. */
 	updates: FakeUpdate[] = [];
 	readonly updatesCalls: { limit?: number; cursor?: string | null; machine?: string | null; kind?: string | null }[] = [];
+	/** Выпуск canterlot и состояние обновлялки, как их отдаёт `GET /api/v1/hub-release`. */
+	hubRelease: components['schemas']['UpdatesView'] = {
+		current: '1.0.0',
+		check: 'off',
+		latest: null,
+		checked_at: null,
+		check_error: null,
+		running_sessions: 0,
+		updater: { available: false, reason: 'not_enabled', run: null }
+	};
+	readonly hubReleaseApplyCalls: { version: string; key: string }[] = [];
+	hubReleaseCheckCalls = 0;
 	directories = ['/home/owner', '/home/owner/projects', '/srv/canterlot', '/srv/canterlot/web', '/srv/canterlot/.git', '/srv/notes'];
 	readonly historyCalls: { machine: string; workdir: string }[] = [];
 	claudeHistoryItems: components['schemas']['ClaudeHistoryView'][] = [

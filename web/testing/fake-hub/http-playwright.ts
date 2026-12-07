@@ -1493,6 +1493,33 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     await route.fulfill({ headers: headers(), json: { items, next_cursor: next } });
   });
 
+  await page.route(/\/api\/v1\/hub-release\/check$/, async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    api.hubReleaseCheckCalls += 1;
+    await route.fulfill({ headers: headers(), json: api.hubRelease });
+  });
+
+  await page.route(/\/api\/v1\/hub-release\/apply$/, async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    const key = route.request().headers()['idempotency-key'];
+    if (!key) {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Нужен Idempotency-Key') });
+      return;
+    }
+    const body = route.request().postDataJSON() as { version?: string };
+    if (!body.version || !/^\d+\.\d+\.\d+$/.test(body.version)) {
+      await route.fulfill({ status: 400, headers: headers(), json: errorBody('invalid_request', 'Некорректная версия') });
+      return;
+    }
+    api.hubReleaseApplyCalls.push({ version: body.version, key });
+    await route.fulfill({ status: 202, headers: headers(), json: { run_id: 'run-local' } });
+  });
+
+  await page.route(/\/api\/v1\/hub-release$/, async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    await route.fulfill({ headers: headers(), json: api.hubRelease });
+  });
+
   await page.route('**/api/v1/spawn-whitelist', async (route) => {
     const method = route.request().method();
     if (method === 'GET') {
