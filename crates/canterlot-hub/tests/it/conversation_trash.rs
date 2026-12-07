@@ -137,6 +137,13 @@ async fn purge_endpoint_requires_trash_and_is_idempotent() {
     let blob = f.blob_path(file);
     assert!(blob.exists());
     assert_eq!(purge(&f, active, "purge-1").await.status, 204);
+    let counter: bool =
+        sqlx::query_scalar("select exists(select 1 from scope_counters where scope=$1)")
+            .bind(format!("conversation:{active}"))
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(!counter, "the counter went away with the conversation");
     assert_eq!(purge(&f, active, "purge-1").await.status, 204, "replay");
     assert!(!blob.exists());
     let again = purge(&f, active, "purge-2").await;
