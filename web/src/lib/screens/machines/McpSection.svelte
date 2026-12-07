@@ -8,6 +8,7 @@
     removeMachineMcpServer,
     setMachineMcpServerEnabled,
   } from '#lib/api/client.js';
+  import ConfirmDialog from '#lib/ui/ConfirmDialog.svelte';
 
   type Server = {
     name: string;
@@ -42,6 +43,8 @@
   let notice = $state('');
   let busy = $state(false);
   let form = $state<Form | null>(null);
+  /** Сервер, удаление которого владелец подтверждает: секреты восстановить неоткуда. */
+  let confirming = $state<Server | null>(null);
 
   const titles: Record<string, string> = {
     claude_code: 'Claude Code',
@@ -173,8 +176,10 @@
     }
   }
 
-  async function remove(server: Server) {
-    if (busy) return;
+  async function remove() {
+    const server = confirming;
+    confirming = null;
+    if (!server || busy) return;
     busy = true;
     error = '';
     notice = '';
@@ -329,7 +334,7 @@
                   <span class="note">Локальный сервер проекта: правится в проекте, не здесь</span>
                 {:else}
                 {#if !server.needs_auth}<button type="button" onclick={() => openEdit(server)} disabled={busy}>Изменить</button>{/if}
-                <button type="button" onclick={() => void remove(server)} disabled={busy}>Удалить</button>
+                <button type="button" onclick={() => (confirming = server)} disabled={busy}>Удалить</button>
                 {#if cli.harness !== 'claude_code' && !server.needs_auth}
                   <label class="check"><input type="checkbox" role="switch" checked={server.enabled} disabled={busy} onchange={(event) => void toggle(cli, server, event.currentTarget.checked)} /> включён</label>
                 {/if}
@@ -346,6 +351,16 @@
     <p class="note">Читаю список MCP-серверов</p>
   {/if}
 </section>
+
+<ConfirmDialog
+  open={Boolean(confirming)}
+  title="Удалить MCP-сервер"
+  body={`Удалить «${confirming?.name ?? ''}»? Секреты из его настройки восстановить будет неоткуда.`}
+  confirmLabel="Удалить"
+  danger
+  onconfirm={() => void remove()}
+  onclose={() => (confirming = null)}
+/>
 
 <style>
   .mcp { background: var(--surface); border-radius: var(--radius-card); padding: var(--s5) var(--s6); margin-block: var(--s4); }
