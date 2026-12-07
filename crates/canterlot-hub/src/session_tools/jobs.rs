@@ -928,8 +928,17 @@ pub async fn abandon_in_tx(
         Action::Nudge => {
             crate::session_tools::nudge::abandon_in_tx(conn, conversation, payload, now).await
         }
-        // Состояния у продолжения нет: брошенное задание ничего за собой не оставляет.
-        Action::Continuation => Ok(false),
+        // Состояния у продолжения нет: брошенное задание оставляет только снимок,
+        // чтобы шапка чата не держала ожидание.
+        Action::Continuation => {
+            crate::session_tools::continuations::publish_abandoned_in_tx(
+                conn,
+                conversation,
+                correlation_id,
+            )
+            .await?;
+            Ok(false)
+        }
         Action::SpawnDequeue => {
             crate::session_tools::spawn_queue::abandon_in_tx(conn, conversation, payload, now)
                 .await

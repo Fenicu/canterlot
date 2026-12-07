@@ -9,10 +9,12 @@
 //! срабатывании задание под очередью разговора проверяет, что после R ничего не
 //! случилось: тот же конец хода, нет ввода после I ни в каком состоянии (служебные
 //! заметки не в счёт), нет пометки остановки, исполнение то же и не отгорожено,
-//! очередь пуста, не стоит и слот свободен, сессия не в архиве, не в корзине и не
-//! принимается, настройка включена и не менялась после постановки, машина доступна и
-//! не обрывалась. Любое вмешательство оставляет след в истории, поэтому другим путям
-//! (ввод, прерывание, остановка, приём, откат, уход машины) снимать задание не нужно.
+//! очередь пуста, не стоит и слот свободен, нет своего хода CLI без слота и ввода,
+//! диспетчер не вывел удержание из лимитов или песочницы, сессия не в архиве, не в
+//! корзине и не принимается, с архива её не снимали после постановки, настройка
+//! включена и не менялась после постановки, машина доступна и не обрывалась. Любое
+//! вмешательство оставляет след в истории, поэтому другим путям (ввод, прерывание,
+//! остановка, приём, откат, уход машины) снимать задание не нужно.
 //!
 //! Блокировки: конец хода не берёт ничего сверх очереди, которую уже держит приём
 //! журнала; задание — свою строку (её берёт планировщик), очередь разговора и строку
@@ -32,6 +34,7 @@ use crate::{
         ContentBlock, SubmitError, SubmitInput, submit_input_in_tx, submit_service_note_in_tx,
     },
     events::{self, NewEvent, Scope},
+    executions,
     model::{HoldReason, PauseReason, RunSlot},
     scheduler::ClaimedJob,
     session::{Availability, Registry},
@@ -153,6 +156,18 @@ pub async fn snapshot_in_tx(
     conn: &mut PgConnection,
     target_id: Uuid,
 ) -> Result<Option<ContinuationView>, sqlx::Error> {
+    snapshot_from_in_tx(conn, target_id, None, None).await
+}
+
+/// Снимок так, как его видно до ввода `before`: новые вводы этого ввода и позже не
+/// считаются. Нужен, чтобы отличить снятие ожидания от первого ввода в разговоре.
+/// `skip_job` исключает задание, которое эта транзакция сейчас закрывает.
+async fn snapshot_from_in_tx(
+    conn: &mut PgConnection,
+    target_id: Uuid,
+    before: Option<i64>,
+    skip_job: Option<Uuid>,
+) -> Result<Option<ContinuationView>, sqlx::Error> {
     let pending: Option<(DateTime<Utc>, Value)> = sqlx::query_as(
         "select j.run_at,j.payload from scheduled_jobs j
          join runs r on r.conversation_id=j.conversation_id
@@ -160,12 +175,18 @@ pub async fn snapshot_in_tx(
          join inputs i on i.command_id=r.input_command_id
          where j.conversation_id=$1 and j.kind='session_task' and j.state='pending'
            and j.payload->>'action'='continuation'
+           and ($3::uuid is null or j.id<>$3)
+           and ($2::bigint is null or i.input_seq<$2)
            and r.finish_count::text=j.payload->>'finish'
            and not exists(select 1 from inputs n where n.conversation_id=j.conversation_id
-                            and n.input_seq>i.input_seq and not n.service_note)
+                            and n.input_seq>i.input_seq
+                            and ($2::bigint is null or n.input_seq<$2)
+                            and not n.service_note)
          order by j.run_at desc limit 1",
     )
     .bind(target_id)
+    .bind(before)
+    .bind(skip_job)
     .fetch_optional(&mut *conn)
     .await?;
     if let Some((due_at, payload)) = pending {
@@ -183,12 +204,16 @@ pub async fn snapshot_in_tx(
     let gave_up: Option<Option<String>> = sqlx::query_scalar(
         "select g.origin->'event'->>'detail' from inputs g
          where g.conversation_id=$1 and g.service_note and g.idempotency_key like $2
+           and ($3::bigint is null or g.input_seq<$3)
            and not exists(select 1 from inputs n where n.conversation_id=g.conversation_id
-                            and n.input_seq>g.input_seq and not n.service_note)
+                            and n.input_seq>g.input_seq
+                            and ($3::bigint is null or n.input_seq<$3)
+                            and not n.service_note)
          order by g.input_seq desc limit 1",
     )
     .bind(target_id)
     .bind(format!("{GAVE_UP_KEY}%"))
+    .bind(before)
     .fetch_optional(&mut *conn)
     .await?;
     Ok(gave_up.map(|category| ContinuationView {
@@ -207,24 +232,47 @@ pub async fn snapshot_in_tx(
 pub async fn on_input_in_tx(
     conn: &mut PgConnection,
     target_id: Uuid,
+    input_seq: i64,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let pending: bool = sqlx::query_scalar(
-        "select exists(select 1 from scheduled_jobs where conversation_id=$1
-           and kind='session_task' and state='pending' and payload->>'action'='continuation')",
-    )
-    .bind(target_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    if pending {
-        publish_in_tx(
-            conn,
-            &ContinuationView::idle(target_id, "input"),
-            correlation_id,
-        )
-        .await?;
+    // Первый ввод в разговоре ничего не снимает: событие шлём, только если до него
+    // шапка что-то показывала.
+    if snapshot_from_in_tx(conn, target_id, Some(input_seq), None)
+        .await?
+        .is_some()
+    {
+        publish_current_in_tx(conn, target_id, "input", None, correlation_id).await?;
     }
     Ok(())
+}
+
+/// Снимок после изменения: шапка получает то, что осталось, а не заранее заданный
+/// `idle`. Так устаревшее задание не гасит вид более нового, а снятое `exhausted`
+/// видно сразу.
+async fn publish_current_in_tx(
+    conn: &mut PgConnection,
+    target_id: Uuid,
+    detail: &str,
+    skip_job: Option<Uuid>,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let view = match snapshot_from_in_tx(conn, target_id, None, skip_job).await? {
+        Some(mut view) => {
+            view.detail = Some(detail.into());
+            view
+        }
+        None => ContinuationView::idle(target_id, detail),
+    };
+    publish_in_tx(conn, &view, correlation_id).await
+}
+
+/// Задание брошено после отказов: состояние снова выводится из истории.
+pub async fn publish_abandoned_in_tx(
+    conn: &mut PgConnection,
+    target_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    publish_current_in_tx(conn, target_id, "job_failed", None, correlation_id).await
 }
 
 /// Сколько автоматических продолжений подряд стоит в истории до ввода `input_seq`
@@ -247,6 +295,11 @@ async fn attempts_before(
     .await?;
     let mut attempts = 0;
     for (kind, state) in tail {
+        // Толчок и будильник ставит сам хаб: они не вмешательство владельца и
+        // серию не заканчивают, как служебные заметки.
+        if matches!(kind.as_deref(), Some("nudge" | "alarm")) {
+            continue;
+        }
         if kind.as_deref() != Some("continuation") {
             break;
         }
@@ -273,24 +326,38 @@ pub async fn on_turn_end_in_tx(
     if RunEnd::try_from(end) != Ok(RunEnd::Failed) || !RETRYABLE.contains(&category) {
         return Ok(());
     }
-    let facts: Option<(Uuid, i64, i32, bool)> = sqlx::query_as(
+    let facts: Option<(Uuid, i64, i32, bool, bool, bool)> = sqlx::query_as(
         "select c.owner_id,i.input_seq,r.finish_count,
                 (c.trashed_at is not null or c.archived_at is not null
-                 or c.accepted_at is not null)
+                 or c.accepted_at is not null) as gone,
+                exists(select 1 from inputs n where n.conversation_id=c.id
+                         and n.input_seq>i.input_seq and not n.service_note
+                         and coalesce(n.origin->>'kind','') not in ('nudge','alarm')
+                         and not (coalesce(n.origin->>'kind','')='continuation'
+                                  and n.state in ('cancelled','rejected'))) as newer_input,
+                (e.owner_stop_requested
+                 or coalesce(e.owner_stop_input_seq,0)>=i.input_seq) as owner_stop
          from runs r
          join conversations c on c.id=r.conversation_id
          join inputs i on i.command_id=r.input_command_id and i.conversation_id=r.conversation_id
+         join executions e on e.id=r.execution_id
          where r.input_command_id=$1 and r.conversation_id=$2",
     )
     .bind(input_command_id)
     .bind(target_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((owner_id, input_seq, finish, gone)) = facts else {
+    let Some((owner_id, input_seq, finish, gone, newer_input, owner_stop)) = facts else {
         return Ok(());
     };
     // Чтение без замка: встречное сохранение задание всё равно увидит при срабатывании.
     if gone || !settings(conn, owner_id).await?.enabled {
+        return Ok(());
+    }
+    // Поздний конец хода не ставит задание и не выдаёт постоянную заметку, если после
+    // хода уже был ввод владельца, агента или расписания либо встала остановка. Толчок
+    // и будильник здесь прозрачны: их ставит хаб, и серия продолжается.
+    if newer_input || owner_stop {
         return Ok(());
     }
     let attempts = attempts_before(conn, target_id, input_seq).await?;
@@ -308,9 +375,8 @@ pub async fn on_turn_end_in_tx(
         .await;
     }
     // Поздний конец хода (журнал догнал после обрыва) не срабатывает сразу: пауза
-    // отсчитывается не раньше чем от минуты назад.
-    let due_at =
-        finished_at.max(now - TimeDelta::minutes(1)) + TimeDelta::minutes(PAUSES_MINUTES[attempts]);
+    // отсчитывается от срока не раньше текущего момента, а не от минуты назад.
+    let due_at = finished_at.max(now) + TimeDelta::minutes(PAUSES_MINUTES[attempts]);
     let payload = json!({
         "action": "continuation",
         "trigger_run_id": input_command_id,
@@ -453,6 +519,7 @@ struct FireFacts {
     queued: bool,
     availability: String,
     disconnected_at: Option<DateTime<Utc>>,
+    archive_changed_at: Option<DateTime<Utc>>,
     job_created_at: DateTime<Utc>,
 }
 
@@ -528,6 +595,7 @@ pub async fn run_job_in_tx(
                 exists(select 1 from inputs qi where qi.conversation_id=c.id
                          and qi.state='queued') as queued,
                 m.availability,m.disconnected_at,
+                c.archive_changed_at,
                 (select created_at from scheduled_jobs where id=$3) as job_created_at
          from runs r
          join conversations c on c.id=r.conversation_id
@@ -543,7 +611,7 @@ pub async fn run_job_in_tx(
     .fetch_optional(&mut *conn)
     .await?;
     let Some(facts) = facts else {
-        return drop_in_tx(conn, target, "session_gone", correlation_id).await;
+        return drop_in_tx(conn, target, job.id, "session_gone", correlation_id).await;
     };
     let slot = RunSlot::from_columns(
         &facts.run_slot,
@@ -553,7 +621,12 @@ pub async fn run_job_in_tx(
     .map_err(|_| sqlx::Error::Protocol("invalid run slot".into()))?;
     // Новый ход начинается только с нового ввода, поэтому ввод после I (в любом
     // состоянии, кроме служебной заметки) означает и то, что R уже не последний ход.
-    let reason = if facts.gone {
+    // Снятие с архива в ожидании — такое же вмешательство, как смена настройки.
+    let mut reason = if facts.gone
+        || facts
+            .archive_changed_at
+            .is_some_and(|at| at > facts.job_created_at)
+    {
         Some("session_unavailable")
     } else if facts.accepting {
         Some("accepting")
@@ -575,11 +648,33 @@ pub async fn run_job_in_tx(
     } else {
         None
     };
+    // Свой ход CLI без слота и без ввода: продолжение подождёт его конца.
+    if reason.is_none() && executions::turn_in_progress(&mut *conn, target).await? {
+        reason = Some("turn_in_progress");
+    }
+    // Удержания, которые диспетчер выводит из лимитов и настроек, в очереди не лежат:
+    // проверяем их той же функцией, что и выдача.
+    if reason.is_none()
+        && (crate::delivery::dispatch::derived_reserve(&mut *conn, target)
+            .await?
+            .is_some()
+            || crate::conversations::read_only_switch_blocked_in_tx(&mut *conn, target).await?)
+    {
+        reason = Some("queue_held");
+    }
     if let Some(reason) = reason {
-        return drop_in_tx(conn, target, reason, correlation_id).await;
+        return drop_in_tx(conn, target, job.id, reason, correlation_id).await;
     }
     // Строка настройки `FOR SHARE`: встречное сохранение ждёт эту транзакцию или уже
-    // видно. Изменение после постановки задания — тоже вмешательство.
+    // видно. Изменение после постановки задания — тоже вмешательство. Первое
+    // сохранение вставляет строку сама, и без строки здесь блокировать было бы нечего.
+    sqlx::query(
+        "insert into continuation_settings(owner_id,enabled,updated_at)
+         values($1,true,'epoch'::timestamptz) on conflict do nothing",
+    )
+    .bind(facts.owner_id)
+    .execute(&mut *conn)
+    .await?;
     let setting: Option<(bool, DateTime<Utc>)> = sqlx::query_as(
         "select enabled,updated_at from continuation_settings where owner_id=$1 for share",
     )
@@ -589,11 +684,13 @@ pub async fn run_job_in_tx(
     if let Some((enabled, updated_at)) = setting
         && (!enabled || updated_at > facts.job_created_at)
     {
-        return drop_in_tx(conn, target, "disabled", correlation_id).await;
+        return drop_in_tx(conn, target, job.id, "disabled", correlation_id).await;
     }
     match machine_state(&facts, registry) {
         Machine::Ready => {}
-        Machine::Gone => return drop_in_tx(conn, target, "machine_offline", correlation_id).await,
+        Machine::Gone => {
+            return drop_in_tx(conn, target, job.id, "machine_offline", correlation_id).await;
+        }
         Machine::Unknown if payload.waits < MAX_WAITS => {
             // Задание уже взято этой транзакцией: счётчик ожиданий пишется в него же.
             sqlx::query(
@@ -610,7 +707,7 @@ pub async fn run_job_in_tx(
             });
         }
         Machine::Unknown => {
-            return drop_in_tx(conn, target, "machine_unavailable", correlation_id).await;
+            return drop_in_tx(conn, target, job.id, "machine_unavailable", correlation_id).await;
         }
     }
     let category = payload.category.as_deref().unwrap_or("server_error");
@@ -665,15 +762,11 @@ pub async fn run_job_in_tx(
 async fn drop_in_tx(
     conn: &mut PgConnection,
     target: Uuid,
+    job_id: Uuid,
     reason: &'static str,
     correlation_id: Uuid,
 ) -> Result<JobOutcome, SubmitError> {
-    publish_in_tx(
-        conn,
-        &ContinuationView::idle(target, reason),
-        correlation_id,
-    )
-    .await?;
+    publish_current_in_tx(conn, target, reason, Some(job_id), correlation_id).await?;
     Ok(JobOutcome::Cancelled(reason))
 }
 

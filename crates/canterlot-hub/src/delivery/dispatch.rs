@@ -53,7 +53,7 @@ pub enum DispatchOutcome {
 }
 
 /// Флаг резерва читается без блокировки: между commit наблюдения и правилом ход не начнётся.
-async fn derived_reserve(
+pub(crate) async fn derived_reserve(
     conn: &mut sqlx::PgConnection,
     conversation_id: Uuid,
 ) -> Result<Option<HoldReason>, sqlx::Error> {

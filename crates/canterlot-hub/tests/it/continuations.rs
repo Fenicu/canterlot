@@ -77,6 +77,10 @@ impl T {
     }
 
     async fn submit(&self, text: &str) -> Uuid {
+        self.submit_origin(text, None).await
+    }
+
+    async fn submit_origin(&self, text: &str, origin: Option<Value>) -> Uuid {
         submit_input(
             &self.pool,
             SubmitInput {
@@ -86,7 +90,7 @@ impl T {
                 content: vec![ContentBlock::Text { text: text.into() }],
                 received_at: Utc::now(),
                 correlation_id: Uuid::now_v7(),
-                origin: None,
+                origin,
             },
         )
         .await
@@ -137,6 +141,14 @@ impl T {
         command
     }
 
+    /// Выдать и принять уже поставленный ввод: начинается его ход.
+    async fn run_input(&mut self, input: Uuid) -> Uuid {
+        self.dispatch().await;
+        let command = self.command_of(input).await;
+        self.accept(command).await;
+        command
+    }
+
     async fn accept(&mut self, command: Uuid) {
         apply_input_receipt(
             &self.pool,
@@ -153,7 +165,20 @@ impl T {
 
     /// Конец хода в журнале и квитанция о нём: слот свободен.
     async fn end(&mut self, command: Uuid, end: RunEnd, category: &str, adopted: bool) {
-        let ms = Utc::now().timestamp_millis();
+        self.end_at(command, end, category, adopted, Utc::now())
+            .await;
+    }
+
+    /// Конец хода с названным временем: журнал догнал после обрыва.
+    async fn end_at(
+        &mut self,
+        command: Uuid,
+        end: RunEnd,
+        category: &str,
+        adopted: bool,
+        finished_at: DateTime<Utc>,
+    ) {
+        let ms = finished_at.timestamp_millis();
         let Body::RunFinished(mut fact) = finished(&self.r, command, ms) else {
             unreachable!()
         };
@@ -367,19 +392,59 @@ async fn a_stale_adopted_finish_of_an_earlier_command_cannot_add_a_fourth() {
     // Третья попытка уже у модели, а поздние приписанные концы прежних ходов приходят сейчас.
     t.end(a2, RunEnd::Failed, "overloaded", true).await;
     t.end(first, RunEnd::Failed, "overloaded", true).await;
-    for job in t.jobs().await {
-        if job.state == "pending" {
-            t.tick(job.run_at).await;
-        }
-    }
+    assert!(
+        t.pending().await.is_none(),
+        "stale finishes of an older turn schedule nothing"
+    );
     assert_eq!(t.automatic().await.len(), 3, "stale finishes send nothing");
-    assert_eq!(t.last_reason().await.as_deref(), Some("newer_input"));
 
     t.fail(a3).await;
     assert!(t.pending().await.is_none());
     assert_eq!(t.gave_up_notes().await, 1);
     t.tick(Utc::now() + TimeDelta::hours(1)).await;
     assert_eq!(t.automatic().await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_stale_adopted_failure_with_a_newer_owner_input_writes_no_give_up() {
+    let mut t = T::new().await;
+    let first = t.owner_turn().await;
+    t.fail(first).await;
+    let a1 = t.fire_and_run().await;
+    t.fail(a1).await;
+    let a2 = t.fire_and_run().await;
+    t.fail(a2).await;
+    let a3 = t.fire_and_run().await;
+    t.end(a3, RunEnd::Completed, "", false).await;
+
+    // Владелец уже продолжил сессию сам, а поздний приписанный отказ третьей
+    // попытки приходит после него.
+    t.submit("сам продолжу").await;
+    t.end(a3, RunEnd::Failed, "overloaded", true).await;
+    assert_eq!(t.gave_up_notes().await, 0, "no permanent give-up note");
+    assert!(t.pending().await.is_none());
+}
+
+#[tokio::test]
+async fn a_late_finish_waits_the_first_pause_instead_of_firing_at_once() {
+    let mut t = T::new().await;
+    let first = t.owner_turn().await;
+    // Журнал догнал через десять минут после конца хода.
+    t.end_at(
+        first,
+        RunEnd::Failed,
+        "overloaded",
+        false,
+        Utc::now() - TimeDelta::minutes(10),
+    )
+    .await;
+    let job = t.pending().await.expect("scheduled");
+    assert!(
+        job.run_at >= Utc::now() + TimeDelta::seconds(50),
+        "the first pause still applies: due {}",
+        job.run_at
+    );
+    assert!(t.automatic().await.is_empty());
 }
 
 #[tokio::test]
@@ -498,8 +563,11 @@ async fn an_owner_message_queued_and_cancelled_before_the_delayed_finish_stops_t
     .await
     .unwrap();
     t.fail(first).await;
-    assert!(t.fire().await.is_none());
-    assert_eq!(t.last_reason().await.as_deref(), Some("newer_input"));
+    assert!(
+        t.pending().await.is_none(),
+        "the late finish sees the cancelled replacement"
+    );
+    assert!(t.automatic().await.is_empty());
 }
 
 #[tokio::test]
@@ -512,6 +580,39 @@ async fn a_service_note_neither_blocks_nor_counts() {
     t.note("[canterlot] another note").await;
     t.fail(a1).await;
     assert_eq!(t.pending().await.unwrap().payload["attempt"], 2);
+}
+
+#[tokio::test]
+async fn a_nudge_neither_ends_nor_resets_the_series() {
+    let mut t = T::new().await;
+    let first = t.owner_turn().await;
+    t.fail(first).await;
+    // Толчок до срока снимает ожидающее задание, но не кончает серию.
+    let nudge = t
+        .submit_origin("проверь", Some(json!({"kind":"nudge","chain_depth":0})))
+        .await;
+    assert!(t.fire().await.is_none());
+    assert_eq!(t.last_reason().await.as_deref(), Some("newer_input"));
+    let nudge_command = t.run_input(nudge).await;
+    t.fail(nudge_command).await;
+
+    let a1 = t.fire_and_run().await;
+    t.fail(a1).await;
+    let nudge = t
+        .submit_origin("проверь ещё", Some(json!({"kind":"nudge","chain_depth":0})))
+        .await;
+    assert!(t.fire().await.is_none());
+    assert_eq!(t.last_reason().await.as_deref(), Some("newer_input"));
+    let nudge_command = t.run_input(nudge).await;
+    t.fail(nudge_command).await;
+
+    let a2 = t.fire_and_run().await;
+    t.fail(a2).await;
+    let a3 = t.fire_and_run().await;
+    t.fail(a3).await;
+    assert_eq!(t.automatic().await.len(), 3);
+    assert_eq!(t.gave_up_notes().await, 1);
+    assert!(t.pending().await.is_none(), "never a fourth send");
 }
 
 #[tokio::test]
@@ -543,8 +644,11 @@ async fn an_interrupt_during_the_wait_or_before_the_delayed_finish_stops_the_ser
     .await
     .unwrap();
     t.fail(second).await;
-    assert!(t.fire().await.is_none());
-    assert_eq!(t.last_reason().await.as_deref(), Some("owner_stop"));
+    assert!(
+        t.pending().await.is_none(),
+        "the stop marker covers the delayed finish"
+    );
+    assert!(t.automatic().await.is_empty());
 }
 
 #[tokio::test]
@@ -590,6 +694,34 @@ async fn archive_during_the_wait_stops_the_series() {
         t.last_reason().await.as_deref(),
         Some("session_unavailable" | "owner_stop")
     ));
+}
+
+#[tokio::test]
+async fn archive_then_unarchive_during_the_wait_stops_the_series() {
+    let mut t = T::new().await;
+    let first = t.owner_turn().await;
+    t.fail(first).await;
+    for archived in [true, false] {
+        canterlot_hub::conversations::update_attributes(
+            &t.pool,
+            t.seed().owner_id,
+            t.id(),
+            &format!("archive-flip-{archived}"),
+            Attributes {
+                archived: Some(archived),
+                force: archived,
+                ..Attributes::default()
+            },
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(t.fire().await.is_none());
+    assert_eq!(
+        t.last_reason().await.as_deref(),
+        Some("session_unavailable")
+    );
 }
 
 #[tokio::test]
@@ -744,6 +876,33 @@ async fn disabling_while_a_fire_runs_serializes_on_the_settings_row() {
 }
 
 #[tokio::test]
+async fn the_first_setting_save_races_a_fire_on_the_inserted_row() {
+    let mut t = T::new().await;
+    // Строки настройки ещё нет: умолчание включено.
+    let first = t.owner_turn().await;
+    t.fail(first).await;
+    let due = t.pending().await.unwrap().run_at;
+
+    // Первое сохранение вставляет строку и держит её; срабатывание встаёт за ним.
+    let mut toggle = t.pool.begin().await.unwrap();
+    let holder = pid(&mut toggle).await;
+    continuations::replace_settings_in_tx(
+        &mut toggle,
+        t.seed().owner_id,
+        continuations::ContinuationSettings { enabled: false },
+    )
+    .await
+    .unwrap();
+    let pool = t.pool.clone();
+    let fire = tokio::spawn(async move { scheduler(&pool).tick(due).await.unwrap() });
+    waiting_behind(&t.pool, holder, 1).await;
+    toggle.commit().await.unwrap();
+    fire.await.unwrap();
+    assert!(t.automatic().await.is_empty());
+    assert_eq!(t.last_reason().await.as_deref(), Some("disabled"));
+}
+
+#[tokio::test]
 async fn a_short_outage_after_scheduling_drops_the_job() {
     let mut t = T::new().await;
     let first = t.owner_turn().await;
@@ -752,6 +911,100 @@ async fn a_short_outage_after_scheduling_drops_the_job() {
     t.outage().await;
     assert!(t.fire().await.is_none());
     assert_eq!(t.last_reason().await.as_deref(), Some("machine_offline"));
+}
+
+#[tokio::test]
+async fn a_derived_weekly_reserve_at_fire_time_stops_the_series() {
+    let mut t = T::new().await;
+    let first = t.owner_turn().await;
+    t.fail(first).await;
+    // Удержание выводится из лимитов и в очереди не записано.
+    sqlx::query(
+        "insert into provider_limits(provider,account,weekly_reserve_active)
+         values('claude','owner',true)
+         on conflict(provider,account) do update set weekly_reserve_active=true",
+    )
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    assert!(t.fire().await.is_none());
+    assert_eq!(t.last_reason().await.as_deref(), Some("queue_held"));
+    assert!(t.automatic().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_disconnect_shorter_than_a_projection_pass_drops_the_job() {
+    let mut t = T::new().await;
+    let registry = Registry::new(HubTimers::default());
+    let lease = registry.connect_for_tests_with_credential(
+        t.seed().machine_id,
+        &["pilot_v1".to_owned()],
+        t.seed().credential_digest(),
+    );
+    let first = t.owner_turn().await;
+    t.fail(first).await;
+    // Машина ушла и вернулась между проходами проекции.
+    drop(lease);
+    let _lease = registry.connect_for_tests_with_credential(
+        t.seed().machine_id,
+        &["pilot_v1".to_owned()],
+        t.seed().credential_digest(),
+    );
+    canterlot_hub::machine_info::project_availability(&t.pool, &registry, Uuid::now_v7())
+        .await
+        .unwrap();
+    assert!(t.fire().await.is_none());
+    assert_eq!(t.last_reason().await.as_deref(), Some("machine_offline"));
+}
+
+#[tokio::test]
+async fn a_graceful_hub_restart_does_not_drop_the_pending_continuation() {
+    let mut t = T::new().await;
+    let registry = Registry::new(HubTimers::default());
+    let lease = registry.connect_for_tests_with_credential(
+        t.seed().machine_id,
+        &["pilot_v1".to_owned()],
+        t.seed().credential_digest(),
+    );
+    canterlot_hub::machine_info::project_availability(&t.pool, &registry, Uuid::now_v7())
+        .await
+        .unwrap();
+    let first = t.owner_turn().await;
+    t.fail(first).await;
+    let due = t.pending().await.unwrap().run_at;
+
+    // Плавная остановка: хабы перестают принимать, потоки кончаются, реестр пуст.
+    registry.begin_shutdown();
+    drop(lease);
+    canterlot_hub::machine_info::project_availability(&t.pool, &registry, Uuid::now_v7())
+        .await
+        .unwrap();
+    let disconnected: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select disconnected_at from machines where id=$1")
+            .bind(t.seed().machine_id)
+            .fetch_one(&t.pool)
+            .await
+            .unwrap();
+    assert!(disconnected.is_none(), "shutdown is not a disconnect");
+
+    // Перезапуск: первый проход без реестра пишет `unavailable`, но не обрыв.
+    sqlx::query("update machines set availability='unavailable' where id=$1")
+        .bind(t.seed().machine_id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    let restarted_registry = Registry::new(HubTimers::default());
+    let restarted =
+        scheduler(&t.pool).with_limits(restarted_registry.clone(), LimitsConfig::default());
+    restarted.tick(due + TimeDelta::minutes(5)).await.unwrap();
+    let job = t.pending().await.expect("the job survives the restart");
+    let _lease = restarted_registry.connect_for_tests_with_credential(
+        t.seed().machine_id,
+        &["pilot_v1".to_owned()],
+        t.seed().credential_digest(),
+    );
+    restarted.tick(job.run_at).await.unwrap();
+    assert_eq!(t.automatic().await.len(), 1, "fired once after the restart");
 }
 
 #[tokio::test]
@@ -853,6 +1106,22 @@ async fn an_adopted_turn_end_decides_for_itself() {
     t.end(second, RunEnd::Failed, "overloaded", true).await;
     assert_eq!(t.pending().await.unwrap().payload["attempt"], 1);
     assert!(t.fire().await.is_some());
+}
+
+#[tokio::test]
+async fn an_autonomous_turn_in_progress_at_fire_time_gets_no_continuation() {
+    let mut t = T::new().await;
+    let first = t.owner_turn().await;
+    t.fail(first).await;
+    // CLI уже начал свой ход без слота и без ввода: фаза говорит о работе.
+    sqlx::query("update executions set phase='generating' where id=$1")
+        .bind(t.r.execution.execution_id)
+        .execute(&t.pool)
+        .await
+        .unwrap();
+    assert!(t.fire().await.is_none());
+    assert_eq!(t.last_reason().await.as_deref(), Some("turn_in_progress"));
+    assert!(t.automatic().await.is_empty());
 }
 
 #[tokio::test]
@@ -995,6 +1264,71 @@ async fn a_two_machine_outage_does_not_touch_queues_held_by_a_nudge() {
         .unwrap();
     assert!(a.fire().await.is_none());
     assert_eq!(a.last_reason().await.as_deref(), Some("machine_offline"));
+}
+
+#[tokio::test]
+async fn a_superseded_job_publishes_the_newer_pending_view() {
+    let mut t = T::new().await;
+    let first = t.owner_turn().await;
+    t.fail(first).await;
+    // Приписанный конец того же хода ставит второе задание; первое устарело.
+    t.end(first, RunEnd::Failed, "overloaded", true).await;
+    let older = t
+        .jobs()
+        .await
+        .into_iter()
+        .filter(|job| job.state == "pending")
+        .min_by_key(|job| job.run_at)
+        .expect("two pending jobs");
+    sqlx::query(
+        "update scheduled_jobs set run_at=$2 + interval '1 hour'
+         where conversation_id=$1 and payload->>'action'='continuation'
+           and payload->>'finish'<>$3",
+    )
+    .bind(t.id())
+    .bind(older.run_at)
+    .bind(older.payload["finish"].as_str().unwrap_or_default())
+    .execute(&t.pool)
+    .await
+    .unwrap();
+    t.tick(older.run_at).await;
+    let (state, detail, attempts): (String, Option<String>, i32) = sqlx::query_as(
+        "select payload->>'state',payload->>'detail',(payload->>'attempts')::int
+         from events where conversation_id=$1 and kind='continuation_changed'
+         order by committed_at desc,scope_seq desc limit 1",
+    )
+    .bind(t.id())
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "pending", "the newer job is still shown");
+    assert_eq!(detail.as_deref(), Some("turn_ended_again"));
+    assert_eq!(attempts, 0);
+}
+
+#[tokio::test]
+async fn the_next_owner_message_clears_exhausted_in_the_header() {
+    let mut t = T::new().await;
+    let first = t.owner_turn().await;
+    t.fail(first).await;
+    for _ in 0..3 {
+        let command = t.fire_and_run().await;
+        t.fail(command).await;
+    }
+    assert_eq!(t.snapshot().await.unwrap().state, "exhausted");
+    t.submit("продолжаю сам").await;
+    let (state, detail): (String, Option<String>) = sqlx::query_as(
+        "select payload->>'state',payload->>'detail'
+         from events where conversation_id=$1 and kind='continuation_changed'
+         order by committed_at desc,scope_seq desc limit 1",
+    )
+    .bind(t.id())
+    .fetch_one(&t.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "idle");
+    assert_eq!(detail.as_deref(), Some("input"));
+    assert!(t.snapshot().await.is_none());
 }
 
 #[tokio::test]

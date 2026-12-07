@@ -895,6 +895,7 @@ async fn submit_attempt(
         crate::session_tools::continuations::on_input_in_tx(
             conn,
             req.conversation_id,
+            submitted.input_seq,
             req.correlation_id,
         )
         .await?;

@@ -543,6 +543,8 @@ async fn archive_steps_in_tx(
         Err(_) => {
             sqlx::query(
                 "update conversations set archived_at=coalesce(archived_at,clock_timestamp()),
+                   archive_changed_at=case when archived_at is null then clock_timestamp()
+                     else archive_changed_at end,
                    updated_at=clock_timestamp() where id=$1",
             )
             .bind(child.id)

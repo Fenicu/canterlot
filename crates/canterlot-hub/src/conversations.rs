@@ -1762,7 +1762,7 @@ pub(crate) async fn update_attributes_in_tx(
             }
         }
     }
-    sqlx::query("update conversations set title=coalesce($2,title),title_source=case when $2::text is null then title_source when length(btrim($2))=0 then 'auto' else 'user' end,color=case when $3 then $4 else color end,pinned=coalesce($5,pinned),pinned_at=case when $5=true and not pinned then clock_timestamp() when $5=false then null else pinned_at end,archived_at=case when $6=true then coalesce(archived_at,clock_timestamp()) when $6=false then null else archived_at end,accepted_at=case when $6=false then null else accepted_at end,updated_at=clock_timestamp() where id=$1")
+    sqlx::query("update conversations set title=coalesce($2,title),title_source=case when $2::text is null then title_source when length(btrim($2))=0 then 'auto' else 'user' end,color=case when $3 then $4 else color end,pinned=coalesce($5,pinned),pinned_at=case when $5=true and not pinned then clock_timestamp() when $5=false then null else pinned_at end,archived_at=case when $6=true then coalesce(archived_at,clock_timestamp()) when $6=false then null else archived_at end,archive_changed_at=case when $6::boolean is null then archive_changed_at when $6::boolean and archived_at is null then clock_timestamp() when not $6::boolean and archived_at is not null then clock_timestamp() else archive_changed_at end,accepted_at=case when $6=false then null else accepted_at end,updated_at=clock_timestamp() where id=$1")
             .bind(id).bind(&attrs.title).bind(attrs.color.is_some()).bind(attrs.color.flatten()).bind(attrs.pinned).bind(attrs.archived).execute(&mut *conn).await?;
     emit_attributes(conn, owner_id, id, correlation_id).await?;
     detail(conn, owner_id, id)
