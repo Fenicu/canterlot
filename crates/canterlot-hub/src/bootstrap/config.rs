@@ -45,6 +45,8 @@ pub struct BootstrapEnv {
     pub dictation: bool,
     /// Проверять новые выпуски в хабе; `off` — ни одного запроса в GitHub.
     pub release_check: bool,
+    /// Адрес источника выпусков вместо GitHub; `None` — обычная установка.
+    pub release_base: Option<String>,
     pub speech_socket: PathBuf,
     pub worker_uid: u32,
     pub worker_gid: u32,
@@ -112,6 +114,17 @@ impl BootstrapEnv {
             "off" => false,
             _ => return Err(invalid("CANTERLOT_RELEASE_CHECK")),
         };
+        // Источник выпусков для стендов: адрес API вместе с путём, поэтому правило
+        // `CANTERLOT_ORIGIN` (только корень) здесь не подходит.
+        let release_base = get("CANTERLOT_RELEASE_BASE")
+            .map(|value| {
+                let url = Url::parse(&value).map_err(|_| invalid("CANTERLOT_RELEASE_BASE"))?;
+                let plain = matches!(url.scheme(), "http" | "https") && url.host_str().is_some();
+                plain
+                    .then_some(value)
+                    .ok_or(invalid("CANTERLOT_RELEASE_BASE"))
+            })
+            .transpose()?;
         // Воркер не работает от root: агенты в режиме bypass получили бы хост через тома.
         let id = |name: &'static str| {
             value(name, "1000")
@@ -155,6 +168,7 @@ impl BootstrapEnv {
             core_subnet,
             dictation,
             release_check,
+            release_base,
             speech_socket: "/run/canterlot-speech/speech.sock".into(),
             worker_uid: id("CANTERLOT_UID")?,
             worker_gid: id("CANTERLOT_GID")?,
@@ -292,6 +306,12 @@ pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
         .grpc_public
         .as_ref()
         .map_or_else(|| "hub:7443".to_owned(), ToString::to_string);
+    // Стенд подменяет GitHub локальным сервером выпусков; у обычной установки строки нет.
+    let release_base = env
+        .release_base
+        .as_ref()
+        .map(|value| format!("base = {}\n", text(value)))
+        .unwrap_or_default();
     format!(
         "# Файл пересоздаётся при каждом запуске `canterlot-hub bootstrap`: правки руками\n\
          # пропадут. Настройки задаются переменными в `.env`.\n\
@@ -321,6 +341,7 @@ pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
          \n\
          [updates]\n\
          check = {release_check}\n\
+         {release_base}\
          \n\
          [enroll]\n\
          grpc_endpoint = {endpoint}\n\
@@ -341,6 +362,7 @@ pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
         geoip = path(paths.data.join("geoip/dbip-city-lite.mmdb")),
         dictation = env.dictation,
         release_check = env.release_check,
+        release_base = release_base,
         socket = path(env.speech_socket.clone()),
         endpoint = text(&grpc_public),
         started = path(paths.started_marker()),

@@ -153,11 +153,17 @@ pub enum DeploymentKind {
 pub struct UpdatesConfig {
     /// Спрашивать GitHub о новом выпуске. `false` — ни одного запроса наружу.
     pub check: bool,
+    /// Адрес API выпусков вместо `https://api.github.com`. Его пишет `bootstrap` из
+    /// `CANTERLOT_RELEASE_BASE` в `.env`: только для стендов и сквозной проверки.
+    pub base: Option<String>,
 }
 
 impl Default for UpdatesConfig {
     fn default() -> Self {
-        Self { check: true }
+        Self {
+            check: true,
+            base: None,
+        }
     }
 }
 

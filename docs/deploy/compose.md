@@ -112,6 +112,7 @@ CANTERLOT_OPENCODE_DEFAULT_MODEL=openrouter/anthropic/claude-sonnet-4.5
 | `CANTERLOT_CORE_SUBNET` | `172.30.233.0/24` | подсеть между хабом и воркером |
 | `CANTERLOT_DICTATION` | `on` | `off` убирает диктовку из PWA |
 | `CANTERLOT_RELEASE_CHECK` | `on` | хаб сам спрашивает GitHub о новом выпуске и показывает его в настройках; `off` — ни одного запроса наружу |
+| `CANTERLOT_RELEASE_BASE` | пусто | адрес источника выпусков вместо GitHub, вместе с путём; нужен только стендам и сквозной проверке, обычной установке не задаётся |
 | `CANTERLOT_SPEECH_MODEL` | `gigaam-ml2-int8` | модель диктовки; выпуск предлагает только эту |
 | `CANTERLOT_SPEECH_THREADS` | `4` | потоки распознавания службы `speech` |
 | `CANTERLOT_OPENCODE_PROVIDERS` | пусто | [провайдеры OpenCode](#opencode-providers) в выборе модели сверх `opencode-go`, через запятую |
@@ -130,7 +131,7 @@ CANTERLOT_OPENCODE_DEFAULT_MODEL=openrouter/anthropic/claude-sonnet-4.5
 docker compose up -d
 ```
 
-Настройки хаба пишет в `hub.toml` служба `init`. Если изменилась одна из них (`CANTERLOT_ORIGIN`, `CANTERLOT_OWNER_LOGIN`, `CANTERLOT_GRPC_PUBLIC`, `CANTERLOT_DICTATION`, `CANTERLOT_RELEASE_CHECK`, `CANTERLOT_UPSTREAM_NET`), `up -d` после `init` пересоздаёт и хаб. Так же смена переменной `CANTERLOT_OPENCODE_…`, которые `init` пишет в `worker.toml`, пересоздаёт воркер. После смены `CANTERLOT_UPSTREAM_NET` или `CANTERLOT_CORE_SUBNET` сначала выполните `docker compose down`, затем `docker compose up -d`.
+Настройки хаба пишет в `hub.toml` служба `init`. Если изменилась одна из них (`CANTERLOT_ORIGIN`, `CANTERLOT_OWNER_LOGIN`, `CANTERLOT_GRPC_PUBLIC`, `CANTERLOT_DICTATION`, `CANTERLOT_RELEASE_CHECK`, `CANTERLOT_RELEASE_BASE`, `CANTERLOT_UPSTREAM_NET`), `up -d` после `init` пересоздаёт и хаб. Так же смена переменной `CANTERLOT_OPENCODE_…`, которые `init` пишет в `worker.toml`, пересоздаёт воркер. После смены `CANTERLOT_UPSTREAM_NET` или `CANTERLOT_CORE_SUBNET` сначала выполните `docker compose down`, затем `docker compose up -d`.
 
 ## Доступ с телефона
 

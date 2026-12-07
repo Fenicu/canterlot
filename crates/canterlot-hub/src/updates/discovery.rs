@@ -139,7 +139,11 @@ impl Checker {
         Self {
             pool,
             client,
-            api_base: API_BASE.to_owned(),
+            api_base: config
+                .base
+                .clone()
+                .filter(|base| !base.trim().is_empty())
+                .unwrap_or_else(|| API_BASE.to_owned()),
             deployment,
             configured: config.check,
             gate: Mutex::new(Gate::default()),

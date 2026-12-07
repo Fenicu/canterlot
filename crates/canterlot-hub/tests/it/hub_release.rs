@@ -162,7 +162,15 @@ async fn serve(replies: Vec<Reply>) -> (Fake, String) {
 
 fn checker(pool: &PgPool, base: &str, check: bool, kind: DeploymentKind) -> Arc<Checker> {
     Arc::new(
-        Checker::new(pool.clone(), &UpdatesConfig { check }, kind).with_api_base(base.to_owned()),
+        Checker::new(
+            pool.clone(),
+            &UpdatesConfig {
+                check,
+                ..Default::default()
+            },
+            kind,
+        )
+        .with_api_base(base.to_owned()),
     )
 }
 
@@ -203,6 +211,33 @@ fn now() -> DateTime<Utc> {
     DateTime::parse_from_rfc3339("2026-12-07T10:00:00Z")
         .unwrap()
         .with_timezone(&Utc)
+}
+
+#[tokio::test]
+async fn config_base_replaces_the_github_api() {
+    // Адрес источника выпусков приходит из `hub.toml`(`[updates] base`): так стенд и
+    // сквозная проверка направляют хаб на локальный сервер, не трогая `with_api_base`.
+    let (fake, base) = serve(vec![Reply::release(
+        "v1.2.0",
+        &["SHA256SUMS", "compose.yaml"],
+    )])
+    .await;
+    let pool = testkit::db().await;
+    let checker = Arc::new(Checker::new(
+        pool.clone(),
+        &UpdatesConfig {
+            check: true,
+            base: Some(base),
+        },
+        DeploymentKind::Compose,
+    ));
+
+    assert_eq!(checker.check(now()).await.unwrap(), Outcome::Updated);
+    assert_eq!(
+        stored(&pool).await.unwrap().version.as_deref(),
+        Some("1.2.0")
+    );
+    assert_eq!(fake.hits(), 1);
 }
 
 #[tokio::test]
@@ -522,7 +557,10 @@ fn updater_checker(pool: &PgPool, socket: std::path::PathBuf) -> Arc<Checker> {
     Arc::new(
         Checker::new(
             pool.clone(),
-            &UpdatesConfig { check: true },
+            &UpdatesConfig {
+                check: true,
+                ..Default::default()
+            },
             DeploymentKind::Compose,
         )
         .with_updater_socket(socket),
@@ -846,7 +884,10 @@ async fn status_polled_while_running() {
     let checker = Arc::new(
         Checker::new(
             pool.clone(),
-            &UpdatesConfig { check: true },
+            &UpdatesConfig {
+                check: true,
+                ..Default::default()
+            },
             DeploymentKind::Compose,
         )
         .with_updater_socket(fake.socket())

@@ -1564,6 +1564,36 @@ fn hub_toml_says_it_is_regenerated_and_can_disable_dictation() -> TestResult {
     Ok(())
 }
 
+/// Стенд подменяет GitHub локальным сервером выпусков: адрес приходит из `.env` и
+/// попадает в `hub.toml`, где его читает хаб. Обычная установка строки не получает.
+#[test]
+fn hub_toml_points_the_release_check_at_the_configured_base() -> TestResult {
+    let env = env_with(&[("CANTERLOT_RELEASE_BASE", "http://192.0.2.10:8081")])?;
+    let text = render_hub_toml(&env, &AioPaths::default());
+    let value: toml::Value = toml::from_str(&text)?;
+    assert_eq!(
+        value["updates"]["base"].as_str(),
+        Some("http://192.0.2.10:8081")
+    );
+    assert_eq!(value["updates"]["check"].as_bool(), Some(true));
+
+    let plain: toml::Value =
+        toml::from_str(&render_hub_toml(&env_with(&[])?, &AioPaths::default()))?;
+    assert!(plain["updates"].get("base").is_none());
+    Ok(())
+}
+
+#[test]
+fn release_base_must_be_an_http_url() -> TestResult {
+    let error = env_with(&[("CANTERLOT_RELEASE_BASE", "file:///tmp/releases")])
+        .expect_err("a file URL must be refused");
+    assert_eq!(
+        error.to_string(),
+        "bootstrap failed at environment: invalid CANTERLOT_RELEASE_BASE"
+    );
+    Ok(())
+}
+
 /// Команда рассчитана на контейнер `init`: без root она не смогла бы раздать тома и
 /// отказывается до первой записи.
 #[test]
