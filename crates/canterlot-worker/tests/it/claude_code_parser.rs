@@ -766,6 +766,56 @@ fn final_error_carries_the_transient_category_without_text() {
 }
 
 #[test]
+fn an_unknown_main_lane_error_frame_clears_an_earlier_retry_category() {
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let _ = parser.feed(
+        &json!({"type": "system", "subtype": "api_retry", "attempt": 2,
+            "error_status": 529, "error": "overloaded"})
+        .to_string(),
+    );
+    let _ = parser.feed(
+        &json!({"type": "assistant", "error": "unknown",
+            "message": {"model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "?"}], "usage": {}}})
+        .to_string(),
+    );
+    let parsed = parser.feed(
+        &json!({"type": "result", "is_error": true, "terminal_reason": "api_error",
+            "result": "API Error", "user_message_uuids": [command_id()]})
+        .to_string(),
+    );
+    assert_eq!(finished_category(&parsed), Some(None), "{parsed:?}");
+}
+
+#[test]
+fn a_subagent_error_frame_does_not_change_the_main_retry_category() {
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let _ = parser.feed(
+        &json!({"type": "system", "subtype": "api_retry", "attempt": 2,
+            "error_status": 529, "error": "overloaded"})
+        .to_string(),
+    );
+    let _ = parser.feed(
+        &json!({"type": "assistant", "parent_tool_use_id": "tool_1", "error": "unknown",
+            "message": {"model": "claude-opus-5-5",
+                "content": [{"type": "text", "text": "?"}], "usage": {}}})
+        .to_string(),
+    );
+    let parsed = parser.feed(
+        &json!({"type": "result", "is_error": true, "terminal_reason": "api_error",
+            "result": "API Error", "user_message_uuids": [command_id()]})
+        .to_string(),
+    );
+    assert_eq!(
+        finished_category(&parsed),
+        Some(Some("overloaded")),
+        "{parsed:?}"
+    );
+}
+
+#[test]
 fn a_normal_turn_end_carries_no_error_category() {
     let mut parser = Parser::new();
     parser.set_input_command(command_id());

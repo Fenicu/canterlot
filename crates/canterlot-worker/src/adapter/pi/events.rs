@@ -188,14 +188,41 @@ pub struct Translator {
     error_category: Option<&'static str>,
 }
 
-/// Первое отдельное трёхзначное число в диапазоне HTTP-ответов об ошибке: `400 invalid
-/// parameter 1500` даёт 400, а `id 5003` статуса не даёт.
+/// Трёхзначный код ошибки только на своём месте: в начале сообщения или сразу
+/// после `status`, `HTTP`, `code`, `Error`. Число внутри слова (`req_ab529cd`),
+/// время и счётчик (`after 500 ms`, `512 tokens`) статусом не считаются.
 fn http_status(message: &str) -> Option<u16> {
-    message
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|token| token.len() == 3)
-        .filter_map(|token| token.parse::<u16>().ok())
-        .find(|status| (400..=599).contains(status))
+    const LEADS: [&str; 4] = ["status", "http", "code", "error"];
+    const UNITS: [&str; 11] = [
+        "ms", "s", "sec", "secs", "second", "seconds", "token", "tokens", "chars", "bytes", "kb",
+    ];
+    let word = |raw: &str| {
+        raw.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+            .to_ascii_lowercase()
+    };
+    let tokens: Vec<&str> = message.split_whitespace().collect();
+    for (index, raw) in tokens.iter().enumerate() {
+        let token = word(raw);
+        if token.len() != 3 || !token.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let at_start = index == 0;
+        let after_lead = index > 0 && LEADS.contains(&word(tokens[index - 1]).as_str());
+        if !at_start && !after_lead {
+            continue;
+        }
+        if tokens
+            .get(index + 1)
+            .is_some_and(|next| UNITS.contains(&word(next).as_str()))
+        {
+            continue;
+        }
+        let status: u16 = token.parse().ok()?;
+        if (400..=599).contains(&status) {
+            return Some(status);
+        }
+    }
+    None
 }
 
 impl Translator {

@@ -885,6 +885,9 @@ fn status_codes_are_numbers_not_substrings() {
         ("400 invalid parameter 1500", None),
         ("invalid parameter 1500", None),
         ("request id 5003 failed validation", None),
+        ("req_ab529cd", None),
+        ("after 500 ms", None),
+        ("512 tokens", None),
         ("503 Service Unavailable", Some("server_error")),
         (
             "Error: 529 {\"type\":\"overloaded_error\"}",

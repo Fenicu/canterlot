@@ -542,10 +542,15 @@ impl Parser {
         }
     }
 
-    /// Категория ошибки API по кадру: названная причина важнее статуса.
-    fn note_error_category(&mut self, raw: Option<&str>, status: Option<u16>) {
-        if let Some(category) = crate::adapter::retry::category_or_status(raw, status) {
-            self.last_error_category = Some(category);
+    /// Категория ошибки API по кадру: названная причина важнее статуса. Если кадр
+    /// назвал вид или статус, он и решает: неизвестный вид снимает прежний повтор.
+    /// Кадры подагентов о конце главного хода ничего не говорят.
+    fn note_error_category(&mut self, raw: Option<&str>, status: Option<u16>, main_lane: bool) {
+        if !main_lane {
+            return;
+        }
+        if raw.is_some() || status.is_some() {
+            self.last_error_category = crate::adapter::retry::category_or_status(raw, status);
         }
     }
 
@@ -1162,6 +1167,7 @@ impl Parser {
                         .get("error_status")
                         .and_then(serde_json::Value::as_u64)
                         .and_then(|status| u16::try_from(status).ok()),
+                    value.get("parent_tool_use_id").is_none(),
                 );
                 out.push(Parsed::Event(AdapterEvent::Progress));
             }
@@ -1173,6 +1179,7 @@ impl Parser {
                         .or_else(|| value.get("api_error_status"))
                         .and_then(serde_json::Value::as_u64)
                         .and_then(|status| u16::try_from(status).ok()),
+                    value.get("parent_tool_use_id").is_none(),
                 );
                 out.push(Parsed::Event(AdapterEvent::Progress));
             }
@@ -1582,7 +1589,7 @@ impl Parser {
             self.last_error_category = None;
         }
         if let Some(kind) = error_kind {
-            self.note_error_category(Some(kind), assistant_error_status(value));
+            self.note_error_category(Some(kind), assistant_error_status(value), parent.is_none());
             let has_limit_info = value
                 .pointer("/api_error_params/rate_limit_info")
                 .is_some_and(|info| info.is_object());
