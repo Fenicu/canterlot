@@ -395,26 +395,60 @@ mod tests {
     /// Документирует, что именно предотвращает `db::begin`: отменённый сырой
     /// `conn.begin()` оставляет серверную транзакцию, и `BEGIN ... ISOLATION`
     /// на этом соединении падает. Тест не должен пережить исправление в sqlx.
+    ///
+    /// Отмена обязана застать `BEGIN` в полёте: под нагрузкой первая попытка может
+    /// отменить future до отправки `BEGIN` на сервер, и опасности тогда нет. Поэтому
+    /// попытки повторяются, пока следующий `BEGIN` не упрётся в брошенную транзакцию
+    /// (`25001` — настоящий сигнал, а не число опросов). Успешный `BEGIN` после отмены
+    /// означает чистую транзакцию: она откатывается, и отмена пробуется заново.
     #[sqlx::test(migrations = false)]
     async fn raw_cancelled_begin_still_deep_poisons_a_connection(pool: PgPool) {
         let pool = single_connection(&pool);
         let mut conn = pool.acquire().await.unwrap();
-        {
-            let mut begin = Box::pin(conn.begin());
-            assert!(futures_util::poll!(begin.as_mut()).is_pending());
+        // Верхняя граница — число попыток, а не время: выход из цикла даёт сигнал `25001`,
+        // обычно с первой попытки. Если sqlx когда-нибудь сделает отмену безопасной,
+        // `BEGIN` перестанет оставлять транзакцию и цикл честно упадёт на проверке ниже.
+        let mut poisoned = false;
+        for _ in 0..100 {
+            {
+                let mut begin = Box::pin(conn.begin());
+                let mut settled = false;
+                for _ in 0..3 {
+                    if futures_util::poll!(begin.as_mut()).is_ready() {
+                        settled = true;
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                if settled {
+                    // `BEGIN` успел завершиться: транзакция чистая, откатываем и отменяем заново.
+                    begin.await.unwrap().rollback().await.unwrap();
+                    continue;
+                }
+            }
+            // Запрос попадает в брошенную транзакцию.
+            sqlx::query("select 1").execute(&mut *conn).await.unwrap();
+            match conn
+                .begin_with("begin isolation level repeatable read")
+                .await
+            {
+                Ok(transaction) => {
+                    // `BEGIN` ушёл раньше отмены: опасности нет, откатываем и повторяем.
+                    transaction.rollback().await.unwrap();
+                }
+                Err(error) => {
+                    assert!(
+                        matches!(&error, sqlx::Error::Database(db) if db.code().as_deref() == Some("25001")),
+                        "unexpected error: {error}"
+                    );
+                    poisoned = true;
+                    break;
+                }
+            }
         }
-        // Запрос попадает в брошенную транзакцию.
-        sqlx::query("select 1").execute(&mut *conn).await.unwrap();
-        let error = match conn
-            .begin_with("begin isolation level repeatable read")
-            .await
-        {
-            Ok(_) => panic!("raw cancelled BEGIN must reproduce the PostgreSQL hazard"),
-            Err(error) => error,
-        };
         assert!(
-            matches!(&error, sqlx::Error::Database(db) if db.code().as_deref() == Some("25001")),
-            "unexpected error: {error}"
+            poisoned,
+            "raw cancelled BEGIN must reproduce the PostgreSQL hazard"
         );
         sqlx::query("rollback").execute(&mut *conn).await.unwrap();
     }
