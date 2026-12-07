@@ -370,6 +370,7 @@ async fn event_append_notifies_only_after_commit(pool: PgPool) {
     let mut listener = PgListener::connect_with(&pool).await.unwrap();
     listener.listen("canterlot_events").await.unwrap();
     let bus = EventBus::spawn(pool.clone(), rx.clone());
+    bus.wait_ready().await;
     let mut notices = bus.subscribe();
     let mut tx = pool.begin().await.unwrap();
     let ev = events::append(
