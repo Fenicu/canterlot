@@ -777,14 +777,22 @@ pub async fn check_disk(
     let Some(free) = min_available(&output.stdout) else {
         return Err(Refusal::with_detail(codes::LOW_DISK, "disk_unreadable"));
     };
-    let db_bytes = database_bytes(docker, env).await;
+    let db_bytes = database_bytes(docker, env)
+        .await
+        .map_err(|()| Refusal::with_detail(codes::LOW_DISK, "db_size_unknown"))?;
     let mut image_bytes = 0u64;
     for image in images {
-        let size = match docker.manifest_size(image).await {
+        let size = match docker.image_size(image).await {
             Some(size) => Some(size),
             None => docker.local_image_size(image).await,
         };
-        image_bytes = image_bytes.saturating_add(size.unwrap_or(0));
+        let Some(size) = size else {
+            return Err(Refusal::with_detail(
+                codes::LOW_DISK,
+                format!("image_size_unknown: {image}"),
+            ));
+        };
+        image_bytes = image_bytes.saturating_add(size);
     }
     let needed = image_bytes
         .saturating_add(db_bytes.saturating_mul(12) / 10)
@@ -812,10 +820,10 @@ fn min_available(stdout: &str) -> Option<u64> {
     Some(minimum)
 }
 
-async fn database_bytes(docker: &Docker, env: &Environment) -> u64 {
-    let Some(postgres) = env.postgres() else {
-        return 0;
-    };
+/// Размер кластера PostgreSQL. Неизвестный размер — отказ: без него запас на диске
+/// может оказаться меньше, чем нужно для pull и дампа.
+async fn database_bytes(docker: &Docker, env: &Environment) -> Result<u64, ()> {
+    let postgres = env.postgres().ok_or(())?;
     let id = postgres.id.as_str();
     let output = docker
         .run(crate::updater::docker::Invocation::args(&[
@@ -825,17 +833,15 @@ async fn database_bytes(docker: &Docker, env: &Environment) -> u64 {
             "-sb",
             "/var/lib/postgresql",
         ]))
-        .await;
-    let Ok(output) = output else {
-        return 0;
-    };
+        .await
+        .map_err(|_| ())?;
     if !output.succeeded() {
-        return 0;
+        return Err(());
     }
     output
         .stdout
         .split_whitespace()
         .next()
         .and_then(|value| value.parse().ok())
-        .unwrap_or(0)
+        .ok_or(())
 }

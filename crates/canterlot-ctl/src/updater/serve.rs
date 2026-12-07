@@ -390,7 +390,7 @@ impl Serve {
             .run(Invocation::args(&["pull", &prepared.updater_image]).timeout(IMAGE_PULL_TIMEOUT))
             .await;
         if !matches!(&pulled, Ok(output) if output.succeeded()) {
-            self.finish_failed(&mut run, "pull_failed");
+            self.finish_failed(&mut run, PULL_FAILED);
             self.mark_prepared(&run_id);
             return;
         }
@@ -694,12 +694,6 @@ async fn recover(config: &Config, check: &SelfCheck) -> Result<(), CtlError> {
         }
         return Ok(());
     }
-    if let Some(helper) = &record.helper {
-        let _ = config
-            .docker
-            .run(Invocation::args(&["rm", "-f", helper]))
-            .await;
-    }
     cleanup_helpers(config, check).await;
     Ok(())
 }
@@ -746,19 +740,35 @@ impl Serve {
     }
 }
 
+/// Убирает только свои завершённые helper-контейнеры: метка проекта совпадает,
+/// контейнер не запущен. Фильтр по имени/substring мог бы удалить чужой контейнер.
 async fn cleanup_helpers(config: &Config, check: &SelfCheck) {
-    let Ok(names) = config
-        .docker
-        .container_names(&format!("{}-update-", check.project))
-        .await
-    else {
+    let label = format!("{}={}", crate::updater::HELPER_PROJECT_LABEL, check.project);
+    let Ok(ids) = config.docker.containers_by_label(&label).await else {
         return;
     };
-    for name in names {
-        let _ = config
-            .docker
-            .run(Invocation::args(&["rm", "-f", &name]))
-            .await;
+    for id in ids {
+        let Ok(Some(container)) = config.docker.inspect_state(&id).await else {
+            continue;
+        };
+        if container.state.running {
+            continue;
+        }
+        let ours = container
+            .config
+            .labels
+            .get(crate::updater::HELPER_PROJECT_LABEL)
+            .is_some_and(|project| project == &check.project)
+            && container
+                .config
+                .labels
+                .contains_key(crate::updater::HELPER_RUN_LABEL);
+        if ours {
+            let _ = config
+                .docker
+                .run(Invocation::args(&["rm", "-f", &id]))
+                .await;
+        }
     }
 }
 
@@ -798,6 +808,16 @@ pub fn helper_argv(check: &SelfCheck, name: &str, run: &str, updater_image: &str
     .iter()
     .map(|arg| (*arg).to_owned())
     .collect();
+    args.extend(
+        [
+            "--label",
+            &format!("{}={}", crate::updater::HELPER_PROJECT_LABEL, check.project),
+            "--label",
+            &format!("{}={run}", crate::updater::HELPER_RUN_LABEL),
+        ]
+        .iter()
+        .map(|arg| (*arg).to_owned()),
+    );
     args.push("-v".into());
     args.push("/var/run/docker.sock:/var/run/docker.sock".into());
     args.push("-v".into());

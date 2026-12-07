@@ -45,8 +45,28 @@ pub fn client_with(limits: Limits) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(limits.connect)
         .read_timeout(limits.read)
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            // HTTPS-выпуск не должен уехать на HTTP даже через редирект.
+            if attempt.previous().len() >= MAX_REDIRECTS {
+                attempt.error("too many redirects")
+            } else if let Some(previous) = attempt.previous().last()
+                && !redirect_allowed(previous, attempt.url())
+            {
+                attempt.error("https_required")
+            } else {
+                attempt.follow()
+            }
+        }))
         .build()
         .expect("http client")
+}
+
+pub const MAX_REDIRECTS: usize = 5;
+
+/// Переход с HTTPS на другой протокол запрещён; HTTP-источник (локальный сервер
+/// выпусков в тестах) может перенаправлять внутри HTTP.
+pub fn redirect_allowed(previous: &url::Url, next: &url::Url) -> bool {
+    next.scheme() == "https" || previous.scheme() != "https"
 }
 
 fn tls_error(err: canterlot_pki::PkiError) -> CtlError {
@@ -265,5 +285,35 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         // Новый сертификат хаба подписывается загруженным УЦ.
         issue_hub_cert(&loaded, &hub_names(&[])).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+
+    fn url(text: &str) -> url::Url {
+        url::Url::parse(text).unwrap()
+    }
+
+    #[test]
+    fn https_redirects_may_not_downgrade_to_http() {
+        assert!(!redirect_allowed(
+            &url("https://github.com/releases/v1"),
+            &url("http://mirror.example/v1")
+        ));
+        assert!(redirect_allowed(
+            &url("https://github.com/releases/v1"),
+            &url("https://objects.example/v1")
+        ));
+        // Локальный HTTP-источник выпусков в тестах остаётся допустимым.
+        assert!(redirect_allowed(
+            &url("http://127.0.0.1:8080/a"),
+            &url("http://127.0.0.1:8080/b")
+        ));
+        assert!(redirect_allowed(
+            &url("http://127.0.0.1:8080/a"),
+            &url("https://objects.example/v1")
+        ));
     }
 }

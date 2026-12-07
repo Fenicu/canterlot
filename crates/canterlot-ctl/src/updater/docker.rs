@@ -201,6 +201,26 @@ impl Docker {
             .collect())
     }
 
+    /// id контейнеров с меткой: по ней helper узнаёт только свои контейнеры.
+    pub async fn containers_by_label(&self, label: &str) -> Result<Vec<String>, CtlError> {
+        let filter = format!("label={label}");
+        let output = self
+            .run(Invocation::args(&[
+                "ps", "-a", "--filter", &filter, "--format", "{{.ID}}",
+            ]))
+            .await?;
+        if !output.succeeded() {
+            return Err(command_error("docker ps", &output));
+        }
+        Ok(output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
     pub async fn container_names(&self, name_filter: &str) -> Result<Vec<String>, CtlError> {
         let filter = format!("name={name_filter}");
         let output = self
@@ -247,21 +267,50 @@ impl Docker {
         Ok(path.to_owned())
     }
 
-    /// Суммарный размер образа по манифесту реестра; `None`, если манифест недоступен.
-    pub async fn manifest_size(&self, image: &str) -> Option<u64> {
-        let output = self
-            .run(Invocation::args(&["manifest", "inspect", image]))
-            .await
-            .ok()?;
-        if !output.succeeded() {
-            return None;
+    /// Суммарный размер образа по манифесту реестра для linux/amd64. Индекс
+    /// платформ разрешается до манифеста целевой платформы; `None` — измерить нельзя.
+    pub async fn image_size(&self, image: &str) -> Option<u64> {
+        let mut reference = image.to_owned();
+        for _ in 0..3 {
+            let output = self
+                .run(Invocation::args(&["manifest", "inspect", &reference]))
+                .await
+                .ok()?;
+            if !output.succeeded() {
+                return None;
+            }
+            let value: serde_json::Value = serde_json::from_str(&output.stdout).ok()?;
+            if let Some(layers) = value.get("layers").and_then(serde_json::Value::as_array) {
+                let mut total = value
+                    .get("config")
+                    .and_then(|config| config.get("size"))
+                    .and_then(serde_json::Value::as_u64)?;
+                for layer in layers {
+                    total += layer.get("size")?.as_u64()?;
+                }
+                return Some(total);
+            }
+            let entry = value
+                .get("manifests")?
+                .as_array()?
+                .iter()
+                .find(|manifest| {
+                    let Some(platform) = manifest.get("platform") else {
+                        return false;
+                    };
+                    platform.get("os").and_then(serde_json::Value::as_str) == Some("linux")
+                        && matches!(
+                            platform
+                                .get("architecture")
+                                .and_then(serde_json::Value::as_str),
+                            Some("amd64" | "x86_64")
+                        )
+                })?;
+            let digest = entry.get("digest")?.as_str()?;
+            let repository = strip_image_tag(image.split('@').next().unwrap_or(image));
+            reference = format!("{repository}@{digest}");
         }
-        let value: serde_json::Value = serde_json::from_str(&output.stdout).ok()?;
-        let mut total = value.get("config")?.get("size")?.as_u64()?;
-        for layer in value.get("layers")?.as_array()? {
-            total += layer.get("size")?.as_u64()?;
-        }
-        Some(total)
+        None
     }
 
     /// Размер уже скачанного образа; `None`, если его нет локально.
@@ -531,6 +580,13 @@ pub struct ComposeService {
 }
 
 /// `compose ps --format json` печатает либо массив, либо по объекту в строке.
+fn strip_image_tag(repository: &str) -> &str {
+    match repository.rsplit_once(':') {
+        Some((repo, tag)) if !tag.contains('/') => repo,
+        _ => repository,
+    }
+}
+
 pub fn parse_compose_ps(text: &str) -> Result<Vec<ComposeService>, CtlError> {
     let trimmed = text.trim();
     if trimmed.is_empty() {

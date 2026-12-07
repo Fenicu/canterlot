@@ -123,7 +123,9 @@ pub async fn run(config: HelperConfig) -> Result<RunRecord, CtlError> {
         "replacing files with the verified release",
     )?;
     if replace_all(&replaced).is_err() {
-        let _ = restore_files(&replaced);
+        if !run.sticky_no_restore {
+            let _ = restore_files(&replaced);
+        }
         return finish(
             &config,
             run,
@@ -783,4 +785,39 @@ fn lock_blocking(state: &Path) -> Result<fs::File, CtlError> {
         .open(state.join(".lock"))?;
     flock(&file, FlockOperation::LockExclusive).map_err(io::Error::from)?;
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_all_stops_at_the_first_unreadable_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("compose.yaml");
+        std::fs::write(&first, b"old").unwrap();
+        let second = dir.path().join("missing/compose.updater.yaml");
+        let bytes = b"new";
+        let files = vec![
+            Replace {
+                install: first.clone(),
+                name: "compose.yaml".into(),
+                new_hash: sha256(bytes),
+                bytes: bytes.to_vec(),
+                prev: PathBuf::new(),
+                prev_hash: None,
+            },
+            Replace {
+                install: second,
+                name: "compose.updater.yaml".into(),
+                new_hash: sha256(bytes),
+                bytes: bytes.to_vec(),
+                prev: PathBuf::new(),
+                prev_hash: None,
+            },
+        ];
+        assert!(replace_all(&files).is_err());
+        // Первый файл уже заменён: helper обязан записать отказ, а не выйти молча.
+        assert_eq!(std::fs::read(&first).unwrap(), b"new");
+    }
 }

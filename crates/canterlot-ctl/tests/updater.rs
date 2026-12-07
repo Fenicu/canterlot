@@ -470,6 +470,14 @@ async fn low_disk_is_refused() {
         ),
     );
     fake.on(&["exec", "pg-id"], FakeOutput::ok(""));
+    let mut postgres = Container {
+        id: "pg-id".into(),
+        ..Container::default()
+    };
+    postgres
+        .config
+        .labels
+        .insert("com.docker.compose.service".into(), "postgres".into());
     let env = preflight::Environment {
         compose: Compose {
             project: "canterlot-aio".into(),
@@ -478,7 +486,7 @@ async fn low_disk_is_refused() {
             env_file: None,
             home: Some(PathBuf::from("/home/owner")),
         },
-        containers: vec![Container::default()],
+        containers: vec![postgres],
         services: BTreeMap::new(),
     };
     let refusal = preflight::check_disk(
@@ -926,6 +934,42 @@ async fn serve_restart_reads_record_and_reports_status() {
     run_record::save(state.path(), &record).unwrap();
     let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
     let fake = FakeDocker::new();
+    // Уборка идёт по меткам: свои завершённые helper-ы удаляются, чужие и запущенные — нет.
+    fake.on(
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            "label=io.github.fenicu.canterlot.update-project=canterlot-aio",
+        ],
+        FakeOutput::ok("old-helper\nforeign-id\nrunning-id\n"),
+    );
+    for (id, project, running) in [
+        ("old-helper", "canterlot-aio", false),
+        ("foreign-id", "someone-else", false),
+        ("running-id", "canterlot-aio", true),
+    ] {
+        fake.on(
+            &["inspect", "--type", "container", id],
+            FakeOutput::ok(
+                json!([{
+                    "Id": id,
+                    "Name": format!("/{id}"),
+                    "Config": {
+                        "Image": "registry.example/canterlot-updater@sha256:aaaa",
+                        "Env": [],
+                        "Labels": {
+                            "io.github.fenicu.canterlot.update-project": project,
+                            "io.github.fenicu.canterlot.update-run": "run-x"
+                        }
+                    },
+                    "State": {"Status": if running { "running" } else { "exited" }, "Running": running, "ExitCode": 0},
+                    "Mounts": []
+                }])
+                .to_string(),
+            ),
+        );
+    }
     script_stack(&fake, install.path());
     let serve = ready_serve(
         &fake,
@@ -935,7 +979,7 @@ async fn serve_restart_reads_record_and_reports_status() {
         run_dir.path(),
     )
     .await;
-    // Завершённый helper убирается после чтения итога.
+    // Завершённый helper убирается после чтения итога; чужие и запущенные остаются.
     let removed = fake.calls_starting(&["rm", "-f"]);
     assert!(
         removed
@@ -943,6 +987,16 @@ async fn serve_restart_reads_record_and_reports_status() {
             .any(|call| call.argv.iter().any(|arg| arg == "old-helper")),
         "{:?}",
         fake.calls()
+    );
+    assert!(
+        !removed
+            .iter()
+            .any(|call| call.argv.iter().any(|arg| arg == "foreign-id"))
+    );
+    assert!(
+        !removed
+            .iter()
+            .any(|call| call.argv.iter().any(|arg| arg == "running-id"))
     );
     let status = serve.status();
     assert!(status.available);
@@ -1180,10 +1234,11 @@ async fn helper_done_replaces_files_and_prunes_only_older_images() {
     fake.on(
         &["images"],
         FakeOutput::ok(format!(
-            "{}\n{}\n{}\n{}\n",
+            "{}\n{}\n{}\n{}\n{}\n",
             json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "1.1.0", "ID": "id-11"}),
             json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "1.0.0", "ID": "id-10"}),
             json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "0.9.0", "ID": "id-09"}),
+            json!({"Repository": "registry.example/my-canterlot-tools", "Tag": "0.9.0", "ID": "id-tools"}),
             json!({"Repository": "postgres", "Tag": "18", "ID": "id-pg"}),
         )),
     );
@@ -2379,4 +2434,138 @@ async fn background_pull_failure_finishes_the_run_as_failed() {
         std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
         compose_file("1.0.0")
     );
+}
+
+fn disk_environment() -> preflight::Environment {
+    let mut postgres = Container {
+        id: "pg-id".into(),
+        ..Container::default()
+    };
+    postgres
+        .config
+        .labels
+        .insert("com.docker.compose.service".into(), "postgres".into());
+    preflight::Environment {
+        compose: Compose {
+            project: "canterlot-aio".into(),
+            workdir: PathBuf::from("/srv/canterlot"),
+            files: vec![PathBuf::from("/srv/canterlot/compose.yaml")],
+            env_file: None,
+            home: Some(PathBuf::from("/home/owner")),
+        },
+        containers: vec![postgres],
+        services: BTreeMap::new(),
+    }
+}
+
+fn disk_scripts(fake: &FakeDocker) {
+    fake.on(&["info"], FakeOutput::ok(info_json(&[])));
+    fake.on(
+        &["volume", "inspect"],
+        FakeOutput::ok("/srv/docker/volumes/canterlot-aio_backups/_data\n"),
+    );
+    fake.on(
+        &["run", "--rm"],
+        FakeOutput::ok("Filesystem 1-blocks Used Available Capacity Mounted on\n/dev/sda 100 1 500000000000 1% /srv/docker\n"),
+    );
+    fake.on(
+        &["exec", "pg-id"],
+        FakeOutput::ok("1000000\t/var/lib/postgresql\n"),
+    );
+}
+
+#[tokio::test]
+async fn manifest_index_is_resolved_to_the_target_platform() {
+    let check = self_check_fixture(Path::new("/srv/canterlot"));
+    let fake = FakeDocker::new();
+    disk_scripts(&fake);
+    fake.on(
+        &["manifest", "inspect", "registry.example/hub@sha256:bbbb"],
+        FakeOutput::ok(
+            json!({"manifests": [
+                {"platform": {"os": "linux", "architecture": "arm64"}, "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"},
+                {"platform": {"os": "linux", "architecture": "amd64"}, "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"}
+            ]})
+            .to_string(),
+        ),
+    );
+    fake.on(
+        &["manifest", "inspect", "registry.example/hub@sha256:1111111111111111111111111111111111111111111111111111111111111111"],
+        FakeOutput::ok(json!({"config": {"size": 1_000u64}, "layers": [{"size": 1_000u64}]}).to_string()),
+    );
+    preflight::check_disk(
+        &fake.docker(),
+        &check,
+        &disk_environment(),
+        &["registry.example/hub@sha256:bbbb".into()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        fake.calls_starting(&[
+            "manifest",
+            "inspect",
+            "registry.example/hub@sha256:1111111111111111111111111111111111111111111111111111111111111111"
+        ])
+        .len(),
+        1,
+        "{:?}",
+        fake.calls()
+    );
+}
+
+#[tokio::test]
+async fn unknown_image_size_is_refused() {
+    let check = self_check_fixture(Path::new("/srv/canterlot"));
+    let fake = FakeDocker::new();
+    disk_scripts(&fake);
+    fake.on(
+        &["manifest", "inspect"],
+        FakeOutput::fail(1, "registry unavailable"),
+    );
+    fake.on(&["image", "inspect"], FakeOutput::fail(1, "no such image"));
+    let refusal = preflight::check_disk(
+        &fake.docker(),
+        &check,
+        &disk_environment(),
+        &["registry.example/hub@sha256:bbbb".into()],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code, "low_disk");
+    let detail = refusal.detail.clone().unwrap_or_default();
+    assert!(detail.contains("image_size_unknown"), "{detail}");
+}
+
+#[tokio::test]
+async fn db_size_probe_failure_is_refused() {
+    let check = self_check_fixture(Path::new("/srv/canterlot"));
+    let fake = FakeDocker::new();
+    fake.on(&["info"], FakeOutput::ok(info_json(&[])));
+    fake.on(
+        &["volume", "inspect"],
+        FakeOutput::ok("/srv/docker/volumes/canterlot-aio_backups/_data\n"),
+    );
+    fake.on(
+        &["run", "--rm"],
+        FakeOutput::ok("Filesystem 1-blocks Used Available Capacity Mounted on\n/dev/sda 100 1 500000000000 1% /srv/docker\n"),
+    );
+    fake.on(&["exec", "pg-id"], FakeOutput::fail(1, "du failed"));
+    fake.on(
+        &["manifest", "inspect"],
+        FakeOutput::ok(
+            json!({"config": {"size": 1_000u64}, "layers": [{"size": 1_000u64}]}).to_string(),
+        ),
+    );
+    let refusal = preflight::check_disk(
+        &fake.docker(),
+        &check,
+        &disk_environment(),
+        &["registry.example/hub@sha256:bbbb".into()],
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code, "low_disk");
+    let detail = refusal.detail.clone().unwrap_or_default();
+    assert!(detail.contains("db_size_unknown"), "{detail}");
 }
