@@ -36,11 +36,14 @@ for n,line in enumerate(sys.stdin,1):
     v=json.loads(line)
     if v.get('type')=='control_request':
         emit({'type':'control_response','response':{'subtype':'success','request_id':v['request_id'],'response':{}}}); continue
-    if (d/'init-delay').exists(): time.sleep(int((d/'init-delay').read_text())/1000)
+    # Файлы хода читаются до init: после init тесту остаётся только срок передачи, а на
+    # занятом диске открыть файл можно и за секунды.
+    delay=int((d/'init-delay').read_text())/1000 if (d/'init-delay').exists() else 0
     init_mode=(d/'init-mode').read_text() if (d/'init-mode').exists() else 'before'
+    frames=json.loads((d/('turn'+str(n)+'.json')).read_text())
+    if delay: time.sleep(delay)
     init={'type':'system','subtype':'init','session_id':sid,'model':'claude-haiku-test','permissionMode':'default','mcp_servers':[{'name':'canterlot','status':'connected'}]}
     if init_mode=='before': emit(init)
-    frames=json.loads((d/('turn'+str(n)+'.json')).read_text())
     for frame in frames:
         if frame=='@probe':
             if select.select([sys.stdin],[],[],0.2)[0]: (d/'early').write_text('early input')
