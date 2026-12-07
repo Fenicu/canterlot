@@ -187,7 +187,11 @@ impl Snapshot {
 /// Шаг `before` таблицы на голом пуле: база возвращается к снимку `Snapshot::take`.
 ///
 /// Фоновые службы общего хаба таблицы пишут в те же строки: взаимоблокировка с ними
-/// откатывает весь откат снимка, и он повторяется.
+/// откатывает весь откат снимка, и он повторяется. На гружёной машине конфликтующая
+/// задача может не успеть завершиться между повторами, поэтому повторы уступают
+/// планировщику, а не крутятся впритык; переполненный пул и обрыв соединения под
+/// нагрузкой — тоже повод повторить. Постоянные ошибки (синтаксис, ограничения)
+/// валят случай сразу.
 pub async fn restore(pool: sqlx::PgPool) {
     let mut attempt = 0;
     loop {
@@ -196,16 +200,35 @@ pub async fn restore(pool: sqlx::PgPool) {
             .await
         {
             Ok(_) => return,
-            Err(error)
-                if attempt < 10
-                    && error
-                        .as_database_error()
-                        .and_then(|error| error.code())
-                        .is_some_and(|code| code == "40P01" || code == "40001") =>
-            {
+            Err(error) if retryable(&error) => {
                 attempt += 1;
+                if attempt > 100 {
+                    panic!("snapshot restore: {error}");
+                }
+                tokio::task::yield_now().await;
             }
             Err(error) => panic!("snapshot restore: {error}"),
         }
     }
+}
+
+/// Повторяемые сбои отката: временные ошибки базы, переполненный пул и обрыв
+/// соединения под нагрузкой. Остальное (синтаксис, ограничения, закрытый пул) —
+/// постоянная поломка, повторять бессмысленно.
+fn retryable(error: &sqlx::Error) -> bool {
+    if canterlot_hub::db::is_transient(error) {
+        return true;
+    }
+    if matches!(error, sqlx::Error::PoolTimedOut | sqlx::Error::Io(_)) {
+        return true;
+    }
+    error
+        .as_database_error()
+        .and_then(|error| error.code())
+        .is_some_and(|code| {
+            matches!(
+                code.as_ref(),
+                "53300" | "57P01" | "08000" | "08003" | "08006"
+            )
+        })
 }
