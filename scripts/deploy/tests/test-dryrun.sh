@@ -134,17 +134,30 @@ fs_unchanged() {
 # Дозор во время прогона: фиксирует любой новый файл внутри FAKE_ROOT
 # с шагом 0.2 c. Нарушение — в файл вне FAKE_ROOT. Свои локальные файлы прогона
 # (лог, результат, .soft, .codes и отметка выхода дочернего скрипта .codes.handled)
-# не в счёт.
+# и рабочий каталог временных файлов (`${TMPDIR}`, у стенда внутри FAKE_ROOT:
+# туда пишут `mktemp` проверяемых скриптов и конвейеры) не в счёт: их отсутствие
+# после прогона доказывает попутное сравнение снимков `fs_unchanged`, а появление
+# и исчезновение посреди прогона — не запись выката. Список файлов читается один
+# раз за круг: три отдельных `find` видели короткий временный файл через раз
+# (первый — заметил, второй для имён — уже нет) и жаловались без имени.
+watch_list() {
+    find "${FAKE_ROOT}" -type f 2>/dev/null \
+        | grep -vF "${TMPDIR:-/nonexistent-harness-tmp}/" \
+        | grep -vE '/dry\.(log|result|result\.soft|result\.codes|result\.codes\.handled|result\.hard)$' \
+        | LC_ALL=C sort
+}
 watch_start() {
     WATCH_BASE="/tmp/canterlot-watch-base-${RANDOM}.txt"
     WATCH_LOG="/tmp/canterlot-watch-${RANDOM}.log"
-    export WATCH_BASE WATCH_LOG
-    find "${FAKE_ROOT}" -type f | grep -vE '/dry\.(log|result|result\.soft|result\.codes|result\.codes\.handled|result\.hard)$' | LC_ALL=C sort >"${WATCH_BASE}"
+    WATCH_NOW="/tmp/canterlot-watch-now-${RANDOM}.txt"
+    export WATCH_BASE WATCH_LOG WATCH_NOW
+    watch_list >"${WATCH_BASE}"
     ( while true; do
-        if ! find "${FAKE_ROOT}" -type f 2>/dev/null | grep -vE '/dry\.(log|result|result\.soft|result\.codes|result\.codes\.handled|result\.hard)$' | LC_ALL=C sort | cmp -s "${WATCH_BASE}" -; then
+        watch_list >"${WATCH_NOW}"
+        if ! cmp -s "${WATCH_BASE}" "${WATCH_NOW}"; then
             echo "NEW FILE DURING DRY-RUN at $(date -u +%T)" >>"${WATCH_LOG}"
-            find "${FAKE_ROOT}" -type f 2>/dev/null | grep -vE '/dry\.(log|result|result\.soft|result\.codes|result\.codes\.handled|result\.hard)$' | LC_ALL=C sort | comm -13 "${WATCH_BASE}" - | head -5 >>"${WATCH_LOG}"
-            find "${FAKE_ROOT}" -type f 2>/dev/null | grep -vE '/dry\.(log|result|result\.soft|result\.codes|result\.codes\.handled|result\.hard)$' | LC_ALL=C sort >"${WATCH_BASE}"
+            comm -13 "${WATCH_BASE}" "${WATCH_NOW}" | head -5 >>"${WATCH_LOG}"
+            mv -f "${WATCH_NOW}" "${WATCH_BASE}"
         fi
         sleep 0.2
       done ) &
@@ -159,7 +172,7 @@ watch_stop() {
     else
         case_ok "watcher: no files created during dry-run"
     fi
-    rm -f "${WATCH_LOG}" "${WATCH_BASE}"
+    rm -f "${WATCH_LOG}" "${WATCH_BASE}" "${WATCH_NOW}"
 }
 
 # D1: preflight --dry-run: все проверки, ничего не пишет, spec_compat только печатается.
