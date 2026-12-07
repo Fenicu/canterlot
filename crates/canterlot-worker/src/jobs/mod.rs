@@ -692,8 +692,11 @@ struct Watcher {
     child: Option<tokio::process::Child>,
     launched_at: Option<Instant>,
     terminated_at: Option<Instant>,
-    /// Об отказе обхода уже сказано в логе.
-    scan_failed: bool,
+    /// Участники сессии, опознанные за эту жизнь воркера: родство с ними остаётся
+    /// доказательством, когда лидера и хранителя уже нет.
+    verified: HashSet<Member>,
+    /// О неподтверждённой сессии уже сказано в логе.
+    unverified: bool,
     sent_offset: u64,
     last_chunk: Instant,
 }
@@ -710,7 +713,8 @@ impl Watcher {
             child: None,
             launched_at: None,
             terminated_at: None,
-            scan_failed: false,
+            verified: HashSet::new(),
+            unverified: false,
             sent_offset: 0,
             last_chunk: Instant::now() - Duration::from_secs(3600),
         }
@@ -883,26 +887,36 @@ impl Watcher {
         }
     }
 
-    /// Участники сессии попытки. `None` — обход не доказал, кто в ней: итог не пишется,
-    /// решает следующий шаг.
+    /// Участники сессии попытки, которым можно слать сигнал. `None` — итог писать нельзя:
+    /// обход отказал или опознанных не осталось, а в сессии ещё кто-то жив. Решает
+    /// следующий шаг.
     fn members(&mut self, leader: Leader) -> Option<Vec<Member>> {
-        match state::members_in(leader, &self.dir, self.manager.rt.process_table) {
-            Ok(members) => {
-                self.scan_failed = false;
-                Some(members)
-            }
-            Err(error) => {
-                if !std::mem::replace(&mut self.scan_failed, true) {
-                    tracing::warn!(
-                        kind = "job_scan_failed",
-                        job_id = %self.job_id,
-                        %error,
-                        "cannot tell which processes belong to the job; retrying"
-                    );
+        let found = state::members_in(
+            leader,
+            &self.dir,
+            &self.verified,
+            self.manager.rt.process_table,
+        );
+        let reason = match found {
+            Ok(found) => {
+                self.verified.extend(found.members.iter().cloned());
+                if !found.members.is_empty() || !found.ambiguous {
+                    self.unverified = false;
+                    return Some(found.members);
                 }
-                None
+                "processes of unknown ownership are alive in the job session".to_owned()
             }
+            Err(error) => error.to_string(),
+        };
+        if !std::mem::replace(&mut self.unverified, true) {
+            tracing::warn!(
+                kind = "job_session_unverified",
+                job_id = %self.job_id,
+                reason,
+                "cannot confirm that the job is gone; retrying"
+            );
         }
+        None
     }
 
     /// Отмена идёт в два приёма: TERM всей сессии, а по истечении срока — KILL. Подтверждение
@@ -1321,6 +1335,58 @@ mod tests {
         fs::create_dir_all(&sighted.dir).unwrap();
         sighted.cancel_group(leader).await;
         assert!(sighted.dir.join(state::RESULT).exists());
+    }
+
+    /// Лидера и хранителя нет, а в сессии задачи кто-то жив: чей он, неизвестно, и отмена
+    /// не подтверждается, пока он не исчезнет.
+    #[tokio::test]
+    async fn a_survivor_without_leader_and_keeper_withholds_the_cancellation() {
+        use std::io::BufRead as _;
+        let data = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("setsid")
+            .args(["sh", "-c", "sleep 600 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pid: u32 = line.trim().parse().unwrap();
+        let survivor = Member {
+            pid,
+            start_ticks: crate::containment::start_ticks(pid).unwrap(),
+        };
+        let leader = Leader {
+            pid: child.id(),
+            start_ticks: crate::containment::start_ticks(child.id()).unwrap(),
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (_stop, shutdown) = watch::channel(false);
+        let rt = JobsRuntime::new(
+            data.path().to_owned(),
+            Vec::new(),
+            JobsConfig::default(),
+            PathBuf::new(),
+            None,
+        );
+        let manager = JobManager::new(rt, Arc::new(NoSink), shutdown);
+        let mut watcher = Watcher::new(manager, uuid::Uuid::now_v7().to_string(), 1, false);
+        fs::create_dir_all(&watcher.dir).unwrap();
+        watcher.cancel_group(leader).await;
+        let withheld = !watcher.dir.join(state::RESULT).exists();
+        crate::containment::signal_member(&survivor, Signal::KILL);
+        assert!(withheld, "cancelled while a survivor was alive");
+        while crate::containment::process_table()
+            .unwrap()
+            .get(&survivor.pid)
+            .is_some_and(|info| info.member == survivor && !info.zombie)
+        {
+            std::thread::yield_now();
+        }
+        watcher.cancel_group(leader).await;
+        assert!(watcher.dir.join(state::RESULT).exists());
     }
 
     #[test]

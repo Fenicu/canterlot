@@ -77,7 +77,7 @@ impl Busy {
         canterlot_worker::jobs::state::read_leader(&dir).unwrap()
     }
 
-    fn job_members(&self) -> Vec<canterlot_worker::containment::Member> {
+    fn job_session(&self) -> canterlot_worker::jobs::state::SessionMembers {
         let dir = canterlot_worker::jobs::state::attempt_dir(
             &self.fixture.config.data_dir,
             &self.job.to_string(),
@@ -156,6 +156,10 @@ impl Busy {
     }
 }
 
+fn job_is_gone(session: &canterlot_worker::jobs::state::SessionMembers) -> bool {
+    session.members.is_empty() && !session.ambiguous
+}
+
 async fn job_state(pool: &PgPool, job: Uuid) -> (String, Option<String>) {
     sqlx::query_as("select state, end_reason from jobs where id=$1")
         .bind(job)
@@ -188,7 +192,7 @@ async fn sigterm_container_mode_hub_connected() {
     let pool = canterlot_hub::testkit::db().await;
     let mut busy = Busy::new(&pool, true).await;
     busy.fixture.stop_worker().await;
-    assert!(busy.job_members().is_empty());
+    assert!(job_is_gone(&busy.job_session()));
     busy.tear_down_container().await;
     busy.assert_machine_shutdown().await;
 }
@@ -199,7 +203,7 @@ async fn sigterm_container_mode_hub_disconnected() {
     let mut busy = Busy::new(&pool, true).await;
     let restart = stop_hub(&mut busy.fixture).await;
     busy.fixture.stop_worker().await;
-    assert!(busy.job_members().is_empty());
+    assert!(job_is_gone(&busy.job_session()));
     busy.tear_down_container().await;
     busy.fixture.hub = Some(
         spawn_test_hub_with_faults(
@@ -220,7 +224,7 @@ async fn sigterm_container_mode_hub_stopping() {
     let mut busy = Busy::new(&pool, true).await;
     let worker = busy.fixture.worker.take().unwrap();
     let ((), restart) = tokio::join!(worker.stop(), stop_hub(&mut busy.fixture));
-    assert!(busy.job_members().is_empty());
+    assert!(job_is_gone(&busy.job_session()));
     busy.tear_down_container().await;
     busy.fixture.hub = Some(
         spawn_test_hub_with_faults(
@@ -241,13 +245,13 @@ async fn sigterm_native_mode_unchanged() {
     let mut busy = Busy::new(&pool, false).await;
     busy.fixture.stop_worker().await;
     busy.fixture.assert_same_processes(busy.identities);
-    assert!(!busy.job_members().is_empty());
+    assert!(!busy.job_session().members.is_empty());
     busy.fixture.start_worker().await;
     busy.fixture.wait_state("running").await;
     busy.fixture.assert_same_processes(busy.identities);
     assert_eq!(job_state(&pool, busy.job).await.0, "running");
     // Уборка: задача не должна пережить тест.
-    for member in busy.job_members() {
+    for member in busy.job_session().members {
         let _ = canterlot_worker::containment::signal_member(&member, Signal::KILL);
     }
     busy.fixture.finish().await;

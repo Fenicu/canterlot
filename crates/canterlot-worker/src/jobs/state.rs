@@ -284,26 +284,42 @@ fn is_zombie(pid: u32) -> bool {
         .is_some_and(|state| state == "Z" || state == "X")
 }
 
-/// Участники сессии лидера: сам лидер и всё, что он порождал и не вышло из сессии.
-/// Пока процесс лидера виден, это его сессия. Без него номера сессии мало: освободившийся
-/// номер мог получить чужой лидер и тоже уйти, поэтому участник обязан быть потомком
-/// хранителя этой попытки (`shim::keep`). Ошибка — обход не доказал, кто в сессии:
-/// это не пустота, и решать по такому ответу нельзя.
-pub fn session_members(leader: Leader, attempt: &Path) -> Result<Vec<Member>, ContainmentError> {
-    members_in(leader, attempt, crate::containment::process_table)
+/// Кто в сессии попытки.
+#[derive(Debug, Default)]
+pub struct SessionMembers {
+    /// Участники с доказанной принадлежностью: им можно слать сигнал.
+    pub members: Vec<Member>,
+    /// В сессии есть живые процессы, чьи они — неизвестно. Это не пустота.
+    pub ambiguous: bool,
 }
 
-/// То же по заданному обходу `/proc`.
+/// Участники сессии лидера: сам лидер и всё, что он порождал и не вышло из сессии.
+/// Пока процесс лидера виден, это его сессия. Без него номера сессии мало: освободившийся
+/// номер мог получить чужой лидер и тоже уйти, поэтому доказательство — родство с
+/// хранителем этой попытки (`shim::keep`) или с участником, опознанным раньше.
+/// Ошибка — обход не удался: решать по такому ответу нельзя.
+pub fn session_members(leader: Leader, attempt: &Path) -> Result<SessionMembers, ContainmentError> {
+    members_in(
+        leader,
+        attempt,
+        &HashSet::new(),
+        crate::containment::process_table,
+    )
+}
+
+/// То же по заданному обходу `/proc`; `verified` — опознанные прежними обходами.
 pub(crate) fn members_in(
     leader: Leader,
     attempt: &Path,
+    verified: &HashSet<Member>,
     table: ProcessTable,
-) -> Result<Vec<Member>, ContainmentError> {
+) -> Result<SessionMembers, ContainmentError> {
+    let mut found = SessionMembers::default();
     // pid 1 в контейнере — docker-init, лидер сессии всех его процессов: сигнал туда
     // убил бы весь контейнер вместе с гейтом. Нули и единица не могут быть лидером
     // попытки, какой бы ни был записан в pid-файле номер.
     if leader.pid <= 1 {
-        return Ok(Vec::new());
+        return Ok(found);
     }
     // Оболочка попытки всегда уходит в свою сессию через setsid, поэтому сессия
     // самого воркера — чужая, даже если pid-файл указывает ровно на неё.
@@ -311,48 +327,53 @@ pub(crate) fn members_in(
         .map_err(io::Error::from)?
         .as_raw_pid() as u32;
     if leader.pid == own_sid {
-        return Ok(Vec::new());
+        return Ok(found);
     }
     let table = table()?;
     let held = table.get(&leader.pid);
     // Номер уже принадлежит другому процессу: сессия с этим номером — его, а не попытки.
     if held.is_some_and(|stat| stat.member.start_ticks != leader.start_ticks) {
-        return Ok(Vec::new());
+        return Ok(found);
     }
     let own_pid = std::process::id();
-    let mut members = Vec::new();
     for (pid, stat) in &table {
         if stat.zombie || stat.session != leader.pid || *pid == own_pid {
             continue;
         }
-        if held.is_none() && !under_keeper(stat, attempt, &table)? {
-            continue;
+        if held.is_some() || proven(stat, attempt, verified, &table) {
+            found.members.push(stat.member.clone());
+        } else {
+            found.ambiguous = true;
         }
-        members.push(stat.member.clone());
     }
-    Ok(members)
+    Ok(found)
 }
 
-/// Среди предков есть хранитель попытки. Он держит `PR_SET_CHILD_SUBREAPER` и не выходит,
-/// пока жив хоть один потомок, поэтому осиротевшие процессы команды остаются под ним.
-fn under_keeper(
+/// Участник опознан раньше, либо среди его предков опознанный участник или хранитель
+/// попытки. Хранитель держит `PR_SET_CHILD_SUBREAPER` и не выходит, пока жив хоть один
+/// потомок, поэтому осиротевшие процессы команды остаются под ним. Предок, ушедший посреди
+/// обхода, обрывает цепочку: участник пока неизвестен, решит следующий обход.
+fn proven(
     member: &Stat,
     attempt: &Path,
+    verified: &HashSet<Member>,
     table: &HashMap<u32, Stat>,
-) -> Result<bool, ContainmentError> {
+) -> bool {
+    if verified.contains(&member.member) {
+        return true;
+    }
     let mut parent = member.parent;
     let mut seen = HashSet::new();
     while parent > 1 && seen.insert(parent) {
-        // Предка нет в обходе: он умер посреди него, и родство пока неизвестно.
-        let info = table
-            .get(&parent)
-            .ok_or_else(|| io::Error::other("an ancestor left during the process scan"))?;
-        if is_keeper(parent, attempt)? {
-            return Ok(true);
+        let Some(info) = table.get(&parent) else {
+            return false;
+        };
+        if verified.contains(&info.member) || is_keeper(parent, attempt).unwrap_or(false) {
+            return true;
         }
         parent = info.parent;
     }
-    Ok(false)
+    false
 }
 
 /// Командная строка хранителя: `<воркер> job-shim <каталог попытки>`. У самой оболочки
@@ -385,7 +406,7 @@ mod tests {
     }
 
     fn members_of(leader: Leader, attempt: &Path) -> Vec<Member> {
-        session_members(leader, attempt).unwrap()
+        session_members(leader, attempt).unwrap().members
     }
 
     /// Запускает лидера своей сессии: строка из канала означает, что `setsid` уже выполнен.
@@ -635,17 +656,26 @@ mod tests {
         session.leader.0.wait().unwrap();
         let table = crate::containment::process_table().unwrap();
         assert_eq!(table[&session.descendant.pid].session, leader.pid);
-        let members = members_of(leader, Path::new("/none"));
+        let found = session_members(leader, Path::new("/none")).unwrap();
         assert!(
-            members.is_empty(),
-            "участник без хранителя попытки не наш: {members:?}"
+            found.members.is_empty(),
+            "участник без хранителя попытки не наш: {found:?}"
         );
+        assert!(found.ambiguous, "живой участник — не пустота");
     }
 
     #[test]
     fn session_members_of_a_failed_scan_are_unknown() {
         let session = Session::start();
         let failed: ProcessTable = || Err(io::Error::other("scan failed").into());
-        assert!(members_in(session.leader(), Path::new("/none"), failed).is_err());
+        assert!(
+            members_in(
+                session.leader(),
+                Path::new("/none"),
+                &HashSet::new(),
+                failed
+            )
+            .is_err()
+        );
     }
 }
