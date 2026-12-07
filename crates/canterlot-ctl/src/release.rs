@@ -101,18 +101,39 @@ pub async fn resolve(src: &ReleaseSource, want: Option<&Version>) -> Result<Vers
         return Ok(version.clone());
     }
     let client = crate::tls::client();
-    let latest: Latest = client
-        .get(src.latest_url()?)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let body = download(&client, src.latest_url()?, MAX_JSON_BYTES).await?;
+    let latest: Latest = serde_json::from_slice(&body)?;
     let tag = latest
         .tag_name
         .strip_prefix('v')
         .unwrap_or(&latest.tag_name);
     Version::parse(tag)
+}
+
+/// Потолок тела ответа API: список релизов вместе с заметками заметно меньше.
+const MAX_JSON_BYTES: usize = 1024 * 1024;
+
+/// Потолок файла выпуска: самый большой архив с запасом меньше этого.
+pub const MAX_ASSET_BYTES: usize = 256 * 1024 * 1024;
+
+/// Тело ответа целиком, но не больше `max_bytes`; потолок задаёт вызывающий.
+/// Читается частями, поэтому заведомо большой ответ не занимает память целиком.
+pub async fn download(
+    client: &reqwest::Client,
+    url: Url,
+    max_bytes: usize,
+) -> Result<Vec<u8>, CtlError> {
+    let mut response = client.get(url.clone()).send().await?.error_for_status()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(CtlError::BodyTooLarge(format!(
+                "{url} exceeds {max_bytes} bytes"
+            )));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// Имя актива должно быть обычным именем файла: каталоги и `..` отсюда не проходят.
@@ -149,13 +170,7 @@ pub async fn fetch(
     for &name in assets {
         let name = safe_name(name)?;
         let url = src.asset_url(&tag, name)?;
-        let bytes = client
-            .get(url)
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?;
+        let bytes = download(&client, url, MAX_ASSET_BYTES).await?;
         let path = dir.join(name);
         fs::write(&path, &bytes)?;
         files.insert(name.to_string(), path);
@@ -166,7 +181,7 @@ pub async fn fetch(
         .copied()
         .filter(|name| *name != "SHA256SUMS")
         .collect();
-    verify(&dir, &dir.join("SHA256SUMS"), &check)?;
+    verify_files(&dir, &dir.join("SHA256SUMS"), &check)?;
     Ok(Staged {
         version: v.clone(),
         dir,
@@ -218,7 +233,7 @@ pub fn from_dir(dir: &Path, assets: &[&str]) -> Result<Staged, CtlError> {
         .copied()
         .filter(|name| *name != "SHA256SUMS")
         .collect();
-    verify(dir, &dir.join("SHA256SUMS"), &check)?;
+    verify_files(dir, &dir.join("SHA256SUMS"), &check)?;
     let mut files = BTreeMap::new();
     for &name in assets {
         let name = safe_name(name)?;
@@ -243,17 +258,12 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Для каждого имени должна быть ровно одна подходящая строка с совпадающим хэшем.
-pub fn verify(dir: &Path, sums: &Path, names: &[&str]) -> Result<(), CtlError> {
-    let text = match fs::read_to_string(sums) {
-        Ok(text) => text,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Err(CtlError::ChecksumMissing(sums.display().to_string()));
-        }
-        Err(err) => return Err(err.into()),
-    };
-    let mut expected = BTreeMap::new();
-    for line in text.lines() {
+/// Для имени должна быть ровно одна подходящая строка с совпадающим хэшем.
+/// Две строки на один файл — уже подмена: последняя не выигрывает у первой.
+pub fn verify(sums: &str, name: &str, bytes: &[u8]) -> Result<(), CtlError> {
+    let name = safe_name(name)?;
+    let mut found: Option<&str> = None;
+    for line in sums.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -261,21 +271,42 @@ pub fn verify(dir: &Path, sums: &Path, names: &[&str]) -> Result<(), CtlError> {
         let mut parts = line.splitn(2, char::is_whitespace);
         let hash = parts.next().unwrap_or_default();
         let raw = parts.next().unwrap_or_default().trim();
-        let name = raw.strip_prefix('*').unwrap_or(raw);
-        if hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            expected.insert(name.to_string(), hash.to_ascii_lowercase());
+        let file = raw.strip_prefix('*').unwrap_or(raw);
+        if file != name || hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            continue;
         }
+        if found.is_some() {
+            return Err(CtlError::ChecksumDuplicate(name.into()));
+        }
+        found = Some(hash);
     }
+    let want = found.ok_or_else(|| CtlError::ChecksumMissing(name.into()))?;
+    let got = hex(&Sha256::digest(bytes));
+    if got != want.to_ascii_lowercase() {
+        return Err(CtlError::ChecksumMismatch(name.into()));
+    }
+    Ok(())
+}
+
+/// Сверяет набор файлов каталога с одним `SHA256SUMS`; отсутствующий файл — ошибка актива.
+fn verify_files(dir: &Path, sums: &Path, names: &[&str]) -> Result<(), CtlError> {
+    let text = match fs::read_to_string(sums) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(CtlError::ChecksumMissing(sums.display().to_string()));
+        }
+        Err(err) => return Err(err.into()),
+    };
     for &name in names {
         let name = safe_name(name)?;
-        let want = expected
-            .get(name)
-            .ok_or_else(|| CtlError::ChecksumMissing(name.into()))?;
-        let bytes = fs::read(dir.join(name))?;
-        let got = hex(&Sha256::digest(&bytes));
-        if got != *want {
-            return Err(CtlError::ChecksumMismatch(name.into()));
-        }
+        let bytes = match fs::read(dir.join(name)) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                return Err(CtlError::AssetMissing(name.into()));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        verify(&text, name, &bytes)?;
     }
     Ok(())
 }

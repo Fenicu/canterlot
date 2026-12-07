@@ -15,7 +15,8 @@ use axum::{
 use canterlot_ctl::{
     cli::Version,
     error::CtlError,
-    release::{ReleaseSource, fetch, resolve, verify},
+    release::{ReleaseSource, download, fetch, resolve, verify},
+    tls::{self, Limits},
 };
 use flate2::{Compression, write::GzEncoder};
 use serde_json::json;
@@ -108,26 +109,111 @@ fn tar_gz(name: &str, kind: u8, link: &str, data: &[u8]) -> Vec<u8> {
 
 #[test]
 fn verify_requires_exact_entry() {
-    let dir = tempfile::tempdir().unwrap();
     let body = b"asset body";
     let other = b"other line";
     let mut checksums = sums(&[("asset.txt", body)]);
     checksums.extend(sums(&[("ignored.txt", other)]));
-    std::fs::write(dir.path().join("SHA256SUMS"), &checksums).unwrap();
-    std::fs::write(dir.path().join("asset.txt"), body).unwrap();
+    let checksums = String::from_utf8(checksums).unwrap();
 
-    verify(dir.path(), &dir.path().join("SHA256SUMS"), &["asset.txt"]).unwrap();
+    verify(&checksums, "asset.txt", body).unwrap();
 
-    match verify(dir.path(), &dir.path().join("SHA256SUMS"), &["absent.txt"]) {
+    match verify(&checksums, "absent.txt", body) {
         Err(CtlError::ChecksumMissing(name)) => assert_eq!(name, "absent.txt"),
         other => panic!("expected checksum_missing, got {other:?}"),
     }
 
-    std::fs::write(dir.path().join("asset.txt"), b"tampered").unwrap();
-    match verify(dir.path(), &dir.path().join("SHA256SUMS"), &["asset.txt"]) {
+    match verify(&checksums, "asset.txt", b"tampered") {
         Err(CtlError::ChecksumMismatch(name)) => assert_eq!(name, "asset.txt"),
         other => panic!("expected checksum_mismatch, got {other:?}"),
     }
+}
+
+#[test]
+fn verify_rejects_duplicate_lines() {
+    let body = b"asset body";
+    let mut checksums = String::from_utf8(sums(&[("asset.txt", body)])).unwrap();
+    checksums.push_str(&String::from_utf8(sums(&[("asset.txt", b"other body")])).unwrap());
+
+    match verify(&checksums, "asset.txt", body) {
+        Err(CtlError::ChecksumDuplicate(name)) => assert_eq!(name, "asset.txt"),
+        other => panic!("expected checksum_duplicate, got {other:?}"),
+    }
+
+    // Две одинаковые строки — тоже не одна подходящая.
+    let mut same = String::from_utf8(sums(&[("asset.txt", body)])).unwrap();
+    same.push_str(&same.clone());
+    match verify(&same, "asset.txt", body) {
+        Err(CtlError::ChecksumDuplicate(name)) => assert_eq!(name, "asset.txt"),
+        other => panic!("expected checksum_duplicate, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn download_stops_at_size_cap() {
+    let (source, state, task) = spawn_server().await;
+    state
+        .bodies
+        .lock()
+        .unwrap()
+        .insert("big.txt".into(), vec![b'x'; 4096]);
+    let url = source.download_base.join("big.txt").unwrap();
+    let client = tls::client();
+
+    match download(&client, url.clone(), 1024).await {
+        Err(CtlError::BodyTooLarge(_)) => {}
+        other => panic!("expected body_too_large, got {other:?}"),
+    }
+    // Ровно в потолок тело проходит: граница включительная.
+    let body = download(&client, url, 4096).await.unwrap();
+    assert_eq!(body.len(), 4096);
+    task.abort();
+}
+
+#[tokio::test]
+async fn download_times_out_on_stall() {
+    let addr = spawn_stalled_server().await;
+    let client = tls::client_with(Limits {
+        connect: std::time::Duration::from_secs(2),
+        read: std::time::Duration::from_millis(100),
+    });
+    let url = format!("http://{addr}/asset.txt").parse().unwrap();
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        download(&client, url, 1024),
+    )
+    .await;
+    match outcome {
+        Ok(Err(CtlError::Http(err))) => assert!(err.is_timeout(), "{err}"),
+        other => panic!("expected read timeout, got {other:?}"),
+    }
+}
+
+/// Сервер отдаёт заголовки и умолкает: тело приходит медленнее таймаута чтения.
+async fn spawn_stalled_server() -> std::net::SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+            let read = socket.read(&mut buf).await.unwrap();
+            if read == 0 {
+                return;
+            }
+            request.extend_from_slice(&buf[..read]);
+        }
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 32\r\n\r\n")
+            .await
+            .unwrap();
+        socket.flush().await.unwrap();
+        // Соединение остаётся открытым, но тело не приходит.
+        std::future::pending::<()>().await
+    });
+    addr
 }
 
 #[test]

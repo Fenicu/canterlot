@@ -25,6 +25,10 @@ pub enum CtlError {
     ChecksumMissing(String),
     #[error("checksum_mismatch: {0}")]
     ChecksumMismatch(String),
+    #[error("checksum_duplicate: {0}")]
+    ChecksumDuplicate(String),
+    #[error("body_too_large: {0}")]
+    BodyTooLarge(String),
     #[error("unsafe_archive_entry: {0}")]
     UnsafeArchive(String),
     #[error("asset_missing: {0}")]

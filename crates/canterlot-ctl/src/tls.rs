@@ -17,11 +17,36 @@ pub fn install_crypto_provider() {
     });
 }
 
+/// Пределы одного наружного запроса: сколько ждать подключения и очередной порции тела.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    pub connect: std::time::Duration,
+    pub read: std::time::Duration,
+}
+
+impl Default for Limits {
+    /// Зависшее соединение не держит обновление вечно: 10 с на подключение, 60 с на чтение.
+    fn default() -> Self {
+        Self {
+            connect: std::time::Duration::from_secs(10),
+            read: std::time::Duration::from_secs(60),
+        }
+    }
+}
+
 /// Клиент `reqwest` с провайдером TLS процесса: у возможностей `*-no-provider`
 /// своего провайдера нет, без установленного reqwest паникует.
 pub fn client() -> reqwest::Client {
+    client_with(Limits::default())
+}
+
+pub fn client_with(limits: Limits) -> reqwest::Client {
     install_crypto_provider();
-    reqwest::Client::new()
+    reqwest::Client::builder()
+        .connect_timeout(limits.connect)
+        .read_timeout(limits.read)
+        .build()
+        .expect("http client")
 }
 
 fn tls_error(err: canterlot_pki::PkiError) -> CtlError {

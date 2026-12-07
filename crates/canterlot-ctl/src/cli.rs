@@ -5,9 +5,18 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CtlError;
 
-/// Версия релиза: ровно три десятичные числа, без префикса и приставок.
+/// Версия релиза: ровно три десятичных числа в канонической записи, без префикса и приставок.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct Version(String);
+
+/// Часть номера каноническая: до шести цифр и без ведущего нуля, если это не сам «0».
+/// Одна версия — одна запись: иначе «1.02.3» и «1.2.3» считались бы разными тегами.
+fn canonical_part(part: &str) -> bool {
+    !part.is_empty()
+        && part.len() <= 6
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && (part.len() == 1 || !part.starts_with('0'))
+}
 
 impl Version {
     pub fn parse(text: &str) -> Result<Self, CtlError> {
@@ -18,10 +27,7 @@ impl Version {
             parts.next().unwrap_or_default(),
             parts.next().unwrap_or_default(),
         ];
-        let valid = parts.next().is_none()
-            && numbers
-                .iter()
-                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+        let valid = parts.next().is_none() && numbers.iter().all(|p| canonical_part(p));
         if !valid {
             return Err(CtlError::BadVersion(text.into()));
         }
@@ -357,5 +363,24 @@ mod tests {
         assert!(Version::parse("1.2.x").is_err());
         assert!(Version::parse("1.2.3").is_ok());
         assert!(Cli::try_parse_from(["canterlot", "update", "--version", "1.2.3-rc1"]).is_err());
+    }
+
+    #[test]
+    fn version_rejects_leading_zero() {
+        // Каноническая запись одна: «0», а не «00» или «01».
+        assert!(Version::parse("1.02.3").is_err());
+        assert!(Version::parse("01.2.3").is_err());
+        assert!(Version::parse("1.2.03").is_err());
+        assert!(Version::parse("00.2.3").is_err());
+        assert!(Version::parse("0.2.3").is_ok());
+        assert!(Version::parse("0.0.0").is_ok());
+    }
+
+    #[test]
+    fn version_rejects_long_parts() {
+        assert!(Version::parse("123456.2.3").is_ok());
+        assert!(Version::parse("1234567.2.3").is_err());
+        assert!(Version::parse("1.1234567.3").is_err());
+        assert!(Version::parse("1.2.1234567").is_err());
     }
 }
