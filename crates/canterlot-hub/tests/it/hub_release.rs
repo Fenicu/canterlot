@@ -939,3 +939,88 @@ async fn hub_restart_before_storing_response_replays_same_request_id() {
     );
     assert_eq!(fake.run_count(), 1, "restart does not start a second run");
 }
+
+/// Ответ обновлялки разбирает hyper: битые чанки и тело больше 1 МиБ дают
+/// `unavailable`, а не панику; паника в фоновой проверке уронила бы весь хаб.
+#[tokio::test]
+async fn malformed_and_oversized_updater_bodies_are_unavailable() {
+    let pool = testkit::db().await;
+
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    fake.set_raw(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZ\r\nnot-a-chunk\r\n".to_vec(),
+    );
+    let view = updater_checker(&pool, fake.socket()).view().await.unwrap();
+    assert!(!view.updater.available);
+    assert_eq!(view.updater.reason.as_deref(), Some("unavailable"));
+    assert_eq!(view.updater.run, None);
+
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let mut raw =
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2097152\r\n\r\n"
+            .to_vec();
+    raw.extend(std::iter::repeat_n(b'a', 2 * 1024 * 1024));
+    fake.set_raw(raw);
+    let view = updater_checker(&pool, fake.socket()).view().await.unwrap();
+    assert!(!view.updater.available);
+    assert_eq!(view.updater.reason.as_deref(), Some("unavailable"));
+    assert_eq!(view.updater.run, None);
+}
+
+/// Настоящий чанковый ответ читается новым клиентом.
+#[tokio::test]
+async fn chunked_updater_status_is_read() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let body = serde_json::to_vec(&crate::support::updater::status(
+        crate::support::updater::run("done", true),
+    ))
+    .unwrap();
+    let mut raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                    Transfer-Encoding: chunked\r\n\r\n"
+        .to_vec();
+    raw.extend(format!("{:x}\r\n", body.len()).as_bytes());
+    raw.extend_from_slice(&body);
+    raw.extend_from_slice(b"\r\n0\r\n\r\n");
+    fake.set_raw(raw);
+
+    let pool = testkit::db().await;
+    let view = updater_checker(&pool, fake.socket()).view().await.unwrap();
+    assert!(view.updater.available);
+    assert_eq!(view.updater.run.as_ref().unwrap().state, "done");
+    assert_eq!(
+        view.updater.run.as_ref().unwrap().outcome.as_deref(),
+        Some("done")
+    );
+}
+
+/// `400` обновлялки — понятный код хаба, и ключ освобождается: отказ ничего не начал.
+#[tokio::test]
+async fn updater_400_is_a_clear_hub_error() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let body = Some(json!({"version": latest}));
+
+    fake.set_apply(400, json!({"code": "bad_request"}));
+    let refused = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("protocol"),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(refused.status, 409);
+    assert_eq!(refused.json::<Value>()["error"]["code"], "updater_rejected");
+
+    fake.clear_apply();
+    let retry = owner
+        .send(axum::http::Method::POST, APPLY, Some("protocol"), body)
+        .await;
+    assert_eq!(retry.status, 202);
+    assert_eq!(fake.apply_requests().len(), 2);
+    assert_eq!(fake.run_count(), 1);
+}

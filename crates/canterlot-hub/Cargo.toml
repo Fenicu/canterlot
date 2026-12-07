@@ -17,7 +17,7 @@ path = "src/main.rs"
 workspace = true
 
 [features]
-testkit = ["dep:rcgen", "dep:tower", "dep:http-body-util", "hyper-util/client-legacy", "dep:tokio-tungstenite"]
+testkit = ["dep:rcgen", "dep:tower", "hyper-util/client-legacy", "dep:tokio-tungstenite"]
 fault-injection = []
 
 [dev-dependencies]
@@ -47,8 +47,9 @@ flate2 = "1.1.11"
 futures-util = "0.3.34"
 getrandom = "0.4.3"
 http-body = "1.1.0"
-http-body-util = { version = "0.1.5", optional = true }
+http-body-util = "0.1.5"
 humantime-serde = "1.1.1"
+hyper = { version = "1.12.0", features = ["http1", "client"] }
 hyper-util = { version = "0.1.21", features = ["http1", "server-auto", "service", "tokio"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 ipnet = { version = "2.12.2", features = ["serde"] }

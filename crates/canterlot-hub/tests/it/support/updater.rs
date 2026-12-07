@@ -134,6 +134,11 @@ impl FakeUpdater {
         self.state.lock().unwrap().apply = Some((code, body));
     }
 
+    /// Снова отвечать обычным ходом.
+    pub fn clear_apply(&self) {
+        self.state.lock().unwrap().apply = None;
+    }
+
     /// Записать заявку и оборвать соединение без ответа: ответ «потерялся».
     pub fn drop_response(&self, drop: bool) {
         self.state.lock().unwrap().drop_response = drop;

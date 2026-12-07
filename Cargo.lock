@@ -577,6 +577,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "humantime-serde",
+ "hyper",
  "hyper-util",
  "image",
  "ipnet",

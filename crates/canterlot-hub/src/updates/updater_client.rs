@@ -15,12 +15,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    Request,
+    client::conn::http1,
+    header::{ACCEPT, CONTENT_TYPE, HOST},
+};
+use hyper_util::rt::TokioIo;
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
-};
+use tokio::net::UnixStream;
 
 use super::{RunView, UpdaterView};
 
@@ -33,7 +38,9 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 const APPLY_TIMEOUT: Duration = Duration::from_secs(120);
 /// Пока ход идёт, хаб сам спрашивает `/status` с этим шагом.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-const MAX_HEAD: usize = 16 * 1024;
+/// Пределы ответа обновлялки: заголовки и тело — как у своего HTTP-клиента.
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADERS: usize = 64;
 const MAX_BODY: usize = 1024 * 1024;
 
 /// Состояние обновлялки на один запрос `/status`.
@@ -160,189 +167,58 @@ impl Client {
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<(u16, Vec<u8>), ClientError> {
-        let mut stream =
-            tokio::time::timeout(self.connect_timeout, UnixStream::connect(&self.socket))
-                .await
-                .map_err(|_| ClientError::Unavailable)?
-                .map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        ClientError::Absent
-                    } else {
-                        ClientError::Unavailable
-                    }
-                })?;
+        let stream = tokio::time::timeout(self.connect_timeout, UnixStream::connect(&self.socket))
+            .await
+            .map_err(|_| ClientError::Unavailable)?
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    ClientError::Absent
+                } else {
+                    ClientError::Unavailable
+                }
+            })?;
         let payload = match body {
             Some(body) => serde_json::to_vec(body).map_err(|_| ClientError::Unavailable)?,
             None => Vec::new(),
         };
-        let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: updater\r\nAccept: application/json\r\n\
-             Connection: close\r\n"
-        );
-        if body.is_some() {
-            head.push_str(&format!(
-                "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                payload.len()
-            ));
-        }
-        head.push_str("\r\n");
         let exchange = async {
-            stream
-                .write_all(head.as_bytes())
+            let (mut sender, connection) = http1::Builder::new()
+                .max_headers(MAX_HEADERS)
+                .max_header_size(MAX_HEADER_BYTES)
+                .handshake::<_, Full<Bytes>>(TokioIo::new(stream))
                 .await
                 .map_err(|_| ClientError::Unavailable)?;
-            if !payload.is_empty() {
-                stream
-                    .write_all(&payload)
-                    .await
-                    .map_err(|_| ClientError::Unavailable)?;
+            // Соединение обслуживает обмен, пока `SendRequest` не закроется вместе с ним.
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            let mut request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(HOST, "updater")
+                .header(ACCEPT, "application/json");
+            if body.is_some() {
+                request = request.header(CONTENT_TYPE, "application/json");
             }
-            stream.flush().await.map_err(|_| ClientError::Unavailable)?;
-            read_response(&mut stream).await
+            let request = request
+                .body(Full::new(Bytes::from(payload)))
+                .map_err(|_| ClientError::Unavailable)?;
+            let response = sender
+                .send_request(request)
+                .await
+                .map_err(|_| ClientError::Unavailable)?;
+            let status = response.status().as_u16();
+            let body = Limited::new(response.into_body(), MAX_BODY)
+                .collect()
+                .await
+                .map_err(|_| ClientError::Unavailable)?
+                .to_bytes();
+            Ok((status, body.to_vec()))
         };
         tokio::time::timeout(timeout, exchange)
             .await
             .map_err(|_| ClientError::Unavailable)?
     }
-}
-
-/// Ответ обновлялки: HTTP/1.1, поэтому тело по `Content-Length` или чанками; сервер,
-/// закрывающий соединение, дочитывается до конца.
-async fn read_response(stream: &mut UnixStream) -> Result<(u16, Vec<u8>), ClientError> {
-    let mut buffered = Vec::new();
-    let mut chunk = [0u8; 4096];
-    let head_end = loop {
-        if let Some(end) = find(&buffered, b"\r\n\r\n") {
-            break end;
-        }
-        if buffered.len() > MAX_HEAD {
-            return Err(ClientError::Unavailable);
-        }
-        let read = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|_| ClientError::Unavailable)?;
-        if read == 0 {
-            return Err(ClientError::Unavailable);
-        }
-        buffered.extend_from_slice(&chunk[..read]);
-    };
-    let head = std::str::from_utf8(&buffered[..head_end]).map_err(|_| ClientError::Unavailable)?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().ok_or(ClientError::Unavailable)?;
-    let code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|code| code.parse().ok())
-        .ok_or(ClientError::Unavailable)?;
-    let mut content_length = None;
-    let mut chunked = false;
-    for line in lines {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let value = value.trim();
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            content_length = value.parse::<usize>().ok();
-        } else if name.trim().eq_ignore_ascii_case("transfer-encoding") {
-            chunked = value.split(',').any(|part| part.trim() == "chunked");
-        }
-    }
-    let mut body = buffered[head_end + 4..].to_vec();
-    if chunked {
-        loop {
-            match decode_chunked(&body)? {
-                Some(decoded) => {
-                    body = decoded;
-                    break;
-                }
-                None => read_chunk(stream, &mut body).await?,
-            }
-        }
-    } else if let Some(length) = content_length {
-        if body.len() > MAX_BODY || length > MAX_BODY {
-            return Err(ClientError::Unavailable);
-        }
-        while body.len() < length {
-            let read = stream
-                .read(&mut chunk)
-                .await
-                .map_err(|_| ClientError::Unavailable)?;
-            if read == 0 {
-                return Err(ClientError::Unavailable);
-            }
-            body.extend_from_slice(&chunk[..read]);
-        }
-        body.truncate(length);
-    } else {
-        drain(stream, &mut body).await?;
-    }
-    Ok((code, body))
-}
-
-async fn drain(stream: &mut UnixStream, body: &mut Vec<u8>) -> Result<(), ClientError> {
-    let mut chunk = [0u8; 4096];
-    loop {
-        let read = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|_| ClientError::Unavailable)?;
-        if read == 0 {
-            return Ok(());
-        }
-        if body.len() + read > MAX_BODY {
-            return Err(ClientError::Unavailable);
-        }
-        body.extend_from_slice(&chunk[..read]);
-    }
-}
-
-/// Дочитать ещё кусок тела; конец соединения до конца чанков — ошибка протокола.
-async fn read_chunk(stream: &mut UnixStream, body: &mut Vec<u8>) -> Result<(), ClientError> {
-    let mut chunk = [0u8; 4096];
-    let read = stream
-        .read(&mut chunk)
-        .await
-        .map_err(|_| ClientError::Unavailable)?;
-    if read == 0 || body.len() + read > MAX_BODY + MAX_HEAD {
-        return Err(ClientError::Unavailable);
-    }
-    body.extend_from_slice(&chunk[..read]);
-    Ok(())
-}
-
-/// Разбор чанков из уже прочитанного. `Ok(None)` — данных пока мало, нужно дочитать.
-fn decode_chunked(input: &[u8]) -> Result<Option<Vec<u8>>, ClientError> {
-    let mut output = Vec::new();
-    let mut position = 0;
-    loop {
-        let Some(end) = find(&input[position..], b"\r\n").map(|end| position + end) else {
-            return Ok(None);
-        };
-        let line =
-            std::str::from_utf8(&input[position..end]).map_err(|_| ClientError::Unavailable)?;
-        let size = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16)
-            .map_err(|_| ClientError::Unavailable)?;
-        position = end + 2;
-        if size == 0 {
-            return Ok(Some(output));
-        }
-        let end = position.checked_add(size).ok_or(ClientError::Unavailable)?;
-        if end + 2 > input.len() {
-            return Ok(None);
-        }
-        output.extend_from_slice(&input[position..end]);
-        if output.len() > MAX_BODY {
-            return Err(ClientError::Unavailable);
-        }
-        position = end + 2;
-    }
-}
-
-fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
 }
 
 struct Cached {
@@ -527,14 +403,6 @@ fn active(run: Option<&RunView>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn chunked_body_is_decoded_from_partial_reads() {
-        let wire = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
-        assert_eq!(decode_chunked(wire).unwrap().unwrap(), b"hello world");
-        assert!(decode_chunked(b"5\r\nhel").unwrap().is_none());
-        assert!(decode_chunked(b"zz\r\nx").is_err());
-    }
 
     #[test]
     fn unknown_run_state_is_active_until_it_has_a_finish_time() {
