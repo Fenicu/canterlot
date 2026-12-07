@@ -121,6 +121,8 @@ fn pilot_sections_parse_with_defaults() {
     assert_eq!(http.ws.session_check_interval, D::from_secs(60));
     assert_eq!(config.auth.origin(), "https://chat.example:8443");
     assert_eq!(config.auth.rp_id(), "chat.example");
+    assert_eq!(config.database.max_connections, 30);
+    assert_eq!(config.database.acquire_timeout, D::from_secs(30));
     assert_eq!(http.max_json_body_bytes, 524288);
     assert_eq!(http.header_read_timeout, D::from_secs(10));
     assert_eq!(http.body_read_timeout, D::from_secs(30));

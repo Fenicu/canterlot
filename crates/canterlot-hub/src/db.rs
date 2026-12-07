@@ -274,7 +274,18 @@ pub fn listener_pool(pool: &PgPool) -> PgPool {
 
 /// Пулы sqlx::test создаются отдельно и не используют этот after_connect.
 pub async fn connect(url: &str) -> Result<sqlx::PgPool, sqlx::Error> {
+    connect_with(url, &crate::config::DatabaseConfig::default()).await
+}
+
+/// Пул боевого хаба: размер и срок ожидания соединения берутся из `[database]`.
+/// Медленное получение соединения sqlx пишет сам (`sqlx::pool::acquire`, порог 2 с).
+pub async fn connect_with(
+    url: &str,
+    config: &crate::config::DatabaseConfig,
+) -> Result<sqlx::PgPool, sqlx::Error> {
     sqlx::postgres::PgPoolOptions::new()
+        .max_connections(config.max_connections)
+        .acquire_timeout(config.acquire_timeout)
         .after_connect(|conn, _| {
             Box::pin(async move {
                 sqlx::query("set lock_timeout = '5s'").execute(conn).await?;

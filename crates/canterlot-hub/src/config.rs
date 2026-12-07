@@ -23,6 +23,8 @@ pub struct HubConfig {
     pub tls_ca: Option<PathBuf>,
     pub manifest: PathBuf,
     #[serde(default)]
+    pub database: DatabaseConfig,
+    #[serde(default)]
     pub timers: HubTimers,
     #[serde(default)]
     pub http: Option<HttpConfig>,
@@ -345,6 +347,11 @@ impl HubConfig {
             category,
             location: None,
         })?;
+        config.database.validate().map_err(|category| ConfigError {
+            path: path.to_owned(),
+            category,
+            location: None,
+        })?;
         if config
             .pricing
             .values()
@@ -382,6 +389,38 @@ impl HubConfig {
             gotify.resolve(path, origins)?;
         }
         Ok(config)
+    }
+}
+
+/// `[database]`: пул соединений хаба.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DatabaseConfig {
+    pub max_connections: u32,
+    #[serde(with = "humantime_serde")]
+    pub acquire_timeout: Duration,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            // У sqlx по умолчанию 10 — меньше, чем делят приём журналов, проектор,
+            // планировщик, outbox и сокеты.
+            max_connections: 30,
+            acquire_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+impl DatabaseConfig {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.max_connections == 0
+            || self.max_connections > 4096
+            || self.acquire_timeout.is_zero()
+        {
+            return Err("config_invalid_database");
+        }
+        Ok(())
     }
 }
 

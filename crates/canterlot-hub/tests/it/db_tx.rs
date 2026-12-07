@@ -339,6 +339,24 @@ async fn run_in_tx_retries_a_deadlock_until_both_transactions_commit() -> TestRe
 }
 
 #[tokio::test]
+async fn production_pool_takes_size_and_timeout_from_config() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let url = sqlx::ConnectOptions::to_url_lossy(&*pool.connect_options());
+    let config = canterlot_hub::config::DatabaseConfig {
+        max_connections: 3,
+        acquire_timeout: Duration::from_secs(7),
+    };
+    let configured = canterlot_hub::db::connect_with(url.as_str(), &config).await?;
+    assert_eq!(configured.options().get_max_connections(), 3);
+    assert_eq!(
+        configured.options().get_acquire_timeout(),
+        Duration::from_secs(7)
+    );
+    configured.close().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn production_pool_sets_lock_timeout_on_every_connection() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
     let url = sqlx::ConnectOptions::to_url_lossy(&*pool.connect_options());

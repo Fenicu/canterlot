@@ -401,7 +401,7 @@ async fn run(args: Args) -> Result<(), String> {
     if database_url.is_empty() {
         return Err("database_url_invalid".into());
     }
-    let pool = db::connect(database_url)
+    let pool = db::connect_with(database_url, &config.database)
         .await
         .map_err(|_| "db_error".to_owned())?;
     match args.command {
@@ -423,6 +423,7 @@ async fn run(args: Args) -> Result<(), String> {
                         .with_writer(std::io::stderr)
                         .with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
                             metadata.target().starts_with("canterlot_hub")
+                                || metadata.target().starts_with("sqlx::pool")
                         })),
                 )
                 .init();
