@@ -13,9 +13,3 @@ alter table blocks add column content_bytes bigint;
 -- ни разу не открыл, считал весь разговор на каждом обновлении.
 create index blocks_unread on blocks (conversation_id, created_seq)
     where kind in ('text', 'warning', 'error') and state in ('streaming', 'final');
-
--- Рабочее время открытого хода растёт на каждом пересчёте, и событие `derived_changed`
--- уходило вдвоём (разговор и список владельца) даже когда менялись только миллисекунды.
--- Столбец хранит значение из последнего отправленного события: шаг в минуту решает, пора
--- ли слать новое, а свежее число список берёт со снимком.
-alter table conversation_derived add column working_ms bigint not null default 0;

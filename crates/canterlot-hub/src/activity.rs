@@ -946,11 +946,6 @@ pub async fn refresh_with_metrics(
     .await
 }
 
-/// Рабочее время открытого хода растёт на каждом пересчёте, и без порога каждое
-/// обновление списка (15 с) и debounce события слали бы `derived_changed` вдвоём.
-/// Список показывает время крупными шагами, поэтому хватает шага в минуту.
-const WORKING_MS_EVENT_STEP: i64 = 60_000;
-
 async fn refresh_at(
     pool: &PgPool,
     conversation_id: Uuid,
@@ -1077,14 +1072,9 @@ async fn refresh_at(
         {
             since = turn_started_at;
         }
-        // В событие уходит текущее значение, а в строке хранится отправленное: иначе
-        // каждое прибавление миллисекунд считалось бы изменением.
-        let working_ms_moved = old
-            .try_get::<i64, _>("working_ms")?
-            .abs_diff(working_ms)
-            >= WORKING_MS_EVENT_STEP.unsigned_abs();
-        if !working_ms_moved
-            && old_state == activity.state.as_str()
+        // Рабочее время открытого хода растёт на каждом пересчёте, но само по себе
+        // это не изменение для списка: событие уходит вместе с другими полями.
+        if old_state == activity.state.as_str()
             && old.try_get::<DateTime<Utc>, _>("activity_since")? == since
             && old.try_get::<Value, _>("activity_evidence")? == evidence
             && old.try_get::<i32, _>("unread_count")? == unread as i32
@@ -1123,8 +1113,8 @@ async fn refresh_at(
     .bind(snooze_cleared)
     .execute(&mut *conn)
     .await?;
-    sqlx::query("insert into conversation_derived(conversation_id,activity_state,activity_evidence,activity_since,unread_count,queue_queued,pause_reasons,hold_reasons,last_activity_at,effective_model,effective_effort,effective_permission_mode,crunch_enabled,effective_model_resolved,preview,preview_turn_at,snoozed_until,effective_model_previous,working_ms) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) on conflict(conversation_id) do update set effective_model_resolved=excluded.effective_model_resolved,effective_model_previous=excluded.effective_model_previous,preview=excluded.preview,preview_turn_at=excluded.preview_turn_at,snoozed_until=excluded.snoozed_until, activity_state=excluded.activity_state,activity_evidence=excluded.activity_evidence,activity_since=excluded.activity_since,unread_count=excluded.unread_count,queue_queued=excluded.queue_queued,pause_reasons=excluded.pause_reasons,hold_reasons=excluded.hold_reasons,last_activity_at=excluded.last_activity_at,effective_model=excluded.effective_model,effective_effort=excluded.effective_effort,effective_permission_mode=excluded.effective_permission_mode,crunch_enabled=excluded.crunch_enabled,working_ms=excluded.working_ms,updated_at=clock_timestamp()")
-        .bind(conversation_id).bind(activity.state.as_str()).bind(&evidence).bind(since).bind(unread as i32).bind(inputs.queue.queued as i32).bind(&pauses).bind(&holds).bind(last_activity).bind(&model).bind(&effort).bind(&permission).bind(crunch).bind(&resolved).bind(&preview).bind(turn_at).bind(snoozed_until).bind(&previous_resolved).bind(working_ms).execute(&mut *conn).await?;
+    sqlx::query("insert into conversation_derived(conversation_id,activity_state,activity_evidence,activity_since,unread_count,queue_queued,pause_reasons,hold_reasons,last_activity_at,effective_model,effective_effort,effective_permission_mode,crunch_enabled,effective_model_resolved,preview,preview_turn_at,snoozed_until,effective_model_previous) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) on conflict(conversation_id) do update set effective_model_resolved=excluded.effective_model_resolved,effective_model_previous=excluded.effective_model_previous,preview=excluded.preview,preview_turn_at=excluded.preview_turn_at,snoozed_until=excluded.snoozed_until, activity_state=excluded.activity_state,activity_evidence=excluded.activity_evidence,activity_since=excluded.activity_since,unread_count=excluded.unread_count,queue_queued=excluded.queue_queued,pause_reasons=excluded.pause_reasons,hold_reasons=excluded.hold_reasons,last_activity_at=excluded.last_activity_at,effective_model=excluded.effective_model,effective_effort=excluded.effective_effort,effective_permission_mode=excluded.effective_permission_mode,crunch_enabled=excluded.crunch_enabled,updated_at=clock_timestamp()")
+        .bind(conversation_id).bind(activity.state.as_str()).bind(&evidence).bind(since).bind(unread as i32).bind(inputs.queue.queued as i32).bind(&pauses).bind(&holds).bind(last_activity).bind(&model).bind(&effort).bind(&permission).bind(crunch).bind(&resolved).bind(&preview).bind(turn_at).bind(snoozed_until).bind(&previous_resolved).execute(&mut *conn).await?;
     // Конкретная модель приходит, только когда известна: без неё объект настроек прежний.
     let mut settings = json!({"model":model,"effort":effort,"permission_mode":permission});
     if !resolved.is_empty() {
