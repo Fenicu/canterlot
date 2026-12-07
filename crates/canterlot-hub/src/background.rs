@@ -31,6 +31,8 @@ pub struct BackgroundDeps {
     pub owner_push: Option<crate::notify::Sender>,
     /// Опрос страниц статуса провайдеров; `None` — выключен (и у тестовых стендов).
     pub provider_status: Option<crate::config::ProviderStatusConfig>,
+    /// Проверка новых выпусков; `None` — выключена или установка не compose.
+    pub release_check: Option<std::sync::Arc<crate::updates::Checker>>,
     /// Служба облачных окон; `None` без `[runners.cloud]` (и у тестовых стендов).
     pub cloud: Option<std::sync::Arc<crate::cloud::service::CloudService>>,
     /// Готовность службы секретов: `true` после стартового восстановления и
@@ -70,6 +72,7 @@ impl Background {
             attachments,
             owner_push,
             provider_status,
+            release_check,
             cloud,
             secrets_ready,
         } = deps;
@@ -194,6 +197,12 @@ impl Background {
                     config,
                     stopped.clone(),
                 )),
+            ));
+        }
+        if let Some(checker) = release_check.filter(|checker| checker.enabled()) {
+            tasks.push((
+                "release_check_task_error",
+                tokio::spawn(checker.run(stopped.clone())),
             ));
         }
         if let Some((store, config)) = attachments {

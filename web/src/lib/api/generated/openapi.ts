@@ -1724,6 +1724,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/hub-release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_hub_release"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/hub-release/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_hub_release_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/inputs/{id}/cancel": {
         parameters: {
             query?: never;
@@ -4550,6 +4582,15 @@ export interface components {
             next_before?: string | null;
             root: components["schemas"]["BlockView"];
         };
+        /** @description Последний выпуск, о котором стоит сказать владельцу. */
+        LatestRelease: {
+            /** @description Заметки выпуска без хвоста «Файлы», Markdown, не больше 32 КиБ. */
+            notes_markdown: string;
+            /** @description Публикация выпуска, RFC 3339. */
+            published_at: string;
+            /** @description Версия без `v`, как в заголовке `compose.yaml`. */
+            version: string;
+        };
         LeakedView: {
             /** Format: int64 */
             age_s: number;
@@ -7116,6 +7157,27 @@ export interface components {
             payload: unknown;
             /** @description Команда обновления для видов версий; хаб её не выполняет. */
             update_command?: string | null;
+        };
+        /** @description Состояние обновлялки. Пока связи с ней нет, кнопки нет. */
+        UpdaterView: {
+            available: boolean;
+            /** @description Почему кнопки нет; `not_enabled` — обновлялка не включена в `COMPOSE_FILE`. */
+            reason?: string | null;
+            /** @description Запись хода обновления из обновлялки; `null`, пока связи с ней нет. */
+            run?: Record<string, never> | null;
+        };
+        /** @description Ответ `GET /api/v1/hub-release`. */
+        UpdatesView: {
+            /** @description `on` — хаб проверяет выпуски, `off` — нет. */
+            check: string;
+            /** @description Код последней неудачной проверки; удачная его стирает. */
+            check_error?: string | null;
+            /** @description Время последней попытки проверки, RFC 3339. */
+            checked_at?: string | null;
+            /** @description Версия этого хаба. */
+            current: string;
+            latest?: components["schemas"]["LatestRelease"] | null;
+            updater: components["schemas"]["UpdaterView"];
         };
         UploadOffer: {
             /** Format: int64 */
@@ -13202,6 +13264,105 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HibernateSettings"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_hub_release: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Последний выпуск canterlot, отметка проверки и состояние обновлялки */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdatesView"];
+                };
+            };
+            /** @description Требуется вход владельца */
+            401: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_hub_release_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Проверка прошла (удачная или нет); ответ — тот же вид, что у GET */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdatesView"];
+                };
+            };
+            /** @description Требуется вход владельца */
+            401: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Проверку просили меньше минуты назад или ещё не вышел Retry-After */
+            429: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */

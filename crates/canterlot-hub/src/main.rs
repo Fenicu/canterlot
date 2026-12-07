@@ -697,6 +697,7 @@ async fn serve(
         dictation,
         runners,
         deployment,
+        updates,
         ..
     } = config;
     if let Some(http) = &http_config {
@@ -769,6 +770,20 @@ async fn serve(
     }
     let registry = Registry::new(timers.clone());
     let cloud = canterlot_hub::cloud::service::from_config(&pool, &registry, runners.cloud).await;
+    // Проверка выпусков: тот же экземпляр у HTTP (ручной запуск) и у фоновой задачи.
+    let release_check = std::sync::Arc::new(canterlot_hub::updates::Checker::new(
+        pool.clone(),
+        &updates,
+        deployment.kind,
+    ));
+    if release_check.enabled() {
+        tracing::info!(kind = "release_check_enabled", "release check enabled");
+    } else {
+        tracing::info!(
+            kind = "release_check_disabled",
+            "release check disabled: only compose installations with check = true ask GitHub"
+        );
+    }
     let (dispatcher, dispatch_rx) = dispatcher::Dispatcher::channel();
     let scheduler = canterlot_hub::scheduler::Scheduler::new(
         pool.clone(),
@@ -828,6 +843,7 @@ async fn serve(
         attachments: Some((blobs.clone(), attachments.clone())),
         owner_push,
         provider_status: Some(provider_status),
+        release_check: Some(release_check.clone()),
         cloud: cloud.clone(),
         secrets_ready: None,
     });
@@ -881,6 +897,7 @@ async fn serve(
             dictation_timers: Default::default(),
             passwords: Default::default(),
             deployment: deployment.kind,
+            release_check,
             shutdown: http_root.clone(),
         });
         let result = http::serve(app, listener, http_root.clone().cancelled_owned()).await;

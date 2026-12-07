@@ -1538,11 +1538,16 @@ fn opencode_model_settings_are_checked_against_the_providers() -> TestResult {
 
 #[test]
 fn hub_toml_says_it_is_regenerated_and_can_disable_dictation() -> TestResult {
-    let env = env_with(&[("CANTERLOT_DICTATION", "off")])?;
+    let env = env_with(&[
+        ("CANTERLOT_DICTATION", "off"),
+        ("CANTERLOT_RELEASE_CHECK", "off"),
+    ])?;
     let text = render_hub_toml(&env, &AioPaths::default());
     assert!(text.starts_with("# Файл пересоздаётся при каждом запуске"));
     let value: toml::Value = toml::from_str(&text)?;
     assert_eq!(value["dictation"]["enabled"].as_bool(), Some(false));
+    // Проверка выпусков выключается тем же способом: переменной в `.env`.
+    assert_eq!(value["updates"]["check"].as_bool(), Some(false));
     // Том speech-run: служба compose-сборки создаёт сокет ровно здесь.
     assert_eq!(
         value["dictation"]["socket"].as_str(),

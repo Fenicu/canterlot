@@ -49,6 +49,8 @@ mod goals;
 mod http_core;
 #[path = "it/http_requests.rs"]
 mod http_requests;
+#[path = "it/hub_release.rs"]
+mod hub_release;
 #[path = "it/images.rs"]
 mod images;
 #[path = "it/in_tx.rs"]

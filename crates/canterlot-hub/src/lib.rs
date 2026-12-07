@@ -92,6 +92,7 @@ pub mod subscriptions;
 pub mod test_summary;
 pub mod tls;
 pub mod todos;
+pub mod updates;
 
 #[cfg(any(test, feature = "testkit"))]
 pub mod testkit;

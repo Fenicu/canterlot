@@ -65,6 +65,10 @@ pub struct HubConfig {
     /// `[deployment]`: чем поставлен хаб.
     #[serde(default)]
     pub deployment: DeploymentConfig,
+    /// `[updates]`: проверка новых выпусков. Таблицу пишет `canterlot-hub bootstrap`
+    /// из `CANTERLOT_RELEASE_CHECK` в `.env` compose-установки.
+    #[serde(default)]
+    pub updates: UpdatesConfig,
     /// Свои цены моделей: сильнее таблицы `pricing.rs`.
     #[serde(default)]
     pub pricing: BTreeMap<String, PriceConfig>,
@@ -138,6 +142,21 @@ pub enum DeploymentKind {
     Installer,
     #[default]
     Manual,
+}
+
+/// `[updates]`: проверка новых выпусков. Только compose-установки: остальные обновляются
+/// иначе, и хаб за них в сеть не ходит.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UpdatesConfig {
+    /// Спрашивать GitHub о новом выпуске. `false` — ни одного запроса наружу.
+    pub check: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self { check: true }
+    }
 }
 
 /// `[dictation]`: живая диктовка в PWA через службу распознавания речи.

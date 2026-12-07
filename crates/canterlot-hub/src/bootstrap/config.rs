@@ -43,6 +43,8 @@ pub struct BootstrapEnv {
     pub upstream_subnet: IpNet,
     pub core_subnet: IpNet,
     pub dictation: bool,
+    /// Проверять новые выпуски в хабе; `off` — ни одного запроса в GitHub.
+    pub release_check: bool,
     pub speech_socket: PathBuf,
     pub worker_uid: u32,
     pub worker_gid: u32,
@@ -105,6 +107,11 @@ impl BootstrapEnv {
             "off" => false,
             _ => return Err(invalid("CANTERLOT_DICTATION")),
         };
+        let release_check = match value("CANTERLOT_RELEASE_CHECK", "on").as_str() {
+            "on" => true,
+            "off" => false,
+            _ => return Err(invalid("CANTERLOT_RELEASE_CHECK")),
+        };
         // Воркер не работает от root: агенты в режиме bypass получили бы хост через тома.
         let id = |name: &'static str| {
             value(name, "1000")
@@ -147,6 +154,7 @@ impl BootstrapEnv {
             upstream_subnet,
             core_subnet,
             dictation,
+            release_check,
             speech_socket: "/run/canterlot-speech/speech.sock".into(),
             worker_uid: id("CANTERLOT_UID")?,
             worker_gid: id("CANTERLOT_GID")?,
@@ -311,6 +319,9 @@ pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
          enabled = {dictation}\n\
          socket = {socket}\n\
          \n\
+         [updates]\n\
+         check = {release_check}\n\
+         \n\
          [enroll]\n\
          grpc_endpoint = {endpoint}\n\
          \n\
@@ -329,6 +340,7 @@ pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
         blobs = path(paths.data.join("attachments")),
         geoip = path(paths.data.join("geoip/dbip-city-lite.mmdb")),
         dictation = env.dictation,
+        release_check = env.release_check,
         socket = path(env.speech_socket.clone()),
         endpoint = text(&grpc_public),
         started = path(paths.started_marker()),

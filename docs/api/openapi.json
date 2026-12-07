@@ -10417,6 +10417,159 @@
         }
       }
     },
+    "/api/v1/hub-release": {
+      "get": {
+        "tags": [
+          "updates"
+        ],
+        "operationId": "get__api_v1_hub_release",
+        "responses": {
+          "200": {
+            "description": "Последний выпуск canterlot, отметка проверки и состояние обновлялки",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdatesView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Требуется вход владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/hub-release/check": {
+      "post": {
+        "tags": [
+          "updates"
+        ],
+        "operationId": "post__api_v1_hub_release_check",
+        "responses": {
+          "200": {
+            "description": "Проверка прошла (удачная или нет); ответ — тот же вид, что у GET",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdatesView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Требуется вход владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Проверку просили меньше минуты назад или ещё не вышел Retry-After",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/inputs/{id}/cancel": {
       "post": {
         "tags": [
@@ -23151,6 +23304,29 @@
           }
         }
       },
+      "LatestRelease": {
+        "type": "object",
+        "description": "Последний выпуск, о котором стоит сказать владельцу.",
+        "required": [
+          "version",
+          "published_at",
+          "notes_markdown"
+        ],
+        "properties": {
+          "notes_markdown": {
+            "type": "string",
+            "description": "Заметки выпуска без хвоста «Файлы», Markdown, не больше 32 КиБ."
+          },
+          "published_at": {
+            "type": "string",
+            "description": "Публикация выпуска, RFC 3339."
+          },
+          "version": {
+            "type": "string",
+            "description": "Версия без `v`, как в заголовке `compose.yaml`."
+          }
+        }
+      },
       "LeakedView": {
         "type": "object",
         "required": [
@@ -31464,6 +31640,79 @@
               "null"
             ],
             "description": "Команда обновления для видов версий; хаб её не выполняет."
+          }
+        }
+      },
+      "UpdaterView": {
+        "type": "object",
+        "description": "Состояние обновлялки. Пока связи с ней нет, кнопки нет.",
+        "required": [
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Почему кнопки нет; `not_enabled` — обновлялка не включена в `COMPOSE_FILE`."
+          },
+          "run": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Запись хода обновления из обновлялки; `null`, пока связи с ней нет."
+          }
+        }
+      },
+      "UpdatesView": {
+        "type": "object",
+        "description": "Ответ `GET /api/v1/hub-release`.",
+        "required": [
+          "current",
+          "check",
+          "updater"
+        ],
+        "properties": {
+          "check": {
+            "type": "string",
+            "description": "`on` — хаб проверяет выпуски, `off` — нет."
+          },
+          "check_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Код последней неудачной проверки; удачная его стирает."
+          },
+          "checked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Время последней попытки проверки, RFC 3339."
+          },
+          "current": {
+            "type": "string",
+            "description": "Версия этого хаба."
+          },
+          "latest": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LatestRelease",
+                "description": "Выпуск новее текущего; `null` — ещё не узнали или выпуск не готов."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "updater": {
+            "$ref": "#/components/schemas/UpdaterView"
           }
         }
       },

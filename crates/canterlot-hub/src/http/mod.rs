@@ -45,6 +45,7 @@ pub mod groups;
 pub mod health;
 pub mod hibernate;
 pub mod history;
+pub mod hub_release;
 pub mod instructions;
 pub mod jobs;
 pub mod layers;
@@ -144,6 +145,8 @@ pub struct AppDeps {
     pub passwords: crate::owner_auth::password::Passwords,
     /// `[deployment] kind`: чем поставлен хаб.
     pub deployment: DeploymentKind,
+    /// Проверка новых выпусков: последний известный и ручной запуск.
+    pub release_check: Arc<crate::updates::Checker>,
     pub shutdown: CancellationToken,
 }
 
@@ -182,6 +185,8 @@ pub struct AppState {
     pub dictation_state: Arc<crate::dictation::State>,
     pub deployment: DeploymentKind,
     pub passwords: crate::owner_auth::password::Passwords,
+    /// Проверка новых выпусков: последний известный и ручной запуск.
+    pub release_check: Arc<crate::updates::Checker>,
     /// Место по IP из `[auth.geoip].path`; файл перечитывается при смене.
     pub geo: Arc<crate::owner_auth::geo::Geo>,
     /// Проверяющая сторона WebAuthn из `[auth]`; `None`, если origin для неё не годится.
@@ -236,6 +241,7 @@ impl AppState {
             dictation_state: Arc::new(crate::dictation::State::new()),
             deployment: deps.deployment,
             passwords: deps.passwords,
+            release_check: deps.release_check,
             ws_tasks: tokio_util::task::TaskTracker::new(),
             #[cfg(feature = "fault-injection")]
             ws_faults: Default::default(),
@@ -296,6 +302,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(jobs::routes())
         .merge(cloud::routes())
         .merge(updates::routes())
+        .merge(hub_release::routes())
         .merge(limits::routes())
         .merge(snapshot::routes())
         .merge(history::routes())

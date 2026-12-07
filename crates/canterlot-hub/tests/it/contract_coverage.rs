@@ -245,7 +245,7 @@ fn coverage_table_matches_openapi_and_event_schema() {
             kinds.insert(span.to_owned());
         }
     }
-    assert_eq!(rows, 42, "screen coverage rows");
+    assert_eq!(rows, 43, "screen coverage rows");
     let in_document = operations(&document);
     let missing: Vec<_> = in_document.difference(&routes).collect();
     let unknown: Vec<_> = routes.difference(&in_document).collect();
@@ -341,6 +341,9 @@ fn exempt(method: &str, path: &str) -> bool {
             && path.contains("/routine-reports/")
             && path.ends_with("/dismiss"))
         || (matches!(method, "PUT" | "DELETE") && path.contains("/bookmarks/"))
+        // Проверка выпусков ограничена минутой и меняет только отметку времени: ключ
+        // повтора ничего не добавит.
+        || (method == "POST" && path == "/api/v1/hub-release/check")
         // Память без ключа: повтор правки и архива отсекает `expected_version`, повтор создания
         // даёт `subject_exists`, повтор удаления навсегда даёт `not_found` (memory_http.rs).
         || path == "/api/v1/memory"

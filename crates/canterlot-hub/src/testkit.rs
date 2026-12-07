@@ -149,7 +149,7 @@ pub async fn test_app_deps(
         crate::scheduler::Scheduler::new(pool.clone(), dispatcher.clone(), Default::default())
             .with_limits(registry.clone(), Default::default());
     let deps = crate::http::AppDeps {
-        pool,
+        pool: pool.clone(),
         registry,
         installation,
         dispatcher,
@@ -177,6 +177,11 @@ pub async fn test_app_deps(
         dictation_timers: Default::default(),
         passwords: test_passwords(),
         deployment: Default::default(),
+        release_check: std::sync::Arc::new(crate::updates::Checker::new(
+            pool,
+            &Default::default(),
+            Default::default(),
+        )),
         shutdown: tokio_util::sync::CancellationToken::new(),
     };
     (deps, directory)
@@ -392,6 +397,7 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
         attachments: Some((blobs.clone(), attachments.clone())),
         owner_push: None,
         provider_status: None,
+        release_check: None,
         cloud: None,
         secrets_ready: Some(secrets_ready),
     });
@@ -444,6 +450,11 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
                 dictation_timers,
                 passwords: test_passwords(),
                 deployment: Default::default(),
+                release_check: std::sync::Arc::new(crate::updates::Checker::new(
+                    pool.clone(),
+                    &Default::default(),
+                    Default::default(),
+                )),
                 shutdown: root.clone(),
             });
             (

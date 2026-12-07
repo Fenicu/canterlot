@@ -547,6 +547,7 @@ async fn background_services_stop_on_shutdown_and_release_their_locks() {
         attachments: Some((blobs, attachments)),
         owner_push: None,
         provider_status: None,
+        release_check: None,
         cloud: None,
         secrets_ready: None,
     });
