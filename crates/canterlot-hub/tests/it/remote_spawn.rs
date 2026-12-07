@@ -9,6 +9,7 @@ use axum::http::Method;
 use canterlot_hub::{
     activity::Thresholds,
     config::{ActivityConfig, LimitsConfig, SchedulerConfig, SessionToolsConfig},
+    conversations::{self, CrunchSetting, NewConversation},
     dispatcher::Dispatcher,
     executions, http, machines,
     requests::{self, DecisionResult},
@@ -559,6 +560,51 @@ async fn no_agent_call_changes_the_remote_work_switch() {
 // ---------------------------------------------------------------------------
 // Запуск на другой машине
 // ---------------------------------------------------------------------------
+
+/// Сессия агентского расписания несёт флаг канонического пути: воркер сверит каталог.
+#[tokio::test]
+async fn an_agent_schedule_conversation_asks_the_worker_to_check_the_canonical_path() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let created = conversations::create(
+        &f.pool,
+        &Uuid::now_v7().to_string(),
+        NewConversation {
+            owner_id: f.owner,
+            machine_id: f.a,
+            harness: "claude_code".into(),
+            workdir: "/tmp/w".into(),
+            model: INSIDE.into(),
+            effort: "none".into(),
+            permission_mode: Some("bypass".into()),
+            instruction_profile: Some("clean".into()),
+            title: Some("Ночная проверка".into()),
+            color: None,
+            group_ids: Vec::new(),
+            crunch: CrunchSetting::default(),
+            start: true,
+            resume_native_id: None,
+            parent: None,
+            worktree_source: None,
+            branch_from: None,
+            canonical_workdir: true,
+        },
+        &LimitsConfig::default(),
+        Uuid::now_v7(),
+        &f.context.registry,
+    )
+    .await
+    .unwrap();
+    let payload: Value = sqlx::query_scalar(
+        "select payload from commands where conversation_id=$1 and kind='start_execution'",
+    )
+    .bind(created.conversation_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(payload["remote"], true, "{payload}");
+    assert!(payload.get("isolate_mcp").is_none(), "{payload}");
+}
 
 #[tokio::test]
 async fn remote_spawn_sends_the_start_to_b_only() {

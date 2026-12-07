@@ -589,19 +589,51 @@ pub async fn create(
     Ok(value)
 }
 
+/// Область памяти расписания: по каталогу цели у новой сессии, по разговору у отчёта и
+/// существующей сессии. `None` — неизвестна; агент такие расписания не видит.
+pub(crate) async fn domain_of_target(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    target: &ScheduleTarget,
+) -> Result<Option<crate::memory::MemoryDomain>, sqlx::Error> {
+    match target {
+        ScheduleTarget::NewSession {
+            machine_id,
+            workdir,
+            ..
+        } => crate::memory::path_domain(&mut *conn, *machine_id, workdir).await,
+        ScheduleTarget::ExistingSession { conversation_id }
+        | ScheduleTarget::SessionReport { conversation_id } => {
+            let domain: Option<String> = sqlx::query_scalar(
+                "select memory_domain from conversations where id=$1 and owner_id=$2",
+            )
+            .bind(conversation_id)
+            .bind(owner)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+            Ok(domain
+                .as_deref()
+                .and_then(crate::memory::MemoryDomain::parse))
+        }
+    }
+}
+
 /// Вставка расписания в уже открытой транзакции: та же проверка, что у HTTP-маршрута.
 /// `agent` включает дополнительные ограничения для предложения из карточки.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn create_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
-    req: NewSchedule,
+    mut req: NewSchedule,
     timezone: String,
     enabled: bool,
     now: DateTime<Utc>,
     correlation_id: Uuid,
     agent: Option<&agent::AgentScheduleContext<'_>>,
 ) -> Result<Schedule, ScheduleError> {
+    // Пробельная предпроверка — та же пустая: нормализуем до проверки и записи.
+    req.precheck = req.precheck.filter(|text| !text.trim().is_empty());
     validate_target(&req.target)?;
     let (parsed, tz) = validate_common(
         &req.name,
@@ -638,11 +670,23 @@ pub(crate) async fn create_in_tx(
         };
         agent::check_new(conn, &draft, now, context).await?;
     }
+    let memory_domain = domain_of_target(&mut *conn, owner_id, &req.target).await?;
+    let (agent_origin, agent_harness, agent_mode, agent_machine) = match agent {
+        Some(context) => (
+            true,
+            Some(context.harness.to_owned()),
+            Some(context.mode.to_owned()),
+            Some(context.machine_id),
+        ),
+        None => (false, None, None, None),
+    };
     let id = Uuid::now_v7();
     let row: ScheduleRow = sqlx::query_as(
         "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,precheck,
-            precheck_timeout_seconds,catch_up_minutes,overlap,title_template,next_fire_at,enabled)
-         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) returning *",
+            precheck_timeout_seconds,catch_up_minutes,overlap,title_template,next_fire_at,enabled,
+            memory_domain,agent_origin,agent_origin_harness,agent_origin_mode,agent_origin_machine_id)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+         returning *",
     )
     .bind(id)
     .bind(owner_id)
@@ -662,6 +706,11 @@ pub(crate) async fn create_in_tx(
     )
     .bind(next_fire_at)
     .bind(enabled)
+    .bind(memory_domain.map(crate::memory::MemoryDomain::as_str))
+    .bind(agent_origin)
+    .bind(agent_harness)
+    .bind(agent_mode)
+    .bind(agent_machine)
     .fetch_one(&mut *conn)
     .await?;
     let schedule = row.into_schedule()?;
@@ -678,6 +727,24 @@ pub async fn get(
         sqlx::query_as("select * from schedules where id=$1 and owner_id=$2")
             .bind(id)
             .bind(owner_id)
+            .fetch_optional(conn)
+            .await?;
+    row.map(ScheduleRow::into_schedule).transpose()
+}
+
+/// То же для агента: расписание видно, только если его область памяти совпадает с областью
+/// вызывающей сессии. Две неизвестные области не равны.
+pub async fn get_scoped(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    id: Uuid,
+    domain: Option<&str>,
+) -> Result<Option<Schedule>, sqlx::Error> {
+    let row: Option<ScheduleRow> =
+        sqlx::query_as("select * from schedules where id=$1 and owner_id=$2 and memory_domain=$3")
+            .bind(id)
+            .bind(owner_id)
+            .bind(domain)
             .fetch_optional(conn)
             .await?;
     row.map(ScheduleRow::into_schedule).transpose()
@@ -712,12 +779,14 @@ pub struct ScheduleSummary {
 pub async fn summaries(
     conn: &mut PgConnection,
     owner_id: Uuid,
+    domain: Option<&str>,
 ) -> Result<Vec<ScheduleSummary>, sqlx::Error> {
     let rows: Vec<(Uuid, String, bool, String, String, i64)> = sqlx::query_as(
         "select id,name,enabled,cron,timezone,revision from schedules
-          where owner_id=$1 order by created_at desc,id desc limit 200",
+          where owner_id=$1 and memory_domain=$2 order by created_at desc,id desc limit 200",
     )
     .bind(owner_id)
+    .bind(domain)
     .fetch_all(conn)
     .await?;
     Ok(rows
@@ -772,12 +841,17 @@ pub(crate) async fn update_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     id: Uuid,
-    patch: PatchSchedule,
+    mut patch: PatchSchedule,
     enabled: Option<bool>,
     now: DateTime<Utc>,
     correlation_id: Uuid,
     agent: Option<&agent::AgentScheduleContext<'_>>,
 ) -> Result<Schedule, ScheduleError> {
+    if let Some(Some(text)) = &patch.precheck
+        && text.trim().is_empty()
+    {
+        patch.precheck = Some(None);
+    }
     let base_revision = patch.base_revision;
     let row: Option<ScheduleRow> =
         sqlx::query_as("select * from schedules where id=$1 and owner_id=$2 for update")
@@ -815,8 +889,14 @@ pub(crate) async fn update_in_tx(
         validate_target(&target)?;
         schedule.target = target;
     }
-    let cron_changed = patch.cron.is_some();
-    let tz_changed = patch.timezone.is_some();
+    let cron_changed = patch
+        .cron
+        .as_deref()
+        .is_some_and(|cron| cron != schedule.cron);
+    let tz_changed = patch
+        .timezone
+        .as_deref()
+        .is_some_and(|timezone| timezone != schedule.timezone);
     if let Some(cron) = patch.cron {
         schedule.cron = cron;
     }
@@ -852,12 +932,24 @@ pub(crate) async fn update_in_tx(
         let after = agent::ScheduleDraft::from_schedule(&schedule);
         agent::check_edit(conn, &before, &after, now, context).await?;
     }
+    let memory_domain = domain_of_target(&mut *conn, owner_id, &schedule.target).await?;
+    let (agent_origin, agent_harness, agent_mode, agent_machine) = match agent {
+        Some(context) => (
+            true,
+            Some(context.harness.to_owned()),
+            Some(context.mode.to_owned()),
+            Some(context.machine_id),
+        ),
+        None => (false, None, None, None),
+    };
     schedule.revision += 1;
     schedule.updated_at = Utc::now();
     sqlx::query(
         "update schedules set name=$2,cron=$3,timezone=$4,target=$5,prompt=$6,precheck=$7,
             precheck_timeout_seconds=$8,catch_up_minutes=$9,overlap=$10,title_template=$11,
-            next_fire_at=$12,updated_at=clock_timestamp(),revision=$13,enabled=$14 where id=$1",
+            next_fire_at=$12,updated_at=clock_timestamp(),revision=$13,enabled=$14,
+            memory_domain=$15,agent_origin=$16,agent_origin_harness=$17,agent_origin_mode=$18,
+            agent_origin_machine_id=$19 where id=$1",
     )
     .bind(id)
     .bind(&schedule.name)
@@ -873,6 +965,11 @@ pub(crate) async fn update_in_tx(
     .bind(schedule.next_fire_at)
     .bind(schedule.revision)
     .bind(schedule.enabled)
+    .bind(memory_domain.map(crate::memory::MemoryDomain::as_str))
+    .bind(agent_origin)
+    .bind(agent_harness)
+    .bind(agent_mode)
+    .bind(agent_machine)
     .execute(&mut *conn)
     .await?;
     changed(conn, &schedule, "schedule_changed", correlation_id).await?;

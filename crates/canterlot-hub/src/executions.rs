@@ -465,6 +465,11 @@ pub async fn start_in_tx_with_native(
     if delegated {
         payload["isolate_mcp"] = json!(true);
     }
+    // Агентское расписание: хаб отнёс каталог к области памяти по тексту пути, поэтому воркер
+    // сверяет его с каноническим видом так же, как для запуска с другой машины.
+    if row.try_get::<bool, _>("canonical_workdir")? {
+        payload["remote"] = json!(true);
+    }
     // Запуск по просьбе сессии с другой машины: воркер сверяет каталоги с каноническими, потому что
     // область памяти потомка хаб проверил по тексту пути. Флаг ставится при каждом старте.
     if let Some(parent) = row.try_get::<Option<Uuid>, _>("parent_conversation_id")? {

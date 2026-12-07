@@ -2139,6 +2139,7 @@ fn new_conversation(env: &Env, start_execution: bool) -> NewConversation {
         parent: None,
         worktree_source: None,
         branch_from: None,
+        canonical_workdir: false,
     }
 }
 

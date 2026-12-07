@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::{
     billing,
     cloud::{budget, windows},
-    config::LimitsConfig,
+    config::{LimitsConfig, SessionToolsConfig},
     dictation::{
         dictionary::{self, TermError, TermsBody},
         terms,
@@ -37,6 +37,10 @@ use crate::{
 
 /// Предел уменьшения резерва владельца в одном предложении, процентные пункты.
 pub const RESERVE_MAX_DECREASE: u16 = 5;
+/// Предел бюджета: клиент PWA хранит копейки числом JavaScript и не должен терять точность.
+pub const MAX_BUDGET_KOPECKS: i64 = 9_007_199_254_740_991;
+/// Ревизия для значений без колонки: 53 бита безопасны для JavaScript.
+const JS_SAFE_REVISION: i64 = (1 << 53) - 1;
 
 /// Вид настройки в инструментах агента; строка — дискриминант `SettingsProposal`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +168,11 @@ pub fn revision_of(value: &Value) -> i64 {
     i64::from_be_bytes(head)
 }
 
+/// Ревизия значения, которую клиент JavaScript не округлит.
+pub fn js_safe_revision(value: &Value) -> i64 {
+    revision_of(value) & JS_SAFE_REVISION
+}
+
 fn with_revision(value: Value) -> Current {
     Current {
         revision: revision_of(&value),
@@ -200,6 +209,9 @@ struct SnippetValue {
 struct CloudBudgetValue {
     monthly_budget_kopecks: i64,
     auto_mode: bool,
+    /// Заполняет хаб для карточки: расход текущего месяца.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spent_kopecks: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,6 +405,11 @@ pub fn canonical(id: SettingId, after: &Value) -> Result<Value, String> {
             if value.monthly_budget_kopecks < 0 {
                 return Err("cloud_budget: monthly_budget_kopecks must not be negative".to_owned());
             }
+            if value.monthly_budget_kopecks > MAX_BUDGET_KOPECKS {
+                return Err(format!(
+                    "cloud_budget: monthly_budget_kopecks must not exceed {MAX_BUDGET_KOPECKS}"
+                ));
+            }
             Ok(json(value))
         }
         SettingId::CloudBlock => {
@@ -415,6 +432,7 @@ pub async fn current(
     id: SettingId,
     snippet_id: Option<Uuid>,
     schedule_id: Option<Uuid>,
+    domain: Option<&str>,
 ) -> Result<Current, sqlx::Error> {
     Ok(match id {
         SettingId::ProviderBilling => {
@@ -480,7 +498,7 @@ pub async fn current(
                 revision: 0,
             },
             Some(schedule_id) => {
-                let schedule = schedules::get(&mut *conn, owner, schedule_id)
+                let schedule = schedules::get_scoped(&mut *conn, owner, schedule_id, domain)
                     .await?
                     .ok_or(sqlx::Error::RowNotFound)?;
                 let value =
@@ -497,6 +515,7 @@ pub async fn current(
                 value: json(CloudBudgetValue {
                     monthly_budget_kopecks: value.monthly_budget_kopecks,
                     auto_mode: value.auto_mode,
+                    spent_kopecks: Some(value.spent_kopecks),
                 }),
                 revision: value.revision,
             }
@@ -504,7 +523,10 @@ pub async fn current(
         SettingId::CloudBlock => {
             let block = windows::provider_block(&mut *conn).await?;
             let value = block.map_or(Value::Null, |(code, at)| json(CloudBlockValue { code, at }));
-            with_revision(value)
+            Current {
+                revision: js_safe_revision(&value),
+                value,
+            }
         }
     })
 }
@@ -671,15 +693,26 @@ pub async fn apply(
     id: SettingId,
     change: &SettingChange,
     correlation: Uuid,
+    session_tools: &SessionToolsConfig,
+    registry: Option<&crate::session::Registry>,
 ) -> Result<Applied, sqlx::Error> {
     if id == SettingId::Schedule {
-        return apply_schedule(&mut *conn, owner, conversation_id, change, correlation).await;
+        return apply_schedule(
+            &mut *conn,
+            owner,
+            conversation_id,
+            change,
+            correlation,
+            session_tools,
+            registry,
+        )
+        .await;
     }
     if id == SettingId::CloudBudget {
         return apply_cloud_budget(&mut *conn, cloud_configured, change).await;
     }
     if id == SettingId::CloudBlock {
-        return apply_cloud_block(&mut *conn, change).await;
+        return apply_cloud_block(&mut *conn, cloud_configured, change).await;
     }
     let after = match canonical(id, &change.after) {
         Ok(after) => after,
@@ -736,7 +769,7 @@ pub async fn apply(
         });
     }
     lock_setting(&mut *conn, owner, id).await?;
-    let current = current(&mut *conn, owner, config, id, None, None).await?;
+    let current = current(&mut *conn, owner, config, id, None, None, None).await?;
     if current.revision != change.base_revision {
         return Ok(Applied::SettingChanged {
             current: current.revision,
@@ -761,21 +794,32 @@ pub struct AgentCaller {
     pub mode: String,
     pub machine_id: Uuid,
     pub domain: Option<String>,
+    pub delegated: bool,
 }
 
 impl AgentCaller {
-    pub fn context(&self, owner: Uuid) -> AgentScheduleContext<'_> {
+    pub fn context<'a>(
+        &'a self,
+        owner: Uuid,
+        caller: Uuid,
+        config: &'a SessionToolsConfig,
+        registry: Option<&'a crate::session::Registry>,
+    ) -> AgentScheduleContext<'a> {
         AgentScheduleContext {
             owner,
             harness: &self.harness,
             mode: &self.mode,
             machine_id: self.machine_id,
             domain: self.domain.as_deref(),
+            root: !self.delegated,
+            caller,
+            config,
+            registry,
         }
     }
 }
 
-type CallerRow = (String, String, Option<String>, Uuid, Option<String>);
+type CallerRow = (String, String, Option<String>, Uuid, Option<String>, bool);
 
 pub async fn agent_caller(
     conn: &mut PgConnection,
@@ -784,21 +828,23 @@ pub async fn agent_caller(
 ) -> Result<Option<AgentCaller>, sqlx::Error> {
     let row: Option<CallerRow> = sqlx::query_as(
         "select harness,permission_mode,pending_settings->>'permission_mode',machine_id,
-                memory_domain
+                memory_domain,
+                parent_conversation_id is not null or spawn_depth > 0
            from conversations where id=$1 and owner_id=$2 and trashed_at is null",
     )
     .bind(conversation_id)
     .bind(owner)
     .fetch_optional(&mut *conn)
     .await?;
-    Ok(
-        row.map(|(harness, mode, pending, machine_id, domain)| AgentCaller {
+    Ok(row.map(
+        |(harness, mode, pending, machine_id, domain, delegated)| AgentCaller {
             mode: crate::session_tools::spawn::parent_mode(&mode, pending.as_deref()).to_owned(),
             harness,
             machine_id,
             domain,
-        }),
-    )
+            delegated,
+        },
+    ))
 }
 
 async fn apply_cloud_budget(
@@ -824,6 +870,11 @@ async fn apply_cloud_budget(
             "cloud_budget: monthly_budget_kopecks must not be negative".to_owned(),
         ));
     }
+    if value.monthly_budget_kopecks > MAX_BUDGET_KOPECKS {
+        return Ok(Applied::Invalid(format!(
+            "cloud_budget: monthly_budget_kopecks must not exceed {MAX_BUDGET_KOPECKS}"
+        )));
+    }
     match budget::update_in_tx(
         conn,
         &budget::Update {
@@ -848,8 +899,14 @@ async fn apply_cloud_budget(
 
 async fn apply_cloud_block(
     conn: &mut PgConnection,
+    cloud_configured: bool,
     change: &SettingChange,
 ) -> Result<Applied, sqlx::Error> {
+    if !cloud_configured {
+        return Ok(Applied::Invalid(
+            "cloud_block: the cloud is not configured on this hub".to_owned(),
+        ));
+    }
     if !change.after.is_null() {
         return Ok(Applied::Invalid(
             "cloud_block: the only proposal is null, which clears the provider block".to_owned(),
@@ -859,14 +916,16 @@ async fn apply_cloud_block(
     sqlx::query("select 1 from cloud_budget where singleton for update")
         .execute(&mut *conn)
         .await?;
-    let Some((code, at)) = windows::provider_block(&mut *conn).await? else {
+    let block = windows::provider_block(&mut *conn).await?;
+    let value = block.map_or(Value::Null, |(code, at)| json(CloudBlockValue { code, at }));
+    let current = js_safe_revision(&value);
+    if current != change.base_revision {
+        return Ok(Applied::SettingChanged { current });
+    }
+    if value.is_null() {
         return Ok(Applied::Invalid(
             "cloud_block: there is no provider block to clear".to_owned(),
         ));
-    };
-    let current = revision_of(&json(CloudBlockValue { code, at }));
-    if current != change.base_revision {
-        return Ok(Applied::SettingChanged { current });
     }
     windows::clear_provider_block(&mut *conn).await?;
     Ok(Applied::Done)
@@ -888,6 +947,8 @@ async fn apply_schedule(
     conversation_id: Uuid,
     change: &SettingChange,
     correlation: Uuid,
+    session_tools: &SessionToolsConfig,
+    registry: Option<&crate::session::Registry>,
 ) -> Result<Applied, sqlx::Error> {
     let Some(caller) = agent_caller(&mut *conn, owner, conversation_id).await? else {
         return Ok(Applied::Invalid("conversation_closed".to_owned()));
@@ -904,7 +965,16 @@ async fn apply_schedule(
         Err(message) => return Ok(Applied::Invalid(message)),
     };
     let timezone = value.timezone.clone().unwrap_or_default();
-    let context = caller.context(owner);
+    let context = caller.context(owner, conversation_id, session_tools, registry);
+    if let Some(schedule_id) = change.schedule_id
+        && schedules::get_scoped(&mut *conn, owner, schedule_id, caller.domain.as_deref())
+            .await?
+            .is_none()
+    {
+        return Ok(Applied::Invalid(
+            "schedule_not_found or the schedule is in another memory domain".to_owned(),
+        ));
+    }
     let now = Utc::now();
     match change.schedule_id {
         None => {

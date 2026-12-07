@@ -12,6 +12,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
+    config::SessionToolsConfig,
     crunch::JobOutcome,
     delivery::SubmitError,
     events::{self, NewEvent, Scope},
@@ -567,6 +568,15 @@ pub async fn read_setting(
         }));
     }
     let mut conn = context.pool.acquire().await?;
+    let agent_session =
+        owner_settings::agent_caller(&mut conn, caller.owner_id, caller.conversation_id).await?;
+    let domain = if id == owner_settings::SettingId::Schedule {
+        agent_session
+            .as_ref()
+            .and_then(|caller| caller.domain.as_deref())
+    } else {
+        None
+    };
     let current = owner_settings::current(
         &mut conn,
         caller.owner_id,
@@ -574,6 +584,7 @@ pub async fn read_setting(
         id,
         snippet,
         schedule,
+        domain,
     )
     .await
     .map_err(unknown_setting)?;
@@ -589,9 +600,10 @@ pub async fn read_setting(
         .map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
     }
     if id == owner_settings::SettingId::Schedule && schedule.is_none() {
-        answer["schedules"] =
-            serde_json::to_value(crate::schedules::summaries(&mut conn, caller.owner_id).await?)
-                .map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
+        answer["schedules"] = serde_json::to_value(
+            crate::schedules::summaries(&mut conn, caller.owner_id, domain).await?,
+        )
+        .map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
     }
     Ok(answer)
 }
@@ -624,8 +636,23 @@ pub async fn propose_setting(
             "the cloud is not configured on this hub; ask the owner to enable it in hub.toml",
         ));
     }
+    // Причина ложится в событие `request_opened` и в пуш владельцу: секрет туда нельзя.
+    if crate::memory::secrets::scan(&args.reason).is_some() {
+        return Err(invalid(
+            "reason looks_like_secret; ask the owner for secrets with secret_request instead of putting them in a proposal",
+        ));
+    }
     let mut conn = context.pool.acquire().await?;
-    let after = if id == owner_settings::SettingId::Schedule {
+    let agent_session =
+        owner_settings::agent_caller(&mut conn, caller.owner_id, caller.conversation_id).await?;
+    let domain = if id == owner_settings::SettingId::Schedule {
+        agent_session
+            .as_ref()
+            .and_then(|caller| caller.domain.as_deref())
+    } else {
+        None
+    };
+    let mut after = if id == owner_settings::SettingId::Schedule {
         let value = crate::schedules::agent::canonical_value(
             &mut conn,
             caller.owner_id,
@@ -645,21 +672,32 @@ pub async fn propose_setting(
         id,
         snippet,
         schedule,
+        domain,
     )
     .await
     .map_err(unknown_setting)?;
     if id == owner_settings::SettingId::Schedule {
-        let agent_session =
-            owner_settings::agent_caller(&mut conn, caller.owner_id, caller.conversation_id)
-                .await?
-                .ok_or_else(|| invalid("conversation_closed"))?;
-        let schedule_context = agent_session.context(caller.owner_id);
+        let agent_session = agent_session.ok_or_else(|| invalid("conversation_closed"))?;
+        let schedule_context = agent_session.context(
+            caller.owner_id,
+            caller.conversation_id,
+            &context.config,
+            Some(&context.registry),
+        );
         let proposed = crate::schedules::agent::ScheduleDraft::from_value(&schedule_value(&after)?);
         match schedule {
-            Some(_) => {
-                let before = crate::schedules::agent::ScheduleDraft::from_value(&schedule_value(
-                    &current.value,
-                )?);
+            Some(id) => {
+                // Значение карточки скрывает предпроверку, поэтому ограничение проверяем
+                // по настоящей строке расписания.
+                let before = crate::schedules::get_scoped(
+                    &mut conn,
+                    caller.owner_id,
+                    id,
+                    schedule_context.domain,
+                )
+                .await?
+                .ok_or_else(|| invalid("not_found"))?;
+                let before = crate::schedules::agent::ScheduleDraft::from_schedule(&before);
                 crate::schedules::agent::check_edit(
                     &mut conn,
                     &before,
@@ -681,6 +719,9 @@ pub async fn propose_setting(
                 .map_err(schedule_tool_error)?;
             }
         }
+    }
+    if id == owner_settings::SettingId::CloudBudget {
+        after["spent_kopecks"] = current.value["spent_kopecks"].clone();
     }
     drop(conn);
     if args.base_revision != current.revision {
@@ -785,6 +826,8 @@ async fn apply(
     correlation: Uuid,
     limits: &crate::config::LimitsConfig,
     cloud_configured: bool,
+    config: &SessionToolsConfig,
+    registry: Option<&crate::session::Registry>,
 ) -> Result<Resolution, SubmitError> {
     let base = proposal.base_revision();
     let changed = |current: i64| Resolution {
@@ -887,6 +930,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::ProviderBilling,
                 change,
                 request,
@@ -901,6 +946,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::LimitDisplay,
                 change,
                 request,
@@ -915,6 +962,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::LimitThresholds,
                 change,
                 request,
@@ -929,6 +978,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::OwnerReserve,
                 change,
                 request,
@@ -943,6 +994,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::Hibernate,
                 change,
                 request,
@@ -957,6 +1010,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::PromptSuggestions,
                 change,
                 request,
@@ -971,6 +1026,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::AgentReminders,
                 change,
                 request,
@@ -985,6 +1042,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::ClaudeAutoMemory,
                 change,
                 request,
@@ -999,6 +1058,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::DictationTerms,
                 change,
                 request,
@@ -1013,6 +1074,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::Snippet,
                 change,
                 request,
@@ -1027,6 +1090,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::Schedule,
                 change,
                 request,
@@ -1041,6 +1106,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::CloudBudget,
                 change,
                 request,
@@ -1055,6 +1122,8 @@ async fn apply(
                 parent,
                 limits,
                 cloud_configured,
+                config,
+                registry,
                 owner_settings::SettingId::CloudBlock,
                 change,
                 request,
@@ -1078,6 +1147,8 @@ async fn apply_owner_setting(
     parent: Uuid,
     limits: &crate::config::LimitsConfig,
     cloud_configured: bool,
+    config: &SessionToolsConfig,
+    registry: Option<&crate::session::Registry>,
     id: owner_settings::SettingId,
     change: owner_settings::SettingChange,
     request: Uuid,
@@ -1094,6 +1165,8 @@ async fn apply_owner_setting(
             id,
             &change,
             correlation,
+            config,
+            registry,
         )
         .await?
         {
@@ -1207,6 +1280,7 @@ pub(crate) async fn on_conversation_trashed_in_tx(
 }
 
 /// Решение владельца: применить с проверкой ревизии или закрыть отказом, затем уведомить.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_job(
     conn: &mut PgConnection,
     job: &ClaimedJob,
@@ -1215,7 +1289,11 @@ pub(crate) async fn run_job(
     correlation: Uuid,
     limits: &crate::config::LimitsConfig,
     cloud_configured: bool,
+    config: Option<&SessionToolsConfig>,
+    registry: Option<&crate::session::Registry>,
 ) -> Result<JobOutcome, SubmitError> {
+    let fallback = SessionToolsConfig::default();
+    let config = config.unwrap_or(&fallback);
     let Ok(ChangeJob { request_id }) = serde_json::from_value(job.payload.clone()) else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     };
@@ -1275,6 +1353,8 @@ pub(crate) async fn run_job(
                 correlation,
                 limits,
                 cloud_configured,
+                config,
+                registry,
             )
             .await?
         }

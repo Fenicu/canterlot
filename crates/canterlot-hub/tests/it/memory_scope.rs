@@ -55,6 +55,7 @@ fn request(seed: &Seed, workdir: &str, parent: Option<Uuid>) -> NewConversation 
         parent: parent.map(|id| ParentLink { id, spawn_depth: 1 }),
         worktree_source: None,
         branch_from: None,
+        canonical_workdir: false,
     }
 }
 

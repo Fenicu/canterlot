@@ -170,18 +170,23 @@ pub struct SettingsValue {
     pub monthly_budget_kopecks: i64,
     pub auto_mode: bool,
     pub revision: i64,
+    /// Израсходовано в текущем месяце: карточка показывает, что новый предел уже превышен.
+    pub spent_kopecks: i64,
 }
 
 pub async fn settings_value(conn: &mut PgConnection) -> Result<SettingsValue, sqlx::Error> {
     let (monthly_budget_kopecks, auto_mode, revision): (i64, bool, i64) = sqlx::query_as(
         "select monthly_budget_kopecks, auto_mode, revision from cloud_budget where singleton",
     )
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await?;
+    let now = Utc::now();
+    let spent_kopecks = windows::spent_in_month(&mut *conn, &windows::month_of(now), now).await?;
     Ok(SettingsValue {
         monthly_budget_kopecks,
         auto_mode,
         revision,
+        spent_kopecks,
     })
 }
 

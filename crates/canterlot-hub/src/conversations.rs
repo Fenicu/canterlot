@@ -53,6 +53,13 @@ pub struct NewConversation {
     /// «Ветка отсюда»: историю, базу копии и первый ввод хаб выводит сам.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_from: Option<BranchFrom>,
+    /// Сессия создана агентом: воркер сверит каталог с каноническим видом.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub canonical_workdir: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 /// Кто запустил сессию: родитель и глубина самой новой сессии.
 #[derive(Clone, Copy, Serialize)]
@@ -1628,9 +1635,9 @@ pub(crate) async fn create_in_tx(
     } else {
         req.crunch.resume_text.as_deref()
     };
-    sqlx::query("insert into conversations(id,owner_id,machine_id,harness,workdir,title,title_source,color,model,effort,permission_mode,instruction_profile,instruction_preset_revision,crunch_enabled,crunch_resume_text,parent_conversation_id,spawn_depth,worktree,continued_from_at,memory_domain,memory_project) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)")
+    sqlx::query("insert into conversations(id,owner_id,machine_id,harness,workdir,title,title_source,color,model,effort,permission_mode,instruction_profile,instruction_preset_revision,crunch_enabled,crunch_resume_text,parent_conversation_id,spawn_depth,worktree,continued_from_at,memory_domain,memory_project,canonical_workdir) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)")
             .bind(id).bind(req.owner_id).bind(req.machine_id).bind(&req.harness).bind(workdir).bind(if user{title}else{"Новая сессия"}).bind(if user{"user"}else{"auto"}).bind(&req.color).bind(&req.model).bind(&req.effort).bind(permission).bind(reference.as_str()).bind(revision).bind(req.crunch.enabled).bind(resume)
-            .bind(req.parent.map(|parent| parent.id)).bind(req.parent.map_or(0, |parent| parent.spawn_depth)).bind(isolated.as_ref().map(|(_, row)| row)).bind(continued_from_at).bind(memory_domain.map(crate::memory::MemoryDomain::as_str)).bind(memory_project).execute(&mut *conn).await?;
+            .bind(req.parent.map(|parent| parent.id)).bind(req.parent.map_or(0, |parent| parent.spawn_depth)).bind(isolated.as_ref().map(|(_, row)| row)).bind(continued_from_at).bind(memory_domain.map(crate::memory::MemoryDomain::as_str)).bind(memory_project).bind(req.canonical_workdir).execute(&mut *conn).await?;
     // Путь рабочей копии одноразовый: на экране новой сессии ему делать нечего.
     if isolated.is_none() {
         remember_workdir(&mut *conn, req.owner_id, req.machine_id, &req.workdir).await?;

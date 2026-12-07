@@ -44,14 +44,20 @@ macro_rules! run_cases {
     ($fx:expr; $($(#[$attr:meta])* $case:ident),+ $(,)?) => {
         $($(#[$attr])* {
             let _case = $crate::support::cases::Case(stringify!($case));
-            $crate::support::cases::Outcome::check($case($fx).await, stringify!($case));
+            $crate::support::cases::Outcome::check(
+                Box::pin($case($fx)).await,
+                stringify!($case),
+            );
         })+
     };
     ($fx:expr, before = $before:path; $($(#[$attr:meta])* $case:ident),+ $(,)?) => {
         $($(#[$attr])* {
             let _case = $crate::support::cases::Case(stringify!($case));
             $before($fx).await;
-            $crate::support::cases::Outcome::check($case($fx).await, stringify!($case));
+            $crate::support::cases::Outcome::check(
+                Box::pin($case($fx)).await,
+                stringify!($case),
+            );
         })+
     };
 }

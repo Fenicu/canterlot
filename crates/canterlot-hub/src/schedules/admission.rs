@@ -416,6 +416,17 @@ async fn admit_inner(
         resolve_route(scheduler, &mut conn, schedule, run, run_anyway, &[]).await?
     };
 
+    if let Err(reason) = super::agent::check_fire(
+        &mut conn,
+        schedule,
+        machine_id,
+        &executor.harness,
+        executor.mode.as_deref(),
+    )
+    .await
+    {
+        return Err(Skip::new(RunState::SkippedChanged, &reason).into());
+    }
     let provider = canterlot_proto::harness::provider_of(&executor.harness).unwrap_or("");
     // Зонд лимитов (`known`/`unknown`) едет в журнал запуска дальше.
     let mut limits_probe = json!({"limits": "unknown"});
@@ -1155,6 +1166,9 @@ async fn dispatch(
     }];
     // `report` — карточка отчёта для журнала запуска; `wake` — чьей выдаче дать толчок.
     let mut report: Option<Value> = None;
+    let agent_origin = super::agent::is_agent_origin(&mut tx, schedule.id)
+        .await
+        .map_err(|_| Skip::new(RunState::Failed, "schedule_origin_unavailable"))?;
     let (session_id, input_id, wake) = match &schedule.target {
         ScheduleTarget::NewSession {
             machine_id,
@@ -1183,6 +1197,7 @@ async fn dispatch(
                     parent: None,
                     worktree_source: None,
                     branch_from: None,
+                    canonical_workdir: agent_origin,
                 },
                 LimitsConfig::default(),
                 Uuid::now_v7(),

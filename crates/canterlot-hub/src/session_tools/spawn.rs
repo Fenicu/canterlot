@@ -1159,6 +1159,7 @@ pub(crate) async fn start_child(
                 base: spec.base.clone().unwrap_or_else(|| DEFAULT_BASE.to_owned()),
             }),
             branch_from: None,
+            canonical_workdir: false,
         },
         LimitsConfig::default(),
         correlation_id,

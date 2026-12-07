@@ -116,6 +116,7 @@ struct Fx {
     machine: Uuid,
     conversation: Uuid,
     execution: Uuid,
+    _lease: canterlot_hub::session::TestLease,
     _dir: tempfile::TempDir,
 }
 
@@ -173,6 +174,14 @@ impl Fx {
             registry: canterlot_hub::session::Registry::new(Default::default()),
             shutdown: tokio_util::sync::CancellationToken::new(),
         };
+        let lease = context.registry.connect_for_tests(
+            machine,
+            &[
+                "side_chat_v1".to_owned(),
+                "run_outcome_v1".to_owned(),
+                "session_tools_v1".to_owned(),
+            ],
+        );
         Self {
             pool,
             cloud: None,
@@ -185,6 +194,7 @@ impl Fx {
             machine,
             conversation,
             execution,
+            _lease: lease,
             _dir: dir,
         }
     }
@@ -196,6 +206,71 @@ impl Fx {
         fx.context.cloud = Some(service.clone());
         fx.cloud = Some(service);
         fx
+    }
+
+    async fn call_as(
+        &self,
+        conversation: Uuid,
+        execution: Uuid,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value, session_tools::ToolError> {
+        let caller = Caller {
+            owner_id: self.owner,
+            conversation_id: conversation,
+            execution_id: execution,
+            machine_id: self.machine,
+            call_id: Uuid::now_v7(),
+        };
+        session_tools::call(&self.context, &caller, tool, args).await
+    }
+
+    async fn try_read_schedule(&self, id: Uuid) -> Result<Value, session_tools::ToolError> {
+        self.call(
+            "settings.read",
+            json!({"setting": "schedule", "schedule_id": id}),
+        )
+        .await
+    }
+
+    async fn seed_schedule(
+        &self,
+        name: &str,
+        domain: Option<&str>,
+        precheck: Option<&str>,
+    ) -> Uuid {
+        let id = Uuid::now_v7();
+        let target = json!({
+            "kind": "new_session", "machine_id": self.machine, "workdir": "/tmp/w",
+            "route": {"task_type": "bugfix"}, "permission_mode": "ask",
+        });
+        sqlx::query(
+            "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,precheck,
+                                   next_fire_at,memory_domain)
+             values($1,$2,$3,'0 3 * * *','Europe/Moscow',$4,'текст',$5,
+                    now() + interval '1 day',$6)",
+        )
+        .bind(id)
+        .bind(self.owner)
+        .bind(name)
+        .bind(target)
+        .bind(precheck)
+        .bind(domain)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        id
+    }
+
+    async fn codex_task_type_policy(&self) {
+        let policy = json!({"task_types":{"codex_review":{"title":"Ревью","candidates":[
+            {"harness":"codex","model":"gpt-6.1-sol","effort":"high"}],"expected_minutes":30}}});
+        sqlx::query("update owners set routing_policy=$2,routing_policy_revision=1 where id=$1")
+            .bind(self.owner)
+            .bind(policy)
+            .execute(&self.pool)
+            .await
+            .unwrap();
     }
 
     async fn call(&self, tool: &str, args: Value) -> Result<Value, session_tools::ToolError> {
@@ -435,7 +510,7 @@ impl Fx {
             &job,
             now,
             Uuid::now_v7(),
-            None,
+            Some(&self.context.registry),
             &self.context.settle,
             &Thresholds::from(&canterlot_hub::config::ActivityConfig::default()),
             None,
@@ -1312,11 +1387,24 @@ async fn schedule_edit_pause_and_resume_apply(pool: PgPool) {
         .execute(&f.pool)
         .await
         .unwrap();
+    let stored: Option<String> = sqlx::query_scalar("select precheck from schedules where id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some("echo hi"));
+    let stored_domain: Option<String> =
+        sqlx::query_scalar("select memory_domain from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_domain.as_deref(), Some("work"));
     after["enabled"] = json!(true);
     let error = f
         .call(
             "settings.propose",
-            schedule_proposal(after.clone(), Some(id), 2),
+            schedule_proposal(after.clone(), Some(id), 3),
         )
         .await
         .unwrap_err();
@@ -1498,8 +1586,10 @@ async fn an_owner_only_schedule_cannot_be_edited(pool: PgPool) {
         "executor": {"harness": "claude_code", "model": "opus", "effort": "high"},
     });
     sqlx::query(
-        "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,next_fire_at)
-         values($1,$2,'Владельца','0 3 * * *','Europe/Moscow',$3,'текст',now() + interval '1 day')",
+        "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,next_fire_at,
+                               memory_domain)
+         values($1,$2,'Владельца','0 3 * * *','Europe/Moscow',$3,'текст',
+                now() + interval '1 day','work')",
     )
     .bind(id)
     .bind(f.owner)
@@ -1607,6 +1697,16 @@ async fn cloud_budget_negative_is_refused(pool: PgPool) {
         .unwrap_err();
     assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
     assert!(error.message.contains("negative"), "{}", error.message);
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"cloud_budget","reason":"x","base_revision":revision,
+                   "after":{"monthly_budget_kopecks":9_007_199_254_740_992_i64,"auto_mode":false}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(error.message.contains("exceed"), "{}", error.message);
 }
 
 /// Правка владельца между открытием и разрешением закрывает карточку как `setting_changed`.
@@ -1657,6 +1757,30 @@ async fn cloud_block_clears_only_when_blocked(pool: PgPool) {
     .unwrap();
     let blocked = f.read_setting("cloud_block").await;
     assert_eq!(blocked["value"]["code"], "quota");
+    let revision = blocked["revision"].as_i64().unwrap();
+    assert!(revision <= 9_007_199_254_740_991, "{revision}");
+    // Владелец снял блок, пока карточка ждала: это `setting_changed`, а не «блока нет».
+    let (stale, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"cloud_block","reason":"квота снята","base_revision":revision,
+                   "after":null}),
+        )
+        .await;
+    sqlx::query("update cloud_budget set provider_block_code=null,provider_block_at=null")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.allow(stale).await;
+    assert_eq!(f.request_state(stale).await, "setting_changed");
+
+    sqlx::query(
+        "update cloud_budget set provider_block_code='quota',provider_block_at=clock_timestamp()",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let blocked = f.read_setting("cloud_block").await;
     let (request, _) = f
         .proposal(
             "settings.propose",
@@ -1702,6 +1826,246 @@ async fn cloud_settings_are_refused_when_not_configured(pool: PgPool) {
     );
 }
 
+/// Делегат не предлагает расписание: его запуск получил бы корневую видимость.
+async fn a_delegate_cannot_propose_a_schedule(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let child = Uuid::now_v7();
+    let execution = Uuid::now_v7();
+    sqlx::query(
+        "insert into conversations(id,owner_id,machine_id,harness,workdir,
+                                   parent_conversation_id,spawn_depth,memory_domain)
+         values($1,$2,$3,'synthetic','/tmp/w',$4,1,'work')",
+    )
+    .bind(child)
+    .bind(f.owner)
+    .bind(f.machine)
+    .bind(f.conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'running')",
+    )
+    .bind(execution)
+    .bind(child)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let error = f
+        .call_as(
+            child,
+            execution,
+            "settings.propose",
+            schedule_proposal(schedule_value(f.machine, "/tmp/w"), None, 0),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(error.message.contains("root session"), "{}", error.message);
+}
+
+/// Чтение расписаний не выходит за область памяти вызывающей сессии, а предпроверка не
+/// показывается агенту.
+async fn schedule_reads_stay_in_the_callers_domain(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let work = f
+        .seed_schedule("Работа", Some("work"), Some("echo owner-only"))
+        .await;
+    let personal = f.seed_schedule("Личное", Some("personal"), None).await;
+    let list = f.read_schedule(None).await;
+    let ids: Vec<&str> = list["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert!(ids.contains(&work.to_string().as_str()), "{list}");
+    assert!(!ids.contains(&personal.to_string().as_str()), "{list}");
+
+    let error = f.try_read_schedule(personal).await.unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(error.message.contains("not_found"), "{}", error.message);
+
+    let value = f.read_schedule(Some(work)).await["value"].clone();
+    assert!(value.get("precheck").is_none(), "{value}");
+}
+
+/// Режим, который у харнесса кандидата сильнее, отклоняется: Codex `ask` — это `bypass`.
+async fn a_route_candidate_cannot_lift_the_mode(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    f.codex_task_type_policy().await;
+    let mut value = schedule_value(f.machine, "/tmp/w");
+    value["target"]["route"] = json!({"task_type": "codex_review"});
+    let error = f
+        .call("settings.propose", schedule_proposal(value, None, 0))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(error.message.contains("codex"), "{}", error.message);
+}
+
+/// Отчёт можно заказать только по видимой сессии своего домена памяти.
+async fn a_report_target_must_be_in_the_callers_domain(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let parent = canterlot_hub::testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
+    sqlx::query("update conversations set memory_domain='personal' where id=$1")
+        .bind(parent)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut value = schedule_value(f.machine, "/tmp/w");
+    value["target"] = json!({"kind": "session_report", "conversation_id": parent});
+    let error = f
+        .call("settings.propose", schedule_proposal(value, None, 0))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(
+        error.message.contains("visible") || error.message.contains("memory domain"),
+        "{}",
+        error.message
+    );
+}
+
+/// Секрет в причине или каталоге не доходит до карточки и события.
+async fn a_secret_in_the_reason_or_workdir_is_refused(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let error = f
+        .call(
+            "settings.propose",
+            json!({"setting":"hibernate","reason":"curl -u admin:S3cr3tPass! https://grafana.internal",
+                   "base_revision":0,"after":{"idle_minutes":60}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(
+        error.message.contains("looks_like_secret"),
+        "{}",
+        error.message
+    );
+
+    let mut value = schedule_value(
+        f.machine,
+        "/tmp/curl -u admin:S3cr3tPass! https://grafana.internal",
+    );
+    value["prompt"] = json!("обычный текст");
+    let error = f
+        .call("settings.propose", schedule_proposal(value, None, 0))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(
+        error.message.contains("looks_like_secret"),
+        "{}",
+        error.message
+    );
+    assert_eq!(settings_requests(&f.pool).await, 0);
+}
+
+/// Пробельная предпроверка сохраняется как пустая.
+async fn a_blank_precheck_is_stored_as_none(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let mut value = schedule_value(f.machine, "/tmp/w");
+    value["precheck"] = json!("   ");
+    let (request, _) = f
+        .proposal("settings.propose", schedule_proposal(value, None, 0))
+        .await;
+    f.allow(request).await;
+    let list = f.get("/api/v1/schedules").await;
+    assert_eq!(list[0]["precheck"], Value::Null);
+}
+
+/// Правка одного названия не сдвигает ближайший запуск.
+async fn a_name_only_edit_keeps_the_next_fire(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let (create, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(schedule_value(f.machine, "/tmp/w"), None, 0),
+        )
+        .await;
+    f.allow(create).await;
+    let list = f.get("/api/v1/schedules").await;
+    let id: Uuid = serde_json::from_value(list[0]["id"].clone()).unwrap();
+    sqlx::query("update schedules set next_fire_at=now() + interval '10 seconds' where id=$1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let before: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select next_fire_at from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let mut after = f.read_schedule(Some(id)).await["value"].clone();
+    after["name"] = json!("Только имя");
+    let (edit, _) = f
+        .proposal("settings.propose", schedule_proposal(after, Some(id), 1))
+        .await;
+    f.allow(edit).await;
+    let next: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select next_fire_at from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(next, before);
+}
+
+/// Агентское расписание перепроверяет режим выбранного харнесса и допуск машины при запуске.
+async fn an_agent_schedule_is_rechecked_at_fire(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let id = f.seed_schedule("Ночная", Some("work"), None).await;
+    sqlx::query(
+        "update schedules set agent_origin=true,agent_origin_harness='claude_code',
+                agent_origin_mode='owner',agent_origin_machine_id=$2 where id=$1",
+    )
+    .bind(id)
+    .bind(f.machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut conn = f.pool.acquire().await.unwrap();
+    let schedule = canterlot_hub::schedules::get(&mut conn, f.owner, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let error = canterlot_hub::schedules::agent::check_fire(
+        &mut conn,
+        &schedule,
+        f.machine,
+        "codex",
+        Some("ask"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error, "mode_wider_than_approved");
+    // Тот же режим у своего харнесса проходит.
+    canterlot_hub::schedules::agent::check_fire(
+        &mut conn,
+        &schedule,
+        f.machine,
+        "claude_code",
+        Some("ask"),
+    )
+    .await
+    .unwrap();
+    // Удалённая машина без допуска не запускает агентское расписание.
+    let remote = f.add_machine(false).await;
+    let error = canterlot_hub::schedules::agent::check_fire(
+        &mut conn,
+        &schedule,
+        remote,
+        "claude_code",
+        Some("ask"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error, "remote_work_disabled");
+}
+
 /// Предложения настроек от агента: одобрение маршрутизации, агент не решает сам, одно
 /// открытое предложение, секрет в пресете, предел в час.
 /// Перед каждым случаем база возвращается к снимку пустой базы.
@@ -1738,6 +2102,14 @@ async fn settings_change_cases() {
         an_owner_only_schedule_cannot_be_edited,
         schedule_guard_rechecks_at_apply,
         session_report_schedule_is_allowed,
+        a_delegate_cannot_propose_a_schedule,
+        schedule_reads_stay_in_the_callers_domain,
+        a_route_candidate_cannot_lift_the_mode,
+        a_report_target_must_be_in_the_callers_domain,
+        a_secret_in_the_reason_or_workdir_is_refused,
+        a_blank_precheck_is_stored_as_none,
+        a_name_only_edit_keeps_the_next_fire,
+        an_agent_schedule_is_rechecked_at_fire,
         cloud_budget_proposal_applies,
         cloud_budget_negative_is_refused,
         cloud_budget_owner_change_closes_as_setting_changed,

@@ -17,13 +17,12 @@ use super::{
     ScheduleTarget, cron, owner_timezone,
 };
 use crate::{
+    config::SessionToolsConfig,
     conversations, machines,
     memory::{self, MemoryDomain},
     presets::PresetRef,
-    session_tools::{
-        routing,
-        spawn::{WIDEST_RANK, power, resolve_mode},
-    },
+    session::Registry,
+    session_tools::{access, routing, spawn::resolve_mode},
 };
 
 pub const DEFAULT_PRECHECK_TIMEOUT_SECONDS: i32 = 60;
@@ -39,6 +38,8 @@ pub fn without_display(value: &Value) -> Value {
     copy.remove("machine_name");
     copy.remove("workdir");
     copy.remove("next_fires");
+    copy.remove("parent_title");
+    copy.remove("group_name");
     Value::Object(copy)
 }
 
@@ -91,10 +92,16 @@ pub struct ScheduleValue {
     /// Заполняет хаб: ближайшие три срабатывания, RFC 3339.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub next_fires: Vec<String>,
+    /// Заполняет хаб: название разговора-родителя у отчёта.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_title: Option<String>,
+    /// Заполняет хаб: название группы запуска.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
 }
 
 /// Контекст вызывающей сессии для ограничений расписания.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct AgentScheduleContext<'a> {
     pub owner: Uuid,
     pub harness: &'a str,
@@ -102,6 +109,11 @@ pub struct AgentScheduleContext<'a> {
     pub mode: &'a str,
     pub machine_id: Uuid,
     pub domain: Option<&'a str>,
+    /// Корневая сессия: расписание предлагают только корни, не делегаты.
+    pub root: bool,
+    pub caller: Uuid,
+    pub config: &'a SessionToolsConfig,
+    pub registry: Option<&'a Registry>,
 }
 
 /// Расписание без служебных полей: то, что проверяют ограничения.
@@ -247,6 +259,31 @@ async fn fill_display(
         .as_deref()
         .map(|timezone| fire_preview(&value.cron, timezone, now))
         .unwrap_or_default();
+    value.parent_title = match &value.target {
+        ScheduleTarget::ExistingSession { conversation_id }
+        | ScheduleTarget::SessionReport { conversation_id } => {
+            sqlx::query_scalar("select title from conversations where id=$1 and owner_id=$2")
+                .bind(conversation_id)
+                .bind(owner)
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten()
+        }
+        ScheduleTarget::NewSession { .. } => None,
+    };
+    value.group_name = match &value.target {
+        ScheduleTarget::NewSession {
+            group_id: Some(group_id),
+            ..
+        } => {
+            sqlx::query_scalar("select name from conversation_groups where id=$1 and owner_id=$2")
+                .bind(group_id)
+                .bind(owner)
+                .fetch_optional(&mut *conn)
+                .await?
+        }
+        _ => None,
+    };
     Ok(())
 }
 
@@ -264,7 +301,9 @@ impl ScheduleValue {
             timezone: Some(schedule.timezone.clone()),
             target: schedule.target.clone(),
             prompt: schedule.prompt.clone(),
-            precheck: schedule.precheck.clone(),
+            // Предпроверка — команда владельца: агенту она не показывается. Расписание с
+            // непустой предпроверкой агент всё равно не правит (ограничение ниже).
+            precheck: None,
             precheck_timeout_seconds: schedule.precheck_timeout_seconds,
             catch_up_minutes: schedule.catch_up_minutes,
             overlap: schedule.overlap,
@@ -272,6 +311,8 @@ impl ScheduleValue {
             machine_name: None,
             workdir: None,
             next_fires: Vec::new(),
+            parent_title: None,
+            group_name: None,
         };
         fill_display(&mut *conn, owner, &mut value, now).await?;
         Ok(value)
@@ -322,6 +363,8 @@ pub async fn canonical_value(
     }
     let mut value: ScheduleValue = serde_json::from_value(after)
         .map_err(|error| format!("schedule: expected the full schedule value: {error}"))?;
+    // Пробельная предпроверка — та же пустая: не храним и не показываем её как команду.
+    value.precheck = value.precheck.filter(|text| !text.trim().is_empty());
     let timezone = match value.timezone.as_deref() {
         Some(timezone) => timezone.to_owned(),
         None => owner_timezone(&mut *conn)
@@ -385,6 +428,11 @@ async fn check_one(
     now: DateTime<Utc>,
     context: &AgentScheduleContext<'_>,
 ) -> Result<(), String> {
+    if !context.root {
+        return Err(
+            "only a root session may propose a schedule; this session is a delegate".to_owned(),
+        );
+    }
     if draft
         .precheck
         .as_deref()
@@ -476,18 +524,23 @@ async fn check_one(
                 return Err("permission_mode is wider than this session's own mode".to_owned());
             }
             // Маршрут может выбрать другой харнесс, у которого тот же режим сильнее:
-            // у Codex `ask` работает без песочницы, то есть как `bypass`.
-            let caller_power = if context.mode == "owner" {
-                WIDEST_RANK
-            } else {
-                power(context.harness, context.mode)
-            };
+            // у Codex `ask` работает без песочницы, то есть как `bypass`. Проверяем
+            // каждым настоящим харнессом кандидата, а не рангом названия.
             for candidate in &task.candidates {
-                if power(&candidate.harness, mode) > caller_power {
-                    return Err(format!(
-                        "permission_mode '{mode}' is wider than this session's own mode for route candidate {}",
-                        candidate.harness
-                    ));
+                match resolve_mode(
+                    context.harness,
+                    context.mode,
+                    &candidate.harness,
+                    Some(mode),
+                    remote,
+                ) {
+                    Ok(child) if !child.wider_than_parent => {}
+                    _ => {
+                        return Err(format!(
+                            "permission_mode '{mode}' is wider than this session's own mode for route candidate {}",
+                            candidate.harness
+                        ));
+                    }
                 }
             }
             check_place(conn, context, *machine_id, workdir).await?;
@@ -496,6 +549,37 @@ async fn check_one(
             // Боковая копия отчёта стартует с `permission_mode = read_only`, `canterlot_mcp =
             // side` и `isolate_mcp = true` (`side::insert_copy_in_tx`, `side::prepare_start_in_tx`):
             // у неё нет ни одного инструмента canterlot, а CLI работает только на чтение.
+            let caller = access::session_any_in_tx(conn, context.owner, context.caller)
+                .await
+                .map_err(|_| "the calling session is unavailable".to_owned())?
+                .ok_or_else(|| "the calling session is unavailable".to_owned())?;
+            access::target_in_tx(
+                conn,
+                context.config,
+                &caller,
+                context.owner,
+                *conversation_id,
+            )
+            .await
+            .map_err(|_| "the report target is not visible to this session".to_owned())?;
+            let target = access::session_any_in_tx(conn, context.owner, *conversation_id)
+                .await
+                .map_err(|_| "the report target is unavailable".to_owned())?
+                .ok_or_else(|| "the report target is not visible to this session".to_owned())?;
+            if !access::same_domain(
+                caller.memory_domain.as_deref(),
+                target.memory_domain.as_deref(),
+            ) {
+                return Err("the report target is in another memory domain".to_owned());
+            }
+            let Some(registry) = context.registry else {
+                return Err(
+                    "the report target cannot be checked without a machine registry".to_owned(),
+                );
+            };
+            super::check_target(conn, registry, context.owner, &draft.target)
+                .await
+                .map_err(|error| format!("the report target is unavailable: {error}"))?;
             let place = place_of(&mut *conn, context.owner, &draft.target)
                 .await
                 .map_err(|_| "the report target is unavailable".to_owned())?
@@ -503,7 +587,6 @@ async fn check_one(
             if place.0 == Uuid::nil() || place.1.is_empty() {
                 return Err("the report target has no machine or working directory".to_owned());
             }
-            let _ = conversation_id;
             check_place(conn, context, place.0, &place.1).await?;
         }
     }
@@ -514,6 +597,61 @@ async fn check_one(
         .validate_agent_interval(now, tz)
         .map_err(|_| "a schedule may fire at most once an hour".to_owned())?;
     Ok(())
+}
+
+/// Проверка перед каждым срабатыванием агентского расписания: маршрут мог выбрать харнесс,
+/// у которого тот же режим сильнее одобренного, а допуск удалённой машины могли выключить.
+pub async fn check_fire(
+    conn: &mut PgConnection,
+    schedule: &Schedule,
+    machine_id: Uuid,
+    harness: &str,
+    mode: Option<&str>,
+) -> Result<(), String> {
+    type FireOrigin = (bool, Option<String>, Option<String>, Option<Uuid>);
+    let row: Option<FireOrigin> = sqlx::query_as(
+        "select agent_origin,agent_origin_harness,agent_origin_mode,agent_origin_machine_id
+           from schedules where id=$1",
+    )
+    .bind(schedule.id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|_| "the schedule origin is unavailable".to_owned())?;
+    let Some((origin, origin_harness, origin_mode, origin_machine)) = row else {
+        return Ok(());
+    };
+    if !origin {
+        return Ok(());
+    }
+    let remote = origin_machine.is_some_and(|origin| origin != machine_id);
+    if remote
+        && !machines::accepts_remote_work_for_share(&mut *conn, machine_id)
+            .await
+            .map_err(|_| "the machine admission is unavailable".to_owned())?
+    {
+        return Err("remote_work_disabled".to_owned());
+    }
+    if let (Some(origin_harness), Some(origin_mode), Some(mode)) =
+        (origin_harness, origin_mode, mode)
+    {
+        match resolve_mode(&origin_harness, &origin_mode, harness, Some(mode), remote) {
+            Ok(child) if !child.wider_than_parent => {}
+            _ => return Err("mode_wider_than_approved".to_owned()),
+        }
+    }
+    Ok(())
+}
+
+/// Создана ли сессия по агентскому расписанию: для неё воркер сверит канонический путь.
+pub async fn is_agent_origin(
+    conn: &mut PgConnection,
+    schedule_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("select agent_origin from schedules where id=$1")
+        .bind(schedule_id)
+        .fetch_optional(conn)
+        .await
+        .map(Option::unwrap_or_default)
 }
 
 async fn check_preset(conn: &mut PgConnection, owner: Uuid, preset: &str) -> Result<(), String> {
@@ -549,6 +687,12 @@ async fn check_place(
     machine_id: Uuid,
     workdir: &str,
 ) -> Result<(), String> {
+    if crate::memory::secrets::scan(workdir).is_some() {
+        return Err(
+            "workdir looks_like_secret; ask the owner for secrets with secret_request instead of putting them in a schedule"
+                .to_owned(),
+        );
+    }
     if machine_id != context.machine_id
         && !machines::accepts_remote_work_for_share(&mut *conn, machine_id)
             .await
@@ -632,6 +776,8 @@ mod tests {
             machine_name: None,
             workdir: None,
             next_fires: Vec::new(),
+            parent_title: None,
+            group_name: None,
         };
         let json = serde_json::to_value(&value).unwrap();
         assert!(json.get("machine_name").is_none());

@@ -985,6 +985,7 @@ async fn create(
             parent: None,
             worktree_source: None,
             branch_from: b.branch_from,
+            canonical_workdir: false,
         },
         &s.limits,
         c,

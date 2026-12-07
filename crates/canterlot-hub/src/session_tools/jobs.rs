@@ -445,6 +445,8 @@ pub async fn run_in_tx_with_cloud(
                 correlation_id,
                 limits,
                 cloud.is_some(),
+                spawn_runtime.map(|runtime| runtime.session_tools),
+                registry,
             )
             .await
         }
