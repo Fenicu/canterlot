@@ -38,6 +38,8 @@ export class ScopeSync {
   private bytes = 0;
   private cancelRetry?: () => void;
   private waitingSnapshot = false;
+  /** Старый хаб отверг `capabilities`: до нового соединения подписываемся без них. */
+  private capabilities = true;
   private resyncTimes: number[] = [];
   private lagTimes: number[] = [];
   private batcher: FrameBatcher<AppliedEvent>;
@@ -66,7 +68,7 @@ export class ScopeSync {
     if (this.started && this.hasSnapshot && !this.loading && !this.cancelRetry && !this.terminal) this.subscribe();
   }
   onTransportClosed(): void {
-    this.connected = false; this.id = undefined;
+    this.connected = false; this.id = undefined; this.capabilities = true;
     if (this.terminal || !this.started) return;
     if (this.cancelRetry && !this.waitingSnapshot) { this.cancelRetry(); this.cancelRetry = undefined; }
     if (!this.loading) { this.epoch++; this.recovering = false; this.buffer = []; this.buffered.clear(); this.bytes = 0; }
@@ -76,7 +78,10 @@ export class ScopeSync {
     if (!this.connected || this.terminal || this.id) return;
     this.id = `s${++subscriptionId}`;
     this.state.status = 'subscribing';
-    if (!this.env.send({ op: 'subscribe', id: this.id, scope: this.scope, after: this.cursor, capabilities: ['block_final_text_omitted_v1'] })) {
+    const op: ClientOp = this.capabilities
+      ? { op: 'subscribe', id: this.id, scope: this.scope, after: this.cursor, capabilities: ['block_final_text_omitted_v1'] }
+      : { op: 'subscribe', id: this.id, scope: this.scope, after: this.cursor };
+    if (!this.env.send(op)) {
       this.id = undefined; this.state.status = 'reconnecting';
     }
   }
@@ -142,6 +147,14 @@ export class ScopeSync {
         break;
       }
       case 'error':
+        if (op.code === 'bad_message' && this.capabilities) {
+          // Старый хаб с deny_unknown_fields отверг кадр и подписки не создал:
+          // повторяем один раз без возможностей с того же курсора.
+          this.capabilities = false;
+          this.id = undefined;
+          this.subscribe();
+          break;
+        }
         this.unsubscribe(); this.epoch++; this.recovering = false;
         this.cancelRetry?.(); this.cancelRetry = undefined; this.buffer = []; this.buffered.clear(); this.bytes = 0;
         this.state.status = op.code === 'forbidden' || op.code === 'bad_scope' ? 'forbidden' : 'degraded';

@@ -155,3 +155,35 @@ test('refresh_from_the_store_loads_a_fresh_snapshot_and_resubscribes', async () 
   h.sync.refresh(); await h.clock.advanceAsync(0);
   expect(h.applier.loadSnapshot).toHaveBeenCalledTimes(2); expect(h.sync.status).toBe('live'); h.dispose();
 });
+test('a_hub_that_rejects_capabilities_is_retried_without_them_and_goes_live', async () => {
+  const h = await harness();
+  h.wire.close();
+  const attempts: unknown[] = [];
+  const send = h.wire.send.bind(h.wire);
+  vi.spyOn(h.wire, 'send').mockImplementation(op => {
+    attempts.push(structuredClone(op));
+    if (op.op === 'subscribe' && 'capabilities' in op) {
+      // Старый хаб с deny_unknown_fields отвечает отказом, не создавая подписку.
+      h.clock.schedule(() => h.sync.onFrame({ op: 'error', id: op.id, code: 'bad_message' }), 0);
+      return true;
+    }
+    return send(op);
+  });
+  h.wire.open();
+  await h.clock.advanceAsync(0);
+  const subscribes = attempts.filter((op): op is { op: 'subscribe'; id: string; after?: string } => (op as { op?: string }).op === 'subscribe');
+  expect(subscribes).toHaveLength(2);
+  expect(subscribes[0]).toMatchObject({ op: 'subscribe', capabilities: ['block_final_text_omitted_v1'], after: '0' });
+  expect('capabilities' in subscribes[1]!).toBe(false);
+  expect(subscribes[1]!.after).toBe(subscribes[0]!.after);
+  expect(subscribes[1]!.id).not.toBe(subscribes[0]!.id);
+  expect(h.sync.status).toBe('live');
+  append(h.hub, 1); h.hub.flush(); await h.clock.advanceAsync(16);
+  expect(h.accepted.map(e => e.event.scope_seq)).toEqual(['1']);
+  // Выбор запоминается на соединение: следующий resync тоже идёт без возможностей.
+  h.hub.chaos.forceResync('cursor_too_old'); await h.clock.advanceAsync(0);
+  const last = h.wire.sent.at(-1);
+  expect(last?.op).toBe('subscribe');
+  expect(last && 'capabilities' in last).toBe(false);
+  h.dispose();
+});
