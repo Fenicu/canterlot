@@ -4,7 +4,7 @@
 
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command as Process,
     sync::{
         Arc, Mutex,
@@ -134,6 +134,11 @@ struct Fixture {
 struct Options {
     assigned: bool,
     ready_timeout: Duration,
+    /// Бинарник воркера уже лежит на раннере жёсткой ссылкой: носитель видит совпавший sha
+    /// и не гонит 80 МБ по SSH. Выключают только тесты, проверяющие отсутствие установки:
+    /// саму установку и её пропуск проверяет carrier.rs, здесь она не в фокусе, а выгрузка
+    /// под нагрузкой упирается в ожидание теста раньше, чем в лимит продукта.
+    preinstalled: bool,
     /// Сколько первых проверок отметок подготовки изобразить недоступными.
     marker_probe_failures: Option<MarkerProbeFailures>,
 }
@@ -143,6 +148,7 @@ impl Default for Options {
         Self {
             assigned: true,
             ready_timeout: Duration::from_secs(4),
+            preinstalled: true,
             marker_probe_failures: None,
         }
     }
@@ -169,6 +175,9 @@ impl Fixture {
             .unwrap();
         let data = data.path().to_path_buf();
         let root = sshd.path().join("runner");
+        if options.preinstalled {
+            crate::sshd::preinstall_worker(&root, Path::new(WORKER));
+        }
         let marker = sshd.path().join("ready");
         // Скрипт подготовки получает окружение выхода в сеть и проверяет, что проброс с
         // SOCKS уже поднят: файл указывает на порт обратного проброса.
@@ -527,7 +536,11 @@ async fn attach_waits_for_the_marker_then_starts_the_worker_and_the_tunnel() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wrong_host_key_is_rejected_before_anything_is_installed() {
-    let fx = Fixture::start(Options::default()).await;
+    let fx = Fixture::start(Options {
+        preinstalled: false,
+        ..Options::default()
+    })
+    .await;
     write_marker(&fx);
     let command = fx.attach_command(
         "window-bad-key",
@@ -553,7 +566,11 @@ async fn a_wrong_host_key_is_rejected_before_anything_is_installed() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_missing_marker_times_out_within_the_deadline() {
-    let fx = Fixture::start(Options::default()).await;
+    let fx = Fixture::start(Options {
+        preinstalled: false,
+        ..Options::default()
+    })
+    .await;
     let command = fx.attach_command("window-no-marker", fx.sshd.host_key_public());
     fx.commands.handle(&command).await.unwrap();
     let failed = tokio::time::timeout(
@@ -705,7 +722,11 @@ async fn a_prepare_script_runs_after_the_tunnel_and_before_the_worker() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_prepare_script_reports_the_code_and_stops_the_worker() {
-    let fx = Fixture::start(Options::default()).await;
+    let fx = Fixture::start(Options {
+        preinstalled: false,
+        ..Options::default()
+    })
+    .await;
     write_marker(&fx);
     let command = fx.attach_scripted(
         "window-prepare-fails",
