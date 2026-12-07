@@ -93,12 +93,16 @@ fn read_text(path: &Path) -> Result<String, &'static str> {
 }
 
 fn reject_special(path: &Path) -> Result<u32, &'static str> {
+    reject_special_for_uid(path, rustix::process::getuid().as_raw())
+}
+
+fn reject_special_for_uid(path: &Path, uid: u32) -> Result<u32, &'static str> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err("config_not_regular");
             }
-            if meta.uid() != rustix::process::getuid().as_raw() {
+            if meta.uid() != uid {
                 return Err("config_not_owned");
             }
             Ok(meta.permissions().mode() & 0o777)
@@ -112,6 +116,11 @@ fn reject_special(path: &Path) -> Result<u32, &'static str> {
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
     let mode = reject_special(path)?;
     let dir = path.parent().ok_or("config_unreadable")?;
+    // Правка через ссылку на каталог увела бы файл в чужое место.
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        _ => return Err("config_not_regular"),
+    }
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -336,6 +345,7 @@ fn codex(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static st
     let action = code(request)?;
     let path = &roots.codex_config;
     check_digest(path, &request.digest)?;
+    reject_special(path)?;
     let mut doc: toml_edit::DocumentMut = read_text(path)?.parse().map_err(|_| "config_invalid")?;
     let servers = doc
         .entry("mcp_servers")
@@ -428,6 +438,7 @@ fn opencode(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static
         return Err("jsonc_unsupported");
     }
     check_digest(&path, &request.digest)?;
+    reject_special(&path)?;
     let text = read_text(&path)?;
     if super::mcp_servers::strip_jsonc(&text) != text {
         return Err("jsonc_unsupported");
@@ -522,6 +533,7 @@ fn pi(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static str> 
     let action = code(request)?;
     let path = roots.pi_agent_dir.join("mcp.json");
     check_digest(&path, &request.digest)?;
+    reject_special(&path)?;
     let text = read_text(&path)?;
     let mut root: Value = if text.trim().is_empty() {
         Value::Object(Map::new())
@@ -815,6 +827,45 @@ mod tests {
         let text = format!("{request:?}");
         assert!(!text.contains(TOKEN), "{text}");
         assert!(text.contains("API_KEY"));
+    }
+
+    #[test]
+    fn special_config_paths_are_refused() {
+        let dir = Temp::new();
+        let roots = roots(&dir);
+        let path = &roots.codex_config;
+        // Ссылка вместо файла.
+        let real = dir.path().join("real.toml");
+        write(&real, "model = \"x\"\n");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, path).unwrap();
+        let request = req("codex", "add", "docs", filedigest(path));
+        assert_eq!(apply(&roots, &request).code, "config_not_regular");
+
+        // Ссылка на родительский каталог.
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(dir.path(), &linked).unwrap();
+        let nested = linked.join("config.toml");
+        write(&nested, "model = \"x\"\n");
+        let mut nested_roots = roots.clone();
+        nested_roots.codex_config = linked.join("config.toml");
+        let mut request = req("codex", "add", "docs", filedigest(&nested));
+        request.digest = filedigest(&nested);
+        assert_eq!(apply(&nested_roots, &request).code, "config_not_regular");
+
+        // Каталог вместо файла.
+        let as_dir = dir.path().join("as-dir");
+        fs::create_dir_all(&as_dir).unwrap();
+        let mut dir_roots = roots.clone();
+        dir_roots.codex_config = as_dir.clone();
+        let request = req("codex", "add", "docs", String::new());
+        assert_eq!(apply(&dir_roots, &request).code, "config_not_regular");
+
+        // Чужой владелец проверяется тем же кодом с подставным uid.
+        assert_eq!(
+            reject_special_for_uid(&real, rustix::process::getuid().as_raw().wrapping_add(1)),
+            Err("config_not_owned")
+        );
     }
 
     #[test]
