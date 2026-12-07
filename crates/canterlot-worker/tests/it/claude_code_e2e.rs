@@ -2126,18 +2126,14 @@ fn live_smoke_is_skipped_without_the_flag() {
 #[tokio::test]
 async fn required_diagnostic_kinds_stop_with_matching_reason() {
     let _permit = CLI_GATE.lock().await;
-    use canterlot_proto::worker::{
-        ipc::{self, control_to_supervisor as down, supervisor_to_control as up},
-        v1::{self, record_body::Body},
-    };
-    use canterlot_worker::supervisor::ipc::{read_message, write_message};
-    for (kind, expected) in [
-        ("auth_required", "auth_required"),
-        ("session_id_mismatch", "cli_incompatible"),
-        ("mcp_unavailable", "start_failed"),
-        ("unknown_required_frame", "protocol_incompatible"),
-        ("cli_too_old", "cli_incompatible"),
-    ] {
+    // Виды гоняются разом, каждый со своим супервизором: передача с боевым сроком ждёт
+    // недоказуемый приём до 10 с, и последовательно пять видов занимали бы под минуту.
+    async fn run_kind(kind: &'static str, expected: &'static str) {
+        use canterlot_proto::worker::{
+            ipc::{self, control_to_supervisor as down, supervisor_to_control as up},
+            v1::{self, record_body::Body},
+        };
+        use canterlot_worker::supervisor::ipc::{read_message, write_message};
         let f = Fake::new(vec![]);
         let script = f.dir.path().join("fake-cli");
         // Real supervisor + synthetic local CLI; no worker/hub or network needed.
@@ -2290,6 +2286,13 @@ async fn required_diagnostic_kinds_stop_with_matching_reason() {
                 .success()
         );
     }
+    tokio::join!(
+        run_kind("auth_required", "auth_required"),
+        run_kind("session_id_mismatch", "cli_incompatible"),
+        run_kind("mcp_unavailable", "start_failed"),
+        run_kind("unknown_required_frame", "protocol_incompatible"),
+        run_kind("cli_too_old", "cli_incompatible"),
+    );
 }
 
 async fn smoke_turn(f: &mut Fake, input: Transmission) -> Vec<AdapterEvent> {
