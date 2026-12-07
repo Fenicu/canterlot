@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     path::Path,
+    time::Duration,
 };
 
 use canterlot_journal::{Journal, JournalError, JournalId, JournalOptions};
@@ -12,11 +13,17 @@ use canterlot_proto::{
     },
 };
 use prost::Message;
+use tokio::time::Instant;
 use uuid::Uuid;
 
 use super::SupervisorError;
 
 const WINDOW: usize = 4;
+
+/// Как часто файл `ack` переписывается на диск. Подтверждения хаба копятся в памяти:
+/// после падения хаб повторит записи от старого `ack`, а дубликаты он пропускает по
+/// номеру записи. Отдельная запись `ack` идёт при прокрутке сегмента и при остановке.
+const ACK_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Сколько байт очереди записи сопровождение копит, пока журнал не пишется, прежде чем
 /// перестать принимать новые команды. Обязательные итоги остановки (закрытие блоков,
@@ -29,6 +36,8 @@ pub(super) struct RequestState {
     pub opened_seq: u64,
     pub transmission: Option<String>,
     pub terminal: bool,
+    /// Номер записи, закрывшей запрос: ниже подтверждённого он больше не нужен.
+    pub terminal_seq: Option<u64>,
 }
 
 struct Ship {
@@ -48,10 +57,16 @@ pub(super) struct Sj {
     /// Наибольшее подтверждение хаба, которое ещё не легло в файл ack: запись ack могла
     /// отказать, а хаб второй раз его не пришлёт.
     owed_ack: u64,
+    /// Когда должное подтверждение ложится в файл. `None` — писать нечего.
+    ack_deadline: Option<Instant>,
+    /// Число сегментов на прошлом сбросе: прокрутка требует записать ack.
+    segments: usize,
     /// Номер последней записи, которая свидетельствует о прогрессе хода.
     progress_seq: u64,
     #[cfg(test)]
     commits: usize,
+    #[cfg(test)]
+    acks: usize,
 }
 
 impl Sj {
@@ -66,6 +81,7 @@ impl Sj {
             )?
         };
         let journal_id = journal.id().0;
+        let segments = journal.segment_count();
         let mut sj = Sj {
             journal,
             journal_id,
@@ -76,9 +92,13 @@ impl Sj {
             requests: BTreeMap::new(),
             closed_reason: None,
             owed_ack: 0,
+            ack_deadline: None,
+            segments,
             progress_seq: 0,
             #[cfg(test)]
             commits: 0,
+            #[cfg(test)]
+            acks: 0,
         };
         let mut from = sj.journal.first_seq();
         while from <= sj.last_seq() {
@@ -89,6 +109,7 @@ impl Sj {
                 }
             }
         }
+        sj.prune_terminal_requests();
         Ok(sj)
     }
 
@@ -106,6 +127,7 @@ impl Sj {
                         opened_seq: seq,
                         transmission: None,
                         terminal: false,
+                        terminal_seq: None,
                     });
             }
             Body::DecisionTransmissionStarted(f) => {
@@ -118,6 +140,7 @@ impl Sj {
                     && request.transmission.as_deref() == Some(&f.decision_id)
                 {
                     request.terminal = true;
+                    request.terminal_seq = Some(seq);
                     // Терминальный текст в памяти больше не нужен: решение уже у хаба.
                     request.opened.payload_json = Vec::new();
                 }
@@ -132,12 +155,14 @@ impl Sj {
                     )
                 {
                     request.terminal = true;
+                    request.terminal_seq = Some(seq);
                     request.opened.payload_json = Vec::new();
                 }
             }
             Body::RequestClosed(f) => {
                 if let Some(request) = self.requests.get_mut(&f.request_id) {
                     request.terminal = true;
+                    request.terminal_seq = Some(seq);
                     request.opened.payload_json = Vec::new();
                 }
             }
@@ -185,6 +210,21 @@ impl Sj {
         self.journal.first_seq()
     }
 
+    #[cfg(test)]
+    pub fn commits(&self) -> usize {
+        self.commits
+    }
+
+    #[cfg(test)]
+    pub fn acks(&self) -> usize {
+        self.acks
+    }
+
+    #[cfg(test)]
+    pub fn syncs(&self) -> u64 {
+        self.journal.sync_count()
+    }
+
     pub fn acked_seq(&self) -> u64 {
         self.journal.acked_seq()
     }
@@ -223,8 +263,33 @@ impl Sj {
     /// лежащих на диске записей.
     pub fn flush(&mut self) -> Result<(), SupervisorError> {
         let appended = self.append_pending();
-        let acked = self.settle_ack();
+        let acked = self.persist_ack();
+        let result = appended.and(acked);
+        self.segments = self.journal.segment_count();
+        result
+    }
+
+    /// Сброс в цикле сопровождения: записи ложатся на диск сразу (их ждёт хаб), а файл
+    /// `ack` — не чаще [`ACK_PERSIST_INTERVAL`] или при прокрутке сегмента.
+    pub fn commit(&mut self) -> Result<(), SupervisorError> {
+        self.commit_at(Instant::now())
+    }
+
+    fn commit_at(&mut self, now: Instant) -> Result<(), SupervisorError> {
+        let appended = self.append_pending();
+        let rolled = self.journal.segment_count() != self.segments;
+        self.segments = self.journal.segment_count();
+        let acked = if rolled || self.ack_deadline.is_some_and(|at| now >= at) {
+            self.persist_ack()
+        } else {
+            Ok(())
+        };
         appended.and(acked)
+    }
+
+    /// Когда должное подтверждение ляжет на диск: цикл сопровождения просыпается к сроку.
+    pub fn ack_deadline(&self) -> Option<Instant> {
+        self.ack_deadline
     }
 
     fn append_pending(&mut self) -> Result<(), SupervisorError> {
@@ -242,12 +307,23 @@ impl Sj {
         Ok(())
     }
 
-    fn settle_ack(&mut self) -> Result<(), SupervisorError> {
+    fn persist_ack(&mut self) -> Result<(), SupervisorError> {
         if self.owed_ack <= self.journal.acked_seq() {
+            self.ack_deadline = None;
             return Ok(());
         }
         self.heal()?;
-        self.journal.ack(self.owed_ack)?;
+        if let Err(error) = self.journal.ack(self.owed_ack) {
+            // Подтверждение остаётся должным: следующий сброс повторит запись, даже если
+            // новых записей нет.
+            self.ack_deadline = Some(Instant::now());
+            return Err(error.into());
+        }
+        self.ack_deadline = None;
+        #[cfg(test)]
+        {
+            self.acks += 1;
+        }
         // Компакция идёт до самой ранней ещё нужной записи: хаб подтвердил,
         // а восстановление держится на RequestOpened открытого запроса
         // (и его передаче решения).
@@ -259,7 +335,19 @@ impl Sj {
             .min()
             .unwrap_or_else(|| self.journal.last_seq().saturating_add(1));
         self.journal.compact_up_to(horizon)?;
+        self.segments = self.journal.segment_count();
+        self.prune_terminal_requests();
         Ok(())
+    }
+
+    /// Терминальный запрос ниже подтверждённого номера больше не нужен: его записи уже
+    /// у хаба и удаляются компакцией. Открытые запросы остаются для повторного
+    /// объявления после рестарта.
+    fn prune_terminal_requests(&mut self) {
+        let acked = self.journal.acked_seq();
+        self.requests.retain(|_, request| {
+            !request.terminal || request.terminal_seq.is_some_and(|seq| seq > acked)
+        });
     }
 
     /// Журнал после ошибки I/O отклоняет изменения, пока не открыт заново.
@@ -327,7 +415,11 @@ impl Sj {
             ship.next = ship.next.max(up_to + 1);
         }
         self.owed_ack = self.owed_ack.max(up_to);
-        self.settle_ack()
+        if self.owed_ack > self.journal.acked_seq() {
+            self.ack_deadline
+                .get_or_insert_with(|| Instant::now() + ACK_PERSIST_INTERVAL);
+        }
+        Ok(())
     }
 
     pub fn next_batch(&mut self) -> Result<Option<SjBatch>, SupervisorError> {
@@ -439,6 +531,7 @@ mod tests {
         let last = sj.last_seq();
         assert!(last > 160);
         sj.ack(last).unwrap();
+        sj.flush().unwrap();
         // Компакция прошла несмотря на непустую карту запросов.
         assert!(
             sj.first_seq() > 2,
@@ -447,6 +540,14 @@ mod tests {
         assert!(
             sj.journal.bytes_on_disk() < 6 * 1024 * 1024,
             "journal must stay bounded after the request is closed"
+        );
+        assert!(
+            sj.request("r1").is_none(),
+            "a terminal request below the ack leaves memory"
+        );
+        assert!(
+            sj.request("r2").is_some(),
+            "an open request stays for re-announcement"
         );
         drop(sj);
         let recovered = Sj::create(root.path()).unwrap();
@@ -473,7 +574,7 @@ mod tests {
         sj.flush().unwrap();
         let last = sj.last_seq();
         set_writable(&root.path().join("sj"), false);
-        assert!(sj.ack(last).is_err());
+        sj.ack(last).unwrap();
         assert!(!sj.fully_acked());
         assert!(sj.flush().is_err(), "the ack is still owed");
         set_writable(&root.path().join("sj"), true);
@@ -481,6 +582,75 @@ mod tests {
         assert!(sj.fully_acked());
         drop(sj);
         assert_eq!(Sj::create(root.path()).unwrap().acked_seq(), last);
+    }
+
+    /// Подтверждение хаба ложится в файл `ack` не на каждую запись, а по сроку:
+    /// после падения хаб повторит хвост, а дубликаты пропустит по номеру записи.
+    #[tokio::test(start_paused = true)]
+    async fn an_ack_is_checkpointed_at_the_debounce_interval() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sj = Sj::create(root.path()).unwrap();
+        sj.append(Body::PhaseChanged(Default::default())).unwrap();
+        sj.flush().unwrap();
+        let last = sj.last_seq();
+        sj.ack(last).unwrap();
+        assert_eq!(sj.acks(), 0, "the ack waits for the interval");
+        assert!(!sj.fully_acked());
+        sj.commit().unwrap();
+        assert_eq!(sj.acks(), 0);
+        tokio::time::advance(ACK_PERSIST_INTERVAL).await;
+        sj.commit().unwrap();
+        assert_eq!(sj.acks(), 1);
+        assert!(sj.fully_acked());
+    }
+
+    /// Падение между подтверждением хаба и записью ack: после переоткрытия воркер
+    /// повторяет те же записи с теми же номерами и байтами — хаб пропустит их по курсору.
+    #[test]
+    fn a_replay_from_the_older_ack_repeats_the_same_records() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sj = Sj::create(root.path()).unwrap();
+        sj.append(filler(1)).unwrap();
+        sj.append(filler(2)).unwrap();
+        sj.flush().unwrap();
+        sj.ack(2).unwrap();
+        sj.flush().unwrap();
+        sj.append(filler(3)).unwrap();
+        sj.append(filler(4)).unwrap();
+        sj.flush().unwrap();
+        sj.ack(4).unwrap();
+        assert_eq!(
+            sj.journal.acked_seq(),
+            2,
+            "the newer ack is not on disk yet"
+        );
+        let recorded: Vec<Vec<u8>> = sj
+            .journal
+            .read_from(3, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.payload)
+            .collect();
+        drop(sj);
+
+        let mut replayed = Sj::create(root.path()).unwrap();
+        assert_eq!((replayed.acked_seq(), replayed.last_seq()), (2, 4));
+        replayed.enable_ship(2);
+        let batch = replayed.next_batch().unwrap().expect("replay batch");
+        assert_eq!(
+            batch
+                .records
+                .iter()
+                .map(|record| record.seq)
+                .collect::<Vec<_>>(),
+            vec![3, 4]
+        );
+        let repeated: Vec<Vec<u8>> = batch
+            .records
+            .iter()
+            .map(|record| record.body.clone().expect("record body").encode_to_vec())
+            .collect();
+        assert_eq!(recorded, repeated, "replay repeats identical records");
     }
 
     #[test]
