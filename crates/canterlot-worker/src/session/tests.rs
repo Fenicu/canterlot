@@ -353,8 +353,12 @@ async fn a_command_against_a_closed_store_slot_enters_storage_wait_without_panic
     .await;
 }
 
+/// Предохранитель ожидания состояния, а не срок поведения. Старт и переподключение пишут журнал
+/// с fsync, а на общем диске /tmp под сборками один fsync идёт до 6,5 с.
+const STATE_WAIT: Duration = Duration::from_secs(30);
+
 async fn wait_live(state: &mut watch::Receiver<SessionState>) {
-    timeout(Duration::from_secs(8), async {
+    timeout(STATE_WAIT, async {
         while *state.borrow_and_update() != SessionState::Live {
             state.changed().await.unwrap();
         }
@@ -364,7 +368,7 @@ async fn wait_live(state: &mut watch::Receiver<SessionState>) {
 }
 
 async fn wait_backoff(state: &mut watch::Receiver<SessionState>) {
-    timeout(Duration::from_secs(8), async {
+    timeout(STATE_WAIT, async {
         while !matches!(*state.borrow_and_update(), SessionState::Backoff { .. }) {
             state.changed().await.unwrap();
         }
@@ -408,7 +412,9 @@ async fn collect_cancel_wons(
     gate: &tokio::sync::Notify,
 ) -> Vec<String> {
     let mut seen = Vec::with_capacity(count);
-    let result = timeout(Duration::from_secs(15), async {
+    // Каждый итог проходит запись в журнал с fsync: 40 итогов на занятом диске шли дольше 15 с
+    // (24 и 36 из 40). Срок только против зависания.
+    let result = timeout(Duration::from_secs(60), async {
         while seen.len() < count {
             // Тестовый шлагбаум открывает по одной передаче, как и боевой слот.
             gate.notify_one();
