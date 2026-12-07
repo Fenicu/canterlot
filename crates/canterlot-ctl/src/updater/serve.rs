@@ -32,6 +32,8 @@ pub const MAX_COMPOSE_BYTES: usize = 1024 * 1024;
 /// Предел текста helper-контейнера: он живёт до следующего прогона.
 pub const HELPER_PULL_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Как часто сверять жив ли helper незавершённого прогона.
+pub const RECONCILE_EVERY: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusView {
@@ -184,7 +186,7 @@ impl Serve {
         // автоматического отката берутся из него, а не из уже заменённых файлов.
         let retry = previous
             .as_ref()
-            .filter(|record| record.target == target.as_str());
+            .filter(|_| preflight::is_retry(previous.as_ref(), &target));
         let from = retry
             .and_then(|record| Version::parse(&record.from).ok())
             .unwrap_or_else(|| installed.clone());
@@ -456,6 +458,7 @@ impl Serve {
             .map(|service| service.image.clone())
             .filter(|image| !image.is_empty())
             .ok_or_else(|| Refusal::with_detail(codes::VERIFY_FAILED, "updater_image"))?;
+        validate_updater_image(&updater)?;
         let images = config
             .services
             .values()
@@ -482,6 +485,36 @@ impl Serve {
         }
         format!("{prefix}{n}")
     }
+}
+
+/// Helper получает сокет Docker, поэтому образ должен быть нашим и неизменяемым:
+/// имя `canterlot-updater` и полный `@sha256:` digest, никаких тегов.
+fn validate_updater_image(image: &str) -> Result<(), Refusal> {
+    let Some((repository, digest)) = image.split_once('@') else {
+        return Err(Refusal::with_detail(
+            codes::VERIFY_FAILED,
+            "updater_image_not_digest",
+        ));
+    };
+    let name = repository.rsplit('/').next().unwrap_or("");
+    if name != "canterlot-updater" {
+        return Err(Refusal::with_detail(
+            codes::VERIFY_FAILED,
+            "updater_image_repository",
+        ));
+    }
+    let valid = digest.len() == 71
+        && digest.starts_with("sha256:")
+        && digest[7..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !valid {
+        return Err(Refusal::with_detail(
+            codes::VERIFY_FAILED,
+            "updater_image_digest",
+        ));
+    }
+    Ok(())
 }
 
 fn asset_url(source: &ReleaseSource, target: &Version, name: &str) -> Result<Url, Refusal> {
@@ -547,9 +580,19 @@ pub fn lock_state(state: &Path) -> Option<StateLock> {
     }
 }
 
+/// Прогон мог дойти до миграций: после потери helper откат уже не автоматический.
+fn may_have_migrated(record: &RunRecord) -> bool {
+    matches!(record.phase.as_deref(), Some("starting" | "restoring"))
+}
+
 /// Восстановление после перезапуска: незавершённый прогон без живого helper
-/// помечается `helper_lost`, завершённый helper убирается.
+/// помечается `helper_lost`, завершённый helper убирается. Ошибка `inspect` —
+/// это не пропажа helper: демон мог быть недоступен, запись не трогаем.
 async fn recover(config: &Config, check: &SelfCheck) -> Result<(), CtlError> {
+    // Запись меняет только владелец блокировки: идущий helper или другой serve.
+    let Some(_lock) = lock_state(&config.state) else {
+        return Ok(());
+    };
     let Some(mut record) = record::load(&config.state)? else {
         cleanup_helpers(config, check).await;
         return Ok(());
@@ -560,22 +603,16 @@ async fn recover(config: &Config, check: &SelfCheck) -> Result<(), CtlError> {
     }
     if record.state.is_active() {
         let alive = match &record.helper {
-            Some(helper) => config
-                .docker
-                .inspect(helper)
-                .await
-                .ok()
-                .and_then(|containers| containers.into_iter().next())
-                .is_some_and(|container| container.state.running),
+            Some(helper) => match config.docker.inspect_state(helper).await {
+                Ok(Some(container)) if container.state.running => return Ok(()),
+                Ok(_) => false,
+                // Демон недоступен или ответ не разобран: не выдаём это за пропажу helper.
+                Err(_) => return Ok(()),
+            },
             None => false,
         };
         if !alive {
-            record.state = State::Failed;
-            record.outcome = Some("failed".into());
-            record.error_code = Some("helper_lost".into());
-            record.finished_at = Some(Utc::now());
-            record.step("helper container is gone; the stack may need manual attention");
-            record::save(&config.state, &record)?;
+            mark_helper_lost(config, &mut record)?;
         }
         return Ok(());
     }
@@ -587,6 +624,48 @@ async fn recover(config: &Config, check: &SelfCheck) -> Result<(), CtlError> {
     }
     cleanup_helpers(config, check).await;
     Ok(())
+}
+
+fn mark_helper_lost(config: &Config, record: &mut RunRecord) -> Result<(), CtlError> {
+    record.state = State::Failed;
+    record.outcome = Some("failed".into());
+    record.error_code = Some("helper_lost".into());
+    if may_have_migrated(record) {
+        record.sticky_no_restore = true;
+    }
+    record.finished_at = Some(Utc::now());
+    record.step("helper container is gone; the stack may need manual attention");
+    record::save(&config.state, record)
+}
+
+/// Периодическая сверка, пока serve работает: helper мог умереть, а запись осталась
+/// активной. Ошибку `inspect` не считаем пропажей; блокировку берём, чтобы не мешать helper.
+impl Serve {
+    pub async fn reconcile(&self) {
+        if !self.check.available {
+            return;
+        }
+        let Some(_lock) = lock_state(&self.config.state) else {
+            return;
+        };
+        let Ok(Some(mut record)) = record::load(&self.config.state) else {
+            return;
+        };
+        if !record.state.is_active() || matches!(record.state, State::Other(_)) {
+            return;
+        }
+        let Some(helper) = record.helper.clone() else {
+            // Подготовка идёт в этом же процессе; её завершит своя задача.
+            return;
+        };
+        match self.config.docker.inspect_state(&helper).await {
+            Ok(Some(container)) if container.state.running => {}
+            Ok(_) => {
+                let _ = mark_helper_lost(&self.config, &mut record);
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 async fn cleanup_helpers(config: &Config, check: &SelfCheck) {
@@ -700,6 +779,13 @@ pub async fn run(config: Config) -> Result<(), CtlError> {
     }
     let listener = crate::updater::serve::api::bind_socket(&config.socket_path())?;
     crate::updater::serve::api::verify_socket(&config.socket_path(), crate::updater::HUB_GID)?;
+    let reconciler = serve.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(RECONCILE_EVERY).await;
+            reconciler.reconcile().await;
+        }
+    });
     crate::updater::serve::api::serve(listener, serve).await
 }
 

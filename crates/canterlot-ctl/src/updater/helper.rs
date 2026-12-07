@@ -5,14 +5,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use chrono::Utc;
-use rustix::fs::{FlockOperation, flock};
+use rustix::fs::{FlockOperation, OFlags, flock};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -20,7 +21,7 @@ use crate::{
     error::CtlError,
     updater::{
         RELEASE_FILES,
-        docker::{CommandOutput, Compose, Docker, parse_compose_ps},
+        docker::{CommandOutput, Compose, Container, Docker, parse_compose_ps},
         preflight::header_version,
         record::{self, RunRecord, State},
     },
@@ -43,13 +44,19 @@ pub struct HelperConfig {
     pub up_timeout: Duration,
     /// Сколько ждать здоровый хаб после `up -d`.
     pub health_timeout: Duration,
+    /// Предел `docker compose pull`; задаётся и тестами.
+    pub pull_timeout: Duration,
 }
 
 struct Replace {
     install: PathBuf,
     name: String,
     bytes: Vec<u8>,
+    /// Хэш новых байтов: перед откатом проверяем, что установка всё ещё наша.
+    new_hash: String,
     prev: PathBuf,
+    /// Хэш резервной копии: подменённую или недописанную не восстанавливаем.
+    prev_hash: Option<String>,
 }
 
 pub async fn run(config: HelperConfig) -> Result<RunRecord, CtlError> {
@@ -92,41 +99,91 @@ pub async fn run(config: HelperConfig) -> Result<RunRecord, CtlError> {
         home: config.home.clone(),
     };
 
+    set_phase(&config, &mut run, "backup")?;
     step(&config, &mut run, "backing up the installed release files")?;
-    backup_once(&mut replaced, &from)?;
+    if backup_once(&mut replaced, &from).is_err() {
+        return finish(
+            &config,
+            run,
+            State::Failed,
+            "failed",
+            Some("backup_failed"),
+            false,
+        );
+    }
     rotate(&config.config_files, &from);
+
+    // Сначала прочная отметка: если helper умрёт посреди замены, следующий preflight
+    // будет знать, что файлы уже трогались, и не станет сверять их с контейнерами.
+    run.files_replaced = true;
+    set_phase(&config, &mut run, "replacing")?;
     step(
         &config,
         &mut run,
         "replacing files with the verified release",
     )?;
-    for file in &replaced {
-        replace_file(file)?;
+    if replace_all(&replaced).is_err() {
+        let _ = restore_files(&replaced);
+        return finish(
+            &config,
+            run,
+            State::Failed,
+            "failed",
+            Some("replace_failed"),
+            false,
+        );
     }
 
+    set_phase(&config, &mut run, "pulling")?;
     step(&config, &mut run, "pulling images")?;
-    match compose
-        .run(&config.docker, &["pull"], Some(PULL_TIMEOUT))
-        .await
-    {
-        Ok(output) if output.succeeded() => {}
-        Ok(_) => {
-            restore_files(&replaced)?;
+    let pulled = compose
+        .run(&config.docker, &["pull"], Some(config.pull_timeout))
+        .await;
+    let pull_failed = match &pulled {
+        Ok(output) => !output.succeeded(),
+        Err(CtlError::CommandTimeout { .. }) => true,
+        Err(_) => true,
+    };
+    if pull_failed {
+        // На липком повторе файлы уже новые: откат вернул бы старый выпуск к, возможно,
+        // уже мигрированной базе. Возвращаем только то, что было в начале этой попытки.
+        if run.sticky_no_restore {
             return finish(
                 &config,
                 run,
-                State::Restored,
-                "restored",
+                State::Failed,
+                "failed",
                 Some("pull_failed"),
+                true,
+            );
+        }
+        if restore_files(&replaced).is_err() {
+            return finish(
+                &config,
+                run,
+                State::Failed,
+                "failed",
+                Some("restore_conflict"),
                 false,
             );
         }
-        Err(err) => return Err(err),
+        return finish(
+            &config,
+            run,
+            State::Restored,
+            "restored",
+            Some("pull_failed"),
+            false,
+        );
     }
 
-    step(&config, &mut run, "starting the stack")?;
+    set_phase(&config, &mut run, "starting")?;
     run.state = State::WaitingInit;
-    record::save(&config.state, &run)?;
+    step(&config, &mut run, "starting the stack")?;
+    let watch = UpWatch {
+        before: current_init(&config, &compose).await.ok().flatten(),
+        started: Utc::now(),
+    };
     let up = compose
         .run(&config.docker, &["up", "-d"], Some(config.up_timeout))
         .await;
@@ -134,8 +191,15 @@ pub async fn run(config: HelperConfig) -> Result<RunRecord, CtlError> {
         Err(CtlError::CommandTimeout { .. }) => {
             finish(&config, run, State::Failed, "failed", Some("timeout"), true)
         }
-        Err(err) => Err(err),
-        Ok(output) => decide(&config, &compose, &replaced, run, &target, &output).await,
+        Err(_) => finish(
+            &config,
+            run,
+            State::Failed,
+            "failed",
+            Some("docker_error"),
+            true,
+        ),
+        Ok(output) => decide(&config, &compose, &replaced, run, &target, &output, &watch).await,
     }
 }
 
@@ -165,8 +229,10 @@ fn prepare_files(
         files.push(Replace {
             install: install.clone(),
             name: name.to_owned(),
+            new_hash: sha256(&bytes),
             bytes,
             prev: PathBuf::new(),
+            prev_hash: None,
         });
     }
     if files.is_empty() {
@@ -175,22 +241,80 @@ fn prepare_files(
     Ok(Some(files))
 }
 
-/// Копия установленного файла в `<файл>.<OLD>.prev` один раз: существующую не перезаписывает.
+fn replace_all(files: &[Replace]) -> io::Result<()> {
+    for file in files {
+        replace_file(file)?;
+    }
+    Ok(())
+}
+
+/// Копия установленного файла в `<файл>.<OLD>.prev` один раз: существующую не
+/// перезаписывает. Копия пишется во временный файл, синхронизируется и публикуется
+/// `link` без замены, поэтому оборванная копия не выглядит готовой.
 fn backup_once(files: &mut [Replace], from: &Version) -> io::Result<()> {
     for file in files {
         let prev = file
             .install
             .with_file_name(format!("{}.{}.prev", file.name, from));
-        if !prev.exists() {
-            let meta = fs::metadata(&file.install)?;
-            fs::copy(&file.install, &prev)?;
+        if fs::symlink_metadata(&prev).is_err() {
+            let (bytes, meta) = read_regular(&file.install)?;
             let mode = meta.mode() & 0o7777;
-            fs::set_permissions(&prev, fs::Permissions::from_mode(mode))?;
-            std::os::unix::fs::chown(&prev, Some(meta.uid()), Some(meta.gid()))?;
+            let parent = file.install.parent().unwrap_or_else(|| Path::new("."));
+            let tmp = parent.join(format!(".{}.prev.{}.tmp", file.name, Uuid::now_v7()));
+            let mut handle = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&tmp)?;
+            handle.write_all(&bytes)?;
+            handle.sync_all()?;
+            drop(handle);
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+            std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()))?;
+            let published = match fs::hard_link(&tmp, &prev) {
+                Ok(()) => Ok(()),
+                // Копию успел создать другой процесс: используем её.
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+                Err(err) => Err(err),
+            };
+            let _ = fs::remove_file(&tmp);
+            published?;
+            fs::File::open(parent)?.sync_all()?;
         }
+        let (prev_bytes, _) = read_regular(&prev)?;
+        file.prev_hash = Some(sha256(&prev_bytes));
         file.prev = prev;
     }
     Ok(())
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Чтение без перехода по символической ссылке: подложенный `.prev` не должен
+/// увести helper к чужому файлу. Читается только обычный файл.
+fn read_regular(path: &Path) -> io::Result<(Vec<u8>, fs::Metadata)> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok((bytes, meta))
 }
 
 /// Оставляет только две последние генерации `.prev` четырёх файлов выпуска.
@@ -240,44 +364,69 @@ fn rotate(files: &[PathBuf], from: &Version) {
 
 /// Атомарная замена с сохранением владельца и прав установленного файла.
 fn replace_file(file: &Replace) -> io::Result<()> {
-    let meta = fs::metadata(&file.install)?;
+    let (_, meta) = read_regular(&file.install)?;
+    write_preserving(&file.install, &file.bytes, &meta)
+}
+
+fn write_preserving(path: &Path, bytes: &[u8], meta: &fs::Metadata) -> io::Result<()> {
     let mode = meta.mode() & 0o7777;
-    let parent = file.install.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(".{}.{}.tmp", file.name, Uuid::now_v7()));
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
     let mut handle = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
         .open(&tmp)?;
-    handle.write_all(&file.bytes)?;
+    handle.write_all(bytes)?;
     handle.sync_all()?;
     drop(handle);
     fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
     std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()))?;
-    fs::rename(&tmp, &file.install)?;
+    fs::rename(&tmp, path)?;
     fs::File::open(parent)?.sync_all()
 }
 
+/// Возвращает файлы только если установка всё ещё содержит записанные нами байты,
+/// а резервная копия совпадает с хэшем, снятым при бэкапе. Иначе — не трогаем.
 fn restore_files(files: &[Replace]) -> io::Result<()> {
     for file in files {
-        let meta = fs::metadata(&file.prev)?;
-        let bytes = fs::read(&file.prev)?;
-        let mode = meta.mode() & 0o7777;
-        let parent = file.install.parent().unwrap_or_else(|| Path::new("."));
-        let tmp = parent.join(format!(".{}.{}.tmp", file.name, Uuid::now_v7()));
-        let mut handle = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .open(&tmp)?;
-        handle.write_all(&bytes)?;
-        handle.sync_all()?;
-        drop(handle);
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-        std::os::unix::fs::chown(&tmp, Some(meta.uid()), Some(meta.gid()))?;
-        fs::rename(&tmp, &file.install)?;
+        let (current, _) = read_regular(&file.install)?;
+        if sha256(&current) != file.new_hash {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "restore_conflict",
+            ));
+        }
+        let (bytes, meta) = read_regular(&file.prev)?;
+        if file.prev_hash.as_deref() != Some(sha256(&bytes).as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "backup_changed",
+            ));
+        }
+        write_preserving(&file.install, &bytes, &meta)?;
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum InitOutcome {
+    /// init этого запуска не создавался или не начинал работу.
+    NotStarted,
+    /// init этого запуска завершился с кодом.
+    Exit(i64),
+    /// Состояние прочитать не удалось: откат запрещён, пока не известно, были ли миграции.
+    Unknown,
+}
+
+/// Снимок вокруг `up -d`: какой init был до запуска и когда начали.
+struct UpWatch {
+    before: Option<Container>,
+    started: chrono::DateTime<Utc>,
 }
 
 async fn decide(
@@ -287,67 +436,184 @@ async fn decide(
     run: RunRecord,
     target: &Version,
     up: &CommandOutput,
+    watch: &UpWatch,
 ) -> Result<RunRecord, CtlError> {
-    let services = compose_ps(config, compose).await;
-    let init = services.iter().find(|service| service.service == "init");
-    let init_started = init.is_some_and(|service| service.state != "created");
-    let init_exit = init.map(|service| service.exit_code);
+    let (init, init_id) = match current_init(config, compose).await {
+        Err(err) => {
+            eprintln!("DEBUG init read error: {err}");
+            (InitOutcome::Unknown, None)
+        }
+        Ok(None) => (InitOutcome::NotStarted, None),
+        Ok(Some(container)) => {
+            eprintln!(
+                "DEBUG init container: {} {} {} {}",
+                container.id,
+                container.state.status,
+                container.state.exit_code,
+                container.state.started_at
+            );
+            (
+                classify_init(&container, watch.before.as_ref(), watch.started),
+                Some(container.id.clone()),
+            )
+        }
+    };
     let sticky = run.sticky_no_restore;
 
-    if up.succeeded() && init_exit == Some(0) {
-        if wait_hub_healthy(config, compose).await {
-            after_settled(config, &run, target).await;
-            return finish(config, run, State::Done, "done", None, false);
-        }
-        return finish(
-            config,
-            run,
-            State::Failed,
-            "failed",
-            Some("hub_unhealthy"),
-            true,
-        );
-    }
-    if !up.succeeded() && init_exit == Some(0) {
-        return finish(
+    match (up.succeeded(), init) {
+        (true, InitOutcome::NotStarted) => finish(
             config,
             run,
             State::Failed,
             "failed",
             Some("service_failed"),
             true,
-        );
-    }
-    if init_exit == Some(3) && !sticky {
-        let code = init_log_code(config, init.map(|service| service.id.as_str())).await;
-        return restore(
+        ),
+        (true, InitOutcome::Unknown) => finish(
             config,
-            compose,
-            replaced,
             run,
-            Some(code.as_deref().unwrap_or("init_exit_3")),
-            target,
-        )
-        .await;
-    }
-    // «init не создан/не стартовал» — это сбой `up -d`, а не удачный запуск без записи в ps.
-    if !init_started && !sticky && !up.succeeded() {
-        return restore(
+            State::Failed,
+            "failed",
+            Some("init_unknown"),
+            true,
+        ),
+        (true, InitOutcome::Exit(0)) => {
+            if wait_hub_healthy(config, compose).await {
+                after_settled(config, &run, target).await;
+                finish(config, run, State::Done, "done", None, false)
+            } else {
+                finish(
+                    config,
+                    run,
+                    State::Failed,
+                    "failed",
+                    Some("hub_unhealthy"),
+                    true,
+                )
+            }
+        }
+        (true, InitOutcome::Exit(3)) if !sticky => {
+            let code = init_log_code(config, init_id.as_deref()).await;
+            restore(
+                config,
+                compose,
+                replaced,
+                run,
+                Some(code.as_deref().unwrap_or("init_exit_3")),
+                target,
+            )
+            .await
+        }
+        (true, InitOutcome::Exit(_)) => finish(
             config,
-            compose,
-            replaced,
             run,
-            Some("init_not_started"),
-            target,
-        )
-        .await;
+            State::Failed,
+            "failed",
+            Some("init_failed"),
+            true,
+        ),
+        (false, InitOutcome::NotStarted) if !sticky => {
+            restore(
+                config,
+                compose,
+                replaced,
+                run,
+                Some("init_not_started"),
+                target,
+            )
+            .await
+        }
+        (false, InitOutcome::Exit(3)) if !sticky => {
+            let code = init_log_code(config, init_id.as_deref()).await;
+            restore(
+                config,
+                compose,
+                replaced,
+                run,
+                Some(code.as_deref().unwrap_or("init_exit_3")),
+                target,
+            )
+            .await
+        }
+        (false, InitOutcome::Unknown) => finish(
+            config,
+            run,
+            State::Failed,
+            "failed",
+            Some("init_unknown"),
+            true,
+        ),
+        (false, InitOutcome::Exit(_)) => finish(
+            config,
+            run,
+            State::Failed,
+            "failed",
+            Some("init_failed"),
+            true,
+        ),
+        _ => finish(
+            config,
+            run,
+            State::Failed,
+            "failed",
+            Some("init_exit_3"),
+            true,
+        ),
     }
-    let code = if init_exit == Some(3) {
-        "init_exit_3"
-    } else {
-        "init_failed"
+}
+
+/// init этого запуска ищем по id, а не только по имени сервиса: в ps мог остаться
+/// контейнер прошлой попытки, и его код выхода ничего не говорит о новой.
+async fn current_init(
+    config: &HelperConfig,
+    compose: &Compose,
+) -> Result<Option<Container>, CtlError> {
+    let services = compose_ps(config, compose).await?;
+    let Some(init) = services.iter().find(|service| service.service == "init") else {
+        return Ok(None);
     };
-    finish(config, run, State::Failed, "failed", Some(code), true)
+    config.docker.inspect_state(&init.id).await
+}
+
+fn classify_init(
+    container: &Container,
+    before: Option<&Container>,
+    up_started: chrono::DateTime<Utc>,
+) -> InitOutcome {
+    if container.state.status == "created" {
+        return InitOutcome::NotStarted;
+    }
+    if container.state.running
+        || matches!(
+            container.state.status.as_str(),
+            "running" | "restarting" | "paused" | "removing" | "dead"
+        )
+    {
+        return InitOutcome::Unknown;
+    }
+    if container.state.started_at.is_empty() || container.state.started_at.starts_with("0001-01-01")
+    {
+        return InitOutcome::NotStarted;
+    }
+    if let Some(before) = before
+        && before.id == container.id
+        && before.state.started_at == container.state.started_at
+    {
+        // Тот же запуск, что был до `up -d`: эта попытка init не перезапускала.
+        return InitOutcome::NotStarted;
+    }
+    let Ok(started) = chrono::DateTime::parse_from_rfc3339(&container.state.started_at) else {
+        return InitOutcome::Unknown;
+    };
+    let started = started.with_timezone(&Utc);
+    if started + chrono::Duration::seconds(2) < up_started {
+        return InitOutcome::NotStarted;
+    }
+    if container.state.status == "exited" {
+        InitOutcome::Exit(container.state.exit_code)
+    } else {
+        InitOutcome::Unknown
+    }
 }
 
 async fn restore(
@@ -359,8 +625,18 @@ async fn restore(
     target: &Version,
 ) -> Result<RunRecord, CtlError> {
     run.state = State::Restoring;
+    set_phase(config, &mut run, "restoring")?;
     step(config, &mut run, "restoring the previous release files")?;
-    restore_files(replaced)?;
+    if restore_files(replaced).is_err() {
+        return finish(
+            config,
+            run,
+            State::Failed,
+            "failed",
+            Some("restore_conflict"),
+            false,
+        );
+    }
     step(config, &mut run, "starting the previous stack")?;
     let up = compose
         .run(&config.docker, &["up", "-d"], Some(config.up_timeout))
@@ -373,7 +649,7 @@ async fn restore(
             State::Failed,
             "failed",
             Some("restore_failed"),
-            false,
+            true,
         );
     }
     after_settled(config, &run, target).await;
@@ -383,20 +659,20 @@ async fn restore(
 async fn compose_ps(
     config: &HelperConfig,
     compose: &Compose,
-) -> Vec<crate::updater::docker::ComposeService> {
-    match compose
+) -> Result<Vec<crate::updater::docker::ComposeService>, CtlError> {
+    let output = compose
         .run(&config.docker, &["ps", "-a", "--format", "json"], None)
-        .await
-    {
-        Ok(output) if output.succeeded() => parse_compose_ps(&output.stdout).unwrap_or_default(),
-        _ => Vec::new(),
+        .await?;
+    if !output.succeeded() {
+        return Err(CtlError::Other("compose_ps_failed".into()));
     }
+    parse_compose_ps(&output.stdout)
 }
 
 async fn wait_hub_healthy(config: &HelperConfig, compose: &Compose) -> bool {
     let deadline = tokio::time::Instant::now() + config.health_timeout;
     loop {
-        let services = compose_ps(config, compose).await;
+        let services = compose_ps(config, compose).await.unwrap_or_default();
         if services
             .iter()
             .any(|service| service.service == "hub" && service.health == "healthy")
@@ -435,7 +711,13 @@ async fn after_settled(config: &HelperConfig, run: &RunRecord, target: &Version)
         return;
     };
     for image in images {
-        if !image.repository.contains("canterlot-") {
+        // Только те репозитории, что записаны для этой установки: чужой образ
+        // с похожим именем не наш.
+        if !run
+            .repositories
+            .iter()
+            .any(|repo| repo == &image.repository)
+        {
             continue;
         }
         let Ok(version) = Version::parse(&image.tag) else {
@@ -458,6 +740,12 @@ fn step(config: &HelperConfig, run: &mut RunRecord, text: &str) -> Result<(), Ct
     record::save(&config.state, run)
 }
 
+/// Фаза пишется до необратимого шага: её прочитает следующий процесс после сбоя.
+fn set_phase(config: &HelperConfig, run: &mut RunRecord, phase: &str) -> Result<(), CtlError> {
+    run.phase = Some(phase.into());
+    record::save(&config.state, run)
+}
+
 fn finish(
     config: &HelperConfig,
     mut run: RunRecord,
@@ -466,10 +754,16 @@ fn finish(
     code: Option<&str>,
     sticky: bool,
 ) -> Result<RunRecord, CtlError> {
+    // Успех цели снимает запрет отката: следующий выпуск не должен упираться в старую ошибку.
+    let clears_block = matches!(state, State::Done | State::Restored);
     run.state = state;
     run.outcome = Some(outcome.into());
     run.error_code = code.map(str::to_owned);
-    run.sticky_no_restore = run.sticky_no_restore || sticky;
+    run.sticky_no_restore = if clears_block {
+        false
+    } else {
+        run.sticky_no_restore || sticky
+    };
     run.finished_at = Some(Utc::now());
     let text = match code {
         Some(code) => format!("{outcome} ({code})"),

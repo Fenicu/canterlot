@@ -308,7 +308,16 @@ fn preflight_refuses_half_updated() {
     // Повтор той же цели после прерванного прогона не блокируется.
     let mut retry = RunRecord::new("run-1", "1.0.0", "1.2.0");
     retry.state = canterlot_ctl::updater::record::State::Failed;
+    retry.files_replaced = true;
     preflight::check_versions(&installed, &hub, &target, Some(&retry)).unwrap();
+    // Отказ до замены файлов повторяется целиком, а не как продолжение.
+    retry.files_replaced = false;
+    assert_eq!(
+        preflight::check_versions(&installed, &hub, &target, Some(&retry))
+            .unwrap_err()
+            .code,
+        "half_updated"
+    );
 }
 
 #[test]
@@ -332,6 +341,7 @@ fn preflight_allows_a_retry_when_files_are_already_new() {
     let target = Version::parse("1.1.0").unwrap();
     let mut record = RunRecord::new("run-1", "1.0.0", "1.1.0");
     record.state = RunState::Failed;
+    record.files_replaced = true;
     preflight::check_versions(&installed, &hub, &target, Some(&record)).unwrap();
     assert_eq!(
         preflight::check_versions(&installed, &hub, &target, None)
@@ -516,9 +526,13 @@ fn stack_config(updater_image: &str) -> String {
     .to_string()
 }
 
-const NEW_UPDATER: &str = "registry.example/canterlot-updater@sha256:dddd";
+const NEW_UPDATER: &str = "registry.example/canterlot-updater@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 
 fn script_stack(fake: &FakeDocker, install: &Path) {
+    script_stack_with(fake, install, &stack_config(NEW_UPDATER));
+}
+
+fn script_stack_with(fake: &FakeDocker, install: &Path, config: &str) {
     fake.on(&["info"], FakeOutput::ok(info_json(&[])));
     fake.on(&["version"], FakeOutput::ok(version_json()));
     fake.on(
@@ -553,7 +567,7 @@ fn script_stack(fake: &FakeDocker, install: &Path) {
     );
     fake.on(
         &["run", "--rm"],
-        FakeOutput::ok(stack_config(NEW_UPDATER)).compose_config_requires_base(),
+        FakeOutput::ok(config).compose_config_requires_base(),
     );
     fake.on(
         &["manifest", "inspect"],
@@ -1029,6 +1043,7 @@ fn helper_run_record(state: &Path) -> RunRecord {
     let mut record = RunRecord::new("run-helper", "1.0.0", "1.1.0");
     record.state = RunState::Applying;
     record.helper = Some("helper-id".into());
+    record.repositories = vec!["ghcr.io/fenicu/canterlot-hub".into()];
     run_record::save(state, &record).unwrap();
     record
 }
@@ -1069,6 +1084,7 @@ fn helper_config(
         home: Some(PathBuf::from("/home/owner")),
         up_timeout,
         health_timeout: Duration::from_millis(50),
+        pull_timeout: Duration::from_secs(5),
     }
 }
 
@@ -1077,7 +1093,34 @@ fn script_pull(fake: &FakeDocker, output: FakeOutput) {
 }
 
 fn script_ps(fake: &FakeDocker, output: FakeOutput) {
+    // Снимок до `up -d` может не прочитаться: helper это переживает, а состояние
+    // после `up -d` проверяется отдельным ответом.
+    fake.on_containing(
+        &["ps", "--format"],
+        FakeOutput::fail(1, "ps before up failed").times(1),
+    );
     fake.on_containing(&["ps", "--format"], output);
+}
+
+fn script_init_inspect(fake: &FakeDocker, status: &str, exit: i64, started_at: &str) {
+    fake.on(
+        &["inspect", "--type", "container", "init-id"],
+        FakeOutput::ok(
+            json!([{
+                "Id": "init-id",
+                "Name": "/canterlot-aio-init-1",
+                "Config": {"Image": "registry.example/hub@sha256:bbbb", "Env": [], "Labels": {}},
+                "State": {
+                    "Status": status,
+                    "Running": status == "running",
+                    "ExitCode": exit,
+                    "StartedAt": started_at
+                },
+                "Mounts": []
+            }])
+            .to_string(),
+        ),
+    );
 }
 
 #[tokio::test]
@@ -1097,6 +1140,7 @@ async fn helper_done_replaces_files_and_prunes_only_older_images() {
             ("hub", "running", 0, "healthy"),
         ])),
     );
+    script_init_inspect(&fake, "exited", 0, "2030-01-01T00:00:00Z");
     fake.on(
         &["images"],
         FakeOutput::ok(format!(
@@ -1212,6 +1256,7 @@ async fn init_exit_3_restores_and_starts_the_old_stack() {
             ("hub", "running", 0, "healthy"),
         ])),
     );
+    script_init_inspect(&fake, "exited", 3, "2030-01-01T00:00:00Z");
     fake.on(
         &["logs"],
         FakeOutput::ok("db_unreachable: postgres is not reachable\n"),
@@ -1257,6 +1302,7 @@ async fn init_other_exit_is_sticky_and_keeps_new_files() {
             ("hub", "running", 0, "starting"),
         ])),
     );
+    script_init_inspect(&fake, "exited", 1, "2030-01-01T00:00:00Z");
 
     let record = helper::run(helper_config(
         &fake,
@@ -1355,6 +1401,7 @@ async fn restore_failure_is_reported() {
         FakeOutput::fail(1, "old stack failed").times(1),
     );
     script_ps(&fake, FakeOutput::ok(ps_json(&[("init", "exited", 3, "")])));
+    script_init_inspect(&fake, "exited", 3, "2030-01-01T00:00:00Z");
     fake.on(&["logs"], FakeOutput::ok("restore_pending: fix the host\n"));
 
     let record = helper::run(helper_config(
@@ -1391,6 +1438,7 @@ async fn prev_backup_once_per_run_and_rotation_keeps_two() {
             ("hub", "running", 0, "healthy"),
         ])),
     );
+    script_init_inspect(&fake, "exited", 0, "2030-01-01T00:00:00Z");
     fake.on(&["images"], FakeOutput::ok(""));
 
     let record = helper::run(helper_config(
@@ -1494,6 +1542,7 @@ async fn retry_of_same_target_keeps_original_previous_version() {
     .unwrap();
     let mut previous = RunRecord::new("old-run", "1.0.0", "1.1.0");
     previous.state = RunState::Failed;
+    previous.files_replaced = true;
     previous.sticky_no_restore = true;
     run_record::save(state.path(), &previous).unwrap();
     let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
@@ -1592,6 +1641,7 @@ async fn helper_records_its_own_container_when_serve_did_not() {
             ("hub", "running", 0, "healthy"),
         ])),
     );
+    script_init_inspect(&fake, "exited", 0, "2030-01-01T00:00:00Z");
     fake.on(&["images"], FakeOutput::ok(""));
     let record = helper::run(helper_config(
         &fake,
@@ -1687,4 +1737,535 @@ async fn socket_permissions_are_verified() {
     let gid = std::fs::metadata(&path).unwrap().gid();
     api::verify_socket(&path, gid).unwrap();
     assert!(api::verify_socket(&path, gid ^ 1).is_err());
+}
+
+#[tokio::test]
+async fn ps_failure_after_failed_up_is_sticky_unknown() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(&["up", "-d"], FakeOutput::fail(1, "dependency failed"));
+    fake.on_containing(&["ps", "--format"], FakeOutput::fail(1, "ps broken"));
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("init_unknown"));
+    assert!(record.sticky_no_restore);
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.1.0")
+    );
+    assert_eq!(
+        fake.calls_starting(&["compose"])
+            .iter()
+            .filter(|c| c.argv.iter().any(|a| a == "up"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn created_init_is_not_started_and_restores() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(&["up", "-d"], FakeOutput::fail(1, "create failed").times(1));
+    fake.on_containing(&["up", "-d"], FakeOutput::ok("").times(1));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[
+            ("init", "created", 0, ""),
+            ("hub", "running", 0, "healthy"),
+        ])),
+    );
+    script_init_inspect(&fake, "created", 0, "0001-01-01T00:00:00Z");
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Restored, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("init_not_started"));
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
+}
+
+#[tokio::test]
+async fn running_init_after_failed_up_is_sticky() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(&["up", "-d"], FakeOutput::fail(1, "timed out"));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[("init", "running", 0, "")])),
+    );
+    script_init_inspect(&fake, "running", 0, "2030-01-01T00:00:00Z");
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("init_unknown"));
+    assert!(record.sticky_no_restore);
+    assert_eq!(
+        fake.calls_starting(&["compose"])
+            .iter()
+            .filter(|c| c.argv.iter().any(|a| a == "up"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn pull_timeout_is_recorded_as_pull_failure() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok("").delayed(5.0));
+    let mut config = helper_config(&fake, install.path(), state.path(), Duration::from_secs(5));
+    config.pull_timeout = Duration::from_millis(50);
+    let record = helper::run(config).await.unwrap();
+    assert_eq!(record.state, RunState::Restored, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("pull_failed"));
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
+}
+
+#[tokio::test]
+async fn pull_failure_on_sticky_retry_keeps_target_files() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    // Файлы уже целевого выпуска: прошлая попытка дошла до замены и упала после миграций.
+    std::fs::write(install.path().join("compose.yaml"), compose_file("1.1.0")).unwrap();
+    std::fs::write(
+        install.path().join("compose.updater.yaml"),
+        compose_file("1.1.0"),
+    )
+    .unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    std::fs::write(
+        install.path().join("compose.yaml.1.0.0.prev"),
+        compose_file("1.0.0"),
+    )
+    .unwrap();
+    write_release(state.path(), "1.1.0");
+    let mut record = RunRecord::new("run-helper", "1.0.0", "1.1.0");
+    record.state = RunState::Applying;
+    record.helper = Some("helper-id".into());
+    record.sticky_no_restore = true;
+    run_record::save(state.path(), &record).unwrap();
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::fail(1, "pull failed"));
+    let result = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result.state, RunState::Failed, "{result:#?}");
+    assert_eq!(result.error_code.as_deref(), Some("pull_failed"));
+    assert!(result.sticky_no_restore);
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.1.0")
+    );
+}
+
+#[tokio::test]
+async fn successful_retry_clears_the_restore_block() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join("compose.yaml"), compose_file("1.1.0")).unwrap();
+    std::fs::write(
+        install.path().join("compose.updater.yaml"),
+        compose_file("1.1.0"),
+    )
+    .unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    let mut record = RunRecord::new("run-helper", "1.0.0", "1.1.0");
+    record.state = RunState::Applying;
+    record.helper = Some("helper-id".into());
+    record.sticky_no_restore = true;
+    run_record::save(state.path(), &record).unwrap();
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(&["up", "-d"], FakeOutput::ok(""));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[
+            ("init", "exited", 0, ""),
+            ("hub", "running", 0, "healthy"),
+        ])),
+    );
+    script_init_inspect(&fake, "exited", 0, "2030-01-01T00:00:00Z");
+    fake.on(&["images"], FakeOutput::ok(""));
+    let result = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(result.state, RunState::Done, "{result:#?}");
+    assert!(!result.sticky_no_restore);
+}
+
+#[tokio::test]
+async fn helper_lost_after_up_started_is_sticky() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let mut record = RunRecord::new("run-lost", "1.0.0", "1.1.0");
+    record.state = RunState::Applying;
+    record.phase = Some("starting".into());
+    record.files_replaced = true;
+    record.helper = Some("gone-id".into());
+    run_record::save(state.path(), &record).unwrap();
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    fake.on(
+        &["inspect", "--type", "container", "gone-id"],
+        FakeOutput::fail(1, "Error: No such object: gone-id"),
+    );
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let loaded = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(loaded.state, RunState::Failed);
+    assert_eq!(loaded.error_code.as_deref(), Some("helper_lost"));
+    assert!(loaded.sticky_no_restore, "{loaded:#?}");
+    assert_eq!(serve.status().run.unwrap().id, "run-lost");
+}
+
+#[tokio::test]
+async fn inspect_error_does_not_mark_helper_lost() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let mut record = RunRecord::new("run-live", "1.0.0", "1.1.0");
+    record.state = RunState::Applying;
+    record.phase = Some("starting".into());
+    record.helper = Some("helper-id".into());
+    run_record::save(state.path(), &record).unwrap();
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    fake.on(
+        &["inspect", "--type", "container", "helper-id"],
+        FakeOutput::fail(1, "Cannot connect to the Docker daemon"),
+    );
+    script_stack(&fake, install.path());
+    let _serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let loaded = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(loaded.state, RunState::Applying, "{loaded:#?}");
+}
+
+#[tokio::test]
+async fn reconcile_marks_a_dead_helper_failed() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    fake.on(
+        &["inspect", "--type", "container", "dead-id"],
+        FakeOutput::fail(1, "Error: No such object: dead-id"),
+    );
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let mut record = RunRecord::new("run-dead", "1.0.0", "1.1.0");
+    record.state = RunState::Applying;
+    record.phase = Some("starting".into());
+    record.helper = Some("dead-id".into());
+    run_record::save(state.path(), &record).unwrap();
+    serve.reconcile().await;
+    let loaded = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(loaded.state, RunState::Failed, "{loaded:#?}");
+    assert_eq!(loaded.error_code.as_deref(), Some("helper_lost"));
+    assert!(loaded.sticky_no_restore);
+}
+
+#[tokio::test]
+async fn reconcile_skips_when_the_state_lock_is_held() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let mut record = RunRecord::new("run-active", "1.0.0", "1.1.0");
+    record.state = RunState::Applying;
+    record.helper = Some("helper-id".into());
+    run_record::save(state.path(), &record).unwrap();
+    let lock = canterlot_ctl::updater::serve::lock_state(state.path()).expect("lock");
+    serve.reconcile().await;
+    drop(lock);
+    let loaded = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(loaded.state, RunState::Applying, "{loaded:#?}");
+}
+
+#[test]
+fn completed_target_is_never_a_retry() {
+    let installed = Version::parse("1.1.0").unwrap();
+    let target = Version::parse("1.1.0").unwrap();
+    let mut record = RunRecord::new("run-done", "1.0.0", "1.1.0");
+    record.state = RunState::Done;
+    record.files_replaced = true;
+    assert_eq!(
+        preflight::check_versions(&installed, &installed, &target, Some(&record))
+            .unwrap_err()
+            .code,
+        "downgrade_refused"
+    );
+    // Хаб ещё старый, файлы уже новые: завершённый прогон не даёт обойти half_updated.
+    let hub = Version::parse("1.0.0").unwrap();
+    assert_eq!(
+        preflight::check_versions(&installed, &hub, &target, Some(&record))
+            .unwrap_err()
+            .code,
+        "half_updated"
+    );
+}
+
+#[tokio::test]
+async fn preflight_refuses_port_bind_and_unset_environment_changes() {
+    let install = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join("compose.yaml"), compose_file("1.2.0")).unwrap();
+    std::fs::write(install.path().join("compose.updater.yaml"), "").unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    let check = self_check_fixture(install.path());
+    let hub = json!({
+        "Id": "hub-id",
+        "Name": "/canterlot-aio-hub-1",
+        "Config": {
+            "Image": "registry.example/hub@sha256:bbbb",
+            "Labels": {"com.docker.compose.service": "hub", "com.docker.compose.project": "canterlot-aio"},
+            "Env": ["A=1"]
+        },
+        "State": {"Status": "running", "Running": true},
+        "Mounts": [
+            {"Type": "bind", "Source": "/home/owner/projects", "Destination": "/workspace"},
+            {"Type": "bind", "Source": "/var/run/docker.sock", "Destination": "/var/run/docker.sock"}
+        ],
+        "HostConfig": {"PortBindings": {"80/tcp": [{"HostIp": "127.0.0.1", "HostPort": "9999"}]}}
+    });
+    let fake = FakeDocker::new();
+    fake.on(
+        &["ps", "-a", "--filter"],
+        FakeOutput::ok("self-id\nhub-id\n"),
+    );
+    fake.on(
+        &["inspect", "--type", "container"],
+        FakeOutput::ok(json!([self_json(install.path(), "/home/owner"), hub]).to_string()),
+    );
+    fake.on(
+        &["run", "--rm"],
+        FakeOutput::ok(
+            json!({"services": {
+                "hub": {
+                    "image": "registry.example/hub@sha256:bbbb",
+                    "environment": {"A": null},
+                    "volumes": [{"type": "bind", "source": "/home/owner/projects", "target": "/workspace"}],
+                    "ports": [{"mode": "ingress", "target": 80, "published": "8480", "protocol": "tcp"}]
+                },
+                "updater": {"image": "registry.example/canterlot-updater@sha256:dddd", "environment": {}, "volumes": []}
+            }})
+            .to_string(),
+        ),
+    );
+    let refusal = preflight::reproduce(&fake.docker(), &check, Path::new("/state"), true)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "environment_mismatch");
+    let detail = refusal.detail.unwrap_or_default();
+    assert!(detail.contains("hub:port/80/tcp"), "{detail}");
+    assert!(detail.contains("hub:/var/run/docker.sock"), "{detail}");
+    assert!(detail.contains("hub:A"), "{detail}");
+}
+
+#[tokio::test]
+async fn updater_image_must_be_our_digest_pin() {
+    for image in [
+        "registry.example/canterlot-updater:1.1.0",
+        "registry.example/evil@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "registry.example/canterlot-updater@sha256:short",
+    ] {
+        let install = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let run_dir = tempfile::tempdir().unwrap();
+        write_install(install.path());
+        let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+        let fake = FakeDocker::new();
+        script_stack_with(&fake, install.path(), &stack_config(image));
+        let serve = ready_serve(
+            &fake,
+            install.path(),
+            state.path(),
+            server.source.clone(),
+            run_dir.path(),
+        )
+        .await;
+        let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+        assert_eq!(refusal.code, "verify_failed", "{image}: {refusal:?}");
+        assert!(
+            fake.calls_starting(&["pull"]).is_empty(),
+            "{image}: {:?}",
+            fake.calls()
+        );
+    }
+}
+
+#[tokio::test]
+async fn symlink_backup_is_refused() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let target = install.path().join("outside-file");
+    std::fs::write(&target, "outside").unwrap();
+    std::os::unix::fs::symlink(&target, install.path().join("compose.yaml.1.0.0.prev")).unwrap();
+    let fake = FakeDocker::new();
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("backup_failed"));
+    assert!(fake.calls_starting(&["compose"]).is_empty());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "outside");
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
+}
+
+#[tokio::test]
+async fn manual_edit_during_pull_is_not_overwritten() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(
+        &fake,
+        FakeOutput::fail(1, "pull failed")
+            .writing(install.path().join("compose.yaml"), "manual edit"),
+    );
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("restore_conflict"));
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        "manual edit"
+    );
+}
+
+#[tokio::test]
+async fn changed_backup_is_not_used_for_restore() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(
+        &fake,
+        FakeOutput::fail(1, "pull failed")
+            .writing(install.path().join("compose.yaml.1.0.0.prev"), "tampered"),
+    );
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("restore_conflict"));
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.1.0")
+    );
 }

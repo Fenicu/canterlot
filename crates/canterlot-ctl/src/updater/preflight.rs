@@ -293,6 +293,16 @@ pub fn compose_header_version(path: impl AsRef<Path>) -> Option<Version> {
         .and_then(|text| header_version(&text))
 }
 
+/// Повтор — только неудачный прогон той же цели, который уже заменял файлы.
+/// Отказ до замены (проверка окружения, скачивание, диск) повторяется целиком.
+pub fn is_retry(previous: Option<&RunRecord>, target: &Version) -> bool {
+    previous.is_some_and(|record| {
+        record.target == target.as_str()
+            && record.state == crate::updater::record::State::Failed
+            && record.files_replaced
+    })
+}
+
 /// Правила версий и повторной попытки. `installed` — файл установки, `hub` — версия
 /// работающего хаба, `target` — запрошенная цель.
 pub fn check_versions(
@@ -301,7 +311,7 @@ pub fn check_versions(
     target: &Version,
     previous: Option<&RunRecord>,
 ) -> Result<(), Refusal> {
-    let retry = previous.is_some_and(|record| record.target == target.as_str());
+    let retry = is_retry(previous, target);
     if installed != hub && !retry {
         return Err(Refusal::with_detail(
             codes::HALF_UPDATED,
@@ -317,6 +327,7 @@ pub fn check_versions(
         ));
     }
     if let Some(record) = previous
+        && record.state == crate::updater::record::State::Failed
         && record.sticky_no_restore
         && record.target != target.as_str()
     {
@@ -379,6 +390,8 @@ pub struct ServiceConfig {
     pub environment: Option<Value>,
     #[serde(default)]
     pub volumes: Vec<VolumeConfig>,
+    #[serde(default)]
+    pub ports: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -520,6 +533,7 @@ fn compare(config: &ComposeConfig, containers: &[Container]) -> Vec<String> {
         }
         compare_binds(name, service, container, &mut differences);
         compare_environment(name, service, container, &mut differences);
+        compare_ports(name, service, container, &mut differences);
     }
     for name in running.keys() {
         if *name != "updater" && !config.services.contains_key(*name) {
@@ -535,22 +549,118 @@ fn compare_binds(
     container: &Container,
     differences: &mut BTreeSet<String>,
 ) {
+    let declared: BTreeMap<&str, &str> = service
+        .volumes
+        .iter()
+        .filter(|volume| volume.kind == "bind")
+        .map(|volume| (volume.target.as_str(), volume.source.as_str()))
+        .collect();
     let mounted: BTreeMap<&str, &str> = container
         .mounts
         .iter()
         .filter(|mount| mount.kind == "bind")
         .map(|mount| (mount.destination.as_str(), mount.source.as_str()))
         .collect();
-    for volume in &service.volumes {
-        if volume.kind != "bind" {
-            continue;
-        }
-        match mounted.get(volume.target.as_str()) {
-            Some(source) if *source == volume.source => {}
+    for (target, source) in &declared {
+        match mounted.get(target) {
+            Some(actual) if actual == source => {}
             _ => {
-                differences.insert(format!("{name}:{}", volume.target));
+                differences.insert(format!("{name}:{target}"));
             }
         }
+    }
+    // Привязка, которая есть у контейнера, но исчезла из текущего файла: после
+    // пересоздания владелец потерял бы доступ к каталогу.
+    for target in mounted.keys() {
+        if !declared.contains_key(target) {
+            differences.insert(format!("{name}:{target}"));
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PortEntry {
+    key: String,
+    host_ip: String,
+    published: String,
+}
+
+fn compare_ports(
+    name: &str,
+    service: &ServiceConfig,
+    container: &Container,
+    differences: &mut BTreeSet<String>,
+) {
+    let declared = declared_ports(service);
+    let mut actual = BTreeSet::new();
+    for (key, bindings) in &container.host_config.port_bindings {
+        for binding in bindings.iter().flatten() {
+            if binding.host_port.is_empty() {
+                continue;
+            }
+            actual.insert(PortEntry {
+                key: key.clone(),
+                host_ip: normalize_ip(&binding.host_ip),
+                published: binding.host_port.clone(),
+            });
+        }
+    }
+    for port in &declared {
+        let matches = actual.iter().any(|entry| {
+            entry.key == port.key
+                && entry.published == port.published
+                && (port.host_ip.is_empty() || port.host_ip == entry.host_ip)
+        });
+        if !matches {
+            differences.insert(format!("{name}:port/{}", port.key));
+        }
+    }
+    for entry in &actual {
+        if !declared.iter().any(|port| port.key == entry.key) {
+            differences.insert(format!("{name}:port/{}", entry.key));
+        }
+    }
+}
+
+fn declared_ports(service: &ServiceConfig) -> Vec<PortEntry> {
+    let mut ports = Vec::new();
+    for port in &service.ports {
+        let Some(object) = port.as_object() else {
+            continue;
+        };
+        let target = object
+            .get("target")
+            .and_then(|value| value.as_u64().or_else(|| value.as_str()?.parse().ok()));
+        let Some(target) = target else { continue };
+        let protocol = object
+            .get("protocol")
+            .and_then(Value::as_str)
+            .unwrap_or("tcp");
+        let published = object
+            .get("published")
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| value.to_string())
+            })
+            .unwrap_or_default();
+        if published.is_empty() {
+            continue;
+        }
+        ports.push(PortEntry {
+            key: format!("{target}/{protocol}"),
+            host_ip: normalize_ip(object.get("host_ip").and_then(Value::as_str).unwrap_or("")),
+            published,
+        });
+    }
+    ports
+}
+
+fn normalize_ip(ip: &str) -> String {
+    match ip {
+        "" | "0.0.0.0" | "::" => "0.0.0.0".into(),
+        other => other.into(),
     }
 }
 
@@ -563,22 +673,38 @@ fn compare_environment(
     let declared = declared_environment(service);
     let actual: BTreeSet<&str> = container.config.env.iter().map(String::as_str).collect();
     for (key, value) in declared {
-        let expected = format!("{key}={value}");
-        if !actual.contains(expected.as_str()) {
-            differences.insert(format!("{name}:{key}"));
+        match value {
+            // Переменная обнулилась при текущей интерполяции, а в контейнере значение есть:
+            // владелец задал его только в своей оболочке, и повтор это не воспроизведёт.
+            None => {
+                let present = actual.iter().any(|entry| {
+                    entry
+                        .strip_prefix(&format!("{key}="))
+                        .is_some_and(|value| !value.is_empty())
+                });
+                if present {
+                    differences.insert(format!("{name}:{key}"));
+                }
+            }
+            Some(value) => {
+                let expected = format!("{key}={value}");
+                if !actual.contains(expected.as_str()) {
+                    differences.insert(format!("{name}:{key}"));
+                }
+            }
         }
     }
 }
 
-fn declared_environment(service: &ServiceConfig) -> Vec<(String, String)> {
+fn declared_environment(service: &ServiceConfig) -> Vec<(String, Option<String>)> {
     let mut declared = Vec::new();
     match &service.environment {
         Some(Value::Object(map)) => {
             for (key, value) in map {
                 match value {
-                    Value::Null => {}
-                    Value::String(text) => declared.push((key.clone(), text.clone())),
-                    other => declared.push((key.clone(), other.to_string())),
+                    Value::Null => declared.push((key.clone(), None)),
+                    Value::String(text) => declared.push((key.clone(), Some(text.clone()))),
+                    other => declared.push((key.clone(), Some(other.to_string()))),
                 }
             }
         }
@@ -587,7 +713,7 @@ fn declared_environment(service: &ServiceConfig) -> Vec<(String, String)> {
                 if let Some(text) = item.as_str()
                     && let Some((key, value)) = text.split_once('=')
                 {
-                    declared.push((key.to_owned(), value.to_owned()));
+                    declared.push((key.to_owned(), Some(value.to_owned())));
                 }
             }
         }

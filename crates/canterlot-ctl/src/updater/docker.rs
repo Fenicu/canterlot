@@ -146,6 +146,30 @@ impl Docker {
         parse(&output, "docker inspect")
     }
 
+    /// `None` — контейнера нет; ошибка — демон недоступен или ответ не разобран.
+    /// Разница важна: пропавший helper после `up -d` делает прогон неопределённым.
+    pub async fn inspect_state(&self, target: &str) -> Result<Option<Container>, CtlError> {
+        let output = self
+            .run(Invocation::args(&[
+                "inspect",
+                "--type",
+                "container",
+                target,
+            ]))
+            .await?;
+        if output.succeeded() {
+            let mut containers: Vec<Container> = serde_json::from_str(&output.stdout)
+                .map_err(|err| CtlError::Other(format!("docker_output: docker inspect: {err}")))?;
+            return Ok(containers.pop());
+        }
+        let stderr = output.stderr.to_ascii_lowercase();
+        if stderr.contains("no such object") || stderr.contains("no such container") {
+            Ok(None)
+        } else {
+            Err(command_error("docker inspect", &output))
+        }
+    }
+
     pub async fn inspect_many(&self, ids: &[String]) -> Result<Vec<Container>, CtlError> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -413,6 +437,8 @@ pub struct Container {
     pub state: ContainerState,
     #[serde(default)]
     pub mounts: Vec<Mount>,
+    #[serde(default)]
+    pub host_config: HostConfig,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -459,6 +485,22 @@ pub struct Mount {
     pub source: String,
     #[serde(default)]
     pub destination: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct HostConfig {
+    #[serde(default)]
+    pub port_bindings: BTreeMap<String, Option<Vec<PortBinding>>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct PortBinding {
+    #[serde(default)]
+    pub host_ip: String,
+    #[serde(default)]
+    pub host_port: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

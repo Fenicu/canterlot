@@ -194,6 +194,7 @@ async fn run(cli: Cli) -> Result<bool, CtlError> {
                 home: std::env::var_os("HOME").map(PathBuf::from),
                 up_timeout: std::time::Duration::from_secs(30 * 60),
                 health_timeout: std::time::Duration::from_secs(5 * 60),
+                pull_timeout: std::time::Duration::from_secs(30 * 60),
             };
             let record = updater::helper::run(config).await?;
             Ok(matches!(
