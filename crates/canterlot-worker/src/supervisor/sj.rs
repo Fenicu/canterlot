@@ -416,8 +416,13 @@ impl Sj {
         }
         self.owed_ack = self.owed_ack.max(up_to);
         if self.owed_ack > self.journal.acked_seq() {
-            self.ack_deadline
-                .get_or_insert_with(|| Instant::now() + ACK_PERSIST_INTERVAL);
+            // В остановке последнее подтверждение пишется сразу: выход не ждёт дебаунса.
+            let deadline = if self.closed_reason.is_some() {
+                Instant::now()
+            } else {
+                Instant::now() + ACK_PERSIST_INTERVAL
+            };
+            self.ack_deadline = Some(self.ack_deadline.map_or(deadline, |at| at.min(deadline)));
         }
         Ok(())
     }
@@ -601,6 +606,28 @@ mod tests {
         tokio::time::advance(ACK_PERSIST_INTERVAL).await;
         sj.commit().unwrap();
         assert_eq!(sj.acks(), 1);
+        assert!(sj.fully_acked());
+    }
+
+    /// Чистая остановка не ждёт срока: последнее подтверждение ложится на диск сразу,
+    /// иначе выход откладывается на ACK_PERSIST_INTERVAL.
+    #[tokio::test(start_paused = true)]
+    async fn a_final_ack_after_close_is_written_without_waiting_for_the_debounce() {
+        let root = tempfile::tempdir().unwrap();
+        let mut sj = Sj::create(root.path()).unwrap();
+        sj.append(Body::PhaseChanged(Default::default())).unwrap();
+        sj.flush().unwrap();
+        sj.append(Body::JournalClosed(Default::default())).unwrap();
+        sj.flush().unwrap();
+        let last = sj.last_seq();
+        sj.ack(last).unwrap();
+        assert_eq!(sj.acks(), 0);
+        sj.commit().unwrap();
+        assert_eq!(
+            sj.acks(),
+            1,
+            "a draining supervisor writes the final ack at once"
+        );
         assert!(sj.fully_acked());
     }
 
