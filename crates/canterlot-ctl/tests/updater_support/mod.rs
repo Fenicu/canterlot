@@ -28,6 +28,8 @@ pub struct FakeOutput {
     pub delay: f64,
     /// Файлы, которые команда создаёт до ответа: ими helper сообщает о готовности.
     pub writes: Vec<(PathBuf, String)>,
+    /// Сколько раз ответ можно выдать; `None` — без предела.
+    pub times: Option<u32>,
 }
 
 impl FakeOutput {
@@ -56,6 +58,11 @@ impl FakeOutput {
         self.writes.push((path.into(), content.into()));
         self
     }
+
+    pub fn times(mut self, times: u32) -> Self {
+        self.times = Some(times);
+        self
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +75,7 @@ pub struct Call {
 
 struct Script {
     argv_prefix: Vec<String>,
+    contains: Vec<String>,
     output: FakeOutput,
 }
 
@@ -112,6 +120,21 @@ impl FakeDocker {
             let mut shared = self.shared.lock().unwrap();
             shared.script.push(Script {
                 argv_prefix: argv_prefix.iter().map(|s| (*s).into()).collect(),
+                contains: Vec::new(),
+                output,
+            });
+        }
+        self.write_script();
+    }
+
+    /// Ответ, который выбирается по вхождению подстрок в argv: у compose переменная
+    /// середина (`-p`, `-f`), поэтому префикса мало.
+    pub fn on_containing(&self, contains: &[&str], output: FakeOutput) {
+        {
+            let mut shared = self.shared.lock().unwrap();
+            shared.script.push(Script {
+                argv_prefix: vec!["compose".into()],
+                contains: contains.iter().map(|s| (*s).into()).collect(),
                 output,
             });
         }
@@ -132,10 +155,12 @@ impl FakeDocker {
                 .map(|script| {
                     json!({
                         "argv": script.argv_prefix,
+                        "contains": script.contains,
                         "status": script.output.status,
                         "stdout": script.output.stdout,
                         "stderr": script.output.stderr,
                         "delay": script.output.delay,
+                        "times": script.output.times,
                         "writes": script.output.writes.iter().map(|(path, content)| json!({
                             "path": path.display().to_string(),
                             "content": content,
@@ -213,12 +238,27 @@ try:
         script = json.load(f)
 except FileNotFoundError:
     script = []
+try:
+    with open(os.path.join(root, "counts.json")) as f:
+        counts = json.load(f)
+except FileNotFoundError:
+    counts = {}
 entry = None
-for candidate in script:
+for index, candidate in enumerate(script):
     prefix = candidate.get("argv", [])
-    if argv[:len(prefix)] == prefix:
-        entry = candidate
-        break
+    if argv[:len(prefix)] != prefix:
+        continue
+    if any(token not in argv for token in candidate.get("contains", [])):
+        continue
+    limit = candidate.get("times")
+    used = counts.get(str(index), 0)
+    if limit is not None and used >= limit:
+        continue
+    counts[str(index)] = used + 1
+    with open(os.path.join(root, "counts.json"), "w") as f:
+        json.dump(counts, f)
+    entry = candidate
+    break
 if entry is None:
     sys.stderr.write("fake docker: no scripted response for %s\n" % " ".join(argv))
     sys.exit(127)
@@ -272,4 +312,127 @@ pub fn command_output(output: FakeOutput) -> CommandOutput {
         stdout: output.stdout,
         stderr: output.stderr,
     }
+}
+
+use axum::{
+    Router,
+    extract::State,
+    http::{StatusCode, Uri},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+
+#[derive(Default)]
+struct ReleaseState {
+    bodies: Mutex<BTreeMap<String, Vec<u8>>>,
+    failing: Mutex<Option<String>>,
+    hits: Mutex<Vec<String>>,
+}
+
+/// Локальный сервер выпуска: `/<repo>/releases/download/v<V>/<name>`.
+pub struct ReleaseServer {
+    pub source: ReleaseSource,
+    state: Arc<ReleaseState>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ReleaseServer {
+    pub async fn start(version: &str, files: &[(&str, Vec<u8>)]) -> Self {
+        Self::start_inner(version, files, true).await
+    }
+
+    /// Выпуск без `SHA256SUMS`: так выглядит запрос к несуществующему выпуску.
+    pub async fn start_without_sums(version: &str, files: &[(&str, Vec<u8>)]) -> Self {
+        Self::start_inner(version, files, false).await
+    }
+
+    async fn start_inner(_version: &str, files: &[(&str, Vec<u8>)], write_sums: bool) -> Self {
+        let mut bodies = BTreeMap::new();
+        for (name, body) in files {
+            bodies.insert((*name).to_owned(), body.clone());
+        }
+        if write_sums && !bodies.contains_key("SHA256SUMS") {
+            let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+            bodies.insert("SHA256SUMS".into(), sums(&refs).into_bytes());
+        }
+        let state = Arc::new(ReleaseState {
+            bodies: Mutex::new(bodies),
+            failing: Mutex::new(None),
+            hits: Mutex::new(Vec::new()),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .fallback(get(serve_release))
+            .with_state(state.clone());
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Self {
+            source: ReleaseSource {
+                api_base: format!("http://{addr}/").parse().unwrap(),
+                download_base: format!("http://{addr}/").parse().unwrap(),
+                repo: "Fenicu/canterlot".into(),
+            },
+            state,
+            task,
+        }
+    }
+
+    pub fn fail_on(&self, name: &str) {
+        *self.state.failing.lock().unwrap() = Some(name.to_owned());
+    }
+
+    pub fn hits(&self) -> Vec<String> {
+        self.state.hits.lock().unwrap().clone()
+    }
+
+    pub fn stop(&self) {
+        self.task.abort();
+    }
+}
+
+impl Drop for ReleaseServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn serve_release(State(state): State<Arc<ReleaseState>>, uri: Uri) -> Response {
+    let path = uri.path().to_owned();
+    state.hits.lock().unwrap().push(path.clone());
+    let name = path.rsplit('/').next().unwrap_or("").to_owned();
+    if state.failing.lock().unwrap().as_deref() == Some(name.as_str()) {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    match state.bodies.lock().unwrap().get(&name).cloned() {
+        Some(bytes) => bytes.into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Один HTTP/1.1 запрос через сокет; ответ — код и тело.
+pub async fn unix_request(path: &Path, method: &str, body: Option<&str>) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
+    let body = body.unwrap_or("");
+    let request = format!(
+        "{method} {} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        if method == "GET" { "/status" } else { "/apply" },
+        body.len()
+    );
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let text = String::from_utf8_lossy(&response).into_owned();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or(0);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map(|(_, body)| body.to_owned())
+        .unwrap_or_default();
+    (status, body)
 }

@@ -94,7 +94,9 @@ fn run_log_is_capped_and_keeps_the_tail() {
 use std::time::Duration;
 
 use canterlot_ctl::{error::CtlError, updater::docker::Invocation};
-use updater_support::{FakeDocker, FakeOutput};
+use std::sync::Arc;
+
+use updater_support::{FakeDocker, FakeOutput, ReleaseServer};
 
 #[tokio::test]
 async fn docker_shim_sees_argv_cwd_and_home() {
@@ -249,6 +251,35 @@ async fn self_check_reads_installed_version_and_owner_invocation() {
     assert_eq!(check.workdir, install.path());
     assert_eq!(check.config_files.len(), 2);
     assert_eq!(check.home.as_deref(), Some(Path::new("/home/owner")));
+}
+
+#[tokio::test]
+async fn self_check_refuses_config_files_outside_the_install_dir() {
+    let install = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join("compose.yaml"), compose_file("1.2.0")).unwrap();
+    let fake = FakeDocker::new();
+    fake.on(&["info"], FakeOutput::ok(info_json(&[])));
+    fake.on(&["version"], FakeOutput::ok(version_json()));
+    let mut own = self_json(install.path(), "/home/owner");
+    own["Config"]["Labels"]["com.docker.compose.project.config_files"] = json!(format!(
+        "{}/compose.yaml,{}/compose.grpc.yaml",
+        install.path().display(),
+        outside.path().display()
+    ));
+    fake.on(&["inspect"], FakeOutput::ok(json!([own]).to_string()));
+    let check = preflight::self_check_with(
+        &fake.docker(),
+        install.path(),
+        Some("self-host"),
+        Some(Path::new("/home/owner")),
+    )
+    .await;
+    assert!(!check.available);
+    assert_eq!(
+        check.reason.as_deref(),
+        Some("config_files_outside_install")
+    );
 }
 
 #[test]
@@ -416,4 +447,865 @@ async fn low_disk_is_refused() {
     .await
     .unwrap_err();
     assert_eq!(refusal.code, "low_disk");
+}
+
+use canterlot_ctl::release::ReleaseSource;
+use canterlot_ctl::updater::{
+    Config,
+    record::{self as run_record, State as RunState},
+    serve::{Serve, api},
+};
+
+fn plain_container(service: &str, id: &str, image: &str, env: &[&str]) -> Value {
+    json!({
+        "Id": id,
+        "Name": format!("/canterlot-aio-{service}-1"),
+        "Config": {
+            "Image": image,
+            "Labels": {
+                "com.docker.compose.service": service,
+                "com.docker.compose.project": "canterlot-aio"
+            },
+            "Env": env
+        },
+        "State": {"Status": "running", "Running": true},
+        "Mounts": []
+    })
+}
+
+fn stack_config(updater_image: &str) -> String {
+    json!({"services": {
+        "hub": {"image": "registry.example/hub@sha256:bbbb", "environment": {"A": "1"}, "volumes": []},
+        "worker": {"image": "registry.example/worker@sha256:cccc", "environment": {"A": "1"}, "volumes": []},
+        "postgres": {"image": "postgres@sha256:eeee", "environment": {}, "volumes": []},
+        "updater": {"image": updater_image, "environment": {}, "volumes": []}
+    }})
+    .to_string()
+}
+
+const NEW_UPDATER: &str = "registry.example/canterlot-updater@sha256:dddd";
+
+fn script_stack(fake: &FakeDocker, install: &Path) {
+    fake.on(&["info"], FakeOutput::ok(info_json(&[])));
+    fake.on(&["version"], FakeOutput::ok(version_json()));
+    fake.on(
+        &["inspect", "--type", "container"],
+        FakeOutput::ok(
+            json!([
+                self_json(install, "/home/owner"),
+                plain_container(
+                    "hub",
+                    "hub-id",
+                    "registry.example/hub@sha256:bbbb",
+                    &["A=1"]
+                ),
+                plain_container(
+                    "worker",
+                    "worker-id",
+                    "registry.example/worker@sha256:cccc",
+                    &["A=1"]
+                ),
+                plain_container("postgres", "pg-id", "postgres@sha256:eeee", &[])
+            ])
+            .to_string(),
+        ),
+    );
+    fake.on(
+        &["ps", "-a", "--filter"],
+        FakeOutput::ok("self-id\nhub-id\nworker-id\npg-id\n"),
+    );
+    fake.on(
+        &["run", "--rm", "--network", "none", "--read-only", "--entrypoint", "df"],
+        FakeOutput::ok("Filesystem 1-blocks Used Available Capacity Mounted on\n/dev/sda 100 1 500000000000 1% /srv/docker\n"),
+    );
+    fake.on(&["run", "--rm"], FakeOutput::ok(stack_config(NEW_UPDATER)));
+    fake.on(
+        &["manifest", "inspect"],
+        FakeOutput::ok(
+            json!({"config": {"size": 10_000_000u64}, "layers": [{"size": 20_000_000u64}]})
+                .to_string(),
+        ),
+    );
+    fake.on(
+        &["volume", "inspect"],
+        FakeOutput::ok("/srv/docker/volumes/canterlot-aio_backups/_data\n"),
+    );
+    fake.on(
+        &["exec", "pg-id"],
+        FakeOutput::ok("1000000\t/var/lib/postgresql\n"),
+    );
+    fake.on(&["run", "-d"], FakeOutput::ok("helper-id\n"));
+    fake.on(&["rm", "-f"], FakeOutput::ok(""));
+}
+
+fn write_install(install: &Path) {
+    std::fs::write(install.join("compose.yaml"), compose_file("1.0.0")).unwrap();
+    std::fs::write(install.join("compose.updater.yaml"), compose_file("1.0.0")).unwrap();
+    std::fs::write(install.join(".env"), "A=1\n").unwrap();
+}
+
+fn serve_config(
+    fake: &FakeDocker,
+    install: &Path,
+    state: &Path,
+    release: ReleaseSource,
+    run_dir: &Path,
+) -> Config {
+    Config {
+        state: state.to_path_buf(),
+        install: install.to_path_buf(),
+        run_dir: run_dir.to_path_buf(),
+        release,
+        docker: fake.docker(),
+        host_home: Some(PathBuf::from("/home/owner")),
+        hostname: Some("self-host".into()),
+    }
+}
+
+fn release_files(v: &str) -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("compose.yaml", compose_file(v).into_bytes()),
+        ("compose.updater.yaml", compose_file(v).into_bytes()),
+    ]
+}
+
+async fn ready_serve(
+    fake: &FakeDocker,
+    install: &Path,
+    state: &Path,
+    release: ReleaseSource,
+    run_dir: &Path,
+) -> Arc<Serve> {
+    let config = serve_config(fake, install, state, release, run_dir);
+    Arc::new(Serve::open(config).await.unwrap())
+}
+
+#[tokio::test]
+async fn apply_downloads_verifies_and_hands_off_to_helper() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+
+    let accepted = serve.apply("1.1.0", "1.0.0").await.unwrap();
+    assert!(!accepted.run_id.is_empty());
+    let record = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(record.id, accepted.run_id);
+    assert_eq!(record.state, RunState::Applying);
+    assert_eq!(record.target, "1.1.0");
+    assert_eq!(record.helper.as_deref(), Some("helper-id"));
+
+    // Файлы установки до helper не тронуты, новые лежат в /state.
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
+    let release_dir = state.path().join("release-1.1.0");
+    assert!(release_dir.join("compose.yaml").is_file());
+
+    let run = fake.calls_starting(&["run", "-d"]);
+    assert_eq!(run.len(), 1, "{:?}", fake.calls());
+    let argv = &run[0].argv;
+    assert!(argv.contains(&"--pull".to_owned()));
+    assert!(argv.contains(&"--network".to_owned()));
+    assert!(argv.contains(&"none".to_owned()));
+    assert!(argv.contains(&"--read-only".to_owned()));
+    assert!(argv.contains(&NEW_UPDATER.to_owned()), "{argv:?}");
+    assert!(argv.iter().any(|arg| arg == "--name"));
+    assert!(
+        argv.iter().any(|arg| arg == "canterlot-aio-update-1.1.0-1"),
+        "{argv:?}"
+    );
+    assert!(argv.iter().any(|arg| arg == "--config-files"));
+    assert!(
+        argv.iter().any(|arg| arg.contains("compose.yaml:")),
+        "{argv:?}"
+    );
+}
+
+#[tokio::test]
+async fn download_failure_leaves_install_dir_untouched() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    server.fail_on("compose.yaml");
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+
+    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    assert_eq!(refusal.code, "verify_failed", "{refusal:?}");
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
+    let record = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(record.state, RunState::Failed);
+    assert_eq!(record.error_code.as_deref(), Some("verify_failed"));
+}
+
+#[tokio::test]
+async fn header_mismatch_is_verify_failed() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let files = vec![
+        ("compose.yaml", compose_file("9.9.9").into_bytes()),
+        ("compose.updater.yaml", compose_file("1.1.0").into_bytes()),
+    ];
+    let server = ReleaseServer::start("1.1.0", &files).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    assert_eq!(refusal.code, "verify_failed", "{refusal:?}");
+    assert!(fake.calls_starting(&["run", "-d"]).is_empty());
+}
+
+#[tokio::test]
+async fn dropped_file_is_refused() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    // Установка ведёт compose.sandbox.yaml, а в новом выпуске его нет.
+    let files = vec![
+        ("compose.yaml", compose_file("1.1.0").into_bytes()),
+        ("compose.updater.yaml", compose_file("1.1.0").into_bytes()),
+    ];
+    std::fs::write(
+        install.path().join("compose.sandbox.yaml"),
+        compose_file("1.0.0"),
+    )
+    .unwrap();
+    let server = ReleaseServer::start("1.1.0", &files).await;
+    let fake = FakeDocker::new();
+    // Установка перечисляет три файла выпуска в COMPOSE_FILE; ответ на inspect идёт
+    // раньше общего ответа самопроверки.
+    let mut own = self_json(install.path(), "/home/owner");
+    own["Config"]["Labels"]["com.docker.compose.project.config_files"] = json!(format!(
+        "{}/compose.yaml,{}/compose.updater.yaml,{}/compose.sandbox.yaml",
+        install.path().display(),
+        install.path().display(),
+        install.path().display()
+    ));
+    fake.on(
+        &["inspect", "--type", "container"],
+        FakeOutput::ok(json!([own]).to_string()),
+    );
+    script_stack(&fake, install.path());
+    let config = serve_config(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    );
+    let serve = Arc::new(Serve::open(config).await.unwrap());
+
+    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    assert_eq!(refusal.code, "file_dropped", "{refusal:?}");
+    assert!(fake.calls_starting(&["run", "-d"]).is_empty());
+}
+
+#[tokio::test]
+async fn unknown_release_is_refused() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start_without_sums("1.1.0", &[]).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    assert_eq!(refusal.code, "unknown_release", "{refusal:?}");
+}
+
+#[tokio::test]
+async fn unavailable_updater_refuses_apply() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    fake.on(&["info"], FakeOutput::ok(info_json(&["name=rootless"])));
+    fake.on(&["version"], FakeOutput::ok(version_json()));
+    fake.on(
+        &["inspect"],
+        FakeOutput::ok(json!([self_json(install.path(), "/home/owner")]).to_string()),
+    );
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    assert_eq!(refusal.code, "unavailable");
+}
+
+#[tokio::test]
+async fn concurrent_apply_is_refused() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    serve.apply("1.1.0", "1.0.0").await.unwrap();
+    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    assert_eq!(refusal.code, "running");
+    assert_eq!(fake.calls_starting(&["run", "-d"]).len(), 1);
+}
+
+#[tokio::test]
+async fn serve_restart_reads_record_and_reports_status() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let mut record = RunRecord::new("old-run", "1.0.0", "1.1.0");
+    record.state = RunState::Done;
+    record.outcome = Some("done".into());
+    run_record::save(state.path(), &record).unwrap();
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let status = serve.status();
+    assert!(status.available);
+    assert_eq!(status.installed_version, "1.0.0");
+    assert_eq!(status.run.unwrap().state, RunState::Done);
+}
+
+#[tokio::test]
+async fn helper_lost_marks_failed() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let mut record = RunRecord::new("run-lost", "1.0.0", "1.1.0");
+    record.state = RunState::Applying;
+    record.helper = Some("gone-id".into());
+    run_record::save(state.path(), &record).unwrap();
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    // Более конкретный ответ идёт раньше общего inspect самопроверки.
+    fake.on(
+        &["inspect", "--type", "container", "gone-id"],
+        FakeOutput::fail(1, "no such container"),
+    );
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let loaded = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(loaded.state, RunState::Failed);
+    assert_eq!(loaded.error_code.as_deref(), Some("helper_lost"));
+    assert_eq!(serve.status().run.unwrap().id, "run-lost");
+}
+
+#[tokio::test]
+async fn status_api_and_apply_over_the_unix_socket() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    // Короткий путь: SUN_LEN не вмещает длинный TMPDIR рабочей машины.
+    let socket_dir = tempfile::Builder::new()
+        .prefix("u4sock")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = socket_dir.path().join("updater.sock");
+    let listener = api::bind_socket(&socket).unwrap();
+    let task = tokio::spawn(async move { api::serve(listener, serve).await });
+
+    let (status, body) = updater_support::unix_request(&socket, "GET", None).await;
+    assert_eq!(status, 200, "{body}");
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["available"], json!(true));
+    assert_eq!(view["installed_version"], json!("1.0.0"));
+
+    let request = json!({"version": "1.1.0", "hub_version": "1.0.0"}).to_string();
+    let (status, body) = updater_support::unix_request(&socket, "POST", Some(&request)).await;
+    assert_eq!(status, 202, "{body}");
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert!(view["run_id"].is_string(), "{view}");
+
+    let (status, body) = updater_support::unix_request(&socket, "POST", Some(&request)).await;
+    assert_eq!(status, 409, "{body}");
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["code"], json!("running"));
+    task.abort();
+}
+
+use canterlot_ctl::updater::helper::{self, HelperConfig};
+
+fn helper_install() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("compose.yaml"), compose_file("1.0.0")).unwrap();
+    std::fs::write(
+        dir.path().join("compose.updater.yaml"),
+        compose_file("1.0.0"),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        dir.path().join("compose.yaml"),
+        std::fs::Permissions::from_mode(0o640),
+    )
+    .unwrap();
+    dir
+}
+
+fn write_release(state: &Path, version: &str) {
+    let dir = state.join(format!("release-{version}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("compose.yaml"), compose_file(version)).unwrap();
+    std::fs::write(dir.join("compose.updater.yaml"), compose_file(version)).unwrap();
+}
+
+fn helper_run_record(state: &Path) -> RunRecord {
+    let mut record = RunRecord::new("run-helper", "1.0.0", "1.1.0");
+    record.state = RunState::Applying;
+    record.helper = Some("helper-id".into());
+    run_record::save(state, &record).unwrap();
+    record
+}
+
+fn ps_json(services: &[(&str, &str, i64, &str)]) -> String {
+    let list: Vec<Value> = services
+        .iter()
+        .map(|(service, state, exit, health)| {
+            json!({
+                "ID": format!("{service}-id"),
+                "Service": service,
+                "State": state,
+                "ExitCode": exit,
+                "Health": health
+            })
+        })
+        .collect();
+    Value::Array(list).to_string()
+}
+
+fn helper_config(
+    fake: &FakeDocker,
+    install: &Path,
+    state: &Path,
+    up_timeout: Duration,
+) -> HelperConfig {
+    HelperConfig {
+        run: "run-helper".into(),
+        state: state.to_path_buf(),
+        project: "canterlot-aio".into(),
+        workdir: install.to_path_buf(),
+        config_files: vec![
+            install.join("compose.yaml"),
+            install.join("compose.updater.yaml"),
+        ],
+        env_file: Some(install.join(".env")),
+        docker: fake.docker(),
+        home: Some(PathBuf::from("/home/owner")),
+        up_timeout,
+        health_timeout: Duration::from_millis(50),
+    }
+}
+
+fn script_pull(fake: &FakeDocker, output: FakeOutput) {
+    fake.on_containing(&["pull"], output);
+}
+
+fn script_ps(fake: &FakeDocker, output: FakeOutput) {
+    fake.on_containing(&["ps", "--format"], output);
+}
+
+#[tokio::test]
+async fn helper_done_replaces_files_and_prunes_only_older_images() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(&["up", "-d"], FakeOutput::ok(""));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[
+            ("init", "exited", 0, ""),
+            ("hub", "running", 0, "healthy"),
+        ])),
+    );
+    fake.on(
+        &["images"],
+        FakeOutput::ok(format!(
+            "{}\n{}\n{}\n{}\n",
+            json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "1.1.0", "ID": "id-11"}),
+            json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "1.0.0", "ID": "id-10"}),
+            json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "0.9.0", "ID": "id-09"}),
+            json!({"Repository": "postgres", "Tag": "18", "ID": "id-pg"}),
+        )),
+    );
+    fake.on(&["image", "rm"], FakeOutput::ok("removed"));
+
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Done, "{record:#?}");
+    assert_eq!(record.outcome.as_deref(), Some("done"));
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.1.0")
+    );
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml.1.0.0.prev")).unwrap(),
+        compose_file("1.0.0")
+    );
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(install.path().join("compose.yaml"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o640);
+    let removed = fake.calls_starting(&["image", "rm"]);
+    assert_eq!(removed.len(), 1, "{:?}", fake.calls());
+    assert!(
+        removed[0].argv.iter().any(|arg| arg == "id-09"),
+        "{removed:?}"
+    );
+    assert!(!state.path().join("release-1.1.0").exists());
+}
+
+#[tokio::test]
+async fn pull_failure_restores_files_only() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::fail(1, "pull failed"));
+
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Restored, "{record:#?}");
+    assert_eq!(record.outcome.as_deref(), Some("restored"));
+    assert_eq!(record.error_code.as_deref(), Some("pull_failed"));
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
+    assert!(
+        fake.calls_starting(&["compose"])
+            .iter()
+            .all(|call| !call.argv.iter().any(|arg| arg == "up"))
+    );
+}
+
+#[tokio::test]
+async fn init_exit_3_restores_and_starts_the_old_stack() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    // Первый `up -d` — новая версия: init упал до миграций. Второй — откат.
+    fake.on_containing(
+        &["up", "-d"],
+        FakeOutput::fail(1, "dependency failed").times(1),
+    );
+    fake.on_containing(&["up", "-d"], FakeOutput::ok("").times(1));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[
+            ("init", "exited", 3, ""),
+            ("hub", "running", 0, "healthy"),
+        ])),
+    );
+    fake.on(
+        &["logs"],
+        FakeOutput::ok("db_unreachable: postgres is not reachable\n"),
+    );
+
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Restored, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("db_unreachable"));
+    assert!(!record.sticky_no_restore);
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
+    let ups = fake
+        .calls_starting(&["compose"])
+        .into_iter()
+        .filter(|call| call.argv.iter().any(|arg| arg == "up"))
+        .count();
+    assert_eq!(ups, 2, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn init_other_exit_is_sticky_and_keeps_new_files() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(&["up", "-d"], FakeOutput::fail(1, "dependency failed"));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[
+            ("init", "exited", 1, ""),
+            ("hub", "running", 0, "starting"),
+        ])),
+    );
+
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert!(record.sticky_no_restore);
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.1.0")
+    );
+}
+
+#[tokio::test]
+async fn init_never_started_restores() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(
+        &["up", "-d"],
+        FakeOutput::fail(1, "postgres unhealthy").times(1),
+    );
+    fake.on_containing(&["up", "-d"], FakeOutput::ok("").times(1));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[("hub", "running", 0, "healthy")])),
+    );
+
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Restored, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("init_not_started"));
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
+}
+
+#[tokio::test]
+async fn up_timeout_is_sticky_and_changes_nothing() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(&["up", "-d"], FakeOutput::ok("").delayed(5.0));
+
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_millis(50),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert!(record.sticky_no_restore);
+    assert_eq!(record.error_code.as_deref(), Some("timeout"));
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.1.0")
+    );
+}
+
+#[tokio::test]
+async fn restore_failure_is_reported() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(
+        &["up", "-d"],
+        FakeOutput::fail(1, "dependency failed").times(1),
+    );
+    fake.on_containing(
+        &["up", "-d"],
+        FakeOutput::fail(1, "old stack failed").times(1),
+    );
+    script_ps(&fake, FakeOutput::ok(ps_json(&[("init", "exited", 3, "")])));
+    fake.on(&["logs"], FakeOutput::ok("restore_pending: fix the host\n"));
+
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("restore_failed"));
+}
+
+#[tokio::test]
+async fn prev_backup_once_per_run_and_rotation_keeps_two() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    std::fs::write(install.path().join("compose.yaml.0.8.0.prev"), "old-080").unwrap();
+    std::fs::write(install.path().join("compose.yaml.0.9.0.prev"), "old-090").unwrap();
+    std::fs::write(install.path().join("compose.yaml.1.0.0.prev"), "keep-100").unwrap();
+    // Чужое имя не трогается ротацией.
+    std::fs::write(install.path().join("compose.override.yaml"), "mine").unwrap();
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(&["up", "-d"], FakeOutput::ok(""));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[
+            ("init", "exited", 0, ""),
+            ("hub", "running", 0, "healthy"),
+        ])),
+    );
+    fake.on(&["images"], FakeOutput::ok(""));
+
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Done, "{record:#?}");
+    assert!(!install.path().join("compose.yaml.0.8.0.prev").exists());
+    assert!(install.path().join("compose.yaml.0.9.0.prev").exists());
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml.1.0.0.prev")).unwrap(),
+        "keep-100"
+    );
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.override.yaml")).unwrap(),
+        "mine"
+    );
 }

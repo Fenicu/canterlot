@@ -104,6 +104,9 @@ pub enum Command {
     Status(StatusArgs),
     #[command(subcommand)]
     Tls(TlsCommand),
+    /// Служебные команды образа updater: сокет для хаба и одноразовый helper.
+    #[command(subcommand)]
+    Updater(UpdaterCommand),
     HostAgent,
     /// Служебная команда сборки образа web: печатает Caddyfile режима в stdout.
     #[command(name = "aio-caddyfile", hide = true)]
@@ -201,6 +204,47 @@ pub struct StatusArgs {
     /// Отчёт одним JSON-объектом вместо текста.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Subcommand, Clone, PartialEq)]
+pub enum UpdaterCommand {
+    /// Слушать unix-сокет хаба и обновлять установку по его запросу.
+    Serve(ServeArgs),
+    /// Пересоздать стек из проверенного выпуска; запускается как отдельный контейнер.
+    Helper(HelperArgs),
+}
+
+#[derive(Debug, Args, Clone, PartialEq, Default)]
+pub struct ServeArgs {
+    /// Каталог состояния прогона (в образе `/state`).
+    #[arg(long)]
+    pub state: Option<PathBuf>,
+    /// Каталог установки, смонтированный только на чтение (в образе `/install`).
+    #[arg(long)]
+    pub install: Option<PathBuf>,
+    /// Каталог сокета (в образе `/run/updater`).
+    #[arg(long)]
+    pub run_dir: Option<PathBuf>,
+}
+
+/// argv заморожен: старый `serve` запускает новый helper.
+#[derive(Debug, Args, Clone, PartialEq)]
+pub struct HelperArgs {
+    #[arg(long)]
+    pub schema: u32,
+    #[arg(long)]
+    pub run: String,
+    #[arg(long)]
+    pub state: PathBuf,
+    #[arg(long)]
+    pub project: String,
+    #[arg(long)]
+    pub workdir: PathBuf,
+    /// Файлы выпуска из метки compose, через `:` (в путях двоеточий не бывает).
+    #[arg(long, value_delimiter = ':')]
+    pub config_files: Vec<PathBuf>,
+    #[arg(long)]
+    pub env_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand, Clone, PartialEq)]
@@ -351,6 +395,51 @@ mod tests {
                 "1.2.3",
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn updater_helper_grammar_is_frozen() {
+        let cli = Cli::try_parse_from([
+            "canterlot",
+            "updater",
+            "helper",
+            "--schema",
+            "1",
+            "--run",
+            "run-1",
+            "--state",
+            "/state",
+            "--project",
+            "canterlot-aio",
+            "--workdir",
+            "/srv/canterlot",
+            "--config-files",
+            "/srv/canterlot/compose.yaml:/srv/canterlot/compose.updater.yaml",
+            "--env-file",
+            "/srv/canterlot/.env",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.command(),
+            Command::Updater(UpdaterCommand::Helper(HelperArgs {
+                schema: 1,
+                run: "run-1".into(),
+                state: PathBuf::from("/state"),
+                project: "canterlot-aio".into(),
+                workdir: PathBuf::from("/srv/canterlot"),
+                config_files: vec![
+                    PathBuf::from("/srv/canterlot/compose.yaml"),
+                    PathBuf::from("/srv/canterlot/compose.updater.yaml"),
+                ],
+                env_file: Some(PathBuf::from("/srv/canterlot/.env")),
+            }))
+        );
+        assert_eq!(
+            Cli::try_parse_from(["canterlot", "updater", "serve"])
+                .unwrap()
+                .command(),
+            Command::Updater(UpdaterCommand::Serve(ServeArgs::default()))
         );
     }
 

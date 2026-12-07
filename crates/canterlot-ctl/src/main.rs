@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use canterlot_ctl::{
-    cli::{Cli, Command, TlsCommand},
+    cli::{Cli, Command, TlsCommand, UpdaterCommand},
     error::CtlError,
     hub_update::{HostRoute, host_route, update},
     install::{Host, install},
@@ -16,6 +16,7 @@ use canterlot_ctl::{
     status::status,
     tls::add_name,
     uninstall::uninstall,
+    updater::{self, Config, helper::HelperConfig},
     worker::WorkerHost,
     worker_update::update_worker,
 };
@@ -158,6 +159,47 @@ async fn run(cli: Cli) -> Result<bool, CtlError> {
             let ok = report.succeeded();
             print!("{report}");
             Ok(ok)
+        }
+        Command::Updater(UpdaterCommand::Serve(args)) => {
+            let mut config = Config::from_env()?;
+            if let Some(state) = args.state {
+                config.state = state;
+            }
+            if let Some(install) = args.install {
+                config.install = install;
+            }
+            if let Some(run_dir) = args.run_dir {
+                config.run_dir = run_dir;
+            }
+            updater::serve::run(config).await?;
+            Ok(true)
+        }
+        Command::Updater(UpdaterCommand::Helper(args)) => {
+            if args.schema != updater::SCHEMA {
+                eprintln!(
+                    "error: unsupported helper schema {} (this binary speaks {})",
+                    args.schema,
+                    updater::SCHEMA
+                );
+                return Ok(false);
+            }
+            let config = HelperConfig {
+                run: args.run,
+                state: args.state,
+                project: args.project,
+                workdir: args.workdir,
+                config_files: args.config_files,
+                env_file: args.env_file,
+                docker: canterlot_ctl::updater::docker::Docker::from_path(),
+                home: std::env::var_os("HOME").map(PathBuf::from),
+                up_timeout: std::time::Duration::from_secs(30 * 60),
+                health_timeout: std::time::Duration::from_secs(5 * 60),
+            };
+            let record = updater::helper::run(config).await?;
+            Ok(matches!(
+                record.state,
+                updater::record::State::Done | updater::record::State::Restored
+            ))
         }
         Command::Tls(TlsCommand::AddName { name }) => {
             add_name(&name, &layout, &runner, &Host::from_env()).await?;

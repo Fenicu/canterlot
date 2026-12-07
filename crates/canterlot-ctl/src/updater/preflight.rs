@@ -210,6 +210,13 @@ pub async fn self_check_with(
     if trim_slashes(&workdir) != trim_slashes(&install_host) {
         return SelfCheck::unavailable("working_dir_mismatch");
     }
+    // Файлы выпуска лежат в каталоге установки; иначе helper не смонтирует их по тем же путям.
+    if config_files
+        .iter()
+        .any(|file| !file.starts_with(&install_host))
+    {
+        return SelfCheck::unavailable("config_files_outside_install");
+    }
     let Some(home) = home.filter(|home| !home.as_os_str().is_empty()) else {
         return SelfCheck::unavailable("host_home_missing");
     };

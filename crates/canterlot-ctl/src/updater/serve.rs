@@ -1,0 +1,650 @@
+//! `canterlot updater serve`: самопроверка, сокет для хаба, проверки и передача
+//! пересоздания стека отдельному helper-контейнеру. От хаба приходят только версии.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use chrono::Utc;
+use rustix::fs::{FlockOperation, flock};
+use serde::Serialize;
+use tokio::sync::Mutex;
+use url::Url;
+use uuid::Uuid;
+
+use crate::{
+    cli::Version,
+    error::CtlError,
+    release::{self, ReleaseSource},
+    tls,
+    updater::{
+        HELPER_STATE, RELEASE_FILES,
+        docker::{Compose, Docker, Invocation},
+        preflight::{self, ComposeConfig, Refusal, SelfCheck, codes},
+        record::{self, RunRecord, State},
+    },
+};
+
+pub const MAX_SUMS_BYTES: usize = 1024 * 1024;
+pub const MAX_COMPOSE_BYTES: usize = 1024 * 1024;
+/// Предел текста helper-контейнера: он живёт до следующего прогона.
+pub const HELPER_PULL_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StatusView {
+    pub available: bool,
+    pub reason: Option<String>,
+    pub installed_version: String,
+    pub run: Option<RunRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApplyAccepted {
+    pub run_id: String,
+}
+
+/// Настройки процесса: пути в контейнере и источник выпусков. Всё, кроме версий,
+/// приходит из окружения compose или из проверенных файлов, не от хаба.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub state: PathBuf,
+    pub install: PathBuf,
+    pub run_dir: PathBuf,
+    pub release: ReleaseSource,
+    pub docker: Docker,
+    pub host_home: Option<PathBuf>,
+    pub hostname: Option<String>,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self, CtlError> {
+        let release = match std::env::var("CANTERLOT_RELEASE_BASE") {
+            Ok(base) if !base.trim().is_empty() => {
+                let base = format!("{}/", base.trim().trim_end_matches('/'));
+                let url = Url::parse(&base)?;
+                ReleaseSource {
+                    api_base: url.clone(),
+                    download_base: url,
+                    repo: "Fenicu/canterlot".into(),
+                }
+            }
+            _ => ReleaseSource::default(),
+        };
+        Ok(Self {
+            state: PathBuf::from("/state"),
+            install: PathBuf::from("/install"),
+            run_dir: PathBuf::from("/run/updater"),
+            release,
+            docker: Docker::from_path(),
+            host_home: std::env::var_os("CANTERLOT_HOST_HOME").map(PathBuf::from),
+            hostname: std::env::var("HOSTNAME").ok(),
+        })
+    }
+
+    pub fn socket_path(&self) -> PathBuf {
+        self.run_dir.join("updater.sock")
+    }
+}
+
+pub struct Serve {
+    config: Config,
+    check: SelfCheck,
+    apply_lock: Mutex<()>,
+}
+
+impl Serve {
+    pub async fn open(config: Config) -> Result<Self, CtlError> {
+        fs::create_dir_all(&config.state)?;
+        let check = preflight::self_check_with(
+            &config.docker,
+            &config.install,
+            config.hostname.as_deref(),
+            config.host_home.as_deref(),
+        )
+        .await;
+        if check.available {
+            recover(&config, &check).await?;
+        }
+        let serve = Self {
+            config,
+            check,
+            apply_lock: Mutex::new(()),
+        };
+        serve.print_last();
+        Ok(serve)
+    }
+
+    fn print_last(&self) {
+        match record::load(&self.config.state) {
+            Ok(Some(record)) => println!(
+                "updater: last run {} {} -> {}: {}{}",
+                record.id,
+                record.from,
+                record.target,
+                record.state.as_str(),
+                record
+                    .outcome
+                    .as_deref()
+                    .map(|outcome| format!(" ({outcome})"))
+                    .unwrap_or_default()
+            ),
+            Ok(None) => println!("updater: no update run yet"),
+            Err(err) => eprintln!("updater: run record is unreadable: {err}"),
+        }
+    }
+
+    pub fn status(&self) -> StatusView {
+        let installed = preflight::compose_header_version(self.config.install.join("compose.yaml"))
+            .or_else(|| self.check.installed.clone());
+        StatusView {
+            available: self.check.available,
+            reason: self.check.reason.clone(),
+            installed_version: installed
+                .map(|version| version.as_str().to_owned())
+                .unwrap_or_default(),
+            run: record::load(&self.config.state).ok().flatten(),
+        }
+    }
+
+    /// `POST /apply`: только версии от хаба, всё остальное — из проверенных файлов.
+    pub async fn apply(&self, version: &str, hub_version: &str) -> Result<ApplyAccepted, Refusal> {
+        let _apply = self
+            .apply_lock
+            .try_lock()
+            .map_err(|_| Refusal::new(codes::RUNNING))?;
+        let Some(_lock) = lock_state(&self.config.state) else {
+            return Err(Refusal::new(codes::RUNNING));
+        };
+        let previous = record::load(&self.config.state)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_unreadable"))?;
+        if previous
+            .as_ref()
+            .is_some_and(|record| record.state.is_active())
+        {
+            return Err(Refusal::new(codes::RUNNING));
+        }
+        if !self.check.available {
+            return Err(self.check.refusal());
+        }
+        let target = Version::parse(version)
+            .map_err(|_| Refusal::with_detail(codes::UNKNOWN_RELEASE, "not a canonical version"))?;
+        let hub = Version::parse(hub_version).map_err(|_| {
+            Refusal::with_detail(codes::HALF_UPDATED, "hub version is not canonical")
+        })?;
+        let installed = preflight::compose_header_version(self.config.install.join("compose.yaml"))
+            .or_else(|| self.check.installed.clone())
+            .ok_or_else(|| {
+                Refusal::with_detail(codes::HALF_UPDATED, "installed version unknown")
+            })?;
+        preflight::check_versions(&installed, &hub, &target, previous.as_ref())?;
+
+        let mut run = RunRecord::new(
+            Uuid::now_v7().to_string(),
+            installed.as_str(),
+            target.as_str(),
+        );
+        run.state = State::Downloading;
+        run.step(format!("request accepted: target {target}"));
+        record::save(&self.config.state, &run)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
+        let run_id = run.id.clone();
+        match self.prepare(&mut run, &target).await {
+            Ok(()) => Ok(ApplyAccepted { run_id }),
+            Err(refusal) => {
+                fail(&self.config.state, &mut run, &refusal)
+                    .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
+                Err(refusal)
+            }
+        }
+    }
+
+    async fn prepare(&self, run: &mut RunRecord, target: &Version) -> Result<(), Refusal> {
+        let release_dir = self.config.state.join(format!("release-{}", target));
+        if release_dir.exists() {
+            fs::remove_dir_all(&release_dir)
+                .map_err(|_| Refusal::with_detail(codes::VERIFY_FAILED, "release_dir"))?;
+        }
+        fs::create_dir_all(&release_dir)
+            .map_err(|_| Refusal::with_detail(codes::VERIFY_FAILED, "release_dir"))?;
+        let client = tls::client();
+        let sums_url = asset_url(&self.config.release, target, "SHA256SUMS")?;
+        let sums = match release::download(&client, sums_url, MAX_SUMS_BYTES).await {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map_err(|_| Refusal::with_detail(codes::VERIFY_FAILED, "sums_not_utf8"))?,
+            Err(CtlError::Http(err)) if err.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                return Err(Refusal::with_detail(
+                    codes::UNKNOWN_RELEASE,
+                    target.as_str(),
+                ));
+            }
+            Err(_) => return Err(Refusal::with_detail(codes::VERIFY_FAILED, "sums_download")),
+        };
+        run.state = State::Verifying;
+        step_and_save(&self.config.state, run, "checking release files")?;
+
+        let listed = self.listed_release_files();
+        if listed.is_empty() {
+            return Err(Refusal::with_detail(
+                codes::FILE_DROPPED,
+                "no release files listed",
+            ));
+        }
+        let mut downloaded = Vec::new();
+        for (name, _install_path) in &listed {
+            let url = asset_url(&self.config.release, target, name)?;
+            let bytes = match release::download(&client, url, MAX_COMPOSE_BYTES).await {
+                Ok(bytes) => bytes,
+                Err(CtlError::Http(err))
+                    if err.status() == Some(reqwest::StatusCode::NOT_FOUND) =>
+                {
+                    return Err(Refusal::with_detail(codes::FILE_DROPPED, name.clone()));
+                }
+                Err(_) => {
+                    return Err(Refusal::with_detail(codes::VERIFY_FAILED, name.clone()));
+                }
+            };
+            match release::verify(&sums, name, &bytes) {
+                Ok(()) => {}
+                Err(CtlError::ChecksumMissing(_)) | Err(CtlError::AssetMissing(_)) => {
+                    return Err(Refusal::with_detail(codes::FILE_DROPPED, name.clone()));
+                }
+                Err(_) => return Err(Refusal::with_detail(codes::VERIFY_FAILED, name.clone())),
+            }
+            let text = String::from_utf8(bytes.clone())
+                .map_err(|_| Refusal::with_detail(codes::VERIFY_FAILED, name.clone()))?;
+            if preflight::header_version(&text).as_ref() != Some(target) {
+                return Err(Refusal::with_detail(codes::VERIFY_FAILED, name.clone()));
+            }
+            fs::write(release_dir.join(name), &bytes)
+                .map_err(|_| Refusal::with_detail(codes::VERIFY_FAILED, name.clone()))?;
+            downloaded.push(name.clone());
+        }
+        run.step(format!(
+            "verified {} release files: {}",
+            downloaded.len(),
+            downloaded.join(", ")
+        ));
+        record::save(&self.config.state, run)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
+
+        let environment =
+            preflight::reproduce(&self.config.docker, &self.check, &self.config.state).await?;
+        let (stack, updater_image) = self.new_stack(&release_dir).await?;
+        let mut images = stack;
+        images.push(updater_image.clone());
+        images.sort();
+        images.dedup();
+        preflight::check_disk(&self.config.docker, &self.check, &environment, &images).await?;
+        run.step("disk space is sufficient");
+
+        let name = self.helper_name(target).await;
+        let args = helper_argv(&self.check, &name, &run.id, &updater_image);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = self
+            .config
+            .docker
+            .run(Invocation::args(&refs).timeout(HELPER_PULL_TIMEOUT))
+            .await
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "helper_start"))?;
+        if !output.succeeded() {
+            return Err(Refusal::with_detail(codes::UNAVAILABLE, "helper_start"));
+        }
+        let helper = output.stdout_text().to_owned();
+        if helper.is_empty() {
+            return Err(Refusal::with_detail(codes::UNAVAILABLE, "helper_start"));
+        }
+        run.state = State::Applying;
+        run.helper = Some(helper);
+        run.step(format!("helper {name} started"));
+        record::save(&self.config.state, run)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
+        Ok(())
+    }
+
+    /// Файлы выпуска, которые установка перечисляет в `COMPOSE_FILE`.
+    fn listed_release_files(&self) -> Vec<(String, PathBuf)> {
+        let mut listed: Vec<(String, PathBuf)> = Vec::new();
+        for path in &self.check.config_files {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !RELEASE_FILES.contains(&name) {
+                continue;
+            }
+            if !listed.iter().any(|(seen, _)| seen == name) {
+                listed.push((name.to_owned(), path.clone()));
+            }
+        }
+        listed
+    }
+
+    /// Образы нового стека и образ нового updater из проверенных файлов.
+    async fn new_stack(&self, release_dir: &Path) -> Result<(Vec<String>, String), Refusal> {
+        let base = release_dir.join("compose.yaml");
+        let mut images = Vec::new();
+        if base.is_file() {
+            let config = self.stack_config(&base).await?;
+            images = config
+                .services
+                .values()
+                .map(|service| service.image.clone())
+                .filter(|image| !image.is_empty())
+                .collect();
+        }
+        let updater_file = release_dir.join("compose.updater.yaml");
+        if !updater_file.is_file() {
+            return Err(Refusal::with_detail(
+                codes::FILE_DROPPED,
+                "compose.updater.yaml",
+            ));
+        }
+        let updater = self.stack_config(&updater_file).await?;
+        let image = updater
+            .services
+            .get("updater")
+            .map(|service| service.image.clone())
+            .filter(|image| !image.is_empty())
+            .ok_or_else(|| Refusal::with_detail(codes::VERIFY_FAILED, "updater_image"))?;
+        Ok((images, image))
+    }
+
+    async fn stack_config(&self, file: &Path) -> Result<ComposeConfig, Refusal> {
+        let mut args: Vec<String> = [
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--read-only",
+            "--security-opt",
+            "no-new-privileges",
+            "--cap-drop",
+            "ALL",
+            "--entrypoint",
+            "docker",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_owned())
+        .collect();
+        if let Some(home) = &self.check.home {
+            args.push("-e".into());
+            args.push(format!("HOME={}", home.display()));
+        }
+        let install = self.check.install_host.display();
+        args.push("-v".into());
+        args.push(format!("{install}:{install}:rw"));
+        args.push("-v".into());
+        args.push(format!(
+            "{}:{}:ro",
+            self.config.state.display(),
+            self.config.state.display()
+        ));
+        if let Some(env_file) = &self.check.env_file
+            && !env_file.starts_with(&self.check.install_host)
+        {
+            args.push("-v".into());
+            args.push(format!("{}:{}:ro", env_file.display(), env_file.display()));
+        }
+        args.push("-w".into());
+        args.push(self.check.workdir.display().to_string());
+        args.push(self.check.self_image.clone());
+        let compose = Compose {
+            project: self.check.project.clone(),
+            workdir: self.check.workdir.clone(),
+            files: vec![file.to_path_buf()],
+            env_file: self.check.env_file.clone(),
+            home: self.check.home.clone(),
+        };
+        args.extend(compose.args(&["config", "--format", "json"]));
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = self
+            .config
+            .docker
+            .run(Invocation::args(&refs))
+            .await
+            .map_err(|_| {
+                Refusal::with_detail(codes::ENVIRONMENT_MISMATCH, "compose_config_failed")
+            })?;
+        if !output.succeeded() {
+            return Err(Refusal::with_detail(
+                codes::ENVIRONMENT_MISMATCH,
+                "compose_config_failed",
+            ));
+        }
+        serde_json::from_str(&output.stdout).map_err(|_| {
+            Refusal::with_detail(codes::ENVIRONMENT_MISMATCH, "compose_config_unreadable")
+        })
+    }
+
+    async fn helper_name(&self, target: &Version) -> String {
+        let prefix = format!("{}-update-{}-", self.check.project, target);
+        let used: Vec<u32> = self
+            .config
+            .docker
+            .container_names(&format!("{}-update-", self.check.project))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|name| name.strip_prefix(&prefix).and_then(|n| n.parse().ok()))
+            .collect();
+        let mut n = 1;
+        while used.contains(&n) {
+            n += 1;
+        }
+        format!("{prefix}{n}")
+    }
+}
+
+fn asset_url(source: &ReleaseSource, target: &Version, name: &str) -> Result<Url, Refusal> {
+    source
+        .download_base
+        .join(&format!(
+            "{}/releases/download/v{}/{}",
+            source.repo,
+            target.as_str(),
+            name
+        ))
+        .map_err(|_| Refusal::with_detail(codes::UNKNOWN_RELEASE, name))
+}
+
+fn step_and_save(state: &Path, run: &mut RunRecord, text: &str) -> Result<(), Refusal> {
+    run.step(text);
+    record::save(state, run).map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))
+}
+
+fn fail(state: &Path, run: &mut RunRecord, refusal: &Refusal) -> Result<(), CtlError> {
+    run.state = State::Failed;
+    run.outcome = Some("failed".into());
+    run.error_code = Some(refusal.code.into());
+    run.finished_at = Some(Utc::now());
+    run.step(match &refusal.detail {
+        Some(detail) => format!("refused: {} ({detail})", refusal.code),
+        None => format!("refused: {}", refusal.code),
+    });
+    record::save(state, run)
+}
+
+/// `flock` на `/state/.lock`: одновременно идёт только один прогон, в том числе
+/// после перезапуска `serve` или между старым и новым процессом.
+pub struct StateLock {
+    _file: fs::File,
+}
+
+impl Drop for StateLock {
+    fn drop(&mut self) {
+        let _ = flock(&self._file, FlockOperation::Unlock);
+    }
+}
+
+pub fn lock_state(state: &Path) -> Option<StateLock> {
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join(".lock"))
+        .ok()?;
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Some(StateLock { _file: file }),
+        Err(err) => {
+            let err: io::Error = err.into();
+            if err.kind() == io::ErrorKind::WouldBlock {
+                None
+            } else {
+                eprintln!("updater: state lock failed: {err}");
+                None
+            }
+        }
+    }
+}
+
+/// Восстановление после перезапуска: незавершённый прогон без живого helper
+/// помечается `helper_lost`, завершённый helper убирается.
+async fn recover(config: &Config, check: &SelfCheck) -> Result<(), CtlError> {
+    let Some(mut record) = record::load(&config.state)? else {
+        cleanup_helpers(config, check).await;
+        return Ok(());
+    };
+    if record.state.is_active() {
+        let alive = match &record.helper {
+            Some(helper) => config
+                .docker
+                .inspect(helper)
+                .await
+                .ok()
+                .and_then(|containers| containers.into_iter().next())
+                .is_some_and(|container| container.state.running),
+            None => false,
+        };
+        if !alive {
+            record.state = State::Failed;
+            record.outcome = Some("failed".into());
+            record.error_code = Some("helper_lost".into());
+            record.finished_at = Some(Utc::now());
+            record.step("helper container is gone; the stack may need manual attention");
+            record::save(&config.state, &record)?;
+        }
+        return Ok(());
+    }
+    if let Some(helper) = &record.helper {
+        let _ = config
+            .docker
+            .run(Invocation::args(&["rm", "-f", helper]))
+            .await;
+    }
+    cleanup_helpers(config, check).await;
+    Ok(())
+}
+
+async fn cleanup_helpers(config: &Config, check: &SelfCheck) {
+    let Ok(names) = config
+        .docker
+        .container_names(&format!("{}-update-", check.project))
+        .await
+    else {
+        return;
+    };
+    for name in names {
+        let _ = config
+            .docker
+            .run(Invocation::args(&["rm", "-f", &name]))
+            .await;
+    }
+}
+
+/// argv helper-контейнера. Контракт заморожен: старый `serve` запускает новый helper.
+pub fn helper_argv(check: &SelfCheck, name: &str, run: &str, updater_image: &str) -> Vec<String> {
+    let install = check.install_host.display().to_string();
+    let workdir = check.workdir.display().to_string();
+    let config_files: Vec<String> = check
+        .config_files
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
+    let mut args: Vec<String> = [
+        "run",
+        "-d",
+        "--pull",
+        "never",
+        "--name",
+        name,
+        "--network",
+        "none",
+        "--read-only",
+        "--security-opt",
+        "no-new-privileges",
+        "--cap-drop",
+        "ALL",
+        "--cap-add",
+        "DAC_OVERRIDE",
+        "--cap-add",
+        "CHOWN",
+        "--cap-add",
+        "FOWNER",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_owned())
+    .collect();
+    args.push("-v".into());
+    args.push("/var/run/docker.sock:/var/run/docker.sock".into());
+    args.push("-v".into());
+    args.push(format!("{install}:{install}"));
+    args.push("-v".into());
+    args.push(format!("{}_updater-state:{HELPER_STATE}", check.project));
+    if let Some(home) = &check.home {
+        args.push("-e".into());
+        args.push(format!("HOME={}", home.display()));
+    }
+    if let Some(env_file) = &check.env_file
+        && !env_file.starts_with(&check.install_host)
+    {
+        args.push("-v".into());
+        args.push(format!("{}:{}:ro", env_file.display(), env_file.display()));
+    }
+    args.push("-w".into());
+    args.push(workdir.clone());
+    args.push("--entrypoint".into());
+    args.push("canterlot".into());
+    args.push(updater_image.to_owned());
+    args.extend(
+        [
+            "updater",
+            "helper",
+            "--schema",
+            "1",
+            "--run",
+            run,
+            "--state",
+            HELPER_STATE,
+            "--project",
+            &check.project,
+            "--workdir",
+            &workdir,
+            "--config-files",
+            &config_files.join(":"),
+        ]
+        .iter()
+        .map(|arg| (*arg).to_owned()),
+    );
+    if let Some(env_file) = &check.env_file {
+        args.push("--env-file".into());
+        args.push(env_file.display().to_string());
+    }
+    args
+}
+
+/// Запуск `updater serve` из CLI: каталог сокета, самопроверка, восстановление, сокет.
+pub async fn run(config: Config) -> Result<(), CtlError> {
+    let serve = std::sync::Arc::new(Serve::open(config.clone()).await?);
+    fs::create_dir_all(&config.run_dir)?;
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&config.run_dir, fs::Permissions::from_mode(0o750));
+        let _ = std::os::unix::fs::chown(&config.run_dir, None, Some(crate::updater::HUB_GID));
+    }
+    let listener = crate::updater::serve::api::bind_socket(&config.socket_path())?;
+    crate::updater::serve::api::serve(listener, serve).await
+}
+
+pub use crate::updater::api;

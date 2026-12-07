@@ -473,6 +473,7 @@ pub struct Image {
 
 /// Состояние сервиса из `docker compose ps --format json`.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 pub struct ComposeService {
     #[serde(rename = "ID", default)]
     pub id: String,
