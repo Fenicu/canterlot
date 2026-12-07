@@ -5,7 +5,7 @@ export type WhitelistEntry = components["schemas"]["WhitelistEntry"];
 export type WhitelistView = components["schemas"]["WhitelistView"];
 
 export type CatalogHarness = Pick<components["schemas"]["HarnessView"], "id" | "title"> & {
-  models: Pick<components["schemas"]["ModelView"], "id" | "title">[];
+  models: Pick<components["schemas"]["ModelView"], "id" | "title" | "free">[];
 };
 
 export interface EntryRow extends WhitelistEntry {
@@ -17,6 +17,7 @@ export interface EntryRow extends WhitelistEntry {
 export interface PickerOption {
   value: string;
   label: string;
+  free?: boolean | null;
 }
 
 export const MAX_ENTRIES = 64;
@@ -28,11 +29,16 @@ const same = (a: WhitelistEntry, b: WhitelistEntry): boolean => a.harness === b.
 
 // Каталоги нескольких машин сливаются: харнесс и модель берутся один раз.
 export function mergeCatalog(machines: { harnesses: CatalogHarness[] }[]): CatalogHarness[] {
-  const out = new Map<string, { id: string; title: string; models: Map<string, { id: string; title: string }> }>();
+  const out = new Map<string, { id: string; title: string; models: Map<string, CatalogHarness["models"][number]> }>();
   for (const machine of machines) {
     for (const harness of machine.harnesses) {
       const slot = out.get(harness.id) ?? { id: harness.id, title: harness.title, models: new Map() };
-      for (const model of harness.models) if (!slot.models.has(model.id)) slot.models.set(model.id, { id: model.id, title: model.title });
+      for (const model of harness.models) {
+        const known = slot.models.get(model.id);
+        if (!known) slot.models.set(model.id, { id: model.id, title: model.title, free: model.free });
+        // Старый воркер о цене не говорит: признак берётся у машины, которая его знает.
+        else known.free ??= model.free;
+      }
       out.set(harness.id, slot);
     }
   }
@@ -59,7 +65,7 @@ export function harnessOptions(catalog: CatalogHarness[]): PickerOption[] {
 
 export function modelOptions(catalog: CatalogHarness[], harnessId: string): PickerOption[] {
   const models = catalog.find((item) => item.id === harnessId)?.models ?? [];
-  return [{ value: DEFAULT_MODEL, label: DEFAULT_MODEL_LABEL }, ...models.map((model) => ({ value: model.id, label: model.title }))];
+  return [{ value: DEFAULT_MODEL, label: DEFAULT_MODEL_LABEL }, ...models.map((model) => ({ value: model.id, label: model.title, free: model.free }))];
 }
 
 export type AddResult = { ok: true; entries: WhitelistEntry[] } | { ok: false; error: string };

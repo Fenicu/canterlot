@@ -36,6 +36,7 @@
 	import Button from '#lib/ui/Button.svelte';
 	import IconButton from '#lib/ui/IconButton.svelte';
 	import Select from '#lib/ui/Select.svelte';
+	import ModelPicker from '#lib/models/ModelPicker.svelte';
 	import ModelResolutionNote from '../sessions/ModelResolutionNote.svelte';
 	import { catalogModelLabel, sessionResolutionNote, type PreviousResolution } from '#lib/format/modelResolution.js';
 	import Textarea from '#lib/ui/Textarea.svelte';
@@ -233,9 +234,9 @@
 
 	// Модель сессии могли убрать из каталога: она остаётся видна, пока владелец не выберет другую.
 	const modelOptions = $derived([
-		...availableModels.map((m) => ({ value: m.id, label: catalogModelLabel(m) })),
+		...availableModels.map((m) => ({ value: m.id, label: catalogModelLabel(m), free: 'free' in m ? m.free : null })),
 		...(effective.model && !availableModels.some((m) => m.id === effective.model)
-			? [{ value: effective.model, label: modelLabel(effective.model) }]
+			? [{ value: effective.model, label: modelLabel(effective.model), missing: true }]
 			: [])
 	]);
 	const effortOptions = $derived(availableEfforts.map((value) => ({ value, label: effortLabel(value) })));
@@ -362,10 +363,11 @@
 		</div>
 
 		<div class="pair">
-			<Select
+			<ModelPicker
 				id="model"
 				name="model"
 				label="Модель"
+				harness={harnessId}
 				options={modelOptions}
 				bind:value={selectedModel}
 				disabled={locked}

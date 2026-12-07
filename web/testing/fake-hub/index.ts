@@ -1,6 +1,6 @@
 export { FakeHub } from './hub';
 export { FakeHubApi, type FakePreset, type FakePresetOrigin } from './api';
-export { leaseEntry, limitForecast, machineWatchSeed, rememberDelegation, seedConversation, seedHistory, seedLease, seedMachine, seedMachineWatch, seedPresets, streamAnswer, type MachineWatchSeed } from './seed';
+export { leaseEntry, limitForecast, machineWatchSeed, rememberDelegation, seedConversation, seedHistory, seedLease, seedMachine, seedMachineWatch, seedOpenRouterMachine, seedPresets, streamAnswer, type MachineWatchSeed } from './seed';
 export { changeJob, seedJob, type FakeJob } from './jobs';
 export { installCloudRoutes, seedCloud, seedCloudCard, seedCloudWindow, seedEndedWindow, seedPreemptedPair, type CloudCardSeed, type CloudSeed, type FakeCloudBudget, type FakeCloudCard, type FakeCloudWindow } from './cloud';
 export { FakeClock } from './state';

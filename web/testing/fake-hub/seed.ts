@@ -167,6 +167,41 @@ export function seedMachine(api: FakeHubApi, patch: Partial<MachineRecord> = {})
 	return machine;
 }
 
+type CatalogModels = MachineRecord['harnesses'][number]['models'];
+
+/** Вымышленный длинный каталог OpenCode через OpenRouter: на нём виден лист выбора модели. */
+function openRouterModels(): CatalogModels {
+	const efforts = ['default'];
+	const vendors = ['acme', 'borealis', 'cobalt', 'dunlin', 'ember', 'fjord'];
+	const families = ['swift', 'coder', 'chat', 'reason'];
+	const title = (word: string): string => word.charAt(0).toUpperCase() + word.slice(1);
+	const models: CatalogModels = [
+		{ id: 'opencode-go/muse-spark', title: 'Muse Spark', efforts },
+		{ id: 'opencode-go/muse-glow', title: 'Muse Glow', efforts }
+	];
+	for (const vendor of vendors) {
+		for (const family of families) {
+			const id = `openrouter/${vendor}/${family}`;
+			const name = `${title(vendor)} ${title(family)}`;
+			models.push({ id, title: name, efforts, free: false });
+			if (family === 'swift' || family === 'chat') models.push({ id: `${id}:free`, title: `${name} (free)`, efforts, free: true });
+		}
+	}
+	return models;
+}
+
+export function seedOpenRouterMachine(api: FakeHubApi, patch: Partial<MachineRecord> = {}): MachineRecord {
+	const machine = seedMachine(api, {
+		name: 'machine-b',
+		harnesses: [
+			{ id: 'opencode', title: 'OpenCode', provider: 'opencode', models: openRouterModels(), permission_modes: ['owner', 'ask', 'bypass', 'read_only'] }
+		],
+		...patch
+	});
+	// Без `pilot_v1` форма новой сессии машину не даёт выбрать, а `seedMachine` возможности не переносит.
+	return Object.assign(machine, { capabilities: patch.capabilities ?? ['pilot_v1'] });
+}
+
 type LeaseState = NonNullable<MachineRecord['lease']>;
 type LeaseEntry = LeaseState['holders'][number];
 

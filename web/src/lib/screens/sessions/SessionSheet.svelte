@@ -17,6 +17,7 @@
   import Field from '#lib/ui/Field.svelte';
   import Icon from '#lib/ui/Icon.svelte';
   import IconButton from '#lib/ui/IconButton.svelte';
+  import { loadLazy } from '#lib/pwa/lazy.js';
   import Select from '#lib/ui/Select.svelte';
   import Sheet from '#lib/ui/Sheet.svelte';
   import Textarea from '#lib/ui/Textarea.svelte';
@@ -24,6 +25,8 @@
   import { dismissable, type DismissReason } from '#lib/ui/dismiss.js';
   import type { ListRow } from '#lib/stores/list.svelte.js';
   import type { MachineRecord } from '#lib/stores/machines.svelte.js';
+  import type { ModelOption } from '#lib/models/picker.js';
+  import type { Component } from 'svelte';
   import { turnRunning, turnText, type Activity } from './activityText';
   import { COLOR_KEYS, COLOR_NAMES } from './colors';
   import { groupPinAt } from './grouping';
@@ -68,6 +71,20 @@
   let chosen = $state(seed.color ?? 'neutral');
   let members = $state(seed.groups.slice());
   let model = $state(seed.model ?? 'opus');
+  type ModelPickerProps = {
+    id?: string;
+    label: string;
+    harness: string;
+    options: ModelOption[];
+    value?: string;
+    disabled?: boolean;
+    onchange?: (value: string) => void;
+  };
+  // Список моделей нужен только после раскрытия настроек: он грузится куском, а не вместе со списком сессий.
+  let ModelPicker = $state<Component<ModelPickerProps> | null>(null);
+  $effect(() => {
+    if (!ModelPicker) void loadLazy(() => import('#lib/models/ModelPicker.svelte'), (value) => { ModelPicker = value; });
+  });
   let effort = $state(seed.effort ?? 'medium');
   let permission = $state(permissionValue(seed.permission_mode));
   let crunch = $state(seed.crunch?.enabled ?? false);
@@ -145,7 +162,7 @@
   });
   const harness = $derived(machine?.harnesses.find((entry) => entry.id === item.harness.id));
   const known = (values: string[], current: string) => (values.includes(current) ? values : [current, ...values]);
-  const modelOptions = $derived(known(harness?.models.map((entry) => entry.id) ?? [], model).map((value) => { const entry = harness?.models.find((candidate) => candidate.id === value); return { value, label: entry ? catalogModelLabel(entry) : value }; }));
+  const modelOptions = $derived(known(harness?.models.map((entry) => entry.id) ?? [], model).map((value) => { const entry = harness?.models.find((candidate) => candidate.id === value); return { value, label: entry ? catalogModelLabel(entry) : value, free: entry?.free, missing: !entry }; }));
   const effortOptions = $derived(known(harness?.models.find((entry) => entry.id === model)?.efforts ?? ['low', 'medium', 'high'], effort).map((value) => ({ value, label: effortLabel(value) })));
   const permissionOptions = $derived(known(
     harness?.permission_modes ?? [...PERMISSION_MODES],
@@ -439,7 +456,7 @@
       <Disclosure flat icon="sliders" title="Настройки сессии">
         <div class="fields">
           <div class="pair">
-            <Select id="sheet-model" label="Модель" options={modelOptions} bind:value={model} onchange={() => void saveModel(model)} />
+            {#if ModelPicker}<ModelPicker id="sheet-model" label="Модель" harness={item.harness.id} options={modelOptions} bind:value={model} onchange={(next) => void saveModel(next)} />{/if}
             <Select id="sheet-effort" label="Усилие" options={effortOptions} bind:value={effort} onchange={() => void saveEffort(effort)} />
           </div>
           <ModelResolutionNote entry={harness?.models.find((entry) => entry.id === model)} />

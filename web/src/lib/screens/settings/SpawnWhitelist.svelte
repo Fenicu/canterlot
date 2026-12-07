@@ -3,6 +3,7 @@
   import { resolve } from '$app/paths';
   import { getSpawnWhitelist, listMachines, putSpawnWhitelist } from '#lib/api/client.js';
   import { ApiError } from '#lib/api/http.js';
+  import ModelPicker from '#lib/models/ModelPicker.svelte';
   import Button from '#lib/ui/Button.svelte';
   import Pill from '#lib/ui/Pill.svelte';
   import Select from '#lib/ui/Select.svelte';
@@ -77,7 +78,7 @@
     <p class="note">Остальное агент запрашивает карточкой</p>
     <div class="add">
       <Select label="Агент" options={harnesses} bind:value={harness} disabled={harnesses.length === 0} />
-      <Select label="Модель" options={models} bind:value={model} disabled={harnesses.length === 0} />
+      <ModelPicker label="Модель" {harness} options={models} bind:value={model} disabled={harnesses.length === 0} />
       {#if harnesses.length === 0}<Button disabled reason="Нет машин с каталогом моделей">Добавить</Button>{:else}<Button onclick={add}>Добавить</Button>{/if}
     </div>
     {#if addError}<p class="error" role="alert">{addError}</p>{/if}

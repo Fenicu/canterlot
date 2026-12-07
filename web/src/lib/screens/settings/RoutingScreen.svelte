@@ -10,6 +10,7 @@
   import { ApiError } from '#lib/api/http.js';
   import { effortLabel } from '#lib/format/labels.js';
   import { KIMI_DEFAULT_THRESHOLDS } from '#lib/limits/registry.js';
+  import ModelPicker from '#lib/models/ModelPicker.svelte';
   import { limitDisplay, loadLimitDisplay } from '#lib/limits/store.svelte.js';
   import { durationMs, easing } from '#lib/motion.js';
   import { catalogTitles, pairName } from '#lib/routing/decision.js';
@@ -257,7 +258,7 @@
                     <summary>Настройки кандидата</summary>
                     <div class="grid">
                       <Select label="Агент" options={withCurrent(harnesses, candidate.harness)} bind:value={candidate.harness} />
-                      <Select label="Модель" options={withCurrent(modelOptions(catalog, candidate.harness), candidate.model)} bind:value={candidate.model} />
+                      <ModelPicker label="Модель" harness={candidate.harness} options={modelOptions(catalog, candidate.harness)} bind:value={candidate.model} />
                       <Select label="Усилие" options={effortOptions} bind:value={candidate.effort} />
                       <div class="levels" role="group" aria-label="Уровни задачи">
                         <span class="label">Уровни (пусто — любые)</span>
@@ -295,7 +296,7 @@
             </ol>
             <div class="add">
               <Select label="Агент" options={harnesses} value={pickFor(task).harness} onchange={(event) => (picks = { ...picks, [task.uid]: { harness: event.currentTarget.value, model: 'default' } })} />
-              <Select label="Модель" options={modelOptions(catalog, pickFor(task).harness)} value={pickFor(task).model} onchange={(event) => (picks = { ...picks, [task.uid]: { ...pickFor(task), model: event.currentTarget.value } })} />
+              <ModelPicker label="Модель" harness={pickFor(task).harness} options={modelOptions(catalog, pickFor(task).harness)} value={pickFor(task).model} onchange={(model) => (picks = { ...picks, [task.uid]: { ...pickFor(task), model } })} />
               {#if task.candidates.length >= MAX_CANDIDATES}
                 <Button disabled reason="Не больше {MAX_CANDIDATES} кандидатов">Добавить кандидата</Button>
               {:else}

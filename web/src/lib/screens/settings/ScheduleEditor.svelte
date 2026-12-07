@@ -5,6 +5,7 @@
   import { ApiError } from '#lib/api/http.js';
   import { catalogModelLabel } from '#lib/format/modelResolution.js';
   import { DEFAULT_PERMISSION_MODE, effortLabel, permissionLabel, permissionPickerHint } from '#lib/format/labels.js';
+  import ModelPicker from '#lib/models/ModelPicker.svelte';
   import type { Runtime } from '#lib/app/runtime.js';
   import type { SchedulesStore } from '#lib/stores/schedules.svelte.js';
   import Button from '#lib/ui/Button.svelte';
@@ -127,7 +128,7 @@
     { value: '', label: 'По умолчанию' },
     ...['low', 'medium', 'high', 'xhigh'].map((value) => ({ value, label: value }))
   ]);
-  const modelOptions = $derived([{ value: '', label: 'Выбрать' }, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item) }))]);
+  const modelOptions = $derived([{ value: '', label: 'Выбрать' }, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item), free: item.free }))]);
   const effortOptions = $derived([{ value: '', label: 'Выбрать' }, ...efforts.map((item) => ({ value: item, label: effortLabel(item) }))]);
   const permissionOptions = $derived(permissions.map((value) => ({ value, label: permissionLabel(value) })));
   const presetOptions = $derived(presets.map((item) => ({ value: item.id, label: item.title })));
@@ -328,7 +329,7 @@
           <Segmented name="schedule-harness" label="Агент" options={harnesses.map((item) => ({ value: item.id, label: item.title }))} bind:value={harness} />
         {/if}
         <div class="pair">
-          <Select label="Модель" options={modelOptions} bind:value={modelId} />
+          <ModelPicker label="Модель" {harness} options={modelOptions} bind:value={modelId} />
           <Select label="Усилие" options={effortOptions} bind:value={effort} />
         </div>
       {/if}

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { NO_MODELS_HINT, effortLabel, modelImagesNote } from '#lib/format/labels.js';
   import { catalogModelLabel } from '#lib/format/modelResolution.js';
+  import ModelPicker from '#lib/models/ModelPicker.svelte';
   import type { MachineRecord } from '#lib/stores/machines.svelte.js';
   import Select from '#lib/ui/Select.svelte';
   import ModelResolutionNote from './ModelResolutionNote.svelte';
@@ -19,13 +20,13 @@
   } = $props();
 
   const entry = $derived(models.find((item) => item.id === modelId));
-  const modelOptions = $derived([{ value: '', label: 'Выбрать' }, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item) }))]);
+  const modelOptions = $derived([{ value: '', label: 'Выбрать' }, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item), free: item.free }))]);
   const effortOptions = $derived([{ value: '', label: 'Выбрать' }, ...(entry?.efforts ?? []).map((item) => ({ value: item, label: effortLabel(item) }))]);
   const imagesNote = $derived(modelImagesNote(entry?.images));
 </script>
 
 <div class="pair">
-  <Select label="Модель" options={modelOptions} bind:value={modelId} />
+  <ModelPicker label="Модель" {harness} options={modelOptions} bind:value={modelId} />
   <Select label="Усилие" options={effortOptions} bind:value={effort} />
 </div>
 <ModelResolutionNote {entry} />
