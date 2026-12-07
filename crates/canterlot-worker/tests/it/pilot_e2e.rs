@@ -347,6 +347,17 @@ async fn crunch_five_hour_end_to_end() {
         h["reason"] == "quota_exhausted" && h["window"] == "five_hour" && h["provider"] == "claude"
     })
     .await;
+    // Момент пробуждения читается сразу: каждая попытка планировщика переносит `run_at`
+    // дальше по отсрочке повтора, и позднее чтение застало бы уже перенесённое будущее
+    // вместо исходного сброса. Заявка до сброса не трогается: планировщик берёт только
+    // задания с `run_at <= now`.
+    let (job, wake_run_at): (Uuid, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+        "select id,run_at from scheduled_jobs where conversation_id=$1 and kind='wake' and state='pending'",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     ws.wait_event("limit_reached over WSS", &chat, "limit_reached", |_| true)
         .await;
     let held = p.detail(id).await;
@@ -360,13 +371,6 @@ async fn crunch_five_hour_end_to_end() {
         .clone();
     assert_eq!(hold["provider"], "claude");
     assert_eq!(hold["window"], "five_hour");
-    let (job, wake_run_at): (Uuid, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
-        "select id,run_at from scheduled_jobs where conversation_id=$1 and kind='wake' and state='pending'",
-    )
-    .bind(id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
     until("activity quota_paused", async || {
         p.detail(id).await["activity"]["state"] == "quota_paused"
     })
