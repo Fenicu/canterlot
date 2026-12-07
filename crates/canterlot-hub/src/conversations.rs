@@ -1,7 +1,7 @@
 use crate::{
     activity,
     branches::{self, BranchError, BranchFrom},
-    config::LimitsConfig,
+    config::{GuardsConfig, LimitsConfig},
     delivery::SubmitError,
     events::{self, NewEvent, Scope},
     executions::{self, StartedExecution},
@@ -12,6 +12,7 @@ use crate::{
         CAPABILITY_CLAUDE_HISTORIES_V1, CAPABILITY_INSTRUCTIONS_V1, CAPABILITY_SESSION_TOOLS_V1,
         Registry,
     },
+    session_tools::{guard, routing},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
@@ -72,6 +73,35 @@ pub struct ParentLink {
 pub struct WorktreeSource {
     pub base: String,
 }
+/// Выбор исполнителя по политике владельца вместо харнесса, модели и усилия в запросе.
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RouteChoice {
+    pub task_type: String,
+    pub level: Option<String>,
+}
+/// Настройки хаба для выбора исполнителя корневой сессии.
+#[derive(Clone)]
+pub struct RouteSettings {
+    /// `[orchestrator.routing] enabled`.
+    pub enabled: bool,
+    pub stale: std::time::Duration,
+    pub guards: GuardsConfig,
+}
+/// Почему сессию по маршруту сейчас не создать: очереди у корневой сессии нет.
+#[derive(Debug)]
+pub enum RouteRefusal {
+    Disabled,
+    UnknownTask,
+    NoExecutor {
+        considered: Vec<routing::Considered>,
+        reset: Option<DateTime<Utc>>,
+    },
+    /// Страж машины: нарушенные пороги его же словами.
+    MachineBusy {
+        violations: Vec<String>,
+    },
+}
 #[derive(Serialize, Deserialize, ToSchema)]
 pub struct Created {
     pub conversation_id: Uuid,
@@ -113,6 +143,8 @@ pub enum CreateError {
     DomainMismatch,
     #[error("invalid request")]
     Invalid(&'static str),
+    #[error("route refused")]
+    Route(RouteRefusal),
     /// Ветку с этого сообщения создать нельзя.
     #[error("branch refused")]
     Branch(BranchError),
@@ -1106,6 +1138,133 @@ pub async fn create(
                     }
                     None => create_in_tx(conn, req, limits, correlation_id, &registry).await,
                 }
+            })
+        },
+    )
+    .await?;
+    Ok(outcome.value)
+}
+/// Машина, на которой владелец может начать сессию: своя и не раннер.
+pub(crate) async fn session_machine(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    machine: Uuid,
+) -> Result<(), CreateError> {
+    let role: Option<String> =
+        sqlx::query_scalar("select role from machines where id=$1 and owner_id=$2")
+            .bind(machine)
+            .bind(owner)
+            .fetch_optional(conn)
+            .await?;
+    match role.as_deref() {
+        None => Err(CreateError::MachineNotFound),
+        Some(crate::machines::ROLE_RUNNER) => Err(CreateError::MachineIsRunner),
+        Some(_) => Ok(()),
+    }
+}
+/// Исполнитель корневой сессии по политике: тот же выбор и тот же страж машины, что у запуска
+/// делегата. Автопинок, сторож и пресет политики остаются делегатам: сохранённый разбор их не
+/// называет.
+async fn choose_executor(
+    conn: &mut PgConnection,
+    req: &NewConversation,
+    choice: &RouteChoice,
+    settings: &RouteSettings,
+) -> Result<routing::Decision, CreateError> {
+    if !settings.enabled {
+        return Err(CreateError::Route(RouteRefusal::Disabled));
+    }
+    session_machine(conn, req.owner_id, req.machine_id).await?;
+    let (policy, revision) = routing::load_policy(conn, req.owner_id).await?;
+    let request = routing::root_request(
+        &choice.task_type,
+        choice.level.as_deref(),
+        &req.workdir,
+        req.permission_mode.as_deref(),
+    );
+    let now = Utc::now();
+    let decision = routing::route_on_machine(
+        conn,
+        req.owner_id,
+        req.machine_id,
+        &policy,
+        revision,
+        &request,
+        settings.stale,
+        now,
+    )
+    .await?
+    .map_err(|error| {
+        CreateError::Route(match error {
+            routing::RouteError::UnknownTask { .. } => RouteRefusal::UnknownTask,
+            routing::RouteError::NoExecutor { considered, reset } => {
+                RouteRefusal::NoExecutor { considered, reset }
+            }
+        })
+    })?;
+    let guard = guard::check_in_tx(
+        conn,
+        req.owner_id,
+        req.machine_id,
+        None,
+        &settings.guards,
+        now,
+    )
+    .await?;
+    if guard.blocked() {
+        return Err(CreateError::Route(RouteRefusal::MachineBusy {
+            violations: guard.violations,
+        }));
+    }
+    Ok(routing::Decision {
+        nudge: Value::Bool(false),
+        watchdog_minutes: None,
+        preset: None,
+        ..decision
+    })
+}
+/// Корневая сессия с исполнителем по маршруту: `harness`, `model` и `effort` запроса пусты и
+/// заполняются выбором в той же транзакции. Отпечаток идемпотентности берётся от запроса с
+/// `route`, а не от выбора: повтор отдаёт ту же сессию, даже если лимиты с тех пор изменились.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_routed(
+    pool: &PgPool,
+    key: &str,
+    req: NewConversation,
+    choice: RouteChoice,
+    settings: RouteSettings,
+    limits: &LimitsConfig,
+    correlation_id: Uuid,
+    registry: &Registry,
+) -> Result<Created, CreateError> {
+    let mut request = serde_json::to_value(&req).expect("create request");
+    request["route"] = serde_json::to_value(&choice).expect("route choice");
+    let limits = limits.clone();
+    let registry = registry.clone();
+    let outcome = idempotency::run_in_tx(
+        pool,
+        req.owner_id,
+        key,
+        "create_conversation",
+        &request,
+        None,
+        move |conn| {
+            let registry = registry.clone();
+            Box::pin(async move {
+                let mut req = req;
+                // До чтения занятости: два создания подряд не проходят один предел параллельности.
+                lock_owner(conn, req.owner_id).await?;
+                let decision = choose_executor(conn, &req, &choice, &settings).await?;
+                req.harness = decision.harness.clone();
+                req.model = decision.model.clone();
+                req.effort = decision.effort.clone();
+                let created = create_in_tx(conn, req, limits, correlation_id, &registry).await?;
+                sqlx::query("update conversations set routing=$2 where id=$1")
+                    .bind(created.conversation_id)
+                    .bind(sqlx::types::Json(&decision))
+                    .execute(&mut *conn)
+                    .await?;
+                Ok::<_, CreateError>(created)
             })
         },
     )

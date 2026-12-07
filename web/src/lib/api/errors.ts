@@ -401,6 +401,10 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "none",
     message: "Нет доступного исполнителя",
   },
+  machine_busy: {
+    action: "none",
+    message: "Машине не хватает ресурсов для новой сессии",
+  },
   not_delegated: {
     action: "none",
     message: "Сессия не запущена агентом",

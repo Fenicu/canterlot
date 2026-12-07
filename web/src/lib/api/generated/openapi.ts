@@ -3669,16 +3669,18 @@ export interface components {
             branch_from?: components["schemas"]["BranchFrom"] | null;
             color?: string | null;
             crunch?: components["schemas"]["CrunchSetting"];
-            effort: string;
+            effort?: string | null;
             group_ids?: string[];
-            harness: string;
+            /** @description `harness`, `model` и `effort` обязательны без `route` и запрещены с ним. */
+            harness?: string | null;
             instruction_profile?: string | null;
             /** Format: uuid */
             machine_id: string;
-            model: string;
+            model?: string | null;
             permission_mode?: string | null;
             /** @description Продолжить готовую историю Claude Code: только её идентификатор. */
             resume_native_id?: string | null;
+            route?: components["schemas"]["RouteChoice"] | null;
             start?: boolean;
             title?: string | null;
             workdir: string;
@@ -3891,7 +3893,7 @@ export interface components {
             scope: components["schemas"]["ErrorScope"];
         };
         /** @enum {string} */
-        ErrorCode: "unauthenticated" | "invalid_credentials" | "too_many_attempts" | "session_revoked" | "session_expired" | "reauth_required" | "wrong_password" | "qr_expired" | "qr_approvals_exhausted" | "passkey_rejected" | "no_passkeys" | "passkeys_unavailable" | "origin_rejected" | "invalid_request" | "invalid_offset" | "not_found" | "method_not_allowed" | "idempotency_conflict" | "draft_revision_conflict" | "stale_revision" | "decision_conflict" | "request_not_open" | "decision_invalid" | "cloud_hours_out_of_range" | "resource_limit" | "not_implemented" | "too_many_requests" | "db_unavailable" | "internal" | "queue_full" | "conversation_closed" | "execution_already_live" | "invalid_state" | "not_pending" | "schedule_time_out_of_range" | "too_many_scheduled" | "schedule_invalid" | "schedule_revision_conflict" | "machine_not_found" | "machine_unavailable" | "machine_is_runner" | "machine_not_pending" | "ca_unavailable" | "enroll_endpoint_missing" | "system_conversation" | "machine_offline" | "changed_on_disk" | "too_large" | "invalid_encoding" | "symlink" | "not_regular" | "outside_root" | "parent_missing" | "create_not_allowed" | "not_open" | "not_delivered" | "limit" | "capability_missing" | "limits_mismatch" | "harness_unknown" | "model_unknown" | "effort_not_allowed" | "permission_mode_unknown" | "codex_sandbox_unavailable" | "settings_midsession_unsupported" | "profile_unknown" | "workdir_not_allowed" | "resume_harness_unsupported" | "group_not_found" | "group_name_taken" | "archive_active" | "conversation_deleted" | "conversation_live" | "attachment_not_ready" | "attachment_not_uploadable" | "attachment_unsupported" | "attachment_unavailable" | "offset_mismatch" | "upload_in_progress" | "checksum_mismatch" | "attachment_conflict" | "preset_not_found" | "preset_builtin" | "preset_revision_conflict" | "preset_title_taken" | "preset_limit_reached" | "preset_invalid" | "message_snippet_not_found" | "message_snippet_revision_conflict" | "message_snippet_title_taken" | "message_snippet_limit_reached" | "message_snippet_invalid" | "spawn_whitelist_invalid" | "limit_settings_invalid" | "provider_billing_invalid" | "routing_policy_invalid" | "routing_policy_conflict" | "task_type_unknown" | "no_executor_available" | "not_delegated" | "worktree_removed" | "worktree_not_removed" | "too_many_terms" | "term_empty" | "term_too_long" | "duplicate_term" | "version_conflict" | "looks_like_secret" | "subject_exists" | "domain_full" | "bad_level" | "not_latest" | "not_enabled" | "unavailable" | "running" | "half_updated" | "downgrade_refused" | "unknown_release" | "no_restore" | "environment_mismatch" | "low_disk" | "verify_failed" | "file_dropped" | "prepare_timeout" | "updater_rejected";
+        ErrorCode: "unauthenticated" | "invalid_credentials" | "too_many_attempts" | "session_revoked" | "session_expired" | "reauth_required" | "wrong_password" | "qr_expired" | "qr_approvals_exhausted" | "passkey_rejected" | "no_passkeys" | "passkeys_unavailable" | "origin_rejected" | "invalid_request" | "invalid_offset" | "not_found" | "method_not_allowed" | "idempotency_conflict" | "draft_revision_conflict" | "stale_revision" | "decision_conflict" | "request_not_open" | "decision_invalid" | "cloud_hours_out_of_range" | "resource_limit" | "not_implemented" | "too_many_requests" | "db_unavailable" | "internal" | "queue_full" | "conversation_closed" | "execution_already_live" | "invalid_state" | "not_pending" | "schedule_time_out_of_range" | "too_many_scheduled" | "schedule_invalid" | "schedule_revision_conflict" | "machine_not_found" | "machine_unavailable" | "machine_is_runner" | "machine_not_pending" | "ca_unavailable" | "enroll_endpoint_missing" | "system_conversation" | "machine_offline" | "changed_on_disk" | "too_large" | "invalid_encoding" | "symlink" | "not_regular" | "outside_root" | "parent_missing" | "create_not_allowed" | "not_open" | "not_delivered" | "limit" | "capability_missing" | "limits_mismatch" | "harness_unknown" | "model_unknown" | "effort_not_allowed" | "permission_mode_unknown" | "codex_sandbox_unavailable" | "settings_midsession_unsupported" | "profile_unknown" | "workdir_not_allowed" | "resume_harness_unsupported" | "group_not_found" | "group_name_taken" | "archive_active" | "conversation_deleted" | "conversation_live" | "attachment_not_ready" | "attachment_not_uploadable" | "attachment_unsupported" | "attachment_unavailable" | "offset_mismatch" | "upload_in_progress" | "checksum_mismatch" | "attachment_conflict" | "preset_not_found" | "preset_builtin" | "preset_revision_conflict" | "preset_title_taken" | "preset_limit_reached" | "preset_invalid" | "message_snippet_not_found" | "message_snippet_revision_conflict" | "message_snippet_title_taken" | "message_snippet_limit_reached" | "message_snippet_invalid" | "spawn_whitelist_invalid" | "limit_settings_invalid" | "provider_billing_invalid" | "routing_policy_invalid" | "routing_policy_conflict" | "task_type_unknown" | "no_executor_available" | "machine_busy" | "not_delegated" | "worktree_removed" | "worktree_not_removed" | "too_many_terms" | "term_empty" | "term_too_long" | "duplicate_term" | "version_conflict" | "looks_like_secret" | "subject_exists" | "domain_full" | "bad_level" | "not_latest" | "not_enabled" | "unavailable" | "running" | "half_updated" | "downgrade_refused" | "unknown_release" | "no_restore" | "environment_mismatch" | "low_disk" | "verify_failed" | "file_dropped" | "prepare_timeout" | "updater_rejected";
         /** @description Детали ответа владельцу; содержимое решения не должно попадать в журналы ошибок. */
         ErrorDetails: {
             /** @description Разбор кандидатов маршрута (`no_executor_available`): не текст в `reason`. */
@@ -3947,6 +3949,8 @@ export interface components {
             retry_after_seconds?: number;
             /** @description Отказ «Запустить сейчас» (`spawn_refused`): код, сообщение и состояние элемента. */
             spawn_refusal?: components["schemas"]["SpawnRefusal"];
+            /** @description Нарушенные пороги стража машины (`machine_busy`). */
+            violations?: string[];
             winner_decision?: components["schemas"]["DecisionBody"];
         };
         ErrorEnvelope: {
@@ -6475,6 +6479,11 @@ export interface components {
             state: components["schemas"]["RewindState"];
             truncated: boolean;
         };
+        /** @description Выбор исполнителя по политике владельца вместо харнесса, модели и усилия в запросе. */
+        RouteChoice: {
+            level?: string | null;
+            task_type: string;
+        };
         RouteTarget: {
             level?: string | null;
             task_type: string;
@@ -6518,9 +6527,17 @@ export interface components {
             /** Format: int64 */
             revision: number;
         };
-        /** @description Предпросмотр выбора для типа задачи; `workdir` переопределяет каталог родителя. */
+        /**
+         * @description Предпросмотр выбора для типа задачи; `workdir` переопределяет каталог последней сессии.
+         *     С `machine_id` это предпросмотр новой сессии владельца на этой машине: тот же выбор, что
+         *     сделает создание с `route`.
+         */
         RoutingPreviewBody: {
             level?: string | null;
+            /** Format: uuid */
+            machine_id?: string | null;
+            /** @description Режим разрешений новой сессии; только вместе с `machine_id`, без него — `bypass`. */
+            permission_mode?: string | null;
             task_type: string;
             workdir?: string | null;
         };
@@ -9696,6 +9713,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Created"];
+                };
+            };
+            /** @description Нет машины или неизвестный тип задачи маршрута */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Машина не готова; machine_busy — сессию по маршруту не пускает страж машины */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Отказ каталога или no_executor_available маршрута */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */

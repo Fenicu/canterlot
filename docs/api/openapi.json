@@ -3735,6 +3735,63 @@
               }
             }
           },
+          "404": {
+            "description": "Нет машины или неизвестный тип задачи маршрута",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Машина не готова; machine_busy — сессию по маршруту не пускает страж машины",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Отказ каталога или no_executor_available маршрута",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
           "default": {
             "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
             "headers": {
@@ -20172,10 +20229,7 @@
         "type": "object",
         "required": [
           "machine_id",
-          "harness",
-          "workdir",
-          "model",
-          "effort"
+          "workdir"
         ],
         "properties": {
           "branch_from": {
@@ -20199,7 +20253,10 @@
             "$ref": "#/components/schemas/CrunchSetting"
           },
           "effort": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "group_ids": {
             "type": "array",
@@ -20209,7 +20266,11 @@
             }
           },
           "harness": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`harness`, `model` и `effort` обязательны без `route` и запрещены с ним."
           },
           "instruction_profile": {
             "type": [
@@ -20222,7 +20283,10 @@
             "format": "uuid"
           },
           "model": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "permission_mode": {
             "type": [
@@ -20236,6 +20300,17 @@
               "null"
             ],
             "description": "Продолжить готовую историю Claude Code: только её идентификатор."
+          },
+          "route": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RouteChoice",
+                "description": "Исполнителя выбирает политика маршрутизации владельца; без `resume_native_id` и\n`branch_from`."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "start": {
             "type": "boolean"
@@ -21075,6 +21150,7 @@
           "routing_policy_conflict",
           "task_type_unknown",
           "no_executor_available",
+          "machine_busy",
           "not_delegated",
           "worktree_removed",
           "worktree_not_removed",
@@ -21190,6 +21266,13 @@
           "spawn_refusal": {
             "$ref": "#/components/schemas/SpawnRefusal",
             "description": "Отказ «Запустить сейчас» (`spawn_refused`): код, сообщение и состояние элемента."
+          },
+          "violations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Нарушенные пороги стража машины (`machine_busy`)."
           },
           "winner_decision": {
             "$ref": "#/components/schemas/DecisionBody"
@@ -29388,6 +29471,25 @@
           }
         }
       },
+      "RouteChoice": {
+        "type": "object",
+        "description": "Выбор исполнителя по политике владельца вместо харнесса, модели и усилия в запросе.",
+        "required": [
+          "task_type"
+        ],
+        "properties": {
+          "level": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_type": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
       "RouteTarget": {
         "type": "object",
         "required": [
@@ -29529,7 +29631,7 @@
       },
       "RoutingPreviewBody": {
         "type": "object",
-        "description": "Предпросмотр выбора для типа задачи; `workdir` переопределяет каталог родителя.",
+        "description": "Предпросмотр выбора для типа задачи; `workdir` переопределяет каталог последней сессии.\nС `machine_id` это предпросмотр новой сессии владельца на этой машине: тот же выбор, что\nсделает создание с `route`.",
         "required": [
           "task_type"
         ],
@@ -29539,6 +29641,20 @@
               "string",
               "null"
             ]
+          },
+          "machine_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "permission_mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Режим разрешений новой сессии; только вместе с `machine_id`, без него — `bypass`."
           },
           "task_type": {
             "type": "string"

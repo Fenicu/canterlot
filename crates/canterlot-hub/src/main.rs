@@ -884,6 +884,7 @@ async fn serve(
             activity,
             nudge_enabled: orchestrator.nudge.enabled,
             presence,
+            routing_enabled: orchestrator.routing.enabled,
             routing_stale: orchestrator.routing.stale_limits,
             guards: orchestrator.guards.clone(),
             session_tools: session_tools.clone(),

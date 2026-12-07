@@ -1,15 +1,16 @@
 use super::{
     AppState,
     auth::{Correlation, IdempotencyKey, Owner},
-    error::{ApiError, ErrorCode},
+    error::{ApiError, ErrorCode, invalid_field},
     extract::{ApiJson, ApiPath, ApiQuery},
 };
 use crate::branches::{self, BranchFrom, BranchPreview};
 use crate::conversations::{
     self, Attributes, ConversationDetail, Created, CrunchSetting, ListCursor, ListFilter, ListPage,
-    ListQuery, NewConversation, NotificationsMuteBody, SnoozeBody,
+    ListQuery, NewConversation, NotificationsMuteBody, RouteChoice, RouteSettings, SnoozeBody,
 };
 use crate::rewinds::{self, CreateRewind, RewindDetail, RewindPreview};
+use crate::session_tools::routing;
 use axum::{Json, extract::State, http::StatusCode};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
@@ -910,10 +911,14 @@ async fn decision(
 #[serde(deny_unknown_fields)]
 pub struct CreateBody {
     pub machine_id: Uuid,
-    pub harness: String,
+    /// `harness`, `model` и `effort` обязательны без `route` и запрещены с ним.
+    pub harness: Option<String>,
     pub workdir: String,
-    pub model: String,
-    pub effort: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Исполнителя выбирает политика маршрутизации владельца; без `resume_native_id` и
+    /// `branch_from`.
+    pub route: Option<RouteChoice>,
     pub permission_mode: Option<String>,
     pub instruction_profile: Option<String>,
     pub title: Option<String>,
@@ -955,7 +960,7 @@ pub struct ReadBody {
     #[schema(pattern = "^[0-9]+$")]
     pub seq: String,
 }
-#[utoipa::path(post,path="/api/v1/conversations",tag="conversations",params(("Idempotency-Key"=String,Header)),request_body=CreateBody,responses((status=201,description="Сессия создана",body=Created)))]
+#[utoipa::path(post,path="/api/v1/conversations",tag="conversations",params(("Idempotency-Key"=String,Header)),request_body=CreateBody,responses((status=201,description="Сессия создана",body=Created),(status=404,description="Нет машины или неизвестный тип задачи маршрута",body=super::error::ErrorEnvelope),(status=409,description="Машина не готова; machine_busy — сессию по маршруту не пускает страж машины",body=super::error::ErrorEnvelope),(status=422,description="Отказ каталога или no_executor_available маршрута",body=super::error::ErrorEnvelope)))]
 async fn create(
     State(s): State<AppState>,
     o: Owner,
@@ -963,35 +968,61 @@ async fn create(
     Correlation(c): Correlation,
     ApiJson(b): ApiJson<CreateBody>,
 ) -> Result<(StatusCode, Json<Created>), ApiError> {
+    let route = b.route;
+    let (harness, model, effort) = match (&route, b.harness, b.model, b.effort) {
+        (None, Some(harness), Some(model), Some(effort)) => (harness, model, effort),
+        (Some(choice), None, None, None)
+            if b.resume_native_id.is_none()
+                && b.branch_from.is_none()
+                && !choice.task_type.trim().is_empty()
+                && !choice.task_type.contains('\0')
+                && choice
+                    .level
+                    .as_deref()
+                    .is_none_or(|level| routing::LEVELS.contains(&level)) =>
+        {
+            Default::default()
+        }
+        (Some(_), ..) => return Err(invalid_field("route")),
+        (None, None, ..) => return Err(invalid_field("harness")),
+        (None, _, None, _) => return Err(invalid_field("model")),
+        (None, ..) => return Err(invalid_field("effort")),
+    };
     let registry = s.registry.clone();
-    let result = conversations::create(
-        &s.pool,
-        &key,
-        NewConversation {
-            owner_id: o.owner_id,
-            machine_id: b.machine_id,
-            harness: b.harness,
-            workdir: b.workdir,
-            model: b.model,
-            effort: b.effort,
-            permission_mode: b.permission_mode,
-            instruction_profile: b.instruction_profile,
-            title: b.title,
-            color: b.color,
-            group_ids: b.group_ids,
-            crunch: b.crunch,
-            start: b.start,
-            resume_native_id: b.resume_native_id,
-            parent: None,
-            worktree_source: None,
-            branch_from: b.branch_from,
-            canonical_workdir: false,
-        },
-        &s.limits,
-        c,
-        &registry,
-    )
-    .await?;
+    let request = NewConversation {
+        owner_id: o.owner_id,
+        machine_id: b.machine_id,
+        harness,
+        workdir: b.workdir,
+        model,
+        effort,
+        permission_mode: b.permission_mode,
+        instruction_profile: b.instruction_profile,
+        title: b.title,
+        color: b.color,
+        group_ids: b.group_ids,
+        crunch: b.crunch,
+        start: b.start,
+        resume_native_id: b.resume_native_id,
+        parent: None,
+        worktree_source: None,
+        branch_from: b.branch_from,
+        canonical_workdir: false,
+    };
+    let result = match route {
+        None => conversations::create(&s.pool, &key, request, &s.limits, c, &registry).await?,
+        Some(choice) => {
+            let settings = RouteSettings {
+                enabled: s.routing_enabled,
+                stale: s.routing_stale,
+                guards: s.guards.clone(),
+            };
+            conversations::create_routed(
+                &s.pool, &key, request, choice, settings, &s.limits, c, &registry,
+            )
+            .await?
+        }
+    };
     Ok((StatusCode::CREATED, Json(result)))
 }
 #[utoipa::path(get,path="/api/v1/conversations/{id}/branch",tag="conversations",params(("id"=Uuid,Path),BranchParams),

@@ -909,3 +909,309 @@ async fn degraded_provider_is_chosen_with_a_note() {
     );
     assert_eq!(answer["provider_status"]["level"], "degraded");
 }
+
+/// Приложение владельца и машина с каталогом: корневая сессия создаётся по HTTP.
+struct RootFx {
+    f: Fx,
+    client: TestClient,
+    anonymous: TestClient,
+    _session: FakeSession,
+    _dir: tempfile::TempDir,
+}
+
+impl RootFx {
+    async fn new(pool: PgPool, routing_enabled: bool) -> Self {
+        let (mut deps, dir) =
+            testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+        deps.routing_enabled = routing_enabled;
+        let f = Fx::for_owner(pool, deps.installation.owner_id).await;
+        let session = testkit::fake_session(&deps.registry, f.machine, &CAPABILITIES, true);
+        let router = http::router(http::AppState::new(deps));
+        Self {
+            f,
+            client: TestClient::in_process(router.clone()).as_owner(),
+            // Заголовки браузера без cookie сеанса.
+            anonymous: TestClient::in_process(router)
+                .with_header("Origin", testkit::TEST_ORIGIN)
+                .with_header("X-Canterlot-Client", "1"),
+            _session: session,
+            _dir: dir,
+        }
+    }
+
+    fn body(&self, route: Value) -> Value {
+        json!({"machine_id": self.f.machine, "workdir": "/tmp/w", "permission_mode": "bypass",
+               "route": route, "start": true})
+    }
+
+    async fn create(&self, key: &str, body: Value) -> testkit::TestResponse {
+        self.client
+            .send(Method::POST, "/api/v1/conversations", Some(key), Some(body))
+            .await
+    }
+
+    async fn preview(&self, body: Value) -> testkit::TestResponse {
+        self.client
+            .send(
+                Method::POST,
+                "/api/v1/routing-policy/preview",
+                None,
+                Some(body),
+            )
+            .await
+    }
+
+    async fn conversations(&self) -> i64 {
+        sqlx::query_scalar("select count(*) from conversations")
+            .fetch_one(&self.f.pool)
+            .await
+            .unwrap()
+    }
+}
+
+async fn exhaust_limits(pool: &PgPool) {
+    for provider in ["opencode", "claude", "codex"] {
+        sqlx::query(
+            "insert into provider_limits(provider,weekly_used_permille,weekly_observed_at,weekly_resets_at)
+             values($1,990,now(),now()+interval '1 hour') on conflict(provider,account) do update
+             set weekly_used_permille=990,weekly_observed_at=now(),weekly_resets_at=now()+interval '1 hour'",
+        )
+        .bind(provider)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn root_session_with_route_stores_the_resolved_executor() {
+    let pool = canterlot_hub::testkit::db().await;
+    let root = RootFx::new(pool, true).await;
+    let body = root.body(json!({"task_type": "bugfix", "level": "high"}));
+    let created = root.create("root_routed", body.clone()).await;
+    assert_eq!(created.status, 201, "{:?}", created.body);
+    let id: Uuid =
+        serde_json::from_value(created.json::<Value>()["conversation_id"].clone()).unwrap();
+    let row: (String, String, String, String, Option<Uuid>, Option<Value>) = sqlx::query_as(
+        "select harness,model,effort,permission_mode,parent_conversation_id,routing
+           from conversations where id=$1",
+    )
+    .bind(id)
+    .fetch_one(&root.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, "opencode");
+    assert_eq!(row.1, "opencode-go/deepseek-v4.1-flash");
+    assert_eq!(row.2, "high");
+    assert_eq!(row.3, "bypass");
+    assert_eq!(row.4, None);
+    let routing = row.5.expect("routing saved");
+    assert_eq!(routing["task_type"], "bugfix");
+    assert_eq!(routing["model"], "opencode-go/deepseek-v4.1-flash");
+    // Автопинок, сторож и пресет политики — для делегатов: корневой сессии они не включаются,
+    // и сохранённый разбор не должен утверждать обратное.
+    assert_eq!(routing["nudge"], false);
+    assert_eq!(routing["watchdog_minutes"], Value::Null);
+    assert_eq!(routing["preset"], Value::Null);
+    let nudges: i64 =
+        sqlx::query_scalar("select count(*) from nudge_rules where conversation_id=$1")
+            .bind(id)
+            .fetch_one(&root.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(nudges, 0);
+
+    // Повтор того же намерения отдаёт ту же сессию, даже если выбор с тех пор изменился.
+    exhaust_limits(&root.f.pool).await;
+    let replay = root.create("root_routed", body).await;
+    assert_eq!(replay.status, 201, "{:?}", replay.body);
+    assert_eq!(
+        replay.json::<Value>()["conversation_id"],
+        created.json::<Value>()["conversation_id"]
+    );
+}
+
+#[tokio::test]
+async fn root_route_refusals_carry_the_spawn_codes() {
+    let pool = canterlot_hub::testkit::db().await;
+    let root = RootFx::new(pool, true).await;
+    let bugfix = || root.body(json!({"task_type": "bugfix"}));
+    let before = root.conversations().await;
+
+    let mut with_model = bugfix();
+    with_model["model"] = json!("opus[1m]");
+    let mut without_either = bugfix();
+    without_either.as_object_mut().unwrap().remove("route");
+    for (key, body, field) in [
+        ("route_and_model", with_model, "route"),
+        ("neither_route_nor_harness", without_either, "harness"),
+        (
+            "bad_level",
+            root.body(json!({"task_type": "bugfix", "level": "huge"})),
+            "route",
+        ),
+    ] {
+        let response = root.create(key, body).await;
+        assert_eq!(response.status, 400, "{key}: {:?}", response.body);
+        let error = response.json::<Value>()["error"].clone();
+        assert_eq!(error["code"], "invalid_request", "{key}");
+        assert_eq!(error["details"]["field"], field, "{key}");
+    }
+
+    let unknown = root
+        .create("unknown_task", root.body(json!({"task_type": "nope"})))
+        .await;
+    assert_eq!(unknown.status, 404, "{:?}", unknown.body);
+    assert_eq!(
+        unknown.json::<Value>()["error"]["code"],
+        "task_type_unknown"
+    );
+
+    // Белый список владельца пуст: ни один кандидат не разрешён.
+    let whitelist: Value = sqlx::query_scalar("select spawn_whitelist from owners where id=$1")
+        .bind(root.f.owner)
+        .fetch_one(&root.f.pool)
+        .await
+        .unwrap();
+    let set_whitelist = |entries: Value| {
+        sqlx::query("update owners set spawn_whitelist=$2 where id=$1")
+            .bind(root.f.owner)
+            .bind(entries)
+            .execute(&root.f.pool)
+    };
+    set_whitelist(json!([])).await.unwrap();
+    let refused = root.create("whitelist", bugfix()).await;
+    assert_eq!(refused.status, 422, "{:?}", refused.body);
+    let body = refused.json::<Value>();
+    assert_eq!(body["error"]["code"], "no_executor_available");
+    assert!(
+        body["error"]["details"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["reason"] == "not in the owner's list"),
+        "{body}"
+    );
+    set_whitelist(whitelist).await.unwrap();
+
+    // Машине не хватает диска: корневая сессия в очередь не встаёт, а отклоняется.
+    sqlx::query(
+        "insert into machine_metrics(machine_id,machine_time_ms,cpu_cores,cpu_permille,
+              mem_total_bytes,mem_available_bytes,load1_centi,load5_centi,load15_centi,disks,executions,observed_at)
+         values($1,0,8,100,16000000000,12000000000,40,40,40,
+           '[{\"mount\":\"/\",\"total_bytes\":100000000000,\"free_bytes\":12000000000}]'::jsonb,'[]',now())",
+    )
+    .bind(root.f.machine)
+    .execute(&root.f.pool)
+    .await
+    .unwrap();
+    let busy = root.create("busy", bugfix()).await;
+    assert_eq!(busy.status, 409, "{:?}", busy.body);
+    let body = busy.json::<Value>();
+    assert_eq!(body["error"]["code"], "machine_busy");
+    assert_eq!(
+        body["error"]["details"]["violations"][0], "disk 12 GB free < 30 GB",
+        "{body}"
+    );
+    sqlx::query("delete from machine_metrics where machine_id=$1")
+        .bind(root.f.machine)
+        .execute(&root.f.pool)
+        .await
+        .unwrap();
+
+    // Пороги лимитов: отказ с разбором и ближайшим сбросом.
+    exhaust_limits(&root.f.pool).await;
+    let over = root.create("limits", bugfix()).await;
+    assert_eq!(over.status, 422, "{:?}", over.body);
+    let body = over.json::<Value>();
+    assert_eq!(body["error"]["code"], "no_executor_available");
+    assert!(
+        body["error"]["details"]["nearest_reset"].is_string(),
+        "{body}"
+    );
+
+    assert_eq!(root.conversations().await, before);
+    let queued: i64 = sqlx::query_scalar("select count(*) from spawn_queue")
+        .fetch_one(&root.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
+}
+
+#[tokio::test]
+async fn new_session_preview_matches_the_tool_and_is_owner_only() {
+    let pool = canterlot_hub::testkit::db().await;
+    let stranger = testkit::seed(&pool).await;
+    let root = RootFx::new(pool, true).await;
+    let tool = root
+        .f
+        .call(
+            "routing.preview",
+            json!({"task_type": "bugfix", "level": "high", "workdir": "/tmp/w"}),
+        )
+        .await
+        .unwrap();
+    let body = json!({"task_type": "bugfix", "level": "high", "workdir": "/tmp/w",
+                      "machine_id": root.f.machine, "permission_mode": "bypass"});
+    let via_http = root.preview(body.clone()).await;
+    assert_eq!(via_http.status, 200, "{:?}", via_http.body);
+    assert_eq!(via_http.json::<Value>()["decision"], tool["decision"]);
+    assert_eq!(via_http.json::<Value>()["guard"], tool["guard"]);
+
+    // Режим разрешений — выбор владельца: кандидат без него пропускается, как при создании.
+    let mut plan = body.clone();
+    plan["permission_mode"] = json!("plan");
+    let refused = root.preview(plan).await;
+    assert_eq!(refused.status, 422, "{:?}", refused.body);
+    assert!(
+        refused.json::<Value>()["error"]["details"]["candidates"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("permission mode plan not available"),
+        "{:?}",
+        refused.body
+    );
+
+    // Чужая машина владельцу не видна ни в предпросмотре, ни при создании.
+    let mut foreign = body.clone();
+    foreign["machine_id"] = json!(stranger.machine_id);
+    let response = root.preview(foreign).await;
+    assert_eq!(response.status, 404, "{:?}", response.body);
+    assert_eq!(
+        response.json::<Value>()["error"]["code"],
+        "machine_not_found"
+    );
+    let mut create = root.body(json!({"task_type": "bugfix"}));
+    create["machine_id"] = json!(stranger.machine_id);
+    let response = root.create("foreign", create).await;
+    assert_eq!(response.status, 404, "{:?}", response.body);
+
+    let anonymous = root
+        .anonymous
+        .send(
+            Method::POST,
+            "/api/v1/routing-policy/preview",
+            None,
+            Some(body),
+        )
+        .await;
+    assert_eq!(anonymous.status, 401, "{:?}", anonymous.body);
+}
+
+#[tokio::test]
+async fn disabled_routing_refuses_a_routed_root_session() {
+    let pool = canterlot_hub::testkit::db().await;
+    let root = RootFx::new(pool, false).await;
+    let created = root
+        .create("disabled", root.body(json!({"task_type": "bugfix"})))
+        .await;
+    let preview = root
+        .preview(json!({"task_type": "bugfix", "machine_id": root.f.machine}))
+        .await;
+    for response in [created, preview] {
+        assert_eq!(response.status, 400, "{:?}", response.body);
+        let body = response.json::<Value>();
+        assert_eq!(body["error"]["code"], "invalid_request");
+        assert_eq!(body["error"]["details"]["field"], "route");
+    }
+}

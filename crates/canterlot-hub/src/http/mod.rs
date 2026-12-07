@@ -118,6 +118,8 @@ pub struct AppDeps {
     pub nudge_enabled: bool,
     /// Открытые у владельца чаты: откладывают пуши, пока прочтение не догонит событие.
     pub presence: crate::presence::Presence,
+    /// `[orchestrator.routing] enabled`: выбор исполнителя новой сессии по политике.
+    pub routing_enabled: bool,
     /// Свежесть показаний лимитов для предпросмотра маршрута.
     pub routing_stale: std::time::Duration,
     /// Пороги стража машины перед запуском.
@@ -165,6 +167,7 @@ pub struct AppState {
     pub activity: Arc<ActivityConfig>,
     pub nudge_enabled: bool,
     pub presence: crate::presence::Presence,
+    pub routing_enabled: bool,
     pub routing_stale: std::time::Duration,
     pub guards: GuardsConfig,
     pub session_tools: SessionToolsConfig,
@@ -218,6 +221,7 @@ impl AppState {
             activity: Arc::new(deps.activity),
             nudge_enabled: deps.nudge_enabled,
             presence: deps.presence,
+            routing_enabled: deps.routing_enabled,
             routing_stale: deps.routing_stale,
             guards: deps.guards,
             session_tools: deps.session_tools,

@@ -180,6 +180,7 @@ error_codes! {
     RoutingPolicyConflict => "routing_policy_conflict", 409, Browser, AfterCondition, "Политика уже изменена";
     TaskTypeUnknown => "task_type_unknown", 404, Browser, Never, "Неизвестный тип задачи маршрутизации";
     NoExecutorAvailable => "no_executor_available", 422, Browser, AfterCondition, "Нет доступного исполнителя";
+    MachineBusy => "machine_busy", 409, Browser, AfterCondition, "Машине не хватает ресурсов для новой сессии";
     NotDelegated => "not_delegated", 409, Browser, Never, "Сессия не запущена агентом";
     WorktreeRemoved => "worktree_removed", 409, Delivery, Never, "Рабочая копия уже убрана";
     WorktreeNotRemoved => "worktree_not_removed", 409, Browser, AfterCondition, "Сначала примите результат: рабочая копия ещё на машине";
@@ -323,7 +324,7 @@ pub fn refusal(reason: &'static str) -> ApiError {
     }
 }
 
-fn invalid_field(field: &'static str) -> ApiError {
+pub(super) fn invalid_field(field: &'static str) -> ApiError {
     ApiError::new(ErrorCode::InvalidRequest).with_details(ErrorDetails {
         field: Some(field.into()),
         ..Default::default()
@@ -476,6 +477,10 @@ pub struct ErrorDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub nearest_reset: Option<chrono::DateTime<chrono::Utc>>,
+    /// Нарушенные пороги стража машины (`machine_busy`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub violations: Option<Vec<String>>,
     /// Отказ «Запустить сейчас» (`spawn_refused`): код, сообщение и состояние элемента.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
@@ -789,6 +794,7 @@ impl From<crate::conversations::CreateError> for ApiError {
             E::ProfileUnknown => ErrorCode::ProfileUnknown,
             E::WorkdirNotAllowed => ErrorCode::WorkdirNotAllowed,
             E::ResumeHarnessUnsupported => ErrorCode::ResumeHarnessUnsupported,
+            E::Route(refusal) => return refusal.into(),
             E::Branch(error) => return error.into(),
             E::Submit(error) => return (*error).into(),
             // Делегата с родителем создаёт только спавн; у владельца родителя нет.
@@ -798,6 +804,27 @@ impl From<crate::conversations::CreateError> for ApiError {
             E::IdempotencyConflict => ErrorCode::IdempotencyConflict,
             E::Db(e) => return e.into(),
         })
+    }
+}
+impl From<crate::conversations::RouteRefusal> for ApiError {
+    fn from(refusal: crate::conversations::RouteRefusal) -> Self {
+        use crate::conversations::RouteRefusal as R;
+        match refusal {
+            R::Disabled => invalid_field("route"),
+            R::UnknownTask => Self::new(ErrorCode::TaskTypeUnknown),
+            R::NoExecutor { considered, reset } => Self::new(ErrorCode::NoExecutorAvailable)
+                .with_details(ErrorDetails {
+                    candidates: Some(considered),
+                    nearest_reset: reset,
+                    ..Default::default()
+                }),
+            R::MachineBusy { violations } => {
+                Self::new(ErrorCode::MachineBusy).with_details(ErrorDetails {
+                    violations: Some(violations),
+                    ..Default::default()
+                })
+            }
+        }
     }
 }
 impl From<crate::conversations::UpdateError> for ApiError {

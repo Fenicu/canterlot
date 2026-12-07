@@ -557,6 +557,61 @@ pub struct RouteRequest {
     pub remote: bool,
 }
 
+/// Запрос маршрута для сессии без родителя: режим разрешений называет владелец (без него —
+/// режим по умолчанию), поэтому наследовать его не от кого.
+pub fn root_request(
+    task_type: &str,
+    level: Option<&str>,
+    workdir: &str,
+    permission_mode: Option<&str>,
+) -> RouteRequest {
+    let mode = permission_mode
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or(crate::conversations::DEFAULT_PERMISSION_MODE)
+        .to_owned();
+    RouteRequest {
+        task_type: task_type.to_owned(),
+        level: level.map(str::to_owned),
+        parent_harness: String::new(),
+        parent_mode: mode.clone(),
+        explicit_mode: Some(mode),
+        workdir: workdir.to_owned(),
+        remote: false,
+    }
+}
+
+/// Выбор по тому, что хаб знает о машине сейчас: каталоги, белый список владельца, лимиты её
+/// учётных записей и занятость. Общий для предпросмотра владельца и создания его сессии.
+#[allow(clippy::too_many_arguments)]
+pub async fn route_on_machine(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    machine: Uuid,
+    policy: &Policy,
+    revision: i64,
+    request: &RouteRequest,
+    stale: Duration,
+    now: DateTime<Utc>,
+) -> Result<Result<Decision, RouteError>, sqlx::Error> {
+    let catalogs = load_catalogs(conn, machine).await?;
+    let list = whitelist::view(conn, owner).await?;
+    let limits = limits_view(conn, machine).await?;
+    let live = live_counts(conn, owner, machine).await?;
+    Ok(route(RouteInputs {
+        policy,
+        revision,
+        whitelist: &list.entries,
+        catalogs: &catalogs,
+        limits: &limits,
+        live: &live,
+        stale,
+        now,
+        request,
+        bypass_limits: false,
+        schedule_rules: None,
+    }))
+}
+
 /// Показание окна лимита для маршрута.
 #[derive(Clone, Debug)]
 pub struct WindowReading {

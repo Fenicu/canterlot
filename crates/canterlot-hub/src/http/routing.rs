@@ -13,6 +13,7 @@ use super::{
     extract::ApiJson,
 };
 use crate::{
+    conversations::RouteRefusal,
     events::{self, NewEvent, Scope},
     idempotency,
     session_tools::routing::{self, Considered, Decision, MachineHeadroom, Policy},
@@ -164,13 +165,18 @@ async fn replace(
     Ok(Json(policy_view(policy, outcome.value)))
 }
 
-/// Предпросмотр выбора для типа задачи; `workdir` переопределяет каталог родителя.
+/// Предпросмотр выбора для типа задачи; `workdir` переопределяет каталог последней сессии.
+/// С `machine_id` это предпросмотр новой сессии владельца на этой машине: тот же выбор, что
+/// сделает создание с `route`.
 #[derive(Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingPreviewBody {
     pub task_type: String,
     pub level: Option<String>,
     pub workdir: Option<String>,
+    pub machine_id: Option<Uuid>,
+    /// Режим разрешений новой сессии; только вместе с `machine_id`, без него — `bypass`.
+    pub permission_mode: Option<String>,
 }
 
 /// Решение маршрута и запас машины; та же форма, что у `route_preview`.
@@ -193,18 +199,78 @@ async fn preview(
         || b.level
             .as_deref()
             .is_some_and(|level| !routing::LEVELS.contains(&level))
+        || (b.machine_id.is_none() && b.permission_mode.is_some())
     {
         return Err(ApiError::new(ErrorCode::InvalidRequest));
     }
     let mut conn = s.pool.acquire().await?;
     let (policy, revision) = routing::load_policy(&mut conn, o.owner_id).await?;
     if !policy.task_types.contains_key(&b.task_type) {
-        let mut types: Vec<&str> = policy.task_types.keys().map(String::as_str).collect();
-        types.sort_unstable();
         return Err(ApiError::new(ErrorCode::TaskTypeUnknown));
     }
+    let (machine, request) = match b.machine_id {
+        Some(machine) => {
+            if !s.routing_enabled {
+                return Err(RouteRefusal::Disabled.into());
+            }
+            crate::conversations::session_machine(&mut conn, o.owner_id, machine).await?;
+            let request = routing::root_request(
+                &b.task_type,
+                b.level.as_deref(),
+                b.workdir.as_deref().unwrap_or_default(),
+                b.permission_mode.as_deref(),
+            );
+            (machine, request)
+        }
+        None => last_session_request(&mut conn, o.owner_id, &b).await?,
+    };
+    let now = chrono::Utc::now();
+    let headroom =
+        routing::machine_headroom(&mut conn, machine, std::time::Duration::from_secs(120)).await?;
+    // Экран владельца: ему кандидаты на уборку видны все.
+    let guard = crate::session_tools::guard::check_in_tx(
+        &mut conn, o.owner_id, machine, None, &s.guards, now,
+    )
+    .await?;
+    match routing::route_on_machine(
+        &mut conn,
+        o.owner_id,
+        machine,
+        &policy,
+        revision,
+        &request,
+        s.routing_stale,
+        now,
+    )
+    .await?
+    {
+        Ok(decision) => {
+            let considered = decision.considered.clone();
+            Ok(Json(RoutingPreviewView {
+                decision,
+                machine: headroom,
+                guard,
+                considered,
+            }))
+        }
+        Err(routing::RouteError::UnknownTask { .. }) => {
+            Err(ApiError::new(ErrorCode::TaskTypeUnknown))
+        }
+        Err(routing::RouteError::NoExecutor { considered, reset }) => {
+            Err(RouteRefusal::NoExecutor { considered, reset }.into())
+        }
+    }
+}
+
+/// Предпросмотр без машины (экран политики): машина, каталог и режим последней сессии
+/// владельца, как у запуска делегата из неё.
+async fn last_session_request(
+    conn: &mut sqlx::PgConnection,
+    owner: Uuid,
+    b: &RoutingPreviewBody,
+) -> Result<(Uuid, routing::RouteRequest), ApiError> {
     // Машина вызова: последняя активная сессия владельца, затем свежие метрики.
-    let machine = default_machine(&mut conn, o.owner_id).await?;
+    let machine = default_machine(conn, owner).await?;
     let machine: Option<Uuid> = match machine {
         Some(machine) => Some(machine),
         None => {
@@ -218,18 +284,14 @@ async fn preview(
     let Some(machine) = machine else {
         return Err(ApiError::new(ErrorCode::MachineUnavailable));
     };
-    let catalogs = routing::load_catalogs(&mut conn, machine).await?;
-    let list = crate::session_tools::whitelist::view(&mut conn, o.owner_id).await?;
-    let limits = routing::limits_view(&mut conn, machine).await?;
-    let live = routing::live_counts(&mut conn, o.owner_id, machine).await?;
-    let workdir = match b.workdir {
-        Some(workdir) => workdir,
+    let workdir = match &b.workdir {
+        Some(workdir) => workdir.clone(),
         None => sqlx::query_scalar(
             "select workdir from conversations where id in (
                 select id from conversations where owner_id=$1
                 order by last_activity_at desc nulls last limit 1)",
         )
-        .bind(o.owner_id)
+        .bind(owner)
         .fetch_optional(&mut *conn)
         .await?
         .unwrap_or_default(),
@@ -239,7 +301,7 @@ async fn preview(
           from conversations where owner_id=$1
           order by last_activity_at desc nulls last limit 1",
     )
-    .bind(o.owner_id)
+    .bind(owner)
     .fetch_optional(&mut *conn)
     .await?;
     let (parent_harness, parent_mode, pending_mode) =
@@ -257,46 +319,5 @@ async fn preview(
         workdir,
         remote: false,
     };
-    let now = chrono::Utc::now();
-    let headroom =
-        routing::machine_headroom(&mut conn, machine, std::time::Duration::from_secs(120)).await?;
-    // Экран владельца: ему кандидаты на уборку видны все.
-    let guard = crate::session_tools::guard::check_in_tx(
-        &mut conn, o.owner_id, machine, None, &s.guards, now,
-    )
-    .await?;
-    match routing::route(routing::RouteInputs {
-        policy: &policy,
-        revision,
-        whitelist: &list.entries,
-        catalogs: &catalogs,
-        limits: &limits,
-        live: &live,
-        stale: s.routing_stale,
-        now,
-        request: &request,
-        bypass_limits: false,
-        schedule_rules: None,
-    }) {
-        Ok(decision) => {
-            let considered = decision.considered.clone();
-            Ok(Json(RoutingPreviewView {
-                decision,
-                machine: headroom,
-                guard,
-                considered,
-            }))
-        }
-        Err(routing::RouteError::UnknownTask { .. }) => {
-            Err(ApiError::new(ErrorCode::TaskTypeUnknown))
-        }
-        Err(routing::RouteError::NoExecutor { considered, reset }) => Err(ApiError::new(
-            ErrorCode::NoExecutorAvailable,
-        )
-        .with_details(ErrorDetails {
-            candidates: Some(considered),
-            nearest_reset: reset,
-            ..Default::default()
-        })),
-    }
+    Ok((machine, request))
 }

@@ -432,7 +432,8 @@ fn create_error(error: CreateError) -> ToolError {
         CreateError::PermissionModeUnknown
         | CreateError::GroupNotFound
         | CreateError::Invalid(_)
-        // Ветки создаёт только владелец: делегату эти отказы не достаются.
+        // Ветки и сессии по маршруту создаёт только владелец: делегату эти отказы не достаются.
+        | CreateError::Route(_)
         | CreateError::Branch(_)
         | CreateError::Submit(_)
         | CreateError::IdempotencyConflict => ToolErrorCode::InvalidArguments,
