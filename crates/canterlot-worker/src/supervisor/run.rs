@@ -3428,6 +3428,11 @@ impl Supervisor {
                 // который мог ожить, прерывать нельзя. Охрана закрывается отказом.
                 budget_exhausted = drained == GUARD_DRAIN_BUDGET;
             }
+            // Дельты копятся в блоке, а не в журнале: без сброса охрана не увидит
+            // прогресс живого хода и прервёт его.
+            if let Err(error) = self.flush_deltas() {
+                return self.interrupt_not_transmitted(&id, attempt, error);
+            }
             if let Err(error) = self.sj.flush() {
                 return self.interrupt_not_transmitted(&id, attempt, error);
             }
@@ -6123,6 +6128,33 @@ mod tests {
                 phase: crate::adapter::Phase::Generating,
                 tool_name: None,
                 summary: None,
+            });
+        supervisor
+            .on_interrupt_guarded("int-1".into(), 1, first.0.to_string(), checkpoint)
+            .await
+            .unwrap();
+        assert_eq!(state.lock().unwrap().interrupt_calls, 0);
+        assert!(!supervisor.aborting_turn && supervisor.pending_interrupts.is_empty());
+    }
+
+    /// Мелкая дельта уже открытого блока — тоже прогресс хода. Без сброса накопленного
+    /// текста в журнал охрана видит старую картину и прерывает живой ход.
+    #[tokio::test]
+    async fn guarded_interrupt_sees_a_ready_but_unjournaled_block_delta() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().ack_interrupt = true;
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        let block_id = start_text_block(&mut supervisor).await;
+        supervisor.sj.flush().unwrap();
+        let checkpoint = supervisor.sj.progress_seq();
+        state
+            .lock()
+            .unwrap()
+            .ready_events
+            .push_back(AdapterEvent::BlockDelta {
+                block_id,
+                append: "small delta".into(),
             });
         supervisor
             .on_interrupt_guarded("int-1".into(), 1, first.0.to_string(), checkpoint)
