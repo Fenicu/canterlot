@@ -847,17 +847,22 @@ async fn serve(
     });
     let root = tokio_util::sync::CancellationToken::new();
     let trigger = root.clone();
+    let shutdown_registry = registry.clone();
     tokio::spawn(async move {
         tokio::select! {
             _ = sigterm.recv() => {},
             _ = tokio::signal::ctrl_c() => {},
         }
+        // Потоки сеансов закроются штатно: это остановка, а не обрыв машин.
+        shutdown_registry.begin_shutdown();
         trigger.cancel();
     });
     // Любой из серверов, завершившись, останавливает второй.
     let grpc_root = root.clone();
+    let grpc_stop = registry.clone();
     let grpc_serving = async {
         let result = grpc_bound.serve(grpc_root.clone().cancelled_owned()).await;
+        grpc_stop.begin_shutdown();
         grpc_root.cancel();
         result.map_err(|_| "grpc_server_error".to_owned())
     };

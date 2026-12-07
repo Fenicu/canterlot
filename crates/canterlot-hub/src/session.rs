@@ -16,6 +16,7 @@ use canterlot_proto::{
         SuggestWorkdirs, WorkdirSuggestions, control_down,
     },
 };
+use chrono::{DateTime, Utc};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -188,6 +189,11 @@ pub struct Registry {
     entries: Arc<Mutex<HashMap<Uuid, SessionEntry>>>,
     timers: HubTimers,
     changes: broadcast::Sender<(Uuid, Availability)>,
+    /// Моменты ухода машин, ещё не записанные проекцией. Обрыв короче одного прохода
+    /// проекции иначе не оставил бы следа: запись снимается при удалении из реестра.
+    disconnects: Arc<Mutex<HashMap<Uuid, DateTime<Utc>>>>,
+    /// Хаб останавливается: потоки кончаются штатно, и это не обрыв машины.
+    shutting_down: Arc<AtomicBool>,
     suggests: SuggestWaiters,
     histories: ClaudeHistoryWaiters,
     probes: PathProbeWaiters,
@@ -267,6 +273,8 @@ impl Registry {
             entries: Arc::new(Mutex::new(HashMap::new())),
             timers,
             changes: broadcast::channel(256).0,
+            disconnects: Arc::default(),
+            shutting_down: Arc::new(AtomicBool::new(false)),
             suggests: Arc::default(),
             histories: Arc::default(),
             probes: Arc::default(),
@@ -1342,6 +1350,48 @@ impl Registry {
         self.changes.subscribe()
     }
 
+    /// Хаб останавливается: закрытие сеансов при остановке не считается обрывом.
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Сеанс машины оборвался; проекция запишет это время, даже если машина уже
+    /// успела вернуться. Во время остановки хаба обрыва нет.
+    fn note_disconnect(&self, machine_id: Uuid) {
+        if self.is_shutting_down() {
+            return;
+        }
+        self.disconnects
+            .lock()
+            .expect("disconnect lock")
+            .insert(machine_id, Utc::now());
+    }
+
+    /// Ещё не записанные проекцией моменты обрыва.
+    pub fn disconnects(&self) -> Vec<(Uuid, DateTime<Utc>)> {
+        self.disconnects
+            .lock()
+            .expect("disconnect lock")
+            .iter()
+            .map(|(machine, at)| (*machine, *at))
+            .collect()
+    }
+
+    /// Запись прошла: снимаем ровно те отметки, которые видели. Более поздний обрыв
+    /// остаётся для следующего прохода.
+    pub fn clear_disconnects(&self, seen: &[(Uuid, DateTime<Utc>)]) {
+        let mut disconnects = self.disconnects.lock().expect("disconnect lock");
+        for (machine, at) in seen {
+            if disconnects.get(machine) == Some(at) {
+                disconnects.remove(machine);
+            }
+        }
+    }
+
     pub fn session_info(&self, machine_id: Uuid) -> Option<SessionInfo> {
         self.entries
             .lock()
@@ -1378,6 +1428,7 @@ impl Registry {
             return;
         }
         let entry = entries.remove(&machine_id).expect("current session");
+        self.note_disconnect(machine_id);
         entry.revoked.store(true, Ordering::Release);
         entry.cancel.cancel();
         if let Some((_, data)) = entry.data {
@@ -1422,6 +1473,7 @@ impl Registry {
             return None;
         }
         if let Some(old) = entries.remove(&machine_id) {
+            self.note_disconnect(machine_id);
             old.cancel.cancel();
             if let Some((_, data)) = old.data {
                 data.cancel();
@@ -1577,6 +1629,7 @@ impl Drop for ControlLease {
             .is_some_and(|entry| entry.key == self.key)
         {
             let entry = entries.remove(&self.machine_id).expect("current session");
+            self.registry.note_disconnect(self.machine_id);
             entry.cancel.cancel();
             if let Some((_, data)) = entry.data {
                 data.cancel();

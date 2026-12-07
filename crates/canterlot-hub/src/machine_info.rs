@@ -580,10 +580,16 @@ async fn project(
     correlation_id: Uuid,
 ) -> Result<usize, sqlx::Error> {
     let registry = registry.cloned();
+    let detached = registry
+        .as_ref()
+        .map(Registry::disconnects)
+        .unwrap_or_default();
+    let clear_registry = registry.clone();
+    let clear_detached = detached.clone();
     // Решение о доступности принимается по реестру до транзакции: снимок очереди,
     // принятый позже (быстрое переподключение), очистка не трогает.
     let decided_at = Utc::now();
-    crate::db::in_tx(pool, move |conn| {
+    let result = crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             let rows: Vec<(Uuid, Uuid, String, String, Option<String>)> = sqlx::query_as(
                 "select id,owner_id,availability,role,runner_availability from machines
@@ -591,6 +597,11 @@ async fn project(
             )
             .fetch_all(&mut *conn)
             .await?;
+            // Во время остановки хаба потоки сеансов кончаются штатно: пустой реестр
+            // здесь не обрыв и не повод закрывать ожидающие задания.
+            if registry.as_ref().is_some_and(Registry::is_shutting_down) {
+                return Ok(0);
+            }
             let mut changes = Vec::new();
             // Раннер сообщает клиентам свой словарь (online, offline, unknown) с возрастом
             // наблюдения; прежняя колонка `availability` у него по-прежнему идёт по сеансу
@@ -600,22 +611,34 @@ async fn project(
                 let new = registry
                     .as_ref()
                     .map_or("unavailable", |r| availability(r.availability(id)));
-                if old != new {
+                // Отметка обрыва пишется, даже если машина успела вернуться: иначе
+                // короткий обрыв не оставил бы следа и задание пережило бы его.
+                let detached_at = detached
+                    .iter()
+                    .find(|(machine, _)| *machine == id)
+                    .map(|(_, at)| *at);
+                if old != new || detached_at.is_some() {
                     // `disconnected_at` — уход по живому реестру. Первый проход после старта
                     // хаба идёт без реестра: это неизвестность, а не обрыв, и задание
                     // автопродолжения после перезапуска хаба не должно её принять за обрыв.
                     sqlx::query(
                         "update machines set availability=$2,availability_at=clock_timestamp(),
-                           disconnected_at=case when $3 and $2='unavailable'
-                             then clock_timestamp() else disconnected_at end
+                           disconnected_at=case
+                             when $4::timestamptz is not null
+                               then greatest(coalesce(disconnected_at,$4),$4)
+                             when $3 and $2='unavailable'
+                               then clock_timestamp() else disconnected_at end
                          where id=$1",
                     )
                     .bind(id)
                     .bind(new)
                     .bind(registry.is_some())
+                    .bind(detached_at)
                     .execute(&mut *conn)
                     .await?;
-                    changes.push((owner, id, new, role == crate::machines::ROLE_RUNNER));
+                    if old != new {
+                        changes.push((owner, id, new, role == crate::machines::ROLE_RUNNER));
+                    }
                 }
                 if role == crate::machines::ROLE_RUNNER {
                     // Первый разбор после старта хаба реестра не имеет: доступность неизвестна.
@@ -684,7 +707,13 @@ async fn project(
             Ok(changes.len() + runner_changes.len())
         })
     })
-    .await
+    .await;
+    if result.is_ok()
+        && let Some(registry) = clear_registry
+    {
+        registry.clear_disconnects(&clear_detached);
+    }
+    result
 }
 
 pub async fn run_status_projection(
@@ -727,7 +756,7 @@ pub async fn run_status_projection_with(
         timers.backoff,
         shutdown,
         || async {
-            let first = first_acquire.swap(false, std::sync::atomic::Ordering::Relaxed);
+            let first = first_acquire.load(std::sync::atomic::Ordering::Relaxed);
             if project(
                 &pool,
                 if first { None } else { Some(&registry) },
@@ -741,6 +770,11 @@ pub async fn run_status_projection_with(
                     "initial projection failed"
                 );
                 return;
+            }
+            // Только успешный проход без реестра подтверждает, что перезапуск хаба
+            // разобран и дальше можно судить об обрывах.
+            if first {
+                first_acquire.store(false, std::sync::atomic::Ordering::Relaxed);
             }
             let mut changes = registry.subscribe_changes();
             let mut tick = tokio::time::interval(timers.tick);

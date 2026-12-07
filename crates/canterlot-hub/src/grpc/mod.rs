@@ -760,11 +760,14 @@ impl Bound {
         self,
         shutdown: impl Future<Output = ()>,
     ) -> Result<(), tonic::transport::Error> {
-        let _revocations = revocation::start(self.pool, self.registry).await;
+        let _revocations = revocation::start(self.pool, self.registry.clone()).await;
         let cancel = self.cancel;
+        let registry = self.registry;
         self.router
             .serve_with_incoming_shutdown(self.incoming, async move {
                 shutdown.await;
+                // Потоки сеансов закроются штатно, и опустевший реестр не обрыв.
+                registry.begin_shutdown();
                 cancel.cancel();
             })
             .await
@@ -780,9 +783,11 @@ pub async fn serve_with_listener(
 ) -> Result<(), tonic::transport::Error> {
     let _revocations = revocation::start(state.pool.clone(), state.registry.clone()).await;
     let cancel = state.shutdown.clone();
+    let registry = state.registry.clone();
     router(state, tls_cert_pem, tls_key_pem)?
         .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
             shutdown.await;
+            registry.begin_shutdown();
             cancel.cancel();
         })
         .await
