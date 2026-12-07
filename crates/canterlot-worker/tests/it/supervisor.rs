@@ -41,7 +41,10 @@ use uuid::Uuid;
 mod process_guard;
 use process_guard::ProcessGuard;
 
-const WAIT: Duration = Duration::from_secs(15);
+/// Предохранитель ожидания, а не срок поведения. Сопровождение пишет журнал из главного потока, и
+/// на занятом диске этот поток стоит в D (`rq_qos_wait`) дольше 15 с. Срок остаётся короче
+/// stop_grace (60 с): на этом держится проверка срока выключения машины.
+const WAIT: Duration = Duration::from_secs(40);
 
 fn sha(text: &str) -> String {
     Sha256::digest(text.as_bytes())
@@ -1538,7 +1541,7 @@ while True:
             ..Default::default()
         }))
         .await;
-    // WAIT (15 с) короче stop_grace (60 с): итог успевает только по сроку выключения.
+    // WAIT (40 с) короче stop_grace (60 с): итог успевает только по сроку выключения.
     let bodies = harness
         .wait_records("closed", |b| {
             b.iter().any(|x| matches!(x, Body::JournalClosed(_)))
