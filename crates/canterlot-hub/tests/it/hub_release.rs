@@ -734,7 +734,7 @@ async fn status_polled_while_running() {
 
     let first = checker.view().await.unwrap();
     assert!(first.updater.available, "{:?}", first.updater.reason);
-    assert_eq!(first.updater.run.as_ref().unwrap()["state"], "applying");
+    assert_eq!(first.updater.run.as_ref().unwrap().state, "applying");
     assert_eq!(fake.status_requests(), 1);
 
     // Ход идёт: хаб сам спрашивает `/status` ещё раз, без запросов PWA, и видит конец.
@@ -744,8 +744,11 @@ async fn status_polled_while_running() {
     fake.wait_status_requests(2).await;
 
     let finished = checker.view().await.unwrap();
-    assert_eq!(finished.updater.run.as_ref().unwrap()["state"], "done");
-    assert_eq!(finished.updater.run.as_ref().unwrap()["outcome"], "done");
+    assert_eq!(finished.updater.run.as_ref().unwrap().state, "done");
+    assert_eq!(
+        finished.updater.run.as_ref().unwrap().outcome.as_deref(),
+        Some("done")
+    );
     assert!(fake.status_requests() >= 2);
 }
 
@@ -777,4 +780,59 @@ async fn socket_errors_map_to_unavailable() {
     let view = garbage.view().await.unwrap();
     assert!(!view.updater.available);
     assert_eq!(view.updater.reason.as_deref(), Some("unavailable"));
+}
+
+/// `updater.run` — типизированная запись схемы 1: ход и итог отдаются теми же полями,
+/// что пишет обновлялка, без свободного текста журнала.
+#[tokio::test]
+async fn run_view_serializes_running_and_finished_records() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let running = json!({
+        "schema": 1,
+        "id": "run-42",
+        "from": "1.69.0",
+        "target": "1.70.0",
+        "state": "waiting_init",
+        "helper": "canterlot-aio-update-1.70.0-1",
+        "steps": [
+            {"at": "2026-12-07T10:00:01.000Z", "text": "request accepted: target 1.70.0"},
+            {"at": "2026-12-07T10:00:09.000Z", "text": "verified 3 release files"}
+        ],
+        "outcome": null,
+        "error_code": null,
+        "sticky_no_restore": false,
+        "started_at": "2026-12-07T10:00:00.000Z",
+        "finished_at": null
+    });
+    fake.set_status(crate::support::updater::status(running.clone()));
+    let view = updater_checker(&pool, fake.socket()).view().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&view.updater).unwrap(),
+        json!({"available": true, "reason": null, "run": running})
+    );
+
+    let finished = json!({
+        "schema": 1,
+        "id": "run-42",
+        "from": "1.69.0",
+        "target": "1.70.0",
+        "state": "failed",
+        "helper": "canterlot-aio-update-1.70.0-1",
+        "steps": [
+            {"at": "2026-12-07T10:00:01.000Z", "text": "request accepted: target 1.70.0"},
+            {"at": "2026-12-07T10:04:00.000Z", "text": "init failed before migrations"}
+        ],
+        "outcome": "failed",
+        "error_code": "init_failed",
+        "sticky_no_restore": true,
+        "started_at": "2026-12-07T10:00:00.000Z",
+        "finished_at": "2026-12-07T10:04:00.000Z"
+    });
+    fake.set_status(crate::support::updater::status(finished.clone()));
+    let view = updater_checker(&pool, fake.socket()).view().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&view.updater).unwrap(),
+        json!({"available": true, "reason": null, "run": finished})
+    );
 }

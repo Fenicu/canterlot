@@ -6596,6 +6596,47 @@ export interface components {
         };
         /** @enum {string} */
         RunState: "claimed" | "prechecking" | "started" | "skipped_precheck" | "skipped_limits" | "skipped_overlap" | "skipped_machine_offline" | "skipped_changed" | "missed" | "failed";
+        /** @description Шаг хода обновления: когда и что сделала обновлялка. */
+        RunStepView: {
+            /** @description Время шага, RFC 3339. */
+            at: string;
+            /** @description Короткая строка шага обновлялки; журнал CLI сюда не попадает. */
+            text: string;
+        };
+        /**
+         * @description Запись хода обновления (схема 1) — ровно те поля, что отдаёт `/status` обновлялки.
+         *     Незнакомое состояние и лишние поля читаются терпимо: запись новее этой версии хаба
+         *     показывается как есть, а не теряется.
+         */
+        RunView: {
+            /** @description Машинный код причины отказа или сбоя. */
+            error_code?: string | null;
+            /** @description Конец хода, RFC 3339; `null`, пока ход идёт. */
+            finished_at?: string | null;
+            /** @description Установленная версия на момент заявки. */
+            from: string;
+            /** @description Контейнер helper, если обновлялка уже его запустила. */
+            helper?: string | null;
+            /** @description Номер хода. */
+            id: string;
+            /** @description Итог: `done`, `restored` или `failed`. */
+            outcome?: string | null;
+            /**
+             * Format: int32
+             * @description Версия схемы записи; у записей без неё — 1.
+             */
+            schema?: number;
+            /** @description Начало хода, RFC 3339. */
+            started_at: string;
+            /** @description Состояние хода; незнакомое значение отдаётся как есть. */
+            state: string;
+            /** @description Шаги хода: короткие строки обновлялки, не журнал и не вывод CLI. */
+            steps?: components["schemas"]["RunStepView"][];
+            /** @description Цель отказала после точки невозврата: автоматического отката не будет. */
+            sticky_no_restore?: boolean;
+            /** @description Целевая версия обновления. */
+            target: string;
+        };
         Schedule: {
             /** Format: int32 */
             catch_up_minutes: number;
@@ -7230,8 +7271,7 @@ export interface components {
             available: boolean;
             /** @description Почему кнопки нет; `not_enabled` — обновлялка не включена в `COMPOSE_FILE`. */
             reason?: string | null;
-            /** @description Запись хода обновления из обновлялки; `null`, пока связи с ней нет. */
-            run?: Record<string, never> | null;
+            run?: components["schemas"]["RunView"] | null;
         };
         /** @description Ответ `GET /api/v1/hub-release`. */
         UpdatesView: {

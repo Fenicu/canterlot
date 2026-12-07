@@ -27,6 +27,57 @@ pub struct LatestRelease {
     pub notes_markdown: String,
 }
 
+/// Запись хода обновления (схема 1) — ровно те поля, что отдаёт `/status` обновлялки.
+/// Незнакомое состояние и лишние поля читаются терпимо: запись новее этой версии хаба
+/// показывается как есть, а не теряется.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RunView {
+    /// Версия схемы записи; у записей без неё — 1.
+    #[serde(default = "default_schema")]
+    pub schema: u32,
+    /// Номер хода.
+    pub id: String,
+    /// Установленная версия на момент заявки.
+    pub from: String,
+    /// Целевая версия обновления.
+    pub target: String,
+    /// Состояние хода; незнакомое значение отдаётся как есть.
+    pub state: String,
+    /// Контейнер helper, если обновлялка уже его запустила.
+    #[serde(default)]
+    pub helper: Option<String>,
+    /// Шаги хода: короткие строки обновлялки, не журнал и не вывод CLI.
+    #[serde(default)]
+    pub steps: Vec<RunStepView>,
+    /// Итог: `done`, `restored` или `failed`.
+    #[serde(default)]
+    pub outcome: Option<String>,
+    /// Машинный код причины отказа или сбоя.
+    #[serde(default)]
+    pub error_code: Option<String>,
+    /// Цель отказала после точки невозврата: автоматического отката не будет.
+    #[serde(default)]
+    pub sticky_no_restore: bool,
+    /// Начало хода, RFC 3339.
+    pub started_at: String,
+    /// Конец хода, RFC 3339; `null`, пока ход идёт.
+    #[serde(default)]
+    pub finished_at: Option<String>,
+}
+
+/// Шаг хода обновления: когда и что сделала обновлялка.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RunStepView {
+    /// Время шага, RFC 3339.
+    pub at: String,
+    /// Короткая строка шага обновлялки; журнал CLI сюда не попадает.
+    pub text: String,
+}
+
+fn default_schema() -> u32 {
+    1
+}
+
 /// Состояние обновлялки. Пока связи с ней нет, кнопки нет.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct UpdaterView {
@@ -34,8 +85,7 @@ pub struct UpdaterView {
     /// Почему кнопки нет; `not_enabled` — обновлялка не включена в `COMPOSE_FILE`.
     pub reason: Option<String>,
     /// Запись хода обновления из обновлялки; `null`, пока связи с ней нет.
-    #[schema(value_type = Option<Object>)]
-    pub run: Option<serde_json::Value>,
+    pub run: Option<RunView>,
 }
 
 /// Ответ `GET /api/v1/hub-release`.

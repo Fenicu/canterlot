@@ -29817,6 +29817,102 @@
           "failed"
         ]
       },
+      "RunStepView": {
+        "type": "object",
+        "description": "Шаг хода обновления: когда и что сделала обновлялка.",
+        "required": [
+          "at",
+          "text"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "Время шага, RFC 3339."
+          },
+          "text": {
+            "type": "string",
+            "description": "Короткая строка шага обновлялки; журнал CLI сюда не попадает."
+          }
+        }
+      },
+      "RunView": {
+        "type": "object",
+        "description": "Запись хода обновления (схема 1) — ровно те поля, что отдаёт `/status` обновлялки.\nНезнакомое состояние и лишние поля читаются терпимо: запись новее этой версии хаба\nпоказывается как есть, а не теряется.",
+        "required": [
+          "id",
+          "from",
+          "target",
+          "state",
+          "started_at"
+        ],
+        "properties": {
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Машинный код причины отказа или сбоя."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Конец хода, RFC 3339; `null`, пока ход идёт."
+          },
+          "from": {
+            "type": "string",
+            "description": "Установленная версия на момент заявки."
+          },
+          "helper": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Контейнер helper, если обновлялка уже его запустила."
+          },
+          "id": {
+            "type": "string",
+            "description": "Номер хода."
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Итог: `done`, `restored` или `failed`."
+          },
+          "schema": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Версия схемы записи; у записей без неё — 1.",
+            "minimum": 0
+          },
+          "started_at": {
+            "type": "string",
+            "description": "Начало хода, RFC 3339."
+          },
+          "state": {
+            "type": "string",
+            "description": "Состояние хода; незнакомое значение отдаётся как есть."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunStepView"
+            },
+            "description": "Шаги хода: короткие строки обновлялки, не журнал и не вывод CLI."
+          },
+          "sticky_no_restore": {
+            "type": "boolean",
+            "description": "Цель отказала после точки невозврата: автоматического отката не будет."
+          },
+          "target": {
+            "type": "string",
+            "description": "Целевая версия обновления."
+          }
+        }
+      },
       "Schedule": {
         "type": "object",
         "required": [
@@ -32017,11 +32113,15 @@
             "description": "Почему кнопки нет; `not_enabled` — обновлялка не включена в `COMPOSE_FILE`."
           },
           "run": {
-            "type": [
-              "object",
-              "null"
-            ],
-            "description": "Запись хода обновления из обновлялки; `null`, пока связи с ней нет."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RunView",
+                "description": "Запись хода обновления из обновлялки; `null`, пока связи с ней нет."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },

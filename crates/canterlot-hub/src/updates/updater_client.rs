@@ -22,7 +22,7 @@ use tokio::{
     net::UnixStream,
 };
 
-use super::UpdaterView;
+use super::{RunView, UpdaterView};
 
 /// Где обновлялка держит сокет внутри контейнера хаба.
 pub const SOCKET_PATH: &str = "/run/updater/updater.sock";
@@ -41,7 +41,7 @@ const MAX_BODY: usize = 1024 * 1024;
 pub struct Status {
     pub available: bool,
     pub reason: Option<String>,
-    pub run: Option<Value>,
+    pub run: Option<RunView>,
 }
 
 /// Итог `/apply`: запущен новый ход или обновлялка отказала своим кодом.
@@ -75,7 +75,7 @@ struct WireStatus {
     #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
-    run: Option<Value>,
+    run: Option<RunView>,
 }
 
 #[derive(Deserialize)]
@@ -433,7 +433,7 @@ impl Updater {
         }
     }
 
-    fn last_run(&self) -> Option<Value> {
+    fn last_run(&self) -> Option<RunView> {
         self.cache
             .latest
             .lock()
@@ -507,13 +507,12 @@ impl Updater {
 /// Ход ещё идёт: запись есть, не закончена и состояние не терминальное. Неизвестное
 /// состояние считается идущим, пока в записи нет `finished_at`, — так новый `serve` не
 /// теряет ход, заведённый другой версией.
-fn active(run: Option<&Value>) -> bool {
+fn active(run: Option<&RunView>) -> bool {
     let Some(run) = run else {
         return false;
     };
-    let state = run.get("state").and_then(Value::as_str).unwrap_or_default();
-    let finished = run.get("finished_at").is_some_and(|value| !value.is_null());
-    !finished && !matches!(state, "idle" | "done" | "restored" | "failed")
+    let finished = run.finished_at.is_some();
+    !finished && !matches!(run.state.as_str(), "idle" | "done" | "restored" | "failed")
 }
 
 #[cfg(test)]
@@ -530,13 +529,29 @@ mod tests {
 
     #[test]
     fn unknown_run_state_is_active_until_it_has_a_finish_time() {
-        let running = serde_json::json!({"state": "migrating", "finished_at": null});
+        let running = run_with("migrating", None);
         assert!(active(Some(&running)));
-        let done = serde_json::json!({"state": "done", "finished_at": null});
+        let done = run_with("done", None);
         assert!(!active(Some(&done)));
-        let finished =
-            serde_json::json!({"state": "mystery", "finished_at": "2026-12-07T10:05:00Z"});
+        let finished = run_with("mystery", Some("2026-12-07T10:05:00Z"));
         assert!(!active(Some(&finished)));
         assert!(!active(None));
+    }
+
+    fn run_with(state: &str, finished_at: Option<&str>) -> RunView {
+        RunView {
+            schema: 1,
+            id: "run-1".into(),
+            from: "1.0.0".into(),
+            target: "1.0.1".into(),
+            state: state.into(),
+            helper: None,
+            steps: Vec::new(),
+            outcome: None,
+            error_code: None,
+            sticky_no_restore: false,
+            started_at: "2026-12-07T10:00:00Z".into(),
+            finished_at: finished_at.map(str::to_owned),
+        }
     }
 }
