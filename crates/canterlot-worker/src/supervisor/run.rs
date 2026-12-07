@@ -2687,8 +2687,9 @@ impl Supervisor {
                     machine_time_ms: now_ms(),
                 }))?;
             // Передача может ждать доказательства от CLI секундами: хаб узнаёт о ней сразу.
-            let shipped = self.pump_shipping();
-            self.survive_storage_failure(shipped)?;
+            // Отказ журнала здесь выходит наружу до передачи: начавшаяся остановка не должна
+            // открывать новый ход.
+            self.pump_shipping()?;
             self.faults.abort_at("before_first_byte");
             self.ready = false;
             self.aborting_turn = false;
@@ -4364,6 +4365,50 @@ mod tests {
         assert!(
             rx.try_recv().is_ok(),
             "the batch goes out when the journal returns"
+        );
+    }
+
+    fn attach_shipping(supervisor: &mut Supervisor) -> mpsc::Receiver<SupervisorToControl> {
+        supervisor.sj.enable_ship(0);
+        let (tx, rx) = mpsc::channel(8);
+        supervisor.conns.insert(0, Conn { tx, attached: true });
+        supervisor.attached = Some(0);
+        rx
+    }
+
+    fn sj_segment(exec_dir: &std::path::Path) -> std::path::PathBuf {
+        std::fs::read_dir(exec_dir.join("sj"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("seg-"))
+            })
+            .unwrap()
+    }
+
+    /// Журнал отказал в чтении перед передачей: остановка уже начинается, и ввод до CLI
+    /// не доходит.
+    #[tokio::test]
+    async fn a_journal_read_failure_before_transmit_keeps_the_input_from_the_cli() {
+        let (dir, mut supervisor, state) = test_supervisor();
+        let _shipped = attach_shipping(&mut supervisor);
+        queue_owner(&mut supervisor);
+        use std::os::unix::fs::PermissionsExt;
+        // Только запись: намерение передачи ещё ложится в журнал, а прочитать его нельзя.
+        let segment = sj_segment(dir.path());
+        let mode = std::fs::Permissions::from_mode;
+        std::fs::set_permissions(&segment, mode(0o200)).unwrap();
+        let sent = supervisor.try_transmit().await;
+        assert!(sent.is_err_and(|error| error.is_storage_failure()));
+        assert!(state.lock().unwrap().transmit_calls.is_empty());
+        std::fs::set_permissions(&segment, mode(0o600)).unwrap();
+        assert!(
+            shipped_bodies(&mut supervisor)
+                .iter()
+                .any(|body| matches!(body, Body::TransmissionStarted(_))),
+            "the failure must be the read, not the write of the intent"
         );
     }
 
