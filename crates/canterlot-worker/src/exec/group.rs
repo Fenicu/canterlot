@@ -1,6 +1,7 @@
 //! Группа исполнения после смерти сопровождения. Дерево родителей уже разорвано, поэтому
-//! участник опознаётся по тому, что держит ядро или записало сопровождение: сессия, метка в
-//! окружении, последний снимок участников, родство с любым из них. Ложная пустота хуже
+//! участник опознаётся по тому, что держит ядро или записало сопровождение: сессия, пока
+//! её номер доказанно наш, метка в окружении, последний снимок участников, родство с любым
+//! из них. Ложная пустота хуже
 //! ложной занятости: занятая группа всего лишь ждёт решения владельца, поэтому всякое
 //! сомнение даёт не `Empty`.
 
@@ -66,38 +67,14 @@ fn descends(info: &Stat, members: &HashSet<u32>, all: &HashMap<u32, Stat>) -> bo
     false
 }
 
-/// Час снимка участников: запись `group.json` плюс один период записи. Потомок, родившийся
-/// позже, в этой сессии уже не наш: номер сессии мог достаться чужому лидеру.
-const SNAPSHOT_PERIOD: Duration = Duration::from_secs(15);
-
-/// Такты с загрузки, соответствующие моменту `at`. `None`, если часов загрузки не прочитать:
-/// тогда границу не применяем, потому что ложная пустота хуже ложной занятости.
-fn ticks_at(at: std::time::SystemTime) -> Option<u64> {
-    let uptime: f64 = fs::read_to_string("/proc/uptime")
-        .ok()?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()?;
-    let elapsed = std::time::SystemTime::now()
-        .duration_since(at)
-        .unwrap_or_default()
-        .as_secs_f64();
-    let per_second = rustix::param::clock_ticks_per_second() as f64;
-    Some(((uptime - elapsed).max(0.0) * per_second) as u64)
+/// Участники, опознание которых доказано, и признак того, что кроме них в номере сессии
+/// сопровождения есть процессы, чьи они — неизвестно.
+struct Listing {
+    members: Vec<Member>,
+    ambiguous: bool,
 }
 
-/// Последний момент, когда процесс ещё мог быть в нашей сессии по снимку.
-fn snapshot_cutoff(exec_dir: &str) -> Option<u64> {
-    let written = fs::metadata(Path::new(exec_dir).join(crate::containment::GROUP_FILE))
-        .ok()?
-        .modified()
-        .ok()?;
-    let ticks = ticks_at(written)?;
-    Some(ticks + SNAPSHOT_PERIOD.as_secs() * rustix::param::clock_ticks_per_second())
-}
-
-fn list(record: &Ownership, snapshot: &[Member]) -> Result<Vec<Member>, ContainmentError> {
+fn list(record: &Ownership, known: &[Member]) -> Result<Listing, ContainmentError> {
     let all = process_table()?;
     let expected = format!("{GROUP_MARKER_ENV}={}", record.execution_id).into_bytes();
     let supervisor = Member {
@@ -108,77 +85,93 @@ fn list(record: &Ownership, snapshot: &[Member]) -> Result<Vec<Member>, Containm
         pid: record.cli_pid,
         start_ticks: record.cli_start_ticks,
     };
-    // Номер сессии занят, пока жив её участник; под другим лидером это уже чужая сессия.
-    let supervisor_held = all.contains_key(&supervisor.pid);
-    let session_ours = all
-        .get(&supervisor.pid)
-        .is_none_or(|leader| leader.member == supervisor);
-    // Сверстник номера сессии, родившийся после последнего снимка, не наш: так выглядит
-    // сессия нового лидера, получившего освободившийся номер.
-    let started_by_cutoff = if supervisor_held {
-        None
-    } else {
-        snapshot_cutoff(&record.exec_dir)
-    };
     let own = std::process::id();
-    let mut members = HashSet::new();
-    for info in all.values().filter(|info| !info.zombie) {
-        if info.member.pid == own {
-            continue;
-        }
+    let peer = |info: &Stat| {
+        info.session == supervisor.pid && info.member.start_ticks >= supervisor.start_ticks
+    };
+    // Пока виден процесс с номером сопровождения, номер сессии занят им: наш он или чужой,
+    // видно по времени старта.
+    let leader = all.get(&supervisor.pid);
+    let session_ours = leader.is_some_and(|leader| leader.member == supervisor);
+    let alive = || {
+        all.values()
+            .filter(|info| !info.zombie && info.member.pid != own)
+    };
+    let mut proven = HashSet::new();
+    for info in alive() {
         if info.member == supervisor
             || info.member == cli
-            || (session_ours
-                && info.session == supervisor.pid
-                && info.member.start_ticks >= supervisor.start_ticks
-                && started_by_cutoff.is_none_or(|cutoff| info.member.start_ticks <= cutoff))
-            || snapshot.contains(&info.member)
+            || (session_ours && peer(info))
+            || known.contains(&info.member)
             || marked(info.member.pid, &expected)?
         {
-            members.insert(info.member.pid);
+            proven.insert(info.member.pid);
         }
     }
-    let mut found: Vec<Member> = all
-        .values()
-        .filter(|info| !info.zombie && info.member.pid != own)
-        .filter(|info| members.contains(&info.member.pid) || descends(info, &members, &all))
-        .map(|info| info.member.clone())
-        .collect();
-    found.sort_by_key(|member| member.pid);
-    Ok(found)
+    let collect = |proven: &HashSet<u32>| -> Vec<Member> {
+        let mut found: Vec<Member> = alive()
+            .filter(|info| proven.contains(&info.member.pid) || descends(info, proven, &all))
+            .map(|info| info.member.clone())
+            .collect();
+        found.sort_by_key(|member| member.pid);
+        found
+    };
+    let mut members = collect(&proven);
+    let mut ambiguous = false;
+    // Без лидера номер сессии сам ничего не доказывает: освободившись, он мог достаться
+    // чужому лидеру, который тоже ушёл. Доказанный участник, всё ещё сидящий в этой сессии,
+    // подтверждает, что она не прерывалась; без него соседи по номеру ничьи.
+    if leader.is_none() {
+        let peers: Vec<u32> = alive()
+            .filter(|info| peer(info) && !members.contains(&info.member))
+            .map(|info| info.member.pid)
+            .collect();
+        let vouched = members
+            .iter()
+            .any(|member| all[&member.pid].session == supervisor.pid);
+        if vouched {
+            proven.extend(peers);
+            members = collect(&proven);
+        } else {
+            ambiguous = !peers.is_empty();
+        }
+    }
+    Ok(Listing { members, ambiguous })
 }
 
 /// Один проход. Запись без сопровождения или без снимка не доказывает пустоту, даже когда
-/// найти нечего: такой группы могло не быть в поле зрения вовсе.
-fn inspect(record: &Ownership) -> Group {
+/// найти нечего: такой группы могло не быть в поле зрения вовсе. `seen` — участники,
+/// опознанные прежними проходами того же завершения.
+fn inspect(record: &Ownership, seen: &[Member]) -> Group {
     if record.supervisor_pid == 0 {
         return Group::Unverifiable;
     }
     let snapshot = read_group_file(Path::new(&record.exec_dir));
-    let members = list(
-        record,
-        snapshot
-            .as_ref()
-            .ok()
-            .and_then(Option::as_deref)
-            .unwrap_or(&[]),
-    );
-    match (members, snapshot) {
-        (Ok(members), _) if !members.is_empty() => Group::Occupied(members),
-        (Ok(_), Ok(Some(_))) => Group::Empty,
+    let mut known = seen.to_vec();
+    if let Ok(Some(members)) = &snapshot {
+        known.extend_from_slice(members);
+    }
+    match (list(record, &known), snapshot) {
+        (Ok(listing), _) if !listing.members.is_empty() => Group::Occupied(listing.members),
+        (Ok(listing), Ok(Some(_))) if !listing.ambiguous => Group::Empty,
         _ => Group::Unverifiable,
     }
 }
 
-async fn inspect_blocking(record: &Ownership) -> Group {
+async fn inspect_blocking(record: &Ownership, seen: &[Member]) -> Group {
     let record = record.clone();
-    tokio::task::spawn_blocking(move || inspect(&record))
+    let seen = seen.to_vec();
+    tokio::task::spawn_blocking(move || inspect(&record, &seen))
         .await
         .unwrap_or(Group::Unverifiable)
 }
 
 pub(super) async fn confirmed(record: &Ownership) -> Group {
-    match inspect_blocking(record).await {
+    confirmed_with(record, &[]).await
+}
+
+async fn confirmed_with(record: &Ownership, seen: &[Member]) -> Group {
+    match inspect_blocking(record, seen).await {
         Group::Empty => {}
         other => {
             tracing::debug!(execution_id = %record.execution_id, group = %describe(&other), "group pass: not empty");
@@ -186,7 +179,7 @@ pub(super) async fn confirmed(record: &Ownership) -> Group {
         }
     }
     sleep(SECOND_PASS).await;
-    let second = inspect_blocking(record).await;
+    let second = inspect_blocking(record, seen).await;
     tracing::debug!(execution_id = %record.execution_id, group = %describe(&second), "group second pass");
     second
 }
@@ -217,15 +210,19 @@ fn signal(member: &Member, signal: Signal) -> bool {
 
 /// Завершение остатка группы по решению владельца: один SIGTERM на процесс, затем SIGKILL.
 pub(super) async fn terminate(record: &Ownership, grace: Duration) -> Group {
+    // Опознанный раз остаётся своим: свидетель сессии может умереть раньше соседей.
+    let mut seen: HashSet<Member> = HashSet::new();
     for (kind, window) in [(Signal::TERM, grace), (Signal::KILL, grace)] {
         let deadline = Instant::now() + window;
         let mut signalled = HashSet::new();
         loop {
-            let found = inspect_blocking(record).await;
+            let known: Vec<Member> = seen.iter().cloned().collect();
+            let found = inspect_blocking(record, &known).await;
             tracing::debug!(execution_id = %record.execution_id, signal = ?kind, group = %describe(&found), "terminate pass");
             let Group::Occupied(members) = found else {
                 break;
             };
+            seen.extend(members.iter().cloned());
             for member in members {
                 if !signalled.contains(&member) {
                     let sent = signal(&member, kind);
@@ -241,7 +238,8 @@ pub(super) async fn terminate(record: &Ownership, grace: Duration) -> Group {
             sleep(TERMINATE_POLL).await;
         }
     }
-    confirmed(record).await
+    let known: Vec<Member> = seen.into_iter().collect();
+    confirmed_with(record, &known).await
 }
 
 #[cfg(test)]
@@ -254,10 +252,15 @@ mod tests {
         dir: tempfile::TempDir,
         id: String,
         children: Vec<Child>,
+        /// Процессы, оставшиеся без родителя в тесте: убираются по опознанию.
+        orphans: Vec<Member>,
     }
 
     impl Drop for Fixture {
         fn drop(&mut self) {
+            for orphan in &self.orphans {
+                crate::containment::signal_member(orphan, Signal::KILL);
+            }
             for child in &mut self.children {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -286,6 +289,7 @@ mod tests {
                 dir,
                 id: uuid::Uuid::now_v7().to_string(),
                 children: Vec::new(),
+                orphans: Vec::new(),
             }
         }
 
@@ -447,54 +451,80 @@ mod tests {
         assert!(occupied(group).contains(&orphan));
     }
 
-    #[tokio::test]
-    async fn session_orphan_started_after_the_last_snapshot_is_not_ours() {
-        let mut fixture = Fixture::new();
-        // Лидер сессии умирает, потомок остаётся: номер сессии никто не держит.
+    /// Сессия, лидер которой умер и убран: номер сессии держат только его потомки.
+    /// `script` печатает по строке на каждый из `count` потомков и ждёт их.
+    fn orphaned_session(fixture: &mut Fixture, script: &str, count: usize) -> Vec<Member> {
         let mut leader = Command::new("setsid")
-            .args(["--wait", "sh", "-c", "sleep 30 & echo $! ; wait"])
+            .args(["--wait", "sh", "-c", script])
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut line = String::new();
-        std::io::BufRead::read_line(
-            &mut std::io::BufReader::new(leader.stdout.take().unwrap()),
-            &mut line,
-        )
-        .unwrap();
-        let orphan: u32 = line.trim().parse().unwrap();
-        let session = process_table().unwrap()[&orphan].session;
-        let dead = member(session);
-        rustix::process::kill_process(
-            Pid::from_raw(i32::try_from(session).unwrap()).unwrap(),
-            Signal::KILL,
-        )
-        .unwrap();
-        while process_table()
-            .unwrap()
-            .get(&session)
-            .is_some_and(|info| !info.zombie)
-        {
-            sleep(Duration::from_millis(10)).await;
-        }
-        let _ = leader.wait();
+        let mut lines =
+            std::io::BufRead::lines(std::io::BufReader::new(leader.stdout.take().unwrap()));
+        let orphans: Vec<Member> = (0..count)
+            .map(|_| member(lines.next().unwrap().unwrap().parse().unwrap()))
+            .collect();
+        fixture.orphans.extend_from_slice(&orphans);
+        leader.kill().unwrap();
+        leader.wait().unwrap();
+        orphans
+    }
+
+    fn record_of_session(fixture: &mut Fixture, orphan: &Member) -> Ownership {
+        let session = process_table().unwrap()[&orphan.pid].session;
         let mut record = fixture.record();
-        record.supervisor_pid = dead.pid;
-        record.supervisor_start_ticks = dead.start_ticks;
-        // Снимок писали задолго до рождения потомка: по сессии его уже не опознать.
-        fs::OpenOptions::new()
-            .write(true)
-            .open(fixture.dir.path().join(crate::containment::GROUP_FILE))
-            .unwrap()
-            .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
-            .unwrap();
-        let group = confirmed(&record).await;
-        let _ = rustix::process::kill_process(
-            Pid::from_raw(i32::try_from(orphan).unwrap()).unwrap(),
-            Signal::KILL,
+        record.supervisor_pid = session;
+        // Лидера уже нет: годится любое время старта не позже потомка.
+        record.supervisor_start_ticks = orphan.start_ticks;
+        record
+    }
+
+    #[tokio::test]
+    async fn session_orphan_of_a_gone_leader_proves_nothing() {
+        let mut fixture = Fixture::new();
+        // Так выглядит и наш потомок, родившийся после последнего снимка, и потомок чужого
+        // лидера, получившего освободившийся номер: ни пустоты, ни права на сигнал.
+        let orphan = orphaned_session(
+            &mut fixture,
+            "env -u CANTERLOT_EXECUTION_GROUP sleep 30 & echo $!; wait",
+            1,
+        )
+        .remove(0);
+        let record = record_of_session(&mut fixture, &orphan);
+        assert_eq!(confirmed(&record).await, Group::Unverifiable);
+        assert_eq!(
+            terminate(&record, Duration::from_millis(200)).await,
+            Group::Unverifiable
         );
-        let _ = leader.wait();
-        assert_eq!(group, Group::Empty);
+        assert_eq!(
+            member(orphan.pid),
+            orphan,
+            "an unproven process stays alive"
+        );
+    }
+
+    #[tokio::test]
+    async fn proven_member_in_the_session_vouches_for_its_peers() {
+        let mut fixture = Fixture::new();
+        // Первый потомок без метки и не слушает TERM, второй с меткой и умирает от него:
+        // после смерти свидетеля уже опознанный сосед всё равно добивается.
+        let script = format!(
+            "trap '' TERM; env -u {GROUP_MARKER_ENV} sleep 30 & echo $!; trap - TERM; \
+             {GROUP_MARKER_ENV}={} sleep 30 & echo $!; wait",
+            fixture.id
+        );
+        let orphans = orphaned_session(&mut fixture, &script, 2);
+        fixture.wait_observable(&orphans[1]).await;
+        let record = record_of_session(&mut fixture, &orphans[0]);
+        let mut found = occupied(confirmed(&record).await);
+        found.sort_unstable();
+        let mut expected = [orphans[0].pid, orphans[1].pid];
+        expected.sort_unstable();
+        assert_eq!(found, expected);
+        assert_eq!(
+            terminate(&record, Duration::from_millis(200)).await,
+            Group::Empty
+        );
     }
 
     #[tokio::test]
