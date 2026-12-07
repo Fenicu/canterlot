@@ -878,16 +878,26 @@ async fn submit_attempt(
     }
     crate::prompt_suggestions::clear_in_tx(conn, req.conversation_id, req.correlation_id).await?;
     // Ввод не от автопинка сбрасывает серию толчков и возвращает `exhausted` в наблюдение:
-    // оркестратор или владелец вмешался, отсчёт начинается заново.
-    if req
+    // оркестратор или владелец вмешался, отсчёт начинается заново. Автоматическое
+    // продолжение после ошибки API — тоже не вмешательство.
+    let origin_kind = req
         .origin
         .as_ref()
         .and_then(|origin| origin.get("kind"))
-        .and_then(Value::as_str)
-        != Some("nudge")
-    {
+        .and_then(Value::as_str);
+    if origin_kind != Some("nudge") && origin_kind != Some("continuation") {
         crate::session_tools::nudge::on_input_in_tx(conn, req.conversation_id, req.received_at)
             .await?;
+    }
+    // Ожидающее продолжение после ошибки API этот ввод уже перекрыл: шапка чата узнаёт
+    // сразу, а само задание при срабатывании увидит ввод в истории.
+    if origin_kind != Some("continuation") {
+        crate::session_tools::continuations::on_input_in_tx(
+            conn,
+            req.conversation_id,
+            req.correlation_id,
+        )
+        .await?;
     }
     // Ввод не от подписчика (будильник, событие о ребёнке, заметка хаба или сообщение
     // другой сессии) продолжает работу цели: подписку, закрытую её `idle`, надо открыть

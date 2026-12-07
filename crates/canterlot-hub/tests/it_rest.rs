@@ -33,6 +33,8 @@ mod attachments_gc;
 mod attachments_gc_drafts;
 #[path = "it/background_tasks.rs"]
 mod background_tasks;
+#[path = "it/continuations.rs"]
+mod continuations;
 #[path = "it/crunch.rs"]
 mod crunch;
 #[path = "it/crunch_http.rs"]

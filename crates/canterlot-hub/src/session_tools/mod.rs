@@ -11,6 +11,7 @@ pub mod alarms;
 pub mod catalog;
 pub mod cloud_propose;
 pub mod completion;
+pub mod continuations;
 pub mod control;
 pub mod disk;
 pub mod guard;

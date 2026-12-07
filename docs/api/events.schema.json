@@ -112,6 +112,9 @@
       "$ref": "#/$defs/nudge_changed"
     },
     {
+      "$ref": "#/$defs/continuation_changed"
+    },
+    {
       "$ref": "#/$defs/limits_changed"
     },
     {
@@ -5393,6 +5396,126 @@
       ],
       "additionalProperties": false
     },
+    "continuation_changed": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "scope_seq": {
+          "$ref": "#/$defs/Seq"
+        },
+        "scope_seq_from": {
+          "$ref": "#/$defs/Seq"
+        },
+        "committed_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "committed_at_from": {
+          "$ref": "#/$defs/Time"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "kind": {
+          "const": "continuation_changed"
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "session_id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "state": {
+              "type": "string"
+            },
+            "attempts": {
+              "type": "integer"
+            },
+            "category": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "due_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Time"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "detail": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "session_id",
+            "state",
+            "attempts",
+            "category",
+            "due_at",
+            "detail"
+          ]
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "scope",
+        "scope_seq",
+        "scope_seq_from",
+        "committed_at",
+        "committed_at_from",
+        "conversation_id",
+        "execution_id",
+        "correlation_id",
+        "kind",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
     "limits_providers_changed": {
       "type": "object",
       "properties": {
@@ -8550,6 +8673,9 @@
                   "$ref": "#/$defs/nudge_changed"
                 },
                 {
+                  "$ref": "#/$defs/continuation_changed"
+                },
+                {
                   "$ref": "#/$defs/routing_policy_changed"
                 },
                 {
@@ -9613,7 +9739,8 @@
             "spawn",
             "event",
             "alarm",
-            "nudge"
+            "nudge",
+            "continuation"
           ]
         },
         "from": {

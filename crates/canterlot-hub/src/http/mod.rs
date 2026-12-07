@@ -34,6 +34,7 @@ pub mod bookmarks;
 pub mod claude_auto_memory;
 pub mod cloud;
 mod connection;
+pub mod continuations;
 pub mod conversations;
 pub mod crunch;
 pub mod dictation;
@@ -292,6 +293,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(limit_display::routes())
         .merge(provider_billing::routes())
         .merge(prompt_suggestions::routes())
+        .merge(continuations::routes())
         .merge(agent_reminders::routes())
         .merge(claude_auto_memory::routes())
         .merge(memory::routes())

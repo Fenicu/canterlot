@@ -62,6 +62,8 @@ pub struct ConversationSnapshot {
     /// Правило автопинка этой сессии и последние события толчков.
     pub nudge: Option<crate::session_tools::nudge::NudgeRuleView>,
     pub nudge_events: Vec<crate::session_tools::nudge::NudgeEventView>,
+    /// Ожидающее автоматическое продолжение после временной ошибки API.
+    pub continuation: Option<crate::session_tools::continuations::ContinuationView>,
     /// Открытые карточки рутин: отчёт собирается, готов или не собран. Не ввод и не блок ленты.
     pub routine_reports: Vec<crate::routines::RoutineReportView>,
 }
@@ -263,6 +265,7 @@ pub async fn conversation_with_registry(
     let alarm_rows = crate::session_tools::alarms::snapshot_rows(&mut *conn, id).await?;
     let nudge = crate::session_tools::nudge::snapshot_rule(&mut *conn, id).await?;
     let nudge_events = crate::session_tools::nudge::snapshot_events(&mut *conn, id, 5).await?;
+    let continuation = crate::session_tools::continuations::snapshot_in_tx(&mut *conn, id).await?;
     let spawn_queue = crate::session_tools::spawn_queue::snapshot_views(&mut *conn, id).await?;
     let routine_reports = crate::routines::open_for_conversation(&mut *conn, id).await?;
     let data = ConversationSnapshot {
@@ -286,6 +289,7 @@ pub async fn conversation_with_registry(
         spawn_queue,
         nudge,
         nudge_events,
+        continuation,
         routine_reports,
     };
     Ok(Some(Snapshot {

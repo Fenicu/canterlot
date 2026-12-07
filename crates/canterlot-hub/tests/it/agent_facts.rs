@@ -2320,3 +2320,31 @@ async fn history_carries_run_costs_and_finish_announces_them() -> TestResult {
     assert_eq!(announced[1]["usage"][0]["cost_micro_usd"], 620_050);
     Ok(())
 }
+
+#[tokio::test]
+async fn an_adopted_turn_end_starts_a_continuation_series() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut r = Run::new(&pool).await;
+    let i = r.input(&pool).await;
+    let ms = Utc::now().timestamp_millis();
+    r.send(vec![accepted(i.command_id, ms)]).await;
+    let Body::RunFinished(first) = finished(&r, i.command_id, ms + 1000) else {
+        unreachable!()
+    };
+    r.send(vec![Body::RunFinished(first.clone())]).await;
+    let mut adopted = first;
+    adopted.adopted = true;
+    adopted.end = RunEnd::Failed as i32;
+    adopted.error_category = "overloaded".into();
+    r.send(vec![Body::RunFinished(adopted)]).await;
+
+    let jobs: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs where conversation_id=$1
+           and payload->>'action'='continuation' and state='pending'",
+    )
+    .bind(r.seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(jobs, 1, "an adopted failed turn starts a series");
+    Ok(())
+}

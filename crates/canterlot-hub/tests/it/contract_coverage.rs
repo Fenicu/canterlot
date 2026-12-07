@@ -1022,6 +1022,13 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         ),
         case(
             Method::PUT,
+            "/api/v1/continuation-settings",
+            "/api/v1/continuation-settings".into(),
+            Some(json!({"enabled":false})),
+            Some(json!({"enabled":true})),
+        ),
+        case(
+            Method::PUT,
             "/api/v1/claude-auto-memory-settings",
             "/api/v1/claude-auto-memory-settings".into(),
             Some(json!({"claude_auto_memory":"off"})),

@@ -1316,16 +1316,27 @@ impl Ingest {
                     if let Some(run) =
                         owned_execution(conn, machine, parse_id(&f.execution_id)?, None).await?
                     {
-                        crate::runs::finish_in_tx(
-                            conn,
-                            f,
-                            &run,
-                            Self::hub_time_for(registry, machine, f.machine_time_ms, now),
-                            now,
-                            prices,
-                        )
-                        .await
-                        .map_err(pilot_error)?;
+                        let finished_at =
+                            Self::hub_time_for(registry, machine, f.machine_time_ms, now);
+                        let finished_newly =
+                            crate::runs::finish_in_tx(conn, f, &run, finished_at, now, prices)
+                                .await
+                                .map_err(pilot_error)?;
+                        // Продолжение после временной ошибки API: только новый конец хода.
+                        // Очередь разговора пачка уже держит, других замков решение не берёт.
+                        if finished_newly {
+                            crate::session_tools::continuations::on_turn_end_in_tx(
+                                conn,
+                                run.conversation_id,
+                                parse_id(&f.input_command_id)?,
+                                f.end,
+                                &f.error_category,
+                                finished_at,
+                                now,
+                            )
+                            .await
+                            .map_err(pilot_error)?;
+                        }
                         // Сжатие не переживает свой ход: граница пришла бы раньше итога,
                         // значит открытый эпизод оборван (прерывание без ошибки в итоге).
                         crate::compactions::close_open(

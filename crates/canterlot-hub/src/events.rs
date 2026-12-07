@@ -470,6 +470,7 @@ pub const CLIENT_KINDS: &[&str] = &[
     "routine_report_changed",
     "routine_report_dismissed",
     "nudge_changed",
+    "continuation_changed",
     "routing_policy_changed",
     "spawn_whitelist_changed",
     "spawn_queue_changed",

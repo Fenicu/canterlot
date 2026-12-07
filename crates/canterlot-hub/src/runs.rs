@@ -251,11 +251,11 @@ pub async fn finish_in_tx(
     at: DateTime<Utc>,
     now: DateTime<Utc>,
     prices: &crate::pricing::PriceBook,
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     let command = Uuid::parse_str(&fact.input_command_id)
         .map_err(|_| sqlx::Error::InvalidArgument("invalid run command".into()))?;
     let Some((provider, account)) = provider_of_input(conn, command, run).await? else {
-        return Ok(());
+        return Ok(false);
     };
     let duration = number(fact.duration_ms)?;
     let restored = chrono::Duration::try_milliseconds(duration)
@@ -272,14 +272,24 @@ pub async fn finish_in_tx(
     if let Some(provider) = provider {
         lock_provider_runs(conn, provider, &account, started).await?;
     }
-    let changed=sqlx::query("update runs set finished_at=started_at+($2::bigint * interval '1 millisecond'),duration_ms=$2,outcome=$7,last_block_seq=(select max(created_seq) from blocks where conversation_id=(select conversation_id from runs where input_command_id=$1)),context_tokens=$3,context_window_tokens=$4,weekly_after_permille=(select weekly_used_permille from provider_limits where provider=runs.provider and account=runs.account),exact=exact and $5,git=coalesce($6,git),forced_close=false,working_ms=null where input_command_id=$1 and (finished_at is null or forced_close)")
+    let changed=sqlx::query("update runs set finished_at=started_at+($2::bigint * interval '1 millisecond'),duration_ms=$2,outcome=$7,last_block_seq=(select max(created_seq) from blocks where conversation_id=(select conversation_id from runs where input_command_id=$1)),context_tokens=$3,context_window_tokens=$4,weekly_after_permille=(select weekly_used_permille from provider_limits where provider=runs.provider and account=runs.account),exact=exact and $5,git=coalesce($6,git),forced_close=false,working_ms=null,finish_count=finish_count+1 where input_command_id=$1 and (finished_at is null or forced_close)")
         .bind(command).bind(duration).bind(number(fact.context_tokens)?).bind(number(fact.context_window_tokens)?).bind(now - at <= EXACT_WINDOW).bind(git_json(fact)?).bind(outcome_of(fact.end)).execute(&mut *conn).await?.rows_affected();
     if changed == 0 {
         if fact.adopted {
+            // Номер конца хода: задание продолжения, поставленное после прежнего конца,
+            // видит, что ход кончился ещё раз.
+            sqlx::query("update runs set finish_count=finish_count+1 where input_command_id=$1")
+                .bind(command)
+                .execute(&mut *conn)
+                .await?;
             add_adopted(conn, command, fact, prices).await?;
             announce_cost(conn, command, run).await?;
+            // Приписанный запуск — отдельная запись журнала и отдельный конец хода:
+            // обычный повтор итога отсекается ещё курсором приёма, а этот сегмент
+            // должен решать о продолжении сам.
+            return Ok(true);
         }
-        return Ok(());
+        return Ok(false);
     }
     store_working(conn, command).await?;
     crate::test_summary::store_in_tx(conn, command).await?;
@@ -292,7 +302,7 @@ pub async fn finish_in_tx(
         refresh_overlap(conn, provider, &account, started).await?;
     }
     announce_cost(conn, command, run).await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Расход хода изменился: клиент обновляет строку цены под ответом без запроса.

@@ -92,6 +92,7 @@ enum Action {
     AlarmDeliver,
     AlarmProbe,
     Nudge,
+    Continuation,
     SpawnDequeue,
     SpawnAttributes,
     SettingsChange,
@@ -103,7 +104,7 @@ enum Action {
 
 impl Action {
     #[cfg(test)]
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Event,
         Self::MachineEvent,
         Self::Note,
@@ -113,6 +114,7 @@ impl Action {
         Self::AlarmDeliver,
         Self::AlarmProbe,
         Self::Nudge,
+        Self::Continuation,
         Self::SpawnDequeue,
         Self::SpawnAttributes,
         Self::SettingsChange,
@@ -133,6 +135,7 @@ impl Action {
             "alarm_deliver" => Some(Self::AlarmDeliver),
             "alarm_probe" => Some(Self::AlarmProbe),
             "nudge" => Some(Self::Nudge),
+            "continuation" => Some(Self::Continuation),
             "spawn_dequeue" => Some(Self::SpawnDequeue),
             "spawn_attributes" => Some(Self::SpawnAttributes),
             "settings_change" => Some(Self::SettingsChange),
@@ -496,6 +499,16 @@ pub async fn run_in_tx_with_cloud(
                 settle,
                 thresholds,
                 probe,
+            )
+            .await
+        }
+        Action::Continuation => {
+            crate::session_tools::continuations::run_job_in_tx(
+                conn,
+                job,
+                registry,
+                now,
+                correlation_id,
             )
             .await
         }
@@ -915,6 +928,8 @@ pub async fn abandon_in_tx(
         Action::Nudge => {
             crate::session_tools::nudge::abandon_in_tx(conn, conversation, payload, now).await
         }
+        // Состояния у продолжения нет: брошенное задание ничего за собой не оставляет.
+        Action::Continuation => Ok(false),
         Action::SpawnDequeue => {
             crate::session_tools::spawn_queue::abandon_in_tx(conn, conversation, payload, now)
                 .await
@@ -983,6 +998,9 @@ mod tests {
                     json!({"action": "alarm_probe", "alarm_id": Uuid::now_v7()})
                 }
                 Action::Nudge => json!({"action": "nudge", "fingerprint": "f"}),
+                Action::Continuation => {
+                    json!({"action": "continuation", "trigger_run_id": Uuid::now_v7(), "finish": "1"})
+                }
                 Action::SpawnDequeue => {
                     json!({"action": "spawn_dequeue", "queue_id": Uuid::now_v7()})
                 }

@@ -601,13 +601,20 @@ async fn project(
                     .as_ref()
                     .map_or("unavailable", |r| availability(r.availability(id)));
                 if old != new {
+                    // `disconnected_at` — уход по живому реестру. Первый проход после старта
+                    // хаба идёт без реестра: это неизвестность, а не обрыв, и задание
+                    // автопродолжения после перезапуска хаба не должно её принять за обрыв.
                     sqlx::query(
-                "update machines set availability=$2,availability_at=clock_timestamp() where id=$1",
-            )
-            .bind(id)
-            .bind(new)
-            .execute(&mut *conn)
-            .await?;
+                        "update machines set availability=$2,availability_at=clock_timestamp(),
+                           disconnected_at=case when $3 and $2='unavailable'
+                             then clock_timestamp() else disconnected_at end
+                         where id=$1",
+                    )
+                    .bind(id)
+                    .bind(new)
+                    .bind(registry.is_some())
+                    .execute(&mut *conn)
+                    .await?;
                     changes.push((owner, id, new, role == crate::machines::ROLE_RUNNER));
                 }
                 if role == crate::machines::ROLE_RUNNER {
