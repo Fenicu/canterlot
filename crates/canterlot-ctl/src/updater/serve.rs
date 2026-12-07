@@ -541,6 +541,10 @@ async fn recover(config: &Config, check: &SelfCheck) -> Result<(), CtlError> {
         cleanup_helpers(config, check).await;
         return Ok(());
     };
+    if matches!(record.state, State::Other(_)) {
+        // Запись новее этого бинаря: не трогаем ни её, ни helper, только показываем.
+        return Ok(());
+    }
     if record.state.is_active() {
         let alive = match &record.helper {
             Some(helper) => config

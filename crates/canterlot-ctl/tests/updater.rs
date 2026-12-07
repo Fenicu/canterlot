@@ -836,6 +836,7 @@ async fn serve_restart_reads_record_and_reports_status() {
     let mut record = RunRecord::new("old-run", "1.0.0", "1.1.0");
     record.state = RunState::Done;
     record.outcome = Some("done".into());
+    record.helper = Some("old-helper".into());
     run_record::save(state.path(), &record).unwrap();
     let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
     let fake = FakeDocker::new();
@@ -848,6 +849,15 @@ async fn serve_restart_reads_record_and_reports_status() {
         run_dir.path(),
     )
     .await;
+    // Завершённый helper убирается после чтения итога.
+    let removed = fake.calls_starting(&["rm", "-f"]);
+    assert!(
+        removed
+            .iter()
+            .any(|call| call.argv.iter().any(|arg| arg == "old-helper")),
+        "{:?}",
+        fake.calls()
+    );
     let status = serve.status();
     assert!(status.available);
     assert_eq!(status.installed_version, "1.0.0");
@@ -1481,5 +1491,29 @@ async fn up_ok_without_init_entry_is_failed_and_sticky() {
     assert_eq!(
         std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
         compose_file("1.1.0")
+    );
+}
+
+#[tokio::test]
+async fn missing_verified_file_fails_without_touching_install() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    // Каталога release-1.1.0 нет: helper не должен заменять половину файлов.
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("file_missing"));
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
     );
 }

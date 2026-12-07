@@ -145,9 +145,10 @@ fn prepare_files(
         if !RELEASE_FILES.contains(&name) {
             continue;
         }
+        // serve отказал бы кодом file_dropped; здесь пропуск оставил бы смесь версий.
         let new = release_dir.join(name);
         if !new.is_file() {
-            continue;
+            return Ok(None);
         }
         let bytes = fs::read(&new)?;
         let text = String::from_utf8(bytes.clone()).unwrap_or_default();

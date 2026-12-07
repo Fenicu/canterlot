@@ -58,15 +58,18 @@ impl State {
     }
 
     /// Прогон ещё держит установку: второй запрос на обновление не начинается.
+    /// Незнакомое состояние считается активным: запись новее этого бинаря нельзя
+    /// ни прервать, ни начать поверх неё второй прогон.
     pub fn is_active(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Self::Downloading
-                | Self::Verifying
-                | Self::Applying
-                | Self::WaitingInit
-                | Self::Restoring
-        )
+            | Self::Verifying
+            | Self::Applying
+            | Self::WaitingInit
+            | Self::Restoring
+            | Self::Other(_) => true,
+            Self::Idle | Self::Done | Self::Restored | Self::Failed => false,
+        }
     }
 }
 
