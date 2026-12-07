@@ -1,5 +1,5 @@
-// Скрипт: Pi (`codemode`) сводит под строкой свои вложенные вызовы, OpenCode (`execute`) отдаёт
-// только код. Общего между ними — строка «Скрипт».
+// Скрипт: Pi (`codemode`) сводит под строкой свои вложенные вызовы; OpenCode (`execute`)
+// тоже перечисляет их, если они были, и показывает код по шеврону. Общего у них — строка «Скрипт».
 import { fmt } from '#lib/format/ru.js';
 import { str } from '../json';
 import type { CardLogic } from '../types';
@@ -20,6 +20,8 @@ export interface ExecuteData {
   code: string;
   /** Код пришёл не целиком. */
   cut: boolean;
+  /** Сколько вызовов сделал скрипт; у OpenCode они видны карточками под строкой. */
+  calls: number;
 }
 
 export const execute: CardLogic<ExecuteData> = {
@@ -28,7 +30,10 @@ export const execute: CardLogic<ExecuteData> = {
   parse(call) {
     const code = str(call.input.code);
     if (!code.trim()) return null;
-    return { code, cut: call.partial };
+    return { code, cut: call.partial, calls: call.nested };
   },
-  summary: () => 'Скрипт'
+  summary: (_call, data) =>
+    data.calls > 0
+      ? `Скрипт: ${data.calls} ${fmt.plural(data.calls, ['вызов', 'вызова', 'вызовов'])}`
+      : 'Скрипт'
 };

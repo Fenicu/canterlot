@@ -49,10 +49,17 @@ function step(
   return [call, block("tool_result", { parent: idOf(call), text: output, summary: opts.failed ? "error" : "completed" })];
 }
 
-function script(...nested: ((parent: string) => TimelineEntry[])[]): TimelineEntry[] {
-  const [call, result] = step("codemode", { code: SCRIPT }, "SCRIPT_OUTPUT");
+function scriptWith(
+  tool: string,
+  ...nested: ((parent: string) => TimelineEntry[])[]
+): TimelineEntry[] {
+  const [call, result] = step(tool, { code: SCRIPT }, "SCRIPT_OUTPUT");
   // Вложенные вызовы приходят между началом скрипта и его результатом.
   return [call!, ...nested.flatMap((make) => make(idOf(call!))), result!];
+}
+
+function script(...nested: ((parent: string) => TimelineEntry[])[]): TimelineEntry[] {
+  return scriptWith("codemode", ...nested);
 }
 
 const memory = (parent: string) =>
@@ -146,5 +153,64 @@ describe("codemode script card", () => {
     expect(target.querySelector("[data-card]")).toBeNull();
     expect(target.querySelector(".tool")!.textContent).toContain("codemode");
     expect(target.textContent).not.toContain("Скрипт:");
+  });
+});
+
+describe("opencode execute script card", () => {
+  let instance: ReturnType<typeof mount> | undefined;
+
+  afterEach(() => {
+    if (instance) void unmount(instance);
+    instance = undefined;
+    document.body.textContent = "";
+  });
+
+  function render(all: TimelineEntry[]) {
+    const { links, rows } = new RowsCache().build(all, { now: NOW });
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    instance = mount(AnswerCard, {
+      target,
+      props: {
+        cardKey: "answer:run",
+        entries: rows.find((row) => row.kind === "answer")!.entries,
+        folds: new FeedFolds(),
+        links,
+        conversationId: "c",
+        now: NOW,
+        load,
+        markable: false,
+      },
+    });
+    flushSync();
+    return target;
+  }
+
+  const cards = (target: HTMLElement) =>
+    [...target.querySelectorAll<HTMLElement>("[data-card]")].map((card) => card.dataset.card);
+
+  it("nested_calls_stand_under_the_script_line_and_the_code_stays_in_the_fold", () => {
+    const target = render(scriptWith("execute", memory, bash));
+
+    expect(cards(target)).toEqual(["script.code", "canterlot.memory_update", "shell.exec"]);
+    const line = target.querySelector<HTMLElement>('[data-card="script.code"]')!;
+    expect(line.textContent).toContain("Скрипт: 2 вызова");
+    // Код скрыт, пока карточку не открыли.
+    expect(target.textContent).not.toContain("tools.mcp__canterlot__memory_update");
+
+    line.querySelector<HTMLButtonElement>("button.hit")!.click();
+    flushSync();
+    expect(target.textContent).toContain("tools.mcp__canterlot__memory_update");
+  });
+
+  it("an_execute_without_nested_calls_stays_the_code_card", () => {
+    const target = render(scriptWith("execute"));
+
+    expect(cards(target)).toEqual(["script.code"]);
+    expect(target.textContent).toContain("Скрипт");
+    expect(target.textContent).not.toContain("Скрипт:");
+    target.querySelector<HTMLButtonElement>('[data-card="script.code"] button.hit')!.click();
+    flushSync();
+    expect(target.textContent).toContain("tools.mcp__canterlot__memory_update");
   });
 });

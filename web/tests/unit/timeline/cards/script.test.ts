@@ -27,6 +27,17 @@ describe('opencode execute', () => {
     expect(resolved.def.noise).toBe(true);
   });
 
+  it('counts_the_calls_the_script_made', () => {
+    const code = 'await tools.context7["query-docs"]({ library: "svelte" });';
+    const one = card(made('execute', { code }, null, { nested: 1 }))!;
+    const two = card(made('execute', { code }, null, { nested: 2 }))!;
+    const five = card(made('execute', { code }, null, { nested: 5 }))!;
+    expect(one.line).toBe('Скрипт: 1 вызов');
+    expect(two.line).toBe('Скрипт: 2 вызова');
+    expect(five.line).toBe('Скрипт: 5 вызовов');
+    expect(two.data.code).toBe(code);
+  });
+
   it('an_error_keeps_the_script_and_falls_back_when_there_is_no_code', () => {
     const failed = made('execute', { code: 'throw new Error("boom")' }, 'error: boom');
     failed.state = 'error';

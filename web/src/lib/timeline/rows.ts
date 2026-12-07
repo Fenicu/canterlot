@@ -240,11 +240,14 @@ export function blockLinks(
 }
 
 /**
- * Вызовы, сделанные из скрипта `codemode`, записями ленты по порядку; у остальных блоков пусто.
- * Они стоят в карточке под строкой скрипта, а не в ленте субагента: агент у них тот же.
+ * Вызовы, сделанные из скрипта (`codemode` у Pi, `execute` у OpenCode), записями ленты по
+ * порядку; у остальных блоков пусто. Они стоят в карточке под строкой скрипта, а не в ленте
+ * субагента: агент у них тот же.
  */
 export function scriptCalls(block: BlockModel, links: BlockLinks): TimelineEntry[] {
-  if (block.kind !== "tool_call" || toolId(block.toolName) !== "script.run") return [];
+  if (block.kind !== "tool_call") return [];
+  const id = toolId(block.toolName);
+  if (id !== "script.run" && id !== "script.code") return [];
   return links
     .children(block.id)
     .filter((child) => child.kind === "tool_call")

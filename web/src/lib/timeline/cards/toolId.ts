@@ -103,7 +103,7 @@ const BUILTIN: Record<string, string> = {
   list: 'file.search',
   // Pi: JavaScript, из которого модель зовёт другие инструменты.
   codemode: 'script.run',
-  // OpenCode Code Mode: тот же скрипт, но без вложенных блоков.
+  // OpenCode Code Mode: тот же скрипт; вложенные вызовы дают счёт в строке и карточки под ней.
   execute: 'script.code',
   // OpenCode запускает субагента своим инструментом с описанием задачи.
   subagent: 'agent.task',
