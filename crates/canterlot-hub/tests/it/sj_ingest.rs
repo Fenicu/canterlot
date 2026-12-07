@@ -806,6 +806,70 @@ async fn failed_sj_commit_never_acks_a_prefix() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_lone_out_of_order_record_leaves_no_cursor_row() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::new(&pool).await;
+    let mut batch = run.batch(vec![start(Uuid::now_v7())]);
+    batch.records[0].seq = 5;
+    let error = run
+        .ingest
+        .sj_records(run.seed.machine_id, &run.seed.credential_digest(), batch)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+    let cursors: i64 = sqlx::query_scalar("select count(*) from journal_cursors")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(cursors, 0, "a gap committed an empty cursor row");
+    Ok(())
+}
+
+/// Закрытый запрос снимает удержание очереди: диспетчер должен узнать о
+/// разблокированном вводе сразу, не дожидаясь пятисекундного обхода.
+#[tokio::test]
+async fn a_closed_request_wakes_the_dispatcher() -> TestResult {
+    use canterlot_hub::delivery::submit::{ContentBlock, SubmitInput, submit_input};
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::new(&pool).await;
+    let block = Uuid::now_v7();
+    run.send(vec![run.opened(), run.state("running", ""), start(block)])
+        .await;
+    let request = Uuid::now_v7();
+    run.send(vec![Body::RequestOpened(RequestOpened {
+        request_id: request.to_string(),
+        execution_id: run.execution.execution_id.to_string(),
+        generation: run.execution.generation as u64,
+        kind: "permission".into(),
+        payload_json: Vec::new(),
+    })])
+    .await;
+    submit_input(
+        &pool,
+        SubmitInput {
+            owner_id: run.seed.owner_id,
+            conversation_id: run.seed.conversation_id,
+            idempotency_key: Uuid::now_v7().to_string(),
+            content: vec![ContentBlock::Text {
+                text: "behind the request".into(),
+            }],
+            received_at: chrono::Utc::now(),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+    )
+    .await?;
+    let (dispatcher, mut triggers) = canterlot_hub::dispatcher::Dispatcher::channel();
+    run.ingest = Ingest::new(pool.clone()).with_dispatcher(dispatcher);
+    run.send(vec![Body::RequestClosed(RequestClosed {
+        request_id: request.to_string(),
+        reason: "answered".into(),
+    })])
+    .await;
+    assert_eq!(triggers.try_recv().ok(), Some(run.seed.conversation_id));
+    Ok(())
+}
+
 /// Прогресс потокового блока доходит до `executions.last_event_at` той же транзакцией
 /// журнала: отдельный `max(updated_at)` по блокам в проекторе больше не нужен.
 #[tokio::test]

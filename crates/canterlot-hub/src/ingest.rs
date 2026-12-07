@@ -775,9 +775,10 @@ impl Ingest {
         let mut changed_limits = BTreeSet::new();
         let mut touched = BTreeSet::new();
         let mut diagnostics: Vec<(&'static str, serde_json::Value)> = Vec::new();
-        // Одна запись не требует точки сохранения: её отказ откатывает всю транзакцию,
-        // а подтверждать до неё нечего.
-        let savepoints = pending.len() > 1;
+        // Одна запись сразу за курсором не требует точки сохранения: её отказ откатывает
+        // всю транзакцию, а подтверждать до неё нечего. Запись не по порядку оставляет
+        // пустую строку курсора, поэтому ей точка сохранения всё же нужна.
+        let savepoints = pending.len() > 1 || pending[0].0.seq != up_to_seq + 1;
         let mut execution_id: Option<Uuid> = None;
         // Порядок SJ: credentials → cursor → providers → подсказки → queue → события.
         // Отзыв/ротация: machines NO KEY UPDATE → credentials; FK KEY SHARE курсора с этим совместим.
@@ -1091,7 +1092,8 @@ fn touches_activity(body: &Body) -> bool {
 }
 
 /// Может ли запись освободить место в очереди (или закрыть ход): только тогда диспетчеру
-/// есть что запускать. Потоковые записи и отметки прогресса очередь не двигают.
+/// есть что запускать. Потоковые записи и отметки прогресса очередь не двигают; смена
+/// фазы и закрытый запрос снимают удержание, поэтому будят диспетчер сразу.
 fn can_free_queue(body: &Body) -> bool {
     !matches!(
         body,
@@ -1101,12 +1103,10 @@ fn can_free_queue(body: &Body) -> bool {
             | Body::BlockIncomplete(_)
             | Body::BlockMedia(_)
             | Body::BlockFile(_)
-            | Body::PhaseChanged(_)
             | Body::AdapterDiagnostic(_)
             | Body::TodoUpdated(_)
             | Body::BackgroundWorkChanged(_)
             | Body::RequestOpened(_)
-            | Body::RequestClosed(_)
             | Body::PromptSuggested(_)
             | Body::GoalChanged(_)
             | Body::ContextProgress(_)
