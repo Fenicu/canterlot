@@ -30,6 +30,9 @@
 	import { ApiError } from '#lib/api/http.js';
 	import { shouldShowApplyNewVersion } from '../presets/presetsModel.js';
 	import { soleEffort } from '../sessions/newSessionModel.js';
+	import { getRuntime } from '#lib/app/runtime.js';
+	import { asDecision } from '#lib/routing/decision.js';
+	import { routingTitles } from '#lib/routing/titles.svelte.js';
 	import Button from '#lib/ui/Button.svelte';
 	import IconButton from '#lib/ui/IconButton.svelte';
 	import Select from '#lib/ui/Select.svelte';
@@ -86,6 +89,20 @@
 	const pending = $derived(
 		(chat.settings?.pending as { model?: string; effort?: string; permission_mode?: string } | null & PresetSettings) ?? null
 	);
+
+	// Разбор выбора остаётся у сессии и после смены модели: подпись держится, пока модель та же.
+	const route = $derived(asDecision((chat.detail as { routing?: unknown } | null)?.routing));
+	const routed = $derived(route && (pending?.model ?? effective.model) === route.model ? route : null);
+	$effect(() => {
+		if (!routed) return;
+		let revision: number | null = null;
+		try {
+			revision = getRuntime().list.routingRevision;
+		} catch {
+			revision = null;
+		}
+		routingTitles.ensure(revision);
+	});
 
 	// Пресеты инструкций для выбора: подгружаются при открытии листа.
 	let presets = $state<PresetSummary[]>([]);
@@ -366,6 +383,7 @@
 				error={!effortMidsessionSupported && midsessionSupported ? EFFORT_RESTART_REASON : (effortError ?? undefined)}
 			/>
 		</div>
+		{#if routed}<p class="note" data-role="session-route">Модель выбрана маршрутом «{routingTitles.title(routed.task_type)}»</p>{/if}
 		{#if sessionResolved}<p class="note" data-session-model>{sessionResolved}</p>{/if}
 		<ModelResolutionNote entry={currentModelRecord} quiet={!!sessionResolved && selectedModel === effective.model} />
 		{#if modelImagesNote(currentModelRecord?.images)}<p class="note">{modelImagesNote(currentModelRecord?.images)}</p>{/if}

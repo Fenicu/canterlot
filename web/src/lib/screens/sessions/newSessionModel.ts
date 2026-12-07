@@ -35,6 +35,9 @@ const FIELD_OF: Record<string, Field> = {
   group_not_found: "group",
 };
 
+/** Не агент каталога: исполнителя выберет политика маршрутизации. */
+export const AUTO_HARNESS = "auto";
+
 const RUNNER_PROBLEM = "Раннер выполняет только задачи: сессии на нём не запускаются";
 
 const MESSAGE: Record<string, string> = {
@@ -77,7 +80,16 @@ export function keptHarness(
   harnesses: { id: string }[],
   current: string,
 ): string {
-  return harnesses.some((item) => item.id === current) ? current : "";
+  return current === AUTO_HARNESS || harnesses.some((item) => item.id === current)
+    ? current
+    : "";
+}
+
+/** С «Авто» агент ещё не выбран: владельцу доступны режимы всех агентов машины. */
+export function autoPermissions(
+  harnesses: { permission_modes?: string[] }[],
+): string[] {
+  return [...new Set(harnesses.flatMap((item) => item.permission_modes ?? []))];
 }
 
 /** Каталог перечисляет модели от выбора по умолчанию, как и у Codex. */
@@ -159,6 +171,9 @@ export class NewSessionModel {
   harness = "";
   model = "";
   effort = "";
+  /** Тип задачи и уровень маршрута: действуют, когда `harness` — «Авто». */
+  taskType = "";
+  level = "medium";
   permission = "";
   profile = "clean";
   resumeNativeId = "";
@@ -188,6 +203,8 @@ export class NewSessionModel {
       this.harness,
       this.model,
       this.effort,
+      this.taskType,
+      this.level,
       this.permission,
       this.profile,
       this.resumeNativeId,
@@ -218,6 +235,8 @@ export class NewSessionModel {
 
   get permissions(): string[] {
     const machine = this.machines.items.get(this.machineId);
+    if (this.harness === AUTO_HARNESS)
+      return autoPermissions(machine?.harnesses ?? []);
     return (
       machine?.harnesses.find((item) => item.id === this.harness)
         ?.permission_modes ?? []
@@ -249,9 +268,13 @@ export class NewSessionModel {
     if (!this.workdir) return { ok: false, reason: "Укажите рабочую папку" };
     if (errors.workdir) return { ok: false, reason: errors.workdir };
     if (!this.harness) return { ok: false, reason: "Выберите агента" };
-    if (!this.model) return { ok: false, reason: "Выберите модель" };
-    if (!this.effort || !this.efforts.includes(this.effort))
-      return { ok: false, reason: "Выберите усилие" };
+    if (this.harness === AUTO_HARNESS) {
+      if (!this.taskType) return { ok: false, reason: "Выберите тип задачи" };
+    } else {
+      if (!this.model) return { ok: false, reason: "Выберите модель" };
+      if (!this.effort || !this.efforts.includes(this.effort))
+        return { ok: false, reason: "Выберите усилие" };
+    }
     // Хаб отклоняет пустую ветку: история сама по себе сообщением не считается.
     if (this.branch && !this.branch.text.trim() && !this.branch.attachment_ids?.length)
       return { ok: false, reason: "Напишите сообщение или оставьте вложение" };
@@ -291,9 +314,9 @@ export class NewSessionModel {
         // Пробел с клавиатуры телефона дал бы сессию с несуществующей папкой, а косая
         // черта после выбранной подсказки завела бы вторую запись в недавних папках.
         workdir: submittedWorkdir(this.workdir),
-        harness: this.harness,
-        model: this.model,
-        effort: this.effort,
+        ...(this.harness === AUTO_HARNESS
+          ? { route: { task_type: this.taskType, level: this.level } }
+          : { harness: this.harness, model: this.model, effort: this.effort }),
         ...(this.permissionMode ? { permission_mode: this.permissionMode } : {}),
         instruction_profile: this.profile || "clean",
         ...(this.canResumeHistory && this.resumeNativeId

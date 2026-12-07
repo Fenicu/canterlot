@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { errorText } from '#lib/api/errors.js';
   import { page } from '$app/state';
   import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
@@ -12,6 +11,9 @@
   import { browserRuntime } from '#lib/app/browser.js';
   import { catalogModelLabel } from '#lib/format/modelResolution.js';
   import ModelPickers from './ModelPickers.svelte';
+  import AutoRoute from './AutoRoute.svelte';
+  import { routeRefusalText } from './routeRefusal';
+  import { catalogTitles } from '#lib/routing/decision.js';
   import { DEFAULT_PERMISSION_MODE, effortLabel, permissionLabel, permissionPickerHint } from '#lib/format/labels.js';
   import Button from '#lib/ui/Button.svelte';
   import Segmented from '#lib/ui/Segmented.svelte';
@@ -21,7 +23,7 @@
   import Toggle from '#lib/ui/Toggle.svelte';
   import { onMount, untrack } from 'svelte';
   import { unconfirmed, type Op } from '#lib/ops/journal.js';
-  import { CreateCancelled, defaultModelId, historySize, keptHarness, machineProblem, NewSessionModel, pendingCreate, prefillWorkdir, soleEffort, soleMachine } from './newSessionModel';
+  import { AUTO_HARNESS, autoPermissions, CreateCancelled, defaultModelId, historySize, keptHarness, machineProblem, NewSessionModel, pendingCreate, prefillWorkdir, soleEffort, soleMachine } from './newSessionModel';
   import { latestSession, prefillFromSession, shortenHomePath } from './newSessionPrefill';
   import WorkdirField from './WorkdirField.svelte';
   import { BUILTIN_PRESETS, sortPresets } from '../presets/presetsModel.js';
@@ -35,6 +37,10 @@
   let harness = $state('');
   let modelId = $state('');
   let effort = $state('');
+  let taskType = $state('');
+  let level = $state('medium');
+  // Растёт после отказа создания: «Авто» проверяет выбор заново.
+  let routeCheck = $state(0);
   let permission = $state('');
   let profile = $state('clean');
   let crunch = $state(false);
@@ -62,7 +68,12 @@
   const provider = $derived(selectedHarness?.provider ?? 'claude');
   const models = $derived(selectedHarness?.models ?? []);
   const efforts = $derived(models.find((item) => item.id === modelId)?.efforts ?? []);
-  const permissions = $derived(selectedHarness?.permission_modes ?? []);
+  const auto = $derived(harness === AUTO_HARNESS);
+  const permissions = $derived(auto ? autoPermissions(harnesses) : (selectedHarness?.permission_modes ?? []));
+  const harnessOptions = $derived(
+    harnesses.length > 0 ? [{ value: AUTO_HARNESS, label: 'Авто' }, ...harnesses.map((item) => ({ value: item.id, label: item.title }))] : []
+  );
+  const modelTitles = $derived(catalogTitles(machines));
   const presets = $derived(runtime && runtime.list.presets.length > 0 ? sortPresets([...runtime.list.presets]) : BUILTIN_PRESETS);
   const selectedPreset = $derived(presets.find((item) => item.id === profile) ?? BUILTIN_PRESETS[0]);
   const machineOptions = $derived([
@@ -95,6 +106,8 @@
     model.harness = harness;
     model.model = modelId;
     model.effort = effort;
+    model.taskType = taskType;
+    model.level = level;
     model.permission = permission;
     model.profile = profile;
     model.crunch = crunch;
@@ -228,6 +241,8 @@
   $effect(() => {
     const list = models;
     untrack(() => {
+      // У «Авто» каталога нет: прежняя модель ждёт возвращения к агенту.
+      if (harness === AUTO_HARNESS) return;
       if (prefillModelBlock && prefillModelBlock === `${machineId}|${harness}` && !modelId) return;
       modelId = defaultModelId(list, modelId);
     });
@@ -275,7 +290,10 @@
       // Форму закрыли, пока создание ждало связи: владелец уже в другом месте, и переносить его нельзя.
       if (mounted) await open(created.conversationId);
     } catch (err) {
-      if (!(err instanceof CreateCancelled)) error = errorText(err, 'Не удалось создать сессию');
+      if (!(err instanceof CreateCancelled)) {
+        error = routeRefusalText(err, modelTitles, 'Не удалось создать сессию');
+        routeCheck += 1;
+      }
     } finally {
       creating = false;
     }
@@ -323,7 +341,7 @@
         </div>
       {/if}
       <WorkdirField {machineId} bind:value={path} />
-      <Segmented name="harness" label="Агент" options={harnesses.map((item) => ({ value: item.id, label: item.title }))} bind:value={harness} />
+      <Segmented name="harness" label="Агент" options={harnessOptions} bind:value={harness} />
       {#if canResume}
         <details class="resume" bind:open={resumeOpen} data-role="claude-history">
           <summary>Продолжить историю Claude Code</summary>
@@ -354,10 +372,14 @@
           {/if}
         </details>
       {/if}
-      <ModelPickers {models} {harness} bind:modelId bind:effort />
+      {#if auto}
+        <AutoRoute {machineId} workdir={path} permission={permission} revision={runtime?.list.routingRevision} refresh={routeCheck} titles={modelTitles} bind:taskType bind:level />
+      {:else}
+        <ModelPickers {models} {harness} bind:modelId bind:effort />
+      {/if}
     {/if}
     {#if permissionOptions.length > 0}
-      <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={permissionPickerHint(permission, provider, selectedHarness?.sandbox_unavailable)} />
+      <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={auto ? undefined : permissionPickerHint(permission, provider, selectedHarness?.sandbox_unavailable)} />
     {/if}
     <Select label="Инструкции" options={presetOptions} bind:value={profile} hint={selectedPreset?.description} />
     <Toggle block label="Кранч" hint="Продолжать после восстановления лимитов" bind:checked={crunch} />
