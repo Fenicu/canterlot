@@ -255,6 +255,7 @@ export type AlarmView = components["schemas"]["AlarmView"];
 export type SpawnQueueItemView = components["schemas"]["QueueItemView"];
 export type NudgeRule = components["schemas"]["NudgeRuleView"];
 export type NudgeEvent = components["schemas"]["NudgeEventView"];
+export type ContinuationView = components["schemas"]["ContinuationView"];
 
 /**
  * Снимок и повторное событие приходят и без изменений: тот же список будильников
@@ -285,6 +286,7 @@ export interface SnapshotData {
   spawn_queue?: SpawnQueueItemView[];
   nudge?: NudgeRule | null;
   nudge_events?: NudgeEvent[];
+  continuation?: ContinuationView | null;
   open_requests?: unknown[];
   todos?: TodoList[];
   background?: BackgroundTask[];
@@ -480,6 +482,8 @@ export class ChatStore {
   alarms = $state<AlarmView[]>([]);
   nudge = $state<NudgeRule | null>(null);
   nudgeEvents = $state<NudgeEvent[]>([]);
+  /** Ожидающее автоматическое продолжение после временной ошибки API. */
+  continuation = $state<ContinuationView | null>(null);
   /** Очередь запусков этой сессии-родителя: ожидающие и недавно завершённые элементы. */
   spawnQueue = $state<SpawnQueueItemView[]>([]);
   phase = $state<Record<string, unknown> | null>(null);
@@ -733,6 +737,7 @@ export class ChatStore {
     this.alarms = [];
     this.nudge = null;
     this.nudgeEvents = [];
+    this.continuation = null;
     this.spawnQueue = [];
     this.promptSuggestion = null;
     this.settings = { effective: null, pending: null, rev: 0 };
@@ -1459,6 +1464,12 @@ export class ChatStore {
               : payload;
         }
         return;
+      case "continuation_changed":
+        if (event.kind === "continuation_changed") {
+          const payload = event.payload as ContinuationView;
+          this.continuation = payload.state === "idle" ? null : payload;
+        }
+        return;
       case "prompt_suggestion_changed":
         if (event.kind === "prompt_suggestion_changed")
           this.promptSuggestion = event.payload.suggestion?.text ?? null;
@@ -2054,6 +2065,7 @@ export class ChatStore {
       if (!sameAlarms(this.spawnQueue, next)) this.spawnQueue = next;
     }
     if (data.nudge_events) this.nudgeEvents = data.nudge_events;
+    if (data.continuation !== undefined) this.continuation = data.continuation ?? null;
     if (data.open_requests) this.requests.reconcileSnapshot(data.open_requests);
     // Секретные запросы приходят списком: история их не знает и событий прошлого не повторяет.
     void this.loadSecretRequests().catch(() => undefined);

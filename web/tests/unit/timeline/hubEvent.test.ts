@@ -16,6 +16,12 @@ import {
 } from '#lib/timeline/hubEvent.js';
 import type { InputOrigin } from '#lib/stores/inputs.js';
 
+test('a_given_up_auto_continuation_has_a_timeline_line', () => {
+  expect(eventLine({ kind: 'continuation_gave_up' } as never, '')).toBe(
+    'Автопродолжение сдалось после трёх попыток',
+  );
+});
+
 test('session_status_is_a_russian_word', () => {
   expect(sessionStatus({ kind: 'session_result', state: 'idle' })).toBe('завершена');
   expect(sessionStatus({ kind: 'asked', state: 'waiting_for_user' })).toBe('задала вопрос');

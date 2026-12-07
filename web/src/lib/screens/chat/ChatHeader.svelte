@@ -29,6 +29,7 @@
 	import { isSubagentCall } from '#lib/timeline/rows.js';
 	import { ACCEPT_LABEL, acceptView, type AcceptDetail } from './accept';
 	import { nudgeStateText } from '#lib/timeline/nudge.js';
+	import { continuationStateText } from '#lib/timeline/continuation.js';
 	import { asDecision } from '#lib/routing/decision.js';
 	import { routingTitles } from '#lib/routing/titles.svelte.js';
 	import { getRuntime } from '#lib/app/runtime.js';
@@ -200,6 +201,7 @@
 	const machineName = $derived(detail?.machine?.name || 'workstation');
 	const provider = $derived(detail?.harness?.provider || 'claude');
 	const nudgeText = $derived(chat.nudge ? nudgeStateText(chat.nudge) : '');
+	const continuationText = $derived(continuationStateText(chat.continuation, now));
 	// Лимиты в чате молчат, пока окно провайдера этой сессии не дошло до тревожного порога.
 	const limitAlert = $derived(criticalLimit(providers, provider, now, limitThresholds));
 	const goalSupported = $derived(!!detail?.harness?.goals);
@@ -479,7 +481,13 @@
 						<span data-role="menu-nudge">{nudgeText}</span>
 					</MenuItem>
 				{/if}
-				{#if parentId || (route && onOpenRoute) || (nudgeText && onOpenNudge)}<div class="menu-divider" role="separator"></div>{/if}
+				{#if continuationText}
+					<!-- Хаб сам продолжит сессию после временной ошибки API: срок виден здесь. -->
+					<MenuItem icon="hourglass" disabled>
+						<span data-role="menu-continuation">{continuationText}</span>
+					</MenuItem>
+				{/if}
+				{#if parentId || (route && onOpenRoute) || (nudgeText && onOpenNudge) || continuationText}<div class="menu-divider" role="separator"></div>{/if}
 
 				{#if onOpenSheet}
 					<MenuItem icon="pin" onclick={() => { menuOpen = false; onOpenSheet(); }}>Название, цвет и группы</MenuItem>

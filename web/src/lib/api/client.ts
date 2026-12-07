@@ -439,6 +439,20 @@ export function putPromptSuggestionSettings(
   return http("PUT", "/api/v1/prompt-suggestion-settings", body, keyed(key, opts));
 }
 
+export function getContinuationSettings(
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["get__api_v1_continuation_settings"]>>> {
+  return http("GET", "/api/v1/continuation-settings", undefined, opts);
+}
+
+export function putContinuationSettings(
+  body: Body<operations["put__api_v1_continuation_settings"]>,
+  key: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["put__api_v1_continuation_settings"]>>> {
+  return http("PUT", "/api/v1/continuation-settings", body, keyed(key, opts));
+}
+
 export function getAgentReminderSettings(
   opts?: RequestOptions,
 ): Promise<HttpResponse<Ok<operations["get__api_v1_agent_reminder_settings"]>>> {

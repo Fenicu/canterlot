@@ -181,7 +181,27 @@ describe("chat/ChatHeader", () => {
     expect(menu.querySelector('[data-role="menu-parent"]')).toBeNull();
     expect(menu.querySelector('[data-role="menu-route"]')).toBeNull();
     expect(menu.querySelector('[data-role="menu-nudge"]')).toBeNull();
+    expect(menu.querySelector('[data-role="menu-continuation"]')).toBeNull();
     expect(menu.textContent).not.toContain("Автопинок");
+  });
+
+  it("a_pending_auto_continuation_shows_its_due_time_in_the_menu", () => {
+    const target = show(
+      chatWith({
+        continuation: {
+          session_id: "conv-1",
+          state: "pending",
+          attempts: 1,
+          category: "overloaded",
+          due_at: at(1),
+          detail: "scheduled",
+        },
+      }),
+    );
+    const menu = openMenu(target);
+    const text = plain(menu.querySelector('[data-role="menu-continuation"]')?.textContent);
+    expect(text).toContain("Продолжение после ошибки API");
+    expect(text).toMatch(/в \d{2}:\d{2}$/);
   });
 
   it("critical_limit_of_the_session_provider_shows_one_line_linking_to_limits", () => {

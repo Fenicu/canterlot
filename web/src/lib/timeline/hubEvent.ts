@@ -233,6 +233,8 @@ export function eventLine(event: HubEvent, title: string): string | null {
     }
     case 'todo_reminder':
       return 'Напоминание о списке задач';
+    case 'continuation_gave_up':
+      return 'Автопродолжение сдалось после трёх попыток';
     case 'spawn_queue':
       switch (event.state) {
         case 'started':

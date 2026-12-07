@@ -60,4 +60,10 @@ describe('timeline/UserBubble origin', () => {
     expect(originLabel({ kind: 'message', sender_deleted: true, chain_depth: 1 })).toBe('От удалённой сессии');
     expect(originLabel({ kind: 'event', sender_deleted: true, chain_depth: 0 })).toBe('Итог удалённой сессии');
   });
+
+  it('an_automatic_continuation_is_labelled_as_canterlot', () => {
+    const target = render({ kind: 'continuation', chain_depth: 0 });
+    expect(target.querySelector('.origin')?.textContent).toBe('Canterlot: автоматическое продолжение');
+    expect(target.textContent).toContain('Сделай миграцию');
+  });
 });

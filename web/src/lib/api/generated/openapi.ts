@@ -647,6 +647,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/continuation-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_continuation_settings"];
+        put: operations["put__api_v1_continuation_settings"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/conversations": {
         parameters: {
             query?: never;
@@ -3523,6 +3539,30 @@ export interface components {
             /** Format: int64 */
             window_tokens?: number | null;
         };
+        /** @description Настройка владельца «Продолжать после временной ошибки API»; строки нет — включена. */
+        ContinuationSettings: {
+            enabled: boolean;
+        };
+        /** @description Вид ожидания для шапки чата и событие `continuation_changed`. */
+        ContinuationView: {
+            /**
+             * Format: int32
+             * @description Сколько автоматических продолжений серии уже отправлено.
+             */
+            attempts: number;
+            category?: string | null;
+            /** @description Почему вид изменился; в снимке пусто. */
+            detail?: string | null;
+            /** @description Срок в RFC 3339; `None` — продолжение не ждёт. */
+            due_at?: string | null;
+            /** Format: uuid */
+            session_id: string;
+            /**
+             * @description `pending` — задание ждёт срока, `exhausted` — три продолжения подряд не помогли,
+             *     `idle` — ждать нечего.
+             */
+            state: string;
+        };
         ContinueOutcome: {
             remaining: components["schemas"]["PauseReason"][];
             removed: components["schemas"]["PauseReason"][];
@@ -3570,6 +3610,7 @@ export interface components {
             alarms: components["schemas"]["AlarmView"][];
             background: components["schemas"]["BackgroundTaskView"][];
             context?: components["schemas"]["ContextSnapshot"] | null;
+            continuation?: components["schemas"]["ContinuationView"] | null;
             detail: components["schemas"]["ConversationDetail"];
             draft?: components["schemas"]["DraftView"] | null;
             goal?: components["schemas"]["GoalView"] | null;
@@ -6821,6 +6862,7 @@ export interface components {
                 alarms: components["schemas"]["AlarmView"][];
                 background: components["schemas"]["BackgroundTaskView"][];
                 context?: components["schemas"]["ContextSnapshot"] | null;
+                continuation?: components["schemas"]["ContinuationView"] | null;
                 detail: components["schemas"]["ConversationDetail"];
                 draft?: components["schemas"]["DraftView"] | null;
                 goal?: components["schemas"]["GoalView"] | null;
@@ -9427,6 +9469,78 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_continuation_settings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Автоматическое продолжение после временной ошибки API */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContinuationSettings"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_continuation_settings: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ContinuationSettings"];
+            };
+        };
+        responses: {
+            /** @description Настройка сохранена; ожидающее продолжение после выключения или смены настройки не срабатывает */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ContinuationSettings"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */

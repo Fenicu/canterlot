@@ -5,6 +5,7 @@ import type { InputOrigin } from '#lib/stores/inputs.js';
 export function originLabel(origin: InputOrigin | null | undefined): string | null {
   if (!origin) return null;
   const title = origin.title?.trim();
+  if (origin.kind === 'continuation') return 'Canterlot: автоматическое продолжение';
   if (origin.kind === 'event') {
     if (title) return `Итог сессии ${title}`;
     return origin.sender_deleted ? 'Итог удалённой сессии' : 'Сообщение хаба';

@@ -45,6 +45,7 @@ export type ServerOp =
         | RoutineReportChanged
         | RoutineReportDismissed
         | NudgeChanged
+        | ContinuationChanged
         | RoutingPolicyChanged
         | SpawnWhitelistChanged
         | SpawnQueueChanged
@@ -157,7 +158,7 @@ export interface InputQueued {
   };
 }
 export interface InputOrigin {
-  kind: "message" | "spawn" | "event" | "alarm" | "nudge";
+  kind: "message" | "spawn" | "event" | "alarm" | "nudge" | "continuation";
   from?: Uuid;
   title?: string;
   harness?: string;
@@ -1243,6 +1244,27 @@ export interface NudgeChanged {
     total?: number;
     held?: boolean;
     detail?: string;
+  };
+}
+export interface ContinuationChanged {
+  v: 1;
+  id: Uuid;
+  scope: Scope;
+  scope_seq: Seq;
+  scope_seq_from: Seq;
+  committed_at: Time;
+  committed_at_from: Time;
+  conversation_id: Uuid | null;
+  execution_id: Uuid | null;
+  correlation_id: Uuid;
+  kind: "continuation_changed";
+  payload: {
+    session_id: Uuid;
+    state: string;
+    attempts: number;
+    category: string | null;
+    due_at: Time | null;
+    detail: string | null;
   };
 }
 export interface RoutingPolicyChanged {
