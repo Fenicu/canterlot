@@ -18,9 +18,9 @@ pub type FrameService = Box<dyn FnMut(&Value) -> Option<Value> + Send>;
 /// или картинка в base64; всё, что длиннее, — уже не кадр протокола.
 pub const MAX_LINE: usize = 64 * 1024 * 1024;
 
-/// Сколько кадров ждут потребителя. Очередь ограничена: медленный потребитель
-/// притормаживает чтение, а через заполненный канал stdout — сам Pi, вместо роста
-/// памяти воркера. Кадр при этом остаётся не длиннее [`MAX_LINE`].
+/// Сколько кадров ждут потребителя. Очередь ограничена, чтобы память воркера не росла
+/// вместе с потоком: заполненная очередь не тормозит Pi, а переносит накопление в его
+/// процесс и трубу stdout. Кадр при этом остаётся не длиннее [`MAX_LINE`].
 const FRAME_QUEUE: usize = 8;
 
 /// Тип синтетического кадра для пропущенной или испорченной строки. Настоящие
@@ -92,8 +92,8 @@ fn diagnostic(message: String, bytes: Option<usize>) -> Value {
 }
 
 /// Читает stdout до конца и складывает кадры в ограниченную очередь. Заполненная
-/// очередь останавливает чтение: это давление назад к самому Pi, чей stdout —
-/// единственный канал событий, поэтому память воркера не растёт вместе с потоком.
+/// очередь останавливает чтение: буферизация уходит в процесс Pi и трубу stdout, а
+/// память воркера не растёт вместе с потоком.
 async fn pump<R>(reader: R, frames: mpsc::Sender<Incoming>)
 where
     R: AsyncRead + Unpin,
@@ -219,10 +219,13 @@ impl RpcChannel {
         writer.flush().await
     }
 
-    /// EOF stdin: Pi завершается сам, дожидаясь начатой работы.
+    /// EOF stdin: Pi завершается сам, дожидаясь начатой работы. Кадры после закрытия
+    /// некому читать, поэтому приёмник закрывается: pump отбрасывает остаток stdout,
+    /// а не встаёт на полной очереди.
     pub async fn close_input(&mut self) {
         let _ = self.flush().await;
         self.drop_input();
+        self.frames.close();
     }
 
     /// Закрыть stdin без ожидания (брошенный процесс); недописанный буфер теряется.
@@ -347,6 +350,29 @@ mod tests {
         let (_writer, reader) = duplex(1);
         let channel = channel(tokio::io::sink(), reader);
         assert_eq!(channel.frames.capacity(), FRAME_QUEUE);
+    }
+
+    /// После EOF stdin кадры больше некому читать: закрытый приёмник не даёт pump
+    /// встать на полной очереди, и stdout дочитывается до конца.
+    #[tokio::test]
+    async fn close_input_keeps_draining_stdout_without_a_consumer() {
+        let (stdin_write, stdin_read) = duplex(1024);
+        let (mut pi_write, channel_read) = duplex(1024);
+        let mut channel = channel(stdin_write, channel_read);
+        let line = format!("{{\"type\":\"event\",\"value\":\"{}\"}}", "x".repeat(1024));
+        let text: String = std::iter::repeat_n(line, 100)
+            .map(|line| line + "\n")
+            .collect();
+        let writer = tokio::spawn(async move {
+            pi_write.write_all(text.as_bytes()).await.unwrap();
+            pi_write.shutdown().await.unwrap();
+        });
+        channel.close_input().await;
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("stdout is drained after close")
+            .unwrap();
+        drop(stdin_read);
     }
 
     #[tokio::test]
