@@ -979,6 +979,28 @@ async fn steer_expiry_query_uses_the_partial_index(pool: PgPool) -> Result<(), s
     Ok(())
 }
 
+/// Непрочитанные блоки разговора считаются частичным индексом: делегат, который владелец
+/// не открывал, иначе перебирает весь свой разговор на каждом обновлении списка.
+async fn unread_count_uses_the_partial_index(pool: PgPool) -> Result<(), sqlx::Error> {
+    let mut tx = canterlot_hub::db::begin(&pool).await?;
+    sqlx::query("set local enable_seqscan = off")
+        .execute(&mut *tx)
+        .await?;
+    let plan: String = sqlx::query_scalar(
+        "explain (format text) select count(*) from blocks
+         where conversation_id = '00000000-0000-4000-8000-000000000001'
+           and kind in ('text','warning','error')
+           and state in ('streaming','final') and created_seq > 0",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .map(|lines: Vec<String>| lines.join("\n"))?;
+    assert!(plan.contains("blocks_unread"), "{plan}");
+    assert!(!plan.contains("Seq Scan on blocks"), "{plan}");
+    tx.rollback().await?;
+    Ok(())
+}
+
 /// Уникальность `side_of` держит только чат, а поиск копий родителя и проверка внешнего ключа
 /// идут по `side_of` без вида: им нужен индекс на всех непустых значениях.
 async fn side_of_lookups_by_parent_alone_use_an_index(pool: PgPool) -> Result<(), sqlx::Error> {
@@ -1025,6 +1047,7 @@ async fn final_schema_indexes() {
         foreign_keys_into_deleted_history_have_indexes,
         command_and_block_lookups_use_indexes,
         steer_expiry_query_uses_the_partial_index,
+        unread_count_uses_the_partial_index,
         side_of_lookups_by_parent_alone_use_an_index,
     );
 }
