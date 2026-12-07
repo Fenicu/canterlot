@@ -64,6 +64,10 @@ describe('browser tool ids', () => {
       expect(toolId(name), name).toBe('browser.click');
     }
     expect(toolId('mcp__agent-f__open_tab')).toBe('browser.open_tab');
+    expect(toolId('mcp__agent-f-mini2__open_tab')).toBe('browser.open_tab');
+    expect(toolId('agent-f-mini2_open_tab')).toBe('browser.open_tab');
+    expect(toolId('agent_f_mini2_open_tab')).toBe('browser.open_tab');
+    expect(toolId('agent-f-mini2.open_tab')).toBe('browser.open_tab');
   });
 
   it('reads_are_noise_in_the_browser_fold_and_actions_stand_alone', () => {
@@ -72,7 +76,7 @@ describe('browser tool ids', () => {
       expect(cardNoise(block), op).toBe(true);
       expect(cardFold(block), op).toBe('browser');
     }
-    for (const op of ['open_tab', 'navigate', 'click', 'type', 'press_key', 'screenshot', 'eval_page']) {
+    for (const op of ['open_tab', 'open_window', 'navigate', 'click', 'hover', 'type', 'press_key', 'scroll', 'screenshot', 'eval_page']) {
       const block = { kind: 'tool_call' as const, toolName: `mcp__agent-f__${op}` };
       expect(cardNoise(block), op).toBe(false);
       expect(cardFold(block), op).toBeNull();
@@ -116,6 +120,22 @@ describe('agent f result parser', () => {
 });
 
 describe('browser cards', () => {
+  it('a_labelled_agent_f_server_is_named_in_the_line_so_two_browsers_differ', () => {
+    const second = card<BrowserData>(made('mcp__agent-f-mini2__open_tab', { url: 'https://example.com/console/go' }, CLICK))!;
+    expect(second.data.server).toBe('agent-f-mini2');
+    expect(second.line).toBe('agent-f-mini2 · Открыла: Example Console · example.com');
+
+    const first = card<BrowserData>(made('mcp__agent-f__open_tab', { url: 'https://example.com/console/go' }, CLICK))!;
+    expect(first.data.server).toBe('agent-f');
+    expect(first.line).toBe('Открыла: Example Console · example.com');
+  });
+
+  it('hover_scroll_and_open_window_have_their_own_word', () => {
+    expect(card<BrowserData>(made('mcp__agent-f__hover', { ref: 'e508' }, CLICK))!.line).toBe('Навела на «Manage subscription»');
+    expect(card<BrowserData>(made('mcp__agent-f__scroll', { direction: 'down' }, ''))!.line).toBe('Прокрутила страницу');
+    expect(card<BrowserData>(made('mcp__agent-f__open_window', { url: 'https://example.com/console/go' }, ''))!.line).toBe('Открыла окно');
+  });
+
   it('open_tab_names_the_page_and_links_it', () => {
     const resolved = card<BrowserData>(made('mcp__agent-f__open_tab', { url: 'https://example.com/console/go' }, CLICK))!;
     expect(resolved.line).toBe('Открыла: Example Console · example.com');

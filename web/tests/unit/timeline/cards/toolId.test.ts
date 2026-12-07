@@ -80,6 +80,11 @@ describe('toolId', () => {
     ['Write', 'file.write'],
     ['apply_patch', 'file.patch'],
     ['mcp__github__create_issue', 'mcp.github.create_issue'],
+    ['mcp__agent-f-mini2__open_tab', 'browser.open_tab'],
+    ['agent-f-mini2_open_tab', 'browser.open_tab'],
+    ['agent_f_mini2_open_tab', 'browser.open_tab'],
+    ['mcp__agent-f__scroll', 'browser.scroll'],
+    ['mcp__agent-f-mini2__open_window', 'browser.open_window'],
     ['SomethingNew', 'other.SomethingNew'],
     ['', 'other.unknown']
   ])('%s → %s', (raw, id) => {

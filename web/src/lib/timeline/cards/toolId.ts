@@ -4,6 +4,8 @@
  * у каждого свои. Карточки ленты знают только канонический id.
  */
 
+import { BROWSER_ACTIONS, BROWSER_READS } from './browserTools';
+
 /** Инструменты MCP-сервера canterlot: имя в схеме воркера → каноническое имя. */
 const CANTERLOT_TOOLS: Record<string, string> = {
   canterlot_limits: 'limits',
@@ -123,7 +125,39 @@ function mcpParts(raw: string): { server: string; tool: string } | null {
 }
 
 /** Известные серверы, чьё имя OpenCode склеивает с инструментом через `_`. */
-const OPENCODE_SERVERS = ['canterlot', 'taiga', 'context7', 'forgejo', 'meeting-pipeline', 'meeting_pipeline', 'agent-f', 'agent_f'];
+const OPENCODE_SERVERS = ['canterlot', 'taiga', 'context7', 'forgejo', 'meeting-pipeline', 'meeting_pipeline'];
+
+/** Сервер Agent F: `agent-f` или `agent_f`, за которым может идти метка второго браузера. */
+const AGENT_F_SERVER = /^agent[-_]f(?:[-_][a-z0-9_-]+)?$/i;
+const AGENT_F_TOOLS = new Set<string>([...BROWSER_ACTIONS, ...BROWSER_READS]);
+
+function isAgentFServer(server: string): boolean {
+  return AGENT_F_SERVER.test(server);
+}
+
+/**
+ * OpenCode склеивает имя сервера с инструментом через `_`; у `agent-f-<метка>` граница
+ * неоднозначна, поэтому инструмент ищем по известному списку Agent F.
+ */
+function splitAgentF(raw: string): { server: string; tool: string } | null {
+  if (!/^agent[-_]f/i.test(raw)) return null;
+  for (const tool of AGENT_F_TOOLS) {
+    const suffix = `_${tool}`;
+    if (!raw.endsWith(suffix)) continue;
+    const server = raw.slice(0, -suffix.length);
+    if (isAgentFServer(server)) return { server, tool };
+  }
+  return null;
+}
+
+/** Имя сервера Agent F из имени инструмента любого харнесса; `null` — это не он. */
+export function agentFServer(toolName: string | null | undefined): string | null {
+  const raw = (toolName ?? '').trim();
+  if (!raw) return null;
+  const mcp = mcpParts(raw);
+  if (mcp && isAgentFServer(mcp.server)) return mcp.server;
+  return splitAgentF(raw)?.server ?? null;
+}
 
 function fromServer(server: string, tool: string): string | null {
   const name = server.toLowerCase();
@@ -132,7 +166,7 @@ function fromServer(server: string, tool: string): string | null {
   if (name === 'context7') return `context7.${tool}`;
   if (name === 'forgejo') return `forgejo.${tool}`;
   if (name === 'meeting-pipeline' || name === 'meeting_pipeline') return `meeting.${tool}`;
-  if (name === 'agent-f' || name === 'agent_f') return `browser.${tool}`;
+  if (isAgentFServer(name)) return `browser.${tool}`;
   return null;
 }
 
@@ -147,6 +181,11 @@ export function toolId(toolName: string | null | undefined): string {
     const known = fromServer(mcp.server, mcp.tool);
     if (known) return known;
     if (raw.startsWith('mcp__')) return `mcp.${mcp.server}.${mcp.tool}`;
+  }
+  const agentF = splitAgentF(raw);
+  if (agentF) {
+    const known = fromServer(agentF.server, agentF.tool);
+    if (known) return known;
   }
   for (const server of OPENCODE_SERVERS) {
     if (!raw.startsWith(`${server}_`)) continue;

@@ -1,60 +1,17 @@
 // MCP-сервер Agent F: он водит Firefox владельца. Значимые действия стоят своей строкой,
 // чтения и служебные вызовы сворачиваются семейством «Смотрит в браузере».
 import { fmt } from '#lib/format/ru.js';
+import { BROWSER_READS } from '../browserTools';
 import { isObject, list, str, type Json } from '../json';
 import { clip, say } from '../copy';
-import { toolId } from '../toolId';
+import { agentFServer, toolId } from '../toolId';
 import { domainOf } from './web';
 import type { CardCall, CardLogic } from '../types';
 
+export { BROWSER_ACTIONS, BROWSER_READS } from '../browserTools';
+
 /** Подряд идущие чтения и служебные вызовы браузера собираются в одну строку. */
 export const BROWSER_FOLD = 'browser';
-
-/** Действия, которые видны владельцу: каждое своей строкой. */
-export const BROWSER_ACTIONS = [
-  'open_tab',
-  'navigate',
-  'click',
-  'type',
-  'press_key',
-  'select_option',
-  'upload_file',
-  'drag',
-  'close_tab',
-  'close_window',
-  'add_bookmark',
-  'set_prefs',
-  'focus_tab',
-  'restore_closed',
-  'unload_tab',
-  'eval_page',
-  'eval_browser',
-  'screenshot'
-] as const;
-
-/** Чтения и служебные вызовы: сворачиваются в строку сводки. */
-export const BROWSER_READS = [
-  'read_page',
-  'snapshot',
-  'find',
-  'find_in_page',
-  'get_html',
-  'wait_for',
-  'list_tabs',
-  'list_browsers',
-  'list_containers',
-  'search_history',
-  'search_bookmarks',
-  'list_downloads',
-  'recently_closed',
-  'get_console',
-  'get_network',
-  'get_prefs',
-  'set_capture',
-  'set_dialog_policy',
-  'label_browser',
-  'reload_extension'
-] as const;
 
 const SEARCH_OPS = new Set(['find', 'find_in_page', 'search_history', 'search_bookmarks']);
 
@@ -74,6 +31,8 @@ export interface AgentResult {
 
 export interface BrowserData {
   op: string;
+  /** Имя сервера Agent F: `agent-f-mini2`, чтобы два браузера различались. */
+  server: string;
   tab: BrowserTab | null;
   action: string;
   /** Имя элемента или поля из строки результата; без неё — `selector`/`ref` из аргументов. */
@@ -312,6 +271,7 @@ export const browser: CardLogic<BrowserData> = {
     const error = agentError(parsed.result);
     return {
       op,
+      server: agentFServer(call.name) ?? '',
       tab: parsed.tab,
       action: str(input.action),
       name: clickedName(parsed.result) || draggedName(parsed.result) || typedField(parsed.result) || fallbackName,
@@ -332,58 +292,74 @@ export const browser: CardLogic<BrowserData> = {
     };
   },
   summary(call, data) {
-    const opened = [data.title ? clip(data.title, 70) : '', data.domain].filter(Boolean).join(' · ');
-    switch (data.op) {
-      case 'open_tab':
-      case 'navigate': {
-        if (data.op === 'navigate' && data.action) {
-          if (/back/i.test(data.action)) return call.state === 'running' ? 'Возвращается назад' : 'Назад';
-          if (/forward/i.test(data.action)) return call.state === 'running' ? 'Идёт вперёд' : 'Вперёд';
-          if (/reload/i.test(data.action)) return verb(call, 'Обновляет страницу', 'Обновила страницу', 'Обновление страницы');
-        }
-        const word = verb(call, 'Открывает', 'Открыла', 'Открытие');
-        return opened ? `${word}: ${opened}` : `${word} вкладку`;
-      }
-      case 'click':
-        return `${verb(call, 'Нажимает', 'Нажала', 'Нажатие')}${data.name ? ` «${clip(data.name, 60)}»` : ' элемент'}`;
-      case 'type': {
-        const typed = data.typed ? `: ${data.typed}` : '';
-        return data.name ? `${verb(call, 'Вводит', 'Ввела', 'Ввод')} в «${clip(data.name, 60)}»${typed}` : `${verb(call, 'Вводит', 'Ввела', 'Ввод')} текст${typed}`;
-      }
-      case 'press_key':
-        return `Клавиши${data.keys ? ` ${clip(data.keys, 40)}` : ''}`;
-      case 'select_option':
-        return `${verb(call, 'Выбирает', 'Выбрала', 'Выбор')}${data.value ? ` «${clip(data.value, 40)}»` : ' вариант'}`;
-      case 'upload_file':
-        if (data.files.length > 1) return `Загрузила файлы: ${data.files.map((name) => clip(name, 30)).join(', ')}`;
-        return `${verb(call, 'Загружает файл', 'Загрузила файл', 'Загрузка файла')}${data.files[0] ? ` «${clip(data.files[0], 40)}»` : ''}`;
-      case 'drag':
-        return `${verb(call, 'Перетаскивает', 'Перетащила', 'Перетаскивание')}${data.name ? ` «${clip(data.name, 60)}»` : ' элемент'}`;
-      case 'close_tab':
-        return verb(call, 'Закрывает вкладку', 'Закрыла вкладку', 'Закрытие вкладки');
-      case 'close_window':
-        return verb(call, 'Закрывает окно', 'Закрыла окно', 'Закрытие окна');
-      case 'add_bookmark':
-        return `${verb(call, 'Добавляет закладку', 'Добавила закладку', 'Закладка')}${data.value ? ` «${clip(data.value, 40)}»` : ''}`;
-      case 'set_prefs':
-        return verb(call, 'Меняет настройки браузера', 'Изменила настройки браузера', 'Настройки браузера');
-      case 'focus_tab':
-        return `${verb(call, 'Переключается', 'Переключилась', 'Переключение')} на вкладку${data.value ? ` «${clip(data.value, 40)}»` : ''}`;
-      case 'restore_closed':
-        return verb(call, 'Восстанавливает вкладку', 'Восстановила закрытую вкладку', 'Восстановление вкладки');
-      case 'unload_tab':
-        return verb(call, 'Выгружает вкладку', 'Выгрузила вкладку из памяти', 'Выгрузка вкладки');
-      case 'eval_page':
-        return verb(call, 'Выполняет скрипт на странице', 'Выполнила скрипт на странице', 'Скрипт на странице');
-      case 'eval_browser':
-        return verb(call, 'Выполняет скрипт в браузере', 'Выполнила скрипт в браузере', 'Скрипт в браузере');
-      case 'screenshot':
-        return 'Снимок вкладки';
-      default:
-        return readLine(data);
-    }
+    const line = plainSummary(call, data);
+    return labelled(data.server) ? `${data.server} · ${line}` : line;
   }
 };
+
+/** Второй и следующий браузеры Agent F различаются меткой сервера в строке. */
+function labelled(server: string): boolean {
+  return /^agent[-_]f[-_].+$/i.test(server);
+}
+
+function plainSummary(call: CardCall, data: BrowserData): string {
+  const opened = [data.title ? clip(data.title, 70) : '', data.domain].filter(Boolean).join(' · ');
+  switch (data.op) {
+    case 'open_tab':
+    case 'open_window':
+    case 'navigate': {
+      if (data.op === 'navigate' && data.action) {
+        if (/back/i.test(data.action)) return call.state === 'running' ? 'Возвращается назад' : 'Назад';
+        if (/forward/i.test(data.action)) return call.state === 'running' ? 'Идёт вперёд' : 'Вперёд';
+        if (/reload/i.test(data.action)) return verb(call, 'Обновляет страницу', 'Обновила страницу', 'Обновление страницы');
+      }
+      if (data.op === 'open_window') return verb(call, 'Открывает окно', 'Открыла окно', 'Открытие окна');
+      const word = verb(call, 'Открывает', 'Открыла', 'Открытие');
+      return opened ? `${word}: ${opened}` : `${word} вкладку`;
+    }
+    case 'click':
+      return `${verb(call, 'Нажимает', 'Нажала', 'Нажатие')}${data.name ? ` «${clip(data.name, 60)}»` : ' элемент'}`;
+    case 'hover':
+      return `${verb(call, 'Наводит', 'Навела', 'Наведение')}${data.name ? ` на «${clip(data.name, 60)}»` : ' курсор'}`;
+    case 'scroll':
+      return verb(call, 'Прокручивает страницу', 'Прокрутила страницу', 'Прокрутка страницы');
+    case 'type': {
+      const typed = data.typed ? `: ${data.typed}` : '';
+      return data.name ? `${verb(call, 'Вводит', 'Ввела', 'Ввод')} в «${clip(data.name, 60)}»${typed}` : `${verb(call, 'Вводит', 'Ввела', 'Ввод')} текст${typed}`;
+    }
+    case 'press_key':
+      return `Клавиши${data.keys ? ` ${clip(data.keys, 40)}` : ''}`;
+    case 'select_option':
+      return `${verb(call, 'Выбирает', 'Выбрала', 'Выбор')}${data.value ? ` «${clip(data.value, 40)}»` : ' вариант'}`;
+    case 'upload_file':
+      if (data.files.length > 1) return `Загрузила файлы: ${data.files.map((name) => clip(name, 30)).join(', ')}`;
+      return `${verb(call, 'Загружает файл', 'Загрузила файл', 'Загрузка файла')}${data.files[0] ? ` «${clip(data.files[0], 40)}»` : ''}`;
+    case 'drag':
+      return `${verb(call, 'Перетаскивает', 'Перетащила', 'Перетаскивание')}${data.name ? ` «${clip(data.name, 60)}»` : ' элемент'}`;
+    case 'close_tab':
+      return verb(call, 'Закрывает вкладку', 'Закрыла вкладку', 'Закрытие вкладки');
+    case 'close_window':
+      return verb(call, 'Закрывает окно', 'Закрыла окно', 'Закрытие окна');
+    case 'add_bookmark':
+      return `${verb(call, 'Добавляет закладку', 'Добавила закладку', 'Закладка')}${data.value ? ` «${clip(data.value, 40)}»` : ''}`;
+    case 'set_prefs':
+      return verb(call, 'Меняет настройки браузера', 'Изменила настройки браузера', 'Настройки браузера');
+    case 'focus_tab':
+      return `${verb(call, 'Переключается', 'Переключилась', 'Переключение')} на вкладку${data.value ? ` «${clip(data.value, 40)}»` : ''}`;
+    case 'restore_closed':
+      return verb(call, 'Восстанавливает вкладку', 'Восстановила закрытую вкладку', 'Восстановление вкладки');
+    case 'unload_tab':
+      return verb(call, 'Выгружает вкладку', 'Выгрузила вкладку из памяти', 'Выгрузка вкладки');
+    case 'eval_page':
+      return verb(call, 'Выполняет скрипт на странице', 'Выполнила скрипт на странице', 'Скрипт на странице');
+    case 'eval_browser':
+      return verb(call, 'Выполняет скрипт в браузере', 'Выполнила скрипт в браузере', 'Скрипт в браузере');
+    case 'screenshot':
+      return 'Снимок вкладки';
+    default:
+      return readLine(data);
+  }
+}
 
 /** Чтения браузера: та же строка, но шум хода и своё семейство свёртки. */
 export const browserRead: CardLogic<BrowserData> = { ...browser, noise: true, fold: BROWSER_FOLD };
