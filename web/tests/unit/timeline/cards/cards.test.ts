@@ -3,7 +3,7 @@ import { resolveCard, cardDef, cardIds, cardNoise, cardQuiet } from '../../../..
 import { CANTERLOT_MCP_NAMES, toolId } from '../../../../src/lib/timeline/cards/toolId';
 import { spawnWord, queueLine, placeLine, type SpawnData, acceptFacts, acceptWord, type AcceptData } from '../../../../src/lib/timeline/cards/defs/sessions';
 import type { TodoData } from '../../../../src/lib/timeline/cards/defs/todo';
-import type { LimitsData } from '../../../../src/lib/timeline/cards/defs/limits';
+import { parseLimits, type LimitsData } from '../../../../src/lib/timeline/cards/defs/limits';
 import type { SessionFacts } from '../../../../src/lib/timeline/cards/types';
 import type { HubEvent } from '../../../../src/lib/timeline/hubEvent';
 import { callBlock, hub, made, resultBlock } from './helpers';
@@ -247,6 +247,41 @@ describe('share, limits, web, tools', () => {
     expect(resolved.data.rows.map((row) => [row.provider, row.label])).toEqual([['kimi', 'Kimi'], ['opencode', 'OpenCode (b-opencode)'], ['opencode', 'OpenCode (owner)'], ['pi', 'pi']]);
     expect(resolved.data.rows[0]!.meters.map((meter) => meter.window)).toEqual(['five', 'month']);
     expect(resolved.data.rows[3]!.empty).toBe(true);
+  });
+
+  it('limits_parse_the_plan_after_the_provider_label', () => {
+    const text =
+      'Claude API budget, plan Claude Max 20x: five-hour window 15% used, resets 2026-10-31 11:20 UTC; weekly window 39% used, resets 2026-11-03 01:00 UTC.\n' +
+      'Codex API budget (work), plan ChatGPT Plus: five-hour window 4.1% used; weekly window 83% used, resets 2026-11-10 08:00 UTC.\n' +
+      'Kimi API budget: five-hour window 28% used; monthly window 3% used.';
+    const resolved = card<LimitsData>(made('mcp__canterlot__canterlot_limits', {}, text))!;
+    expect(resolved.data.rows.map((row) => [row.label, row.plan])).toEqual([
+      ['Claude', 'Claude Max 20x'],
+      ['Codex (work)', 'ChatGPT Plus'],
+      ['Kimi', undefined]
+    ]);
+    expect(resolved.data.rows.map((row) => row.meters.map((meter) => meter.window))).toEqual([
+      ['five', 'week'],
+      ['five', 'week'],
+      ['five', 'month']
+    ]);
+    expect(resolved.line).toBe('Лимиты · Claude 5ч 85%, нед 61% · Codex (work) 5ч 96%, нед 17% · Kimi 5ч 72%, мес 97%');
+  });
+
+  it('limits_parse_every_report_header_asserted_by_the_hub', () => {
+    // Зеркало assert! из crates/canterlot-hub/tests/it/limits_plan.rs
+    // (the_plan_label_reaches_the_limits_view_events_snapshot_and_report).
+    const samples = [
+      'Claude API budget, plan Claude Max 20x: weekly window',
+      'Codex API budget, plan ChatGPT Plus: weekly window',
+      'OpenCode API budget: weekly window'
+    ];
+    const parsed = parseLimits(samples.join('\n'));
+    expect(parsed.map((row) => [row.label, row.plan])).toEqual([
+      ['Claude', 'Claude Max 20x'],
+      ['Codex', 'ChatGPT Plus'],
+      ['OpenCode', undefined]
+    ]);
   });
 
   it('web_search_counts_links_and_fetch_names_the_domain', () => {

@@ -15,6 +15,8 @@ export interface LimitMeter {
 export interface LimitRow {
   provider: string;
   label: string;
+  /** Название тарифа подписки из отчёта, если хаб его знает. */
+  plan?: string;
   meters: LimitMeter[];
   empty: boolean;
 }
@@ -23,8 +25,9 @@ export interface LimitsData {
   rows: LimitRow[];
 }
 
-// Строка отчёта хаба: «<имя из реестра> API budget», у нескольких учётных записей — с меткой.
-const HEAD = /^([^:]+?) API budget(?: \(([^):]*)\))?:\s*(.*)$/;
+// Строка отчёта хаба: «<имя из реестра> API budget», у нескольких учётных записей — с меткой,
+// у известного тарифа — с его названием после запятой.
+const HEAD = /^([^:]+?) API budget(?: \(([^):]*)\))?(?:, plan ([^:]+))?:\s*(.*)$/;
 
 const WINDOWS: Record<string, LimitMeter['window']> = { 'five-hour': 'five', 'Fable weekly': 'fable', weekly: 'week', monthly: 'month' };
 
@@ -42,7 +45,7 @@ export function parseLimits(text: string): LimitRow[] {
     const line = raw.trim();
     const head = HEAD.exec(line);
     if (!head) continue;
-    const [, name, account, body] = head;
+    const [, name, account, plan, body] = head;
     const meters: LimitMeter[] = [];
     for (const part of body!.split(';')) {
       const match = /(five-hour|Fable weekly|weekly|monthly) window ([\d.]+)% used/.exec(part);
@@ -51,7 +54,7 @@ export function parseLimits(text: string): LimitRow[] {
       const remaining = remainingPct(usedPermille);
       meters.push({ window: WINDOWS[match[1]!]!, usedPermille, remaining, text: remainingText(usedPermille), tone: meterTone(remaining), resetsAt: reset(part) });
     }
-    rows.push({ provider: name!.toLowerCase(), label: account ? `${name} (${account})` : name!, meters, empty: meters.length === 0 });
+    rows.push({ provider: name!.toLowerCase(), label: account ? `${name} (${account})` : name!, plan: plan?.trim(), meters, empty: meters.length === 0 });
   }
   return rows;
 }

@@ -15,6 +15,7 @@
       {#each data.rows as row (row.label)}
         <div class="row" data-provider={row.provider}>
           <span class="name">{row.label}</span>
+          {#if row.plan}<span class="plan">{row.plan}</span>{/if}
           {#if row.empty}
             <span class="none">нет данных</span>
           {:else}
@@ -38,6 +39,7 @@
   .rows { display: flex; flex-direction: column; gap: var(--s2); --gauge-width: calc(var(--s4) * 2); }
   .row { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s1) var(--s5); min-width: 0; }
   .name { flex: 0 0 calc(var(--s15) + var(--s6)); min-width: 0; overflow: hidden; color: var(--secondary); text-overflow: ellipsis; white-space: nowrap; }
+  .plan { flex: none; color: var(--muted); font-size: var(--fs-xs); white-space: nowrap; }
   .meter { display: inline-flex; align-items: baseline; gap: var(--s2); white-space: nowrap; }
   .tag { color: var(--muted); font-size: var(--fs-xs); }
   .bar { display: inline-flex; align-self: center; }
