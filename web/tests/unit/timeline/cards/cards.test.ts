@@ -293,6 +293,21 @@ describe('share, limits, web, tools', () => {
     for (const name of ['ToolSearch', 'Monitor', 'TaskStop', 'ListAgents', 'SendMessage', 'PushNotification']) expect(cardQuiet({ kind: 'tool_call', toolName: name })).toBe(true);
     expect(cardNoise({ kind: 'tool_call', toolName: 'mcp__canterlot__session_spawn' })).toBe(false);
   });
+
+  it('opencode_subagent_is_the_subagent_card_with_its_description', () => {
+    expect(toolId('subagent')).toBe('agent.task');
+    const resolved = resolveCard(made('subagent', { agent: 'general', description: 'Проверить ленту', prompt: 'Прочитай карточки и скажи, что сломано' }, 'Готово'), NOW)!;
+    expect(resolved.line).toBe('Субагент: Проверить ленту');
+  });
+
+  it('pi_ask_user_reads_the_header_and_the_numbered_answer', () => {
+    expect(toolId('ask_user')).toBe('question.ask');
+    const resolved = resolveCard(made('ask_user', { questions: [{ header: 'Продолжать?', question: 'Продолжать проверку?', options: [{ label: 'Да', description: '' }] }] }, 'The owner answered:\n1. Продолжать проверку?\nДа'), NOW)!;
+    expect(resolved.line).toBe('Спросила: Продолжать проверку?');
+    expect(resolved.data).toMatchObject({ questions: [{ question: 'Продолжать проверку?', answer: 'Да' }] });
+    const headerOnly = resolveCard(made('ask_user', { questions: [{ header: 'Какой браузер?', options: [] }] }, ''), NOW)!;
+    expect(headerOnly.line).toBe('Спросила: Какой браузер?');
+  });
 });
 
 describe('fallback', () => {

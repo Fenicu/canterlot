@@ -1,5 +1,7 @@
-// Скрипт Pi (`codemode`): строка о числе вызовов, сами вызовы стоят под ней своими карточками.
+// Скрипт: Pi (`codemode`) сводит под строкой свои вложенные вызовы, OpenCode (`execute`) отдаёт
+// только код. Общего между ними — строка «Скрипт».
 import { fmt } from '#lib/format/ru.js';
+import { str } from '../json';
 import type { CardLogic } from '../types';
 
 export interface ScriptData {
@@ -11,4 +13,22 @@ export const script: CardLogic<ScriptData> = {
   noise: true,
   parse: (call) => (call.nested > 0 ? { calls: call.nested } : null),
   summary: (_call, data) => `Скрипт: ${data.calls} ${fmt.plural(data.calls, ['вызов', 'вызова', 'вызовов'])}`
+};
+
+export interface ExecuteData {
+  /** Код из входа вызова; история может оборвать его хвост. */
+  code: string;
+  /** Код пришёл не целиком. */
+  cut: boolean;
+}
+
+export const execute: CardLogic<ExecuteData> = {
+  noise: true,
+  label: 'Скрипт',
+  parse(call) {
+    const code = str(call.input.code);
+    if (!code.trim()) return null;
+    return { code, cut: call.partial };
+  },
+  summary: () => 'Скрипт'
 };

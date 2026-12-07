@@ -8,7 +8,7 @@
   import ToolBlock from '#lib/timeline/ToolBlock.svelte';
   import { cardCall } from './call';
   import { feedCards } from './context';
-  import { resolveCard } from './registry';
+  import { resolveCard, cardMedia } from './registry';
   import type { CardEnv } from './types';
   import { str } from './json';
 
@@ -56,7 +56,8 @@
     })
   );
   // Блок с медиа показывает обычный инструмент: картинка не должна тонуть в бледной строке свёртки.
-  const card = $derived(block.kind === 'tool_call' && !block.media.length ? resolveCard(call, now) : null);
+  // Исключение — карточка, которая показывает медиа сама (`media`), как «Картинка».
+  const card = $derived(block.kind === 'tool_call' && (!block.media.length || cardMedia(block)) ? resolveCard(call, now) : null);
   // Команду этого вызова показывает открытая карточка разрешения: строка остаётся, команда уходит.
   const requested = $derived(block.kind === 'tool_call' && feed.requestedCommands().has(str(call.input.command).trim()));
   // Растёт только карточка, пришедшая на глазах; прочитанная история стоит сразу.

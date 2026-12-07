@@ -136,6 +136,8 @@ export interface CardDef<D = unknown> {
   grows?: boolean;
   /** Вызов уступает место карточке запроса, если она идёт сразу за ним. */
   yieldsToRequest?: boolean;
+  /** Карточка сама показывает медиа блока: лента не отдаёт такой вызов обычному инструменту. */
+  media?: boolean;
   /** Короткое имя для подсчёта в свёрнутых шагах. */
   label?: string;
   /**
@@ -200,6 +202,8 @@ export interface AnyCard {
   readonly noise: boolean;
   readonly grows: boolean;
   readonly yieldsToRequest: boolean;
+  /** Карточка сама показывает медиа блока. */
+  readonly media: boolean;
   readonly label: string | null;
   readonly fold: string | null;
   /** Значок семейства; `null` у инструментов харнесса и у карточек без значка. */

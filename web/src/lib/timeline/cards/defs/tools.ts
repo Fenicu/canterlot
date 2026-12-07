@@ -561,14 +561,28 @@ export function questionAnswers(text: string): Map<string, string> {
   return answers;
 }
 
+/** Ответ Pi на вопрос: `The owner answered:` и пары «1. Вопрос» / «Ответ» на следующих строках. */
+export function numberedAnswers(text: string): Map<string, string> {
+  const answers = new Map<string, string>();
+  const lines = text.split('\n');
+  for (let index = 0; index < lines.length; index += 1) {
+    const asked = /^\s*\d+\.\s+(.+?)\s*$/.exec(lines[index]!);
+    if (!asked) continue;
+    const next = lines[index + 1]?.trim() ?? '';
+    if (next && !/^\s*\d+\.\s+/.test(next)) answers.set(asked[1]!, next);
+  }
+  return answers;
+}
+
 export const question: CardLogic<QuestionData> = {
   yieldsToRequest: true,
   label: 'Вопрос',
   parse(call) {
     const answers = questionAnswers(call.output);
+    for (const [asked, answer] of numberedAnswers(call.output)) if (!answers.has(asked)) answers.set(asked, answer);
     const asked = list(call.input.questions)
       .filter(isObject)
-      .map((item) => str(item.question))
+      .map((item) => str(item.question) || str(item.header) || str(item.prompt))
       .filter(Boolean);
     const names = asked.length > 0 ? asked : [...answers.keys()];
     if (names.length === 0) return null;
@@ -584,11 +598,21 @@ export const question: CardLogic<QuestionData> = {
 
 /* ------------------------------------------------------------------ субагент */
 
-/** Строку субагента рисует его ветка: данных сверх вызова не нужно. */
-export const subagent: CardLogic<Record<string, never>> = {
+export interface SubagentData {
+  /** Описание задачи: у OpenCode `description`, у Claude Code и Codex — сводка вызова. */
+  label: string;
+}
+
+/** Строку субагента рисует его ветка: данных сверх описания не нужно. */
+export const subagent: CardLogic<SubagentData> = {
   label: 'Субагент',
-  parse: () => ({}),
-  summary: (call) => `Субагент${call.argument ? `: ${call.argument}` : ''}`
+  parse(call) {
+    const description = str(call.input.description).trim();
+    const prompt = str(call.input.prompt).trim();
+    const label = description || (prompt ? clip(prompt.split('\n')[0] ?? '', 80) : '') || call.argument;
+    return { label };
+  },
+  summary: (_call, data) => `Субагент${data.label ? `: ${clip(data.label, 80)}` : ''}`
 };
 
 /* ------------------------------------------------------------------ служебные */

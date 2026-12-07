@@ -10,6 +10,8 @@ import AlarmListCard from './AlarmListCard.svelte';
 import BrowserCard from './BrowserCard.svelte';
 import GitlabCard from './GitlabCard.svelte';
 import HistoryCard from './HistoryCard.svelte';
+import ImageCard from './ImageCard.svelte';
+import ScriptCard from './ScriptCard.svelte';
 import SecretCard from './SecretCard.svelte';
 import FindCard from './FindCard.svelte';
 import JobLogCard from './JobLogCard.svelte';
@@ -53,7 +55,8 @@ import { edit, patch, write } from './defs/files';
 import { forgejo } from './defs/forgejo';
 import { gitlab } from './defs/gitlab';
 import { historySearch } from './defs/history';
-import { script } from './defs/script';
+import { image } from './defs/image';
+import { script, execute } from './defs/script';
 import { secretRequest } from './defs/secret';
 import { routingPolicy, settingsProposal, settingsRead, spawnWhitelist } from './defs/settings';
 import { share } from './defs/share';
@@ -80,6 +83,7 @@ export function card<D>(logic: CardLogic<D>, component: Component<CardProps<D>> 
     noise: logic.noise === true || logic.quiet === true,
     grows: logic.grows === true,
     yieldsToRequest: logic.yieldsToRequest === true,
+    media: logic.media === true,
     label: logic.label ?? null,
     fold: logic.fold ?? null,
     icon: logic.icon ?? null,
@@ -241,6 +245,8 @@ const REGISTRY: Record<string, AnyCard> = {
   'file.patch': card(outcomed(patch), EditCard),
   'shell.exec': card(outcomed(shell), ShellCard),
   'script.run': card(script),
+  'script.code': card(execute, ScriptCard),
+  'image.generation': card(image, ImageCard),
   'meta.tool_search': card(quiet),
   'meta.monitor': card(quiet),
   'meta.task_stop': card(quiet),
