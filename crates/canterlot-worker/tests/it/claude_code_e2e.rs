@@ -3805,12 +3805,7 @@ async fn fork_starts_a_fresh_copy_and_reports_its_own_id() {
     assert!(started.fresh_fork);
     assert!(Uuid::parse_str(&started.native_conversation_id).is_ok());
     assert_ne!(started.native_conversation_id, "parent-native");
-    let argv = fake.dir.path().join("args.json");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !argv.exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let args: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&argv).unwrap()).unwrap();
+    let args: Vec<String> = serde_json::from_value(recorded(&fake, "args.json").await).unwrap();
     let resume = args.iter().position(|x| x == "--resume").unwrap();
     assert_eq!(args[resume + 1], "parent-native");
     assert_eq!(args[resume + 2], "--fork-session");
@@ -3846,12 +3841,7 @@ async fn fork_reforks_when_the_side_record_is_gone() {
         started.native_conversation_id,
         fake.spec.native_conversation_id.as_deref().unwrap()
     );
-    let argv = fake.dir.path().join("args.json");
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while !argv.exists() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let args: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&argv).unwrap()).unwrap();
+    let args: Vec<String> = serde_json::from_value(recorded(&fake, "args.json").await).unwrap();
     assert!(args.contains(&"--fork-session".to_string()));
     fake.adapter
         .close(CloseMode::Force, &fake.group)
