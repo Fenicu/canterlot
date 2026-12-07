@@ -95,8 +95,11 @@ fn drop_clone(name: String, master: PgConnectOptions) {
 /// База для теста: `let pool = testkit::db().await;` первой строкой `#[tokio::test]`.
 ///
 /// Замена `#[sqlx::test(migrator = …)]`: схема та же, что даёт `crate::db::MIGRATOR`,
-/// пул такой же, как у `sqlx::test` (до 5 соединений, простой соединения 1 с). База живёт
-/// до конца потока теста.
+/// пул такой же, как у `sqlx::test` и боевого хаба (до 10 соединений, простой
+/// соединения 1 с). Десяти хватает на самую широкую параллель тестов (8 одновременных
+/// вызовов) с запасом на обработчики gRPC и фоновые службы общего хаба; пятёрка
+/// заставляла лишние задачи ждать свободное соединение, и под нагрузкой ожидание
+/// упиралось в 30-секундный `PoolTimedOut`. База живёт до конца потока теста.
 #[track_caller]
 pub fn db() -> impl Future<Output = PgPool> {
     let identity = test_identity(Location::caller());
@@ -233,7 +236,7 @@ impl<'m> Setup<'m> {
         let _ = conn.close().await;
         remove_at_thread_exit(name.to_owned(), self.master.clone());
         PgPoolOptions::new()
-            .max_connections(5)
+            .max_connections(10)
             .idle_timeout(Some(Duration::from_secs(1)))
             .connect_with(self.master.clone().database(name))
             .await
