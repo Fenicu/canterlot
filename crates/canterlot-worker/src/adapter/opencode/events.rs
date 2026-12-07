@@ -22,6 +22,8 @@ use uuid::Uuid;
 
 const MAIN_AGENT: &str = "orchestrator";
 const TODO_TOOL: &str = "todowrite";
+/// Code Mode OpenCode: его вложенные вызовы сервер несёт в `metadata.toolCalls`.
+const EXECUTE_TOOL: &str = "execute";
 /// Сводка фазы при повторе запроса: дальше номер попытки, подпись строит PWA.
 pub const RETRY_SUMMARY: &str = "retry";
 /// Потомок из списка сессий: как его зовут, скажет его первый шаг.
@@ -214,6 +216,18 @@ struct ToolState {
     input: Value,
     open: bool,
     child: bool,
+    /// Порядок открытия: по нему шапка выбирает инструмент, пока другой уже закрылся.
+    start_seq: u64,
+    /// Вложенные вызовы скрипта `execute` в порядке `metadata.toolCalls`.
+    nested: Vec<NestedTool>,
+}
+
+/// Вложенный вызов скрипта: сервер не даёт ему id, только место в списке.
+struct NestedTool {
+    block: Uuid,
+    name: String,
+    input: Value,
+    done: bool,
 }
 
 /// Открытый текстовый блок: хаб сверяет финал с тем, что получил дельтами.
@@ -296,6 +310,8 @@ pub struct Translator {
     gap: bool,
     /// `id` вызова уникален только в шаге, поэтому ключ — пара с сообщением.
     tools: HashMap<String, ToolState>,
+    /// Порядок открытия вызовов: «кто позже» для фазы, пока другие ещё идут.
+    tool_seq: u64,
     /// Ключ — пара (модель, агент).
     usage: BTreeMap<(String, String), Tally>,
     context_tokens: u64,
@@ -479,6 +495,73 @@ fn ordinal(data: &Value) -> String {
         .to_string()
 }
 
+/// Состояние вложенного вызова словами ленты: сервер пишет `completed`, `ok` и ошибки.
+fn nested_status(status: &str) -> &str {
+    match status {
+        "" | "running" => "running",
+        "ok" | "success" | "completed" => "completed",
+        "cancelled" | "canceled" | "aborted" => "interrupted",
+        other => other,
+    }
+}
+
+fn nested_error(call: &Value) -> String {
+    match call.get("error") {
+        Some(Value::String(text)) => text.clone(),
+        Some(error) => error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        None => String::new(),
+    }
+}
+
+/// Закрывает вложенный вызов и его результат. Своего id у вызова нет, поэтому результат
+/// получает id от скрипта и места в списке.
+#[allow(clippy::too_many_arguments)]
+fn finish_nested(
+    root: &str,
+    message: &str,
+    outer: &str,
+    index: usize,
+    nested: &NestedTool,
+    command: Option<Uuid>,
+    agent: &str,
+    model: &str,
+    status: &str,
+    error: String,
+    out: &mut Vec<Translated>,
+) {
+    let result = block_id(root, message, "nested_result", &format!("{outer}/{index}"));
+    out.push(Translated::Event(AdapterEvent::BlockStarted {
+        block_id: result,
+        kind: BlockKind::ToolResult,
+        input_command_id: command,
+        parent: Some(nested.block),
+        agent: agent.to_owned(),
+        model: model.to_owned(),
+        tool_name: None,
+        summary: None,
+        approved_by: None,
+    }));
+    let finished = status == "completed";
+    if error.is_empty() && !finished {
+        finish_block(result, status.to_owned(), Some(status.to_owned()), out);
+    } else {
+        finish_block(
+            result,
+            error,
+            Some(if finished { status } else { "error" }.to_owned()),
+            out,
+        );
+    }
+    let mut summary = tool_summary(&nested.name, &nested.input);
+    summary.push_str(", ");
+    summary.push_str(status);
+    finish_block(nested.block, call_text(&nested.input), Some(summary), out);
+}
+
 impl Translator {
     pub fn new(root: &str, windows: HashMap<String, u64>) -> Self {
         Self {
@@ -493,6 +576,7 @@ impl Translator {
             counted: HashSet::new(),
             gap: false,
             tools: HashMap::new(),
+            tool_seq: 0,
             usage: BTreeMap::new(),
             context_tokens: 0,
             progress_sent: 0,
@@ -1160,6 +1244,8 @@ impl Translator {
             input: Value::Null,
             open: false,
             child,
+            start_seq: 0,
+            nested: Vec::new(),
         });
         (key, state)
     }
@@ -1180,11 +1266,16 @@ impl Translator {
         let model = self.model_of(data);
         let (parent, agent) = self.lane_of(data);
         let command = self.command_of(data);
+        let seq = self.tool_seq;
         let (item, state) = self.tool_of(data);
         if std::mem::replace(&mut state.open, true) {
             return;
         }
         let block = state.block;
+        state.start_seq = seq;
+        let name = state.name.clone();
+        let summary = tool_summary(&state.name, &state.input);
+        self.tool_seq = self.tool_seq.saturating_add(1);
         let event = AdapterEvent::BlockStarted {
             block_id: block,
             kind: BlockKind::ToolCall,
@@ -1192,8 +1283,8 @@ impl Translator {
             parent,
             agent,
             model,
-            tool_name: Some(state.name.clone()),
-            summary: Some(tool_summary(&state.name, &state.input)),
+            tool_name: Some(name),
+            summary: Some(summary),
             approved_by: None,
         };
         out.push(Translated::ToolCall { item, block, event });
@@ -1244,8 +1335,121 @@ impl Translator {
         if self.tool_finished(data) {
             return Vec::new();
         }
+        let mut out = Vec::new();
+        self.nested_updates(data, None, &mut out);
         let (item, _) = self.tool_of(data);
-        vec![Translated::ToolRunning(item)]
+        out.push(Translated::ToolRunning(item));
+        out
+    }
+
+    /// Вложенные вызовы скрипта: сервер перечисляет их в `metadata.toolCalls` без id —
+    /// имя, вход и состояние. Порядок списка и есть порядок запуска, поэтому ключ — место.
+    /// `final_status` закрывает то, что ещё идёт, когда кончился сам скрипт.
+    fn nested_updates(
+        &mut self,
+        data: &Value,
+        final_status: Option<&str>,
+        out: &mut Vec<Translated>,
+    ) {
+        let Some(calls) = data
+            .pointer("/metadata/toolCalls")
+            .and_then(Value::as_array)
+        else {
+            return;
+        };
+        let message = string_field(data, "assistantMessageID").to_owned();
+        let outer = string_field(data, "id").to_owned();
+        let key = tool_key(&message, &outer);
+        if self
+            .tools
+            .get(&key)
+            .is_none_or(|state| state.name != EXECUTE_TOOL || !state.open)
+        {
+            return;
+        }
+        let root = self.root.clone();
+        let model = self.model_of(data);
+        let command = self.command_of(data);
+        let (_, agent) = self.lane_of(data);
+        let Some(state) = self.tools.get_mut(&key) else {
+            return;
+        };
+        let parent = state.block;
+        for (index, call) in calls.iter().enumerate() {
+            let name = string_field(call, "tool").to_owned();
+            // Список пополняется с конца: дыра значит незнакомую форму, а не вызов.
+            if name.is_empty() || index > state.nested.len() {
+                continue;
+            }
+            let input = call.get("input").cloned().unwrap_or(Value::Null);
+            let status = string_field(call, "status");
+            let running = status.is_empty() || status == "running";
+            if index == state.nested.len() {
+                let block = block_id(&root, &message, "nested_tool", &format!("{outer}/{index}"));
+                state.nested.push(NestedTool {
+                    block,
+                    name: name.clone(),
+                    input: input.clone(),
+                    done: false,
+                });
+                out.push(Translated::Event(AdapterEvent::BlockStarted {
+                    block_id: block,
+                    kind: BlockKind::ToolCall,
+                    input_command_id: command,
+                    parent: Some(parent),
+                    agent: agent.clone(),
+                    model: model.clone(),
+                    tool_name: Some(name.clone()),
+                    summary: Some(tool_summary(&name, &input)),
+                    approved_by: None,
+                }));
+            }
+            let nested = &mut state.nested[index];
+            if nested.done {
+                continue;
+            }
+            nested.name = name;
+            nested.input = input;
+            if running {
+                continue;
+            }
+            let status = nested_status(status);
+            finish_nested(
+                &root,
+                &message,
+                &outer,
+                index,
+                nested,
+                command,
+                &agent,
+                &model,
+                status,
+                nested_error(call),
+                out,
+            );
+            nested.done = true;
+        }
+        if let Some(status) = final_status {
+            for (index, nested) in state.nested.iter_mut().enumerate() {
+                if nested.done {
+                    continue;
+                }
+                finish_nested(
+                    &root,
+                    &message,
+                    &outer,
+                    index,
+                    nested,
+                    command,
+                    &agent,
+                    &model,
+                    nested_status(status),
+                    String::new(),
+                    out,
+                );
+                nested.done = true;
+            }
+        }
     }
 
     fn finish_tool(&mut self, data: &Value, text: String, status: &str) -> Vec<Translated> {
@@ -1294,23 +1498,48 @@ impl Translator {
             &mut out,
         );
         if !state.child {
-            out.push(Translated::Event(AdapterEvent::Phase {
-                phase: Phase::Generating,
-                tool_name: None,
-                summary: None,
-            }));
+            out.push(Translated::Event(self.phase_after_tool_end()));
         }
         out
     }
 
+    /// Фаза после закрытия вызова: пока идёт другой, шапка называет его, а не генерацию.
+    /// Вложенный вызов скрипта закрывается раньше самого скрипта, поэтому без этого
+    /// на время скрипта она показывала бы «генерирует».
+    fn phase_after_tool_end(&self) -> AdapterEvent {
+        let running = self
+            .tools
+            .values()
+            .filter(|tool| tool.open && !tool.child)
+            .max_by_key(|tool| tool.start_seq);
+        match running {
+            Some(tool) => AdapterEvent::Phase {
+                phase: Phase::RunningTool,
+                tool_name: Some(tool.name.clone()),
+                summary: Some(tool_summary(&tool.name, &tool.input)),
+            },
+            None => AdapterEvent::Phase {
+                phase: Phase::Generating,
+                tool_name: None,
+                summary: None,
+            },
+        }
+    }
+
     // Упавшая команда приходит как `success` с `metadata.exit`.
     fn on_tool_success(&mut self, data: &Value) -> Vec<Translated> {
+        if self.tool_finished(data) {
+            return Vec::new();
+        }
         let status = match data.pointer("/metadata/exit").and_then(Value::as_i64) {
             Some(code) => format!("exit {code}"),
             None => "completed".to_owned(),
         };
         let list = self.todo_update(data);
-        let mut out = self.finish_tool(data, content_text(data), &status);
+        let mut out = Vec::new();
+        self.open_tool(data, &mut out);
+        self.nested_updates(data, Some("completed"), &mut out);
+        out.extend(self.finish_tool(data, content_text(data), &status));
         out.extend(list);
         out
     }
@@ -1340,6 +1569,9 @@ impl Translator {
     }
 
     fn on_tool_failed(&mut self, data: &Value) -> Vec<Translated> {
+        if self.tool_finished(data) {
+            return Vec::new();
+        }
         let status = if data
             .pointer("/metadata/interrupted")
             .and_then(Value::as_bool)
@@ -1363,7 +1595,11 @@ impl Translator {
         } else {
             format!("{content}\n{message}")
         };
-        self.finish_tool(data, text, status)
+        let mut out = Vec::new();
+        self.open_tool(data, &mut out);
+        self.nested_updates(data, Some(status), &mut out);
+        out.extend(self.finish_tool(data, text, status));
+        out
     }
 
     fn id_of(&self, kind: TextKind, data: &Value) -> Uuid {

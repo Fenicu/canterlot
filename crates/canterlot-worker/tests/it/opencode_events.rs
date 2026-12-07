@@ -543,6 +543,225 @@ fn recorded_tools_pair_with_their_results() {
     assert!(tools.iter().all(|tool| !tool.call.is_nil()));
 }
 
+fn tool_call_blocks(out: &[AdapterEvent]) -> Vec<(Uuid, Option<Uuid>, String)> {
+    out.iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                block_id,
+                kind: BlockKind::ToolCall,
+                parent,
+                tool_name,
+                ..
+            } => Some((*block_id, *parent, tool_name.clone().unwrap_or_default())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn execute_children_get_the_script_as_parent() {
+    let events = stream("code_mode_nested");
+    let (mut translator, _) = translator(&events);
+    let out = flat_events(feed_all(&mut translator, &events));
+    let calls = tool_call_blocks(&out);
+    let call = |name: &str| {
+        calls
+            .iter()
+            .find(|(_, _, tool)| tool == name)
+            .unwrap_or_else(|| panic!("no {name} call: {calls:?}"))
+    };
+    let execute = call("execute");
+    assert_eq!(execute.1, None);
+    let search = call("search");
+    let shell = call("shell");
+    let read = call("read");
+    assert_eq!(search.1, Some(execute.0));
+    assert_eq!(shell.1, Some(execute.0));
+    // Параллельный верхний вызов остаётся на своём месте, а не под скриптом.
+    assert_eq!(read.1, None);
+
+    let result_parents: Vec<Option<Uuid>> = out
+        .iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::ToolResult,
+                parent,
+                ..
+            } => Some(*parent),
+            _ => None,
+        })
+        .collect();
+    for (name, nested) in [("search", search.0), ("shell", shell.0), ("read", read.0)] {
+        assert!(
+            result_parents.contains(&Some(nested)),
+            "missing {name} result: {result_parents:?}, calls {calls:?}"
+        );
+    }
+
+    let final_summary = |wanted: Uuid| {
+        out.iter().find_map(|event| match event {
+            AdapterEvent::BlockFinal {
+                block_id, summary, ..
+            } if *block_id == wanted => summary.clone(),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        final_summary(search.0).as_deref(),
+        Some("search: context7, completed")
+    );
+    assert_eq!(
+        final_summary(shell.0).as_deref(),
+        Some("shell: printf NESTED, completed")
+    );
+}
+
+#[test]
+fn script_keeps_the_tool_phase_while_it_runs() {
+    let mut translator = Translator::new("ses_a", HashMap::new());
+    translator.begin_run(Some(Uuid::now_v7()));
+    let run = |translator: &mut Translator, event: Value| flat_events(translator.feed(&event));
+    run(
+        &mut translator,
+        json!({"type": "session.step.started", "data": {
+            "sessionID": "ses_a", "assistantMessageID": "msg_1",
+            "model": {"id": "fake-1", "providerID": "fake"}}}),
+    );
+    run(
+        &mut translator,
+        json!({"type": "session.tool.input.started", "data": {
+            "sessionID": "ses_a", "assistantMessageID": "msg_1",
+            "id": "call_execute", "name": "execute"}}),
+    );
+    let called = run(
+        &mut translator,
+        json!({"type": "session.tool.called", "data": {
+            "sessionID": "ses_a", "assistantMessageID": "msg_1",
+            "id": "call_execute", "input": {"code": "await search({query: \"rust\"})"}}}),
+    );
+    assert!(called.iter().any(|event| matches!(
+        event,
+        AdapterEvent::Phase { phase: Phase::RunningTool, tool_name: Some(name), .. }
+            if name == "execute"
+    )));
+
+    // Вложенный вызов идёт и заканчивается, а шапка всё ещё показывает скрипт.
+    let progress = run(
+        &mut translator,
+        json!({"type": "session.tool.progress", "data": {
+            "sessionID": "ses_a", "assistantMessageID": "msg_1", "id": "call_execute",
+            "metadata": {"toolCalls": [{"tool": "search", "status": "running",
+                "input": {"query": "rust"}}]}}}),
+    );
+    assert!(
+        !progress
+            .iter()
+            .any(|event| matches!(event, AdapterEvent::Phase { .. })),
+        "{progress:?}"
+    );
+
+    // Параллельный верхний вызов закрывается, пока скрипт ещё идёт.
+    run(
+        &mut translator,
+        json!({"type": "session.tool.input.started", "data": {
+            "sessionID": "ses_a", "assistantMessageID": "msg_1",
+            "id": "call_read", "name": "read"}}),
+    );
+    run(
+        &mut translator,
+        json!({"type": "session.tool.called", "data": {
+            "sessionID": "ses_a", "assistantMessageID": "msg_1",
+            "id": "call_read", "input": {"path": "README.md"}}}),
+    );
+    let read_done = run(
+        &mut translator,
+        json!({"type": "session.tool.success", "data": {
+            "sessionID": "ses_a", "assistantMessageID": "msg_1", "id": "call_read",
+            "content": [{"type": "text", "text": "read ok"}]}}),
+    );
+    assert!(read_done.iter().any(|event| matches!(
+        event,
+        AdapterEvent::Phase { phase: Phase::RunningTool, tool_name: Some(name), .. }
+            if name == "execute"
+    )));
+    assert!(!read_done.iter().any(|event| matches!(
+        event,
+        AdapterEvent::Phase {
+            phase: Phase::Generating,
+            ..
+        }
+    )));
+
+    // Скрипт кончился: теперь шапка снова «генерирует».
+    let done = run(
+        &mut translator,
+        json!({"type": "session.tool.success", "data": {
+            "sessionID": "ses_a", "assistantMessageID": "msg_1", "id": "call_execute",
+            "content": [{"type": "text", "text": "ok"}],
+            "metadata": {"toolCalls": [{"tool": "search", "status": "completed",
+                "input": {"query": "rust"}}]}}}),
+    );
+    assert!(done.iter().any(|event| matches!(
+        event,
+        AdapterEvent::Phase {
+            phase: Phase::Generating,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn subagent_next_to_a_script_keeps_its_lane() {
+    let root = "ses_root";
+    let mut translator = Translator::new(root, HashMap::new());
+    translator.begin_run(Some(Uuid::now_v7()));
+    let run = |translator: &mut Translator, event: Value| flat_events(translator.feed(&event));
+    run(
+        &mut translator,
+        json!({"type": "session.tool.input.started", "data": {
+            "sessionID": root, "assistantMessageID": "msg_1",
+            "id": "call_execute", "name": "execute"}}),
+    );
+    run(
+        &mut translator,
+        json!({"type": "session.tool.called", "data": {
+            "sessionID": root, "assistantMessageID": "msg_1",
+            "id": "call_execute", "input": {"code": "return 1"}}}),
+    );
+    run(
+        &mut translator,
+        json!({"type": "session.created", "data": {
+            "sessionID": "ses_child", "parentID": root, "agent": "general"}}),
+    );
+    run(
+        &mut translator,
+        json!({"type": "session.tool.input.started", "data": {
+            "sessionID": root, "assistantMessageID": "msg_2",
+            "id": "call_sub", "name": "subagent"}}),
+    );
+    run(
+        &mut translator,
+        json!({"type": "session.tool.called", "data": {
+            "sessionID": root, "assistantMessageID": "msg_2", "id": "call_sub",
+            "input": {"agent": "general", "description": "проверить"}}}),
+    );
+    run(
+        &mut translator,
+        json!({"type": "session.tool.progress", "data": {
+            "sessionID": root, "assistantMessageID": "msg_2", "id": "call_sub",
+            "metadata": {"sessionID": "ses_child", "status": "running"}}}),
+    );
+    let out = run(
+        &mut translator,
+        json!({"type": "session.text.started", "data": {
+            "sessionID": "ses_child", "assistantMessageID": "msg_3", "ordinal": 0}}),
+    );
+    let lane = block_id(root, "msg_2", "tool", "call_sub");
+    let blocks = started(&out);
+    assert_eq!(blocks[0].parent, Some(lane));
+    assert_eq!(blocks[0].agent, "general");
+}
+
 // `success` с ненулевым выходом для показа — упавшая команда.
 #[test]
 fn shell_exit_status_reaches_the_summary() {

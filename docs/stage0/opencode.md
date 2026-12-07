@@ -179,7 +179,7 @@ env -i PATH=... HOME=... XDG_DATA_HOME=<свой> XDG_CONFIG_HOME=<свой> \
 | `session.reasoning.*` | те же с `BlockKind::Reasoning` | `reasoning.ended` может прийти после `text.started`: блоки не вложены [Ж: start_stream.jsonl] |
 | `session.tool.input.started {id, name}` | `BlockStarted{ToolCall}` | Единственное событие с именем инструмента; `id` уникален только в шаге, ключ (`assistantMessageID`, `id`) [И: specs/v2/session.md] |
 | `session.tool.called {input}` | `Phase::RunningTool`, сводка | Вызов записан до побочных эффектов |
-| `session.tool.progress {metadata}` | `Phase`, связь с субагентом | Для `shell` только `shellID`: вывода нет [Ж: tools.jsonl] |
+| `session.tool.progress {metadata}` | `Phase`, связь с субагентом | Для `shell` только `shellID`: вывода нет [Ж: tools.jsonl]; у `execute` — `metadata.toolCalls`, раздел 5.13 |
 | `session.tool.success {content, metadata}` | `BlockStarted/Final{ToolResult}` | `shell`: `metadata.exit`; `edit`: `metadata.files[].patch`; `read` картинки: `content[{type:"file", uri:"data:..."}]` |
 | `session.tool.failed {error, content?}` | `ToolResult` с ошибкой | Может прийти раньше соседнего `success`: параллельные вызовы [Ж: tools.jsonl] |
 | `session.step.ended {finish, tokens, cost}` | накопление `ModelUsage` | Завершает шаг, идёт после всех инструментов |
@@ -348,6 +348,12 @@ env -i PATH=... HOME=... XDG_DATA_HOME=<свой> XDG_CONFIG_HOME=<свой> \
 Механизм застревания установлен. Текст не совпадает ни с одним шаблоном переполнения, поэтому ошибка классифицируется как `InvalidRequest` без признака `context-overflow`, не повторяется и не запускает компакцию; контекст ниже порога 891 290 (окно минус 15 %), и автокомпакция тоже молчит. История не меняется, поэтому каждый новый ввод получает тот же отказ. [И: packages/ai/src/provider-error.ts, packages/core/src/session/runner/step.ts:158] Воспроизведено: заглушка отвечала тем же телом, пока в истории был конкретный вызов инструмента. Два хода подряд дают `execution.failed`, `POST .../compact` снимает проблему, следующий ввод успешен: `tool_calls` с этим вызовом больше не отправляется. [Ж: stuck_invalid_request.jsonl] Если вызов попадёт в сохраняемый хвост компакции, она может не помочь. [Н]
 
 Следствие для адаптера: повтор `provider.invalid-request` с тем же сообщением подряд считать застрявшей сессией и предлагать компакцию, а не ещё один ввод. Статус `ContextExhausted` здесь неверен, контекст не исчерпан.
+
+### 5.13. Скрипт Code Mode
+
+Инструмент `execute` — скрипт, из которого модель зовёт другие инструменты. Вложенные вызовы **не приходят отдельными `session.tool.*`**: сервер перечисляет их в `metadata.toolCalls` события `execute` — в `progress`, пока скрипт идёт, и в `success`/`failed` в конце. Запись — `{tool, status, input}`: ни id вызова, ни ссылки на родителя в ней нет. Список накопительный и идёт в порядке запуска; `progress` показывает текущее состояние, конечный кадр несёт все вызовы скрипта уже с итогом. [Ж: code_mode_nested.jsonl, live/code_mode_after_read_only.jsonl]
+
+Поэтому адаптер не угадывает вложенность по времени: ключ вложенного блока — id вызова `execute` и место в `metadata.toolCalls`. Так параллельный верхний вызов, идущий рядом со скриптом, остаётся на своём месте, а дорожка субагента не меняется. Пока открыт хоть один инструмент, в том числе сам скрипт, шапка показывает `Phase::RunningTool`, а не генерацию; вложенный вызов закрывается раньше скрипта и фазу не меняет.
 
 ## 6. Факты уровня процесса
 
