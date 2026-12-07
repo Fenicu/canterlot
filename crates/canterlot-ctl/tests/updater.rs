@@ -533,6 +533,10 @@ fn script_stack(fake: &FakeDocker, install: &Path) {
 }
 
 fn script_stack_with(fake: &FakeDocker, install: &Path, config: &str) {
+    script_stack_full(fake, install, config, FakeOutput::ok(""));
+}
+
+fn script_stack_full(fake: &FakeDocker, install: &Path, config: &str, pull: FakeOutput) {
     fake.on(&["info"], FakeOutput::ok(info_json(&[])));
     fake.on(&["version"], FakeOutput::ok(version_json()));
     fake.on(
@@ -584,7 +588,7 @@ fn script_stack_with(fake: &FakeDocker, install: &Path, config: &str) {
         &["exec", "pg-id"],
         FakeOutput::ok("1000000\t/var/lib/postgresql\n"),
     );
-    fake.on(&["pull", NEW_UPDATER], FakeOutput::ok(""));
+    fake.on(&["pull", NEW_UPDATER], pull);
     fake.on(&["run", "-d"], FakeOutput::ok("helper-id\n"));
     fake.on(&["rm", "-f"], FakeOutput::ok(""));
 }
@@ -649,7 +653,8 @@ async fn apply_downloads_verifies_and_hands_off_to_helper() {
     )
     .await;
 
-    let accepted = serve.apply("1.1.0", "1.0.0").await.unwrap();
+    let accepted = serve.apply("1.1.0", "1.0.0", "req-apply").await.unwrap();
+    serve.wait_prepared(&accepted.run_id).await;
     assert!(!accepted.run_id.is_empty());
     let record = run_record::load(state.path()).unwrap().unwrap();
     assert_eq!(record.id, accepted.run_id);
@@ -739,15 +744,18 @@ async fn download_failure_leaves_install_dir_untouched() {
     )
     .await;
 
-    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    let refusal = serve
+        .apply("1.1.0", "1.0.0", "req-download")
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code, "verify_failed", "{refusal:?}");
     assert_eq!(
         std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
         compose_file("1.0.0")
     );
-    let record = run_record::load(state.path()).unwrap().unwrap();
-    assert_eq!(record.state, RunState::Failed);
-    assert_eq!(record.error_code.as_deref(), Some("verify_failed"));
+    // Отказ до замены файлов не создаёт запись прогона.
+    assert!(run_record::load(state.path()).unwrap().is_none());
+    assert!(fake.calls_starting(&["run", "-d"]).is_empty());
 }
 
 #[tokio::test]
@@ -771,7 +779,10 @@ async fn header_mismatch_is_verify_failed() {
         run_dir.path(),
     )
     .await;
-    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    let refusal = serve
+        .apply("1.1.0", "1.0.0", "req-header")
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code, "verify_failed", "{refusal:?}");
     assert!(fake.calls_starting(&["run", "-d"]).is_empty());
 }
@@ -817,7 +828,10 @@ async fn dropped_file_is_refused() {
     );
     let serve = Arc::new(Serve::open(config).await.unwrap());
 
-    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    let refusal = serve
+        .apply("1.1.0", "1.0.0", "req-dropped")
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code, "file_dropped", "{refusal:?}");
     assert!(fake.calls_starting(&["run", "-d"]).is_empty());
 }
@@ -839,7 +853,10 @@ async fn unknown_release_is_refused() {
         run_dir.path(),
     )
     .await;
-    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    let refusal = serve
+        .apply("1.1.0", "1.0.0", "req-unknown")
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code, "unknown_release", "{refusal:?}");
 }
 
@@ -865,7 +882,10 @@ async fn unavailable_updater_refuses_apply() {
         run_dir.path(),
     )
     .await;
-    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    let refusal = serve
+        .apply("1.1.0", "1.0.0", "req-unavailable")
+        .await
+        .unwrap_err();
     assert_eq!(refusal.code, "unavailable");
 }
 
@@ -886,8 +906,9 @@ async fn concurrent_apply_is_refused() {
         run_dir.path(),
     )
     .await;
-    serve.apply("1.1.0", "1.0.0").await.unwrap();
-    let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+    let first = serve.apply("1.1.0", "1.0.0", "req-one").await.unwrap();
+    serve.wait_prepared(&first.run_id).await;
+    let refusal = serve.apply("1.1.0", "1.0.0", "req-two").await.unwrap_err();
     assert_eq!(refusal.code, "running");
     assert_eq!(fake.calls_starting(&["run", "-d"]).len(), 1);
 }
@@ -988,7 +1009,8 @@ async fn status_api_and_apply_over_the_unix_socket() {
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o660);
-    let task = tokio::spawn(async move { api::serve(listener, serve).await });
+    let http = serve.clone();
+    let task = tokio::spawn(async move { api::serve(listener, http).await });
 
     let (status, body) = updater_support::unix_request(&socket, "GET", None).await;
     assert_eq!(status, 200, "{body}");
@@ -996,20 +1018,34 @@ async fn status_api_and_apply_over_the_unix_socket() {
     assert_eq!(view["available"], json!(true));
     assert_eq!(view["installed_version"], json!("1.0.0"));
 
-    let request = json!({"version": "1.1.0", "hub_version": "1.0.0"}).to_string();
-    let hostile = json!({"version": "1.1.0", "hub_version": "1.0.0", "image": "evil"}).to_string();
+    let request =
+        json!({"version": "1.1.0", "hub_version": "1.0.0", "request_id": "click-1"}).to_string();
+    let hostile = json!({"version": "1.1.0", "hub_version": "1.0.0", "request_id": "click-2", "image": "evil"}).to_string();
     let (status, body) = updater_support::unix_request(&socket, "POST", Some(&hostile)).await;
+    assert_eq!(status, 400, "{body}");
+    let bad_id =
+        json!({"version": "1.1.0", "hub_version": "1.0.0", "request_id": "bad id!"}).to_string();
+    let (status, body) = updater_support::unix_request(&socket, "POST", Some(&bad_id)).await;
     assert_eq!(status, 400, "{body}");
 
     let (status, body) = updater_support::unix_request(&socket, "POST", Some(&request)).await;
     assert_eq!(status, 202, "{body}");
     let view: Value = serde_json::from_str(&body).unwrap();
-    assert!(view["run_id"].is_string(), "{view}");
+    let run_id = view["run_id"].as_str().unwrap().to_owned();
 
+    // Повторная доставка того же запроса идемпотентна даже во время прогона.
     let (status, body) = updater_support::unix_request(&socket, "POST", Some(&request)).await;
+    assert_eq!(status, 202, "{body}");
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["run_id"], json!(run_id));
+
+    let other =
+        json!({"version": "1.1.0", "hub_version": "1.0.0", "request_id": "click-3"}).to_string();
+    let (status, body) = updater_support::unix_request(&socket, "POST", Some(&other)).await;
     assert_eq!(status, 409, "{body}");
     let view: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(view["code"], json!("running"));
+    serve.wait_prepared(&run_id).await;
     task.abort();
 }
 
@@ -1484,7 +1520,8 @@ async fn lock_handoff_waits_for_helper() {
         run_dir.path(),
     )
     .await;
-    serve.apply("1.1.0", "1.0.0").await.unwrap();
+    let accepted = serve.apply("1.1.0", "1.0.0", "req-lock").await.unwrap();
+    serve.wait_prepared(&accepted.run_id).await;
     let record = run_record::load(state.path()).unwrap().unwrap();
     assert_eq!(record.state, RunState::Applying);
     assert_eq!(record.helper.as_deref(), Some("helper-id"));
@@ -1556,7 +1593,8 @@ async fn retry_of_same_target_keeps_original_previous_version() {
         run_dir.path(),
     )
     .await;
-    let accepted = serve.apply("1.1.0", "1.0.0").await.unwrap();
+    let accepted = serve.apply("1.1.0", "1.0.0", "req-retry").await.unwrap();
+    serve.wait_prepared(&accepted.run_id).await;
     assert_ne!(accepted.run_id, "old-run");
     let record = run_record::load(state.path()).unwrap().unwrap();
     assert_eq!(record.from, "1.0.0");
@@ -2173,7 +2211,10 @@ async fn updater_image_must_be_our_digest_pin() {
             run_dir.path(),
         )
         .await;
-        let refusal = serve.apply("1.1.0", "1.0.0").await.unwrap_err();
+        let refusal = serve
+            .apply("1.1.0", "1.0.0", "req-image")
+            .await
+            .unwrap_err();
         assert_eq!(refusal.code, "verify_failed", "{image}: {refusal:?}");
         assert!(
             fake.calls_starting(&["pull"]).is_empty(),
@@ -2267,5 +2308,75 @@ async fn changed_backup_is_not_used_for_restore() {
     assert_eq!(
         std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
         compose_file("1.1.0")
+    );
+}
+
+#[tokio::test]
+async fn response_comes_before_the_image_pull_and_handoff() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let marker = run_dir.path().join("allow-pull");
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack_full(
+        &fake,
+        install.path(),
+        &stack_config(NEW_UPDATER),
+        FakeOutput::ok("").wait_for(&marker),
+    );
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let accepted = serve.apply("1.1.0", "1.0.0", "req-async").await.unwrap();
+    // Ответ уже получен, а handoff ждёт фонового pull.
+    assert!(
+        fake.calls_starting(&["run", "-d"]).is_empty(),
+        "{:?}",
+        fake.calls()
+    );
+    std::fs::write(&marker, b"go").unwrap();
+    serve.wait_prepared(&accepted.run_id).await;
+    assert_eq!(fake.calls_starting(&["run", "-d"]).len(), 1);
+}
+
+#[tokio::test]
+async fn background_pull_failure_finishes_the_run_as_failed() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack_full(
+        &fake,
+        install.path(),
+        &stack_config(NEW_UPDATER),
+        FakeOutput::fail(1, "pull failed"),
+    );
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let accepted = serve.apply("1.1.0", "1.0.0", "req-pullfail").await.unwrap();
+    serve.wait_prepared(&accepted.run_id).await;
+    let record = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("pull_failed"));
+    assert!(!record.sticky_no_restore);
+    assert!(fake.calls_starting(&["run", "-d"]).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
     );
 }

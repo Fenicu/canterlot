@@ -4,6 +4,7 @@
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -30,8 +31,10 @@ use crate::{
 pub const MAX_SUMS_BYTES: usize = 1024 * 1024;
 pub const MAX_COMPOSE_BYTES: usize = 1024 * 1024;
 /// Предел текста helper-контейнера: он живёт до следующего прогона.
-pub const HELPER_PULL_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+pub const HELPER_START_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Новый код записи: образ helper не скачался уже после ответа хабу.
+pub const PULL_FAILED: &str = "pull_failed";
 /// Как часто сверять жив ли helper незавершённого прогона.
 pub const RECONCILE_EVERY: Duration = Duration::from_secs(10);
 
@@ -95,6 +98,33 @@ pub struct Serve {
     config: Config,
     check: SelfCheck,
     apply_lock: Mutex<()>,
+    prepared: tokio::sync::watch::Sender<Option<String>>,
+}
+
+/// Итог синхронных проверок: всё скачано и проверено, осталось взять образ и helper.
+struct Prepared {
+    updater_image: String,
+    images: Vec<String>,
+}
+
+impl Prepared {
+    /// Репозитории установки для безопасной чистки старых образов helper-ом.
+    fn repositories(&self) -> Vec<String> {
+        let mut repos: Vec<String> = self
+            .images
+            .iter()
+            .map(|image| {
+                let repository = image.split('@').next().unwrap_or(image);
+                match repository.rsplit_once(':') {
+                    Some((repo, tag)) if !tag.contains('/') => repo.to_owned(),
+                    _ => repository.to_owned(),
+                }
+            })
+            .collect();
+        repos.sort();
+        repos.dedup();
+        repos
+    }
 }
 
 impl Serve {
@@ -110,10 +140,12 @@ impl Serve {
         if check.available {
             recover(&config, &check).await?;
         }
+        let (prepared, _) = tokio::sync::watch::channel(None);
         let serve = Self {
             config,
             check,
             apply_lock: Mutex::new(()),
+            prepared,
         };
         serve.print_last();
         Ok(serve)
@@ -151,17 +183,62 @@ impl Serve {
         }
     }
 
-    /// `POST /apply`: только версии от хаба, всё остальное — из проверенных файлов.
-    pub async fn apply(&self, version: &str, hub_version: &str) -> Result<ApplyAccepted, Refusal> {
+    /// Ждёт, пока фоновая подготовка прогона закончится (успех или отказ).
+    pub async fn wait_prepared(&self, run_id: &str) {
+        let mut receiver = self.prepared.subscribe();
+        loop {
+            if receiver.borrow().as_deref() == Some(run_id) {
+                return;
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    fn mark_prepared(&self, run_id: &str) {
+        self.prepared.send_replace(Some(run_id.to_owned()));
+    }
+
+    /// `POST /apply`: от хаба приходят только версии и идентификатор запроса.
+    /// Синхронно проверяем всё, записываем принятый прогон и отвечаем; образ и helper
+    /// готовятся уже после ответа, независимо от соединения.
+    pub async fn apply(
+        self: &Arc<Self>,
+        version: &str,
+        hub_version: &str,
+        request_id: &str,
+    ) -> Result<ApplyAccepted, Refusal> {
+        if !valid_request_id(request_id) {
+            return Err(Refusal::with_detail(
+                codes::UNKNOWN_RELEASE,
+                "bad request_id",
+            ));
+        }
+        // Идемпотентность важнее всех проверок: повтор доставки того же запроса
+        // возвращает прежний прогон и ничего не запускает.
+        if let Some(run_id) = record::request_run(&self.config.state, request_id)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "requests_unreadable"))?
+        {
+            return Ok(ApplyAccepted { run_id });
+        }
+        let current = record::load(&self.config.state)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_unreadable"))?;
+        if let Some(record) = &current
+            && record.request_id.as_deref() == Some(request_id)
+        {
+            return Ok(ApplyAccepted {
+                run_id: record.id.clone(),
+            });
+        }
         let _apply = self
             .apply_lock
             .try_lock()
             .map_err(|_| Refusal::new(codes::RUNNING))?;
-        let Some(_lock) = lock_state(&self.config.state) else {
+        let Some(lock) = lock_state(&self.config.state) else {
             return Err(Refusal::new(codes::RUNNING));
         };
-        let previous = record::load(&self.config.state)
-            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_unreadable"))?;
+        let previous = current;
         if previous
             .as_ref()
             .is_some_and(|record| record.state.is_active())
@@ -190,31 +267,34 @@ impl Serve {
         let from = retry
             .and_then(|record| Version::parse(&record.from).ok())
             .unwrap_or_else(|| installed.clone());
+        let prepared = self.prepare_release(&target, retry.is_some()).await?;
+
         let mut run = RunRecord::new(Uuid::now_v7().to_string(), from.as_str(), target.as_str());
+        run.request_id = Some(request_id.to_owned());
+        run.state = State::Applying;
+        run.phase = Some("prepared".into());
+        run.repositories = prepared.repositories();
         if retry.is_some_and(|record| record.sticky_no_restore) {
             run.sticky_no_restore = true;
         }
-        run.state = State::Downloading;
         run.step(format!("request accepted: target {target}"));
         record::save(&self.config.state, &run)
             .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
         let run_id = run.id.clone();
-        match self.prepare(&mut run, &target, retry.is_some()).await {
-            Ok(()) => Ok(ApplyAccepted { run_id }),
-            Err(refusal) => {
-                fail(&self.config.state, &mut run, &refusal)
-                    .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
-                Err(refusal)
-            }
+        if record::remember_request(&self.config.state, request_id, &run_id).is_err() {
+            eprintln!("updater: could not remember request {request_id}");
         }
+        let this = self.clone();
+        let target = target.clone();
+        let accepted = run_id.clone();
+        tokio::spawn(async move {
+            this.finish_prepare(run_id, target, prepared, lock).await;
+        });
+        Ok(ApplyAccepted { run_id: accepted })
     }
 
-    async fn prepare(
-        &self,
-        run: &mut RunRecord,
-        target: &Version,
-        retry: bool,
-    ) -> Result<(), Refusal> {
+    /// Синхронная часть: скачивание, проверка, окружение, место, compose config.
+    async fn prepare_release(&self, target: &Version, retry: bool) -> Result<Prepared, Refusal> {
         let release_dir = self.config.state.join(format!("release-{}", target));
         if release_dir.exists() {
             fs::remove_dir_all(&release_dir)
@@ -235,8 +315,6 @@ impl Serve {
             }
             Err(_) => return Err(Refusal::with_detail(codes::VERIFY_FAILED, "sums_download")),
         };
-        run.state = State::Verifying;
-        step_and_save(&self.config.state, run, "checking release files")?;
 
         let listed = self.listed_release_files();
         if listed.is_empty() {
@@ -245,7 +323,6 @@ impl Serve {
                 "no release files listed",
             ));
         }
-        let mut downloaded = Vec::new();
         for (name, _install_path) in &listed {
             let url = asset_url(&self.config.release, target, name)?;
             let bytes = match release::download(&client, url, MAX_COMPOSE_BYTES).await {
@@ -273,71 +350,80 @@ impl Serve {
             }
             fs::write(release_dir.join(name), &bytes)
                 .map_err(|_| Refusal::with_detail(codes::VERIFY_FAILED, name.clone()))?;
-            downloaded.push(name.clone());
         }
-        run.step(format!(
-            "verified {} release files: {}",
-            downloaded.len(),
-            downloaded.join(", ")
-        ));
-        record::save(&self.config.state, run)
-            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
 
         // При повторе файлы установки могли уже стать новыми: сверять их с работающими
         // контейнерами нечего, но каталог и версии берутся из меток того же запуска.
         let environment =
             preflight::reproduce(&self.config.docker, &self.check, &self.config.state, !retry)
                 .await?;
-        let (stack, updater_image) = self.new_stack(&release_dir, target).await?;
-        let mut images = stack;
-        images.push(updater_image.clone());
-        images.sort();
-        images.dedup();
+        let (images, updater_image) = self.new_stack(&release_dir, target).await?;
         preflight::check_disk(&self.config.docker, &self.check, &environment, &images).await?;
-        run.step("disk space is sufficient");
+        Ok(Prepared {
+            updater_image,
+            images,
+        })
+    }
 
-        // Новый helper запускается из образа, закреплённого в проверенном compose.updater.yaml.
+    /// После ответа: взять образ нового updater и запустить helper. Сбой пишется
+    /// в запись прогона, а не остаётся молчаливым выходом процесса.
+    async fn finish_prepare(
+        self: Arc<Self>,
+        run_id: String,
+        target: Version,
+        prepared: Prepared,
+        _lock: StateLock,
+    ) {
+        let Ok(Some(mut run)) = record::load(&self.config.state) else {
+            self.mark_prepared(&run_id);
+            return;
+        };
+        if run.id != run_id {
+            self.mark_prepared(&run_id);
+            return;
+        }
         run.step("pulling the new updater image");
-        record::save(&self.config.state, run)
-            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
-        let pull = self
+        let _ = record::save(&self.config.state, &run);
+        let pulled = self
             .config
             .docker
-            .run(
-                Invocation::args(&["pull", &updater_image])
-                    .timeout(crate::updater::serve::IMAGE_PULL_TIMEOUT),
-            )
-            .await
-            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "updater_image_pull"))?;
-        if !pull.succeeded() {
-            return Err(Refusal::with_detail(
-                codes::UNAVAILABLE,
-                "updater_image_pull",
-            ));
+            .run(Invocation::args(&["pull", &prepared.updater_image]).timeout(IMAGE_PULL_TIMEOUT))
+            .await;
+        if !matches!(&pulled, Ok(output) if output.succeeded()) {
+            self.finish_failed(&mut run, "pull_failed");
+            self.mark_prepared(&run_id);
+            return;
         }
-
-        let name = self.helper_name(target).await;
-        let args = helper_argv(&self.check, &name, &run.id, &updater_image);
+        let name = self.helper_name(&target).await;
+        let args = helper_argv(&self.check, &name, &run.id, &prepared.updater_image);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = self
             .config
             .docker
-            .run(Invocation::args(&refs).timeout(HELPER_PULL_TIMEOUT))
-            .await
-            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "helper_start"))?;
-        if !output.succeeded() {
-            return Err(Refusal::with_detail(codes::UNAVAILABLE, "helper_start"));
-        }
-        let helper = output.stdout_text().to_owned();
+            .run(Invocation::args(&refs).timeout(HELPER_START_TIMEOUT))
+            .await;
+        let helper = match output {
+            Ok(output) if output.succeeded() => output.stdout_text().to_owned(),
+            _ => String::new(),
+        };
         if helper.is_empty() {
-            return Err(Refusal::with_detail(codes::UNAVAILABLE, "helper_start"));
+            self.finish_failed(&mut run, "helper_start_failed");
+        } else {
+            run.helper = Some(helper);
+            run.state = State::Applying;
+            run.step(format!("helper {name} started"));
+            let _ = record::save(&self.config.state, &run);
         }
-        run.state = State::Applying;
-        run.helper = Some(helper);
-        run.step(format!("helper {name} started"));
-        record::save(&self.config.state, run)
-            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
-        Ok(())
+        self.mark_prepared(&run_id);
+    }
+
+    fn finish_failed(&self, run: &mut RunRecord, code: &str) {
+        run.state = State::Failed;
+        run.outcome = Some("failed".into());
+        run.error_code = Some(code.into());
+        run.finished_at = Some(Utc::now());
+        run.step(format!("failed ({code})"));
+        let _ = record::save(&self.config.state, run);
     }
 
     /// Файлы выпуска, которые установка перечисляет в `COMPOSE_FILE`.
@@ -517,6 +603,15 @@ fn validate_updater_image(image: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Идентификатор запроса: 1–128 символов `[A-Za-z0-9_-]`, чтобы его можно было
+/// безопасно писать в запись и сравнивать при повторной доставке.
+pub fn valid_request_id(request_id: &str) -> bool {
+    (1..=128).contains(&request_id.len())
+        && request_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
 fn asset_url(source: &ReleaseSource, target: &Version, name: &str) -> Result<Url, Refusal> {
     source
         .download_base
@@ -527,23 +622,6 @@ fn asset_url(source: &ReleaseSource, target: &Version, name: &str) -> Result<Url
             name
         ))
         .map_err(|_| Refusal::with_detail(codes::UNKNOWN_RELEASE, name))
-}
-
-fn step_and_save(state: &Path, run: &mut RunRecord, text: &str) -> Result<(), Refusal> {
-    run.step(text);
-    record::save(state, run).map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))
-}
-
-fn fail(state: &Path, run: &mut RunRecord, refusal: &Refusal) -> Result<(), CtlError> {
-    run.state = State::Failed;
-    run.outcome = Some("failed".into());
-    run.error_code = Some(refusal.code.into());
-    run.finished_at = Some(Utc::now());
-    run.step(match &refusal.detail {
-        Some(detail) => format!("refused: {} ({detail})", refusal.code),
-        None => format!("refused: {}", refusal.code),
-    });
-    record::save(state, run)
 }
 
 /// `flock` на `/state/.lock`: одновременно идёт только один прогон, в том числе

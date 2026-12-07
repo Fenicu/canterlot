@@ -34,6 +34,8 @@ pub struct FakeOutput {
     pub lock_busy: Option<PathBuf>,
     /// `compose config` без базового compose.yaml отвергается, как настоящий Compose.
     pub compose_config_requires_base: bool,
+    /// Ждать появления файла: так тест держит `pull` до ответа `/apply`.
+    pub wait_for: Option<PathBuf>,
 }
 
 impl FakeOutput {
@@ -75,6 +77,11 @@ impl FakeOutput {
 
     pub fn compose_config_requires_base(mut self) -> Self {
         self.compose_config_requires_base = true;
+        self
+    }
+
+    pub fn wait_for(mut self, path: impl Into<PathBuf>) -> Self {
+        self.wait_for = Some(path.into());
         self
     }
 }
@@ -177,6 +184,7 @@ impl FakeDocker {
                         "times": script.output.times,
                         "lock_busy": script.output.lock_busy.as_ref().map(|p| p.display().to_string()),
                         "compose_config_requires_base": script.output.compose_config_requires_base,
+                        "wait_for": script.output.wait_for.as_ref().map(|p| p.display().to_string()),
                         "writes": script.output.writes.iter().map(|(path, content)| json!({
                             "path": path.display().to_string(),
                             "content": content,
@@ -294,6 +302,15 @@ if entry.get("lock_busy"):
     else:
         sys.stderr.write("expected the state lock to be held\n")
         sys.exit(9)
+if entry.get("wait_for"):
+    marker = entry["wait_for"]
+    for _ in range(600):
+        if os.path.exists(marker):
+            break
+        time.sleep(0.01)
+    else:
+        sys.stderr.write("fake docker: marker did not appear\n")
+        sys.exit(12)
 if entry.get("delay"):
     time.sleep(entry["delay"])
 for write in entry.get("writes", []):

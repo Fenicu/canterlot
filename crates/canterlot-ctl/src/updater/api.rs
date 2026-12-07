@@ -33,6 +33,7 @@ pub const MAX_REQUEST_BYTES: usize = 8 * 1024;
 struct ApplyRequest {
     version: String,
     hub_version: String,
+    request_id: String,
 }
 
 pub fn bind_socket(path: &Path) -> Result<UnixListener, CtlError> {
@@ -103,8 +104,17 @@ async fn handle(
             let Ok(request) = serde_json::from_slice::<ApplyRequest>(&body) else {
                 return Ok(code(StatusCode::BAD_REQUEST, "bad_request"));
             };
-            match serve.apply(&request.version, &request.hub_version).await {
+            if !crate::updater::serve::valid_request_id(&request.request_id) {
+                return Ok(code(StatusCode::BAD_REQUEST, "bad_request"));
+            }
+            match serve
+                .apply(&request.version, &request.hub_version, &request.request_id)
+                .await
+            {
                 Ok(accepted) => Ok(json(StatusCode::ACCEPTED, &accepted)),
+                Err(refusal) if refusal.code == crate::updater::preflight::codes::BAD_REQUEST => {
+                    Ok(code(StatusCode::BAD_REQUEST, "bad_request"))
+                }
                 Err(refusal) => Ok(refusal_response(&refusal)),
             }
         }

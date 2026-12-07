@@ -31,6 +31,8 @@ pub mod codes {
     pub const VERIFY_FAILED: &str = "verify_failed";
     pub const FILE_DROPPED: &str = "file_dropped";
     pub const UNAVAILABLE: &str = "unavailable";
+    /// Не тело запроса: неверный `request_id` (не входит в коды `/apply` хаба).
+    pub const BAD_REQUEST: &str = "bad_request";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
