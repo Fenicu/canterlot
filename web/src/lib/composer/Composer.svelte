@@ -349,7 +349,11 @@
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
-    void model.startDraft(chat.draft ?? null).then(() => model.remoteDraft(chat.draft));
+    // Снимок мог смениться, пока грузился черновик: применяем его один раз после старта.
+    const serialAtStart = chat.draftSerial;
+    void model.startDraft(chat.draft ?? null).then(() => {
+      if (chat.draftSerial !== serialAtStart) model.snapshotDraft(chat.draft);
+    });
     return () => {
       stop();
       dictation?.dispose();
@@ -369,7 +373,7 @@
   $effect(() => {
     void chat.draftSerial;
     if (chat.draftSerial === 0) return;
-    model.remoteDraft(chat.draft);
+    model.snapshotDraft(chat.draft);
   });
 
   $effect(() => {

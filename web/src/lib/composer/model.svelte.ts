@@ -166,6 +166,11 @@ export class ComposerModel {
     this.#draft?.remote(record);
   }
 
+  /** Снимок: пустой черновик очищает поле, если владелец ничего не набрал после синхронизации. */
+  snapshotDraft(record: DraftRecord | null): void {
+    this.#draft?.snapshot(record);
+  }
+
   flushDraft(): Promise<void> {
     return this.#draft?.flush() ?? Promise.resolve();
   }

@@ -157,6 +157,31 @@ describe("drafts/sync", () => {
     expect(h.sync.revision).toBe(2);
   });
 
+  it("an_explicit_empty_snapshot_clears_a_composer_without_local_edits", async () => {
+    const h = harness();
+    await h.sync.start({ text: "отправлено с телефона", revision: 3 });
+    expect(h.text()).toBe("отправлено с телефона");
+
+    // Снимок после отправки с другого устройства: черновика на хабе больше нет.
+    h.sync.snapshot(null);
+
+    expect(h.text()).toBe("");
+    expect(h.attachments()).toEqual([]);
+    expect(h.sync.dirty).toBe(false);
+  });
+
+  it("an_explicit_empty_snapshot_keeps_an_unsynced_local_edit", async () => {
+    const h = harness({ online: false });
+    await h.sync.start({ text: "", revision: 3 });
+    h.setText("набираю без сети");
+    h.sync.typed();
+
+    h.sync.snapshot(null);
+
+    expect(h.text()).toBe("набираю без сети");
+    expect(h.sync.dirty).toBe(true);
+  });
+
   // Чужая правка ждёт паузы, только пока своя запись не легла поверх неё: здесь сети нет.
   it("waits_for_a_two_second_pause_before_replacing_active_typing", async () => {
     const h = harness({ online: false });

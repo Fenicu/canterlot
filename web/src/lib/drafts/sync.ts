@@ -209,6 +209,23 @@ export class DraftSync {
     if (this.#pending) this.#scheduleIdle();
   }
 
+  /**
+   * Черновик из снимка. Пустой снимок авторитетен: черновик отправили с другого устройства,
+   * и поле не должно сохранять старый текст. Локальная несохранённая правка его переживает.
+   */
+  snapshot(record: DraftRecord | null): void {
+    if (record !== null) {
+      this.remote(record);
+      return;
+    }
+    if (!this.#started || this.#dirty) return;
+    this.#applyRemote({
+      text: "",
+      attachment_ids: [],
+      revision: this.#revision,
+    });
+  }
+
   /** Чужое событие: эхо своего устройства и старые ревизии отбрасываются. */
   remote(record: DraftRecord | null): void {
     if (!record || !this.#started) return;

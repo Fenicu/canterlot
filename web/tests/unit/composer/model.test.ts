@@ -144,8 +144,34 @@ function createMockDeps(overrides?: Partial<ComposerDeps>): {
 }
 
 describe("composer/model", () => {
-  it("typing_before_remote_attachment_metadata_arrives_keeps_the_attachment", async () => {
-    const put = vi.fn(
+  it("an_explicit_empty_snapshot_clears_a_mounted_composer", async () => {
+    const { deps } = createMockDeps({
+      deviceId: "device-a",
+      serverDrafts: {
+        put: async (text: string, attachmentIds: string[], base: number) => ({
+          text,
+          attachment_ids: attachmentIds,
+          revision: base + 1,
+        }),
+      },
+      now: () => 0,
+      schedule: () => () => undefined,
+      online: () => true,
+    });
+    const model = new ComposerModel(deps);
+    await model.startDraft({
+      text: "отправлено с телефона",
+      attachment_ids: [],
+      revision: 3,
+    });
+    expect(model.text).toBe("отправлено с телефона");
+
+    model.snapshotDraft(null);
+
+    expect(model.text).toBe("");
+  });
+
+  it("typing_before_remote_attachment_metadata_arrives_keeps_the_attachment", async () => {    const put = vi.fn(
       async (text: string, attachmentIds: string[], base: number) => ({
         text,
         attachment_ids: attachmentIds,
