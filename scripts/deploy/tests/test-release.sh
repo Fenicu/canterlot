@@ -1607,6 +1607,16 @@ previous_compose() {
     } >"${dir}/compose.yaml"
 }
 
+# compose.updater.yaml прежнего выпуска: закреплённый updater и его SHA256SUMS.
+previous_updater() {
+    local dir="${FAKE_ROOT}/state/gh-previous/$1"
+    mkdir -p "${dir}"
+    # shellcheck disable=SC2016 # подстановка compose, а не оболочки
+    printf 'services:\n  updater:\n    image: ${CANTERLOT_REGISTRY:-ghcr.io/fenicu}/canterlot-updater@%s\n' "$2" \
+        >"${dir}/compose.updater.yaml"
+    ( cd "${dir}" && printf '%s  compose.updater.yaml\n' "$(sha256sum compose.updater.yaml | cut -d' ' -f1)" >SHA256SUMS )
+}
+
 case_begin "compose-check on the first compose release allows exactly the two update cases to be skipped"
 for variant in none plain; do
     setup_release "compose-first-${variant}"
@@ -1647,6 +1657,41 @@ done
 assert_eq "$(jq -r '.updater.id' "${FAKE_ROOT}/state/compose-e2e-previous.json" 2>/dev/null)" \
     "$(rstate image_updater_id)" "updater of the previous render is the candidate image"
 assert_eq "$(calls | grep -c 'docker local pull .*canterlot-updater' || true)" "0" "no previous updater image is pulled"
+teardown_case
+case_end
+
+case_begin "compose-check takes the updater image of the previous release from its compose.updater.yaml"
+setup_release compose-previous-updater
+cutover_plan "${HAPPY_PLAN[@]}"
+gh_releases v2.0.0:compose v1.0.5:compose
+previous_compose v1.0.5 5
+UPD_DIGEST="sha256:$(printf '7%063d' 7)"
+previous_updater v1.0.5 "${UPD_DIGEST}"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "0" "exit 0"
+[ "${RREL_RC}" = "0" ] || tail -20 "${FAKE_ROOT}/release.out"
+assert_contains "${FAKE_ROOT}/state/calls.log" "gh release view v1.0.5 " "the previous release assets are listed"
+assert_contains "${FAKE_ROOT}/state/calls.log" "gh release download v1.0.5 " "the updater asset of the previous release is downloaded"
+assert_eq "$(jq -r '.updater.digest' "${FAKE_ROOT}/state/compose-e2e-previous.json" 2>/dev/null)" \
+    "${UPD_DIGEST}" "the updater digest of the previous release, not the candidate"
+assert_contains "${FAKE_ROOT}/state/calls.log" "docker local pull ghcr.io/fenicu/canterlot-updater@${UPD_DIGEST}" \
+    "the previous updater image is pulled by its released digest"
+assert_eq "$(jq -r '.updater.id' "${FAKE_ROOT}/state/compose-e2e-previous.json" 2>/dev/null)" \
+    "sha256:$(printf '%s' "pulled ghcr.io/fenicu/canterlot-updater@${UPD_DIGEST}" | sha256sum | cut -d' ' -f1)" \
+    "the local image id of the previous updater"
+teardown_case
+case_end
+
+case_begin "a previous updater asset without a digest may not fall back to the candidate image"
+setup_release compose-previous-updater-bad
+cutover_plan "${HAPPY_PLAN[@]}"
+gh_releases v2.0.0:compose v1.0.5:compose
+previous_compose v1.0.5 5
+previous_updater v1.0.5 "canterlot-updater:latest"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}/$(rres status)/$(rres phase)" "1/failed_before_cutover/compose-check" "stopped at the compose check"
+assert_contains "${FAKE_ROOT}/release.out" "does not pin the updater image by one digest" "the reason names the updater pin"
+assert_eq "$(harness_call | grep -c . || true)$(calls_count 'docker local push')" "00" "[bad updater] harness not run, nothing pushed"
 teardown_case
 case_end
 

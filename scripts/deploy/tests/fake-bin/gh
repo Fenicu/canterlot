@@ -39,8 +39,12 @@ case "${1:-} ${2:-}" in
         ;;
     "api "*) cat "${FAKE_ROOT}/state/gh-sha" ;;
     "release view")
-        [ -d "${release}" ] || { echo "release not found" >&2; exit 1; }
-        if [[ " $* " == *" --json "* ]]; then ls -A "${release}"; fi
+        # Список файлов выпуска: прежний — state/gh-previous/<тег>, иначе текущий.
+        tag="${3:-}"
+        dir="${FAKE_ROOT}/state/gh-previous/${tag}"
+        [ -d "${dir}" ] || dir="${release}"
+        [ -d "${dir}" ] || { echo "release not found" >&2; exit 1; }
+        if [[ " $* " == *" --json "* ]]; then find "${dir}" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort; fi
         ;;
     "release create") mkdir -p "${release}" ;;
     "release upload")

@@ -906,18 +906,34 @@ previous_compose_tag() {
 # случаев обновления.
 prepare_previous_images() {
     local tag=$1 clog=$2 out="$STATE_DIR/images-$VER.previous.json" dir name pattern digest ref id json='{}'
+    local source have_updater=0
     dir="$PULL_CONFIG/previous"
     mkdir -p "$dir"
     gh release download "$tag" --repo "$GITHUB_REPO" --pattern compose.yaml --dir "$dir" >>"$clog" 2>&1 \
         || finish failed_before_cutover 1 "cannot download compose.yaml of the previous release $tag, see $clog; nothing was pushed"
+    # Образ updater живёт в compose.updater.yaml. Если файл уже был в прежнем выпуске,
+    # берём именно его закреплённый digest, а не образ кандидата.
+    gh release view "$tag" --repo "$GITHUB_REPO" --json assets --jq '.assets[].name' >"$dir/assets.txt" 2>>"$clog" \
+        || finish failed_before_cutover 1 "cannot list assets of the previous release $tag, see $clog; nothing was pushed"
+    if grep -qx 'compose.updater.yaml' "$dir/assets.txt"; then
+        have_updater=1
+        gh release download "$tag" --repo "$GITHUB_REPO" --pattern compose.updater.yaml --dir "$dir" >>"$clog" 2>&1 \
+            || finish failed_before_cutover 1 "cannot download compose.updater.yaml of the previous release $tag, see $clog; nothing was pushed"
+        gh release download "$tag" --repo "$GITHUB_REPO" --pattern SHA256SUMS --dir "$dir" >>"$clog" 2>&1 \
+            || finish failed_before_cutover 1 "cannot download SHA256SUMS of the previous release $tag, see $clog; nothing was pushed"
+        ( cd "$dir" && grep -E ' [ *]compose\.updater\.yaml$' SHA256SUMS | sha256sum -c - >>"$clog" 2>&1 ) \
+            || finish failed_before_cutover 1 "compose.updater.yaml of $tag does not verify against SHA256SUMS; nothing was pushed"
+    fi
     for name in "${IMAGE_NAMES[@]}"; do
         # compose.yaml выпуска пишет реестр переменной: image: ${CANTERLOT_REGISTRY:-…}/canterlot-<имя>@sha256:…
         pattern='^[[:space:]]*image:[[:space:]]*\${CANTERLOT_REGISTRY:-[^}]*}/canterlot-'"$name"'@\(sha256:[0-9a-f]\{64\}\)[[:space:]]*$'
-        digest=$(sed -n "s|$pattern|\1|p" "$dir/compose.yaml" | sort -u)
+        source="$dir/compose.yaml"
+        [[ $name != updater || $have_updater -eq 0 ]] || source="$dir/compose.updater.yaml"
+        digest=$(sed -n "s|$pattern|\1|p" "$source" | sort -u)
         # Выпуск до появления updater его образа не закрепляет. Общий рендер требует все
         # пять ключей, а старые compose-файлы этот образ не используют: берём образ
         # кандидата, чтобы стенд собрал прежний стек из прежних файлов.
-        if [[ $name == updater && -z $digest ]]; then
+        if [[ $name == updater && -z $digest && $have_updater -eq 0 ]]; then
             id=$(state_get image_updater_id)
             [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] \
                 || finish failed_before_cutover 1 "the state has no updater image id for the previous release render"
@@ -925,7 +941,7 @@ prepare_previous_images() {
             continue
         fi
         [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] \
-            || finish failed_before_cutover 1 "compose.yaml of $tag does not pin the $name image by one digest; nothing was pushed"
+            || finish failed_before_cutover 1 "$source of $tag does not pin the $name image by one digest; nothing was pushed"
         ref="$(image_repo "$name" "$MIRROR_REGISTRY")@$digest"
         anonymous_docker pull "$ref" >>"$clog" 2>&1 \
             || finish failed_before_cutover 1 "cannot pull $ref of the previous release $tag without a login, see $clog; nothing was pushed"
