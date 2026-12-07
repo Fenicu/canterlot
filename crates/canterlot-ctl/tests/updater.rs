@@ -481,6 +481,88 @@ async fn preflight_refuses_environment_mismatch() {
 }
 
 #[tokio::test]
+async fn preflight_ignores_a_declared_service_without_a_container() {
+    // `docker container prune` убирает завершённые one-shot сервисы (`init`, `secrets`):
+    // их отсутствие — не расхождение, иначе обновление после чистки не пройдёт никогда.
+    let install = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join("compose.yaml"), compose_file("1.2.0")).unwrap();
+    std::fs::write(install.path().join("compose.updater.yaml"), "").unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    let check = self_check_fixture(install.path());
+    let fake = FakeDocker::new();
+    fake.on(
+        &["ps", "-a", "--filter"],
+        FakeOutput::ok("self-id\nhub-id\n"),
+    );
+    fake.on(
+        &["inspect", "--type", "container"],
+        FakeOutput::ok(
+            json!([
+                self_json(install.path(), "/home/owner"),
+                container(
+                    "hub",
+                    "hub-id",
+                    "registry.example/hub@sha256:bbbb",
+                    &["A=1"],
+                    "/home/owner/projects"
+                )
+            ])
+            .to_string(),
+        )
+        .times(1),
+    );
+    fake.on(
+        &["run", "--rm"],
+        FakeOutput::ok(
+            json!({"services": {
+                "hub": service("hub", "registry.example/hub@sha256:bbbb", json!({"A": "1"}), "/home/owner/projects"),
+                "init": service("init", "registry.example/hub@sha256:bbbb", json!({}), "/home/owner/projects"),
+                "updater": service("updater", "registry.example/canterlot-updater@sha256:dddd", json!({}), "/home/owner/projects")
+            }})
+            .to_string(),
+        ),
+    );
+    preflight::reproduce(&fake.docker(), &check, Path::new("/state"), true)
+        .await
+        .unwrap();
+
+    // Обратная проверка остаётся: работающий сервис, которого нет в файлах, — расхождение.
+    fake.on(
+        &["inspect", "--type", "container"],
+        FakeOutput::ok(
+            json!([
+                self_json(install.path(), "/home/owner"),
+                container(
+                    "hub",
+                    "hub-id",
+                    "registry.example/hub@sha256:bbbb",
+                    &["A=1"],
+                    "/home/owner/projects"
+                ),
+                container(
+                    "worker",
+                    "worker-id",
+                    "registry.example/worker@sha256:cccc",
+                    &["A=1"],
+                    "/home/owner/projects"
+                )
+            ])
+            .to_string(),
+        ),
+    );
+    let refusal = preflight::reproduce(&fake.docker(), &check, Path::new("/state"), true)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "environment_mismatch");
+    assert!(
+        refusal
+            .detail
+            .unwrap_or_default()
+            .contains("worker:service")
+    );
+}
+
+#[tokio::test]
 async fn low_disk_is_refused() {
     let check = self_check_fixture(Path::new("/srv/canterlot"));
     let fake = FakeDocker::new();

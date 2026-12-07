@@ -528,8 +528,9 @@ fn compare(config: &ComposeConfig, containers: &[Container]) -> Vec<String> {
         if name == "updater" {
             continue;
         }
+        // Объявленный, но не запущенный сервис — не расхождение: `docker container prune`
+        // убирает завершённые one-shot (`init`, `secrets`), и их отсутствие нормально.
         let Some(container) = running.get(name.as_str()) else {
-            differences.insert(format!("{name}:service"));
             continue;
         };
         if service.image != container.config.image {
