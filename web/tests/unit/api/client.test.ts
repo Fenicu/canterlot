@@ -1,8 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   getAttachmentContent,
+  addMachineMcpServer,
+  editMachineMcpServer,
   getClaudeAutoMemorySettings,
+  getMachineMcpServers,
   putClaudeAutoMemorySettings,
+  putMachineMcpDelegation,
+  removeMachineMcpServer,
+  setMachineMcpServerEnabled,
   getMedia,
   markRead,
   me,
@@ -130,6 +136,47 @@ describe("api/client", () => {
     expect(readCall?.[0]).toBe("/api/v1/conversations/c-1/read");
     const readHeaders = new Headers(readCall?.[1].headers);
     expect(readHeaders.get("Idempotency-Key")).toBeNull();
+  });
+
+  it("mcp_edit_requests_are_sent_without_idempotency_key", async () => {
+    const calls: Array<[string, RequestInit]> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push([url, init]);
+        const body = url.endsWith("/mcp-servers")
+          ? { clis: [], delegate_mcp_servers: null }
+          : { results: [{ harness: "codex", code: "ok" }] };
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const body = {
+      name: "docs",
+      harnesses: ["codex"],
+      transport: "stdio",
+      command: ["npx"],
+      url: "",
+      env: [],
+      headers: [],
+    } as never;
+    await getMachineMcpServers("m-1");
+    await addMachineMcpServer("m-1", body);
+    await editMachineMcpServer("m-1", "docs", body);
+    await removeMachineMcpServer("m-1", "docs", ["codex"]);
+    await setMachineMcpServerEnabled("m-1", "docs", "codex", false);
+    await putMachineMcpDelegation("m-1", { servers: ["docs"] }, "delegate-key");
+    expect(calls).toHaveLength(6);
+    for (const [index, [url, init]] of calls.entries()) {
+      const headers = new Headers(init.headers);
+      // У правок MCP ключа нет: тело с секретами не должно попасть в хранилище повторов.
+      if (index >= 1 && index <= 4) {
+        expect(headers.get("Idempotency-Key"), url).toBeNull();
+      }
+      if (index === 5) expect(headers.get("Idempotency-Key")).toBe("delegate-key");
+    }
   });
 
   it("upload_limits_default_until_config_is_loaded", async () => {

@@ -260,6 +260,10 @@ const DICTATION_WARM = /^\/api\/v1\/dictation\/warm$/;
 // а не вторую запись, поэтому ключ идемпотентности не нужен.
 const OWNER_FILE_PUT = /^\/api\/v1\/machines\/[^/]+\/owner-instructions\/file$/;
 const PROJECT_FILE_PUT = /^\/api\/v1\/conversations\/[^/]+\/instructions\/[^/]+$/;
+// Правки MCP несут секреты в теле, поэтому хаб намеренно не хранит их для повтора.
+const MCP_ADD = /^\/api\/v1\/machines\/[^/]+\/mcp-servers$/;
+const MCP_EDIT = /^\/api\/v1\/machines\/[^/]+\/mcp-servers\/[^/]+$/;
+const MCP_ENABLED = /^\/api\/v1\/machines\/[^/]+\/mcp-servers\/[^/]+\/enabled$/;
 
 export function requestPathname(path: string): string {
   const bare = path.split("#")[0]?.split("?")[0] ?? path;
@@ -287,6 +291,9 @@ function isMutationExempt(method: HttpMethod, path: string): boolean {
   if (method === "POST" && DICTATION_WARM.test(pathname)) return true;
   if (method === "PUT" && (OWNER_FILE_PUT.test(pathname) || PROJECT_FILE_PUT.test(pathname)))
     return true;
+  if (method === "POST" && MCP_ADD.test(pathname)) return true;
+  if ((method === "PUT" || method === "DELETE") && MCP_EDIT.test(pathname)) return true;
+  if (method === "PUT" && MCP_ENABLED.test(pathname)) return true;
   return false;
 }
 
