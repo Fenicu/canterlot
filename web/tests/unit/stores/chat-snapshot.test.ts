@@ -3,6 +3,8 @@ import type { OpJournal } from "#lib/ops/journal.js";
 import type { DraftStore } from "#lib/drafts/store.js";
 import type { ConnectionManager } from "#lib/sync/connection.js";
 import { sha256Hex } from "#lib/stores/blocks.js";
+import { freshInput } from "#lib/stores/inputs.js";
+import { LOCAL_SEQ } from "#lib/stores/timeline.js";
 import { FakeClock } from "../../../testing/fake-hub";
 import { ChatStore, type ChatApi, type HistoryItem, type SnapshotData } from "#lib/stores/chat.svelte.js";
 import type { HubEvent } from "#lib/sync/wire.js";
@@ -30,6 +32,7 @@ export function chatOf(
   api: Partial<ChatApi> = {},
   resync: () => void = () => undefined,
   clock: { now(): number; schedule?: (fn: () => void, ms: number) => () => void } = { now: () => 0 },
+  ops: Partial<OpJournal> = {},
 ): ChatStore {
   const full: ChatApi = {
     conversationSnapshot: async () => ({ cursor: "0", data: {} }),
@@ -40,7 +43,7 @@ export function chatOf(
   };
   return new ChatStore(CONV, {
     api: full,
-    ops: { ops: new Map(), settle() {}, onOrphanRefused: () => () => undefined } as unknown as OpJournal,
+    ops: { ops: new Map(), settle() {}, onOrphanRefused: () => () => undefined, ...ops } as unknown as OpJournal,
     drafts: {} as DraftStore,
     connection: { subscribe: () => ({ release() {}, resync, status: "idle", cursor: "0" }) } as unknown as ConnectionManager,
     blockIO: {
@@ -684,5 +687,70 @@ describe("записи незнакомого вида", () => {
     expect(keys(chat)).toEqual(["input:k1"]);
     expect(chat.unknownKinds).toBe(1);
     expect(chat.queuePausedCount).toBe(1);
+  });
+});
+
+describe("отправленный ввод после пропущенного input_queued", () => {
+  const committed = (key: string) => ({
+    key,
+    kind: "input",
+    conversationId: CONV,
+    body: { content: [{ type: "text", text: "ушло" }] },
+    state: "committed",
+    attempts: 1,
+    createdAt: 0,
+  });
+
+  function local(chat: ChatStore, key: string): void {
+    const input = freshInput(key, "ушло", 0);
+    chat.inputs.set(key, input);
+    chat.timeline.upsert({ kind: "input", key: `input:${key}`, seq: LOCAL_SEQ, input });
+  }
+
+  it("убирает подтверждённый ввод, которого нет ни в очереди, ни на странице", () => {
+    const chat = chatOf({}, undefined, undefined, {
+      ops: new Map([["k-stale", committed("k-stale")]]) as never,
+    });
+    local(chat, "k-stale");
+
+    snapshot(chat, { history: { items: [] } });
+
+    expect(chat.inputs.has("k-stale")).toBe(false);
+    expect(chat.timeline.entries.some((entry) => entry.key === "input:k-stale")).toBe(false);
+    // Позднее input_queued снова заводит запись.
+    apply(
+      chat,
+      ev(
+        "input_queued",
+        {
+          input_id: "i-stale",
+          input_seq: "5",
+          idempotency_key: "k-stale",
+          state: "queued",
+          content: [{ type: "text", text: "ушло" }],
+        },
+        "5",
+      ),
+    );
+    expect(chat.inputs.get("k-stale")).toMatchObject({ id: "i-stale", state: "queued" });
+  });
+
+  it("оставляет ввод, который ещё не подтверждён или стоит в очереди", () => {
+    const chat = chatOf({}, undefined, undefined, {
+      ops: new Map([
+        ["k-saving", { ...committed("k-saving"), state: "saving" }],
+        ["k-queued", committed("k-queued")],
+      ]) as never,
+    });
+    local(chat, "k-saving");
+    local(chat, "k-queued");
+
+    snapshot(chat, {
+      history: { items: [] },
+      queue: { queued: [{ id: "i-queued", idempotency_key: "k-queued", state: "queued", content: [{ type: "text", text: "в очереди" }], attachments: [], created_seq: "4", created_at: "2026-10-28T12:00:00.000Z" } as never] },
+    });
+
+    expect(chat.inputs.has("k-saving")).toBe(true);
+    expect(chat.inputs.has("k-queued")).toBe(true);
   });
 });

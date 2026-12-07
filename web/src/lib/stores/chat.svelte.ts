@@ -2111,6 +2111,7 @@ export class ChatStore {
           this.timeline.remove(entry.key);
     }
     if (data.queue?.queued) this.#adoptQueued(data.queue.queued);
+    this.#dropLostsends(items, data.queue?.queued);
     this.#reconcileCompactRequest(items);
     // Записи старше страницы снимка могли откатить или вернуть, пока чат не слушал.
     this.#remarkLoaded();
@@ -2135,8 +2136,7 @@ export class ChatStore {
   }
 
   /** Вводы без места в ленте есть только в очереди снимка: полоса сходится с ней в обе стороны. */
-  #adoptQueued(queued: QueuedInput[]): void {
-    this.queue.queued = queued.length;
+  #adoptQueued(queued: QueuedInput[]): void {    this.queue.queued = queued.length;
     const held = new SvelteSet(
       queued.map((view) => this.#inputFromHistory({ ...view, kind: "input" }).key),
     );
@@ -2146,6 +2146,24 @@ export class ChatStore {
         this.inputs.delete(input.key);
         this.timeline.remove(`input:${input.key}`);
       }
+    }
+  }
+
+  /**
+   * Подтверждённый на хабе ввод без серверного id остался без `input_queued` (заморозка,
+   * офлайн, длинная лента). Держать его «Сохраняется» навсегда нельзя: место в очереди и
+   * странице снимка уже определено, а позднее событие заведёт запись заново.
+   */
+  #dropLostsends(items: HistoryItem[], queued: QueuedInput[] | undefined): void {
+    const placed = new SvelteSet<string>();
+    for (const item of items)
+      if (item.kind === "input") placed.add(item.idempotency_key);
+    for (const view of queued ?? []) placed.add(view.idempotency_key);
+    for (const input of [...this.inputs.values()]) {
+      if (input.id !== null || placed.has(input.key)) continue;
+      if (this.deps.ops.ops.get(input.key)?.state !== "committed") continue;
+      this.inputs.delete(input.key);
+      this.timeline.remove(`input:${input.key}`);
     }
   }
 
