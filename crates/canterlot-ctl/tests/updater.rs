@@ -852,6 +852,45 @@ async fn apply_downloads_verifies_and_hands_off_to_helper() {
 }
 
 #[tokio::test]
+async fn shared_images_are_measured_once() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    // Один образ у нескольких сервисов (в том числе завершённых one-shot): место на
+    // диске считаем за него один раз.
+    let config = json!({"services": {
+        "hub": {"image": "registry.example/hub@sha256:bbbb", "environment": {"A": "1"}, "volumes": []},
+        "worker": {"image": "registry.example/worker@sha256:cccc", "environment": {"A": "1"}, "volumes": []},
+        "init": {"image": "registry.example/hub@sha256:bbbb", "environment": {}, "volumes": []},
+        "secrets": {"image": "registry.example/hub@sha256:bbbb", "environment": {}, "volumes": []},
+        "postgres": {"image": "postgres@sha256:eeee", "environment": {}, "volumes": []},
+        "updater": {"image": NEW_UPDATER, "environment": {}, "volumes": []}
+    }})
+    .to_string();
+    script_stack_with(&fake, install.path(), &config);
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let accepted = serve.apply("1.1.0", "1.0.0", "req-shared").await.unwrap();
+    serve.wait_prepared(&accepted.run_id).await;
+    // Четыре разных образа (hub, worker, postgres, updater), хотя hub назван трижды.
+    assert_eq!(
+        fake.calls_starting(&["manifest", "inspect"]).len(),
+        4,
+        "{:?}",
+        fake.calls()
+    );
+}
+
+#[tokio::test]
 async fn download_failure_leaves_install_dir_untouched() {
     let install = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
