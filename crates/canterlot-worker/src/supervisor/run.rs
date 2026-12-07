@@ -914,7 +914,9 @@ impl Supervisor {
             consider(at);
         }
         if let Some(at) = self.sj.ack_deadline() {
-            consider(at);
+            // Пока хранилище отказывает, ack всё равно не запишется: будить цикл по
+            // просроченному сроку значит крутиться вхолостую до повтора записи.
+            consider(self.storage_retry.map_or(at, |retry| at.max(retry)));
         }
         if let Some(earliest) = self.agent_calls.values().min() {
             consider(*earliest);
@@ -5368,6 +5370,47 @@ mod tests {
             }
         }
         std::fs::set_permissions(&sj, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+    }
+
+    /// Пока хранилище отказывает, должный `ack` не должен будить цикл раньше повтора:
+    /// иначе срок подтверждения в прошлом крутит цикл на 100% CPU.
+    #[tokio::test(start_paused = true)]
+    async fn an_owed_ack_does_not_wake_the_loop_before_the_storage_retry() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        supervisor
+            .record(Body::PhaseChanged(Default::default()))
+            .unwrap();
+        supervisor.sj.flush().unwrap();
+        let last = supervisor.sj.last_seq();
+        supervisor.sj.ack(last).unwrap();
+        assert!(!supervisor.sj.fully_acked());
+        let ack_at = supervisor
+            .sj
+            .ack_deadline()
+            .expect("an owed ack has a deadline");
+        let mut retry_at = ack_at + STORAGE_RETRY;
+        supervisor.storage_retry = Some(retry_at);
+        let mut previous: Option<Instant> = None;
+        for _ in 0..5 {
+            let wake = supervisor
+                .next_wake()
+                .expect("the retry keeps the loop awake");
+            assert!(
+                wake > ack_at,
+                "the overdue ack deadline must not be a wake time"
+            );
+            if let Some(previous) = previous {
+                assert_eq!(
+                    wake.duration_since(previous),
+                    STORAGE_RETRY,
+                    "the loop wakes once per retry interval"
+                );
+            }
+            // Повтор записи снова отказал: следующий срок — ещё через STORAGE_RETRY.
+            retry_at += STORAGE_RETRY;
+            supervisor.storage_retry = Some(retry_at);
+            previous = Some(wake);
+        }
     }
 
     /// CLI держит записанное сообщение за собственным ходом: `transmit` вернулся, не дождавшись
