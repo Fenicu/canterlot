@@ -3,6 +3,7 @@
 // что реально изменилось, и считается число неизменённых частей.
 import { effortLabel, permissionLabel } from '#lib/format/labels.js';
 import { OVERLAP_OPTIONS, cronHuman, fireTime } from '#lib/screens/settings/schedules.js';
+import { rubles } from '#lib/format/money.js';
 
 export type DiffMark = 'added' | 'removed' | 'changed' | 'context' | 'warning';
 
@@ -642,31 +643,27 @@ function genericDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
   return presetDiff(before, after);
 }
 
-function scheduleTargetLabel(targetValue: unknown): string {
-  const target = record(targetValue);
-  const route = record(target.route);
-  const task = text(route.task_type);
-  if (task) {
-    const level = text(route.level);
-    return `маршрут: ${task}${level ? ` · ${level}` : ''}`;
-  }
-  if (target.executor) return 'исполнитель задан вручную';
-  if (text(target.kind) === 'session_report') return 'отчёт из сессии';
-  if (text(target.kind) === 'existing_session') return 'сообщение в сессию';
-  return 'без маршрута';
+function scheduleTarget(target: unknown): Record<string, unknown> {
+  return record(record(target).target);
 }
 
-function schedulePresetLabel(value: unknown): string {
-  const preset = text(value);
-  if (preset === 'clean') return 'Без инструкций';
-  if (preset === 'owner') return 'Как у владельца';
-  if (!preset) return 'по умолчанию';
-  return preset;
+function scheduleMachineKey(value: unknown): string {
+  return text(scheduleTarget(value).machine_id);
 }
 
-function schedulePermissionLabel(value: unknown): string {
-  const mode = text(value);
-  return mode ? permissionLabel(mode) : 'по умолчанию сессии';
+function scheduleWorkdir(value: unknown): string {
+  const top = record(value);
+  return text(top.workdir) || text(scheduleTarget(value).workdir);
+}
+
+function schedulePermission(value: unknown): string {
+  return text(scheduleTarget(value).permission_mode);
+}
+
+function scheduleParent(value: unknown): { title: string; id: string } {
+  const target = scheduleTarget(value);
+  const id = text(target.conversation_id);
+  return { title: record(value).parent_title ? text(record(value).parent_title) : '', id };
 }
 
 function overlapLabel(value: unknown): string {
@@ -674,47 +671,160 @@ function overlapLabel(value: unknown): string {
   return OVERLAP_OPTIONS.find((option) => option.value === mode)?.label ?? mode;
 }
 
+function machineRaw(value: unknown): Record<string, unknown> {
+  return { id: scheduleMachineKey(value), name: text(record(value).machine_name) };
+}
+
+function renderMachine(raw: unknown): string {
+  const item = record(raw);
+  return text(item.name) || text(item.id) || 'нет';
+}
+
+function routeRaw(value: unknown): Record<string, unknown> {
+  const target = scheduleTarget(value);
+  const route = record(target.route);
+  return {
+    kind: text(target.kind),
+    task_type: text(route.task_type),
+    level: text(route.level),
+    executor: record(target.executor)
+  };
+}
+
+function renderRoute(raw: unknown): string {
+  const item = record(raw);
+  if (text(item.task_type)) {
+    const level = text(item.level);
+    return `маршрут: ${text(item.task_type)}${level ? ` · ${level}` : ''}`;
+  }
+  if (Object.keys(record(item.executor)).length > 0) return 'исполнитель задан вручную';
+  if (text(item.kind) === 'session_report') return 'отчёт из сессии (только чтение)';
+  if (text(item.kind) === 'existing_session') return 'сообщение в сессию';
+  return 'без маршрута';
+}
+
+function groupRaw(value: unknown): Record<string, unknown> {
+  return {
+    id: text(scheduleTarget(value).group_id),
+    name: text(record(value).group_name)
+  };
+}
+
+function renderGroup(raw: unknown): string {
+  const item = record(raw);
+  const id = text(item.id);
+  if (!id) return 'без группы';
+  return text(item.name) || id;
+}
+
+function renderPreset(raw: unknown): string {
+  const preset = text(raw);
+  if (preset === 'clean') return 'Без инструкций';
+  if (preset === 'owner') return 'Как у владельца';
+  if (!preset) return 'по умолчанию';
+  return preset;
+}
+
+function renderPermission(raw: unknown): string {
+  const mode = text(raw);
+  return mode ? permissionLabel(mode) : 'по умолчанию сессии';
+}
+
 function scheduleDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
   const before = record(beforeValue);
   const after = record(afterValue);
   const creating = beforeValue === null || beforeValue === undefined || Object.keys(before).length === 0;
-  const beforeTarget = record(before.target);
-  const afterTarget = record(after.target);
   const lines: DiffLine[] = [];
   let unchanged = 0;
-  const push = (label: string, oldValue: string, newValue: string, always = false) => {
-    if (!creating && same(oldValue, newValue)) {
-      if (always) lines.push({ mark: 'context', text: `${label}: ${shown(newValue)}` });
+  const push = (
+    label: string,
+    oldRaw: unknown,
+    newRaw: unknown,
+    render: (value: unknown) => string = shown,
+    always = false
+  ) => {
+    if (!creating && same(oldRaw, newRaw)) {
+      if (always) lines.push({ mark: 'context', text: `${label}: ${render(newRaw)}` });
       else unchanged += 1;
       return;
     }
-    if (creating) lines.push({ mark: 'added', text: `${label}: ${shown(newValue)}` });
-    else lines.push({ mark: 'changed', text: `${label}: ${shown(oldValue)} → ${shown(newValue)}` });
+    if (creating) {
+      lines.push({ mark: 'added', text: `${label}: ${render(newRaw)}` });
+    } else {
+      lines.push({
+        mark: 'changed',
+        text: `${label}: ${render(oldRaw)} → ${render(newRaw)}`
+      });
+    }
   };
+  const pushPair = (
+    label: string,
+    oldRaw: unknown,
+    newRaw: unknown,
+    renderOld: () => string,
+    renderNew: () => string,
+    always = false
+  ) => {
+    if (!creating && same(oldRaw, newRaw)) {
+      if (always) lines.push({ mark: 'context', text: `${label}: ${renderNew()}` });
+      else unchanged += 1;
+      return;
+    }
+    if (creating) lines.push({ mark: 'added', text: `${label}: ${renderNew()}` });
+    else lines.push({ mark: 'changed', text: `${label}: ${renderOld()} → ${renderNew()}` });
+  };
+  const enabledText = (value: unknown) => (value === false ? 'на паузе' : 'включено');
+
   push('Название', text(before.name), text(after.name));
-  push('Когда', cronHuman(text(before.cron)), cronHuman(text(after.cron)));
-  push('Пояс', text(before.timezone), text(after.timezone));
-  push('Машина', text(before.machine_name), text(after.machine_name), true);
-  push('Рабочий каталог', text(before.workdir), text(after.workdir), true);
   push(
-    'Маршрут',
-    scheduleTargetLabel(before.target),
-    scheduleTargetLabel(after.target)
+    'Когда',
+    text(before.cron),
+    text(after.cron),
+    (value) => `${cronHuman(text(value))} (${text(value)})`
   );
-  push(
-    'Режим разрешений',
-    schedulePermissionLabel(beforeTarget.permission_mode),
-    schedulePermissionLabel(afterTarget.permission_mode),
+  push('Пояс', text(before.timezone), text(after.timezone));
+  pushPair(
+    'Машина',
+    scheduleMachineKey(before),
+    scheduleMachineKey(after),
+    () => renderMachine(machineRaw(before)),
+    () => renderMachine(machineRaw(after)),
     true
   );
-  push('Пресет', schedulePresetLabel(beforeTarget.preset), schedulePresetLabel(afterTarget.preset));
-  push('Пересечения', overlapLabel(before.overlap), overlapLabel(after.overlap));
+  push('Рабочий каталог', scheduleWorkdir(before), scheduleWorkdir(after), shown, true);
+  push('Маршрут', routeRaw(before), routeRaw(after), renderRoute);
   push(
-    'Состояние',
-    before.enabled === false ? 'на паузе' : 'включено',
-    after.enabled === false ? 'на паузе' : 'включено'
+    'Режим разрешений',
+    schedulePermission(before),
+    schedulePermission(after),
+    renderPermission,
+    true
   );
+  push('Пресет', text(scheduleTarget(before).preset), text(scheduleTarget(after).preset), renderPreset);
+  pushPair(
+    'Группа',
+    text(scheduleTarget(before).group_id),
+    text(scheduleTarget(after).group_id),
+    () => renderGroup(groupRaw(before)),
+    () => renderGroup(groupRaw(after))
+  );
+  push('Пересечения', before.overlap, after.overlap, overlapLabel);
+  push(
+    'Окно догона',
+    before.catch_up_minutes,
+    after.catch_up_minutes,
+    (value) => `${shown(value)} мин`
+  );
+  push('Состояние', before.enabled, after.enabled, enabledText);
   push('Шаблон заголовка', text(before.title_template), text(after.title_template));
+
+  if (text(scheduleTarget(after).kind) === 'session_report') {
+    const parent = scheduleParent(after);
+    lines.push({
+      mark: 'context',
+      text: `Отчёт: ${parent.title || 'сессия'}${parent.id ? ` (${parent.id})` : ''}, только чтение`
+    });
+  }
 
   const timezone = text(after.timezone);
   const fires = list(after.next_fires)
@@ -736,17 +846,6 @@ function scheduleDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
   return { lines, unchanged };
 }
 
-function roubles(kopecks: unknown): string {
-  if (typeof kopecks !== 'number' || !Number.isFinite(kopecks)) return 'нет';
-  const amount = new Intl.NumberFormat('ru-RU', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2
-  })
-    .format(kopecks / 100)
-    .replace(/\u00a0/g, ' ');
-  return `${amount} ₽`;
-}
-
 function cloudBudgetDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
   const before = record(beforeValue);
   const after = record(afterValue);
@@ -757,11 +856,21 @@ function cloudBudgetDiff(beforeValue: unknown, afterValue: unknown): DiffResult 
   if (same(oldBudget, newBudget)) {
     unchanged += 1;
   } else {
-    lines.push(changed('Бюджет в месяц', roubles(oldBudget), roubles(newBudget)));
+    lines.push(changed('Бюджет в месяц', rubles(Number(oldBudget)), rubles(Number(newBudget))));
     if (typeof oldBudget === 'number' && typeof newBudget === 'number' && newBudget > oldBudget) {
       lines.push({
         mark: 'warning',
-        text: `Лимит расходов вырастет на ${roubles(newBudget - oldBudget)} в месяц`
+        text: `Лимит расходов вырастет на ${rubles(newBudget - oldBudget)} в месяц`
+      });
+    }
+  }
+  const spent = after.spent_kopecks;
+  if (typeof spent === 'number' && Number.isFinite(spent)) {
+    lines.push({ mark: 'context', text: `Израсходовано в этом месяце: ${rubles(spent)}` });
+    if (typeof newBudget === 'number' && newBudget < spent) {
+      lines.push({
+        mark: 'warning',
+        text: `Новый лимит ниже уже израсходованного на ${rubles(spent - newBudget)}`
       });
     }
   }

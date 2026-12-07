@@ -811,6 +811,7 @@ fn session_input_schema(mcp_name: &str) -> Value {
             "properties": {
                 "setting": {"type": "string", "description": "Setting id from canterlot_settings without arguments; omit it to list the ids."},
                 "snippet_id": {"type": "string", "description": "Only for `snippet`: read this snippet (UUID)."},
+                "schedule_id": {"type": "string", "description": "Only for `schedule`: read this schedule (UUID)."},
             },
             "additionalProperties": false,
         }),
@@ -818,10 +819,14 @@ fn session_input_schema(mcp_name: &str) -> Value {
             "type": "object",
             "properties": {
                 "setting": {"type": "string", "description": "Setting id from canterlot_settings."},
-                "after": {"type": "object", "description": "Full new value in the shape canterlot_settings returns."},
+                "after": {
+                    "description": "Full new value in the shape canterlot_settings returns; null clears a cloud block.",
+                    "anyOf": [{"type": "object"}, {"type": "null"}],
+                },
                 "reason": {"type": "string", "description": "Why the change is needed."},
                 "base_revision": {"type": "integer", "description": "Revision from canterlot_settings."},
                 "snippet_id": {"type": "string", "description": "Only for `snippet`: edit this snippet (UUID); omit to create one."},
+                "schedule_id": {"type": "string", "description": "Only for `schedule`: edit this schedule (UUID); omit to create one."},
             },
             "required": ["setting", "after", "reason", "base_revision"],
             "additionalProperties": false,
@@ -2100,6 +2105,50 @@ mod tests {
             OPENCODE_SERVER_INSTRUCTIONS,
         ] {
             assert!(instructions.contains("the owner decides"), "{instructions}");
+        }
+    }
+
+    #[test]
+    fn settings_schemas_carry_schedule_id_and_nullable_after() {
+        let listing = tools_list(ToolSet::LimitsOnly, "codex");
+        let tools = listing["tools"].as_array().expect("tools");
+        let read = tools
+            .iter()
+            .find(|tool| tool["name"] == "canterlot_settings")
+            .expect("canterlot_settings");
+        assert_eq!(
+            read["inputSchema"]["properties"]["schedule_id"]["type"],
+            "string"
+        );
+        assert!(
+            check_arguments(
+                &read["inputSchema"],
+                &json!({"setting": "schedule", "schedule_id": "018f0000-0000-7000-8000-000000000000"})
+            )
+            .is_ok()
+        );
+        let propose = tools
+            .iter()
+            .find(|tool| tool["name"] == "settings_propose")
+            .expect("settings_propose");
+        assert_eq!(
+            propose["inputSchema"]["properties"]["schedule_id"]["type"],
+            "string"
+        );
+        assert_eq!(
+            propose["inputSchema"]["properties"]["after"]["anyOf"],
+            json!([{"type": "object"}, {"type": "null"}])
+        );
+        for after in [json!({}), Value::Null] {
+            assert!(
+                check_arguments(
+                    &propose["inputSchema"],
+                    &json!({"setting": "cloud_block", "after": after,
+                            "reason": "r", "base_revision": 0})
+                )
+                .is_ok(),
+                "{after}"
+            );
         }
     }
 

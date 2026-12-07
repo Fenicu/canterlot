@@ -356,6 +356,8 @@ describe('settingsChangeView для расписания', () => {
     machine_name: 'test',
     workdir: '/tmp/w',
     next_fires: ['2026-12-07T00:00:00.000Z', '2026-12-08T00:00:00.000Z', '2026-12-09T00:00:00.000Z'],
+    parent_title: null,
+    group_name: null,
     ...extra
   });
 
@@ -370,9 +372,10 @@ describe('settingsChangeView для расписания', () => {
     const texts = view.lines.map((line) => line.text);
     expect(view.title).toBe('Расписание');
     expect(texts).toContain('Название: Ночная проверка');
-    expect(texts).toContain('Когда: Каждый день в 03:00');
+    expect(texts).toContain('Когда: Каждый день в 03:00 (0 3 * * *)');
     expect(texts).toContain('Машина: test');
     expect(texts).toContain('Рабочий каталог: /tmp/w');
+    expect(texts).toContain('Окно догона: 30 мин');
     expect(texts.some((text) => text.startsWith('Ближайшие запуски:'))).toBe(true);
     expect(texts).toContain('Подсказка');
     expect(view.lines.some((line) => line.mark === 'added' && line.text.includes('прогони тесты'))).toBe(true);
@@ -396,6 +399,24 @@ describe('settingsChangeView для расписания', () => {
     expect(texts).toContainEqual(['changed', 'Состояние: включено → на паузе']);
     expect(view.lines.some((line) => line.mark === 'removed' && line.text.includes('старый текст'))).toBe(true);
     expect(view.lines.some((line) => line.mark === 'added' && line.text.includes('новый текст'))).toBe(true);
+  });
+
+  it('отчёт показывает родителя и помечен только для чтения', () => {
+    const report = scheduleValue({
+      target: { kind: 'session_report', conversation_id: 'c1' },
+      parent_title: 'Разговор владельца',
+      prompt: 'сделай отчёт'
+    });
+    const view = settingsChangeView({
+      setting: 'schedule',
+      reason: 'x',
+      base_revision: 0,
+      before: null,
+      after: report
+    });
+    const texts = view.lines.map((line) => line.text);
+    expect(texts).toContain('Маршрут: отчёт из сессии (только чтение)');
+    expect(texts.some((text) => text.includes('Разговор владельца') && text.includes('c1'))).toBe(true);
   });
 });
 
@@ -427,6 +448,19 @@ describe('settingsChangeView для облака', () => {
     expect(texts.some((text) => text.startsWith('Лимит расходов вырастет'))).toBe(false);
     expect(texts).toContain('Автоматические окна: выключены → включены');
     expect(texts).toContain('Облако будет само открывать окна в пределах бюджета');
+  });
+
+  it('показывает расход и предупреждает, что новый лимит уже превышен', () => {
+    const view = settingsChangeView({
+      setting: 'cloud_budget',
+      reason: 'x',
+      base_revision: 1,
+      before: { monthly_budget_kopecks: 250_000, auto_mode: false },
+      after: { monthly_budget_kopecks: 100_000, auto_mode: false, spent_kopecks: 150_000 }
+    });
+    const texts = view.lines.map((line) => line.text);
+    expect(texts).toContain('Израсходовано в этом месяце: 1 500,00 ₽');
+    expect(texts.some((text) => text.startsWith('Новый лимит ниже уже израсходованного на'))).toBe(true);
   });
 
   it('снятие блока показывает код, время и разрешение снова открывать окна', () => {
