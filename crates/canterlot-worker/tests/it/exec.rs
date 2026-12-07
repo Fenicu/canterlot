@@ -2100,7 +2100,7 @@ impl Env {
 #[tokio::test]
 async fn cli_carries_the_group_marker_and_the_supervisor_records_the_members() {
     let mut env = Env::new().await;
-    // Боевой снимок группы раз в 5 с; тесту хватает короткого периода.
+    // Боевой снимок группы раз в 15 с; тесту хватает короткого периода.
     env.close_manager().await;
     env.config.supervisor.periods.group_record = Duration::from_millis(100);
     env.reopen();
