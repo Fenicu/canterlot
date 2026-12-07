@@ -290,6 +290,45 @@ export function adoptTitle(call: CardCall, id: string): string {
   return quoted(title || (id ? `сессия ${id.slice(0, 8)}` : ''));
 }
 
+/* ------------------------------------------------------------------ архив */
+
+export interface PlanArchiveData {
+  numbers: number[];
+  /** Убирали все закрытые задачи, а не названные номера. */
+  all: boolean;
+  error: PlanError | null;
+}
+
+function numbersOf(value: Json | undefined): number[] {
+  return list(value)
+    .map((item) => num(item))
+    .filter((number): number is number => number !== null && number > 0);
+}
+
+function archivedWord(n: number): string {
+  return fmt.plural(n, ['убрана', 'убраны', 'убрано']);
+}
+
+export const planArchive: CardLogic<PlanArchiveData> = {
+  label: 'План',
+  parse(call) {
+    const all = call.input.all_finished === true;
+    if (call.state === 'error') return { numbers: [], all, error: errorOf(call) };
+    if (call.state === 'running' || !call.output) return { numbers: numbersOf(call.input.numbers), all, error: null };
+    if (!call.answer || !Array.isArray(call.answer.archived)) return null;
+    return { numbers: numbersOf(call.answer.archived), all, error: null };
+  },
+  summary(call, data) {
+    const running = call.state === 'running' || !call.output;
+    if (data.error) return 'План: в архив ничего не убрано';
+    if (running) return data.all ? 'План: архив завершённых задач' : data.numbers.length > 0 ? `План: архив ${tasksWord(data.numbers.length)}` : 'План: архив';
+    if (data.all && data.numbers.length === 0) return 'План: закрытых задач нет';
+    if (data.numbers.length === 0) return 'План: в архив ничего не убрано';
+    const n = data.numbers.length;
+    return `План: в архив ${archivedWord(n)} ${tasksWord(n)}`;
+  }
+};
+
 /* ------------------------------------------------------------------ запуск с задачей */
 
 export interface SpawnPlanTask {

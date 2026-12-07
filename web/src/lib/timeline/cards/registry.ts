@@ -9,6 +9,8 @@ import AcceptCard from './AcceptCard.svelte';
 import AlarmListCard from './AlarmListCard.svelte';
 import BrowserCard from './BrowserCard.svelte';
 import GitlabCard from './GitlabCard.svelte';
+import HistoryCard from './HistoryCard.svelte';
+import SecretCard from './SecretCard.svelte';
 import FindCard from './FindCard.svelte';
 import JobLogCard from './JobLogCard.svelte';
 import JobRunCard from './JobRunCard.svelte';
@@ -44,13 +46,16 @@ import * as jobs from './defs/jobs';
 import { limits } from './defs/limits';
 import { meeting } from './defs/meeting';
 import * as memory from './defs/memory';
-import { planAdd, planAdopt, planList, planUpdate } from './defs/plan';
+import { planAdd, planAdopt, planArchive, planList, planUpdate } from './defs/plan';
 import * as sessions from './defs/sessions';
 import { find, read } from './defs/explore';
 import { edit, patch, write } from './defs/files';
 import { forgejo } from './defs/forgejo';
 import { gitlab } from './defs/gitlab';
+import { historySearch } from './defs/history';
 import { script } from './defs/script';
+import { secretRequest } from './defs/secret';
+import { routingPolicy, settingsProposal, settingsRead, spawnWhitelist } from './defs/settings';
 import { share } from './defs/share';
 import { shell } from './defs/shell';
 import { todo } from './defs/todo';
@@ -105,10 +110,10 @@ export function card<D>(logic: CardLogic<D>, component: Component<CardProps<D>> 
  * Значки семейств собственных инструментов canterlot. Один значок на семейство, а не на глагол:
  * поиск, чтение, запись и архив памяти — всё один мозг, глагол стоит первым словом строки.
  * У инструментов харнесса значка нет, и они этим помощником не проходят.
- * `history_search` получит `search`, когда у него появится карточка.
  */
 const family = {
   memory: 'brain',
+  history: 'search',
   delegates: 'branch',
   sessions: 'chats',
   alarms: 'alarm',
@@ -179,6 +184,8 @@ const REGISTRY: Record<string, AnyCard> = {
   'canterlot.memory_write': card(marked(family.memory, memory.memoryWrite), MemoryWriteCard),
   'canterlot.memory_update': card(marked(family.memory, remembered(memory.memoryUpdate, memory.updateWord)), MemoryUpdateCard),
   'canterlot.memory_delete': card(marked(family.memory, memory.memoryDelete)),
+  'canterlot.history_search': card(marked(family.history, historySearch), HistoryCard),
+  'canterlot.secret_request': card(secretRequest, SecretCard),
   'canterlot.session_spawn': card<sessions.SpawnData>({ ...sessions.spawn, icon: family.delegates, grows: true, link: (call, data) => sessionLink(call, data.sessionId, data.title) }, SpawnCard),
   'canterlot.session_accept': card(marked(family.delegates, bySession(sessions.accept)), AcceptCard),
   'canterlot.session_send': card(marked(family.delegates, bySession(sessions.send)), SendCard),
@@ -196,6 +203,13 @@ const REGISTRY: Record<string, AnyCard> = {
   'canterlot.presets_list': card(lined(sessions.presetsList)),
   'canterlot.preset_save': card(lined(sessions.presetSave)),
   'canterlot.preset_apply': card(lined(sessions.presetApply)),
+  'canterlot.routing_policy': card(routingPolicy),
+  'canterlot.spawn_whitelist': card(spawnWhitelist),
+  'canterlot.settings': card(settingsRead),
+  'canterlot.settings_propose': card(settingsProposal),
+  'canterlot.settings_propose_routing': card(settingsProposal),
+  'canterlot.settings_propose_whitelist': card(settingsProposal),
+  'canterlot.settings_propose_preset': card(settingsProposal),
 
   'canterlot.alarm_set': card({ ...alarmSet, icon: family.alarms, word: (call, data) => (data.satisfied ? { word: 'уже выполнено', tone: 'success' } : defaultWord(call)) }),
   'canterlot.alarm_cancel': card(marked(family.alarms, alarmCancel)),
@@ -206,6 +220,7 @@ const REGISTRY: Record<string, AnyCard> = {
   'canterlot.plan_update': card(marked(family.plan, planUpdate), PlanUpdateCard),
   'canterlot.plan_list': card(marked(family.plan, toPlan(planList)), PlanListCard),
   'canterlot.plan_adopt': card({ ...planAdopt, icon: family.plan, link: (call, data) => sessionLink(call, data.from) }, PlanAdoptCard),
+  'canterlot.plan_archive': card(marked(family.plan, toPlan(planArchive))),
   'canterlot.job_run': card(marked(family.jobs, jobbed(jobs.jobRun)), JobRunCard),
   'canterlot.job_status': card(marked(family.jobs, jobbed(jobs.jobStatus)), JobRunCard),
   'canterlot.job_cancel': card(marked(family.jobs, jobbed(jobs.jobCancel)), JobRunCard),
@@ -301,6 +316,11 @@ export function cardNoise(block: FoldBlock): boolean {
 /** Служебный вызов: бледная строка, подряд идущие собираются в одну. */
 export function cardQuiet(block: Pick<BlockModel, 'toolName' | 'kind'>): boolean {
   return defOf(block)?.quiet === true;
+}
+
+/** Карточка сама показывает медиа блока: обычный инструмент прячет за ней картинку. */
+export function cardMedia(block: Pick<BlockModel, 'toolName' | 'kind'>): boolean {
+  return block.kind === 'tool_call' && cardDef(toolId(block.toolName))?.media === true;
 }
 
 /** Семейство свёртки бледной строки: `explore` у чтений и поисков; у остальных `null`. */

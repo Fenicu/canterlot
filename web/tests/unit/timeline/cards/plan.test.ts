@@ -3,7 +3,7 @@ import { BlockModel } from '../../../../src/lib/stores/blocks';
 import type { TimelineEntry } from '../../../../src/lib/stores/timeline';
 import { cardCall } from '../../../../src/lib/timeline/cards/call';
 import { planBefore } from '../../../../src/lib/timeline/cards/context';
-import { planError, updateTail, type PlanAddData, type PlanAdoptData, type PlanListData, type PlanUpdateData } from '../../../../src/lib/timeline/cards/defs/plan';
+import { planError, updateTail, type PlanAddData, type PlanAdoptData, type PlanArchiveData, type PlanListData, type PlanUpdateData } from '../../../../src/lib/timeline/cards/defs/plan';
 import type { SpawnData } from '../../../../src/lib/timeline/cards/defs/sessions';
 import { resolveCard } from '../../../../src/lib/timeline/cards/registry';
 import type { SessionFacts } from '../../../../src/lib/timeline/cards/types';
@@ -154,6 +154,30 @@ describe('session_spawn with plan_task', () => {
     const resolved = card<SpawnData>(failed('mcp__canterlot__session_spawn', { title: 'Гейт', brief: 'x', plan_task: 5 }, 'plan_task_closed: Task #5 is done; reopen it with plan_update first'))!;
     expect(resolved.line).toBe('Не запустила «Гейт»');
     expect(resolved.data.error).toBe('Задача #5 уже готова: сначала её открывают заново');
+  });
+});
+
+describe('plan_archive', () => {
+  it('names_the_archived_tasks_and_links_the_plan', () => {
+    const resolved = card<PlanArchiveData>(made('mcp__canterlot__plan_archive', { numbers: [4, 5] }, hub({ archived: [4, 5], hint: 'Archived 2 task(s).' }), { conversationId: ME }))!;
+    expect(resolved.line).toBe('План: в архив убраны 2 задачи');
+    expect(resolved.link).toEqual({ text: 'План', href: `/plan/${ME}`, plan: ME });
+    expect(resolved.data.numbers).toEqual([4, 5]);
+  });
+
+  it('handles_one_task_all_finished_and_an_error', () => {
+    const one = card<PlanArchiveData>(made('canterlot_plan_archive', { numbers: [3] }, hub({ archived: [3] })))!;
+    expect(one.line).toBe('План: в архив убрана 1 задача');
+    const none = card<PlanArchiveData>(made('canterlot.plan_archive', { all_finished: true }, hub({ archived: [], hint: 'Archived 0 task(s).' })))!;
+    expect(none.line).toBe('План: закрытых задач нет');
+    const refused = card<PlanArchiveData>(failed('mcp__canterlot__plan_archive', { numbers: [9] }, 'plan_task_not_found: Your plan has no task #9.'))!;
+    expect(refused.line).toBe('План: в архив ничего не убрано');
+    expect(refused.data.error?.text).toBe('В плане нет задачи #9');
+  });
+
+  it('a_running_call_names_the_plan', () => {
+    const running = card<PlanArchiveData>(made('mcp__canterlot__plan_archive', { numbers: [4, 5] }, null, { working: true }))!;
+    expect(running.line).toBe('План: архив 2 задачи');
   });
 });
 

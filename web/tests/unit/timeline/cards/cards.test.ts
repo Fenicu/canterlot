@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { resolveCard, cardIds, cardNoise, cardQuiet } from '../../../../src/lib/timeline/cards/registry';
+import { resolveCard, cardDef, cardIds, cardNoise, cardQuiet } from '../../../../src/lib/timeline/cards/registry';
+import { CANTERLOT_MCP_NAMES, toolId } from '../../../../src/lib/timeline/cards/toolId';
 import { spawnWord, queueLine, placeLine, type SpawnData, acceptFacts, acceptWord, type AcceptData } from '../../../../src/lib/timeline/cards/defs/sessions';
 import type { TodoData } from '../../../../src/lib/timeline/cards/defs/todo';
 import type { LimitsData } from '../../../../src/lib/timeline/cards/defs/limits';
@@ -323,5 +324,12 @@ describe('fallback', () => {
       const name = id.startsWith('canterlot.') ? `mcp__canterlot__${id.slice(10) === 'limits' ? 'canterlot_limits' : id.slice(10)}` : id;
       expect(() => resolveCard(made(name, '', ''), NOW)).not.toThrow();
     }
+  });
+
+  it('every_canterlot_tool_has_a_card_or_is_an_explicit_generic_tool', () => {
+    // Инструменты, которые нарочно остаются обычным блоком: разрешение владельца рисует своя карточка запроса.
+    const generic = new Set(['approve']);
+    const missing = CANTERLOT_MCP_NAMES.filter((name) => !generic.has(name) && cardDef(toolId(name)) === null);
+    expect(missing).toEqual([]);
   });
 });
