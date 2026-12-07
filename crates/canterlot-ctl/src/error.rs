@@ -48,6 +48,8 @@ pub enum CtlError {
     // stderr не включается: в нём может оказаться секрет из конфигурации.
     #[error("command_failed: {program} exited with {status}")]
     CommandFailed { program: String, status: i32 },
+    #[error("command_timeout: {program} did not finish in time")]
+    CommandTimeout { program: String },
     #[error("worker_user_required: run through sudo or pass --worker-user <name> (or --hub-only)")]
     WorkerUserRequired,
     #[error(

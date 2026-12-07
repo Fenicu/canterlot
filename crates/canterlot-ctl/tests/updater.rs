@@ -90,3 +90,39 @@ fn run_log_is_capped_and_keeps_the_tail() {
     // Журнал начинается с целой строки: обрезка прошла по границе символа.
     assert!(!text.starts_with('x') || text.len() > 4090);
 }
+
+use std::time::Duration;
+
+use canterlot_ctl::{error::CtlError, updater::docker::Invocation};
+use updater_support::{FakeDocker, FakeOutput};
+
+#[tokio::test]
+async fn docker_shim_sees_argv_cwd_and_home() {
+    let fake = FakeDocker::new();
+    fake.on(&["info"], FakeOutput::ok("{}"));
+    let cwd = tempfile::tempdir().unwrap();
+    let env = vec![("HOME".to_owned(), "/home/owner".to_owned())];
+    let out = fake
+        .docker()
+        .run(Invocation::args(&["info"]).cwd(cwd.path()).env(&env))
+        .await
+        .unwrap();
+    assert_eq!(out.status, 0);
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].argv, ["info"]);
+    assert_eq!(calls[0].cwd, cwd.path().display().to_string());
+    assert_eq!(calls[0].home.as_deref(), Some("/home/owner"));
+}
+
+#[tokio::test]
+async fn docker_timeout_stops_the_shim() {
+    let fake = FakeDocker::new();
+    fake.on(&["compose"], FakeOutput::ok("").delayed(5.0));
+    let err = fake
+        .docker()
+        .run(Invocation::args(&["compose", "up", "-d"]).timeout(Duration::from_millis(50)))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CtlError::CommandTimeout { .. }), "{err}");
+}
