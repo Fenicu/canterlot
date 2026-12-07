@@ -1237,9 +1237,7 @@ async fn evaluate_subscriptions(
 /// ставшая `idle` корневая сессия идёт в обход столько же, сколько живёт свежесть пуша.
 /// Превью старых сессий обход не пересчитывает: его тихо дописывает `backfill_previews`.
 async fn sweep(pool: &PgPool) -> Result<Vec<Uuid>, sqlx::Error> {
-    // Сверка с журналом событий нужна только свежим разговорам: события старше срока
-    // хранения (7 дней) уже удалены, и запрос по старой сессии ничего не докажет.
-    sqlx::query_scalar("select c.id from conversations c left join conversation_derived d on d.conversation_id=c.id where d.conversation_id is null or d.activity_state in ('working','stalled','waiting_for_user') or exists(select 1 from session_subscriptions s where s.target_id=c.id and s.closed_at is null) or exists(select 1 from alarms a where a.state='armed' and a.condition->'session_ids' ? c.id::text) or exists(select 1 from plan_tasks p where p.executor_conversation_id=c.id and p.state='in_progress') or exists(select 1 from hung_rescues h where h.conversation_id=c.id and h.parent_note is not null) or exists(select 1 from nudge_rules nr where nr.conversation_id=c.id and nr.state in ('watching','pending')) or exists(select 1 from executions e where e.conversation_id=c.id and e.state in ('created','starting','running','stopping')) or (d.updated_at > now()-interval '7 days' and d.updated_at < (select max(e.committed_at) from events e where e.scope='conversation:'||c.id::text and e.kind not in ('block_delta','derived_changed','scheduled_changed','alarm_changed'))) or (c.parent_conversation_id is null and d.activity_state='idle' and d.updated_at > now()-interval '10 minutes' and exists(select 1 from push_settings ps where ps.turn_finished)) order by c.id").fetch_all(pool).await
+    sqlx::query_scalar("select c.id from conversations c left join conversation_derived d on d.conversation_id=c.id where d.conversation_id is null or d.activity_state in ('working','stalled','waiting_for_user') or exists(select 1 from session_subscriptions s where s.target_id=c.id and s.closed_at is null) or exists(select 1 from alarms a where a.state='armed' and a.condition->'session_ids' ? c.id::text) or exists(select 1 from plan_tasks p where p.executor_conversation_id=c.id and p.state='in_progress') or exists(select 1 from hung_rescues h where h.conversation_id=c.id and h.parent_note is not null) or exists(select 1 from nudge_rules nr where nr.conversation_id=c.id and nr.state in ('watching','pending')) or exists(select 1 from executions e where e.conversation_id=c.id and e.state in ('created','starting','running','stopping')) or d.updated_at < (select max(e.committed_at) from events e where e.scope='conversation:'||c.id::text and e.kind not in ('block_delta','derived_changed','scheduled_changed','alarm_changed')) or (c.parent_conversation_id is null and d.activity_state='idle' and d.updated_at > now()-interval '10 minutes' and exists(select 1 from push_settings ps where ps.turn_finished)) order by c.id").fetch_all(pool).await
 }
 
 /// Сколько сессий за один обход получают превью, посчитанное до этого релиза.
@@ -1448,58 +1446,74 @@ mod tests {
     use crate::notify::{self, PushSettings};
     use chrono::TimeDelta;
 
-    /// Сверка с журналом событий нужна только свежим разговорам: у старой сессии
-    /// (глубже срока хранения событий) запрос по событиям ничего не решает.
+    /// Протухшая строка не должна прятать новый факт: у разговора, простоявшего
+    /// дольше срока хранения событий, уведомление о потерянном владельце всё равно
+    /// поднимает его на сверку.
     #[tokio::test]
-    async fn sweep_skips_the_event_probe_for_conversations_older_than_retention() {
+    async fn sweep_repairs_a_conversation_after_a_lost_notice_past_retention() {
         let pool = crate::testkit::db().await;
-        let old = crate::testkit::seed(&pool).await;
-        let fresh = crate::testkit::seed(&pool).await;
+        let seed = crate::testkit::seed(&pool).await;
         let thresholds = Thresholds::from(&ActivityConfig::default());
-        for id in [old.conversation_id, fresh.conversation_id] {
-            refresh(&pool, id, Utc::now(), &thresholds, Uuid::now_v7())
-                .await
-                .unwrap();
-        }
+        refresh(
+            &pool,
+            seed.conversation_id,
+            Utc::now(),
+            &thresholds,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
         sqlx::query(
             "update conversation_derived set updated_at=clock_timestamp()-interval '8 days'
              where conversation_id=$1",
         )
-        .bind(old.conversation_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "update conversation_derived set updated_at=clock_timestamp()-interval '1 day'
-             where conversation_id=$1",
-        )
-        .bind(fresh.conversation_id)
+        .bind(seed.conversation_id)
         .execute(&pool)
         .await
         .unwrap();
         let mut tx = crate::db::begin(&pool).await.unwrap();
-        for id in [old.conversation_id, fresh.conversation_id] {
-            events::append(
-                &mut tx,
-                NewEvent {
-                    scope: Scope::Conversation { id },
-                    kind: "conversation_updated",
-                    conversation_id: Some(id),
-                    execution_id: None,
-                    payload: json!({}),
-                    correlation_id: Uuid::now_v7(),
+        let notice = events::append(
+            &mut tx,
+            NewEvent {
+                scope: Scope::Conversation {
+                    id: seed.conversation_id,
                 },
-            )
-            .await
-            .unwrap();
-        }
+                kind: "request_closed",
+                conversation_id: Some(seed.conversation_id),
+                execution_id: None,
+                payload: json!({"request_id": Uuid::now_v7(), "reason": "owner_lost"}),
+                correlation_id: Uuid::now_v7(),
+            },
+        )
+        .await
+        .unwrap();
         tx.commit().await.unwrap();
         let swept = sweep(&pool).await.unwrap();
         assert!(
-            !swept.contains(&old.conversation_id),
-            "an eight-day-old session was probed: {swept:?}"
+            swept.contains(&seed.conversation_id),
+            "an eight-day-old session hid a new lost notice: {swept:?}"
         );
-        assert!(swept.contains(&fresh.conversation_id), "{swept:?}");
+        assert_eq!(
+            refresh(
+                &pool,
+                seed.conversation_id,
+                Utc::now(),
+                &thresholds,
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap(),
+            Refresh::Unchanged
+        );
+        let repaired: bool = sqlx::query_scalar(
+            "select updated_at >= $2 from conversation_derived where conversation_id=$1",
+        )
+        .bind(seed.conversation_id)
+        .bind(notice.committed_at)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(repaired, "the projection did not catch up with the notice");
     }
 
     /// Обход обязан видеть недавно осевшую корневую сессию столько же, сколько живёт
