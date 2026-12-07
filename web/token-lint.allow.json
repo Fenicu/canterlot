@@ -24,6 +24,12 @@
     "reason": "Контур состояния точки из утверждённого макета 23; это кольцо индикатора, а не декоративная тень."
   },
   {
+    "path": "lib/limits/SubscriptionRing.svelte",
+    "rule": "raw-shadow",
+    "value": "0 0 0 var(--s1) var(--bg), 0 0 0 calc(var(--s1) + var(--hairline)) var(--control-line)",
+    "reason": "Вырез цветом страницы и контур отделяют метку лимита от кольца и фона; это рамка значка, а не декоративная тень."
+  },
+  {
     "path": "lib/render/Html.svelte",
     "rule": "html-sink",
     "value": "{@html}",

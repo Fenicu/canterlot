@@ -26,7 +26,9 @@
   .value { stroke: var(--muted); stroke-linecap: round; }
   [data-tone='warning'] .value { stroke: var(--warning); }
   [data-tone='danger'] .value { stroke: var(--danger); }
-  .badge { position: absolute; display: inline-flex; align-items: center; justify-content: center; width: var(--icon-small); height: var(--icon-small); border-radius: var(--radius-round); background: var(--raised); color: var(--text); font-size: var(--fs-xs); font-weight: var(--weight-semibold); line-height: var(--lh-tight); }
+  /* Метка лежит на кольце и на странице, близких к ней по тону: вырез цветом страницы отделяет
+     её от кольца, а тонкая линия даёт границу и на светлой, и на тёмной странице. */
+  .badge { position: absolute; display: inline-flex; align-items: center; justify-content: center; width: var(--icon-small); height: var(--icon-small); border-radius: var(--radius-round); background: var(--raised); box-shadow: 0 0 0 var(--s1) var(--bg), 0 0 0 calc(var(--s1) + var(--hairline)) var(--control-line); color: var(--text); font-size: var(--fs-xs); font-weight: var(--weight-semibold); line-height: var(--lh-tight); }
   .status { top: var(--s0); right: var(--s0); }
   /* Знак без выносного элемента сидит в строке выше середины кружка: отступ сверху опускает
      только глиф, а сам кружок остаётся на месте. */
