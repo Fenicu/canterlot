@@ -332,7 +332,12 @@ impl Docker {
 
     pub async fn images(&self) -> Result<Vec<Image>, CtlError> {
         let output = self
-            .run(Invocation::args(&["images", "--format", "{{json .}}"]))
+            .run(Invocation::args(&[
+                "images",
+                "--digests",
+                "--format",
+                "{{json .}}",
+            ]))
             .await?;
         if !output.succeeded() {
             return Err(command_error("docker images", &output));
@@ -559,6 +564,9 @@ pub struct Image {
     pub repository: String,
     #[serde(default)]
     pub tag: String,
+    /// `sha256:…` у образа, закреплённого по digest; его тег тогда `<none>`.
+    #[serde(default)]
+    pub digest: String,
     #[serde(rename = "ID", default)]
     pub id: String,
 }

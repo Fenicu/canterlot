@@ -69,6 +69,15 @@ pub async fn run(config: HelperConfig) -> Result<RunRecord, CtlError> {
             config.run, run.id
         )));
     }
+    // Helper запускается только на подготовленную запись: опоздавший (запись уже
+    // failed, идёт другой прогон или другой helper) не должен менять файлы.
+    if run.state != State::Applying || run.phase.as_deref() != Some("prepared") {
+        return Err(CtlError::Other(format!(
+            "run_not_prepared: state {}, phase {}",
+            run.state.as_str(),
+            run.phase.as_deref().unwrap_or("-")
+        )));
+    }
     let target = Version::parse(&run.target)?;
     let from = Version::parse(&run.from)?;
     // serve мог умереть между `docker run` и записью id: свой контейнер helper знает
@@ -284,6 +293,14 @@ fn backup_once(files: &mut [Replace], from: &Version) -> io::Result<()> {
             fs::File::open(parent)?.sync_all()?;
         }
         let (prev_bytes, _) = read_regular(&prev)?;
+        // Копия обязана быть тем выпуском, с которого начинаем: файл `<имя>.prev` с
+        // чужим заголовком вернул бы при откате несовместимый набор.
+        if header_version(&String::from_utf8_lossy(&prev_bytes)).as_ref() != Some(from) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "backup_version_mismatch",
+            ));
+        }
         file.prev_hash = Some(sha256(&prev_bytes));
         file.prev = prev;
     }
@@ -693,18 +710,19 @@ async fn init_log_code(config: &HelperConfig, init: Option<&str>) -> Option<Stri
     .then(|| token.to_owned())
 }
 
-/// После успеха или отката: каталог выпуска и образы старше предыдущей версии не нужны.
+/// После успеха или отката: каталог выпуска и образы, которых нет ни в новых файлах,
+/// ни в резервных копиях рядом, не нужны. Версия по тегу не годится: настоящие образы
+/// закреплены по digest, и их тег `<none>`.
 async fn after_settled(config: &HelperConfig, run: &RunRecord, target: &Version) {
     let _ = fs::remove_dir_all(config.state.join(format!("release-{}", target)));
-    let Ok(previous) = Version::parse(&run.from) else {
-        return;
-    };
+    let referenced = referenced_images(config, &run.repositories);
     let Ok(images) = config.docker.images().await else {
         return;
     };
+    let mut remove = BTreeSet::new();
     for image in images {
-        // Только те репозитории, что записаны для этой установки: чужой образ
-        // с похожим именем не наш.
+        // Только репозитории, записанные для этой установки: чужой образ с похожим
+        // именем не наш.
         if !run
             .repositories
             .iter()
@@ -712,18 +730,85 @@ async fn after_settled(config: &HelperConfig, run: &RunRecord, target: &Version)
         {
             continue;
         }
-        let Ok(version) = Version::parse(&image.tag) else {
+        let tagged = format!("{}:{}", image.repository, image.tag);
+        if referenced.contains(&tagged) {
+            continue;
+        }
+        if !image.digest.is_empty()
+            && referenced.contains(&format!("{}@{}", image.repository, image.digest))
+        {
+            continue;
+        }
+        remove.insert(image.id);
+    }
+    for id in remove {
+        let _ = config
+            .docker
+            .run(crate::updater::docker::Invocation::args(&[
+                "image", "rm", &id,
+            ]))
+            .await;
+    }
+}
+
+/// Ссылки на образы в файлах установки и в `<файл>.<версия>.prev` рядом с ними.
+/// Читаются только четыре файла выпуска и их резервные копии.
+fn referenced_images(config: &HelperConfig, repositories: &[String]) -> BTreeSet<String> {
+    let mut references = BTreeSet::new();
+    let mut directories = BTreeSet::new();
+    for file in &config.config_files {
+        let Some(name) = file.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
-        if version.key() < previous.key() {
-            let _ = config
-                .docker
-                .run(crate::updater::docker::Invocation::args(&[
-                    "image", "rm", &image.id,
-                ]))
-                .await;
+        if !RELEASE_FILES.contains(&name) {
+            continue;
+        }
+        if let Some(parent) = file.parent() {
+            directories.insert(parent.to_path_buf());
         }
     }
+    for directory in directories {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !is_release_or_prev(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
+            for token in text.split_whitespace() {
+                if let Some(reference) = image_reference(token, repositories) {
+                    references.insert(reference);
+                }
+            }
+        }
+    }
+    references
+}
+
+fn is_release_or_prev(name: &str) -> bool {
+    RELEASE_FILES.contains(&name)
+        || RELEASE_FILES.iter().any(|release| {
+            name.strip_prefix(&format!("{release}."))
+                .and_then(|rest| rest.strip_suffix(".prev"))
+                .is_some_and(|version| Version::parse(version).is_ok())
+        })
+}
+
+/// Токен файла, который называет образ одного из репозиториев установки: `repo:тег`
+/// или `repo@sha256:…`. Кавычки и запятая по краям отбрасываются.
+fn image_reference(token: &str, repositories: &[String]) -> Option<String> {
+    let token = token.trim_matches(|ch: char| ch == '"' || ch == '\'' || ch == ',');
+    repositories.iter().find_map(|repository| {
+        let rest = token.strip_prefix(repository.as_str())?;
+        if rest.starts_with(':') || rest.starts_with('@') {
+            Some(token.to_owned())
+        } else {
+            None
+        }
+    })
 }
 
 fn step(config: &HelperConfig, run: &mut RunRecord, text: &str) -> Result<(), CtlError> {

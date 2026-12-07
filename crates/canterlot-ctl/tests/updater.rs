@@ -145,6 +145,10 @@ fn compose_file(v: &str) -> String {
     format!("# canterlot {v}: test stack\nservices: {{}}\n")
 }
 
+fn compose_with_image(v: &str, image: &str) -> String {
+    format!("# canterlot {v}: test stack\nservices:\n  hub:\n    image: {image}\n")
+}
+
 fn version_json() -> String {
     json!({
         "Client": {"ApiVersion": "1.47"},
@@ -1307,9 +1311,21 @@ fn write_release(state: &Path, version: &str) {
     std::fs::write(dir.join("compose.updater.yaml"), compose_file(version)).unwrap();
 }
 
+fn write_release_with_image(state: &Path, version: &str, image: &str) {
+    let dir = state.join(format!("release-{version}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("compose.yaml"), compose_with_image(version, image)).unwrap();
+    std::fs::write(
+        dir.join("compose.updater.yaml"),
+        compose_with_image(version, image),
+    )
+    .unwrap();
+}
+
 fn helper_run_record(state: &Path) -> RunRecord {
     let mut record = RunRecord::new("run-helper", "1.0.0", "1.1.0");
     record.state = RunState::Applying;
+    record.phase = Some("prepared".into());
     record.helper = Some("helper-id".into());
     record.repositories = vec!["ghcr.io/fenicu/canterlot-hub".into()];
     run_record::save(state, &record).unwrap();
@@ -1392,11 +1408,66 @@ fn script_init_inspect(fake: &FakeDocker, status: &str, exit: i64, started_at: &
 }
 
 #[tokio::test]
-async fn helper_done_replaces_files_and_prunes_only_older_images() {
+async fn helper_ignores_a_record_that_is_not_prepared() {
     let install = helper_install();
     let state = tempfile::tempdir().unwrap();
     std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
     write_release(state.path(), "1.1.0");
+    // serve записал отказ или уже другую фазу: этот helper опоздал.
+    let mut record = helper_run_record(state.path());
+    record.phase = Some("backup".into());
+    run_record::save(state.path(), &record).unwrap();
+    let fake = FakeDocker::new();
+    let error = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("run_not_prepared"), "{error}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
+
+    // Завершённый прогон тоже не повод запускать helper заново.
+    let mut done = helper_run_record(state.path());
+    done.state = RunState::Done;
+    done.phase = Some("prepared".into());
+    run_record::save(state.path(), &done).unwrap();
+    let error = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("run_not_prepared"), "{error}");
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn helper_done_replaces_files_and_prunes_unreferenced_images() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    let old = "ghcr.io/fenicu/canterlot-hub@sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    let new = "ghcr.io/fenicu/canterlot-hub@sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    std::fs::write(
+        install.path().join("compose.yaml"),
+        compose_with_image("1.0.0", old),
+    )
+    .unwrap();
+    std::fs::write(
+        install.path().join("compose.updater.yaml"),
+        compose_with_image("1.0.0", old),
+    )
+    .unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release_with_image(state.path(), "1.1.0", new);
     helper_run_record(state.path());
     let fake = FakeDocker::new();
     script_pull(&fake, FakeOutput::ok(""));
@@ -1409,12 +1480,16 @@ async fn helper_done_replaces_files_and_prunes_only_older_images() {
         ])),
     );
     script_init_inspect(&fake, "exited", 0, "2030-01-01T00:00:00Z");
+    // Образы закреплены по digest: их тег `<none>`, а прежняя проверка версии по тегу
+    // такие образы не узнавала и оставляла навсегда. Держим ровно те, что названы в
+    // новых файлах установки и в `.prev` рядом с ними.
     fake.on(
-        &["images"],
+        &["images", "--digests"],
         FakeOutput::ok(format!(
-            "{}\n{}\n{}\n{}\n{}\n",
-            json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "1.1.0", "ID": "id-11"}),
-            json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "1.0.0", "ID": "id-10"}),
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "<none>", "Digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111", "ID": "id-new"}),
+            json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "<none>", "Digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222", "ID": "id-old"}),
+            json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "<none>", "Digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333", "ID": "id-gone"}),
             json!({"Repository": "ghcr.io/fenicu/canterlot-hub", "Tag": "0.9.0", "ID": "id-09"}),
             json!({"Repository": "registry.example/my-canterlot-tools", "Tag": "0.9.0", "ID": "id-tools"}),
             json!({"Repository": "postgres", "Tag": "18", "ID": "id-pg"}),
@@ -1434,11 +1509,11 @@ async fn helper_done_replaces_files_and_prunes_only_older_images() {
     assert_eq!(record.outcome.as_deref(), Some("done"));
     assert_eq!(
         std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
-        compose_file("1.1.0")
+        compose_with_image("1.1.0", new)
     );
     assert_eq!(
         std::fs::read_to_string(install.path().join("compose.yaml.1.0.0.prev")).unwrap(),
-        compose_file("1.0.0")
+        compose_with_image("1.0.0", old)
     );
     use std::os::unix::fs::PermissionsExt;
     let mode = std::fs::metadata(install.path().join("compose.yaml"))
@@ -1462,13 +1537,45 @@ async fn helper_done_replaces_files_and_prunes_only_older_images() {
             .unwrap()
             .gid()
     );
-    let removed = fake.calls_starting(&["image", "rm"]);
-    assert_eq!(removed.len(), 1, "{:?}", fake.calls());
-    assert!(
-        removed[0].argv.iter().any(|arg| arg == "id-09"),
-        "{removed:?}"
-    );
+    let mut removed: Vec<String> = fake
+        .calls_starting(&["image", "rm"])
+        .iter()
+        .map(|call| call.argv[2].clone())
+        .collect();
+    removed.sort();
+    assert_eq!(removed, ["id-09", "id-gone"], "{:?}", fake.calls());
     assert!(!state.path().join("release-1.1.0").exists());
+}
+
+#[tokio::test]
+async fn backup_with_a_foreign_version_header_is_refused() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    // Копия названа `1.0.0.prev`, но внутри другой выпуск: откат вернул бы не то.
+    std::fs::write(
+        install.path().join("compose.yaml.1.0.0.prev"),
+        compose_file("0.9.0"),
+    )
+    .unwrap();
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Failed, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("backup_failed"));
+    assert!(fake.calls_starting(&["compose"]).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
 }
 
 #[tokio::test]
@@ -1691,9 +1798,21 @@ async fn prev_backup_once_per_run_and_rotation_keeps_two() {
     let state = tempfile::tempdir().unwrap();
     std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
     write_release(state.path(), "1.1.0");
-    std::fs::write(install.path().join("compose.yaml.0.8.0.prev"), "old-080").unwrap();
-    std::fs::write(install.path().join("compose.yaml.0.9.0.prev"), "old-090").unwrap();
-    std::fs::write(install.path().join("compose.yaml.1.0.0.prev"), "keep-100").unwrap();
+    std::fs::write(
+        install.path().join("compose.yaml.0.8.0.prev"),
+        compose_file("0.8.0"),
+    )
+    .unwrap();
+    std::fs::write(
+        install.path().join("compose.yaml.0.9.0.prev"),
+        compose_file("0.9.0"),
+    )
+    .unwrap();
+    std::fs::write(
+        install.path().join("compose.yaml.1.0.0.prev"),
+        compose_file("1.0.0"),
+    )
+    .unwrap();
     // Чужое имя не трогается ротацией.
     std::fs::write(install.path().join("compose.override.yaml"), "mine").unwrap();
     helper_run_record(state.path());
@@ -1723,7 +1842,7 @@ async fn prev_backup_once_per_run_and_rotation_keeps_two() {
     assert!(install.path().join("compose.yaml.0.9.0.prev").exists());
     assert_eq!(
         std::fs::read_to_string(install.path().join("compose.yaml.1.0.0.prev")).unwrap(),
-        "keep-100"
+        compose_file("1.0.0")
     );
     assert_eq!(
         std::fs::read_to_string(install.path().join("compose.override.yaml")).unwrap(),
@@ -1930,6 +2049,7 @@ async fn helper_records_its_own_container_when_serve_did_not() {
     write_release(state.path(), "1.1.0");
     let mut record = RunRecord::new("run-helper", "1.0.0", "1.1.0");
     record.state = RunState::Applying;
+    record.phase = Some("prepared".into());
     record.helper = None;
     run_record::save(state.path(), &record).unwrap();
     let fake = FakeDocker::new();
@@ -2182,9 +2302,15 @@ async fn pull_failure_on_sticky_retry_keeps_target_files() {
         compose_file("1.0.0"),
     )
     .unwrap();
+    std::fs::write(
+        install.path().join("compose.updater.yaml.1.0.0.prev"),
+        compose_file("1.0.0"),
+    )
+    .unwrap();
     write_release(state.path(), "1.1.0");
     let mut record = RunRecord::new("run-helper", "1.0.0", "1.1.0");
     record.state = RunState::Applying;
+    record.phase = Some("prepared".into());
     record.helper = Some("helper-id".into());
     record.sticky_no_restore = true;
     run_record::save(state.path(), &record).unwrap();
@@ -2217,10 +2343,22 @@ async fn successful_retry_clears_the_restore_block() {
         compose_file("1.1.0"),
     )
     .unwrap();
+    // Копия прежнего выпуска осталась от первой попытки: откат возможен только по ней.
+    std::fs::write(
+        install.path().join("compose.yaml.1.0.0.prev"),
+        compose_file("1.0.0"),
+    )
+    .unwrap();
+    std::fs::write(
+        install.path().join("compose.updater.yaml.1.0.0.prev"),
+        compose_file("1.0.0"),
+    )
+    .unwrap();
     std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
     write_release(state.path(), "1.1.0");
     let mut record = RunRecord::new("run-helper", "1.0.0", "1.1.0");
     record.state = RunState::Applying;
+    record.phase = Some("prepared".into());
     record.helper = Some("helper-id".into());
     record.sticky_no_restore = true;
     run_record::save(state.path(), &record).unwrap();
