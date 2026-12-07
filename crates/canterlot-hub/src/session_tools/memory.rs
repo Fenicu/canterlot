@@ -93,15 +93,27 @@ async fn actor_of(conn: &mut PgConnection, caller: &Caller) -> Result<Actor, Too
     })
 }
 
-/// Права вызывающего на запись по действующему режиму сессии: более узкому из
-/// применённого и ожидающего (`owner` при пустом режиме, как у запуска).
+/// Строка вызывающего разговора под `for share` до конца транзакции записи: смена режима
+/// или домена либо уже видна проверкам, либо ждёт и приходит после изменения. Берётся
+/// раньше замков памяти; очередь разговора после неё не берётся (docs/design/delivery.md,
+/// «Порядок блокировок инструментов сессии»).
+async fn lock_caller(conn: &mut PgConnection, caller: &Caller) -> Result<(), ToolError> {
+    sqlx::query("select 1 from conversations where id = $1 for share")
+        .bind(caller.conversation_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// Права вызывающего на запись по самому узкому из режимов: применённого, ожидающего
+/// и отправленного с идущим ходом (`owner` при пустом режиме, как у запуска).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WriteRight {
     /// `read_only`: не пишет вовсе.
     None,
     /// Любой режим кроме `bypass`: создаёт, но меняет только свои записи.
     Own,
-    /// `bypass`: меняет и архивирует любую запись своего домена.
+    /// `bypass`: меняет и архивирует чужие записи уровня домена и своего проекта.
     Any,
 }
 
@@ -114,7 +126,29 @@ async fn write_right(conn: &mut PgConnection, caller: &Caller) -> Result<WriteRi
     .fetch_optional(&mut *conn)
     .await?;
     let (mode, pending) = row.unwrap_or_default();
-    Ok(match super::spawn::parent_mode(&mode, pending.as_deref()) {
+    // Владелец мог уже выбрать другой режим для следующего ввода: тогда режим идущего хода
+    // знает только его команда. Неподтверждённая доставка считается идущим ходом, пока
+    // стоит её пауза.
+    let sent: Vec<String> = sqlx::query_scalar(
+        "select c.payload->'settings'->>'permission_mode' from commands c
+          where c.conversation_id = $1 and c.execution_id = $2 and c.kind = 'deliver_input'
+            and c.payload->'settings'->>'permission_mode' is not null
+            and (c.delivery_state in ('pending', 'stored_on_machine')
+              or (c.last_status = 'acceptance_undetermined' and exists(
+                    select 1 from inputs i
+                      join queue_state q on q.conversation_id = i.conversation_id
+                     where i.command_id = c.id and q.pause_reasons @> jsonb_build_array(
+                       jsonb_build_object('reason', 'unconfirmed_delivery', 'input_id', i.id)))))",
+    )
+    .bind(caller.conversation_id)
+    .bind(caller.execution_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let narrowest = sent.iter().fold(
+        super::spawn::parent_mode(&mode, pending.as_deref()),
+        |narrowest, sent| super::spawn::parent_mode(narrowest, Some(sent)),
+    );
+    Ok(match narrowest {
         "read_only" => WriteRight::None,
         "bypass" => WriteRight::Any,
         _ => WriteRight::Own,
@@ -268,6 +302,7 @@ pub async fn write(
         valid_until: args.valid_until.as_deref().map(parse_time).transpose()?,
     };
     let mut tx = db::begin(&context.pool).await?;
+    lock_caller(&mut tx, caller).await?;
     let scope = scope_of(&mut tx, caller).await?;
     if write_right(&mut tx, caller).await? == WriteRight::None {
         return Err(ToolError::new(ToolErrorCode::ReadOnlySession));
@@ -319,6 +354,7 @@ pub async fn update(
         },
     };
     let mut tx = db::begin(&context.pool).await?;
+    lock_caller(&mut tx, caller).await?;
     let scope = scope_of(&mut tx, caller).await?;
     match write_right(&mut tx, caller).await? {
         WriteRight::None => return Err(ToolError::new(ToolErrorCode::ReadOnlySession)),
@@ -356,6 +392,7 @@ pub async fn delete(
     let args: DeleteArgs = parse_arguments("memory_delete", arguments)?;
     let id = parse_id(&args.id)?;
     let mut tx = db::begin(&context.pool).await?;
+    lock_caller(&mut tx, caller).await?;
     let scope = scope_of(&mut tx, caller).await?;
     match write_right(&mut tx, caller).await? {
         WriteRight::None => return Err(ToolError::new(ToolErrorCode::ReadOnlySession)),

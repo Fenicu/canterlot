@@ -4,11 +4,14 @@ use std::sync::Arc;
 
 use canterlot_hub::{
     config::{MemoryConfig, SessionToolsConfig},
-    db,
+    conversations, db,
+    delivery::{dispatch, receipts, submit},
+    executions,
     memory::{
         MemoryDomain,
         store::{self, Actor, Kind, Level, MemoryError, MemoryScope, NewEntry, Patch},
     },
+    model::ExecutionState,
     session::Registry,
     session_tools::{
         self, Caller, ToolContext, ToolError, ToolErrorCode as Code, settle::SettleConfig,
@@ -419,6 +422,162 @@ async fn bypass_changes_a_foreign_entry(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(archived["status"], json!("archived"));
+}
+
+/// Идущий ход в `read_only` не получает прав `bypass` только потому, что владелец уже
+/// выбрал `bypass` для следующего ввода: оба поля разговора показывают `bypass`, а режим
+/// хода знает лишь отправленная команда. То же после неподтверждённой доставки: ход
+/// мог идти.
+async fn in_flight_read_only_turn_keeps_its_narrow_rights(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let author = fx.session(Some("work"), Some(WORK_A)).await;
+    let id = fx.write(&author, "Foreign rule", "old", "project").await;
+
+    testkit::seed_catalog(&fx.pool, fx.seed.machine_id).await;
+    sqlx::query(r#"update machine_harnesses set permission_modes='["bypass","read_only"]'"#)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let mut caller = fx.session(Some("work"), Some(WORK_A)).await;
+    sqlx::query(
+        "update conversations set permission_mode='bypass', model='synthetic-small',
+           effort='low' where id=$1",
+    )
+    .bind(caller.conversation_id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let execution = executions::start(
+        &fx.pool,
+        fx.seed.owner_id,
+        caller.conversation_id,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        executions::set_state(
+            &fx.pool,
+            execution.execution_id,
+            state,
+            None,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    }
+    caller.execution_id = execution.execution_id;
+    switch_mode(&fx, &caller, "read_only").await;
+    submit::submit_input(
+        &fx.pool,
+        submit::SubmitInput {
+            owner_id: fx.seed.owner_id,
+            conversation_id: caller.conversation_id,
+            idempotency_key: "turn".into(),
+            content: vec![submit::ContentBlock::Text {
+                text: "look only".into(),
+            }],
+            received_at: chrono::Utc::now(),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+    )
+    .await
+    .unwrap();
+    let gate = dispatch::GateInputs {
+        machine_available: true,
+        machine_reconciled: true,
+        session_capabilities: vec!["pilot_v1".into()],
+    };
+    let outcome = dispatch::dispatch_next(&fx.pool, caller.conversation_id, gate, Uuid::now_v7())
+        .await
+        .unwrap();
+    let dispatch::DispatchOutcome::Dispatched { command_id, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    switch_mode(&fx, &caller, "bypass").await;
+    let change = json!({"id": id, "expected_version": 1, "body": "overwritten"});
+    let refused = error(fx.call(&caller, "memory.update", change.clone()).await);
+    assert_eq!(refused.code, Code::ReadOnlySession);
+
+    receipts::apply_input_receipt(
+        &fx.pool,
+        command_id,
+        1,
+        receipts::InputReceipt::AcceptanceUndetermined,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let refused = error(fx.call(&caller, "memory.update", change).await);
+    assert_eq!(refused.code, Code::ReadOnlySession, "unconfirmed delivery");
+}
+
+async fn switch_mode(fx: &Fx, caller: &Caller, mode: &str) {
+    conversations::change_settings(
+        &fx.pool,
+        fx.seed.owner_id,
+        caller.conversation_id,
+        &Uuid::now_v7().to_string(),
+        conversations::SettingsPatch {
+            permission_mode: Some(mode.into()),
+            ..Default::default()
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+}
+
+/// Смена режима, зафиксированная раньше, видна изменению, которое её ждало: права
+/// читаются под замком строки разговора, а не по снимку до него.
+async fn mode_switch_committed_first_refuses_the_waiting_update(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let author = fx.session(Some("work"), Some(WORK_A)).await;
+    let id = fx.write(&author, "Foreign rule", "old", "project").await;
+    let admin = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.set_mode(&admin, "bypass", None).await;
+
+    let mut switch = db::begin(&fx.pool).await.unwrap();
+    sqlx::query(
+        r#"update conversations set pending_settings='{"permission_mode":"read_only"}'
+           where id=$1"#,
+    )
+    .bind(admin.conversation_id)
+    .execute(&mut *switch)
+    .await
+    .unwrap();
+    let context = fx.context();
+    let update = tokio::spawn(async move {
+        session_tools::call(
+            &context,
+            &admin,
+            "memory.update",
+            json!({"id": id, "expected_version": 1, "body": "overwritten"}),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !update.is_finished() {
+            let waiting: bool = sqlx::query_scalar(
+                "select exists(select 1 from pg_stat_activity
+                  where datname = current_database() and wait_event_type = 'Lock'
+                    and pid <> pg_backend_pid())",
+            )
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+            if waiting {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the update either waits for the switch or finishes");
+    switch.commit().await.unwrap();
+    let refused = error(update.await.unwrap());
+    assert_eq!(refused.code, Code::ReadOnlySession);
 }
 
 async fn null_domain_caller_gets_memory_unavailable(pool: PgPool) {
@@ -1588,6 +1747,8 @@ async fn memory_tool_access_cases() {
         read_only_refuses_memory_writes_and_keeps_reads,
         ask_creates_and_changes_only_its_own_entries,
         bypass_changes_a_foreign_entry,
+        in_flight_read_only_turn_keeps_its_narrow_rights,
+        mode_switch_committed_first_refuses_the_waiting_update,
         null_domain_caller_gets_memory_unavailable,
         write_returns_id_version_level_domain,
         same_subject_active_is_subject_exists_with_id,
