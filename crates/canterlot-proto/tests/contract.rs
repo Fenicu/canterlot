@@ -919,6 +919,7 @@ fn pilot_records_roundtrip() {
                 efforts: vec!["high".into()],
                 images: Some(true),
                 context_window: Some(1_048_576),
+                free: Some(true),
             }],
             ..Default::default()
         }],
@@ -1241,6 +1242,46 @@ fn n_minus_one_decoders_skip_new_fields() {
     assert_eq!(
         OldStartExecution::decode(new.encode_to_vec().as_slice()).unwrap(),
         old
+    );
+    assert_roundtrip(new);
+    #[derive(Clone, PartialEq, Message)]
+    struct OldModelInfo {
+        #[prost(string, tag = "1")]
+        id: String,
+        #[prost(string, tag = "2")]
+        title: String,
+        #[prost(string, repeated, tag = "3")]
+        efforts: Vec<String>,
+        #[prost(bool, optional, tag = "4")]
+        images: Option<bool>,
+        #[prost(uint64, optional, tag = "5")]
+        context_window: Option<u64>,
+    }
+    let old = OldModelInfo {
+        id: "openrouter/vendor/zero:free".into(),
+        title: "Zero".into(),
+        efforts: vec!["default".into()],
+        images: Some(false),
+        context_window: Some(32_000),
+    };
+    let new = ModelInfo {
+        id: old.id.clone(),
+        title: old.title.clone(),
+        efforts: old.efforts.clone(),
+        images: old.images,
+        context_window: old.context_window,
+        free: Some(true),
+    };
+    assert_eq!(
+        OldModelInfo::decode(new.encode_to_vec().as_slice()).unwrap(),
+        old
+    );
+    // Старый воркер поля не шлёт: это «неизвестно», а не «платная».
+    assert_eq!(
+        ModelInfo::decode(old.encode_to_vec().as_slice())
+            .unwrap()
+            .free,
+        None
     );
     assert_roundtrip(new);
 }

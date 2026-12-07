@@ -884,6 +884,8 @@ pub struct ModelCatalog {
     pub images: Option<bool>,
     /// Окно контекста модели в токенах, если харнесс его знает.
     pub context_window: Option<u64>,
+    /// Модель бесплатная; `None`: харнесс этого не знает.
+    pub free: Option<bool>,
 }
 pub struct HarnessCatalog {
     pub harness: &'static str,
@@ -993,6 +995,7 @@ pub fn catalog_with(
                     efforts: model.efforts.clone(),
                     images: Some(model.images),
                     context_window: model.context_window,
+                    free: None,
                 })
                 .collect(),
         });

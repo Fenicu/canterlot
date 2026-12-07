@@ -1894,6 +1894,7 @@ async fn machine_report_keeps_the_per_model_facts(f: &mut Fixture) {
                     efforts: vec!["default".into()],
                     images: Some(false),
                     context_window: Some(262_144),
+                    free: None,
                 },
                 ModelInfo {
                     id: "opencode-go/old".into(),

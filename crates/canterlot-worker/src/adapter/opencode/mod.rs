@@ -160,6 +160,7 @@ impl OpenCodeCatalog {
                     efforts: entry.efforts.clone(),
                     images: entry.images,
                     context_window: entry.context_window,
+                    free: entry.free,
                 })
                 .collect(),
         }

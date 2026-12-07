@@ -173,6 +173,7 @@ pub fn build_report_with_extras(
                             efforts: m.efforts.to_vec(),
                             images: m.images,
                             context_window: m.context_window,
+                            free: m.free,
                         })
                         .collect(),
                 }

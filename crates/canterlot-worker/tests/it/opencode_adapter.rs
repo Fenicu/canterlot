@@ -2811,6 +2811,7 @@ async fn discovered_lazily_with(
             efforts: Vec::new(),
             images: None,
             context_window: None,
+            free: None,
         };
         remember_go(&data, &[last]).unwrap();
     }

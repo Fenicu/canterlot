@@ -17,6 +17,8 @@ pub struct ModelEntry {
     pub efforts: Vec<String>,
     pub images: Option<bool>,
     pub context_window: Option<u64>,
+    /// Все цены нулевые; `None`: цен нет или модель входит в подписку.
+    pub free: Option<bool>,
 }
 
 /// Окно контекста по идентификатору `provider/model`; в событиях его нет.
@@ -57,6 +59,26 @@ fn accepts_images(model: &Value) -> Option<bool> {
         .pointer("/capabilities/input")?
         .as_array()
         .map(|input| input.iter().any(|kind| kind == "image"))
+}
+
+// Подписка Go платная, хотя её модели идут с нулевыми ценами: метка вводила бы в
+// заблуждение. Пустой список и неполная запись о цене ничего не говорят.
+fn is_free(model: &Value) -> Option<bool> {
+    if model.get("providerID").and_then(Value::as_str) == Some(GO_PROVIDER) {
+        return None;
+    }
+    let tiers = model.get("cost")?.as_array()?;
+    let mut unknown = tiers.is_empty();
+    for tier in tiers {
+        for side in ["input", "output"] {
+            match tier.get(side).and_then(Value::as_f64) {
+                Some(price) if price != 0.0 => return Some(false),
+                Some(_) => {}
+                None => unknown = true,
+            }
+        }
+    }
+    (!unknown).then_some(true)
 }
 
 /// Какие модели принимают картинки: остальным файл уходит путём в тексте.
@@ -188,6 +210,7 @@ pub fn entries(
                 efforts,
                 images: accepts_images(model),
                 context_window: model.pointer("/limit/context").and_then(Value::as_u64),
+                free: is_free(model),
             })
         })
         .collect();
@@ -291,6 +314,46 @@ mod tests {
         assert_eq!(support.get("opencode-go/vision"), Some(&true));
         assert_eq!(support.get("opencode-go/plain"), Some(&false));
         assert_eq!(support.get("opencode-go/unknown"), None);
+    }
+
+    fn costing(provider: &str, id: &str, cost: Value) -> Value {
+        let mut m = model(provider, id);
+        m["cost"] = cost;
+        m
+    }
+
+    fn price(input: f64, output: f64) -> Value {
+        json!({"input": input, "output": output, "cache": {"read": 0, "write": 0}})
+    }
+
+    #[test]
+    fn free_is_what_the_prices_say_and_never_for_the_subscription() {
+        let list = json!({"data": [
+            costing("openrouter", "vendor/zero:free", json!([price(0.0, 0.0)])),
+            costing("openrouter", "vendor/paid", json!([price(0.5, 1.5)])),
+            costing("openrouter", "vendor/tier", json!([price(0.0, 0.0), price(0.0, 2.0)])),
+            costing("openrouter", "vendor/empty", json!([])),
+            costing("openrouter", "vendor/partial", json!([{"input": 0}])),
+            model("openrouter", "vendor/silent"),
+            costing("opencode-go", "included", json!([price(0.0, 0.0)])),
+        ]});
+        let found = entries(&list, None, &["openrouter".to_owned()], &BTreeMap::new());
+        let free: Vec<(&str, Option<bool>)> = found
+            .iter()
+            .map(|entry| (entry.id.as_str(), entry.free))
+            .collect();
+        assert_eq!(
+            free,
+            [
+                ("openrouter/vendor/zero:free", Some(true)),
+                ("openrouter/vendor/paid", Some(false)),
+                ("openrouter/vendor/tier", Some(false)),
+                ("openrouter/vendor/empty", None),
+                ("openrouter/vendor/partial", None),
+                ("openrouter/vendor/silent", None),
+                ("opencode-go/included", None),
+            ]
+        );
     }
 
     #[test]

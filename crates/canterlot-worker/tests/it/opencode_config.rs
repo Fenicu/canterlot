@@ -233,6 +233,7 @@ fn catalog_shows_the_harness_only_with_a_probe_result() {
             efforts: vec!["low".into(), "high".into()],
             images: Some(true),
             context_window: Some(1_048_576),
+            free: Some(true),
         }],
     };
     let entries = adapter::catalog_with(None, None, None, Some(&catalog), None);
@@ -251,4 +252,5 @@ fn catalog_shows_the_harness_only_with_a_probe_result() {
     assert_eq!(entry.models[0].id, "opencode-go/muse-spark");
     assert_eq!(entry.models[0].title, "Muse Spark");
     assert_eq!(entry.models[0].efforts, ["low", "high"]);
+    assert_eq!(entry.models[0].free, Some(true));
 }

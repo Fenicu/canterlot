@@ -1063,6 +1063,7 @@ mod tests {
                 efforts: vec!["default".to_owned()],
                 images: None,
                 context_window: None,
+                free: None,
             })
             .collect()
     }
