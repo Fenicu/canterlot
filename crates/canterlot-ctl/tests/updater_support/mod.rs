@@ -30,6 +30,8 @@ pub struct FakeOutput {
     pub writes: Vec<(PathBuf, String)>,
     /// Сколько раз ответ можно выдать; `None` — без предела.
     pub times: Option<u32>,
+    /// Файл блокировки, который в этот момент обязан быть занят (`serve` держит flock).
+    pub lock_busy: Option<PathBuf>,
 }
 
 impl FakeOutput {
@@ -61,6 +63,11 @@ impl FakeOutput {
 
     pub fn times(mut self, times: u32) -> Self {
         self.times = Some(times);
+        self
+    }
+
+    pub fn lock_busy(mut self, path: impl Into<PathBuf>) -> Self {
+        self.lock_busy = Some(path.into());
         self
     }
 }
@@ -161,6 +168,7 @@ impl FakeDocker {
                         "stderr": script.output.stderr,
                         "delay": script.output.delay,
                         "times": script.output.times,
+                        "lock_busy": script.output.lock_busy.as_ref().map(|p| p.display().to_string()),
                         "writes": script.output.writes.iter().map(|(path, content)| json!({
                             "path": path.display().to_string(),
                             "content": content,
@@ -262,6 +270,16 @@ for index, candidate in enumerate(script):
 if entry is None:
     sys.stderr.write("fake docker: no scripted response for %s\n" % " ".join(argv))
     sys.exit(127)
+if entry.get("lock_busy"):
+    import fcntl
+    probe = open(entry["lock_busy"], "w")
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        sys.stderr.write("expected the state lock to be held\n")
+        sys.exit(9)
 if entry.get("delay"):
     time.sleep(entry["delay"])
 for write in entry.get("writes", []):

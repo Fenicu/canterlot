@@ -322,7 +322,8 @@ async fn decide(
         )
         .await;
     }
-    if !init_started && !sticky {
+    // «init не создан/не стартовал» — это сбой `up -d`, а не удачный запуск без записи в ps.
+    if !init_started && !sticky && !up.succeeded() {
         return restore(
             config,
             compose,

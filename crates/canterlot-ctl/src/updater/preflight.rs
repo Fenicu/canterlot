@@ -284,7 +284,9 @@ pub fn check_versions(
             format!("installed {} but the hub runs {}", installed, hub),
         ));
     }
-    if target.key() <= installed.key() {
+    // Равная цель допустима только как повтор: файлы могли уже замениться,
+    // а хаб остаться старым (прогон прервался до решения helper).
+    if target.key() < installed.key() || (target.key() == installed.key() && !retry) {
         return Err(Refusal::with_detail(
             codes::DOWNGRADE_REFUSED,
             format!("installed {}, requested {}", installed, target),
@@ -371,6 +373,7 @@ pub async fn reproduce(
     docker: &Docker,
     check: &SelfCheck,
     state: &Path,
+    compare_with_running: bool,
 ) -> Result<Environment, Refusal> {
     let ids = docker
         .project_ids(&check.project, true)
@@ -402,12 +405,14 @@ pub async fn reproduce(
     let config: ComposeConfig = serde_json::from_str(&output.stdout).map_err(|_| {
         Refusal::with_detail(codes::ENVIRONMENT_MISMATCH, "compose_config_unreadable")
     })?;
-    let differences = compare(&config, &containers);
-    if !differences.is_empty() {
-        return Err(Refusal::with_detail(
-            codes::ENVIRONMENT_MISMATCH,
-            differences.join(", "),
-        ));
+    if compare_with_running {
+        let differences = compare(&config, &containers);
+        if !differences.is_empty() {
+            return Err(Refusal::with_detail(
+                codes::ENVIRONMENT_MISMATCH,
+                differences.join(", "),
+            ));
+        }
     }
     Ok(Environment {
         compose,
@@ -585,6 +590,9 @@ pub async fn check_disk(
         .volume_mountpoint(&backups_volume)
         .await
         .map_err(|_| Refusal::with_detail(codes::LOW_DISK, "disk_unreadable"))?;
+    if root == "/" || backups == "/" {
+        return Err(Refusal::with_detail(codes::LOW_DISK, "disk_unreadable"));
+    }
     let mut args: Vec<String> = [
         "run",
         "--rm",
@@ -597,12 +605,13 @@ pub async fn check_disk(
     .iter()
     .map(|arg| (*arg).to_owned())
     .collect();
-    for path in [&root, &backups] {
+    // Монтируем в собственные точки: путь хоста не должен заменять корень образа.
+    for (host, target) in [(&root, "/check/docker"), (&backups, "/check/backups")] {
         args.push("-v".into());
-        args.push(format!("{path}:{path}:ro"));
+        args.push(format!("{host}:{target}:ro"));
     }
     args.push(check.self_image.clone());
-    args.extend(["-P", "-B1", root.as_str(), backups.as_str()].map(str::to_owned));
+    args.extend(["-P", "-B1", "/check/docker", "/check/backups"].map(str::to_owned));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let output = docker
         .run(crate::updater::docker::Invocation::args(&refs))

@@ -31,6 +31,7 @@ pub const MAX_SUMS_BYTES: usize = 1024 * 1024;
 pub const MAX_COMPOSE_BYTES: usize = 1024 * 1024;
 /// Предел текста helper-контейнера: он живёт до следующего прогона.
 pub const HELPER_PULL_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+pub const IMAGE_PULL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StatusView {
@@ -179,18 +180,24 @@ impl Serve {
                 Refusal::with_detail(codes::HALF_UPDATED, "installed version unknown")
             })?;
         preflight::check_versions(&installed, &hub, &target, previous.as_ref())?;
-
-        let mut run = RunRecord::new(
-            Uuid::now_v7().to_string(),
-            installed.as_str(),
-            target.as_str(),
-        );
+        // Повтор той же цели продолжает прежний прогон: исходная версия и запрет
+        // автоматического отката берутся из него, а не из уже заменённых файлов.
+        let retry = previous
+            .as_ref()
+            .filter(|record| record.target == target.as_str());
+        let from = retry
+            .and_then(|record| Version::parse(&record.from).ok())
+            .unwrap_or_else(|| installed.clone());
+        let mut run = RunRecord::new(Uuid::now_v7().to_string(), from.as_str(), target.as_str());
+        if retry.is_some_and(|record| record.sticky_no_restore) {
+            run.sticky_no_restore = true;
+        }
         run.state = State::Downloading;
         run.step(format!("request accepted: target {target}"));
         record::save(&self.config.state, &run)
             .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
         let run_id = run.id.clone();
-        match self.prepare(&mut run, &target).await {
+        match self.prepare(&mut run, &target, retry.is_some()).await {
             Ok(()) => Ok(ApplyAccepted { run_id }),
             Err(refusal) => {
                 fail(&self.config.state, &mut run, &refusal)
@@ -200,7 +207,12 @@ impl Serve {
         }
     }
 
-    async fn prepare(&self, run: &mut RunRecord, target: &Version) -> Result<(), Refusal> {
+    async fn prepare(
+        &self,
+        run: &mut RunRecord,
+        target: &Version,
+        retry: bool,
+    ) -> Result<(), Refusal> {
         let release_dir = self.config.state.join(format!("release-{}", target));
         if release_dir.exists() {
             fs::remove_dir_all(&release_dir)
@@ -269,8 +281,11 @@ impl Serve {
         record::save(&self.config.state, run)
             .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
 
+        // При повторе файлы установки могли уже стать новыми: сверять их с работающими
+        // контейнерами нечего, но каталог и версии берутся из меток того же запуска.
         let environment =
-            preflight::reproduce(&self.config.docker, &self.check, &self.config.state).await?;
+            preflight::reproduce(&self.config.docker, &self.check, &self.config.state, !retry)
+                .await?;
         let (stack, updater_image) = self.new_stack(&release_dir).await?;
         let mut images = stack;
         images.push(updater_image.clone());
@@ -278,6 +293,26 @@ impl Serve {
         images.dedup();
         preflight::check_disk(&self.config.docker, &self.check, &environment, &images).await?;
         run.step("disk space is sufficient");
+
+        // Новый helper запускается из образа, закреплённого в проверенном compose.updater.yaml.
+        run.step("pulling the new updater image");
+        record::save(&self.config.state, run)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_write"))?;
+        let pull = self
+            .config
+            .docker
+            .run(
+                Invocation::args(&["pull", &updater_image])
+                    .timeout(crate::updater::serve::IMAGE_PULL_TIMEOUT),
+            )
+            .await
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "updater_image_pull"))?;
+        if !pull.succeeded() {
+            return Err(Refusal::with_detail(
+                codes::UNAVAILABLE,
+                "updater_image_pull",
+            ));
+        }
 
         let name = self.helper_name(target).await;
         let args = helper_argv(&self.check, &name, &run.id, &updater_image);
