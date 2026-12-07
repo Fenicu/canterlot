@@ -1501,6 +1501,8 @@ pub struct ModelView {
     pub images: Option<bool>,
     /// Окно контекста модели в токенах, если харнесс его знает.
     pub context_window: Option<u64>,
+    /// Цены модели нулевые (сейчас только OpenCode); `null`: харнесс или воркер этого не знает.
+    pub free: Option<bool>,
     /// Во что псевдоним разрешился на этой машине в последний раз; нет — не наблюдали.
     pub resolved: Option<crate::model_resolution::ResolutionView>,
 }

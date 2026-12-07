@@ -1873,7 +1873,8 @@ async fn machine_report_slash_catalog_reaches_the_machine_snapshot(f: &mut Fixtu
     );
 }
 
-// Картинки и окно контекста у OpenCode свои у каждой модели: отчёт доходит до формы как есть.
+// Картинки, окно контекста и бесплатность у OpenCode свои у каждой модели: отчёт доходит до
+// формы как есть.
 async fn machine_report_keeps_the_per_model_facts(f: &mut Fixture) {
     use canterlot_proto::worker::v1::{HarnessInfo, MachineReport, ModelInfo};
     let report = MachineReport {
@@ -1894,7 +1895,7 @@ async fn machine_report_keeps_the_per_model_facts(f: &mut Fixture) {
                     efforts: vec!["default".into()],
                     images: Some(false),
                     context_window: Some(262_144),
-                    free: None,
+                    free: Some(true),
                 },
                 ModelInfo {
                     id: "opencode-go/old".into(),
@@ -1917,6 +1918,18 @@ async fn machine_report_keeps_the_per_model_facts(f: &mut Fixture) {
     assert_eq!(models[0]["context_window"], 262_144);
     assert!(models[1]["images"].is_null());
     assert!(models[1]["context_window"].is_null());
+    assert_eq!(models[0]["free"], true);
+    assert!(models[1]["free"].is_null());
+    let snapshot = f
+        .request(Method::GET, "/api/v1/snapshot/machines", None, 200)
+        .await;
+    let listed = snapshot["data"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == f.machine.to_string())
+        .unwrap();
+    assert_eq!(listed["harnesses"][0]["models"][0]["free"], true);
 }
 
 async fn create_defaults_to_clean_preset(f: &mut Fixture) {

@@ -178,7 +178,7 @@ pub async fn apply_report_with_capabilities(
         let models: Vec<_> = h
             .models
             .iter()
-            .map(|m| json!({"id":m.id,"title":m.title,"efforts":m.efforts,"images":m.images,"context_window":m.context_window}))
+            .map(|m| json!({"id":m.id,"title":m.title,"efforts":m.efforts,"images":m.images,"context_window":m.context_window,"free":m.free}))
             .collect();
         let catalog: Vec<_> = h
             .catalog

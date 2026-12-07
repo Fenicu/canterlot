@@ -25800,6 +25800,13 @@
               "type": "string"
             }
           },
+          "free": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Цены модели нулевые (сейчас только OpenCode); `null`: харнесс или воркер этого не знает."
+          },
           "id": {
             "type": "string"
           },

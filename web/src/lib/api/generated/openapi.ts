@@ -5332,6 +5332,8 @@ export interface components {
              */
             context_window?: number | null;
             efforts: string[];
+            /** @description Цены модели нулевые (сейчас только OpenCode); `null`: харнесс или воркер этого не знает. */
+            free?: boolean | null;
             id: string;
             /** @description Модель принимает картинки; `null`: у харнесса это не свойство модели. */
             images?: boolean | null;
