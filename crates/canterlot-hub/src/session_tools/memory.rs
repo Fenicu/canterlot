@@ -93,6 +93,57 @@ async fn actor_of(conn: &mut PgConnection, caller: &Caller) -> Result<Actor, Too
     })
 }
 
+/// Права вызывающего на запись по действующему режиму сессии: более узкому из
+/// применённого и ожидающего (`owner` при пустом режиме, как у запуска).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteRight {
+    /// `read_only`: не пишет вовсе.
+    None,
+    /// Любой режим кроме `bypass`: создаёт, но меняет только свои записи.
+    Own,
+    /// `bypass`: меняет и архивирует любую запись своего домена.
+    Any,
+}
+
+async fn write_right(conn: &mut PgConnection, caller: &Caller) -> Result<WriteRight, ToolError> {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "select permission_mode, pending_settings->>'permission_mode'
+         from conversations where id = $1",
+    )
+    .bind(caller.conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (mode, pending) = row.unwrap_or_default();
+    Ok(match super::spawn::parent_mode(&mode, pending.as_deref()) {
+        "read_only" => WriteRight::None,
+        "bypass" => WriteRight::Any,
+        _ => WriteRight::Own,
+    })
+}
+
+/// Узкий режим меняет только записи, созданные этим разговором. Запись без автора
+/// (`created_by` без `conversation_id`, например из импорта) считается чужой.
+async fn check_own(
+    conn: &mut PgConnection,
+    scope: &MemoryScope,
+    caller: &Caller,
+    id: Uuid,
+) -> Result<(), ToolError> {
+    let entry = store::get(conn, scope, id, false)
+        .await?
+        .ok_or_else(|| fail(MemoryError::NotFound))?;
+    let mine = caller.conversation_id.to_string();
+    if entry
+        .created_by
+        .get("conversation_id")
+        .and_then(Value::as_str)
+        != Some(mine.as_str())
+    {
+        return Err(ToolError::new(ToolErrorCode::MemoryNotOwned));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
@@ -218,6 +269,9 @@ pub async fn write(
     };
     let mut tx = db::begin(&context.pool).await?;
     let scope = scope_of(&mut tx, caller).await?;
+    if write_right(&mut tx, caller).await? == WriteRight::None {
+        return Err(ToolError::new(ToolErrorCode::ReadOnlySession));
+    }
     let actor = actor_of(&mut tx, caller).await?;
     let written = store::write(&mut tx, &scope, actor, new, &context.memory).await?;
     tx.commit().await?;
@@ -266,6 +320,11 @@ pub async fn update(
     };
     let mut tx = db::begin(&context.pool).await?;
     let scope = scope_of(&mut tx, caller).await?;
+    match write_right(&mut tx, caller).await? {
+        WriteRight::None => return Err(ToolError::new(ToolErrorCode::ReadOnlySession)),
+        WriteRight::Own => check_own(&mut tx, &scope, caller, id).await?,
+        WriteRight::Any => {}
+    }
     let actor = actor_of(&mut tx, caller).await?;
     let written = store::update(
         &mut tx,
@@ -298,6 +357,11 @@ pub async fn delete(
     let id = parse_id(&args.id)?;
     let mut tx = db::begin(&context.pool).await?;
     let scope = scope_of(&mut tx, caller).await?;
+    match write_right(&mut tx, caller).await? {
+        WriteRight::None => return Err(ToolError::new(ToolErrorCode::ReadOnlySession)),
+        WriteRight::Own => check_own(&mut tx, &scope, caller, id).await?,
+        WriteRight::Any => {}
+    }
     let actor = actor_of(&mut tx, caller).await?;
     let written = store::archive(
         &mut tx,

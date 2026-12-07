@@ -85,6 +85,10 @@ export function refusalLine(refusal: MemoryRefusal): string {
       return refusal.field ? `Отказ: неверное поле ${refusal.field}` : 'Отказ: неверное поле';
     case 'memory_unavailable':
       return 'Отказ: у этой сессии нет памяти';
+    case 'read_only_session':
+      return 'Отказ: режим только читает';
+    case 'memory_not_owned':
+      return 'Отказ: запись создала другая сессия';
     case '':
       return 'Отказ: вызов не удался';
     default:

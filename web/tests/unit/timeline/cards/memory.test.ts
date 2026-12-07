@@ -205,6 +205,8 @@ describe('memory_write', () => {
     ['domain_full: The memory of this domain is full {"limit":500}', 'Отказ: память домена заполнена'],
     ['bad_level: This session has no project, so project level is not possible', 'Отказ: у сессии нет проекта, запись только на весь домен'],
     ['memory_unavailable: This session has no memory', 'Отказ: у этой сессии нет памяти'],
+    ['read_only_session: A read-only session cannot do this', 'Отказ: режим только читает'],
+    ['memory_not_owned: Only entries this session created can be changed in this mode', 'Отказ: запись создала другая сессия'],
     ['something_new: Strange', 'Отказ: something_new']
   ])('refusal_%#_reads_%s', (output, line) => {
     expect(card<MemoryWriteData>(failed('mcp__canterlot__memory_write', input, output))!.line).toBe(line);

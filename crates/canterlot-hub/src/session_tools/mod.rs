@@ -166,6 +166,8 @@ pub enum ToolErrorCode {
     BadLevel,
     Invalid,
     MemoryUnavailable,
+    /// Узкий режим меняет только записи, созданные этим разговором.
+    MemoryNotOwned,
     /// `job_run` требует режим `bypass` у вызывающей сессии.
     ModeTooNarrow,
     /// Чужая, несуществующая и скрытая сменой домена задача отвечают одинаково.
@@ -174,7 +176,7 @@ pub enum ToolErrorCode {
 }
 
 impl ToolErrorCode {
-    pub const ALL: [Self; 52] = [
+    pub const ALL: [Self; 53] = [
         Self::UnknownTool,
         Self::SessionNotFound,
         Self::ReadOnlySession,
@@ -224,6 +226,7 @@ impl ToolErrorCode {
         Self::BadLevel,
         Self::Invalid,
         Self::MemoryUnavailable,
+        Self::MemoryNotOwned,
         Self::ModeTooNarrow,
         Self::JobNotFound,
         Self::Internal,
@@ -280,6 +283,7 @@ impl ToolErrorCode {
             Self::BadLevel => "bad_level",
             Self::Invalid => "invalid",
             Self::MemoryUnavailable => "memory_unavailable",
+            Self::MemoryNotOwned => "memory_not_owned",
             Self::ModeTooNarrow => "mode_too_narrow",
             Self::JobNotFound => "job_not_found",
             Self::Internal => "internal_error",
@@ -343,6 +347,7 @@ impl ToolErrorCode {
             Self::BadLevel => "This session has no project, so project level is not possible",
             Self::Invalid => "Invalid memory field",
             Self::MemoryUnavailable => "This session has no memory",
+            Self::MemoryNotOwned => "Only entries this session created can be changed in this mode",
             Self::ModeTooNarrow => "This session's permission mode is too narrow to run commands",
             Self::JobNotFound => "No such job in this session",
             Self::Internal => "The hub could not complete the call, try later",
@@ -455,6 +460,9 @@ impl ToolErrorCode {
             Self::BadLevel => "Pass level domain, or write from a session that has a project.",
             Self::Invalid => "Fix the named field and call again.",
             Self::MemoryUnavailable => "Continue without memory; do not retry.",
+            Self::MemoryNotOwned => {
+                "Write a new entry, or ask the owner to switch this session to bypass mode."
+            }
             Self::ModeTooNarrow => {
                 "Ask the owner to switch this session to bypass mode, or run the command another way."
             }

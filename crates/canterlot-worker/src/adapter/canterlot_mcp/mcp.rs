@@ -226,7 +226,9 @@ pub const JOB_TOOLS: [&str; 5] = [
 
 /// Инструменты, которые в режимах `ask` и `read_only` не спрашивают владельца ни у Claude Code,
 /// ни у OpenCode: чтение и поиск по истории, подписка и ожидание, свои будильники и своя доска плана. Они не
-/// меняют чужие сессии и не тратят лимиты; права на чужие сессии проверяет хаб. Всё, что
+/// меняют чужие сессии и не тратят лимиты; права на чужие сессии проверяет хаб. Права на
+/// запись в память по режиму (`read_only` не пишет, узкие режимы меняют только свои записи)
+/// тоже проверяет хаб, поэтому здесь память не спрашивает владельца. Всё, что
 /// действует на другую сессию или тратит деньги и лимиты (`session_spawn`, `session_send`,
 /// `session_interrupt`, `session_stop`, `session_accept`, `spawn_cancel`, `nudge_set`,
 /// `nudge_clear`, `share_file`, `canterlot_preset_save`, `canterlot_preset_apply`,
@@ -411,13 +413,13 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
             "Read one memory entry in full, with its version and provenance. Any id found by memory_search is allowed, including entries of other projects of this domain. An id outside this domain answers not_found, the same as a missing one. Read-only."
         }
         "memory_write" => {
-            "Write a memory entry visible to every agent of this domain: a lesson learned, an owner preference, a decision, an environment fact. Never put credentials, tokens, keys or passwords in it (a secret is refused with looks_like_secret; use secret_request to ask the owner). Prefer memory_update of an existing entry over a new one: the subject must be unique among active entries, otherwise subject_exists names the existing id and version. `level` is `project` (this session's project, the default) or `domain` (all projects of the domain). Subject: one line, up to 160 characters; body: up to 8 KB. Limits: 60 writes per hour per session and 2000 active entries per domain."
+            "Write a memory entry visible to every agent of this domain: a lesson learned, an owner preference, a decision, an environment fact. Never put credentials, tokens, keys or passwords in it (a secret is refused with looks_like_secret; use secret_request to ask the owner). Prefer memory_update of an existing entry over a new one: the subject must be unique among active entries, otherwise subject_exists names the existing id and version. `level` is `project` (this session's project, the default) or `domain` (all projects of the domain). Subject: one line, up to 160 characters; body: up to 8 KB. Limits: 60 writes per hour per session and 2000 active entries per domain. The hub refuses every write from a read-only session (read_only_session); other modes may create entries."
         }
         "memory_update" => {
-            "Change an entry of this session's project or a domain-wide one: pass the `expected_version` you read with memory_get or memory_search; a stale version answers version_conflict with the current one. Pass only the fields to change; `valid_until: null` clears the expiry. The previous state is kept in the entry's history."
+            "Change an entry of this session's project or a domain-wide one: pass the `expected_version` you read with memory_get or memory_search; a stale version answers version_conflict with the current one. Pass only the fields to change; `valid_until: null` clears the expiry. The previous state is kept in the entry's history. In a read-only session this is refused (read_only_session); in any mode other than bypass only an entry created by this session can be changed (memory_not_owned otherwise)."
         }
         "memory_delete" => {
-            "Archive an entry that is wrong or outdated, with the `expected_version` you read. The owner can restore it; an agent cannot. Prefer memory_update to fix an entry instead of deleting it."
+            "Archive an entry that is wrong or outdated, with the `expected_version` you read. The owner can restore it; an agent cannot. Prefer memory_update to fix an entry instead of deleting it. In a read-only session this is refused (read_only_session); in any mode other than bypass only an entry created by this session can be archived (memory_not_owned otherwise)."
         }
         "secret_request" => {
             "Ask the owner for a secret: a password, token or key. You get `{request_id, status: \"requested\"}` at once; the answer arrives later as a [canterlot] message with the path of a file on this machine. End the turn if you cannot proceed without the value. Read the value from the file only inside the command that needs it, and prefer passing the file path or stdin over `$(cat …)`: substitution strips trailing newlines and shows the value in the process list. Never print the value. Do not repeat the call for the same secret while it is open, and do not put the value in `name` or `purpose`: both go to the owner's card and to logs. The file expires in 24 hours; the owner may revoke it or decline the request."

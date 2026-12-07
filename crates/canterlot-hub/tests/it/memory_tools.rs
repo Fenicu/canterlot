@@ -95,6 +95,22 @@ impl Fx {
         session_tools::call(&self.context(), caller, tool, arguments).await
     }
 
+    /// Действующий и ожидающий режим сессии: `pending` вступает со следующего хода.
+    async fn set_mode(&self, caller: &Caller, mode: &str, pending: Option<&str>) {
+        sqlx::query(
+            "update conversations set permission_mode=$2,
+               pending_settings=case when $3::text is null then '{}'::jsonb
+                 else jsonb_build_object('permission_mode',$3) end
+             where id=$1",
+        )
+        .bind(caller.conversation_id)
+        .bind(mode)
+        .bind(pending)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+
     async fn write(&self, caller: &Caller, subject: &str, body: &str, level: &str) -> Uuid {
         let written = self
             .call(
@@ -291,6 +307,118 @@ async fn include_other_projects_stays_in_domain_and_allows_get(pool: PgPool) {
     ] {
         assert_eq!(error(refused).code, Code::NotFound);
     }
+}
+
+/// `read_only` не пишет вовсе; чтение остаётся. Ожидающий `read_only` сужает
+/// действующий `bypass` со следующего хода.
+async fn read_only_refuses_memory_writes_and_keeps_reads(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let author = fx.session(Some("work"), Some(WORK_A)).await;
+    let id = fx.write(&author, "Shared note", "text", "project").await;
+    let reader = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.set_mode(&reader, "read_only", None).await;
+    for (tool, arguments) in [
+        (
+            "memory.write",
+            json!({"kind": "gotcha", "subject": "New", "body": "b"}),
+        ),
+        (
+            "memory.update",
+            json!({"id": id, "expected_version": 1, "body": "x"}),
+        ),
+        ("memory.delete", json!({"id": id, "expected_version": 1})),
+    ] {
+        let refused = error(fx.call(&reader, tool, arguments).await);
+        assert_eq!(refused.code, Code::ReadOnlySession, "{tool}");
+    }
+    let got = fx
+        .call(&reader, "memory.get", json!({"id": id}))
+        .await
+        .unwrap();
+    assert_eq!(got["id"], json!(id));
+    let found = fx
+        .call(&reader, "memory.search", json!({"query": "shared"}))
+        .await
+        .unwrap();
+    assert_eq!(found["count"], json!(1));
+
+    let narrowed = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.set_mode(&narrowed, "bypass", Some("read_only")).await;
+    let refused = error(
+        fx.call(
+            &narrowed,
+            "memory.write",
+            json!({"kind": "gotcha", "subject": "Pending", "body": "b"}),
+        )
+        .await,
+    );
+    assert_eq!(refused.code, Code::ReadOnlySession);
+}
+
+/// `ask` создаёт записи, но меняет и архивирует только созданные своим разговором.
+async fn ask_creates_and_changes_only_its_own_entries(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let first = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.set_mode(&first, "ask", None).await;
+    let second = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.set_mode(&second, "ask", None).await;
+    let foreign = fx.write(&first, "Ask note", "text", "project").await;
+    let refused = error(
+        fx.call(
+            &second,
+            "memory.update",
+            json!({"id": foreign, "expected_version": 1, "body": "overwritten"}),
+        )
+        .await,
+    );
+    assert_eq!(refused.code, Code::MemoryNotOwned);
+    let archived = error(
+        fx.call(
+            &second,
+            "memory.delete",
+            json!({"id": foreign, "expected_version": 1}),
+        )
+        .await,
+    );
+    assert_eq!(archived.code, Code::MemoryNotOwned);
+    let own = fx.write(&second, "Second note", "text", "project").await;
+    let updated = fx
+        .call(
+            &second,
+            "memory.update",
+            json!({"id": own, "expected_version": 1, "body": "new text"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["version"], json!(2));
+}
+
+/// `bypass` меняет и архивирует чужую запись своего домена.
+async fn bypass_changes_a_foreign_entry(pool: PgPool) {
+    let fx = Fx::new(pool).await;
+    let author = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.set_mode(&author, "ask", None).await;
+    let id = fx.write(&author, "Shared rule", "old", "project").await;
+    let admin = fx.session(Some("work"), Some(WORK_A)).await;
+    fx.set_mode(&admin, "bypass", None).await;
+    let updated = fx
+        .call(
+            &admin,
+            "memory.update",
+            json!({"id": id, "expected_version": 1, "body": "new"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["version"], json!(2));
+    let archived = fx
+        .call(
+            &admin,
+            "memory.delete",
+            json!({"id": id, "expected_version": 2}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(archived["status"], json!("archived"));
 }
 
 async fn null_domain_caller_gets_memory_unavailable(pool: PgPool) {
@@ -1457,6 +1585,9 @@ async fn memory_tool_access_cases() {
     run_cases!(pool.clone(), before = restore;
         search_get_update_delete_never_cross_domain_guessed_id_is_not_found,
         include_other_projects_stays_in_domain_and_allows_get,
+        read_only_refuses_memory_writes_and_keeps_reads,
+        ask_creates_and_changes_only_its_own_entries,
+        bypass_changes_a_foreign_entry,
         null_domain_caller_gets_memory_unavailable,
         write_returns_id_version_level_domain,
         same_subject_active_is_subject_exists_with_id,
