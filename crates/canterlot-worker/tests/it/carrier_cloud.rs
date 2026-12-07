@@ -40,6 +40,13 @@ use crate::{
 
 const WORKER: &str = env!("CARGO_BIN_EXE_canterlot-worker");
 const WAIT: Duration = Duration::from_secs(40);
+/// Срок подготовки окна по умолчанию. Успешный путь (проверки SSH, туннель, скрипт) под
+/// нагрузкой диска идёт секунды: короткий срок переводил окно в отказ, и тест ждал «started»
+/// до WAIT.
+const READY: Duration = Duration::from_secs(20);
+/// Срок для тестов, которые проверяют сам срок. Он покрывает шаги до проверяемого (проба
+/// SSH, туннель, запуск скрипта): при нагрузке load1 около 20 они уже идут до 2,3 с.
+const DEADLINE: Duration = Duration::from_secs(8);
 
 fn test_timings() -> Timings {
     Timings {
@@ -147,7 +154,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             assigned: true,
-            ready_timeout: Duration::from_secs(4),
+            ready_timeout: READY,
             preinstalled: true,
             marker_probe_failures: None,
         }
@@ -463,7 +470,7 @@ async fn until(what: &str, mut check: impl FnMut() -> bool) {
 }
 
 async fn wait_outcome(fx: &Fixture, code: &str) -> AttachOutcome {
-    tokio::time::timeout(WAIT, async {
+    let found = tokio::time::timeout(WAIT, async {
         loop {
             let notified = fx.cloud.changed().notified();
             tokio::pin!(notified);
@@ -480,8 +487,11 @@ async fn wait_outcome(fx: &Fixture, code: &str) -> AttachOutcome {
             notified.await;
         }
     })
-    .await
-    .expect("attach outcome in time")
+    .await;
+    found.unwrap_or_else(|_| {
+        let seen: Vec<_> = fx.cloud.outcomes().iter().map(|o| o.code()).collect();
+        panic!("no {code} outcome in time, seen: {seen:?}")
+    })
 }
 
 fn write_marker(fx: &Fixture) {
@@ -568,6 +578,7 @@ async fn a_wrong_host_key_is_rejected_before_anything_is_installed() {
 async fn a_missing_marker_times_out_within_the_deadline() {
     let fx = Fixture::start(Options {
         preinstalled: false,
+        ready_timeout: DEADLINE,
         ..Options::default()
     })
     .await;
@@ -754,7 +765,11 @@ async fn a_failing_prepare_script_reports_the_code_and_stops_the_worker() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prepare_script_that_outlives_the_deadline_is_killed() {
-    let fx = Fixture::start(Options::default()).await;
+    let fx = Fixture::start(Options {
+        ready_timeout: DEADLINE,
+        ..Options::default()
+    })
+    .await;
     write_marker(&fx);
     let command = fx.attach_scripted(
         "window-prepare-slow",
@@ -854,7 +869,11 @@ fn hung_prepare_sleep() -> bool {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hung_prepare_script_is_killed_with_its_children() {
-    let fx = Fixture::start(Options::default()).await;
+    let fx = Fixture::start(Options {
+        ready_timeout: DEADLINE,
+        ..Options::default()
+    })
+    .await;
     write_marker(&fx);
     // Фоновый сон игнорирует HUP: после обрыва сеанса sshd он пережил бы смерть оболочки,
     // и снять его можно только вместе со всей группой процессов скрипта.
