@@ -20,7 +20,9 @@
   const now = $derived(data.error ? null : liveTask(plan, call.conversationId, { id: data.task?.id, number: data.number }));
   // Задача ушла дальше после этой правки: справа её состояние сейчас, тоном экрана плана.
   const after = $derived(data.to ?? data.task?.state ?? null);
-  const since = $derived(now && after && now.state !== after ? now.state : null);
+  // Живой план приходит событиями хаба и может отставать от ответа вызова: «ушла дальше» говорит только ревизия новее ответа.
+  const answered = $derived(data.task?.revision ?? null);
+  const since = $derived(!running && answered !== null && now && now.revision > answered && after && now.state !== after ? now.state : null);
   const status = $derived(since ? `сейчас ${STATE_WORD[since]}` : (word?.word ?? ''));
   const findingsKey = $derived(`plan-findings:${call.block.id}`);
   const findingsOpen = $derived(env.folds.isOpen(findingsKey));

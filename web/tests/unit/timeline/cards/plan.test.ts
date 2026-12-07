@@ -90,6 +90,13 @@ describe('plan_update', () => {
     expect(updateTail({ ...same.data, unchanged: false, to: null, edits: [] })).toBe('обновлена');
   });
 
+  it('keeps_the_revision_of_the_answer', () => {
+    const answered = card<PlanUpdateData>(made('mcp__canterlot__plan_update', { number: 5, state: 'done' }, hub({ status: 'updated', task: task(5, 'Отчёты', 'done', { revision: 7 }) })))!;
+    expect(answered.data.task?.revision).toBe(7);
+    const bare = card<PlanUpdateData>(made('mcp__canterlot__plan_update', { number: 5, state: 'done' }, hub({ status: 'updated', task: { number: 5, state: 'done' } })))!;
+    expect(bare.data.task?.revision).toBeNull();
+  });
+
   it('errors_read_in_russian', () => {
     const missing = card<PlanUpdateData>(failed('mcp__canterlot__plan_update', { number: 9, state: 'done' }, 'plan_task_not_found: Your plan has no task #9; plan_list shows the numbers'))!;
     expect(missing.line).toBe('План: задача #9 не обновлена');

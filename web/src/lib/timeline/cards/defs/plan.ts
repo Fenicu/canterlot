@@ -23,6 +23,8 @@ export interface PlanCardTask {
   note: string;
   blocker: string;
   findings: string[];
+  /** Ревизия задачи после вызова; у задачи из входа и у ответа без неё — `null`. */
+  revision: number | null;
 }
 
 function taskOf(value: Json | undefined): PlanCardTask | null {
@@ -36,7 +38,8 @@ function taskOf(value: Json | undefined): PlanCardTask | null {
     state: planState(value.state),
     note: str(value.note).trim(),
     blocker: str(value.blocker).trim(),
-    findings: strings(value.findings)
+    findings: strings(value.findings),
+    revision: num(value.revision)
   };
 }
 
@@ -140,7 +143,7 @@ export const planAdd: CardLogic<PlanAddData> = {
     const tasks =
       answered.length > 0
         ? answered
-        : asked.map((task, index) => ({ id: '', number: numbers[index] ?? 0, title: str(task.title).trim(), state: numbers[index] ? ('waiting' as const) : null, note: str(task.note).trim(), blocker: '', findings: [] }));
+        : asked.map((task, index) => ({ id: '', number: numbers[index] ?? 0, title: str(task.title).trim(), state: numbers[index] ? ('waiting' as const) : null, note: str(task.note).trim(), blocker: '', findings: [], revision: null }));
     return { tasks, count: Math.max(asked.length, tasks.length), error: errorOf(call) };
   },
   summary(call, data) {
