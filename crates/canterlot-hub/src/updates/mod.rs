@@ -3,13 +3,18 @@
 //! Только compose-установки: у остальных свой способ обновления, и в сеть за них хаб не
 //! ходит. Выключатель — `CANTERLOT_RELEASE_CHECK=off` в `.env`, он попадает сюда через
 //! `hub.toml`, который пишет `bootstrap`.
+//!
+//! Кнопка обновления говорит с отдельным контейнером-обновлялкой по unix-сокету; пока
+//! владелец не включил `compose.updater.yaml`, сокета нет и кнопки нет.
 
 pub mod discovery;
+pub mod updater_client;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-pub use discovery::{Checker, ManualError, Outcome};
+pub use discovery::{ApplyError, Checker, ManualError, Outcome};
+pub use updater_client::{ApplyOutcome, ClientError, SOCKET_PATH};
 
 /// Последний выпуск, о котором стоит сказать владельцу.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -46,5 +51,21 @@ pub struct UpdatesView {
     pub checked_at: Option<String>,
     /// Код последней неудачной проверки; удачная его стирает.
     pub check_error: Option<String>,
+    /// Сколько сессий идёт: их прервёт остановка стека при обновлении.
+    pub running_sessions: u32,
     pub updater: UpdaterView,
+}
+
+/// Тело `POST /api/v1/hub-release/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyBody {
+    /// Целевая версия; должна совпадать с последним известным выпуском.
+    pub version: String,
+}
+
+/// Ответ `POST /api/v1/hub-release/apply`: заведённый ход обновления.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ApplyView {
+    pub run_id: String,
 }

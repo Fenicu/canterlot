@@ -192,6 +192,18 @@ error_codes! {
     SubjectExists => "subject_exists", 409, Browser, Never, "Запись с такой темой уже есть";
     DomainFull => "domain_full", 409, Browser, AfterCondition, "В домене слишком много записей памяти";
     BadLevel => "bad_level", 422, Browser, Never, "Уровень проекта требует проект";
+    NotLatest => "not_latest", 409, Browser, Never, "Просили не последний выпуск или выпуск не новее установленного";
+    NotEnabled => "not_enabled", 409, Browser, Never, "Обновлялка не включена в установке";
+    Unavailable => "unavailable", 409, Browser, AfterCondition, "Обновлялка недоступна";
+    Running => "running", 409, Browser, AfterCondition, "Обновление уже идёт";
+    HalfUpdated => "half_updated", 409, Browser, Never, "Файлы установки не совпадают с версией хаба";
+    DowngradeRefused => "downgrade_refused", 409, Browser, Never, "Обновление только вперёд: выпуск не новее установленного";
+    UnknownRelease => "unknown_release", 409, Browser, Never, "Выпуск не найден среди файлов релиза";
+    NoRestore => "no_restore", 409, Browser, Never, "Этот выпуск уже пробовали: откат запрещён";
+    EnvironmentMismatch => "environment_mismatch", 409, Browser, Never, "Окружение установки не совпадает с запущенными контейнерами";
+    LowDisk => "low_disk", 409, Browser, AfterCondition, "Не хватает места для обновления";
+    VerifyFailed => "verify_failed", 409, Browser, Never, "Файлы выпуска не прошли проверку";
+    FileDropped => "file_dropped", 409, Browser, Never, "В новом выпуске нет файла, который использует установка";
 }
 
 /// Причины отказа в `details.reason` и код, с которым каждая уходит владельцу:

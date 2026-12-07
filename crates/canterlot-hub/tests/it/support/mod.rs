@@ -9,3 +9,4 @@ pub mod task3;
 pub mod task5;
 pub mod task7;
 pub mod task9;
+pub mod updater;

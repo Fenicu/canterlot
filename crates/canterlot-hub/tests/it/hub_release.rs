@@ -428,7 +428,9 @@ async fn check_endpoint_owner_only_and_rate_limited() {
     deps.release_check = release_check;
     let router = http::router(AppState::new(deps));
 
-    let anonymous = TestClient::in_process(router.clone());
+    let anonymous = TestClient::in_process(router.clone())
+        .with_header("Origin", testkit::TEST_ORIGIN)
+        .with_header("X-Canterlot-Client", "1");
     let denied = anonymous
         .send(axum::http::Method::GET, "/api/v1/hub-release", None, None)
         .await;
@@ -447,6 +449,7 @@ async fn check_endpoint_owner_only_and_rate_limited() {
             "latest": null,
             "checked_at": null,
             "check_error": null,
+            "running_sessions": 0,
             "updater": {"available": false, "reason": "not_enabled", "run": null}
         })
     );
@@ -483,4 +486,295 @@ async fn check_endpoint_owner_only_and_rate_limited() {
     let body: Value = again.json();
     assert_eq!(body["error"]["code"], "too_many_requests");
     assert_eq!(fake.hits(), 1);
+}
+
+const APPLY: &str = "/api/v1/hub-release/apply";
+
+/// Следующая версия после текущей хаба: её и предлагает обновлялка.
+fn next_version() -> String {
+    let mut parts: Vec<u32> = env!("CARGO_PKG_VERSION")
+        .split('.')
+        .map(|part| part.parse().expect("canonical package version"))
+        .collect();
+    parts[2] += 1;
+    format!("{}.{}.{}", parts[0], parts[1], parts[2])
+}
+
+async fn set_release(pool: &PgPool, version: &str) {
+    sqlx::query(
+        "insert into release_check(id, version, tag, published_at, notes, checked_at)
+         values (1, $1, $2, now(), 'Заметки', now())
+         on conflict (id) do update set
+             version = excluded.version,
+             tag = excluded.tag,
+             published_at = excluded.published_at,
+             notes = excluded.notes,
+             checked_at = excluded.checked_at",
+    )
+    .bind(version)
+    .bind(format!("v{version}"))
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn updater_checker(pool: &PgPool, socket: std::path::PathBuf) -> Arc<Checker> {
+    Arc::new(
+        Checker::new(
+            pool.clone(),
+            &UpdatesConfig { check: true },
+            DeploymentKind::Compose,
+        )
+        .with_updater_socket(socket),
+    )
+}
+
+async fn owner_router(pool: &PgPool, checker: Arc<Checker>) -> axum::Router {
+    let (mut deps, _dir) =
+        testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+    deps.release_check = checker;
+    http::router(AppState::new(deps))
+}
+
+#[tokio::test]
+async fn apply_requires_owner_session_not_agent_token() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let version = next_version();
+    set_release(&pool, &version).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let body = Some(json!({"version": version}));
+
+    let anonymous = TestClient::in_process(router.clone())
+        .with_header("Origin", testkit::TEST_ORIGIN)
+        .with_header("X-Canterlot-Client", "1");
+    let denied = anonymous
+        .send(axum::http::Method::POST, APPLY, Some("anon"), body.clone())
+        .await;
+    assert_eq!(denied.status, 401);
+
+    // Токен машины воркера — не сеанс владельца: заголовок не даёт личности.
+    let agent = TestClient::in_process(router.clone())
+        .with_header("Origin", testkit::TEST_ORIGIN)
+        .with_header("X-Canterlot-Client", "1")
+        .with_header("Authorization", "Bearer machine-token");
+    let denied = agent
+        .send(axum::http::Method::POST, APPLY, Some("agent"), body.clone())
+        .await;
+    assert_eq!(
+        denied.status,
+        401,
+        "{}",
+        String::from_utf8_lossy(&denied.body)
+    );
+    assert!(fake.apply_requests().is_empty());
+
+    // Сеанс владельца без ключа идемпотентности — некорректный запрос.
+    let owner = TestClient::in_process(router).as_owner();
+    let missing = owner
+        .send(axum::http::Method::POST, APPLY, None, body.clone())
+        .await;
+    assert_eq!(missing.status, 400);
+    assert_eq!(missing.json::<Value>()["error"]["code"], "invalid_request");
+
+    let accepted = owner
+        .send(axum::http::Method::POST, APPLY, Some("owner"), body)
+        .await;
+    assert_eq!(accepted.status, 202);
+    assert_eq!(accepted.json::<Value>()["run_id"], "run-1");
+    assert_eq!(fake.apply_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn apply_only_latest_and_newer() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+
+    for (key, version) in [
+        ("older", "0.0.1".to_owned()),
+        ("current", env!("CARGO_PKG_VERSION").to_owned()),
+        ("not_latest", "999999.999999.999999".to_owned()),
+    ] {
+        let refused = owner
+            .send(
+                axum::http::Method::POST,
+                APPLY,
+                Some(key),
+                Some(json!({"version": version})),
+            )
+            .await;
+        assert_eq!(refused.status, 409, "{version}");
+        assert_eq!(
+            refused.json::<Value>()["error"]["code"],
+            "not_latest",
+            "{version}"
+        );
+    }
+    assert!(fake.apply_requests().is_empty());
+
+    // Выпуск не новее текущего: даже совпадая с последним, он не обновление.
+    set_release(&pool, env!("CARGO_PKG_VERSION")).await;
+    let same = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("same"),
+            Some(json!({"version": env!("CARGO_PKG_VERSION")})),
+        )
+        .await;
+    assert_eq!(same.status, 409);
+    assert_eq!(same.json::<Value>()["error"]["code"], "not_latest");
+
+    set_release(&pool, &latest).await;
+    let accepted = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("latest"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(accepted.status, 202);
+    assert_eq!(fake.apply_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn apply_twice_returns_running() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    fake.set_status(crate::support::updater::status(
+        crate::support::updater::run("applying", false),
+    ));
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let body = Some(json!({"version": latest}));
+
+    let first = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("tab-one"),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(first.status, 202);
+    let run_id = first.json::<Value>()["run_id"].clone();
+
+    // Вторая вкладка с другим ключом: обновлялка уже занята и отказывает.
+    fake.set_apply(409, json!({"code": "running"}));
+    let second = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("tab-two"),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(second.status, 409);
+    assert_eq!(second.json::<Value>()["error"]["code"], "running");
+
+    // Повтор с тем же ключом возвращает прежний ответ, не трогая обновлялку.
+    let replay = owner
+        .send(axum::http::Method::POST, APPLY, Some("tab-one"), body)
+        .await;
+    assert_eq!(replay.status, 202);
+    assert_eq!(replay.json::<Value>()["run_id"], run_id);
+    assert_eq!(fake.apply_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn updater_absent_reports_not_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let checker = updater_checker(&pool, dir.path().join("updater.sock"));
+    let router = owner_router(&pool, checker.clone()).await;
+
+    let view = checker.view().await.unwrap();
+    assert!(!view.updater.available);
+    assert_eq!(view.updater.reason.as_deref(), Some("not_enabled"));
+    assert_eq!(view.updater.run, None);
+
+    let owner = TestClient::in_process(router).as_owner();
+    let refused = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("absent"),
+            Some(json!({"version": latest})),
+        )
+        .await;
+    assert_eq!(refused.status, 409);
+    assert_eq!(refused.json::<Value>()["error"]["code"], "not_enabled");
+}
+
+#[tokio::test]
+async fn status_polled_while_running() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    fake.set_status(crate::support::updater::status(
+        crate::support::updater::run("applying", false),
+    ));
+    let pool = testkit::db().await;
+    let checker = Arc::new(
+        Checker::new(
+            pool.clone(),
+            &UpdatesConfig { check: true },
+            DeploymentKind::Compose,
+        )
+        .with_updater_socket(fake.socket())
+        .with_updater_poll_interval(std::time::Duration::from_millis(20)),
+    );
+
+    let first = checker.view().await.unwrap();
+    assert!(first.updater.available, "{:?}", first.updater.reason);
+    assert_eq!(first.updater.run.as_ref().unwrap()["state"], "applying");
+    assert_eq!(fake.status_requests(), 1);
+
+    // Ход идёт: хаб сам спрашивает `/status` ещё раз, без запросов PWA, и видит конец.
+    fake.set_status(crate::support::updater::status(
+        crate::support::updater::run("done", true),
+    ));
+    fake.wait_status_requests(2).await;
+
+    let finished = checker.view().await.unwrap();
+    assert_eq!(finished.updater.run.as_ref().unwrap()["state"], "done");
+    assert_eq!(finished.updater.run.as_ref().unwrap()["outcome"], "done");
+    assert!(fake.status_requests() >= 2);
+}
+
+#[tokio::test]
+async fn socket_errors_map_to_unavailable() {
+    // Сокет есть, но никто не слушает: отказ соединения — не «не включена».
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("updater.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    drop(listener);
+    let pool = testkit::db().await;
+    let refused = updater_checker(&pool, path);
+    let view = refused.view().await.unwrap();
+    assert!(!view.updater.available);
+    assert_eq!(view.updater.reason.as_deref(), Some("unavailable"));
+    assert_eq!(view.updater.run, None);
+
+    // Чужой протокол в сокете — та же недоступность.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("updater.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            use std::io::Write;
+            let _ = stream.write_all(b"not http at all");
+        }
+    });
+    let garbage = updater_checker(&pool, path);
+    let view = garbage.view().await.unwrap();
+    assert!(!view.updater.available);
+    assert_eq!(view.updater.reason.as_deref(), Some("unavailable"));
 }

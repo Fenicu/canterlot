@@ -125,6 +125,18 @@ const ALL_ERROR_CODES: ErrorCode[] = [
   "outside_root",
   "parent_missing",
   "create_not_allowed",
+  "not_latest",
+  "not_enabled",
+  "unavailable",
+  "running",
+  "half_updated",
+  "downgrade_refused",
+  "unknown_release",
+  "no_restore",
+  "environment_mismatch",
+  "low_disk",
+  "verify_failed",
+  "file_dropped",
 ];
 
 const VALID_ACTIONS: ErrorAction[] = [
@@ -164,7 +176,7 @@ describe("api/errors", () => {
   });
 
   it("error_actions_cover_every_code_in_the_api_error_table", () => {
-    expect(ALL_ERROR_CODES.length).toBe(111);
+    expect(ALL_ERROR_CODES.length).toBe(123);
 
     for (const code of ALL_ERROR_CODES) {
       const err = new ApiError(

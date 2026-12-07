@@ -10,10 +10,11 @@ use std::{
 use axum::http::Method;
 use canterlot_hub::{
     cloud::{YandexClient, YandexConfig, service::CloudService},
-    config::CloudConfig,
+    config::{CloudConfig, DeploymentKind, UpdatesConfig},
     events::CLIENT_KINDS,
     http::{self, AppState, error::ErrorCode, openapi},
     testkit::{self, TestClient, TestResponse},
+    updates::Checker,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -379,6 +380,37 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
     let (mut deps, _dir) =
         testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
     let owner = deps.installation.owner_id;
+    // Обновлялка на временном сокете: маршрут `POST /api/v1/hub-release/apply` входит
+    // в общую проверку ключей идемпотентности и должен отвечать успехом.
+    let updater = crate::support::updater::FakeUpdater::start().await;
+    let apply_version = {
+        let mut parts: Vec<u32> = env!("CARGO_PKG_VERSION")
+            .split('.')
+            .map(|part| part.parse().expect("canonical package version"))
+            .collect();
+        parts[2] += 1;
+        format!("{}.{}.{}", parts[0], parts[1], parts[2])
+    };
+    sqlx::query(
+        "insert into release_check(id, version, tag, published_at, notes, checked_at)
+         values (1, $1, $2, now(), 'Заметки', now())
+         on conflict (id) do update set version = excluded.version, tag = excluded.tag,
+             published_at = excluded.published_at, notes = excluded.notes,
+             checked_at = excluded.checked_at",
+    )
+    .bind(&apply_version)
+    .bind(format!("v{apply_version}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    deps.release_check = Arc::new(
+        Checker::new(
+            pool.clone(),
+            &UpdatesConfig::default(),
+            DeploymentKind::Compose,
+        )
+        .with_updater_socket(updater.socket()),
+    );
     let machine = Uuid::now_v7();
     // Маршруты бюджета и карточки облака требуют включённой службы с ценами провайдера.
     use crate::support::fake_yandex::{FOLDER, FakeYandex, SUBNET, ZONE, write_key_file};
@@ -1375,6 +1407,13 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
             format!("/api/v1/schedules/{schedule}"),
             Some(json!({"base_revision":4})),
             Some(json!({"base_revision":999})),
+        ),
+        case(
+            Method::POST,
+            "/api/v1/hub-release/apply",
+            "/api/v1/hub-release/apply".into(),
+            Some(json!({"version": apply_version.clone()})),
+            Some(json!({"version": "0.0.1"})),
         ),
     ];
 

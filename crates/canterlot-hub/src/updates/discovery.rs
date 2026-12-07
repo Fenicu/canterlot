@@ -10,9 +10,16 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
 use sqlx::PgPool;
 use tokio::sync::watch;
+use uuid::Uuid;
 
-use super::{LatestRelease, UpdaterView, UpdatesView};
-use crate::config::{DeploymentKind, UpdatesConfig};
+use super::{
+    ApplyView, LatestRelease, UpdaterView, UpdatesView,
+    updater_client::{ApplyOutcome, ClientError, Updater},
+};
+use crate::{
+    config::{DeploymentKind, UpdatesConfig},
+    idempotency::{self, Begin},
+};
 
 /// Период проверки выпусков.
 pub const INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
@@ -26,6 +33,8 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 pub const NOTES_CAP: usize = 32 * 1024;
 /// Ручная проверка не чаще раза в минуту.
 pub const MANUAL_INTERVAL: Duration = Duration::from_secs(60);
+/// Пространство ключа идемпотентности заявки на обновление.
+const OPERATION_APPLY: &str = "post_hub_release_apply";
 const API_BASE: &str = "https://api.github.com";
 const REPO: &str = "Fenicu/canterlot";
 const USER_AGENT: &str = "canterlot-hub";
@@ -51,6 +60,28 @@ pub enum ManualError {
     /// Прошло меньше минуты с прошлой ручной проверки или ещё не вышел `Retry-After`.
     TooSoon,
     Database(sqlx::Error),
+}
+
+/// Отказ заявки на обновление.
+#[derive(Debug)]
+pub enum ApplyError {
+    /// Просили не последний известный выпуск или выпуск не новее текущего.
+    NotLatest,
+    /// Тот же ключ идемпотентности уже занят другим запросом.
+    IdempotencyConflict,
+    /// Обновлялка не включена или недоступна.
+    Updater(ClientError),
+    /// Обновлялка отказала своим кодом.
+    Refused(String),
+    /// Сохранённый ответ на прежнюю заявку не разобрать.
+    Corrupt,
+    Database(sqlx::Error),
+}
+
+impl From<sqlx::Error> for ApplyError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Database(error)
+    }
 }
 
 impl std::fmt::Display for ManualError {
@@ -88,6 +119,8 @@ pub struct Checker {
     deployment: DeploymentKind,
     configured: bool,
     gate: Mutex<Gate>,
+    /// Связь с обновлялкой по сокету; пустой сокет означает «не включена».
+    updater: Updater,
 }
 
 impl Checker {
@@ -105,6 +138,7 @@ impl Checker {
             deployment,
             configured: config.check,
             gate: Mutex::new(Gate::default()),
+            updater: Updater::new(super::SOCKET_PATH),
         }
     }
 
@@ -112,6 +146,20 @@ impl Checker {
     #[cfg(any(test, feature = "testkit"))]
     pub fn with_api_base(mut self, base: String) -> Self {
         self.api_base = base;
+        self
+    }
+
+    /// Сокет обновлялки для стендов и тестов; в бою он один.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn with_updater_socket(mut self, socket: std::path::PathBuf) -> Self {
+        self.updater = Updater::new(socket);
+        self
+    }
+
+    /// Шаг фоновой проверки хода обновления; в тестах короче.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn with_updater_poll_interval(mut self, interval: Duration) -> Self {
+        self.updater = self.updater.with_poll_interval(interval);
         self
     }
 
@@ -130,18 +178,98 @@ impl Checker {
                 notes_markdown: row.notes.clone()?,
             })
         });
+        let running_sessions: i64 = sqlx::query_scalar(
+            "select count(*) from executions
+              where state in ('created', 'starting', 'running', 'stopping')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let updater = if self.deployment == DeploymentKind::Compose {
+            self.updater.view().await
+        } else {
+            UpdaterView {
+                available: false,
+                reason: Some("not_enabled".to_owned()),
+                run: None,
+            }
+        };
         Ok(UpdatesView {
             current: env!("CARGO_PKG_VERSION").to_owned(),
             check: if self.enabled() { "on" } else { "off" }.to_owned(),
             latest,
             checked_at: row.as_ref().map(|row| wire(row.checked_at)),
             check_error: row.and_then(|row| row.last_error),
-            updater: UpdaterView {
-                available: false,
-                reason: Some("not_enabled".to_owned()),
-                run: None,
-            },
+            running_sessions: u32::try_from(running_sessions).unwrap_or(u32::MAX),
+            updater,
         })
+    }
+
+    /// Заявка владельца на обновление: только последний известный выпуск новее текущего.
+    /// Ключ идемпотентности проверяется до выбора выпуска, поэтому повтор той же заявки
+    /// возвращает прежний ход, а другое тело с тем же ключом — конфликт.
+    pub async fn apply(
+        &self,
+        owner_id: Uuid,
+        key: &str,
+        version: &str,
+    ) -> Result<ApplyView, ApplyError> {
+        let hash =
+            idempotency::request_hash(OPERATION_APPLY, &serde_json::json!({"version": version}));
+        let mut conn = self.pool.acquire().await?;
+        match idempotency::lookup(&mut conn, owner_id, key, OPERATION_APPLY, &hash).await? {
+            Begin::Replay(response) => {
+                return serde_json::from_value(response).map_err(|_| ApplyError::Corrupt);
+            }
+            Begin::Conflict => return Err(ApplyError::IdempotencyConflict),
+            Begin::New => {}
+        }
+        drop(conn);
+
+        if self.deployment != DeploymentKind::Compose {
+            return Err(ApplyError::Updater(ClientError::Absent));
+        }
+        let latest = load(&self.pool).await?.and_then(|row| row.version);
+        let Some(latest) = latest else {
+            return Err(ApplyError::NotLatest);
+        };
+        if latest != version || !is_newer(version, env!("CARGO_PKG_VERSION")) {
+            return Err(ApplyError::NotLatest);
+        }
+
+        let outcome = match self.updater.apply(version, env!("CARGO_PKG_VERSION")).await {
+            Ok(outcome) => outcome,
+            Err(error) => return Err(ApplyError::Updater(error)),
+        };
+        let run_id = match outcome {
+            ApplyOutcome::Started { run_id } => run_id,
+            ApplyOutcome::Refused { code } => return Err(ApplyError::Refused(code)),
+        };
+        let view = ApplyView { run_id };
+        // Ход уже заведён: сбой записи ключа не отменяет обновление, повтор упрётся в
+        // занятую обновлялку и прочитает ход из `GET /api/v1/hub-release`.
+        let response = serde_json::to_value(&view).expect("apply view is JSON");
+        let stored = match self.pool.acquire().await {
+            Ok(mut conn) => idempotency::record(
+                &mut conn,
+                owner_id,
+                key,
+                OPERATION_APPLY,
+                &hash,
+                &response,
+                None,
+            )
+            .await
+            .map_err(|error| crate::dberr::describe(&error)),
+            Err(error) => Err(crate::dberr::describe(&error)),
+        };
+        if let Err(error) = stored {
+            tracing::warn!(
+                kind = "hub_release_apply_key",
+                error = %error,
+                "update started but its idempotency key was not stored"
+            );
+        }
+        Ok(view)
     }
 
     /// Проверка при старте: только если прошлая была больше периода назад.
@@ -488,6 +616,35 @@ fn canonical_version(tag: &str) -> Option<String> {
     Some(version.to_owned())
 }
 
+/// Строгая каноническая версия `X.Y.Z` в числа: без ведущих нулей, части до шести цифр.
+fn version_parts(version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = version.split('.');
+    let mut next = || {
+        let part = parts.next()?;
+        if part.is_empty()
+            || part.len() > 6
+            || !part.bytes().all(|byte| byte.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+        {
+            return None;
+        }
+        part.parse().ok()
+    };
+    let parsed = (next()?, next()?, next()?);
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(parsed)
+}
+
+/// Обновление только вперёд: цель строго новее установленного.
+fn is_newer(candidate: &str, current: &str) -> bool {
+    match (version_parts(candidate), version_parts(current)) {
+        (Some(candidate), Some(current)) => candidate > current,
+        _ => false,
+    }
+}
+
 /// Заметки выпуска без хвоста «Файлы» и не больше 32 КиБ.
 fn notes(text: &str) -> String {
     let text = text
@@ -545,6 +702,18 @@ mod tests {
         ] {
             assert_eq!(canonical_version(tag), None, "{tag}");
         }
+    }
+
+    #[test]
+    fn versions_move_only_forward() {
+        assert!(is_newer("1.2.4", "1.2.3"));
+        assert!(is_newer("2.0.0", "1.99.99"));
+        assert!(!is_newer("1.2.3", "1.2.3"));
+        assert!(!is_newer("1.2.2", "1.2.3"));
+        assert!(!is_newer("v1.2.4", "1.2.3"));
+        assert!(!is_newer("1.02.4", "1.2.3"));
+        assert!(!is_newer("1.2.3.4", "1.2.3"));
+        assert!(!is_newer("9999999.0.0", "1.2.3"));
     }
 
     #[test]

@@ -1,23 +1,28 @@
-//! Новый выпуск canterlot: последний известный и ручная проверка.
+//! Новый выпуск canterlot: последний известный, ручная проверка и кнопка обновления.
 //!
 //! Проверку делает сам хаб и только у compose-установки: PWA показывает выпуск и готовую
-//! команду, а сама ничего не скачивает.
+//! команду, а сама ничего не скачивает. Обновление — заявка владельца обновлялке в
+//! отдельном контейнере; хаб только передаёт версию и показывает ход.
 
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, http::StatusCode};
 use chrono::Utc;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use super::{
     AppState,
-    auth::Owner,
+    auth::{IdempotencyKey, Owner},
     error::{ApiError, ErrorCode},
+    extract::ApiJson,
 };
-use crate::updates::{ManualError, UpdatesView};
+use crate::updates::{
+    ApplyBody, ApplyError, ApplyView, ManualError, UpdatesView, updater_client::ClientError,
+};
 
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(view))
         .routes(routes!(check))
+        .routes(routes!(apply))
 }
 
 #[utoipa::path(
@@ -25,7 +30,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
     path="/api/v1/hub-release",
     tag="updates",
     responses(
-        (status=200,description="Последний выпуск canterlot, отметка проверки и состояние обновлялки",body=UpdatesView),
+        (status=200,description="Последний выпуск canterlot, отметка проверки, число идущих сессий и состояние обновлялки",body=UpdatesView),
         (status=401,description="Требуется вход владельца",body=super::error::ErrorEnvelope)
     )
 )]
@@ -48,5 +53,59 @@ async fn check(State(state): State<AppState>, _o: Owner) -> Result<Json<UpdatesV
         Ok(()) => Ok(Json(state.release_check.view().await?)),
         Err(ManualError::TooSoon) => Err(ApiError::new(ErrorCode::TooManyRequests)),
         Err(ManualError::Database(error)) => Err(error.into()),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path="/api/v1/hub-release/apply",
+    tag="updates",
+    params(("Idempotency-Key"=String,Header)),
+    request_body=ApplyBody,
+    responses(
+        (status=202,description="Обновление запущено; в ответе номер хода",body=ApplyView),
+        (status=400,description="Некорректный запрос или нет ключа идемпотентности",body=super::error::ErrorEnvelope),
+        (status=401,description="Требуется сеанс владельца: токен машины не подходит",body=super::error::ErrorEnvelope),
+        (status=409,description="Выпуск не последний, обновлялка занята или отказала",body=super::error::ErrorEnvelope)
+    )
+)]
+async fn apply(
+    State(state): State<AppState>,
+    o: Owner,
+    IdempotencyKey(key): IdempotencyKey,
+    ApiJson(body): ApiJson<ApplyBody>,
+) -> Result<(StatusCode, Json<ApplyView>), ApiError> {
+    match state
+        .release_check
+        .apply(o.owner_id, &key, &body.version)
+        .await
+    {
+        Ok(view) => Ok((StatusCode::ACCEPTED, Json(view))),
+        Err(ApplyError::NotLatest) => Err(ApiError::new(ErrorCode::NotLatest)),
+        Err(ApplyError::IdempotencyConflict) => Err(ApiError::new(ErrorCode::IdempotencyConflict)),
+        Err(ApplyError::Refused(code)) => Err(ApiError::new(updater_code(&code))),
+        Err(ApplyError::Updater(ClientError::Absent)) => Err(ApiError::new(ErrorCode::NotEnabled)),
+        Err(ApplyError::Updater(ClientError::Unavailable)) => {
+            Err(ApiError::new(ErrorCode::Unavailable))
+        }
+        Err(ApplyError::Corrupt) => Err(ApiError::new(ErrorCode::Internal)),
+        Err(ApplyError::Database(error)) => Err(error.into()),
+    }
+}
+
+/// Код отказа обновлялки; незнакомый (более новая обновлялка) считается недоступной.
+fn updater_code(code: &str) -> ErrorCode {
+    match code {
+        "running" => ErrorCode::Running,
+        "half_updated" => ErrorCode::HalfUpdated,
+        "downgrade_refused" => ErrorCode::DowngradeRefused,
+        "unknown_release" => ErrorCode::UnknownRelease,
+        "no_restore" => ErrorCode::NoRestore,
+        "environment_mismatch" => ErrorCode::EnvironmentMismatch,
+        "low_disk" => ErrorCode::LowDisk,
+        "verify_failed" => ErrorCode::VerifyFailed,
+        "file_dropped" => ErrorCode::FileDropped,
+        "unavailable" => ErrorCode::Unavailable,
+        _ => ErrorCode::Unavailable,
     }
 }

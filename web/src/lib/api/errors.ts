@@ -457,6 +457,54 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
   outside_root: { action: 'none', message: 'Файл вне разрешённого каталога' },
   parent_missing: { action: 'none', message: 'Каталог файла не существует' },
   create_not_allowed: { action: 'none', message: 'Здесь нельзя создать файл' },
+  not_latest: {
+    action: "reload",
+    message: "Просили не последний выпуск или выпуск не новее установленного",
+  },
+  not_enabled: {
+    action: "none",
+    message: "Обновлялка не включена в установке",
+  },
+  unavailable: {
+    action: "restore_connection",
+    message: "Обновлялка недоступна",
+  },
+  running: {
+    action: "none",
+    message: "Обновление уже идёт",
+  },
+  half_updated: {
+    action: "none",
+    message: "Файлы установки не совпадают с версией хаба",
+  },
+  downgrade_refused: {
+    action: "none",
+    message: "Обновление только вперёд: выпуск не новее установленного",
+  },
+  unknown_release: {
+    action: "reload",
+    message: "Выпуск не найден среди файлов релиза",
+  },
+  no_restore: {
+    action: "none",
+    message: "Этот выпуск уже пробовали: откат запрещён",
+  },
+  environment_mismatch: {
+    action: "none",
+    message: "Окружение установки не совпадает с запущенными контейнерами",
+  },
+  low_disk: {
+    action: "none",
+    message: "Не хватает места для обновления",
+  },
+  verify_failed: {
+    action: "none",
+    message: "Файлы выпуска не прошли проверку",
+  },
+  file_dropped: {
+    action: "none",
+    message: "В новом выпуске нет файла, который использует установка",
+  },
 };
 
 export interface DescribedError {

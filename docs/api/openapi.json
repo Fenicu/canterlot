@@ -10539,7 +10539,7 @@
         "operationId": "get__api_v1_hub_release",
         "responses": {
           "200": {
-            "description": "Последний выпуск canterlot, отметка проверки и состояние обновлялки",
+            "description": "Последний выпуск canterlot, отметка проверки, число идущих сессий и состояние обновлялки",
             "headers": {
               "X-Server-Time-Ms": {
                 "schema": {
@@ -10559,6 +10559,131 @@
           },
           "401": {
             "description": "Требуется вход владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/hub-release/apply": {
+      "post": {
+        "tags": [
+          "updates"
+        ],
+        "operationId": "post__api_v1_hub_release_apply",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Обновление запущено; в ответе номер хода",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Некорректный запрос или нет ключа идемпотентности",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Требуется сеанс владельца: токен машины не подходит",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Выпуск не последний, обновлялка занята или отказала",
             "headers": {
               "X-Server-Time-Ms": {
                 "schema": {
@@ -17968,6 +18093,32 @@
           }
         }
       },
+      "ApplyBody": {
+        "type": "object",
+        "description": "Тело `POST /api/v1/hub-release/apply`.",
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "version": {
+            "type": "string",
+            "description": "Целевая версия; должна совпадать с последним известным выпуском."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApplyView": {
+        "type": "object",
+        "description": "Ответ `POST /api/v1/hub-release/apply`: заведённый ход обновления.",
+        "required": [
+          "run_id"
+        ],
+        "properties": {
+          "run_id": {
+            "type": "string"
+          }
+        }
+      },
       "ArchiveMemoryBody": {
         "type": "object",
         "properties": {
@@ -20935,7 +21086,19 @@
           "looks_like_secret",
           "subject_exists",
           "domain_full",
-          "bad_level"
+          "bad_level",
+          "not_latest",
+          "not_enabled",
+          "unavailable",
+          "running",
+          "half_updated",
+          "downgrade_refused",
+          "unknown_release",
+          "no_restore",
+          "environment_mismatch",
+          "low_disk",
+          "verify_failed",
+          "file_dropped"
         ]
       },
       "ErrorDetails": {
@@ -31868,6 +32031,7 @@
         "required": [
           "current",
           "check",
+          "running_sessions",
           "updater"
         ],
         "properties": {
@@ -31903,6 +32067,12 @@
                 "type": "null"
               }
             ]
+          },
+          "running_sessions": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Сколько сессий идёт: их прервёт остановка стека при обновлении.",
+            "minimum": 0
           },
           "updater": {
             "$ref": "#/components/schemas/UpdaterView"
