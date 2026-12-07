@@ -10,7 +10,10 @@ use std::{
     time::Duration,
 };
 
-use canterlot_proto::worker::v1::MachineReport;
+use canterlot_proto::worker::v1::{
+    MachineReport, OpenCodeCatalogOverview, OpenCodeModelFilter, OpenCodeProviderInfo,
+    OpenCodeProviderPatterns, RequestOpenCodeCatalog,
+};
 use tokio::sync::watch;
 
 use crate::{
@@ -19,17 +22,62 @@ use crate::{
         claude_code::version::{self as claude_version, CliVersion},
         cli_version,
         codex::{self, CodexCatalog, input::ModelEntry as CodexModel},
-        opencode::{self, OpenCodeCatalog, catalog::ModelEntry},
+        opencode::{
+            self, OpenCodeCatalog,
+            catalog::{Filter, ModelEntry},
+        },
         pi::{self, PiCatalog},
     },
     config::{
         ClaudeCodeConfig, CodexConfig, MachineConfig, OpenCodeConfig, PiConfig, WorkerConfig,
     },
+    jobs::state::{read_json, write_json},
     machine::{
         cli_versions::{self, HarnessVersion, LatestVersions, NPM_REGISTRY},
         slash_catalog::{self, CatalogCache, CatalogEntry, Source},
     },
 };
+
+/// Настройка каталога из приложения в каталоге данных: с ней стартовая проба после
+/// перезапуска не показывает список из worker.toml, пока хаб не прислал её снова.
+const FILTER_FILE: &str = ".opencode-filter.json";
+
+pub(super) fn filter_from_message(message: OpenCodeModelFilter) -> Filter {
+    Filter {
+        providers: message.providers,
+        provider_models: message
+            .provider_models
+            .into_iter()
+            .map(|entry| (entry.provider, entry.patterns))
+            .collect(),
+        only_free: message.only_free,
+        default_model: Some(message.default_model).filter(|model| !model.is_empty()),
+    }
+}
+
+fn filter_message(filter: &Filter) -> OpenCodeModelFilter {
+    OpenCodeModelFilter {
+        providers: filter.providers.clone(),
+        provider_models: filter
+            .provider_models
+            .iter()
+            .map(|(provider, patterns)| OpenCodeProviderPatterns {
+                provider: provider.clone(),
+                patterns: patterns.clone(),
+            })
+            .collect(),
+        only_free: filter.only_free,
+        default_model: filter.default_model.clone().unwrap_or_default(),
+    }
+}
+
+fn local_filter(config: &WorkerConfig) -> Filter {
+    config
+        .opencode
+        .as_ref()
+        .map(Filter::from_config)
+        .unwrap_or_default()
+}
 
 /// Первые паузы повторов, дальше раз в пять минут: сбой обычно кончается сам.
 const RETRY_DELAYS: [Duration; 5] = [
@@ -85,12 +133,17 @@ impl CatalogState {
         }
     }
 
-    fn harnesses(&self, config: &WorkerConfig) -> Vec<HarnessCatalog> {
+    fn harnesses(&self, config: &WorkerConfig, filter: &Filter) -> Vec<HarnessCatalog> {
+        let opencode = self.opencode.as_ref().map(|catalog| OpenCodeCatalog {
+            version: catalog.version.clone(),
+            models: opencode::catalog::select(&catalog.available, filter),
+            available: Vec::new(),
+        });
         crate::adapter::catalog_with(
             config.claude_code.as_ref(),
             self.claude_version.as_ref(),
             self.codex.as_ref(),
-            self.opencode.as_ref(),
+            opencode.as_ref(),
             self.pi.as_ref(),
         )
     }
@@ -270,8 +323,9 @@ impl Probe {
                 }
             }
             Self::OpenCode(cfg) => {
+                let cfg = catalogs.with_filter(cfg);
                 match opencode::discover_with_cache(
-                    cfg,
+                    &cfg,
                     data_dir,
                     Some(&cache),
                     catalogs.has_opencode_go(),
@@ -415,6 +469,10 @@ pub(super) struct Catalogs {
     slash: Arc<CatalogCache>,
     /// Смена набора моделей Codex, которую проба принесла, но ещё не подтвердила.
     codex_pending: Mutex<Option<PendingModels>>,
+    /// Настройка каталога OpenCode из приложения; `None` — значения worker.toml.
+    opencode_filter: Mutex<Option<Filter>>,
+    /// Растёт с каждой сменой настройки: повторная проба идёт, не дожидаясь периода.
+    filter_changes: watch::Sender<u64>,
 }
 
 impl Catalogs {
@@ -426,7 +484,136 @@ impl Catalogs {
             npm: LatestVersions::default(),
             slash: Arc::new(CatalogCache::default()),
             codex_pending: Mutex::new(None),
+            opencode_filter: Mutex::new(None),
+            filter_changes: watch::channel(0).0,
         }
+    }
+
+    /// Прежняя настройка из приложения; зовётся до стартовой пробы.
+    pub(super) fn restore_opencode_filter(&self, config: &WorkerConfig) {
+        *self.opencode_filter.lock().expect("filter lock") =
+            read_json::<Filter>(&config.data_dir.join(FILTER_FILE))
+                .filter(|filter| filter.check().is_ok());
+    }
+
+    /// Действующий фильтр каталога OpenCode.
+    pub(super) fn opencode_filter(&self, config: &WorkerConfig) -> Filter {
+        self.opencode_filter
+            .lock()
+            .expect("filter lock")
+            .clone()
+            .unwrap_or_else(|| local_filter(config))
+    }
+
+    /// Конфиг пробы: по провайдерам фильтра она ждёт волны моделей.
+    pub(super) fn with_filter(&self, cfg: &OpenCodeConfig) -> OpenCodeConfig {
+        let mut cfg = cfg.clone();
+        if let Some(filter) = self.opencode_filter.lock().expect("filter lock").as_ref() {
+            cfg.providers = filter.providers.clone();
+            cfg.provider_models = filter.provider_models.clone();
+            cfg.default_model = filter.default_model.clone();
+        }
+        cfg
+    }
+
+    /// Принять или снять настройку из приложения. Каталог пересобирается сразу из того,
+    /// что уже отдал OpenCode. `false` — ничего не изменилось или фильтр негоден.
+    pub(super) fn set_opencode_filter(
+        &self,
+        config: &WorkerConfig,
+        filter: Option<Filter>,
+    ) -> bool {
+        if let Some(Err((provider, pattern))) = filter.as_ref().map(Filter::check) {
+            tracing::warn!(
+                kind = "opencode_filter_invalid",
+                provider = %provider,
+                pattern = pattern.as_deref().unwrap_or_default(),
+                "ignoring an invalid OpenCode catalog setting from the hub"
+            );
+            return false;
+        }
+        {
+            let mut current = self.opencode_filter.lock().expect("filter lock");
+            if *current == filter {
+                return false;
+            }
+            current.clone_from(&filter);
+        }
+        let path = config.data_dir.join(FILTER_FILE);
+        let stored = match &filter {
+            Some(filter) => write_json(&path, filter),
+            None => match std::fs::remove_file(&path) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            },
+        };
+        if let Err(error) = stored {
+            tracing::warn!(
+                kind = "opencode_filter_store_failed",
+                reason = %error,
+                "cannot remember the OpenCode catalog setting"
+            );
+        }
+        // Пока проб не было, отчёт ещё пуст и пересылать нечего.
+        if self.state.lock().expect("catalog lock").opencode.is_some() {
+            self.emit(config);
+        }
+        self.filter_changes.send_modify(|revision| *revision += 1);
+        true
+    }
+
+    /// Провайдеры, значения worker.toml и каталог при фильтре предпросмотра. Считается по
+    /// последней пробе, CLI не запускается.
+    pub(super) fn opencode_overview(
+        &self,
+        config: &WorkerConfig,
+        request: &RequestOpenCodeCatalog,
+    ) -> OpenCodeCatalogOverview {
+        let mut reply = OpenCodeCatalogOverview {
+            request_id: request.request_id.clone(),
+            ..Default::default()
+        };
+        if config.opencode.is_none() {
+            reply.error = "not_configured".to_owned();
+            return reply;
+        }
+        reply.local = Some(filter_message(&local_filter(config)));
+        let filter = match &request.preview {
+            Some(preview) => filter_from_message(preview.clone()),
+            None if request.preview_local => local_filter(config),
+            None => self.opencode_filter(config),
+        };
+        // worker.toml проверен при чтении, поэтому негодным бывает только предпросмотр.
+        if filter.check().is_err() {
+            reply.error = "invalid_filter".to_owned();
+            return reply;
+        }
+        let state = self.state.lock().expect("catalog lock");
+        let Some(catalog) = state.opencode.as_ref() else {
+            reply.error = "catalog_unavailable".to_owned();
+            return reply;
+        };
+        let mut providers: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
+        for entry in &catalog.available {
+            if let Some((provider, _)) = entry.id.split_once('/') {
+                let counts = providers.entry(provider).or_default();
+                counts.0 += 1;
+                counts.1 += u32::from(entry.free == Some(true));
+            }
+        }
+        reply.providers = providers
+            .into_iter()
+            .map(|(id, (models, free))| OpenCodeProviderInfo {
+                id: id.to_owned(),
+                models,
+                free,
+            })
+            .collect();
+        reply.models = opencode::catalog::select(&catalog.available, &filter)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        reply
     }
 
     pub(super) fn subscribe(&self) -> watch::Receiver<Arc<MachineReport>> {
@@ -498,7 +685,7 @@ impl Catalogs {
         state
             .opencode
             .as_ref()
-            .is_some_and(|catalog| opencode::has_go(&catalog.models))
+            .is_some_and(|catalog| opencode::has_go(&catalog.available))
     }
 
     /// Нынешний вердикт Codex о песочнице — не ответ о машине.
@@ -541,12 +728,15 @@ impl Catalogs {
     }
 
     /// Провайдеры, из-за пропажи которых эту повторную пробу надо отложить.
-    fn held_back(&self, slot: &Slot, losses: u32) -> Option<Vec<String>> {
+    fn held_back(&self, config: &WorkerConfig, slot: &Slot, losses: u32) -> Option<Vec<String>> {
         let Slot::OpenCode { catalog, .. } = slot else {
             return None;
         };
+        let filter = self.opencode_filter(config);
         let state = self.state.lock().expect("catalog lock");
-        match judge_reprobe(&state.opencode.as_ref()?.models, &catalog.models, losses) {
+        let current = opencode::catalog::select(&state.opencode.as_ref()?.available, &filter);
+        let new = opencode::catalog::select(&catalog.available, &filter);
+        match judge_reprobe(&current, &new, losses) {
             Reprobe::Accept => None,
             Reprobe::Hold(lost) => Some(lost.into_iter().map(str::to_owned).collect()),
         }
@@ -555,15 +745,26 @@ impl Catalogs {
     /// Обновить слот после повторной пробы. Без изменений отчёт хабу не уходит:
     /// повторная проба того же каталога не шлёт новый отчёт машины.
     pub(super) fn insert_if_changed(&self, config: &WorkerConfig, slot: Slot) -> bool {
+        let filter = self.opencode_filter(config);
         let same = {
-            let state = self.state.lock().expect("catalog lock");
+            let mut state = self.state.lock().expect("catalog lock");
             match &slot {
                 Slot::Pi { catalog, latest } => {
                     state.pi.as_ref() == Some(catalog) && state.latest.get("pi") == Some(latest)
                 }
+                // Отчёт зависит только от отобранного; остальное меняется молча и
+                // запоминается для предпросмотра.
                 Slot::OpenCode { catalog, latest } => {
-                    state.opencode.as_ref() == Some(catalog)
-                        && state.latest.get("opencode") == Some(latest)
+                    let same = state.latest.get("opencode") == Some(latest)
+                        && state.opencode.as_ref().is_some_and(|known| {
+                            known.version == catalog.version
+                                && opencode::catalog::select(&known.available, &filter)
+                                    == opencode::catalog::select(&catalog.available, &filter)
+                        });
+                    if same {
+                        state.opencode = Some(catalog.clone());
+                    }
+                    same
                 }
                 Slot::Codex { catalog, latest } => {
                     state.codex.as_ref() == Some(catalog)
@@ -581,6 +782,7 @@ impl Catalogs {
     }
 
     fn emit(&self, config: &WorkerConfig) {
+        let filter = self.opencode_filter(config);
         let report = {
             let state = self.state.lock().expect("catalog lock");
             // Под той же блокировкой, что и отчёт: вердикт запуска не расходится с отчётом хабу.
@@ -593,7 +795,7 @@ impl Catalogs {
             );
             crate::machine::build_report_with_extras(
                 config,
-                &state.harnesses(config),
+                &state.harnesses(config, &filter),
                 &state.versions(config),
                 &state.catalogs,
             )
@@ -605,7 +807,7 @@ impl Catalogs {
 /// Принятый каталог OpenCode оставляет пометку о Go; без каталога прежняя пометка в силе.
 fn remember_opencode(config: &WorkerConfig, catalog: Option<&OpenCodeCatalog>) {
     let Some(catalog) = catalog else { return };
-    if let Err(error) = opencode::remember_go(&config.data_dir, &catalog.models) {
+    if let Err(error) = opencode::remember_go(&config.data_dir, &catalog.available) {
         tracing::warn!(
             kind = "opencode_go_marker_failed",
             reason = %error,
@@ -906,6 +1108,8 @@ pub(super) async fn refresh_loop(
         watch,
         mut discover,
     } = refresh;
+    let mut filter_changes = catalogs.filter_changes.subscribe();
+    let by_filter = matches!(probe, Probe::OpenCode(_));
     let mut meta = metadata_snapshot(&watch);
     let mut next_periodic = tokio::time::Instant::now() + schedule.interval;
     let mut next_watch = tokio::time::Instant::now() + schedule.watch_interval;
@@ -925,6 +1129,8 @@ pub(super) async fn refresh_loop(
     loop {
         let fire = tokio::select! {
             _ = super::stopped(&mut shutdown) => return,
+            // Смена настройки могла добавить провайдера, которого прошлая проба не ждала.
+            Ok(()) = filter_changes.changed(), if by_filter => true,
             _ = tokio::time::sleep_until(next_periodic) => {
                 next_periodic += schedule.interval;
                 true
@@ -946,7 +1152,7 @@ pub(super) async fn refresh_loop(
         };
         match result {
             Ok(mut slot) => {
-                if let Some(lost) = catalogs.held_back(&slot, losses) {
+                if let Some(lost) = catalogs.held_back(&config, &slot, losses) {
                     losses += 1;
                     next_periodic = tokio::time::Instant::now()
                         + schedule
@@ -1063,7 +1269,7 @@ mod tests {
                 efforts: vec!["default".to_owned()],
                 images: None,
                 context_window: None,
-                free: None,
+                free: id.ends_with("-free").then_some(true),
             })
             .collect()
     }
@@ -1073,6 +1279,7 @@ mod tests {
             catalog: OpenCodeCatalog {
                 version: CliVersion::Verified("2.4.1".into()),
                 models: opencode_entries(ids),
+                available: opencode_entries(ids),
             },
             latest: "2.4.1".to_owned(),
         }
@@ -1092,6 +1299,7 @@ data_dir = "{0}/store"
 executable = "/opt/pi"
 [opencode]
 executable = "/opt/opencode"
+providers = ["opencode"]
 [codex]
 executable = "/opt/codex"
 "#,
@@ -1879,5 +2087,204 @@ executable = "/opt/codex"
 
         task.abort();
         let _ = task.await;
+    }
+
+    const INVENTORY: [&str; 4] = [
+        "opencode-go/pro",
+        "opencode/zen-free",
+        "openrouter/a-free",
+        "openrouter/b",
+    ];
+
+    fn reported(catalogs: &Catalogs) -> Vec<String> {
+        let report = catalogs.subscribe().borrow().clone();
+        report
+            .harnesses
+            .iter()
+            .find(|harness| harness.harness == "opencode")
+            .expect("opencode harness")
+            .models
+            .iter()
+            .map(|model| model.id.clone())
+            .collect()
+    }
+
+    fn openrouter_free() -> Filter {
+        Filter {
+            providers: vec!["openrouter".to_owned()],
+            only_free: true,
+            ..Filter::default()
+        }
+    }
+
+    #[test]
+    fn the_app_setting_replaces_worker_toml_and_reset_returns_to_it() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Catalogs::new();
+        catalogs.insert(&config, opencode_slot(&INVENTORY));
+        assert_eq!(
+            reported(&catalogs),
+            ["opencode-go/pro", "opencode/zen-free"]
+        );
+
+        assert!(catalogs.set_opencode_filter(&config, Some(openrouter_free())));
+        assert_eq!(reported(&catalogs), ["openrouter/a-free"]);
+        // Тот же фильтр при переподключении ничего не меняет.
+        assert!(!catalogs.set_opencode_filter(&config, Some(openrouter_free())));
+
+        // Негодный фильтр не принимается: остаётся прежний.
+        let mut bad = openrouter_free();
+        bad.provider_models
+            .insert("openrouter".to_owned(), vec!["gpt*mini".to_owned()]);
+        assert!(!catalogs.set_opencode_filter(&config, Some(bad)));
+        assert_eq!(reported(&catalogs), ["openrouter/a-free"]);
+
+        assert!(catalogs.set_opencode_filter(&config, None));
+        assert_eq!(
+            reported(&catalogs),
+            ["opencode-go/pro", "opencode/zen-free"]
+        );
+    }
+
+    /// Отбор не теряет признак бесплатной модели по дороге в отчёт машины.
+    #[test]
+    fn the_filtered_report_keeps_the_free_mark() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Catalogs::new();
+        catalogs.insert(&config, opencode_slot(&INVENTORY));
+        let marks = |catalogs: &Catalogs| -> Vec<(String, Option<bool>)> {
+            let report = catalogs.subscribe().borrow().clone();
+            report.harnesses[0]
+                .models
+                .iter()
+                .map(|model| (model.id.clone(), model.free))
+                .collect()
+        };
+        assert_eq!(
+            marks(&catalogs),
+            [
+                ("opencode-go/pro".to_owned(), None),
+                ("opencode/zen-free".to_owned(), Some(true)),
+            ]
+        );
+        catalogs.set_opencode_filter(&config, Some(openrouter_free()));
+        assert_eq!(
+            marks(&catalogs),
+            [("openrouter/a-free".to_owned(), Some(true))]
+        );
+    }
+
+    /// После перезапуска стартовая проба идёт уже с настройкой: иначе владелец получал бы
+    /// «модели добавлены» и тут же «удалены».
+    #[test]
+    fn the_app_setting_survives_a_restart() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        Catalogs::new().set_opencode_filter(&config, Some(openrouter_free()));
+
+        let restarted = Catalogs::new();
+        restarted.restore_opencode_filter(&config);
+        assert_eq!(restarted.opencode_filter(&config), openrouter_free());
+        let probed = restarted.with_filter(config.opencode.as_ref().unwrap());
+        assert_eq!(probed.providers, ["openrouter"]);
+
+        restarted.set_opencode_filter(&config, None);
+        let again = Catalogs::new();
+        again.restore_opencode_filter(&config);
+        assert_eq!(again.opencode_filter(&config).providers, ["opencode"]);
+    }
+
+    #[test]
+    fn the_overview_counts_providers_and_previews_a_filter() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Catalogs::new();
+        let ask = |preview: Option<Filter>, local: bool| RequestOpenCodeCatalog {
+            request_id: "r".to_owned(),
+            preview: preview.as_ref().map(filter_message),
+            preview_local: local,
+        };
+        let early = catalogs.opencode_overview(&config, &ask(None, false));
+        assert_eq!(early.error, "catalog_unavailable");
+
+        catalogs.insert(&config, opencode_slot(&INVENTORY));
+        catalogs.set_opencode_filter(&config, Some(openrouter_free()));
+        let current = catalogs.opencode_overview(&config, &ask(None, false));
+        assert_eq!(current.request_id, "r");
+        assert_eq!(current.error, "");
+        assert_eq!(current.models, ["openrouter/a-free"]);
+        let providers: Vec<(&str, u32, u32)> = current
+            .providers
+            .iter()
+            .map(|info| (info.id.as_str(), info.models, info.free))
+            .collect();
+        assert_eq!(
+            providers,
+            [
+                ("opencode", 1, 1),
+                ("opencode-go", 1, 0),
+                ("openrouter", 2, 1)
+            ]
+        );
+        assert_eq!(current.local.unwrap().providers, ["opencode"]);
+
+        let mut wider = openrouter_free();
+        wider.only_free = false;
+        let preview = catalogs.opencode_overview(&config, &ask(Some(wider), false));
+        assert_eq!(
+            preview.models,
+            ["opencode-go/pro", "openrouter/a-free", "openrouter/b"]
+        );
+        let local = catalogs.opencode_overview(&config, &ask(None, true));
+        assert_eq!(local.models, ["opencode-go/pro", "opencode/zen-free"]);
+
+        let mut bad = openrouter_free();
+        bad.provider_models
+            .insert("absent".to_owned(), vec!["*".to_owned()]);
+        let refused = catalogs.opencode_overview(&config, &ask(Some(bad), false));
+        assert_eq!(refused.error, "invalid_filter");
+
+        let mut without = config.clone();
+        without.opencode = None;
+        let absent = catalogs.opencode_overview(&without, &ask(None, false));
+        assert_eq!(absent.error, "not_configured");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_new_app_setting_probes_the_catalog_at_once() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Arc::new(Catalogs::new());
+        catalogs.insert(&config, opencode_slot(&INVENTORY));
+        let mut rig = rig(&[], vec![Ok(opencode_slot(&INVENTORY))]);
+        rig.refresh.probe = Probe::OpenCode(OpenCodeConfig::default());
+        let schedule = Schedule {
+            interval: Duration::from_secs(600),
+            watch_interval: Duration::from_secs(30),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(refresh_loop(
+            rig.refresh,
+            schedule,
+            catalogs.clone(),
+            config.clone(),
+            shutdown,
+        ));
+        // Подписка на смену настройки уже стоит, когда цикл дошёл до ожидания.
+        tokio::task::yield_now().await;
+        catalogs.set_opencode_filter(&config, Some(openrouter_free()));
+        // Время паузное: срок в секунду истекает раньше периода в десять минут.
+        tokio::time::timeout(Duration::from_secs(1), rig.signal.notified())
+            .await
+            .expect("probe before the periodic one");
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 1);
+        task.abort();
     }
 }

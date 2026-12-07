@@ -133,7 +133,56 @@ message ControlUp {
     McpServersOverview mcp_servers = 23;
     // Только при согласованной возможности mcp_config_v1: итог одной правки конфигурации.
     McpConfigResult mcp_config_result = 24;
+    // Только при согласованной возможности opencode_catalog_v1: провайдеры и модели
+    // OpenCode этой машины для настройки каталога. Ключей и адресов здесь нет.
+    OpenCodeCatalogOverview opencode_catalog = 25;
   }
+}
+
+// Какие модели OpenCode попадают в каталог машины; смысл полей тот же, что у ключей
+// `[opencode]` в worker.toml.
+message OpenCodeModelFilter {
+  repeated string providers = 1;
+  repeated OpenCodeProviderPatterns provider_models = 2;
+  bool only_free = 3;
+  // Пусто — порядок задаёт OpenCode.
+  string default_model = 4;
+}
+
+message OpenCodeProviderPatterns {
+  string provider = 1;
+  repeated string patterns = 2;
+}
+
+// Настройка из приложения. Без `filter` настройки нет: действуют значения worker.toml.
+message OpenCodeCatalogSetting {
+  OpenCodeModelFilter filter = 1;
+}
+
+message RequestOpenCodeCatalog {
+  string request_id = 1;
+  // Фильтр для предпросмотра; без него считается действующий.
+  OpenCodeModelFilter preview = 2;
+  // Считать по значениям worker.toml: то, что будет после сброса настройки.
+  bool preview_local = 3;
+}
+
+message OpenCodeProviderInfo {
+  string id = 1;
+  uint32 models = 2;
+  uint32 free = 3;
+}
+
+message OpenCodeCatalogOverview {
+  string request_id = 1;
+  // Пусто — успех; not_configured, catalog_unavailable, invalid_filter.
+  string error = 2;
+  // Провайдеры, чьи модели отдал OpenCode: у них есть вход или бесплатный доступ.
+  repeated OpenCodeProviderInfo providers = 3;
+  // Значения worker.toml.
+  OpenCodeModelFilter local = 4;
+  // Идентификаторы каталога при фильтре предпросмотра.
+  repeated string models = 5;
 }
 
 // Запрос списка настроенных MCP-серверов; ответ приходит `McpServersOverview` с тем же
@@ -281,6 +330,10 @@ message ControlDown {
     RequestMcpServers request_mcp_servers = 20;
     // Только при согласованной возможности mcp_config_v1: одна правка конфигурации MCP.
     McpConfigRequest mcp_config = 21;
+    // Только при согласованной возможности opencode_catalog_v1: настройка каталога из
+    // приложения (при подключении и при смене) и запрос провайдеров с предпросмотром.
+    OpenCodeCatalogSetting opencode_catalog_setting = 22;
+    RequestOpenCodeCatalog request_opencode_catalog = 23;
   }
 }
 

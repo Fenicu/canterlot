@@ -635,30 +635,14 @@ pub fn load(path: &Path) -> Result<WorkerConfig, ConfigError> {
         ));
     }
     if let Some(opencode) = &config.opencode {
-        for (provider, patterns) in &opencode.provider_models {
-            if provider != crate::adapter::opencode::catalog::GO_PROVIDER
-                && !opencode.providers.iter().any(|p| p == provider)
-            {
-                return Err(ConfigError::new(
+        crate::adapter::opencode::catalog::Filter::from_config(opencode)
+            .check()
+            .map_err(|(provider, pattern)| {
+                ConfigError::new(
                     path,
-                    ConfigErrorCategory::OpenCodeProviderModels {
-                        provider: provider.clone(),
-                        pattern: None,
-                    },
-                ));
-            }
-            for pattern in patterns {
-                if crate::adapter::opencode::catalog::pattern_parts(pattern).is_none() {
-                    return Err(ConfigError::new(
-                        path,
-                        ConfigErrorCategory::OpenCodeProviderModels {
-                            provider: provider.clone(),
-                            pattern: Some(pattern.clone()),
-                        },
-                    ));
-                }
-            }
-        }
+                    ConfigErrorCategory::OpenCodeProviderModels { provider, pattern },
+                )
+            })?;
     }
     Ok(config)
 }

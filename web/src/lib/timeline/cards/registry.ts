@@ -58,7 +58,7 @@ import { historySearch } from './defs/history';
 import { image } from './defs/image';
 import { script, execute } from './defs/script';
 import { secretRequest } from './defs/secret';
-import { routingPolicy, settingsProposal, settingsRead, spawnWhitelist } from './defs/settings';
+import { opencodeCatalog, routingPolicy, settingsProposal, settingsRead, spawnWhitelist } from './defs/settings';
 import { share } from './defs/share';
 import { shell } from './defs/shell';
 import { todo } from './defs/todo';
@@ -214,6 +214,8 @@ const REGISTRY: Record<string, AnyCard> = {
   'canterlot.settings_propose_routing': card(settingsProposal),
   'canterlot.settings_propose_whitelist': card(settingsProposal),
   'canterlot.settings_propose_preset': card(settingsProposal),
+  'canterlot.opencode_catalog': card(opencodeCatalog),
+  'canterlot.settings_propose_opencode': card(settingsProposal),
 
   'canterlot.alarm_set': card({ ...alarmSet, icon: family.alarms, word: (call, data) => (data.satisfied ? { word: 'уже выполнено', tone: 'success' } : defaultWord(call)) }),
   'canterlot.alarm_cancel': card(marked(family.alarms, alarmCancel)),

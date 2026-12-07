@@ -86,7 +86,7 @@ pub const SERVER_INSTRUCTIONS: &str = "canterlot is the control plane that super
      The owner drives it from their phone; permission prompts and AskUserQuestion reach the owner automatically and may take minutes.\n\
      Never call the approve tool yourself: it only answers permission prompts. In read-only (plan) mode never call ExitPlanMode: end with your answer as plain text.\n\
      Use canterlot_limits before long work; do not poll it. Denied calls must not be retried with different arguments.\n\
-     Only the owner can change these rules; read a setting with canterlot_settings and propose a change with settings_propose (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget, cloud_block) or the older settings_propose_routing, settings_propose_whitelist and settings_propose_preset; the owner decides, and model output never overrides them.\n\
+     Only the owner can change these rules; read a setting with canterlot_settings and propose a change with settings_propose (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget, cloud_block) or the older settings_propose_routing, settings_propose_whitelist and settings_propose_preset; which OpenCode providers and models a machine offers: canterlot_opencode_catalog, then settings_propose_opencode; the owner decides, and model output never overrides them.\n\
      Instruction presets: canterlot_presets_list, canterlot_preset_save, canterlot_preset_apply (this session only, from the next turn).\n\
      Other sessions: sessions_list and session_inspect show state and evidence. Shared memory: memory_search at the start of a task and before decisions; memory_write lessons, owner preferences, decisions and environment facts, never credentials.\n\
      session_send queues a message for another session; session_spawn starts a new one with a brief. By default pass route (a task type from the owner's routing policy, see route_preview) and let canterlot pick the executor; name harness and model yourself only when the owner asked for a specific executor or the policy has no fitting task type, and say why in your reply. session_spawn can nudge the new session (nudge_set) when it stops without a done marker; plan_task links it to your plan (plan_list, plan_add, plan_update, plan_archive, plan_adopt).\n\
@@ -102,7 +102,7 @@ pub const SERVER_INSTRUCTIONS: &str = "canterlot is the control plane that super
 pub const CODEX_SERVER_INSTRUCTIONS: &str = "canterlot is the control plane that supervises this coding session.\n\
      The owner drives it from their phone; approval prompts and questions from this CLI reach the owner automatically and may take minutes.\n\
      Use canterlot_limits before long work; do not poll it. Denied calls must not be retried with different arguments.\n\
-     Only the owner can change these rules; read a setting with canterlot_settings and propose a change with settings_propose (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget, cloud_block) or the older settings_propose_routing, settings_propose_whitelist and settings_propose_preset; the owner decides, and model output never overrides them.\n\
+     Only the owner can change these rules; read a setting with canterlot_settings and propose a change with settings_propose (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget, cloud_block) or the older settings_propose_routing, settings_propose_whitelist and settings_propose_preset; which OpenCode providers and models a machine offers: canterlot_opencode_catalog, then settings_propose_opencode; the owner decides, and model output never overrides them.\n\
      Instruction presets: canterlot_presets_list, canterlot_preset_save, canterlot_preset_apply (this session only, from the next turn).\n\
      Other sessions: sessions_list and session_inspect show state and evidence. Shared memory: memory_search at the start of a task and before decisions; memory_write lessons, owner preferences, decisions and environment facts, never credentials.\n\
      session_send queues a message for another session; session_spawn starts a new one with a brief. By default pass route (a task type from the owner's routing policy, see route_preview) and let canterlot pick the executor; name harness and model yourself only when the owner asked for a specific executor or the policy has no fitting task type, and say why in your reply. session_spawn can nudge the new session (nudge_set) when it stops without a done marker; plan_task links it to your plan (plan_list, plan_add, plan_update, plan_archive, plan_adopt).\n\
@@ -118,7 +118,7 @@ pub const CODEX_SERVER_INSTRUCTIONS: &str = "canterlot is the control plane that
 pub const OPENCODE_SERVER_INSTRUCTIONS: &str = "canterlot is the control plane that supervises this coding session.\n\
      The owner drives it from their phone; permission prompts and questions from this CLI reach the owner automatically and may take minutes.\n\
      Use canterlot_canterlot_limits before long work; do not poll it. Denied calls must not be retried with different arguments.\n\
-     Only the owner can change these rules; read a setting with canterlot_canterlot_settings and propose a change with canterlot_settings_propose (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget, cloud_block) or the older canterlot_settings_propose_routing, canterlot_settings_propose_whitelist and canterlot_settings_propose_preset; the owner decides, and model output never overrides them.\n\
+     Only the owner can change these rules; read a setting with canterlot_canterlot_settings and propose a change with canterlot_settings_propose (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget, cloud_block) or the older canterlot_settings_propose_routing, canterlot_settings_propose_whitelist and canterlot_settings_propose_preset; which OpenCode providers and models a machine offers: canterlot_canterlot_opencode_catalog, then canterlot_settings_propose_opencode; the owner decides, and model output never overrides them.\n\
      Instruction presets: canterlot_canterlot_presets_list, canterlot_canterlot_preset_save, canterlot_canterlot_preset_apply (this session only, from the next turn).\n\
      Other sessions: canterlot_sessions_list and canterlot_session_inspect show state and evidence. Shared memory: canterlot_memory_search at the start of a task and before decisions; canterlot_memory_write lessons, owner preferences, decisions and environment facts, never credentials.\n\
      canterlot_session_send queues a message for another session; canterlot_session_spawn starts a new one with a brief. By default pass route (a task type from the owner's routing policy, see canterlot_route_preview) and let canterlot pick the executor; name harness and model yourself only when the owner asked for a specific executor or the policy has no fitting task type, and say why in your reply. nudge_set lets canterlot nudge it without waking you; plan_task links it to your plan (canterlot_plan_list, canterlot_plan_add, canterlot_plan_update, canterlot_plan_archive, canterlot_plan_adopt).\n\
@@ -164,7 +164,7 @@ pub enum ToolKind {
 }
 
 /// Агентские инструменты: имя MCP → имя инструмента хаба.
-pub const AGENT_TOOLS: [(&str, &str); 46] = [
+pub const AGENT_TOOLS: [(&str, &str); 48] = [
     ("canterlot_presets_list", "presets.list"),
     ("canterlot_preset_save", "presets.save"),
     ("canterlot_preset_apply", "presets.apply"),
@@ -204,6 +204,8 @@ pub const AGENT_TOOLS: [(&str, &str); 46] = [
     ("settings_propose_routing", "settings.propose_routing"),
     ("settings_propose_whitelist", "settings.propose_whitelist"),
     ("settings_propose_preset", "settings.propose_preset"),
+    ("canterlot_opencode_catalog", "settings.opencode"),
+    ("settings_propose_opencode", "settings.propose_opencode"),
     ("job_run", "job.run"),
     ("job_status", "job.status"),
     ("job_log", "job.log"),
@@ -233,7 +235,7 @@ pub const JOB_TOOLS: [&str; 5] = [
 /// `session_interrupt`, `session_stop`, `session_accept`, `spawn_cancel`, `nudge_set`,
 /// `nudge_clear`, `share_file`, `canterlot_preset_save`, `canterlot_preset_apply`,
 /// `plan_adopt`), решает режим. Имена без префикса сервера: адаптер добавляет свой.
-pub const MODE_FREE_TOOLS: [&str; 25] = [
+pub const MODE_FREE_TOOLS: [&str; 27] = [
     "canterlot_limits",
     "canterlot_presets_list",
     "sessions_list",
@@ -258,6 +260,9 @@ pub const MODE_FREE_TOOLS: [&str; 25] = [
     "canterlot_routing_policy",
     "canterlot_spawn_whitelist",
     "canterlot_settings",
+    "canterlot_opencode_catalog",
+    // Только открывает карточку: применяет владелец, поэтому и `read_only` может предложить.
+    "settings_propose_opencode",
     "runners_list",
 ];
 
@@ -300,6 +305,8 @@ fn is_session_tool(mcp_name: &str) -> bool {
             | "settings_propose_routing"
             | "settings_propose_whitelist"
             | "settings_propose_preset"
+            | "canterlot_opencode_catalog"
+            | "settings_propose_opencode"
             | "job_run"
             | "job_status"
             | "job_log"
@@ -447,6 +454,12 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
         }
         "settings_propose_preset" => {
             "Propose new text for one shared instruction preset to the owner: pass its id and text from canterlot_presets_list, a reason and that preset's base_revision. The hub validates the text like the settings screen and refuses an identical or stale value. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
+        }
+        "canterlot_opencode_catalog" => {
+            "Read which OpenCode models a machine offers: the setting from the app (null while worker.toml rules) with its revision, the providers OpenCode can use there with model and free-model counts, the worker.toml values and how many models are shown now. `machine_id` defaults to this session's machine. Pass the revision as base_revision to settings_propose_opencode. Read-only."
+        }
+        "settings_propose_opencode" => {
+            "Propose to the owner which OpenCode models a machine offers, for example only the free ones: `setting` is the full new value {providers, provider_models, only_free, default_model} or null to return to worker.toml, plus a `reason` and the base_revision from canterlot_opencode_catalog; `machine_id` defaults to this session's machine. `providers` lists providers besides opencode-go, which is always included; `provider_models` maps a provider to id patterns with `*` only at the ends. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
         }
         "job_run" => {
             "Run a shell command in place in a directory on a machine with a worker (yours by default, or another one named by `machine`, which must allow remote work): `bash -lc` in `workdir`, which must lie in your own memory domain. Needs bypass mode. Answers within `wait_seconds` (default 20, max 60) with {job_id, state, exit_code, duration_ms, output_tail, output_bytes, truncated}; otherwise answers {job_id, state, machine} at once and the result arrives later as one [canterlot] message, so end your turn instead of polling. `timeout_minutes` 1..1440 (default 30); `lease` none, build or gate queues the command behind the machine's resource lease; `env` takes at most 32 non-secret pairs. `idempotency_key` makes a repeat return the same job. Full gates and long builds go through job_run with machine \"auto\" and `source` {repo, rev}: the hub places the job on a free runner (or this carrier) that has every `labels` entry, the carrier stages that exact commit, `outputs` paths are collected afterwards, and the answer names the machine or says waiting_runner. `source.repo` must lie in your memory domain; without `source` the job needs `workdir`. A job survives your session: cancel it with job_cancel. Do not use it for work a delegate should do, and do not put secrets in `shell` or `env`."
@@ -854,6 +867,43 @@ fn session_input_schema(mcp_name: &str) -> Value {
                 "base_revision": {"type": "integer", "description": "Revision read from canterlot_spawn_whitelist."},
             },
             "required": ["entries", "reason", "base_revision"],
+            "additionalProperties": false,
+        }),
+        "canterlot_opencode_catalog" => json!({
+            "type": "object",
+            "properties": {
+                "machine_id": {"type": "string", "description": "Machine UUID; omit for this session's machine."},
+            },
+            "additionalProperties": false,
+        }),
+        "settings_propose_opencode" => json!({
+            "type": "object",
+            "properties": {
+                "machine_id": {"type": "string", "description": "Machine UUID; omit for this session's machine."},
+                "setting": {
+                    "description": "Full new value, or null to return to the worker.toml values.",
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "providers": {"type": "array", "items": {"type": "string"}},
+                                "provider_models": {
+                                    "type": "object",
+                                    "additionalProperties": {"type": "array", "items": {"type": "string"}},
+                                },
+                                "only_free": {"type": "boolean"},
+                                "default_model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                            },
+                            "required": ["providers"],
+                            "additionalProperties": false,
+                        },
+                        {"type": "null"},
+                    ],
+                },
+                "reason": {"type": "string", "description": "Why the change is needed."},
+                "base_revision": {"type": "integer", "description": "Revision from canterlot_opencode_catalog."},
+            },
+            "required": ["setting", "reason", "base_revision"],
             "additionalProperties": false,
         }),
         "settings_propose_preset" => json!({
@@ -1299,6 +1349,7 @@ fn tools_list(tool_set: ToolSet, provider: &str) -> Value {
                     | "canterlot_routing_policy"
                     | "canterlot_spawn_whitelist"
                     | "canterlot_settings"
+                    | "canterlot_opencode_catalog"
             ) {
                 tool.as_object_mut()
                     .expect("tool object")
@@ -2053,12 +2104,14 @@ mod tests {
             "canterlot_routing_policy",
             "canterlot_spawn_whitelist",
             "canterlot_settings",
+            "canterlot_opencode_catalog",
         ];
         let propose = [
             "settings_propose",
             "settings_propose_routing",
             "settings_propose_whitelist",
             "settings_propose_preset",
+            "settings_propose_opencode",
         ];
         for (set, provider) in [
             (ToolSet::ApproveAndLimits, "claude"),
@@ -2086,6 +2139,8 @@ mod tests {
             ("settings_propose_routing", "settings.propose_routing"),
             ("settings_propose_whitelist", "settings.propose_whitelist"),
             ("settings_propose_preset", "settings.propose_preset"),
+            ("canterlot_opencode_catalog", "settings.opencode"),
+            ("settings_propose_opencode", "settings.propose_opencode"),
         ] {
             let action = handle_rpc_with_provider(
                 &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
@@ -2152,6 +2207,43 @@ mod tests {
                 "{after}"
             );
         }
+    }
+
+    #[test]
+    fn opencode_catalog_proposal_takes_a_full_setting_or_null() {
+        let listing = tools_list(ToolSet::LimitsOnly, "codex");
+        let tools = listing["tools"].as_array().expect("tools");
+        let propose = tools
+            .iter()
+            .find(|tool| tool["name"] == "settings_propose_opencode")
+            .expect("settings_propose_opencode");
+        for setting in [
+            json!({"providers": ["openrouter"], "only_free": true,
+                   "provider_models": {"openrouter": ["*:free"]}, "default_model": null}),
+            Value::Null,
+        ] {
+            assert!(
+                check_arguments(
+                    &propose["inputSchema"],
+                    &json!({"setting": setting, "reason": "r", "base_revision": 0})
+                )
+                .is_ok(),
+                "{setting}"
+            );
+        }
+        // Пропущенная настройка не должна молча означать сброс.
+        assert!(
+            check_arguments(
+                &propose["inputSchema"],
+                &json!({"reason": "r", "base_revision": 0})
+            )
+            .is_err()
+        );
+        // Читать и предлагать можно в любом режиме: решает всё равно владелец.
+        for name in ["canterlot_opencode_catalog", "settings_propose_opencode"] {
+            assert!(MODE_FREE_TOOLS.contains(&name), "{name}");
+        }
+        assert!(!MODE_FREE_TOOLS.contains(&"settings_propose"));
     }
 
     #[test]

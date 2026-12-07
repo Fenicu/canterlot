@@ -91,8 +91,8 @@ fn session_tools_listed_for_all_three_providers() {
                 "{provider}: {mcp_name} не говорит, когда не звать: {description}"
             );
         }
-        // Два инструмента чтения настроек, два общих предложения и три прежних.
-        let settings_tools = 7;
+        // Три инструмента чтения настроек, два общих предложения, три прежних и OpenCode.
+        let settings_tools = 9;
         // memory_search, memory_get, memory_write, memory_update, memory_delete.
         let memory_tools = 5;
         // job_run, job_status, job_log, job_cancel, jobs_list.
@@ -681,7 +681,7 @@ fn no_agent_tool_applies_a_setting_itself() {
             "{hub_name}"
         );
     }
-    assert_eq!(mcp::AGENT_TOOLS.len(), 46);
+    assert_eq!(mcp::AGENT_TOOLS.len(), 48);
 }
 
 /// Клиент сокета отдельным процессом: ждёт строку в stdin, соединяется с секретом,

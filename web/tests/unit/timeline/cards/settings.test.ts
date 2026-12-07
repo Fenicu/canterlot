@@ -20,7 +20,7 @@ const POLICY = {
 
 describe('settings tool ids', () => {
   it('reads_and_proposals_are_canterlot_tools', () => {
-    for (const name of ['canterlot_routing_policy', 'canterlot_spawn_whitelist', 'canterlot_settings', 'settings_propose', 'settings_propose_routing', 'settings_propose_whitelist', 'settings_propose_preset']) {
+    for (const name of ['canterlot_routing_policy', 'canterlot_spawn_whitelist', 'canterlot_settings', 'settings_propose', 'settings_propose_routing', 'settings_propose_whitelist', 'settings_propose_preset', 'canterlot_opencode_catalog', 'settings_propose_opencode']) {
       expect(toolId(`mcp__canterlot__${name}`)).toBe(`canterlot.${name.replace(/^canterlot_/, '')}`);
     }
   });
@@ -52,6 +52,14 @@ describe('settings reads', () => {
     expect(one.line).toBe('Настройка hibernate · ревизия 2');
   });
 
+  it('the_opencode_catalog_names_the_machine_and_the_model_count', () => {
+    const answer = { machine_id: 'm1', machine_name: 'workstation', setting: null, revision: 7, models: 214 };
+    const resolved = card(made('mcp__canterlot__canterlot_opencode_catalog', {}, hub(answer)))!;
+    expect(resolved.line).toBe('Модели OpenCode на workstation: 214 моделей');
+    const unknown = card(made('canterlot_opencode_catalog', {}, hub({ ...answer, models: null })))!;
+    expect(unknown.line).toBe('Модели OpenCode на workstation');
+  });
+
   it('an_unreadable_answer_falls_back', () => {
     expect(card(made('mcp__canterlot__canterlot_routing_policy', {}, 'not json'))).toBeNull();
   });
@@ -72,6 +80,14 @@ describe('settings proposals', () => {
     expect(whitelist.line).toBe('Предложение: белый список делегирования');
     const preset = card(made('settings_propose_preset', { id: 'clean', text: 'x', reason: 'x', base_revision: 1 }, pending))!;
     expect(preset.line).toBe('Предложение: пресет «clean»');
+  });
+
+  it('the_opencode_proposal_says_whether_it_sets_or_resets', () => {
+    const set = card(made('mcp__canterlot__settings_propose_opencode', { setting: { providers: ['openrouter'], only_free: true }, reason: 'x', base_revision: 1 }, pending))!;
+    expect(set.line).toBe('Предложение: модели OpenCode');
+    expect(set.word).toEqual({ word: 'ждёт решения', tone: 'warning' });
+    const reset = card(made('settings_propose_opencode', { setting: null, reason: 'x', base_revision: 1 }, pending))!;
+    expect(reset.line).toBe('Предложение: модели OpenCode из worker.toml');
   });
 
   it('an_accepted_or_declined_result_says_its_word', () => {

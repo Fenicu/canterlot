@@ -135,7 +135,10 @@ pub const VERIFIED_OPENAPI_SHA256: &[(Triple, &str)] = &[
 #[derive(Clone, PartialEq, Eq)]
 pub struct OpenCodeCatalog {
     pub version: CliVersion,
+    /// Модели каталога машины по фильтру, с которым шла проба.
     pub models: Vec<catalog::ModelEntry>,
+    /// Всё, что отдал OpenCode: из него каталог пересобирается при смене фильтра.
+    pub available: Vec<catalog::ModelEntry>,
 }
 
 impl OpenCodeCatalog {
@@ -284,7 +287,7 @@ async fn discover_inner(
     )
     .await
     .map_err(DiscoverError::Version)?;
-    let models = probe_models(
+    let available = probe_models(
         cfg,
         env,
         &layout.tmp(),
@@ -293,7 +296,12 @@ async fn discover_inner(
     )
     .await
     .map_err(|_| DiscoverError::Catalog)?;
-    Ok(OpenCodeCatalog { version, models })
+    let models = catalog::select(&available, &catalog::Filter::from_config(cfg));
+    Ok(OpenCodeCatalog {
+        version,
+        models,
+        available,
+    })
 }
 
 // Сервер ждёт активации плагинов 5 с и отвечает 503: это «ещё нет», а не отказ. Плагины
@@ -413,16 +421,7 @@ async fn probe_models(
             models
         };
         let default = http.get("/api/model/default", REQUEST_WAIT).await.ok();
-        let mut entries = catalog::entries(
-            &models,
-            default.as_ref(),
-            &cfg.providers,
-            &cfg.provider_models,
-        );
-        if let Some(model) = &cfg.default_model {
-            catalog::prefer(&mut entries, model);
-        }
-        Ok(entries)
+        Ok(catalog::available(&models, default.as_ref()))
     }
     .await;
     proc.close_stdin();

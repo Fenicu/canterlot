@@ -88,6 +88,11 @@ pub const CAPABILITY_MCP_SERVERS_V1: &str = "mcp_servers_v1";
 /// Воркер правит пользовательские MCP-конфигурации по команде владельца.
 pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
 
+/// Воркер принимает настройку каталога моделей OpenCode из приложения и отвечает, какие
+/// провайдеры ему доступны. Объявляется и без таблицы `[opencode]`: тогда ответ на запрос
+/// честно говорит `not_configured`.
+pub const CAPABILITY_OPENCODE_CATALOG_V1: &str = "opencode_catalog_v1";
+
 /// Носитель раннеров и его связь с потоком управления; создаётся только с `[[runners.ssh]]`.
 struct RunnersLink {
     bridge: std::sync::Arc<crate::carrier::bridge::ControlBridge>,
@@ -178,6 +183,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_MEMORY_SCOPE_V1,
     CAPABILITY_MCP_SERVERS_V1,
     CAPABILITY_MCP_CONFIG_V1,
+    CAPABILITY_OPENCODE_CATALOG_V1,
     CAPABILITY_JOBS_INPLACE_V1,
     CAPABILITY_REMOTE_SPAWN_V1,
     CAPABILITY_RUNNERS_V1,
@@ -1042,6 +1048,7 @@ impl Worker {
             .call(move |slot| initialize_generation(store_mut(slot)?, configured))
             .await?;
         let (sender, relay) = mpsc::channel(8);
+        self.catalogs.restore_opencode_filter(&self.config);
         let mut catalogs = catalog::CatalogState::default();
         let mut retry = Vec::new();
         for probe in catalog::Probe::configured(&self.config) {
@@ -1824,6 +1831,14 @@ impl Worker {
             .capabilities
             .iter()
             .any(|cap| cap == CAPABILITY_MCP_CONFIG_V1);
+        let opencode_catalog_enabled = accepted
+            .capabilities
+            .iter()
+            .any(|cap| cap == CAPABILITY_OPENCODE_CATALOG_V1);
+        // Хаб без этой возможности настройку не пришлёт и не снимет: действует worker.toml.
+        if !opencode_catalog_enabled {
+            self.catalogs.set_opencode_filter(&self.config, None);
+        }
         // Без таблицы `[claude_code]` прямой запрос истории не принимается, что бы ни
         // согласовал хаб.
         let histories_enabled = self.config.claude_code.is_some()
@@ -2048,6 +2063,9 @@ impl Worker {
         // Список настроенных MCP-серверов: тоже только последний запрос.
         let mut mcp_next: Option<RequestMcpServers> = None;
         let mut mcp_outbound: Option<ControlUp> = None;
+        // Ответы о каталоге OpenCode считаются сразу по последней пробе.
+        let mut opencode_outbound: std::collections::VecDeque<ControlUp> =
+            std::collections::VecDeque::new();
         type McpFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
         let mut mcp_operation: Option<McpFuture> = None;
         // Правки конфигураций идут по одной на машину: файлы и команды CLI не любят гонок.
@@ -2573,6 +2591,7 @@ impl Worker {
                 || !owner_write_outbound.is_empty()
                 || !project_outbound.is_empty()
                 || mcp_outbound.is_some()
+                || !opencode_outbound.is_empty()
                 || mcp_config_outbound.is_some()
                 || !probe_outbound.is_empty()
                 || !precheck_outbound.is_empty()
@@ -2630,6 +2649,17 @@ impl Worker {
                             }
                         }
                         Some(control_down::Msg::RequestMcpServers(request)) if mcp_enabled => {mcp_next = Some(request);}
+                        Some(control_down::Msg::OpencodeCatalogSetting(setting)) if opencode_catalog_enabled => {
+                            self.catalogs.set_opencode_filter(
+                                &self.config,
+                                setting.filter.map(catalog::filter_from_message),
+                            );
+                        }
+                        Some(control_down::Msg::RequestOpencodeCatalog(request)) if opencode_catalog_enabled && opencode_outbound.len() < MAX_PENDING_INSTRUCTIONS => {
+                            opencode_outbound.push_back(ControlUp { msg: Some(control_up::Msg::OpencodeCatalog(
+                                self.catalogs.opencode_overview(&self.config, &request),
+                            )) });
+                        }
                         Some(control_down::Msg::McpConfig(request)) if mcp_config_enabled => {
                             if mcp_config_queue.len() < 8 {
                                 mcp_config_queue.push_back(request);
@@ -2798,6 +2828,7 @@ impl Worker {
                     else if let Some(message)=owner_write_outbound.pop_front() {message}
                     else if let Some(message)=project_outbound.pop_front() {message}
                     else if let Some(message)=mcp_outbound.take() {message}
+                    else if let Some(message)=opencode_outbound.pop_front() {message}
                     else if let Some(message)=mcp_config_outbound.take() {message}
                     else if let Some(message)=probe_outbound.pop_front() {message}
                     else if let Some(message)=precheck_outbound.pop_front() {message}

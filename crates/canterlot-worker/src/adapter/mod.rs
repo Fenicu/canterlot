@@ -1302,6 +1302,7 @@ mod harness_list_tests {
         let opencode = opencode::OpenCodeCatalog {
             version: version(),
             models: vec![],
+            available: vec![],
         };
         let pi = pi::catalog::PiCatalog {
             version: version(),

@@ -235,6 +235,7 @@ fn catalog_shows_the_harness_only_with_a_probe_result() {
             context_window: Some(1_048_576),
             free: Some(true),
         }],
+        available: Vec::new(),
     };
     let entries = adapter::catalog_with(None, None, None, Some(&catalog), None);
     let entry = entries

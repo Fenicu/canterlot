@@ -79,6 +79,20 @@ export const settingsRead: CardLogic<SettingsLineData> = {
   summary: (_call, data) => data.text
 };
 
+export const opencodeCatalog: CardLogic<SettingsLineData> = {
+  label: 'Настройки',
+  parse(call) {
+    if (call.state === 'error') return line(`Модели OpenCode: ${hubError(call.output) || 'ошибка'}`);
+    if (call.state === 'running' || !call.output) return line('Модели OpenCode');
+    const answer = call.answer;
+    if (!answer || !str(answer.machine_name)) return null;
+    const count = num(answer.models);
+    const models = count === null ? '' : `: ${count} ${fmt.plural(count, ['модель', 'модели', 'моделей'])}`;
+    return line(`Модели OpenCode на ${str(answer.machine_name)}${models}`);
+  },
+  summary: (_call, data) => data.text
+};
+
 /* ------------------------------------------------------------------ предложения */
 
 const PROPOSAL_WORD: Record<string, { word: string; tone: Tone }> = {
@@ -110,6 +124,8 @@ function proposalText(call: CardCall): string {
       return input.entries === null || input.entries === undefined ? 'Предложение: встроенный белый список делегирования' : 'Предложение: белый список делегирования';
     case 'settings_propose_preset':
       return `Предложение: пресет «${str(input.id)}»`;
+    case 'settings_propose_opencode':
+      return input.setting === null || input.setting === undefined ? 'Предложение: модели OpenCode из worker.toml' : 'Предложение: модели OpenCode';
     default:
       return `Предложение: настройка ${str(input.setting)}`.trimEnd();
   }

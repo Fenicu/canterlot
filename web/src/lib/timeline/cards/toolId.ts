@@ -21,6 +21,8 @@ const CANTERLOT_TOOLS: Record<string, string> = {
   settings_propose_preset: 'settings_propose_preset',
   canterlot_settings: 'settings',
   settings_propose: 'settings_propose',
+  canterlot_opencode_catalog: 'opencode_catalog',
+  settings_propose_opencode: 'settings_propose_opencode',
   sessions_list: 'sessions_list',
   session_inspect: 'session_inspect',
   session_send: 'session_send',

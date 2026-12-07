@@ -21,6 +21,66 @@ pub struct ModelEntry {
     pub free: Option<bool>,
 }
 
+/// Что из доступных моделей попадает в каталог машины: ключи `[opencode]` из worker.toml
+/// или настройка из приложения, которая их заменяет.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Filter {
+    /// Провайдеры сверх [`GO_PROVIDER`].
+    pub providers: Vec<String>,
+    /// Шаблоны по провайдеру: пустой список — ничего, отсутствие записи — все.
+    #[serde(default)]
+    pub provider_models: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub only_free: bool,
+    #[serde(default)]
+    pub default_model: Option<String>,
+}
+
+impl Filter {
+    pub fn from_config(cfg: &crate::config::OpenCodeConfig) -> Self {
+        Self {
+            providers: cfg.providers.clone(),
+            provider_models: cfg.provider_models.clone(),
+            only_free: false,
+            default_model: cfg.default_model.clone(),
+        }
+    }
+
+    /// Провайдер попадает в каталог: Go всегда, остальные по списку.
+    pub fn lists(&self, provider: &str) -> bool {
+        provider == GO_PROVIDER || self.providers.iter().any(|name| name == provider)
+    }
+
+    /// Одна проверка для worker.toml и для настройки из приложения. Ошибка называет
+    /// провайдера и шаблон, если виноват он; без шаблона провайдер не перечислен.
+    pub fn check(&self) -> Result<(), (String, Option<String>)> {
+        for (provider, patterns) in &self.provider_models {
+            if !self.lists(provider) {
+                return Err((provider.clone(), None));
+            }
+            if let Some(pattern) = patterns
+                .iter()
+                .find(|pattern| pattern_parts(pattern).is_none())
+            {
+                return Err((provider.clone(), Some(pattern.clone())));
+            }
+        }
+        Ok(())
+    }
+
+    fn keeps(&self, entry: &ModelEntry) -> bool {
+        let Some((provider, id)) = entry.id.split_once('/') else {
+            return false;
+        };
+        self.lists(provider)
+            && (!self.only_free || entry.free == Some(true))
+            && self
+                .provider_models
+                .get(provider)
+                .is_none_or(|patterns| patterns.iter().any(|pattern| match_pattern(pattern, id)))
+    }
+}
+
 /// Окно контекста по идентификатору `provider/model`; в событиях его нет.
 pub fn context_windows(models: &Value) -> HashMap<String, u64> {
     models
@@ -160,13 +220,8 @@ fn disambiguate_titles(entries: &mut [ModelEntry]) {
     }
 }
 
-/// Записи каталога машины: Go и явно включённые провайдеры, выбор по умолчанию первым.
-pub fn entries(
-    models: &Value,
-    default: Option<&Value>,
-    providers: &[String],
-    provider_models: &BTreeMap<String, Vec<String>>,
-) -> Vec<ModelEntry> {
+/// Все годные модели ответа любых провайдеров, модель по умолчанию самого OpenCode первой.
+pub fn available(models: &Value, default: Option<&Value>) -> Vec<ModelEntry> {
     let default = default.and_then(|reply| qualified(reply.get("data")?));
     let mut entries: Vec<ModelEntry> = models
         .get("data")
@@ -174,25 +229,6 @@ pub fn entries(
         .into_iter()
         .flatten()
         .filter(|model| usable(model))
-        .filter(|model| {
-            model
-                .get("providerID")
-                .and_then(Value::as_str)
-                .is_some_and(|provider| {
-                    provider == GO_PROVIDER || providers.iter().any(|name| name == provider)
-                })
-        })
-        .filter(|model| {
-            let provider = model
-                .get("providerID")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let id = model.get("id").and_then(Value::as_str).unwrap_or("");
-            match provider_models.get(provider) {
-                None => true,
-                Some(patterns) => patterns.iter().any(|pattern| match_pattern(pattern, id)),
-            }
-        })
         .filter_map(|model| {
             let id = qualified(model)?;
             let title = model
@@ -215,6 +251,19 @@ pub fn entries(
         })
         .collect();
     entries.sort_by_key(|entry| Some(&entry.id) != default.as_ref());
+    entries
+}
+
+/// Записи каталога машины из доступных моделей, выбор по умолчанию первым.
+pub fn select(available: &[ModelEntry], filter: &Filter) -> Vec<ModelEntry> {
+    let mut entries: Vec<ModelEntry> = available
+        .iter()
+        .filter(|entry| filter.keeps(entry))
+        .cloned()
+        .collect();
+    if let Some(model) = &filter.default_model {
+        prefer(&mut entries, model);
+    }
     disambiguate_titles(&mut entries);
     entries
 }
@@ -230,6 +279,20 @@ pub fn prefer(entries: &mut [ModelEntry], model: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn entries(
+        models: &Value,
+        default: Option<&Value>,
+        providers: &[String],
+        provider_models: &BTreeMap<String, Vec<String>>,
+    ) -> Vec<ModelEntry> {
+        let filter = Filter {
+            providers: providers.to_vec(),
+            provider_models: provider_models.clone(),
+            ..Filter::default()
+        };
+        select(&available(models, default), &filter)
+    }
 
     fn model(provider: &str, id: &str) -> Value {
         json!({
@@ -573,5 +636,60 @@ mod tests {
             &filters(&[("opencode-go", &["keep"])]),
         );
         assert_eq!(ids(found), ["opencode-go/keep"]);
+    }
+
+    fn filter(providers: &[&str]) -> Filter {
+        Filter {
+            providers: providers.iter().map(|name| (*name).to_owned()).collect(),
+            ..Filter::default()
+        }
+    }
+
+    #[test]
+    fn only_free_keeps_only_free_models_of_every_provider() {
+        let list = json!({"data": [
+            costing("opencode-go", "go-included", json!([price(0.0, 0.0)])),
+            costing("openrouter", "a-free", json!([price(0.0, 0.0)])),
+            costing("openrouter", "b-paid", json!([price(1.0, 2.0)])),
+        ]});
+        let mut chosen = filter(&["openrouter"]);
+        chosen.only_free = true;
+        let found = select(&available(&list, None), &chosen);
+        assert_eq!(ids(found), ["openrouter/a-free"]);
+    }
+
+    #[test]
+    fn selection_puts_the_filter_default_first_and_labels_only_shown_twins() {
+        let list = json!({"data": [
+            named("opencode", "a", "Shared"),
+            named("opencode-go", "b", "Shared"),
+            named("opencode-go", "c", "Other"),
+        ]});
+        let all = available(&list, None);
+        let mut chosen = filter(&["opencode"]);
+        chosen.default_model = Some("opencode-go/c".to_owned());
+        assert_eq!(
+            titles(select(&all, &chosen)),
+            ["Other", "Shared · Zen", "Shared · Go"]
+        );
+        // Без второго провайдера одинаковых названий в списке нет.
+        assert_eq!(titles(select(&all, &filter(&[]))), ["Shared", "Other"]);
+    }
+
+    #[test]
+    fn filter_check_is_the_one_of_the_config_file() {
+        assert_eq!(filter(&["openrouter"]).check(), Ok(()));
+        let mut inner = filter(&["openrouter"]);
+        inner.provider_models = filters(&[("openrouter", &["gpt*mini"])]);
+        assert_eq!(
+            inner.check(),
+            Err(("openrouter".to_owned(), Some("gpt*mini".to_owned())))
+        );
+        let mut unlisted = filter(&[]);
+        unlisted.provider_models = filters(&[("openrouter", &["*:free"])]);
+        assert_eq!(unlisted.check(), Err(("openrouter".to_owned(), None)));
+        let mut go = filter(&[]);
+        go.provider_models = filters(&[("opencode-go", &["*"])]);
+        assert_eq!(go.check(), Ok(()));
     }
 }
