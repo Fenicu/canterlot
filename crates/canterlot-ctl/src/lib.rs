@@ -24,6 +24,7 @@ pub mod state;
 pub mod status;
 pub mod tls;
 pub mod uninstall;
+pub mod updater;
 pub mod web;
 pub mod worker;
 pub mod worker_update;
