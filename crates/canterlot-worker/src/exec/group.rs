@@ -66,6 +66,37 @@ fn descends(info: &Stat, members: &HashSet<u32>, all: &HashMap<u32, Stat>) -> bo
     false
 }
 
+/// Час снимка участников: запись `group.json` плюс один период записи. Потомок, родившийся
+/// позже, в этой сессии уже не наш: номер сессии мог достаться чужому лидеру.
+const SNAPSHOT_PERIOD: Duration = Duration::from_secs(15);
+
+/// Такты с загрузки, соответствующие моменту `at`. `None`, если часов загрузки не прочитать:
+/// тогда границу не применяем, потому что ложная пустота хуже ложной занятости.
+fn ticks_at(at: std::time::SystemTime) -> Option<u64> {
+    let uptime: f64 = fs::read_to_string("/proc/uptime")
+        .ok()?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    let elapsed = std::time::SystemTime::now()
+        .duration_since(at)
+        .unwrap_or_default()
+        .as_secs_f64();
+    let per_second = rustix::param::clock_ticks_per_second() as f64;
+    Some(((uptime - elapsed).max(0.0) * per_second) as u64)
+}
+
+/// Последний момент, когда процесс ещё мог быть в нашей сессии по снимку.
+fn snapshot_cutoff(exec_dir: &str) -> Option<u64> {
+    let written = fs::metadata(Path::new(exec_dir).join(crate::containment::GROUP_FILE))
+        .ok()?
+        .modified()
+        .ok()?;
+    let ticks = ticks_at(written)?;
+    Some(ticks + SNAPSHOT_PERIOD.as_secs() * rustix::param::clock_ticks_per_second())
+}
+
 fn list(record: &Ownership, snapshot: &[Member]) -> Result<Vec<Member>, ContainmentError> {
     let all = process_table()?;
     let expected = format!("{GROUP_MARKER_ENV}={}", record.execution_id).into_bytes();
@@ -78,9 +109,17 @@ fn list(record: &Ownership, snapshot: &[Member]) -> Result<Vec<Member>, Containm
         start_ticks: record.cli_start_ticks,
     };
     // Номер сессии занят, пока жив её участник; под другим лидером это уже чужая сессия.
+    let supervisor_held = all.contains_key(&supervisor.pid);
     let session_ours = all
         .get(&supervisor.pid)
         .is_none_or(|leader| leader.member == supervisor);
+    // Сверстник номера сессии, родившийся после последнего снимка, не наш: так выглядит
+    // сессия нового лидера, получившего освободившийся номер.
+    let started_by_cutoff = if supervisor_held {
+        None
+    } else {
+        snapshot_cutoff(&record.exec_dir)
+    };
     let own = std::process::id();
     let mut members = HashSet::new();
     for info in all.values().filter(|info| !info.zombie) {
@@ -91,7 +130,8 @@ fn list(record: &Ownership, snapshot: &[Member]) -> Result<Vec<Member>, Containm
             || info.member == cli
             || (session_ours
                 && info.session == supervisor.pid
-                && info.member.start_ticks >= supervisor.start_ticks)
+                && info.member.start_ticks >= supervisor.start_ticks
+                && started_by_cutoff.is_none_or(|cutoff| info.member.start_ticks <= cutoff))
             || snapshot.contains(&info.member)
             || marked(info.member.pid, &expected)?
         {
@@ -405,6 +445,56 @@ mod tests {
         );
         let _ = leader.wait();
         assert!(occupied(group).contains(&orphan));
+    }
+
+    #[tokio::test]
+    async fn session_orphan_started_after_the_last_snapshot_is_not_ours() {
+        let mut fixture = Fixture::new();
+        // Лидер сессии умирает, потомок остаётся: номер сессии никто не держит.
+        let mut leader = Command::new("setsid")
+            .args(["--wait", "sh", "-c", "sleep 30 & echo $! ; wait"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(leader.stdout.take().unwrap()),
+            &mut line,
+        )
+        .unwrap();
+        let orphan: u32 = line.trim().parse().unwrap();
+        let session = process_table().unwrap()[&orphan].session;
+        let dead = member(session);
+        rustix::process::kill_process(
+            Pid::from_raw(i32::try_from(session).unwrap()).unwrap(),
+            Signal::KILL,
+        )
+        .unwrap();
+        while process_table()
+            .unwrap()
+            .get(&session)
+            .is_some_and(|info| !info.zombie)
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+        let _ = leader.wait();
+        let mut record = fixture.record();
+        record.supervisor_pid = dead.pid;
+        record.supervisor_start_ticks = dead.start_ticks;
+        // Снимок писали задолго до рождения потомка: по сессии его уже не опознать.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(fixture.dir.path().join(crate::containment::GROUP_FILE))
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH))
+            .unwrap();
+        let group = confirmed(&record).await;
+        let _ = rustix::process::kill_process(
+            Pid::from_raw(i32::try_from(orphan).unwrap()).unwrap(),
+            Signal::KILL,
+        );
+        let _ = leader.wait();
+        assert_eq!(group, Group::Empty);
     }
 
     #[tokio::test]
