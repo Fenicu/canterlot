@@ -65,6 +65,12 @@ export class ScopeSync {
   }
   onTransportOpen(): void {
     this.connected = true;
+    // Связь вернулась, пока ждали отложенный снимок: ждать его таймер больше незачем.
+    if (this.waitingSnapshot) {
+      this.cancelRetry?.(); this.cancelRetry = undefined;
+      this.waitingSnapshot = false;
+      if (this.started && !this.terminal) { void this.snapshot(); return; }
+    }
     if (this.started && this.hasSnapshot && !this.loading && !this.cancelRetry && !this.terminal) this.subscribe();
   }
   onTransportClosed(): void {

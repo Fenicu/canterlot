@@ -141,8 +141,25 @@ test.each([
   expect(h.applier.loadSnapshot).toHaveBeenCalledTimes(1);
   h.dispose();
 });
-test('a_transient_snapshot_failure_is_still_retried', async () => {
+test('reopening_the_transport_retries_a_waiting_snapshot_without_the_30s_timer', async () => {
   const h = await harness();
+  vi.mocked(h.applier.loadSnapshot).mockClear();
+  vi.mocked(h.applier.loadSnapshot).mockRejectedValue(new Error('network'));
+  h.sync.onFrame({ op: 'resync_required', id: h.id, reason: 'cursor_too_old', oldest_available_seq: '1' });
+  await h.clock.advanceAsync(400);
+  expect(h.sync.status).toBe('degraded');
+  const before = vi.mocked(h.applier.loadSnapshot).mock.calls.length;
+
+  h.wire.close();
+  h.wire.open();
+  await h.clock.advanceAsync(0);
+
+  expect(vi.mocked(h.applier.loadSnapshot).mock.calls.length).toBe(before + 1);
+  await h.clock.advanceAsync(5_000);
+  expect(vi.mocked(h.applier.loadSnapshot).mock.calls.length).toBe(before + 1);
+  h.dispose();
+});
+test('a_transient_snapshot_failure_is_still_retried', async () => {  const h = await harness();
   vi.mocked(h.applier.loadSnapshot).mockClear();
   vi.mocked(h.applier.loadSnapshot).mockRejectedValueOnce(new Error('network'));
   h.sync.onFrame({ op: 'resync_required', id: h.id, reason: 'cursor_too_old', oldest_available_seq: '1' });
