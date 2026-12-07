@@ -6,6 +6,9 @@ import {
   getClaudeAutoMemorySettings,
   getMachineMcpServers,
   putClaudeAutoMemorySettings,
+  previewMachineOpenCodeCatalog,
+  putMachineOpenCodeCatalog,
+  resetMachineOpenCodeCatalog,
   putMachineMcpDelegation,
   removeMachineMcpServer,
   setMachineMcpServerEnabled,
@@ -177,6 +180,32 @@ describe("api/client", () => {
       }
       if (index === 5) expect(headers.get("Idempotency-Key")).toBe("delegate-key");
     }
+  });
+
+  it("opencode_catalog_requests_are_sent_without_idempotency_key", async () => {
+    const calls: Array<[string, RequestInit]> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init: RequestInit) => {
+        calls.push([url, init]);
+        return new Response(JSON.stringify({ models: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }),
+    );
+    const setting = { providers: [] };
+    await putMachineOpenCodeCatalog("m-1", setting);
+    await resetMachineOpenCodeCatalog("m-1");
+    await previewMachineOpenCodeCatalog("m-1", { setting });
+    expect(calls.map(([url, init]) => [init.method, url])).toEqual([
+      ["PUT", "/api/v1/machines/m-1/opencode-catalog"],
+      ["DELETE", "/api/v1/machines/m-1/opencode-catalog"],
+      ["POST", "/api/v1/machines/m-1/opencode-catalog/preview"],
+    ]);
+    // Замена и сброс идемпотентны сами, предпросмотр ничего не меняет.
+    for (const [url, init] of calls)
+      expect(new Headers(init.headers).get("Idempotency-Key"), url).toBeNull();
   });
 
   it("upload_limits_default_until_config_is_loaded", async () => {

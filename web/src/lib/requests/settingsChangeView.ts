@@ -34,6 +34,7 @@ export type SettingKind =
   | 'schedule'
   | 'cloud_budget'
   | 'cloud_block'
+  | 'opencode_catalog'
   | 'unknown';
 
 export interface SettingsChangeView extends DiffResult {
@@ -911,6 +912,62 @@ function cloudBlockDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
   return { lines, unchanged: 0 };
 }
 
+function openCodeSide(value: unknown) {
+  const item = record(value);
+  return {
+    providers: list(item.providers).map(String),
+    patterns: record(item.provider_models),
+    onlyFree: item.only_free === true,
+    defaultModel: text(item.default_model)
+  };
+}
+
+/** Модели OpenCode машины. «Было» и «станет» без настройки из приложения — это worker.toml. */
+function openCodeDiff(payload: Record<string, unknown>): DiffResult {
+  const lines: DiffLine[] = [{ mark: 'context', text: `Машина ${text(payload.machine_name)}` }];
+  const was = payload.models_before;
+  const will = payload.models_after;
+  lines.push({
+    mark: 'context',
+    text:
+      typeof was === 'number' && typeof will === 'number'
+        ? `Моделей: ${was} → ${will}`
+        : 'Моделей станет неизвестно: машина не на связи'
+  });
+  const reset = payload.after === null || payload.after === undefined;
+  if (reset) {
+    lines.push({ mark: 'warning', text: 'Настройка из приложения снимается: действуют значения worker.toml' });
+    // Без значений worker.toml сравнивать не с чем.
+    if (!payload.local) return { lines, unchanged: 0 };
+  }
+  const before = openCodeSide(payload.before ?? payload.local);
+  const after = openCodeSide(payload.after ?? payload.local);
+  for (const provider of before.providers) {
+    if (!after.providers.includes(provider)) lines.push({ mark: 'removed', text: `Провайдер ${provider} убран` });
+  }
+  for (const provider of after.providers) {
+    if (!before.providers.includes(provider)) lines.push({ mark: 'added', text: `Провайдер ${provider} добавлен` });
+  }
+  const yes = (value: boolean) => (value ? 'да' : 'нет');
+  if (before.onlyFree !== after.onlyFree) {
+    lines.push(changed('Только бесплатные', yes(before.onlyFree), yes(after.onlyFree)));
+  }
+  const filtered = new Set([...Object.keys(before.patterns), ...Object.keys(after.patterns)]);
+  for (const provider of filtered) {
+    // Фильтр убранного провайдера уже ничего не значит.
+    if (provider !== 'opencode-go' && !after.providers.includes(provider)) continue;
+    const patterns = (value: unknown) => (list(value).length ? list(value).join(', ') : 'все модели');
+    if (!same(before.patterns[provider], after.patterns[provider])) {
+      lines.push(changed(`Фильтр ${provider}`, patterns(before.patterns[provider]), patterns(after.patterns[provider])));
+    }
+  }
+  if (before.defaultModel !== after.defaultModel) {
+    const model = (value: string) => value || 'по выбору OpenCode';
+    lines.push(changed('Модель по умолчанию', model(before.defaultModel), model(after.defaultModel)));
+  }
+  return { lines, unchanged: 0 };
+}
+
 const TITLES: Record<SettingKind, string> = {
   routing: 'Политика маршрутизации',
   whitelist: 'Белый список делегирования',
@@ -928,6 +985,7 @@ const TITLES: Record<SettingKind, string> = {
   schedule: 'Расписание',
   cloud_budget: 'Облачный бюджет',
   cloud_block: 'Блок облака',
+  opencode_catalog: 'Модели OpenCode',
   unknown: 'Изменение настройки'
 };
 
@@ -947,7 +1005,8 @@ const KINDS: SettingKind[] = [
   'snippet',
   'schedule',
   'cloud_budget',
-  'cloud_block'
+  'cloud_block',
+  'opencode_catalog'
 ];
 
 export function settingsChangeView(payload: unknown): SettingsChangeView {
@@ -1003,6 +1062,9 @@ export function settingsChangeView(payload: unknown): SettingsChangeView {
       break;
     case 'cloud_block':
       diff = cloudBlockDiff(top.before, top.after);
+      break;
+    case 'opencode_catalog':
+      diff = openCodeDiff(top);
       break;
     case 'unknown':
       diff = genericDiff(top.before, top.after);

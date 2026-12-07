@@ -30,6 +30,7 @@
   import JobSheet from './JobSheet.svelte';
   import JobsSection from './JobsSection.svelte';
   import McpSection from './McpSection.svelte';
+  import OpenCodeSection from './OpenCodeSection.svelte';
   import CloudSection from './CloudSection.svelte';
   import { codeHint, sortPending, type PendingMachine } from './pending.js';
   import '../secondary.css';
@@ -214,6 +215,9 @@
           </ul>
           <p class="hint">Чтобы повторить установку, перезапустите воркер: <code>docker compose restart worker</code>. Идущие на машине сессии при этом остановятся</p>
         </section>
+      {/if}
+      {#if machine.harnesses?.some((item) => item.id === 'opencode')}
+        {#key machine.id}<OpenCodeSection machineId={machine.id} />{/key}
       {/if}
       <McpSection machineId={machine.id} />
       <section class="remote" aria-labelledby="remote-work-label" data-remote-work>

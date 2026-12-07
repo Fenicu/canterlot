@@ -495,3 +495,71 @@ describe('settingsOutcome', () => {
     expect(settingsOutcome(undefined).word).toBeTruthy();
   });
 });
+
+describe('opencode_catalog', () => {
+  const local = { providers: ['openrouter'], provider_models: {}, only_free: false, default_model: null };
+  const payload = (extra: Record<string, unknown>) => ({
+    setting: 'opencode_catalog',
+    machine_id: '00000000-0000-0000-0000-000000000001',
+    machine_name: 'workstation',
+    before: null,
+    local,
+    after: { providers: ['openrouter'], provider_models: { openrouter: ['*:free'] }, only_free: true, default_model: null },
+    models_before: 214,
+    models_after: 12,
+    reason: 'только бесплатные',
+    base_revision: 3,
+    ...extra
+  });
+
+  it('показывает машину, было → станет и число моделей', () => {
+    const view = settingsChangeView(payload({}));
+    expect(view.title).toBe('Модели OpenCode');
+    expect(view.lines.map((line) => line.text)).toEqual([
+      'Машина workstation',
+      'Моделей: 214 → 12',
+      'Только бесплатные: нет → да',
+      'Фильтр openrouter: все модели → *:free'
+    ]);
+  });
+
+  it('провайдеры и модель по умолчанию', () => {
+    const view = settingsChangeView(
+      payload({
+        before: { ...local, providers: ['openrouter', 'anthropic'], default_model: 'anthropic/claude' },
+        after: { ...local, providers: ['openrouter', 'groq'] },
+        models_after: null
+      })
+    );
+    expect(view.lines.map((line) => line.text)).toEqual([
+      'Машина workstation',
+      'Моделей станет неизвестно: машина не на связи',
+      'Провайдер anthropic убран',
+      'Провайдер groq добавлен',
+      'Модель по умолчанию: anthropic/claude → по выбору OpenCode'
+    ]);
+  });
+
+  it('сброс возвращает значения worker.toml', () => {
+    const view = settingsChangeView(
+      payload({ before: { ...local, only_free: true }, after: null, models_before: 1, models_after: 214 })
+    );
+    expect(view.lines.map((line) => line.text)).toEqual([
+      'Машина workstation',
+      'Моделей: 1 → 214',
+      'Настройка из приложения снимается: действуют значения worker.toml',
+      'Только бесплатные: да → нет'
+    ]);
+  });
+
+  it('без значений worker.toml перечисляет новое целиком', () => {
+    const view = settingsChangeView(payload({ local: null, models_before: null, models_after: null }));
+    expect(view.lines.map((line) => line.text)).toEqual([
+      'Машина workstation',
+      'Моделей станет неизвестно: машина не на связи',
+      'Провайдер openrouter добавлен',
+      'Только бесплатные: нет → да',
+      'Фильтр openrouter: все модели → *:free'
+    ]);
+  });
+});

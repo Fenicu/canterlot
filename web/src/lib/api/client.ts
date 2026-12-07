@@ -256,6 +256,36 @@ export function putMachineRemoteWork(
 }
 
 // Настроенные MCP-серверы машины и выбор «Давать делегатам».
+export function getMachineOpenCodeCatalog(
+  machineId: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["get__api_v1_machines__id__opencode_catalog"]>>> {
+  return http("GET", `/api/v1/machines/${id(machineId)}/opencode-catalog`, undefined, opts);
+}
+
+export function putMachineOpenCodeCatalog(
+  machineId: string,
+  body: Body<operations["put__api_v1_machines__id__opencode_catalog"]>,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["put__api_v1_machines__id__opencode_catalog"]>>> {
+  return http("PUT", `/api/v1/machines/${id(machineId)}/opencode-catalog`, body, opts);
+}
+
+export function resetMachineOpenCodeCatalog(
+  machineId: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["delete__api_v1_machines__id__opencode_catalog"]>>> {
+  return http("DELETE", `/api/v1/machines/${id(machineId)}/opencode-catalog`, undefined, opts);
+}
+
+export function previewMachineOpenCodeCatalog(
+  machineId: string,
+  body: Body<operations["post__api_v1_machines__id__opencode_catalog_preview"]>,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["post__api_v1_machines__id__opencode_catalog_preview"]>>> {
+  return http("POST", `/api/v1/machines/${id(machineId)}/opencode-catalog/preview`, body, opts);
+}
+
 export function getMachineMcpServers(
   machineId: string,
   opts?: RequestOptions,

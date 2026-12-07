@@ -264,6 +264,9 @@ const PROJECT_FILE_PUT = /^\/api\/v1\/conversations\/[^/]+\/instructions\/[^/]+$
 const MCP_ADD = /^\/api\/v1\/machines\/[^/]+\/mcp-servers$/;
 const MCP_EDIT = /^\/api\/v1\/machines\/[^/]+\/mcp-servers\/[^/]+$/;
 const MCP_ENABLED = /^\/api\/v1\/machines\/[^/]+\/mcp-servers\/[^/]+\/enabled$/;
+// Настройка моделей OpenCode: замена и сброс идемпотентны сами, предпросмотр ничего не меняет.
+const OPENCODE_CATALOG = /^\/api\/v1\/machines\/[^/]+\/opencode-catalog$/;
+const OPENCODE_PREVIEW = /^\/api\/v1\/machines\/[^/]+\/opencode-catalog\/preview$/;
 
 export function requestPathname(path: string): string {
   const bare = path.split("#")[0]?.split("?")[0] ?? path;
@@ -294,6 +297,8 @@ function isMutationExempt(method: HttpMethod, path: string): boolean {
   if (method === "POST" && MCP_ADD.test(pathname)) return true;
   if ((method === "PUT" || method === "DELETE") && MCP_EDIT.test(pathname)) return true;
   if (method === "PUT" && MCP_ENABLED.test(pathname)) return true;
+  if ((method === "PUT" || method === "DELETE") && OPENCODE_CATALOG.test(pathname)) return true;
+  if (method === "POST" && OPENCODE_PREVIEW.test(pathname)) return true;
   return false;
 }
 
