@@ -895,8 +895,8 @@ async fn a_streamed_block_updates_the_execution_progress_mark() -> TestResult {
 }
 
 /// Считает операторы, которые sqlx отправил базе, по его событиям журнала. Подписчик
-/// глобальный: `db::begin` открывает транзакцию в отдельной задаче, и потоковый
-/// подписчик потерял бы `BEGIN`.
+/// потоковый: тест идёт в однопоточном рантайме, поэтому `db::begin` в отдельной задаче
+/// считается на этом же потоке, а параллельные тесты процесса сюда не пишут.
 struct QueryCounter(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 impl tracing::Subscriber for QueryCounter {
     fn register_callsite(
@@ -969,8 +969,8 @@ async fn a_delta_batch_costs_few_round_trips_and_does_not_wake_the_dispatcher() 
     )
     .await?;
     let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    tracing::subscriber::set_global_default(QueryCounter(queries.clone()))
-        .expect("a test process has no other global subscriber");
+    let _guard =
+        tracing::dispatcher::set_default(&tracing::Dispatch::new(QueryCounter(queries.clone())));
     queries.lock().unwrap().clear();
     let _ = triggers.try_recv();
     run.send(vec![delta(id, 1, "token".into())]).await;
