@@ -8,6 +8,58 @@ pub(crate) fn category(raw: Option<&str>) -> &'static str {
     canterlot_proto::retry_category(raw.unwrap_or_default())
 }
 
+/// Категория по HTTP-статусу: у итогового кадра ошибки текст бывает неинформативным,
+/// а `529` и `5xx` сами называют временный отказ. `None` — статус не про отказ модели.
+pub(crate) fn category_for_status(status: u16) -> Option<&'static str> {
+    match status {
+        401 | 403 => Some("authentication_failed"),
+        402 => Some("billing_error"),
+        429 => Some("rate_limit"),
+        529 => Some("overloaded"),
+        500..=599 => Some("server_error"),
+        _ => None,
+    }
+}
+
+/// Категория из названной причины, иначе из статуса; `unknown` не возвращается.
+pub(crate) fn category_or_status(raw: Option<&str>, status: Option<u16>) -> Option<&'static str> {
+    let named = category(raw);
+    if named != "unknown" {
+        return Some(named);
+    }
+    status.and_then(category_for_status)
+}
+
+/// Категория финального отказа OpenCode: тип ошибки `provider.*`, иначе статус.
+pub(crate) fn from_opencode_failure(kind: &str, status: Option<u16>) -> Option<&'static str> {
+    // Известные типы упора в лимит важнее HTTP-статуса: именованная квота с 5xx
+    // не должна стать `server_error`, после которого хаб продолжил бы сам.
+    if crate::adapter::opencode::failure::LIMIT_KINDS.contains(&kind) {
+        return Some("rate_limit");
+    }
+    match kind {
+        "provider.rate-limit" => Some("rate_limit"),
+        "provider.auth" => Some("authentication_failed"),
+        "provider.invalid-request" => Some("invalid_request"),
+        "provider.internal" => Some("server_error"),
+        "provider.overloaded" => Some("overloaded"),
+        _ => status.and_then(category_for_status),
+    }
+}
+
+/// Категория финального отказа Codex: `codexErrorInfo`, иначе HTTP-статус.
+pub(crate) fn from_codex_failure(kind: &str, status: Option<u16>) -> Option<&'static str> {
+    match kind {
+        "unauthorized" => Some("authentication_failed"),
+        "usageLimitExceeded" | "rateLimitExceeded" => Some("rate_limit"),
+        "serverOverloaded" => Some("overloaded"),
+        "internalServerError" => Some("server_error"),
+        "contextWindowExceeded" => Some("max_output_tokens"),
+        "badRequest" => Some("invalid_request"),
+        _ => status.and_then(category_for_status),
+    }
+}
+
 fn count(value: &Value) -> u32 {
     value
         .as_u64()
@@ -16,12 +68,15 @@ fn count(value: &Value) -> u32 {
 
 /// Кадр `system/api_retry` Claude Code.
 pub(crate) fn from_claude(frame: &Value) -> RetryInfo {
+    let status = count(&frame["error_status"]);
+    let category = category_or_status(frame["error"].as_str(), u16::try_from(status).ok())
+        .unwrap_or("unknown");
     RetryInfo {
         attempt: count(&frame["attempt"]),
         max_retries: count(&frame["max_retries"]),
         delay_ms: frame["retry_delay_ms"].as_u64().unwrap_or(0),
-        http_status: count(&frame["error_status"]),
-        category: category(frame["error"].as_str()).into(),
+        http_status: status,
+        category: category.into(),
         no_response_waited_ms: frame["no_response"]["waited_ms"].as_u64().unwrap_or(0),
     }
 }
@@ -154,5 +209,83 @@ mod tests {
         );
         assert_eq!((info.delay_ms, info.category.as_str()), (0, "overloaded"));
         assert_eq!(from_opencode(&json!({}), 0).category, "unknown");
+    }
+
+    #[test]
+    fn status_alone_names_a_transient_category() {
+        assert_eq!(category_for_status(529), Some("overloaded"));
+        assert_eq!(category_for_status(500), Some("server_error"));
+        assert_eq!(category_for_status(503), Some("server_error"));
+        assert_eq!(category_for_status(429), Some("rate_limit"));
+        assert_eq!(category_for_status(401), Some("authentication_failed"));
+        assert_eq!(category_for_status(402), Some("billing_error"));
+        assert_eq!(category_for_status(404), None);
+    }
+
+    #[test]
+    fn a_named_category_wins_over_the_status() {
+        assert_eq!(
+            category_or_status(Some("invalid_request"), Some(529)),
+            Some("invalid_request")
+        );
+        assert_eq!(
+            category_or_status(Some("unknown"), Some(529)),
+            Some("overloaded")
+        );
+        assert_eq!(category_or_status(None, None), None);
+    }
+
+    #[test]
+    fn claude_retry_with_unknown_text_and_529_status_is_overloaded() {
+        let info = from_claude(&json!({"attempt":1,"max_retries":1,
+            "error_status":529,"error":"unknown"}));
+        assert_eq!(info.category, "overloaded");
+    }
+
+    #[test]
+    fn opencode_and_codex_failures_map_to_documented_categories() {
+        assert_eq!(
+            from_opencode_failure("provider.internal", Some(500)),
+            Some("server_error")
+        );
+        assert_eq!(
+            from_opencode_failure("provider.quota", Some(429)),
+            Some("rate_limit")
+        );
+        assert_eq!(
+            from_opencode_failure("provider.auth", Some(401)),
+            Some("authentication_failed")
+        );
+        assert_eq!(
+            from_opencode_failure("weird", Some(529)),
+            Some("overloaded")
+        );
+        assert_eq!(from_opencode_failure("weird", Some(200)), None);
+        for limit in [
+            "provider.quota",
+            "provider.free-limit",
+            "provider.go-limit",
+            "provider.chatgpt-limit",
+            "provider.budget-limit",
+        ] {
+            assert_eq!(
+                from_opencode_failure(limit, Some(529)),
+                Some("rate_limit"),
+                "{limit}"
+            );
+        }
+        assert_eq!(
+            from_codex_failure("serverOverloaded", None),
+            Some("overloaded")
+        );
+        assert_eq!(
+            from_codex_failure("internalServerError", None),
+            Some("server_error")
+        );
+        assert_eq!(
+            from_codex_failure("unauthorized", None),
+            Some("authentication_failed")
+        );
+        assert_eq!(from_codex_failure("other", Some(503)), Some("server_error"));
     }
 }

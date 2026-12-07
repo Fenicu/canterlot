@@ -76,6 +76,8 @@ struct Finishing {
     input_command_id: Uuid,
     usage: Vec<ModelUsage>,
     end: RunEnd,
+    /// Категория финальной ошибки: у успешного хода нет.
+    error_category: Option<&'static str>,
     /// id запроса статистики: ответ приходит обычным кадром и сверяется с ним.
     stats_id: String,
     deadline: Instant,
@@ -1195,7 +1197,13 @@ impl PiAdapter {
 
     /// Начать конец хода: запросить статистику и запомнить, что `RunFinished`
     /// ещё не отдан. Ответ придёт кадром в `next_event`; срок обрывает ожидание.
-    fn begin_finishing(&mut self, input_command_id: Uuid, usage: Vec<ModelUsage>, end: RunEnd) {
+    fn begin_finishing(
+        &mut self,
+        input_command_id: Uuid,
+        usage: Vec<ModelUsage>,
+        end: RunEnd,
+        error_category: Option<&'static str>,
+    ) {
         // Незакрытый прошлый конец не должен зависнуть: отдаём его без чисел.
         if self.finishing.is_some() {
             self.finish_run(0, 0, true);
@@ -1206,6 +1214,7 @@ impl PiAdapter {
             input_command_id,
             usage,
             end,
+            error_category,
             stats_id: stats_id.clone(),
             deadline: Instant::now() + self.deadline,
         });
@@ -1232,6 +1241,7 @@ impl PiAdapter {
                 context_tokens,
                 context_window_tokens,
                 end: finishing.end,
+                error_category: finishing.error_category,
             },
             ready,
         );
@@ -1434,6 +1444,7 @@ impl PiAdapter {
                     input_command_id,
                     usage,
                     end,
+                    error_category,
                     ..
                 } => {
                     self.running = false;
@@ -1442,7 +1453,7 @@ impl PiAdapter {
                     self.aborting.store(false, Ordering::Relaxed);
                     // Числа контекста спросим без ожидания: RunFinished выйдет,
                     // когда ответ придёт кадром, либо по сроку с нулями.
-                    self.begin_finishing(input_command_id, usage, end);
+                    self.begin_finishing(input_command_id, usage, end, error_category);
                     if self.compact_pending {
                         // Ход кончился, не закрыв сжатие: команда не должна ждать вечно.
                         self.compact_pending = false;

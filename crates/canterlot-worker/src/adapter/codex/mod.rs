@@ -818,6 +818,9 @@ impl CodexAdapter {
         self.pending_writes.extend(self.requests.refuse_subagents());
         let mut finish = Vec::new();
         if let Some(translator) = self.translator.as_mut() {
+            if let Some(error) = error.as_ref() {
+                translator.note_error_category(&error.kind, error.http_status);
+            }
             finish.push(translator.finish_turn(match status {
                 TurnStatus::Completed if error.is_none() => RunEnd::Completed,
                 TurnStatus::Interrupted => RunEnd::Interrupted,
@@ -1860,6 +1863,7 @@ impl CodexAdapter {
             context_tokens: 0,
             context_window_tokens: 0,
             end,
+            error_category: None,
         });
         self.events.push_back(AdapterEvent::Phase {
             phase: Phase::AwaitingInput,

@@ -799,3 +799,107 @@ fn a_call_id_repeated_after_an_unexecuted_call_releases_the_new_card() {
         "пометка гейта принадлежит исполняемому вызову"
     );
 }
+
+fn finished_category(events: &[AdapterEvent]) -> Option<&'static str> {
+    events
+        .iter()
+        .find_map(|event| match event {
+            AdapterEvent::RunFinished { error_category, .. } => Some(*error_category),
+            _ => None,
+        })
+        .expect("run finished")
+}
+
+fn terminal_error(message: &str) -> Vec<Value> {
+    vec![
+        json!({"type": "message_end", "message": {
+            "role": "assistant", "stopReason": "error", "errorMessage": message, "content": []
+        }}),
+        json!({"type": "agent_settled", "aborted": false}),
+    ]
+}
+
+#[test]
+fn a_terminal_context_failure_beats_an_earlier_retry() {
+    let command = Uuid::now_v7();
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(command);
+    let _ = translator.on_frame(&json!({
+        "type": "auto_retry_start", "attempt": 2, "maxAttempts": 5,
+        "delayMs": 8000, "errorMessage": "server_error",
+    }));
+    let mut events = Vec::new();
+    for frame in terminal_error("prompt is too long: 250000 tokens") {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert_eq!(finished_category(&events), Some("max_output_tokens"));
+}
+
+#[test]
+fn a_terminal_quota_failure_beats_an_earlier_retry() {
+    let command = Uuid::now_v7();
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(command);
+    let _ = translator.on_frame(&json!({
+        "type": "auto_retry_start", "attempt": 2, "maxAttempts": 5,
+        "delayMs": 8000, "errorMessage": "overloaded",
+    }));
+    let mut events = Vec::new();
+    for frame in terminal_error("you exceeded your current quota") {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert_eq!(finished_category(&events), Some("rate_limit"));
+}
+
+#[test]
+fn a_terminal_server_error_without_a_retry_is_still_classified() {
+    let command = Uuid::now_v7();
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(command);
+    let mut events = Vec::new();
+    for frame in terminal_error("500 internal server error") {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert_eq!(finished_category(&events), Some("server_error"));
+}
+
+#[test]
+fn an_unrecognized_terminal_message_drops_an_earlier_retry_category() {
+    let command = Uuid::now_v7();
+    let mut translator = Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+    translator.begin_run(command);
+    let _ = translator.on_frame(&json!({
+        "type": "auto_retry_start", "attempt": 2, "maxAttempts": 5,
+        "delayMs": 8000, "errorMessage": "overloaded",
+    }));
+    let mut events = Vec::new();
+    for frame in terminal_error("tool schema rejected by provider") {
+        events.extend(translator.on_frame(&frame));
+    }
+    assert_eq!(finished_category(&events), None);
+}
+
+#[test]
+fn status_codes_are_numbers_not_substrings() {
+    for (message, expected) in [
+        ("400 invalid parameter 1500", None),
+        ("invalid parameter 1500", None),
+        ("request id 5003 failed validation", None),
+        ("503 Service Unavailable", Some("server_error")),
+        (
+            "Error: 529 {\"type\":\"overloaded_error\"}",
+            Some("overloaded"),
+        ),
+        ("upstream returned status 502", Some("server_error")),
+    ] {
+        let command = Uuid::now_v7();
+        let mut translator =
+            Translator::new("/srv/pi-test/sessions/one.jsonl", Uuid::nil(), "mock/m");
+        translator.begin_run(command);
+        let mut events = Vec::new();
+        for frame in terminal_error(message) {
+            events.extend(translator.on_frame(&frame));
+        }
+        assert_eq!(finished_category(&events), expected, "{message}");
+    }
+}

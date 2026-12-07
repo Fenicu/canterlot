@@ -216,6 +216,7 @@ fn decode(value: Value, blocks: &mut HashMap<Uuid, Uuid>) -> Result<Frame, Adapt
                     .transpose()
                     .map_err(|_| AdapterError::Protocol)?
                     .unwrap_or_default(),
+                error_category: None,
             }
         }
         "agent_call" => AdapterEvent::AgentCall {

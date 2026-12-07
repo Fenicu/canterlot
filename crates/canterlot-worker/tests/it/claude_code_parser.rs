@@ -748,6 +748,165 @@ fn assistant_error_variants_reach_the_adapter() {
 }
 
 #[test]
+fn final_error_carries_the_transient_category_without_text() {
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    // CLI уже отчитался о повторах: в итоговом кадре текста категории нет.
+    let retry = json!({"type": "system", "subtype": "api_retry", "attempt": 2,
+        "max_retries": 10, "retry_delay_ms": 8000, "error_status": 529, "error": "unknown"});
+    let _ = parser.feed(&retry.to_string());
+    let result = json!({"type": "result", "is_error": true, "terminal_reason": "api_error",
+        "result": "API Error: 529 Overloaded", "user_message_uuids": [command_id()]});
+    let parsed = parser.feed(&result.to_string());
+    let category = parsed.iter().find_map(|p| match p {
+        Parsed::Event(AdapterEvent::RunFinished { error_category, .. }) => Some(*error_category),
+        _ => None,
+    });
+    assert_eq!(category, Some(Some("overloaded")), "{parsed:?}");
+}
+
+#[test]
+fn a_normal_turn_end_carries_no_error_category() {
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let _ = parser.feed(
+        &json!({"type": "system", "subtype": "api_retry", "attempt": 1,
+            "error_status": 529, "error": "overloaded"})
+        .to_string(),
+    );
+    let parsed = parser.feed(
+        &json!({"type": "result", "is_error": false, "result": "done",
+            "user_message_uuids": [command_id()]})
+        .to_string(),
+    );
+    let category = parsed.iter().find_map(|p| match p {
+        Parsed::Event(AdapterEvent::RunFinished { error_category, .. }) => Some(*error_category),
+        _ => None,
+    });
+    assert_eq!(category, Some(None), "{parsed:?}");
+}
+
+#[test]
+fn a_terminal_context_overflow_beats_an_earlier_retry() {
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let _ = parser.feed(
+        &json!({"type": "system", "subtype": "api_retry", "attempt": 3,
+            "max_retries": 10, "error_status": 529, "error": "overloaded"})
+        .to_string(),
+    );
+    let parsed = parser.feed(
+        &json!({"type": "result", "is_error": true, "terminal_reason": "api_error",
+            "result": "Prompt is too long: 250000 tokens", "user_message_uuids": [command_id()]})
+        .to_string(),
+    );
+    assert!(
+        parsed
+            .iter()
+            .any(|p| matches!(p, Parsed::Event(AdapterEvent::ContextExhausted))),
+        "{parsed:?}"
+    );
+    let category = parsed.iter().find_map(|p| match p {
+        Parsed::Event(AdapterEvent::RunFinished { error_category, .. }) => Some(*error_category),
+        _ => None,
+    });
+    assert_eq!(
+        category,
+        Some(None),
+        "retry evidence must not outlive the terminal failure"
+    );
+}
+
+#[test]
+fn a_terminal_authentication_error_beats_an_earlier_retry() {
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let _ = parser.feed(
+        &json!({"type": "system", "subtype": "api_retry", "attempt": 2,
+            "error_status": 529, "error": "overloaded"})
+        .to_string(),
+    );
+    let parsed = parser.feed(
+        &json!({"type": "result", "is_error": true, "api_error_status": 401,
+            "terminal_reason": "api_error", "result": "Please run /login",
+            "user_message_uuids": [command_id()]})
+        .to_string(),
+    );
+    let category = parsed.iter().find_map(|p| match p {
+        Parsed::Event(AdapterEvent::RunFinished { error_category, .. }) => Some(*error_category),
+        _ => None,
+    });
+    assert_eq!(category, Some(Some("authentication_failed")));
+}
+
+fn finished_category(parsed: &[Parsed]) -> Option<Option<&'static str>> {
+    parsed.iter().find_map(|p| match p {
+        Parsed::Event(AdapterEvent::RunFinished { error_category, .. }) => Some(*error_category),
+        _ => None,
+    })
+}
+
+#[test]
+fn an_explicit_terminal_subtype_beats_an_earlier_retry() {
+    for subtype in ["error_max_budget_usd", "error_max_turns"] {
+        let mut parser = Parser::new();
+        parser.set_input_command(command_id());
+        let _ = parser.feed(
+            &json!({"type": "system", "subtype": "api_retry", "attempt": 2,
+                "error_status": 529, "error": "overloaded"})
+            .to_string(),
+        );
+        let parsed = parser.feed(
+            &json!({"type": "result", "subtype": subtype, "is_error": true,
+                "user_message_uuids": [command_id()]})
+            .to_string(),
+        );
+        assert_eq!(finished_category(&parsed), Some(None), "{subtype}");
+    }
+}
+
+#[test]
+fn an_explicit_non_transient_status_beats_an_earlier_retry() {
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let _ = parser.feed(
+        &json!({"type": "system", "subtype": "api_retry", "attempt": 2,
+            "error_status": 529, "error": "overloaded"})
+        .to_string(),
+    );
+    let parsed = parser.feed(
+        &json!({"type": "result", "is_error": true, "api_error_status": 400,
+            "terminal_reason": "api_error", "result": "API Error: 400 bad request",
+            "user_message_uuids": [command_id()]})
+        .to_string(),
+    );
+    assert_eq!(finished_category(&parsed), Some(None));
+}
+
+#[test]
+fn a_recovered_retry_does_not_tag_a_later_failure() {
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let _ = parser.feed(
+        &json!({"type": "system", "subtype": "api_retry", "attempt": 1,
+            "error_status": 529, "error": "overloaded"})
+        .to_string(),
+    );
+    // Повтор удался: модель ответила.
+    let _ = parser.feed(
+        &json!({"type": "assistant", "message": {"id": "m1", "role": "assistant",
+            "content": [{"type": "text", "text": "работаю"}]}})
+        .to_string(),
+    );
+    let parsed = parser.feed(
+        &json!({"type": "result", "subtype": "error_during_execution", "is_error": true,
+            "user_message_uuids": [command_id()]})
+        .to_string(),
+    );
+    assert_eq!(finished_category(&parsed), Some(None));
+}
+
+#[test]
 fn assistant_rate_limit_with_info_stays_a_limit_fact() {
     let frames = fixtures::replay_fixture("usage_limit_429");
     let line = frames

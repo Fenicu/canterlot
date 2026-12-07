@@ -1686,17 +1686,22 @@ impl OpenCodeAdapter {
             self.send_refusal(reply);
         }
         let (finished, background) = match self.translator.as_mut() {
-            Some(translator) => (
-                Some(translator.finish_run(
-                    command,
-                    match &outcome {
-                        RunOutcome::Succeeded => RunEnd::Completed,
-                        RunOutcome::Failed(_) => RunEnd::Failed,
-                        RunOutcome::Interrupted => RunEnd::Interrupted,
-                    },
-                )),
-                translator.background_events(),
-            ),
+            Some(translator) => {
+                if let RunOutcome::Failed(failure) = &outcome {
+                    translator.note_error_category(failure);
+                }
+                (
+                    Some(translator.finish_run(
+                        command,
+                        match &outcome {
+                            RunOutcome::Succeeded => RunEnd::Completed,
+                            RunOutcome::Failed(_) => RunEnd::Failed,
+                            RunOutcome::Interrupted => RunEnd::Interrupted,
+                        },
+                    )),
+                    translator.background_events(),
+                )
+            }
             None => (None, Vec::new()),
         };
         if let Some(finished) = finished {
@@ -1785,10 +1790,13 @@ impl OpenCodeAdapter {
             self.lookup = None;
         }
         let (finished, background) = match self.translator.as_mut() {
-            Some(translator) => (
-                Some(translator.finish_run(command, RunEnd::Failed)),
-                translator.background_events(),
-            ),
+            Some(translator) => {
+                translator.note_error_category(&failure);
+                (
+                    Some(translator.finish_run(command, RunEnd::Failed)),
+                    translator.background_events(),
+                )
+            }
             None => (None, Vec::new()),
         };
         if let Some(finished) = finished {
@@ -1840,6 +1848,7 @@ impl OpenCodeAdapter {
             context_tokens: 0,
             context_window_tokens: 0,
             end: RunEnd::Failed,
+            error_category: None,
         });
         self.awaiting_input();
     }

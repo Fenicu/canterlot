@@ -1182,6 +1182,7 @@ fn n_minus_one_decoders_skip_new_fields() {
         machine_time_ms: 123456,
         git: None,
         end: canterlot_proto::worker::v1::RunEnd::Completed as i32,
+        error_category: "overloaded".into(),
     };
     assert_eq!(
         OldRunFinished::decode(new.encode_to_vec().as_slice()).unwrap(),

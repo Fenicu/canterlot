@@ -174,6 +174,29 @@ fn block_ids_are_stable_for_live_events_and_reconciliation() {
 }
 
 #[test]
+fn final_failure_category_reaches_the_run_end_without_the_text() {
+    let failure = RunFailure::from_error(Some(&json!({
+        "type": "provider.internal", "message": "boom: secret detail", "status": 500
+    })));
+    assert_eq!(failure.category(), Some("server_error"));
+    let (mut failed, command) = translator(&stream("start_stream"));
+    failed.note_error_category(&failure);
+    let AdapterEvent::RunFinished { error_category, .. } =
+        failed.finish_run(command, canterlot_worker::adapter::RunEnd::Failed)
+    else {
+        panic!("not a run end");
+    };
+    assert_eq!(error_category, Some("server_error"));
+    let (mut completed, command) = translator(&stream("start_stream"));
+    let AdapterEvent::RunFinished { error_category, .. } =
+        completed.finish_run(command, canterlot_worker::adapter::RunEnd::Completed)
+    else {
+        panic!("not a run end");
+    };
+    assert_eq!(error_category, None);
+}
+
+#[test]
 fn usage_keeps_the_recorded_token_split() {
     let events = stream("start_stream");
     let (mut translator, command) = translator(&events);

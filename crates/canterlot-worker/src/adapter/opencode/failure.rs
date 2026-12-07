@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 /// 2.1.4 сводил отказы подписок к `provider.quota`; с 2.2.5 у Go, ChatGPT и бюджета рабочего
 /// пространства свои типы. `provider.model-budget-limit` (потолок трат одной модели) сюда не
 /// входит: другая модель того же харнесса работает, это ошибка хода, а не упор в лимит.
-const LIMIT_KINDS: [&str; 5] = [
+pub(crate) const LIMIT_KINDS: [&str; 5] = [
     "provider.quota",
     "provider.free-limit",
     "provider.go-limit",
@@ -117,6 +117,7 @@ mod tests {
         RunFailure {
             kind: kind.into(),
             message: message.into(),
+            status: None,
             retry_after_ms: wait,
             overflow: false,
         }

@@ -2900,6 +2900,7 @@ impl Supervisor {
                 context_tokens,
                 context_window_tokens,
                 end,
+                error_category,
             } => {
                 let adopted = self.adopted_turn == Some(input_command_id);
                 if adopted {
@@ -2961,6 +2962,7 @@ impl Supervisor {
                             canterlot_proto::worker::v1::RunEnd::Interrupted
                         }
                     } as i32,
+                    error_category: error_category.unwrap_or_default().to_owned(),
                 }))?;
                 if ours {
                     self.active_turn = None;
@@ -4940,6 +4942,7 @@ mod tests {
                 context_tokens: 0,
                 context_window_tokens: 0,
                 end: crate::adapter::RunEnd::Completed,
+                error_category: None,
             })
             .await
             .unwrap();
@@ -5151,6 +5154,7 @@ mod tests {
                 context_tokens: 0,
                 context_window_tokens: 0,
                 end: crate::adapter::RunEnd::Interrupted,
+                error_category: None,
             })
             .await
             .unwrap();
@@ -5204,6 +5208,7 @@ mod tests {
                 context_tokens: 0,
                 context_window_tokens: 0,
                 end: crate::adapter::RunEnd::Completed,
+                error_category: None,
             })
             .await
             .unwrap();
@@ -6061,6 +6066,7 @@ mod tests {
                 context_tokens: 0,
                 context_window_tokens: 0,
                 end: crate::adapter::RunEnd::Completed,
+                error_category: None,
             })
             .await
             .unwrap();
@@ -6355,6 +6361,7 @@ mod tests {
                 context_tokens: 0,
                 context_window_tokens: 0,
                 end: crate::adapter::RunEnd::Completed,
+                error_category: None,
             })
             .await
             .unwrap();
@@ -6385,6 +6392,7 @@ mod tests {
             context_tokens: 0,
             context_window_tokens: 0,
             end,
+            error_category: None,
         }
     }
 

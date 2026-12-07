@@ -495,6 +495,9 @@ pub struct Parser {
     background_sent: (Vec<BackgroundTask>, bool),
     /// Кадр `assistant` уже показал отказ: следующий за ним `result` его не повторяет.
     assistant_error_reported: bool,
+    /// Категория последней ошибки API этого хода: итоговый `result` часто несёт только
+    /// текст, а хаб решает о продолжении по категории.
+    last_error_category: Option<&'static str>,
 }
 
 impl Default for Parser {
@@ -535,6 +538,14 @@ impl Parser {
             task_calls: HashMap::new(),
             background_sent: (Vec::new(), false),
             assistant_error_reported: false,
+            last_error_category: None,
+        }
+    }
+
+    /// Категория ошибки API по кадру: названная причина важнее статуса.
+    fn note_error_category(&mut self, raw: Option<&str>, status: Option<u16>) {
+        if let Some(category) = crate::adapter::retry::category_or_status(raw, status) {
+            self.last_error_category = Some(category);
         }
     }
 
@@ -567,6 +578,7 @@ impl Parser {
     pub fn set_input_command(&mut self, id: Uuid) {
         self.input_command = Some(id);
         self.command_open = true;
+        self.last_error_category = None;
     }
 
     /// Кнопка «Сжать контекст» отправила `/compact`: ближайшая граница — ручная.
@@ -1142,6 +1154,28 @@ impl Parser {
                     out.push(Parsed::Ignored);
                 }
             }
+            Some("api_retry") => {
+                // Кадр жив, но несёт категорию и статус, по которым хаб решает о продолжении.
+                self.note_error_category(
+                    value.get("error").and_then(serde_json::Value::as_str),
+                    value
+                        .get("error_status")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|status| u16::try_from(status).ok()),
+                );
+                out.push(Parsed::Event(AdapterEvent::Progress));
+            }
+            Some("api_error") => {
+                self.note_error_category(
+                    value.get("error").and_then(serde_json::Value::as_str),
+                    value
+                        .get("error_status")
+                        .or_else(|| value.get("api_error_status"))
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|status| u16::try_from(status).ok()),
+                );
+                out.push(Parsed::Event(AdapterEvent::Progress));
+            }
             Some(kind) if LIVENESS_SYSTEM.contains(&kind) => {
                 out.push(Parsed::Event(AdapterEvent::Progress));
             }
@@ -1541,7 +1575,14 @@ impl Parser {
         if let Some(answer) = Self::answer_frame(value) {
             out.push(answer);
         }
-        if let Some(kind) = assistant_error_kind(value) {
+        let error_kind = assistant_error_kind(value);
+        if error_kind.is_none() {
+            // Модель ответила: прежние повторы этого хода удались и про его конец
+            // ничего не говорят.
+            self.last_error_category = None;
+        }
+        if let Some(kind) = error_kind {
+            self.note_error_category(Some(kind), assistant_error_status(value));
             let has_limit_info = value
                 .pointer("/api_error_params/rate_limit_info")
                 .is_some_and(|info| info.is_object());
@@ -1877,6 +1918,32 @@ impl Parser {
         } else {
             RunEnd::Completed
         };
+        if is_error {
+            let named = value.get("error").and_then(serde_json::Value::as_str);
+            let status = value
+                .get("api_error_status")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|status| u16::try_from(status).ok());
+            // Явный терминальный подтип, переполнение контекста и названная в самом итоге
+            // причина или код важнее ранних повторов: 529 перед упором в бюджет не делает
+            // отказ временным, после которого хаб продолжил бы сам.
+            if is_terminal_subtype(value) || is_context_overflow(value) {
+                self.last_error_category = None;
+            } else {
+                // Код в итоге решает и тогда, когда он не про временный отказ (`400`).
+                let explicit = crate::adapter::retry::category_or_status(named, status);
+                if explicit.is_some() || status.is_some() {
+                    self.last_error_category = explicit;
+                }
+            }
+        }
+        // Категория принадлежит этому ходу: успешный итог её стирает, а упавший забирает.
+        let error_category = if end == RunEnd::Failed {
+            self.last_error_category.take()
+        } else {
+            self.last_error_category = None;
+            None
+        };
         let ended = self.result_command(value, out);
         let finished = ended.command;
         // Прерван пробуждающий ход, за которым ждёт записанное сообщение: команду итог не
@@ -1899,6 +1966,7 @@ impl Parser {
                 context_tokens: 0,
                 context_window_tokens: 0,
                 end,
+                error_category,
             }));
         }
         if let Some(input_command_id) = finished {
@@ -1921,6 +1989,7 @@ impl Parser {
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(0),
                 end,
+                error_category,
             }));
         }
         if value.get("is_error").and_then(serde_json::Value::as_bool) == Some(true) {
@@ -2166,6 +2235,14 @@ fn subagent_name(input: &serde_json::Value) -> String {
         })
         .unwrap_or("subagent")
         .to_owned()
+}
+
+/// Подтипы итога, которые сами называют конец хода: это не отказ API.
+fn is_terminal_subtype(value: &serde_json::Value) -> bool {
+    matches!(
+        value.get("subtype").and_then(serde_json::Value::as_str),
+        Some("error_max_turns" | "error_max_budget_usd" | "error_max_structured_output_retries")
+    )
 }
 
 fn is_context_overflow(value: &serde_json::Value) -> bool {

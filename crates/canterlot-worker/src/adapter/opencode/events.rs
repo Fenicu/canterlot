@@ -84,6 +84,8 @@ pub fn block_id(session: &str, message: &str, kind: &str, part: &str) -> Uuid {
 pub struct RunFailure {
     pub kind: String,
     pub message: String,
+    /// HTTP-статус отказа: у части типов `provider.*` его нет.
+    pub status: Option<u16>,
     /// Сколько просил подождать провайдер.
     pub retry_after_ms: Option<u64>,
     /// Провайдер отверг запрос как слишком длинный: свой повтор со сжатием сервер уже сделал.
@@ -105,11 +107,20 @@ impl RunFailure {
         Self {
             kind,
             message,
+            status: error
+                .and_then(|error| error.get("status"))
+                .and_then(Value::as_u64)
+                .and_then(|status| u16::try_from(status).ok()),
             retry_after_ms: error
                 .and_then(|error| error.get("retryAfterMs"))
                 .and_then(Value::as_u64),
             overflow,
         }
+    }
+
+    /// Категория для хаба: тип ошибки, иначе статус; текст не покидает воркер.
+    pub fn category(&self) -> Option<&'static str> {
+        crate::adapter::retry::from_opencode_failure(&self.kind, self.status)
     }
 }
 
@@ -324,6 +335,8 @@ pub struct Translator {
     background_on: bool,
     /// Папка исполнения из кадров: у команды она показывает, где её запустили.
     cwd: Option<String>,
+    /// Категория ошибки, с которой кончится ход: `finish_run` забирает её.
+    error_category: Option<&'static str>,
 }
 
 /// Текст результата инструмента без исполнения: сервер умер раньше ответа.
@@ -585,6 +598,7 @@ impl Translator {
             background_sent: Vec::new(),
             background_on: false,
             cwd: None,
+            error_category: None,
         }
     }
 
@@ -821,6 +835,12 @@ impl Translator {
 
     pub fn finish_run(&mut self, command: Uuid, end: RunEnd) -> AdapterEvent {
         self.command = None;
+        let error_category = if end == RunEnd::Failed {
+            self.error_category.take()
+        } else {
+            self.error_category = None;
+            None
+        };
         // Живой учёт следующего хода начинается заново: итог ушёл в `RunFinished`.
         self.progress_sent = 0;
         // Фоновый потомок работает дальше: его блоки и инструменты ещё закончатся.
@@ -847,7 +867,13 @@ impl Translator {
             context_tokens: std::mem::take(&mut self.context_tokens),
             context_window_tokens: self.windows.get(&self.model).copied().unwrap_or_default(),
             end,
+            error_category,
         }
+    }
+
+    // Категория финального отказа: `finish_run` забирает её.
+    pub fn note_error_category(&mut self, failure: &RunFailure) {
+        self.error_category = failure.category();
     }
 
     pub fn feed(&mut self, event: &Value) -> Vec<Translated> {

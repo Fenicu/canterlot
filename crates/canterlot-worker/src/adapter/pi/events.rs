@@ -184,6 +184,18 @@ pub struct Translator {
     prompt_message_seen: bool,
     /// Вливания этого процесса в порядке постановки в очередь.
     steers: VecDeque<PendingSteer>,
+    /// Категория последней ошибки API: `finish_run` забирает её у упавшего хода.
+    error_category: Option<&'static str>,
+}
+
+/// Первое отдельное трёхзначное число в диапазоне HTTP-ответов об ошибке: `400 invalid
+/// parameter 1500` даёт 400, а `id 5003` статуса не даёт.
+fn http_status(message: &str) -> Option<u16> {
+    message
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|token| token.len() == 3)
+        .filter_map(|token| token.parse::<u16>().ok())
+        .find(|status| (400..=599).contains(status))
 }
 
 impl Translator {
@@ -218,6 +230,7 @@ impl Translator {
             unknown: HashSet::new(),
             prompt_message_seen: false,
             steers: VecDeque::new(),
+            error_category: None,
         }
     }
 
@@ -279,6 +292,7 @@ impl Translator {
     /// Ввод принят: события блока приписываются этой команде.
     pub fn begin_run(&mut self, command: Uuid) {
         self.command = Some(command);
+        self.error_category = None;
         self.prompt_message_seen = false;
         self.steers.clear();
         self.usage.clear();
@@ -296,6 +310,7 @@ impl Translator {
     /// Ввод не принят: ход не открывался, расход прошлых ходов не трогаем.
     pub fn abandon_run(&mut self) {
         self.command = None;
+        self.error_category = None;
         self.prompt_message_seen = false;
         self.steers.clear();
         self.held = HeldTools::default();
@@ -1115,6 +1130,53 @@ impl Translator {
         }
     }
 
+    /// Категория терминального отказа Pi по `errorMessage`: только она решает о конце
+    /// хода, ранний повтор ничего не добавляет. Переполнение и квота известны
+    /// классификатору; HTTP-статус берётся первым отдельным трёхзначным числом и решает
+    /// сам (`400` — не временный отказ, сколько бы цифр ни стояло дальше); без статуса
+    /// остаются слова, которые Pi пишет в сообщении.
+    fn terminal_category(message: &str) -> Option<&'static str> {
+        match failure::classify(message) {
+            Some(ProviderFailure::Limit) => return Some("rate_limit"),
+            Some(ProviderFailure::Context) => return Some("max_output_tokens"),
+            None => {}
+        }
+        if let Some(status) = http_status(message) {
+            return retry::category_for_status(status);
+        }
+        let text = message.to_lowercase();
+        if [
+            "authentication",
+            "unauthorized",
+            "invalid api key",
+            "invalid_api_key",
+            "not logged in",
+            "please log in",
+            "run /login",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+        {
+            return Some("authentication_failed");
+        }
+        if text.contains("overloaded") {
+            return Some("overloaded");
+        }
+        if [
+            "internal server error",
+            "server error",
+            "service unavailable",
+            "bad gateway",
+            "gateway timeout",
+        ]
+        .iter()
+        .any(|phrase| text.contains(phrase))
+        {
+            return Some("server_error");
+        }
+        None
+    }
+
     fn on_retry(&mut self, frame: &Value, out: &mut VecDeque<AdapterEvent>) {
         let count = |key: &str| {
             frame
@@ -1122,12 +1184,13 @@ impl Translator {
                 .and_then(Value::as_u64)
                 .map_or(0, |value| value.min(u64::from(u32::MAX)) as u32)
         };
+        let category = retry::category(frame.get("errorMessage").and_then(Value::as_str));
         let info = RetryInfo {
             attempt: count("attempt"),
             max_retries: count("maxAttempts"),
             delay_ms: frame.get("delayMs").and_then(Value::as_u64).unwrap_or(0),
             http_status: 0,
-            category: retry::category(frame.get("errorMessage").and_then(Value::as_str)).into(),
+            category: category.into(),
             no_response_waited_ms: 0,
         };
         out.push_back(AdapterEvent::Retry { info });
@@ -1181,6 +1244,9 @@ impl Translator {
                 .last_error
                 .clone()
                 .unwrap_or_else(|| "unknown error".to_owned());
+            // Категорию даёт только терминальное сообщение: квота, контекст или
+            // нераспознанный отказ не наследуют категорию раннего повтора 529.
+            self.error_category = Self::terminal_category(&message);
             // Признак лимита или контекста нужен хабу до конца хода: по нему он
             // ставит очередь на паузу и показывает существующие карточки.
             match failure::classify(&message) {
@@ -1245,12 +1311,19 @@ impl Translator {
         }
         let usage = self.take_usage();
         let command = self.command.take().unwrap_or_else(Uuid::nil);
+        let error_category = if end == RunEnd::Failed {
+            self.error_category.take()
+        } else {
+            self.error_category = None;
+            None
+        };
         out.push_back(AdapterEvent::RunFinished {
             input_command_id: command,
             usage,
             context_tokens: 0,
             context_window_tokens: 0,
             end,
+            error_category,
         });
         self.current = None;
         self.blocks.clear();

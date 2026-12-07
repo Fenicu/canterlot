@@ -269,6 +269,8 @@ pub struct Translator {
     last_compaction_item: Option<String>,
     /// Сжатие главного потока началось и ещё не закрыто своим `item/completed`.
     open_compaction: bool,
+    /// Категория финальной ошибки хода: hub решает по ней, продолжать ли сам.
+    error_category: Option<&'static str>,
 }
 
 impl fmt::Debug for Translator {
@@ -324,6 +326,7 @@ impl Translator {
             late_usage_noted: false,
             last_compaction_item: None,
             open_compaction: false,
+            error_category: None,
         }
     }
 
@@ -366,6 +369,11 @@ impl Translator {
         })
     }
 
+    // Категория ошибки, с которой ход кончится: `finish_turn` забирает её.
+    pub fn note_error_category(&mut self, kind: &str, status: Option<u16>) {
+        self.error_category = crate::adapter::retry::from_codex_failure(kind, status);
+    }
+
     // RunFinished с расходом и контекстом; зовут на TurnCompleted главного хода.
     pub fn finish_turn(&mut self, end: RunEnd) -> AdapterEvent {
         let command_id = self
@@ -390,12 +398,19 @@ impl Translator {
             .collect();
         usage.sort_by(|a, b| (&a.agent, &a.model).cmp(&(&b.agent, &b.model)));
         self.usage.clear();
+        let error_category = if end == RunEnd::Failed {
+            self.error_category.take()
+        } else {
+            self.error_category = None;
+            None
+        };
         AdapterEvent::RunFinished {
             input_command_id: command_id,
             usage,
             context_tokens: self.last_context_tokens,
             context_window_tokens: self.last_context_window,
             end,
+            error_category,
         }
     }
 

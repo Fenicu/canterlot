@@ -586,6 +586,8 @@ pub enum AdapterEvent {
         context_tokens: u64,
         context_window_tokens: u64,
         end: RunEnd,
+        /// Категория финальной ошибки модели; `None` у успешного хода.
+        error_category: Option<&'static str>,
     },
     Limit(LimitFact),
     ContextExhausted,
