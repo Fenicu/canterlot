@@ -18,6 +18,11 @@ pub type FrameService = Box<dyn FnMut(&Value) -> Option<Value> + Send>;
 /// или картинка в base64; всё, что длиннее, — уже не кадр протокола.
 pub const MAX_LINE: usize = 64 * 1024 * 1024;
 
+/// Сколько кадров ждут потребителя. Очередь ограничена: медленный потребитель
+/// притормаживает чтение, а через заполненный канал stdout — сам Pi, вместо роста
+/// памяти воркера. Кадр при этом остаётся не длиннее [`MAX_LINE`].
+const FRAME_QUEUE: usize = 8;
+
 /// Тип синтетического кадра для пропущенной или испорченной строки. Настоящие
 /// события Pi так не называются; переводчик ленты превращает его в Diagnostic.
 pub const DIAGNOSTIC_TYPE: &str = "canterlot_rpc_diagnostic";
@@ -86,10 +91,10 @@ fn diagnostic(message: String, bytes: Option<usize>) -> Value {
     })
 }
 
-/// Читает stdout до конца и складывает кадры в очередь. Очередь не ограничена:
-/// притормозить чтение значит притормозить сам Pi (его stdout — единственный канал
-/// событий), поэтому темп задаёт потребитель, а не ребёнок.
-async fn pump<R>(reader: R, frames: mpsc::UnboundedSender<Incoming>)
+/// Читает stdout до конца и складывает кадры в ограниченную очередь. Заполненная
+/// очередь останавливает чтение: это давление назад к самому Pi, чей stdout —
+/// единственный канал событий, поэтому память воркера не растёт вместе с потоком.
+async fn pump<R>(reader: R, frames: mpsc::Sender<Incoming>)
 where
     R: AsyncRead + Unpin,
 {
@@ -99,10 +104,10 @@ where
     while let Ok(available) = reader.fill_buf().await {
         if available.is_empty() {
             if let Some(bytes) = discarded.take() {
-                let _ = frames.send(Incoming::Oversized(bytes));
+                let _ = frames.send(Incoming::Oversized(bytes)).await;
             } else if !partial.is_empty() {
                 let line = std::mem::take(&mut partial);
-                let _ = frames.send(parse_line(&line));
+                let _ = frames.send(parse_line(&line)).await;
             }
             break;
         }
@@ -119,14 +124,14 @@ where
         reader.consume(consumed);
         if newline.is_some() {
             if let Some(bytes) = discarded.take() {
-                let _ = frames.send(Incoming::Oversized(bytes));
+                let _ = frames.send(Incoming::Oversized(bytes)).await;
             } else {
                 let mut line = std::mem::take(&mut partial);
                 // Pi заканчивает строки `\n`; один `\r` перед ним — не данные.
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
-                let _ = frames.send(parse_line(&line));
+                let _ = frames.send(parse_line(&line)).await;
             }
         }
     }
@@ -147,7 +152,7 @@ pub struct RpcChannel {
     writer: Option<Box<dyn AsyncWrite + Unpin + Send>>,
     out: Vec<u8>,
     out_pos: usize,
-    frames: mpsc::UnboundedReceiver<Incoming>,
+    frames: mpsc::Receiver<Incoming>,
     _reader: ReaderTask,
     /// Кадры, пришедшие во время ожидания ответа, в исходном порядке.
     pending: VecDeque<Value>,
@@ -162,7 +167,7 @@ impl RpcChannel {
         W: AsyncWrite + Unpin + Send + 'static,
         R: AsyncRead + Unpin + Send + 'static,
     {
-        let (sender, frames) = mpsc::unbounded_channel();
+        let (sender, frames) = mpsc::channel(FRAME_QUEUE);
         let reader = ReaderTask(tokio::spawn(pump(reader, sender)));
         Self {
             writer: Some(Box::new(writer)),
@@ -335,6 +340,13 @@ mod tests {
             writer.shutdown().await.unwrap();
         });
         channel(tokio::io::sink(), reader)
+    }
+
+    #[tokio::test]
+    async fn frame_queue_is_bounded() {
+        let (_writer, reader) = duplex(1);
+        let channel = channel(tokio::io::sink(), reader);
+        assert_eq!(channel.frames.capacity(), FRAME_QUEUE);
     }
 
     #[tokio::test]

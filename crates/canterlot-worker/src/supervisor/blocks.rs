@@ -4,6 +4,9 @@ use sha2::{Digest, Sha256};
 /// Открытый блок: ревизия и то, что хаб уже получил дельтами.
 pub(super) struct OpenBlock {
     pub(super) rev: u64,
+    /// Текст, принятый адаптером и ещё не записанный дельтами: его сбрасывает
+    /// супервизор по сроку, размеру или перед не-дельта событием.
+    pub(super) pending: String,
     streamed: usize,
     digest: Sha256,
 }
@@ -12,9 +15,18 @@ impl OpenBlock {
     pub(super) fn new() -> Self {
         Self {
             rev: 1,
+            pending: String::new(),
             streamed: 0,
             digest: Sha256::new(),
         }
+    }
+
+    pub(super) fn buffer(&mut self, text: &str) {
+        self.pending.push_str(text);
+    }
+
+    pub(super) fn take_pending(&mut self) -> String {
+        std::mem::take(&mut self.pending)
     }
 
     /// Дельта ушла в журнал.

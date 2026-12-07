@@ -61,12 +61,20 @@ use crate::{
     media::{self, Prepared, Skip},
 };
 
+/// Сообщений управления, ждущих разбора: медленный цикл притормаживает чтение IPC,
+/// а не копит их в памяти без предела.
+const CONTROL_QUEUE: usize = 64;
 /// Картинки в подготовке и ожидании загрузки на одно исполнение; сверх этого событие пропускается.
 const MAX_PENDING_MEDIA: usize = 32;
 /// Период уборки зомби усыновлённых процессов: они занимают лимит процессов владельца.
 const ORPHAN_REAP_PERIOD: Duration = Duration::from_secs(30);
 /// Как редко сигнал жизни хода (размышление без текста, повтор запроса) пишется в журнал.
 const PROGRESS_REEMIT: Duration = Duration::from_secs(30);
+/// Сколько текст дельт копится в памяти открытого блока, прежде чем уйти в журнал.
+/// Предел держит задержку появления текста у владельца, размер — память блока.
+const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+/// Порог, после которого накопленный текст пишется, не дожидаясь срока.
+const DELTA_FLUSH_BYTES: usize = 2 * 1024;
 /// Подготовка файла и ожидание очереди: срок не должен истекать, пока передача
 /// ждёт за другой загрузкой, поэтому здесь отдельный щедрый запас.
 const SHARE_QUEUE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -265,6 +273,8 @@ struct Supervisor {
     todo_drop_reported: bool,
     provider: String,
     open_blocks: BTreeMap<Uuid, OpenBlock>,
+    /// Срок сброса накопленного текста дельт: ближайшее время, к которому его надо записать.
+    delta_deadline: Option<Instant>,
     /// Последняя записанная фаза и время последней записи прогресса: по ним редкий
     /// сигнал жизни хода повторяет фазу, не двигая её отметку на хабе.
     last_phase: Option<PhaseChanged>,
@@ -495,6 +505,7 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         todo_drop_reported: false,
         provider: String::new(),
         open_blocks: BTreeMap::new(),
+        delta_deadline: None,
         last_phase: None,
         last_progress_record: None,
         known_interrupts: HashSet::new(),
@@ -776,7 +787,7 @@ impl Supervisor {
             self.exec_dir.clone(),
             self.spec.periods.group_record,
         ));
-        let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Control>();
+        let (control_tx, mut control_rx) = mpsc::channel::<Control>(CONTROL_QUEUE);
         loop {
             let finished = self.after_event().await;
             if let Some(code) = self.survive_storage_failure(finished)? {
@@ -869,7 +880,7 @@ impl Supervisor {
         if self.storage_retry.is_some_and(|at| Instant::now() < at) {
             return Ok(());
         }
-        let flushed = self.sj.flush();
+        let flushed = self.sj.commit();
         if flushed.is_ok() && self.storage_retry.take().is_some() {
             tracing::info!(
                 kind = "storage_restored",
@@ -899,6 +910,12 @@ impl Supervisor {
         if let Some(at) = self.storage_retry {
             consider(at);
         }
+        if let Some(at) = self.delta_deadline {
+            consider(at);
+        }
+        if let Some(at) = self.sj.ack_deadline() {
+            consider(at);
+        }
         if let Some(earliest) = self.agent_calls.values().min() {
             consider(*earliest);
         }
@@ -915,6 +932,7 @@ impl Supervisor {
     }
 
     async fn after_event(&mut self) -> Result<Option<ExitCode>, SupervisorError> {
+        self.flush_due_deltas()?;
         self.commit()?;
         self.drive_stop().await?;
         self.try_transmit().await?;
@@ -934,11 +952,7 @@ impl Supervisor {
         Ok(None)
     }
 
-    fn on_connection(
-        &mut self,
-        connection: IpcConnection,
-        control: &mpsc::UnboundedSender<Control>,
-    ) {
+    fn on_connection(&mut self, connection: IpcConnection, control: &mpsc::Sender<Control>) {
         let id = self.next_conn;
         self.next_conn += 1;
         let (mut read, mut write) = connection.into_split();
@@ -955,12 +969,12 @@ impl Supervisor {
             loop {
                 match read_message::<ControlToSupervisor, _>(&mut read).await {
                     Ok(message) => {
-                        if control.send(Control::Message(id, message)).is_err() {
+                        if control.send(Control::Message(id, message)).await.is_err() {
                             break;
                         }
                     }
                     Err(_) => {
-                        let _ = control.send(Control::Closed(id));
+                        let _ = control.send(Control::Closed(id)).await;
                         break;
                     }
                 }
@@ -1015,6 +1029,11 @@ impl Supervisor {
             }
             Control::Message(id, message) => (id, message),
         };
+        // Команда — не дельта: накопленный текст блока уходит раньше неё. Подтверждение
+        // пакета блоков не трогает, поэтому сброса не требует.
+        if !matches!(&message.msg, Some(down::Msg::SjAck(_))) {
+            self.flush_deltas()?;
+        }
         let Some(conn) = self.conns.get(&id) else {
             return Ok(());
         };
@@ -2703,6 +2722,11 @@ impl Supervisor {
     }
 
     async fn on_adapter_event(&mut self, event: AdapterEvent) -> Result<(), SupervisorError> {
+        // Любое не-дельта событие сначала дописывает накопленный текст: порядок записей
+        // одного хода остаётся причинным.
+        if !matches!(&event, AdapterEvent::BlockDelta { .. }) {
+            self.flush_deltas()?;
+        }
         match event {
             AdapterEvent::RequestOpened {
                 request_id,
@@ -2827,12 +2851,7 @@ impl Supervisor {
                 }))?;
             }
             AdapterEvent::BlockDelta { block_id, append } => {
-                let Some(mut block) = self.open_blocks.remove(&block_id) else {
-                    return Ok(());
-                };
-                let shipped = self.ship_deltas(block_id, &mut block, &append);
-                self.open_blocks.insert(block_id, block);
-                shipped?;
+                self.buffer_delta(block_id, &append)?;
             }
             AdapterEvent::BlockFinal {
                 block_id,
@@ -3230,6 +3249,49 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Текст дельты копится в открытом блоке; на пороге размера он уходит сразу.
+    fn buffer_delta(&mut self, block_id: Uuid, text: &str) -> Result<(), SupervisorError> {
+        let Some(block) = self.open_blocks.get_mut(&block_id) else {
+            return Ok(());
+        };
+        block.buffer(text);
+        let full = block.pending.len() >= DELTA_FLUSH_BYTES;
+        if self.delta_deadline.is_none() {
+            self.delta_deadline = Some(Instant::now() + DELTA_FLUSH_INTERVAL);
+        }
+        if full { self.flush_deltas() } else { Ok(()) }
+    }
+
+    /// Срок накопленного текста вышел: пишем его, не дожидаясь события адаптера.
+    fn flush_due_deltas(&mut self) -> Result<(), SupervisorError> {
+        if self.delta_deadline.is_some_and(|at| Instant::now() >= at) {
+            self.flush_deltas()?;
+        }
+        Ok(())
+    }
+
+    /// Дописывает накопленный текст всех открытых блоков: внутри блока порядок прихода,
+    /// между блоками — порядок карты.
+    fn flush_deltas(&mut self) -> Result<(), SupervisorError> {
+        self.delta_deadline = None;
+        let pending: Vec<Uuid> = self
+            .open_blocks
+            .iter()
+            .filter(|(_, block)| !block.pending.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        for block_id in pending {
+            let Some(mut block) = self.open_blocks.remove(&block_id) else {
+                continue;
+            };
+            let text = block.take_pending();
+            let shipped = self.ship_deltas(block_id, &mut block, &text);
+            self.open_blocks.insert(block_id, block);
+            shipped?;
+        }
+        Ok(())
+    }
+
     /// Текст дельтами не крупнее лимита, ревизии подряд от последней ушедшей.
     fn ship_deltas(
         &mut self,
@@ -3275,6 +3337,7 @@ impl Supervisor {
     }
 
     fn close_blocks(&mut self, reason: &str) -> Result<(), SupervisorError> {
+        self.flush_deltas()?;
         for (block_id, block) in std::mem::take(&mut self.open_blocks) {
             self.record(Body::BlockIncomplete(BlockIncomplete {
                 block_id: block_id.to_string(),
@@ -4037,6 +4100,188 @@ fn share_refusal(reason: &str) -> (&'static str, String) {
 mod tests {
     use super::*;
 
+    async fn start_text_block(supervisor: &mut Supervisor) -> Uuid {
+        let block_id = Uuid::now_v7();
+        supervisor
+            .on_adapter_event(AdapterEvent::BlockStarted {
+                block_id,
+                kind: crate::adapter::BlockKind::Text,
+                input_command_id: None,
+                parent: None,
+                agent: String::new(),
+                model: String::new(),
+                tool_name: None,
+                summary: None,
+                approved_by: None,
+            })
+            .await
+            .unwrap();
+        block_id
+    }
+
+    async fn push_text(supervisor: &mut Supervisor, block_id: Uuid, text: &str) {
+        supervisor
+            .on_adapter_event(AdapterEvent::BlockDelta {
+                block_id,
+                append: text.into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    fn deltas(bodies: &[Body]) -> Vec<&BlockDelta> {
+        bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::BlockDelta(delta) => Some(delta),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Мелкие дельты копятся в памяти блока и уходят одной записью только по сбросу.
+    #[tokio::test]
+    async fn small_deltas_are_held_until_a_flush() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        let block_id = start_text_block(&mut supervisor).await;
+        for part in ["a", "b", "c"] {
+            push_text(&mut supervisor, block_id, part).await;
+        }
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            deltas(&bodies).is_empty(),
+            "deltas must wait for the flush point"
+        );
+        supervisor.flush_deltas().unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let recorded = deltas(&bodies);
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].append, "abc");
+        assert_eq!((recorded[0].base_rev, recorded[0].rev), (1, 2));
+    }
+
+    /// Любое не-дельта событие сначала дописывает накопленный текст: порядок хода
+    /// и ревизий не меняется.
+    #[tokio::test]
+    async fn a_non_delta_event_flushes_pending_text_before_itself() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        let block_id = start_text_block(&mut supervisor).await;
+        push_text(&mut supervisor, block_id, "abc").await;
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: Phase::Generating,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let delta_at = bodies
+            .iter()
+            .position(|body| matches!(body, Body::BlockDelta(_)))
+            .expect("delta recorded");
+        let phase_at = bodies
+            .iter()
+            .position(|body| matches!(body, Body::PhaseChanged(_)))
+            .expect("phase recorded");
+        assert!(delta_at < phase_at, "delta must precede the phase record");
+        assert_eq!(deltas(&bodies)[0].append, "abc");
+    }
+
+    /// Финал видит уже ушедший текст: крупный финал дополняется только хвостом,
+    /// а сумма дельт совпадает с его текстом.
+    #[tokio::test]
+    async fn a_block_final_flushes_pending_text_and_streams_the_missing_tail() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        let block_id = start_text_block(&mut supervisor).await;
+        push_text(&mut supervisor, block_id, "abc").await;
+        let text = format!("abc{}", "x".repeat(BLOCK_FINAL_INLINE_MAX_BYTES));
+        supervisor
+            .on_adapter_event(AdapterEvent::BlockFinal {
+                block_id,
+                text: text.clone(),
+                summary: None,
+            })
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let streamed: String = deltas(&bodies)
+            .iter()
+            .map(|delta| delta.append.as_str())
+            .collect();
+        assert_eq!(streamed, text, "deltas carry exactly the final text");
+        let final_block = bodies
+            .iter()
+            .find_map(|body| match body {
+                Body::BlockFinal(final_block) => Some(final_block),
+                _ => None,
+            })
+            .expect("final recorded");
+        assert!(final_block.text_omitted);
+        assert_eq!(final_block.checksum, checksum(&text));
+        assert!(deltas(&bodies).iter().all(|delta| !delta.append.is_empty()));
+    }
+
+    /// Число записей, пакетов и синхронизаций на 1000 мелких дельт: до слияния это
+    /// было 1001 запись, 1000 пакетов и 6000 синхронизаций.
+    #[tokio::test(start_paused = true)]
+    async fn a_thousand_small_deltas_cost_a_few_records() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        let block_id = start_text_block(&mut supervisor).await;
+        supervisor.sj.enable_ship(0);
+        let mut batches = 0usize;
+        for index in 0..1000 {
+            push_text(&mut supervisor, block_id, "0123456789abcdef").await;
+            if index % 100 == 99 {
+                // Проверка ack идёт раз в 500 мс, а не на каждую дельту.
+                tokio::time::advance(Duration::from_millis(500)).await;
+            }
+            supervisor.sj.commit().unwrap();
+            batches += ship_batches(&mut supervisor);
+        }
+        supervisor.flush_deltas().unwrap();
+        supervisor.sj.commit().unwrap();
+        batches += ship_batches(&mut supervisor);
+        // Чистая остановка дописывает последнее подтверждение сразу.
+        supervisor.sj.flush().unwrap();
+        println!(
+            "MEASURE records={} commits={} batches={} syncs={}",
+            supervisor.sj.last_seq(),
+            supervisor.sj.commits(),
+            batches,
+            supervisor.sj.syncs()
+        );
+        assert_eq!(
+            supervisor.sj.last_seq(),
+            9,
+            "block_started plus eight coalesced deltas"
+        );
+        assert_eq!(batches, 8);
+        assert!(
+            supervisor.sj.syncs() < 100,
+            "ack checkpoints are rare: {} syncs",
+            supervisor.sj.syncs()
+        );
+    }
+
+    fn ship_batches(supervisor: &mut Supervisor) -> usize {
+        let mut batches = 0;
+        while let Some(batch) = supervisor.sj.next_batch().unwrap() {
+            let has_delta = batch.records.iter().any(|record| {
+                matches!(
+                    record.body.as_ref().and_then(|b| b.body.as_ref()),
+                    Some(Body::BlockDelta(_))
+                )
+            });
+            if has_delta {
+                batches += 1;
+            }
+            let last = batch.records.last().map(|record| record.seq).unwrap_or(0);
+            supervisor.sj.ack(last).unwrap();
+        }
+        batches
+    }
+
     #[test]
     fn hub_refusals_of_a_shared_file_keep_their_reason() {
         use crate::media::PutError;
@@ -4404,6 +4649,7 @@ mod tests {
             todo_drop_reported: false,
             provider: "claude_code".into(),
             open_blocks: BTreeMap::new(),
+            delta_deadline: None,
             last_phase: None,
             last_progress_record: None,
             known_interrupts: HashSet::new(),
@@ -4462,6 +4708,8 @@ mod tests {
                 }
             }
             sj.ack(last).unwrap();
+            // Как в цикле сопровождения: подтверждение и компакция доходят до диска.
+            sj.flush().unwrap();
         }
         out
     }

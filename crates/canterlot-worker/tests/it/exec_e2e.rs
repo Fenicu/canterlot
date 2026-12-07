@@ -119,6 +119,23 @@ fn answer(count: usize, delay_ms: u64) -> (String, String) {
     (json!({"synthetic":steps}).to_string(), expected)
 }
 
+/// Ответ крупными дельтами: каждая дельта больше порога слияния и становится отдельной
+/// записью — так проверки набирают локальную очередь журнала.
+fn bulk_answer(count: usize, hang: bool) -> (String, String) {
+    let mut steps = Vec::new();
+    let mut expected = String::new();
+    let filler = "x".repeat(2048);
+    for index in 0..count {
+        let delta = format!("{index:04}λ|{filler}");
+        expected.push_str(&delta);
+        steps.push(json!({"delta":delta}));
+    }
+    if hang {
+        steps.push(json!({"hang":true}));
+    }
+    (serde_json::to_string(&steps).unwrap(), expected)
+}
+
 /// Ответ с затворами: после `gates[i].0` дельт CLI ждёт файл `gates[i].1`. Тест открывает
 /// затвор прямо перед сбоем, так что поток идёт во время сбоя, но не обгоняет тест,
 /// как обгонял ответ на сроках под нагрузкой (и не тянется секунды без нагрузки).
@@ -610,6 +627,17 @@ impl Fixture {
         result
     }
 
+    /// Крупный скрипт идёт файлом: ввод ограничен 1 МиБ, а локальную очередь надо набрать больше.
+    async fn submit_script_file(&self, steps: &str) -> SubmittedInput {
+        let path = self
+            .root
+            .path()
+            .join(format!("script-{}.json", Uuid::now_v7()));
+        fs::write(&path, steps).unwrap();
+        self.submit(json!({"synthetic":[{"script_file": path.to_str().unwrap()}]}).to_string())
+            .await
+    }
+
     async fn input_state(&self, input: Uuid) -> String {
         sqlx::query_scalar("select state from inputs where id = $1")
             .bind(input)
@@ -627,10 +655,20 @@ impl Fixture {
     }
 
     async fn wait_deltas(&self, count: i64) {
-        until("streamed deltas", async || {
-            self.event_count("block_delta").await >= count
-        })
-        .await;
+        if count > 1 {
+            // Слияние дельт меняет число событий, но не текст: ждём последнюю метку
+            // стандартного ответа `answer`/`gated_answer` (`NNNNλ|`).
+            let marker = format!("{:04}λ|", count - 1);
+            until("streamed deltas", async || {
+                self.received_text_contains(&marker).await
+            })
+            .await;
+        } else {
+            until("streamed deltas", async || {
+                self.event_count("block_delta").await >= 1
+            })
+            .await;
+        }
         assert_eq!(self.state().await, "running");
         let states: Vec<String> =
             sqlx::query_scalar("select state from blocks where execution_id = $1")
@@ -640,6 +678,18 @@ impl Fixture {
                 .unwrap();
         assert_eq!(states.len(), 1);
         assert!(matches!(states[0].as_str(), "streaming" | "final"));
+    }
+
+    async fn received_text_contains(&self, marker: &str) -> bool {
+        let text: Option<String> = sqlx::query_scalar(
+            "select string_agg(bc.text, '' order by bc.seq) from block_chunks bc \
+             join blocks b on b.block_id = bc.block_id where b.execution_id = $1",
+        )
+        .bind(self.execution)
+        .fetch_one(&self.pool)
+        .await
+        .unwrap();
+        text.is_some_and(|text| text.contains(marker))
     }
 
     async fn event_count(&self, kind: &str) -> i64 {
@@ -906,7 +956,13 @@ impl Fixture {
             .bind(self.execution).fetch_all(&self.pool).await.unwrap();
         assert_eq!(events.first().unwrap().0, "block_started");
         assert_eq!(events.last().unwrap().0, "block_final");
-        assert_eq!(events.len(), deltas + 2);
+        // Супервизор склеивает дельты, поэтому событий не больше, чем исходных дельт,
+        // но текст и ревизии обязаны совпасть.
+        assert!(
+            events.len() >= 2 && events.len() <= deltas + 2,
+            "{} events for {deltas} deltas",
+            events.len()
+        );
         let mut previous = None;
         let mut accumulated = String::new();
         for (kind, payload) in events {
@@ -2204,9 +2260,9 @@ async fn wave_w_d6_stop_behind_slow_sj_backlog() {
     fixture
         .faults()
         .set_sj_batch_pause(Duration::from_millis(500));
-    let mut steps: Vec<Value> = (0..DELTAS).map(|_| json!({"delta":"x"})).collect();
-    steps.push(json!({"hang":true}));
-    fixture.submit(json!({"synthetic":steps}).to_string()).await;
+    // Крупные дельты не сливаются: очередь журнала растёт на запись за дельту.
+    let (script, _) = bulk_answer(DELTAS, true);
+    fixture.submit_script_file(&script).await;
     until("local deltas", async || {
         fixture
             .sj()
@@ -2604,8 +2660,8 @@ async fn wave_w_data_reattach_discards_stale_sj_batches() {
     let fixture =
         Fixture::new_full_with_timers(&pool, "synthetic", &[], false, true, None, timers).await;
     let paused = fixture.faults().pause_next(Point::BeforeSjCommit);
-    let (script, expected) = answer(1200, 0);
-    let input = fixture.submit(script).await;
+    let (script, expected) = bulk_answer(1200, false);
+    let input = fixture.submit_script_file(&script).await;
     let resume = timeout(WAIT, paused).await.unwrap().unwrap();
     until("local backlog", async || {
         fixture
