@@ -4835,6 +4835,8 @@ export interface components {
         };
         MachineMcpServersView: {
             clis: components["schemas"]["McpCliView"][];
+            /** @description Действующие значения worker.toml, пока список не задан. */
+            delegate_defaults: string[];
             /** @description `null` — владелец ещё не трогал переключатели, воркер берёт worker.toml. */
             delegate_mcp_servers?: string[] | null;
         };
@@ -4934,9 +4936,12 @@ export interface components {
         };
         McpConfigBody: {
             command?: string[];
+            digests?: components["schemas"]["McpDigestBody"][];
             env?: components["schemas"]["McpSecretPairBody"][];
             harnesses: string[];
             headers?: components["schemas"]["McpSecretPairBody"][];
+            keep_command?: boolean;
+            keep_url?: boolean;
             name?: string;
             transport: string;
             url?: string;
@@ -4950,6 +4955,10 @@ export interface components {
         };
         McpDelegationBody: {
             servers: string[];
+        };
+        McpDigestBody: {
+            digest: string;
+            harness: string;
         };
         McpEnabledBody: {
             enabled: boolean;

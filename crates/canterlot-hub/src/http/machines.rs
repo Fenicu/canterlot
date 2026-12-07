@@ -640,6 +640,7 @@ async fn mcp_servers(
         .map_err(map_owner_error)?;
     Ok(Json(MachineMcpServersView {
         delegate_mcp_servers: delegate,
+        delegate_defaults: reply.delegate_defaults.clone(),
         clis: mcp_servers_view(&reply),
     }))
 }
@@ -672,10 +673,8 @@ async fn set_mcp_delegation(
     }
     let mut servers: Vec<String> = Vec::new();
     for name in body.servers {
-        if !allowed.iter().any(|allowed| allowed == &name) {
-            return Err(ApiError::new(ErrorCode::InvalidRequest));
-        }
-        if !servers.contains(&name) {
+        // Имя, которого больше нет на машине, не блокирует переключатель: просто не храним.
+        if allowed.iter().any(|allowed| allowed == &name) && !servers.contains(&name) {
             servers.push(name);
         }
     }
@@ -704,6 +703,7 @@ async fn set_mcp_delegation(
     .await?;
     Ok(Json(MachineMcpServersView {
         delegate_mcp_servers: Some(outcome.value),
+        delegate_defaults: reply.delegate_defaults.clone(),
         clis,
     }))
 }
@@ -716,6 +716,13 @@ pub struct McpSecretPairBody {
     pub value: String,
     #[serde(default)]
     pub keep: bool,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct McpDigestBody {
+    pub harness: String,
+    pub digest: String,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -733,6 +740,12 @@ pub struct McpConfigBody {
     pub env: Vec<McpSecretPairBody>,
     #[serde(default)]
     pub headers: Vec<McpSecretPairBody>,
+    #[serde(default)]
+    pub keep_command: bool,
+    #[serde(default)]
+    pub keep_url: bool,
+    #[serde(default)]
+    pub digests: Vec<McpDigestBody>,
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -775,19 +788,45 @@ pub struct McpConfigResponse {
 /// Проверки до отправки: имя, транспорт и аргументы. Значения секретов не проверяются
 /// и никуда не пишутся, кроме запроса воркеру.
 fn validate_config_body(body: &McpConfigBody) -> Result<(), ApiError> {
+    let invalid = || ApiError::new(ErrorCode::InvalidRequest);
     if !valid_mcp_name(&body.name) {
-        return Err(ApiError::new(ErrorCode::InvalidRequest));
+        return Err(invalid());
     }
     if !matches!(body.transport.as_str(), "stdio" | "http" | "sse") {
-        return Err(ApiError::new(ErrorCode::InvalidRequest));
+        return Err(invalid());
     }
-    if body.transport == "stdio" && body.command.is_empty() {
-        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    if body.transport == "stdio" && !body.keep_command {
+        if body.command.is_empty() || body.command.len() > 128 {
+            return Err(invalid());
+        }
+        let total: usize = body.command.iter().map(String::len).sum();
+        if body.command.iter().any(|arg| arg.len() > 4096) || total > 64 * 1024 {
+            return Err(invalid());
+        }
     }
-    if body.transport != "stdio" && body.url.is_empty() {
-        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    if body.transport != "stdio" && !body.keep_url {
+        let uri = body.url.parse::<axum::http::Uri>().map_err(|_| invalid())?;
+        if !matches!(uri.scheme_str(), Some("http" | "https")) || body.url.len() > 4096 {
+            return Err(invalid());
+        }
+    }
+    for pair in body.env.iter().chain(&body.headers) {
+        if !valid_mcp_key(&pair.key) || pair.value.len() > 16 * 1024 {
+            return Err(invalid());
+        }
+        if pair.keep && !pair.value.is_empty() {
+            return Err(invalid());
+        }
     }
     Ok(())
+}
+
+fn valid_mcp_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 fn proto_pairs(pairs: &[McpSecretPairBody]) -> Vec<canterlot_proto::worker::v1::McpSecretPair> {
@@ -842,7 +881,15 @@ async fn apply_mcp(
             });
             continue;
         }
-        let exists = cli.servers.iter().any(|server| server.name == name);
+        let existing = cli.servers.iter().find(|server| server.name == name);
+        if action != "add" && existing.is_some_and(|server| server.needs_auth) {
+            results.push(McpConfigOutcome {
+                harness: harness.clone(),
+                code: "needs_auth".into(),
+            });
+            continue;
+        }
+        let exists = existing.is_some();
         if action == "add" && exists {
             results.push(McpConfigOutcome {
                 harness: harness.clone(),
@@ -862,13 +909,21 @@ async fn apply_mcp(
             harness: harness.clone(),
             action: action.into(),
             name: name.clone(),
-            digest: cli.digest.clone(),
+            digest: body
+                .digests
+                .iter()
+                .find(|digest| &digest.harness == harness)
+                .map(|digest| digest.digest.clone())
+                .unwrap_or_else(|| cli.digest.clone()),
             transport: body.transport.clone(),
             command: body.command.clone(),
             url: body.url.clone(),
             env: proto_pairs(&body.env),
             headers: proto_pairs(&body.headers),
             enabled: true,
+            keep_command: body.keep_command,
+            keep_url: body.keep_url,
+            deadline_ms: (chrono::Utc::now().timestamp_millis() as u64).saturating_add(25_000),
         };
         let outcome = s
             .registry
@@ -920,6 +975,9 @@ async fn remove_mcp_server(
         url: String::new(),
         env: Vec::new(),
         headers: Vec::new(),
+        keep_command: false,
+        keep_url: false,
+        digests: Vec::new(),
     };
     // validate_config_body не нужен: удалению не нужны транспорт и команда.
     let mut conn = s.pool.acquire().await?;
@@ -960,6 +1018,16 @@ async fn remove_mcp_server(
             .apply_mcp_config(id, request, MCP_CONFIG_WAIT)
             .await
             .map_err(map_owner_error)?;
+        if outcome.code == "ok" {
+            sqlx::query(
+                "update machines set delegate_mcp_servers=array_remove(delegate_mcp_servers, $2)
+                 where id=$1 and delegate_mcp_servers is not null",
+            )
+            .bind(id)
+            .bind(&name)
+            .execute(&mut *s.pool.acquire().await?)
+            .await?;
+        }
         results.push(McpConfigOutcome {
             harness: harness.clone(),
             code: outcome.code,
@@ -989,6 +1057,17 @@ async fn set_mcp_server_enabled(
     let Some(cli) = listing.clis.iter().find(|cli| cli.harness == body.harness) else {
         return Err(ApiError::new(ErrorCode::InvalidRequest));
     };
+    let Some(server) = cli.servers.iter().find(|server| server.name == name) else {
+        return Err(ApiError::new(ErrorCode::InvalidRequest));
+    };
+    if server.needs_auth {
+        return Ok(Json(McpConfigResponse {
+            results: vec![McpConfigOutcome {
+                harness: body.harness,
+                code: "needs_auth".into(),
+            }],
+        }));
+    }
     let request = canterlot_proto::worker::v1::McpConfigRequest {
         request_id: Uuid::now_v7().to_string(),
         harness: body.harness.clone(),
@@ -996,6 +1075,7 @@ async fn set_mcp_server_enabled(
         name,
         digest: cli.digest.clone(),
         enabled: body.enabled,
+        deadline_ms: (chrono::Utc::now().timestamp_millis() as u64).saturating_add(25_000),
         ..Default::default()
     };
     let outcome = s
@@ -1113,6 +1193,8 @@ pub struct McpCliView {
 pub struct MachineMcpServersView {
     /// `null` — владелец ещё не трогал переключатели, воркер берёт worker.toml.
     pub delegate_mcp_servers: Option<Vec<String>>,
+    /// Действующие значения worker.toml, пока список не задан.
+    pub delegate_defaults: Vec<String>,
     pub clis: Vec<McpCliView>,
 }
 

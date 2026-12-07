@@ -382,6 +382,7 @@ async fn mcp_edit_routes_are_owner_only_and_never_store_secrets() -> TestResult 
         .connect_for_tests(machine, &["mcp_servers_v1".into(), "mcp_config_v1".into()]);
     let listing = |request_id: String, servers: Vec<McpServerInfo>| McpServersOverview {
         request_id,
+        delegate_defaults: Vec::new(),
         clis: vec![McpCliServers {
             harness: "codex".into(),
             installed: true,

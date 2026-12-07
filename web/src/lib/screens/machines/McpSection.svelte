@@ -21,7 +21,7 @@
     header_keys: string[];
   };
   type Cli = { harness: string; installed: boolean; source: string; error: string; servers: Server[]; digest: string };
-  type View = { delegate_mcp_servers: string[] | null; clis: Cli[] };
+  type View = { delegate_mcp_servers: string[] | null; delegate_defaults: string[]; clis: Cli[] };
   type Pair = { key: string; value: string; keep: boolean };
   type Form = {
     mode: 'add' | 'edit';
@@ -32,6 +32,8 @@
     env: Pair[];
     headers: Pair[];
     harnesses: string[];
+    keepCommand: boolean;
+    keepUrl: boolean;
   };
 
   let { machineId }: { machineId: string } = $props();
@@ -67,6 +69,10 @@
     }
   }
 
+  function delegateList(): string[] {
+    return data?.delegate_mcp_servers ?? data?.delegate_defaults ?? [];
+  }
+
   function installedHarnesses(): Cli[] {
     return (data?.clis ?? []).filter((cli) => cli.installed);
   }
@@ -83,6 +89,8 @@
       env: [],
       headers: [],
       harnesses: transports,
+      keepCommand: false,
+      keepUrl: false,
     };
     notice = '';
     error = '';
@@ -100,8 +108,10 @@
       mode: 'edit',
       name: server.name,
       transport: server.transport,
-      command: server.command,
-      url: server.host ? `https://${server.host}/` : '',
+      command: '',
+      url: '',
+      keepCommand: true,
+      keepUrl: true,
       env: keys('env_keys').map((key) => ({ key, value: '', keep: true })),
       headers: keys('header_keys').map((key) => ({ key, value: '', keep: true })),
       harnesses: holders.map((cli) => cli.harness),
@@ -125,10 +135,24 @@
         name: form.name.trim(),
         harnesses: form.harnesses,
         transport: form.transport,
-        command: form.transport === 'stdio' ? splitCommand(form.command) : [],
-        url: form.transport === 'stdio' ? '' : form.url.trim(),
-        env: form.transport === 'stdio' ? form.env.filter((pair) => pair.key.trim()) : [],
-        headers: form.transport === 'stdio' ? [] : form.headers.filter((pair) => pair.key.trim()),
+        command:
+          form.transport === 'stdio' && !form.keepCommand ? splitCommand(form.command) : [],
+        url: form.transport === 'stdio' || form.keepUrl ? '' : form.url.trim(),
+        env:
+          form.transport === 'stdio'
+            ? form.env
+                .filter((pair) => pair.key.trim())
+                .map((pair) => ({ ...pair, keep: pair.keep && pair.value === '' }))
+            : [],
+        headers:
+          form.transport === 'stdio'
+            ? []
+            : form.headers
+                .filter((pair) => pair.key.trim())
+                .map((pair) => ({ ...pair, keep: pair.keep && pair.value === '' })),
+        keep_command: form.transport === 'stdio' && form.keepCommand,
+        keep_url: form.transport !== 'stdio' && form.keepUrl,
+        digests: (data?.clis ?? []).map((cli) => ({ harness: cli.harness, digest: cli.digest })),
       };
       const { data: value } =
         form.mode === 'add'
@@ -197,7 +221,7 @@
     if (!data || busy) return;
     busy = true;
     try {
-      const current = data.delegate_mcp_servers ?? [];
+      const current = delegateList();
       const next = checked ? [...current, name] : current.filter((item) => item !== name);
       const { data: value } = await putMachineMcpDelegation(machineId, { servers: next }, crypto.randomUUID());
       data = value as View;
@@ -229,7 +253,7 @@
       <h4>{form.mode === 'add' ? 'Новый сервер' : `Правка ${form.name}`}</h4>
       <label>Имя <input bind:value={form.name} disabled={form.mode === 'edit'} placeholder="docs" autocomplete="off" /></label>
       <label>Транспорт
-        <select bind:value={form.transport}>
+        <select bind:value={form.transport} onchange={() => { if (form) { form.keepCommand = false; form.keepUrl = false; } }}>
           <option value="stdio">локальная команда</option>
           <option value="http">HTTP</option>
           <option value="sse">SSE</option>
@@ -237,13 +261,16 @@
       </label>
       {#if form.transport === 'stdio'}
         <label>Команда и аргументы, по одному в строке
-          <textarea bind:value={form.command} rows="3"></textarea>
+          <textarea bind:value={form.command} rows="3"
+            placeholder={form.keepCommand ? 'оставить команду и аргументы как есть' : ''}
+            oninput={() => { if (form) form.keepCommand = false; }}></textarea>
         </label>
         <fieldset><legend>Переменные окружения</legend>
           {#each form.env as pair, index (index)}
             <div class="pair">
               <input bind:value={pair.key} placeholder="KEY" aria-label="Ключ" />
-              <input bind:value={pair.value} placeholder={pair.keep ? 'значение скрыто' : 'значение'} aria-label="Значение" />
+              <input bind:value={pair.value} placeholder={pair.keep ? 'значение скрыто' : 'значение'} aria-label="Значение"
+                oninput={() => { pair.keep = pair.keep && pair.value === ''; }} />
               {#if pair.keep}<span class="hidden">значение скрыто</span>{/if}
               <button type="button" onclick={() => removePair('env', index)}>Убрать</button>
             </div>
@@ -251,12 +278,15 @@
           <button type="button" onclick={() => addPair('env')}>Добавить переменную</button>
         </fieldset>
       {:else}
-        <label>URL <input bind:value={form.url} placeholder="https://mcp.example/mcp" autocomplete="off" /></label>
+        <label>URL <input bind:value={form.url} autocomplete="off"
+          placeholder={form.keepUrl ? 'оставить URL как есть' : 'https://mcp.example/mcp'}
+          oninput={() => { if (form) form.keepUrl = false; }} /></label>
         <fieldset><legend>Заголовки</legend>
           {#each form.headers as pair, index (index)}
             <div class="pair">
               <input bind:value={pair.key} placeholder="Authorization" aria-label="Ключ" />
-              <input bind:value={pair.value} placeholder={pair.keep ? 'значение скрыто' : 'значение'} aria-label="Значение" />
+              <input bind:value={pair.value} placeholder={pair.keep ? 'значение скрыто' : 'значение'} aria-label="Значение"
+                oninput={() => { pair.keep = pair.keep && pair.value === ''; }} />
               {#if pair.keep}<span class="hidden">значение скрыто</span>{/if}
               <button type="button" onclick={() => removePair('headers', index)}>Убрать</button>
             </div>
@@ -295,12 +325,16 @@
                 {#if server.needs_auth}<span class="warn">нужен вход</span>{/if}
               </div>
               <div class="controls">
+                {#if cli.harness === 'claude_code' && server.scope === 'local'}
+                  <span class="note">Локальный сервер проекта: правится в проекте, не здесь</span>
+                {:else}
                 {#if !server.needs_auth}<button type="button" onclick={() => openEdit(server)} disabled={busy}>Изменить</button>{/if}
                 <button type="button" onclick={() => void remove(server)} disabled={busy}>Удалить</button>
                 {#if cli.harness !== 'claude_code' && !server.needs_auth}
                   <label class="check"><input type="checkbox" role="switch" checked={server.enabled} disabled={busy} onchange={(event) => void toggle(cli, server, event.currentTarget.checked)} /> включён</label>
                 {/if}
-                <label class="delegate"><input type="checkbox" role="switch" checked={(data?.delegate_mcp_servers ?? []).includes(server.name)} disabled={busy || !server.enabled} onchange={(event) => void toggleDelegate(server.name, event.currentTarget.checked)} /> Давать делегатам</label>
+                <label class="delegate"><input type="checkbox" role="switch" checked={delegateList().includes(server.name)} disabled={busy || !server.enabled} onchange={(event) => void toggleDelegate(server.name, event.currentTarget.checked)} /> Давать делегатам</label>
+                {/if}
               </div>
             </li>
           {/each}

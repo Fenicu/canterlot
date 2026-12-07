@@ -23997,6 +23997,7 @@
       "MachineMcpServersView": {
         "type": "object",
         "required": [
+          "delegate_defaults",
           "clis"
         ],
         "properties": {
@@ -24005,6 +24006,13 @@
             "items": {
               "$ref": "#/components/schemas/McpCliView"
             }
+          },
+          "delegate_defaults": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Действующие значения worker.toml, пока список не задан."
           },
           "delegate_mcp_servers": {
             "type": [
@@ -24336,6 +24344,12 @@
               "type": "string"
             }
           },
+          "digests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpDigestBody"
+            }
+          },
           "env": {
             "type": "array",
             "items": {
@@ -24353,6 +24367,12 @@
             "items": {
               "$ref": "#/components/schemas/McpSecretPairBody"
             }
+          },
+          "keep_command": {
+            "type": "boolean"
+          },
+          "keep_url": {
+            "type": "boolean"
           },
           "name": {
             "type": "string"
@@ -24406,6 +24426,22 @@
             "items": {
               "type": "string"
             }
+          }
+        },
+        "additionalProperties": false
+      },
+      "McpDigestBody": {
+        "type": "object",
+        "required": [
+          "harness",
+          "digest"
+        ],
+        "properties": {
+          "digest": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
           }
         },
         "additionalProperties": false
