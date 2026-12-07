@@ -286,8 +286,11 @@ const BLOCK_VIEWS_SQL: &str = "select b.block_id,b.kind,b.agent,b.model,b.parent
  b.tool_name,b.summary,b.approved_by,b.state,b.created_seq,b.created_at,b.finished_at,b.rev,b.revision_gap,b.incomplete_reason,
  case when exists(select 1 from conversation_rewinds r where r.conversation_id=b.conversation_id and r.state<>'undone')
   then canterlot_rewound_block(b.block_id) end rewound_by,
- octet_length(t.text)::bigint content_bytes,
- (length(t.text)-length(replace(t.text,E'\\n',''))+(t.text<>'' and right(t.text,1)<>E'\\n')::int)::bigint line_count,
+ case when b.state='streaming' then octet_length(t.text)::bigint
+  else coalesce(b.content_bytes, octet_length(t.text)) end content_bytes,
+ case when b.state='streaming' or b.content_bytes is null
+  then (length(t.text)-length(replace(t.text,E'\\n',''))+(t.text<>'' and right(t.text,1)<>E'\\n')::int)::bigint
+  else b.line_count::bigint end line_count,
  case when b.kind in ('tool_call','tool_result') then left(t.text,$2) else t.text end content
  from blocks b cross join lateral (
   select case when b.state='streaming'

@@ -273,7 +273,10 @@ pub async fn finalize(
     let accumulated_known = fact.text_omitted || !accumulated.is_empty();
     let mismatch =
         checksum(content) != expected || (accumulated_known && checksum(&accumulated) != expected);
-    let line_count = content.bytes().filter(|b| *b == b'\n').count() as i32;
+    // Строка и байты нужны истории на каждой странице; считаются один раз при закрытии.
+    let line_count = content.bytes().filter(|b| *b == b'\n').count() as i32
+        + i32::from(!content.is_empty() && !content.ends_with('\n'));
+    let content_bytes = content.len() as i64;
     // Закрытие пишет строку блока одним UPDATE: выражение индекса поиска считается один раз.
     let raw = sealed_raw_checksum(conn, block_id).await?;
     if fact.text_omitted && (block.revision_gap || mismatch) {
@@ -296,8 +299,8 @@ pub async fn finalize(
         )
         .await?;
         let sql = format!(
-            "update blocks set content = $2, rev = $3, state = 'incomplete', checksum = null, incomplete_reason = 'revision_gap', updated_at = clock_timestamp(), finished_at = $4, summary = coalesce(nullif($5, ''), summary), line_count = case when kind = 'tool_result' then $6 else line_count end{} where block_id = $1",
-            raw_assignment(&raw, 7)
+            "update blocks set content = $2, rev = $3, state = 'incomplete', checksum = null, incomplete_reason = 'revision_gap', updated_at = clock_timestamp(), finished_at = $4, summary = coalesce(nullif($5, ''), summary), line_count = $6, content_bytes = $7{} where block_id = $1",
+            raw_assignment(&raw, 8)
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(block_id)
@@ -305,7 +308,8 @@ pub async fn finalize(
             .bind(rev(fact.rev)?)
             .bind(event.committed_at)
             .bind(&fact.summary)
-            .bind(line_count);
+            .bind(line_count)
+            .bind(content_bytes);
         if let Some(raw) = raw {
             query = query.bind(raw);
         }
@@ -319,8 +323,8 @@ pub async fn finalize(
     }
     let event = emit(conn, run, "block_final", json!({"block_id": block_id, "rev": fact.rev, "text": text, "checksum": expected, "text_omitted": fact.text_omitted, "summary": non_empty(&fact.summary)}), correlation_id).await?;
     let sql = format!(
-        "update blocks set content = $2, rev = $3, state = 'final', checksum = $4, incomplete_reason = null, updated_at = clock_timestamp(), finished_at = $5, summary = coalesce(nullif($6, ''), summary), line_count = case when kind = 'tool_result' then $7 else line_count end{} where block_id = $1",
-        raw_assignment(&raw, 8)
+        "update blocks set content = $2, rev = $3, state = 'final', checksum = $4, incomplete_reason = null, updated_at = clock_timestamp(), finished_at = $5, summary = coalesce(nullif($6, ''), summary), line_count = $7, content_bytes = $8{} where block_id = $1",
+        raw_assignment(&raw, 9)
     );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(block_id)
@@ -329,7 +333,8 @@ pub async fn finalize(
         .bind(&expected)
         .bind(event.committed_at)
         .bind(&fact.summary)
-        .bind(line_count);
+        .bind(line_count)
+        .bind(content_bytes);
     if let Some(raw) = raw {
         query = query.bind(raw);
     }
@@ -493,7 +498,12 @@ pub async fn mark_incomplete(
     )
     .await?;
     let sql = format!(
-        "update blocks set content = coalesce((select string_agg(text, '' order by seq) from block_chunks where block_id = $1), ''), state = 'incomplete', rev = $2, incomplete_reason = $3, updated_at = clock_timestamp(), finished_at = $4{} where block_id = $1",
+        "with t as materialized (
+           select coalesce((select string_agg(text, '' order by seq) from block_chunks where block_id = $1), '') text
+         )
+         update blocks set content = t.text, state = 'incomplete', rev = $2, incomplete_reason = $3, updated_at = clock_timestamp(), finished_at = $4,
+           line_count = (length(t.text) - length(replace(t.text, E'\\n', '')) + (t.text <> '' and right(t.text, 1) <> E'\\n')::int),
+           content_bytes = octet_length(t.text){} from t where block_id = $1",
         raw_assignment(&raw, 5)
     );
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))

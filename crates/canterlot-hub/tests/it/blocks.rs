@@ -546,6 +546,22 @@ async fn journal_closed_marks_streaming_blocks_incomplete_and_late_final_wins(
     );
     assert_eq!(block(&pool, b).await.2, "final");
     assert_eq!(block(&pool, c).await.3.as_deref(), Some("interrupted"));
+    let (bytes, lines): (i64, i32) =
+        sqlx::query_as("select content_bytes, line_count from blocks where block_id=$1")
+            .bind(a)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(
+        (bytes, lines),
+        (7, 1),
+        "an incomplete block stores its size"
+    );
+    let (bytes, lines): (i64, i32) =
+        sqlx::query_as("select content_bytes, line_count from blocks where block_id=$1")
+            .bind(c)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!((bytes, lines), (0, 0));
     assert!(
         sqlx::query_scalar::<_, bool>("select closed from journal_cursors where journal_id = $1")
             .bind(run.journal)

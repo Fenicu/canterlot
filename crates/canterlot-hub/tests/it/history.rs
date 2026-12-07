@@ -169,6 +169,24 @@ async fn first_history_page_reads_via_indexes_only() {
         100
     );
 }
+/// Размер и число строк закрытого блока берутся из столбцов, а не пересчитываются по
+/// всему тексту: иначе история распаковывала вывод инструмента на каждой странице.
+async fn closed_block_size_and_lines_come_from_stored_columns(pool: PgPool) {
+    let f = Fixture::new(pool).await;
+    let e = f.execution().await;
+    let id = f.block(e, 1, "tool_result", "x\ny\n").await;
+    sqlx::query("update blocks set content_bytes=4242, line_count=9 where block_id=$1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let p = f.get(&f.path("/history")).await;
+    let b = &p["items"][0];
+    assert_eq!(b["content_bytes"], 4242);
+    assert_eq!(b["line_count"], 9);
+    assert_eq!(b["content_truncated"], true);
+}
+
 async fn long_tool_output_is_truncated_in_history_and_paged_by_the_block_endpoint(pool: PgPool) {
     let f = Fixture::new(pool).await;
     let e = f.execution().await;
@@ -815,6 +833,7 @@ async fn timeline_cases() {
         history_pages_by_seq_without_gaps_or_duplicates,
         history_after_pages_forward_without_gaps,
         input_queued_during_a_turn_appears_after_that_turn_in_history,
+        closed_block_size_and_lines_come_from_stored_columns,
         long_tool_output_is_truncated_in_history_and_paged_by_the_block_endpoint,
         block_offsets_are_utf8_bytes_on_char_boundaries,
         timeline_items_carry_created_at_and_tool_blocks_started_and_finished_at,

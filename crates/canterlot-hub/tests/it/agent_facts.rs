@@ -571,6 +571,11 @@ async fn tool_output_line_count_is_maintained_on_append_and_final() -> TestResul
         .fetch_one(&pool)
         .await?;
     assert_eq!(lines, 3);
+    let bytes: i64 = sqlx::query_scalar("select content_bytes from blocks where block_id=$1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(bytes, 6);
     Ok(())
 }
 #[tokio::test]
