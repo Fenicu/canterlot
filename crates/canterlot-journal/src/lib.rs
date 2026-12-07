@@ -62,6 +62,9 @@ pub struct Journal {
     acked_seq: u64,
     sealed_from: Option<u64>,
     failed: bool,
+    /// Синхронизации файлов и каталогов, сделанные этим объектом: счётчик для проверок
+    /// и диагностики стоимости записи.
+    sync_count: u64,
     #[cfg(test)]
     write_hook: tests::WriteHook,
 }
@@ -138,6 +141,7 @@ impl Journal {
             acked_seq: 0,
             sealed_from: None,
             failed: false,
+            sync_count: 0,
             #[cfg(test)]
             write_hook: tests::WriteHook::default(),
         })
@@ -162,6 +166,7 @@ impl Journal {
             acked_seq: recovered.acked_seq,
             sealed_from: recovered.sealed_from,
             failed: false,
+            sync_count: 0,
             #[cfg(test)]
             write_hook: tests::WriteHook::default(),
         };
@@ -261,6 +266,8 @@ impl Journal {
             && active.bytes.saturating_add(batch_bytes) > self.options.segment_max_bytes
         {
             self.segments.push(Segment::create(&self.dir, first)?);
+            // Синхронизации нового сегмента: файл и каталог.
+            self.sync_count += 2;
         }
         let active = self.segments.last_mut().unwrap();
         let mut file = OpenOptions::new().append(true).open(&active.path)?;
@@ -273,6 +280,9 @@ impl Journal {
         let writer = &mut file;
         writer.write_all(&buffer)?;
         file.sync_data()?;
+        // fdatasync пакета записей.
+        self.sync_count += 1;
+
         let mut offset = active.bytes;
         for (index, payload) in payloads.iter().enumerate() {
             active.records.push(RecordPosition {
@@ -310,6 +320,8 @@ impl Journal {
             self.failed = true;
             return Err(error.into());
         }
+        // fsync временного файла ack и каталога после rename.
+        self.sync_count += 2;
         self.acked_seq = up_to;
         Ok(())
     }
@@ -347,6 +359,7 @@ impl Journal {
                 segment.last_seq() <= self.acked_seq && segment.last_seq() < horizon
             })
             .count();
+        let mut syncs = 0;
         if removable == self.segments.len() {
             let active = self.segments.last().unwrap();
             if active.records.is_empty() {
@@ -356,6 +369,8 @@ impl Journal {
             } else {
                 self.segments
                     .push(Segment::create(&self.dir, next_seq(self.last_seq)?)?);
+                // fsync нового сегмента и каталога.
+                syncs += 2;
             }
         }
         let mut freed = 0;
@@ -365,8 +380,10 @@ impl Journal {
         {
             fs::remove_file(&self.segments[0].path)?;
             segment::sync_dir(&self.dir)?;
+            syncs += 1;
             freed += self.segments.remove(0).bytes;
         }
+        self.sync_count += syncs;
         Ok(freed)
     }
 
@@ -380,6 +397,17 @@ impl Journal {
 
     pub fn acked_seq(&self) -> u64 {
         self.acked_seq
+    }
+
+    /// Сколько синхронизаций файлов и каталогов сделал журнал: счётчик для проверок
+    /// и диагностики стоимости записи.
+    pub fn sync_count(&self) -> u64 {
+        self.sync_count
+    }
+
+    /// Сколько сегментов сейчас открыто: смена числа означает прокрутку сегмента.
+    pub fn segment_count(&self) -> usize {
+        self.segments.len()
     }
 
     pub fn bytes_on_disk(&self) -> u64 {

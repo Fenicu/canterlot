@@ -158,6 +158,26 @@ fn failed_reopen_leaves_the_journal_readable_and_unwritable() {
 }
 
 #[test]
+fn sync_counter_counts_appends_and_ack_replacements() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::create(
+        dir.path(),
+        JournalId(uuid::Uuid::now_v7()),
+        JournalOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(journal.sync_count(), 0);
+    journal.append(b"one").unwrap();
+    // Один fdatasync на пакет записей.
+    assert_eq!(journal.sync_count(), 1);
+    journal.append_batch(&[b"two", b"three"]).unwrap();
+    assert_eq!(journal.sync_count(), 2);
+    // Замена файла ack: fsync временного файла и каталога.
+    journal.ack(3).unwrap();
+    assert_eq!(journal.sync_count(), 4);
+}
+
+#[test]
 fn batch_uses_one_contiguous_write() {
     let dir = tempfile::tempdir().unwrap();
     let mut journal = Journal::create(
