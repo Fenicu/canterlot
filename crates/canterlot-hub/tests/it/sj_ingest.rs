@@ -806,6 +806,60 @@ async fn failed_sj_commit_never_acks_a_prefix() -> TestResult {
     Ok(())
 }
 
+/// Воркер, у которого повреждение журнала унесло уже подтверждённый хвост, выдаёт те же
+/// номера заново. Хаб такую запись не применяет; расхождение на границе курсора он ещё и
+/// называет. Номера старше границы пропускаются без сравнения: дайджест хранится один.
+#[tokio::test]
+async fn a_reused_committed_sj_seq_is_never_applied() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::new(&pool).await;
+    let opened = run.opened();
+    run.send(vec![opened, start(Uuid::now_v7()), start(Uuid::now_v7())])
+        .await;
+    let boundary: (i64, Vec<u8>) = sqlx::query_as(
+        "select committed_seq, last_record_digest from journal_cursors where journal_id = $1",
+    )
+    .bind(run.journal)
+    .fetch_one(&pool)
+    .await?;
+    let reused = Uuid::now_v7();
+    for seq in [3, 2] {
+        run.seq = seq - 1;
+        let batch = run.batch(vec![start(reused)]);
+        let outcome = run
+            .ingest
+            .apply_batch(
+                run.seed.machine_id,
+                &run.seed.credential_digest(),
+                JournalKind::Sj,
+                &batch,
+            )
+            .await?;
+        assert_eq!(outcome, IngestOutcome::Committed { up_to_seq: 3 });
+    }
+    let applied: i64 = sqlx::query_scalar("select count(*) from blocks where block_id = $1")
+        .bind(reused)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(applied, 0);
+    let mismatches: Vec<Value> =
+        sqlx::query_scalar("select payload from events where kind = 'journal_record_mismatch'")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(
+        mismatches,
+        vec![serde_json::json!({"journal_id": run.journal, "seq": 3})]
+    );
+    let kept: (i64, Vec<u8>) = sqlx::query_as(
+        "select committed_seq, last_record_digest from journal_cursors where journal_id = $1",
+    )
+    .bind(run.journal)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(kept, boundary);
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_lone_out_of_order_record_leaves_no_cursor_row() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
