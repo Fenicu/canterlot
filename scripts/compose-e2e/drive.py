@@ -76,9 +76,9 @@ def clean_env():
     }
 
 
-def run(args, *, check_status=True, timeout=900, input=None, cwd=None):
+def run(args, *, check_status=True, timeout=900, input=None, cwd=None, env=None):
     done = subprocess.run(
-        args, cwd=cwd, env=clean_env(), input=input, capture_output=True, text=True,
+        args, cwd=cwd, env=env or clean_env(), input=input, capture_output=True, text=True,
         timeout=timeout, errors="replace",
     )
     if check_status and done.returncode != 0:
@@ -178,7 +178,8 @@ class Api:
 class Stack:
     """Один compose-проект: файлы выпуска, `.env`, каталог проектов и сеанс владельца."""
 
-    def __init__(self, ctx, name, images, *, dictation=None, extra_env=None):
+    def __init__(self, ctx, name, images, *, dictation=None, extra_env=None, updater=False, home=None,
+                 version=None):
         self.ctx = ctx
         self.name = name
         self.project = f"aio-test-e2e-{ctx.run_id}-{name}"
@@ -186,10 +187,19 @@ class Stack:
         self.dir = self.root / "stack"
         self.projects = self.root / "projects"
         self.images = images
+        self.version = version
         self.dictation = ctx.speech_ref is not None if dictation is None else dictation
         self.extra_env = extra_env or {}
+        # Случаи обновления кнопкой: файлы выпуска, override обновления и его сервер
+        # живут в каталоге установки, иначе обновлялка откажет `install_not_mounted`.
+        self.updater = updater
+        self.releases = self.root / "releases"
+        # Домашний каталог «владельца»: `~` в его override раскрывается от него, а не
+        # от домашнего каталога машины, куда тест не должен писать.
+        self.home = home
         self.port = free_port()
         self.https_port = free_port()
+        self.grpc_port = free_port()
         self.upstream, self.core = free_subnets(2)
         self.origin = f"http://localhost:{self.port}"
         self.api = Api(self.origin)
@@ -205,26 +215,59 @@ class Stack:
         self.root.mkdir(parents=True)
         self.projects.mkdir()
         os.chmod(self.projects, 0o755)
-        self.ctx.render(self.images, self.dir)
+        if self.home:
+            self.home.mkdir(parents=True, exist_ok=True)
+            os.chmod(self.home, 0o755)
+            (self.home / ".canterlot-e2e").mkdir(exist_ok=True)
+            (self.home / ".canterlot-e2e" / "owner.txt").write_text("owner home\n")
+        self.ctx.render(self.images, self.dir, self.version)
+        if self.updater:
+            shutil.copyfile(HERE / "compose.test.yaml", self.dir / "e2e.test.yaml")
+            shutil.copyfile(HERE / "compose.updater-test.yaml", self.dir / "e2e.updater.yaml")
+            # Владелец правит override сам; обновление его не трогает и `~` не ломает.
+            (self.dir / "compose.override.yaml").write_text(
+                "services:\n"
+                "  worker:\n"
+                "    volumes:\n"
+                "      - ~/.canterlot-e2e:/owner-home\n"
+                "      - ./owner-relative:/owner-relative\n"
+            )
+            (self.dir / "owner-relative").mkdir(exist_ok=True)
+            (self.dir / "owner-relative" / "owner.txt").write_text("install dir\n")
         self.write_env()
 
     def write_env(self):
-        files = [str(self.dir / "compose.yaml"), str(HERE / "compose.test.yaml")]
-        if self.ctx.speech_ref is None:
-            # Без образа модели службы речи не запускаются: speech-model скачать нечего.
-            override = self.root / "compose.nospeech.yaml"
-            override.write_text(
+        if self.updater:
+            names = ["compose.yaml", "compose.grpc.yaml", "compose.sandbox.yaml", "compose.updater.yaml",
+                     "compose.override.yaml", "e2e.test.yaml", "e2e.updater.yaml"]
+            # Диктовка в проверке обновления не нужна: службы речи не поднимаются и их
+            # образ с модели не тянется ни установкой, ни обновлением.
+            path = self.dir / "e2e.nospeech.yaml"
+            path.write_text(
                 "services:\n"
                 "  speech-model:\n    profiles: [e2e-no-speech]\n"
                 "  speech:\n    profiles: [e2e-no-speech]\n"
             )
-            files.append(str(override))
+            names.append(path.name)
+            files = [str(self.dir / name) for name in names]
+        else:
+            files = [str(self.dir / "compose.yaml"), str(HERE / "compose.test.yaml")]
+            if self.ctx.speech_ref is None:
+                # Без образа модели службы речи не запускаются: speech-model скачать нечего.
+                override = self.root / "compose.nospeech.yaml"
+                override.write_text(
+                    "services:\n"
+                    "  speech-model:\n    profiles: [e2e-no-speech]\n"
+                    "  speech:\n    profiles: [e2e-no-speech]\n"
+                )
+                files.append(str(override))
         values = {
             "COMPOSE_PROJECT_NAME": self.project,
             "COMPOSE_FILE": ":".join(files),
             "CANTERLOT_ORIGIN": self.origin,
             "CANTERLOT_HTTP_BIND": f"127.0.0.1:{self.port}",
             "CANTERLOT_HTTPS_BIND": f"127.0.0.1:{self.https_port}",
+            "CANTERLOT_GRPC_BIND": f"127.0.0.1:{self.grpc_port}",
             "CANTERLOT_UPSTREAM_NET": self.upstream,
             "CANTERLOT_CORE_SUBNET": f"{self.core}.0/24",
             "CANTERLOT_PROJECTS": str(self.projects),
@@ -236,14 +279,22 @@ class Stack:
             "E2E_NPM_REGISTRY": "http://npm:4873/",
             **self.extra_env,
         }
+        if self.updater:
+            values["E2E_RELEASES"] = str(self.releases)
+            values["CANTERLOT_RELEASE_BASE"] = "http://release:8081"
         (self.dir / ".env").write_text("".join(f"{key}={value}\n" for key, value in values.items()))
 
     # --- compose ---
 
     def compose(self, *args, **kwargs):
         started = time.monotonic()
+        env = kwargs.pop("env", None) or clean_env()
+        if self.home:
+            # `~` в override владельца и CANTERLOT_HOST_HOME обновлялки — от этого HOME.
+            env = {**env, "HOME": str(self.home)}
         try:
-            return run(["docker", "compose", "--project-directory", str(self.dir), *args], cwd=self.dir, **kwargs)
+            return run(["docker", "compose", "--project-directory", str(self.dir), *args],
+                       cwd=self.dir, env=env, **kwargs)
         finally:
             if os.environ.get("E2E_TRACE") == "1":
                 print(f"compose {self.name} {' '.join(args)[:80]}: {time.monotonic() - started:.1f}s", flush=True)
@@ -309,6 +360,61 @@ class Stack:
         run(["docker", "run", "--rm", "--network", "none", "--user", "0:0",
              "--name", f"{self.project}-chown", "-v", f"{self.projects}:/p",
              self.ctx.tool_image, "chown", "-R", f"{uid}:{gid}", "/p"])
+
+    def image_of(self, service):
+        return self.inspect(service, "{{.Image}}")
+
+    def mounts(self, service):
+        """Точки монтирования работающего контейнера: {куда: откуда}."""
+        raw = self.inspect(service, "{{json .Mounts}}")
+        return {mount["Destination"]: mount["Source"] for mount in json.loads(raw)}
+
+    # --- обновление кнопкой ---
+
+    def updater_run(self):
+        """Запись прогона `/state/run.json`; None — прогона ещё не было."""
+        text = self.read_volume("updater-state", "if [ -f /v/run.json ]; then cat /v/run.json; fi")
+        return json.loads(text) if text else None
+
+    def updater_log(self, run_id):
+        return self.read_volume(
+            "updater-state", f"cat /v/runs/{run_id}.log 2>/dev/null || true")
+
+    def updater_call(self, method, path, body=None, check_status=True):
+        """Запрос в сокет обновлялки так же, как его делает хаб (одноразовым контейнером)."""
+        args = [
+            "docker", "run", "--rm", "--network", "none", "--user", "0:0",
+            "--name", f"{self.project}-updater-call",
+            "-v", f"{self.volume('updater-run')}:/run/updater",
+            "-v", f"{HERE}:/e2e:ro",
+            self.ctx.tool_image, "python3", "-B", "/e2e/updater-client.py",
+            "--method", method, "--path", path,
+        ]
+        if body is not None:
+            args += ["--body", json.dumps(body)]
+        done = run(args, check_status=False)
+        if done.returncode != 0:
+            raise Failure(f"updater socket {method} {path} failed: {(done.stderr or done.stdout)[-1500:]}")
+        answer = json.loads(done.stdout)
+        status, parsed = answer["status"], answer["body"]
+        if check_status and status >= 300:
+            raise Failure(f"updater socket {method} {path}: HTTP {status} {parsed}")
+        return status, parsed
+
+    def helper_containers(self):
+        """Контейнеры-helper этого проекта: по метке, а не по имени."""
+        label = "io.github.fenicu.canterlot.update-project"
+        text = run(["docker", "ps", "-a", "--format", "{{json .}}",
+                    "--filter", f"label={label}={self.project}"]).stdout
+        rows = [json.loads(line) for line in text.splitlines() if line]
+        out = []
+        for row in rows:
+            image = run(["docker", "inspect", "--format", "{{.Image}} {{.Config.Image}}",
+                         row["ID"]]).stdout.split()
+            out.append({"id": row["ID"], "image": image[0] if image else "",
+                        "config_image": image[1] if len(image) > 1 else "",
+                        "status": row["Status"]})
+        return out
 
     # --- вход и готовность ---
 

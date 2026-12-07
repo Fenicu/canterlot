@@ -903,10 +903,12 @@ previous_compose_tag() {
 }
 
 # Образы прежнего выпуска по digest из его compose.yaml и их локальные id — стенду для
-# случаев обновления.
+# случаев обновления. PREVIOUS_UPDATER — был ли у прежнего выпуска образ обновлялки:
+# без него случаи updater_* проверять не на чем.
 prepare_previous_images() {
     local tag=$1 clog=$2 out="$STATE_DIR/images-$VER.previous.json" dir name pattern digest ref id json='{}'
     local source have_updater=0
+    PREVIOUS_UPDATER=0
     dir="$PULL_CONFIG/previous"
     mkdir -p "$dir"
     gh release download "$tag" --repo "$GITHUB_REPO" --pattern compose.yaml --dir "$dir" >>"$clog" 2>&1 \
@@ -949,6 +951,10 @@ prepare_previous_images() {
         [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] || finish failed_before_cutover 1 "no local image id for $ref; nothing was pushed"
         json=$(jq --arg n "$name" --arg id "$id" --arg d "${ref##*@}" '.[$n] = { id: $id, digest: $d }' <<<"$json")
     done
+    PREVIOUS_UPDATER=$have_updater
+    # `_updater` читает стенд: без образа обновлялки случаи updater_* пропускаются.
+    json=$(jq --argjson present "$have_updater" '. + {_updater: ($present == 1)}' <<<"$json") \
+        || return 1
     printf '%s\n' "$json" >"$out.tmp" && mv -f "$out.tmp" "$out"
 }
 
@@ -980,9 +986,18 @@ phase_compose_check() {
         log "compose-check: the update cases start from $previous"
         prepare_previous_images "$previous" "$clog"
         extra=(--previous-images "$STATE_DIR/images-$VER.previous.json")
+        if [[ ${PREVIOUS_UPDATER:-0} -eq 1 ]]; then
+            log "compose-check: $previous has the updater, the button cases run too"
+        else
+            log "compose-check: $previous has no updater (this is the first release with one): the button cases are skipped by name"
+            extra+=(--allow-skip updater_between_releases --allow-skip updater_restores_on_init_failure
+                --allow-skip updater_no_restore_after_migrations --allow-skip updater_cross_version)
+        fi
     else
-        log "compose-check: no published compose release yet, the two update cases are skipped by name"
-        extra=(--allow-skip update_between_releases --allow-skip update_retry_after_failure)
+        log "compose-check: no published compose release yet, the update and button cases are skipped by name"
+        extra=(--allow-skip update_between_releases --allow-skip update_retry_after_failure
+            --allow-skip updater_between_releases --allow-skip updater_restores_on_init_failure
+            --allow-skip updater_no_restore_after_migrations --allow-skip updater_cross_version)
     fi
     rm -rf -- "$PULL_CONFIG"
     PULL_CONFIG=""

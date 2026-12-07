@@ -1,0 +1,49 @@
+# Override сквозной проверки обновления по кнопке: рядом со стеком работает локальный
+# сервер выпусков (`release-server.py`), а хаб и обновлялка ходят к нему по сети `release`.
+# Файл подключается вместе с compose.updater.yaml (run.sh --case updater_*).
+# E2E_RELEASES (каталог выпусков этой проверки) и E2E_SCRIPTS задаёт `.env` стенда.
+x-python: &python
+  image: python:3.13-slim-bookworm@sha256:a5a7017efc5969e00ae2b91c8eb0631049a569652aa4ffc4501769049ae45c72
+  user: "65534:65534"
+  init: true
+  pull_policy: never
+  networks: [release]
+  restart: unless-stopped
+
+services:
+  release:
+    <<: *python
+    command: ["python3", "-u", "-B", "/e2e/release-server.py", "--root", "/releases", "--port", "8081"]
+    volumes:
+      - ${E2E_RELEASES:?}:/releases:ro
+      - ${E2E_SCRIPTS:?}:/e2e:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8081/healthz', timeout=3)"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  # Хаб узнаёт выпуск раньше, чем поднимется: без сервера проверка старта ушла бы в пустоту.
+  hub:
+    networks:
+      - release
+    depends_on:
+      release:
+        condition: service_healthy
+
+  # У обновлялки своя сеть наружу; сервер выпусков должен быть виден и ей.
+  updater:
+    networks: !override [updater-egress, release]
+
+  # Те же образы уже есть локально: обновление не должно ходить в Docker Hub за тестовыми
+  # службами. Образы выпуска тянет локальный реестр проверки.
+  stub:
+    pull_policy: never
+  npm:
+    pull_policy: never
+  # База не меняется обновлением; проверка тянет её заранее (Context.prepare).
+  postgres:
+    pull_policy: never
+
+networks:
+  release: {}

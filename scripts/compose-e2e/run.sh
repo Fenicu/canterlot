@@ -28,13 +28,27 @@
 #                               статус not_applicable, --allow-skip для него не нужен.
 # Схема кандидата ниже прежней — провал обоих.
 #
+# Случаи обновления кнопкой (updater_*) ставят прежний выпуск с обновлялкой и ведут его на
+# кандидата через локальный сервер выпусков (release-server.py) и локальный реестр образов:
+#   updater_between_releases             заявка через API хаба; данные, версии всех служб,
+#                                        *.prev и override владельца с ~ и относительным bind;
+#   updater_restores_on_init_failure     init цели выходит 3 до миграций — файлы вернулись,
+#                                        прежний выпуск работает;
+#   updater_no_restore_after_migrations  init падает после миграции — исход липкий, отката
+#                                        нет, следующая цель получает no_restore, а повтор
+#                                        починенной цели проходит;
+#   updater_cross_version                старый serve запускает helper нового выпуска.
+# Без --previous-images эти случаи пропускаются, как и при прежнем выпуске без updater
+# (release.sh добавляет их в --allow-skip: это первый выпуск с кнопкой).
+#
 # Нужны docker с compose, jq, python3, node (случаи обновления берут команды из
-# web/src/lib/updates/compose.ts) и espeak-ng для клипа диктовки.
+# web/src/lib/updates/compose.ts) и espeak-ng для клипа диктовки. Случаи updater_* сами
+# поднимают реестр registry:2 на 127.0.0.1 и пушат в него образы кандидата.
 # Окружение:
 #   E2E_NPM_CACHE                     кэш локального реестра npm (/tmp/aio-test-npm-cache);
 #   CANTERLOT_E2E_SPEECH_MODEL_REPO   репозиторий образа модели диктовки, по умолчанию
 #                                     ghcr.io/fenicu/canterlot-speech-model;
-#   E2E_KEEP=1                        не гасить стенды и не удалять рабочий каталог;
+#   E2E_KEEP=1                        не гасить стенды, реестр и не удалять рабочий каталог;
 #   E2E_TRACE=1                       печатать длительность каждой команды docker compose.
 set -euo pipefail
 

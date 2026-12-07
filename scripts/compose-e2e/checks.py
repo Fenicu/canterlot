@@ -20,6 +20,8 @@ import sys
 import tempfile
 import time
 import traceback
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import drive as d
@@ -29,6 +31,16 @@ NPM_CACHE = Path(os.environ.get("E2E_NPM_CACHE") or "/tmp/aio-test-npm-cache")
 SPEECH_REPO = os.environ.get("CANTERLOT_E2E_SPEECH_MODEL_REPO") or "ghcr.io/fenicu/canterlot-speech-model"
 DICTATION_TEXT = "Привет. Это проверка диктовки. Сегодня хорошая погода, и мы проверяем распознавание речи."
 TOOL_IMAGE = re.search(r"image: (python:\S+)", (d.HERE / "compose.test.yaml").read_text()).group(1)
+POSTGRES_IMAGE = re.search(r'postgres_image="(postgres:[^"]+)"',
+                           (d.REPO / "scripts/compose/render.sh").read_text()).group(1)
+RELEASE_FILES = ("compose.yaml", "compose.grpc.yaml", "compose.sandbox.yaml", "compose.updater.yaml")
+# Случаи обновления по кнопке: общий стенд, локальный сервер выпусков и локальный реестр.
+UPDATER_CASES = (
+    "updater_between_releases",
+    "updater_restores_on_init_failure",
+    "updater_no_restore_after_migrations",
+    "updater_cross_version",
+)
 PINS = {
     d.HARNESS_OF[cli["name"]]: cli["version"]
     for cli in json.loads((d.REPO / "cli/cli-manifest.json").read_text())["clis"]
@@ -44,6 +56,117 @@ class Skip(Exception):
 
 class NotApplicable(Exception):
     """Проверять нечего: этой паре выпусков случай не нужен. Успеху прогона не мешает."""
+
+
+def version_key(text):
+    match = re.fullmatch(r"v?([0-9]+)\.([0-9]+)\.([0-9]+)", text)
+    check(match is not None, f"not a canonical version: {text!r}")
+    return tuple(int(part) for part in match.groups())
+
+
+def next_version(text):
+    major, minor, patch = version_key(text)
+    return f"{major}.{minor}.{patch + 1}"
+
+
+def header_version(path):
+    first = Path(path).read_text().splitlines()[:1]
+    match = re.match(r"# canterlot ([0-9]+\.[0-9]+\.[0-9]+):", first[0]) if first else None
+    return match.group(1) if match else None
+
+
+def write_sums(directory):
+    """SHA256SUMS ровно по четырём файлам выпуска, как их проверяет обновлялка."""
+    lines = []
+    for name in RELEASE_FILES:
+        digest = hashlib.sha256((Path(directory) / name).read_bytes()).hexdigest()
+        lines.append(f"{digest}  {name}\n")
+    (Path(directory) / "SHA256SUMS").write_text("".join(lines))
+
+
+def render_release(ctx, images, out, version, *, release):
+    """Файлы выпуска из того же render.sh, что и настоящий: id или digest образов."""
+    args = [str(d.REPO / "scripts/compose/render.sh"), "--images", str(images), "--out", str(out),
+            "--version", version, "--speech-model-repo", SPEECH_REPO]
+    if release:
+        args += ["--release", "--registry", ctx.registry_address()]
+    d.run(args)
+    write_sums(out)
+
+
+def break_before_migrations(directory):
+    """Цель отказывает на разборе окружения: init выйдет 3 до миграций и без попытки."""
+    path = Path(directory) / "compose.yaml"
+    text = path.read_text()
+    pattern = r"(?m)^(\s*)CANTERLOT_RELEASE_CHECK: \$\{CANTERLOT_RELEASE_CHECK:-on\}$"
+    edited, count = re.subn(pattern, r"\1CANTERLOT_RELEASE_CHECK: maybe", text, count=1)
+    check(count == 1, "the release compose.yaml no longer sets CANTERLOT_RELEASE_CHECK for init")
+    path.write_text(edited)
+    write_sums(directory)
+
+
+def break_after_migrations(directory):
+    """init отработает миграции и упадёт кодом 1: исход липкий, отката быть не должно."""
+    path = Path(directory) / "compose.yaml"
+    text = path.read_text()
+    old = '    command: ["canterlot-hub", "bootstrap", "run"]'
+    new = ('    command: ["sh", "-c", "canterlot-hub bootstrap run; rc=$$?; '
+           '[ $$rc -eq 0 ] && exit 1; exit $$rc"]')
+    check(old in text, "the release compose.yaml no longer starts init with bootstrap run")
+    path.write_text(text.replace(old, new, 1))
+    write_sums(directory)
+
+
+def image_version(images, name="hub"):
+    data = json.loads(Path(images).read_text())
+    image = (data.get(name) or {}).get("id")
+    check(image, f"no {name} image id in {images}")
+    text = d.run(["docker", "image", "inspect", "--format",
+                  '{{index .Config.Labels "org.opencontainers.image.version"}}', image]).stdout.strip()
+    check(text, f"image {image} has no release version label")
+    return text
+
+
+class Releases:
+    """Два выпуска в каталоге, который раздаёт release-server: v1 — файлы, v2 — цель."""
+
+    def __init__(self, ctx, stack, previous, candidate):
+        self.ctx = ctx
+        self.stack = stack
+        self.previous = previous
+        self.candidate = candidate
+        self.v1 = image_version(previous)
+        self.v2 = image_version(candidate)
+        check(version_key(self.v2) > version_key(self.v1),
+              f"the candidate {self.v2} is not newer than the previous release {self.v1}")
+        self.root = stack.releases
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.dir1 = self.root / f"v{self.v1}"
+        self.dir2 = self.root / f"v{self.v2}"
+        published = ctx.publish_images(json.loads(Path(candidate).read_text()), self.v2)
+        self.candidate_files = stack.root / "candidate-images.json"
+        self.candidate_files.write_text(json.dumps(published))
+        render_release(ctx, previous, self.dir1, self.v1, release=False)
+        render_release(ctx, self.candidate_files, self.dir2, self.v2, release=True)
+        self.asset_digests = published
+        self.latest(self.v2)
+
+    def latest(self, version):
+        """Последний выпуск, о котором сервер расскажет хабу."""
+        (self.root / "latest").write_text(f"v{version}\n")
+
+    def normal(self):
+        """Починенная цель: те же файлы выпуска без подстроенного отказа."""
+        shutil.rmtree(self.dir2)
+        render_release(self.ctx, self.candidate_files, self.dir2, self.v2, release=True)
+        self.latest(self.v2)
+
+    def break_before_migrations(self):
+        break_before_migrations(self.dir2)
+
+    def break_after_migrations(self):
+        break_after_migrations(self.dir2)
+
 
 
 class Context:
@@ -63,11 +186,24 @@ class Context:
         self.speech_ref = None
         self.speech_reason = None
         self._prepared = False
+        # Локальный реестр: та же роль, что у настоящего при публикации выпуска.
+        self.registry = None
+        self.registry_port = None
+        self.registry_data = None
+        self.published = {}
+        self.created_tags = []
 
     def prepare(self):
-        """Реестр npm и образ модели — один раз перед первым стендом."""
+        """Реестр npm, образы модели и заглушки — один раз перед первым стендом."""
         if self._prepared:
             return
+        if not d.image_present(self.tool_image):
+            d.run(["docker", "pull", self.tool_image], timeout=1800)
+        # Образ базы общий для всех стендов; случаи обновления не тянут его через пул.
+        if not d.image_present(POSTGRES_IMAGE):
+            done = d.run(["docker", "pull", POSTGRES_IMAGE], check_status=False, timeout=1800)
+            check(done.returncode == 0,
+                  f"cannot pull {POSTGRES_IMAGE}: {(done.stderr or done.stdout)[-500:]}")
         subprocess.run([str(d.HERE / "npm-cache.sh"), "--cache", str(self.npm_cache)], check=True)
         ref = f"{SPEECH_REPO}:{d.DEFAULT_MODEL}"
         if d.image_present(ref) or d.run(["docker", "pull", ref], check_status=False, timeout=1800).returncode == 0:
@@ -76,9 +212,57 @@ class Context:
             self.speech_reason = f"speech model image {ref} is not available"
         self._prepared = True
 
-    def render(self, images, out):
-        d.run([str(d.REPO / "scripts/compose/render.sh"), "--images", str(images), "--out", str(out),
-               "--speech-model-repo", SPEECH_REPO])
+    def registry_address(self):
+        self.start_registry()
+        return f"127.0.0.1:{self.registry_port}"
+
+    def start_registry(self):
+        """Одноразовый реестр на 127.0.0.1: docker daemon разрешает его без TLS."""
+        if self.registry is not None:
+            return
+        self.prepare()
+        self.registry_port = d.free_port()
+        name = f"e2e536-{self.run_id}-registry"
+        data = f"{name}-data"
+        d.run(["docker", "run", "-d", "--name", name,
+               "-p", f"127.0.0.1:{self.registry_port}:5000",
+               "-v", f"{data}:/var/lib/registry", "registry:2"], timeout=900)
+        self.registry = name
+        self.registry_data = data
+
+        def ready():
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"http://127.0.0.1:{self.registry_port}/v2/", timeout=3) as reply:
+                return reply.status == 200
+
+        wait_for("the local image registry", ready, 120)
+
+    def publish_images(self, images, version):
+        """Пушит образы выпуска в локальный реестр: файлы получают repo@sha256:…, как в выпуске."""
+        if version in self.published:
+            return self.published[version]
+        self.start_registry()
+        published = {}
+        for name, entry in sorted(images.items()):
+            if not isinstance(entry, dict) or not entry.get("id"):
+                continue
+            ref = f"127.0.0.1:{self.registry_port}/canterlot-{name}:{version}"
+            d.run(["docker", "tag", entry["id"], ref])
+            d.run(["docker", "push", ref], timeout=3600)
+            self.created_tags.append(ref)
+            local = d.run(["docker", "image", "inspect", "--format",
+                           "{{index .RepoDigests 0}}", ref]).stdout.strip()
+            check("@" in local, f"{ref} has no repository digest after the push: {local}")
+            published[name] = {"id": entry["id"], "digest": local.split("@", 1)[1]}
+        self.published[version] = published
+        return published
+
+    def render(self, images, out, version=None):
+        args = [str(d.REPO / "scripts/compose/render.sh"), "--images", str(images), "--out", str(out),
+                "--speech-model-repo", SPEECH_REPO]
+        if version:
+            args += ["--version", version]
+        d.run(args)
 
     def stack(self, name, factory):
         """Общий стенд по имени; неудачная подготовка не повторяется для каждого случая."""
@@ -120,8 +304,13 @@ class Context:
             self.drop(name)
         if os.environ.get("E2E_KEEP") == "1":
             print(f"compose-e2e: stacks and files are kept in {self.work}")
-        else:
-            shutil.rmtree(self.work, ignore_errors=True)
+            return
+        if self.registry:
+            d.run(["docker", "rm", "-f", self.registry], check_status=False)
+            d.run(["docker", "volume", "rm", self.registry_data], check_status=False)
+        for ref in self.created_tags:
+            d.run(["docker", "rmi", ref], check_status=False)
+        shutil.rmtree(self.work, ignore_errors=True)
 
 
 # --- общий стенд ---
@@ -861,6 +1050,318 @@ def update_retry_after_failure(ctx):
     schema = update.finished()
     check(update.dumps() == dumps, f"dumps after success: {update.dumps()}, originally {dumps}")
     return {"from_schema": update.schema, "to_schema": schema, "dump": dumps[0], "failures": failures}
+
+
+# --- обновление кнопкой: два выпуска, локальный сервер и локальный реестр ---
+
+
+def previous_has_updater(ctx):
+    """Прежний выпуск умеет кнопку: у него есть образ и файл обновлялки."""
+    data = json.loads(Path(ctx.previous).read_text())
+    if data.get("_updater") is False:
+        return False
+    return bool((data.get("updater") or {}).get("id"))
+
+
+def updater_stack(ctx, name):
+    if ctx.previous is None:
+        raise Skip("no previous release")
+    if not previous_has_updater(ctx):
+        raise Skip("the previous release has no updater: this is the first release with one")
+
+    def start():
+        stack = ctx.new_stack(name, ctx.previous, updater=True, dictation=False,
+                              home=ctx.work / f"{name}-home", version=image_version(ctx.previous))
+        stack.releases_fixture = Releases(ctx, stack, ctx.previous, ctx.images)
+        stack.up(timeout=1800)
+        stack.wait_hub()
+        stack.sign_in()
+        stack.wait_worker(900)
+
+    return ctx.stack(name, start)
+
+
+def ensure_session(stack):
+    """Сеанс владельца переживает пересоздание хаба; если нет — вход по ссылке."""
+    stack.wait_hub()
+    try:
+        stack.api.call("GET", "/api/v1/me")
+    except (ApiError, OSError):
+        stack.api = d.Api(stack.origin)
+        stack.api.sign_in(stack.recovery_link())
+
+
+def hub_release(stack):
+    return stack.api.call("GET", "/api/v1/hub-release")
+
+
+def wait_discovery(stack, version, timeout=300):
+    def probe():
+        view = hub_release(stack)
+        latest = view.get("latest") or {}
+        updater = view.get("updater") or {}
+        if latest.get("version") == version and updater.get("available"):
+            return view
+        return None
+
+    try:
+        return wait_for(f"the hub to discover {version} and the updater", probe, timeout, 3)
+    except Failure as error:
+        try:
+            view = hub_release(stack)
+        except Exception as inner:  # noqa: BLE001 — отчёт важнее исключения пробы
+            view = f"hub unavailable: {type(inner).__name__}: {inner}"
+        raise Failure(f"{error}; hub release view: {view}")
+
+
+def apply_hub(stack, version):
+    # Подготовка обновлялки синхронная и укладывается в 100 с; клиент PWA ждёт дольше.
+    status, data, headers = stack.api.raw("POST", "/api/v1/hub-release/apply",
+                                          {"version": version}, timeout=180)
+    body = None
+    if data and headers.get_content_type() in ("application/json", "application/problem+json"):
+        body = json.loads(data)
+    if status >= 300:
+        raise Failure(f"apply {version}: HTTP {status} {body if body is not None else data[:300]}")
+    check(body and body.get("run_id"), f"apply {version} answered {body}")
+    return body
+
+
+def wait_run_hub(stack, timeout=1800):
+    """Исход прогона глазами хаба: он сам опрашивает `/status` обновлялки."""
+
+    def probe():
+        view = hub_release(stack)
+        run = (view.get("updater") or {}).get("run")
+        return run if run and run.get("finished_at") else None
+
+    return wait_for("the update outcome from the hub", probe, timeout, 3)
+
+
+def wait_run_volume(stack, timeout=1800, after=None):
+    """Исход из `/state/run.json`: он остаётся, даже когда хаб после сбоя не поднялся."""
+
+    def probe():
+        run = stack.updater_run()
+        if run and run.get("finished_at") and run.get("id") != after:
+            return run
+        return None
+
+    return wait_for("the update outcome in the updater state volume", probe, timeout, 3)
+
+
+def dump_lines(stack, run):
+    """Журнал helper для отчёта: он остаётся в томе после прогона."""
+    return stack.updater_log(run["id"])
+
+
+def check_prev(stack, version):
+    for name in RELEASE_FILES:
+        prev = stack.dir / f"{name}.{version}.prev"
+        check(prev.is_file(), f"{prev.name} is missing after the update")
+        check(header_version(prev) == version, f"{prev.name} is not the previous release {version}")
+
+
+def check_override(stack):
+    check((stack.dir / "compose.override.yaml").is_file(), "the owner override is gone")
+    check(not list(stack.dir.glob("compose.override.yaml.*.prev")), "the owner override was backed up")
+    mounts = stack.mounts("worker")
+    home = str(stack.home / ".canterlot-e2e")
+    relative = str(stack.dir / "owner-relative")
+    check(mounts.get("/owner-home") == home,
+          f"the ~ bind resolves to {mounts.get('/owner-home')}, the owner's home is {home}")
+    check(mounts.get("/owner-relative") == relative,
+          f"the relative bind resolves to {mounts.get('/owner-relative')}, the install dir is {relative}")
+
+
+def seed_data(stack):
+    stack.api.call("POST", "/api/v1/memory", {
+        "level": "domain", "domain": "personal", "kind": "reference", "subject": "e2e update marker",
+        "body": "written before the button update"})
+
+
+def check_data(stack):
+    items = stack.api.call("GET", "/api/v1/memory?domain=personal")["items"]
+    check(any(item["subject"] == "e2e update marker" for item in items),
+          "the data written before the update is gone")
+
+
+def check_versions_after(stack, version, published):
+    config = stack.api.call("GET", "/api/v1/config")
+    check(config["version"] == version,
+          f"the hub reports {config['version']} (hub image {stack.image_of('hub')}, "
+          f"compose.yaml says {header_version(stack.dir / 'compose.yaml')}), expected {version}")
+    for name in RELEASE_FILES:
+        actual = header_version(stack.dir / name)
+        check(actual == version, f"{name} says {actual}, expected {version}")
+    for service in ("hub", "web", "worker", "updater"):
+        actual = stack.image_of(service)
+        check(actual == published[service]["id"],
+              f"{service} runs {actual}, the release image is {published[service]['id']}")
+    wait_for("the worker to report the new version",
+             lambda: stack.machine().get("worker_version") == version, 300, 3)
+
+
+def check_backup(stack, before_schema, after_schema):
+    """Миграция между выпусками: дамп и запись попытки на месте, схема ушла вперёд.
+
+    `attempt.json` называет версии схемы, а не выпуска.
+    """
+    if after_schema <= before_schema:
+        return None
+    dumps = stack.read_volume("backups", "cd /v && ls -1 | grep '^pre-' || true").split()
+    check(len(dumps) == 1, f"backups holds {dumps}, expected one dump")
+    attempt = json.loads(stack.read_volume("backups", "cat /v/attempt.json"))
+    check(attempt["from"] == str(before_schema) and attempt["to"] == str(after_schema),
+          f"attempt.json: {attempt}")
+    check(attempt["dump"] == dumps[0], f"attempt.json names {attempt['dump']}, the dump is {dumps[0]}")
+    return dumps[0]
+
+
+@case("updater_between_releases", "updater")
+def updater_between_releases(ctx):
+    stack = updater_stack(ctx, "updater")
+    releases = stack.releases_fixture
+    seed_data(stack)
+    schema_before = schema_version(stack)
+    view = wait_discovery(stack, releases.v2)
+    check(view["current"] == releases.v1, f"the hub reports {view['current']}, expected {releases.v1}")
+    accepted = apply_hub(stack, releases.v2)
+    check(accepted and accepted.get("run_id"), f"apply answered {accepted}")
+    run = wait_run_hub(stack)
+    check(run["state"] == "done" and run["outcome"] == "done",
+          f"outcome {run['state']}/{run['outcome']} ({run.get('error_code')}): {dump_lines(stack, run)}")
+    check(run["from"] == releases.v1 and run["target"] == releases.v2, f"run {run}")
+    ensure_session(stack)
+    check_data(stack)
+    check_versions_after(stack, releases.v2, releases.asset_digests)
+    check_prev(stack, releases.v1)
+    check_override(stack)
+    dump = check_backup(stack, schema_before, schema_version(stack))
+    return {"from": releases.v1, "to": releases.v2, "run_id": run["id"], "dump": dump,
+            "schema_before": schema_before, "schema_after": schema_version(stack)}
+
+
+@case("updater_restores_on_init_failure", "updater-restore")
+def updater_restores_on_init_failure(ctx):
+    stack = updater_stack(ctx, "updater-restore")
+    releases = stack.releases_fixture
+    seed_data(stack)
+    before_schema = schema_version(stack)
+    releases.break_before_migrations()
+    wait_discovery(stack, releases.v2)
+    apply_hub(stack, releases.v2)
+    run = wait_run_volume(stack)
+    check(run["state"] == "restored" and run["outcome"] == "restored",
+          f"outcome {run['state']}/{run['outcome']} ({run.get('error_code')}): {dump_lines(stack, run)}")
+    check(run["error_code"] == "init_exit_3", f"error code {run['error_code']}")
+    check(not run["sticky_no_restore"], "a pre-migration failure must not be sticky")
+    check(header_version(stack.dir / "compose.yaml") == releases.v1, "the release files were not restored")
+    check_prev(stack, releases.v1)
+    home = stack.mounts("worker").get("/owner-home")
+    check(home == str(stack.home / ".canterlot-e2e"),
+          f"the owner's ~ bind was lost on restore: {home}")
+    ensure_session(stack)
+    config = stack.api.call("GET", "/api/v1/config")
+    check(config["version"] == releases.v1, f"the restored stack runs {config['version']}")
+    stack.wait_worker(600)
+    check(stack.machine().get("worker_version") == releases.v1,
+          f"the restored worker runs {stack.machine().get('worker_version')}")
+    check_data(stack)
+    check(schema_version(stack) == before_schema, "a failed pre-migration update touched the schema")
+    steps = dump_lines(stack, run)
+    check("restored (init_exit_3)" in steps, f"the helper log does not name the restore:\n{steps[-1500:]}")
+    return {"run_id": run["id"], "error_code": run["error_code"], "steps": steps[-800:]}
+
+
+@case("updater_no_restore_after_migrations", "updater-sticky")
+def updater_no_restore_after_migrations(ctx):
+    stack = updater_stack(ctx, "updater-sticky")
+    releases = stack.releases_fixture
+    seed_data(stack)
+    before_schema = schema_version(stack)
+    v3 = next_version(releases.v2)
+    releases.break_after_migrations()
+    wait_discovery(stack, releases.v2)
+    apply_hub(stack, releases.v2)
+    run = wait_run_volume(stack)
+    check(run["state"] == "failed" and run["outcome"] == "failed",
+          f"outcome {run['state']}/{run['outcome']}: {dump_lines(stack, run)}")
+    check(run["error_code"] == "init_failed", f"error code {run['error_code']}")
+    check(run["sticky_no_restore"], "a failure after migrations must be sticky")
+    check(header_version(stack.dir / "compose.yaml") == releases.v2,
+          "the failed release files were restored after the point of no return")
+    after_schema = schema_version(stack)
+    check(after_schema > before_schema, f"the migration did not run: schema {before_schema} -> {after_schema}")
+
+    # Владелец пробует вернуть прежние файлы вручную: установка уже не пара схеме, и
+    # обновлялка обязана отказать следующей цели, пока не заработает упавшая.
+    for name in RELEASE_FILES:
+        shutil.copyfile(stack.dir / f"{name}.{releases.v1}.prev", stack.dir / name)
+    check(header_version(stack.dir / "compose.yaml") == releases.v1, "the manual revert did not take")
+    status, body = stack.updater_call("POST", "/apply", {
+        "version": v3, "hub_version": releases.v1,
+        "request_id": f"e2e-no-restore-{int(time.time())}"}, check_status=False)
+    check(status == 409 and body.get("code") == "no_restore",
+          f"apply {v3} after the sticky failure: HTTP {status} {body}")
+    refusal = {"status": status, "body": body}
+
+    # Починенная цель — та же версия: её повтор разрешён, исход липкий снимается успехом.
+    releases.normal()
+    old_id = run["id"]
+    status, body = stack.updater_call("POST", "/apply", {
+        "version": releases.v2, "hub_version": releases.v1,
+        "request_id": f"e2e-fixed-{int(time.time())}"}, check_status=False)
+    check(status == 202 and body.get("run_id"), f"the retry of the fixed target: HTTP {status} {body}")
+    retry = wait_run_volume(stack, after=old_id)
+    check(retry["state"] == "done" and retry["outcome"] == "done",
+          f"the retry outcome {retry['state']}/{retry['outcome']}: {dump_lines(stack, retry)}")
+    check(not retry["sticky_no_restore"], "a successful retry did not clear the no-restore flag")
+    check(header_version(stack.dir / "compose.yaml") == releases.v2, "the retry did not install the target")
+    ensure_session(stack)
+    check_data(stack)
+    check_versions_after(stack, releases.v2, releases.asset_digests)
+    return {"refused": refusal,
+            "run_id": retry["id"], "schema_before": before_schema, "schema_after": schema_version(stack)}
+
+
+@case("updater_cross_version", "updater-cross")
+def updater_cross_version(ctx):
+    stack = updater_stack(ctx, "updater-cross")
+    releases = stack.releases_fixture
+    seed_data(stack)
+    updater_before = stack.containers()["updater"]
+    image_before = stack.image_of("updater")
+    check(image_before == json.loads(ctx.previous.read_text())["updater"]["id"],
+          f"the old serve is not the previous release image: {image_before}")
+
+    # Заявку принимает старый serve прежнего выпуска; helper запускает уже новый образ.
+    status, body = stack.updater_call("POST", "/apply", {
+        "version": releases.v2, "hub_version": releases.v1,
+        "request_id": f"e2e-cross-{int(time.time())}"}, check_status=False)
+    check(status == 202 and body.get("run_id"), f"apply to the old serve: HTTP {status} {body}")
+    def helper():
+        rows = stack.helper_containers()
+        return rows[0] if rows else None
+
+    run_id = body["run_id"]
+    observed_helper = wait_for("the new helper container", helper, 600, 2)
+    run = wait_run_volume(stack)
+    check(run["state"] == "done" and run["outcome"] == "done",
+          f"outcome {run['state']}/{run['outcome']}: {dump_lines(stack, run)}")
+    candidate = json.loads(releases.candidate_files.read_text())
+    after = stack.containers()["updater"]
+    image_after = stack.image_of("updater")
+    check(after["ID"] != updater_before["ID"], "the updater container was not recreated by the helper")
+    check(image_after == candidate["updater"]["id"],
+          f"the new serve runs {image_after}, the release image is {candidate['updater']['id']}")
+    check(observed_helper["image"] == candidate["updater"]["id"],
+          f"the helper ran {observed_helper['image']}, the new release image is {candidate['updater']['id']}")
+    ensure_session(stack)
+    check_data(stack)
+    check_versions_after(stack, releases.v2, releases.asset_digests)
+    return {"run_id": run_id, "old_serve": image_before, "new_serve": image_after,
+            "helper": observed_helper}
 
 
 # --- прогон ---

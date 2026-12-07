@@ -1577,7 +1577,7 @@ case_end
 
 # ---------------------------------------------------------------- compose-check и стенд e2e
 harness_call() { grep '^compose-e2e ' "${FAKE_ROOT}/state/calls.log" || true; }
-SKIPS="--allow-skip update_between_releases --allow-skip update_retry_after_failure"
+SKIPS="--allow-skip update_between_releases --allow-skip update_retry_after_failure --allow-skip updater_between_releases --allow-skip updater_restores_on_init_failure --allow-skip updater_no_restore_after_migrations --allow-skip updater_cross_version"
 # Выпуски GitHub: «тег вид» (compose — с compose.yaml, plain — без, draft, pre).
 gh_releases() {
     local spec out='[]'
@@ -1617,16 +1617,16 @@ previous_updater() {
     ( cd "${dir}" && printf '%s  compose.updater.yaml\n' "$(sha256sum compose.updater.yaml | cut -d' ' -f1)" >SHA256SUMS )
 }
 
-case_begin "compose-check on the first compose release allows exactly the two update cases to be skipped"
+case_begin "compose-check on the first compose release allows exactly the update and button cases to be skipped"
 for variant in none plain; do
     setup_release "compose-first-${variant}"
     cutover_plan "${HAPPY_PLAN[@]}"
     [ "${variant}" = none ] || gh_releases v1.0.0:plain v0.9.0:plain
     run_release ship "${RVER}"
     assert_eq "${RREL_RC}" "0" "[${variant}] exit 0"
-    assert_contains "${FAKE_ROOT}/state/calls.log" "${SKIPS}" "[${variant}] both update cases allowed to be skipped"
+    assert_contains "${FAKE_ROOT}/state/calls.log" "${SKIPS}" "[${variant}] every update case allowed to be skipped"
     assert_eq "$(harness_call | grep -c -- '--previous-images' || true)" "0" "[${variant}] no previous images"
-    assert_eq "$(harness_call | grep -o -- '--allow-skip' | wc -l)" "2" "[${variant}] nothing else may be skipped"
+    assert_eq "$(harness_call | grep -o -- '--allow-skip' | wc -l)" "6" "[${variant}] nothing else may be skipped"
     assert_eq "$(calls_count 'docker local pull')" "1" "[${variant}] only the model is pulled"
     teardown_case
 done
@@ -1643,7 +1643,10 @@ assert_eq "${RREL_RC}" "0" "exit 0"
 [ "${RREL_RC}" = "0" ] || tail -20 "${FAKE_ROOT}/release.out"
 assert_contains "${FAKE_ROOT}/state/calls.log" "gh release download v1.0.5 " "the newest published compose release below this one"
 assert_eq "$(harness_call | grep -c -- '--previous-images' || true)" "1" "previous images passed"
-assert_eq "$(harness_call | grep -c -- '--allow-skip' || true)" "0" "no case may be skipped"
+assert_eq "$(harness_call | grep -o -- '--allow-skip' | wc -l)" "4" "only the button cases are skipped"
+assert_contains "${FAKE_ROOT}/state/calls.log" "--allow-skip updater_between_releases" "the first button case is skipped by name"
+assert_eq "$(jq -r '._updater' "${FAKE_ROOT}/state/compose-e2e-previous.json" 2>/dev/null)" "false" \
+    "the previous release has no updater image"
 k=0
 for n in hub web worker speech; do
     k=$((k + 1))
@@ -1672,6 +1675,9 @@ assert_eq "${RREL_RC}" "0" "exit 0"
 [ "${RREL_RC}" = "0" ] || tail -20 "${FAKE_ROOT}/release.out"
 assert_contains "${FAKE_ROOT}/state/calls.log" "gh release view v1.0.5 " "the previous release assets are listed"
 assert_contains "${FAKE_ROOT}/state/calls.log" "gh release download v1.0.5 " "the updater asset of the previous release is downloaded"
+assert_eq "$(jq -r '._updater' "${FAKE_ROOT}/state/compose-e2e-previous.json" 2>/dev/null)" "true" \
+    "the previous release has an updater image"
+assert_eq "$(harness_call | grep -o -- '--allow-skip' | wc -l)" "0" "no case may be skipped"
 assert_eq "$(jq -r '.updater.digest' "${FAKE_ROOT}/state/compose-e2e-previous.json" 2>/dev/null)" \
     "${UPD_DIGEST}" "the updater digest of the previous release, not the candidate"
 assert_contains "${FAKE_ROOT}/state/calls.log" "docker local pull ghcr.io/fenicu/canterlot-updater@${UPD_DIGEST}" \
