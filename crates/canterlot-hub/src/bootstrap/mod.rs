@@ -22,7 +22,7 @@ mod secrets;
 mod signin;
 mod worker;
 
-pub use backup::{PgTools, record_start};
+pub use backup::{PgTools, open_attempt, record_start};
 pub use classify::{BrokenReason, InstallState, classify};
 pub use config::{BootstrapEnv, HostPort, TlsMode, caddy_upstream_ip, render_hub_toml};
 pub use secrets::create_secrets;
@@ -31,6 +31,10 @@ pub use signin::recovery_command;
 /// Пользователь, от которого образ хаба выполняет `serve`.
 pub const HUB_UID: u32 = 980;
 pub const HUB_GID: u32 = 980;
+
+/// Код выхода `bootstrap run`, когда сбой случился до шага миграций и открытой попытки
+/// обновления нет: прежние compose-файлы вернуть безопасно (docs/deploy/compose.md).
+pub const EXIT_PRE_MIGRATION: i32 = 3;
 
 /// Где в контейнере лежат тома. Все пути — поля, чтобы тесты работали во временном каталоге.
 #[derive(Debug, Clone)]
@@ -183,6 +187,19 @@ impl BootstrapError {
         }
     }
 
+    /// Сбой случился на шаге миграций или после него: база могла уйти вперёд, и прежние
+    /// compose-файлы ей уже не пара.
+    pub fn reached_migrations(&self) -> bool {
+        const AFTER: [&str; 5] = ["migrations", "install", "worker", "ownership", "signin"];
+        match self {
+            Self::Broken { step, .. } | Self::Restore { step, .. } | Self::Failed { step, .. } => {
+                AFTER.contains(step)
+            }
+            // Оба отказа случаются до первого шага.
+            Self::Env(_) | Self::DbUnreachable => false,
+        }
+    }
+
     /// Только SQLSTATE и класс: текст драйвера может нести значения строк.
     fn db(step: &'static str, error: &sqlx::Error) -> Self {
         let info = crate::dberr::describe(error);
@@ -198,6 +215,17 @@ impl BootstrapError {
 
     fn io(step: &'static str, error: &io::Error) -> Self {
         Self::failed(step, format!("io_error: {error}"))
+    }
+}
+
+/// Код выхода `bootstrap run`. Отдельный [`EXIT_PRE_MIGRATION`] зовёт обновлялку вернуть
+/// прежние файлы: так можно только после сбоя до миграций и без открытой попытки
+/// обновления. Любой другой сбой остаётся кодом 1.
+pub fn exit_code(err: &BootstrapError, reached_migrations: bool, open_attempt: bool) -> i32 {
+    if reached_migrations || err.reached_migrations() || open_attempt {
+        1
+    } else {
+        EXIT_PRE_MIGRATION
     }
 }
 

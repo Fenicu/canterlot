@@ -12,9 +12,9 @@ use std::sync::Mutex;
 
 use canterlot_hub::{
     bootstrap::{
-        AioPaths, BootstrapEnv, BootstrapError, BrokenReason, InstallState, NoHooks, PgTools, Step,
-        StepHooks, TlsMode, caddy_upstream_ip, classify, create_secrets, record_start,
-        render_hub_toml, run_steps, run_steps_with,
+        AioPaths, BootstrapEnv, BootstrapError, BrokenReason, EXIT_PRE_MIGRATION, InstallState,
+        NoHooks, PgTools, Step, StepHooks, TlsMode, caddy_upstream_ip, classify, create_secrets,
+        exit_code, open_attempt, record_start, render_hub_toml, run_steps, run_steps_with,
     },
     config::{DeploymentKind, HubConfig},
     db::MIGRATOR,
@@ -488,6 +488,83 @@ async fn unreachable_database_is_named(pool: PgPool) -> TestResult {
         "bootstrap failed at database: db_unreachable"
     );
     assert!(!fx.paths.pending_marker().exists());
+    Ok(())
+}
+
+/// Код выхода `bootstrap run`, как его считает `main.rs`.
+fn exit(error: &BootstrapError, fx: &Fx) -> i32 {
+    exit_code(error, error.reached_migrations(), open_attempt(&fx.paths))
+}
+
+/// Запись о попытке обновления в том виде, в каком её оставляет `bootstrap`.
+fn write_attempt(fx: &Fx, state: &str) -> TestResult {
+    fs::write(
+        fx.paths.attempt_copy(),
+        serde_json::json!({
+            "from": "100",
+            "to": "101",
+            "dump": "pre-100-to-101-20260101T000000Z.dump",
+            "state": state,
+        })
+        .to_string(),
+    )?;
+    Ok(())
+}
+
+/// Сбой до миграций без открытой попытки: обновлялка вправе вернуть прежние файлы.
+async fn failure_before_migrations_exits_3(pool: PgPool) -> TestResult {
+    let mut fx = fx(&pool);
+    fx.env.database.set_port(Some(1)).unwrap();
+    fx.env.database_wait = Duration::ZERO;
+    let error = bootstrap(&fx).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "bootstrap failed at database: db_unreachable"
+    );
+    assert_eq!(exit(&error, &fx), EXIT_PRE_MIGRATION);
+    Ok(())
+}
+
+/// Открытая попытка означает, что база могла уйти на промежуточную схему: прежние файлы ей
+/// больше не пара.
+async fn failure_with_open_attempt_keeps_old_code(pool: PgPool) -> TestResult {
+    let mut fx = fx(&pool);
+    write_attempt(&fx, "migrating")?;
+    fx.env.database.set_port(Some(1)).unwrap();
+    fx.env.database_wait = Duration::ZERO;
+    let error = bootstrap(&fx).await.unwrap_err();
+    assert!(open_attempt(&fx.paths));
+    assert_eq!(exit(&error, &fx), 1);
+
+    // Закрытая попытка откату не мешает.
+    write_attempt(&fx, "complete")?;
+    assert!(!open_attempt(&fx.paths));
+    assert_eq!(exit(&error, &fx), EXIT_PRE_MIGRATION);
+    Ok(())
+}
+
+/// Отказ классификации не пишет в тома и выходит кодом 3: возвращать файлы безопасно.
+async fn classify_refusal_writes_nothing(pool: PgPool) -> TestResult {
+    let fx = fx(&pool);
+    bootstrap(&fx).await?;
+    fs::remove_dir_all(&fx.paths.etc)?;
+    fs::create_dir(&fx.paths.etc)?;
+    let before = files(&fx);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_canterlot-hub"))
+        .args(["bootstrap", "run", "--root"])
+        .arg(fx._dir.path())
+        .args(["--database", fx.env.database.as_str()])
+        .env_clear()
+        .output()?;
+    assert_eq!(output.status.code(), Some(EXIT_PRE_MIGRATION));
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(
+        stderr.lines().last().is_some_and(
+            |line| line.starts_with("bootstrap failed at classify: db_without_manifest:")
+        ),
+        "{stderr}"
+    );
+    assert_eq!(files(&fx), before);
     Ok(())
 }
 
@@ -1301,6 +1378,9 @@ async fn bootstrap_cases() {
         origin_change_rewrites_only_hub_toml,
         san_change_reissues_only_hub_cert,
         unreachable_database_is_named,
+        failure_before_migrations_exits_3,
+        failure_with_open_attempt_keeps_old_code,
+        classify_refusal_writes_nothing,
         ownership_follows_worker_uid,
         survivors_are_not_a_fresh_install,
         stale_marker_does_not_hide_contradictions,
@@ -1700,6 +1780,23 @@ async fn retry_after_second_migration_failure_keeps_original_dump() -> TestResul
     assert_eq!(attempt(&fx)["dump"], record["dump"]);
     assert_eq!(attempt(&fx)["to"], "900003");
     assert!(has_table(&pool, "aio_second").await);
+    Ok(())
+}
+
+/// Миграции начались: частично применённая схема означает, что возврат прежних файлов делу
+/// не поможет.
+#[tokio::test]
+async fn failure_in_migrations_keeps_old_code() -> TestResult {
+    let (_pool, fx) = installed().await;
+    let error = upgrade(&fx, &[(900_001, "select 1/0")]).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("bootstrap failed at migrations:"),
+        "{error}"
+    );
+    assert!(error.reached_migrations());
+    assert_eq!(exit(&error, &fx), 1);
     Ok(())
 }
 

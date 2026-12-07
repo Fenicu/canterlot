@@ -243,13 +243,7 @@ async fn main() -> ExitCode {
     }
     // Конфигурацию `bootstrap` пишет сам, поэтому идёт мимо общего пути с `--config`.
     if let Command::Bootstrap { command } = &args.command {
-        return match bootstrap_command(command).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(line) => {
-                eprintln!("{line}");
-                ExitCode::FAILURE
-            }
-        };
+        return bootstrap_command(command).await;
     }
     match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
@@ -274,33 +268,62 @@ fn init_logging() {
         .init();
 }
 
-async fn bootstrap_command(command: &BootstrapCommand) -> Result<(), String> {
-    use canterlot_hub::bootstrap::{self, AioPaths, BootstrapEnv, NoHooks};
+async fn bootstrap_command(command: &BootstrapCommand) -> ExitCode {
+    use canterlot_hub::bootstrap::{self, AioPaths, BootstrapEnv, BootstrapError, NoHooks};
     let (name, args) = match command {
         BootstrapCommand::Secrets(args) => ("secrets", args),
         BootstrapCommand::Run(args) => ("run", args),
     };
     if args.root.is_none() && !rustix::process::geteuid().is_root() {
-        return Err(format!("bootstrap failed at {name}: root_required"));
+        eprintln!("bootstrap failed at {name}: root_required");
+        return ExitCode::FAILURE;
     }
     init_logging();
     let paths = args
         .root
         .as_deref()
         .map_or_else(AioPaths::default, AioPaths::under);
-    let result = match command {
-        BootstrapCommand::Secrets(_) => bootstrap::create_secrets(&paths),
-        BootstrapCommand::Run(_) => {
-            let mut env = BootstrapEnv::from_env().map_err(|error| error.to_string())?;
-            if let Some(database) = &args.database {
-                env.database = database
-                    .parse()
-                    .map_err(|_| "bootstrap failed at run: database_url_invalid".to_owned())?;
-            }
-            bootstrap::run_steps(&env, &paths, &NoHooks).await
-        }
+    // Одну строку stderr читает `docker compose logs init`, код выхода — обновлялка.
+    let failure = |error: &BootstrapError| {
+        eprintln!("{error}");
+        let code = bootstrap::exit_code(
+            error,
+            error.reached_migrations(),
+            bootstrap::open_attempt(&paths),
+        );
+        ExitCode::from(u8::try_from(code).unwrap_or(1))
     };
-    result.map_err(|error| error.to_string())
+    match command {
+        BootstrapCommand::Secrets(_) => match bootstrap::create_secrets(&paths) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        },
+        BootstrapCommand::Run(args) => {
+            let mut env = match BootstrapEnv::from_env() {
+                Ok(env) => env,
+                Err(error) => return failure(&error),
+            };
+            if let Some(database) = &args.database {
+                let parsed = database
+                    .parse()
+                    .map_err(|_| "bootstrap failed at run: database_url_invalid");
+                match parsed {
+                    Ok(database) => env.database = database,
+                    Err(line) => {
+                        eprintln!("{line}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            match bootstrap::run_steps(&env, &paths, &NoHooks).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => failure(&error),
+            }
+        }
+    }
 }
 
 async fn run(args: Args) -> Result<(), String> {

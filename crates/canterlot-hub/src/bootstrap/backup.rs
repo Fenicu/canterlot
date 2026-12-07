@@ -196,6 +196,17 @@ fn attempt_path(paths: &AioPaths) -> PathBuf {
     paths.backups.join("attempt.json")
 }
 
+/// Есть ли незакрытая попытка обновления: пока она есть, база может стоять на
+/// промежуточной схеме, и возвращать прежние compose-файлы нельзя. Нечитаемая запись
+/// считается открытой попыткой: неизвестно, что уже прошло.
+pub fn open_attempt(paths: &AioPaths) -> bool {
+    match read_attempt(paths) {
+        Ok(Some(attempt)) => attempt.state == AttemptState::Migrating,
+        Ok(None) => false,
+        Err(_) => true,
+    }
+}
+
 /// Копия в `hub-etc`; запись в `backups` — только когда копии нет.
 fn read_attempt(paths: &AioPaths) -> Result<Option<Attempt>, BootstrapError> {
     match read_record(&paths.attempt_copy())? {
