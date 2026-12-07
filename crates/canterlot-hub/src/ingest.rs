@@ -428,14 +428,16 @@ impl Ingest {
     async fn discard_deleted(
         &self,
         machine_id: Uuid,
+        credential: &[u8],
         journal_id: Uuid,
         batch: &JournalRecords,
     ) -> Result<Option<u64>, IngestError> {
+        let mut conn = self.pool.acquire().await?;
         let discarded: bool = sqlx::query_scalar(
             "select exists(select 1 from journal_cursors where journal_id=$1 and discarded)",
         )
         .bind(journal_id)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await?;
         let opened = batch.records.iter().find_map(|record| {
             match record.body.as_ref().and_then(|body| body.body.as_ref()) {
@@ -447,7 +449,6 @@ impl Ingest {
         });
         let tombstoned = match opened {
             Some(execution) => {
-                let mut conn = self.pool.acquire().await?;
                 crate::deletion::execution_tombstoned(&mut conn, machine_id, execution).await?
             }
             None => false,
@@ -455,6 +456,9 @@ impl Ingest {
         if !discarded && !tombstoned {
             return Ok(None);
         }
+        // Пакет без записи ничего не пишет и проверку отзыва пропускает: путь удалённого
+        // журнала принимает запись сам.
+        require_active(&mut conn, machine_id, credential).await?;
         let last = batch.records.iter().map(|record| record.seq).max();
         let last = i64::try_from(last.unwrap_or(0)).map_err(|_| IngestError::InvalidRecord)?;
         let committed: i64 = sqlx::query_scalar(
@@ -468,7 +472,7 @@ impl Ingest {
         .bind(machine_id)
         .bind(journal_id)
         .bind(last)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await?;
         u64::try_from(committed)
             .map(Some)
@@ -483,7 +487,6 @@ impl Ingest {
         batch: &JournalRecords,
         progress: &mut BatchProgress,
     ) -> Result<IngestOutcome, IngestError> {
-        require_active(&mut *self.pool.acquire().await?, machine_id, credential).await?;
         check_record_batch(batch).map_err(|_| IngestError::BatchLimit)?;
         if (kind == JournalKind::Sj && batch.records.len() > MAX_SJ_BATCH_RECORDS)
             || batch.records.iter().any(|record| {
@@ -507,8 +510,18 @@ impl Ingest {
         .fetch_all(&self.pool)
         .await?;
         let (mut up_to_seq, mut last_digest) = checked_cursor(machine_id, kind, rows)?;
+        let frees_queue = batch.records.iter().any(|record| {
+            record
+                .body
+                .as_ref()
+                .and_then(|body| body.body.as_ref())
+                .is_some_and(can_free_queue)
+        });
         if kind == JournalKind::Sj {
-            if let Some(up_to_seq) = self.discard_deleted(machine_id, journal_id, batch).await? {
+            if let Some(up_to_seq) = self
+                .discard_deleted(machine_id, credential, journal_id, batch)
+                .await?
+            {
                 return Ok(IngestOutcome::Committed { up_to_seq });
             }
             let outcome = self
@@ -520,9 +533,12 @@ impl Ingest {
                     progress,
                 )
                 .await?;
-            self.trigger_dispatcher(machine_id).await?;
+            if frees_queue {
+                self.trigger_dispatcher(machine_id).await?;
+            }
             return Ok(outcome);
         }
+        let mut execution_id = None;
         for record in &batch.records {
             // Записи старше снимка не требуют сравнения с последним digest.
             if record.seq < up_to_seq {
@@ -647,6 +663,7 @@ impl Ingest {
                 record.seq,
                 body,
                 correlation_id,
+                &mut execution_id,
             )
             .await
             {
@@ -685,7 +702,9 @@ impl Ingest {
                 self.ignored.fetch_add(1, Ordering::Relaxed);
             }
         }
-        self.trigger_dispatcher(machine_id).await?;
+        if frees_queue {
+            self.trigger_dispatcher(machine_id).await?;
+        }
         Ok(IngestOutcome::Committed { up_to_seq })
     }
 
@@ -744,8 +763,9 @@ impl Ingest {
         let last_seq = pending.iter().map(|(record, _)| record.seq).max();
         let last_seq =
             i64::try_from(last_seq.unwrap_or(0)).map_err(|_| IngestError::InvalidRecord)?;
-        let (changed_limits, up_to_seq, ignored_count, failure, gap): SjBatchOutcome =
-            crate::db::in_tx::<SjBatchOutcome, IngestError, _>(&pool, move |conn| {
+        let refused = Arc::new(AtomicU64::new(0));
+        let refused_in = refused.clone();
+        let outcome = crate::db::in_tx::<SjBatchOutcome, IngestError, _>(&pool, move |conn| {
             Box::pin(async move {
         let mut locked = false;
         let mut initial_seq = up_to_seq;
@@ -755,6 +775,10 @@ impl Ingest {
         let mut changed_limits = BTreeSet::new();
         let mut touched = BTreeSet::new();
         let mut diagnostics: Vec<(&'static str, serde_json::Value)> = Vec::new();
+        // Одна запись не требует точки сохранения: её отказ откатывает всю транзакцию,
+        // а подтверждать до неё нечего.
+        let savepoints = pending.len() > 1;
+        let mut execution_id: Option<Uuid> = None;
         // Порядок SJ: credentials → cursor → providers → подсказки → queue → события.
         // Отзыв/ротация: machines NO KEY UPDATE → credentials; FK KEY SHARE курсора с этим совместим.
         require_active(&mut *conn, machine_id, &credential).await?;
@@ -763,13 +787,24 @@ impl Ingest {
             .fetch_one(&mut *conn)
             .await?;
         for (record, digest) in &pending {
-            sqlx::query("savepoint sj_record").execute(&mut *conn).await?;
+            if savepoints {
+                sqlx::query("savepoint sj_record")
+                    .execute(&mut *conn)
+                    .await?;
+            }
             if !locked {
                 sqlx::query("insert into journal_cursors (machine_id, journal_id, kind, committed_seq) values ($1, $2, 'sj', 0) on conflict do nothing")
                     .bind(machine_id).bind(journal_id).execute(&mut *conn).await?;
                 let rows = sqlx::query_as("select machine_id, kind, committed_seq, last_record_digest from journal_cursors where journal_id = $1 for update")
                     .bind(journal_id).fetch_all(&mut *conn).await?;
                 (up_to_seq, last_digest) = checked_cursor(machine_id, JournalKind::Sj, rows)?;
+                // Исполнение журнала постоянно для пачки: берётся один раз, а не на каждой записи.
+                execution_id = sqlx::query_scalar(
+                    "select execution_id from journal_cursors where journal_id=$1",
+                )
+                .bind(journal_id)
+                .fetch_one(&mut *conn)
+                .await?;
                 // Пакет прошёл `discard_deleted`, а потом мог ждать удаление на этом курсоре:
                 // записи удалённого разговора подтверждаются без применения.
                 let discarded: Option<i64> = sqlx::query_scalar(
@@ -825,8 +860,8 @@ impl Ingest {
                         _ => None,
                     }
                 });
-                sqlx::query("select q.conversation_id from queue_state q join executions e on e.conversation_id = q.conversation_id join conversations c on c.id = q.conversation_id where e.id = coalesce((select execution_id from journal_cursors where journal_id = $1), $2) and c.machine_id = $3 for update of q")
-                    .bind(journal_id).bind(opened).bind(machine_id).fetch_optional(&mut *conn).await?;
+                sqlx::query("select q.conversation_id from queue_state q join executions e on e.conversation_id = q.conversation_id join conversations c on c.id = q.conversation_id where e.id = $1 and c.machine_id = $2 for update of q")
+                    .bind(execution_id.or(opened)).bind(machine_id).fetch_optional(&mut *conn).await?;
                 // Разговор могли удалить после `discard_deleted`, но раньше, чем эта пачка
                 // привязала курсор: отбрасывать удалению было нечего. Очередь дождалась его,
                 // поэтому надгробие уже видно.
@@ -849,8 +884,8 @@ impl Ingest {
                 }
                 // Конец отгороженного исполнения меняет строку разговора, а события пачка пишет
                 // раньше: строка берётся здесь, до первого из них.
-                sqlx::query("select c.id from conversations c join executions e on e.conversation_id = c.id where e.id = coalesce((select execution_id from journal_cursors where journal_id = $1), $2) and c.machine_id = $3 and e.retired_reason is not null for no key update of c")
-                    .bind(journal_id).bind(opened).bind(machine_id).fetch_optional(&mut *conn).await?;
+                sqlx::query("select c.id from conversations c join executions e on e.conversation_id = c.id where e.id = $1 and c.machine_id = $2 and e.retired_reason is not null for no key update of c")
+                    .bind(execution_id.or(opened)).bind(machine_id).fetch_optional(&mut *conn).await?;
                 initial_seq = up_to_seq;
                 locked = true;
             }
@@ -861,15 +896,19 @@ impl Ingest {
                         json!({"journal_id": journal_id, "seq": record.seq}),
                     ));
                 }
-                sqlx::query("release savepoint sj_record")
-                    .execute(&mut *conn)
-                    .await?;
+                if savepoints {
+                    sqlx::query("release savepoint sj_record")
+                        .execute(&mut *conn)
+                        .await?;
+                }
                 continue;
             }
             if record.seq > up_to_seq + 1 {
-                sqlx::query("rollback to savepoint sj_record")
-                    .execute(&mut *conn)
-                    .await?;
+                if savepoints {
+                    sqlx::query("rollback to savepoint sj_record")
+                        .execute(&mut *conn)
+                        .await?;
+                }
                 gap = Some(record.seq);
                 break;
             }
@@ -891,12 +930,13 @@ impl Ingest {
                     record.seq,
                     body,
                     correlation_id,
+                    &mut execution_id,
                 )
                 .await?
                 {
                     Some(ignored) => Ok((ignored, None, false)),
                     None => {
-                        Self::apply_pilot_body(&mut *conn, &registry, PilotConfig { limits: &limits_cfg, prices: &prices }, machine_id, journal_id, body, correlation_id)
+                        Self::apply_pilot_body(&mut *conn, &registry, PilotConfig { limits: &limits_cfg, prices: &prices }, machine_id, body, correlation_id, execution_id)
                             .await
                     }
                 }
@@ -916,28 +956,30 @@ impl Ingest {
                     if (!ignored || unmapped)
                         && let Some(body) = record.body.as_ref().and_then(|b| b.body.as_ref())
                         && touches_activity(body)
+                        && let Some(id) = execution_id
                     {
-                        let id: Option<Uuid> = sqlx::query_scalar(
-                            "select execution_id from journal_cursors where journal_id=$1",
-                        )
-                        .bind(journal_id)
-                        .fetch_one(&mut *conn)
-                        .await?;
-                        if let Some(id) = id {
-                            touched.insert(id);
-                        }
+                        touched.insert(id);
                     }
-                    sqlx::query("release savepoint sj_record")
-                        .execute(&mut *conn)
-                        .await?;
+                    if savepoints {
+                        sqlx::query("release savepoint sj_record")
+                            .execute(&mut *conn)
+                            .await?;
+                    }
                     up_to_seq = record.seq;
                     last_digest = digest.clone();
                     ignored_count += u64::from(ignored);
                 }
                 Err(error) => {
-                    sqlx::query("rollback to savepoint sj_record")
-                        .execute(&mut *conn)
-                        .await?;
+                    if savepoints {
+                        sqlx::query("rollback to savepoint sj_record")
+                            .execute(&mut *conn)
+                            .await?;
+                    } else {
+                        // Без точки сохранения отказ записи обязан откатить всю транзакцию:
+                        // иначе её частичные записи зафиксируются.
+                        refused_in.store(record.seq, Ordering::Relaxed);
+                        return Err(error);
+                    }
                     failure = Some((error, record.seq));
                     break;
                 }
@@ -981,7 +1023,17 @@ impl Ingest {
             Ok((changed_limits, up_to_seq, ignored_count, failure, gap))
             })
         })
-        .await?;
+        .await;
+        let (changed_limits, up_to_seq, ignored_count, failure, gap) = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let seq = refused.load(Ordering::Relaxed);
+                if seq != 0 {
+                    progress.refused_seq = Some(seq);
+                }
+                return Err(error);
+            }
+        };
         if limit_records {
             // Факт лимита мог поставить пробуждение или правило резерва.
             crate::scheduler::notify_pool(&self.pool);
@@ -1038,6 +1090,33 @@ fn touches_activity(body: &Body) -> bool {
     canterlot_proto::is_stream_progress(body)
 }
 
+/// Может ли запись освободить место в очереди (или закрыть ход): только тогда диспетчеру
+/// есть что запускать. Потоковые записи и отметки прогресса очередь не двигают.
+fn can_free_queue(body: &Body) -> bool {
+    !matches!(
+        body,
+        Body::BlockStarted(_)
+            | Body::BlockDelta(_)
+            | Body::BlockFinal(_)
+            | Body::BlockIncomplete(_)
+            | Body::BlockMedia(_)
+            | Body::BlockFile(_)
+            | Body::PhaseChanged(_)
+            | Body::AdapterDiagnostic(_)
+            | Body::TodoUpdated(_)
+            | Body::BackgroundWorkChanged(_)
+            | Body::RequestOpened(_)
+            | Body::RequestClosed(_)
+            | Body::PromptSuggested(_)
+            | Body::GoalChanged(_)
+            | Body::ContextProgress(_)
+            | Body::CompactionEvent(_)
+            | Body::LimitObserved(_)
+            | Body::LimitReached(_)
+            | Body::ProviderCredential(_)
+    )
+}
+
 /// Настройки хаба, нужные при разборе записей журнала.
 #[derive(Clone, Copy)]
 struct PilotConfig<'a> {
@@ -1051,9 +1130,9 @@ impl Ingest {
         registry: &Option<crate::session::Registry>,
         config: PilotConfig<'_>,
         machine: Uuid,
-        journal: Uuid,
         body: &Body,
         correlation: Uuid,
+        execution: Option<Uuid>,
     ) -> Result<(bool, Option<(String, String, crate::limits::Window)>, bool), IngestError> {
         use crate::limits::{self, DataConfidence, Observation, ObservationSource, Window};
         let PilotConfig { limits, prices } = config;
@@ -1061,11 +1140,6 @@ impl Ingest {
         // Конец входа провайдера: дата без окна, проверяется тем же владением исполнением,
         // что и показания лимитов, — иначе чужой журнал мог бы её подменить.
         if let Body::ProviderCredential(f) = body {
-            let execution: Option<Uuid> =
-                sqlx::query_scalar("select execution_id from journal_cursors where journal_id=$1")
-                    .bind(journal)
-                    .fetch_one(&mut *conn)
-                    .await?;
             let run = owned_execution(
                 conn,
                 machine,
@@ -1107,11 +1181,6 @@ impl Ingest {
             return Ok((false, None, false));
         }
         if matches!(body, Body::LimitObserved(_) | Body::LimitReached(_)) {
-            let execution: Option<Uuid> =
-                sqlx::query_scalar("select execution_id from journal_cursors where journal_id=$1")
-                    .bind(journal)
-                    .fetch_one(&mut *conn)
-                    .await?;
             let run = owned_execution(
                 conn,
                 machine,
@@ -3158,6 +3227,7 @@ async fn execution_event(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_journal_body(
     conn: &mut PgConnection,
     machine_id: Uuid,
@@ -3166,6 +3236,7 @@ async fn apply_journal_body(
     seq: u64,
     body: &Body,
     correlation_id: Uuid,
+    execution_id: &mut Option<Uuid>,
 ) -> Result<Option<bool>, IngestError> {
     let attachment = match body {
         Body::AttachmentReady(fact) => Some((
@@ -3270,15 +3341,16 @@ async fn apply_journal_body(
         if kind != JournalKind::Sj || seq != 1 {
             return Err(IngestError::InvalidRecord);
         }
-        let execution_id = parse_id(&fact.execution_id)?;
-        owned_execution(conn, machine_id, execution_id, Some(fact.generation))
+        let opened = parse_id(&fact.execution_id)?;
+        owned_execution(conn, machine_id, opened, Some(fact.generation))
             .await?
             .ok_or(IngestError::ForeignExecution)?;
         sqlx::query("update journal_cursors set execution_id = $2 where journal_id = $1")
             .bind(journal_id)
-            .bind(execution_id)
+            .bind(opened)
             .execute(conn)
             .await?;
+        *execution_id = Some(opened);
         return Ok(Some(false));
     }
     // Отметка вместо записи, не влезшей в пакет, не знает исполнения: его знает журнал.
@@ -3286,12 +3358,7 @@ async fn apply_journal_body(
         && kind == JournalKind::Sj
         && Uuid::parse_str(&fact.execution_id).is_ok_and(|id| id.is_nil())
     {
-        let execution: Option<Uuid> =
-            sqlx::query_scalar("select execution_id from journal_cursors where journal_id = $1")
-                .bind(journal_id)
-                .fetch_one(&mut *conn)
-                .await?;
-        let Some(execution) = execution else {
+        let Some(execution) = *execution_id else {
             return Ok(Some(true));
         };
         let Some(run) = owned_execution(conn, machine_id, execution, None).await? else {
@@ -3370,12 +3437,7 @@ async fn apply_journal_body(
     if kind != JournalKind::Sj {
         return Err(IngestError::InvalidRecord);
     }
-    let execution_id: Option<Uuid> =
-        sqlx::query_scalar("select execution_id from journal_cursors where journal_id = $1")
-            .bind(journal_id)
-            .fetch_one(&mut *conn)
-            .await?;
-    let execution_id = execution_id.ok_or(IngestError::InvalidRecord)?;
+    let execution_id = (*execution_id).ok_or(IngestError::InvalidRecord)?;
     let run = owned_execution(conn, machine_id, execution_id, None)
         .await?
         .ok_or(IngestError::ForeignExecution)?;

@@ -805,3 +805,122 @@ async fn failed_sj_commit_never_acks_a_prefix() -> TestResult {
     assert_eq!(run.ingest.ignored_record_count(), 0);
     Ok(())
 }
+
+/// Прогресс потокового блока доходит до `executions.last_event_at` той же транзакцией
+/// журнала: отдельный `max(updated_at)` по блокам в проекторе больше не нужен.
+#[tokio::test]
+async fn a_streamed_block_updates_the_execution_progress_mark() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::new(&pool).await;
+    let id = Uuid::now_v7();
+    run.send(vec![run.opened(), start(id), delta(id, 1, "token".into())])
+        .await;
+    let (streamed, block): (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>) =
+        sqlx::query_as(
+            "select e.last_event_at, b.updated_at from executions e
+             join blocks b on b.execution_id=e.id where b.block_id=$1",
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await?;
+    assert!(
+        streamed >= block,
+        "ingest left stream progress behind the block: {streamed} < {block}"
+    );
+    Ok(())
+}
+
+/// Считает операторы, которые sqlx отправил базе, по его событиям журнала. Подписчик
+/// глобальный: `db::begin` открывает транзакцию в отдельной задаче, и потоковый
+/// подписчик потерял бы `BEGIN`.
+struct QueryCounter(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+impl tracing::Subscriber for QueryCounter {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::always()
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if event.metadata().target() != "sqlx::query" {
+            return;
+        }
+        struct Sql(Option<String>);
+        impl tracing::field::Visit for Sql {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "summary" {
+                    self.0 = Some(value.to_owned());
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "summary" {
+                    self.0 = Some(format!("{value:?}"));
+                }
+            }
+        }
+        let mut sql = Sql(None);
+        event.record(&mut sql);
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(sql.0.unwrap_or_else(|| "<unknown>".into()));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Один токен не должен стоить двух десятков операторов: число закреплено, чтобы рост
+/// числа круговых поездок на запись был виден сразу. Пакет без освобождения очереди
+/// (дельта) не будит диспетчер; конец исполнения — будит.
+#[tokio::test]
+async fn a_delta_batch_costs_few_round_trips_and_does_not_wake_the_dispatcher() -> TestResult {
+    use canterlot_hub::delivery::submit::{ContentBlock, SubmitInput, submit_input};
+    let pool = canterlot_hub::testkit::db().await;
+    let mut run = Run::new(&pool).await;
+    let (dispatcher, mut triggers) = canterlot_hub::dispatcher::Dispatcher::channel();
+    run.ingest = Ingest::new(pool.clone()).with_dispatcher(dispatcher);
+    let id = Uuid::now_v7();
+    run.send(vec![run.opened(), start(id)]).await;
+    submit_input(
+        &pool,
+        SubmitInput {
+            owner_id: run.seed.owner_id,
+            conversation_id: run.seed.conversation_id,
+            idempotency_key: Uuid::now_v7().to_string(),
+            content: vec![ContentBlock::Text {
+                text: "next turn".into(),
+            }],
+            received_at: chrono::Utc::now(),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+    )
+    .await?;
+    let queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    tracing::subscriber::set_global_default(QueryCounter(queries.clone()))
+        .expect("a test process has no other global subscriber");
+    queries.lock().unwrap().clear();
+    let _ = triggers.try_recv();
+    run.send(vec![delta(id, 1, "token".into())]).await;
+    let statements = queries.lock().unwrap().clone();
+    let sent = statements.len();
+    assert!(
+        triggers.try_recv().is_err(),
+        "a delta woke the dispatcher without freeing the queue"
+    );
+    assert!(
+        sent <= 18,
+        "{sent} statements for one delta: {statements:#?}"
+    );
+    run.send(vec![run.state("stopped", "user_stop")]).await;
+    assert_eq!(triggers.try_recv().ok(), Some(run.seed.conversation_id));
+    Ok(())
+}
