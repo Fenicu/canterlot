@@ -1930,6 +1930,7 @@
         },
         "payload": {
           "type": "object",
+          "description": "Три вида. Полный текст: text есть, text_omitted=false. Текст убрал хаб: ключа text нет, text_omitted=true; старый клиент получает его из blocks.content, новый сверяет собранное с checksum. Текст убрал воркер (крупный финал): text=\"\", text_omitted=true — прежний вид, тело не восполняется.",
           "properties": {
             "rewound_by": {
               "$ref": "#/$defs/Uuid"

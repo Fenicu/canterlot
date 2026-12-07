@@ -451,6 +451,9 @@ export interface BlockFinal {
   execution_id: Uuid | null;
   correlation_id: Uuid;
   kind: "block_final";
+  /**
+   * Три вида. Полный текст: text есть, text_omitted=false. Текст убрал хаб: ключа text нет, text_omitted=true; старый клиент получает его из blocks.content, новый сверяет собранное с checksum. Текст убрал воркер (крупный финал): text="", text_omitted=true — прежний вид, тело не восполняется.
+   */
   payload: {
     rewound_by?: Uuid;
     block_id: Uuid;

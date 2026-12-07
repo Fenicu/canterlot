@@ -1,4 +1,4 @@
-use std::{collections::HashMap, fmt};
+use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -190,6 +190,8 @@ pub struct EventPage {
     /// Самый старый уцелевший номер; `Some` только у пустой страницы, чтобы не считать
     /// `min(scope_seq)` на каждом чтении.
     pub oldest: Option<i64>,
+    /// Номер события, которому требовалось тело блока, а тела уже нет: нужен снимок.
+    pub missing_seq: Option<i64>,
     pub events: Vec<StoredEvent>,
 }
 
@@ -197,6 +199,7 @@ pub struct EventPage {
 struct PageRow {
     head: i64,
     oldest: Option<i64>,
+    missing_seq: Option<i64>,
     id: Option<Uuid>,
     scope: Option<String>,
     scope_seq: Option<i64>,
@@ -209,12 +212,15 @@ struct PageRow {
 }
 
 /// Границы и страница одним оператором: один снимок без транзакции, `min(scope_seq)`
-/// считается только когда страница пуста.
+/// считается только когда страница пуста. При `hydrate` текст, опущенный хабом,
+/// добавляется из `blocks` тем же оператором: разговор, убранный между чтением страницы
+/// и восполнением, иначе отдал бы старому клиенту финал без текста.
 pub async fn read_page(
     pool: &PgPool,
     scope: &Scope,
     after_seq: i64,
     limit: i64,
+    hydrate: bool,
 ) -> Result<EventPage, sqlx::Error> {
     if after_seq < 0 || limit <= 0 {
         return Err(sqlx::Error::InvalidArgument(
@@ -230,6 +236,16 @@ pub async fn read_page(
              select id, scope, scope_seq, kind, conversation_id, execution_id,
                     payload, correlation_id, committed_at
              from events where scope = $1 and scope_seq > $2 order by scope_seq limit $3
+         ), body as materialized (
+             select p.id, b.content,
+                    p.kind = 'block_final' and not (p.payload ? 'text') as needs
+             from page p
+             left join blocks b
+               on p.kind = 'block_final'
+              and not (p.payload ? 'text')
+              and p.payload ? 'block_id'
+              and b.block_id = (p.payload->>'block_id')::uuid
+              and b.conversation_id = p.conversation_id
          ), oldest as (
              select case when not exists (select 1 from page)
                          then (select min(scope_seq) from events where scope = $1)
@@ -237,18 +253,26 @@ pub async fn read_page(
          )
          select h.last_seq as head, o.oldest_seq as oldest,
                 p.id, p.scope, p.scope_seq, p.kind, p.conversation_id, p.execution_id,
-                p.payload, p.correlation_id, p.committed_at
-         from head h cross join oldest o left join page p on true
+                case when $4 and b.needs and b.content is not null
+                     then p.payload || jsonb_build_object('text', b.content, 'text_omitted', false)
+                     else p.payload end as payload,
+                p.correlation_id, p.committed_at,
+                case when $4 and b.needs and b.content is null then p.scope_seq end as missing_seq
+         from head h cross join oldest o
+         left join page p on true
+         left join body b on b.id = p.id
          order by p.scope_seq",
     )
     .bind(&scope)
     .bind(after_seq)
     .bind(limit)
+    .bind(hydrate)
     .fetch_all(pool)
     .await?;
 
     let head = rows.first().map_or(0, |row| row.head);
     let oldest = rows.first().and_then(|row| row.oldest);
+    let missing_seq = rows.iter().filter_map(|row| row.missing_seq).min();
     let events = rows
         .into_iter()
         .filter_map(|row| {
@@ -268,6 +292,7 @@ pub async fn read_page(
     Ok(EventPage {
         head,
         oldest,
+        missing_seq,
         events,
     })
 }
@@ -303,62 +328,40 @@ pub async fn read_after(
     after_seq: i64,
     limit: i64,
 ) -> Result<ReadAfter, sqlx::Error> {
-    let page = read_page(pool, scope, after_seq, limit).await?;
+    read(pool, scope, after_seq, limit, false).await
+}
+
+/// Старый клиент без возможности собрать текст самому: финалы, у которых хаб опустил
+/// текст, получают его из блока. Пропуск воркера (`text: ""`, `text_omitted: true`)
+/// остаётся старым видом и не восполняется.
+pub async fn read_after_hydrated(
+    pool: &PgPool,
+    scope: &Scope,
+    after_seq: i64,
+    limit: i64,
+) -> Result<ReadAfter, sqlx::Error> {
+    read(pool, scope, after_seq, limit, true).await
+}
+
+async fn read(
+    pool: &PgPool,
+    scope: &Scope,
+    after_seq: i64,
+    limit: i64,
+    hydrate: bool,
+) -> Result<ReadAfter, sqlx::Error> {
+    let page = read_page(pool, scope, after_seq, limit, hydrate).await?;
+    if let Some(oldest_available_seq) = page.missing_seq {
+        return Ok(ReadAfter::ResyncRequired {
+            oldest_available_seq,
+        });
+    }
     Ok(match resync_from(&page, after_seq)? {
         Some(oldest_available_seq) => ReadAfter::ResyncRequired {
             oldest_available_seq,
         },
         None => ReadAfter::Events(page.events),
     })
-}
-
-/// Старый клиент получает текст финала, который хаб не стал повторять: содержимое
-/// блока читается одной выборкой на страницу.
-pub async fn hydrate_block_final_text(
-    pool: &PgPool,
-    events: &mut [StoredEvent],
-) -> Result<(), sqlx::Error> {
-    let ids: Vec<Uuid> = events
-        .iter()
-        .filter(|event| event.kind == "block_final" && event.payload.get("text").is_none())
-        .filter_map(|event| {
-            event
-                .payload
-                .get("block_id")
-                .and_then(Value::as_str)
-                .and_then(|id| Uuid::parse_str(id).ok())
-        })
-        .collect();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let rows: Vec<(Uuid, Option<String>)> =
-        sqlx::query_as("select block_id, content from blocks where block_id = any($1)")
-            .bind(&ids)
-            .fetch_all(pool)
-            .await?;
-    let texts: HashMap<Uuid, String> = rows
-        .into_iter()
-        .filter_map(|(id, content)| content.map(|content| (id, content)))
-        .collect();
-    for event in events {
-        if event.kind != "block_final" || event.payload.get("text").is_some() {
-            continue;
-        }
-        let Some(id) = event
-            .payload
-            .get("block_id")
-            .and_then(Value::as_str)
-            .and_then(|id| Uuid::parse_str(id).ok())
-        else {
-            continue;
-        };
-        if let Some(text) = texts.get(&id) {
-            event.payload["text"] = Value::String(text.clone());
-            event.payload["text_omitted"] = Value::Bool(false);
-        }
-    }
-    Ok(())
 }
 
 /// Читать вместе с состоянием в одной транзакции REPEATABLE READ.
@@ -655,16 +658,22 @@ pub async fn range(
     if after < 0 || !(1..=256).contains(&limit) {
         return Err(sqlx::Error::InvalidArgument("invalid event range".into()));
     }
-    let page = read_page(pool, scope, after, limit).await?;
+    let page = read_page(pool, scope, after, limit, true).await?;
     let head = page.head;
     let cursor_ahead = after > head;
+    let missing_seq = page.missing_seq;
     let oldest = page
         .events
         .first()
         .map(|event| event.scope_seq)
         .or(page.oldest)
         .unwrap_or(head.saturating_add(1));
-    let result = if cursor_ahead || after < oldest - 1 {
+    let result = if let Some(oldest_available_seq) = missing_seq {
+        // Тело опущенного финала уже убрано: компактный вид старому клиенту не годится.
+        ReadAfter::ResyncRequired {
+            oldest_available_seq,
+        }
+    } else if cursor_ahead || after < oldest - 1 {
         ReadAfter::ResyncRequired {
             oldest_available_seq: oldest,
         }

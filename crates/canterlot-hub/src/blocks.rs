@@ -271,8 +271,9 @@ pub async fn finalize(
     }
     // Без дельт накопленного текста нет, сверять его не с чем: у малого финала текст приходит целиком.
     let accumulated_known = fact.text_omitted || !accumulated.is_empty();
+    let accumulated_checksum = checksum(&accumulated);
     let mismatch =
-        checksum(content) != expected || (accumulated_known && checksum(&accumulated) != expected);
+        checksum(content) != expected || (accumulated_known && accumulated_checksum != expected);
     // Строка и байты нужны истории на каждой странице; считаются один раз при закрытии.
     let line_count = content.bytes().filter(|b| *b == b'\n').count() as i32
         + i32::from(!content.is_empty() && !content.ends_with('\n'));
@@ -323,11 +324,15 @@ pub async fn finalize(
     }
     let event = {
         // Клиент, получивший все дельты, уже держит текст: финал несёт только checksum.
-        // Без дельт или при разрыве текст остаётся в событии.
-        let covered = !mismatch && checksum(&accumulated) == expected;
+        // Без дельт, при разрыве ревизий или у пропуска воркера текст остаётся в событии.
+        let covered = !fact.text_omitted
+            && !block.revision_gap
+            && !mismatch
+            && accumulated_checksum == expected;
         let mut payload = json!({"block_id": block_id, "rev": fact.rev, "checksum": expected, "text_omitted": covered || fact.text_omitted, "summary": non_empty(&fact.summary)});
         if !covered {
-            payload["text"] = json!(text);
+            // Пропуск воркера хранится старым видом: пустой текст и признак, без восполнения.
+            payload["text"] = json!(if fact.text_omitted { "" } else { text.as_ref() });
         }
         emit(conn, run, "block_final", payload, correlation_id).await?
     };

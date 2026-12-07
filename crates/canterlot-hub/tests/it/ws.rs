@@ -999,6 +999,41 @@ async fn an_old_subscriber_gets_the_final_text_and_a_new_one_gets_the_checksum(p
     h.stop().await;
 }
 
+async fn a_worker_omitted_final_reaches_a_legacy_subscriber_without_its_text(pool: PgPool) {
+    let h = Hub::new(pool, |_| {}).await;
+    let execution = h.f.execution().await;
+    let text = "a".repeat(70_000);
+    let block = h.f.block(execution, 0, "tool_result", &text).await;
+    h.f.emit(
+        "block_final",
+        json!({"block_id":block,"rev":2,"checksum":"sum","text":"","text_omitted":true,"summary":null}),
+    )
+    .await;
+    // HTTP-повтор сохраняет старый вид пропуска воркера: пустой текст, не содержимое блока.
+    let replay =
+        h.f.get(&format!(
+            "/api/v1/events?scope={}&after=0&limit=10",
+            h.scope()
+        ))
+        .await;
+    let final_event = replay["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "block_final")
+        .unwrap();
+    assert_eq!(final_event["payload"]["text"], "");
+    assert_eq!(final_event["payload"]["text_omitted"], true);
+    let mut old = h.socket().await;
+    h.subscribe(&mut old, "old", Some(0)).await;
+    let event = old.next(WAIT).await.unwrap();
+    assert_eq!(event["event"]["kind"], "block_final");
+    assert_eq!(event["event"]["payload"]["text"], "");
+    assert_eq!(event["event"]["payload"]["text_omitted"], true);
+    old.close().await;
+    h.stop().await;
+}
+
 async fn concurrent_writers_reach_the_subscriber_once_and_in_order(pool: PgPool) {
     // Опрос выключен на время теста: доставить все события обязаны уведомления после commit.
     let h = Hub::new(pool.clone(), |c| {
@@ -1351,6 +1386,7 @@ async fn ws_flow_cases() {
         events_wake_the_pump_without_waiting_for_the_poll_interval,
         stale_cursor_over_wss_gets_one_resync_not_a_loop,
         an_old_subscriber_gets_the_final_text_and_a_new_one_gets_the_checksum,
+        a_worker_omitted_final_reaches_a_legacy_subscriber_without_its_text,
         concurrent_writers_reach_the_subscriber_once_and_in_order,
     );
 }

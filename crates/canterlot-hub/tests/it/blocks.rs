@@ -191,7 +191,7 @@ async fn omitted_final_text_is_hydrated_for_an_old_client(pool: PgPool) -> TestR
     let scope = canterlot_hub::events::Scope::Conversation {
         id: run.seed.conversation_id,
     };
-    let canterlot_hub::events::ReadAfter::Events(mut rows) =
+    let canterlot_hub::events::ReadAfter::Events(rows) =
         canterlot_hub::events::read_after(&pool, &scope, 0, 100).await?
     else {
         panic!("the journal is readable");
@@ -201,13 +201,100 @@ async fn omitted_final_text_is_hydrated_for_an_old_client(pool: PgPool) -> TestR
         .find(|event| event.kind == "block_final")
         .unwrap();
     assert!(final_event.payload.get("text").is_none());
-    canterlot_hub::events::hydrate_block_final_text(&pool, &mut rows).await?;
+    let canterlot_hub::events::ReadAfter::Events(rows) =
+        canterlot_hub::events::read_after_hydrated(&pool, &scope, 0, 100).await?
+    else {
+        panic!("the journal is readable");
+    };
     let final_event = rows
         .iter()
         .find(|event| event.kind == "block_final")
         .unwrap();
     assert_eq!(final_event.payload["text"], "one two три");
     assert_eq!(final_event.payload["text_omitted"], false);
+    Ok(())
+}
+
+/// Пропуск крупного финала делает воркер: старый вид с пустым текстом остаётся как есть.
+async fn worker_omitted_final_keeps_the_old_wire_form(pool: PgPool) -> TestResult {
+    let mut run = Run::new(&pool).await;
+    let id = Uuid::now_v7();
+    let piece = "a".repeat(14_000);
+    let mut bodies = vec![start(id)];
+    for rev in 1..=5 {
+        bodies.push(delta(id, rev - 1, rev, &piece));
+    }
+    let text = piece.repeat(5);
+    bodies.push(omitted_final(id, 6, hash(&text)));
+    run.send(bodies).await;
+    let ev = events(&pool, id).await;
+    let (_, _, payload) = ev
+        .iter()
+        .find(|event| event.0 == "block_final")
+        .expect("final event");
+    assert_eq!(payload["text"], "");
+    assert_eq!(payload["text_omitted"], true);
+    let scope = canterlot_hub::events::Scope::Conversation {
+        id: run.seed.conversation_id,
+    };
+    let canterlot_hub::events::ReadAfter::Events(rows) =
+        canterlot_hub::events::read_after_hydrated(&pool, &scope, 0, 100).await?
+    else {
+        panic!("the journal is readable");
+    };
+    let final_event = rows
+        .iter()
+        .find(|event| event.kind == "block_final")
+        .unwrap();
+    assert_eq!(final_event.payload["text"], "");
+    assert_eq!(final_event.payload["text_omitted"], true);
+    Ok(())
+}
+
+/// Тело блока могло исчезнуть между записью события и чтением: компактный финал
+/// старому клиенту не отдаётся, он берёт снимок.
+async fn legacy_hydration_requires_a_resync_when_the_body_is_gone(pool: PgPool) -> TestResult {
+    let mut run = Run::new(&pool).await;
+    let id = Uuid::now_v7();
+    run.send(vec![
+        start(id),
+        delta(id, 0, 1, "one two три"),
+        final_fact(id, 2, "one two три"),
+    ])
+    .await;
+    sqlx::query("delete from blocks where block_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await?;
+    let scope = canterlot_hub::events::Scope::Conversation {
+        id: run.seed.conversation_id,
+    };
+    assert!(matches!(
+        canterlot_hub::events::read_after_hydrated(&pool, &scope, 0, 100).await?,
+        canterlot_hub::events::ReadAfter::ResyncRequired { .. }
+    ));
+    Ok(())
+}
+
+async fn revision_gap_keeps_the_inline_final_text(pool: PgPool) -> TestResult {
+    let mut run = Run::new(&pool).await;
+    let id = Uuid::now_v7();
+    run.send(vec![
+        start(id),
+        delta(id, 0, 1, "A"),
+        // База не совпадает: дельта отвергнута, у блока остаётся разрыв ревизий.
+        delta(id, 9, 2, "B"),
+        final_fact(id, 3, "A"),
+    ])
+    .await;
+    let payload = events(&pool, id)
+        .await
+        .into_iter()
+        .find(|event| event.0 == "block_final")
+        .expect("final event")
+        .2;
+    assert_eq!(payload["text"], "A");
+    assert_eq!(payload["text_omitted"], false);
     Ok(())
 }
 
@@ -1154,6 +1241,9 @@ async fn block_text_cases() {
         final_without_deltas_keeps_the_text,
         covered_final_does_not_repeat_a_ten_kilobyte_text,
         omitted_final_text_is_hydrated_for_an_old_client,
+        worker_omitted_final_keeps_the_old_wire_form,
+        legacy_hydration_requires_a_resync_when_the_body_is_gone,
+        revision_gap_keeps_the_inline_final_text,
         duplicate_and_stale_deltas_do_not_change_text,
         late_delta_after_final_is_ignored,
         final_checksum_mismatch_final_wins_with_diagnostic,
