@@ -41,6 +41,14 @@
   import SchedulesScreen from './SchedulesScreen.svelte';
   import UpdatesScreen from './UpdatesScreen.svelte';
   import ComposeUpdate from './ComposeUpdate.svelte';
+  import {
+    hubReleaseApi,
+    isUpdateNewer,
+    readDismissedVersion,
+    runActive,
+    runOf,
+    type UpdatesView
+  } from '#lib/updates/updatesStore.js';
   import SignInSettings from '../signin/SignInSettings.svelte';
   import { SETTINGS_CATEGORIES, settingsCategory, type SettingsCategory } from './settingsNav.js';
   import { motionPref, reasoningPref, saveMotion, saveReasoningPref, type MotionPref, type ReasoningPref } from './preferences.js';
@@ -56,6 +64,35 @@
   let login = $state(''); let error = $state(''); let busy = $state(false); let purged = $state(false); let logoutFailed = $state(false);
   let enter = $state('auto'); let motion = $state('normal'); let reasoning = $state<ReasoningPref>('live');
   let canInstall = $state(false);
+  const releaseApi = hubReleaseApi();
+  let hubRelease = $state<UpdatesView | null>(null);
+  let dismissedRelease = $state('');
+  let seenRelease = $state('');
+  const releaseVersion = $derived(
+    hubRelease && isUpdateNewer(hubRelease) ? (hubRelease.latest?.version ?? '') : ''
+  );
+  const showReleaseDot = $derived(
+    !!releaseVersion && seenRelease !== releaseVersion && dismissedRelease !== releaseVersion
+  );
+  async function loadRelease(): Promise<void> {
+    try {
+      hubRelease = await releaseApi.get();
+      dismissedRelease = readDismissedVersion(localStorage);
+    } catch {
+      // Хаба нет или он перезапускается: местная заявка покажет ход обновления.
+      hubRelease = null;
+    }
+  }
+  // Открытый раздел считается просмотренным: точка гаснет до следующего выпуска.
+  $effect(() => {
+    if (category === 'app' && releaseVersion) seenRelease = releaseVersion;
+  });
+  // Пока ход обновления активен, хаб опрашивается чаще: владелец видит шаги.
+  $effect(() => {
+    if (!runActive(runOf(hubRelease))) return;
+    const id = setInterval(() => void loadRelease(), 2_000);
+    return () => clearInterval(id);
+  });
   const update = $derived.by(() => { void ticker.second; return currentUpdate(); });
   const updateState = $derived.by(() => { void ticker.second; return update?.state ?? 'idle'; });
   const hubVersion = $derived(config?.version ?? null);
@@ -81,6 +118,8 @@
     enter = getEnterPref(); motion = motionPref(); reasoning = reasoningPref(); ready = true;
     const install = installation(); const changed = () => canInstall = install.canInstall;
     changed(); install.addEventListener('change', changed); void load();
+    dismissedRelease = readDismissedVersion(localStorage);
+    void loadRelease();
     const releaseTicker = ticker.retain();
     return () => { releaseTicker(); install.removeEventListener('change', changed); };
   });
@@ -143,6 +182,7 @@
             <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -->
             <a class="cat" href={href(entry.id)} aria-current={category === entry.id ? 'page' : undefined} data-category={entry.id}>
               <span class="cat-text"><span class="cat-title">{entry.title}</span><span class="cat-hint">{hint(entry.id, entry.hint)}</span></span>
+              {#if entry.id === 'app' && showReleaseDot}<span class="dot" role="img" aria-label="Есть обновление"></span>{/if}
               {#if !desktop}<span class="chevron" aria-hidden="true"><Icon name="chevron" /></span>{/if}
             </a>
           {/each}
@@ -224,7 +264,7 @@
             </div>
             {#if checked && updateState === 'idle'}<p class="note" role="status">{checked.result === 'current' ? `Новой версии нет · проверено ${fmt.whenAt(checked.at, today)}` : 'Не удалось проверить: нет связи с сервером'}</p>{/if}
           </div>
-          {#if config}<ComposeUpdate deployment={config.deployment} current={config.version} />{/if}
+          {#if config}<ComposeUpdate deployment={config.deployment} current={config.version} updates={hubRelease} api={releaseApi} onapplied={() => void loadRelease()} onrefresh={loadRelease} ondismiss={(version) => { dismissedRelease = version; }} />{/if}
           <a class="link-row" href={resolve('/changes')}><span>История изменений</span><Icon name="chevron" /></a>
           <a class="link-row" href={resolve('/machines')}><span>Машины</span><Icon name="chevron" /></a>
         {:else if category === 'updates'}
@@ -255,6 +295,7 @@
   .cat-title { font-weight: var(--weight-semibold); }
   .cat-hint { display: -webkit-box; overflow: hidden; color: var(--muted); font-size: var(--fs-sm); -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; }
   .chevron { display: inline-flex; color: var(--muted); }
+  .dot { flex: none; width: var(--s3); height: var(--s3); border-radius: 50%; background: var(--accent); }
   .cat[aria-current='page'] { background: var(--selected); }
   .cat[aria-current='page'] .cat-title { color: var(--accent-link); }
   @media (hover: hover) and (pointer: fine) { .cat:not([aria-current='page']):hover { background: var(--hover); } }
