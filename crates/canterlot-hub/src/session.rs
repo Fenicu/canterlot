@@ -216,8 +216,16 @@ fn waiter_slot<V>(
 #[cfg(feature = "testkit")]
 pub struct TestLease {
     _lease: ControlLease,
-    _commands: mpsc::Receiver<ControlDown>,
+    commands: mpsc::Receiver<ControlDown>,
     _data: Option<DataLease>,
+}
+
+#[cfg(feature = "testkit")]
+impl TestLease {
+    /// Очередь команд тестового сеанса: тест отвечает как настоящий воркер.
+    pub fn commands(&mut self) -> &mut mpsc::Receiver<ControlDown> {
+        &mut self.commands
+    }
 }
 
 /// Ошибка чтения инструкций владельца: нет сеанса, нет возможности или вышел срок.
@@ -490,7 +498,7 @@ impl Registry {
         };
         TestLease {
             _lease: lease,
-            _commands: commands,
+            commands,
             _data: data,
         }
     }

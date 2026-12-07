@@ -314,3 +314,189 @@ async fn revoke_and_rotate_notify_transactionally_and_rotation_is_atomic() -> Te
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn mcp_edit_routes_are_owner_only_and_never_store_secrets() -> TestResult {
+    use axum::http::Method;
+    use canterlot_hub::{
+        http::{self, AppState},
+        testkit::{self, TestClient},
+    };
+    use canterlot_proto::worker::v1::{
+        McpCliServers, McpConfigResult, McpServerInfo, McpServersOverview, control_down,
+    };
+    use serde_json::json;
+
+    let pool = canterlot_hub::testkit::db().await;
+    let (deps, dir) = testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+    let owner = deps.installation.owner_id;
+    let machine = Uuid::now_v7();
+    sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'mcp-test')")
+        .bind(machine)
+        .bind(owner)
+        .execute(&pool)
+        .await?;
+    let state = AppState::new(deps);
+    let router = http::router(state.clone());
+    let owner_client = TestClient::in_process(router.clone()).as_owner();
+    let anonymous = TestClient::in_process(router.clone());
+    let path = format!("/api/v1/machines/{machine}/mcp-servers");
+    const TOKEN: &str = "FAKE-MCP-SECRET-4d2c9a";
+    let add_body = json!({
+        "name": "docs",
+        "harnesses": ["codex"],
+        "transport": "stdio",
+        "command": ["npx", "docs"],
+        "url": "",
+        "env": [{"key": "API_KEY", "value": TOKEN, "keep": false}],
+        "headers": []
+    });
+
+    let denied = anonymous
+        .send(Method::POST, &path, None, Some(add_body.clone()))
+        .await;
+    assert_ne!(denied.status.as_u16(), 200, "anonymous must be refused");
+
+    let offline = owner_client
+        .send(Method::POST, &path, None, Some(add_body.clone()))
+        .await;
+    assert_eq!(offline.status.as_u16(), 409);
+    assert_eq!(
+        offline.json::<serde_json::Value>()["error"]["code"],
+        "machine_unavailable"
+    );
+
+    let lease = state.registry.connect_for_tests(machine, &[]);
+    let missing = owner_client
+        .send(Method::POST, &path, None, Some(add_body.clone()))
+        .await;
+    assert_eq!(missing.status.as_u16(), 409);
+    assert_eq!(
+        missing.json::<serde_json::Value>()["error"]["code"],
+        "capability_missing"
+    );
+    drop(lease);
+
+    let mut lease = state
+        .registry
+        .connect_for_tests(machine, &["mcp_servers_v1".into(), "mcp_config_v1".into()]);
+    let listing = |request_id: String, servers: Vec<McpServerInfo>| McpServersOverview {
+        request_id,
+        clis: vec![McpCliServers {
+            harness: "codex".into(),
+            installed: true,
+            source: "config".into(),
+            error: String::new(),
+            servers,
+            digest: "digest-1".into(),
+        }],
+    };
+
+    let mut task = {
+        let client = owner_client.clone();
+        let path = path.clone();
+        let body = add_body.clone();
+        tokio::spawn(async move { client.send(Method::POST, &path, None, Some(body)).await })
+    };
+    let response = loop {
+        tokio::select! {
+            result = &mut task => break result?,
+            command = lease.commands().recv() => {
+                match command.expect("control command").msg.expect("control body") {
+                    control_down::Msg::RequestMcpServers(request) => {
+                        state.registry.finish_mcp_servers(machine, listing(request.request_id, Vec::new()));
+                    }
+                    control_down::Msg::McpConfig(request) => {
+                        assert_eq!(request.action, "add");
+                        assert_eq!(request.env[0].value, TOKEN, "secret must reach the worker");
+                        state.registry.finish_mcp_config(machine, McpConfigResult {
+                            request_id: request.request_id,
+                            harness: request.harness,
+                            code: "ok".into(),
+                            detail: String::new(),
+                        });
+                    }
+                    other => panic!("unexpected control message: {other:?}"),
+                }
+            }
+        }
+    };
+    assert_eq!(response.status.as_u16(), 200);
+    assert!(!String::from_utf8_lossy(&response.body).contains(TOKEN));
+
+    // Правка: форма присылает только keep, старое значение остаётся на машине.
+    let edit_body = json!({
+        "name": "docs",
+        "harnesses": ["codex"],
+        "transport": "stdio",
+        "command": ["npx", "docs"],
+        "url": "",
+        "env": [{"key": "API_KEY", "value": "", "keep": true}],
+        "headers": []
+    });
+    let mut task = {
+        let client = owner_client.clone();
+        let path = format!("/api/v1/machines/{machine}/mcp-servers/docs");
+        tokio::spawn(async move { client.send(Method::PUT, &path, None, Some(edit_body)).await })
+    };
+    let response = loop {
+        tokio::select! {
+            result = &mut task => break result?,
+            command = lease.commands().recv() => {
+                match command.expect("control command").msg.expect("control body") {
+                    control_down::Msg::RequestMcpServers(request) => {
+                        state.registry.finish_mcp_servers(machine, listing(
+                            request.request_id,
+                            vec![McpServerInfo {
+                                name: "docs".into(),
+                                scope: "user".into(),
+                                transport: "stdio".into(),
+                                command: "npx".into(),
+                                host: String::new(),
+                                enabled: true,
+                                ..Default::default()
+                            }],
+                        ));
+                    }
+                    control_down::Msg::McpConfig(request) => {
+                        assert_eq!(request.action, "edit");
+                        assert!(request.env[0].keep);
+                        assert!(request.env[0].value.is_empty(), "kept secret came back to the hub");
+                        state.registry.finish_mcp_config(machine, McpConfigResult {
+                            request_id: request.request_id,
+                            harness: request.harness,
+                            code: "ok".into(),
+                            detail: String::new(),
+                        });
+                    }
+                    other => panic!("unexpected control message: {other:?}"),
+                }
+            }
+        }
+    };
+    assert_eq!(response.status.as_u16(), 200);
+    assert!(!String::from_utf8_lossy(&response.body).contains(TOKEN));
+    drop(lease);
+
+    // Ни одна текстовая или jsonb-колонка базы не должна нести секрет.
+    let columns: Vec<(String, String)> = sqlx::query_as(
+        "select table_name, column_name from information_schema.columns
+         where table_schema='public' and data_type in ('text','json','jsonb')",
+    )
+    .fetch_all(&pool)
+    .await?;
+    for (table, column) in columns {
+        let table = table.replace('"', "\"\"");
+        let column = column.replace('"', "\"\"");
+        let sql =
+            format!("select exists(select 1 from \"{table}\" where \"{column}\"::text like $1)");
+        let found: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+            .bind(format!("%{TOKEN}%"))
+            .fetch_one(&pool)
+            .await?;
+        assert!(!found, "secret persisted in {table}.{column}");
+    }
+
+    drop(dir);
+    Ok(())
+}
