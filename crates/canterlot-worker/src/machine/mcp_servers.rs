@@ -766,6 +766,15 @@ enabled = false
             "local"
         );
         let codex = report.clis.iter().find(|c| c.harness == "codex").unwrap();
+        assert_eq!(
+            codex
+                .servers
+                .iter()
+                .find(|s| s.name == "docs")
+                .unwrap()
+                .env_keys,
+            ["API_KEY"]
+        );
         assert!(
             !codex
                 .servers

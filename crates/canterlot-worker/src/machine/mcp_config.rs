@@ -940,6 +940,35 @@ executable = "/bin/sh"
     }
 
     #[test]
+    fn codex_inline_env_is_kept_by_key() {
+        let dir = Temp::new();
+        let roots = roots(&dir);
+        let path = &roots.codex_config;
+        write(
+            path,
+            "[mcp_servers.docs]\ncommand = \"x\"\nenv = { API_KEY = \"secret\" }\n",
+        );
+        let edit = McpConfigRequest {
+            env: vec![McpSecretPair {
+                key: "API_KEY".into(),
+                value: String::new(),
+                keep: true,
+            }],
+            ..req("codex", "edit", "docs", listing_digest(&roots, "codex"))
+        };
+        assert_eq!(apply(&roots, &config(), &edit).code, "ok");
+        assert!(fs::read_to_string(path).unwrap().contains("API_KEY"));
+        assert!(fs::read_to_string(path).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn oauth_object_needs_auth() {
+        let mut entry = Map::new();
+        entry.insert("oauth".into(), Value::Object(Map::new()));
+        assert!(needs_auth(&entry));
+    }
+
+    #[test]
     fn stale_digest_is_refused_without_touching_the_file() {
         let dir = Temp::new();
         let roots = roots(&dir);

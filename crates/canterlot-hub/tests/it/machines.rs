@@ -433,7 +433,8 @@ async fn mcp_edit_routes_are_owner_only_and_never_store_secrets() -> TestResult 
         "command": ["npx", "docs"],
         "url": "",
         "env": [{"key": "API_KEY", "value": "", "keep": true}],
-        "headers": []
+        "headers": [],
+        "digests": [{"harness": "codex", "digest": "form-digest"}]
     });
     let mut task = {
         let client = owner_client.clone();
@@ -461,6 +462,7 @@ async fn mcp_edit_routes_are_owner_only_and_never_store_secrets() -> TestResult 
                     }
                     control_down::Msg::McpConfig(request) => {
                         assert_eq!(request.action, "edit");
+                        assert_eq!(request.digest, "form-digest");
                         assert!(request.env[0].keep);
                         assert!(request.env[0].value.is_empty(), "kept secret came back to the hub");
                         state.registry.finish_mcp_config(machine, McpConfigResult {
