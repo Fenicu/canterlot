@@ -4412,6 +4412,33 @@ mod tests {
         );
     }
 
+    /// Испорченная запись не лечится повтором: ошибка выходит из цикла, а не уходит в
+    /// ожидание хранилища.
+    #[tokio::test]
+    async fn a_corrupted_record_ends_the_loop_instead_of_retrying() {
+        let (dir, mut supervisor, _state) = test_supervisor();
+        let _shipped = attach_shipping(&mut supervisor);
+        supervisor
+            .record(Body::PhaseChanged(Default::default()))
+            .unwrap();
+        supervisor.sj.flush().unwrap();
+        let segment = sj_segment(dir.path());
+        let mut bytes = std::fs::read(&segment).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&segment, bytes).unwrap();
+        let finished = supervisor.after_event().await;
+        assert!(
+            matches!(
+                finished,
+                Err(SupervisorError::Journal(
+                    canterlot_journal::JournalError::Corrupted { .. }
+                ))
+            ),
+            "{finished:?}"
+        );
+        assert!(supervisor.storage_retry.is_none());
+    }
+
     fn ship_batches(supervisor: &mut Supervisor) -> usize {
         let mut batches = 0;
         while let Some(batch) = supervisor.sj.next_batch().unwrap() {

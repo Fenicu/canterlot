@@ -187,18 +187,24 @@ pub(crate) fn read_records(
                 return Ok(records);
             }
             file.seek(SeekFrom::Start(position.offset))?;
-            let record = format::read_record(
+            // Запись прошла проверку при открытии. Другая сумма, другой номер или
+            // укоротившийся файл — порча: повтор чтения её не вылечит, это не сбой ввода-вывода.
+            let record = match format::read_record(
                 &mut file,
                 RECORD_HEADER_BYTES + u64::from(position.len),
                 max_record_bytes,
-            )?
-            .filter(|record| record.seq == position.seq)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "journal record changed after open",
-                )
-            })?;
+            ) {
+                Err(error) if error.kind() != io::ErrorKind::UnexpectedEof => {
+                    return Err(error.into());
+                }
+                read => read
+                    .ok()
+                    .flatten()
+                    .filter(|record| record.seq == position.seq)
+                    .ok_or(JournalError::Corrupted {
+                        from_seq: position.seq,
+                    })?,
+            };
             bytes = bytes.saturating_add(record.payload.len());
             records.push(record);
         }

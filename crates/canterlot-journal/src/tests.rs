@@ -1,6 +1,7 @@
 use std::io::Write;
 
 use super::*;
+use crate::format::RECORD_HEADER_BYTES;
 
 #[derive(Debug, Default)]
 pub(super) struct WriteHook {
@@ -256,6 +257,42 @@ fn zeros_in_a_sealed_journal_keep_it_sealed() {
     let (journal, _report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
     assert_eq!(journal.last_seq(), 1);
     assert!(journal.is_sealed().is_some());
+}
+
+/// Запись, разошедшаяся с проверенной при открытии, — порча, а не сбой ввода-вывода:
+/// повтор чтения её не вылечит.
+#[test]
+fn a_record_changed_after_open_reads_as_corruption() {
+    let second = RECORD_HEADER_BYTES as usize + b"one".len();
+    for damage in ["checksum", "sequence", "truncation"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::create(
+            dir.path(),
+            JournalId(uuid::Uuid::now_v7()),
+            JournalOptions::default(),
+        )
+        .unwrap();
+        journal.append(b"one").unwrap();
+        journal.append(b"two").unwrap();
+        let segment = journal.segments[0].path.clone();
+        let mut bytes = fs::read(&segment).unwrap();
+        match damage {
+            "checksum" => *bytes.last_mut().unwrap() ^= 1,
+            "sequence" => {
+                bytes.truncate(second);
+                format::write_record(&mut bytes, 7, b"two").unwrap();
+            }
+            _ => {
+                bytes.pop();
+            }
+        }
+        fs::write(&segment, bytes).unwrap();
+        let read = journal.read_from(1, usize::MAX);
+        assert!(
+            matches!(read, Err(JournalError::Corrupted { from_seq: 2 })),
+            "{damage}: {read:?}"
+        );
+    }
 }
 
 #[test]
