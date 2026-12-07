@@ -5,7 +5,7 @@
 #
 #   docker/compose/build-context.sh [--no-speech] <dist-dir> <out-dir>
 #
-# <out-dir>/<образ>/ для hub, web, worker и speech:
+# <out-dir>/<образ>/ для hub, web, worker, speech и updater:
 #   hub/     bin/canterlot-hub
 #   web/     bin/canterlot, csp.txt (publish/canterlot-csp-X.Y.Z.txt), pwa/ (PWA выпуска),
 #            entrypoint.sh
@@ -13,6 +13,7 @@
 #            entrypoint.sh, worker-init.sh
 #   speech/  bin/canterlot-speech, speech/entrypoint.sh, speech/speech-models.json
 #            (Dockerfile — docker/compose/speech/Dockerfile)
+#   updater/ bin/canterlot (serve, helper; Dockerfile — docker/compose/updater/Dockerfile)
 # Dockerfile в контекст не кладётся: build-images.sh передаёт его через -f.
 # dist сверяется со своим SHA256SUMS до копирования. --no-speech пропускает speech.
 set -euo pipefail
@@ -91,6 +92,9 @@ while IFS= read -r lock; do
 done < <(jq -r '.clis[].lock' "$repo/cli/cli-manifest.json")
 put "$compose/worker/entrypoint.sh" "$out/worker/entrypoint.sh" 0755
 put "$compose/worker/worker-init.sh" "$out/worker/worker-init.sh" 0755
+
+# --- updater ---
+put "$dist/ctl/bin/canterlot" "$out/updater/bin/canterlot" 0755
 
 # --- speech ---
 if ((speech)); then

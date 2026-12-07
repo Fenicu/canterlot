@@ -26,7 +26,7 @@
 #       первой незавершённой фазы. Боевой прогон не повторяется, кроме доказанного
 #       отказа на воротах чтения до любой записи: его --continue повторяет свежей
 #       репетицией и тем же путём, не больше двух раз за выпуск.
-#       Образы canterlot-{hub,web,worker,speech}:X.Y.Z отправляются по id, прошедшим
+#       Образы canterlot-{hub,web,worker,speech,updater}:X.Y.Z отправляются по id, прошедшим
 #       проверки, сначала в git.fenicu.com/fenicu, затем те же манифесты копируются в
 #       ghcr.io/fenicu: digest в обоих один. --continue сверяет digest в обоих реестрах с
 #       записанным и при расхождении отказывает. Вход — токеном Forgejo из
@@ -91,7 +91,7 @@ FORGEJO_TOKEN_PATH=${FORGEJO_TOKEN_FILE:-${HOME:-}/.config/forgejo/canterlot-rel
 # У токена нет read:user, поэтому имя не спрашивается у API.
 FORGEJO_USER=${CANTERLOT_FORGEJO_USER:-Fenicu}
 FORGEJO_SCOPE_HINT="the token in FORGEJO_TOKEN_FILE needs the write:package scope besides write:repository"
-IMAGE_NAMES=(hub web worker speech)
+IMAGE_NAMES=(hub web worker speech updater)
 GITHUB_REPO=${CANTERLOT_GITHUB_REPO:-Fenicu/canterlot}
 
 head_version() {
@@ -863,11 +863,18 @@ phase_scan() {
     local slog="$STATE_DIR/scan-$VER.log" name rc=0
     local -a ids=()
     state_set log_scan "$slog"
-    for name in "${IMAGE_NAMES[@]}"; do ids+=("$(state_get "image_${name}_id")"); done
+    # Docker CLI есть только в образе updater: сокет Docker — его устройство. Остальные
+    # образы сканируются без этого исключения.
+    for name in "${IMAGE_NAMES[@]}"; do
+        [[ $name == updater ]] || ids+=("$(state_get "image_${name}_id")")
+    done
     python3 -I scripts/compose/scan-layers.py "${ids[@]}" >"$slog" 2>&1 || rc=$?
+    if ((rc == 0)); then
+        python3 -I scripts/compose/scan-layers.py --allow-docker "$(state_get image_updater_id)" >>"$slog" 2>&1 || rc=$?
+    fi
     case $rc in
         0) ;;
-        1) finish failed_before_cutover 1 "an image layer holds an agent CLI or a package cache, see $slog; nothing was pushed" ;;
+        1) finish failed_before_cutover 1 "an image layer holds an agent CLI, a package cache or a Docker CLI outside the updater image, see $slog; nothing was pushed" ;;
         *) finish failed_before_cutover 1 "scripts/compose/scan-layers.py could not read an image (exit $rc), see $slog" ;;
     esac
     phase_set scan "done"
@@ -907,6 +914,16 @@ prepare_previous_images() {
         # compose.yaml выпуска пишет реестр переменной: image: ${CANTERLOT_REGISTRY:-…}/canterlot-<имя>@sha256:…
         pattern='^[[:space:]]*image:[[:space:]]*\${CANTERLOT_REGISTRY:-[^}]*}/canterlot-'"$name"'@\(sha256:[0-9a-f]\{64\}\)[[:space:]]*$'
         digest=$(sed -n "s|$pattern|\1|p" "$dir/compose.yaml" | sort -u)
+        # Выпуск до появления updater его образа не закрепляет. Общий рендер требует все
+        # пять ключей, а старые compose-файлы этот образ не используют: берём образ
+        # кандидата, чтобы стенд собрал прежний стек из прежних файлов.
+        if [[ $name == updater && -z $digest ]]; then
+            id=$(state_get image_updater_id)
+            [[ $id =~ ^sha256:[0-9a-f]{64}$ ]] \
+                || finish failed_before_cutover 1 "the state has no updater image id for the previous release render"
+            json=$(jq --arg n "$name" --arg id "$id" '.[$n] = { id: $id }' <<<"$json")
+            continue
+        fi
         [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] \
             || finish failed_before_cutover 1 "compose.yaml of $tag does not pin the $name image by one digest; nothing was pushed"
         ref="$(image_repo "$name" "$MIRROR_REGISTRY")@$digest"

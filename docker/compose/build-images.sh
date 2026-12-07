@@ -4,7 +4,8 @@
 #   docker/compose/build-images.sh [--prefix canterlot-aio] [--out images.json] [--no-speech]
 #                                  <dist-dir> <version>
 #
-# Образы: <prefix>-hub, <prefix>-web, <prefix>-worker, <prefix>-speech с тегом <version>.
+# Образы: <prefix>-hub, <prefix>-web, <prefix>-worker, <prefix>-speech и <prefix>-updater
+# с тегом <version>.
 # images.json: { "<имя>": { "id": "sha256:…" } } — id локальных образов; digest реестра
 # дописывает фаза публикации. Контекст каждого образа собирает build-context.sh (только
 # разрешённые файлы), Dockerfile берётся из docker/compose/<имя>/. Базовые образы
@@ -39,7 +40,7 @@ die() {
 [[ "$prefix" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || die "invalid prefix '$prefix'"
 command -v docker >/dev/null || die "docker is not available"
 
-names=(hub web worker)
+names=(hub web worker updater)
 context_args=()
 if ((speech)); then
     names+=(speech)

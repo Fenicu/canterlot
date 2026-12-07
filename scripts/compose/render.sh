@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Рендерит compose-файлы выпуска из docker/compose/templates: подставляет образы, версию
 # и предел памяти службы речи. Пишет compose.yaml, compose.grpc.yaml,
-# compose.sandbox.yaml и env.example в пустой каталог.
+# compose.sandbox.yaml, compose.updater.yaml и env.example в пустой каталог.
 #
 #   scripts/compose/render.sh --images images.json --out DIR [--release] [--version X.Y.Z]
 #                             [--registry ghcr.io/fenicu] [--speech-model-repo REPO]
 #
 # images.json — вывод docker/compose/build-images.sh: { "<имя>": { "id": "sha256:…" } }
-# для hub, web, worker и speech; после публикации у каждого образа ещё "digest".
+# для hub, web, worker, speech и updater; после публикации у каждого образа ещё "digest".
 # Без --release образы ссылаются на локальные id (проверки и e2e до публикации), с
 # --release — на `${CANTERLOT_REGISTRY:-<registry>}/canterlot-<имя>@<digest>`: реестр
 # выбирается при запуске, digest одинаков во всех реестрах выпуска. Образ модели диктовки
@@ -21,7 +21,7 @@ templates="$repo/docker/compose/templates"
 # Базовый образ PostgreSQL — только по digest; тег для человека.
 postgres_image="postgres:18.6-trixie@sha256:e3d24f6906d0760bf4da0dae872415391ededefad23fd471c47dc53b0ddf3c42"
 default_model="gigaam-ml2-int8"
-names=(hub web worker speech)
+names=(hub web worker speech updater)
 
 usage() {
     sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2
@@ -99,12 +99,13 @@ fi
 
 label=${version:-local build}
 mkdir -p "$out"
-for file in compose.yaml compose.grpc.yaml compose.sandbox.yaml env.example; do
+for file in compose.yaml compose.grpc.yaml compose.sandbox.yaml compose.updater.yaml env.example; do
     sed \
         -e "s|@IMAGE_HUB@|${ref[hub]}|g" \
         -e "s|@IMAGE_WEB@|${ref[web]}|g" \
         -e "s|@IMAGE_WORKER@|${ref[worker]}|g" \
         -e "s|@IMAGE_SPEECH@|${ref[speech]}|g" \
+        -e "s|@IMAGE_UPDATER@|${ref[updater]}|g" \
         -e "s|@IMAGE_SPEECH_MODEL@|$model_repo:\${CANTERLOT_SPEECH_MODEL:-$default_model}|g" \
         -e "s|@IMAGE_POSTGRES@|$postgres_image|g" \
         -e "s|@SPEECH_MEM_LIMIT@|$mem_limit|g" \

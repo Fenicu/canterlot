@@ -8,13 +8,18 @@
 - каталоги npm-пакетов Claude Code, Codex, OpenCode и Pi, включая платформенные пакеты
   (`@anthropic-ai/claude-code-*`, `@openai/codex-*`, `@opencode/cli-*`, `opencode-*`);
 - исполняемые файлы и ссылки с именами `claude`, `codex`, `codex-*`, `opencode`, `pi`;
+- Docker CLI и его плагины (`docker`, `docker-compose`, `cli-plugins/docker-*`): они есть
+  только в образе updater, которому сокет Docker нужен по устройству;
 - кэш npm (`_cacache`) и любые архивы `*.tgz`;
 - whiteout, который удаляет что-то из перечисленного: значит, ниже оно было.
 
 Нечитаемый слой — ошибка, а не «чисто».
 
-    scan-layers.py IMAGE...           образы по имени или id (нужен docker)
-    scan-layers.py --archive FILE...  готовые архивы `docker image save`
+    scan-layers.py [--allow-docker] IMAGE...           образы по имени или id (нужен docker)
+    scan-layers.py [--allow-docker] --archive FILE...  готовые архивы `docker image save`
+
+`--allow-docker` снимает запрет только на Docker CLI: остальные находки остаются, и
+выпуск передаёт его ровно для образа updater.
 
 Код выхода: 0 — чисто, 1 — есть находки, 2 — образ или слой не прочитан.
 """
@@ -38,6 +43,8 @@ PACKAGE = re.compile(
     r')(/|$)'
 )
 BINARY = re.compile(r'^(claude|claude\.exe|codex|codex-.+|opencode|opencode\.exe|opencode2|pi)$')
+DOCKER = re.compile(r'^(docker|docker-compose|dockerd|docker-proxy|docker-init)$')
+DOCKER_PLUGIN = re.compile(r'(^|/)(cli-plugins|plugins)/docker-[^/]+$')
 CACHE = re.compile(r'(^|/)_cacache(/|$)')
 ZSTD_MAGIC = b'\x28\xb5\x2f\xfd'
 
@@ -46,7 +53,7 @@ class ScanError(Exception):
     pass
 
 
-def classify(path, executable):
+def classify(path, executable, allow_docker=False):
     """Причина находки для пути или None."""
     if PACKAGE.search(path):
         return 'cli package'
@@ -57,6 +64,11 @@ def classify(path, executable):
         return 'package archive'
     if executable and BINARY.match(base):
         return 'cli binary'
+    if not allow_docker:
+        if executable and DOCKER.match(base):
+            return 'docker cli'
+        if DOCKER_PLUGIN.search(path):
+            return 'docker cli plugin'
     return None
 
 
@@ -70,7 +82,7 @@ def whiteout_target(path):
     return None
 
 
-def scan_layer(fileobj, label, hits):
+def scan_layer(fileobj, label, hits, allow_docker=False):
     head = fileobj.read(4)
     fileobj.seek(0)
     if head == ZSTD_MAGIC:
@@ -86,14 +98,14 @@ def scan_layer(fileobj, label, hits):
                 path = path.rstrip('/')
                 target = whiteout_target(path)
                 if target is not None:
-                    reason = classify(target, executable=True)
+                    reason = classify(target, executable=True, allow_docker=allow_docker)
                     if reason:
                         hits.append(f'{label}: {target} (whiteout of {reason})')
                     continue
                 executable = (member.isfile() or member.issym() or member.islnk()) and bool(
                     member.mode & 0o111
                 )
-                reason = classify(path, executable)
+                reason = classify(path, executable, allow_docker=allow_docker)
                 if reason:
                     hits.append(f'{label}: {path} ({reason})')
     except (tarfile.TarError, EOFError, OSError) as error:
@@ -101,7 +113,7 @@ def scan_layer(fileobj, label, hits):
     return count
 
 
-def scan_archive(path, name):
+def scan_archive(path, name, allow_docker=False):
     hits = []
     try:
         outer = tarfile.open(path, mode='r:')
@@ -123,11 +135,11 @@ def scan_archive(path, name):
                 raise ScanError(f'{name}: layer {layer_name} is missing') from error
             if fileobj is None:
                 raise ScanError(f'{name}: layer {layer_name} is not a file')
-            entries += scan_layer(fileobj, f'{name} layer {index}', hits)
+            entries += scan_layer(fileobj, f'{name} layer {index}', hits, allow_docker)
     return hits, len(layers), entries
 
 
-def scan_image(ref):
+def scan_image(ref, allow_docker=False):
     with tempfile.TemporaryDirectory(prefix='scan-layers-') as tmp:
         path = os.path.join(tmp, 'image.tar')
         result = subprocess.run(
@@ -136,27 +148,34 @@ def scan_image(ref):
         )
         if result.returncode != 0:
             raise ScanError(f'{ref}: docker image save failed: {result.stderr.strip()}')
-        return scan_archive(path, ref)
+        return scan_archive(path, ref, allow_docker)
 
 
 def main(argv):
     archives = False
+    allow_docker = False
     targets = []
     for arg in argv:
         if arg == '--archive':
             archives = True
+        elif arg == '--allow-docker':
+            allow_docker = True
         elif arg in ('-h', '--help'):
             print(__doc__)
             return 0
         else:
             targets.append(arg)
     if not targets:
-        print('usage: scan-layers.py IMAGE... | --archive FILE...', file=sys.stderr)
+        print('usage: scan-layers.py [--allow-docker] IMAGE... | --archive FILE...', file=sys.stderr)
         return 2
     found = False
     for target in targets:
         try:
-            hits, layers, entries = (scan_archive(target, target) if archives else scan_image(target))
+            hits, layers, entries = (
+                scan_archive(target, target, allow_docker)
+                if archives
+                else scan_image(target, allow_docker)
+            )
         except ScanError as error:
             print(f'scan-layers: {error}', file=sys.stderr)
             return 2
@@ -166,7 +185,8 @@ def main(argv):
             found = True
             print(f'FAIL {target}: {len(hits)} hits in {layers} layers')
         else:
-            print(f'clean {target}: {layers} layers, {entries} entries')
+            note = ' (docker CLI allowed)' if allow_docker else ''
+            print(f'clean {target}: {layers} layers, {entries} entries{note}')
     return 1 if found else 0
 
 

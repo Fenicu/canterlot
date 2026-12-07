@@ -4,8 +4,8 @@
 #
 #   scripts/compose/release-assets.sh --dist DIR --images images.json --version X.Y.Z
 #
-# В DIR/publish кладутся compose.yaml, compose.grpc.yaml, compose.sandbox.yaml и
-# env.example; DIR/assets.inventory — по одному имени файла выпуска на строку, ровно их
+# В DIR/publish кладутся compose.yaml, compose.grpc.yaml, compose.sandbox.yaml,
+# compose.updater.yaml и env.example; DIR/assets.inventory — по одному имени файла выпуска на строку, ровно их
 # загружает scripts/publish-release.sh. Контрольные суммы переписываются по порядку:
 # сначала внутренние (DIR/publish/SHA256SUMS — все файлы выпуска), потом внешние
 # (DIR/SHA256SUMS — весь dist). Новые суммы получают только перечисленные здесь файлы:
@@ -16,7 +16,7 @@ set -euo pipefail
 export LC_ALL=C
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-compose=(compose.yaml compose.grpc.yaml compose.sandbox.yaml env.example)
+compose=(compose.yaml compose.grpc.yaml compose.sandbox.yaml compose.updater.yaml env.example)
 
 usage() {
     echo "usage: release-assets.sh --dist DIR --images images.json --version X.Y.Z" >&2

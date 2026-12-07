@@ -1,0 +1,48 @@
+# canterlot @VERSION@: необязательный override обновления по кнопке. Контейнер updater
+# получает сокет Docker и каталог установки, поэтому он равносилен root на хосте: включайте
+# файл, только если это приемлемо. Включается в `.env`:
+#   COMPOSE_FILE=compose.yaml:compose.updater.yaml
+# и `docker compose up -d`. Отключается удалением файла из COMPOSE_FILE и
+# `docker compose up -d --remove-orphans`.
+services:
+  # `canterlot updater serve`: сокет только для хаба, проверка выпуска, пересоздание стека
+  # отдельным helper-контейнером. TCP-портов нет.
+  updater:
+    image: @IMAGE_UPDATER@
+    command: ["canterlot", "updater", "serve"]
+    user: "0:0"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      # Compose раскрывает `~` в путях томов по HOME хоста; без него обновление откажет.
+      CANTERLOT_HOST_HOME: ${HOME}
+      # Источник выпусков для проверок; в обычной установке пусто — GitHub.
+      CANTERLOT_RELEASE_BASE: ${CANTERLOT_RELEASE_BASE:-}
+    # Docker CLI пишет временные файлы, а корень контейнера только для чтения.
+    tmpfs:
+      - /tmp
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Тот же каталог на хосте, что и каталог проекта: helper заменяет файлы по этим путям.
+      - .:/install:ro
+      # Сокет для хаба; пустой том наследует 0750 root:980 из образа.
+      - updater-run:/run/updater
+      # Запись прогона, скачанные файлы и журналы helper.
+      - updater-state:/state
+    networks: [updater-egress]
+    restart: unless-stopped
+
+  # Хаб читает сокет обновления; писать в него может только updater.
+  hub:
+    volumes:
+      - updater-run:/run/updater:ro
+
+networks:
+  # Своя сеть: обновление ходит только наружу, к выпускам, и не видит сети стека.
+  updater-egress: {}
+
+volumes:
+  updater-run:
+  updater-state:

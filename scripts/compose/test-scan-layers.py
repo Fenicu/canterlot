@@ -124,6 +124,33 @@ class ArchiveRules(unittest.TestCase):
             with self.subTest(path=path):
                 self.assert_hit({path: (b'\x7fELF', 0o755)}, path)
 
+    def test_docker_cli_fails_outside_the_updater_image(self):
+        for path in (
+            'usr/bin/docker',
+            'usr/local/bin/docker',
+            'usr/bin/docker-compose',
+            'usr/libexec/docker/cli-plugins/docker-compose',
+            'usr/lib/docker/cli-plugins/docker-compose',
+        ):
+            with self.subTest(path=path):
+                self.assert_hit({path: (b'\x7fELF', 0o755)}, path)
+
+    def test_docker_cli_is_allowed_only_with_the_flag(self):
+        path = os.path.join(self.dir.name, 'image.tar')
+        archive(path, [layer(BASE), layer({'usr/bin/docker': (b'\x7fELF', 0o755)})])
+        refused = scan('--archive', path)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        allowed = scan('--allow-docker', '--archive', path)
+        self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+        self.assertIn('clean', allowed.stdout)
+
+    def test_allow_docker_does_not_allow_agent_cli(self):
+        path = os.path.join(self.dir.name, 'image.tar')
+        archive(path, [layer({'usr/local/bin/codex': (b'\x7fELF', 0o755)})])
+        result = scan('--allow-docker', '--archive', path)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn('codex', result.stdout)
+
     def test_npm_cache_and_archives_fail(self):
         for path in (
             'home/canterlot/.npm/_cacache/content-v2/sha512/ab/cd/0123',

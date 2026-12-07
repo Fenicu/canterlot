@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Самотест scripts/compose/render.sh: шаблоны рендерятся в обоих режимах, а
 # `docker compose config` принимает итог для каждого сочетания override-файлов (база,
-# +grpc, +sandbox, диктовка выключена) и показывает ожидаемые порты, сети и пользователей.
+# +grpc, +sandbox, +updater, диктовка выключена) и показывает ожидаемые порты, сети и
+# пользователей. Файл обновления отдельно: у него нет портов, сокет Docker только у него
+# и только на чтение установка.
 # Демон docker не нужен: `config` работает и у отдельного docker-compose. Без compose
 # остаются только проверки текста, и тест говорит об этом.
 #
@@ -25,7 +27,8 @@ cat >"$tmp/images.json" <<EOF
   "hub": { "id": "sha256:$(hex 1)", "digest": "sha256:$(hex 11)" },
   "web": { "id": "sha256:$(hex 2)", "digest": "sha256:$(hex 12)" },
   "worker": { "id": "sha256:$(hex 3)", "digest": "sha256:$(hex 13)" },
-  "speech": { "id": "sha256:$(hex 4)", "digest": "sha256:$(hex 14)" }
+  "speech": { "id": "sha256:$(hex 4)", "digest": "sha256:$(hex 14)" },
+  "updater": { "id": "sha256:$(hex 5)", "digest": "sha256:$(hex 15)" }
 }
 EOF
 jq 'del(.web.digest)' "$tmp/images.json" >"$tmp/no-digest.json"
@@ -43,7 +46,7 @@ if bash "$render" --images "$tmp/images.json" --out "$tmp/local" 2>/dev/null; th
 fi
 
 for dir in local release; do
-    for file in compose.yaml compose.grpc.yaml compose.sandbox.yaml env.example; do
+    for file in compose.yaml compose.grpc.yaml compose.sandbox.yaml compose.updater.yaml env.example; do
         [[ -f "$tmp/$dir/$file" ]] || fail "$dir: нет $file"
     done
     if grep -n '@[A-Z_]*@' "$tmp/$dir"/compose*.yaml "$tmp/$dir/env.example"; then
@@ -51,12 +54,15 @@ for dir in local release; do
     fi
 done
 grep -q "image: sha256:$(hex 1)\$" "$tmp/local/compose.yaml" || fail 'local: hub не по id'
+grep -q "image: sha256:$(hex 5)\$" "$tmp/local/compose.updater.yaml" || fail 'local: updater не по id'
 # Реестр выбирается переменной, digest один в обоих реестрах.
 registry="\${CANTERLOT_REGISTRY:-ghcr.io/fenicu}"
 grep -qF "image: $registry/canterlot-hub@sha256:$(hex 11)" "$tmp/release/compose.yaml" \
     || fail 'release: hub не по digest из выбираемого реестра'
 grep -qF "image: $registry/canterlot-speech@sha256:$(hex 14)" "$tmp/release/compose.yaml" \
     || fail 'release: speech не по digest из выбираемого реестра'
+grep -qF "image: $registry/canterlot-updater@sha256:$(hex 15)" "$tmp/release/compose.updater.yaml" \
+    || fail 'release: updater не по digest из выбираемого реестра'
 grep -qF "image: $registry/canterlot-speech-model:\${CANTERLOT_SPEECH_MODEL:-gigaam-ml2-int8}" "$tmp/release/compose.yaml" \
     || fail 'release: образ модели не из выбираемого реестра'
 grep -qx '#CANTERLOT_REGISTRY=ghcr.io/fenicu' "$tmp/release/env.example" || fail 'env.example: нет CANTERLOT_REGISTRY'
@@ -182,6 +188,52 @@ if config release >"$tmp/release.json"; then
     check_base "$tmp/release.json" release
 else
     fail 'release: compose config упал'
+fi
+head -n1 "$tmp/release/compose.updater.yaml" | grep -q '^# canterlot 9\.8\.7:' \
+    || fail 'release: в заголовке compose.updater.yaml нет версии'
+head -n1 "$tmp/local/compose.updater.yaml" | grep -q '^# canterlot local build:' \
+    || fail 'local: в заголовке compose.updater.yaml нет версии'
+
+# Файл обновления: служба updater, своя сеть, сокет Docker, установка только на чтение и
+# том с сокетом у хаба. Портов у updater нет, корень только для чтения.
+if config local -f compose.yaml -f compose.updater.yaml >"$tmp/updater.json"; then
+    jq -e '.services.updater.image == "sha256:0000000000000000000000000000000000000000000000000000000000000005"' \
+        "$tmp/updater.json" >/dev/null || fail 'updater: образ не из локального id'
+    jq -e '.services.updater.command == ["canterlot","updater","serve"]' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: команда'
+    jq -e '.services.updater.user == "0:0" and .services.updater.read_only == true' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: пользователь или корень только для чтения'
+    jq -e '.services.updater.cap_drop == ["ALL"] and .services.updater.ports == null' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: права или порты'
+    jq -e '.services.updater.security_opt == ["no-new-privileges:true"]' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: no-new-privileges'
+    jq -e '(.services.updater.networks | keys) == ["updater-egress"]' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: сеть'
+    jq -e '.networks["updater-egress"].internal != true' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: сеть не выпускает наружу'
+    jq -e '[.services.updater.volumes[] | select(.source == "/var/run/docker.sock" and .target == "/var/run/docker.sock")] | length == 1' \
+        "$tmp/updater.json" >/dev/null || fail 'updater: нет сокета Docker'
+    jq -e '[.services.updater.volumes[] | select(.target == "/install")][0].read_only == true' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: установка не только на чтение'
+    jq -e '[.services.updater.volumes[] | select(.target == "/run/updater")][0].source == "updater-run"' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: том сокета не updater-run'
+    jq -e '[.services.updater.volumes[] | select(.target == "/state")][0].source == "updater-state"' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: том состояния не updater-state'
+    jq -e --arg home "$HOME" '.services.updater.environment.CANTERLOT_HOST_HOME == $home' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: CANTERLOT_HOST_HOME не из HOME'
+    jq -e '.services.updater.environment.CANTERLOT_RELEASE_BASE == ""' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: CANTERLOT_RELEASE_BASE не пуст по умолчанию'
+    jq -e '[.services.hub.volumes[] | select(.target == "/run/updater")][0].read_only == true' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: хаб не получает сокет только на чтение'
+    jq -e '[.services | keys[]] | index("updater")' "$tmp/updater.json" >/dev/null \
+        || fail 'updater: службы нет в объединённом файле'
+else
+    fail 'updater: compose config упал'
+fi
+if config local >"$tmp/no-updater.json" && jq -e '[.services | keys[]] | index("updater") | not' "$tmp/no-updater.json" >/dev/null; then
+    :
+else
+    fail 'updater: служба появилась без compose.updater.yaml'
 fi
 
 # Оба реестра выпуска: по умолчанию GHCR, с CANTERLOT_REGISTRY — реестр проекта; digest тот же.

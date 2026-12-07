@@ -917,7 +917,7 @@ case_end
 # ---------------------------------------------------------------- compose-установка
 # Фазы images, scan, compose-check, push-images, stage-assets и promote: настоящие
 # build-images.sh, scan-layers.py, render.sh и release-assets.sh, подменённые docker, regctl, gh.
-IMAGES=(hub web worker speech)
+IMAGES=(hub web worker speech updater)
 FIXTURE_TOKEN=fixture-gh-token-not-a-secret
 FORGEJO_REG=git.fenicu.com/fenicu
 GHCR_REG=ghcr.io/fenicu
@@ -957,7 +957,7 @@ for n in "${IMAGES[@]}"; do
 done
 assert_eq "$(jq -r '[.[] | has("digest")] | any' "${FAKE_ROOT}/state/compose-e2e-images.json")" "false" "no digest before the push"
 assert_eq "$(jq -r '.speech.digest' "${RDIR}/images-${RVER}.json")" "$(rstate image_speech_digest)" "images.json carries the digests after the push"
-assert_eq "$(calls_count 'docker local image save')" "4" "all four images scanned"
+assert_eq "$(calls_count 'docker local image save')" "5" "all five images scanned"
 assert_contains "${RDIR}/pilot-deploy-log.md" "${FORGEJO_REG}/canterlot-hub@$(rstate image_hub_digest)" "journal: the published digests"
 assert_contains "${RDIR}/pilot-deploy-log.md" "${GHCR_REG}/canterlot-hub@$(rstate image_hub_mirror_digest)" "journal: the mirrored digests"
 assert_eq "$(paste -sd' ' "${FAKE_ROOT}/state/logins-at-cutover")" "0 0" "no registry login on disk during the rehearsal and the real run"
@@ -971,14 +971,14 @@ cutover_plan "${HAPPY_PLAN[@]}"
 run_release ship "${RVER}"
 assert_eq "${RREL_RC}" "0" "exit 0"
 # В Forgejo пишет только docker, в GHCR latest переводится копией по digest.
-assert_eq "$(calls | grep -c "^docker local push ${FORGEJO_REG}/canterlot-[a-z]*:latest" || true)" "4" "latest of the project registry is pushed by docker"
-assert_eq "$(calls | grep -c "^regctl image copy ${GHCR_REG}/canterlot-[a-z]*@sha256:[0-9a-f]* ${GHCR_REG}/canterlot-[a-z]*:latest" || true)" "4" "latest of the mirror is a copy by digest"
+assert_eq "$(calls | grep -c "^docker local push ${FORGEJO_REG}/canterlot-[a-z]*:latest" || true)" "5" "latest of the project registry is pushed by docker"
+assert_eq "$(calls | grep -c "^regctl image copy ${GHCR_REG}/canterlot-[a-z]*@sha256:[0-9a-f]* ${GHCR_REG}/canterlot-[a-z]*:latest" || true)" "5" "latest of the mirror is a copy by digest"
 assert_eq "$(calls | grep -c "^regctl image copy [^ ]* git\.fenicu\.com/" || true)" "0" "regctl writes nothing to the project registry"
 for n in "${IMAGES[@]}"; do
     assert_contains "${FAKE_ROOT}/state/calls.log" "docker local tag $(rstate "image_${n}_id") ${FORGEJO_REG}/canterlot-${n}:latest" "${n}: the checked image becomes latest"
 done
 in_order "${FAKE_ROOT}/state/calls.log" "publish-release" "canterlot-hub:latest" && case_ok "latest after the publication" || case_fail "latest before the publication"
-assert_eq "$(calls | grep -c "^docker local push [^ ]*:${RVER}" || true)/$(calls | grep -c '^docker local push [^ ]*:latest' || true)" "4/4" "four version pushes and four of latest"
+assert_eq "$(calls | grep -c "^docker local push [^ ]*:${RVER}" || true)/$(calls | grep -c '^docker local push [^ ]*:latest' || true)" "5/5" "five version pushes and five of latest"
 teardown_case
 setup_release compose-latest-withheld
 cutover_plan "rehearse pass" "execute done soft_failures=1 soft_by_kind=pwa:1"
@@ -1006,7 +1006,7 @@ rm -f "${FAKE_ROOT}/state/copy-fail"
 : >"${FAKE_ROOT}/state/calls.log"
 run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "0" "continue: exit 0"
-assert_eq "$(calls | grep -c '^regctl image copy .*:latest' || true)/$(calls | grep -c '^docker local push .*:latest' || true)" "4/4" "continue: latest moved in both registries"
+assert_eq "$(calls | grep -c '^regctl image copy .*:latest' || true)/$(calls | grep -c '^docker local push .*:latest' || true)" "5/5" "continue: latest moved in both registries"
 assert_eq "$(calls_count 'cutover ')$(calls_count publish-release)$(calls_count "docker local push .*:${RVER}")" "000" "continue: nothing else re-run"
 assert_eq "$(rres status)" "done" "result: done"
 assert_no_token
@@ -1049,7 +1049,7 @@ rm -f "${FAKE_ROOT}/state/remote-digest-hub"
 : >"${FAKE_ROOT}/state/calls.log"
 run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "0" "matching digests: continue succeeds"
-assert_eq "$(calls_count "docker local push .*:${RVER}")" "2" "only the missing worker and speech are pushed"
+assert_eq "$(calls_count "docker local push .*:${RVER}")" "3" "only the missing worker, speech and updater are pushed"
 assert_eq "$(calls_count 'docker local build')$(calls_count 'compose-e2e')" "00" "images are not rebuilt or rechecked"
 teardown_case
 
@@ -1083,15 +1083,17 @@ cutover_plan "${HAPPY_PLAN[@]}"
 run_release ship "${RVER}"
 D="$(dist_dir)"
 assert_eq "$(LC_ALL=C sort "${D}/assets.inventory" | paste -sd' ')" \
-    "SHA256SUMS canterlot-${RVER}-x86_64-linux.tar.gz canterlot-csp-${RVER}.txt canterlot-hub-${RVER}-x86_64-linux-gnu.tar.gz canterlot-web-${RVER}.tar.gz canterlot-worker-${RVER}-x86_64-linux-gnu.tar.gz compose.grpc.yaml compose.sandbox.yaml compose.yaml env.example install.sh" \
+    "SHA256SUMS canterlot-${RVER}-x86_64-linux.tar.gz canterlot-csp-${RVER}.txt canterlot-hub-${RVER}-x86_64-linux-gnu.tar.gz canterlot-web-${RVER}.tar.gz canterlot-worker-${RVER}-x86_64-linux-gnu.tar.gz compose.grpc.yaml compose.sandbox.yaml compose.updater.yaml compose.yaml env.example install.sh" \
     "assets.inventory: one asset per line, with the compose files and env.example"
-for f in compose.yaml compose.grpc.yaml compose.sandbox.yaml env.example; do
+for f in compose.yaml compose.grpc.yaml compose.sandbox.yaml compose.updater.yaml env.example; do
     [ -f "${D}/publish/${f}" ] && case_ok "publish/${f}" || case_fail "no publish/${f}"
 done
-for n in "${IMAGES[@]}"; do
+for n in hub web worker speech; do
     assert_contains "${D}/publish/compose.yaml" "image: \${CANTERLOT_REGISTRY:-ghcr.io/fenicu}/canterlot-${n}@$(rstate "image_${n}_digest")" "compose.yaml pins ${n} by the registry digest"
 done
+assert_contains "${D}/publish/compose.updater.yaml" "image: \${CANTERLOT_REGISTRY:-ghcr.io/fenicu}/canterlot-updater@$(rstate image_updater_digest)" "compose.updater.yaml pins updater by the registry digest"
 assert_contains "${D}/publish/compose.yaml" "canterlot ${RVER}" "compose.yaml names the release"
+assert_contains "${D}/publish/compose.updater.yaml" "canterlot ${RVER}" "compose.updater.yaml names the release"
 teardown_case
 case_end
 
@@ -1104,7 +1106,7 @@ D="$(dist_dir)"
 assert_eq "$(awk '{print $2}' "${D}/publish/SHA256SUMS" | LC_ALL=C sort | paste -sd' ')" \
     "$(grep -vx SHA256SUMS "${D}/assets.inventory" | LC_ALL=C sort | paste -sd' ')" "inner list: every asset except itself"
 (cd "${D}" && sha256sum --quiet --strict -c SHA256SUMS) && case_ok "outer checksums verify" || case_fail "outer checksums"
-for f in ./publish/SHA256SUMS ./publish/compose.yaml ./publish/compose.grpc.yaml ./publish/compose.sandbox.yaml ./publish/env.example ./assets.inventory ./hub/bin/canterlot-hub; do
+for f in ./publish/SHA256SUMS ./publish/compose.yaml ./publish/compose.grpc.yaml ./publish/compose.sandbox.yaml ./publish/compose.updater.yaml ./publish/env.example ./assets.inventory ./hub/bin/canterlot-hub; do
     assert_eq "$(awk -v f="${f}" '$2 == f' "${D}/SHA256SUMS" | grep -c . || true)" "1" "outer list: ${f} exactly once"
 done
 # Повторный прогон фазы (после прерывания) не меняет ничего, а испорченный архив не
@@ -1464,7 +1466,7 @@ assert_eq "${RREL_RC}/$(rres status)" "0/done" "--continue after the visibility 
 WANT="$( for reg in "${FORGEJO_REG}" "${GHCR_REG}"; do
     for n in "${IMAGES[@]}"; do echo "${reg}/canterlot-${n}@$(rstate "image_${n}_digest")"; done
     echo "${reg}/canterlot-speech-model:gigaam-ml2-int8"; done | LC_ALL=C sort | paste -sd' ')"
-assert_eq "$(LC_ALL=C sort "${FAKE_ROOT}/state/anon-heads" 2>/dev/null | paste -sd' ')" "${WANT}" "anonymous: the four recorded digests and the speech model in both registries"
+assert_eq "$(LC_ALL=C sort "${FAKE_ROOT}/state/anon-heads" 2>/dev/null | paste -sd' ')" "${WANT}" "anonymous: the five recorded digests and the speech model in both registries"
 teardown_case
 case_end
 
@@ -1474,7 +1476,7 @@ setup_release compose-mirror
 cutover_plan "${HAPPY_PLAN[@]}"
 run_release ship "${RVER}"
 assert_eq "${RREL_RC}" "0" "exit 0"
-assert_eq "$(calls | grep -c "^docker local push git\.fenicu\.com/.*:${RVER}" || true)/$(calls | grep -c '^docker local push ghcr' || true)" "4/0" "docker pushes only to the project registry"
+assert_eq "$(calls | grep -c "^docker local push git\.fenicu\.com/.*:${RVER}" || true)/$(calls | grep -c '^docker local push ghcr' || true)" "5/0" "docker pushes only to the project registry"
 for n in "${IMAGES[@]}"; do
     D="$(rstate "image_${n}_digest")"
     assert_eq "$(rstate "image_${n}_mirror_digest")" "${D}" "${n}: both digests recorded and equal"
@@ -1482,7 +1484,7 @@ for n in "${IMAGES[@]}"; do
 done
 LAST_PUSH="$(grep -n "^docker local push [^ ]*:${RVER}" "${FAKE_ROOT}/state/calls.log" | tail -1 | cut -d: -f1)"
 FIRST_COPY="$(grep -n "^regctl image copy .* ${GHCR_REG}/" "${FAKE_ROOT}/state/calls.log" | head -1 | cut -d: -f1)"
-[ -n "${FIRST_COPY}" ] && [ "${LAST_PUSH}" -lt "${FIRST_COPY}" ] && case_ok "all four are in the project registry before the mirror" || case_fail "mirroring started early"
+[ -n "${FIRST_COPY}" ] && [ "${LAST_PUSH}" -lt "${FIRST_COPY}" ] && case_ok "all five are in the project registry before the mirror" || case_fail "mirroring started early"
 assert_no_token
 teardown_case
 case_end
@@ -1544,7 +1546,7 @@ rm -f "${FAKE_ROOT}/state/mirror-deny-worker"
 run_release ship "${RVER}" --continue
 assert_eq "${RREL_RC}" "0" "--continue succeeds"
 assert_eq "$(calls_count "docker local push .*:${RVER}")" "0" "nothing pushed again"
-assert_eq "$(calls | grep -c "^regctl image copy .* ${GHCR_REG}/canterlot-[a-z]*:${RVER}" || true)" "2" "only the missing mirrors"
+assert_eq "$(calls | grep -c "^regctl image copy .* ${GHCR_REG}/canterlot-[a-z]*:${RVER}" || true)" "3" "only the missing mirrors"
 teardown_case
 case_end
 
@@ -1633,13 +1635,18 @@ assert_contains "${FAKE_ROOT}/state/calls.log" "gh release download v1.0.5 " "th
 assert_eq "$(harness_call | grep -c -- '--previous-images' || true)" "1" "previous images passed"
 assert_eq "$(harness_call | grep -c -- '--allow-skip' || true)" "0" "no case may be skipped"
 k=0
-for n in "${IMAGES[@]}"; do
+for n in hub web worker speech; do
     k=$((k + 1))
     DIGEST="$(printf 'sha256:5%063d' "${k}")"
     assert_contains "${FAKE_ROOT}/state/calls.log" "docker local pull ghcr.io/fenicu/canterlot-${n}@${DIGEST}" "${n} pulled by the released digest"
     assert_eq "$(jq -r --arg n "${n}" '.[$n].id' "${FAKE_ROOT}/state/compose-e2e-previous.json" 2>/dev/null)" \
         "sha256:$(printf '%s' "pulled ghcr.io/fenicu/canterlot-${n}@${DIGEST}" | sha256sum | cut -d' ' -f1)" "${n}: the local image id"
 done
+# Прежний выпуск вышел до updater: его compose.yaml не закрепляет этот образ. Стенду он
+# нужен только чтобы отрендерить общий набор файлов, а старый стек его не запускает.
+assert_eq "$(jq -r '.updater.id' "${FAKE_ROOT}/state/compose-e2e-previous.json" 2>/dev/null)" \
+    "$(rstate image_updater_id)" "updater of the previous render is the candidate image"
+assert_eq "$(calls | grep -c 'docker local pull .*canterlot-updater' || true)" "0" "no previous updater image is pulled"
 teardown_case
 case_end
 
