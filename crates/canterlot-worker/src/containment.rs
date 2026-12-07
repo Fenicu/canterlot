@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use rustix::process::{self, Pid, Signal, WaitOptions};
+use rustix::process::{self, Pid, PidfdFlags, Signal, WaitOptions, pidfd_open, pidfd_send_signal};
 use tokio::process::Command;
 
 /// Метка группы в окружении CLI: её наследуют потомки, ушедшие в свои сессии, и она
@@ -163,6 +163,20 @@ fn parse_stat(pid: u32, text: &str) -> Result<Stat, ContainmentError> {
 
 pub fn start_ticks(pid: u32) -> Result<u64, ContainmentError> {
     Ok(stat(pid)?.member.start_ticks)
+}
+
+/// Сигнал участнику по pidfd: дескриптор держит процесс, поэтому номер, переиспользованный
+/// после проверки, не получит сигнал. Время старта перепроверяется после открытия: дескриптор
+/// мог указывать на прежний процесс, пока номер успел смениться.
+pub fn signal_member(member: &Member, signal: Signal) -> bool {
+    let Some(pid) = i32::try_from(member.pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    let Ok(descriptor) = pidfd_open(pid, PidfdFlags::empty()) else {
+        return false;
+    };
+    start_ticks(member.pid).is_ok_and(|ticks| ticks == member.start_ticks)
+        && pidfd_send_signal(&descriptor, signal).is_ok()
 }
 
 /// Процесс `pid` сам один из `roots` (pid и время старта) или потомок одного из них. Родитель

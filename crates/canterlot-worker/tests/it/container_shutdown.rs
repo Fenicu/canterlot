@@ -242,13 +242,8 @@ async fn sigterm_native_mode_unchanged() {
     busy.fixture.assert_same_processes(busy.identities);
     assert_eq!(job_state(&pool, busy.job).await.0, "running");
     // Уборка: задача не должна пережить тест.
-    for pid in canterlot_worker::jobs::state::session_members(leader) {
-        if let Some(pid) = i32::try_from(pid)
-            .ok()
-            .and_then(rustix::process::Pid::from_raw)
-        {
-            let _ = rustix::process::kill_process(pid, Signal::KILL);
-        }
+    for member in canterlot_worker::jobs::state::session_members(leader) {
+        let _ = canterlot_worker::containment::signal_member(&member, Signal::KILL);
     }
     busy.fixture.finish().await;
 }

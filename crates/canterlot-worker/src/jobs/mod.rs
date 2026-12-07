@@ -34,7 +34,7 @@ use canterlot_proto::{
         command::Kind, record_body::Body,
     },
 };
-use rustix::process::{Pid, Signal};
+use rustix::process::Signal;
 use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
@@ -897,10 +897,8 @@ impl Watcher {
             Some(at) if at.elapsed() >= self.manager.rt.cancel_grace => Signal::KILL,
             Some(_) => return,
         };
-        for pid in members {
-            if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
-                let _ = rustix::process::kill_process(pid, signal);
-            }
+        for member in members {
+            let _ = crate::containment::signal_member(&member, signal);
         }
     }
 

@@ -14,6 +14,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::containment::Member;
+
 /// Подкоманда воркера, которая ведёт одну попытку.
 pub const SHIM_ARG: &str = "job-shim";
 /// Отличает саму оболочку от её хранителя (`shim::keep`).
@@ -281,7 +283,7 @@ fn is_zombie(pid: u32) -> bool {
 /// Участники сессии лидера: сам лидер и всё, что он порождал и не вышло из сессии.
 /// Пока лидер жив, это его сессия; после смерти лидера номер сессии остаётся за её
 /// участниками, и пока они живы, ядро не отдаёт его другому процессу.
-pub fn session_members(leader: Leader) -> Vec<u32> {
+pub fn session_members(leader: Leader) -> Vec<Member> {
     // pid 1 в контейнере — docker-init, лидер сессии всех его процессов: сигнал туда
     // убил бы весь контейнер вместе с гейтом. Нули и единица не могут быть лидером
     // попытки, какой бы ни был записан в pid-файле номер.
@@ -294,6 +296,10 @@ pub fn session_members(leader: Leader) -> Vec<u32> {
         return Vec::new();
     };
     if leader.pid == own_sid {
+        return Vec::new();
+    }
+    // Номер уже принадлежит другому процессу: сессия с этим номером — его, а не попытки.
+    if crate::containment::start_ticks(leader.pid).is_ok_and(|ticks| ticks != leader.start_ticks) {
         return Vec::new();
     }
     let Ok(table) = crate::containment::process_table() else {
@@ -312,7 +318,7 @@ pub fn session_members(leader: Leader) -> Vec<u32> {
                 // Другой процесс с тем же номером, но иным временем старта — не наш лидер.
                 && (**pid != leader.pid || leader_alive)
         })
-        .map(|(pid, _)| *pid)
+        .map(|(_, stat)| stat.member.clone())
         .collect()
 }
 
@@ -468,7 +474,8 @@ mod tests {
                 pid: own_sid,
                 start_ticks: 1
             })
-            .contains(&pid),
+            .iter()
+            .any(|member| member.pid == pid),
             "сосед по сессии воркера не должен считаться участником"
         );
     }
@@ -484,12 +491,43 @@ mod tests {
             start_ticks: ticks,
         });
         assert!(
-            members.contains(&pid),
+            members.iter().any(|member| member.pid == pid),
             "лидер своей сессии — участник: {members:?}"
         );
         assert!(
-            !members.contains(&std::process::id()),
+            !members
+                .iter()
+                .any(|member| member.pid == std::process::id()),
             "сам воркер не должен быть участником"
+        );
+    }
+
+    #[test]
+    fn session_members_of_a_reused_leader_pid_are_empty() {
+        // Номер лидера занят другим процессом (старый вышел, номер переиспользован):
+        // сессия с этим номером уже чужая, и её участников убивать нельзя.
+        let mut child = ChildGuard(
+            Command::new("setsid")
+                .args(["sh", "-c", "echo ready; sleep 600 & sleep 600"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        BufReader::new(child.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert_eq!(line.trim(), "ready");
+        let pid = child.0.id();
+        let ticks = crate::containment::start_ticks(pid).unwrap();
+        let members = session_members(Leader {
+            pid,
+            start_ticks: ticks + 1,
+        });
+        assert!(
+            members.is_empty(),
+            "переиспользованный номер лидера не даёт участников: {members:?}"
         );
     }
 }
