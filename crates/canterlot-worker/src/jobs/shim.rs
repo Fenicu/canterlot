@@ -28,7 +28,7 @@ use super::{
     log::LogWriter,
     state::{
         self, ABANDONED, CANCEL, EXIT_CODE, LEASE_WAIT, Leader, STARTED, Spec, WORKDIR_REFUSED,
-        write_atomic, write_leader,
+        write_atomic, write_keeper, write_leader,
     },
     workdir,
 };
@@ -55,6 +55,18 @@ pub fn keep(dir: PathBuf) -> ExitCode {
     // Без этого потомки могли бы выйти из дерева задачи: тогда команда не запускается.
     if let Err(error) = rustix::process::set_child_subreaper(Pid::from_raw(1)) {
         eprintln!("job keeper cannot become a subreaper: {error}");
+        return ExitCode::from(2);
+    }
+    // Запись о хранителе раньше оболочки: без неё осиротевшие процессы задачи не опознать,
+    // и команда не запускается.
+    let pid = std::process::id();
+    let recorded = crate::containment::start_ticks(pid)
+        .map_err(|error| error.to_string())
+        .and_then(|start_ticks| {
+            write_keeper(&dir, Leader { pid, start_ticks }).map_err(|error| error.to_string())
+        });
+    if let Err(error) = recorded {
+        eprintln!("job keeper cannot record itself: {error}");
         return ExitCode::from(2);
     }
     // `/proc/self/exe`, а не путь: выкладка могла уже убрать файл релиза.

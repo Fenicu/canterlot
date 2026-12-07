@@ -605,8 +605,9 @@ async fn cancel_before_start_prevents_the_command_from_ever_running() {
     assert!(!harness.sink.kinds(&id).contains(&"started"));
 }
 
-/// TERM убивает оболочку, а команда его игнорирует: лидера сессии уже нет, и участников
-/// задачи опознаёт её хранитель. Отмена не подтверждается, пока они живы.
+/// Оболочку убили, а команда не слушает TERM: лидера сессии уже нет, воркер участников
+/// заранее не видел, и их опознаёт записанный хранитель. Отмена не подтверждается, пока
+/// они живы.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_kills_survivors_that_outlive_the_shim() {
     let harness = Harness::new().await;
@@ -620,6 +621,14 @@ async fn cancel_kills_survivors_that_outlive_the_shim() {
         .await;
     Harness::output_has(&mut chunks, "ready").await;
     let sleeper: i32 = fs::read_to_string(&pids).unwrap().trim().parse().unwrap();
+    let leader = canterlot_worker::jobs::state::read_leader(&harness.attempt_dir(&id)).unwrap();
+    canterlot_worker::containment::signal_member(
+        &canterlot_worker::containment::Member {
+            pid: leader.pid,
+            start_ticks: leader.start_ticks,
+        },
+        rustix::process::Signal::KILL,
+    );
     harness.cancel(&id).await;
     let finished = harness.finished(&id).await;
     assert_eq!(finished.outcome, JobOutcome::Canceled as i32);

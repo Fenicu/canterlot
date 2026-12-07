@@ -8,7 +8,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -28,6 +28,9 @@ pub const SHIM_KEPT_ARG: &str = "--kept";
 pub const SPEC: &str = "spec.json";
 /// Номер и время старта процесса-лидера сессии; пишется до запуска команды.
 pub const PID: &str = "pid";
+/// Номер, время старта и загрузка хранителя (`shim::keep`); пишет сам хранитель до запуска
+/// оболочки.
+pub const KEEPER: &str = "keeper";
 /// Попытка встала в строгую очередь аренды.
 pub const LEASE_WAIT: &str = "lease_wait";
 /// Команда пользователя запущена: миллисекунды UNIX.
@@ -184,13 +187,21 @@ pub struct Leader {
     pub start_ticks: u64,
 }
 
+pub fn write_keeper(dir: &Path, keeper: Leader) -> io::Result<()> {
+    write_identity(&dir.join(KEEPER), keeper)
+}
+
 /// Третьим полем идёт `boot_id` загрузки: после перезагрузки номер и даже время старта
 /// лидера могут совпасть с чужим процессом, а загрузка уже другая.
 pub fn write_leader(dir: &Path, leader: Leader) -> io::Result<()> {
+    write_identity(&dir.join(PID), leader)
+}
+
+fn write_identity(path: &Path, process: Leader) -> io::Result<()> {
     let boot = current_boot().unwrap_or_default();
     write_atomic(
-        &dir.join(PID),
-        format!("{} {} {boot}\n", leader.pid, leader.start_ticks).as_bytes(),
+        path,
+        format!("{} {} {boot}\n", process.pid, process.start_ticks).as_bytes(),
     )
 }
 
@@ -296,7 +307,7 @@ pub struct SessionMembers {
 /// Участники сессии лидера: сам лидер и всё, что он порождал и не вышло из сессии.
 /// Пока процесс лидера виден, это его сессия. Без него номера сессии мало: освободившийся
 /// номер мог получить чужой лидер и тоже уйти, поэтому доказательство — родство с
-/// хранителем этой попытки (`shim::keep`) или с участником, опознанным раньше.
+/// записанным хранителем этой попытки (`shim::keep`) или с участником, опознанным раньше.
 /// Ошибка — обход не удался: решать по такому ответу нельзя.
 pub fn session_members(leader: Leader, attempt: &Path) -> Result<SessionMembers, ContainmentError> {
     members_in(
@@ -336,11 +347,12 @@ pub(crate) fn members_in(
         return Ok(found);
     }
     let own_pid = std::process::id();
+    let keeper = read_keeper(attempt);
     for (pid, stat) in &table {
         if stat.zombie || stat.session != leader.pid || *pid == own_pid {
             continue;
         }
-        if held.is_some() || proven(stat, attempt, verified, &table) {
+        if held.is_some() || proven(stat, keeper.as_ref(), verified, &table) {
             found.members.push(stat.member.clone());
         } else {
             found.ambiguous = true;
@@ -349,13 +361,13 @@ pub(crate) fn members_in(
     Ok(found)
 }
 
-/// Участник опознан раньше, либо среди его предков опознанный участник или хранитель
-/// попытки. Хранитель держит `PR_SET_CHILD_SUBREAPER` и не выходит, пока жив хоть один
-/// потомок, поэтому осиротевшие процессы команды остаются под ним. Предок, ушедший посреди
-/// обхода, обрывает цепочку: участник пока неизвестен, решит следующий обход.
+/// Участник опознан раньше, либо среди его предков опознанный участник или записанный
+/// хранитель попытки. Хранитель держит `PR_SET_CHILD_SUBREAPER` и не выходит, пока жив хоть
+/// один потомок, поэтому осиротевшие процессы команды остаются под ним. Предок, ушедший
+/// посреди обхода, обрывает цепочку: участник пока неизвестен, решит следующий обход.
 fn proven(
     member: &Stat,
-    attempt: &Path,
+    keeper: Option<&Member>,
     verified: &HashSet<Member>,
     table: &HashMap<u32, Stat>,
 ) -> bool {
@@ -368,7 +380,7 @@ fn proven(
         let Some(info) = table.get(&parent) else {
             return false;
         };
-        if verified.contains(&info.member) || is_keeper(parent, attempt).unwrap_or(false) {
+        if verified.contains(&info.member) || keeper == Some(&info.member) {
             return true;
         }
         parent = info.parent;
@@ -376,15 +388,14 @@ fn proven(
     false
 }
 
-/// Командная строка хранителя: `<воркер> job-shim <каталог попытки>`. У самой оболочки
-/// есть ещё `--kept`, поэтому она хранителем не считается.
-fn is_keeper(pid: u32, attempt: &Path) -> io::Result<bool> {
-    let line = fs::read(format!("/proc/{pid}/cmdline"))?;
-    let mut arguments = line.split(|byte| *byte == 0).skip(1);
-    Ok(arguments.next() == Some(SHIM_ARG.as_bytes())
-        && arguments.next() == Some(attempt.as_os_str().as_bytes())
-        && arguments.next() == Some(&[][..])
-        && arguments.next().is_none())
+/// Хранитель из записи этой загрузки. Командной строке доверять нельзя: её может показать
+/// любой процесс, поэтому попытка без записи (прежний выпуск) хранителя не имеет.
+fn read_keeper(attempt: &Path) -> Option<Member> {
+    let text = fs::read_to_string(attempt.join(KEEPER)).ok()?;
+    let mut parts = text.split_whitespace();
+    let pid = parts.next()?.parse().ok()?;
+    let start_ticks = parts.next()?.parse().ok()?;
+    (parts.next()? == current_boot()?).then_some(Member { pid, start_ticks })
 }
 
 #[cfg(test)]
@@ -662,6 +673,89 @@ mod tests {
             "участник без хранителя попытки не наш: {found:?}"
         );
         assert!(found.ambiguous, "живой участник — не пустота");
+    }
+
+    #[test]
+    fn session_members_without_a_leader_are_proven_by_the_recorded_keeper() {
+        // Тест сам стоит хранителем: осиротевший потомок переходит к нему.
+        rustix::process::set_child_subreaper(rustix::process::Pid::from_raw(1)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let own = std::process::id();
+        let keeper = Leader {
+            pid: own,
+            start_ticks: crate::containment::start_ticks(own).unwrap(),
+        };
+        write_keeper(dir.path(), keeper).unwrap();
+        let mut session = Session::start();
+        let leader = session.leader();
+        session.leader.0.kill().unwrap();
+        session.leader.0.wait().unwrap();
+        let found = session_members(leader, dir.path()).unwrap();
+        assert_eq!(found.members, [session.descendant.clone()]);
+        assert!(!found.ambiguous);
+        // Тот же номер с другим временем старта — уже не хранитель.
+        write_keeper(
+            dir.path(),
+            Leader {
+                start_ticks: keeper.start_ticks + 1,
+                ..keeper
+            },
+        )
+        .unwrap();
+        let found = session_members(leader, dir.path()).unwrap();
+        assert!(found.members.is_empty() && found.ambiguous, "{found:?}");
+    }
+
+    #[test]
+    fn a_keeper_lookalike_by_command_line_is_not_trusted() {
+        // Командную строку `… job-shim <каталог>` может показать любой процесс; записи о
+        // хранителе нет, как у попытки прежнего выпуска.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(SHIM_ARG),
+            "import ctypes, subprocess, sys\n\
+             ctypes.CDLL(None).prctl(36, 1, 0, 0, 0)\n\
+             leader = subprocess.Popen(['setsid', 'sh', '-c', 'sleep 600 & echo $!; wait'],\n\
+             \x20   stdout=subprocess.PIPE, text=True)\n\
+             descendant = leader.stdout.readline().strip()\n\
+             leader.kill()\n\
+             leader.wait()\n\
+             print(leader.pid, descendant, flush=True)\n\
+             sys.stdin.read()\n",
+        )
+        .unwrap();
+        let mut lookalike = ChildGuard(
+            Command::new("python3")
+                .arg(SHIM_ARG)
+                .arg(dir.path())
+                .current_dir(dir.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut line = String::new();
+        BufReader::new(lookalike.0.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let pids: Vec<u32> = line
+            .split_whitespace()
+            .map(|pid| pid.parse().unwrap())
+            .collect();
+        let descendant = Member {
+            pid: pids[1],
+            start_ticks: crate::containment::start_ticks(pids[1]).unwrap(),
+        };
+        let found = session_members(
+            Leader {
+                pid: pids[0],
+                start_ticks: 1,
+            },
+            dir.path(),
+        )
+        .unwrap();
+        crate::containment::signal_member(&descendant, rustix::process::Signal::KILL);
+        assert!(found.members.is_empty() && found.ambiguous, "{found:?}");
     }
 
     #[test]
