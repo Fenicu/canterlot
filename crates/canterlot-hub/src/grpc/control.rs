@@ -19,6 +19,34 @@ fn accepted_secret_v2(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid) ->
         })
 }
 
+fn negotiated(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid, wanted: &str) -> bool {
+    state
+        .registry
+        .capabilities_for_connection(machine_id, connection_id)
+        .is_some_and(|capabilities| capabilities.iter().any(|capability| capability == wanted))
+}
+
+/// Настройка каталога OpenCode, если она изменилась с прошлой отправки. Первая проверка
+/// шлёт и отсутствие настройки: воркер мог помнить снятую, пока был не на связи.
+async fn opencode_setting_if_changed(
+    state: &HubGrpc,
+    machine_id: Uuid,
+    sent: &mut Option<Option<crate::opencode_catalog::OpenCodeSetting>>,
+) -> Result<Option<ControlDown>, sqlx::Error> {
+    let mut conn = state.pool.acquire().await?;
+    let current = crate::opencode_catalog::load(&mut conn, machine_id).await?;
+    if sent.as_ref() == Some(&current) {
+        return Ok(None);
+    }
+    let filter = current.as_ref().map(|setting| setting.to_message());
+    *sent = Some(current);
+    Ok(Some(ControlDown {
+        msg: Some(control_down::Msg::OpencodeCatalogSetting(
+            OpenCodeCatalogSetting { filter },
+        )),
+    }))
+}
+
 fn negotiated_runners(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid) -> bool {
     state
         .registry
@@ -36,8 +64,8 @@ enum Next {
     Ack(Option<Result<Option<JournalRangeAck>, Status>>),
     Inbound(Result<Option<ControlUp>, Status>),
     Command(Option<ControlDown>),
-    /// Пора сверить список раннеров несущей.
-    Runners,
+    /// Пора сверить то, что хаб шлёт по изменению: раннеры несущей и настройку OpenCode.
+    Periodic,
     #[cfg(feature = "fault-injection")]
     Fault(tonic::Code),
 }
@@ -141,6 +169,9 @@ impl WorkerControl for HubGrpc {
             // тик таймера приходит сразу, так что список уходит при подключении.
             let runners_enabled = negotiated_runners(&state, machine_id, connection_id);
             let mut runners_sent = super::runners::Sent::default();
+            let opencode_enabled = negotiated(&state, machine_id, connection_id,
+                crate::session::CAPABILITY_OPENCODE_CATALOG_V1);
+            let mut opencode_sent = None;
             let mut runners_tick = tokio::time::interval(state.timers.dispatch_sweep);
             runners_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
@@ -152,16 +183,27 @@ impl WorkerControl for HubGrpc {
                     ack = lane.next_ack() => Next::Ack(ack),
                     next = inbound.message() => Next::Inbound(next),
                     command = commands.recv() => Next::Command(command),
-                    _ = runners_tick.tick(), if runners_enabled => Next::Runners,
+                    _ = runners_tick.tick(), if runners_enabled || opencode_enabled => Next::Periodic,
                 };
                 match next {
-                    Next::Runners => {
-                        match state.runners_assigned_if_changed(machine_id, &mut runners_sent).await {
-                            Ok(Some(list)) => { yield checked(list)?; }
-                            Ok(None) => {}
-                            Err(error) => tracing::warn!(kind = "runners_assigned_database",
-                                error = %crate::dberr::describe(&error), machine_id = %machine_id,
-                                "runner list check failed"),
+                    Next::Periodic => {
+                        if runners_enabled {
+                            match state.runners_assigned_if_changed(machine_id, &mut runners_sent).await {
+                                Ok(Some(list)) => { yield checked(list)?; }
+                                Ok(None) => {}
+                                Err(error) => tracing::warn!(kind = "runners_assigned_database",
+                                    error = %crate::dberr::describe(&error), machine_id = %machine_id,
+                                    "runner list check failed"),
+                            }
+                        }
+                        if opencode_enabled {
+                            match opencode_setting_if_changed(&state, machine_id, &mut opencode_sent).await {
+                                Ok(Some(setting)) => { yield checked(setting)?; }
+                                Ok(None) => {}
+                                Err(error) => tracing::warn!(kind = "opencode_setting_database",
+                                    error = %crate::dberr::describe(&error), machine_id = %machine_id,
+                                    "OpenCode catalog setting check failed"),
+                            }
                         }
                     }
                     Next::Ack(ack) => {
@@ -246,6 +288,10 @@ impl WorkerControl for HubGrpc {
                             Some(control_up::Msg::McpServers(reply)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_MCP_SERVERS_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_mcp_servers(machine_id, reply);
+                            }
+                            Some(control_up::Msg::OpencodeCatalog(reply)) => {
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OPENCODE_CATALOG_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                state.registry.finish_opencode_catalog(machine_id, reply);
                             }
                             Some(control_up::Msg::McpConfigResult(reply)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_MCP_CONFIG_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}

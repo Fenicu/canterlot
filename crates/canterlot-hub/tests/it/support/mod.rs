@@ -3,6 +3,7 @@ pub mod cases;
 pub mod fake_yandex;
 pub mod locks;
 pub mod mmdb;
+pub mod opencode;
 #[cfg(feature = "fault-injection")]
 pub mod settings_process_guard;
 pub mod task3;

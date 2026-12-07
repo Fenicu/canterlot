@@ -369,6 +369,10 @@ fn exempt(method: &str, path: &str) -> bool {
         // Полная замена списка делегатов идемпотентна сама; проверка имён требует живой машины,
         // поэтому отдельного фикстура у маршрута нет.
         || (method == "PUT" && path.ends_with("/mcp-servers/delegation"))
+        // Настройка OpenCode: полная замена и сброс идемпотентны сами, предпросмотр ничего
+        // не меняет, а ответ каждого из них считает живая машина.
+        || (matches!(method, "PUT" | "DELETE") && path.ends_with("/opencode-catalog"))
+        || (method == "POST" && path.ends_with("/opencode-catalog/preview"))
         // Правки MCP несут секреты в теле: ключ идемпотентности хранил бы тело в базе.
         || (method == "POST" && path.ends_with("/mcp-servers"))
         || (matches!(method, "PUT" | "DELETE") && path.contains("/mcp-servers/"))

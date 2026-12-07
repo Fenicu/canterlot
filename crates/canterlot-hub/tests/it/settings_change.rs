@@ -18,7 +18,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::cases::{Snapshot, restore, run_cases};
+use crate::support::{
+    cases::{Snapshot, restore, run_cases},
+    opencode,
+};
 
 /// Провайдер, который не вызывается: тестам бюджета и блока нужен только факт настройки облака.
 struct IdleCloud;
@@ -2069,6 +2072,177 @@ async fn an_agent_schedule_is_rechecked_at_fire(pool: PgPool) {
 /// Предложения настроек от агента: одобрение маршрутизации, агент не решает сам, одно
 /// открытое предложение, секрет в пресете, предел в час.
 /// Перед каждым случаем база возвращается к снимку пустой базы.
+async fn stored_opencode(f: &Fx, machine: Uuid) -> Option<Value> {
+    sqlx::query_scalar("select setting from machine_opencode_catalog where machine_id=$1")
+        .bind(machine)
+        .fetch_optional(&f.pool)
+        .await
+        .unwrap()
+}
+
+fn only_free() -> Value {
+    json!({"providers": ["openrouter"], "only_free": true})
+}
+
+fn opencode_args(machine: Uuid, setting: Value, base_revision: &Value) -> Value {
+    json!({
+        "machine_id": machine,
+        "setting": setting,
+        "reason": "оставить только бесплатные",
+        "base_revision": base_revision,
+    })
+}
+
+async fn opencode_catalog_proposal_applies_on_allow(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let machine = f.add_machine(false).await;
+    let _worker = opencode::answering(&f.context.registry, machine);
+    let read = f
+        .call("settings.opencode", json!({"machine_id": machine}))
+        .await
+        .unwrap();
+    assert_eq!(read["machine_name"], "test-b");
+    assert_eq!(read["setting"], Value::Null);
+    assert_eq!(read["models"], 5);
+    assert_eq!(read["providers"][1]["id"], "openrouter");
+    assert_eq!(read["providers"][1]["free"], 1);
+    assert_eq!(read["local"]["providers"], json!(["openrouter"]));
+
+    let (request, payload) = f
+        .proposal(
+            "settings.propose_opencode",
+            opencode_args(machine, only_free(), &read["revision"]),
+        )
+        .await;
+    assert_eq!(payload["setting"], "opencode_catalog");
+    assert_eq!(payload["machine_id"], json!(machine));
+    assert_eq!(payload["machine_name"], "test-b");
+    assert_eq!(payload["before"], Value::Null);
+    assert_eq!(payload["local"]["providers"], json!(["openrouter"]));
+    assert_eq!(payload["after"]["only_free"], true);
+    assert_eq!(payload["models_before"], 5);
+    assert_eq!(payload["models_after"], 1);
+    assert_eq!(stored_opencode(&f, machine).await, None);
+
+    assert_eq!(f.decide(request, "allow").await, 200);
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let stored = stored_opencode(&f, machine).await.expect("setting saved");
+    assert_eq!(stored["only_free"], true);
+    assert_eq!(stored["providers"], json!(["openrouter"]));
+}
+
+async fn declined_and_expired_opencode_proposals_change_nothing(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    // Машина не на связи: предложить можно, счётчиков моделей нет.
+    let machine = f.add_machine(false).await;
+    let read = f
+        .call("settings.opencode", json!({"machine_id": machine}))
+        .await
+        .unwrap();
+    assert_eq!(read["unavailable_reason"], "machine_unavailable");
+    let args = opencode_args(machine, only_free(), &read["revision"]);
+
+    let (expired, payload) = f.proposal("settings.propose_opencode", args.clone()).await;
+    assert_eq!(payload["models_after"], Value::Null);
+    f.run_job_by_action("settings_expire", Utc::now() + chrono::TimeDelta::hours(25))
+        .await;
+    assert_eq!(f.request_state(expired).await, "expired");
+
+    let (declined, _) = f.proposal("settings.propose_opencode", args).await;
+    assert_eq!(f.decide(declined, "deny").await, 200);
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(declined).await, "declined");
+    assert_eq!(stored_opencode(&f, machine).await, None);
+}
+
+async fn opencode_proposals_are_checked_before_the_card(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let machine = f.add_machine(false).await;
+    let _worker = opencode::answering(&f.context.registry, machine);
+    let read = f
+        .call("settings.opencode", json!({"machine_id": machine}))
+        .await
+        .unwrap();
+    let revision = &read["revision"];
+    let refused = async |args: Value| {
+        f.call("settings.propose_opencode", args)
+            .await
+            .expect_err("refused")
+    };
+    // Те же правила, что у CANTERLOT_OPENCODE_*.
+    for setting in [
+        json!({"providers": ["openrouter"], "provider_models": {"openrouter": ["gpt*mini"]}}),
+        json!({"providers": [], "provider_models": {"openrouter": ["*:free"]}}),
+        json!({"providers": ["openrouter"], "default_model": "openai/some-model"}),
+        json!({"providers": ["has space"]}),
+    ] {
+        let error = refused(opencode_args(machine, setting.clone(), revision)).await;
+        assert!(
+            error.message.contains("opencode_catalog_invalid"),
+            "{setting}: {}",
+            error.message
+        );
+    }
+    let stale = refused(opencode_args(machine, only_free(), &json!(1))).await;
+    assert!(stale.message.contains("changed"), "{}", stale.message);
+    let same = refused(opencode_args(machine, Value::Null, revision)).await;
+    assert!(same.message.contains("identical"), "{}", same.message);
+    // Пропущенная настройка не означает сброс.
+    let missing = refused(json!({"reason": "r", "base_revision": revision})).await;
+    assert_eq!(missing.code.as_str(), "invalid_arguments");
+    // Своя машина сессии со старым воркером: без `machine_id` берётся она.
+    let old = f
+        .call_as(
+            f.conversation,
+            f.execution,
+            "settings.propose_opencode",
+            json!({"setting": only_free(), "reason": "r", "base_revision": revision}),
+        )
+        .await
+        .expect_err("old worker");
+    assert!(
+        old.message.contains("capability_missing"),
+        "{}",
+        old.message
+    );
+
+    f.proposal(
+        "settings.propose_opencode",
+        opencode_args(machine, only_free(), revision),
+    )
+    .await;
+    let second = refused(opencode_args(machine, json!({"providers": []}), revision)).await;
+    assert_eq!(second.code.as_str(), "rate_limited");
+}
+
+async fn owner_change_closes_the_opencode_card(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let machine = f.add_machine(false).await;
+    let read = f
+        .call("settings.opencode", json!({"machine_id": machine}))
+        .await
+        .unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose_opencode",
+            opencode_args(machine, only_free(), &read["revision"]),
+        )
+        .await;
+    f.put(
+        &format!("/api/v1/machines/{machine}/opencode-catalog"),
+        json!({"providers": ["anthropic"]}),
+    )
+    .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    assert_eq!(
+        stored_opencode(&f, machine).await.unwrap()["providers"],
+        json!(["anthropic"])
+    );
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
@@ -2115,5 +2289,9 @@ async fn settings_change_cases() {
         cloud_budget_owner_change_closes_as_setting_changed,
         cloud_block_clears_only_when_blocked,
         cloud_settings_are_refused_when_not_configured,
+        opencode_catalog_proposal_applies_on_allow,
+        declined_and_expired_opencode_proposals_change_nothing,
+        opencode_proposals_are_checked_before_the_card,
+        owner_change_closes_the_opencode_card,
     );
 }

@@ -94,6 +94,8 @@ pub const TOOLS: &[&str] = &[
     "settings.propose_routing",
     "settings.propose_whitelist",
     "settings.propose_preset",
+    "settings.opencode",
+    "settings.propose_opencode",
     "job.run",
     "job.status",
     "job.log",
@@ -616,6 +618,10 @@ pub async fn call(
         }
         "settings.propose_preset" => {
             settings_change::propose_preset(context, caller, arguments).await
+        }
+        "settings.opencode" => settings_change::read_opencode(context, caller, arguments).await,
+        "settings.propose_opencode" => {
+            settings_change::propose_opencode(context, caller, arguments).await
         }
         "job.run" => inplace_jobs::run(context, caller, arguments).await,
         "job.status" => inplace_jobs::status(context, caller, arguments).await,

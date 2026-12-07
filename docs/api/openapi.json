@@ -12746,6 +12746,330 @@
         }
       }
     },
+    "/api/v1/machines/{id}/opencode-catalog": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get__api_v1_machines__id__opencode_catalog",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Настройка моделей OpenCode и то, что о них знает воркер",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCodeCatalogView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Машины нет у владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "put__api_v1_machines__id__opencode_catalog",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenCodeSetting"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Настройка сохранена",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCodeCatalogView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Негодное поле",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "409": {
+            "description": "Воркер без возможности",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "delete__api_v1_machines__id__opencode_catalog",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Настройка снята: действуют значения worker.toml",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCodeCatalogView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Машины нет у владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/machines/{id}/opencode-catalog/preview": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post__api_v1_machines__id__opencode_catalog_preview",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OpenCodePreviewBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Каталог, который дала бы такая настройка",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenCodePreviewView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Негодное поле",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "409": {
+            "description": "Воркер без возможности или машина недоступна",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/machines/{id}/owner-instructions": {
       "get": {
         "tags": [
@@ -26105,6 +26429,158 @@
           }
         }
       },
+      "OpenCodeCatalogView": {
+        "type": "object",
+        "required": [
+          "available",
+          "providers",
+          "models"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "Воркер на связи, умеет настройку и знает каталог OpenCode."
+          },
+          "local": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OpenCodeSetting",
+                "description": "Значения worker.toml этой машины."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Идентификаторы каталога при действующей настройке."
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OpenCodeProvider"
+            }
+          },
+          "setting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OpenCodeSetting",
+                "description": "Настройка из приложения; `null` — действуют значения worker.toml."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unavailable_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`machine_unavailable`, `capability_missing`, `not_configured` или\n`catalog_unavailable`."
+          }
+        }
+      },
+      "OpenCodePreviewBody": {
+        "type": "object",
+        "properties": {
+          "setting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OpenCodeSetting",
+                "description": "`null` — как после сброса: значения worker.toml."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "OpenCodePreviewView": {
+        "type": "object",
+        "required": [
+          "models"
+        ],
+        "properties": {
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "OpenCodeProvider": {
+        "type": "object",
+        "description": "Провайдер машины, чьи модели отдаёт OpenCode.",
+        "required": [
+          "id",
+          "models",
+          "free"
+        ],
+        "properties": {
+          "free": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Сколько из них бесплатных.",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string"
+          },
+          "models": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "OpenCodeSetting": {
+        "type": "object",
+        "description": "Значения тех же смыслов, что ключи `[opencode]`, плюс «только бесплатные».",
+        "required": [
+          "providers"
+        ],
+        "properties": {
+          "default_model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`provider/model`, идущая первой; `null` — порядок задаёт OpenCode."
+          },
+          "only_free": {
+            "type": "boolean"
+          },
+          "provider_models": {
+            "type": "object",
+            "description": "Шаблоны идентификаторов по провайдеру; провайдер без записи отдаёт все модели.",
+            "additionalProperties": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Провайдеры сверх `opencode-go`, который включён всегда."
+          }
+        },
+        "additionalProperties": false
+      },
       "Opened": {
         "type": "object",
         "required": [
@@ -30798,6 +31274,40 @@
           "before": {
             "description": "Текущее значение; у пресета — старый текст, у новой заготовки или расписания — `null`."
           },
+          "local": {
+            "description": "Только для `opencode_catalog`: значения worker.toml, когда машина их сообщила."
+          },
+          "machine_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Только для `opencode_catalog`: машина и её имя."
+          },
+          "machine_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "models_after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "models_before": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Только для `opencode_catalog`: сколько моделей в каталоге сейчас и станет.",
+            "minimum": 0
+          },
           "preset_id": {
             "type": [
               "string",
@@ -30819,7 +31329,7 @@
           },
           "setting": {
             "type": "string",
-            "description": "`routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,\n`limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,\n`agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet`, `schedule`,\n`cloud_budget` или `cloud_block` — дискриминант `SettingsProposal`."
+            "description": "`routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,\n`limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,\n`agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet`, `schedule`,\n`cloud_budget`, `cloud_block` или `opencode_catalog` — дискриминант\n`SettingsProposal`."
           },
           "snippet_id": {
             "type": [

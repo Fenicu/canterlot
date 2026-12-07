@@ -121,6 +121,10 @@ impl SettingId {
 
 /// Русское название по строке из payload карточки; `None` — неизвестный будущий вид.
 pub fn title_of(setting: &str) -> Option<&'static str> {
+    // У каталога OpenCode свои инструменты: в `SettingId` его нет.
+    if setting == "opencode_catalog" {
+        return Some("Модели OpenCode");
+    }
     SettingId::parse(setting).map(SettingId::title)
 }
 

@@ -2111,6 +2111,38 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/machines/{id}/opencode-catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_machines__id__opencode_catalog"];
+        put: operations["put__api_v1_machines__id__opencode_catalog"];
+        post?: never;
+        delete: operations["delete__api_v1_machines__id__opencode_catalog"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/machines/{id}/opencode-catalog/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_machines__id__opencode_catalog_preview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/machines/{id}/owner-instructions": {
         parameters: {
             query?: never;
@@ -5414,6 +5446,49 @@ export interface components {
             events: components["schemas"]["NudgeEventView"][];
             rule?: components["schemas"]["NudgeRuleView"] | null;
         };
+        OpenCodeCatalogView: {
+            /** @description Воркер на связи, умеет настройку и знает каталог OpenCode. */
+            available: boolean;
+            local?: components["schemas"]["OpenCodeSetting"] | null;
+            /** @description Идентификаторы каталога при действующей настройке. */
+            models: string[];
+            providers: components["schemas"]["OpenCodeProvider"][];
+            setting?: components["schemas"]["OpenCodeSetting"] | null;
+            /**
+             * @description `machine_unavailable`, `capability_missing`, `not_configured` или
+             *     `catalog_unavailable`.
+             */
+            unavailable_reason?: string | null;
+        };
+        OpenCodePreviewBody: {
+            setting?: components["schemas"]["OpenCodeSetting"] | null;
+        };
+        OpenCodePreviewView: {
+            models: string[];
+        };
+        /** @description Провайдер машины, чьи модели отдаёт OpenCode. */
+        OpenCodeProvider: {
+            /**
+             * Format: int32
+             * @description Сколько из них бесплатных.
+             */
+            free: number;
+            id: string;
+            /** Format: int32 */
+            models: number;
+        };
+        /** @description Значения тех же смыслов, что ключи `[opencode]`, плюс «только бесплатные». */
+        OpenCodeSetting: {
+            /** @description `provider/model`, идущая первой; `null` — порядок задаёт OpenCode. */
+            default_model?: string | null;
+            only_free?: boolean;
+            /** @description Шаблоны идентификаторов по провайдеру; провайдер без записи отдаёт все модели. */
+            provider_models?: {
+                [key: string]: string[];
+            };
+            /** @description Провайдеры сверх `opencode-go`, который включён всегда. */
+            providers: string[];
+        };
         Opened: {
             /** Format: date-time */
             expires_at: string;
@@ -6890,6 +6965,21 @@ export interface components {
             base_revision: number;
             /** @description Текущее значение; у пресета — старый текст, у новой заготовки или расписания — `null`. */
             before: unknown;
+            /** @description Только для `opencode_catalog`: значения worker.toml, когда машина их сообщила. */
+            local?: unknown;
+            /**
+             * Format: uuid
+             * @description Только для `opencode_catalog`: машина и её имя.
+             */
+            machine_id?: string | null;
+            machine_name?: string | null;
+            /** Format: int32 */
+            models_after?: number | null;
+            /**
+             * Format: int32
+             * @description Только для `opencode_catalog`: сколько моделей в каталоге сейчас и станет.
+             */
+            models_before?: number | null;
             /**
              * Format: uuid
              * @description Только для `preset`.
@@ -6905,7 +6995,8 @@ export interface components {
              * @description `routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,
              *     `limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,
              *     `agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet`, `schedule`,
-             *     `cloud_budget` или `cloud_block` — дискриминант `SettingsProposal`.
+             *     `cloud_budget`, `cloud_block` или `opencode_catalog` — дискриминант
+             *     `SettingsProposal`.
              */
             setting: string;
             /**
@@ -14759,6 +14850,208 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["McpConfigResponse"];
                 };
+            };
+            /** @description Воркер без возможности или машина недоступна */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_machines__id__opencode_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Настройка моделей OpenCode и то, что о них знает воркер */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenCodeCatalogView"];
+                };
+            };
+            /** @description Машины нет у владельца */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_machines__id__opencode_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OpenCodeSetting"];
+            };
+        };
+        responses: {
+            /** @description Настройка сохранена */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenCodeCatalogView"];
+                };
+            };
+            /** @description Негодное поле */
+            400: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Воркер без возможности */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    delete__api_v1_machines__id__opencode_catalog: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Настройка снята: действуют значения worker.toml */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenCodeCatalogView"];
+                };
+            };
+            /** @description Машины нет у владельца */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_machines__id__opencode_catalog_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OpenCodePreviewBody"];
+            };
+        };
+        responses: {
+            /** @description Каталог, который дала бы такая настройка */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OpenCodePreviewView"];
+                };
+            };
+            /** @description Негодное поле */
+            400: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Воркер без возможности или машина недоступна */
             409: {

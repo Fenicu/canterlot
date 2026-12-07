@@ -64,6 +64,8 @@ mod hung_rescue;
 mod nudge;
 #[path = "it/nudge_http.rs"]
 mod nudge_http;
+#[path = "it/opencode_catalog.rs"]
+mod opencode_catalog;
 #[path = "it/outbox.rs"]
 mod outbox;
 #[path = "it/plan_board.rs"]

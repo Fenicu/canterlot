@@ -60,6 +60,7 @@ pub mod message_snippets;
 pub mod model;
 pub mod model_resolution;
 pub mod notify;
+pub mod opencode_catalog;
 pub mod outbox;
 pub mod owner_auth;
 pub mod presence;

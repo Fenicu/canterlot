@@ -17,7 +17,7 @@ use canterlot_hub::{
     testkit::{self, TestHub, spawn_test_hub},
 };
 use canterlot_worker::{
-    adapter::opencode::replay::{Script, Step},
+    adapter::opencode::replay::{Reply, Script, Step},
     config::WorkerConfig,
     session::{SessionState, Worker, WorkerError},
     store::WorkerStore,
@@ -1006,5 +1006,68 @@ async fn plain_text_turn_yields_a_speed() {
         speed[0].first_token_ms.is_some(),
         "задержка первого токена: {speed:?}"
     );
+    stack.close().await;
+}
+
+/// Настройка из приложения доходит до настоящего воркера и меняет его каталог без
+/// перезапуска; сброс возвращает список из worker.toml.
+#[tokio::test]
+async fn the_app_setting_reaches_the_worker_and_reshapes_its_catalog() {
+    let pool = canterlot_hub::testkit::db().await;
+    let price =
+        |input: u32| json!([{"input": input, "output": input, "cache": {"read": 0, "write": 0}}]);
+    let model = |provider: &str, id: &str, input: u32| json!({"providerID": provider, "id": id, "name": id, "cost": price(input)});
+    let mut script = Script::from_capture("start_stream", None).with_recorded_models();
+    script.set_route(
+        "GET",
+        "/api/model",
+        vec![Reply {
+            body: Some(json!({"data": [
+                model("fake", "fake-1", 1),
+                model("openrouter", "a:free", 0),
+                model("openrouter", "b", 1),
+            ]})),
+            ..Default::default()
+        }],
+    );
+    let stack = Stack::start(pool.clone(), script).await;
+    let catalog = async |wanted: &[&str]| {
+        let found: Vec<String> = sqlx::query_scalar(
+            "select item->>'id' from machine_harnesses,
+                    jsonb_array_elements(models) with ordinality as list(item, position)
+             where machine_id = $1 and harness = 'opencode' order by position",
+        )
+        .bind(stack.machine_id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        found == wanted
+    };
+    until("worker.toml catalog", async || {
+        catalog(&["fake/fake-1"]).await
+    })
+    .await;
+
+    sqlx::query("insert into machine_opencode_catalog(machine_id, setting) values ($1, $2)")
+        .bind(stack.machine_id)
+        .bind(json!({"providers": ["openrouter"], "only_free": true,
+                     "provider_models": {}, "default_model": null}))
+        .execute(&pool)
+        .await
+        .unwrap();
+    until("filtered catalog", async || {
+        catalog(&["openrouter/a:free"]).await
+    })
+    .await;
+
+    sqlx::query("delete from machine_opencode_catalog where machine_id = $1")
+        .bind(stack.machine_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    until("catalog after reset", async || {
+        catalog(&["fake/fake-1"]).await
+    })
+    .await;
     stack.close().await;
 }

@@ -12,7 +12,8 @@ use canterlot_proto::{
     limits::{MAX_CLAUDE_HISTORIES, MAX_WORKDIR_SUGGESTIONS},
     worker::v1::{
         ClaudeHistories, ClaudeHistory, ControlDown, ListClaudeHistories, McpConfigRequest,
-        McpConfigResult, McpServersOverview, ProbePath, ReadOwnerInstructions, RequestMcpServers,
+        McpConfigResult, McpServersOverview, OpenCodeCatalogOverview, OpenCodeModelFilter,
+        ProbePath, ReadOwnerInstructions, RequestMcpServers, RequestOpenCodeCatalog,
         SuggestWorkdirs, WorkdirSuggestions, control_down,
     },
 };
@@ -185,6 +186,7 @@ type ProjectWaiters =
     Waiters<oneshot::Sender<canterlot_proto::worker::v1::ProjectInstructionsReply>>;
 type McpServersWaiters = Waiters<oneshot::Sender<McpServersOverview>>;
 type McpConfigWaiters = Waiters<oneshot::Sender<McpConfigResult>>;
+type OpenCodeWaiters = Waiters<oneshot::Sender<OpenCodeCatalogOverview>>;
 
 #[derive(Clone)]
 pub struct Registry {
@@ -207,6 +209,7 @@ pub struct Registry {
     projects: ProjectWaiters,
     mcp_servers: McpServersWaiters,
     mcp_config: McpConfigWaiters,
+    opencode_catalog: OpenCodeWaiters,
 }
 
 /// Снимает ожидание и на сроке, и при обрыве HTTP-запроса.
@@ -288,6 +291,7 @@ impl Registry {
             projects: Arc::default(),
             mcp_servers: Arc::default(),
             mcp_config: Arc::default(),
+            opencode_catalog: Arc::default(),
         }
     }
 
@@ -1064,6 +1068,69 @@ impl Registry {
             .mcp_servers
             .lock()
             .expect("mcp servers waiters lock")
+            .remove(&(machine_id, request_id));
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(reply);
+        }
+    }
+
+    /// Провайдеры и каталог OpenCode машины при фильтре предпросмотра; без фильтра —
+    /// действующий, а с `preview_local` — значения worker.toml. Ответ не хранится.
+    pub async fn machine_opencode_catalog(
+        &self,
+        machine_id: Uuid,
+        preview: Option<OpenCodeModelFilter>,
+        preview_local: bool,
+        wait: std::time::Duration,
+    ) -> Result<OpenCodeCatalogOverview, OwnerReadError> {
+        if self.session_info(machine_id).is_none() {
+            return Err(OwnerReadError::Unavailable);
+        }
+        if !self.has_capability(machine_id, CAPABILITY_OPENCODE_CATALOG_V1) {
+            return Err(OwnerReadError::CapabilityMissing);
+        }
+        let sender = self
+            .command_sender(machine_id)
+            .ok_or(OwnerReadError::Unavailable)?;
+        let request_id = Uuid::now_v7();
+        let key = (machine_id, request_id);
+        let (answer, answered) = oneshot::channel();
+        {
+            let mut waiters = self.opencode_catalog.lock().expect("opencode waiters lock");
+            let busy = waiters.keys().filter(|(id, _)| *id == machine_id).count();
+            if busy >= MAX_OWNER_READS_PER_MACHINE {
+                return Err(OwnerReadError::Unavailable);
+            }
+            waiters.insert(key, answer);
+        }
+        let _slot = waiter_slot(self.opencode_catalog.clone(), key, "opencode waiters lock");
+        let message = ControlDown {
+            msg: Some(control_down::Msg::RequestOpencodeCatalog(
+                RequestOpenCodeCatalog {
+                    request_id: request_id.to_string(),
+                    preview,
+                    preview_local,
+                },
+            )),
+        };
+        if sender.try_send(message).is_err() {
+            return Err(OwnerReadError::Unavailable);
+        }
+        tokio::time::timeout(wait, answered)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or(OwnerReadError::Unavailable)
+    }
+
+    pub fn finish_opencode_catalog(&self, machine_id: Uuid, reply: OpenCodeCatalogOverview) {
+        let Ok(request_id) = Uuid::parse_str(&reply.request_id) else {
+            return;
+        };
+        let waiter = self
+            .opencode_catalog
+            .lock()
+            .expect("opencode waiters lock")
             .remove(&(machine_id, request_id));
         if let Some(waiter) = waiter {
             let _ = waiter.send(reply);

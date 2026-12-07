@@ -16,6 +16,7 @@ use crate::{
     crunch::JobOutcome,
     delivery::SubmitError,
     events::{self, NewEvent, Scope},
+    opencode_catalog::{self, OpenCodeSetting},
     presets::{self, PresetPatch, PresetPurpose, PresetRef},
     requests::{self, RequestKind, RequestState},
     scheduler::ClaimedJob,
@@ -70,6 +71,19 @@ pub enum SettingsProposal {
     Schedule(owner_settings::SettingChange),
     CloudBudget(owner_settings::SettingChange),
     CloudBlock(owner_settings::SettingChange),
+    OpencodeCatalog {
+        machine_id: Uuid,
+        machine_name: String,
+        /// Настройка из приложения; `None` — действуют значения worker.toml.
+        before: Option<OpenCodeSetting>,
+        after: Option<OpenCodeSetting>,
+        /// Значения worker.toml, если машина была на связи.
+        local: Option<OpenCodeSetting>,
+        models_before: Option<u32>,
+        models_after: Option<u32>,
+        reason: String,
+        base_revision: i64,
+    },
 }
 
 /// Описание payload для OpenAPI: точный JSON-контракт карточке #200 задаёт `SettingsProposal`.
@@ -78,7 +92,8 @@ pub struct SettingsChangePayload {
     /// `routing`, `whitelist`, `preset`, `provider_billing`, `limit_display`,
     /// `limit_thresholds`, `owner_reserve`, `hibernate`, `prompt_suggestions`,
     /// `agent_reminders`, `claude_auto_memory`, `dictation_terms`, `snippet`, `schedule`,
-    /// `cloud_budget` или `cloud_block` — дискриминант `SettingsProposal`.
+    /// `cloud_budget`, `cloud_block` или `opencode_catalog` — дискриминант
+    /// `SettingsProposal`.
     pub setting: String,
     pub reason: String,
     pub base_revision: i64,
@@ -94,6 +109,14 @@ pub struct SettingsChangePayload {
     pub snippet_id: Option<Uuid>,
     /// Только для `schedule`: правка этого расписания; без поля создаётся новое.
     pub schedule_id: Option<Uuid>,
+    /// Только для `opencode_catalog`: машина и её имя.
+    pub machine_id: Option<Uuid>,
+    pub machine_name: Option<String>,
+    /// Только для `opencode_catalog`: значения worker.toml, когда машина их сообщила.
+    pub local: Option<Value>,
+    /// Только для `opencode_catalog`: сколько моделей в каталоге сейчас и станет.
+    pub models_before: Option<u32>,
+    pub models_after: Option<u32>,
 }
 
 impl SettingsProposal {
@@ -121,7 +144,8 @@ impl SettingsProposal {
         match self {
             Self::Routing { base_revision, .. }
             | Self::Whitelist { base_revision, .. }
-            | Self::Preset { base_revision, .. } => *base_revision,
+            | Self::Preset { base_revision, .. }
+            | Self::OpencodeCatalog { base_revision, .. } => *base_revision,
             Self::ProviderBilling(change)
             | Self::LimitDisplay(change)
             | Self::LimitThresholds(change)
@@ -217,7 +241,8 @@ async fn open_proposal(
                     and request_payload->>'setting' = $3
                     and coalesce(request_payload->>'preset_id',
                                  request_payload->>'snippet_id',
-                                 request_payload->>'schedule_id') is not distinct from $4))[1]
+                                 request_payload->>'schedule_id',
+                                 request_payload->>'machine_id') is not distinct from $4))[1]
            from requests where conversation_id=$1 and kind='settings_change'",
     )
     .bind(caller.conversation_id)
@@ -227,7 +252,8 @@ async fn open_proposal(
         payload["preset_id"]
             .as_str()
             .or_else(|| payload["snippet_id"].as_str())
-            .or_else(|| payload["schedule_id"].as_str()),
+            .or_else(|| payload["schedule_id"].as_str())
+            .or_else(|| payload["machine_id"].as_str()),
     )
     .fetch_one(&mut *tx)
     .await?;
@@ -444,6 +470,170 @@ pub async fn propose_preset(
             title: preset.summary.title,
             before,
             after: args.text,
+            reason: args.reason,
+            base_revision: args.base_revision,
+        },
+    )
+    .await
+}
+
+/// Сколько ждать воркер: инструмент агента не должен висеть из-за молчащей машины.
+const OPENCODE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenCodeReadArgs {
+    machine_id: Option<String>,
+}
+
+/// `null` — сброс к worker.toml; пропущенное поле не сбрасывает молча.
+fn required_setting<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<OpenCodeSetting>, D::Error> {
+    Option::deserialize(deserializer)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenCodeProposeArgs {
+    machine_id: Option<String>,
+    #[serde(deserialize_with = "required_setting")]
+    setting: Option<OpenCodeSetting>,
+    reason: String,
+    base_revision: i64,
+}
+
+struct OpenCodeMachine {
+    id: Uuid,
+    name: String,
+    setting: Option<OpenCodeSetting>,
+}
+
+/// Машина владельца и её настройка; без `machine_id` — машина самой сессии.
+async fn opencode_machine(
+    context: &ToolContext,
+    caller: &Caller,
+    machine_id: Option<&str>,
+) -> Result<OpenCodeMachine, ToolError> {
+    let id = match machine_id {
+        Some(raw) => Uuid::parse_str(raw).map_err(|_| invalid("machine_id must be a UUID"))?,
+        None => caller.machine_id,
+    };
+    let mut conn = context.pool.acquire().await?;
+    let name: Option<String> =
+        sqlx::query_scalar("select name from machines where id=$1 and owner_id=$2")
+            .bind(id)
+            .bind(caller.owner_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let name = name.ok_or_else(|| invalid("machine_not_found"))?;
+    let setting = opencode_catalog::load(&mut conn, id).await?;
+    Ok(OpenCodeMachine { id, name, setting })
+}
+
+/// Каталог машины при таком значении настройки; `None` — по worker.toml.
+async fn opencode_preview(
+    context: &ToolContext,
+    machine: Uuid,
+    setting: Option<&OpenCodeSetting>,
+) -> Result<canterlot_proto::worker::v1::OpenCodeCatalogOverview, crate::session::OwnerReadError> {
+    context
+        .registry
+        .machine_opencode_catalog(
+            machine,
+            setting.map(OpenCodeSetting::to_message),
+            setting.is_none(),
+            OPENCODE_WAIT,
+        )
+        .await
+}
+
+pub async fn read_opencode(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    let args: OpenCodeReadArgs = super::parse_arguments("settings.opencode", arguments)?;
+    let machine = opencode_machine(context, caller, args.machine_id.as_deref()).await?;
+    let reply = opencode_preview(context, machine.id, machine.setting.as_ref()).await;
+    let reason = crate::http::opencode_catalog::unavailable_reason(&reply);
+    let overview = reply.unwrap_or_default();
+    Ok(json!({
+        "machine_id": machine.id,
+        "machine_name": machine.name,
+        "setting": machine.setting,
+        "revision": opencode_catalog::revision(machine.setting.as_ref()),
+        "unavailable_reason": reason,
+        "providers": opencode_catalog::providers(&overview),
+        "local": overview.local.as_ref().map(OpenCodeSetting::from_message),
+        "models": reason.is_none().then_some(overview.models.len()),
+    }))
+}
+
+pub async fn propose_opencode(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    let args: OpenCodeProposeArgs = super::parse_arguments("settings.propose_opencode", arguments)?;
+    let after = args
+        .setting
+        .map(OpenCodeSetting::canonical)
+        .transpose()
+        .map_err(|field| invalid(format!("opencode_catalog_invalid: {field}")))?;
+    // Причина ложится в событие `request_opened` и в пуш владельцу: секрет туда нельзя.
+    if crate::memory::secrets::scan(&args.reason).is_some() {
+        return Err(invalid(
+            "reason looks_like_secret; ask the owner for secrets with secret_request instead of putting them in a proposal",
+        ));
+    }
+    let machine = opencode_machine(context, caller, args.machine_id.as_deref()).await?;
+    let revision = opencode_catalog::revision(machine.setting.as_ref());
+    if args.base_revision != revision {
+        return Err(invalid(
+            "the setting changed; read canterlot_opencode_catalog again",
+        ));
+    }
+    if after == machine.setting {
+        return Err(identical());
+    }
+    let before_reply = opencode_preview(context, machine.id, machine.setting.as_ref()).await;
+    let after_reply = opencode_preview(context, machine.id, after.as_ref()).await;
+    // Машине не на связи предложить можно, а старому воркеру и машине без OpenCode — нет.
+    match crate::http::opencode_catalog::unavailable_reason(&after_reply).as_deref() {
+        Some("capability_missing") => {
+            return Err(invalid(
+                "capability_missing: the worker of this machine is too old for this setting",
+            ));
+        }
+        Some("not_configured") => {
+            return Err(invalid("not_configured: this machine has no OpenCode"));
+        }
+        _ => {}
+    }
+    let count = |reply: &Result<canterlot_proto::worker::v1::OpenCodeCatalogOverview, _>| {
+        reply
+            .as_ref()
+            .ok()
+            .filter(|overview| overview.error.is_empty())
+            .and_then(|overview| u32::try_from(overview.models.len()).ok())
+    };
+    let local = after_reply
+        .as_ref()
+        .ok()
+        .and_then(|overview| overview.local.as_ref())
+        .map(OpenCodeSetting::from_message);
+    open_proposal(
+        context,
+        caller,
+        SettingsProposal::OpencodeCatalog {
+            machine_id: machine.id,
+            machine_name: machine.name,
+            before: machine.setting,
+            models_before: count(&before_reply),
+            models_after: count(&after_reply),
+            after,
+            local,
             reason: args.reason,
             base_revision: args.base_revision,
         },
@@ -1114,6 +1304,33 @@ async fn apply(
                 correlation,
             )
             .await;
+        }
+        SettingsProposal::OpencodeCatalog {
+            machine_id, after, ..
+        } => {
+            // Тот же замок строки машины, что у проверки ревизии параллельного решения.
+            let owned: Option<Uuid> = sqlx::query_scalar(
+                "select id from machines where id=$1 and owner_id=$2 for update",
+            )
+            .bind(machine_id)
+            .bind(owner)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if owned.is_none() {
+                return Ok(invalid("the machine no longer exists".to_owned()));
+            }
+            let current = opencode_catalog::revision(
+                opencode_catalog::load(conn, machine_id).await?.as_ref(),
+            );
+            if current != base {
+                return Ok(changed(current));
+            }
+            let after = match after.map(OpenCodeSetting::canonical).transpose() {
+                Ok(after) => after,
+                Err(field) => return Ok(invalid(format!("opencode_catalog_invalid: {field}"))),
+            };
+            opencode_catalog::save(conn, machine_id, after.as_ref()).await?;
+            "the OpenCode models of the machine were updated"
         }
         SettingsProposal::CloudBlock(change) => {
             return apply_owner_setting(

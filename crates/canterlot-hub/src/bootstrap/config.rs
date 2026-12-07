@@ -10,6 +10,7 @@ use ipnet::IpNet;
 use reqwest::Url;
 
 use super::{AioPaths, BootstrapError, PgTools};
+use crate::opencode_catalog::{GO_PROVIDER, model_pattern, model_text, provider_id};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TlsMode {
@@ -140,7 +141,7 @@ impl BootstrapEnv {
         // Только они есть в каталоге: фильтр другого провайдера воркер не принимает и не
         // стартует, а выбор модели другого провайдера молча ничего не делает.
         let listed = |provider: &str| {
-            provider == OPENCODE_GO || opencode_providers.iter().any(|name| name == provider)
+            provider == GO_PROVIDER || opencode_providers.iter().any(|name| name == provider)
         };
         let opencode_provider_models = get("CANTERLOT_OPENCODE_PROVIDER_MODELS")
             .map(|value| {
@@ -183,27 +184,6 @@ impl BootstrapEnv {
     }
 }
 
-/// Провайдер, который воркер показывает всегда (`GO_PROVIDER` его каталога).
-const OPENCODE_GO: &str = "opencode-go";
-
-/// Идентификатор провайдера: начало идентификатора модели до первой `/`.
-fn provider_id(value: &str) -> bool {
-    value.len() <= 64
-        && value.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && value
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
-/// Идентификатор модели или шаблон: без пробелов, кавычек и разделителей списков.
-fn model_text(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 200
-        && value
-            .chars()
-            .all(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\' | ',' | '='))
-}
-
 /// Элементы списка через запятую; пустые (хвостовая запятая) пропускаются.
 fn list(value: &str) -> impl Iterator<Item = &str> {
     value
@@ -225,15 +205,13 @@ fn parse_providers(value: &str) -> Option<Vec<String>> {
     Some(providers)
 }
 
-/// `провайдер=шаблон` через запятую, шаблоны одного провайдера складываются. `*` только в
-/// начале и в конце шаблона: то же правило у загрузчика конфига воркера.
+/// `провайдер=шаблон` через запятую, шаблоны одного провайдера складываются. Проверка
+/// шаблона та же, что у настройки из приложения.
 fn parse_provider_models(value: &str) -> Option<BTreeMap<String, Vec<String>>> {
     let mut filters: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for item in list(value) {
         let (provider, pattern) = item.split_once('=')?;
-        let core = pattern.strip_prefix('*').unwrap_or(pattern);
-        let core = core.strip_suffix('*').unwrap_or(core);
-        if !provider_id(provider) || !model_text(pattern) || core.contains('*') {
+        if !provider_id(provider) || !model_pattern(pattern) {
             return None;
         }
         filters
