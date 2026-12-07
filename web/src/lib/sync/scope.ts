@@ -76,7 +76,7 @@ export class ScopeSync {
     if (!this.connected || this.terminal || this.id) return;
     this.id = `s${++subscriptionId}`;
     this.state.status = 'subscribing';
-    if (!this.env.send({ op: 'subscribe', id: this.id, scope: this.scope, after: this.cursor })) {
+    if (!this.env.send({ op: 'subscribe', id: this.id, scope: this.scope, after: this.cursor, capabilities: ['block_final_text_omitted_v1'] })) {
       this.id = undefined; this.state.status = 'reconnecting';
     }
   }

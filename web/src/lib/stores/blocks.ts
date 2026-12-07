@@ -413,7 +413,7 @@ function applyFinal(
   block.checksum = payload.checksum;
   // Хаб оставляет сводку начала блока, если финал своей не принёс.
   block.summary = payload.summary ?? block.summary;
-  if (payload.text_omitted) {
+  if (payload.text_omitted || payload.text === undefined) {
     block.rev = payload.rev;
     if (block.sawGap || block.state === "stale") {
       block.state = "stale";

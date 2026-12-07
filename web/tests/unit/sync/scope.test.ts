@@ -55,7 +55,7 @@ test.each(['cursor_too_old', 'cursor_ahead'] as const)('resync_required_loads_on
   const h = await harness(); append(h.hub, 1); h.hub.flush(); await h.clock.advanceAsync(16);
   h.hub.chaos.forceResync(reason); await h.clock.advanceAsync(0);
   expect(h.applier.loadSnapshot).toHaveBeenCalledTimes(2);
-  expect(h.wire.sent.slice(-2)).toEqual([{ op: 'unsubscribe', id: expect.any(String) }, { op: 'subscribe', id: h.id, scope: chat, after: '1' }]);
+  expect(h.wire.sent.slice(-2)).toEqual([{ op: 'unsubscribe', id: expect.any(String) }, { op: 'subscribe', id: h.id, scope: chat, after: '1', capabilities: ['block_final_text_omitted_v1'] }]);
   h.hub.chaos.forceResync(reason); expect(h.applier.loadSnapshot).toHaveBeenCalledTimes(2);
   await h.clock.advanceAsync(400); expect(h.applier.loadSnapshot).toHaveBeenCalledTimes(3);
   h.hub.chaos.forceResync(reason); expect(h.sync.status).toBe('degraded');

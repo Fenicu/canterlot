@@ -318,10 +318,14 @@ async fn range(
     };
     let range = events::range(&s.pool, &scope, after, limit).await?;
     Ok(Json(match range.result {
-        ReadAfter::Events(es) => RangeResponse::Events {
-            events: events::project_for_client(es),
-            head: range.head.to_string(),
-        },
+        ReadAfter::Events(mut es) => {
+            // Старый клиент без возможности получить финал без текста берёт его здесь.
+            events::hydrate_block_final_text(&s.pool, &mut es).await?;
+            RangeResponse::Events {
+                events: events::project_for_client(es),
+                head: range.head.to_string(),
+            }
+        }
         ReadAfter::ResyncRequired {
             oldest_available_seq,
         } => RangeResponse::Resync {

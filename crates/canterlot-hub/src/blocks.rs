@@ -321,7 +321,16 @@ pub async fn finalize(
             "block_revision_gap"
         }));
     }
-    let event = emit(conn, run, "block_final", json!({"block_id": block_id, "rev": fact.rev, "text": text, "checksum": expected, "text_omitted": fact.text_omitted, "summary": non_empty(&fact.summary)}), correlation_id).await?;
+    let event = {
+        // Клиент, получивший все дельты, уже держит текст: финал несёт только checksum.
+        // Без дельт или при разрыве текст остаётся в событии.
+        let covered = !mismatch && checksum(&accumulated) == expected;
+        let mut payload = json!({"block_id": block_id, "rev": fact.rev, "checksum": expected, "text_omitted": covered || fact.text_omitted, "summary": non_empty(&fact.summary)});
+        if !covered {
+            payload["text"] = json!(text);
+        }
+        emit(conn, run, "block_final", payload, correlation_id).await?
+    };
     let sql = format!(
         "update blocks set content = $2, rev = $3, state = 'final', checksum = $4, incomplete_reason = null, updated_at = clock_timestamp(), finished_at = $5, summary = coalesce(nullif($6, ''), summary), line_count = $7, content_bytes = $8{} where block_id = $1",
         raw_assignment(&raw, 9)

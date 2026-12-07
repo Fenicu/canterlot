@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -310,6 +310,55 @@ pub async fn read_after(
         },
         None => ReadAfter::Events(page.events),
     })
+}
+
+/// Старый клиент получает текст финала, который хаб не стал повторять: содержимое
+/// блока читается одной выборкой на страницу.
+pub async fn hydrate_block_final_text(
+    pool: &PgPool,
+    events: &mut [StoredEvent],
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<Uuid> = events
+        .iter()
+        .filter(|event| event.kind == "block_final" && event.payload.get("text").is_none())
+        .filter_map(|event| {
+            event
+                .payload
+                .get("block_id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+        })
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<(Uuid, Option<String>)> =
+        sqlx::query_as("select block_id, content from blocks where block_id = any($1)")
+            .bind(&ids)
+            .fetch_all(pool)
+            .await?;
+    let texts: HashMap<Uuid, String> = rows
+        .into_iter()
+        .filter_map(|(id, content)| content.map(|content| (id, content)))
+        .collect();
+    for event in events {
+        if event.kind != "block_final" || event.payload.get("text").is_some() {
+            continue;
+        }
+        let Some(id) = event
+            .payload
+            .get("block_id")
+            .and_then(Value::as_str)
+            .and_then(|id| Uuid::parse_str(id).ok())
+        else {
+            continue;
+        };
+        if let Some(text) = texts.get(&id) {
+            event.payload["text"] = Value::String(text.clone());
+            event.payload["text_omitted"] = Value::Bool(false);
+        }
+    }
+    Ok(())
 }
 
 /// Читать вместе с состоянием в одной транзакции REPEATABLE READ.

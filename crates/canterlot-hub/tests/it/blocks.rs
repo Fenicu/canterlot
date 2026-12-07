@@ -158,7 +158,96 @@ async fn block_lifecycle_materializes_text(pool: PgPool) -> TestResult {
     );
     assert!(ev.windows(2).all(|w| w[1].1 == w[0].1 + 1));
     assert_eq!(ev[1].2["append"], "one");
-    assert_eq!(ev[4].2["text"], "one two три");
+    // Дельты уже несли весь текст: финал повторяет только сумму и признак.
+    assert!(ev[4].2.get("text").is_none());
+    assert_eq!(ev[4].2["text_omitted"], true);
+    assert_eq!(ev[4].2["checksum"], hash("one two три"));
+    Ok(())
+}
+
+async fn final_without_deltas_keeps_the_text(pool: PgPool) -> TestResult {
+    let mut run = Run::new(&pool).await;
+    let id = Uuid::now_v7();
+    run.send(vec![start(id), final_fact(id, 2, "short answer")])
+        .await;
+    let ev = events(&pool, id).await;
+    let (_, _, payload) = ev.iter().find(|event| event.0 == "block_final").unwrap();
+    assert_eq!(payload["text"], "short answer");
+    assert_eq!(payload["text_omitted"], false);
+    assert_eq!(payload["checksum"], hash("short answer"));
+    Ok(())
+}
+
+/// Старый клиент без возможности получить финал без текста берёт его из блока.
+async fn omitted_final_text_is_hydrated_for_an_old_client(pool: PgPool) -> TestResult {
+    let mut run = Run::new(&pool).await;
+    let id = Uuid::now_v7();
+    run.send(vec![
+        start(id),
+        delta(id, 0, 1, "one two три"),
+        final_fact(id, 2, "one two три"),
+    ])
+    .await;
+    let scope = canterlot_hub::events::Scope::Conversation {
+        id: run.seed.conversation_id,
+    };
+    let canterlot_hub::events::ReadAfter::Events(mut rows) =
+        canterlot_hub::events::read_after(&pool, &scope, 0, 100).await?
+    else {
+        panic!("the journal is readable");
+    };
+    let final_event = rows
+        .iter()
+        .find(|event| event.kind == "block_final")
+        .unwrap();
+    assert!(final_event.payload.get("text").is_none());
+    canterlot_hub::events::hydrate_block_final_text(&pool, &mut rows).await?;
+    let final_event = rows
+        .iter()
+        .find(|event| event.kind == "block_final")
+        .unwrap();
+    assert_eq!(final_event.payload["text"], "one two три");
+    assert_eq!(final_event.payload["text_omitted"], false);
+    Ok(())
+}
+
+async fn covered_final_does_not_repeat_a_ten_kilobyte_text(pool: PgPool) -> TestResult {
+    let mut run = Run::new(&pool).await;
+    let id = Uuid::now_v7();
+    let text = "abcdefghij".repeat(1024);
+    let mut bodies = vec![start(id)];
+    let mut rev = 0;
+    for chunk in text.as_bytes().chunks(2048) {
+        bodies.push(delta(id, rev, rev + 1, std::str::from_utf8(chunk)?));
+        rev += 1;
+    }
+    bodies.push(final_fact(id, rev + 1, &text));
+    while !bodies.is_empty() {
+        let rest = bodies.split_off(bodies.len().min(8));
+        run.send(bodies).await;
+        bodies = rest;
+    }
+    assert_eq!(block(&pool, id).await.0, text);
+    let payload: Value = sqlx::query_scalar(
+        "select payload from events where kind='block_final' and payload->>'block_id'=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&pool)
+    .await?;
+    assert!(payload.get("text").is_none());
+    let (bytes, legacy): (i64, i64) = sqlx::query_as(
+        "select octet_length(payload::text)::bigint,
+                octet_length((payload || jsonb_build_object('text', (select content from blocks where block_id=$1)))::text)::bigint
+         from events where kind='block_final' and payload->>'block_id'=$1::text",
+    )
+    .bind(id)
+    .fetch_one(&pool)
+    .await?;
+    assert!(
+        bytes < 512 && bytes * 10 < legacy,
+        "block_final payload {bytes} bytes, with the repeated text {legacy} bytes"
+    );
+    println!("block_final payload {bytes} bytes, before {legacy} bytes");
     Ok(())
 }
 
@@ -393,7 +482,8 @@ async fn nul_in_deltas_and_final_is_replaced_and_keeps_the_checksum_valid(
         .map(|event| event.2["append"].as_str().unwrap())
         .collect();
     assert_eq!(sent, NUL_STORED);
-    assert_eq!(events[3].2["text"], NUL_STORED);
+    assert!(events[3].2.get("text").is_none());
+    assert_eq!(events[3].2["text_omitted"], true);
     assert_eq!(events[3].2["checksum"], hash(NUL_STORED));
     Ok(())
 }
@@ -1061,6 +1151,9 @@ async fn block_text_cases() {
     Snapshot::take(&pool).await;
     run_cases!(pool.clone(), before = restore;
         block_lifecycle_materializes_text,
+        final_without_deltas_keeps_the_text,
+        covered_final_does_not_repeat_a_ten_kilobyte_text,
+        omitted_final_text_is_hydrated_for_an_old_client,
         duplicate_and_stale_deltas_do_not_change_text,
         late_delta_after_final_is_ignored,
         final_checksum_mismatch_final_wins_with_diagnostic,

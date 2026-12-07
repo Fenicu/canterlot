@@ -455,7 +455,7 @@ export interface BlockFinal {
     rewound_by?: Uuid;
     block_id: Uuid;
     rev: number;
-    text: string;
+    text?: string;
     checksum: string;
     text_omitted: boolean;
     summary: string | null;

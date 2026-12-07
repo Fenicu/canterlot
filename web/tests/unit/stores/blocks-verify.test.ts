@@ -70,6 +70,20 @@ function final(text: string, checksum: string, omitted: boolean): HubEvent {
   );
 }
 
+function noTextFinal(checksum: string): HubEvent {
+  return ev(
+    "block_final",
+    {
+      block_id: BLOCK,
+      rev: 2,
+      checksum,
+      text_omitted: true,
+      summary: null,
+    },
+    "2",
+  );
+}
+
 async function drive(
   blocks: Map<string, BlockModel>,
   events: HubEvent[],
@@ -143,5 +157,62 @@ describe("block verification", () => {
     );
     expect(blocks.get(BLOCK)!.state).toBe("final");
     expect(blocks.get(BLOCK)!.text).toBe(text);
+  });
+
+  it("keeps_the_assembled_text_when_the_final_event_has_no_text_field", async () => {
+    const blocks = new Map<string, BlockModel>();
+    const text = "собранный потоком ответ";
+    const checksum = await sha256Hex(text);
+    let fetched = 0;
+    await drive(
+      blocks,
+      [started(), delta(0, 1, text), noTextFinal(checksum)],
+      {
+        sha256Hex,
+        fetchContent: () => {
+          fetched++;
+          throw new Error("no_refetch");
+        },
+      },
+    );
+    expect(fetched).toBe(0);
+    expect(blocks.get(BLOCK)!.state).toBe("final");
+    expect(blocks.get(BLOCK)!.text).toBe(text);
+  });
+
+  it("refetches_the_block_when_the_omitted_final_checksum_does_not_match", async () => {
+    const blocks = new Map<string, BlockModel>();
+    const assembled = "черновик";
+    const stored = "готовый ответ";
+    const checksum = await sha256Hex(stored);
+    let fetched = 0;
+    const sync = await drive(
+      blocks,
+      [started(), delta(0, 1, assembled), noTextFinal(checksum)],
+      {
+        sha256Hex,
+        fetchContent: () => {
+          fetched++;
+          return Promise.resolve({
+            content: stored,
+            offset: 0,
+            next_offset: null,
+            rev: 2,
+            state: "final",
+            total_bytes: stored.length,
+            checksum,
+          });
+        },
+      },
+    );
+    expect(fetched).toBe(1);
+    expect(blocks.get(BLOCK)!.state).toBe("final");
+    expect(blocks.get(BLOCK)!.text).toBe(stored);
+    expect(
+      sync.diagnostics.some(
+        (item) =>
+          item.type === "diag" && item.kind === "block_checksum_mismatch",
+      ),
+    ).toBe(true);
   });
 });

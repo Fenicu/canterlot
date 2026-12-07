@@ -938,6 +938,99 @@ async fn ws_frames_validate_against_client_and_server_op_schemas(pool: PgPool) {
     let v = w.next(WAIT).await.unwrap();
     assert_eq!(v["code"], "bad_message");
     assert!(server.is_valid(&v));
+    let capability = json!({"op":"subscribe","id":"s","scope":"machines","capabilities":["block_final_text_omitted_v1"]});
+    assert!(client.is_valid(&capability));
+    w.send(capability).await;
+    assert_eq!(w.next(WAIT).await.unwrap()["op"], "subscribed");
+    w.send(json!({"op":"unsubscribe","id":"s"})).await;
+    assert_eq!(w.next(WAIT).await.unwrap()["op"], "unsubscribed");
+    let too_many: Vec<String> = (0..17).map(|n| format!("cap{n}")).collect();
+    assert!(
+        !client.is_valid(
+            &json!({"op":"subscribe","id":"s","scope":"machines","capabilities":too_many})
+        )
+    );
+    w.close().await;
+    h.stop().await;
+}
+
+async fn an_old_subscriber_gets_the_final_text_and_a_new_one_gets_the_checksum(pool: PgPool) {
+    let h = Hub::new(pool, |_| {}).await;
+    let execution = h.f.execution().await;
+    let text = "полный текст блока";
+    let block = h.f.block(execution, 0, "text", text).await;
+    h.f.emit(
+        "block_final",
+        json!({"block_id":block,"rev":2,"checksum":"sum","text_omitted":true,"summary":null}),
+    )
+    .await;
+    // Повтор через HTTP тоже отдаёт старый вид события: текст из блока.
+    let replay =
+        h.f.get(&format!(
+            "/api/v1/events?scope={}&after=0&limit=10",
+            h.scope()
+        ))
+        .await;
+    let final_event = replay["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "block_final")
+        .unwrap();
+    assert_eq!(final_event["payload"]["text"], text);
+    assert_eq!(final_event["payload"]["text_omitted"], false);
+    let mut old = h.socket().await;
+    h.subscribe(&mut old, "old", Some(0)).await;
+    let event = old.next(WAIT).await.unwrap();
+    assert_eq!(event["event"]["kind"], "block_final");
+    assert_eq!(event["event"]["payload"]["text"], text);
+    assert_eq!(event["event"]["payload"]["text_omitted"], false);
+    old.close().await;
+
+    let mut new = h.socket().await;
+    new.send(json!({"op":"subscribe","id":"new","scope":h.scope(),"after":"0","capabilities":["block_final_text_omitted_v1"]}))
+        .await;
+    assert_eq!(new.next(WAIT).await.unwrap()["op"], "subscribed");
+    let event = new.next(WAIT).await.unwrap();
+    assert_eq!(event["event"]["kind"], "block_final");
+    assert!(event["event"]["payload"].get("text").is_none());
+    assert_eq!(event["event"]["payload"]["text_omitted"], true);
+    new.close().await;
+    h.stop().await;
+}
+
+async fn concurrent_writers_reach_the_subscriber_once_and_in_order(pool: PgPool) {
+    // Опрос выключен на время теста: доставить все события обязаны уведомления после commit.
+    let h = Hub::new(pool.clone(), |c| {
+        c.ws.poll_interval = Duration::from_secs(30)
+    })
+    .await;
+    let mut w = h.socket().await;
+    assert_eq!(h.subscribe(&mut w, "s", Some(0)).await["op"], "subscribed");
+    let conversation = h.f.seed.conversation_id;
+    let mut writers = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let pool = pool.clone();
+        writers.spawn(async move {
+            for _ in 0..10 {
+                support::emit(
+                    &pool,
+                    Scope::Conversation { id: conversation },
+                    "run_finished",
+                    json!({}),
+                )
+                .await;
+            }
+        });
+    }
+    while let Some(result) = writers.join_next().await {
+        result.expect("writer task");
+    }
+    let mut cursor = 0;
+    for _ in 0..80 {
+        accept(&w.next(WAIT).await.unwrap(), &mut cursor);
+    }
+    assert_eq!(cursor, 80);
     w.close().await;
     h.stop().await;
 }
@@ -1257,6 +1350,8 @@ async fn ws_flow_cases() {
         unsubscribe_stops_delivery,
         events_wake_the_pump_without_waiting_for_the_poll_interval,
         stale_cursor_over_wss_gets_one_resync_not_a_loop,
+        an_old_subscriber_gets_the_final_text_and_a_new_one_gets_the_checksum,
+        concurrent_writers_reach_the_subscriber_once_and_in_order,
     );
 }
 

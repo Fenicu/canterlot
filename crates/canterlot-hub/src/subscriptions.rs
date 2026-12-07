@@ -189,6 +189,9 @@ enum ClientOp {
         scope: String,
         #[serde(default, deserialize_with = "after_field")]
         after: Option<String>,
+        /// Возможности клиента: сейчас только отказ от повторного текста в `block_final`.
+        #[serde(default)]
+        capabilities: Vec<String>,
     },
     Unsubscribe {
         id: String,
@@ -197,6 +200,9 @@ enum ClientOp {
         t: serde_json::Number,
     },
 }
+
+/// Клиент понимает `block_final` без текста и сверит собранное с checksum.
+const CAP_BLOCK_FINAL_TEXT_OMITTED: &str = "block_final_text_omitted_v1";
 
 fn after_field<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
@@ -328,6 +334,8 @@ struct Subscription {
     merger: Merger,
     delivery: Arc<Delivery>,
     next_read: Instant,
+    /// Клиент заявил, что сам соберёт текст из дельт: финал без текста ему не нужен.
+    omit_final_text: bool,
 }
 struct Pump {
     state: AppState,
@@ -393,7 +401,12 @@ impl Pump {
                     .control(json!({"op":"unsubscribed","id":id}))
                     .await
             }
-            ClientOp::Subscribe { id, scope, after } => {
+            ClientOp::Subscribe {
+                id,
+                scope,
+                after,
+                capabilities,
+            } => {
                 if id.is_empty() || id.chars().count() > 128 || self.subscriptions.contains_key(&id)
                 {
                     return self
@@ -403,6 +416,16 @@ impl Pump {
                         )
                         .await;
                 }
+                if capabilities.len() > 16
+                    || capabilities
+                        .iter()
+                        .any(|value| value.is_empty() || value.chars().count() > 64)
+                {
+                    return self.error(&id, "bad_message").await;
+                }
+                let omit_final_text = capabilities
+                    .iter()
+                    .any(|value| value == CAP_BLOCK_FINAL_TEXT_OMITTED);
                 let scope = match resolve_scope(self.owner.owner_id, &scope) {
                     Ok(scope) => scope,
                     Err(_) => return self.error(&id, "bad_scope").await,
@@ -461,6 +484,7 @@ impl Pump {
                             sent: AtomicI64::new(after),
                         }),
                         next_read: now,
+                        omit_final_text,
                     },
                 );
                 Ok(())
@@ -499,8 +523,8 @@ impl Pump {
                 self.subscriptions.remove(id);
                 self.queue.control(json!({"op":"resync_required","id":id,"reason":"cursor_too_old","oldest_available_seq":oldest_available_seq.to_string()})).await?;
             }
-            ReadAfter::Events(batch) => {
-                {
+            ReadAfter::Events(mut batch) => {
+                let omit_final_text = {
                     let sub = self.subscriptions.get_mut(id).expect("subscription");
                     let now = Instant::now();
                     if let Some(last) = batch.last() {
@@ -515,6 +539,10 @@ impl Pump {
                     } else {
                         sub.next_read = now + self.state.http.ws.poll_interval;
                     }
+                    sub.omit_final_text
+                };
+                if !omit_final_text {
+                    events::hydrate_block_final_text(&self.state.pool, &mut batch).await?;
                 }
                 for event in events::project_for_client(batch) {
                     let out = self
