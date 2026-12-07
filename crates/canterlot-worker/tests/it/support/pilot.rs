@@ -376,6 +376,10 @@ pub struct PilotOptions {
     pub secrets: Option<canterlot_worker::config::SecretConfig>,
     /// Пределы межсессионных инструментов; `None` — боевые, без паузы между запусками детей.
     pub session_tools: Option<SessionToolsConfig>,
+    /// Источник метрик машины; `None` — настоящий из `/proc`. Страж запуска читает
+    /// нагрузку из отчётов воркера, поэтому сценариям со `sessions.spawn` нужен
+    /// зафиксированный источник (иначе запуск встаёт в очередь на гружёной машине).
+    pub metrics_source: Option<Arc<dyn canterlot_worker::machine::metrics::MetricsSource>>,
 }
 
 impl Default for PilotOptions {
@@ -397,7 +401,56 @@ impl Default for PilotOptions {
             claude_code: None,
             secrets: None,
             session_tools: None,
+            metrics_source: None,
         }
+    }
+}
+
+/// Фиксированные здоровые метрики машины: страж запуска (`sessions.spawn` и очередь)
+/// читает нагрузку из отчётов воркера, то есть из реального `/proc/loadavg`, и на
+/// гружёной машине запуск встаёт в очередь вместо старта. Сценарии, проверяющие сам
+/// запуск, а не страж, прибивают окружение этим источником. Исполнения пустые:
+/// занятость CPU и зависания эти сценарии не проверяют, а детерминированность важнее.
+/// Счётчик вместо часов: хаб принимает только отчёт новее прошлого, а читать часы
+/// в тестах нельзя.
+pub struct PinnedMetrics {
+    seq: std::sync::atomic::AtomicU64,
+}
+
+impl PinnedMetrics {
+    pub fn healthy() -> Arc<Self> {
+        Arc::new(Self {
+            seq: std::sync::atomic::AtomicU64::new(1),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl canterlot_worker::machine::metrics::MetricsSource for PinnedMetrics {
+    async fn sample(
+        &self,
+        _executions: Vec<canterlot_worker::machine::metrics::ExecutionProbe>,
+    ) -> Result<
+        canterlot_proto::worker::v1::MachineMetrics,
+        canterlot_worker::machine::metrics::MetricsError,
+    > {
+        let time = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(canterlot_proto::worker::v1::MachineMetrics {
+            machine_time_ms: time,
+            cpu_cores: 4,
+            cpu_permille: 100,
+            mem_total_bytes: 16_000_000_000,
+            mem_available_bytes: 12_000_000_000,
+            disks: vec![canterlot_proto::worker::v1::DiskUsage {
+                label: "data".into(),
+                total_bytes: 200_000_000_000,
+                free_bytes: 120_000_000_000,
+            }],
+            load1_centi: 40,
+            load5_centi: 40,
+            load15_centi: 40,
+            executions: Vec::new(),
+        })
     }
 }
 
@@ -417,6 +470,7 @@ pub struct Pilot {
     pub guard: ProcessGuard,
     pub _root: TempDir,
     _secrets: Option<TempSecrets>,
+    metrics_source: Option<Arc<dyn canterlot_worker::machine::metrics::MetricsSource>>,
 }
 
 impl Drop for Pilot {
@@ -537,6 +591,7 @@ impl Pilot {
             guard,
             _root: root,
             _secrets: secrets_guard,
+            metrics_source: options.metrics_source,
         };
         pilot.start_worker().await;
         until("machine report applied", async || {
@@ -562,8 +617,11 @@ impl Pilot {
     pub async fn start_worker(&mut self) {
         let store = WorkerStore::open(&self.config.data_dir).unwrap();
         crate::support::seed_npm_cache(&self.config.data_dir, "");
-        let worker = Worker::new(self.config.clone(), store)
+        let mut worker = Worker::new(self.config.clone(), store)
             .with_runtime_dir(self.config.data_dir.join("runtime"));
+        if let Some(source) = &self.metrics_source {
+            worker = worker.with_metrics_source(source.clone());
+        }
         let state = worker.state();
         let (stop, rx) = watch::channel(false);
         self.worker = Some((stop, tokio::spawn(worker.run(rx))));

@@ -49,6 +49,10 @@ fn options() -> PilotOptions {
             idle_quiet: QUIET,
             ..Default::default()
         },
+        // Страж запуска читает живую нагрузку машины: на гружёной машине запуск ребёнка
+        // вставал бы в очередь (`queued` вместо `started`). Сценарии проверяют сам запуск,
+        // а не страж (его покрывают тесты хаба), поэтому метрики зафиксированы.
+        metrics_source: Some(PinnedMetrics::healthy()),
         ..Default::default()
     }
 }
