@@ -543,7 +543,6 @@ async fn background_services_stop_on_shutdown_and_release_their_locks() {
         jobs: Default::default(),
         nudge_enabled: true,
         lease_warn_hold: std::time::Duration::from_secs(90 * 60),
-        multi_process: false,
         attachments: Some((blobs, attachments)),
         owner_push: None,
         provider_status: None,

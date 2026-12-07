@@ -1933,7 +1933,7 @@ async fn projector_sweep_fires_after_the_quiet_window(pool: PgPool) {
     assert!(jobs(&pool, p.subscriber).await.is_empty());
 
     let (stop, shutdown) = watch::channel(false);
-    let bus = canterlot_hub::bus::EventBus::spawn(pool.clone(), false, shutdown.clone());
+    let bus = canterlot_hub::bus::EventBus::spawn(pool.clone(), shutdown.clone());
     let task = tokio::spawn(activity::run(
         pool.clone(),
         bus,

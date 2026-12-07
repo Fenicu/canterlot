@@ -226,7 +226,7 @@ header_read_timeout = "10s"
 body_read_timeout = "30s"
 max_connections = 256
 proxy_secret_file = "/etc/canterlot/proxy.secret"    # без секрета адрес клиента (X-Canterlot-Client-Ip) не принимается
-multi_process = false                               # true включает LISTEN/NOTIFY
+multi_process = false                               # оставлен для совместимости: LISTEN/NOTIFY включён всегда
 
 [http.ws]
 max_connection_age = "30m"                          # принудительный реконнект для повторной аутентификации

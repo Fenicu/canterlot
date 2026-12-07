@@ -838,9 +838,6 @@ async fn serve(
         jobs,
         nudge_enabled: orchestrator.nudge.enabled,
         lease_warn_hold: orchestrator.lease_warn_hold(),
-        multi_process: http_parts
-            .as_ref()
-            .is_some_and(|(config, _, _)| config.multi_process),
         attachments: Some((blobs.clone(), attachments.clone())),
         owner_push,
         provider_status: Some(provider_status),

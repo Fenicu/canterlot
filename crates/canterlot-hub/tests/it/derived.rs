@@ -168,7 +168,7 @@ async fn projector(
     config: ActivityConfig,
 ) -> (watch::Sender<bool>, tokio::task::JoinHandle<()>, EventBus) {
     let (stop, rx) = watch::channel(false);
-    let bus = EventBus::spawn(pool.clone(), false, rx.clone());
+    let bus = EventBus::spawn(pool.clone(), rx.clone());
     let task = tokio::spawn(activity::run(
         pool.clone(),
         bus.clone(),
@@ -364,61 +364,64 @@ async fn live_tool_descendants_keep_a_silent_tool_working(pool: PgPool) {
     );
 }
 
-async fn event_append_publishes_the_notice_in_process_and_pg_notify_only_in_multi_process_mode(
-    pool: PgPool,
-) {
+async fn event_append_notifies_only_after_commit(pool: PgPool) {
     let s = testkit::seed(&pool).await;
     let (stop, rx) = watch::channel(false);
     let mut listener = PgListener::connect_with(&pool).await.unwrap();
     listener.listen("canterlot_events").await.unwrap();
-    for multi in [false, true] {
-        let bus = EventBus::spawn(pool.clone(), multi, rx.clone());
-        let mut notices = bus.subscribe();
-        let mut tx = pool.begin().await.unwrap();
-        let ev = events::append(
-            &mut tx,
-            NewEvent {
-                scope: Scope::Conversation {
-                    id: s.conversation_id,
-                },
-                kind: "phase_changed",
-                conversation_id: Some(s.conversation_id),
-                execution_id: None,
-                payload: json!({}),
-                correlation_id: Uuid::now_v7(),
+    let bus = EventBus::spawn(pool.clone(), rx.clone());
+    let mut notices = bus.subscribe();
+    let mut tx = pool.begin().await.unwrap();
+    let ev = events::append(
+        &mut tx,
+        NewEvent {
+            scope: Scope::Conversation {
+                id: s.conversation_id,
             },
-        )
-        .await
-        .unwrap();
-        let n = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                let n = notices.recv().await.unwrap();
-                if n.scope == ev.scope && n.scope_seq == ev.scope_seq {
-                    break n;
-                }
+            kind: "phase_changed",
+            conversation_id: Some(s.conversation_id),
+            execution_id: None,
+            payload: json!({}),
+            correlation_id: Uuid::now_v7(),
+        },
+    )
+    .await
+    .unwrap();
+    // До commit нет ни строки, ни уведомления: pump не тратит чтение впустую.
+    assert_eq!(count(&pool, "select count(*) from events").await, 0);
+    let early = tokio::time::timeout(Duration::from_millis(100), async {
+        loop {
+            let n = notices.recv().await.unwrap();
+            if n.scope == ev.scope && n.kind == ev.kind {
+                break n;
             }
-        })
-        .await
-        .unwrap();
-        assert_eq!(n.scope, ev.scope);
-        assert_eq!(n.kind, "phase_changed");
-        assert_eq!(n.scope_seq, ev.scope_seq);
-        assert_eq!(
-            count(&pool, "select count(*) from events").await,
-            if multi { 1 } else { 0 }
-        );
-        tx.commit().await.unwrap();
-        let notification = tokio::time::timeout(Duration::from_millis(150), listener.recv()).await;
-        if multi {
-            assert_eq!(
-                notification.unwrap().unwrap().payload(),
-                format!("conversation:{}|phase_changed", s.conversation_id)
-            );
-        } else {
-            assert!(notification.is_err());
         }
-    }
+    })
+    .await;
+    assert!(early.is_err(), "уведомление пришло до commit");
+    tx.commit().await.unwrap();
+    let notification = tokio::time::timeout(Duration::from_secs(1), listener.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        notification.payload(),
+        format!("conversation:{}|phase_changed", s.conversation_id)
+    );
+    let n = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let n = notices.recv().await.unwrap();
+            if n.scope == ev.scope && n.kind == ev.kind {
+                break n;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(n.scope, ev.scope);
+    assert_eq!(n.kind, "phase_changed");
     stop.send(true).unwrap();
+    bus.join().await;
 }
 
 #[cfg(feature = "fault-injection")]
@@ -1007,7 +1010,7 @@ async fn derived_notice_cases() {
     let pool = canterlot_hub::testkit::db().await;
     Snapshot::take(&pool).await;
     run_cases!(pool.clone(), before = restore;
-        event_append_publishes_the_notice_in_process_and_pg_notify_only_in_multi_process_mode,
+        event_append_notifies_only_after_commit,
         #[cfg(feature = "fault-injection")]
         missed_notice_is_repaired_by_the_lag_sweep,
         derived_changed_carries_queue_summary_and_last_activity_and_copies_it_to_conversations,

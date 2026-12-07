@@ -349,7 +349,7 @@ async fn singleton_activity_recreates_projection_after_lock_loss() {
     };
     let s = testkit::seed(&pool).await;
     let (stop, rx) = watch::channel(false);
-    let bus = EventBus::spawn(pool.clone(), false, rx.clone());
+    let bus = EventBus::spawn(pool.clone(), rx.clone());
     let task = tokio::spawn(activity::run(
         pool.clone(),
         bus.clone(),

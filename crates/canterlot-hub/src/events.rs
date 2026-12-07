@@ -5,6 +5,11 @@ use serde_json::Value;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
+/// Канал, по которому хабы и читатели одного процесса узнают о фиксации события.
+/// Уведомление отправляется внутри того же оператора, что и запись, поэтому приходит
+/// только после commit, и первый же проход pump видит строку.
+pub const CHANNEL: &str = "canterlot_events";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Conversations { owner_id: Uuid },
@@ -68,13 +73,17 @@ const ITEM_KINDS: &[&str] = &[
 ];
 
 /// Вызывать в транзакции изменения состояния; блокировка счётчика удерживается до commit.
+/// `pg_notify` в том же операторе фиксируется вместе с событием и будит читателей только
+/// после commit, поэтому не бывает уведомления о ещё не видимой строке.
 pub async fn append(conn: &mut PgConnection, ev: NewEvent) -> Result<StoredEvent, sqlx::Error> {
+    let scope = ev.scope.key();
+    let notice = crate::bus::notice_payload(&scope, ev.kind);
     let stored: StoredEvent = sqlx::query_as(
         "with next_seq as (
              insert into scope_counters (scope, last_seq) values ($1, 1)
              on conflict (scope) do update set last_seq = scope_counters.last_seq + 1
              returning last_seq
-         )
+         ), inserted as (
          insert into events (id, scope, scope_seq, kind, conversation_id, execution_id,
                              payload, correlation_id)
          select $2, $1, last_seq, $3, $4, $5,
@@ -85,9 +94,12 @@ pub async fn append(conn: &mut PgConnection, ev: NewEvent) -> Result<StoredEvent
                      else $6 end,
                 $7 from next_seq
          returning id, scope, scope_seq, kind, conversation_id, execution_id,
-                   payload, correlation_id, committed_at",
+                   payload, correlation_id, committed_at
+         )
+         select i.* from inserted i
+         cross join (select pg_notify($9, $10)) notification",
     )
-    .bind(ev.scope.key())
+    .bind(&scope)
     .bind(Uuid::now_v7())
     .bind(ev.kind)
     .bind(ev.conversation_id)
@@ -95,9 +107,10 @@ pub async fn append(conn: &mut PgConnection, ev: NewEvent) -> Result<StoredEvent
     .bind(ev.payload)
     .bind(ev.correlation_id)
     .bind(ITEM_KINDS)
+    .bind(CHANNEL)
+    .bind(notice)
     .fetch_one(&mut *conn)
     .await?;
-    crate::bus::appended(conn, &stored.scope, &stored.kind, stored.scope_seq).await?;
     Ok(stored)
 }
 
@@ -170,12 +183,39 @@ pub enum ReadAfter {
     ResyncRequired { oldest_available_seq: i64 },
 }
 
-pub async fn read_after(
+/// Одна страница журнала и её границы из одного снимка.
+pub struct EventPage {
+    /// Последний выданный номер области на момент снимка.
+    pub head: i64,
+    /// Самый старый уцелевший номер; `Some` только у пустой страницы, чтобы не считать
+    /// `min(scope_seq)` на каждом чтении.
+    pub oldest: Option<i64>,
+    pub events: Vec<StoredEvent>,
+}
+
+#[derive(sqlx::FromRow)]
+struct PageRow {
+    head: i64,
+    oldest: Option<i64>,
+    id: Option<Uuid>,
+    scope: Option<String>,
+    scope_seq: Option<i64>,
+    kind: Option<String>,
+    conversation_id: Option<Uuid>,
+    execution_id: Option<Uuid>,
+    payload: Option<Value>,
+    correlation_id: Option<Uuid>,
+    committed_at: Option<DateTime<Utc>>,
+}
+
+/// Границы и страница одним оператором: один снимок без транзакции, `min(scope_seq)`
+/// считается только когда страница пуста.
+pub async fn read_page(
     pool: &PgPool,
     scope: &Scope,
     after_seq: i64,
     limit: i64,
-) -> Result<ReadAfter, sqlx::Error> {
+) -> Result<EventPage, sqlx::Error> {
     if after_seq < 0 || limit <= 0 {
         return Err(sqlx::Error::InvalidArgument(
             "after_seq must be nonnegative and limit must be positive".into(),
@@ -183,59 +223,93 @@ pub async fn read_after(
     }
 
     let scope = scope.key();
-    crate::db::in_tx(pool, move |conn| {
-        Box::pin(async move {
-            // Retention и выборка событий должны видеть один снимок.
-            sqlx::query("set transaction isolation level repeatable read read only")
-                .execute(&mut *conn)
-                .await?;
-            let (oldest, last_seq): (Option<i64>, i64) = sqlx::query_as(
-                "select (select min(scope_seq) from events where scope = $1),
-                coalesce((select last_seq from scope_counters where scope = $1), 0)",
-            )
-            .bind(&scope)
-            .fetch_one(&mut *conn)
-            .await?;
-            let resync_from =
-                if after_seq > last_seq {
-                    Some(oldest.unwrap_or(
-                        last_seq.checked_add(1).ok_or_else(|| {
-                            sqlx::Error::Protocol("scope sequence exhausted".into())
-                        })?,
-                    ))
-                } else {
-                    match oldest {
-                        Some(oldest) if after_seq < oldest - 1 => Some(oldest),
-                        None if after_seq < last_seq => {
-                            Some(last_seq.checked_add(1).ok_or_else(|| {
-                                sqlx::Error::Protocol("scope sequence exhausted".into())
-                            })?)
-                        }
-                        _ => None,
-                    }
-                };
-
-            let result = if let Some(oldest_available_seq) = resync_from {
-                ReadAfter::ResyncRequired {
-                    oldest_available_seq,
-                }
-            } else {
-                let events = sqlx::query_as(
-                    "select id, scope, scope_seq, kind, conversation_id, execution_id,
+    let rows: Vec<PageRow> = sqlx::query_as(
+        "with head as materialized (
+             select coalesce((select last_seq from scope_counters where scope = $1), 0) as last_seq
+         ), page as materialized (
+             select id, scope, scope_seq, kind, conversation_id, execution_id,
                     payload, correlation_id, committed_at
-             from events where scope = $1 and scope_seq > $2 order by scope_seq limit $3",
-                )
-                .bind(&scope)
-                .bind(after_seq)
-                .bind(limit)
-                .fetch_all(&mut *conn)
-                .await?;
-                ReadAfter::Events(events)
-            };
-            Ok(result)
+             from events where scope = $1 and scope_seq > $2 order by scope_seq limit $3
+         ), oldest as (
+             select case when not exists (select 1 from page)
+                         then (select min(scope_seq) from events where scope = $1)
+                    end as oldest_seq
+         )
+         select h.last_seq as head, o.oldest_seq as oldest,
+                p.id, p.scope, p.scope_seq, p.kind, p.conversation_id, p.execution_id,
+                p.payload, p.correlation_id, p.committed_at
+         from head h cross join oldest o left join page p on true
+         order by p.scope_seq",
+    )
+    .bind(&scope)
+    .bind(after_seq)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+
+    let head = rows.first().map_or(0, |row| row.head);
+    let oldest = rows.first().and_then(|row| row.oldest);
+    let events = rows
+        .into_iter()
+        .filter_map(|row| {
+            Some(StoredEvent {
+                id: row.id?,
+                scope: row.scope?,
+                scope_seq: row.scope_seq?,
+                kind: row.kind?,
+                conversation_id: row.conversation_id,
+                execution_id: row.execution_id,
+                payload: row.payload?,
+                correlation_id: row.correlation_id?,
+                committed_at: row.committed_at?,
+            })
         })
+        .collect();
+    Ok(EventPage {
+        head,
+        oldest,
+        events,
     })
-    .await
+}
+
+/// Требуется ли новый снимок: курсор впереди головы или позади начала журнала.
+fn resync_from(page: &EventPage, after_seq: i64) -> Result<Option<i64>, sqlx::Error> {
+    let next = page
+        .events
+        .first()
+        .map(|event| event.scope_seq)
+        .or(page.oldest);
+    let exhausted = || {
+        page.head
+            .checked_add(1)
+            .ok_or_else(|| sqlx::Error::Protocol("scope sequence exhausted".into()))
+    };
+    if after_seq > page.head {
+        return Ok(Some(match page.oldest {
+            Some(oldest) => oldest,
+            None => exhausted()?,
+        }));
+    }
+    match next {
+        Some(next) if after_seq < next - 1 => Ok(Some(next)),
+        None if after_seq < page.head => Ok(Some(exhausted()?)),
+        _ => Ok(None),
+    }
+}
+
+pub async fn read_after(
+    pool: &PgPool,
+    scope: &Scope,
+    after_seq: i64,
+    limit: i64,
+) -> Result<ReadAfter, sqlx::Error> {
+    let page = read_page(pool, scope, after_seq, limit).await?;
+    Ok(match resync_from(&page, after_seq)? {
+        Some(oldest_available_seq) => ReadAfter::ResyncRequired {
+            oldest_available_seq,
+        },
+        None => ReadAfter::Events(page.events),
+    })
 }
 
 /// Читать вместе с состоянием в одной транзакции REPEATABLE READ.
@@ -532,42 +606,25 @@ pub async fn range(
     if after < 0 || !(1..=256).contains(&limit) {
         return Err(sqlx::Error::InvalidArgument("invalid event range".into()));
     }
-    let scope = *scope;
-    crate::db::in_tx(pool, move |conn| {
-        Box::pin(async move {
-            sqlx::query("set transaction isolation level repeatable read read only")
-                .execute(&mut *conn)
-                .await?;
-            let head = boundary(&mut *conn, &scope).await?;
-            let oldest: Option<i64> =
-                sqlx::query_scalar("select min(scope_seq) from events where scope=$1")
-                    .bind(scope.key())
-                    .fetch_one(&mut *conn)
-                    .await?;
-            let cursor_ahead = after > head;
-            let oldest = oldest.unwrap_or(head.saturating_add(1));
-            let result = if cursor_ahead || after < oldest - 1 {
-                ReadAfter::ResyncRequired {
-                    oldest_available_seq: oldest,
-                }
-            } else {
-                ReadAfter::Events(
-            sqlx::query_as(
-                "select * from events where scope=$1 and scope_seq>$2 order by scope_seq limit $3",
-            )
-            .bind(scope.key())
-            .bind(after)
-            .bind(limit)
-            .fetch_all(&mut *conn)
-            .await?,
-        )
-            };
-            Ok(EventRange {
-                head,
-                result,
-                cursor_ahead,
-            })
-        })
+    let page = read_page(pool, scope, after, limit).await?;
+    let head = page.head;
+    let cursor_ahead = after > head;
+    let oldest = page
+        .events
+        .first()
+        .map(|event| event.scope_seq)
+        .or(page.oldest)
+        .unwrap_or(head.saturating_add(1));
+    let result = if cursor_ahead || after < oldest - 1 {
+        ReadAfter::ResyncRequired {
+            oldest_available_seq: oldest,
+        }
+    } else {
+        ReadAfter::Events(page.events)
+    };
+    Ok(EventRange {
+        head,
+        result,
+        cursor_ahead,
     })
-    .await
 }

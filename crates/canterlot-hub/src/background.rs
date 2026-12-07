@@ -21,7 +21,6 @@ pub struct BackgroundDeps {
     pub nudge_enabled: bool,
     /// Порог `[orchestrator].lease_warn_hold_minutes`.
     pub lease_warn_hold: std::time::Duration,
-    pub multi_process: bool,
     /// Сборщик вложений; `None` у служебных стендов без хранилища.
     pub attachments: Option<(
         std::sync::Arc<dyn crate::attachments::BlobStore>,
@@ -68,7 +67,6 @@ impl Background {
             jobs,
             nudge_enabled,
             lease_warn_hold,
-            multi_process,
             attachments,
             owner_push,
             provider_status,
@@ -76,7 +74,7 @@ impl Background {
             cloud,
             secrets_ready,
         } = deps;
-        let bus = crate::bus::EventBus::spawn(pool.clone(), multi_process, stopped.clone());
+        let bus = crate::bus::EventBus::spawn(pool.clone(), stopped.clone());
         let mut tasks = vec![
             (
                 "activity_task_error",

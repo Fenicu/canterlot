@@ -1,12 +1,14 @@
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
-use sqlx::{PgConnection, PgPool, postgres::PgListener};
+use sqlx::{PgPool, postgres::PgListener};
 use tokio::{
-    sync::{broadcast, watch},
+    sync::{Notify, broadcast, watch},
     task::JoinHandle,
 };
 
@@ -21,53 +23,36 @@ pub struct Notice {
 pub struct EventBus {
     sender: broadcast::Sender<Arc<Notice>>,
     listener: Option<Arc<Mutex<Option<JoinHandle<()>>>>>,
+    /// Слушатель уже подписан на канал: до этого уведомление о commit может потеряться.
+    ready: Arc<AtomicBool>,
+    ready_notify: Arc<Notify>,
     #[cfg(feature = "fault-injection")]
     pub faults: crate::fault_injection::Faults,
 }
 
 static BUS: OnceLock<EventBus> = OnceLock::new();
-static MULTI_DATABASES: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
-
-fn databases() -> &'static Mutex<HashMap<String, usize>> {
-    MULTI_DATABASES.get_or_init(Default::default)
-}
 
 impl EventBus {
     pub fn local() -> Self {
         BUS.get_or_init(|| Self {
             sender: broadcast::channel(256).0,
             listener: None,
+            ready: Arc::new(AtomicBool::new(false)),
+            ready_notify: Arc::new(Notify::new()),
             #[cfg(feature = "fault-injection")]
             faults: Default::default(),
         })
         .clone()
     }
 
-    pub fn spawn(pool: PgPool, multi_process: bool, shutdown: watch::Receiver<bool>) -> Self {
+    /// Слушатель `NOTIFY` нужен и одному процессу: уведомление приходит из базы только
+    /// после commit, поэтому pump никогда не просыпается ради ещё невидимой строки.
+    pub fn spawn(pool: PgPool, shutdown: watch::Receiver<bool>) -> Self {
         let mut bus = Self::local();
-        let database = pool
-            .connect_options()
-            .get_database()
-            .unwrap_or("postgres")
-            .to_owned();
-        if multi_process {
-            *databases()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(database.clone())
-                .or_default() += 1;
-            let notices = bus.clone();
-            bus.listener = Some(Arc::new(Mutex::new(Some(tokio::spawn(async move {
-                listen(pool, notices, shutdown).await;
-                let mut modes = databases().lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(count) = modes.get_mut(&database) {
-                    *count -= 1;
-                    if *count == 0 {
-                        modes.remove(&database);
-                    }
-                }
-            })))));
-        }
+        let notices = bus.clone();
+        bus.listener = Some(Arc::new(Mutex::new(Some(tokio::spawn(async move {
+            listen(pool, notices, shutdown).await;
+        })))));
         bus
     }
 
@@ -90,6 +75,18 @@ impl EventBus {
         self.sender.subscribe()
     }
 
+    /// Дождаться, пока слушатель `NOTIFY` подключится: нужен стендам, которые
+    /// публикуют событие сразу после старта.
+    pub async fn wait_ready(&self) {
+        loop {
+            let notified = self.ready_notify.notified();
+            if self.ready.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     pub async fn join(&self) {
         let task = self
             .listener
@@ -107,38 +104,13 @@ impl EventBus {
     }
 }
 
-pub(crate) async fn appended(
-    conn: &mut PgConnection,
-    scope: &str,
-    kind: &str,
-    seq: i64,
-) -> Result<(), sqlx::Error> {
-    if let Some(bus) = BUS.get() {
-        bus.publish(scope, kind, seq);
-    }
-    let any_multi = !databases()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .is_empty();
-    if any_multi {
-        let database: String = sqlx::query_scalar("select current_database()")
-            .fetch_one(&mut *conn)
-            .await?;
-        let enabled = databases()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&database);
-        if enabled {
-            sqlx::query("select pg_notify('canterlot_events', $1)")
-                .bind(format!("{scope}|{kind}"))
-                .execute(conn)
-                .await?;
-        }
-    }
-    Ok(())
+/// Уведомление транзакционное: PostgreSQL доставляет его только после commit.
+pub fn notice_payload(scope: &str, kind: &str) -> String {
+    format!("{scope}|{kind}")
 }
 
-/// Notice будит читателя до commit; курсор проверяется повторно с ограниченным ожиданием.
+/// Повторная проверка видимости нужна только источнику, который уведомил до commit
+/// (проектор активности); шина событий такого уведомления больше не шлёт.
 pub async fn wait_visible(
     pool: &PgPool,
     notice: &Notice,
@@ -172,20 +144,25 @@ async fn listen(pool: PgPool, bus: EventBus, mut shutdown: watch::Receiver<bool>
     let mut backoff = Duration::from_millis(100);
     loop {
         if *shutdown.borrow() {
+            bus.ready.store(false, Ordering::SeqCst);
             return;
         }
         let connection = tokio::select! {
             biased;
-            _ = crate::dispatcher::wait_for_shutdown(&mut shutdown) => return,
-            result = async { let mut listener = PgListener::connect_with(&crate::db::listener_pool(&pool)).await?; listener.eager_reconnect(false); listener.listen("canterlot_events").await?; Ok::<_,sqlx::Error>(listener) } => result,
+            _ = crate::dispatcher::wait_for_shutdown(&mut shutdown) => { bus.ready.store(false, Ordering::SeqCst); return },
+            result = async { let mut listener = PgListener::connect_with(&crate::db::listener_pool(&pool)).await?; listener.eager_reconnect(false); listener.listen(crate::events::CHANNEL).await?; Ok::<_,sqlx::Error>(listener) } => result,
         };
         if let Ok(mut listener) = connection {
+            bus.ready.store(true, Ordering::SeqCst);
+            bus.ready_notify.notify_waiters();
+            // После переподключения могли быть потеряны уведомления: будим все подписки
+            // на перечитывание, периодический опрос страхует оставшиеся окна.
             bus.publish("*", "*", 0);
             backoff = Duration::from_millis(100);
             loop {
                 let result = tokio::select! {
                     biased;
-                    _ = crate::dispatcher::wait_for_shutdown(&mut shutdown) => return,
+                    _ = crate::dispatcher::wait_for_shutdown(&mut shutdown) => { bus.ready.store(false, Ordering::SeqCst); return },
                     result = listener.try_recv() => result,
                 };
                 match result {
@@ -197,10 +174,11 @@ async fn listen(pool: PgPool, bus: EventBus, mut shutdown: watch::Receiver<bool>
                     _ => break,
                 }
             }
+            bus.ready.store(false, Ordering::SeqCst);
         }
         tokio::select! {
             biased;
-            _ = crate::dispatcher::wait_for_shutdown(&mut shutdown) => return,
+            _ = crate::dispatcher::wait_for_shutdown(&mut shutdown) => { bus.ready.store(false, Ordering::SeqCst); return },
             _ = tokio::time::sleep(backoff) => {},
         }
         backoff = (backoff * 2).min(Duration::from_secs(30));

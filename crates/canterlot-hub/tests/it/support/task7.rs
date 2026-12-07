@@ -16,10 +16,15 @@ pub struct Fixture {
     pub seed: Seed,
     pub client: TestClient,
     pub state: AppState,
+    _bus: tokio::sync::watch::Sender<bool>,
     _dir: tempfile::TempDir,
 }
 impl Fixture {
     pub async fn new(pool: PgPool) -> Self {
+        // Стенд без фоновых служб: слушатель NOTIFY нужен, чтобы события будили pump.
+        let (bus_stop, bus_shutdown) = tokio::sync::watch::channel(false);
+        canterlot_hub::bus::EventBus::spawn(pool.clone(), bus_shutdown);
+        canterlot_hub::bus::EventBus::local().wait_ready().await;
         let (deps, dir) =
             testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
         let owner_id = deps.installation.owner_id;
@@ -45,6 +50,7 @@ impl Fixture {
             },
             client,
             state,
+            _bus: bus_stop,
             _dir: dir,
         }
     }

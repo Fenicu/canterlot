@@ -328,9 +328,6 @@ struct Subscription {
     merger: Merger,
     delivery: Arc<Delivery>,
     next_read: Instant,
-    noticed_seq: i64,
-    visibility_until: Instant,
-    backoff: Duration,
 }
 struct Pump {
     state: AppState,
@@ -464,9 +461,6 @@ impl Pump {
                             sent: AtomicI64::new(after),
                         }),
                         next_read: now,
-                        noticed_seq: 0,
-                        visibility_until: now,
-                        backoff: Duration::from_millis(5),
                     },
                 );
                 Ok(())
@@ -506,17 +500,21 @@ impl Pump {
                 self.queue.control(json!({"op":"resync_required","id":id,"reason":"cursor_too_old","oldest_available_seq":oldest_available_seq.to_string()})).await?;
             }
             ReadAfter::Events(batch) => {
-                let sub = self.subscriptions.get_mut(id).expect("subscription");
-                let now = Instant::now();
-                if let Some(last) = batch.last() {
-                    sub.cursor = last.scope_seq;
-                    sub.next_read = now;
-                    sub.backoff = Duration::from_millis(5);
-                } else if sub.cursor < sub.noticed_seq && now < sub.visibility_until {
-                    sub.next_read = now + sub.backoff;
-                    sub.backoff = (sub.backoff * 2).min(Duration::from_millis(100));
-                } else {
-                    sub.next_read = now + self.state.http.ws.poll_interval;
+                {
+                    let sub = self.subscriptions.get_mut(id).expect("subscription");
+                    let now = Instant::now();
+                    if let Some(last) = batch.last() {
+                        sub.cursor = last.scope_seq;
+                        // Прочитали полную страницу: хвост мог не уместиться, читаем сразу.
+                        // Иначе ждём уведомления, а периодический опрос — страховка.
+                        sub.next_read = if batch.len() as i64 == n {
+                            now
+                        } else {
+                            now + self.state.http.ws.poll_interval
+                        };
+                    } else {
+                        sub.next_read = now + self.state.http.ws.poll_interval;
+                    }
                 }
                 for event in events::project_for_client(batch) {
                     let out = self
@@ -573,9 +571,7 @@ impl Pump {
                     }
                     match notice {
                         Ok(n) => for sub in self.subscriptions.values_mut().filter(|s| n.scope=="*" || s.scope.key()==n.scope) {
-                            sub.next_read=now; sub.noticed_seq=sub.noticed_seq.max(n.scope_seq);
-                            sub.visibility_until=now+self.state.http.ws.poll_interval;
-                            sub.backoff=Duration::from_millis(5);
+                            sub.next_read=now;
                         },
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => for sub in self.subscriptions.values_mut() {sub.next_read=now;},
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return Err(PumpError::Disconnected),
