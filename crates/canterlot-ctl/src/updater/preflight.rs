@@ -181,6 +181,9 @@ pub async fn self_check_with(
     }) else {
         return SelfCheck::unavailable("self_container_missing");
     };
+    if own.id.is_empty() || own.config.image.is_empty() {
+        return SelfCheck::unavailable("self_container_incomplete");
+    }
     let label = |name: &str| own.config.labels.get(name).cloned().unwrap_or_default();
     let project = label("com.docker.compose.project");
     if project.is_empty() {

@@ -102,17 +102,16 @@ impl Docker {
                 .map(|(key, value)| (key.as_str(), value.as_str())),
         );
         let child = command.spawn()?;
-        let output = match invocation.timeout {
-            Some(limit) => match timeout(limit, child.wait_with_output()).await {
-                Ok(output) => output?,
-                // Дочерний процесс убивает drop с kill_on_drop; контейнеры он не трогает.
-                Err(_) => {
-                    return Err(CtlError::CommandTimeout {
-                        program: invocation.args.first().copied().unwrap_or("docker").into(),
-                    });
-                }
-            },
-            None => child.wait_with_output().await?,
+        // Любой вызов ограничен: зависший CLI не должен держать блокировку обновления.
+        let limit = invocation.timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let output = match timeout(limit, child.wait_with_output()).await {
+            Ok(output) => output?,
+            // Дочерний процесс убивает drop с kill_on_drop; контейнеры он не трогает.
+            Err(_) => {
+                return Err(CtlError::CommandTimeout {
+                    program: invocation.args.first().copied().unwrap_or("docker").into(),
+                });
+            }
         };
         Ok(CommandOutput {
             status: output.status.code().unwrap_or(-1),

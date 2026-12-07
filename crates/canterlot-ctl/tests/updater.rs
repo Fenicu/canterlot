@@ -920,6 +920,9 @@ async fn status_api_and_apply_over_the_unix_socket() {
         .unwrap();
     let socket = socket_dir.path().join("updater.sock");
     let listener = api::bind_socket(&socket).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o660);
     let task = tokio::spawn(async move { api::serve(listener, serve).await });
 
     let (status, body) = updater_support::unix_request(&socket, "GET", None).await;
