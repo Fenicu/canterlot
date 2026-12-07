@@ -121,4 +121,19 @@ describe('composer/draft effects', () => {
 		expect(applied).toHaveBeenCalledTimes(1);
 	});
 
+	it('typing_after_the_connection_returns_waits_for_the_debounce', async () => {
+		connection.status = { phase: 'offline' };
+		const target = show(new DraftChat());
+		await started();
+		type(target, 'набрано без связи');
+
+		connection.status = { phase: 'live' };
+		flushSync();
+		expect(put).toHaveBeenCalledTimes(1);
+		await vi.waitFor(() => expect(drafts.set).toHaveBeenLastCalledWith('conv-1', expect.objectContaining({ unsynced: false })));
+
+		type(target, 'набрано без связи и после неё');
+
+		expect(put).toHaveBeenCalledTimes(1);
+	});
 });

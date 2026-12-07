@@ -386,7 +386,8 @@
   });
 
   $effect(() => {
-    if (runtime.connection.status.phase === 'live') void model.flushDraft();
+    // Запись читает текст поля: без untrack каждое нажатие уходило бы на хаб сразу, мимо паузы.
+    if (runtime.connection.status.phase === 'live') untrack(() => void model.flushDraft());
   });
 
   $effect(() => {
