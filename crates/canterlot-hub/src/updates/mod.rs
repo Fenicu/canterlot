@@ -52,7 +52,11 @@ pub struct RunView {
     /// Итог: `done`, `restored` или `failed`.
     #[serde(default)]
     pub outcome: Option<String>,
-    /// Машинный код причины отказа или сбоя.
+    /// Машинный код причины отказа или сбоя; незнакомый отдаётся как есть. Известные:
+    /// `pull_failed`, `timeout`, `helper_lost`, `restore_failed`, `file_missing`,
+    /// `hub_unhealthy`, `service_failed`, `init_not_started`, `init_exit_3`, `init_failed`
+    /// и коды отказа обновлялки.
+    #[schema(example = "pull_failed")]
     #[serde(default)]
     pub error_code: Option<String>,
     /// Цель отказала после точки невозврата: автоматического отката не будет.

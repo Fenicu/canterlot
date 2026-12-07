@@ -75,6 +75,32 @@ pub async fn record(
         == 1)
 }
 
+/// Заменяет ответ уже занятого ключа: заявка, отправленная до записи настоящего ответа.
+pub async fn update_response(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    key: &str,
+    response: &Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("update idempotency_keys set response = $3 where owner_id = $1 and key = $2")
+        .bind(owner_id)
+        .bind(key)
+        .bind(response)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Освобождает ключ: отказ обновлялки ничего не начал, повтор с тем же ключом — новый запрос.
+pub async fn forget(conn: &mut PgConnection, owner_id: Uuid, key: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("delete from idempotency_keys where owner_id = $1 and key = $2")
+        .bind(owner_id)
+        .bind(key)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 pub fn request_hash<T: Serialize>(operation: &str, body: &T) -> Vec<u8> {
     let mut canonical = serde_json::to_value(body).expect("request must be JSON serializable");
     canonical.sort_all_objects();

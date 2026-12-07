@@ -88,6 +88,9 @@ async fn apply(
         Err(ApplyError::Updater(ClientError::Unavailable)) => {
             Err(ApiError::new(ErrorCode::Unavailable))
         }
+        Err(ApplyError::Updater(ClientError::Rejected)) => {
+            Err(ApiError::new(ErrorCode::UpdaterRejected))
+        }
         Err(ApplyError::Corrupt) => Err(ApiError::new(ErrorCode::Internal)),
         Err(ApplyError::Database(error)) => Err(error.into()),
     }

@@ -1,7 +1,12 @@
 //! Поддельная обновлялка на временном unix-сокете: HTTP/1.1 JSON, как `canterlot updater
 //! serve`. Тест задаёт ответы `/status` и `/apply` и ждёт сигнала о запросе, а не спит.
+//!
+//! `/apply` ведёт себя как настоящий `serve`: один `request_id` — один ход, повтор
+//! возвращает тот же `run_id`. Тест может оборвать ответ, отдать сырые байты или готовый
+//! отказ, чтобы проверить повтор и разбор ответа.
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -53,9 +58,17 @@ pub fn run(state: &str, finished: bool) -> Value {
 
 struct State {
     status: Value,
-    apply: (u16, Value),
+    /// Готовый ответ `/apply` вместо обычного `202 {run_id}`.
+    apply: Option<(u16, Value)>,
+    /// Записать запрос `/apply` в `runs`, но закрыть соединение без ответа.
+    drop_response: bool,
+    /// Сырой ответ на любой запрос (для проверки разбора тела).
+    raw: Option<Vec<u8>>,
     status_requests: usize,
     apply_requests: Vec<Value>,
+    /// `request_id` → `run_id`: повтор заявки не заводит второй ход.
+    runs: HashMap<String, String>,
+    next_run: usize,
 }
 
 /// Обновлялка с сокетом во временном каталоге. Живёт, пока жив тест.
@@ -74,9 +87,13 @@ impl FakeUpdater {
             UnixListener::bind(dir.path().join("updater.sock")).expect("fake updater socket");
         let state = Arc::new(Mutex::new(State {
             status: idle_status("0.0.0"),
-            apply: (202, json!({"run_id": "run-1"})),
+            apply: None,
+            drop_response: false,
+            raw: None,
             status_requests: 0,
             apply_requests: Vec::new(),
+            runs: HashMap::new(),
+            next_run: 0,
         }));
         let (statuses, _) = watch::channel(0);
         let (applies, _) = watch::channel(0);
@@ -112,8 +129,19 @@ impl FakeUpdater {
         self.state.lock().unwrap().status = status;
     }
 
+    /// Готовый ответ `/apply` (например, `409 running`) вместо обычного хода.
     pub fn set_apply(&self, code: u16, body: Value) {
-        self.state.lock().unwrap().apply = (code, body);
+        self.state.lock().unwrap().apply = Some((code, body));
+    }
+
+    /// Записать заявку и оборвать соединение без ответа: ответ «потерялся».
+    pub fn drop_response(&self, drop: bool) {
+        self.state.lock().unwrap().drop_response = drop;
+    }
+
+    /// Отвечать на всё этими байтами: проверка разбора ответа.
+    pub fn set_raw(&self, raw: Vec<u8>) {
+        self.state.lock().unwrap().raw = Some(raw);
     }
 
     pub fn status_requests(&self) -> usize {
@@ -122,6 +150,11 @@ impl FakeUpdater {
 
     pub fn apply_requests(&self) -> Vec<Value> {
         self.state.lock().unwrap().apply_requests.clone()
+    }
+
+    /// Сколько разных ходов завёл `/apply`.
+    pub fn run_count(&self) -> usize {
+        self.state.lock().unwrap().runs.len()
     }
 
     /// Ждёт, пока обновлялка получит `n` запросов `/status`.
@@ -191,25 +224,52 @@ async fn answer(
     let mut words = request.split_whitespace();
     let method = words.next().unwrap_or_default();
     let path = words.next().unwrap_or_default();
-    let (code, response) = match (method, path) {
-        ("GET", "/status") => {
-            let response = {
-                let mut state = state.lock().unwrap();
-                state.status_requests += 1;
-                let _ = statuses.send(state.status_requests);
-                state.status.clone()
+    let (code, response, drop, raw) = {
+        let mut state = state.lock().unwrap();
+        if let Some(raw) = state.raw.clone() {
+            (0, Value::Null, false, Some(raw))
+        } else {
+            let (code, response) = match (method, path) {
+                ("GET", "/status") => {
+                    state.status_requests += 1;
+                    let _ = statuses.send(state.status_requests);
+                    (200, state.status.clone())
+                }
+                ("POST", "/apply") => {
+                    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    state.apply_requests.push(request.clone());
+                    let _ = applies.send(state.apply_requests.len());
+                    if let Some((code, response)) = &state.apply {
+                        (*code, response.clone())
+                    } else {
+                        let request_id = request["request_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned();
+                        let run_id = match state.runs.get(&request_id) {
+                            Some(run_id) => run_id.clone(),
+                            None => {
+                                state.next_run += 1;
+                                let run_id = format!("run-{}", state.next_run);
+                                state.runs.insert(request_id, run_id.clone());
+                                run_id
+                            }
+                        };
+                        (202, json!({"run_id": run_id}))
+                    }
+                }
+                _ => (404, json!({"code": "not_found"})),
             };
-            (200, response)
+            (code, response, state.drop_response, None)
         }
-        ("POST", "/apply") => {
-            let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            let mut state = state.lock().unwrap();
-            state.apply_requests.push(request);
-            let _ = applies.send(state.apply_requests.len());
-            state.apply.clone()
-        }
-        _ => (404, json!({"code": "not_found"})),
     };
+    if let Some(raw) = raw {
+        stream.write_all(&raw).await?;
+        return stream.shutdown().await;
+    }
+    if drop {
+        return stream.shutdown().await;
+    }
     let reason = match code {
         200 => "OK",
         202 => "Accepted",

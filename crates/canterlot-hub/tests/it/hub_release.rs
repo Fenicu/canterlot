@@ -836,3 +836,106 @@ async fn run_view_serializes_running_and_finished_records() {
         json!({"available": true, "reason": null, "run": finished})
     );
 }
+
+async fn owner_id(pool: &PgPool) -> uuid::Uuid {
+    sqlx::query_scalar("select id from owners limit 1")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Потерянный ответ обновлялки: заявка с тем же ключом повторяется с тем же
+/// `request_id` и получает тот же ход, второго хода нет.
+#[tokio::test]
+async fn replay_after_lost_response_returns_same_run_id() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let body = Some(json!({"version": latest}));
+
+    fake.drop_response(true);
+    let lost = owner
+        .send(axum::http::Method::POST, APPLY, Some("lost"), body.clone())
+        .await;
+    assert_eq!(lost.status, 409);
+    assert_eq!(lost.json::<Value>()["error"]["code"], "unavailable");
+    let first = fake.apply_requests();
+    assert_eq!(first.len(), 1);
+    let request_id = first[0]["request_id"]
+        .as_str()
+        .expect("apply carries a request_id")
+        .to_owned();
+    assert_eq!(request_id.len(), 32);
+
+    fake.drop_response(false);
+    let replay = owner
+        .send(axum::http::Method::POST, APPLY, Some("lost"), body)
+        .await;
+    assert_eq!(replay.status, 202);
+    let run_id = replay.json::<Value>()["run_id"].clone();
+    let requests = fake.apply_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]["request_id"].as_str(),
+        Some(request_id.as_str())
+    );
+    assert_eq!(fake.run_count(), 1, "one updater run for one request_id");
+    assert!(run_id.as_str().is_some_and(|id| id.starts_with("run-")));
+}
+
+/// Перезапуск хаба между отправкой заявки и записью ответа: на диске остаётся
+/// заявка, повтор несёт тот же `request_id` и получает прежний ход.
+#[tokio::test]
+async fn hub_restart_before_storing_response_replays_same_request_id() {
+    let fake = crate::support::updater::FakeUpdater::start().await;
+    let pool = testkit::db().await;
+    let latest = next_version();
+    set_release(&pool, &latest).await;
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let body = Some(json!({"version": latest}));
+
+    let first = owner
+        .send(
+            axum::http::Method::POST,
+            APPLY,
+            Some("restart"),
+            body.clone(),
+        )
+        .await;
+    assert_eq!(first.status, 202);
+    let run_id = first.json::<Value>()["run_id"].clone();
+    let request_id = fake.apply_requests()[0]["request_id"]
+        .as_str()
+        .expect("apply carries a request_id")
+        .to_owned();
+
+    // Ответ обновлялки не успел лечь в ключ: осталась только заявка.
+    let pending = json!({"request_id": request_id, "version": latest});
+    sqlx::query("update idempotency_keys set response=$3 where owner_id=$1 and key=$2")
+        .bind(owner_id(&pool).await)
+        .bind("restart")
+        .bind(&pending)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Новый процесс хаба: новый Checker и роутер, но те же база и сокет.
+    let router = owner_router(&pool, updater_checker(&pool, fake.socket())).await;
+    let owner = TestClient::in_process(router).as_owner();
+    let replay = owner
+        .send(axum::http::Method::POST, APPLY, Some("restart"), body)
+        .await;
+    assert_eq!(replay.status, 202);
+    assert_eq!(replay.json::<Value>()["run_id"], run_id);
+    let requests = fake.apply_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]["request_id"].as_str(),
+        Some(request_id.as_str())
+    );
+    assert_eq!(fake.run_count(), 1, "restart does not start a second run");
+}

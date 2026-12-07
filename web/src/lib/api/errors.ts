@@ -505,6 +505,10 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "none",
     message: "В новом выпуске нет файла, который использует установка",
   },
+  updater_rejected: {
+    action: "none",
+    message: "Обновлялка не приняла заявку: версии протокола не совпадают",
+  },
 };
 
 export interface DescribedError {

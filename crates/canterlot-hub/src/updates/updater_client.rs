@@ -58,13 +58,15 @@ pub enum ClientError {
     Absent,
     /// Сокет есть, но соединение, протокол или ответ не годятся.
     Unavailable,
+    /// Обновлялка ответила `400`: заявка не подошла её версии протокола.
+    Rejected,
 }
 
 impl ClientError {
     pub fn reason(self) -> &'static str {
         match self {
             Self::Absent => "not_enabled",
-            Self::Unavailable => "unavailable",
+            Self::Unavailable | Self::Rejected => "unavailable",
         }
     }
 }
@@ -127,8 +129,13 @@ impl Client {
         &self,
         version: &str,
         hub_version: &str,
+        request_id: &str,
     ) -> Result<ApplyOutcome, ClientError> {
-        let body = serde_json::json!({"version": version, "hub_version": hub_version});
+        let body = serde_json::json!({
+            "version": version,
+            "hub_version": hub_version,
+            "request_id": request_id,
+        });
         let (code, body) = self
             .call("POST", "/apply", Some(&body), self.apply_timeout)
             .await?;
@@ -141,6 +148,7 @@ impl Client {
             409 => serde_json::from_slice::<WireRefusal>(&body)
                 .map(|refusal| ApplyOutcome::Refused { code: refusal.code })
                 .map_err(|_| ClientError::Unavailable),
+            400 => Err(ClientError::Rejected),
             _ => Err(ClientError::Unavailable),
         }
     }
@@ -397,8 +405,9 @@ impl Updater {
         &self,
         version: &str,
         hub_version: &str,
+        request_id: &str,
     ) -> Result<ApplyOutcome, ClientError> {
-        let outcome = self.client.apply(version, hub_version).await?;
+        let outcome = self.client.apply(version, hub_version, request_id).await?;
         if matches!(outcome, ApplyOutcome::Started { .. }) {
             *self
                 .cache

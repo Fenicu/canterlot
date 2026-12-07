@@ -8,6 +8,7 @@ use std::{sync::Mutex, time::Duration};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -205,29 +206,61 @@ impl Checker {
     }
 
     /// Заявка владельца на обновление: только последний известный выпуск новее текущего.
-    /// Ключ идемпотентности проверяется до выбора выпуска, поэтому повтор той же заявки
-    /// возвращает прежний ход, а другое тело с тем же ключом — конфликт.
+    ///
+    /// Заявка с постоянным `request_id` ложится в ключ идемпотентности до отправки:
+    /// потерянный ответ, перезапуск хаба или сбой записи ответа повторяются той же
+    /// заявкой, и обновлялка возвращает прежний ход, а не начинает второй.
     pub async fn apply(
         &self,
         owner_id: Uuid,
         key: &str,
         version: &str,
     ) -> Result<ApplyView, ApplyError> {
-        let hash =
-            idempotency::request_hash(OPERATION_APPLY, &serde_json::json!({"version": version}));
-        let mut conn = self.pool.acquire().await?;
-        match idempotency::lookup(&mut conn, owner_id, key, OPERATION_APPLY, &hash).await? {
-            Begin::Replay(response) => {
-                return serde_json::from_value(response).map_err(|_| ApplyError::Corrupt);
-            }
-            Begin::Conflict => return Err(ApplyError::IdempotencyConflict),
-            Begin::New => {}
-        }
-        drop(conn);
-
         if self.deployment != DeploymentKind::Compose {
             return Err(ApplyError::Updater(ClientError::Absent));
         }
+        let hash =
+            idempotency::request_hash(OPERATION_APPLY, &serde_json::json!({"version": version}));
+        let request_id = apply_request_id(owner_id, key);
+
+        for _ in 0..3 {
+            let mut conn = self.pool.acquire().await?;
+            match idempotency::lookup(&mut conn, owner_id, key, OPERATION_APPLY, &hash).await? {
+                Begin::Replay(response) => {
+                    drop(conn);
+                    return self
+                        .replay(response, owner_id, key, version, &request_id)
+                        .await;
+                }
+                Begin::Conflict => return Err(ApplyError::IdempotencyConflict),
+                Begin::New => {
+                    self.check_target(version).await?;
+                    let pending = serde_json::json!({
+                        "request_id": request_id,
+                        "version": version,
+                    });
+                    if idempotency::record(
+                        &mut conn,
+                        owner_id,
+                        key,
+                        OPERATION_APPLY,
+                        &hash,
+                        &pending,
+                        None,
+                    )
+                    .await?
+                    {
+                        drop(conn);
+                        return self.dispatch(owner_id, key, version, &request_id).await;
+                    }
+                }
+            }
+        }
+        Err(ApplyError::IdempotencyConflict)
+    }
+
+    /// Выпуск ещё не установлен и он новее текущего.
+    async fn check_target(&self, version: &str) -> Result<(), ApplyError> {
         let latest = load(&self.pool).await?.and_then(|row| row.version);
         let Some(latest) = latest else {
             return Err(ApplyError::NotLatest);
@@ -235,41 +268,99 @@ impl Checker {
         if latest != version || !is_newer(version, env!("CARGO_PKG_VERSION")) {
             return Err(ApplyError::NotLatest);
         }
+        Ok(())
+    }
 
-        let outcome = match self.updater.apply(version, env!("CARGO_PKG_VERSION")).await {
-            Ok(outcome) => outcome,
-            Err(error) => return Err(ApplyError::Updater(error)),
+    /// Повтор по сохранённому ответу: готовый ход отдаётся как есть, неотправленная
+    /// заявка уходит снова с тем же `request_id`.
+    async fn replay(
+        &self,
+        response: serde_json::Value,
+        owner_id: Uuid,
+        key: &str,
+        version: &str,
+        request_id: &str,
+    ) -> Result<ApplyView, ApplyError> {
+        if let Some(run_id) = response.get("run_id").and_then(serde_json::Value::as_str) {
+            return Ok(ApplyView {
+                run_id: run_id.to_owned(),
+            });
+        }
+        let Some(stored) = response
+            .get("request_id")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err(ApplyError::Corrupt);
         };
-        let run_id = match outcome {
-            ApplyOutcome::Started { run_id } => run_id,
-            ApplyOutcome::Refused { code } => return Err(ApplyError::Refused(code)),
-        };
-        let view = ApplyView { run_id };
-        // Ход уже заведён: сбой записи ключа не отменяет обновление, повтор упрётся в
-        // занятую обновлялку и прочитает ход из `GET /api/v1/hub-release`.
-        let response = serde_json::to_value(&view).expect("apply view is JSON");
-        let stored = match self.pool.acquire().await {
-            Ok(mut conn) => idempotency::record(
-                &mut conn,
-                owner_id,
-                key,
-                OPERATION_APPLY,
-                &hash,
-                &response,
-                None,
-            )
+        if stored != request_id {
+            return Err(ApplyError::Corrupt);
+        }
+        self.dispatch(owner_id, key, version, request_id).await
+    }
+
+    async fn dispatch(
+        &self,
+        owner_id: Uuid,
+        key: &str,
+        version: &str,
+        request_id: &str,
+    ) -> Result<ApplyView, ApplyError> {
+        match self
+            .updater
+            .apply(version, env!("CARGO_PKG_VERSION"), request_id)
             .await
-            .map_err(|error| crate::dberr::describe(&error)),
+        {
+            Ok(ApplyOutcome::Started { run_id }) => {
+                let view = ApplyView { run_id };
+                self.store_response(owner_id, key, &view).await;
+                Ok(view)
+            }
+            Ok(ApplyOutcome::Refused { code }) => {
+                self.forget_pending(owner_id, key).await;
+                Err(ApplyError::Refused(code))
+            }
+            Err(error) => {
+                // Отказ протокола ничего не начал: ключ освобождается. Потерянный ответ
+                // мог запустить ход, поэтому заявка остаётся для повтора.
+                if matches!(error, ClientError::Rejected) {
+                    self.forget_pending(owner_id, key).await;
+                }
+                Err(ApplyError::Updater(error))
+            }
+        }
+    }
+
+    async fn store_response(&self, owner_id: Uuid, key: &str, view: &ApplyView) {
+        let response = serde_json::to_value(view).expect("apply view is JSON");
+        let stored = match self.pool.acquire().await {
+            Ok(mut conn) => idempotency::update_response(&mut conn, owner_id, key, &response)
+                .await
+                .map_err(|error| crate::dberr::describe(&error)),
             Err(error) => Err(crate::dberr::describe(&error)),
         };
         if let Err(error) = stored {
             tracing::warn!(
                 kind = "hub_release_apply_key",
                 error = %error,
-                "update started but its idempotency key was not stored"
+                "update started but its idempotency response was not stored"
             );
         }
-        Ok(view)
+    }
+
+    async fn forget_pending(&self, owner_id: Uuid, key: &str) {
+        let cleared = match self.pool.acquire().await {
+            Ok(mut conn) => idempotency::forget(&mut conn, owner_id, key)
+                .await
+                .map_err(|error| crate::dberr::describe(&error)),
+            Err(error) => Err(crate::dberr::describe(&error)),
+        };
+        if let Err(error) = cleared {
+            tracing::warn!(
+                kind = "hub_release_apply_key",
+                error = %error,
+                "refused update left its idempotency key behind"
+            );
+        }
     }
 
     /// Проверка при старте: только если прошлая была больше периода назад.
@@ -645,6 +736,22 @@ fn is_newer(candidate: &str, current: &str) -> bool {
     }
 }
 
+/// Постоянный номер заявки из владельца и ключа идемпотентности: 32 шестнадцатеричных
+/// символа, допустимые в контракте обновлялки. Повтор несёт тот же номер.
+fn apply_request_id(owner_id: Uuid, key: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(owner_id.as_bytes());
+    hasher.update(b":");
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let mut id = String::with_capacity(32);
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        write!(&mut id, "{byte:02x}").expect("write to a string cannot fail");
+    }
+    id
+}
+
 /// Заметки выпуска без хвоста «Файлы» и не больше 32 КиБ.
 fn notes(text: &str) -> String {
     let text = text
@@ -714,6 +821,17 @@ mod tests {
         assert!(!is_newer("1.02.4", "1.2.3"));
         assert!(!is_newer("1.2.3.4", "1.2.3"));
         assert!(!is_newer("9999999.0.0", "1.2.3"));
+    }
+
+    #[test]
+    fn request_id_is_stable_and_well_formed() {
+        let owner = Uuid::nil();
+        let id = apply_request_id(owner, "key_one");
+        assert_eq!(id, apply_request_id(owner, "key_one"));
+        assert_eq!(id.len(), 32);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(id, apply_request_id(owner, "key_two"));
+        assert_ne!(id, apply_request_id(Uuid::now_v7(), "key_one"));
     }
 
     #[test]
