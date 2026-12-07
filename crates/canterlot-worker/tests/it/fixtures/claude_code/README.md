@@ -38,6 +38,16 @@ files where the live CLI reached the behaviour.
   `assistant` frame (`service_failure.jsonl:19`) and `rate_limit_event`
   (`resume.jsonl:25`). Covers: the reset time of `Reached` comes from the
   error's `rate_limit_info` (it differs from the earlier event on purpose).
+- `whole_message_tool.jsonl`, `whole_message_two_tools.jsonl`,
+  `retry_after_api_error.jsonl` — constructed, confirm in live smoke. Shape
+  source: a real session where Claude Code fell back to a non-streaming
+  request after several failed streaming attempts (the fallback cap is 64000
+  output tokens). The CLI sends no `stream_event` frames for such a message,
+  only one whole `assistant` frame; sometimes a `system/api_error` frame comes
+  before it, sometimes not. Covers: text, thinking and `tool_use` blocks of a
+  whole main-agent message become blocks exactly once, two calls in one
+  message both get their result, and a call after `system/api_error` keeps its
+  parent for the result.
 
 ## Captured in the live smoke (CLI 2.1.311, haiku, effort low)
 

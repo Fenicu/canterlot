@@ -43,8 +43,9 @@ const IGNORED_SYSTEM: [&str; 4] = [
     "task_updated",
     "commands_changed",
 ];
-/// Кадры `system`, которые сообщают, что ход жив, хотя вывода нет.
-const LIVENESS_SYSTEM: [&str; 2] = ["api_retry", "thinking_tokens"];
+/// Кадры `system`, которые сообщают, что ход жив, хотя вывода нет. `api_error` — запрос
+/// отклонён и будет повторён нестриминговой попыткой.
+const LIVENESS_SYSTEM: [&str; 3] = ["api_error", "api_retry", "thinking_tokens"];
 const IGNORED_STREAM_EVENTS: [&str; 1] = ["message_stop"];
 const IGNORED_DELTAS: [&str; 2] = ["signature_delta", "citations_delta"];
 const IGNORED_USER_BLOCKS: [&str; 2] = ["text", "image"];
@@ -455,11 +456,13 @@ pub struct Parser {
     model_agent: HashMap<String, String>,
     blocks: HashMap<u64, OpenBlock>,
     tool_blocks: HashMap<String, Uuid>,
+    /// Вызовы, чей `BlockFinal` уже отдан: целый кадр `assistant` их не повторяет.
+    completed_tools: HashSet<String>,
     tool_names: HashMap<String, String>,
     tool_agents: HashMap<String, String>,
     /// Фаза работающего инструмента: сводка и время последнего heartbeat.
     running_tools: HashMap<String, RunningTool>,
-    /// Сообщения субагента, пришедшие потоком: их целый кадр ничего нового не несёт.
+    /// Сообщения, пришедшие потоком: их целый кадр ничего нового не несёт.
     streamed_messages: HashSet<String>,
     assembler: ToolInputAssembler,
     last_usage: Option<MessageUsage>,
@@ -511,6 +514,7 @@ impl Parser {
             model_agent: HashMap::new(),
             blocks: HashMap::new(),
             tool_blocks: HashMap::new(),
+            completed_tools: HashSet::new(),
             tool_names: HashMap::new(),
             tool_agents: HashMap::new(),
             running_tools: HashMap::new(),
@@ -757,6 +761,7 @@ impl Parser {
         self.prev_usage.clear();
         self.cost_base.clear();
         self.tool_blocks.clear();
+        self.completed_tools.clear();
         self.tool_agents.clear();
         self.running_tools.clear();
         self.streamed_messages.clear();
@@ -775,6 +780,15 @@ impl Parser {
             }
             None => ("orchestrator".to_owned(), None),
         }
+    }
+
+    /// Кадры самого CLI (`<synthetic>`): ошибки API, вывод локальных команд, `/goal`.
+    /// Их текст разбирают отдельные ветки, блоков модели в них нет.
+    fn synthetic_message(message: Option<&serde_json::Value>) -> bool {
+        message
+            .and_then(|message| message.get("model"))
+            .and_then(serde_json::Value::as_str)
+            == Some("<synthetic>")
     }
 
     fn answer_frame(value: &serde_json::Value) -> Option<Parsed> {
@@ -1156,10 +1170,12 @@ impl Parser {
                     self.adopt_wake_turn(out);
                 }
                 let message = event.and_then(|event| event.get("message"));
-                if parent.is_some()
-                    && let Some(id) = message
-                        .and_then(|message| message.get("id"))
-                        .and_then(serde_json::Value::as_str)
+                // Целый кадр `assistant` этой же модели лишь повторяет поток: его блоки
+                // уже отданы дельтами. Сообщение, которого поток не видел (нестриминговая
+                // повторная попытка), узнаём по отсутствию здесь его id.
+                if let Some(id) = message
+                    .and_then(|message| message.get("id"))
+                    .and_then(serde_json::Value::as_str)
                 {
                     self.streamed_messages.insert(id.to_owned());
                 }
@@ -1325,7 +1341,9 @@ impl Parser {
                     BlockKind::ToolCall => {
                         let tool_use_id = block.tool_use_id.unwrap_or_default();
                         let tool_name = block.tool_name.unwrap_or_default();
-                        if let Some((_, assembled)) = self.assembler.stop(index) {
+                        if let Some((_, assembled)) = self.assembler.stop(index)
+                            && !self.completed_tools.contains(&tool_use_id)
+                        {
                             match assembled.input {
                                 Ok(input) => self.complete_tool(
                                     out,
@@ -1382,6 +1400,7 @@ impl Parser {
     ) {
         self.tool_names
             .insert(tool_use_id.clone(), tool_name.clone());
+        self.completed_tools.insert(tool_use_id.clone());
         if tool_name == "Task" || tool_name == "Agent" {
             self.tool_agents
                 .insert(tool_use_id.clone(), subagent_name(&input));
@@ -1399,11 +1418,12 @@ impl Parser {
         });
     }
 
-    /// Субагент не шлёт потоковых кадров (CLI 2.1.311): его вызовы и текст приходят
-    /// только целыми кадрами `assistant` вперемешку с потоком основного агента.
-    fn feed_subagent_message(
+    /// Целый кадр `assistant` — единственный источник блоков без потоковых кадров: так
+    /// приходят вызовы субагента (CLI 2.1.311) и нестриминговая повторная попытка основного
+    /// агента. Сообщение, которое поток уже показал, не повторяется.
+    fn feed_whole_message(
         &mut self,
-        lane: &str,
+        lane: Option<&str>,
         message: Option<&serde_json::Value>,
         out: &mut Vec<Parsed>,
     ) {
@@ -1425,21 +1445,21 @@ impl Parser {
                     .unwrap_or_default()
             };
             match block.get("type").and_then(serde_json::Value::as_str) {
-                Some("tool_use") => self.subagent_tool(lane, block, out),
-                Some("text") => self.subagent_text(lane, BlockKind::Text, text("text"), out),
+                Some("tool_use") => self.whole_tool(lane, block, out),
+                Some("text") => self.whole_text(lane, BlockKind::Text, text("text"), out),
                 Some("thinking") => {
-                    self.subagent_text(lane, BlockKind::Reasoning, text("thinking"), out);
+                    self.whole_text(lane, BlockKind::Reasoning, text("thinking"), out);
                 }
                 other => self.note_unknown(out, "assistant_block", other, Some(block)),
             }
         }
     }
 
-    fn subagent_text(&self, lane: &str, kind: BlockKind, text: &str, out: &mut Vec<Parsed>) {
+    fn whole_text(&self, lane: Option<&str>, kind: BlockKind, text: &str, out: &mut Vec<Parsed>) {
         if text.is_empty() {
             return;
         }
-        let (agent, parent) = self.agent_of(Some(lane));
+        let (agent, parent) = self.agent_of(lane);
         let block_id = Uuid::now_v7();
         out.push(Parsed::Event(AdapterEvent::BlockStarted {
             block_id,
@@ -1459,7 +1479,7 @@ impl Parser {
         }));
     }
 
-    fn subagent_tool(&mut self, lane: &str, block: &serde_json::Value, out: &mut Vec<Parsed>) {
+    fn whole_tool(&mut self, lane: Option<&str>, block: &serde_json::Value, out: &mut Vec<Parsed>) {
         let string = |key: &str| {
             block
                 .get(key)
@@ -1468,12 +1488,19 @@ impl Parser {
                 .to_owned()
         };
         let (tool_use_id, tool_name) = (string("id"), string("name"));
-        self.tool_names
-            .insert(tool_use_id.clone(), tool_name.clone());
-        if self.tool_blocks.contains_key(&tool_use_id) {
+        if tool_use_id.is_empty() {
             return;
         }
-        let (agent, parent) = self.agent_of(Some(lane));
+        let input = block.get("input").cloned().unwrap_or_default();
+        if let Some(block_id) = self.tool_blocks.get(&tool_use_id).copied() {
+            // Поток начал вызов, но оборвался до `content_block_stop`; целый кадр его
+            // завершает. Нормальный поток назван в `streamed_messages` и сюда не попадает.
+            if !self.completed_tools.contains(&tool_use_id) {
+                self.complete_tool(out, block_id, tool_use_id, tool_name, input);
+            }
+            return;
+        }
+        let (agent, parent) = self.agent_of(lane);
         let block_id = Uuid::now_v7();
         self.tool_blocks.insert(tool_use_id.clone(), block_id);
         out.push(Parsed::Event(AdapterEvent::BlockStarted {
@@ -1487,7 +1514,13 @@ impl Parser {
             summary: None,
             approved_by: None,
         }));
-        let input = block.get("input").cloned().unwrap_or_default();
+        if lane.is_none() {
+            out.push(Parsed::Event(AdapterEvent::Phase {
+                phase: Phase::RunningTool,
+                tool_name: Some(tool_name.clone()),
+                summary: None,
+            }));
+        }
         self.complete_tool(out, block_id, tool_use_id, tool_name, input);
     }
 
@@ -1537,7 +1570,16 @@ impl Parser {
             out.push(Parsed::RateLimit(info.clone()));
         }
         if let Some(lane) = parent {
-            self.feed_subagent_message(lane, message, out);
+            self.feed_whole_message(Some(lane), message, out);
+        } else if value.get("local_command_source").is_none()
+            && value.get("error").is_none()
+            && value.get("is_api_error_message").is_none()
+            && !Self::synthetic_message(message)
+        {
+            // Нестриминговая повторная попытка основного агента: кадры потока для неё
+            // не приходят вовсе, и без этого её вызовы терялись, а результаты оставались
+            // без родителя.
+            self.feed_whole_message(None, message, out);
         }
         // Вывод локальной команды (`/context`, `/cost`) приходит одним кадром
         // `assistant` с `local_command_source` и без потоковых кадров (CLI 2.1.311).

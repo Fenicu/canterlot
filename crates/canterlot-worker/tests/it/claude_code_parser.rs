@@ -450,6 +450,199 @@ fn streamed_subagent_text_is_not_repeated_by_its_whole_frame() {
     assert_eq!(texts, 1);
 }
 
+/// Нестриминговый повтор приходит целым кадром `assistant` без потоковых кадров: его вызов
+/// всё равно должен стать блоком вызова, а результат — найти родителя.
+fn whole_calls(parsed: &[Parsed]) -> Vec<(Uuid, String, serde_json::Value)> {
+    let calls: Vec<Uuid> = started(parsed)
+        .iter()
+        .filter(|block| matches!(block.kind, BlockKind::ToolCall))
+        .map(|block| block.id)
+        .collect();
+    parsed
+        .iter()
+        .filter_map(|p| match p {
+            Parsed::ToolCallComplete {
+                block_id,
+                tool_name,
+                input,
+                ..
+            } if calls.contains(block_id) => Some((*block_id, tool_name.clone(), input.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text_finals(parsed: &[Parsed], kind: BlockKind) -> Vec<(Uuid, String)> {
+    let blocks: Vec<Uuid> = started(parsed)
+        .iter()
+        .filter(|block| block.kind == kind)
+        .map(|block| block.id)
+        .collect();
+    parsed
+        .iter()
+        .filter_map(|p| match p {
+            Parsed::Event(AdapterEvent::BlockFinal { block_id, text, .. })
+                if blocks.contains(block_id) =>
+            {
+                Some((*block_id, text.clone()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn whole_assistant_message_without_stream_keeps_text_thinking_and_call() {
+    let lines = fixtures::replay_fixture("whole_message_tool");
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let parsed = feed_all(&mut parser, &lines);
+    let blocks = started(&parsed);
+
+    let call = blocks
+        .iter()
+        .find(|block| matches!(block.kind, BlockKind::ToolCall))
+        .expect("the call of the whole message");
+    assert_eq!(call.agent, "orchestrator");
+    assert_eq!(call.parent, None);
+    assert_eq!(call.tool_name.as_deref(), Some("mcp__memory__search"));
+    let calls = whole_calls(&parsed);
+    assert_eq!(calls.len(), 1, "one call block, got {parsed:?}");
+    assert_eq!(calls[0].0, call.id);
+    assert_eq!(calls[0].2, json!({"query": "поиск", "count": 20}));
+
+    let thinking = text_finals(&parsed, BlockKind::Reasoning);
+    assert_eq!(
+        thinking.len(),
+        1,
+        "the thinking block of the whole message is not lost: {thinking:?}"
+    );
+    assert_eq!(thinking[0].1, "Сначала найду подходящую запись.");
+    let texts = text_finals(&parsed, BlockKind::Text);
+    assert!(
+        texts.iter().any(|(_, text)| text == "Ищу в памяти."),
+        "the text block of the whole message is not lost: {texts:?}"
+    );
+
+    let result = blocks
+        .iter()
+        .find(|block| matches!(block.kind, BlockKind::ToolResult))
+        .expect("the tool result");
+    assert_eq!(
+        result.parent,
+        Some(call.id),
+        "the result points at its call"
+    );
+}
+
+#[test]
+fn whole_assistant_message_with_two_calls_parents_both_results() {
+    let lines = fixtures::replay_fixture("whole_message_two_tools");
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let parsed = feed_all(&mut parser, &lines);
+    let blocks = started(&parsed);
+    let tools: Vec<&Started> = blocks
+        .iter()
+        .filter(|block| matches!(block.kind, BlockKind::ToolCall))
+        .collect();
+    let names: Vec<_> = tools
+        .iter()
+        .map(|block| block.tool_name.as_deref())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            Some("mcp__memory__search"),
+            Some("mcp__browser__list_browsers")
+        ]
+    );
+    let mut ids: Vec<Uuid> = tools.iter().map(|block| block.id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 2, "one block per call, got {parsed:?}");
+    assert_eq!(whole_calls(&parsed).len(), 2);
+    let results: Vec<&Started> = blocks
+        .iter()
+        .filter(|block| matches!(block.kind, BlockKind::ToolResult))
+        .collect();
+    assert_eq!(results.len(), 2);
+    for (result, tool) in results.iter().zip(&tools) {
+        assert_eq!(
+            result.parent,
+            Some(tool.id),
+            "result of {}",
+            tool.tool_name.as_deref().unwrap_or_default()
+        );
+    }
+}
+
+#[test]
+fn retry_after_api_error_keeps_the_whole_messages_call() {
+    let lines = fixtures::replay_fixture("retry_after_api_error");
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let parsed = feed_all(&mut parser, &lines);
+    let blocks = started(&parsed);
+    let call = blocks
+        .iter()
+        .find(|block| matches!(block.kind, BlockKind::ToolCall))
+        .expect("the retried call");
+    assert_eq!(call.tool_name.as_deref(), Some("mcp__browser__open_tab"));
+    assert_eq!(whole_calls(&parsed).len(), 1);
+    let result = blocks
+        .iter()
+        .find(|block| matches!(block.kind, BlockKind::ToolResult))
+        .expect("the tool result");
+    assert_eq!(result.parent, Some(call.id));
+    assert!(
+        text_finals(&parsed, BlockKind::Text)
+            .iter()
+            .any(|(_, text)| text == "Повторяю запрос."),
+        "the retried text is not lost"
+    );
+}
+
+#[test]
+fn partially_streamed_message_retried_whole_keeps_only_the_retried_call() {
+    let frames = [
+        json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_old","model":"claude-opus-4-6","usage":{}}},"parent_tool_use_id":null}),
+        json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_old","name":"Bash","input":{}}},"parent_tool_use_id":null}),
+        json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"comm"}},"parent_tool_use_id":null}),
+        json!({"type":"system","subtype":"api_error","error":"server_error","error_status":529}),
+        json!({"type":"assistant","message":{"id":"msg_new","model":"claude-opus-4-6","role":"assistant","content":[{"type":"tool_use","id":"toolu_new","name":"Bash","input":{"command":"ls"}}],"usage":{}},"parent_tool_use_id":null}),
+        json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_new","content":"ok"}]},"parent_tool_use_id":null}),
+        json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":[command_id()],"usage":{},"modelUsage":{}}),
+    ]
+    .map(|frame| frame.to_string());
+    let mut parser = Parser::new();
+    parser.set_input_command(command_id());
+    let parsed = feed_all(&mut parser, &frames);
+    let calls = whole_calls(&parsed);
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(_, name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        ["Bash"],
+        "only the retried call completes, got {parsed:?}"
+    );
+    let blocks = started(&parsed);
+    let retried = blocks
+        .iter()
+        .find(|block| {
+            matches!(block.kind, BlockKind::ToolCall)
+                && block.tool_name.as_deref() == Some("Bash")
+                && block.id == calls[0].0
+        })
+        .expect("the retried call block");
+    let result = blocks
+        .iter()
+        .find(|block| matches!(block.kind, BlockKind::ToolResult))
+        .expect("the result");
+    assert_eq!(result.parent, Some(retried.id));
+}
+
 #[test]
 fn failed_tool_result_is_marked_in_its_summary() {
     let lines = fixtures::replay_fixture("subagent_live");
