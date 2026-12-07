@@ -221,6 +221,9 @@ struct Supervisor {
     exec_dir: PathBuf,
     secret: Vec<u8>,
     sj: Sj,
+    /// Журнал уже отказал при отправке, и об этом сказано в логе: серия отказов
+    /// пишется один раз, а не на каждую попытку.
+    ship_stalled: bool,
     containment: Arc<dyn Containment>,
     faults: SupervisorFaults,
     pid: u32,
@@ -466,6 +469,7 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         exec_dir,
         secret,
         sj,
+        ship_stalled: false,
         containment: containment.clone(),
         faults: SupervisorFaults::from_env(),
         pid,
@@ -941,7 +945,8 @@ impl Supervisor {
         self.expire_agent_calls().await;
         self.expire_pending_steers()?;
         self.commit()?;
-        self.pump_shipping();
+        let shipped = self.pump_shipping();
+        self.survive_storage_failure(shipped)?;
         if let Lifecycle::Draining { outcome } = &self.lifecycle
             && self.sj.fully_acked()
         {
@@ -1013,14 +1018,31 @@ impl Supervisor {
         }
     }
 
-    fn pump_shipping(&mut self) {
+    fn pump_shipping(&mut self) -> Result<(), SupervisorError> {
         while self.attached.is_some() {
             match self.sj.next_batch() {
-                Ok(Some(batch)) => self.send(up::Msg::SjBatch(batch)),
-                Ok(None) => break,
-                Err(_) => break,
+                Ok(Some(batch)) => {
+                    self.ship_stalled = false;
+                    self.send(up::Msg::SjBatch(batch));
+                }
+                Ok(None) => {
+                    self.ship_stalled = false;
+                    break;
+                }
+                Err(error) => {
+                    if !std::mem::replace(&mut self.ship_stalled, true) {
+                        tracing::error!(
+                            kind = "journal_ship_failed",
+                            execution_id = %self.spec.execution_id,
+                            error = %error,
+                            "cannot read the journal to ship records; retrying"
+                        );
+                    }
+                    return Err(error);
+                }
             }
         }
+        Ok(())
     }
 
     async fn on_control(&mut self, control: Control) -> Result<(), SupervisorError> {
@@ -2665,7 +2687,8 @@ impl Supervisor {
                     machine_time_ms: now_ms(),
                 }))?;
             // Передача может ждать доказательства от CLI секундами: хаб узнаёт о ней сразу.
-            self.pump_shipping();
+            let shipped = self.pump_shipping();
+            self.survive_storage_failure(shipped)?;
             self.faults.abort_at("before_first_byte");
             self.ready = false;
             self.aborting_turn = false;
@@ -4273,6 +4296,77 @@ mod tests {
         );
     }
 
+    /// Отправка журнала отказала: первая же попытка говорит об этом в лог, повтор не
+    /// повторяет строку, а вернувшийся журнал отдаёт пакет без перезапуска.
+    #[tokio::test]
+    async fn a_failed_ship_logs_once_and_retries_after_the_journal_returns() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Log {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (dir, mut supervisor, _state) = test_supervisor();
+        supervisor.sj.enable_ship(0);
+        let block_id = start_text_block(&mut supervisor).await;
+        push_text(&mut supervisor, block_id, "abc").await;
+        supervisor.sj.commit().unwrap();
+        // Без подключения отправка не начинается.
+        let (tx, mut rx) = mpsc::channel(8);
+        supervisor.conns.insert(0, Conn { tx, attached: true });
+        supervisor.attached = Some(0);
+        let segment = std::fs::read_dir(dir.path().join("sj"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("seg-"))
+            })
+            .unwrap();
+        let hidden = dir.path().join("seg-hidden.log");
+        std::fs::rename(&segment, &hidden).unwrap();
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            assert!(supervisor.pump_shipping().is_err());
+            assert!(supervisor.pump_shipping().is_err());
+            let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+            assert_eq!(
+                text.matches("journal_ship_failed").count(),
+                1,
+                "one line per failure streak: {text}"
+            );
+            assert_eq!(
+                text.matches(&supervisor.spec.execution_id.to_string())
+                    .count(),
+                1,
+                "the execution is named once: {text}"
+            );
+        }
+        std::fs::rename(&hidden, &segment).unwrap();
+        supervisor.pump_shipping().unwrap();
+        assert!(
+            rx.try_recv().is_ok(),
+            "the batch goes out when the journal returns"
+        );
+    }
+
     fn ship_batches(supervisor: &mut Supervisor) -> usize {
         let mut batches = 0;
         while let Some(batch) = supervisor.sj.next_batch().unwrap() {
@@ -4619,6 +4713,7 @@ mod tests {
             exec_dir: dir.path().to_owned(),
             secret: Vec::new(),
             sj,
+            ship_stalled: false,
             containment: Arc::new(TreeContainment::new().unwrap()),
             faults: SupervisorFaults::from_env(),
             pid: 0,
