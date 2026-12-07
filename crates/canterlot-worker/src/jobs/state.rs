@@ -5,16 +5,20 @@
 //! ничего не теряет: по каталогу видно, как далеко ушла попытка.
 
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::containment::Member;
+use crate::containment::{ContainmentError, Member, Stat};
+
+/// Обход `/proc`; отдельным типом, чтобы тест мог подставить отказавший.
+pub(crate) type ProcessTable = fn() -> Result<HashMap<u32, Stat>, ContainmentError>;
 
 /// Подкоманда воркера, которая ведёт одну попытку.
 pub const SHIM_ARG: &str = "job-shim";
@@ -281,45 +285,85 @@ fn is_zombie(pid: u32) -> bool {
 }
 
 /// Участники сессии лидера: сам лидер и всё, что он порождал и не вышло из сессии.
-/// Пока лидер жив, это его сессия; после смерти лидера номер сессии остаётся за её
-/// участниками, и пока они живы, ядро не отдаёт его другому процессу.
-pub fn session_members(leader: Leader) -> Vec<Member> {
+/// Пока процесс лидера виден, это его сессия. Без него номера сессии мало: освободившийся
+/// номер мог получить чужой лидер и тоже уйти, поэтому участник обязан быть потомком
+/// хранителя этой попытки (`shim::keep`). Ошибка — обход не доказал, кто в сессии:
+/// это не пустота, и решать по такому ответу нельзя.
+pub fn session_members(leader: Leader, attempt: &Path) -> Result<Vec<Member>, ContainmentError> {
+    members_in(leader, attempt, crate::containment::process_table)
+}
+
+/// То же по заданному обходу `/proc`.
+pub(crate) fn members_in(
+    leader: Leader,
+    attempt: &Path,
+    table: ProcessTable,
+) -> Result<Vec<Member>, ContainmentError> {
     // pid 1 в контейнере — docker-init, лидер сессии всех его процессов: сигнал туда
     // убил бы весь контейнер вместе с гейтом. Нули и единица не могут быть лидером
     // попытки, какой бы ни был записан в pid-файле номер.
     if leader.pid <= 1 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // Оболочка попытки всегда уходит в свою сессию через setsid, поэтому сессия
     // самого воркера — чужая, даже если pid-файл указывает ровно на неё.
-    let Ok(own_sid) = rustix::process::getsid(None).map(|sid| sid.as_raw_pid() as u32) else {
-        return Vec::new();
-    };
+    let own_sid = rustix::process::getsid(None)
+        .map_err(io::Error::from)?
+        .as_raw_pid() as u32;
     if leader.pid == own_sid {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    let table = table()?;
+    let held = table.get(&leader.pid);
     // Номер уже принадлежит другому процессу: сессия с этим номером — его, а не попытки.
-    if crate::containment::start_ticks(leader.pid).is_ok_and(|ticks| ticks != leader.start_ticks) {
-        return Vec::new();
+    if held.is_some_and(|stat| stat.member.start_ticks != leader.start_ticks) {
+        return Ok(Vec::new());
     }
-    let Ok(table) = crate::containment::process_table() else {
-        return Vec::new();
-    };
-    let leader_alive = is_same_process(leader);
     let own_pid = std::process::id();
-    table
-        .iter()
-        .filter(|(pid, stat)| {
-            !stat.zombie
-                && stat.session == leader.pid
-                // Сессия и процесс воркера не бывают участниками попытки.
-                && stat.session != own_sid
-                && **pid != own_pid
-                // Другой процесс с тем же номером, но иным временем старта — не наш лидер.
-                && (**pid != leader.pid || leader_alive)
-        })
-        .map(|(_, stat)| stat.member.clone())
-        .collect()
+    let mut members = Vec::new();
+    for (pid, stat) in &table {
+        if stat.zombie || stat.session != leader.pid || *pid == own_pid {
+            continue;
+        }
+        if held.is_none() && !under_keeper(stat, attempt, &table)? {
+            continue;
+        }
+        members.push(stat.member.clone());
+    }
+    Ok(members)
+}
+
+/// Среди предков есть хранитель попытки. Он держит `PR_SET_CHILD_SUBREAPER` и не выходит,
+/// пока жив хоть один потомок, поэтому осиротевшие процессы команды остаются под ним.
+fn under_keeper(
+    member: &Stat,
+    attempt: &Path,
+    table: &HashMap<u32, Stat>,
+) -> Result<bool, ContainmentError> {
+    let mut parent = member.parent;
+    let mut seen = HashSet::new();
+    while parent > 1 && seen.insert(parent) {
+        // Предка нет в обходе: он умер посреди него, и родство пока неизвестно.
+        let info = table
+            .get(&parent)
+            .ok_or_else(|| io::Error::other("an ancestor left during the process scan"))?;
+        if is_keeper(parent, attempt)? {
+            return Ok(true);
+        }
+        parent = info.parent;
+    }
+    Ok(false)
+}
+
+/// Командная строка хранителя: `<воркер> job-shim <каталог попытки>`. У самой оболочки
+/// есть ещё `--kept`, поэтому она хранителем не считается.
+fn is_keeper(pid: u32, attempt: &Path) -> io::Result<bool> {
+    let line = fs::read(format!("/proc/{pid}/cmdline"))?;
+    let mut arguments = line.split(|byte| *byte == 0).skip(1);
+    Ok(arguments.next() == Some(SHIM_ARG.as_bytes())
+        && arguments.next() == Some(attempt.as_os_str().as_bytes())
+        && arguments.next() == Some(&[][..])
+        && arguments.next().is_none())
 }
 
 #[cfg(test)]
@@ -338,6 +382,10 @@ mod tests {
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+
+    fn members_of(leader: Leader, attempt: &Path) -> Vec<Member> {
+        session_members(leader, attempt).unwrap()
     }
 
     /// Запускает лидера своей сессии: строка из канала означает, что `setsid` уже выполнен.
@@ -430,18 +478,24 @@ mod tests {
         // такты в подделанном pid-файле не должны превращать её в сессию попытки.
         let ticks = crate::containment::start_ticks(1).unwrap_or(1);
         assert!(
-            session_members(Leader {
-                pid: 1,
-                start_ticks: ticks
-            })
+            members_of(
+                Leader {
+                    pid: 1,
+                    start_ticks: ticks
+                },
+                Path::new("/none")
+            )
             .is_empty(),
             "pid 1 не должен давать участников"
         );
         assert!(
-            session_members(Leader {
-                pid: 0,
-                start_ticks: 1
-            })
+            members_of(
+                Leader {
+                    pid: 0,
+                    start_ticks: 1
+                },
+                Path::new("/none")
+            )
             .is_empty()
         );
     }
@@ -470,10 +524,13 @@ mod tests {
             "потомок без setsid остался в сессии теста"
         );
         assert!(
-            !session_members(Leader {
-                pid: own_sid,
-                start_ticks: 1
-            })
+            !members_of(
+                Leader {
+                    pid: own_sid,
+                    start_ticks: 1
+                },
+                Path::new("/none")
+            )
             .iter()
             .any(|member| member.pid == pid),
             "сосед по сессии воркера не должен считаться участником"
@@ -486,10 +543,13 @@ mod tests {
         let child = spawn_session_leader();
         let pid = child.0.id();
         let ticks = crate::containment::start_ticks(pid).unwrap();
-        let members = session_members(Leader {
-            pid,
-            start_ticks: ticks,
-        });
+        let members = members_of(
+            Leader {
+                pid,
+                start_ticks: ticks,
+            },
+            Path::new("/none"),
+        );
         assert!(
             members.iter().any(|member| member.pid == pid),
             "лидер своей сессии — участник: {members:?}"
@@ -502,32 +562,90 @@ mod tests {
         );
     }
 
+    /// Своя сессия с лидером и потомком. Строка печатается после появления потомка, и
+    /// уборка убивает обоих даже при упавшей проверке.
+    struct Session {
+        leader: ChildGuard,
+        descendant: Member,
+    }
+
+    impl Session {
+        fn start() -> Self {
+            let mut leader = ChildGuard(
+                Command::new("setsid")
+                    .args(["sh", "-c", "sleep 600 & echo $!; wait"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut line = String::new();
+            BufReader::new(leader.0.stdout.take().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            let pid = line.trim().parse().unwrap();
+            let descendant = Member {
+                pid,
+                start_ticks: crate::containment::start_ticks(pid).unwrap(),
+            };
+            Self { leader, descendant }
+        }
+
+        fn leader(&self) -> Leader {
+            let pid = self.leader.0.id();
+            Leader {
+                pid,
+                start_ticks: crate::containment::start_ticks(pid).unwrap(),
+            }
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            crate::containment::signal_member(&self.descendant, rustix::process::Signal::KILL);
+        }
+    }
+
     #[test]
     fn session_members_of_a_reused_leader_pid_are_empty() {
         // Номер лидера занят другим процессом (старый вышел, номер переиспользован):
         // сессия с этим номером уже чужая, и её участников убивать нельзя.
-        let mut child = ChildGuard(
-            Command::new("setsid")
-                .args(["sh", "-c", "echo ready; sleep 600 & sleep 600"])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap(),
+        let session = Session::start();
+        let leader = session.leader();
+        let members = members_of(
+            Leader {
+                start_ticks: leader.start_ticks + 1,
+                ..leader
+            },
+            Path::new("/none"),
         );
-        let mut line = String::new();
-        BufReader::new(child.0.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
-        assert_eq!(line.trim(), "ready");
-        let pid = child.0.id();
-        let ticks = crate::containment::start_ticks(pid).unwrap();
-        let members = session_members(Leader {
-            pid,
-            start_ticks: ticks + 1,
-        });
         assert!(
             members.is_empty(),
             "переиспользованный номер лидера не даёт участников: {members:?}"
         );
+    }
+
+    #[test]
+    fn session_members_without_a_leader_need_the_attempt_keeper() {
+        // Чужая сессия пережила своего лидера, получившего освободившийся номер попытки:
+        // сверить лидера не с чем, а хранителя попытки среди предков её участников нет.
+        let mut session = Session::start();
+        let leader = session.leader();
+        session.leader.0.kill().unwrap();
+        session.leader.0.wait().unwrap();
+        let table = crate::containment::process_table().unwrap();
+        assert_eq!(table[&session.descendant.pid].session, leader.pid);
+        let members = members_of(leader, Path::new("/none"));
+        assert!(
+            members.is_empty(),
+            "участник без хранителя попытки не наш: {members:?}"
+        );
+    }
+
+    #[test]
+    fn session_members_of_a_failed_scan_are_unknown() {
+        let session = Session::start();
+        let failed: ProcessTable = || Err(io::Error::other("scan failed").into());
+        assert!(members_in(session.leader(), Path::new("/none"), failed).is_err());
     }
 }

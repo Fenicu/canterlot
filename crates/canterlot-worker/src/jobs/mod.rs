@@ -39,7 +39,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
-use crate::config::JobsConfig;
+use crate::{config::JobsConfig, containment::Member};
 use log::LogView;
 use state::{
     ABANDONED, Emitted, Finished, LEASE_WAIT, Leader, Spec, UPLOADED, WORKDIR_REFUSED, attempt_dir,
@@ -116,6 +116,7 @@ pub struct JobsRuntime {
     /// Сколько после TERM ждём, прежде чем убить группу.
     pub cancel_grace: Duration,
     pub chunk_interval: Duration,
+    process_table: state::ProcessTable,
 }
 
 impl JobsRuntime {
@@ -152,6 +153,7 @@ impl JobsRuntime {
             poll_interval: Duration::from_millis(250),
             cancel_grace: Duration::from_secs(3),
             chunk_interval: Duration::from_secs(1),
+            process_table: crate::containment::process_table,
         }
     }
 
@@ -690,6 +692,8 @@ struct Watcher {
     child: Option<tokio::process::Child>,
     launched_at: Option<Instant>,
     terminated_at: Option<Instant>,
+    /// Об отказе обхода уже сказано в логе.
+    scan_failed: bool,
     sent_offset: u64,
     last_chunk: Instant,
 }
@@ -706,6 +710,7 @@ impl Watcher {
             child: None,
             launched_at: None,
             terminated_at: None,
+            scan_failed: false,
             sent_offset: 0,
             last_chunk: Instant::now() - Duration::from_secs(3600),
         }
@@ -857,7 +862,11 @@ impl Watcher {
             }
             return Step::Continue;
         }
-        if !state::is_same_process(leader) && state::session_members(leader).is_empty() {
+        if !state::is_same_process(leader)
+            && self
+                .members(leader)
+                .is_some_and(|members| members.is_empty())
+        {
             // Оболочка исчезла, не записав код выхода: убита снаружи или упала.
             self.finish(JobOutcome::Failed, None, None).await;
             return Step::Continue;
@@ -874,10 +883,34 @@ impl Watcher {
         }
     }
 
+    /// Участники сессии попытки. `None` — обход не доказал, кто в ней: итог не пишется,
+    /// решает следующий шаг.
+    fn members(&mut self, leader: Leader) -> Option<Vec<Member>> {
+        match state::members_in(leader, &self.dir, self.manager.rt.process_table) {
+            Ok(members) => {
+                self.scan_failed = false;
+                Some(members)
+            }
+            Err(error) => {
+                if !std::mem::replace(&mut self.scan_failed, true) {
+                    tracing::warn!(
+                        kind = "job_scan_failed",
+                        job_id = %self.job_id,
+                        %error,
+                        "cannot tell which processes belong to the job; retrying"
+                    );
+                }
+                None
+            }
+        }
+    }
+
     /// Отмена идёт в два приёма: TERM всей сессии, а по истечении срока — KILL. Подтверждение
     /// выдаётся только когда в сессии никого не осталось.
     async fn cancel_group(&mut self, leader: Leader) {
-        let members = state::session_members(leader);
+        let Some(members) = self.members(leader) else {
+            return;
+        };
         if members.is_empty() {
             match read_exit(&self.dir) {
                 Some((code, at)) => {
@@ -1215,6 +1248,79 @@ mod tests {
             phase: phase as i32,
             ..Default::default()
         }
+    }
+
+    struct NoSink;
+
+    #[async_trait::async_trait]
+    impl JobSink for NoSink {
+        async fn facts(
+            &self,
+            _facts: Vec<Body>,
+            _terminal: Vec<(String, u32)>,
+        ) -> Result<(), JobError> {
+            Ok(())
+        }
+
+        async fn upload_log(&self, _header: MediaHeader, _path: PathBuf) -> Result<(), JobError> {
+            Ok(())
+        }
+    }
+
+    /// Пока обход `/proc` не доказал, кто в сессии, итог не публикуется ни отменой, ни
+    /// пропажей оболочки; исправный обход следующего шага его записывает.
+    #[tokio::test]
+    async fn an_unverifiable_scan_publishes_no_result() {
+        let data = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let leader = Leader {
+            pid: child.id(),
+            start_ticks: crate::containment::start_ticks(child.id()).unwrap(),
+        };
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let (_stop, shutdown) = watch::channel(false);
+        let watcher = |table: state::ProcessTable| {
+            let mut rt = JobsRuntime::new(
+                data.path().to_owned(),
+                Vec::new(),
+                JobsConfig::default(),
+                PathBuf::new(),
+                None,
+            );
+            rt.process_table = table;
+            let manager = JobManager::new(rt, Arc::new(NoSink), shutdown.clone());
+            Watcher::new(manager, uuid::Uuid::now_v7().to_string(), 1, false)
+        };
+        let spec = Spec {
+            job_id: String::new(),
+            attempt: 1,
+            command_id: String::new(),
+            dispatch_attempt: 1,
+            workdir: String::new(),
+            allowed_roots: Vec::new(),
+            shell: String::new(),
+            env: Vec::new(),
+            timeout_seconds: 1,
+            lease: "none".into(),
+            lease_socket: None,
+            log_max_bytes: 1,
+            label: String::new(),
+        };
+
+        let mut blind = watcher(|| Err(std::io::Error::other("scan failed").into()));
+        fs::create_dir_all(&blind.dir).unwrap();
+        blind.cancel_group(leader).await;
+        blind.with_pid(&spec, leader).await;
+        assert!(!blind.dir.join(state::RESULT).exists());
+
+        let mut sighted = watcher(crate::containment::process_table);
+        fs::create_dir_all(&sighted.dir).unwrap();
+        sighted.cancel_group(leader).await;
+        assert!(sighted.dir.join(state::RESULT).exists());
     }
 
     #[test]

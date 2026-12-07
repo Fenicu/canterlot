@@ -605,6 +605,31 @@ async fn cancel_before_start_prevents_the_command_from_ever_running() {
     assert!(!harness.sink.kinds(&id).contains(&"started"));
 }
 
+/// TERM убивает оболочку, а команда его игнорирует: лидера сессии уже нет, и участников
+/// задачи опознаёт её хранитель. Отмена не подтверждается, пока они живы.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_kills_survivors_that_outlive_the_shim() {
+    let harness = Harness::new().await;
+    let mut chunks = harness.manager.subscribe_chunks();
+    let pids = harness.work().join("pids");
+    let id = harness
+        .run(&format!(
+            "trap '' TERM; sleep 300 & echo $! > {pids}; echo ready; wait",
+            pids = pids.display()
+        ))
+        .await;
+    Harness::output_has(&mut chunks, "ready").await;
+    let sleeper: i32 = fs::read_to_string(&pids).unwrap().trim().parse().unwrap();
+    harness.cancel(&id).await;
+    let finished = harness.finished(&id).await;
+    assert_eq!(finished.outcome, JobOutcome::Canceled as i32);
+    assert!(
+        !fs::read_to_string(format!("/proc/{sleeper}/stat"))
+            .is_ok_and(|stat| !stat.contains(") Z") && !stat.contains(") X")),
+        "the confirmation came while a survivor was alive"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_during_the_run_is_confirmed_only_after_the_group_is_gone() {
     let harness = Harness::new().await;

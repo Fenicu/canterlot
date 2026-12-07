@@ -77,6 +77,15 @@ impl Busy {
         canterlot_worker::jobs::state::read_leader(&dir).unwrap()
     }
 
+    fn job_members(&self) -> Vec<canterlot_worker::containment::Member> {
+        let dir = canterlot_worker::jobs::state::attempt_dir(
+            &self.fixture.config.data_dir,
+            &self.job.to_string(),
+            1,
+        );
+        canterlot_worker::jobs::state::session_members(self.job_leader(), &dir).unwrap()
+    }
+
     /// Контейнер уничтожен: всё, что в нём ещё жило, получает SIGKILL.
     async fn tear_down_container(&self) {
         for identity in [self.identities.0, self.identities.1] {
@@ -178,9 +187,8 @@ struct RestartHub {
 async fn sigterm_container_mode_hub_connected() {
     let pool = canterlot_hub::testkit::db().await;
     let mut busy = Busy::new(&pool, true).await;
-    let leader = busy.job_leader();
     busy.fixture.stop_worker().await;
-    assert!(canterlot_worker::jobs::state::session_members(leader).is_empty());
+    assert!(busy.job_members().is_empty());
     busy.tear_down_container().await;
     busy.assert_machine_shutdown().await;
 }
@@ -189,10 +197,9 @@ async fn sigterm_container_mode_hub_connected() {
 async fn sigterm_container_mode_hub_disconnected() {
     let pool = canterlot_hub::testkit::db().await;
     let mut busy = Busy::new(&pool, true).await;
-    let leader = busy.job_leader();
     let restart = stop_hub(&mut busy.fixture).await;
     busy.fixture.stop_worker().await;
-    assert!(canterlot_worker::jobs::state::session_members(leader).is_empty());
+    assert!(busy.job_members().is_empty());
     busy.tear_down_container().await;
     busy.fixture.hub = Some(
         spawn_test_hub_with_faults(
@@ -211,10 +218,9 @@ async fn sigterm_container_mode_hub_disconnected() {
 async fn sigterm_container_mode_hub_stopping() {
     let pool = canterlot_hub::testkit::db().await;
     let mut busy = Busy::new(&pool, true).await;
-    let leader = busy.job_leader();
     let worker = busy.fixture.worker.take().unwrap();
     let ((), restart) = tokio::join!(worker.stop(), stop_hub(&mut busy.fixture));
-    assert!(canterlot_worker::jobs::state::session_members(leader).is_empty());
+    assert!(busy.job_members().is_empty());
     busy.tear_down_container().await;
     busy.fixture.hub = Some(
         spawn_test_hub_with_faults(
@@ -233,16 +239,15 @@ async fn sigterm_container_mode_hub_stopping() {
 async fn sigterm_native_mode_unchanged() {
     let pool = canterlot_hub::testkit::db().await;
     let mut busy = Busy::new(&pool, false).await;
-    let leader = busy.job_leader();
     busy.fixture.stop_worker().await;
     busy.fixture.assert_same_processes(busy.identities);
-    assert!(!canterlot_worker::jobs::state::session_members(leader).is_empty());
+    assert!(!busy.job_members().is_empty());
     busy.fixture.start_worker().await;
     busy.fixture.wait_state("running").await;
     busy.fixture.assert_same_processes(busy.identities);
     assert_eq!(job_state(&pool, busy.job).await.0, "running");
     // Уборка: задача не должна пережить тест.
-    for member in canterlot_worker::jobs::state::session_members(leader) {
+    for member in busy.job_members() {
         let _ = canterlot_worker::containment::signal_member(&member, Signal::KILL);
     }
     busy.fixture.finish().await;
