@@ -219,6 +219,8 @@ export class DraftSync {
       return;
     }
     if (!this.#started || this.#dirty) return;
+    // Очищать нечего: повторный пустой снимок не должен заново применяться к полю.
+    if (!this.#options.current() && this.#options.currentAttachments().length === 0) return;
     this.#applyRemote({
       text: "",
       attachment_ids: [],

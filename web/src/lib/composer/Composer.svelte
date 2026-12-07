@@ -371,9 +371,10 @@
   });
 
   $effect(() => {
-    void chat.draftSerial;
     if (chat.draftSerial === 0) return;
-    model.snapshotDraft(chat.draft);
+    const record = chat.draft;
+    // Применение черновика читает и пишет состояние модели: зависимостью эффекта оно стать не должно.
+    untrack(() => model.snapshotDraft(record));
   });
 
   $effect(() => {

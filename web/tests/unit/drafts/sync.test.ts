@@ -170,6 +170,25 @@ describe("drafts/sync", () => {
     expect(h.sync.dirty).toBe(false);
   });
 
+  it("an_empty_snapshot_of_an_empty_composer_applies_nothing", async () => {
+    const h = harness();
+    await h.sync.start({ text: "", revision: 3 });
+    h.applied.length = 0;
+
+    h.sync.snapshot(null);
+
+    expect(h.applied).toEqual([]);
+  });
+
+  it("an_empty_snapshot_clears_attachments_left_without_text", async () => {
+    const h = harness();
+    await h.sync.start({ text: "", attachment_ids: ["att-1"], revision: 3 });
+
+    h.sync.snapshot(null);
+
+    expect(h.attachments()).toEqual([]);
+  });
+
   it("an_explicit_empty_snapshot_keeps_an_unsynced_local_edit", async () => {
     const h = harness({ online: false });
     await h.sync.start({ text: "", revision: 3 });
