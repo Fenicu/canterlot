@@ -2283,6 +2283,32 @@ async fn inspect_error_does_not_mark_helper_lost() {
 }
 
 #[tokio::test]
+async fn reconcile_repeats_the_self_check_after_a_transient_failure() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    // Демон был недоступен ровно в момент старта: это не повод остаться без кнопки
+    // и без сверки до перезапуска контейнера.
+    fake.on(&["info"], FakeOutput::fail(1, "daemon starting").times(1));
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    assert!(!serve.status().available);
+    serve.reconcile().await;
+    let status = serve.status();
+    assert!(status.available, "{:?}", status.reason);
+}
+
+#[tokio::test]
 async fn reconcile_marks_a_dead_helper_failed() {
     let install = tempfile::tempdir().unwrap();
     let state = tempfile::tempdir().unwrap();
@@ -2313,6 +2339,106 @@ async fn reconcile_marks_a_dead_helper_failed() {
     assert_eq!(loaded.state, RunState::Failed, "{loaded:#?}");
     assert_eq!(loaded.error_code.as_deref(), Some("helper_lost"));
     assert!(loaded.sticky_no_restore);
+}
+
+#[tokio::test]
+async fn reconcile_marks_a_dead_preparation_failed() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    // Подготовку никто не держит: блокировка свободна, helper так и не появился.
+    let mut record = RunRecord::new("run-prep", "1.0.0", "1.1.0");
+    record.state = RunState::Applying;
+    record.phase = Some("prepared".into());
+    run_record::save(state.path(), &record).unwrap();
+    serve.reconcile().await;
+    let loaded = run_record::load(state.path()).unwrap().unwrap();
+    assert_eq!(loaded.state, RunState::Failed, "{loaded:#?}");
+    assert_eq!(loaded.error_code.as_deref(), Some("helper_lost"));
+    assert!(!loaded.sticky_no_restore);
+}
+
+#[tokio::test]
+async fn reconcile_cleans_finished_helpers_of_a_settled_run() {
+    let install = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir().unwrap();
+    write_install(install.path());
+    let server = ReleaseServer::start("1.1.0", &release_files("1.1.0")).await;
+    let fake = FakeDocker::new();
+    // Стартовая уборка: своих завершённых helper-ов ещё нет.
+    fake.on(
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            "label=io.github.fenicu.canterlot.update-project=canterlot-aio",
+        ],
+        FakeOutput::ok("").times(1),
+    );
+    fake.on(
+        &[
+            "ps",
+            "-a",
+            "--filter",
+            "label=io.github.fenicu.canterlot.update-project=canterlot-aio",
+        ],
+        FakeOutput::ok("old-helper\n"),
+    );
+    fake.on(
+        &["inspect", "--type", "container", "old-helper"],
+        FakeOutput::ok(
+            json!([{
+                "Id": "old-helper",
+                "Name": "/canterlot-aio-update-1.1.0-1",
+                "Config": {
+                    "Image": "registry.example/canterlot-updater@sha256:aaaa",
+                    "Env": [],
+                    "Labels": {
+                        "io.github.fenicu.canterlot.update-project": "canterlot-aio",
+                        "io.github.fenicu.canterlot.update-run": "run-old"
+                    }
+                },
+                "State": {"Status": "exited", "Running": false, "ExitCode": 0},
+                "Mounts": []
+            }])
+            .to_string(),
+        ),
+    );
+    fake.on(&["rm", "-f"], FakeOutput::ok(""));
+    script_stack(&fake, install.path());
+    let serve = ready_serve(
+        &fake,
+        install.path(),
+        state.path(),
+        server.source.clone(),
+        run_dir.path(),
+    )
+    .await;
+    let mut record = RunRecord::new("run-done", "1.0.0", "1.1.0");
+    record.state = RunState::Done;
+    record.outcome = Some("done".into());
+    run_record::save(state.path(), &record).unwrap();
+    serve.reconcile().await;
+    assert!(
+        fake.calls_starting(&["rm", "-f"])
+            .iter()
+            .any(|call| call.argv.iter().any(|arg| arg == "old-helper")),
+        "{:?}",
+        fake.calls()
+    );
 }
 
 #[tokio::test]

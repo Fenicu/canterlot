@@ -102,7 +102,9 @@ impl Config {
 
 pub struct Serve {
     config: Config,
-    check: SelfCheck,
+    /// Самопроверка повторяется, пока недоступна: сбой демона при старте не должен
+    /// навсегда выключить кнопку и сверку до перезапуска контейнера.
+    check: std::sync::RwLock<SelfCheck>,
     apply_lock: Mutex<()>,
     prepared: tokio::sync::watch::Sender<Option<String>>,
 }
@@ -149,12 +151,42 @@ impl Serve {
         let (prepared, _) = tokio::sync::watch::channel(None);
         let serve = Self {
             config,
-            check,
+            check: std::sync::RwLock::new(check),
             apply_lock: Mutex::new(()),
             prepared,
         };
         serve.print_last();
         Ok(serve)
+    }
+
+    fn check(&self) -> SelfCheck {
+        self.check
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// Повторяет самопроверку, только пока она недоступна. Удачная остаётся на месте:
+    /// поиск и проверка своего контейнера стоят вызовов Docker.
+    async fn refresh_check(&self) {
+        if self.check().available {
+            return;
+        }
+        let check = preflight::self_check_with(
+            &self.config.docker,
+            &self.config.install,
+            self.config.hostname.as_deref(),
+            self.config.host_home.as_deref(),
+        )
+        .await;
+        let available = check.available;
+        *self
+            .check
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = check.clone();
+        if available && let Err(err) = recover(&self.config, &check).await {
+            eprintln!("updater: recovery after the self-check failed: {err}");
+        }
     }
 
     fn print_last(&self) {
@@ -177,11 +209,12 @@ impl Serve {
     }
 
     pub fn status(&self) -> StatusView {
+        let check = self.check();
         let installed = preflight::compose_header_version(self.config.install.join("compose.yaml"))
-            .or_else(|| self.check.installed.clone());
+            .or_else(|| check.installed.clone());
         StatusView {
-            available: self.check.available,
-            reason: self.check.reason.clone(),
+            available: check.available,
+            reason: check.reason.clone(),
             installed_version: installed
                 .map(|version| version.as_str().to_owned())
                 .unwrap_or_default(),
@@ -244,15 +277,26 @@ impl Serve {
         let Some(lock) = lock_state(&self.config.state) else {
             return Err(Refusal::new(codes::RUNNING));
         };
-        let previous = current;
+        // Под блокировкой запись перечитывается: до неё её мог закончить другой процесс,
+        // и проверки должны видеть то, что лежит на диске сейчас.
+        let previous = record::load(&self.config.state)
+            .map_err(|_| Refusal::with_detail(codes::UNAVAILABLE, "record_unreadable"))?;
+        if let Some(record) = &previous
+            && record.request_id.as_deref() == Some(request_id)
+        {
+            return Ok(ApplyAccepted {
+                run_id: record.id.clone(),
+            });
+        }
         if previous
             .as_ref()
             .is_some_and(|record| record.state.is_active())
         {
             return Err(Refusal::new(codes::RUNNING));
         }
-        if !self.check.available {
-            return Err(self.check.refusal());
+        let check = self.check();
+        if !check.available {
+            return Err(check.refusal());
         }
         let target = Version::parse(version)
             .map_err(|_| Refusal::with_detail(codes::UNKNOWN_RELEASE, "not a canonical version"))?;
@@ -260,7 +304,7 @@ impl Serve {
             Refusal::with_detail(codes::HALF_UPDATED, "hub version is not canonical")
         })?;
         let installed = preflight::compose_header_version(self.config.install.join("compose.yaml"))
-            .or_else(|| self.check.installed.clone())
+            .or_else(|| check.installed.clone())
             .ok_or_else(|| {
                 Refusal::with_detail(codes::HALF_UPDATED, "installed version unknown")
             })?;
@@ -308,13 +352,19 @@ impl Serve {
         let target = target.clone();
         let accepted = run_id.clone();
         tokio::spawn(async move {
-            this.finish_prepare(run_id, target, prepared, lock).await;
+            this.finish_prepare(run_id, target, prepared, lock, check)
+                .await;
         });
         Ok(ApplyAccepted { run_id: accepted })
     }
 
     /// Синхронная часть: скачивание, проверка, окружение, место, compose config.
-    async fn prepare_release(&self, target: &Version, retry: bool) -> Result<Prepared, Refusal> {
+    async fn prepare_release(
+        &self,
+        target: &Version,
+        retry: bool,
+        check: &SelfCheck,
+    ) -> Result<Prepared, Refusal> {
         let release_dir = self.config.state.join(format!("release-{}", target));
         if release_dir.exists() {
             fs::remove_dir_all(&release_dir)
@@ -336,7 +386,7 @@ impl Serve {
             Err(_) => return Err(Refusal::with_detail(codes::VERIFY_FAILED, "sums_download")),
         };
 
-        let listed = self.listed_release_files();
+        let listed = self.listed_release_files(check);
         if listed.is_empty() {
             return Err(Refusal::with_detail(
                 codes::FILE_DROPPED,
@@ -375,10 +425,9 @@ impl Serve {
         // При повторе файлы установки могли уже стать новыми: сверять их с работающими
         // контейнерами нечего, но каталог и версии берутся из меток того же запуска.
         let environment =
-            preflight::reproduce(&self.config.docker, &self.check, &self.config.state, !retry)
-                .await?;
-        let (images, updater_image) = self.new_stack(&release_dir, target).await?;
-        preflight::check_disk(&self.config.docker, &self.check, &environment, &images).await?;
+            preflight::reproduce(&self.config.docker, check, &self.config.state, !retry).await?;
+        let (images, updater_image) = self.new_stack(&release_dir, target, check).await?;
+        preflight::check_disk(&self.config.docker, check, &environment, &images).await?;
         Ok(Prepared {
             updater_image,
             images,
@@ -393,6 +442,7 @@ impl Serve {
         target: Version,
         prepared: Prepared,
         _lock: StateLock,
+        check: SelfCheck,
     ) {
         let Ok(Some(mut run)) = record::load(&self.config.state) else {
             self.mark_prepared(&run_id);
@@ -414,8 +464,8 @@ impl Serve {
             self.mark_prepared(&run_id);
             return;
         }
-        let name = self.helper_name(&target).await;
-        let args = helper_argv(&self.check, &name, &run.id, &prepared.updater_image);
+        let name = self.helper_name(&target, &check).await;
+        let args = helper_argv(&check, &name, &run.id, &prepared.updater_image);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let output = self
             .config
@@ -447,9 +497,9 @@ impl Serve {
     }
 
     /// Файлы выпуска, которые установка перечисляет в `COMPOSE_FILE`.
-    fn listed_release_files(&self) -> Vec<(String, PathBuf)> {
+    fn listed_release_files(&self, check: &SelfCheck) -> Vec<(String, PathBuf)> {
         let mut listed: Vec<(String, PathBuf)> = Vec::new();
-        for path in &self.check.config_files {
+        for path in &check.config_files {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
@@ -470,9 +520,10 @@ impl Serve {
         &self,
         release_dir: &Path,
         target: &Version,
+        check: &SelfCheck,
     ) -> Result<(Vec<String>, String), Refusal> {
         let mut files = Vec::new();
-        for path in &self.check.config_files {
+        for path in &check.config_files {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 return Err(Refusal::with_detail(
                     codes::ENVIRONMENT_MISMATCH,
@@ -510,32 +561,32 @@ impl Serve {
         .iter()
         .map(|arg| (*arg).to_owned())
         .collect();
-        if let Some(home) = &self.check.home {
+        if let Some(home) = &check.home {
             args.push("-e".into());
             args.push(format!("HOME={}", home.display()));
         }
-        let install = self.check.install_host.display();
+        let install = check.install_host.display();
         args.push("-v".into());
         args.push(format!("{install}:{install}:ro"));
         args.push("-v".into());
-        args.push(format!("{}:/state:ro", self.check.state_volume));
-        if let Some(env_file) = &self.check.env_file
-            && !env_file.starts_with(&self.check.install_host)
+        args.push(format!("{}:/state:ro", check.state_volume));
+        if let Some(env_file) = &check.env_file
+            && !env_file.starts_with(&check.install_host)
         {
             args.push("-v".into());
             args.push(format!("{}:{}:ro", env_file.display(), env_file.display()));
         }
         args.push("-w".into());
-        args.push(self.check.workdir.display().to_string());
-        args.push(self.check.self_image.clone());
-        args.extend(["compose", "-p", &self.check.project].map(str::to_owned));
+        args.push(check.workdir.display().to_string());
+        args.push(check.self_image.clone());
+        args.extend(["compose", "-p", &check.project].map(str::to_owned));
         args.push("--project-directory".into());
-        args.push(self.check.workdir.display().to_string());
+        args.push(check.workdir.display().to_string());
         for file in &files {
             args.push("-f".into());
             args.push(file.display().to_string());
         }
-        if let Some(env_file) = &self.check.env_file {
+        if let Some(env_file) = &check.env_file {
             args.push("--env-file".into());
             args.push(env_file.display().to_string());
         }
@@ -565,21 +616,24 @@ impl Serve {
             .filter(|image| !image.is_empty())
             .ok_or_else(|| Refusal::with_detail(codes::VERIFY_FAILED, "updater_image"))?;
         validate_updater_image(&updater)?;
-        let images = config
+        let mut images: Vec<String> = config
             .services
             .values()
             .map(|service| service.image.clone())
             .filter(|image| !image.is_empty())
             .collect();
+        // Общий образ считаем один раз: иначе место на диске требует его же несколько раз.
+        images.sort();
+        images.dedup();
         Ok((images, updater))
     }
 
-    async fn helper_name(&self, target: &Version) -> String {
-        let prefix = format!("{}-update-{}-", self.check.project, target);
+    async fn helper_name(&self, target: &Version, check: &SelfCheck) -> String {
+        let prefix = format!("{}-update-{}-", check.project, target);
         let used: Vec<u32> = self
             .config
             .docker
-            .container_names(&format!("{}-update-", self.check.project))
+            .container_names(&format!("{}-update-", check.project))
             .await
             .unwrap_or_default()
             .into_iter()
@@ -734,20 +788,36 @@ fn mark_helper_lost(config: &Config, record: &mut RunRecord) -> Result<(), CtlEr
 /// активной. Ошибку `inspect` не считаем пропажей; блокировку берём, чтобы не мешать helper.
 impl Serve {
     pub async fn reconcile(&self) {
-        if !self.check.available {
+        // Стартовая самопроверка могла застать демон в сбое: повторяем её, пока недоступна,
+        // иначе ни кнопка, ни сверка не включатся без перезапуска контейнера.
+        self.refresh_check().await;
+        let check = self.check();
+        if !check.available {
             return;
         }
         let Some(_lock) = lock_state(&self.config.state) else {
             return;
         };
-        let Ok(Some(mut record)) = record::load(&self.config.state) else {
+        let Ok(record) = record::load(&self.config.state) else {
             return;
         };
-        if !record.state.is_active() || matches!(record.state, State::Other(_)) {
+        let Some(mut record) = record else {
+            // Записи нет: установка свободна, можно убрать завершённые helper-ы прошлых прогонов.
+            cleanup_helpers(&self.config, &check).await;
+            return;
+        };
+        if matches!(record.state, State::Other(_)) {
+            return;
+        }
+        if !record.state.is_active() {
+            // Прогон закончен, а helper мог остаться: без уборки они копятся до перезапуска.
+            cleanup_helpers(&self.config, &check).await;
             return;
         }
         let Some(helper) = record.helper.clone() else {
-            // Подготовка идёт в этом же процессе; её завершит своя задача.
+            // Запись активна, блокировка свободна и helper не появился: подготовку
+            // никто не ведёт, этот процесс её не начинал. Ждать больше нечего.
+            let _ = mark_helper_lost(&self.config, &mut record);
             return;
         };
         match self.config.docker.inspect_state(&helper).await {
