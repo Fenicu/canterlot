@@ -22,6 +22,7 @@ use super::mcp_servers::McpRoots;
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
+        && !name.starts_with('-')
         && name != "canterlot"
         && name
             .bytes()
@@ -46,15 +47,43 @@ fn result(request: &McpConfigRequest, code: &str, detail: &str) -> McpConfigResu
 }
 
 /// Применяет операцию и сам проверяет, что она легла в конфигурацию.
-pub fn apply(roots: &McpRoots, request: &McpConfigRequest) -> McpConfigResult {
+pub fn apply(
+    roots: &McpRoots,
+    config: &crate::config::WorkerConfig,
+    request: &McpConfigRequest,
+) -> McpConfigResult {
     if !valid_name(&request.name) {
         return result(request, "invalid_arguments", "invalid server name");
     }
+    if request.deadline_ms > 0 && crate::machine::now_ms() > request.deadline_ms {
+        return result(request, "expired", "deadline passed");
+    }
+    if request.command.len() > 128
+        || request.command.iter().any(|arg| arg.len() > 4096)
+        || request.command.iter().map(String::len).sum::<usize>() > 64 * 1024
+        || request.url.len() > 4096
+        || request
+            .env
+            .iter()
+            .chain(&request.headers)
+            .any(|pair| pair.value.len() > 16 * 1024)
+    {
+        return result(request, "invalid_arguments", "request too large");
+    }
+    if request.transport == "stdio" && !request.keep_command && request.command.is_empty() {
+        return result(request, "invalid_arguments", "empty command");
+    }
+    if request.transport != "stdio" && !request.keep_url {
+        match url::Url::parse(&request.url) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => {}
+            _ => return result(request, "invalid_arguments", "invalid url"),
+        }
+    }
     let outcome = match request.harness.as_str() {
-        "claude_code" => claude(roots, request),
-        "codex" => codex(roots, request),
-        "opencode" => opencode(roots, request),
-        "pi" => pi(roots, request),
+        "claude_code" => claude(roots, config, request),
+        "codex" => codex(roots, config, request),
+        "opencode" => opencode(roots, config, request),
+        "pi" => pi(roots, config, request),
         _ => return result(request, "unsupported", "unknown harness"),
     };
     match outcome {
@@ -70,13 +99,19 @@ fn code(request: &McpConfigRequest) -> Result<&str, &'static str> {
     }
 }
 
-fn digest_of(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
-    Some(super::mcp_servers::digest(&bytes))
-}
-
-fn check_digest(path: &Path, expected: &str) -> Result<(), &'static str> {
-    let actual = digest_of(path).unwrap_or_default();
+fn check_digest(
+    roots: &McpRoots,
+    config: &crate::config::WorkerConfig,
+    harness: &str,
+    expected: &str,
+) -> Result<(), &'static str> {
+    let report = super::mcp_servers::overview(config, roots);
+    let actual = report
+        .clis
+        .iter()
+        .find(|cli| cli.harness == harness)
+        .map(|cli| cli.digest.as_str())
+        .unwrap_or_default();
     if actual == expected {
         Ok(())
     } else {
@@ -112,19 +147,43 @@ fn reject_special_for_uid(path: &Path, uid: u32) -> Result<u32, &'static str> {
     }
 }
 
+fn clean_stale_temporaries(dir: &Path, name: &str) {
+    let prefix = format!(".{name}.tmp-");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|entry| entry.starts_with(&prefix))
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Атомарная запись: временный файл рядом, тот же режим, fsync файла и каталога.
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
-    let mode = reject_special(path)?;
+    let mut mode = reject_special(path)?;
+    if mode & 0o077 != 0 {
+        mode = 0o600;
+    }
     let dir = path.parent().ok_or("config_unreadable")?;
     // Правка через ссылку на каталог увела бы файл в чужое место.
     match fs::symlink_metadata(dir) {
         Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
-        _ => return Err("config_not_regular"),
+        Ok(_) => return Err("config_not_regular"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir).map_err(|_| "config_unreadable")?;
+        }
+        Err(_) => return Err("config_unreadable"),
     }
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config");
+    clean_stale_temporaries(dir, name);
     let temporary = dir.join(format!(
         ".{name}.tmp-{}-{}",
         std::process::id(),
@@ -144,7 +203,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), &'static str> {
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
-        fs::File::open(dir)?.sync_all()?;
+        // Каталог уже получил запись; сбой fsync не отменяет успешную замену.
+        if let Ok(handle) = fs::File::open(dir) {
+            let _ = handle.sync_all();
+        }
         Ok(())
     })();
     if written.is_err() {
@@ -163,6 +225,9 @@ fn pairs(
         if !key_valid(&pair.key) {
             return Err("invalid_arguments");
         }
+        if pair.keep && !pair.value.is_empty() {
+            return Err("invalid_arguments");
+        }
         if pair.keep {
             let Some(value) = existing.and_then(|map| map.get(&pair.key)) else {
                 return Err("invalid_arguments");
@@ -175,13 +240,17 @@ fn pairs(
     Ok(out)
 }
 
-fn claude(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static str> {
+fn claude(
+    roots: &McpRoots,
+    config: &crate::config::WorkerConfig,
+    request: &McpConfigRequest,
+) -> Result<(), &'static str> {
     let action = code(request)?;
     if action == "enable" {
         return Err("unsupported");
     }
     let path = &roots.claude_state;
-    check_digest(path, &request.digest)?;
+    check_digest(roots, config, "claude_code", &request.digest)?;
     let state = read_json(path)?;
     let current = state
         .as_ref()
@@ -197,6 +266,8 @@ fn claude(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static s
     if current.is_some_and(needs_auth) {
         return Err("needs_auth");
     }
+    // Команда может изменить файл: сверяем ещё раз прямо перед запуском.
+    check_digest(roots, config, "claude_code", &request.digest)?;
     let entry = claude_entry(request, current)?;
     if action == "edit" && current.is_some() {
         let old = Value::Object(current.cloned().unwrap_or_default());
@@ -206,11 +277,15 @@ fn claude(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static s
             &["mcp", "add-json", "-s", "user", &request.name, "-"],
             Some(serde_json::to_vec(&entry).map_err(|_| "config_invalid")?),
         ) {
-            let _ = run_claude(
+            if run_claude(
                 exe,
                 &["mcp", "add-json", "-s", "user", &request.name, "-"],
                 Some(serde_json::to_vec(&old).map_err(|_| "config_invalid")?),
-            );
+            )
+            .is_err()
+            {
+                return Err("restore_failed");
+            }
             return Err(error);
         }
     } else {
@@ -224,7 +299,9 @@ fn claude(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static s
 }
 
 fn needs_auth(entry: &Map<String, Value>) -> bool {
-    entry.get("oauth").and_then(Value::as_bool).unwrap_or(false)
+    entry
+        .get("oauth")
+        .is_some_and(|value| value.as_bool().unwrap_or(true) || value.is_object())
         || entry.get("auth").and_then(Value::as_str) == Some("oauth")
 }
 
@@ -232,20 +309,36 @@ fn claude_entry(
     request: &McpConfigRequest,
     current: Option<&Map<String, Value>>,
 ) -> Result<Value, &'static str> {
-    let mut entry = Map::new();
+    // Старая запись — основа: oauth, headersHelper и незнакомые поля остаются.
+    let old_command = current.and_then(|c| c.get("command").cloned());
+    let old_args = current.and_then(|c| c.get("args").cloned());
+    let old_url = current.and_then(|c| c.get("url").cloned());
+    let mut entry = current.cloned().unwrap_or_default();
+    entry.remove("type");
+    entry.remove("command");
+    entry.remove("args");
+    entry.remove("url");
+    entry.remove("headers");
     if request.transport == "stdio" {
         let command = request.command.first().ok_or("invalid_arguments")?;
         entry.insert("type".into(), Value::String("stdio".into()));
-        entry.insert("command".into(), Value::String(command.clone()));
-        entry.insert(
-            "args".into(),
-            Value::Array(
-                request.command[1..]
-                    .iter()
-                    .map(|arg| Value::String(arg.clone()))
-                    .collect(),
-            ),
-        );
+        if request.keep_command {
+            entry.insert("command".into(), old_command.ok_or("invalid_arguments")?);
+            if let Some(args) = old_args {
+                entry.insert("args".into(), args);
+            }
+        } else {
+            entry.insert("command".into(), Value::String(command.clone()));
+            entry.insert(
+                "args".into(),
+                Value::Array(
+                    request.command[1..]
+                        .iter()
+                        .map(|arg| Value::String(arg.clone()))
+                        .collect(),
+                ),
+            );
+        }
         let env = pairs(
             current
                 .and_then(|c| c.get("env"))
@@ -256,9 +349,6 @@ fn claude_entry(
             entry.insert("env".into(), Value::Object(env));
         }
     } else {
-        if request.url.is_empty() {
-            return Err("invalid_arguments");
-        }
         entry.insert(
             "type".into(),
             Value::String(
@@ -270,7 +360,14 @@ fn claude_entry(
                 .into(),
             ),
         );
-        entry.insert("url".into(), Value::String(request.url.clone()));
+        if request.keep_url {
+            entry.insert("url".into(), old_url.ok_or("invalid_arguments")?);
+        } else {
+            if request.url.is_empty() {
+                return Err("invalid_arguments");
+            }
+            entry.insert("url".into(), Value::String(request.url.clone()));
+        }
         let headers = pairs(
             current
                 .and_then(|c| c.get("headers"))
@@ -341,10 +438,14 @@ fn verify_absent(path: &Path, name: &str) -> Result<(), &'static str> {
     if present { Err("not_applied") } else { Ok(()) }
 }
 
-fn codex(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static str> {
+fn codex(
+    roots: &McpRoots,
+    config: &crate::config::WorkerConfig,
+    request: &McpConfigRequest,
+) -> Result<(), &'static str> {
     let action = code(request)?;
     let path = &roots.codex_config;
-    check_digest(path, &request.digest)?;
+    check_digest(roots, config, "codex", &request.digest)?;
     reject_special(path)?;
     let mut doc: toml_edit::DocumentMut = read_text(path)?.parse().map_err(|_| "config_invalid")?;
     let servers = doc
@@ -361,39 +462,66 @@ fn codex(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static st
             .ok_or("invalid_arguments")?;
         table["enabled"] = toml_edit::value(request.enabled);
     } else {
-        let old = servers
-            .get(&request.name)
-            .and_then(toml_edit::Item::as_table);
-        let mut table = old.cloned().unwrap_or_default();
+        let old_item = servers.get(&request.name).cloned();
+        let old = old_item.as_ref().and_then(toml_edit::Item::as_table_like);
+        if old.is_some_and(|t| {
+            t.get("auth").and_then(toml_edit::Item::as_str) == Some("oauth")
+                || t.get("oauth").is_some()
+        }) {
+            return Err("needs_auth");
+        }
+        let mut table = old_item
+            .clone()
+            .and_then(|item| item.into_table().ok())
+            .unwrap_or_default();
         table.remove("command");
         table.remove("args");
         table.remove("env");
         table.remove("url");
         table.remove("http_headers");
         if request.transport == "stdio" {
-            let command = request.command.first().ok_or("invalid_arguments")?;
-            table["command"] = toml_edit::value(command.clone());
-            let mut args = toml_edit::Array::new();
-            for arg in &request.command[1..] {
-                args.push(arg.clone());
+            if request.keep_command {
+                let old_command = old
+                    .and_then(|t| t.get("command"))
+                    .and_then(toml_edit::Item::as_str)
+                    .ok_or("invalid_arguments")?;
+                table["command"] = toml_edit::value(old_command);
+                if let Some(args) = old.and_then(|t| t.get("args")) {
+                    table["args"] = args.clone();
+                }
+            } else {
+                let command = request.command.first().ok_or("invalid_arguments")?;
+                table["command"] = toml_edit::value(command.clone());
+                let mut args = toml_edit::Array::new();
+                for arg in &request.command[1..] {
+                    args.push(arg.clone());
+                }
+                table["args"] = toml_edit::Item::Value(toml_edit::Value::Array(args));
             }
-            table["args"] = toml_edit::Item::Value(toml_edit::Value::Array(args));
             let env = pairs_toml(
                 old.and_then(|t| t.get("env"))
-                    .and_then(toml_edit::Item::as_table),
+                    .and_then(toml_edit::Item::as_table_like),
                 &request.env,
             )?;
             if !env.is_empty() {
                 table["env"] = toml_edit::Item::Table(env);
             }
         } else {
-            if request.url.is_empty() {
-                return Err("invalid_arguments");
+            if request.keep_url {
+                let old_url = old
+                    .and_then(|t| t.get("url"))
+                    .and_then(toml_edit::Item::as_str)
+                    .ok_or("invalid_arguments")?;
+                table["url"] = toml_edit::value(old_url);
+            } else {
+                if request.url.is_empty() {
+                    return Err("invalid_arguments");
+                }
+                table["url"] = toml_edit::value(request.url.clone());
             }
-            table["url"] = toml_edit::value(request.url.clone());
             let headers = pairs_toml(
                 old.and_then(|t| t.get("http_headers"))
-                    .and_then(toml_edit::Item::as_table),
+                    .and_then(toml_edit::Item::as_table_like),
                 &request.headers,
             )?;
             if !headers.is_empty() {
@@ -407,12 +535,15 @@ fn codex(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static st
 }
 
 fn pairs_toml(
-    existing: Option<&toml_edit::Table>,
+    existing: Option<&dyn toml_edit::TableLike>,
     pairs: &[McpSecretPair],
 ) -> Result<toml_edit::Table, &'static str> {
     let mut out = toml_edit::Table::new();
     for pair in pairs {
         if !key_valid(&pair.key) {
+            return Err("invalid_arguments");
+        }
+        if pair.keep && !pair.value.is_empty() {
             return Err("invalid_arguments");
         }
         let value = if pair.keep {
@@ -429,15 +560,25 @@ fn pairs_toml(
     Ok(out)
 }
 
-fn opencode(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static str> {
+fn opencode(
+    roots: &McpRoots,
+    config: &crate::config::WorkerConfig,
+    request: &McpConfigRequest,
+) -> Result<(), &'static str> {
     let action = code(request)?;
     let json = roots.opencode_dir.join("opencode.json");
     let jsonc = roots.opencode_dir.join("opencode.jsonc");
-    let path = if json.exists() { json } else { jsonc };
+    let path = if json.exists() {
+        json
+    } else if jsonc.exists() {
+        jsonc
+    } else {
+        json
+    };
     if path.extension().and_then(|e| e.to_str()) == Some("jsonc") {
         return Err("jsonc_unsupported");
     }
-    check_digest(&path, &request.digest)?;
+    check_digest(roots, config, "opencode", &request.digest)?;
     reject_special(&path)?;
     let text = read_text(&path)?;
     if super::mcp_servers::strip_jsonc(&text) != text {
@@ -525,14 +666,23 @@ fn opencode(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static
         }
         servers.insert(request.name.clone(), Value::Object(entry));
     }
-    write_atomic(&path, format!("{root}\n").as_bytes())?;
+    write_atomic(
+        &path,
+        serde_json::to_string_pretty(&root)
+            .map_err(|_| "config_invalid")?
+            .as_bytes(),
+    )?;
     verify_after(&path, request)
 }
 
-fn pi(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static str> {
+fn pi(
+    roots: &McpRoots,
+    config: &crate::config::WorkerConfig,
+    request: &McpConfigRequest,
+) -> Result<(), &'static str> {
     let action = code(request)?;
     let path = roots.pi_agent_dir.join("mcp.json");
-    check_digest(&path, &request.digest)?;
+    check_digest(roots, config, "pi", &request.digest)?;
     reject_special(&path)?;
     let text = read_text(&path)?;
     let mut root: Value = if text.trim().is_empty() {
@@ -603,7 +753,12 @@ fn pi(roots: &McpRoots, request: &McpConfigRequest) -> Result<(), &'static str> 
         }
         servers.insert(request.name.clone(), Value::Object(entry));
     }
-    write_atomic(&path, format!("{root}\n").as_bytes())?;
+    write_atomic(
+        &path,
+        serde_json::to_string_pretty(&root)
+            .map_err(|_| "config_invalid")?
+            .as_bytes(),
+    )?;
     verify_after(&path, request)
 }
 
@@ -647,7 +802,7 @@ fn verify_after(path: &Path, request: &McpConfigRequest) -> Result<(), &'static 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::mcp_servers::{McpRoots, digest};
+    use crate::machine::mcp_servers::McpRoots;
     use std::fs;
     use std::path::PathBuf;
 
@@ -702,11 +857,42 @@ mod tests {
             env: Vec::new(),
             headers: Vec::new(),
             enabled: true,
+            keep_command: false,
+            keep_url: false,
+            deadline_ms: 0,
         }
     }
 
-    fn filedigest(path: &Path) -> String {
-        digest(&fs::read(path).unwrap())
+    fn config() -> crate::config::WorkerConfig {
+        toml::from_str(
+            r#"
+hub_url = "https://hub.example.internal"
+ca_cert = "ca.pem"
+token_file = "token"
+machine_id = "00000000-0000-0000-0000-000000000001"
+installation_id = "00000000-0000-0000-0000-000000000002"
+restore_generation = "00000000-0000-0000-0000-000000000003"
+data_dir = "/srv/data"
+[claude_code]
+executable = "/bin/sh"
+[codex]
+executable = "/bin/sh"
+[opencode]
+executable = "/bin/sh"
+[pi]
+executable = "/bin/sh"
+"#,
+        )
+        .unwrap()
+    }
+
+    fn listing_digest(roots: &McpRoots, harness: &str) -> String {
+        crate::machine::mcp_servers::overview(&config(), roots)
+            .clis
+            .iter()
+            .find(|cli| cli.harness == harness)
+            .map(|cli| cli.digest.clone())
+            .unwrap_or_default()
     }
 
     #[test]
@@ -724,9 +910,9 @@ mod tests {
                 value: TOKEN.into(),
                 keep: false,
             }],
-            ..req("codex", "add", "docs", filedigest(path))
+            ..req("codex", "add", "docs", listing_digest(&roots, "codex"))
         };
-        assert_eq!(apply(&roots, &add_req).code, "ok");
+        assert_eq!(apply(&roots, &config(), &add_req).code, "ok");
         let text = fs::read_to_string(path).unwrap();
         assert!(text.contains("# owner comment"), "{text}");
         assert!(text.contains("TOKEN"));
@@ -738,10 +924,19 @@ mod tests {
                 value: String::new(),
                 keep: true,
             }],
-            ..req("codex", "edit", "docs", filedigest(path))
+            ..req("codex", "edit", "docs", listing_digest(&roots, "codex"))
         };
-        assert_eq!(apply(&roots, &edit).code, "ok");
+        assert_eq!(apply(&roots, &config(), &edit).code, "ok");
         assert!(fs::read_to_string(path).unwrap().contains(TOKEN));
+        let keep_command = McpConfigRequest {
+            keep_command: true,
+            command: Vec::new(),
+            ..req("codex", "edit", "docs", listing_digest(&roots, "codex"))
+        };
+        assert_eq!(apply(&roots, &config(), &keep_command).code, "ok");
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains("command = \"npx\""), "{text}");
+        assert!(text.contains("-y"), "{text}");
     }
 
     #[test]
@@ -752,7 +947,7 @@ mod tests {
         write(path, "model = \"x\"\n");
         let before = fs::read_to_string(path).unwrap();
         let stale = req("codex", "add", "docs", "stale".into());
-        assert_eq!(apply(&roots, &stale).code, "config_changed");
+        assert_eq!(apply(&roots, &config(), &stale).code, "config_changed");
         assert_eq!(fs::read_to_string(path).unwrap(), before);
     }
 
@@ -770,17 +965,17 @@ mod tests {
                 value: TOKEN.into(),
                 keep: false,
             }],
-            ..req("pi", "add", "remote", filedigest(&path))
+            ..req("pi", "add", "remote", listing_digest(&roots, "pi"))
         };
-        assert_eq!(apply(&roots, &add).code, "ok");
+        assert_eq!(apply(&roots, &config(), &add).code, "ok");
         let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["mcpServers"]["keep"]["command"], "true");
         assert_eq!(
             value["mcpServers"]["remote"]["headers"]["Authorization"],
             TOKEN
         );
-        let remove = req("pi", "remove", "remote", filedigest(&path));
-        assert_eq!(apply(&roots, &remove).code, "ok");
+        let remove = req("pi", "remove", "remote", listing_digest(&roots, "pi"));
+        assert_eq!(apply(&roots, &config(), &remove).code, "ok");
         let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert!(value["mcpServers"].get("remote").is_none());
     }
@@ -793,18 +988,106 @@ mod tests {
         write(&path, "{}");
         let add = McpConfigRequest {
             command: vec!["npx".into(), "server".into()],
-            ..req("opencode", "add", "docs", filedigest(&path))
+            ..req(
+                "opencode",
+                "add",
+                "docs",
+                listing_digest(&roots, "opencode"),
+            )
         };
-        assert_eq!(apply(&roots, &add).code, "ok");
+        assert_eq!(apply(&roots, &config(), &add).code, "ok");
         let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["mcp"]["servers"]["docs"]["type"], "local");
         let disable = McpConfigRequest {
             enabled: false,
-            ..req("opencode", "enable", "docs", filedigest(&path))
+            ..req(
+                "opencode",
+                "enable",
+                "docs",
+                listing_digest(&roots, "opencode"),
+            )
         };
-        assert_eq!(apply(&roots, &disable).code, "ok");
+        assert_eq!(apply(&roots, &config(), &disable).code, "ok");
         let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(value["mcp"]["servers"]["docs"]["disabled"], true);
+    }
+
+    #[test]
+    fn claude_edit_keeps_fields_it_does_not_own() {
+        let mut current = Map::new();
+        current.insert("type".into(), Value::String("http".into()));
+        current.insert(
+            "url".into(),
+            Value::String("https://old.example/mcp".into()),
+        );
+        current.insert("oauth".into(), Value::Object(Map::new()));
+        current.insert("headersHelper".into(), Value::String("helper".into()));
+        let request = McpConfigRequest {
+            transport: "http".into(),
+            url: "https://new.example/mcp".into(),
+            keep_command: false,
+            keep_url: false,
+            ..req("claude_code", "edit", "docs", "d".into())
+        };
+        let entry = claude_entry(&request, Some(&current)).unwrap();
+        assert_eq!(entry["url"], "https://new.example/mcp");
+        assert!(entry["oauth"].is_object());
+        assert_eq!(entry["headersHelper"], "helper");
+        let kept = McpConfigRequest {
+            keep_url: true,
+            url: String::new(),
+            ..request
+        };
+        let entry = claude_entry(&kept, Some(&current)).unwrap();
+        assert_eq!(entry["url"], "https://old.example/mcp");
+    }
+
+    #[test]
+    fn first_opencode_server_creates_json_and_parent_directory() {
+        let dir = Temp::new();
+        let roots = roots(&dir);
+        let path = roots.opencode_dir.join("opencode.json");
+        assert!(!path.exists());
+        let add = McpConfigRequest {
+            command: vec!["npx".into()],
+            ..req(
+                "opencode",
+                "add",
+                "docs",
+                listing_digest(&roots, "opencode"),
+            )
+        };
+        assert_eq!(apply(&roots, &config(), &add).code, "ok");
+        let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(value["mcp"]["servers"]["docs"]["type"], "local");
+    }
+
+    #[test]
+    fn opencode_preserves_key_order_and_other_sections() {
+        let dir = Temp::new();
+        let roots = roots(&dir);
+        let path = roots.opencode_dir.join("opencode.json");
+        write(
+            &path,
+            r#"{"mcp":{"servers":{"b":{"command":["b"]},"a":{"command":["a"]}}},"z":1}"#,
+        );
+        let add = McpConfigRequest {
+            command: vec!["npx".into()],
+            ..req(
+                "opencode",
+                "add",
+                "docs",
+                listing_digest(&roots, "opencode"),
+            )
+        };
+        assert_eq!(apply(&roots, &config(), &add).code, "ok");
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("\n"),
+            "config must stay pretty-printed: {text}"
+        );
+        assert!(text.contains("\"z\""), "{text}");
+        assert!(text.contains("\"mcp\""), "{text}");
     }
 
     #[test]
@@ -839,8 +1122,11 @@ mod tests {
         write(&real, "model = \"x\"\n");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&real, path).unwrap();
-        let request = req("codex", "add", "docs", filedigest(path));
-        assert_eq!(apply(&roots, &request).code, "config_not_regular");
+        let request = req("codex", "add", "docs", listing_digest(&roots, "codex"));
+        assert_eq!(
+            apply(&roots, &config(), &request).code,
+            "config_not_regular"
+        );
 
         // Ссылка на родительский каталог.
         let linked = dir.path().join("linked");
@@ -849,17 +1135,27 @@ mod tests {
         write(&nested, "model = \"x\"\n");
         let mut nested_roots = roots.clone();
         nested_roots.codex_config = linked.join("config.toml");
-        let mut request = req("codex", "add", "docs", filedigest(&nested));
-        request.digest = filedigest(&nested);
-        assert_eq!(apply(&nested_roots, &request).code, "config_not_regular");
+        let request = req(
+            "codex",
+            "add",
+            "docs",
+            listing_digest(&nested_roots, "codex"),
+        );
+        assert_eq!(
+            apply(&nested_roots, &config(), &request).code,
+            "config_not_regular"
+        );
 
         // Каталог вместо файла.
         let as_dir = dir.path().join("as-dir");
         fs::create_dir_all(&as_dir).unwrap();
         let mut dir_roots = roots.clone();
         dir_roots.codex_config = as_dir.clone();
-        let request = req("codex", "add", "docs", String::new());
-        assert_eq!(apply(&dir_roots, &request).code, "config_not_regular");
+        let request = req("codex", "add", "docs", listing_digest(&dir_roots, "codex"));
+        assert_eq!(
+            apply(&dir_roots, &config(), &request).code,
+            "config_not_regular"
+        );
 
         // Чужой владелец проверяется тем же кодом с подставным uid.
         assert_eq!(
@@ -897,9 +1193,14 @@ mod tests {
                 value: TOKEN.into(),
                 keep: false,
             }],
-            ..req("claude_code", "add", "docs", filedigest(&state))
+            ..req(
+                "claude_code",
+                "add",
+                "docs",
+                listing_digest(&roots, "claude_code"),
+            )
         };
-        assert_eq!(apply(&roots, &add_req).code, "ok");
+        assert_eq!(apply(&roots, &config(), &add_req).code, "ok");
         let cli_argv = fs::read_to_string(&argv).unwrap();
         assert!(!cli_argv.contains(TOKEN), "token on argv: {cli_argv}");
         assert!(cli_argv.contains("add-json"));

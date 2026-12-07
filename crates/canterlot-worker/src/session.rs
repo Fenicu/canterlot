@@ -2399,6 +2399,7 @@ impl Worker {
                         msg: Some(control_up::Msg::McpServers(McpServersOverview {
                             request_id,
                             clis: Vec::new(),
+                            delegate_defaults: Vec::new(),
                         })),
                     })
                 }));
@@ -2431,7 +2432,7 @@ impl Worker {
                         );
                         ControlUp {
                             msg: Some(control_up::Msg::McpConfigResult(
-                                crate::machine::mcp_config::apply(&roots, &request),
+                                crate::machine::mcp_config::apply(&roots, &mcp_config, &request),
                             )),
                         }
                     })
@@ -2630,7 +2631,18 @@ impl Worker {
                         }
                         Some(control_down::Msg::RequestMcpServers(request)) if mcp_enabled => {mcp_next = Some(request);}
                         Some(control_down::Msg::McpConfig(request)) if mcp_config_enabled => {
-                            if mcp_config_queue.len() < 8 { mcp_config_queue.push_back(request); }
+                            if mcp_config_queue.len() < 8 {
+                                mcp_config_queue.push_back(request);
+                            } else {
+                                mcp_config_outbound = Some(ControlUp {
+                                    msg: Some(control_up::Msg::McpConfigResult(McpConfigResult {
+                                        request_id: request.request_id,
+                                        harness: request.harness,
+                                        code: "busy".into(),
+                                        detail: String::new(),
+                                    })),
+                                });
+                            }
                         }
                         Some(control_down::Msg::ProbePath(request)) if probe_enabled => {
                             if let Err(request) = probe_queue.submit(request) {

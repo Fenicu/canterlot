@@ -176,6 +176,8 @@ message McpCliServers {
 message McpServersOverview {
   string request_id = 1;
   repeated McpCliServers clis = 2;
+  // Список делегатов из worker.toml: пока владелец не задал свой, PWA показывает его включённым.
+  repeated string delegate_defaults = 3;
 }
 
 // Одна правка конфигурации MCP. Значения env и заголовков идут только здесь и не
@@ -197,6 +199,12 @@ message McpConfigRequest {
   repeated McpSecretPair headers = 10;
   // Для action = enable.
   bool enabled = 11;
+  // Оставить команду и аргументы из текущей записи: форма не присылала их.
+  bool keep_command = 12;
+  // Оставить URL из текущей записи.
+  bool keep_url = 13;
+  // Unix-время в миллисекундах, после которого правку уже не применять.
+  uint64 deadline_ms = 14;
 }
 
 message McpSecretPair {

@@ -73,7 +73,7 @@ fn link_owner(dir: &Path, owner: &Path, skip: &[&str]) -> io::Result<()> {
 }
 
 /// JSONC без комментариев и висячих запятых: так OpenCode читает конфигурацию.
-fn strip_jsonc(text: &str) -> String {
+pub(crate) fn strip_jsonc(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut at = 0;

@@ -186,7 +186,7 @@ fn transport(server: &Value) -> &'static str {
 
 fn command_basename(server: &Value) -> String {
     let command = match server.get("command") {
-        Some(Value::String(command)) => command.as_str(),
+        Some(Value::String(command)) => command.split_whitespace().next().unwrap_or(""),
         Some(Value::Array(parts)) => parts.first().and_then(Value::as_str).unwrap_or(""),
         _ => "",
     };
@@ -238,8 +238,7 @@ fn info(name: &str, scope: &str, server: &Value, local: bool) -> McpServerInfo {
         // OpenCode выключает сервер полем `disabled: true`, остальные CLI — `enabled: false`.
         needs_auth: server
             .get("oauth")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
+            .is_some_and(|value| value.as_bool().unwrap_or(true) || value.is_object())
             || server.get("auth").and_then(Value::as_str) == Some("oauth"),
         enabled: match server.get("disabled").and_then(Value::as_bool) {
             Some(disabled) => !disabled,
@@ -259,11 +258,35 @@ fn keys_of(map: Option<&serde_json::Map<String, Value>>) -> Vec<String> {
 fn parsed(mut servers: Vec<McpServerInfo>, error: &'static str) -> Parsed {
     servers.sort_by(|a, b| a.name.cmp(&b.name));
     servers.truncate(MAX_SERVERS);
+    let digest = digest_listing(&servers);
     Parsed {
         servers,
         error,
-        digest: String::new(),
+        digest,
     }
+}
+
+/// Отпечаток только разрешённого списка, без байтов файла: правка сверяет смысл,
+/// а не служебные ключи состояния Claude Code.
+fn digest_listing(servers: &[McpServerInfo]) -> String {
+    let mut text = String::new();
+    for server in servers {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            text,
+            "{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}\x1f{}",
+            server.name,
+            server.scope,
+            server.transport,
+            server.command,
+            server.host,
+            server.enabled,
+            server.needs_auth,
+            server.env_keys.join(","),
+            server.header_keys.join(",")
+        );
+    }
+    digest(text.as_bytes())
 }
 
 pub(crate) fn digest(bytes: &[u8]) -> String {
@@ -282,8 +305,7 @@ fn read_claude(path: &Path) -> Parsed {
         Ok(None) => return parsed(Vec::new(), ""),
         Err(error) => return parsed(Vec::new(), error),
     };
-    let mut result = parsed(Vec::new(), "");
-    result.digest = digest(&bytes);
+    let result = parsed(Vec::new(), "");
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
         return Parsed {
             error: "config_invalid",
@@ -320,11 +342,7 @@ fn read_claude(path: &Path) -> Parsed {
             );
         }
     }
-    Parsed {
-        servers: out.into_values().collect(),
-        error: "",
-        digest: result.digest,
-    }
+    parsed(out.into_values().collect(), "")
 }
 
 /// Codex: `$CODEX_HOME/config.toml`, таблица `mcp_servers`. Значения не копируются.
@@ -334,8 +352,7 @@ fn read_codex(path: &Path) -> Parsed {
         Ok(None) => return parsed(Vec::new(), ""),
         Err(error) => return parsed(Vec::new(), error),
     };
-    let mut result = parsed(Vec::new(), "");
-    result.digest = digest(&bytes);
+    let result = parsed(Vec::new(), "");
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Parsed {
             error: "config_invalid",
@@ -377,60 +394,25 @@ fn read_codex(path: &Path) -> Parsed {
         if let Some(auth) = table.get("auth").and_then(toml::Value::as_str) {
             object.insert("auth".into(), Value::String(auth.into()));
         }
+        // Ключи env и заголовков нужны форме правки; значения остаются в файле.
+        for field in ["env", "http_headers"] {
+            if let Some(keys) = table.get(field).and_then(toml::Value::as_table) {
+                let mut empty = serde_json::Map::new();
+                for key in keys.keys() {
+                    empty.insert(key.clone(), Value::String(String::new()));
+                }
+                object.insert(field.into(), Value::Object(empty));
+            }
+        }
         out.push(info(&name, "user", &Value::Object(object), false));
     }
-    Parsed {
-        servers: out,
-        error: "",
-        digest: result.digest,
-    }
+    parsed(out, "")
 }
 
 /// JSONC без комментариев и висячих запятых: OpenCode принимает `opencode.jsonc`.
 pub(crate) fn strip_jsonc(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut string = false;
-    let mut escaped = false;
-    while let Some(ch) = chars.next() {
-        if string {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                string = true;
-                out.push(ch);
-            }
-            '/' if chars.peek() == Some(&'/') => {
-                for next in chars.by_ref() {
-                    if next == '\n' {
-                        out.push('\n');
-                        break;
-                    }
-                }
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut previous = '\0';
-                for next in chars.by_ref() {
-                    if previous == '*' && next == '/' {
-                        break;
-                    }
-                    previous = next;
-                }
-            }
-            _ => out.push(ch),
-        }
-    }
-    out
+    // Общий разбор с адаптером: комментарии и висячие запятые.
+    crate::adapter::opencode::instructions::strip_jsonc(text)
 }
 
 /// OpenCode: `opencode.json` или `opencode.jsonc`, новый вид `mcp.servers` и старый `mcp`.
@@ -449,8 +431,7 @@ fn read_opencode(dir: &Path) -> Parsed {
     let Some(bytes) = bytes else {
         return parsed(Vec::new(), "");
     };
-    let mut result = parsed(Vec::new(), "");
-    result.digest = digest(&bytes);
+    let result = parsed(Vec::new(), "");
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return Parsed {
             error: "config_invalid",
@@ -484,11 +465,7 @@ fn read_opencode(dir: &Path) -> Parsed {
         }
         out.push(info(&name, "user", server, false));
     }
-    Parsed {
-        servers: out,
-        error: "",
-        digest: result.digest,
-    }
+    parsed(out, "")
 }
 
 /// Pi: `$PI_CODING_AGENT_DIR/mcp.json`, таблица `mcpServers`. Проектный `.pi/mcp.json`
@@ -499,8 +476,7 @@ fn read_pi(path: &Path) -> Parsed {
         Ok(None) => return parsed(Vec::new(), ""),
         Err(error) => return parsed(Vec::new(), error),
     };
-    let mut result = parsed(Vec::new(), "");
-    result.digest = digest(&bytes);
+    let result = parsed(Vec::new(), "");
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
         return Parsed {
             error: "config_invalid",
@@ -515,11 +491,7 @@ fn read_pi(path: &Path) -> Parsed {
         false,
         &std::collections::HashSet::new(),
     );
-    Parsed {
-        servers: out.into_values().collect(),
-        error: "",
-        digest: result.digest,
-    }
+    parsed(out.into_values().collect(), "")
 }
 
 fn cli(harness: &str, instaled: bool, parsed: Parsed) -> McpCliServers {
@@ -596,10 +568,17 @@ pub fn overview(config: &crate::config::WorkerConfig, roots: &McpRoots) -> McpSe
             },
         ));
     }
-    McpServersOverview {
+    let mut report = McpServersOverview {
         request_id: String::new(),
         clis,
+        delegate_defaults: Vec::new(),
+    };
+    for name in &config.execution.delegate_mcp_servers {
+        if !report.delegate_defaults.contains(name) {
+            report.delegate_defaults.push(name.clone());
+        }
     }
+    report
 }
 
 /// Включённые имена серверов из отчёта: по ним проверяется переключатель делегатов.
@@ -769,6 +748,7 @@ enabled = false
             .find(|c| c.harness == "claude_code")
             .unwrap();
         let docs = claude.servers.iter().find(|s| s.name == "docs").unwrap();
+        assert!(docs.env_keys.contains(&"API_KEY".to_owned()));
         assert_eq!(docs.scope, "user");
         assert_eq!(docs.transport, "stdio");
         assert_eq!(docs.command, "npx");
