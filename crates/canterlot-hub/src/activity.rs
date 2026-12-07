@@ -1365,6 +1365,7 @@ pub async fn run(
                 if let Err(e) = backfill_previews(&pool, BACKFILL_BATCH).await {
                     log_error(&e);
                 }
+                crate::bus::warn_notification_queue(&pool).await;
             }
             let ready: Vec<_> = pending
                 .iter()

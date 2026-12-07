@@ -109,6 +109,29 @@ pub fn notice_payload(scope: &str, kind: &str) -> String {
     format!("{scope}|{kind}")
 }
 
+/// Предупреждать заранее: полная очередь уведомлений откатывает коммит записи события.
+const NOTIFY_QUEUE_WARN: f64 = 0.5;
+
+/// Занятость очереди `NOTIFY`; проверяется периодической задачей, не своим таймером.
+pub async fn warn_notification_queue(pool: &PgPool) {
+    match sqlx::query_scalar::<_, f64>("select pg_notification_queue_usage()")
+        .fetch_one(pool)
+        .await
+    {
+        Ok(usage) if usage > NOTIFY_QUEUE_WARN => tracing::warn!(
+            kind = "notification_queue_filling",
+            usage,
+            "notification queue is more than half full; a full queue fails notifying commits"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            kind = "notification_queue_usage_failed",
+            error = %crate::dberr::describe(&error),
+            "notification queue usage check failed"
+        ),
+    }
+}
+
 /// Повторная проверка видимости нужна только источнику, который уведомил до commit
 /// (проектор активности); шина событий такого уведомления больше не шлёт.
 pub async fn wait_visible(
