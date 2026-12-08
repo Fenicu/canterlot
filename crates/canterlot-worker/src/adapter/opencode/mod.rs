@@ -111,6 +111,9 @@ const EXIT_DRAIN: Duration = Duration::from_millis(500);
 const SESSION_TITLE: &str = "canterlot";
 const STALE_INPUT_NOTICE: &str = "Ввод остался в очереди после падения и не выполнен: он снят, чтобы не исполниться вместе со следующим.";
 const ERROR_TEXT_BYTES: usize = 4096;
+/// Отказ доступа к подписке OpenCode Go: вход в порядке, не активна сама подписка. Сообщение
+/// сервера английское и общее, а шаг владельцу нужен по-русски и без «войдите заново».
+const GO_ACCESS_TEXT: &str = "Подписка OpenCode Go не активна: приостановлена, истекла или закончилась. Продлите её в OpenCode Console.";
 /// Схемы `GET /openapi.json` проверенных версий (`evidence/opencode/openapi-<версия>.sha256`).
 /// Порядок и набор версий те же, что в `version::VERIFIED_VERSIONS`.
 pub const VERIFIED_OPENAPI_SHA256: &[(Triple, &str)] = &[
@@ -1486,7 +1489,11 @@ impl OpenCodeAdapter {
     }
 
     fn error_block(&mut self, failure: &RunFailure, command: Option<Uuid>) {
-        let mut text = format!("Ошибка OpenCode ({}): {}", failure.kind, failure.message);
+        let mut text = if failure.kind == failure::GO_ACCESS {
+            GO_ACCESS_TEXT.to_owned()
+        } else {
+            format!("Ошибка OpenCode ({}): {}", failure.kind, failure.message)
+        };
         text.truncate(text.floor_char_boundary(ERROR_TEXT_BYTES));
         self.text_block(BlockKind::Error, command, text);
     }
@@ -1574,6 +1581,14 @@ impl OpenCodeAdapter {
             follow.push(AdapterEvent::Diagnostic {
                 kind: "auth_required",
                 event_type: "auth_required".into(),
+                required: true,
+                field_names: Vec::new(),
+            });
+        } else if failure.kind == failure::GO_ACCESS {
+            // Вход не поможет: сессию останавливает не истёкший вход, а неактивная подписка.
+            follow.push(AdapterEvent::Diagnostic {
+                kind: "provider_go_access",
+                event_type: "provider_go_access".into(),
                 required: true,
                 field_names: Vec::new(),
             });

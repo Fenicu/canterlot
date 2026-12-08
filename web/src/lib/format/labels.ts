@@ -154,6 +154,8 @@ const FAILURES: Record<string, string> = {
   worktree_failed: "не удалось подготовить рабочую копию",
   cli_incompatible: "несовместимая версия CLI",
   auth_required: "агенту нужна авторизация",
+  provider_go_access:
+    "подписка OpenCode Go не активна: приостановлена, истекла или закончилась, продлите её в OpenCode Console",
   storage_failure: "ошибка хранилища на машине",
   supervisor_died: "процесс сопровождения завершился",
   admin_resolved: "закрыто администратором",

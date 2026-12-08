@@ -1045,6 +1045,7 @@ fn legal_transition(from: ExecutionState, to: ExecutionState, outcome: Option<&s
                         | "invalid_instructions"
                         | "cli_incompatible"
                         | "auth_required"
+                        | "provider_go_access"
                         | "crashed"
                         | "protocol_incompatible"
                         | "storage_failure"
@@ -1097,6 +1098,15 @@ mod tests {
             ExecutionState::Stopping,
             ExecutionState::Failed,
             Some("codex_state_backfill_stuck"),
+        ));
+    }
+
+    #[test]
+    fn an_inactive_go_subscription_stops_the_execution_with_its_own_outcome() {
+        assert!(legal_transition(
+            ExecutionState::Stopping,
+            ExecutionState::Failed,
+            Some("provider_go_access"),
         ));
     }
 }

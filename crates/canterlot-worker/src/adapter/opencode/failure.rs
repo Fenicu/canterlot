@@ -17,6 +17,9 @@ pub(crate) const LIMIT_KINDS: [&str; 5] = [
 ];
 const INVALID_REQUEST: &str = "provider.invalid-request";
 pub const AUTH_FAILURE: &str = "provider.auth";
+/// 2.4.6 отличает отказ подписки OpenCode Go (приостановлена, истекла, закончилась) от отказа
+/// входа: это не про учётные данные, а про оплату, и вход заново не поможет.
+pub const GO_ACCESS: &str = "provider.go-access";
 const FIVE_HOURS_MS: u64 = 5 * 60 * 60 * 1000;
 
 /// Шаблоны `provider-error.ts` версии 2.1.4 без регулярных выражений. Тип ошибки переполнение

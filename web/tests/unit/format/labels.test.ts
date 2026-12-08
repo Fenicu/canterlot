@@ -113,6 +113,16 @@ describe("format/labels", () => {
     );
   });
 
+  it("an_inactive_go_subscription_has_its_own_russian_reason", () => {
+    const reason = "provider_go_access";
+    expect(failureLabel(reason)).not.toMatch(RAW);
+    expect(failureLabel(reason)).not.toBe(failureLabel("something_new"));
+    expect(failureLabel(reason)).toContain("OpenCode Go");
+    expect(executionOutcomeLabel(reason)).not.toBe(
+      executionOutcomeLabel("something_new"),
+    );
+  });
+
   it("unknown_values_get_a_neutral_russian_fallback_never_the_raw_string", () => {
     const raw = "brand_new_value";
     for (const present of [

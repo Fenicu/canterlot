@@ -184,6 +184,8 @@ enum StopCause {
     },
     ProtocolIncompatible,
     AuthRequired,
+    /// Подписка OpenCode Go не активна: вход в порядке, а ход без оплаты не пройдёт.
+    ProviderGoAccess,
     CliIncompatible,
     ContextExhausted,
     /// Журнал исполнения не пишется: вывод CLI сохранять некуда.
@@ -3999,6 +4001,7 @@ impl Supervisor {
                 ("failed", "invalid_instructions", "invalid_instructions")
             }
             StopCause::AuthRequired => ("failed", "auth_required", "auth_required"),
+            StopCause::ProviderGoAccess => ("failed", "provider_go_access", "provider_go_access"),
             StopCause::CliIncompatible => ("failed", "cli_incompatible", "cli_incompatible"),
             StopCause::ContextExhausted => ("failed", "context_exhausted", "context_exhausted"),
             StopCause::StorageFailure => ("failed", "storage_failure", "storage_failure"),
@@ -4077,6 +4080,7 @@ fn start_failure_cause(reason: Option<&str>) -> StopCause {
 fn required_diagnostic_cause(kind: &str) -> StopCause {
     match kind {
         "auth_required" => StopCause::AuthRequired,
+        "provider_go_access" => StopCause::ProviderGoAccess,
         "cli_too_old" | "session_id_mismatch" => StopCause::CliIncompatible,
         // CLI не прислал init в срок запуска: протокол не нарушен, процесс не поднялся.
         "mcp_unavailable"

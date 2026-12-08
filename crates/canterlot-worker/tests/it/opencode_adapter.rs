@@ -6761,6 +6761,52 @@ async fn failed_turns_name_their_cause() {
 
 // Тот же отказ Go в 2.2.5 и 2.2.6: свой тип вместо `provider.quota` (живой кадр 09.11.2026).
 
+// 2.4.6 отличает неактивную подписку OpenCode Go от протухшего входа: вход заново не поможет,
+// поэтому сессия останавливается своей причиной, а не `auth_required` и не лимитом со сроком.
+#[tokio::test]
+async fn go_access_refusal_stops_the_session_with_its_own_reason() {
+    let mut bench = bench_with_turns(vec![(
+        None,
+        TurnEnd::Failed(json!({
+            "type": "provider.go-access",
+            "message": "An active OpenCode Go subscription is required to use OpenCode Go models.",
+            "status": 403,
+            "response": {"body": "{\"error\":{\"type\":\"permission_error\",\
+                \"message\":\"An active OpenCode Go subscription is required to use OpenCode Go models.\",\
+                \"metadata\":{\"workspace\":\"wrk_go\",\"reason\":\"ended\"}}}"}
+        })),
+    )]);
+    bench.start_ok().await;
+    let input = bench.input("x");
+    bench.accepted(&input).await;
+    let events = bench.until_finished(input.command_id).await;
+    assert_eq!(limit_of(&events), None, "неактивная подписка — не лимит");
+    let errors = text_of(&events, "Error");
+    assert_eq!(errors.len(), 1, "владелец видит причину");
+    assert!(
+        errors[0].contains("Подписка OpenCode Go не активна"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[0].contains("OpenCode Console"),
+        "владельцу назван шаг: {errors:?}"
+    );
+    let more = bench
+        .until(|event| matches!(event, AdapterEvent::Diagnostic { kind, .. } if *kind == "provider_go_access"))
+        .await;
+    let Some(AdapterEvent::Diagnostic {
+        event_type,
+        required,
+        ..
+    }) = more.last()
+    else {
+        panic!("diagnostic");
+    };
+    assert_eq!(event_type, "provider_go_access");
+    assert!(required, "без входа в аккаунт ход не пройдёт");
+    bench.close(CloseMode::Graceful).await;
+}
+
 #[tokio::test]
 async fn failed_compaction_with_an_overflow_exhausts_the_context_after_the_turn() {
     let mut script = failing_turn(json!({"type": "unknown", "message": "после сжатия"}));
