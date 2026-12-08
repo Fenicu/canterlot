@@ -912,7 +912,7 @@ pub(super) fn log_no_models(probe: &Probe, slot: &Slot) {
     tracing::warn!(kind, "{message}");
 }
 
-/// Как часто смотреть метаданные файлов входа и моделей Pi: два stat-вызова,
+/// Как часто смотреть метаданные файлов входа и моделей: несколько stat-вызовов,
 /// содержимое файлов воркер никогда не читает.
 const WATCH_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -954,7 +954,9 @@ impl Refresh {
     /// агента владельца; их смена запускает пробу раньше периода. Codex: раньше
     /// периода пробу запускает замена самого CLI, иначе отчёт хранил бы вердикт о
     /// песочнице прежнего; период ловит смену версии за неизменной обёрткой.
-    /// OpenCode повторяется только по периоду. Claude Code не повторяется.
+    /// OpenCode: `canterlot-worker opencode auth` пишет метку входа в каталоге
+    /// воркера, её смена запускает пробу; без входа каталог повторяется по периоду.
+    /// Claude Code не повторяется.
     pub(super) fn for_probe(
         probe: &Probe,
         config: &WorkerConfig,
@@ -969,7 +971,9 @@ impl Refresh {
                 let owner = pi::owner_agent_dir(cfg, &home, &env);
                 vec![owner.join("auth.json"), owner.join("models.json")]
             }
-            Probe::OpenCode(_) => Vec::new(),
+            Probe::OpenCode(cfg) => {
+                vec![opencode::auth_cli::stamp_path(cfg, &config.data_dir)]
+            }
             Probe::Codex(cfg) => vec![cfg.executable.clone()],
             Probe::Claude(_) => return None,
         };
@@ -1433,6 +1437,63 @@ executable = "/opt/codex"
         assert_eq!(rig.probes.load(Ordering::SeqCst), 3);
         assert!(!reports.has_changed().expect("report watch open"));
         assert_eq!(pi_models(&reports.borrow()), ["mock/a", "mock/b"]);
+
+        task.abort();
+        let _ = task.await;
+    }
+
+    /// Метка входа OpenCode даёт новую пробу: каталог подхватывает провайдера, в
+    /// которого только что вошли, без перезапуска воркера.
+    #[tokio::test(start_paused = true)]
+    async fn opencode_sign_in_stamp_reprobes_the_catalog() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        let opencode_cfg = config
+            .opencode
+            .clone()
+            .expect("[opencode] in the test config");
+        let stamp = opencode::auth_cli::stamp_path(&opencode_cfg, &config.data_dir);
+        std::fs::create_dir_all(stamp.parent().unwrap()).unwrap();
+        std::fs::write(&stamp, "one").unwrap();
+
+        let catalogs = Arc::new(Catalogs::new());
+        catalogs.insert(&config, opencode_slot(&["opencode/a"]));
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+
+        let mut refresh = Refresh::for_probe(&Probe::OpenCode(opencode_cfg), &config, &catalogs)
+            .expect("OpenCode is probed again");
+        assert_eq!(refresh.watch, vec![stamp.clone()]);
+        let rig = rig(&[], vec![Ok(opencode_slot(&["opencode/a", "opencode/b"]))]);
+        refresh.discover = rig.refresh.discover;
+        let schedule = Schedule {
+            interval: Duration::from_secs(3600),
+            watch_interval: Duration::from_secs(30),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(refresh_loop(
+            refresh,
+            schedule,
+            catalogs.clone(),
+            config.clone(),
+            shutdown,
+        ));
+
+        // Без смены метки проба не идёт.
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 0);
+
+        // Новый вход пишет метку: проба приносит модели нового провайдера.
+        std::fs::write(&stamp, "two!").unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        rig.signal.notified().await;
+        assert_eq!(rig.probes.load(Ordering::SeqCst), 1);
+        assert!(reports.has_changed().expect("report watch open"));
+        assert_eq!(
+            models_of(&reports.borrow_and_update(), "opencode"),
+            ["opencode/a", "opencode/b"]
+        );
 
         task.abort();
         let _ = task.await;
