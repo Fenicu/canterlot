@@ -17,7 +17,7 @@
     {
       "name": "opencode",
       "package": "@opencode/cli",
-      "version": "2.4.1",
+      "version": "2.4.6",
       "bin": "opencode",
       "lock": "locks/opencode/package-lock.json"
     },
