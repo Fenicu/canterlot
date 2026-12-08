@@ -2130,7 +2130,10 @@ executable = "/opt/codex"
         );
 
         assert!(catalogs.set_opencode_filter(&config, Some(openrouter_free())));
-        assert_eq!(reported(&catalogs), ["openrouter/a-free"]);
+        assert_eq!(
+            reported(&catalogs),
+            ["opencode-go/pro", "openrouter/a-free"]
+        );
         // Тот же фильтр при переподключении ничего не меняет.
         assert!(!catalogs.set_opencode_filter(&config, Some(openrouter_free())));
 
@@ -2139,7 +2142,10 @@ executable = "/opt/codex"
         bad.provider_models
             .insert("openrouter".to_owned(), vec!["gpt*mini".to_owned()]);
         assert!(!catalogs.set_opencode_filter(&config, Some(bad)));
-        assert_eq!(reported(&catalogs), ["openrouter/a-free"]);
+        assert_eq!(
+            reported(&catalogs),
+            ["opencode-go/pro", "openrouter/a-free"]
+        );
 
         assert!(catalogs.set_opencode_filter(&config, None));
         assert_eq!(
@@ -2174,7 +2180,10 @@ executable = "/opt/codex"
         catalogs.set_opencode_filter(&config, Some(openrouter_free()));
         assert_eq!(
             marks(&catalogs),
-            [("openrouter/a-free".to_owned(), Some(true))]
+            [
+                ("opencode-go/pro".to_owned(), None),
+                ("openrouter/a-free".to_owned(), Some(true)),
+            ]
         );
     }
 
@@ -2218,7 +2227,7 @@ executable = "/opt/codex"
         let current = catalogs.opencode_overview(&config, &ask(None, false));
         assert_eq!(current.request_id, "r");
         assert_eq!(current.error, "");
-        assert_eq!(current.models, ["openrouter/a-free"]);
+        assert_eq!(current.models, ["opencode-go/pro", "openrouter/a-free"]);
         let providers: Vec<(&str, u32, u32)> = current
             .providers
             .iter()

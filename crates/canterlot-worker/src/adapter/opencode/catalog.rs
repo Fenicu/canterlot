@@ -73,7 +73,8 @@ impl Filter {
             return false;
         };
         self.lists(provider)
-            && (!self.only_free || entry.free == Some(true))
+            // Подписка Go уже оплачена: «только бесплатные» её модели не убирает.
+            && (!self.only_free || provider == GO_PROVIDER || entry.free == Some(true))
             && self
                 .provider_models
                 .get(provider)
@@ -646,16 +647,24 @@ mod tests {
     }
 
     #[test]
-    fn only_free_keeps_only_free_models_of_every_provider() {
+    fn only_free_keeps_go_and_only_free_models_of_other_providers() {
         let list = json!({"data": [
             costing("opencode-go", "go-included", json!([price(0.0, 0.0)])),
+            named("opencode-go", "go-unpriced", "Unpriced"),
             costing("openrouter", "a-free", json!([price(0.0, 0.0)])),
             costing("openrouter", "b-paid", json!([price(1.0, 2.0)])),
         ]});
         let mut chosen = filter(&["openrouter"]);
         chosen.only_free = true;
         let found = select(&available(&list, None), &chosen);
-        assert_eq!(ids(found), ["openrouter/a-free"]);
+        assert_eq!(
+            ids(found),
+            [
+                "opencode-go/go-included",
+                "opencode-go/go-unpriced",
+                "openrouter/a-free"
+            ]
+        );
     }
 
     #[test]
