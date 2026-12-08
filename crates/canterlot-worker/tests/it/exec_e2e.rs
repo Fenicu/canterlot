@@ -1437,11 +1437,10 @@ async fn large_answer_backlog_does_not_starve_control_session() {
     fixture
         .faults()
         .set_sj_batch_pause(Duration::from_millis(500));
-    let steps: Vec<_> = (0..DELTAS)
-        .map(|_| json!({"delta":"x"}))
-        .chain([json!({"hang":true})])
-        .collect();
-    let input = fixture.submit(json!({"synthetic":steps}).to_string()).await;
+    // Крупные дельты не сливаются: очередь журнала растёт на запись за дельту. Мелкие
+    // супервизор склеил бы в несколько записей, и отставания в 1024 записи не было бы.
+    let (script, expected) = bulk_answer(DELTAS, true);
+    let input = fixture.submit_script_file(&script).await;
     until("deltas durable locally", async || {
         fixture
             .sj()
@@ -1467,6 +1466,7 @@ async fn large_answer_backlog_does_not_starve_control_session() {
         length > committed as u64 + 1024,
         "the interrupt must be sent behind an SJ backlog of more than 1024 records: local {length}, hub {committed}"
     );
+    println!("MEASURE sj_backlog_at_interrupt local={length} hub={committed}");
     until("interrupt stored locally", async || {
         fixture.store_probe.snapshots().iter().any(|s| {
             s.cj.iter().any(|r| {
@@ -1513,10 +1513,7 @@ async fn large_answer_backlog_does_not_starve_control_session() {
             .await
             .unwrap();
     assert_eq!(block.0, "incomplete");
-    assert!(
-        block.1 == "x".repeat(DELTAS),
-        "backlog block content mismatch"
-    );
+    assert!(block.1 == expected, "backlog block content mismatch");
     assert_eq!(transmissions(&fixture.sj().2, input.command_id), [1]);
     fixture.assert_never_left_running().await;
     fixture.assert_same_processes(identities);
