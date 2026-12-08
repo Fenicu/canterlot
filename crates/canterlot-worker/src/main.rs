@@ -40,6 +40,11 @@ enum Command {
         #[command(subcommand)]
         command: CliCommand,
     },
+    /// Вход OpenCode в базу воркера: аргументы уходят в `opencode auth` как есть.
+    Opencode {
+        #[command(subcommand)]
+        command: OpencodeCommand,
+    },
     #[cfg(feature = "synthetic-adapter")]
     #[command(hide = true)]
     CodexReplay {
@@ -109,6 +114,21 @@ enum CliCommand {
         manifest: PathBuf,
         #[arg(long)]
         prefix: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum OpencodeCommand {
+    /// Войти в провайдера, выйти или показать входы (`login`, `logout`, `list`).
+    ///
+    /// Аргументы после `auth` уходят в OpenCode без изменений; `--config` понимает
+    /// и сама команда, где бы он ни стоял.
+    Auth {
+        /// Конфиг воркера; по умолчанию `CANTERLOT_WORKER_CONFIG`.
+        #[arg(long, env = "CANTERLOT_WORKER_CONFIG")]
+        config: Option<PathBuf>,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
     },
 }
 
@@ -222,6 +242,9 @@ async fn main() -> ExitCode {
     if let Some(code) = cli_ensure() {
         return code;
     }
+    if let Some(code) = opencode_auth() {
+        return code;
+    }
     if let Some(code) = lease().await {
         return code;
     }
@@ -277,6 +300,18 @@ fn cli_ensure() -> Option<ExitCode> {
             }
         },
     )
+}
+
+fn opencode_auth() -> Option<ExitCode> {
+    let Command::Opencode {
+        command: OpencodeCommand::Auth { config, args },
+    } = Cli::try_parse().ok()?.command
+    else {
+        return None;
+    };
+    Some(canterlot_worker::adapter::opencode::auth_cli::run(
+        config, args,
+    ))
 }
 
 fn capabilities() -> Option<ExitCode> {
@@ -530,6 +565,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         | Command::Supervise { .. }
         | Command::Capabilities
         | Command::Cli { .. }
+        | Command::Opencode { .. }
         | Command::Memory { .. }
         | Command::Job { .. }
         | Command::Status { .. }

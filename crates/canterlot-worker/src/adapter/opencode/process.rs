@@ -183,6 +183,20 @@ pub fn base_env(
     env
 }
 
+/// Каталоги и окружение дочернего OpenCode: общая часть сервера, проверки версии и входа
+/// из CLI, чтобы правила окружения жили в одном месте.
+pub fn prepare_layout(
+    cfg: &OpenCodeConfig,
+    layout: &DataLayout,
+    tmp: &Path,
+    parent: Vec<(OsString, OsString)>,
+) -> Result<Vec<(OsString, OsString)>, LayoutError> {
+    check_root(layout, cfg, &parent)?;
+    layout.create().map_err(LayoutError::Io)?;
+    std::fs::create_dir_all(tmp).map_err(LayoutError::Io)?;
+    Ok(base_env(parent.into_iter(), layout, tmp))
+}
+
 #[derive(Debug)]
 pub enum LaunchError {
     Spawn(std::io::Error),

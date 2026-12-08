@@ -49,15 +49,12 @@ docker compose exec worker pi                          # затем /login
 У OpenCode под управлением воркера своя база, и обычный `opencode auth login` в контейнере до неё не доходит. Вход делается в базу воркера, когда нет идущих сессий OpenCode:
 
 ```bash
-docker compose exec worker sh -c 'd=$HOME/.local/state/canterlot-worker/opencode
-XDG_DATA_HOME=$d/data XDG_STATE_HOME=$d/state XDG_CACHE_HOME=$d/cache \
-  opencode auth login --standalone'
-docker compose restart worker
+docker compose exec worker canterlot-worker opencode auth login
 ```
 
-`--standalone` обязателен: без него команда идёт через фоновую службу OpenCode. Проверить входы можно той же командой с `auth list` вместо `auth login`.
+Проверить входы можно так: `docker compose exec worker canterlot-worker opencode auth list`. Модели провайдера, в которого только что вошли, появляются в приложении сами, обычно меньше чем за минуту: воркер смотрит метку входа раз в 30 секунд и сразу пробует каталог заново, перезапуск не нужен. `--standalone` команда добавляет сама: без него OpenCode пошёл бы через фоновую службу.
 
-Если `CANTERLOT_UID` не 1000, вызывайте через точку входа образа, например `docker compose exec worker /usr/local/lib/canterlot/entrypoint.sh claude`: она заводит запись о пользователе, без которой часть программ не стартует.
+Если `CANTERLOT_UID` не 1000, вызывайте через точку входа образа, например `docker compose exec worker /usr/local/lib/canterlot/entrypoint.sh canterlot-worker opencode auth login`: она заводит запись о пользователе, без которой часть программ не стартует.
 
 Входы, настройки и истории CLI лежат в домашнем каталоге `/home/canterlot`, это том `worker-home`. Они переживают перезапуск и обновление. Если после входа агент или его модели не появились в PWA за несколько минут, перезапустите воркер: `docker compose restart worker` (идущие сессии при этом остановятся).
 

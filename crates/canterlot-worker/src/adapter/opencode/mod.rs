@@ -1,6 +1,7 @@
 //! Адаптер OpenCode 2: сервер `opencode serve --stdio` на исполнение, HTTP и SSE по loopback.
 //! Харнесс спрятан за таблицей `[opencode]`: без неё не показывается и не запускается.
 
+pub mod auth_cli;
 pub mod catalog;
 pub mod events;
 pub mod failure;
@@ -190,10 +191,7 @@ async fn prepared_env(
     let layout = layout.clone();
     tokio::task::spawn_blocking(move || {
         let parent: Vec<_> = std::env::vars_os().collect();
-        process::check_root(&layout, &cfg, &parent)?;
-        layout.create().map_err(LayoutError::Io)?;
-        std::fs::create_dir_all(&tmp).map_err(LayoutError::Io)?;
-        Ok(process::base_env(parent.into_iter(), &layout, &tmp))
+        process::prepare_layout(&cfg, &layout, &tmp, parent)
     })
     .await
     .map_err(|error| LayoutError::Io(error.into()))?

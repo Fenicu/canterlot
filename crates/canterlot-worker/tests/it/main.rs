@@ -117,6 +117,7 @@ mod machine;
 mod memory_import;
 #[cfg(feature = "synthetic-adapter")]
 mod opencode_adapter;
+mod opencode_auth;
 mod opencode_config;
 #[cfg(feature = "synthetic-adapter")]
 mod opencode_e2e;

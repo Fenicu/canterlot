@@ -702,12 +702,10 @@ MCP canterlot подключается на исполнение через `OPE
 Вход. База canterlot своя и учётных данных владельца не видит, поэтому вход делается один раз в её каталог, до включения таблицы и без живых исполнений OpenCode:
 
 ```bash
-data=/home/user/.local/state/canterlot-worker/opencode # data_root, по умолчанию <data_dir>/opencode.
-XDG_DATA_HOME="$data/data" XDG_STATE_HOME="$data/state" XDG_CACHE_HOME="$data/cache" \
-  opencode auth login --standalone
+canterlot-worker opencode auth login --config /srv/canterlot/worker.toml
 ```
 
-`--standalone` обязателен: без него команда идёт через фоновую службу, а служба на этой базе подхватила бы живые исполнения как осиротевшие. Проверка: те же переменные и `opencode auth list --standalone`.
+Команду запускайте тем же пользователем, от которого работает воркер: она собирает каталоги и окружение так же, как сам воркер, и учитывает `data_root`. Путь к конфигу можно задать один раз переменной окружения `CANTERLOT_WORKER_CONFIG`. Проверка: `canterlot-worker opencode auth list` с тем же `--config`. После успешного входа воркер замечает метку в каталоге данных и пробует каталог заново без перезапуска; метку он смотрит раз в 30 секунд.
 
 С feature `synthetic-adapter` собирается `fake-opencode`: настоящий HTTP и SSE на loopback по сценарию `--script`, собранному из записей `docs/stage0/evidence/opencode` (`adapter::opencode::replay`). Запуск и тесты идут через тот же путь, что у настоящего CLI: `--version`, `serve --stdio --port 0`, пароль, строка готовности, выход по EOF stdin и код 130 по SIGTERM.
 

@@ -44,6 +44,7 @@ COPY --chmod=0755 entrypoint.sh worker-init.sh /usr/local/lib/canterlot/
 
 # Каталоги `current` CLI в томе: `docker compose exec worker claude` находит их без пути.
 ENV HOME=/home/canterlot \
+    CANTERLOT_WORKER_CONFIG=/worker-conf/worker.toml \
     PATH=/home/canterlot/.local/share/canterlot-cli/claude/current/node_modules/.bin:/home/canterlot/.local/share/canterlot-cli/codex/current/node_modules/.bin:/home/canterlot/.local/share/canterlot-cli/opencode/current/node_modules/.bin:/home/canterlot/.local/share/canterlot-cli/pi/current/node_modules/.bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 USER 1000:1000
