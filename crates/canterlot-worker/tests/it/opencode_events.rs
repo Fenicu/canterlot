@@ -1168,6 +1168,119 @@ fn steps_seen_at_resume_are_not_counted_by_the_next_gap() {
     assert_eq!(usage[0].output_tokens, 10);
 }
 
+fn finals_of(out: &[AdapterEvent], block: Uuid) -> Vec<String> {
+    out.iter()
+        .filter_map(|event| match event {
+            AdapterEvent::BlockFinal { block_id, text, .. } if *block_id == block => {
+                Some(text.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// 2.4.6 накладывает на часть проекции уже полученный текст, а в базе она ещё пустая.
+// Такой блок не закончен: конец придёт живым событием, иначе хвост текста потеряется.
+#[test]
+fn text_of_an_unfinished_step_is_not_finalized_by_the_projection() {
+    let mut translator = Translator::new("ses_root", HashMap::new());
+    let message = json!({
+        "id": "msg_1", "type": "assistant",
+        "time": {"created": 1, "firstToken": 2},
+        "content": [{"type": "text", "text": "первый "}],
+    });
+    let out = flat_events(translator.replay(std::slice::from_ref(&message), false, true));
+    assert!(
+        !out.iter()
+            .any(|event| matches!(event, AdapterEvent::BlockFinal { .. })),
+        "{out:?}"
+    );
+    assert!(
+        translator.has_unseen(std::slice::from_ref(&message)),
+        "сверка должна по-прежнему открывать идущий шаг"
+    );
+}
+
+// Часть перед вызовом инструмента закончена, хотя шаг ещё идёт: её конец мог потеряться.
+#[test]
+fn part_before_a_running_tool_is_finalized_in_an_unfinished_step() {
+    let mut translator = Translator::new("ses_root", HashMap::new());
+    let message = json!({
+        "id": "msg_1", "type": "assistant",
+        "time": {"created": 1, "firstToken": 2},
+        "content": [
+            {"type": "text", "text": "проверяю"},
+            {"type": "tool", "id": "call_1", "name": "shell",
+             "time": {"created": 3},
+             "state": {"status": "running", "input": {"command": "ls"}, "metadata": {}}}
+        ],
+    });
+    let out = flat_events(translator.replay(std::slice::from_ref(&message), false, true));
+    let block = block_id("ses_root", "msg_1", "text", "0");
+    assert_eq!(finals_of(&out, block), ["проверяю"]);
+}
+
+// Ответ провайдера сервер закрыл, а шаг ещё нет (ждёт инструменты): текст больше не вырастет.
+#[test]
+fn text_after_the_provider_stream_ended_is_finalized_in_an_unfinished_step() {
+    let mut translator = Translator::new("ses_root", HashMap::new());
+    let message = json!({
+        "id": "msg_1", "type": "assistant",
+        "time": {"created": 1, "firstToken": 2, "streamed": 3},
+        "content": [{"type": "text", "text": "готово"}],
+    });
+    let out = flat_events(translator.replay(std::slice::from_ref(&message), false, true));
+    let block = block_id("ses_root", "msg_1", "text", "0");
+    assert_eq!(finals_of(&out, block), ["готово"]);
+}
+
+// Рассуждение несёт свой конец: шаг может идти, а часть уже закончена.
+#[test]
+fn finished_reasoning_is_finalized_in_an_unfinished_step() {
+    let mut translator = Translator::new("ses_root", HashMap::new());
+    let message = json!({
+        "id": "msg_1", "type": "assistant",
+        "time": {"created": 1, "firstToken": 2},
+        "content": [
+            {"type": "reasoning", "text": "думаю",
+             "time": {"created": 3, "completed": 4}}
+        ],
+    });
+    let out = flat_events(translator.replay(std::slice::from_ref(&message), false, true));
+    let block = block_id("ses_root", "msg_1", "reasoning", "0");
+    assert_eq!(finals_of(&out, block), ["думаю"]);
+}
+
+#[test]
+fn completed_step_is_finalized_by_the_projection() {
+    let mut translator = Translator::new("ses_root", HashMap::new());
+    let message = json!({
+        "id": "msg_1", "type": "assistant",
+        "time": {"created": 1, "firstToken": 2, "streamed": 3, "completed": 4},
+        "content": [{"type": "text", "text": "ответ"}],
+    });
+    let out = flat_events(translator.replay(std::slice::from_ref(&message), false, true));
+    let block = block_id("ses_root", "msg_1", "text", "0");
+    assert_eq!(finals_of(&out, block), ["ответ"]);
+}
+
+// 2.4.1 пишет текст части только её концом: пустая часть — идущий блок.
+#[test]
+fn empty_part_of_the_projection_stays_unfinished() {
+    let mut translator = Translator::new("ses_root", HashMap::new());
+    let message = json!({
+        "id": "msg_1", "type": "assistant",
+        "time": {"created": 1, "firstToken": 2},
+        "content": [{"type": "text", "text": ""}],
+    });
+    let out = flat_events(translator.replay(std::slice::from_ref(&message), false, true));
+    assert!(
+        !out.iter()
+            .any(|event| matches!(event, AdapterEvent::BlockFinal { .. })),
+        "{out:?}"
+    );
+}
+
 const SUBAGENT_CALL_MESSAGE: &str = "msg_18f9fff3a001cN2CMuCCo0DcTD";
 const SUBAGENT_CALL: &str = "call_0_1793410989907";
 const CHILD_STEP: &str = "msg_18f9fffa4001TOgiNGtYYfC18X";

@@ -362,21 +362,36 @@ fn part_text(part: &Value) -> &str {
     string_field(part, "text")
 }
 
-/// Части ответов с номером внутри своего вида: так считает `ordinal` сервер.
-fn assistant_parts(messages: &[Value]) -> impl Iterator<Item = (&str, u64, &Value)> {
+/// Части ответов с номером внутри своего вида: так считает `ordinal` сервер. Признак `last` —
+/// за частью в сообщении больше ничего нет: только она может ещё расти.
+fn assistant_parts(messages: &[Value]) -> impl Iterator<Item = (&str, u64, &Value, bool)> {
     messages
         .iter()
         .filter(|item| item.get("type").and_then(Value::as_str) == Some("assistant"))
         .flat_map(|message| {
             let id = string_field(message, "id");
+            let count = parts_of(message).count();
+            let mut seen = 0;
             let mut ordinals: HashMap<&str, u64> = HashMap::new();
             parts_of(message).map(move |part| {
                 let ordinal = ordinals.entry(part_kind(part)).or_default();
                 let number = *ordinal;
                 *ordinal += 1;
-                (id, number, part)
+                seen += 1;
+                (id, number, part, seen == count)
             })
         })
+}
+
+/// Часть проекции закончена, только если её закрыл сервер. Своей отметки о конце у текста нет:
+/// 2.4.6 отдаёт недописанную часть непустой (накладывает на неё живой текст), 2.4.1 — пустой,
+/// поэтому непустой текст больше не значит «конец». Конец шага (`time.streamed` — ответ
+/// провайдера закрыт, `time.completed` — шаг закончен) закрывает все его части; следующая
+/// часть закрывает предыдущую; у рассуждения есть и своя отметка `time.completed`.
+fn part_finished(message: &Value, part: &Value, last: bool) -> bool {
+    let step_finished =
+        message.pointer("/time/streamed").is_some() || message.pointer("/time/completed").is_some();
+    step_finished || !last || part.pointer("/time/completed").is_some()
 }
 
 fn model_label(model: &Value) -> Option<String> {
@@ -639,7 +654,7 @@ impl Translator {
 
     /// Есть работа, которую переводчик не видел: блоки или инструменты вне закрытых.
     pub fn has_unseen(&self, messages: &[Value]) -> bool {
-        assistant_parts(messages).any(|(message, ordinal, part)| {
+        assistant_parts(messages).any(|(message, ordinal, part, _)| {
             let id = match part_kind(part) {
                 "text" | "reasoning" if !part_text(part).is_empty() => {
                     block_id(&self.root, message, part_kind(part), &ordinal.to_string())
@@ -665,20 +680,22 @@ impl Translator {
                 self.remember_step(id, model.clone(), false);
                 self.model = model;
             }
-            for (_, ordinal, part) in assistant_parts(std::slice::from_ref(message)) {
+            for (_, ordinal, part, last) in assistant_parts(std::slice::from_ref(message)) {
                 let kind = part_kind(part);
                 if kind == "tool" {
                     self.replay_tool(id, part, orphans, &mut out);
                     continue;
                 }
                 let text = part_text(part);
-                let data = json!({"assistantMessageID": id, "ordinal": ordinal, "text": text});
                 // Пустой текст: блок ещё идёт, конец придёт событием или не придёт вовсе.
+                // Непустой 2.4.6 отдаёт и у идущей части, поэтому конец проверяется отдельно.
+                if text.is_empty() || !part_finished(message, part, last) {
+                    continue;
+                }
+                let data = json!({"assistantMessageID": id, "ordinal": ordinal, "text": text});
                 match kind {
-                    "text" if !text.is_empty() => out.extend(self.on_ended(TextKind::Text, &data)),
-                    "reasoning" if !text.is_empty() => {
-                        out.extend(self.on_ended(TextKind::Reasoning, &data));
-                    }
+                    "text" => out.extend(self.on_ended(TextKind::Text, &data)),
+                    "reasoning" => out.extend(self.on_ended(TextKind::Reasoning, &data)),
                     _ => {}
                 }
             }
