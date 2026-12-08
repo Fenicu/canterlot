@@ -4392,18 +4392,15 @@ mod tests {
     /// не доходит.
     #[tokio::test]
     async fn a_journal_read_failure_before_transmit_keeps_the_input_from_the_cli() {
-        let (dir, mut supervisor, state) = test_supervisor();
+        let (_dir, mut supervisor, state) = test_supervisor();
         let _shipped = attach_shipping(&mut supervisor);
         queue_owner(&mut supervisor);
-        use std::os::unix::fs::PermissionsExt;
-        // Только запись: намерение передачи ещё ложится в журнал, а прочитать его нельзя.
-        let segment = sj_segment(dir.path());
-        let mode = std::fs::Permissions::from_mode;
-        std::fs::set_permissions(&segment, mode(0o200)).unwrap();
+        // Отказывает только чтение: намерение передачи ещё ложится в журнал.
+        supervisor.sj.fail_reads = true;
         let sent = supervisor.try_transmit().await;
         assert!(sent.is_err_and(|error| error.is_storage_failure()));
         assert!(state.lock().unwrap().transmit_calls.is_empty());
-        std::fs::set_permissions(&segment, mode(0o600)).unwrap();
+        supervisor.sj.fail_reads = false;
         assert!(
             shipped_bodies(&mut supervisor)
                 .iter()

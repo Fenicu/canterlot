@@ -67,6 +67,9 @@ pub(super) struct Sj {
     commits: usize,
     #[cfg(test)]
     acks: usize,
+    /// Отказ чтения для отправки, не зависящий от прав на файл: под root они не мешают.
+    #[cfg(test)]
+    pub fail_reads: bool,
 }
 
 impl Sj {
@@ -99,6 +102,8 @@ impl Sj {
             commits: 0,
             #[cfg(test)]
             acks: 0,
+            #[cfg(test)]
+            fail_reads: false,
         };
         let mut from = sj.journal.first_seq();
         while from <= sj.last_seq() {
@@ -442,6 +447,11 @@ impl Sj {
             journal_id: self.journal_id.to_string(),
             records: Vec::new(),
         };
+        #[cfg(test)]
+        if self.fail_reads {
+            let error = std::io::Error::other("injected read failure");
+            return Err(JournalError::Io(error).into());
+        }
         for record in self.journal.read_from(from, MAX_EVENT_BATCH_BYTES)? {
             if batch.records.len() == MAX_SJ_BATCH_RECORDS {
                 break;
