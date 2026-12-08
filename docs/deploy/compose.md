@@ -52,7 +52,7 @@ docker compose exec worker pi                          # затем /login
 docker compose exec worker canterlot-worker opencode auth login
 ```
 
-Проверить входы можно так: `docker compose exec worker canterlot-worker opencode auth list`. Модели провайдера, в которого только что вошли, появляются в приложении сами, обычно меньше чем за минуту: воркер смотрит метку входа раз в 30 секунд и сразу пробует каталог заново, перезапуск не нужен. `--standalone` команда добавляет сама: без него OpenCode пошёл бы через фоновую службу.
+Проверить входы можно так: `docker compose exec worker canterlot-worker opencode auth list`. Модели провайдера, в которого только что вошли, появляются в приложении сами, обычно меньше чем за минуту: воркер смотрит метку входа раз в 30 секунд и сразу пробует каталог заново, перезапуск не нужен. `--standalone` команда добавляет сама: без него OpenCode пошёл бы через фоновую службу. Не запускайте вход через `sudo`: файлы в томе станут чужими для воркера.
 
 Если `CANTERLOT_UID` не 1000, вызывайте через точку входа образа, например `docker compose exec worker /usr/local/lib/canterlot/entrypoint.sh canterlot-worker opencode auth login`: она заводит запись о пользователе, без которой часть программ не стартует.
 
