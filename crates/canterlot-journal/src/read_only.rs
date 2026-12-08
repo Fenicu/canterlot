@@ -1,5 +1,5 @@
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::segment::{self, Segment};
 use crate::{JournalError, JournalId, Record, format, next_seq};
@@ -12,10 +12,13 @@ const SNAPSHOT_ATTEMPTS: usize = 16;
 /// суммой; недописанный или повреждённый хвост последнего сегмента считается ещё не
 /// записанным. Порча до хвоста (в непоследнем сегменте или разрыв между сегментами)
 /// возвращает `JournalError::Corrupted`. Свежие данные дают только новый
-/// `open_read_only`; после открытия писатель может удалить сегмент компакцией, тогда
+/// `open_read_only`; запись, разошедшаяся с увиденной при открытии, читается из свежего
+/// снимка: писатель мог откатить хвост неудачного append, который снимок успел увидеть.
+/// После открытия писатель может удалить сегмент компакцией, тогда
 /// чтение вернёт `Io(NotFound)`.
 #[derive(Debug)]
 pub struct ReadOnlyJournal {
+    dir: PathBuf,
     id: JournalId,
     max_record_bytes: u32,
     segments: Vec<Segment>,
@@ -43,7 +46,15 @@ impl ReadOnlyJournal {
     }
 
     pub fn read_from(&self, from_seq: u64, max_bytes: usize) -> Result<Vec<Record>, JournalError> {
-        segment::read_records(&self.segments, from_seq, max_bytes, self.max_record_bytes)
+        match segment::read_records(&self.segments, from_seq, max_bytes, self.max_record_bytes) {
+            // Свежий снимок кончается на последней целой записи, а порчу до хвоста называет
+            // сам. У владельца журнала откатывать некому, и там это остаётся порчей.
+            Err(JournalError::Corrupted { .. }) => {
+                let fresh = open(&self.dir)?;
+                segment::read_records(&fresh.segments, from_seq, max_bytes, fresh.max_record_bytes)
+            }
+            read => read,
+        }
     }
 }
 
@@ -93,6 +104,7 @@ fn snapshot(
     }
     let acked_seq = format::decode_ack(&segment::read_metadata(dir, "ack")?)?;
     Ok(ReadOnlyJournal {
+        dir: dir.to_owned(),
         id,
         max_record_bytes,
         segments,

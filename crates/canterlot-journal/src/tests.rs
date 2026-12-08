@@ -295,6 +295,41 @@ fn a_record_changed_after_open_reads_as_corruption() {
     }
 }
 
+/// Снимок чтения видит байты раньше `sync_data` писателя, а тот после отказа откатывает их.
+/// Это устаревший снимок, а не порча: читается свежий.
+#[test]
+fn a_rollback_under_a_read_only_snapshot_is_not_corruption() {
+    let first = RECORD_HEADER_BYTES as usize + b"one".len();
+    for rewritten in [None, Some(&b"new"[..]), Some(&b"longer"[..])] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = Journal::create(
+            dir.path(),
+            JournalId(uuid::Uuid::now_v7()),
+            JournalOptions::default(),
+        )
+        .unwrap();
+        journal.append(b"one").unwrap();
+        journal.append(b"two").unwrap();
+        let snapshot = Journal::open_read_only(dir.path()).unwrap();
+        let segment = journal.segments[0].path.clone();
+        let mut bytes = fs::read(&segment).unwrap();
+        bytes.truncate(first);
+        if let Some(payload) = rewritten {
+            format::write_record(&mut bytes, 2, payload).unwrap();
+        }
+        fs::write(&segment, bytes).unwrap();
+        let read: Vec<Vec<u8>> = snapshot
+            .read_from(1, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.payload)
+            .collect();
+        let mut expected = vec![b"one".to_vec()];
+        expected.extend(rewritten.map(<[u8]>::to_vec));
+        assert_eq!(read, expected, "{rewritten:?}");
+    }
+}
+
 #[test]
 fn batch_uses_one_contiguous_write() {
     let dir = tempfile::tempdir().unwrap();
