@@ -10,7 +10,7 @@
     {
       "name": "codex",
       "package": "@openai/codex",
-      "version": "0.172.0",
+      "version": "0.174.0",
       "bin": "codex",
       "lock": "locks/codex/package-lock.json"
     },

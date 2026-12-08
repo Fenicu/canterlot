@@ -562,7 +562,7 @@ rate_limits_poll_interval_s = 300
 | CLI | Пакет npm | Версия |
 |---|---|---|
 | `claude` | `@anthropic-ai/claude-code` | `2.1.332` |
-| `codex` | `@openai/codex` | `0.172.0` |
+| `codex` | `@openai/codex` | `0.174.0` |
 | `opencode` | `@opencode/cli` | `2.4.1` |
 | `pi` | `@earendil-works/pi-coding-agent` | `1.8.0` |
 <!-- cli-pins:end -->
