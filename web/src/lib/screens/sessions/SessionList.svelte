@@ -31,7 +31,7 @@
   import { beforeNavigate, goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
-  import { onMount, untrack } from 'svelte';
+  import { onMount, untrack, type Component, type ComponentProps } from 'svelte';
   import { dismissable } from '#lib/ui/dismiss.js';
   import { collapsedSet, readCollapsed, readKidsChoice, writeCollapsed, writeKidsChoice } from './collapsed';
   import EmptyState from './EmptyState.svelte';
@@ -47,7 +47,8 @@
   import SearchBar from './SearchBar.svelte';
   import Section from './Section.svelte';
   import { rowFold } from '#lib/ui/fold.js';
-  import SessionSheet from './SessionSheet.svelte';
+  import type SessionSheet from './SessionSheet.svelte';
+  import { loadLazy } from '#lib/pwa/lazy.js';
   import TrashSection from './TrashSection.svelte';
   import TrashToast from './TrashToast.svelte';
   import UpdatesBanner from './UpdatesBanner.svelte';
@@ -83,6 +84,12 @@
   let searchError = $state('');
   let sheetId = $state('');
   let sheetRow = $state({ top: 0, bottom: 0 });
+  // Карточка сессии нужна только после касания строки: список грузит её отдельным куском.
+  type SessionSheetComponent = Component<ComponentProps<typeof SessionSheet>>;
+  let Sheet = $state<SessionSheetComponent | null>(null);
+  $effect(() => {
+    if (sheetId && !Sheet) void loadLazy(() => import('./SessionSheet.svelte'), (value) => { Sheet = value; });
+  });
   let listNode = $state<HTMLElement | null>(null);
   let groupsOpen = $state(false);
   let menu = $state(false);
@@ -555,8 +562,8 @@
     {/if}
   </div>
   </div>
-  {#if sheetItem}
-    {#key sheetItem.id}<SessionSheet
+  {#if sheetItem && Sheet}
+    {#key sheetItem.id}<Sheet
       item={sheetItem}
       groups={groups}
       group={sheetGroup}
