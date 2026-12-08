@@ -239,3 +239,24 @@ codex app-server generate-json-schema --out <dir>   # сверка с schema-0.1
 - Треды, заведённые старыми версиями с `legacy`-историей, `revert` не принимают; форк работает на обоих.
 
 **Вывод для canterlot.** «Ветка отсюда» — `thread/fork {beforeTurnId}` (нужен неэфемерный форк с режимом сессии, а не прошитый `ephemeral`/`read-only` бокового чата). «Откатить сюда» — тоже лучше форком с переносом сессии: обратимо и одинаково для обоих видов истории. `thread/revert` годится, если важно сохранить ID треда и необратимость приемлема. Для влитых сообщений кнопку отката не показывать или честно писать, что отрежется весь ход.
+
+## 12. Сверка 0.174.0 (08.12.2026)
+
+Между 0.172.0 и 0.174.0 схемы менялись и в 0.173.0, для которого манифест не снят, поэтому сверка 0.172.0 → 0.174.0 покрывает оба выпуска. Манифесты новой версии: `evidence/codex/schema-0.174.0/`; `scripts/codex-schema-check.sh` выбирает каталог по версии CLI. Стабильная схема: 331 → 332 файла, экспериментальная: 483 → 487 файлов. Удалённых файлов нет. Поле-в-поле сравнивались обе схемы, включая вложенные определения `v2`; наборы методов в стабильных `ClientRequest`, `ServerNotification` и `ServerRequest` не изменились.
+
+| Изменение | Где | Класс |
+| --- | --- | --- |
+| `promptWellbeingResults: PromptWellbeingResult[]` (оценки запроса) у `AgentMessageModeration` | `item/*`, `turn/*`, ответы и уведомления тредов | добавление, необязательное; адаптер читает элементы как `Value` и поле пропускает |
+| `imageMetadata` у элементов-картинок | `item/*` | добавление, не используется |
+| `DynamicToolCallParams.supportedResultFormat`; `DynamicToolCallResponse` переписан в `anyOf`: прежняя форма `contentItems`+`success` вынесена в определение, рядом варианты `structuredContent`+`success` и `errorMessage` | динамические инструменты | адаптер их не вызывает и таких запросов сервера не получает |
+| `ListMcpServerStatusParams.connectorId`, `McpServerStatusUpdatedNotification.durationMs` | статус MCP | добавление; `on_mcp_status` читает только имя и состояние |
+| Удалено `client_search_provider` (`WebSearchProvider`) у конфига в `ConfigReadResponse` | `config/read` | единственное удаление используемого вызова; адаптер это поле не читает |
+| `ConfigRequirementsReadResponse`: `ConfiguredHookHandler.onFailure` | требования конфига | хуки canterlot не настраивает |
+| `FsGetMetadataResponse.sizeBytes` | `fs/*` | не используется |
+| `GatewayOAuthLoginParams.target` (`GatewayOAuthTarget`), новый файл типа `StartupGatewayOAuthChangedNotification` | OAuth шлюза на соединении `--startup-oauth` | добавление; тип не входит в набор `ServerNotification` и до нашего соединения не доходит |
+| Экспериментальные: `ThreadGuardianReviewResponse.assessment` стало обязательным, у запроса `toolCall`/`rootEvidence`, у ответа `usedRootEvidence`; `ThreadDeleteParams.savedSideChatIds`; удалено `ThreadRealtimeStartParams.voice`; новые `account/voiceSettings/{read,write}` | `thread/guardianReview`, голос | не используются; `thread/guardianReview` адаптер не вызывает |
+| Используемые запросы `thread/start`, `thread/resume`, `thread/fork`, `turn/start`, `turn/steer`, `turn/interrupt`, `thread/goal/*`, `thread/compact/start`, `config/read`, `model/list`, `account/rateLimits/read` | — | `params` байт-в-байт те же |
+
+Кроме схемы сверены зонды: `codex sandbox` ведёт себя одинаково (чтение канарейки и отказ записи в `read-only`, код 2; `codex sandbox --help` байт-в-байт), ответ `model/list` на stdio одинаков байт-в-байт, `codex app-server --help` отличается только флагом `--startup-oauth`.
+
+Ломающих изменений для адаптера нет, правок протокола не понадобилось, минимум остаётся 0.164.0. 0.174.0 внесена в проверенные версии; живую пробу `live_probe` на ней запускает владелец отдельно, офлайн проверены схема и манифесты.
