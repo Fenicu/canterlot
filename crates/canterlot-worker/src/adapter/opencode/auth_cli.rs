@@ -19,6 +19,26 @@ pub fn stamp_path(cfg: &OpenCodeConfig, data_dir: &Path) -> PathBuf {
     DataLayout::for_worker(cfg, data_dir).root().join(STAMP)
 }
 
+/// Каталог данных должен принадлежать тому, кто входит: `sudo` завёл бы там файлы от
+/// root, и OpenCode воркера потом не открыл бы свою базу. Нет каталога — заводить его
+/// будет этот же пользователь, вреда нет.
+pub fn check_owner(data_dir: &Path, effective_uid: u32) -> Result<(), AuthError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let owner = match std::fs::metadata(data_dir) {
+        Ok(metadata) => metadata.uid(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(AuthError::DataRoot(error)),
+    };
+    if owner == effective_uid {
+        Ok(())
+    } else {
+        Err(AuthError::WrongUser {
+            path: data_dir.to_owned(),
+            owner,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum AuthError {
     /// Ни `--config`, ни `CANTERLOT_WORKER_CONFIG`.
@@ -29,6 +49,11 @@ pub enum AuthError {
     NotConfigured,
     /// База легла бы в данные OpenCode владельца.
     Refused,
+    /// Каталог данных принадлежит другому пользователю: `sudo` завёл бы там чужие файлы.
+    WrongUser {
+        path: PathBuf,
+        owner: u32,
+    },
     DataRoot(std::io::Error),
     Spawn(std::io::Error),
 }
@@ -49,6 +74,11 @@ impl std::fmt::Display for AuthError {
             Self::Refused => write!(
                 f,
                 "refusing the OpenCode data root: it overlaps the OpenCode data of the owner"
+            ),
+            Self::WrongUser { path, owner } => write!(
+                f,
+                "the worker data directory {} belongs to uid {owner}; run as that user, not via sudo",
+                path.display()
             ),
             Self::DataRoot(error) => write!(f, "prepare the OpenCode data root: {error}"),
             Self::Spawn(error) => write!(f, "run opencode: {error}"),
@@ -137,6 +167,7 @@ fn auth(config: Option<PathBuf>, argv: Vec<String>) -> Result<u8, AuthError> {
     let (explicit, argv) = take_config(argv)?;
     let path = explicit.or(config).ok_or(AuthError::NoConfig)?;
     let config = config::load(&path).map_err(AuthError::Config)?;
+    check_owner(&config.data_dir, rustix::process::geteuid().as_raw())?;
     let opencode = config.opencode.as_ref().ok_or(AuthError::NotConfigured)?;
     let prepared = prepare(opencode, &config.data_dir, &argv)?;
     let status = std::process::Command::new(&prepared.executable)
@@ -232,6 +263,29 @@ mod tests {
         assert_eq!(argv, ["list"]);
 
         assert!(take_config(vec!["login".to_owned(), "--config".to_owned()]).is_err());
+    }
+
+    /// Вход от чужого пользователя завёл бы в каталоге данных файлы, которые воркер
+    /// не откроет; uid сверяется до создания каталогов.
+    #[test]
+    fn only_the_owner_of_the_data_dir_may_sign_in() {
+        use std::os::unix::fs::MetadataExt as _;
+        let root = tempfile::TempDir::new().unwrap();
+        let data_dir = root.path().join("store");
+        assert!(
+            check_owner(&data_dir, 0).is_ok(),
+            "a missing directory will be created by this user"
+        );
+
+        std::fs::create_dir(&data_dir).unwrap();
+        let owner = std::fs::metadata(&data_dir).unwrap().uid();
+        assert!(check_owner(&data_dir, owner).is_ok());
+        let error = check_owner(&data_dir, owner.wrapping_add(1)).unwrap_err();
+        let message = error.to_string();
+        assert!(
+            message.contains(&owner.to_string()) && message.contains("not via sudo"),
+            "the error must name the owner and the fix: {message}"
+        );
     }
 
     #[test]
