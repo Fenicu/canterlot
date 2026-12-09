@@ -1,4 +1,7 @@
-use std::{net::IpAddr, path::Path};
+use std::{
+    net::IpAddr,
+    path::{Path, PathBuf},
+};
 
 use canterlot_ctl::{
     cli::{TlsMode, Version},
@@ -35,6 +38,8 @@ fn state(mode: TlsMode) -> InstallState {
         tls: Some(mode),
         origin: Some(origin.into()),
         grpc_endpoint: Some(endpoint.into()),
+        grpc_publish_ip: None,
+        http_publish_ip: None,
         front_ip: front,
         owner_login: Some(login.into()),
         hub_names: Vec::new(),
@@ -105,8 +110,24 @@ fn hub_toml_names_the_installer_only_for_hubs_that_know_the_table() {
     }
 }
 
-/// Диктовка в стеке: таблица, каталог сокета и группа контейнера.
+/// Публикация на адресах нативного хаба и кавычки у нестандартных путей: пробел в
+/// пути не должен превратить его в два аргумента compose.
 #[test]
+fn ports_bind_the_native_address_and_mounts_are_quoted() {
+    let mut s = state(TlsMode::External);
+    s.attachments_dir = Some(PathBuf::from("/srv/attachments mug"));
+    s.grpc_publish_ip = Some("192.0.2.10".parse().unwrap());
+    s.http_publish_ip = Some("192.0.2.10".parse().unwrap());
+    let text = render_compose(&s, &Version::parse("2.0.0").unwrap());
+    assert!(
+        text.contains("      - \"/srv/attachments mug:/srv/attachments mug\"\n"),
+        "{text}"
+    );
+    assert!(text.contains("      - \"192.0.2.10:7444:7443\"\n"), "{text}");
+    assert!(text.contains("      - \"192.0.2.10:8080:80\"\n"), "{text}");
+}
+
+/// Диктовка в стеке: таблица, каталог сокета и группа контейнера.#[test]
 fn dictation_renders_only_with_a_native_socket_for_hubs_that_know_it() {
     let socket = Path::new("/run/canterlot-speech/speech.sock");
     let mut s = state(TlsMode::External);
@@ -123,7 +144,7 @@ fn dictation_renders_only_with_a_native_socket_for_hubs_that_know_it() {
 
     let compose = render_compose(&s, &hub);
     assert!(
-        compose.contains("      - /run/canterlot-speech:/run/canterlot-speech:ro\n"),
+        compose.contains("      - \"/run/canterlot-speech:/run/canterlot-speech\":ro\n"),
         "{compose}"
     );
     // Группа сокета, не равная gid хаба, добавляется контейнеру: без неё 0660 недоступен.

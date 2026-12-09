@@ -63,9 +63,10 @@ fn resolve(config_dir: &Path, value: &str, key: &str) -> Result<PathBuf, CtlErro
     if value.is_empty() {
         return Err(invalid(format!("{key} is empty")));
     }
-    // Двоеточие, кавычка и перевод строки ломают строку монтирования compose; такие
-    // пути перенос не поддерживает и называет настройку.
-    if value.contains([':', '"', '\n', '\r']) {
+    // Двоеточие, кавычка и перевод строки ломают строку монтирования compose; `$`
+    // compose раскрыл бы как переменную, а ` #` — как начало комментария. Такие пути
+    // перенос не поддерживает и называет настройку.
+    if value.contains([':', '"', '\n', '\r', '$']) || value.contains(" #") {
         return Err(invalid(format!(
             "{key} = {value} has characters not allowed in a compose mount"
         )));
@@ -144,10 +145,24 @@ fn parse_endpoint(text: &str, key: &str) -> Result<Endpoint, CtlError> {
 }
 
 /// `postgres://canterlot:<password>@127.0.0.1:5432/canterlot` нативной установки.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct DbUrl {
     pub database: String,
     pub password: String,
+    /// Порт нативного кластера: compose слушает только 5432, поэтому другой порт
+    /// означает, что перенос читал бы не тот кластер.
+    pub port: u16,
+}
+
+/// Пароль не должен попадать в журналы и отчёты ни через `Debug`, ни через ошибки.
+impl std::fmt::Debug for DbUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbUrl")
+            .field("database", &self.database)
+            .field("port", &self.port)
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 impl DbUrl {
@@ -182,6 +197,12 @@ impl DbUrl {
                 url.username()
             )));
         }
+        let port = url.port().unwrap_or(5432);
+        if port != 5432 {
+            return Err(unsupported(format!(
+                "database_url_file port {port} is not 5432; the compose database listens on 5432"
+            )));
+        }
         let Some(password) = url.password().filter(|p| !p.is_empty()) else {
             return Err(invalid("database_url_file has no password"));
         };
@@ -189,7 +210,11 @@ impl DbUrl {
             .decode_utf8()
             .map_err(|_| invalid("database_url_file password is not UTF-8"))?
             .into_owned();
-        Ok(Self { database, password })
+        Ok(Self {
+            database,
+            password,
+            port,
+        })
     }
 
     /// Строка для compose: тот же пароль, служба `postgres` и база `canterlot`.
@@ -229,7 +254,10 @@ pub struct NativeInstall {
     pub origin: String,
     pub rp_id: Option<String>,
     pub grpc: Endpoint,
+    pub grpc_listen_ip: std::net::IpAddr,
     pub grpc_listen_port: u16,
+    /// Адрес из `[http].listen`, если он назван: gRPC и порт Caddy публикуются на нём же.
+    pub http_listen_ip: Option<std::net::IpAddr>,
     pub front_ip: std::net::IpAddr,
     pub owner_login: String,
     pub hub_names: Vec<String>,
@@ -258,6 +286,24 @@ impl NativeInstall {
             "db_password_sha256",
             &hex(&Sha256::digest(self.db.password.as_bytes())),
         );
+        // Пути мало: содержимое копируется в prepare и иначе не обновилось бы, если
+        // между подготовкой и окном перевыпустили сертификат или сменили секрет.
+        for (key, path) in [
+            ("config", Some(&self.config)),
+            ("db_url_file", Some(&self.db_url_file)),
+            ("proxy", Some(&self.proxy_secret)),
+            ("tls_cert", Some(&self.tls.cert)),
+            ("tls_key", Some(&self.tls.key)),
+            ("tls_ca", self.tls.ca_cert.as_ref()),
+            ("manifest", Some(&self.manifest)),
+            ("notify", self.notify_token.as_ref()),
+        ] {
+            let digest = path
+                .and_then(|path| std::fs::read(path).ok())
+                .map(|bytes| hex(&Sha256::digest(&bytes)))
+                .unwrap_or_default();
+            add(&format!("{key}_sha256"), &digest);
+        }
         add("proxy", &self.proxy_secret.display().to_string());
         add("tls_cert", &self.tls.cert.display().to_string());
         add("tls_key", &self.tls.key.display().to_string());
@@ -357,11 +403,23 @@ fn manifest_outside_restores(layout: &Layout, manifest: &Path) -> Result<(), Ctl
 
 /// Читает нативную установку. Ошибки — отказы с именем настройки или пути.
 pub fn read(layout: &Layout) -> Result<NativeInstall, CtlError> {
-    read_at(layout, &config_path(layout))
+    read_with(layout, None)
+}
+
+/// То же с явной точкой gRPC: она нужна, когда нативный `grpc_listen` слушает все адреса.
+pub fn read_with(
+    layout: &Layout,
+    endpoint_override: Option<&str>,
+) -> Result<NativeInstall, CtlError> {
+    read_at(layout, &config_path(layout), endpoint_override)
 }
 
 /// То же с явным путём конфигурации: тесты используют временный корень.
-pub fn read_at(layout: &Layout, config: &Path) -> Result<NativeInstall, CtlError> {
+pub fn read_at(
+    layout: &Layout,
+    config: &Path,
+    endpoint_override: Option<&str>,
+) -> Result<NativeInstall, CtlError> {
     let text = std::fs::read_to_string(config).map_err(|err| {
         CtlError::Other(format!(
             "native_config_missing: {}: {err}",
@@ -377,6 +435,7 @@ pub fn read_at(layout: &Layout, config: &Path) -> Result<NativeInstall, CtlError
             )));
         }
     }
+    refuse_unmounted_settings(&doc)?;
     let config_dir = config.parent().unwrap_or(Path::new("/"));
 
     let path_key = |key: &str| -> Result<PathBuf, CtlError> {
@@ -407,6 +466,11 @@ pub fn read_at(layout: &Layout, config: &Path) -> Result<NativeInstall, CtlError
     if grpc_listen_ip.is_empty() {
         return Err(invalid("grpc_listen has no address"));
     }
+    let grpc_listen_ip: std::net::IpAddr = grpc_listen_ip
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse()
+        .map_err(|_| invalid(format!("grpc_listen = {grpc_listen} is not an address")))?;
 
     let http = table(&doc, "http")?.ok_or_else(|| invalid("[http] is missing"))?;
     let proxy_secret = resolve(
@@ -423,6 +487,22 @@ pub fn read_at(layout: &Layout, config: &Path) -> Result<NativeInstall, CtlError
         http.get("trusted_proxies")
             .ok_or_else(|| invalid("[http].trusted_proxies is missing"))?,
     )?;
+    // Хаб слушал LAN-адрес, а не всё: порт Caddy публикуется на том же адресе.
+    let http_listen_ip = match http.get("listen") {
+        None => None,
+        Some(toml::Value::String(text)) => {
+            let (host, _) = text.rsplit_once(':').ok_or_else(|| {
+                invalid(format!("[http].listen = {text} is not address:port"))
+            })?;
+            let ip: std::net::IpAddr = host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse()
+                .map_err(|_| invalid(format!("[http].listen = {text} is not an address")))?;
+            (!ip.is_unspecified()).then_some(ip)
+        }
+        Some(_) => return Err(invalid("[http].listen is not a string")),
+    };
 
     let auth = table(&doc, "auth")?;
     let auth_origin = match auth {
@@ -576,10 +656,31 @@ pub fn read_at(layout: &Layout, config: &Path) -> Result<NativeInstall, CtlError
 
     let grpc = match table(&doc, "enroll")? {
         Some(t) => match opt_str(t, "grpc_endpoint", "[enroll].grpc_endpoint")? {
-            Some(text) => parse_endpoint(&text, "[enroll].grpc_endpoint")?,
-            None => endpoint_from_listen(&grpc_listen, grpc_listen_port)?,
+            Some(text) => {
+                let endpoint = parse_endpoint(&text, "[enroll].grpc_endpoint")?;
+                // Публикуется порт прослушивания: точка из конфигурации должна называть
+                // его же, иначе воркеры пошли бы на порт, которого нет.
+                if endpoint.port != grpc_listen_port {
+                    return Err(unsupported(format!(
+                        "[enroll].grpc_endpoint {text} names port {}, but grpc_listen uses {grpc_listen_port}; adopt publishes the listen port",
+                        endpoint.port
+                    )));
+                }
+                endpoint
+            }
+            None => endpoint_from_listen(
+                &grpc_listen,
+                grpc_listen_ip,
+                grpc_listen_port,
+                endpoint_override,
+            )?,
         },
-        None => endpoint_from_listen(&grpc_listen, grpc_listen_port)?,
+        None => endpoint_from_listen(
+            &grpc_listen,
+            grpc_listen_ip,
+            grpc_listen_port,
+            endpoint_override,
+        )?,
     };
 
     let cert_pem = std::fs::read_to_string(&tls_cert)?;
@@ -605,37 +706,73 @@ pub fn read_at(layout: &Layout, config: &Path) -> Result<NativeInstall, CtlError
         origin,
         rp_id,
         grpc,
+        grpc_listen_ip,
         grpc_listen_port,
+        http_listen_ip,
         front_ip,
         owner_login,
         hub_names,
     })
 }
 
-fn path_key_string(doc: &toml::Table, key: &str) -> Result<String, CtlError> {
-    match doc.get(key) {
+/// Настройки с путями, которые перенос не монтирует. Относительный путь в контейнере
+/// разрешался бы от `/etc/canterlot/hub` и молча указывал бы в никуда, поэтому такая
+/// настройка отвергается по имени, а не переносится как есть.
+fn refuse_unmounted_settings(doc: &toml::Table) -> Result<(), CtlError> {
+    if let Some(runners) = table(doc, "runners")?
+        && let Some(cloud) = runners.get("cloud")
+    {
+        let Some(cloud) = cloud.as_table() else {
+            return Err(invalid("[runners.cloud] is not a table"));
+        };
+        if let Some(key) = opt_str(cloud, "key_file", "[runners.cloud].key_file")? {
+            return Err(unsupported(format!(
+                "[runners.cloud].key_file = {key} is not mounted into the hub container; adopt cannot carry it"
+            )));
+        }
+    }
+    if let Some(deployment) = table(doc, "deployment")?
+        && let Some(file) = opt_str(deployment, "started_file", "[deployment].started_file")?
+    {
+        return Err(unsupported(format!(
+            "[deployment].started_file = {file} is not mounted into the hub container; adopt cannot carry it"
+        )));
+    }
+    Ok(())
+}
+
+fn path_key_string(doc: &toml::Table, key: &str) -> Result<String, CtlError> {    match doc.get(key) {
         Some(toml::Value::String(s)) => Ok(s.clone()),
         Some(_) => Err(invalid(format!("{key} is not a string"))),
         None => Err(invalid(format!("{key} is missing"))),
     }
 }
 
-/// Точка gRPC из адреса прослушивания: точка публикации не может быть пустым адресом.
-fn endpoint_from_listen(listen: &str, port: u16) -> Result<Endpoint, CtlError> {
-    let (host, _) = listen
-        .rsplit_once(':')
-        .ok_or_else(|| invalid(format!("grpc_listen = {listen} is not address:port")))?;
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let ip: std::net::IpAddr = bare
-        .parse()
-        .map_err(|_| invalid(format!("grpc_listen = {listen} is not an address")))?;
-    if ip.is_unspecified() {
+/// Точка gRPC из адреса прослушивания: публикуется тот же порт, а имя берётся из
+/// `--grpc-endpoint`, когда адрес слушает всё или когда нужен другой SAN.
+fn endpoint_from_listen(
+    listen: &str,
+    listen_ip: std::net::IpAddr,
+    port: u16,
+    endpoint_override: Option<&str>,
+) -> Result<Endpoint, CtlError> {
+    if let Some(text) = endpoint_override {
+        let endpoint = parse_endpoint(text, "--grpc-endpoint")?;
+        if endpoint.port != port {
+            return Err(unsupported(format!(
+                "--grpc-endpoint {text} names port {}, but grpc_listen uses {port}; adopt publishes the listen port",
+                endpoint.port
+            )));
+        }
+        return Ok(endpoint);
+    }
+    if listen_ip.is_unspecified() {
         return Err(unsupported(format!(
             "grpc_listen = {listen} binds every address; pass --grpc-endpoint host:port"
         )));
     }
     Ok(Endpoint {
-        text: format!("{host}:{port}"),
+        text: listen.to_owned(),
         port,
     })
 }
@@ -707,19 +844,35 @@ pub fn render_hub_toml(native: &NativeInstall, v: &Version) -> String {
             toml::Value::String(token.display().to_string()),
         );
     }
-    if let Some(socket) = &native.speech_socket
-        && v.key() > crate::render::LAST_HUB_WITHOUT_DICTATION
-    {
-        let dictation = doc
-            .entry("dictation")
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-        if let toml::Value::Table(dictation) = dictation {
-            dictation.insert("enabled".into(), toml::Value::Boolean(true));
-            dictation.insert(
-                "socket".into(),
-                toml::Value::String(socket.display().to_string()),
-            );
+    // Диктовка включается, только если каталог сокета есть на хосте: путь на
+    // отсутствующий каталог дал бы хабу недоступный сокет без всякого предупреждения.
+    let speech = native
+        .speech_socket
+        .as_ref()
+        .filter(|socket| socket.parent().is_some_and(Path::is_dir));
+    if v.key() > crate::render::LAST_HUB_WITHOUT_DICTATION {
+        if speech.is_some() || doc.contains_key("dictation") {
+            let dictation = doc
+                .entry("dictation")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let toml::Value::Table(dictation) = dictation {
+                match speech {
+                    Some(socket) => {
+                        dictation.insert("enabled".into(), toml::Value::Boolean(true));
+                        dictation.insert(
+                            "socket".into(),
+                            toml::Value::String(socket.display().to_string()),
+                        );
+                    }
+                    None => {
+                        dictation.insert("enabled".into(), toml::Value::Boolean(false));
+                        dictation.remove("socket");
+                    }
+                }
+            }
         }
+    } else {
+        doc.remove("dictation");
     }
     if v.key() > crate::render::LAST_HUB_WITHOUT_DEPLOYMENT {
         let deployment = doc
@@ -817,7 +970,7 @@ enabled = true
 socket = "/run/canterlot-speech/speech.sock"
 
 [enroll]
-grpc_endpoint = "hub.example.internal:7444"
+grpc_endpoint = "hub.example.internal:7443"
 
 [limits]
 weekly_reserve_pct = 95
@@ -837,8 +990,8 @@ weekly_reserve_pct = 95
         );
         assert_eq!(got.origin, "https://chat.example.com");
         assert_eq!(got.rp_id.as_deref(), Some("chat.example.com"));
-        assert_eq!(got.grpc.text, "hub.example.internal:7444");
-        assert_eq!(got.grpc.port, 7444);
+        assert_eq!(got.grpc.text, "hub.example.internal:7443");
+        assert_eq!(got.grpc.port, 7443);
         assert_eq!(got.grpc_listen_port, 7443);
         assert_eq!(
             got.front_ip,
@@ -876,10 +1029,10 @@ weekly_reserve_pct = 95
             Some(got.attachments.to_string_lossy().as_ref())
         );
         assert_eq!(doc["deployment"]["kind"].as_str(), Some("installer"));
-        assert_eq!(
-            doc["dictation"]["socket"].as_str(),
-            Some("/run/canterlot-speech/speech.sock")
-        );
+        // Сокета `/run/canterlot-speech` в тестовой машине нет: диктовка выключается,
+        // путь на отсутствующий сокет в конфиг не попадает.
+        assert_eq!(doc["dictation"]["enabled"].as_bool(), Some(false));
+        assert!(doc["dictation"].get("socket").is_none());
     }
 
     #[test]
@@ -966,10 +1119,105 @@ weekly_reserve_pct = 95
                 "grpc_listen = \"192.0.2.10:7443\"",
                 "grpc_listen = \"0.0.0.0:7443\"",
             )
-            .replace("grpc_endpoint = \"hub.example.internal:7444\"", "");
+            .replace("grpc_endpoint = \"hub.example.internal:7443\"", "");
         fs::write(&config, text).unwrap();
         let err = read(&layout(root)).unwrap_err();
         assert!(err.to_string().contains("--grpc-endpoint"), "{err}");
+        // Явная точка называется флагом и несёт тот же порт прослушивания.
+        let got = read_with(&layout(root), Some("hub.example.internal:7443")).unwrap();
+        assert_eq!(got.grpc.text, "hub.example.internal:7443");
+        assert_eq!(got.grpc.port, 7443);
+    }
+
+    #[test]
+    fn endpoint_port_must_match_the_listen_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let text = fs::read_to_string(&config).unwrap().replace(
+            "grpc_endpoint = \"hub.example.internal:7443\"",
+            "grpc_endpoint = \"hub.example.internal:7444\"",
+        );
+        fs::write(&config, text).unwrap();
+        let err = read(&layout(root)).unwrap_err();
+        assert!(err.to_string().contains("7444"), "{err}");
+        assert!(err.to_string().contains("grpc_listen"), "{err}");
+    }
+
+    #[test]
+    fn non_default_database_port_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        fs::write(
+            root.join("etc/canterlot/db.url"),
+            "postgres://canterlot:pw@127.0.0.1:5433/canterlot",
+        )
+        .unwrap();
+        let err = read(&layout(root)).unwrap_err();
+        assert!(err.to_string().contains("port 5433"), "{err}");
+    }
+
+    #[test]
+    fn debug_redacts_the_database_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        let got = read(&layout(root)).unwrap();
+        let text = format!("{:?}", got.db);
+        assert!(!text.contains("s3cr@t"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+    }
+
+    #[test]
+    fn unmounted_settings_are_refused_by_name() {
+        for (extra, needle) in [
+            (
+                "\n[runners.cloud]\nkey_file = \"cloud.key\"\n",
+                "[runners.cloud].key_file",
+            ),
+            (
+                "\n[deployment]\nstarted_file = \"started-at\"\n",
+                "[deployment].started_file",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let config = native(root);
+            let text = fs::read_to_string(&config).unwrap() + extra;
+            fs::write(&config, text).unwrap();
+            let err = read(&layout(root)).unwrap_err();
+            assert!(err.to_string().contains(needle), "{needle}: {err}");
+        }
+    }
+
+    #[test]
+    fn mount_characters_and_substitutions_are_refused() {
+        for (value, needle) in [
+            ("att$achments", "compose mount"),
+            ("att #achments", "compose mount"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let config = native(root);
+            let text = fs::read_to_string(&config)
+                .unwrap()
+                .replace("blob_dir = \"attachments\"", &format!("blob_dir = \"{value}\""));
+            fs::write(&config, text).unwrap();
+            let err = read(&layout(root)).unwrap_err();
+            assert!(err.to_string().contains(needle), "{value}: {err}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_covers_the_content_of_copied_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        let first = read(&layout(root)).unwrap().fingerprint();
+        fs::write(root.join("etc/canterlot/proxy.secret"), "rotated").unwrap();
+        let second = read(&layout(root)).unwrap().fingerprint();
+        assert_ne!(first, second);
     }
 
     #[test]
@@ -984,6 +1232,7 @@ weekly_reserve_pct = 95
             .replace("owner_login = \"owner\"", "owner_login = \"admin\"");
         fs::write(&config, text).unwrap();
         let second = read(&layout(root)).unwrap();
+        eprintln!("proxy path {:?} content {:?}", second.proxy_secret, fs::read(&second.proxy_secret));
         assert_ne!(first.fingerprint(), second.fingerprint());
         assert_eq!(first.fingerprint(), first.clone().fingerprint());
     }

@@ -441,6 +441,8 @@ pub fn install_state(root: &Path) -> InstallState {
         tls: Some(TlsMode::SelfSigned),
         origin: Some("https://192.0.2.10".into()),
         grpc_endpoint: Some("192.0.2.10:7443".into()),
+        grpc_publish_ip: None,
+        http_publish_ip: None,
         front_ip: None,
         owner_login: Some("owner".into()),
         hub_names: vec!["192.0.2.10".into()],

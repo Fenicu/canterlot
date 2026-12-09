@@ -353,6 +353,8 @@ fn answers(args: &InstallArgs, host: &Host) -> Result<InstallState, CtlError> {
         origin: Some(origin),
         hub_names: vec![render::endpoint_host(&grpc)],
         grpc_endpoint: Some(grpc),
+        grpc_publish_ip: None,
+        http_publish_ip: None,
         front_ip,
         owner_login: Some(owner_login),
         worker_user: None,
@@ -480,13 +482,25 @@ fn db_password(url: &str) -> Result<String, CtlError> {
         .ok_or_else(|| CtlError::BadOutput("db.url".into()))
 }
 
-pub(crate) fn role_sql(password: &str) -> String {
-    // Пароль — hex, кавычки в нём невозможны; идёт только через stdin psql.
-    format!(
+/// Роль, пароль и база установщика. Пароль входит в текст psql только hex-ом:
+/// литерал строит сам сервер через `format('%L')`, поэтому кавычки и обратные слэши
+/// в нём ничего не ломают. Пароль, который так передать нельзя, отвергается.
+pub(crate) fn role_sql(password: &str) -> Result<String, CtlError> {
+    if password.is_empty() || password.contains('\0') {
+        return Err(CtlError::Other(
+            "database password cannot be passed to psql safely: empty or with a NUL byte".into(),
+        ));
+    }
+    let mut hex = String::with_capacity(password.len() * 2);
+    for byte in password.as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(format!(
         "SELECT 'CREATE ROLE canterlot LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'canterlot')\\gexec\n\
-         ALTER ROLE canterlot WITH LOGIN PASSWORD '{password}';\n\
+         SELECT format('ALTER ROLE canterlot WITH LOGIN PASSWORD %L', convert_from(decode('{hex}', 'hex'), 'UTF8'))\\gexec\n\
          SELECT 'CREATE DATABASE canterlot OWNER canterlot ENCODING ''UTF8'' TEMPLATE template0' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'canterlot')\\gexec\n"
-    )
+    ))
 }
 
 /// Файлы и каталоги, чьим владельцем должен стать не root; chown идёт одной командой.
@@ -1120,7 +1134,7 @@ async fn run(
     run_ok(
         runner,
         "psql create role",
-        psql(layout, "postgres", &role_sql(&password)),
+        psql(layout, "postgres", &role_sql(&password)?),
     )
     .await?;
 
@@ -1255,6 +1269,20 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_role_password_never_enters_the_sql_text() {
+        // Кавычка, обратный слэш и перевод строки в пароле ничего не ломают: литерал
+        // строит сервер из hex через format('%L').
+        let password = "s3cr'et\\pa\nss";
+        let sql = role_sql(password).unwrap();
+        assert!(!sql.contains("s3cr"), "{sql}");
+        assert!(sql.contains("format('ALTER ROLE canterlot WITH LOGIN PASSWORD %L'"));
+        assert!(sql.contains("decode('"));
+        // NUL и пустой пароль передать нельзя: отказ, а не молчаливая поломка.
+        assert!(role_sql("").is_err());
+        assert!(role_sql("a\0b").is_err());
+    }
 
     #[test]
     fn origin_and_endpoint_are_normalized() {

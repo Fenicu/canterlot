@@ -102,9 +102,24 @@ pub struct AdoptDetails {
     /// Кластер compose: по нему проверяется, что удаляется именно служебная база.
     #[serde(default)]
     pub compose_system_identifier: Option<String>,
-    /// Маркер завершённого `pg_restore`: повтор не восстанавливает дамп второй раз.
+    /// Маркер завершённого обмена имён: повтор не меняет базы второй раз.
     #[serde(default)]
     pub restore_marker: Option<PathBuf>,
+    /// `pg_restore` вернул успех, но обмен имён ещё не начат: только тогда остаток
+    /// служебной базы можно принять без повторного восстановления.
+    #[serde(default)]
+    pub restore_finished: bool,
+    /// `ActiveEnterTimestamp` нативного хаба сразу после остановки в фазе `fence`:
+    /// другое значение значит, что юнит поднимался и мог писать в базу после дампа.
+    #[serde(default)]
+    pub fence_active_since: Option<String>,
+    /// Точка фиксации `admit`: с этого момента отката нет.
+    #[serde(default)]
+    pub committed: bool,
+    /// Число строк каждой таблицы нативной базы: прерванный `pg_restore` оставляет
+    /// часть таблиц пустыми, и такая копия не должна пройти проверку.
+    #[serde(default)]
+    pub table_rows: Option<Vec<String>>,
     /// Откуда взяты деревья прежних сборок PWA для слияния чанков.
     #[serde(default)]
     pub previous_web: Option<PathBuf>,

@@ -422,8 +422,45 @@ async fn candidate_log_tail(runner: &dyn Runner, layout: &Layout) -> String {
     }
 }
 
-/// Готовность хаба по `canterlot-hub probe` внутри контейнера: код 0, ready и нужная версия.
-/// Число попыток и пауза — из `Host`, в тестах пауза нулевая. Каждая попытка сначала
+/// Оглавление миграций целевого хаба из его бинаря: `canterlot-hub migrations manifest
+/// --json` в одноразовом контейнере без сети. Им проверяется совместимость до окна и до
+/// первой остановки обновления.
+pub(crate) async fn migrations_manifest(
+    runner: &dyn Runner,
+    layout: &Layout,
+    state: &InstallState,
+    target: &Version,
+) -> Result<String, CtlError> {
+    let release_dir = layout.hub_release(target);
+    let mount = format!("{}:/opt/canterlot/hub/current:ro", release_dir.display());
+    let user = format!("{}:{}", state.hub_uid, state.hub_gid);
+    let out = run_ok(
+        runner,
+        "canterlot-hub migrations manifest",
+        cmd(
+            "docker",
+            &[
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--user",
+                &user,
+                "-v",
+                &mount,
+                HUB_IMAGE,
+                HUB_BIN,
+                "migrations",
+                "manifest",
+                "--json",
+            ],
+        ),
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Готовность хаба по `canterlot-hub probe` внутри контейнера: код 0, ready и нужная версия./// Число попыток и пауза — из `Host`, в тестах пауза нулевая. Каждая попытка сначала
 /// смотрит состояние контейнера: окончательно упавший кандидат не ждёт остальных попыток,
 /// а временный `restarting` (у обычного стека с `unless-stopped`) продолжает нормальный опрос.
 pub async fn probe(
@@ -730,34 +767,9 @@ impl Job<'_> {
         target: &Version,
     ) -> Result<(), CtlError> {
         // Миграции: применённые в базе — начало списка целевого бинаря.
-        let release_dir = self.layout.hub_release(target);
-        let mount = format!("{}:/opt/canterlot/hub/current:ro", release_dir.display());
-        let user = format!("{}:{}", self.state.hub_uid, self.state.hub_gid);
-        let out = run_ok(
-            self.runner,
-            "canterlot-hub migrations manifest",
-            cmd(
-                "docker",
-                &[
-                    "run",
-                    "--rm",
-                    "--network",
-                    "none",
-                    "--user",
-                    &user,
-                    "-v",
-                    &mount,
-                    HUB_IMAGE,
-                    HUB_BIN,
-                    "migrations",
-                    "manifest",
-                    "--json",
-                ],
-            ),
-        )
-        .await?;
+        let manifest = migrations_manifest(self.runner, self.layout, &self.state, target).await?;
         let applied = db::applied_migrations(self.runner, self.layout, LIVE_DB).await?;
-        db::compare_migrations(&String::from_utf8_lossy(&out.stdout), &applied)
+        db::compare_migrations(&manifest, &applied)
             .map_err(CtlError::MigrationsIncompatible)?;
         rec.details.migrations = applied;
         rec.details.tables = Some(db::table_count(self.runner, self.layout, LIVE_DB).await?);

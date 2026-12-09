@@ -135,7 +135,7 @@ fn hub_volumes(out: &mut String, s: &InstallState, release: &str, manifest_rw: b
     if let Some(socket) = &s.speech_socket
         && let Some(dir) = socket.parent()
     {
-        let _ = writeln!(out, "      - {}:{}:ro", dir.display(), dir.display());
+        let _ = writeln!(out, "      - \"{}:{}\":ro", dir.display(), dir.display());
     }
     // Данные, унаследованные от нативной установки, остаются на своих путях: хаб в
     // контейнере читает и пишет ровно те файлы, что и нативный. Совпадающий с раскладкой
@@ -146,7 +146,7 @@ fn hub_volumes(out: &mut String, s: &InstallState, release: &str, manifest_rw: b
             return;
         }
         let ro = if read_only { ":ro" } else { "" };
-        let _ = writeln!(out, "      - {text}:{text}{ro}");
+        let _ = writeln!(out, "      - \"{text}:{text}\"{ro}");
     };
     if let Some(dir) = &s.attachments_dir {
         mount(dir, false);
@@ -162,6 +162,15 @@ fn hub_volumes(out: &mut String, s: &InstallState, release: &str, manifest_rw: b
 fn command(args: &[&str]) -> String {
     let quoted: Vec<String> = args.iter().map(|a| format!("\"{a}\"")).collect();
     format!("[{}]", quoted.join(", "))
+}
+
+/// Строка публикации порта: адрес хоста (если известен), порт хоста и порт контейнера.
+fn publish(ip: Option<IpAddr>, port: u16, container: u16) -> String {
+    match ip {
+        Some(ip @ IpAddr::V6(_)) => format!("[{ip}]:{port}:{container}"),
+        Some(ip) => format!("{ip}:{port}:{container}"),
+        None => format!("{port}:{container}"),
+    }
 }
 
 pub fn render_compose(s: &InstallState, v: &Version) -> String {
@@ -186,8 +195,8 @@ pub fn render_compose(s: &InstallState, v: &Version) -> String {
     hub_volumes(&mut out, s, &release, false);
     let _ = write!(
         out,
-        "    ports:\n      - \"{}:7443\"\n    networks:\n      - canterlot\n",
-        grpc_port(s)
+        "    ports:\n      - \"{}\"\n    networks:\n      - canterlot\n",
+        publish(s.grpc_publish_ip, grpc_port(s), 7443)
     );
     // Отдельная служба для `init`: только ей манифест доступен на запись, `up` её не трогает.
     let _ = write!(
@@ -210,7 +219,11 @@ pub fn render_compose(s: &InstallState, v: &Version) -> String {
     // в краевых режимах — настоящий клиент, а не шлюз моста.
     match s.tls {
         Some(TlsMode::External) => {
-            let _ = writeln!(out, "      - \"{EXTERNAL_BACKEND_PORT}:80\"");
+            let _ = writeln!(
+                out,
+                "      - \"{}\"",
+                publish(s.http_publish_ip, EXTERNAL_BACKEND_PORT, 80)
+            );
         }
         Some(TlsMode::SelfSigned) => out.push_str("      - \"443:443\"\n"),
         Some(TlsMode::Acme) | None => {

@@ -38,6 +38,13 @@ pub struct InstallState {
     pub origin: Option<String>,
     #[serde(default)]
     pub grpc_endpoint: Option<String>,
+    /// Адрес публикации gRPC на хосте; `None` — все адреса. Перенос ставит адрес,
+    /// который слушал нативный хаб, чтобы порт не оказался шире прежнего.
+    #[serde(default)]
+    pub grpc_publish_ip: Option<IpAddr>,
+    /// Адрес публикации порта Caddy в режиме `external`; `None` — все адреса.
+    #[serde(default)]
+    pub http_publish_ip: Option<IpAddr>,
     #[serde(default)]
     pub front_ip: Option<IpAddr>,
     /// Логин владельца для входа по паролю (`[http].owner_login`).

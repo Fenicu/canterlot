@@ -35,7 +35,7 @@ use canterlot_ctl::{
 use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
 
-const VERSION: &str = "1.7.0";
+const VERSION: &str = "1.80.0";
 const INSTALLATION: &str = "00000000-0000-7000-8000-000000000001";
 const GENERATION: &str = "00000000-0000-7000-8000-000000000002";
 const OWNER: &str = "00000000-0000-7000-8000-000000000004";
@@ -43,6 +43,16 @@ const SYSID: &str = "7300000000000000001";
 const COMPOSE_SYSID: &str = "7300000000000000002";
 const NATIVE_OID: u32 = 16384;
 const COMPOSE_OID: u32 = 30000;
+
+/// Таблицы нативной базы и число строк в них; порядок — алфавитный, как у `pg_restore`,
+/// который создаёт все таблицы сразу, а данные льёт по одной.
+const TABLES: &[(&str, u64)] = &[
+    ("_sqlx_migrations", 2),
+    ("installation", 1),
+    ("machines", 3),
+    ("owners", 1),
+    ("sessions", 7),
+];
 
 fn host() -> Host {
     Host {
@@ -112,18 +122,30 @@ fn probe_json(ready: bool, version: &str) -> String {
 struct World {
     layout: Layout,
     native_hub: bool,
+    /// `ActiveEnterTimestamp` нативного хаба: юнит остаётся включённым, и перезагрузка
+    /// поднимает его сама — время запуска меняется.
+    active_since: String,
     /// Версия хаба, поднятого в compose; `None` — стек не поднят.
     compose_hub: Option<String>,
+    caddy_up: bool,
     /// Базы compose с oid; у неустановленной `canterlot` записи нет.
     dbs: BTreeMap<String, u32>,
-    /// Базы, в которые лёг дамп: у них есть строка installation.
-    loaded: BTreeSet<String>,
+    /// Строки таблиц по базам: база без строки `installation` не читается как установка.
+    rows: BTreeMap<String, BTreeMap<String, u64>>,
     dump_count: usize,
     restore_count: usize,
     events: Vec<String>,
     fail: BTreeSet<&'static str>,
     /// Тождество, которое вернёт перенесённая база (для проверки отказа).
     compose_owner: String,
+    /// Владелец нативных файлов: перенос меняет группу только у файлов службы.
+    stat_owner: String,
+    /// Чужие базы нативного кластера: `postgresql` нельзя выключать, если они есть.
+    other_databases: Vec<String>,
+    /// Оглавление миграций целевого бинаря; `None` — совместимое с нативной базой.
+    migrations_manifest: Option<String>,
+    /// Сколько таблиц успело залиться, если `pg_restore` убивают посреди работы.
+    restore_stop_after: Option<usize>,
 }
 
 impl World {
@@ -131,14 +153,20 @@ impl World {
         Self {
             layout,
             native_hub: true,
+            active_since: "native-hub-boot-1".into(),
             compose_hub: None,
+            caddy_up: false,
             dbs: BTreeMap::new(),
-            loaded: BTreeSet::new(),
+            rows: BTreeMap::new(),
             dump_count: 0,
             restore_count: 0,
             events: Vec::new(),
             fail: BTreeSet::new(),
             compose_owner: OWNER.into(),
+            stat_owner: "canterlot".into(),
+            other_databases: Vec::new(),
+            migrations_manifest: None,
+            restore_stop_after: None,
         }
     }
 
@@ -150,9 +178,14 @@ impl World {
         identity_line(SYSID, NATIVE_OID, INSTALLATION, GENERATION, OWNER)
     }
 
+    fn rows_of(&self, db: &str) -> Option<&BTreeMap<String, u64>> {
+        self.rows.get(db)
+    }
+
     fn compose_identity(&self, db: &str) -> Option<String> {
         let oid = self.dbs.get(db)?;
-        if !self.loaded.contains(db) {
+        let rows = self.rows_of(db)?;
+        if !rows.contains_key("installation") {
             return None;
         }
         Some(identity_line(
@@ -164,13 +197,44 @@ impl World {
         ))
     }
 
+    /// Полная заливка базы: все таблицы нативной базы.
+    fn load_all(&mut self, db: &str) {
+        let rows = TABLES.iter().map(|(name, count)| ((*name).into(), *count)).collect();
+        self.rows.insert(db.to_owned(), rows);
+    }
+
+    /// Килл посреди `pg_restore`: таблицы созданы все, данные — только первые.
+    fn load_partial(&mut self, db: &str, tables: usize) {
+        let rows = TABLES
+            .iter()
+            .take(tables)
+            .map(|(name, count)| ((*name).into(), *count))
+            .collect();
+        self.rows.insert(db.to_owned(), rows);
+    }
+
+    /// Нативное время запуска меняется, когда юнит поднимается снова.
+    fn restart_native_hub(&mut self) {
+        self.native_hub = true;
+        self.active_since = format!("{}-again", self.active_since);
+        self.events.push("native hub restarted".into());
+    }
+
+    fn table_rows_output(&self, db: &str) -> String {
+        let mut out = String::new();
+        for (name, count) in self.rows_of(db).into_iter().flatten() {
+            let _ = writeln!(out, "{name} {count}");
+        }
+        out
+    }
+
     fn handle(&mut self, cmd: &Cmd) -> Option<Output> {
         match cmd.program.as_str() {
             "df" => ok("Avail\n999999999999\n"),
-            "chown" | "chgrp" | "chmod" => ok(""),
-            "stat" => ok("socket|660|980|0\n"),
+            "chown" | "chgrp" | "chmod" => self.must_exist(cmd),
+            "stat" => self.stat(cmd),
             "systemctl" => self.systemctl(cmd),
-            "runuser" => self.native_psql(cmd),
+            "runuser" => self.runuser(cmd),
             "sh" => self.redirect(cmd),
             "docker" => self.docker(cmd),
             // Нативный бинарь --version.
@@ -179,9 +243,53 @@ impl World {
         }
     }
 
+    /// Подделанный мир не угадывает: chown/chgrp/chmod по отсутствующему пути падают,
+    /// как пали бы на настоящем хосте.
+    fn must_exist(&mut self, cmd: &Cmd) -> Option<Output> {
+        let Some(start) = cmd.args.iter().position(|a| a == "--") else {
+            return failed();
+        };
+        let mut rest = &cmd.args[start + 1..];
+        // `chgrp -- <group> <path>…`: группа идёт первой и путём не является.
+        if cmd.program == "chgrp" {
+            rest = &rest[1..];
+        }
+        for path in rest {
+            if !Path::new(path).exists() {
+                self.events.push(format!("{} missing {path}", cmd.program));
+                return failed();
+            }
+        }
+        ok("")
+    }
+
+    fn stat(&mut self, cmd: &Cmd) -> Option<Output> {
+        let format = cmd.args.get(1)?;
+        if format == "%U" {
+            return ok(format!("{}\n", self.stat_owner));
+        }
+        ok("socket|660|980|0\n")
+    }
+
     fn systemctl(&mut self, cmd: &Cmd) -> Option<Output> {
+        if has(cmd, &["show", "-p", "User"]) {
+            return ok("canterlot\n");
+        }
+        if has(cmd, &["show", "-p", "ActiveEnterTimestamp"]) {
+            return ok(format!("{}\n", self.active_since));
+        }
         if has(cmd, &["is-enabled"]) {
             return ok("enabled\n");
+        }
+        if has(cmd, &["is-active", "canterlot-hub"]) {
+            return if self.native_hub {
+                ok("active\n")
+            } else {
+                Some(Output::failed(3, "inactive"))
+            };
+        }
+        if has(cmd, &["is-active", "postgresql"]) {
+            return ok("active\n");
         }
         if has(cmd, &["stop", "canterlot-hub"]) {
             self.events
@@ -193,6 +301,7 @@ impl World {
             self.events
                 .push(format!("start native hub maintenance={}", self.maint()));
             self.native_hub = true;
+            self.active_since = format!("{}-start", self.active_since);
             return ok("");
         }
         if has(cmd, &["start", "postgresql"]) {
@@ -215,6 +324,18 @@ impl World {
         failed()
     }
 
+    fn runuser(&mut self, cmd: &Cmd) -> Option<Output> {
+        if has(cmd, &["test"]) {
+            let path = cmd.args.last()?;
+            return if Path::new(path).exists() {
+                ok("")
+            } else {
+                failed()
+            };
+        }
+        self.native_psql(cmd)
+    }
+
     fn native_psql(&mut self, cmd: &Cmd) -> Option<Output> {
         let sql = stdin(cmd);
         if sql.contains("pg_database_size") {
@@ -223,11 +344,25 @@ impl World {
         if sql.contains("pg_stat_activity") {
             return ok("0\n");
         }
+        if sql.contains("datname not in (") {
+            let mut out = String::new();
+            for name in &self.other_databases {
+                let _ = writeln!(out, "{name}");
+            }
+            return ok(out);
+        }
+        if sql.contains("query_to_xml") {
+            let mut out = String::new();
+            for (name, count) in TABLES {
+                let _ = writeln!(out, "{name} {count}");
+            }
+            return ok(out);
+        }
         if sql.contains("_sqlx_migrations") {
             return ok("1 aa 1\n2 bb 1\n");
         }
         if sql.contains("pg_tables") {
-            return ok("42\n");
+            return ok(format!("{}\n", TABLES.len()));
         }
         if sql.contains("from installation") && sql.contains("pg_control_system") {
             if !self.native_hub {
@@ -238,6 +373,7 @@ impl World {
         ok("")
     }
 
+    /// `sh -c … <file>`: дамп в файл и `pg_restore`, который читает файл с диска.
     fn redirect(&mut self, cmd: &Cmd) -> Option<Output> {
         let file = PathBuf::from(cmd.args.get(3)?.clone());
         let program = cmd.args.get(4)?.clone();
@@ -277,8 +413,14 @@ impl World {
                 self.events.push("restore failed".into());
                 return failed();
             }
+            let tables = self.restore_stop_after.take().unwrap_or(TABLES.len());
+            if tables < TABLES.len() {
+                self.load_partial(&db, tables);
+                self.events.push(format!("restore {db} interrupted"));
+                return Some(Output::failed(137, "killed"));
+            }
             self.restore_count += 1;
-            self.loaded.insert(db.clone());
+            self.load_all(&db);
             self.events.push(format!("restore {db}"));
             return ok("");
         }
@@ -291,30 +433,59 @@ impl World {
             return ok("");
         }
         if has(cmd, &["config"]) {
-            return ok("");
+            return self.check_compose_files(cmd);
         }
-        if has(cmd, &["up"]) && cmd.args.last().map(String::as_str) == Some("postgres") {
-            self.events.push("compose up postgres".into());
-            return ok("");
-        }
-        if has(cmd, &["up"]) && cmd.args.last().map(String::as_str) == Some("hub") {
-            let version = self.compose_version();
-            self.events.push(format!(
-                "compose up hub {version} {} maintenance={}",
-                if fenced { "fenced" } else { "public" },
-                self.maint()
-            ));
-            if self.fail.contains("candidate") {
-                self.compose_hub = None;
-                return ok("");
+        if has(cmd, &["up"]) {
+            if self.check_compose_files(cmd).is_none() {
+                return failed();
             }
-            self.compose_hub = Some(version);
-            return ok("");
+            let up = |world: &mut World, name: &str| match name {
+                "postgres" => {
+                    world.events.push("compose up postgres".into());
+                    ok("")
+                }
+                "hub" => {
+                    let version = world.compose_version();
+                    world.events.push(format!(
+                        "compose up hub {version} {} maintenance={}",
+                        if fenced { "fenced" } else { "public" },
+                        world.maint()
+                    ));
+                    if world.fail.contains("candidate") {
+                        world.compose_hub = None;
+                        return ok("");
+                    }
+                    world.compose_hub = Some(version);
+                    ok("")
+                }
+                "caddy" => {
+                    world.events.push("compose up caddy".into());
+                    world.caddy_up = true;
+                    ok("")
+                }
+                _ => failed(),
+            };
+            let mut handled = false;
+            for name in ["postgres", "hub", "caddy"] {
+                if cmd.args.iter().any(|a| a == name) {
+                    handled = true;
+                    if up(self, name).is_none() {
+                        return failed();
+                    }
+                }
+            }
+            return if handled { ok("") } else { failed() };
         }
         if has(cmd, &["down"]) {
             self.events.push("compose down".into());
             self.compose_hub = None;
+            self.caddy_up = false;
             return ok("");
+        }
+        if has(cmd, &["run"]) && has(cmd, &["migrations", "manifest"]) {
+            return ok(self.migrations_manifest.clone().unwrap_or_else(|| {
+                "{\"migrations\":[{\"version\":1,\"description\":\"m\",\"checksum\":\"aa\"},{\"version\":2,\"description\":\"m\",\"checksum\":\"bb\"}]}\n".into()
+            }));
         }
         if has(cmd, &["exec", "-T", "postgres", "pg_isready"]) {
             return ok("");
@@ -347,6 +518,51 @@ impl World {
         failed()
     }
 
+    /// Файлы compose и все их bind-монтирования должны существовать: Docker создал бы
+    /// каталоги молча, а секрет-файл — нет; подделанный мир падает на любом.
+    fn check_compose_files(&mut self, cmd: &Cmd) -> Option<Output> {
+        let files: Vec<&String> = cmd
+            .args
+            .windows(2)
+            .filter(|w| w[0] == "-f")
+            .map(|w| &w[1])
+            .collect();
+        if files.is_empty() {
+            return failed();
+        }
+        for file in files {
+            let Ok(text) = fs::read_to_string(file) else {
+                self.events.push(format!("compose file missing {file}"));
+                return failed();
+            };
+            for line in text.lines() {
+                let Some(rest) = line.trim().strip_prefix("- ") else {
+                    continue;
+                };
+                let rest = rest.trim_matches('"');
+                if !rest.starts_with('/') {
+                    continue;
+                }
+                let host = rest.split(':').next().unwrap_or(rest);
+                if !self.mount_exists(host) {
+                    self.events.push(format!("mount missing {host}"));
+                    return failed();
+                }
+            }
+        }
+        ok("")
+    }
+
+    /// Пути в compose абсолютные (`/etc/canterlot/…`), а тесты живут во временном корне:
+    /// тот же путь разрешается и от корня установки.
+    fn mount_exists(&self, path: &str) -> bool {
+        if Path::new(path).exists() {
+            return true;
+        }
+        path.strip_prefix('/')
+            .is_some_and(|rel| self.layout.root.join(rel).exists())
+    }
+
     fn compose_version(&self) -> String {
         let text = fs::read_to_string(self.layout.compose_dir().join("compose.yaml")).unwrap();
         let start = text.find("/opt/canterlot/hub/releases/").unwrap() + 28;
@@ -365,14 +581,32 @@ impl World {
                 None => failed(),
             };
         }
+        if lower.contains("query_to_xml") {
+            return if self.rows_of(db).is_some() {
+                ok(self.table_rows_output(db))
+            } else {
+                failed()
+            };
+        }
         if lower.contains("_sqlx_migrations") {
-            return ok("1 aa 1\n2 bb 1\n");
+            return if self
+                .rows_of(db)
+                .is_some_and(|rows| rows.contains_key("_sqlx_migrations"))
+            {
+                ok("1 aa 1\n2 bb 1\n")
+            } else {
+                failed()
+            };
         }
         if lower.starts_with("select system_identifier from pg_control_system") {
             return ok(format!("{COMPOSE_SYSID}\n"));
         }
         if lower.contains("pg_tables") {
-            return ok("42\n");
+            return match self.rows_of(db) {
+                Some(rows) => ok(format!("{}\n", rows.len())),
+                // Таблиц ещё нет: пустая база compose.
+                None => ok("0\n"),
+            };
         }
         if lower.contains("from pg_database where datname in") {
             let mut out = String::new();
@@ -383,12 +617,21 @@ impl World {
             }
             return ok(out);
         }
+        if lower.contains("from pg_database where datname ~") {
+            let mut out = String::new();
+            for name in self.dbs.keys() {
+                if name.starts_with("canterlot_restore_") || name.starts_with("canterlot_failed_") {
+                    let _ = writeln!(out, "{name}");
+                }
+            }
+            return ok(out);
+        }
         if lower.starts_with("drop database if exists") {
             let Some(name) = quoted(sql).into_iter().next() else {
                 return failed();
             };
             self.dbs.remove(&name);
-            self.loaded.remove(&name);
+            self.rows.remove(&name);
             self.events.push(format!("drop compose database {name}"));
             return ok("");
         }
@@ -420,17 +663,17 @@ impl World {
                 dbs.insert(to.clone(), oid);
             }
             self.dbs = dbs;
-            let mut loaded = BTreeSet::new();
-            for name in std::mem::take(&mut self.loaded) {
-                if &name == from1 {
-                    loaded.insert(to1.clone());
-                } else if &name == from2 {
-                    loaded.insert(to2.clone());
+            let mut rows = BTreeMap::new();
+            for name in std::mem::take(&mut self.rows) {
+                if &name.0 == from1 {
+                    rows.insert(to1.clone(), name.1);
+                } else if &name.0 == from2 {
+                    rows.insert(to2.clone(), name.1);
                 } else {
-                    loaded.insert(name);
+                    rows.insert(name.0, name.1);
                 }
             }
-            self.loaded = loaded;
+            self.rows = rows;
             self.events
                 .push(format!("swap {from1}->{to1} {from2}->{to2}"));
             return ok("");
@@ -706,6 +949,12 @@ async fn prepare_copies_secrets_and_tls_unchanged() {
         fs::read(fx.layout.manifest_dir().join("installation.toml")).unwrap()
     );
 
+    // Пароль суперпользователя compose postgres создаётся подготовкой: без него
+    // контейнер не стартует, а compose монтирует именно файл.
+    let secret = fx.layout.compose_dir().join("postgres.secret");
+    assert!(secret.is_file());
+    assert_eq!(fs::read_to_string(secret).unwrap().len(), 64);
+
     let state = InstallState::load(&fx.layout).unwrap().unwrap();
     assert_eq!(state.origin.as_deref(), Some("https://chat.example.com"));
     assert_eq!(
@@ -727,13 +976,15 @@ async fn prepare_copies_secrets_and_tls_unchanged() {
     let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
     assert!(
         compose.contains(&format!(
-            "      - {}:{}\n",
+            "      - \"{}:{}\"\n",
             native.join("attachments").display(),
             native.join("attachments").display()
         )),
         "{compose}"
     );
-    assert!(compose.contains("      - \"8080:80\"\n"), "{compose}");
+    // Порт публикуется на адресе, который слушал нативный хаб, а не на всех.
+    assert!(compose.contains("      - \"192.0.2.10:8080:80\"\n"), "{compose}");
+    assert!(compose.contains("      - \"192.0.2.10:7443:7443\"\n"), "{compose}");
 }
 
 #[tokio::test]
@@ -773,14 +1024,15 @@ async fn prepare_never_touches_native_links_units_or_database() {
     for cmd in fx.runner.calls() {
         if cmd.program == "systemctl" {
             assert!(
-                has(&cmd, &["is-enabled"]),
+                has(&cmd, &["is-enabled"]) || has(&cmd, &["show"]),
                 "prepare must not start or stop units: {cmd:?}"
             );
         }
         if cmd.program == "docker" {
-            assert_eq!(
-                cmd.args,
-                ["compose", "version"],
+            let readonly = cmd.args == ["compose", "version"]
+                || (has(&cmd, &["run"]) && has(&cmd, &["migrations", "manifest"]));
+            assert!(
+                readonly,
                 "prepare must not run the stack: {cmd:?}"
             );
         }
@@ -849,7 +1101,8 @@ async fn switch_moves_the_database_and_stops_before_admit() {
     let dump = pos(&ev, "dump");
     let up_pg = pos(&ev, "compose up postgres");
     let restore = pos(&ev, "restore");
-    let recreate = pos(&ev, "compose up hub");
+    let fenced = pos(&ev, "compose up hub");
+    let recreate = fenced;
     let probe = pos(&ev, "probe ok");
     assert!(stop < dump, "{ev:#?}");
     assert!(dump < up_pg, "{ev:#?}");
@@ -861,12 +1114,23 @@ async fn switch_moves_the_database_and_stops_before_admit() {
     assert!(!ev.iter().any(|e| e.contains("public")), "{ev:#?}");
     // Хаб поднят в ограждении: обслуживание включено к моменту остановки и пробы.
     assert!(ev[pos(&ev, "stop native hub")].contains("maintenance=true"));
-    assert!(ev[probe - 1].contains("maintenance=true"), "{ev:#?}");
+    assert!(ev[fenced].contains("maintenance=true"), "{ev:#?}");
+    // Caddy поднимается в ограждении: обслуживание и фронт готовы к admit.
+    assert!(ev.iter().any(|e| e == "compose up caddy"), "{ev:#?}");
+    assert!(fx.world().caddy_up);
     // Флаг обслуживания остаётся до admit.
     assert!(web::maintenance_flag(&fx.layout).exists());
     // Дамп и восстановление — по одному разу.
     assert_eq!(fx.world().dump_count, 1);
     assert_eq!(fx.world().restore_count, 1);
+    // Пересоздание postgres не тащит за собой анонимные тома: данные живут на хосте.
+    assert!(
+        fx.runner
+            .calls()
+            .iter()
+            .any(|c| c.program == "docker" && has(c, &["--renew-anon-volumes"])),
+        "recreate must renew anonymous volumes"
+    );
     // Нативные юниты целы: включены и база не тронута.
     let native_checks = ev.iter().filter(|e| *e == "native identity").count();
     assert!(native_checks >= 2, "{ev:#?}");
@@ -917,9 +1181,10 @@ async fn candidate_failure_returns_to_the_native_install() {
 
 // ---- продолжение после сбоя ----------------------------------------------------------
 
-type CrashPred = Arc<dyn Fn(&World, &Cmd) -> bool + Send + Sync>;
+type CrashPred = Arc<dyn Fn(&mut World, &Cmd) -> bool + Send + Sync>;
 
-/// Команда, на которой «процесс» умирает до запуска, как SIGKILL.
+/// Команда, на которой «процесс» умирает до запуска, как SIGKILL. Предикат может
+/// оставить мир в состоянии, которое команда успела бы создать до смерти.
 struct Crash {
     inner: FakeRunner,
     world: Arc<Mutex<World>>,
@@ -929,7 +1194,7 @@ struct Crash {
 #[async_trait]
 impl Runner for Crash {
     async fn run(&self, cmd: Cmd) -> Result<Output, CtlError> {
-        if (self.pred)(&self.world.lock().unwrap(), &cmd) {
+        if (self.pred)(&mut self.world.lock().unwrap(), &cmd) {
             panic!("simulated crash before {cmd:?}");
         }
         self.inner.run(cmd).await
@@ -964,7 +1229,7 @@ async fn resume_after_a_crash_at_the_dump_dumps_once() {
     let crashed = fx
         .crash(
             AdoptPhase::Run,
-            Arc::new(|_, cmd: &Cmd| cmd.program == "sh" && cmd.args.iter().any(|a| a == "pg_dump")),
+            Arc::new(|_: &mut World, cmd: &Cmd| cmd.program == "sh" && cmd.args.iter().any(|a| a == "pg_dump")),
         )
         .await;
     assert!(crashed, "the crash must happen at the dump");
@@ -983,7 +1248,7 @@ async fn resume_after_a_crash_during_the_restore_swaps_once() {
     let crashed = fx
         .crash(
             AdoptPhase::Run,
-            Arc::new(|_, cmd: &Cmd| {
+            Arc::new(|_: &mut World, cmd: &Cmd| {
                 cmd.program == "docker"
                     && has(cmd, &["exec", "-T", "postgres", "psql"])
                     && stdin(cmd).contains("from installation")
@@ -1012,7 +1277,7 @@ async fn admit_publishes_grpc_and_disables_native_units() {
     assert_eq!(report.record.result, Some(OpResult::Done));
     assert_eq!(report.record.traffic, Traffic::Admitted);
     let ev = fx.events();
-    let public = pos(&ev, "compose up hub 1.7.0 public");
+    let public = pos(&ev, &format!("compose up hub {VERSION} public"));
     let disable_hub = pos(&ev, "disable canterlot-hub");
     let disable_pg = pos(&ev, "disable postgresql");
     assert!(public < disable_hub && disable_hub < disable_pg, "{ev:#?}");
@@ -1042,7 +1307,7 @@ async fn admit_that_cannot_disable_is_forward_only_and_retries() {
 #[tokio::test]
 async fn abort_before_admit_restores_the_native_units() {
     let fx = Fixture::new();
-    let before = fx.run(AdoptPhase::Run).await;
+    fx.run(AdoptPhase::Run).await;
     let report = fx.run(AdoptPhase::Abort).await;
     assert!(report.succeeded(), "{report}");
     assert!(matches!(
@@ -1050,10 +1315,9 @@ async fn abort_before_admit_restores_the_native_units() {
         Some(OpResult::Aborted { .. })
     ));
     assert_eq!(report.record.traffic, Traffic::Admitted);
-    assert_eq!(
-        report.record.db_identity,
-        before.record.details.adopt.source_identity
-    );
+    // Тождество в запись не пишется: установка вернулась к нативной,
+    // и `canterlot update` не должен сверяться с базой compose.
+    assert!(report.record.db_identity.is_none());
     let ev = fx.events();
     let down = pos(&ev, "compose down");
     let start = pos(&ev, "start native hub");
@@ -1077,11 +1341,11 @@ async fn abort_after_admit_refuses_as_forward_only() {
 #[tokio::test]
 async fn resume_after_a_crash_at_any_phase_does_not_repeat_the_move() {
     // Фаза, на которой «умирает» процесс, и признак команды этой фазы.
-    type CrashFn = Arc<dyn Fn(&World, &Cmd) -> bool + Send + Sync>;
+    type CrashFn = Arc<dyn Fn(&mut World, &Cmd) -> bool + Send + Sync>;
     let cases: [(&str, CrashFn); 4] = [
         (
             "postgres",
-            Arc::new(|_, cmd: &Cmd| {
+            Arc::new(|_: &mut World, cmd: &Cmd| {
                 cmd.program == "docker"
                     && has(cmd, &["up"])
                     && cmd.args.last().map(String::as_str) == Some("postgres")
@@ -1089,7 +1353,7 @@ async fn resume_after_a_crash_at_any_phase_does_not_repeat_the_move() {
         ),
         (
             "identity",
-            Arc::new(|_, cmd: &Cmd| {
+            Arc::new(|_: &mut World, cmd: &Cmd| {
                 cmd.program == "docker"
                     && has(cmd, &["exec", "-T", "postgres", "psql"])
                     && arg_after(cmd, "-d").as_deref() == Some("canterlot")
@@ -1098,16 +1362,16 @@ async fn resume_after_a_crash_at_any_phase_does_not_repeat_the_move() {
         ),
         (
             "probe",
-            Arc::new(|_, cmd: &Cmd| {
+            Arc::new(|_: &mut World, cmd: &Cmd| {
                 cmd.program == "docker"
                     && has(cmd, &["up"])
-                    && cmd.args.last().map(String::as_str) == Some("hub")
+                    && cmd.args.iter().any(|a| a == "hub")
                     && cmd.args.iter().any(|a| a.ends_with("compose.fenced.yaml"))
             }),
         ),
         (
             "switchback",
-            Arc::new(|world: &World, cmd: &Cmd| {
+            Arc::new(|world: &mut World, cmd: &Cmd| {
                 cmd.program == "systemctl"
                     && has(cmd, &["is-enabled"])
                     && world.events.iter().any(|e| e.starts_with("probe ok"))
@@ -1156,6 +1420,330 @@ async fn purge_never_removes_paths_adopted_from_the_native_install() {
             .join("etc/canterlot/attachments/file.bin")
             .is_file()
     );
+}
+
+#[tokio::test]
+async fn a_kill_inside_pg_restore_never_swaps_the_partial_copy() {
+    let fx = Fixture::new();
+    // `pg_restore` успел залить только `_sqlx_migrations` и `installation`: остальные
+    // таблицы пусты, индексов и ограничений нет, но `installation` читается.
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|world: &mut World, cmd: &Cmd| {
+                if cmd.program == "sh" && has(cmd, &["--exit-on-error"]) {
+                    if let Some(db) = arg_after(cmd, "-d") {
+                        world.load_partial(&db, 2);
+                    }
+                    return true;
+                }
+                false
+            }),
+        )
+        .await;
+    assert!(crashed, "the crash must happen inside pg_restore");
+    let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.phase, "restore");
+    assert!(
+        !rec.details.adopt.restore_finished,
+        "pg_restore did not return success"
+    );
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert_eq!(fx.world().dump_count, 1);
+    assert_eq!(
+        fx.world().restore_count, 1,
+        "the interrupted copy is dropped and restored once"
+    );
+    let ev = fx.events();
+    assert!(
+        ev.iter()
+            .any(|e| e.starts_with("drop compose database canterlot_restore_")),
+        "{ev:#?}"
+    );
+    assert!(ev.iter().any(|e| e.starts_with("swap ")), "{ev:#?}");
+}
+
+#[tokio::test]
+async fn a_recorded_restore_with_empty_tables_is_refused() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|world: &mut World, cmd: &Cmd| {
+                if cmd.program == "sh" && has(cmd, &["--exit-on-error"]) {
+                    if let Some(db) = arg_after(cmd, "-d") {
+                        world.load_partial(&db, 2);
+                    }
+                    return true;
+                }
+                false
+            }),
+        )
+        .await;
+    assert!(crashed);
+    // Запись утверждает, что восстановление дошло до конца: копию спасают только
+    // построчные счётчики таблиц.
+    let mut rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    rec.details.adopt.restore_finished = true;
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let report = fx.run(AdoptPhase::Run).await;
+    let rendered = report.to_string();
+    assert!(rendered.contains("incomplete"), "{rendered}");
+    assert!(
+        !fx.events().iter().any(|e| e.starts_with("swap ")),
+        "a partial copy must never be swapped in"
+    );
+    assert!(fx.world().native_hub, "the native install is back");
+}
+
+#[tokio::test]
+async fn a_native_restart_after_the_dump_stops_every_later_phase() {
+    type CrashFn = Arc<dyn Fn(&mut World, &Cmd) -> bool + Send + Sync>;
+    let cases: [(&str, CrashFn); 6] = [
+        (
+            "postgres",
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["up"])
+                    && cmd.args.iter().any(|a| a == "postgres")
+            }),
+        ),
+        (
+            "restore",
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["exec", "-T", "postgres", "psql"])
+                    && arg_after(cmd, "-d").is_some_and(|db| db.starts_with("canterlot_restore_"))
+                    && stdin(cmd).contains("from installation")
+            }),
+        ),
+        (
+            "identity",
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["exec", "-T", "postgres", "psql"])
+                    && arg_after(cmd, "-d").as_deref() == Some("canterlot")
+                    && stdin(cmd).contains("from installation")
+            }),
+        ),
+        (
+            "recreate",
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker" && has(cmd, &["--renew-anon-volumes"])
+            }),
+        ),
+        (
+            "probe",
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["up"])
+                    && cmd.args.iter().any(|a| a == "hub")
+                    && cmd.args.iter().any(|a| a.ends_with("compose.fenced.yaml"))
+            }),
+        ),
+        (
+            "switchback",
+            Arc::new(|world: &mut World, cmd: &Cmd| {
+                cmd.program == "systemctl"
+                    && has(cmd, &["is-enabled"])
+                    && world.events.iter().any(|e| e.starts_with("probe ok"))
+            }),
+        ),
+    ];
+    for (phase, pred) in cases {
+        let fx = Fixture::new();
+        let crashed = fx.crash(AdoptPhase::Run, pred).await;
+        assert!(crashed, "{phase}: the crash must happen");
+        assert_eq!(
+            ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap().phase,
+            phase
+        );
+        // Хост перезагрузился: включённый юнит поднял нативный хаб уже после дампа.
+        fx.world().restart_native_hub();
+        let err = fx.run_err(AdoptPhase::Run).await;
+        assert!(
+            err.to_string().contains("native_hub_restarted"),
+            "{phase}: {err}"
+        );
+        assert_eq!(fx.world().dump_count, 1, "{phase}: no second dump");
+    }
+}
+
+#[tokio::test]
+async fn a_native_restart_at_the_dump_phase_discards_the_dump_and_dumps_again() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    let mut rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    ops::advance(&fx.layout.ops_dir(), &mut rec, "dump").unwrap();
+    fx.world().restart_native_hub();
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert_eq!(fx.world().dump_count, 2, "the stale dump is taken again");
+}
+
+#[tokio::test]
+async fn admit_refuses_when_the_native_hub_restarted_after_the_dump() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.world().restart_native_hub();
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert!(err.to_string().contains("native_hub_restarted"), "{err}");
+    // До точки фиксации возврат ещё возможен.
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(matches!(
+        report.record.result,
+        Some(OpResult::Aborted { .. })
+    ));
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_later_update_record_does_not_reopen_adopt() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.run(AdoptPhase::Admit).await;
+    let mut rec = ops::begin(
+        &fx.layout.ops_dir(),
+        ops::OpRecord::new(OpKind::Update, Some("1.8.0".parse().unwrap())),
+    )
+    .unwrap();
+    ops::finish(&fx.layout.ops_dir(), &mut rec, OpResult::Done).unwrap();
+    // Последняя запись — обновление, но перенос всё равно виден.
+    let err = fx.run_err(AdoptPhase::Run).await;
+    assert!(matches!(err, CtlError::AlreadyAdopted), "{err}");
+    let err = fx.run_err(AdoptPhase::Abort).await;
+    assert!(matches!(err, CtlError::ForwardOnly), "{err}");
+}
+
+#[tokio::test]
+async fn abort_after_prepare_only_brings_the_native_install_back() {
+    let fx = Fixture::new();
+    let prepared = fx.run(AdoptPhase::Prepare).await;
+    assert_eq!(prepared.record.phase, "fence");
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(matches!(
+        report.record.result,
+        Some(OpResult::Aborted { .. })
+    ));
+    assert!(fx.world().native_hub);
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(fx.events().iter().any(|e| e == "compose down"));
+}
+
+#[tokio::test]
+async fn a_crash_in_admit_is_forward_only() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    let crashed = fx
+        .crash(
+            AdoptPhase::Admit,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["up"])
+                    && cmd.args.iter().any(|a| a == "hub")
+                    && !cmd.args.iter().any(|a| a.ends_with("compose.fenced.yaml"))
+            }),
+        )
+        .await;
+    assert!(crashed, "the crash must happen at the public up");
+    let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(
+        rec.details.adopt.committed,
+        "the commit point is recorded before the public up"
+    );
+    let err = fx.run_err(AdoptPhase::Abort).await;
+    assert!(matches!(err, CtlError::ForwardOnly), "{err}");
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert_eq!(report.record.result, Some(OpResult::Done), "{report}");
+}
+
+#[tokio::test]
+async fn a_failed_public_probe_is_forward_only_and_retryable() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.world().fail.insert("candidate");
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert!(err.to_string().contains("forward-only"), "{err}");
+    let err = fx.run_err(AdoptPhase::Abort).await;
+    assert!(matches!(err, CtlError::ForwardOnly), "{err}");
+    assert!(
+        web::maintenance_flag(&fx.layout).exists(),
+        "traffic was never cleared"
+    );
+    fx.world().fail.remove("candidate");
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert_eq!(report.record.result, Some(OpResult::Done), "{report}");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+}
+
+#[tokio::test]
+async fn adopt_after_an_aborted_attempt_moves_the_database_again() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.run(AdoptPhase::Abort).await;
+    // Abort убрал копию базы: второе окно начинается с пустой базы compose.
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert_eq!(report.record.result, Some(OpResult::Done), "{report}");
+    let moved = report.record.details.adopt.moved_identity.clone().unwrap();
+    assert_eq!(report.record.db_identity.as_ref(), Some(&moved));
+    // `canterlot update` после aborted и успешного adopt видит тождество перенесённой базы.
+    assert_eq!(
+        ops::last_identity(&fx.layout.ops_dir()).unwrap(),
+        Some(moved)
+    );
+    assert_eq!(fx.world().dump_count, 2);
+}
+
+#[tokio::test]
+async fn prepare_refuses_native_data_owned_by_another_account() {
+    let fx = Fixture::new();
+    fx.world().stat_owner = "root".into();
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("owned by root"), "{err}");
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_native_cluster_with_other_databases() {
+    let fx = Fixture::new();
+    fx.world().other_databases = vec!["other_app".into()];
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("other_app"), "{err}");
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_target_hub_incompatible_with_the_native_migrations() {
+    let fx = Fixture::new();
+    fx.world().migrations_manifest =
+        Some("{\"migrations\":[{\"version\":1,\"description\":\"m\",\"checksum\":\"ff\"}]}\n".into());
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("migrations_incompatible"), "{err}");
+}
+
+#[tokio::test]
+async fn a_missing_speech_directory_disables_dictation_with_a_warning() {
+    let fx = Fixture::new();
+    fs::remove_dir_all(fx.layout.root.join("run/canterlot-speech")).unwrap();
+    let report = fx.run(AdoptPhase::Prepare).await;
+    let hub = fs::read_to_string(fx.layout.hub_etc().join("hub.toml")).unwrap();
+    assert!(
+        hub.contains("enabled = false") && !hub.contains("speech.sock"),
+        "{hub}"
+    );
+    assert!(
+        report
+            .record
+            .details
+            .warnings
+            .iter()
+            .any(|w| w.contains("dictation")),
+        "{:?}",
+        report.record.details.warnings
+    );
+    let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    assert!(!compose.contains("canterlot-speech"), "{compose}");
 }
 
 #[tokio::test]

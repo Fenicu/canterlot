@@ -214,6 +214,36 @@ pub async fn drop_scratch(
     Ok(())
 }
 
+/// Служебные базы прежних попыток в этом кластере: имена проверяются `ScratchDb`,
+/// поэтому удалить живую базу невозможно. `keep` — имена текущей операции.
+pub async fn scratch_databases(
+    runner: &dyn Runner,
+    layout: &Layout,
+    keep: &[&str],
+) -> Result<Vec<ScratchDb>, CtlError> {
+    let out = run_ok(
+        runner,
+        "psql list scratch databases",
+        psql(
+            layout,
+            "postgres",
+            "select datname from pg_database where datname ~ '^canterlot_(restore|failed)_[0-9a-f]{32}$' order by datname;\n",
+        ),
+    )
+    .await?;
+    let mut found = Vec::new();
+    for name in stdout(&out).lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if keep.contains(&name) {
+            continue;
+        }
+        if let Ok(db) = ScratchDb::parse(name) {
+            found.push(db);
+        }
+    }
+    Ok(found)
+}
+
+
 /// Обмен имён одной транзакцией: живая база становится `failed`, восстановленная — `canterlot`.
 /// Сбой посередине откатывает оба переименования.
 pub async fn swap(
@@ -297,6 +327,31 @@ pub async fn table_count(
     stdout(&out)
         .parse()
         .map_err(|_| CtlError::BadOutput("table count".into()))
+}
+
+/// Запрос построчных счётчиков: точное `count(*)` каждой таблицы, а не оценка
+/// `pg_stat`. Имя таблицы подставляет `format('%I')`, так что кавычки не нужны.
+pub const TABLE_ROWS_SQL: &str = "select tablename || ' ' || (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from public.%I', tablename), false, true, '')))[1]::text from pg_tables where schemaname = 'public' order by tablename;\n";
+
+/// Строки «имя таблицы число строк» по возрастанию имени. Прерванный `pg_restore`
+/// создаёт все таблицы сразу, но наполняет их по одной: счётчики ловят пустые.
+pub async fn table_rows(
+    runner: &dyn Runner,
+    layout: &Layout,
+    database: &str,
+) -> Result<Vec<String>, CtlError> {
+    let out = run_ok(
+        runner,
+        "psql table rows",
+        psql(layout, database, TABLE_ROWS_SQL),
+    )
+    .await?;
+    Ok(stdout(&out)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect())
 }
 
 pub async fn database_size(runner: &dyn Runner, layout: &Layout) -> Result<u64, CtlError> {
