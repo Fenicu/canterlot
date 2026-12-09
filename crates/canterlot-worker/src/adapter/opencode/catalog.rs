@@ -123,10 +123,12 @@ fn accepts_images(model: &Value) -> Option<bool> {
 }
 
 // Подписка Go платная, хотя её модели идут с нулевыми ценами: метка вводила бы в
-// заблуждение. Пустой список и неполная запись о цене ничего не говорят.
+// заблуждение. Бесплатность там видна только по имени модели: суффикс `-free`.
+// Пустой список и неполная запись о цене ничего не говорят.
 fn is_free(model: &Value) -> Option<bool> {
     if model.get("providerID").and_then(Value::as_str) == Some(GO_PROVIDER) {
-        return None;
+        let id = model.get("id").and_then(Value::as_str)?;
+        return id.ends_with("-free").then_some(true);
     }
     let tiers = model.get("cost")?.as_array()?;
     let mut unknown = tiers.is_empty();
@@ -400,6 +402,8 @@ mod tests {
             costing("openrouter", "vendor/partial", json!([{"input": 0}])),
             model("openrouter", "vendor/silent"),
             costing("opencode-go", "included", json!([price(0.0, 0.0)])),
+            costing("opencode-go", "savant-free", json!([price(0.0, 0.0)])),
+            costing("opencode-go", "paid", json!([price(1.0, 1.0)])),
         ]});
         let found = entries(&list, None, &["openrouter".to_owned()], &BTreeMap::new());
         let free: Vec<(&str, Option<bool>)> = found
@@ -416,6 +420,8 @@ mod tests {
                 ("openrouter/vendor/partial", None),
                 ("openrouter/vendor/silent", None),
                 ("opencode-go/included", None),
+                ("opencode-go/savant-free", Some(true)),
+                ("opencode-go/paid", None),
             ]
         );
     }
