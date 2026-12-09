@@ -1,0 +1,1007 @@
+//! Чтение нативной установки хаба (`docs/deploy/pilot.md` §2–§3) для `canterlot adopt`.
+//!
+//! Всё берётся из конфигурации: путь `hub.toml`, `database_url_file`, сертификаты, манифест,
+//! каталоги данных, необязательные монтирования. Относительные пути разрешаются от каталога
+//! конфигурации, как их разрешает сам хаб. Настройка, которую перенос не умеет сохранить,
+//! — отказ с её именем; молча выбросить её нельзя.
+
+use std::path::{Component, Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+use url::Url;
+
+use crate::{cli::Version, error::CtlError, layout::Layout};
+
+/// Таблицы `HubConfig` этого выпуска. Новый ключ в `hub.toml` — отказ, пока `adopt` его
+/// не знает: перенос обязан переписать файл целиком, а не потерять незнакомую таблицу.
+const KNOWN_TOP_LEVEL: &[&str] = &[
+    "database_url_file",
+    "grpc_listen",
+    "tls_cert",
+    "tls_key",
+    "tls_ca",
+    "manifest",
+    "database",
+    "timers",
+    "http",
+    "limits",
+    "activity",
+    "hibernate",
+    "scheduler",
+    "attachments",
+    "machines",
+    "session_tools",
+    "memory",
+    "jobs",
+    "sessions",
+    "enroll",
+    "orchestrator",
+    "notify",
+    "auth",
+    "provider_status",
+    "dictation",
+    "runners",
+    "deployment",
+    "updates",
+    "pricing",
+];
+
+/// Сокет службы речи по умолчанию, как у `DictationConfig`.
+pub const DEFAULT_SPEECH_SOCKET: &str = "/run/canterlot-speech/speech.sock";
+
+fn unsupported(what: impl std::fmt::Display) -> CtlError {
+    CtlError::NativeConfigUnsupported(what.to_string())
+}
+
+fn invalid(what: impl std::fmt::Display) -> CtlError {
+    CtlError::NativeConfigInvalid(what.to_string())
+}
+
+/// Путь из конфигурации: относительный считается от каталога `hub.toml`, `..` запрещён.
+/// Символические ссылки не разыменовываются: перенос идёт по записанному пути.
+fn resolve(config_dir: &Path, value: &str, key: &str) -> Result<PathBuf, CtlError> {
+    if value.is_empty() {
+        return Err(invalid(format!("{key} is empty")));
+    }
+    let path = Path::new(value);
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        config_dir.join(path)
+    };
+    if joined
+        .components()
+        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(invalid(format!(
+            "{key} = {value} is not a plain absolute path"
+        )));
+    }
+    Ok(joined)
+}
+
+fn table<'a>(root: &'a toml::Table, name: &str) -> Result<Option<&'a toml::Table>, CtlError> {
+    match root.get(name) {
+        None => Ok(None),
+        Some(toml::Value::Table(t)) => Ok(Some(t)),
+        Some(_) => Err(invalid(format!("[{name}] is not a table"))),
+    }
+}
+
+fn table_str(t: &toml::Table, key: &str, full: &str) -> Result<String, CtlError> {
+    match t.get(key) {
+        Some(toml::Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(invalid(format!("{full} is not a string"))),
+        None => Err(invalid(format!("{full} is missing"))),
+    }
+}
+
+fn opt_str(t: &toml::Table, key: &str, full: &str) -> Result<Option<String>, CtlError> {
+    match t.get(key) {
+        None => Ok(None),
+        Some(toml::Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(invalid(format!("{full} is not a string"))),
+    }
+}
+
+fn opt_bool(t: &toml::Table, key: &str, full: &str) -> Result<Option<bool>, CtlError> {
+    match t.get(key) {
+        None => Ok(None),
+        Some(toml::Value::Boolean(b)) => Ok(Some(*b)),
+        Some(_) => Err(invalid(format!("{full} is not a boolean"))),
+    }
+}
+
+/// `host:port` точки gRPC.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Endpoint {
+    pub text: String,
+    pub port: u16,
+}
+
+fn parse_endpoint(text: &str, key: &str) -> Result<Endpoint, CtlError> {
+    let text = text.trim();
+    let (host, port) = text
+        .rsplit_once(':')
+        .ok_or_else(|| invalid(format!("{key} = {text} is not host:port")))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| invalid(format!("{key} = {text} has no port")))?;
+    if host.is_empty() {
+        return Err(invalid(format!("{key} = {text} has no host")));
+    }
+    Ok(Endpoint {
+        text: text.to_owned(),
+        port,
+    })
+}
+
+/// `postgres://canterlot:<password>@127.0.0.1:5432/canterlot` нативной установки.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DbUrl {
+    pub database: String,
+    pub password: String,
+}
+
+impl DbUrl {
+    fn parse(text: &str) -> Result<Self, CtlError> {
+        let text = text.trim();
+        let url = Url::parse(text).map_err(|_| invalid("database_url_file is not a URL"))?;
+        if !matches!(url.scheme(), "postgres" | "postgresql") {
+            return Err(invalid(format!(
+                "database_url_file scheme {} is not postgres",
+                url.scheme()
+            )));
+        }
+        let local = matches!(
+            url.host_str(),
+            None | Some("localhost") | Some("127.0.0.1") | Some("::1")
+        );
+        if !local {
+            return Err(unsupported(format!(
+                "database_url_file host {} is not the local cluster",
+                url.host_str().unwrap_or("")
+            )));
+        }
+        let database = url.path().trim_start_matches('/').to_owned();
+        if database != "canterlot" {
+            return Err(unsupported(format!(
+                "database_url_file database {database} is not canterlot"
+            )));
+        }
+        if url.username() != "canterlot" {
+            return Err(unsupported(format!(
+                "database_url_file user {} is not canterlot",
+                url.username()
+            )));
+        }
+        let Some(password) = url.password().filter(|p| !p.is_empty()) else {
+            return Err(invalid("database_url_file has no password"));
+        };
+        let password = percent_encoding::percent_decode_str(password)
+            .decode_utf8()
+            .map_err(|_| invalid("database_url_file password is not UTF-8"))?
+            .into_owned();
+        Ok(Self { database, password })
+    }
+
+    /// Строка для compose: тот же пароль, служба `postgres` и база `canterlot`.
+    pub fn compose_url(&self) -> Result<String, CtlError> {
+        let mut url = Url::parse("postgres://canterlot@postgres:5432/canterlot")
+            .map_err(|_| invalid("compose database URL"))?;
+        url.set_password(Some(&self.password))
+            .map_err(|_| invalid("compose database password"))?;
+        Ok(url.to_string())
+    }
+}
+
+/// Сертификаты и УЦ нативного хаба.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Tls {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    pub ca_cert: Option<PathBuf>,
+    pub ca_key: Option<PathBuf>,
+}
+
+/// Всё, что `adopt` читает у нативной установки.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeInstall {
+    pub config: PathBuf,
+    /// Разобранный `hub.toml` целиком: таблицы, которые перенос не меняет, сохраняются.
+    pub doc: toml::Table,
+    pub db_url_file: PathBuf,
+    pub db: DbUrl,
+    pub proxy_secret: PathBuf,
+    pub tls: Tls,
+    pub manifest: PathBuf,
+    pub attachments: PathBuf,
+    pub geoip: PathBuf,
+    pub notify_token: Option<PathBuf>,
+    pub speech_socket: Option<PathBuf>,
+    pub origin: String,
+    pub rp_id: Option<String>,
+    pub grpc: Endpoint,
+    pub grpc_listen_port: u16,
+    pub front_ip: std::net::IpAddr,
+    pub owner_login: String,
+    pub hub_names: Vec<String>,
+}
+
+impl NativeInstall {
+    pub fn config_dir(&self) -> &Path {
+        self.config.parent().unwrap_or(Path::new("/"))
+    }
+
+    /// Отпечаток настроек, влияющих на перенос: продолжение после сбоя сверяет его,
+    /// чтобы не переносить изменившуюся установку по старой записи. Пароль входит
+    /// только своим хешем.
+    pub fn fingerprint(&self) -> String {
+        let mut text = String::new();
+        let mut add = |key: &str, value: &str| {
+            text.push_str(key);
+            text.push('=');
+            text.push_str(value);
+            text.push('\n');
+        };
+        add("config", &self.config.display().to_string());
+        add("db_url", &self.db_url_file.display().to_string());
+        add("db_name", &self.db.database);
+        add(
+            "db_password_sha256",
+            &hex(&Sha256::digest(self.db.password.as_bytes())),
+        );
+        add("proxy", &self.proxy_secret.display().to_string());
+        add("tls_cert", &self.tls.cert.display().to_string());
+        add("tls_key", &self.tls.key.display().to_string());
+        add("manifest", &self.manifest.display().to_string());
+        add("attachments", &self.attachments.display().to_string());
+        add("geoip", &self.geoip.display().to_string());
+        add(
+            "notify",
+            &self
+                .notify_token
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        );
+        add(
+            "speech",
+            &self
+                .speech_socket
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+        );
+        add("origin", &self.origin);
+        add("rp_id", self.rp_id.as_deref().unwrap_or(""));
+        add("grpc", &self.grpc.text);
+        add("front", &self.front_ip.to_string());
+        add("login", &self.owner_login);
+        hex(&Sha256::digest(text.as_bytes()))
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Путь нативного `hub.toml` в раскладке пилота.
+pub fn config_path(layout: &Layout) -> PathBuf {
+    layout.root.join("etc/canterlot/hub.toml")
+}
+
+fn one_front_ip(value: &toml::Value) -> Result<std::net::IpAddr, CtlError> {
+    let list = match value {
+        toml::Value::Array(list) => list,
+        _ => return Err(invalid("[http].trusted_proxies is not an array")),
+    };
+    let [entry] = list.as_slice() else {
+        return Err(unsupported(format!(
+            "[http].trusted_proxies has {} entries; adopt needs exactly the front proxy",
+            list.len()
+        )));
+    };
+    let toml::Value::String(entry) = entry else {
+        return Err(invalid("[http].trusted_proxies holds a non-string"));
+    };
+    let (ip, prefix) = entry
+        .split_once('/')
+        .ok_or_else(|| unsupported(format!("[http].trusted_proxies {entry} is not a network")))?;
+    let ip: std::net::IpAddr = ip
+        .parse()
+        .map_err(|_| invalid(format!("[http].trusted_proxies {entry} is not an address")))?;
+    let ok = match ip {
+        std::net::IpAddr::V4(_) => prefix == "32",
+        std::net::IpAddr::V6(_) => prefix == "128",
+    };
+    if !ok {
+        return Err(unsupported(format!(
+            "[http].trusted_proxies {entry} is not a single address"
+        )));
+    }
+    Ok(ip)
+}
+
+/// Манифест не должен лежать внутри путей, которые откатываются вместе с базой
+/// (`docs/deploy/pilot.md` §8.1).
+fn manifest_outside_restores(layout: &Layout, manifest: &Path) -> Result<(), CtlError> {
+    for path in [
+        layout.pg_data(),
+        layout.backups(),
+        layout.root.join("var/lib/postgresql"),
+        layout.root.join("var/lib/canterlot/postgres"),
+    ] {
+        if manifest.starts_with(&path) {
+            return Err(invalid(format!(
+                "manifest {} lies inside the database restore path {}",
+                manifest.display(),
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Читает нативную установку. Ошибки — отказы с именем настройки или пути.
+pub fn read(layout: &Layout) -> Result<NativeInstall, CtlError> {
+    read_at(layout, &config_path(layout))
+}
+
+/// То же с явным путём конфигурации: тесты используют временный корень.
+pub fn read_at(layout: &Layout, config: &Path) -> Result<NativeInstall, CtlError> {
+    let text = std::fs::read_to_string(config).map_err(|err| {
+        CtlError::Other(format!(
+            "native_config_missing: {}: {err}",
+            config.display()
+        ))
+    })?;
+    let doc: toml::Table = toml::from_str(&text)
+        .map_err(|err| invalid(format!("{} is not valid TOML: {err}", config.display())))?;
+    for key in doc.keys() {
+        if !KNOWN_TOP_LEVEL.contains(&key.as_str()) {
+            return Err(unsupported(format!(
+                "hub.toml table or key [{key}] is not supported by canterlot adopt"
+            )));
+        }
+    }
+    let config_dir = config.parent().unwrap_or(Path::new("/"));
+
+    let path_key = |key: &str| -> Result<PathBuf, CtlError> {
+        let value = match doc.get(key) {
+            Some(toml::Value::String(s)) => s.clone(),
+            Some(_) => return Err(invalid(format!("{key} is not a string"))),
+            None => return Err(invalid(format!("{key} is missing"))),
+        };
+        resolve(config_dir, &value, key)
+    };
+
+    let db_url_file = path_key("database_url_file")?;
+    let db_text = std::fs::read_to_string(&db_url_file).map_err(|err| {
+        CtlError::Other(format!(
+            "native_db_url_missing: {}: {err}",
+            db_url_file.display()
+        ))
+    })?;
+    let db = DbUrl::parse(&db_text)?;
+
+    let grpc_listen = path_key_string(&doc, "grpc_listen")?;
+    let (grpc_listen_ip, grpc_listen_port) = grpc_listen
+        .rsplit_once(':')
+        .ok_or_else(|| invalid(format!("grpc_listen = {grpc_listen} is not address:port")))?;
+    let grpc_listen_port: u16 = grpc_listen_port
+        .parse()
+        .map_err(|_| invalid(format!("grpc_listen = {grpc_listen} has no port")))?;
+    if grpc_listen_ip.is_empty() {
+        return Err(invalid("grpc_listen has no address"));
+    }
+
+    let http = table(&doc, "http")?.ok_or_else(|| invalid("[http] is missing"))?;
+    let proxy_secret = resolve(
+        config_dir,
+        &table_str(http, "proxy_secret_file", "[http].proxy_secret_file")?,
+        "[http].proxy_secret_file",
+    )?;
+    let allowed_origins = match http.get("allowed_origins") {
+        Some(toml::Value::Array(list)) => list.clone(),
+        _ => return Err(invalid("[http].allowed_origins is missing or not an array")),
+    };
+    let owner_login = table_str(http, "owner_login", "[http].owner_login")?;
+    let front_ip = one_front_ip(
+        http.get("trusted_proxies")
+            .ok_or_else(|| invalid("[http].trusted_proxies is missing"))?,
+    )?;
+
+    let auth = table(&doc, "auth")?;
+    let auth_origin = match auth {
+        Some(auth) => opt_str(auth, "origin", "[auth].origin")?,
+        None => None,
+    };
+    let rp_id = match auth {
+        Some(auth) => opt_str(auth, "rp_id", "[auth].rp_id")?,
+        None => None,
+    };
+    let origin = match auth_origin {
+        Some(origin) => origin,
+        None => match allowed_origins.first() {
+            Some(toml::Value::String(s)) => s.clone(),
+            _ => return Err(invalid("[http].allowed_origins is empty")),
+        },
+    };
+    let parsed_origin =
+        Url::parse(&origin).map_err(|_| invalid(format!("origin {origin} is not a URL")))?;
+    if parsed_origin.scheme() != "https"
+        || parsed_origin.host_str().is_none()
+        || parsed_origin.path() != "/"
+        || parsed_origin.query().is_some()
+    {
+        return Err(invalid(format!(
+            "origin {origin} must be https://<host> without a path"
+        )));
+    }
+    if !allowed_origins
+        .iter()
+        .filter_map(|v| v.as_str())
+        .any(|v| v.trim_end_matches('/') == origin.trim_end_matches('/'))
+    {
+        return Err(invalid(format!(
+            "origin {origin} is not in allowed_origins"
+        )));
+    }
+
+    let manifest = path_key("manifest")?;
+    if !manifest.is_file() {
+        return Err(CtlError::Other(format!(
+            "manifest_missing: {}",
+            manifest.display()
+        )));
+    }
+    manifest_outside_restores(layout, &manifest)?;
+    let manifest_text = std::fs::read_to_string(&manifest)?;
+    let manifest_doc: toml::Table = toml::from_str(&manifest_text).map_err(|err| {
+        invalid(format!(
+            "manifest {} is not valid TOML: {err}",
+            manifest.display()
+        ))
+    })?;
+    if opt_bool(
+        &manifest_doc,
+        "restore_in_progress",
+        "manifest restore_in_progress",
+    )? == Some(true)
+    {
+        return Err(CtlError::RestoreInProgress);
+    }
+
+    let attachments = match table(&doc, "attachments")? {
+        Some(t) => resolve(
+            config_dir,
+            &table_str(t, "blob_dir", "[attachments].blob_dir")?,
+            "[attachments].blob_dir",
+        )?,
+        None => return Err(invalid("[attachments].blob_dir is missing")),
+    };
+    if !attachments.is_dir() {
+        return Err(CtlError::Other(format!(
+            "native_attachments_missing: {}",
+            attachments.display()
+        )));
+    }
+    let geoip = match table(&doc, "auth")?.and_then(|a| a.get("geoip")) {
+        Some(toml::Value::Table(t)) => resolve(
+            config_dir,
+            &table_str(t, "path", "[auth.geoip].path")?,
+            "[auth.geoip].path",
+        )?,
+        Some(_) => return Err(invalid("[auth.geoip] is not a table")),
+        None => return Err(invalid("[auth.geoip].path is missing")),
+    };
+
+    let notify_token = match table(&doc, "notify")?.and_then(|n| n.get("gotify")) {
+        Some(toml::Value::Table(t)) => opt_str(t, "token_file", "[notify.gotify].token_file")?
+            .map(|v| resolve(config_dir, &v, "[notify.gotify].token_file"))
+            .transpose()?,
+        _ => None,
+    };
+    if let Some(file) = &notify_token
+        && !file.is_file()
+    {
+        return Err(CtlError::Other(format!(
+            "native_notify_token_missing: {}",
+            file.display()
+        )));
+    }
+
+    let dictation = table(&doc, "dictation")?;
+    let dictation_enabled = match dictation {
+        Some(t) => opt_bool(t, "enabled", "[dictation].enabled")?.unwrap_or(true),
+        None => true,
+    };
+    let speech_socket = if dictation_enabled {
+        let configured = match dictation {
+            Some(t) => opt_str(t, "socket", "[dictation].socket")?,
+            None => None,
+        };
+        let socket = match configured {
+            Some(value) => resolve(config_dir, &value, "[dictation].socket")?,
+            None => PathBuf::from(DEFAULT_SPEECH_SOCKET),
+        };
+        // Сокета может не быть: диктовка мягкая, хаб без неё работает.
+        Some(socket)
+    } else {
+        None
+    };
+
+    let tls_cert = path_key("tls_cert")?;
+    let tls_key = path_key("tls_key")?;
+    let tls_ca = match doc.get("tls_ca") {
+        None => None,
+        Some(toml::Value::String(_)) => Some(path_key("tls_ca")?),
+        Some(_) => return Err(invalid("tls_ca is not a string")),
+    };
+    for (key, path) in [("tls_cert", &tls_cert), ("tls_key", &tls_key)] {
+        if !path.is_file() {
+            return Err(CtlError::Other(format!(
+                "native_tls_missing: {key} {}",
+                path.display()
+            )));
+        }
+    }
+    // Ключ УЦ нужен только `tls add-name`: без него сертификат не перевыпустить.
+    // Лежит рядом с сертификатом УЦ или в каталоге установщика `etc/canterlot/ca`.
+    let ca_key = tls_ca
+        .as_ref()
+        .and_then(|ca| ca.parent())
+        .map(|dir| dir.join("ca.key"))
+        .filter(|path| path.is_file())
+        .or_else(|| Some(config_dir.join("ca/ca.key")).filter(|path| path.is_file()));
+
+    let grpc = match table(&doc, "enroll")? {
+        Some(t) => match opt_str(t, "grpc_endpoint", "[enroll].grpc_endpoint")? {
+            Some(text) => parse_endpoint(&text, "[enroll].grpc_endpoint")?,
+            None => endpoint_from_listen(&grpc_listen, grpc_listen_port)?,
+        },
+        None => endpoint_from_listen(&grpc_listen, grpc_listen_port)?,
+    };
+
+    let cert_pem = std::fs::read_to_string(&tls_cert)?;
+    let hub_names = canterlot_pki::cert_names(&cert_pem).unwrap_or_default();
+
+    Ok(NativeInstall {
+        config: config.to_path_buf(),
+        doc,
+        db_url_file,
+        db,
+        proxy_secret,
+        tls: Tls {
+            cert: tls_cert,
+            key: tls_key,
+            ca_cert: tls_ca,
+            ca_key,
+        },
+        manifest,
+        attachments,
+        geoip,
+        notify_token,
+        speech_socket,
+        origin,
+        rp_id,
+        grpc,
+        grpc_listen_port,
+        front_ip,
+        owner_login,
+        hub_names,
+    })
+}
+
+fn path_key_string(doc: &toml::Table, key: &str) -> Result<String, CtlError> {
+    match doc.get(key) {
+        Some(toml::Value::String(s)) => Ok(s.clone()),
+        Some(_) => Err(invalid(format!("{key} is not a string"))),
+        None => Err(invalid(format!("{key} is missing"))),
+    }
+}
+
+/// Точка gRPC из адреса прослушивания: точка публикации не может быть пустым адресом.
+fn endpoint_from_listen(listen: &str, port: u16) -> Result<Endpoint, CtlError> {
+    let (host, _) = listen
+        .rsplit_once(':')
+        .ok_or_else(|| invalid(format!("grpc_listen = {listen} is not address:port")))?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let ip: std::net::IpAddr = bare
+        .parse()
+        .map_err(|_| invalid(format!("grpc_listen = {listen} is not an address")))?;
+    if ip.is_unspecified() {
+        return Err(unsupported(format!(
+            "grpc_listen = {listen} binds every address; pass --grpc-endpoint host:port"
+        )));
+    }
+    Ok(Endpoint {
+        text: format!("{host}:{port}"),
+        port,
+    })
+}
+
+/// Итог записи нового `hub.toml` для контейнера: нативная конфигурация с путями раскладки.
+/// Всё, что перенос не меняет, сохраняется как есть.
+pub fn render_hub_toml(native: &NativeInstall, v: &Version) -> String {
+    let mut doc = native.doc.clone();
+    let mut set = |key: &str, value: &str| {
+        doc.insert(key.into(), toml::Value::String(value.into()));
+    };
+    set("database_url_file", "/etc/canterlot/hub/db.url");
+    set("grpc_listen", "0.0.0.0:7443");
+    set("tls_cert", "/etc/canterlot/hub/tls/hub.crt");
+    set("tls_key", "/etc/canterlot/hub/tls/hub.key");
+    set("tls_ca", "/etc/canterlot/hub/tls/ca.crt");
+    set("manifest", "/etc/canterlot/manifest/installation.toml");
+
+    let http = doc
+        .entry("http")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if let toml::Value::Table(http) = http {
+        http.insert("listen".into(), toml::Value::String("0.0.0.0:8080".into()));
+        http.insert(
+            "trusted_proxies".into(),
+            toml::Value::Array(vec![toml::Value::String(
+                crate::render::COMPOSE_SUBNET.into(),
+            )]),
+        );
+        http.insert(
+            "proxy_secret_file".into(),
+            toml::Value::String("/etc/canterlot/hub/proxy.secret".into()),
+        );
+    }
+    // Каталоги данных остаются нативными: compose монтирует их по тем же путям.
+    if let Some(toml::Value::Table(attachments)) = doc.get_mut("attachments") {
+        attachments.insert(
+            "blob_dir".into(),
+            toml::Value::String(native.attachments.display().to_string()),
+        );
+    }
+    if let Some(toml::Value::Table(auth)) = doc.get_mut("auth") {
+        if auth.get("origin").is_none() {
+            auth.insert("origin".into(), toml::Value::String(native.origin.clone()));
+        }
+        if let Some(toml::Value::Table(geoip)) = auth.get_mut("geoip") {
+            geoip.insert(
+                "path".into(),
+                toml::Value::String(native.geoip.display().to_string()),
+            );
+        }
+    }
+    if let Some(toml::Value::Table(notify)) = doc.get_mut("notify")
+        && let Some(toml::Value::Table(gotify)) = notify.get_mut("gotify")
+        && let Some(token) = &native.notify_token
+    {
+        gotify.insert(
+            "token_file".into(),
+            toml::Value::String(token.display().to_string()),
+        );
+    }
+    if let Some(socket) = &native.speech_socket
+        && v.key() > crate::render::LAST_HUB_WITHOUT_DICTATION
+    {
+        let dictation = doc
+            .entry("dictation")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(dictation) = dictation {
+            dictation.insert("enabled".into(), toml::Value::Boolean(true));
+            dictation.insert(
+                "socket".into(),
+                toml::Value::String(socket.display().to_string()),
+            );
+        }
+    }
+    if v.key() > crate::render::LAST_HUB_WITHOUT_DEPLOYMENT {
+        let deployment = doc
+            .entry("deployment")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(deployment) = deployment {
+            deployment.insert("kind".into(), toml::Value::String("installer".into()));
+        }
+    }
+    let mut out = String::from(
+        "# Generated by canterlot adopt from the native /etc/canterlot/hub.toml; rewritten on every update.\n",
+    );
+    out.push_str(&toml::to_string_pretty(&doc).unwrap_or_default());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn layout(root: &Path) -> Layout {
+        Layout::new(root.to_path_buf(), None)
+    }
+
+    fn write(path: &Path, text: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+
+    fn native(root: &Path) -> PathBuf {
+        let dir = root.join("etc/canterlot");
+        write(
+            &dir.join("db.url"),
+            "postgres://canterlot:s3cr%40t@127.0.0.1:5432/canterlot\n",
+        );
+        write(&dir.join("proxy.secret"), "proxy-secret-bytes");
+        write(&dir.join("hub.toml"), NATIVE);
+        let ca = crate::tls::new_ca().unwrap();
+        crate::tls::save_ca(&layout(root), &ca).unwrap();
+        let (cert, key) = crate::tls::issue_hub_cert(
+            &ca,
+            &crate::tls::hub_names(&["hub.example.internal".into()]),
+        )
+        .unwrap();
+        write(&dir.join("tls/hub.crt"), &cert);
+        write(&dir.join("tls/hub.key"), &key);
+        write(&dir.join("tls/ca.crt"), &ca.cert_pem);
+        write(
+            &dir.join("manifest/installation.toml"),
+            "installation_id = \"00000000-0000-7000-8000-000000000001\"\nrestore_generation = \"00000000-0000-7000-8000-000000000002\"\nrestore_in_progress = false\n",
+        );
+        fs::create_dir_all(dir.join("attachments")).unwrap();
+        write(&dir.join("geoip/dbip-city-lite.mmdb"), "geo");
+        write(&dir.join("gotify.token"), "token");
+        dir.join("hub.toml")
+    }
+
+    const NATIVE: &str = r#"database_url_file = "db.url"
+grpc_listen = "192.0.2.10:7443"
+tls_cert = "tls/hub.crt"
+tls_key = "tls/hub.key"
+tls_ca = "tls/ca.crt"
+manifest = "manifest/installation.toml"
+
+[timers]
+handshake = "10s"
+
+[http]
+listen = "192.0.2.10:8080"
+trusted_proxies = ["192.0.2.20/32"]
+owner_login = "owner"
+allowed_origins = ["https://chat.example.com"]
+proxy_secret_file = "proxy.secret"
+
+[http.ws]
+max_subscriptions = 16
+
+[auth]
+rp_id = "chat.example.com"
+
+[auth.geoip]
+path = "geoip/dbip-city-lite.mmdb"
+
+[attachments]
+blob_dir = "attachments"
+
+[notify.gotify]
+url = "https://gotify.example.com"
+token_file = "gotify.token"
+
+[dictation]
+enabled = true
+socket = "/run/canterlot-speech/speech.sock"
+
+[enroll]
+grpc_endpoint = "hub.example.internal:7444"
+
+[limits]
+weekly_reserve_pct = 95
+"#;
+
+    #[test]
+    fn reads_every_native_setting_and_resolves_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        let got = read(&layout(root)).unwrap();
+        assert_eq!(got.db.database, "canterlot");
+        assert_eq!(got.db.password, "s3cr@t");
+        assert_eq!(
+            got.db.compose_url().unwrap(),
+            "postgres://canterlot:s3cr%40t@postgres:5432/canterlot"
+        );
+        assert_eq!(got.origin, "https://chat.example.com");
+        assert_eq!(got.rp_id.as_deref(), Some("chat.example.com"));
+        assert_eq!(got.grpc.text, "hub.example.internal:7444");
+        assert_eq!(got.grpc.port, 7444);
+        assert_eq!(got.grpc_listen_port, 7443);
+        assert_eq!(
+            got.front_ip,
+            "192.0.2.20".parse::<std::net::IpAddr>().unwrap()
+        );
+        assert_eq!(got.owner_login, "owner");
+        assert_eq!(got.attachments, root.join("etc/canterlot/attachments"));
+        assert_eq!(
+            got.geoip,
+            root.join("etc/canterlot/geoip/dbip-city-lite.mmdb")
+        );
+        assert_eq!(
+            got.notify_token.as_deref(),
+            Some(root.join("etc/canterlot/gotify.token").as_path())
+        );
+        assert_eq!(
+            got.speech_socket.as_deref(),
+            Some(Path::new("/run/canterlot-speech/speech.sock"))
+        );
+        assert!(got.tls.ca_key.is_some());
+        assert!(got.hub_names.iter().any(|n| n == "hub.example.internal"));
+
+        // То, что перенос не меняет, остаётся в новом файле; пути — раскладки.
+        let doc = render_hub_toml(&got, &Version::parse("2.0.0").unwrap());
+        let doc: toml::Table = toml::from_str(&doc).unwrap();
+        assert_eq!(doc["limits"]["weekly_reserve_pct"].as_integer(), Some(95));
+        assert_eq!(
+            doc["http"]["ws"]["max_subscriptions"].as_integer(),
+            Some(16)
+        );
+        assert_eq!(doc["timers"]["handshake"].as_str(), Some("10s"));
+        assert_eq!(doc["grpc_listen"].as_str(), Some("0.0.0.0:7443"));
+        assert_eq!(
+            doc["attachments"]["blob_dir"].as_str(),
+            Some(got.attachments.to_string_lossy().as_ref())
+        );
+        assert_eq!(doc["deployment"]["kind"].as_str(), Some("installer"));
+        assert_eq!(
+            doc["dictation"]["socket"].as_str(),
+            Some("/run/canterlot-speech/speech.sock")
+        );
+    }
+
+    #[test]
+    fn unknown_top_level_settings_are_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let text = fs::read_to_string(&config).unwrap()
+            + "\n[telemetry]\nendpoint = \"https://collector.example.com\"\n";
+        fs::write(&config, text).unwrap();
+        match read(&layout(root)) {
+            Err(CtlError::NativeConfigUnsupported(text)) => {
+                assert!(text.contains("[telemetry]"), "{text}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refuses_settings_the_move_cannot_carry() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "trusted_proxies = [\"192.0.2.20/32\", \"192.0.2.21/32\"]",
+                "trusted_proxies has 2",
+            ),
+            (
+                "trusted_proxies = [\"192.0.2.0/24\"]",
+                "not a single address",
+            ),
+        ];
+        for (line, needle) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let config = native(root);
+            let text = fs::read_to_string(&config)
+                .unwrap()
+                .replace("trusted_proxies = [\"192.0.2.20/32\"]", line);
+            fs::write(&config, text).unwrap();
+            let err = read(&layout(root)).unwrap_err();
+            assert!(err.to_string().contains(needle), "{line}: {err}");
+        }
+    }
+
+    #[test]
+    fn restore_in_progress_refuses_before_anything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        write(
+            &root.join("etc/canterlot/manifest/installation.toml"),
+            "installation_id = \"x\"\nrestore_in_progress = true\n",
+        );
+        assert!(matches!(
+            read(&layout(root)),
+            Err(CtlError::RestoreInProgress)
+        ));
+    }
+
+    #[test]
+    fn manifest_inside_a_restore_path_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        let backup = root.join("var/lib/canterlot/backups/installation.toml");
+        write(&backup, "installation_id = \"x\"\n");
+        let config = root.join("etc/canterlot/hub.toml");
+        let text = fs::read_to_string(&config).unwrap().replace(
+            "manifest = \"manifest/installation.toml\"",
+            &format!("manifest = \"{}\"", backup.display()),
+        );
+        fs::write(&config, text).unwrap();
+        let err = read(&layout(root)).unwrap_err();
+        assert!(err.to_string().contains("restore path"), "{err}");
+    }
+
+    #[test]
+    fn wildcard_listen_needs_an_explicit_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let text = fs::read_to_string(&config)
+            .unwrap()
+            .replace(
+                "grpc_listen = \"192.0.2.10:7443\"",
+                "grpc_listen = \"0.0.0.0:7443\"",
+            )
+            .replace("grpc_endpoint = \"hub.example.internal:7444\"", "");
+        fs::write(&config, text).unwrap();
+        let err = read(&layout(root)).unwrap_err();
+        assert!(err.to_string().contains("--grpc-endpoint"), "{err}");
+    }
+
+    #[test]
+    fn fingerprint_changes_with_the_source_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        let first = read(&layout(root)).unwrap();
+        let config = root.join("etc/canterlot/hub.toml");
+        let text = fs::read_to_string(&config)
+            .unwrap()
+            .replace("owner_login = \"owner\"", "owner_login = \"admin\"");
+        fs::write(&config, text).unwrap();
+        let second = read(&layout(root)).unwrap();
+        assert_ne!(first.fingerprint(), second.fingerprint());
+        assert_eq!(first.fingerprint(), first.clone().fingerprint());
+    }
+
+    #[test]
+    fn render_is_deterministic_and_keeps_secret_out_of_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        let native = read(&layout(root)).unwrap();
+        let v = Version::parse("2.0.0").unwrap();
+        let one = render_hub_toml(&native, &v);
+        let two = render_hub_toml(&native, &v);
+        assert_eq!(one, two);
+        assert!(!one.contains("s3cr@t"), "{one}");
+        // Файл разбирается как hub.toml целевого хаба.
+        let _: toml::Table = toml::from_str(&one).unwrap();
+    }
+
+    #[test]
+    fn database_url_must_be_the_local_canterlot_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        for (url, needle) in [
+            (
+                "postgres://canterlot:pw@db.example.internal:5432/canterlot",
+                "not the local cluster",
+            ),
+            (
+                "postgres://canterlot:pw@127.0.0.1:5432/other",
+                "is not canterlot",
+            ),
+            (
+                "postgres://another:pw@127.0.0.1:5432/canterlot",
+                "user another",
+            ),
+        ] {
+            fs::write(root.join("etc/canterlot/db.url"), url).unwrap();
+            let err = read(&layout(root)).unwrap_err();
+            assert!(err.to_string().contains(needle), "{url}: {err}");
+        }
+    }
+}

@@ -110,6 +110,10 @@ pub enum CtlError {
     ConfirmationRequired(String),
     #[error("bad_name: {0}")]
     BadName(String),
+    #[error("native_config_unsupported: {0}")]
+    NativeConfigUnsupported(String),
+    #[error("native_config_invalid: {0}")]
+    NativeConfigInvalid(String),
     #[error("cancelled")]
     Cancelled,
     #[error(

@@ -35,10 +35,10 @@ const INSTALLER_PROXY_SECRET: &str = "/run/secrets/canterlot-proxy";
 const AIO_PROXY_SECRET: &str = "/run/secrets/proxy/secret";
 /// Последний выпуск, хаб которого не знает `[deployment]`: он отверг бы такой hub.toml
 /// (`deny_unknown_fields`), а утилита умеет ставить и прежние выпуски (`--version`).
-const LAST_HUB_WITHOUT_DEPLOYMENT: (u64, u64, u64) = (1, 69, 0);
+pub const LAST_HUB_WITHOUT_DEPLOYMENT: (u64, u64, u64) = (1, 69, 0);
 /// Последний выпуск, хаб которого не знает `[dictation]` (таблица появилась в 1.34.0):
 /// старый конфиг с ней не стартует, поэтому для прежних версий она не пишется.
-const LAST_HUB_WITHOUT_DICTATION: (u64, u64, u64) = (1, 33, 0);
+pub const LAST_HUB_WITHOUT_DICTATION: (u64, u64, u64) = (1, 33, 0);
 /// Пример адреса PWA, с которым выпуск публикует `canterlot-csp-X.txt`.
 const CSP_SAMPLE_WSS: &str = "wss://chat.example.com";
 

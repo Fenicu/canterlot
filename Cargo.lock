@@ -524,6 +524,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "pem",
+ "percent-encoding",
  "reqwest",
  "rustix",
  "rustls",

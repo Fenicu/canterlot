@@ -4,6 +4,7 @@
 // Ошибки busy и unfinished несут запись операции: этот состав зафиксирован контрактом.
 #![allow(clippy::result_large_err)]
 
+pub mod adopt;
 pub mod cli;
 pub mod db;
 pub mod dictation;
