@@ -866,6 +866,24 @@ async fn workdir_must_canonicalize_to_itself_inside_the_allowed_roots() {
     );
 }
 
+/// На замке `flock` файла кто-то ждёт: в `/proc/locks` ожидающий стоит строкой со стрелкой,
+/// а файл назван номером устройства и inode.
+fn flock_has_waiter(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(inode) = fs::metadata(path).map(|meta| meta.ino()) else {
+        return false;
+    };
+    let suffix = format!(":{inode}");
+    fs::read_to_string("/proc/locks")
+        .unwrap()
+        .lines()
+        .filter(|line| line.contains("->") && line.contains("FLOCK"))
+        .any(|line| {
+            line.split_whitespace()
+                .any(|field| field.ends_with(&suffix))
+        })
+}
+
 /// Исполняемый файл-обёртка: тот же воркер, но оболочка попытки останавливается перед
 /// созданием процесса команды (тестовый шов `CANTERLOT_JOB_SHIM_PAUSE`).
 fn pausing_shim(dir: &Path) -> String {
@@ -987,7 +1005,7 @@ async fn cancel_is_serialized_with_process_creation_and_leaves_no_survivor() {
     // может сохраниться в этом окне: иначе команда стартовала бы после сохранённой отмены.
     let manager = harness.manager.clone();
     let cancel_id = id.clone();
-    let mut cancel = tokio::spawn(async move {
+    let cancel = tokio::spawn(async move {
         manager
             .cancel(&Harness::envelope(Kind::CancelInPlaceJob(
                 CancelInPlaceJob {
@@ -997,18 +1015,27 @@ async fn cancel_is_serialized_with_process_creation_and_leaves_no_survivor() {
             )))
             .await
     });
-    let early = tokio::time::timeout(Duration::from_millis(300), &mut cancel).await;
+    let lock = dir.join("start.lock");
+    harness
+        .wait("the cancel to queue behind the start lock", || {
+            flock_has_waiter(&lock)
+        })
+        .await;
     assert!(
-        early.is_err(),
+        !cancel.is_finished() && !dir.join("cancel").exists(),
         "a cancel must not be persisted between the last check and the process creation"
     );
-    assert!(!dir.join("cancel").exists());
     fs::write(dir.join("pause_release"), b"").unwrap();
     cancel.await.unwrap().unwrap();
 
     // Отмена сохранена после создания процесса: группа убрана, живых не осталось.
     let finished = harness.finished(&id).await;
-    assert_eq!(finished.outcome, JobOutcome::Canceled as i32);
+    assert_eq!(
+        finished.outcome,
+        JobOutcome::Canceled as i32,
+        "exit code {:?}",
+        finished.exit_code
+    );
     let leader = fs::read_to_string(dir.join("pid"))
         .unwrap()
         .split_whitespace()
