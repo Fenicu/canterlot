@@ -1668,20 +1668,20 @@ impl Job<'_> {
         }
 
         let hub = self.layout.hub_etc();
-        install::chown(
-            self.runner,
-            &format!("0:{}", state.hub_gid),
-            &[
-                hub.clone(),
-                hub.join("tls"),
-                hub.join("db.url"),
-                hub.join("proxy.secret"),
-                hub.join("hub.toml"),
-                hub.join("tls/hub.crt"),
-                hub.join("tls/hub.key"),
-            ],
-        )
-        .await?;
+        let mut hub_group = vec![
+            hub.clone(),
+            hub.join("tls"),
+            hub.join("db.url"),
+            hub.join("proxy.secret"),
+            hub.join("hub.toml"),
+            hub.join("tls/hub.crt"),
+            hub.join("tls/hub.key"),
+        ];
+        // Хаб читает УЦ при старте: без группы файл `0640` от root ему недоступен.
+        if native.tls.ca_cert.is_some() {
+            hub_group.push(hub.join("tls/ca.crt"));
+        }
+        install::chown(self.runner, &format!("0:{}", state.hub_gid), &hub_group).await?;
         // Каталог манифеста службы остаётся её: хаб при необходимости создаст в нём файл.
         let manifest_dir_owner = if manifest_same {
             format!("{unit_user}:{}", state.hub_gid)

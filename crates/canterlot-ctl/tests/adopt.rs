@@ -135,6 +135,9 @@ struct World {
     native_rows: BTreeMap<String, u64>,
     /// Содержимое последнего дампа: восстановление льёт именно его, а не нативную базу.
     dump_rows: BTreeMap<String, u64>,
+    /// Владелец файлов после `chown`: файлы без записи принадлежат `0:0`, как созданные
+    /// установщиком от root.
+    owners: BTreeMap<PathBuf, (u32, u32)>,
     /// Строки таблиц по базам: база без строки `installation` не читается как установка.
     rows: BTreeMap<String, BTreeMap<String, u64>>,
     dump_count: usize,
@@ -167,6 +170,7 @@ impl World {
                 .map(|(name, count)| ((*name).into(), *count))
                 .collect(),
             dump_rows: BTreeMap::new(),
+            owners: BTreeMap::new(),
             rows: BTreeMap::new(),
             dump_count: 0,
             restore_count: 0,
@@ -249,7 +253,14 @@ impl World {
     fn handle(&mut self, cmd: &Cmd) -> Option<Output> {
         match cmd.program.as_str() {
             "df" => ok("Avail\n999999999999\n"),
-            "chown" | "chgrp" | "chmod" => self.must_exist(cmd),
+            "chown" => {
+                let out = self.must_exist(cmd);
+                if out.as_ref().is_some_and(|o| o.status == 0) {
+                    self.record_owner(cmd);
+                }
+                out
+            }
+            "chgrp" | "chmod" => self.must_exist(cmd),
             "stat" => self.stat(cmd),
             "systemctl" => self.systemctl(cmd),
             "runuser" => self.runuser(cmd),
@@ -279,6 +290,45 @@ impl World {
             }
         }
         ok("")
+    }
+
+    /// `chown -h <uid>:<gid> -- <path>…`; пустая часть оставляет прежнее значение.
+    fn record_owner(&mut self, cmd: &Cmd) {
+        let Some(start) = cmd.args.iter().position(|a| a == "--") else {
+            return;
+        };
+        let Some(spec) = cmd.args.get(start.saturating_sub(1)) else {
+            return;
+        };
+        let (user, group) = spec.split_once(':').unwrap_or((spec, ""));
+        for path in &cmd.args[start + 1..] {
+            let entry = self.owners.entry(PathBuf::from(path)).or_insert((0, 0));
+            if let Ok(uid) = user.parse() {
+                entry.0 = uid;
+            }
+            if let Ok(gid) = group.parse() {
+                entry.1 = gid;
+            }
+        }
+    }
+
+    /// Доступ на чтение для процесса с данным uid и gid по правам файла на диске и
+    /// владельцу, записанному `chown`.
+    fn readable_by(&self, path: &Path, uid: u32, gid: u32) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        let mode = meta.permissions().mode();
+        let (owner, group) = self.owners.get(path).copied().unwrap_or((0, 0));
+        let bit = if uid == owner {
+            0o400
+        } else if gid == group {
+            0o040
+        } else {
+            0o004
+        };
+        mode & bit != 0
     }
 
     fn stat(&mut self, cmd: &Cmd) -> Option<Output> {
@@ -1151,6 +1201,28 @@ async fn prepare_refuses_a_compose_file_that_does_not_validate() {
     ));
     assert!(fx.world().native_hub, "no native unit was stopped");
     assert!(!web::maintenance_flag(&fx.layout).exists());
+}
+
+#[tokio::test]
+async fn the_container_hub_can_read_everything_it_loads_at_startup() {
+    use canterlot_ctl::render::{HUB_GID, HUB_UID};
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let hub = fx.layout.hub_etc();
+    let world = fx.world();
+    for file in [
+        "hub.toml",
+        "db.url",
+        "proxy.secret",
+        "tls/hub.crt",
+        "tls/hub.key",
+        "tls/ca.crt",
+    ] {
+        assert!(
+            world.readable_by(&hub.join(file), HUB_UID, HUB_GID),
+            "{file} must be readable as {HUB_UID}:{HUB_GID}"
+        );
+    }
 }
 
 #[tokio::test]
