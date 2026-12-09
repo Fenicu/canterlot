@@ -123,6 +123,17 @@ pub struct AdoptDetails {
     /// дамп допускается к восстановлению.
     #[serde(default)]
     pub dump_accepted: bool,
+    /// Шаги `admit` после точки фиксации: каждый записывается, когда выполнен, и повтор
+    /// после сбоя не возвращается к уже пройденному (в том числе к запросу к нативной
+    /// базе, которой после выключения `postgresql` уже нет).
+    #[serde(default)]
+    pub admit_published: bool,
+    #[serde(default)]
+    pub others_checked: bool,
+    #[serde(default)]
+    pub native_hub_disabled: bool,
+    #[serde(default)]
+    pub native_pg_disabled: bool,
     /// Точка фиксации `admit`: с этого момента отката нет.
     #[serde(default)]
     pub committed: bool,

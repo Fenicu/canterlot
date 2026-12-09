@@ -2190,22 +2190,31 @@ impl Job<'_> {
     // ---- точка фиксации и отказ ------------------------------------------------------
 
     /// Точка фиксации. Пока обслуживание включено, откат ещё возможен; с записанной
-    /// точки фиксации перед публикацией gRPC — только вперёд.
+    /// точки фиксации перед публикацией gRPC — только вперёд. Каждый шаг после неё
+    /// записывается, и повтор доводит остаток, не возвращаясь к пройденному.
     async fn admit_phase(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         match rec.phase.as_str() {
-            "awaiting_admit" | "admit" => {}
+            "awaiting_admit" | "admit" | "admitted" => {}
             other => {
                 return Err(CtlError::Other(format!(
                     "adopt_not_ready: the operation is at phase {other}; run `canterlot adopt switch` first"
                 )));
             }
         }
-        // Нативный хаб, поднявшийся после дампа (перезагрузка посреди окна), мог
-        // записать в базу: публиковать устаревшую копию нельзя.
-        if !rec.details.adopt.committed {
+        if rec.phase == "admitted" {
+            // Сбой после записи `admitted`, до закрытия операции: публиковать нечего.
+            return self.complete_admit(rec);
+        }
+        if rec.details.adopt.committed {
+            self.recheck_native_fence(rec).await?;
+        } else {
+            // Нативный хаб, поднявшийся после дампа, мог записать в базу:
+            // публиковать устаревшую копию нельзя.
             self.refuse_if_native_restarted(rec).await?;
         }
-        self.advance(rec, "admit")?;
+        if rec.phase != "admit" {
+            self.advance(rec, "admit")?;
+        }
         // Точка фиксации записывается до публикации: после неё откат недопустим, и
         // сбой на публикации не должен возвращать запись к «ещё ограждено».
         rec.details.adopt.committed = true;
@@ -2213,6 +2222,9 @@ impl Job<'_> {
         self.checkpoint(rec)?;
         let target = self.target(rec)?;
         let result = async {
+            if rec.details.adopt.admit_published {
+                return Ok(());
+            }
             // gRPC публикуется до снятия обслуживания: иначе мутации дошли бы до хаба,
             // к которому не могут подключиться воркеры. Порядок — как в обновлении.
             run_ok(
@@ -2233,49 +2245,100 @@ impl Job<'_> {
                 compose(self.layout, &["up", "-d", "--no-deps", "caddy"]),
             )
             .await?;
-            web::clear_maintenance(self.layout)
+            web::clear_maintenance(self.layout)?;
+            rec.details.adopt.admit_published = true;
+            self.checkpoint(rec)
         }
         .await;
-        match result {
-            Ok(()) => {
-                // Базы нативного кластера выключаются только если в нём нет чужих:
-                // иначе `postgresql` остаётся включённой, и это называется.
-                let extra = self.native_other_databases().await?;
-                if !extra.is_empty() {
-                    return Err(CtlError::AdmitFailed(format!(
-                        "traffic is admitted, but the native cluster holds other databases ({}); postgresql is left running — move them and run `canterlot adopt admit` again",
-                        extra.join(", ")
-                    )));
-                }
-                for unit in [NATIVE_HUB_UNIT, NATIVE_PG_UNIT] {
-                    if let Err(err) = run_ok(
-                        self.runner,
-                        "systemctl disable",
-                        cmd("systemctl", &["disable", "--now", unit]),
-                    )
-                    .await
-                    {
-                        return Err(CtlError::AdmitFailed(format!(
-                            "traffic is admitted, but `systemctl disable --now {unit}` failed: {err}; run `canterlot adopt admit` again to finish (the database is kept)"
-                        )));
-                    }
-                }
-                // Тождество перенесённой базы достаётся следующему обновлению: без него
-                // `canterlot update` не смог бы сверить базу и отказал бы.
-                rec.db_identity = rec.details.adopt.moved_identity.clone();
-                self.advance(rec, "admitted")?;
-                self.finish(rec, OpResult::Done)
-            }
-            Err(err) => {
-                rec.details.warnings.push(format!("admit: {err}"));
-                // Фаза остаётся `admit`, а точка фиксации записана: повтор доводит
-                // публикацию, откат запрещён.
-                self.checkpoint(rec)?;
-                Err(CtlError::AdmitFailed(format!(
-                    "{err}; traffic is committed (forward-only), the database is kept; run `canterlot adopt admit` again to finish"
-                )))
-            }
+        if let Err(err) = result {
+            rec.details.warnings.push(format!("admit: {err}"));
+            // Фаза остаётся `admit`, а точка фиксации записана: повтор доводит
+            // публикацию, откат запрещён.
+            self.checkpoint(rec)?;
+            return Err(CtlError::AdmitFailed(format!(
+                "{err}; traffic is committed (forward-only), the database is kept; run `canterlot adopt admit` again to finish"
+            )));
         }
+        let retry = |what: String| {
+            CtlError::AdmitFailed(format!(
+                "traffic is admitted, but {what}; run `canterlot adopt admit` again to finish (the database is kept)"
+            ))
+        };
+        // Базы нативного кластера выключаются только если в нём нет чужих: иначе
+        // `postgresql` остаётся включённой, и это называется. После выключения службы
+        // кластер не опрашивается снова.
+        if !rec.details.adopt.others_checked {
+            let extra = self
+                .native_other_databases()
+                .await
+                .map_err(|err| retry(format!("the native cluster could not be checked ({err})")))?;
+            if !extra.is_empty() {
+                return Err(retry(format!(
+                    "the native cluster holds other databases ({}); postgresql is left running — move them",
+                    extra.join(", ")
+                )));
+            }
+            rec.details.adopt.others_checked = true;
+            self.checkpoint(rec)?;
+        }
+        for unit in [NATIVE_HUB_UNIT, NATIVE_PG_UNIT] {
+            let done = if unit == NATIVE_HUB_UNIT {
+                rec.details.adopt.native_hub_disabled
+            } else {
+                rec.details.adopt.native_pg_disabled
+            };
+            if done {
+                continue;
+            }
+            run_ok(
+                self.runner,
+                "systemctl disable",
+                cmd("systemctl", &["disable", "--now", unit]),
+            )
+            .await
+            .map_err(|err| retry(format!("`systemctl disable --now {unit}` failed: {err}")))?;
+            if unit == NATIVE_HUB_UNIT {
+                rec.details.adopt.native_hub_disabled = true;
+            } else {
+                rec.details.adopt.native_pg_disabled = true;
+            }
+            self.checkpoint(rec)?;
+        }
+        self.complete_admit(rec)
+    }
+
+    /// Последний шаг: тождество перенесённой базы достаётся следующему обновлению, без
+    /// него `canterlot update` не смог бы сверить базу и отказал бы.
+    fn complete_admit(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        rec.db_identity = rec.details.adopt.moved_identity.clone();
+        if rec.phase != "admitted" {
+            self.advance(rec, "admitted")?;
+        }
+        self.finish(rec, OpResult::Done)
+    }
+
+    /// Повтор после точки фиксации: нативный хаб не должен работать рядом с хабом
+    /// compose. Запуск после снимка не отменяет перенос (отката нет), но называется.
+    async fn recheck_native_fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        if self.native_hub_active().await? {
+            return Err(CtlError::Other(
+                "native_hub_active: canterlot-hub is running again after the traffic was committed; stop it (`systemctl stop canterlot-hub`) and run `canterlot adopt admit` again; whatever it wrote since the dump exists only in the native database"
+                    .into(),
+            ));
+        }
+        if self.native_state_changed(rec).await?
+            && !rec
+                .details
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("native_hub_ran_after_the_dump"))
+        {
+            rec.details.warnings.push(
+                "native_hub_ran_after_the_dump: canterlot-hub ran after the dump was taken; whatever it wrote then is not in the compose database".into(),
+            );
+            self.checkpoint(rec)?;
+        }
+        Ok(())
     }
 
     /// Возврат к нативной установке: допустим только до точки фиксации. Нативная база не

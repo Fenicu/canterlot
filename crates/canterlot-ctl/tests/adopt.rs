@@ -124,6 +124,9 @@ struct World {
     native_hub: bool,
     /// Юнит `canterlot-hub` включён: перезагрузка хоста поднимает только включённый.
     hub_enabled: bool,
+    /// Служба `postgresql` нативной установки: после её выключения нативная база
+    /// недоступна, и любой запрос к ней падает.
+    pg_running: bool,
     /// Хаб запускается снова посреди следующего дампа (один раз): после снимка в
     /// нативную базу успевает попасть запись.
     restart_during_dump: bool,
@@ -169,6 +172,7 @@ impl World {
             layout,
             native_hub: true,
             hub_enabled: true,
+            pg_running: true,
             restart_during_dump: false,
             active_since: "native-hub-boot-1".into(),
             compose_hub: None,
@@ -392,7 +396,11 @@ impl World {
             };
         }
         if has(cmd, &["is-active", "postgresql"]) {
-            return ok("active\n");
+            return if self.pg_running {
+                ok("active\n")
+            } else {
+                Some(Output::failed(3, "inactive"))
+            };
         }
         if has(cmd, &["stop", "canterlot-hub"]) {
             self.events
@@ -409,6 +417,7 @@ impl World {
         }
         if has(cmd, &["start", "postgresql"]) {
             self.events.push("start native postgresql".into());
+            self.pg_running = true;
             return ok("");
         }
         if has(cmd, &["disable", "--now", "canterlot-hub"]) {
@@ -423,6 +432,11 @@ impl World {
         }
         if has(cmd, &["disable", "--now", "postgresql"]) {
             self.events.push("disable postgresql".into());
+            self.pg_running = false;
+            if self.fail.remove("disable_pg_after") {
+                // Служба остановлена, но команда вернула ошибку (например, на ссылках).
+                return Some(Output::failed(1, "simulated failure"));
+            }
             return ok("");
         }
         failed()
@@ -446,6 +460,10 @@ impl World {
 
     fn native_psql(&mut self, cmd: &Cmd) -> Option<Output> {
         let sql = stdin(cmd);
+        if !self.pg_running {
+            self.events.push("native psql while stopped".into());
+            return failed();
+        }
         if sql.contains("pg_database_size") {
             return ok("1024\n");
         }
@@ -1695,6 +1713,108 @@ async fn admit_that_cannot_disable_is_forward_only_and_retries() {
     assert!(report.succeeded(), "{report}");
     assert_eq!(report.record.result, Some(OpResult::Done));
     assert!(!fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_reboot_between_the_commit_and_the_public_up_does_not_start_the_native_hub() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    let crashed = fx
+        .crash(
+            AdoptPhase::Admit,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["up"])
+                    && cmd.args.iter().any(|a| a == "hub")
+                    && !cmd.args.iter().any(|a| a.ends_with("compose.fenced.yaml"))
+            }),
+        )
+        .await;
+    assert!(crashed);
+    fx.world().reboot();
+    assert!(
+        !fx.world().native_hub,
+        "the fenced unit stays down across the reboot"
+    );
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert_eq!(report.record.result, Some(OpResult::Done), "{report}");
+    assert!(!fx.events().iter().any(|e| e == "native hub restarted"));
+}
+
+#[tokio::test]
+async fn a_retried_admit_rechecks_the_native_hub() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    let crashed = fx
+        .crash(
+            AdoptPhase::Admit,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["up"])
+                    && cmd.args.iter().any(|a| a == "hub")
+                    && !cmd.args.iter().any(|a| a.ends_with("compose.fenced.yaml"))
+            }),
+        )
+        .await;
+    assert!(crashed);
+    // Кто-то запустил нативный хаб вручную, пока admit стоял на точке фиксации.
+    fx.world().restart_native_hub();
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert!(err.to_string().contains("native_hub_active"), "{err}");
+    assert!(
+        !fx.events().iter().any(|e| e.contains("public")),
+        "nothing is published beside a running native hub"
+    );
+    fx.world().native_hub = false;
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert_eq!(report.record.result, Some(OpResult::Done), "{report}");
+    assert!(
+        report
+            .record
+            .details
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("native_hub_ran_after_the_dump")),
+        "{:?}",
+        report.record.details.warnings
+    );
+}
+
+#[tokio::test]
+async fn a_crash_after_admitted_is_finished_without_publishing_again() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.run(AdoptPhase::Admit).await;
+    let publishes = |fx: &Fixture| fx.events().iter().filter(|e| e.contains("public")).count();
+    assert_eq!(publishes(&fx), 1);
+    // Процесс умер между записью `admitted` и закрытием операции.
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(rec.history.iter().any(|(_, phase)| phase == "admitted"));
+    rec.phase = "admitted".into();
+    rec.result = None;
+    rec.db_identity = None;
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert_eq!(report.record.result, Some(OpResult::Done), "{report}");
+    assert!(report.record.db_identity.is_some());
+    assert_eq!(publishes(&fx), 1, "no second publication");
+}
+
+#[tokio::test]
+async fn a_retry_after_the_native_postgres_stopped_does_not_query_it() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.world().fail.insert("disable_pg_after");
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert!(err.to_string().contains("admitted"), "{err}");
+    assert!(!fx.world().pg_running);
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert_eq!(report.record.result, Some(OpResult::Done), "{report}");
+    assert!(
+        !fx.events().iter().any(|e| e == "native psql while stopped"),
+        "{:#?}",
+        fx.events()
+    );
 }
 
 #[tokio::test]
