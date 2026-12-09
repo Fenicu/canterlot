@@ -10,6 +10,8 @@
   import Sheet from '#lib/ui/Sheet.svelte';
   import type { LoginChange } from '#lib/stores/machines.svelte.js';
   import {
+    UNSUPPORTED_COMMAND,
+    UNSUPPORTED_HINT,
     accountLine,
     loginCountdown,
     loginReasonText,
@@ -173,6 +175,12 @@
     {#if error}<p class="error" role="alert">{error}</p>{/if}
     {#if !view}
       <p class="note">Читаю состояние входа</p>
+    {:else if !view.supported && view.unavailable_reason === 'capability_missing'}
+      <p data-login-unsupported>{UNSUPPORTED_HINT}</p>
+      <code class="command" data-login-command>{UNSUPPORTED_COMMAND}</code>
+      <Button onclick={() => void copy(UNSUPPORTED_COMMAND, 'command')}>
+        {copied === 'command' ? 'Скопировано' : 'Скопировать команду'}
+      </Button>
     {:else if !view.supported}
       <p data-login-unavailable>{loginReasonText(null, null, view.unavailable_reason) || 'Вход сейчас недоступен'}</p>
     {:else if view.state === 'pending'}
