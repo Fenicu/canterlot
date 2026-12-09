@@ -115,11 +115,20 @@
 		machine ?? (runtime && machineId ? (runtime.machines.items.get(machineId) ?? null) : null)
 	);
 	const authMark = $derived(opencodeAuthMark(resolvedMachine));
+	const loginChange = $derived(machineId ? (runtime?.machines.logins.get(machineId) ?? null) : null);
 	const sessionAuthFailed = $derived(
 		chat.activity?.state === 'failed' &&
 			(chat.activity.evidence as { reason?: string } | undefined)?.reason === 'auth_required'
 	);
-	const loginLost = $derived(Boolean(machineId) && (authMark.required || sessionAuthFailed));
+	// Удачный вход после падения снимает плашку упавшей сессии: продолжать её будет хаб.
+	const sessionAuthHealed = $derived(
+		loginChange?.state === 'complete' &&
+			Date.parse(loginChange.committed_at) >=
+				Date.parse((chat.activity?.since as string | undefined) ?? '0')
+	);
+	const loginLost = $derived(
+		Boolean(machineId) && (authMark.required || (sessionAuthFailed && !sessionAuthHealed))
+	);
 	const machineName = $derived(
 		resolvedMachine?.name ??
 			(chat.detail as { machine?: { name?: string } } | null)?.machine?.name ??

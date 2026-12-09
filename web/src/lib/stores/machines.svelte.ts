@@ -249,7 +249,6 @@ export class MachinesStore {
 					);
 					this.items.set(machine.id, { ...machine });
 				}
-				this.#sub?.resync();
 			}
 			return;
 		}
