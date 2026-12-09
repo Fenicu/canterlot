@@ -908,6 +908,16 @@ pub struct HarnessCatalog {
     pub goals: bool,
     /// Почему песочница харнесса не работает (сейчас только Codex); пусто — работает.
     pub sandbox_unavailable: &'static str,
+    /// Провайдеры с потерянным входом: их модели держатся прошлым списком.
+    pub auth_required: Vec<AuthRequired>,
+}
+
+/// Потерянный вход провайдера каталога: имя провайдера и причина пометки.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct AuthRequired {
+    pub provider: String,
+    /// Пусто — вход OpenCode потерян; `sso_required` — вход через SSO.
+    pub reason: String,
 }
 // Первая модель харнесса — выбор формы по умолчанию. `haiku[1m]` CLI отказывает в
 // `set_model`, поэтому у Haiku варианта 1M нет. Обычные варианты убраны из каталога,
@@ -946,6 +956,7 @@ pub fn catalog_with(
             settings_midsession_effort: true,
             goals: true,
             sandbox_unavailable: "",
+            auth_required: Vec::new(),
             permission_modes: vec!["owner", "ask", "bypass", "read_only"],
             models: CLAUDE_MODELS
                 .iter()
@@ -972,6 +983,7 @@ pub fn catalog_with(
             settings_midsession_effort: true,
             goals: true,
             sandbox_unavailable: catalog.sandbox_unavailable,
+            auth_required: Vec::new(),
             // Без песочницы режим «только чтение» не исполним: его не предлагают.
             permission_modes: ["owner", "ask", "bypass", "read_only"]
                 .into_iter()
@@ -993,6 +1005,7 @@ pub fn catalog_with(
             settings_midsession_effort: true,
             goals: false,
             sandbox_unavailable: "",
+            auth_required: Vec::new(),
             permission_modes: vec!["owner", "ask", "bypass", "read_only"],
             models: catalog
                 .models
@@ -1031,6 +1044,7 @@ pub fn catalog_with(
             settings_midsession_effort: true,
             goals: false,
             sandbox_unavailable: "",
+            auth_required: Vec::new(),
             permission_modes: vec!["owner", "ask", "bypass", "read_only"],
             models: vec![
                 ModelCatalog {
@@ -1311,6 +1325,7 @@ mod harness_list_tests {
             version: version(),
             models: vec![],
             available: vec![],
+            auth_required: vec![],
         };
         let pi = pi::catalog::PiCatalog {
             version: version(),

@@ -69,6 +69,16 @@ pub fn gated_report(mut report: MachineReport, capabilities: &[String]) -> Machi
     let catalog = capabilities
         .iter()
         .any(|capability| capability == crate::session::CAPABILITY_SLASH_CATALOG_V1);
+    // Старый хаб не знает пометки и маршрутизировал бы на мёртвые модели: её нет и в
+    // отчёте, хотя воркер держит список сам.
+    if !capabilities
+        .iter()
+        .any(|capability| capability == crate::session::CAPABILITY_OPENCODE_LOGIN_V1)
+    {
+        for harness in &mut report.harnesses {
+            harness.auth_required.clear();
+        }
+    }
     if versions && catalog {
         return report;
     }
@@ -165,6 +175,16 @@ pub fn build_report_with_extras(
                         .unwrap_or_default(),
                     permission_modes: c.permission_modes.iter().map(|s| (*s).into()).collect(),
                     sandbox_unavailable: c.sandbox_unavailable.into(),
+                    auth_required: c
+                        .auth_required
+                        .iter()
+                        .map(
+                            |mark| canterlot_proto::worker::v1::ProviderAuthRequirement {
+                                provider: mark.provider.clone(),
+                                reason: mark.reason.clone(),
+                            },
+                        )
+                        .collect(),
                     models: c
                         .models
                         .iter()

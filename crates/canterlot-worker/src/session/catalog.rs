@@ -138,6 +138,7 @@ impl CatalogState {
             version: catalog.version.clone(),
             models: opencode::catalog::select(&catalog.available, filter),
             available: Vec::new(),
+            auth_required: catalog.auth_required.clone(),
         });
         crate::adapter::catalog_with(
             config.claude_code.as_ref(),
@@ -473,6 +474,10 @@ pub(super) struct Catalogs {
     opencode_filter: Mutex<Option<Filter>>,
     /// Растёт с каждой сменой настройки: повторная проба идёт, не дожидаясь периода.
     filter_changes: watch::Sender<u64>,
+    /// Последние хорошие списки провайдеров с потерянным входом.
+    opencode_auth: Mutex<opencode::auth::Retained>,
+    /// Хаб согласовал `opencode_login_v1`: удержание списка и пометки включены.
+    opencode_login: Mutex<bool>,
 }
 
 impl Catalogs {
@@ -486,7 +491,57 @@ impl Catalogs {
             codex_pending: Mutex::new(None),
             opencode_filter: Mutex::new(None),
             filter_changes: watch::channel(0).0,
+            opencode_auth: Mutex::new(opencode::auth::Retained::default()),
+            opencode_login: Mutex::new(false),
         }
+    }
+
+    /// Задержанные списки с прошлого запуска: до первой пробы они уже должны быть.
+    pub(super) fn restore_opencode_auth(&self, config: &WorkerConfig) {
+        *self.opencode_auth.lock().expect("auth lock") =
+            opencode::auth::Retained::load(&config.data_dir);
+    }
+
+    /// Версия CLI входа, проверенная T0: только на ней объявляется `opencode_login_v1`.
+    pub(super) fn opencode_login_capable(&self, config: &WorkerConfig) -> bool {
+        let version = {
+            let state = self.state.lock().expect("catalog lock");
+            state
+                .opencode
+                .as_ref()
+                .map(|catalog| catalog.version.label().to_owned())
+        };
+        // Проба версии идёт раньше моделей: даже упавшая проба каталога оставляет версию.
+        let version = version.or_else(|| {
+            let cfg = config.opencode.as_ref()?;
+            crate::adapter::cli_version::remembered(&cfg.executable)
+                .map(|version| version.label().to_owned())
+        });
+        version
+            .and_then(|label| opencode::version::parse_version(&label).ok())
+            .is_some_and(|version| version == (2, 4, 1) || version == (2, 4, 6))
+    }
+
+    /// Хаб согласовал возможность входа. Включение сразу применяет удержание к нынешнему
+    /// каталогу: стартовая проба прошла до рукопожатия и могла вернуть пустой список.
+    pub(super) fn set_opencode_login(&self, config: &WorkerConfig, enabled: bool) {
+        {
+            let mut current = self.opencode_login.lock().expect("login lock");
+            if *current == enabled {
+                return;
+            }
+            *current = enabled;
+        }
+        if !enabled {
+            return;
+        }
+        {
+            let mut state = self.state.lock().expect("catalog lock");
+            if let Some(catalog) = state.opencode.as_mut() {
+                self.retain_locked(config, catalog);
+            }
+        }
+        self.emit(config);
     }
 
     /// Прежняя настройка из приложения; зовётся до стартовой пробы.
@@ -661,14 +716,18 @@ impl Catalogs {
         self.emit(config);
     }
 
-    pub(super) fn publish(&self, config: &WorkerConfig, state: CatalogState) {
+    pub(super) fn publish(&self, config: &WorkerConfig, mut state: CatalogState) {
+        if let Some(catalog) = state.opencode.as_mut() {
+            self.prepare(config, catalog);
+        }
         remember_opencode(config, state.opencode.as_ref());
         remember_codex(config, state.codex.as_ref());
         *self.state.lock().expect("catalog lock") = state;
         self.emit(config);
     }
 
-    pub(super) fn insert(&self, config: &WorkerConfig, slot: Slot) {
+    pub(super) fn insert(&self, config: &WorkerConfig, mut slot: Slot) {
+        self.prepare_slot(config, &mut slot);
         if let Slot::OpenCode { catalog, .. } = &slot {
             remember_opencode(config, Some(catalog));
         }
@@ -686,6 +745,74 @@ impl Catalogs {
             .opencode
             .as_ref()
             .is_some_and(|catalog| opencode::has_go(&catalog.available))
+    }
+
+    /// Удержание списка провайдеров с потерянным входом. Зовётся до сверки потерь и
+    /// записи слота: помеченный провайдер не считается пропавшим.
+    fn prepare(&self, config: &WorkerConfig, catalog: &mut opencode::OpenCodeCatalog) {
+        if !*self.opencode_login.lock().expect("login lock") {
+            return;
+        }
+        self.retain_locked(config, catalog);
+    }
+
+    fn prepare_slot(&self, config: &WorkerConfig, slot: &mut Slot) {
+        let Slot::OpenCode { catalog, .. } = slot else {
+            return;
+        };
+        self.prepare(config, catalog);
+    }
+
+    /// Дописать задержанные модели помеченных провайдеров и обновить их последние
+    /// хорошие списки. Пометку снимает проба без `needs_auth`; список моделей при этом
+    /// остаётся, пока провайдер есть в каталоге.
+    fn retain_locked(&self, config: &WorkerConfig, catalog: &mut opencode::OpenCodeCatalog) {
+        let mut retained = self.opencode_auth.lock().expect("auth lock");
+        let marked: BTreeMap<String, String> = catalog
+            .auth_required
+            .iter()
+            .map(|mark| (mark.provider.clone(), mark.reason.clone()))
+            .collect();
+        let mut present: BTreeSet<String> = BTreeSet::new();
+        let mut fresh: BTreeMap<String, Vec<ModelEntry>> = BTreeMap::new();
+        for entry in &catalog.available {
+            if let Some((provider, _)) = entry.id.split_once('/') {
+                present.insert(provider.to_owned());
+                fresh
+                    .entry(provider.to_owned())
+                    .or_default()
+                    .push(entry.clone());
+            }
+        }
+        for (provider, reason) in &marked {
+            retained.mark(provider, reason);
+            if !present.contains(provider) {
+                let kept = retained.models(provider);
+                if !kept.is_empty() {
+                    present.insert(provider.clone());
+                    catalog.available.extend(kept);
+                }
+            }
+        }
+        for (provider, models) in &fresh {
+            if !marked.contains_key(provider) {
+                retained.remember(provider, models.clone());
+                if let Some(entry) = retained.providers.get_mut(provider) {
+                    entry.reason.clear();
+                }
+            }
+        }
+        // Провайдер, пропавший без пометки, убирается как раньше: намеренный выход.
+        retained
+            .providers
+            .retain(|provider, _| present.contains(provider) || marked.contains_key(provider));
+        if let Err(error) = retained.save(&config.data_dir) {
+            tracing::warn!(
+                kind = "opencode_auth_store_failed",
+                reason = %error,
+                "cannot remember the retained OpenCode model list"
+            );
+        }
     }
 
     /// Нынешний вердикт Codex о песочнице — не ответ о машине.
@@ -744,7 +871,8 @@ impl Catalogs {
 
     /// Обновить слот после повторной пробы. Без изменений отчёт хабу не уходит:
     /// повторная проба того же каталога не шлёт новый отчёт машины.
-    pub(super) fn insert_if_changed(&self, config: &WorkerConfig, slot: Slot) -> bool {
+    pub(super) fn insert_if_changed(&self, config: &WorkerConfig, mut slot: Slot) -> bool {
+        self.prepare_slot(config, &mut slot);
         let filter = self.opencode_filter(config);
         let same = {
             let mut state = self.state.lock().expect("catalog lock");
@@ -972,7 +1100,10 @@ impl Refresh {
                 vec![owner.join("auth.json"), owner.join("models.json")]
             }
             Probe::OpenCode(cfg) => {
-                vec![opencode::auth_cli::stamp_path(cfg, &config.data_dir)]
+                vec![
+                    opencode::auth_cli::stamp_path(cfg, &config.data_dir),
+                    opencode::auth::reprobe_path(cfg, &config.data_dir),
+                ]
             }
             Probe::Codex(cfg) => vec![cfg.executable.clone()],
             Probe::Claude(_) => return None,
@@ -1156,6 +1287,7 @@ pub(super) async fn refresh_loop(
         };
         match result {
             Ok(mut slot) => {
+                catalogs.prepare_slot(&config, &mut slot);
                 if let Some(lost) = catalogs.held_back(&config, &slot, losses) {
                     losses += 1;
                     next_periodic = tokio::time::Instant::now()
@@ -1284,6 +1416,7 @@ mod tests {
                 version: CliVersion::Verified("2.4.1".into()),
                 models: opencode_entries(ids),
                 available: opencode_entries(ids),
+                auth_required: Vec::new(),
             },
             latest: "2.4.1".to_owned(),
         }
@@ -1461,9 +1594,16 @@ executable = "/opt/codex"
         let mut reports = catalogs.subscribe();
         reports.borrow_and_update();
 
-        let mut refresh = Refresh::for_probe(&Probe::OpenCode(opencode_cfg), &config, &catalogs)
-            .expect("OpenCode is probed again");
-        assert_eq!(refresh.watch, vec![stamp.clone()]);
+        let mut refresh =
+            Refresh::for_probe(&Probe::OpenCode(opencode_cfg.clone()), &config, &catalogs)
+                .expect("OpenCode is probed again");
+        assert_eq!(
+            refresh.watch,
+            vec![
+                stamp.clone(),
+                opencode::auth::reprobe_path(&opencode_cfg, &config.data_dir),
+            ]
+        );
         let rig = rig(&[], vec![Ok(opencode_slot(&["opencode/a", "opencode/b"]))]);
         refresh.discover = rig.refresh.discover;
         let schedule = Schedule {
@@ -2356,5 +2496,185 @@ executable = "/opt/codex"
             .expect("probe before the periodic one");
         assert_eq!(rig.probes.load(Ordering::SeqCst), 1);
         task.abort();
+    }
+
+    fn opencode_marks_slot(ids: &[&str], marks: &[(&str, &str)]) -> Slot {
+        let mut slot = opencode_slot(ids);
+        if let Slot::OpenCode { catalog, .. } = &mut slot {
+            catalog.auth_required = marks
+                .iter()
+                .map(|(provider, reason)| opencode::auth::AuthMark {
+                    provider: (*provider).to_owned(),
+                    reason: (*reason).to_owned(),
+                })
+                .collect();
+        }
+        slot
+    }
+
+    fn auth_marks(report: &MachineReport) -> Vec<(String, String)> {
+        report
+            .harnesses
+            .iter()
+            .find(|harness| harness.harness == "opencode")
+            .map(|harness| {
+                harness
+                    .auth_required
+                    .iter()
+                    .map(|mark| (mark.provider.clone(), mark.reason.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// `needs_auth` держит прошлый список с пометкой, и он переживает перезапуск воркера:
+    /// вторая воркер-сессия читает список с диска, а не из памяти.
+    #[test]
+    fn a_lost_sign_in_keeps_the_last_models_with_a_mark_across_restarts() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Catalogs::new();
+        catalogs.restore_opencode_auth(&config);
+        catalogs.set_opencode_login(&config, true);
+        catalogs.insert(&config, opencode_slot(&BOTH));
+        assert_eq!(auth_marks(&catalogs.subscribe().borrow()), []);
+
+        // Проба потеряла вход и модели Go: список держится, пометка есть.
+        catalogs.insert(
+            &config,
+            opencode_marks_slot(&WITHOUT_GO, &[("opencode-go", "")]),
+        );
+        let report = catalogs.subscribe().borrow().clone();
+        assert_eq!(models_of(&report, "opencode"), BOTH);
+        assert_eq!(
+            auth_marks(&report),
+            [("opencode-go".to_owned(), String::new())]
+        );
+
+        // Перезапуск воркера: памяти нет, список и пометка читаются с диска.
+        let restarted = Catalogs::new();
+        restarted.restore_opencode_auth(&config);
+        restarted.set_opencode_login(&config, true);
+        restarted.insert(
+            &config,
+            opencode_marks_slot(&WITHOUT_GO, &[("opencode-go", "")]),
+        );
+        let report = restarted.subscribe().borrow().clone();
+        assert_eq!(models_of(&report, "opencode"), BOTH);
+        assert_eq!(auth_marks(&report).len(), 1);
+    }
+
+    /// Здоровый вход снимает пометку и оставляет свежий список; намеренный выход (нет
+    /// подключения) убирает модели, как раньше.
+    #[test]
+    fn a_healthy_probe_clears_the_mark_and_a_sign_out_drops_the_models() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Catalogs::new();
+        catalogs.restore_opencode_auth(&config);
+        catalogs.set_opencode_login(&config, true);
+        catalogs.insert(&config, opencode_slot(&BOTH));
+        catalogs.insert(
+            &config,
+            opencode_marks_slot(&WITHOUT_GO, &[("opencode-go", "")]),
+        );
+        assert_eq!(auth_marks(&catalogs.subscribe().borrow()).len(), 1);
+
+        // Вход вернулся: пометки нет, список свежий.
+        catalogs.insert(&config, opencode_slot(&BOTH));
+        let report = catalogs.subscribe().borrow().clone();
+        assert!(auth_marks(&report).is_empty());
+        assert_eq!(models_of(&report, "opencode"), BOTH);
+
+        // Вышли намеренно: подключения нет, моделей нет — это не потеря входа.
+        catalogs.insert(&config, opencode_slot(&[]));
+        let report = catalogs.subscribe().borrow().clone();
+        assert!(auth_marks(&report).is_empty());
+        assert!(models_of(&report, "opencode").is_empty());
+    }
+
+    /// Со старым хабом всё как раньше: пометки нет в отчёте, а список не удерживается.
+    #[test]
+    fn an_old_hub_without_the_capability_sees_the_old_behaviour() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Catalogs::new();
+        catalogs.restore_opencode_auth(&config);
+        catalogs.insert(&config, opencode_slot(&BOTH));
+        // Возможность не согласована: удержание выключено.
+        catalogs.insert(
+            &config,
+            opencode_marks_slot(&WITHOUT_GO, &[("opencode-go", "")]),
+        );
+        let report = catalogs.subscribe().borrow().clone();
+        assert_eq!(models_of(&report, "opencode"), WITHOUT_GO);
+        let no_capabilities: &[String] = &[];
+        let gated = crate::machine::gated_report((*report).clone(), no_capabilities);
+        assert!(auth_marks(&gated).is_empty());
+
+        // С возможностью пометка проходит.
+        let report = catalogs.subscribe().borrow().clone();
+        let gated = crate::machine::gated_report(
+            (*report).clone(),
+            &[crate::session::CAPABILITY_OPENCODE_LOGIN_V1.to_owned()],
+        );
+        assert_eq!(auth_marks(&gated).len(), 1);
+    }
+
+    /// Здоровое подключение без моделей убирает список только на третьей пробе подряд,
+    /// как и раньше: удержание тут не помогает.
+    #[tokio::test(start_paused = true)]
+    async fn a_healthy_connection_without_models_drops_the_list_after_three_probes() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Arc::new(Catalogs::new());
+        catalogs.restore_opencode_auth(&config);
+        catalogs.set_opencode_login(&config, true);
+        catalogs.insert(&config, opencode_slot(&BOTH));
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+
+        let mut rig = rig(
+            &[],
+            vec![
+                Ok(opencode_slot(&[])),
+                Ok(opencode_slot(&[])),
+                Ok(opencode_slot(&[])),
+                Ok(opencode_slot(&[])),
+            ],
+        );
+        rig.refresh.probe = Probe::OpenCode(OpenCodeConfig::default());
+        let schedule = Schedule {
+            interval: Duration::from_secs(600),
+            watch_interval: Duration::from_secs(30),
+        };
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(refresh_loop(
+            rig.refresh,
+            schedule,
+            catalogs.clone(),
+            config.clone(),
+            shutdown,
+        ));
+        tokio::task::yield_now().await;
+
+        for (seconds, probes, models) in [
+            (600, 1, &BOTH[..]),
+            (60, 2, &BOTH[..]),
+            (60, 3, &[][..]),
+            (599, 3, &[][..]),
+        ] {
+            tokio::time::advance(Duration::from_secs(seconds)).await;
+            tokio::task::yield_now().await;
+            assert_eq!(rig.probes.load(Ordering::SeqCst), probes);
+            assert_eq!(models_of(&reports.borrow_and_update(), "opencode"), models);
+        }
+
+        task.abort();
+        let _ = task.await;
     }
 }

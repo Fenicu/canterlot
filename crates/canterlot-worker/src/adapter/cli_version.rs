@@ -157,6 +157,12 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, Cached>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Версия из памяти этого процесса: проверенная при старте пробы, даже если сама проба
+/// каталога потом не удалась.
+pub fn remembered(executable: &Path) -> Option<CliVersion> {
+    cached(executable)
+}
+
 fn cached(executable: &Path) -> Option<CliVersion> {
     let (path, current) = identity(executable)?;
     let cache = cache()

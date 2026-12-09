@@ -114,6 +114,11 @@ pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
 /// честно говорит `not_configured`.
 pub const CAPABILITY_OPENCODE_CATALOG_V1: &str = "opencode_catalog_v1";
 
+/// Воркер умеет вход в OpenCode из приложения: короткоживущий сервер, вход по коду
+/// устройства, пометка `auth_required` в каталоге и задержанный список моделей. Только на
+/// версиях CLI, на которых T0 проверил API (2.4.1 и 2.4.6): версия решает, объявлять ли её.
+pub const CAPABILITY_OPENCODE_LOGIN_V1: &str = "opencode_login_v1";
+
 /// Носитель раннеров и его связь с потоком управления; создаётся только с `[[runners.ssh]]`.
 struct RunnersLink {
     bridge: std::sync::Arc<crate::carrier::bridge::ControlBridge>,
@@ -205,6 +210,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_MCP_SERVERS_V1,
     CAPABILITY_MCP_CONFIG_V1,
     CAPABILITY_OPENCODE_CATALOG_V1,
+    CAPABILITY_OPENCODE_LOGIN_V1,
     CAPABILITY_JOBS_INPLACE_V1,
     CAPABILITY_REMOTE_SPAWN_V1,
     CAPABILITY_RUNNERS_V1,
@@ -218,12 +224,14 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
 pub const CAPABILITY_JOURNAL_SEAL_V1: &str = "journal_seal_v1";
 
 /// Возможности, которые воркер объявляет хабу. Без таблицы `[claude_code]` Claude Code
-/// игнорируется целиком, поэтому истории его бесед не объявляются.
-pub fn advertised_capabilities(config: &WorkerConfig) -> Vec<String> {
+/// игнорируется целиком, поэтому истории его бесед не объявляются. Вход OpenCode — только
+/// на версии CLI, которую проверили T0: на другой API входа не обещан.
+pub fn advertised_capabilities(config: &WorkerConfig, opencode_login: bool) -> Vec<String> {
     OPTIONAL_CAPABILITIES
         .iter()
         .filter(|cap| **cap != "claude_histories_v1" || config.claude_code.is_some())
         .filter(|cap| **cap != CAPABILITY_RUNNERS_V1 || !config.runners.ssh.is_empty())
+        .filter(|cap| **cap != CAPABILITY_OPENCODE_LOGIN_V1 || opencode_login)
         .map(|cap| (*cap).to_owned())
         .collect()
 }
@@ -1154,6 +1162,7 @@ impl Worker {
             .await?;
         let (sender, relay) = mpsc::channel(8);
         self.catalogs.restore_opencode_filter(&self.config);
+        self.catalogs.restore_opencode_auth(&self.config);
         let mut catalogs = catalog::CatalogState::default();
         let mut retry = Vec::new();
         for probe in catalog::Probe::configured(&self.config) {
@@ -2194,7 +2203,10 @@ impl Worker {
             secrets_epoch: crate::secret::epoch(&self.config.secrets, boot_id),
             stream_kind: StreamKind::Control as i32,
             required_capabilities: vec![],
-            optional_capabilities: advertised_capabilities(&self.config),
+            optional_capabilities: advertised_capabilities(
+                &self.config,
+                self.catalogs.opencode_login_capable(&self.config),
+            ),
             // Чистый конец `CJ` тоже мог провалиться ниже курсора хаба (потерян
             // последний сегмент или откатился снимок): хаб сверяет его и, если он
             // выше, запечатывает журнал, а воркер проверяет ответ до первой записи.
@@ -2393,6 +2405,14 @@ impl Worker {
         if !opencode_catalog_enabled {
             self.catalogs.set_opencode_filter(&self.config, None);
         }
+        // Удержание списка и сообщения входа — только с новым хабом: старый
+        // маршрутизировал бы на мёртвые модели.
+        let opencode_login_enabled = accepted
+            .capabilities
+            .iter()
+            .any(|cap| cap == CAPABILITY_OPENCODE_LOGIN_V1);
+        self.catalogs
+            .set_opencode_login(&self.config, opencode_login_enabled);
         // Без таблицы `[claude_code]` прямой запрос истории не принимается, что бы ни
         // согласовал хаб.
         let histories_enabled = self.config.claude_code.is_some()
@@ -2619,6 +2639,15 @@ impl Worker {
         let mut mcp_outbound: Option<ControlUp> = None;
         // Ответы о каталоге OpenCode считаются сразу по последней пробе.
         let mut opencode_outbound: std::collections::VecDeque<ControlUp> =
+            std::collections::VecDeque::new();
+        // Вход в OpenCode: одна попытка на машину. Сообщения непостоянные, в журнал не идут.
+        let (login_tx, mut login_updates) =
+            tokio::sync::mpsc::unbounded_channel::<crate::adapter::opencode::login::Update>();
+        let mut login_task: Option<tokio::task::JoinHandle<()>> = None;
+        let mut login_cancel: Option<tokio::sync::watch::Sender<bool>> = None;
+        let mut login_snapshot: Option<crate::adapter::opencode::login::Snapshot> = None;
+        let mut login_request: Option<String> = None;
+        let mut login_outbound: std::collections::VecDeque<ControlUp> =
             std::collections::VecDeque::new();
         type McpFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
         let mut mcp_operation: Option<McpFuture> = None;
@@ -3146,6 +3175,7 @@ impl Worker {
                 || !project_outbound.is_empty()
                 || mcp_outbound.is_some()
                 || !opencode_outbound.is_empty()
+                || !login_outbound.is_empty()
                 || mcp_config_outbound.is_some()
                 || !probe_outbound.is_empty()
                 || !precheck_outbound.is_empty()
@@ -3213,6 +3243,59 @@ impl Worker {
                             opencode_outbound.push_back(ControlUp { msg: Some(control_up::Msg::OpencodeCatalog(
                                 self.catalogs.opencode_overview(&self.config, &request),
                             )) });
+                        }
+                        Some(control_down::Msg::RequestOpencodeLogin(request)) if opencode_login_enabled => {
+                            if let Some(state) = running_login(login_snapshot.as_ref()) {
+                                // Повторный старт отдаёт идущую попытку, а не открывает новую.
+                                login_outbound.push_back(opencode_login_message(&request.request_id, &state));
+                            } else if let Some(opencode) = self.config.opencode.clone() {
+                                let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
+                                let snapshot: crate::adapter::opencode::login::Snapshot =
+                                    std::sync::Arc::new(std::sync::Mutex::new(None));
+                                login_snapshot = Some(snapshot.clone());
+                                login_cancel = Some(cancel);
+                                login_request = Some(request.request_id.clone());
+                                let data_dir = self.config.data_dir.clone();
+                                let out = login_tx.clone();
+                                login_task = Some(tokio::spawn(async move {
+                                    crate::adapter::opencode::login::run(
+                                        opencode,
+                                        data_dir,
+                                        snapshot,
+                                        out,
+                                        cancel_rx,
+                                    )
+                                    .await;
+                                }));
+                            } else {
+                                login_outbound.push_back(opencode_login_message(
+                                    &request.request_id,
+                                    &crate::adapter::opencode::login::LoginState {
+                                        state: "failed",
+                                        url: String::new(),
+                                        user_code: String::new(),
+                                        expires_at_ms: 0,
+                                        account_label: String::new(),
+                                        reason: "server_error",
+                                    },
+                                ));
+                            }
+                        }
+                        Some(control_down::Msg::CancelOpencodeLogin(request)) if opencode_login_enabled => {
+                            match login_cancel.as_ref() {
+                                Some(cancel) => { let _ = cancel.send(true); }
+                                None => login_outbound.push_back(opencode_login_message(
+                                    &request.request_id,
+                                    &crate::adapter::opencode::login::LoginState {
+                                        state: "cancelled",
+                                        url: String::new(),
+                                        user_code: String::new(),
+                                        expires_at_ms: 0,
+                                        account_label: String::new(),
+                                        reason: "cancelled",
+                                    },
+                                )),
+                            }
                         }
                         Some(control_down::Msg::McpConfig(request)) if mcp_config_enabled => {
                             if mcp_config_queue.len() < 8 {
@@ -3383,6 +3466,7 @@ impl Worker {
                     else if let Some(message)=project_outbound.pop_front() {message}
                     else if let Some(message)=mcp_outbound.take() {message}
                     else if let Some(message)=opencode_outbound.pop_front() {message}
+                    else if let Some(message)=login_outbound.pop_front() {message}
                     else if let Some(message)=mcp_config_outbound.take() {message}
                     else if let Some(message)=probe_outbound.pop_front() {message}
                     else if let Some(message)=precheck_outbound.pop_front() {message}
@@ -3483,6 +3567,20 @@ impl Worker {
                 }
                 reply=async{mcp_config_operation.as_mut().unwrap().await}, if mcp_config_operation.is_some()=>{
                     mcp_config_operation=None;mcp_config_outbound=Some(reply);
+                }
+                update = login_updates.recv(), if login_task.is_some() => {
+                    match update {
+                        Some(crate::adapter::opencode::login::Update::State(state)) => {
+                            let request_id = login_request.clone().unwrap_or_default();
+                            login_outbound.push_back(opencode_login_message(&request_id, &state));
+                        }
+                        Some(crate::adapter::opencode::login::Update::Done) | None => {
+                            login_task = None;
+                            login_cancel = None;
+                            login_snapshot = None;
+                            login_request = None;
+                        }
+                    }
                 }
                 changed = async { lease_updates.as_mut().unwrap().changed().await }, if lease_updates.is_some() => {
                     match changed {
@@ -3656,6 +3754,32 @@ fn lease_state_message(snapshot: &crate::lease::Snapshot) -> ControlUp {
             snapshot,
         ))),
     }
+}
+
+fn opencode_login_message(
+    request_id: &str,
+    state: &crate::adapter::opencode::login::LoginState,
+) -> ControlUp {
+    ControlUp {
+        msg: Some(control_up::Msg::OpencodeLogin(
+            canterlot_proto::worker::v1::OpenCodeLoginState {
+                request_id: request_id.to_owned(),
+                state: state.state.to_owned(),
+                url: state.url.clone(),
+                user_code: state.user_code.clone(),
+                expires_at_ms: state.expires_at_ms,
+                account_label: state.account_label.clone(),
+                reason: state.reason.to_owned(),
+            },
+        )),
+    }
+}
+
+/// Идущая попытка входа: повторный старт отдаёт её, а не открывает новую.
+pub fn running_login(
+    snapshot: Option<&crate::adapter::opencode::login::Snapshot>,
+) -> Option<crate::adapter::opencode::login::LoginState> {
+    snapshot.and_then(|snapshot| snapshot.lock().ok().and_then(|state| state.clone()))
 }
 
 fn check_generation(generation: Uuid, accepted: &Accepted) -> Result<(), WorkerError> {
