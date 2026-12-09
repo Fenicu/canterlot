@@ -87,6 +87,27 @@ CANTERLOT_OPENCODE_DEFAULT_MODEL=openrouter/anthropic/claude-sonnet-4.5
 
 Переменные задают значения по умолчанию. То же самое выбирается в приложении, на карточке машины в разделе «Модели OpenCode»: провайдеры, фильтр на провайдера, «Только бесплатные», модель по умолчанию и сколько моделей получится. Настройка из приложения заменяет значения из `.env` целиком, применяется без пересоздания воркера и не меняет файлы; кнопка «Сбросить» возвращает значения из `.env`. Попросить об этом можно и агента («оставь только бесплатные модели»): он пришлёт карточку «было → станет», и применит её только ваше «Разрешить».
 
+<a id="model-benchmarks"></a>
+
+### Справочные данные Artificial Analysis
+
+В выборе модели можно показывать индекс интеллекта, скорость вывода и цену API из бесплатного API Artificial Analysis. Ключ необязателен: без него ничего не запрашивается. Положите ключ файлом на хост (права `0600`) и смонтируйте его в контейнер хаба через `compose.override.yaml`:
+
+```yaml
+services:
+  hub:
+    volumes:
+      - ./artificial-analysis-key:/run/secrets/artificial-analysis/key:ro
+```
+
+Затем задайте путь в `.env` и выполните `docker compose up -d`:
+
+```bash
+CANTERLOT_MODEL_BENCHMARKS_KEY_FILE=/run/secrets/artificial-analysis/key
+```
+
+`init` впишет таблицу в `hub.toml`, а хаб прочитает ключ при старте. Без переменной справочных данных нет и запросов наружу нет. Снимок обновляется раз в сутки; в интерфейсе данные подписаны «Данные: Artificial Analysis» со ссылкой на https://artificialanalysis.ai.
+
 ## Переменные
 
 Все настройки задаются в `.env`; образец с пояснениями — `env.example`.
@@ -111,6 +132,7 @@ CANTERLOT_OPENCODE_DEFAULT_MODEL=openrouter/anthropic/claude-sonnet-4.5
 | `CANTERLOT_CORE_SUBNET` | `172.30.233.0/24` | подсеть между хабом и воркером |
 | `CANTERLOT_DICTATION` | `on` | `off` убирает диктовку из PWA |
 | `CANTERLOT_RELEASE_CHECK` | `on` | хаб сам спрашивает GitHub о новом выпуске и показывает его в настройках; `off` — ни одного запроса наружу |
+| `CANTERLOT_MODEL_BENCHMARKS_KEY_FILE` | пусто | [ключ Artificial Analysis](#model-benchmarks) в файле внутри контейнера хаба; пусто — справочные данные выключены |
 | `CANTERLOT_RELEASE_BASE` | пусто | адрес источника выпусков вместо GitHub, вместе с путём; нужен только стендам и сквозной проверке, обычной установке не задаётся |
 | `CANTERLOT_SPEECH_MODEL` | `gigaam-ml2-int8` | модель диктовки; выпуск предлагает только эту |
 | `CANTERLOT_SPEECH_THREADS` | `4` | потоки распознавания службы `speech` |
@@ -130,7 +152,7 @@ CANTERLOT_OPENCODE_DEFAULT_MODEL=openrouter/anthropic/claude-sonnet-4.5
 docker compose up -d
 ```
 
-Настройки хаба пишет в `hub.toml` служба `init`. Если изменилась одна из них (`CANTERLOT_ORIGIN`, `CANTERLOT_OWNER_LOGIN`, `CANTERLOT_GRPC_PUBLIC`, `CANTERLOT_DICTATION`, `CANTERLOT_RELEASE_CHECK`, `CANTERLOT_RELEASE_BASE`, `CANTERLOT_UPSTREAM_NET`), `up -d` после `init` пересоздаёт и хаб. Так же смена переменной `CANTERLOT_OPENCODE_…`, которые `init` пишет в `worker.toml`, пересоздаёт воркер. После смены `CANTERLOT_UPSTREAM_NET` или `CANTERLOT_CORE_SUBNET` сначала выполните `docker compose down`, затем `docker compose up -d`.
+Настройки хаба пишет в `hub.toml` служба `init`. Если изменилась одна из них (`CANTERLOT_ORIGIN`, `CANTERLOT_OWNER_LOGIN`, `CANTERLOT_GRPC_PUBLIC`, `CANTERLOT_DICTATION`, `CANTERLOT_RELEASE_CHECK`, `CANTERLOT_RELEASE_BASE`, `CANTERLOT_MODEL_BENCHMARKS_KEY_FILE`, `CANTERLOT_UPSTREAM_NET`), `up -d` после `init` пересоздаёт и хаб. Так же смена переменной `CANTERLOT_OPENCODE_…`, которые `init` пишет в `worker.toml`, пересоздаёт воркер. После смены `CANTERLOT_UPSTREAM_NET` или `CANTERLOT_CORE_SUBNET` сначала выполните `docker compose down`, затем `docker compose up -d`.
 
 ## Доступ с телефона
 
