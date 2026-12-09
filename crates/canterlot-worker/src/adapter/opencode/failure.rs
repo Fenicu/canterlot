@@ -75,6 +75,34 @@ pub fn limit_fact(failure: &RunFailure, now_ms: u64) -> Option<LimitFact> {
     })
 }
 
+/// Слова про квоту, лимит использования или время сброса: с ними отказ остаётся упором в лимит,
+/// даже если рядом упомянута перегрузка.
+const QUOTA_WORDS: [&str; 9] = [
+    "usage limit",
+    "quota",
+    "exceed",
+    "reset",
+    "billing",
+    "credit",
+    "insufficient",
+    "subscription",
+    "try again after",
+];
+
+/// OpenCode называет `provider.rate-limit` и перегрузку сервиса провайдера (`server_error:
+/// The inference service is overloaded`). Перегрузка временная и сброса у неё нет, поэтому она
+/// не лимит: сессию не ставят на паузу, хаб продолжает ход сам. Признак перегрузки: текст
+/// про перегрузку, `server_error`, статус `529` или `5xx`; слова про квоту его отменяют.
+pub(crate) fn is_overload(status: Option<u16>, message: &str) -> bool {
+    let text = message.to_lowercase();
+    if QUOTA_WORDS.iter().any(|word| text.contains(word)) {
+        return false;
+    }
+    text.contains("overloaded")
+        || text.contains("server_error")
+        || status.is_some_and(|status| (500..=599).contains(&status))
+}
+
 /// Отказ общей базы SQLite: писатель ждал `busy_timeout` и не дождался. OpenCode отдаёт его
 /// как `Session.StructuredError` без типа, только с текстом `effect/sql/SqlError`. Это
 /// временный отказ: тот же ход проходит после паузы, история и ввод уже записаны.
@@ -194,6 +222,35 @@ mod tests {
                 resets_at_ms: None,
             })
         );
+    }
+
+    // Лента показывала перегрузку как `provider.rate-limit`: лимитом она не становится ни по
+    // типу, ни по тексту.
+    #[test]
+    fn an_overload_is_not_a_limit_fact() {
+        for message in [
+            "server_error: The inference service is overloaded. Please try again later.",
+            "The inference service is overloaded. Please try again later.",
+        ] {
+            let overload = failure("provider.rate-limit", message, None);
+            assert_eq!(limit_fact(&overload, 5), None, "{message}");
+            assert_eq!(overload.category(), Some("overloaded"), "{message}");
+        }
+    }
+
+    #[test]
+    fn overload_needs_the_text_or_a_server_status() {
+        assert!(is_overload(None, "The inference service is overloaded"));
+        assert!(is_overload(None, "server_error: try later"));
+        assert!(is_overload(Some(529), ""));
+        assert!(is_overload(Some(500), "boom"));
+        assert!(!is_overload(None, ""));
+        assert!(!is_overload(Some(429), "slow down"));
+        assert!(!is_overload(
+            Some(503),
+            "Usage limit reached, resets at 14:00"
+        ));
+        assert!(!is_overload(None, "Quota exceeded: service is overloaded"));
     }
 
     #[test]

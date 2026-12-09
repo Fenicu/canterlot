@@ -31,13 +31,24 @@ pub(crate) fn category_or_status(raw: Option<&str>, status: Option<u16>) -> Opti
 }
 
 /// Категория финального отказа OpenCode: тип ошибки `provider.*`, иначе статус.
-pub(crate) fn from_opencode_failure(kind: &str, status: Option<u16>) -> Option<&'static str> {
+pub(crate) fn from_opencode_failure(
+    kind: &str,
+    status: Option<u16>,
+    message: &str,
+) -> Option<&'static str> {
     // Известные типы упора в лимит важнее HTTP-статуса: именованная квота с 5xx
     // не должна стать `server_error`, после которого хаб продолжил бы сам.
     if crate::adapter::opencode::failure::LIMIT_KINDS.contains(&kind) {
         return Some("rate_limit");
     }
     match kind {
+        // OpenCode называет `provider.rate-limit` и перегрузку сервиса провайдера. Перегрузка
+        // временная: хаб продолжит ход сам, а лимит остановил бы сессию до сброса.
+        "provider.rate-limit"
+            if crate::adapter::opencode::failure::is_overload(status, message) =>
+        {
+            Some("overloaded")
+        }
         "provider.rate-limit" => Some("rate_limit"),
         "provider.auth" => Some("authentication_failed"),
         "provider.invalid-request" => Some("invalid_request"),
@@ -245,22 +256,22 @@ mod tests {
     #[test]
     fn opencode_and_codex_failures_map_to_documented_categories() {
         assert_eq!(
-            from_opencode_failure("provider.internal", Some(500)),
+            from_opencode_failure("provider.internal", Some(500), ""),
             Some("server_error")
         );
         assert_eq!(
-            from_opencode_failure("provider.quota", Some(429)),
+            from_opencode_failure("provider.quota", Some(429), ""),
             Some("rate_limit")
         );
         assert_eq!(
-            from_opencode_failure("provider.auth", Some(401)),
+            from_opencode_failure("provider.auth", Some(401), ""),
             Some("authentication_failed")
         );
         assert_eq!(
-            from_opencode_failure("weird", Some(529)),
+            from_opencode_failure("weird", Some(529), ""),
             Some("overloaded")
         );
-        assert_eq!(from_opencode_failure("weird", Some(200)), None);
+        assert_eq!(from_opencode_failure("weird", Some(200), ""), None);
         for limit in [
             "provider.quota",
             "provider.free-limit",
@@ -269,7 +280,61 @@ mod tests {
             "provider.budget-limit",
         ] {
             assert_eq!(
-                from_opencode_failure(limit, Some(529)),
+                from_opencode_failure(limit, Some(529), ""),
+                Some("rate_limit"),
+                "{limit}"
+            );
+        }
+    }
+
+    // Тексты из ленты: OpenCode назвал перегрузку сервиса `provider.rate-limit`.
+    #[test]
+    fn opencode_overload_named_rate_limit_is_overloaded() {
+        for message in [
+            "server_error: The inference service is overloaded. Please try again later.",
+            "The inference service is overloaded. Please try again later.",
+        ] {
+            assert_eq!(
+                from_opencode_failure("provider.rate-limit", None, message),
+                Some("overloaded"),
+                "{message}"
+            );
+        }
+        assert_eq!(
+            from_opencode_failure("provider.rate-limit", Some(529), ""),
+            Some("overloaded")
+        );
+        assert_eq!(
+            from_opencode_failure("provider.rate-limit", Some(503), "upstream unavailable"),
+            Some("overloaded")
+        );
+    }
+
+    #[test]
+    fn opencode_real_rate_limit_stays_rate_limit() {
+        for (status, message) in [
+            (None, ""),
+            (Some(429), "slow down"),
+            (Some(429), "Usage limit exceeded, resets in 2h"),
+            (
+                None,
+                "Quota exceeded. The service is overloaded with your requests",
+            ),
+            (Some(503), "Rate limit exceeded, try again after 14:00"),
+        ] {
+            assert_eq!(
+                from_opencode_failure("provider.rate-limit", status, message),
+                Some("rate_limit"),
+                "{message}"
+            );
+        }
+        for limit in [
+            "provider.go-limit",
+            "provider.quota",
+            "provider.budget-limit",
+        ] {
+            assert_eq!(
+                from_opencode_failure(limit, None, "The inference service is overloaded."),
                 Some("rate_limit"),
                 "{limit}"
             );

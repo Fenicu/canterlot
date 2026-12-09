@@ -197,6 +197,22 @@ fn final_failure_category_reaches_the_run_end_without_the_text() {
 }
 
 #[test]
+fn an_overload_named_rate_limit_reaches_the_run_end_as_overloaded() {
+    let failure = RunFailure::from_error(Some(&json!({
+        "type": "provider.rate-limit",
+        "message": "server_error: The inference service is overloaded. Please try again later."
+    })));
+    let (mut failed, command) = translator(&stream("start_stream"));
+    failed.note_error_category(&failure);
+    let AdapterEvent::RunFinished { error_category, .. } =
+        failed.finish_run(command, canterlot_worker::adapter::RunEnd::Failed)
+    else {
+        panic!("not a run end");
+    };
+    assert_eq!(error_category, Some("overloaded"));
+}
+
+#[test]
 fn usage_keeps_the_recorded_token_split() {
     let events = stream("start_stream");
     let (mut translator, command) = translator(&events);

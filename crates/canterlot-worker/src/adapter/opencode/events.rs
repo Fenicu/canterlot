@@ -120,7 +120,7 @@ impl RunFailure {
 
     /// Категория для хаба: тип ошибки, иначе статус; текст не покидает воркер.
     pub fn category(&self) -> Option<&'static str> {
-        crate::adapter::retry::from_opencode_failure(&self.kind, self.status)
+        crate::adapter::retry::from_opencode_failure(&self.kind, self.status, &self.message)
     }
 }
 
