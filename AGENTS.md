@@ -16,7 +16,7 @@ canterlot is a self-hosted control plane for AI coding agents (Claude Code, Code
 | `crates/canterlot-speech` | Dictation service (transcribe.cpp); excluded from `--all-features` runs |
 | `web/` | Static SvelteKit PWA; `testing/fake-hub` is the mock hub, `e2e/` is a Playwright harness for one-off checks and README screenshots |
 | `scripts/` | Checks, gate, release, deploy tooling (`scripts/deploy/`) |
-| `docs/` | `development.md` (dev details), `configuration.md`, `design/` (state machines, API contract), `deploy/`, `api/` (generated contracts), `adr/` |
+| `docs/` | `development.md` (dev details), `orchestrator.md` (orchestrator workflow), `configuration.md`, `design/` (state machines, API contract), `deploy/`, `api/` (generated contracts), `adr/` |
 | `docker/`, `spikes/` | Gate and release-build images, compose-install images and templates (`docker/compose/`); stage-0 prototypes (not product code) |
 | `cli/` | Agent CLI pins for the compose worker image (`cli-manifest.json`, npm locks); kept equal to `docs/configuration.md` by `cli_manifest_matches_docs` |
 
@@ -66,7 +66,7 @@ Heavy runs on one machine queue through the worker instead of fighting for CPU. 
 
 ## Developing inside a canterlot session
 
-When canterlot itself supervises your session, its MCP tools are available (`mcp__canterlot__*`):
+When canterlot itself supervises your session, its MCP tools are available (`mcp__canterlot__*`). **If you are the orchestrator** (you take the owner's tasks, brief delegates, merge, gate and release), follow [docs/orchestrator.md](docs/orchestrator.md) step by step.
 
 - **Gate and long builds: `job_run`.** Use `lease: "gate"` (or `"build"`) so the command queues behind the machine's lease, or `machine: "auto"` with `source: {repo, rev}` to place the gate on a free runner at an exact commit. A short command answers in the call; otherwise the result arrives later as one `[canterlot]` message — end your turn, do not poll. `job_run` needs bypass mode.
 - **Delegation: `session_spawn`,** not a built-in sub-agent tool. Pass `route` (a task type from the owner's routing policy, see `route_preview`) and let canterlot pick the executor; name `harness`/`model` only when the owner did. Use `isolated: true` for a separate worktree and `plan_task` to link the plan board (`plan_add`, `plan_update`, `plan_list`). After spawning, end your turn: the summary arrives in your queue. Send follow-ups to the same session with `session_send` (one task — one delegate session), and call `session_accept` once you have taken the result: it stops the session and removes its worktree.
