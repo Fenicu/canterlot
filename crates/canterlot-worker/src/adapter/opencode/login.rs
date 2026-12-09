@@ -181,7 +181,9 @@ fn attempt_of(reply: &Value) -> Result<Attempt, &'static str> {
         .unwrap_or(0);
     Ok(Attempt {
         id: id.to_owned(),
-        url: raw.to_owned(),
+        // Разобранная ссылка: в ней хост уже приведён к нижнему регистру, и обычные
+        // расхождения разбора не уезжают владельцу в сыром виде.
+        url: url.to_string(),
         code,
         expires_at_ms,
     })

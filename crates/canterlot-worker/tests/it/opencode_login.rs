@@ -45,9 +45,11 @@ fn no_content() -> Reply {
 }
 
 fn device_attempt() -> Reply {
+    // Хост в верхнем регистре: разбор приводит его к нижнему, и по нему видно, что
+    // наружу уходит разобранная ссылка, а не сырая строка ответа OpenCode.
     ok(json!({"data": {
         "attemptID": "con_test",
-        "url": "https://opencode.ai/auth/device?client_id=client&user_code=AB12-CD34",
+        "url": "https://OpenCode.AI/auth/device?client_id=client&user_code=AB12-CD34",
         "instructions": "Enter code AB12-CD34",
         "mode": "auto",
         "time": {"created": 1_000, "expires": EXPIRES},
@@ -168,7 +170,10 @@ async fn a_login_pends_completes_and_writes_the_stamp() {
     let states = run(&fake, root.path(), cancel_rx, snapshot.clone()).await;
 
     assert_eq!(states[0].state, "pending");
-    assert!(states[0].url.starts_with("https://opencode.ai/"));
+    assert_eq!(
+        states[0].url,
+        "https://opencode.ai/auth/device?client_id=client&user_code=AB12-CD34"
+    );
     assert_eq!(states[0].user_code, "AB12-CD34");
     let last = states.last().unwrap();
     assert_eq!(last.state, "complete");
