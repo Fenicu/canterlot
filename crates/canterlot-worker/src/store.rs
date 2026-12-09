@@ -565,7 +565,9 @@ impl WorkerStore {
         } else {
             self.append_command(cmd, command_id, redelivered, pilot_v1)
         };
-        if result.is_err() {
+        if let Err(error) = &result
+            && !matches!(error, StoreError::Journal(JournalError::Truncated { .. }))
+        {
             self.poisoned = true;
         }
         #[cfg(feature = "fault-injection")]
@@ -790,7 +792,11 @@ impl WorkerStore {
             }
             Ok(seq)
         })();
-        if result.is_err() {
+        if let Err(error) = &result
+            && !matches!(error, StoreError::Journal(JournalError::Truncated { .. }))
+        {
+            // Отказ до сверки точки обрезки ожидаем: хранилище цело, и после сверки
+            // запись пойдёт. Всё остальное требует переоткрытия.
             self.poisoned = true;
         }
         result

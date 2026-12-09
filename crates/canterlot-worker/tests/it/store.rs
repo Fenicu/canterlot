@@ -317,10 +317,11 @@ fn populated_store(data_dir: &Path) -> (Command, Uuid) {
     (cmd, execution)
 }
 
-/// Незавершённый append: процесс убит или питание пропало посреди записи.
+/// Незавершённый append в локальном журнале: процесс убит или питание пропало посреди
+/// записи. Сверять такой журнал не с кем, он продолжает нумерацию сам.
 #[test]
-fn torn_tail_in_any_journal_is_quarantined_and_the_store_reopens() {
-    for journal in ["cj", "inbox", "receipts", "ownership"] {
+fn torn_tail_in_local_journals_is_quarantined_and_the_store_reopens() {
+    for journal in ["inbox", "receipts", "ownership"] {
         let dir = private_dir();
         let (cmd, execution) = populated_store(dir.path());
         let segment = last_segment(dir.path(), journal);
@@ -365,6 +366,69 @@ fn torn_tail_in_any_journal_is_quarantined_and_the_store_reopens() {
         let store = WorkerStore::open(dir.path()).unwrap();
         assert_eq!(store.stored_commands().unwrap(), [cmd, next], "{journal}");
     }
+}
+
+/// Тот же обрыв в `CJ`: номер мог быть уже у хаба, поэтому запись стоит, пока точка
+/// обрезки не сверена с его курсором. После продолжения нумерация идёт как раньше.
+#[test]
+fn torn_tail_in_cj_waits_for_the_hub_cursor_before_writing() {
+    use canterlot_journal::TruncationDecision;
+    let dir = private_dir();
+    let (cmd, _execution) = populated_store(dir.path());
+    let segment = last_segment(dir.path(), "cj");
+    let valid = fs::metadata(&segment).unwrap().len();
+    let mut file = OpenOptions::new().append(true).open(&segment).unwrap();
+    file.write_all(b"torn tail").unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let mut store = WorkerStore::open(dir.path()).unwrap();
+    assert!(!dir.path().join("cj").join("sealed").exists());
+    assert_eq!(fs::metadata(&segment).unwrap().len(), valid);
+    let pending = store.cj_pending_truncation().unwrap().unwrap();
+    assert!(pending.last_intact_seq >= 1);
+    let next = delivery();
+    assert!(
+        matches!(
+            store.accept_command(&next),
+            Err(StoreError::Journal(JournalError::Truncated { .. }))
+        ),
+        "a lost tail must not renumber before the hub answers"
+    );
+    assert_eq!(store.accept_command(&cmd).unwrap(), Accept::Duplicate);
+    store
+        .resolve_cj_truncation(TruncationDecision::Resume)
+        .unwrap();
+    // Восстановление, отложенное открытием, дописало отложенный `command_stored`.
+    assert!(
+        store
+            .stored_commands()
+            .unwrap()
+            .iter()
+            .any(|stored| stored.command_id == next.command_id)
+    );
+    let after = delivery();
+    assert!(matches!(
+        store.accept_command(&after).unwrap(),
+        Accept::Stored { .. }
+    ));
+    drop(store);
+    let store = WorkerStore::open(dir.path()).unwrap();
+    let stored = store.stored_commands().unwrap();
+    for expected in [&cmd, &next, &after] {
+        assert!(
+            stored
+                .iter()
+                .any(|stored| stored.command_id == expected.command_id),
+            "{:?} survived",
+            expected.command_id
+        );
+    }
+    let quarantined: Vec<_> = fs::read_dir(dir.path().join("cj").join("quarantine"))
+        .unwrap()
+        .map(|e| fs::read(e.unwrap().path()).unwrap())
+        .collect();
+    assert_eq!(quarantined, [b"torn tail".to_vec()]);
 }
 
 /// Целая по длине запись с неверной контрольной суммой — порча, а не обрыв: такой журнал
