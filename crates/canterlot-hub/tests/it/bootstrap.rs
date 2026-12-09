@@ -1778,6 +1778,23 @@ async fn live_client_blocks_the_update_before_the_dump() -> TestResult {
     Ok(())
 }
 
+/// `up -d` без миграций (например, после правки `.env`) пересоздаёт `init` при живом хабе:
+/// ограда не должна мешать, ведь dump и schema не трогаются.
+#[tokio::test]
+async fn live_client_does_not_block_a_restart_without_migrations() -> TestResult {
+    let (pool, fx) = installed().await;
+    let live = (*pool.connect_options())
+        .clone()
+        .application_name("canterlot-hub");
+    let foreign = sqlx::PgConnection::connect_with(&live).await?;
+
+    bootstrap(&fx).await?;
+    assert!(dumps(&fx).is_empty(), "{:?}", dumps(&fx));
+    assert!(!fx.paths.backups.join("attempt.json").exists());
+    foreign.close().await?;
+    Ok(())
+}
+
 /// Обрезан хвост данных: оглавление читается, и отличить дамп можно только полным чтением.
 ///
 /// `pg_dump` пишет здесь в канал: тогда архив — оглавление и за ним данные. В файл напрямую он

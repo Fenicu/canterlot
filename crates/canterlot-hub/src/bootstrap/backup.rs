@@ -317,10 +317,10 @@ const NOT_A_LIVE_CLIENT: [&str; 3] = [
     "pg_isready",
 ];
 
-/// Перед дампом и миграциями: в базе не должно быть ни одного чужого клиента. Новый `init`
-/// под живым хабом снял бы дамп без его последних записей, а прежний бинарь увидел бы
-/// схему, которой не знает. Остановить стек — дело обновлялки (`docker compose stop hub
-/// worker`); здесь только отказ, и он до первой записи.
+/// Только на пути, где есть что мигрировать: в базе не должно быть ни одного чужого
+/// клиента. Новый `init` под живым хабом снял бы дамп без его последних записей, а прежний
+/// бинарь увидел бы схему, которой не знает. Остановить стек — дело обновлялки
+/// (`docker compose stop hub worker`); здесь только отказ, и он до первой записи пути.
 async fn refuse_while_in_use(pool: &PgPool) -> Result<(), BootstrapError> {
     // Имя клиента — его собственный текст: в журнал идёт только печатное и короткое.
     let clients: Vec<(String, i32)> = sqlx::query_as(
@@ -367,7 +367,6 @@ pub(super) async fn before_migration(
     paths: &AioPaths,
     migrator: &Migrator,
 ) -> Result<(), BootstrapError> {
-    refuse_while_in_use(pool).await?;
     let crate::db::SchemaState { from, to, pending } = crate::db::schema_state(pool, migrator)
         .await
         .map_err(|error| BootstrapError::db("backup", &error))?;
@@ -399,6 +398,10 @@ pub(super) async fn before_migration(
     if !pending {
         return Ok(());
     }
+    // Ограда нужна только тому запуску, который снимает дамп и мигрирует: `up -d` без
+    // миграций (например, после правки `.env`) пересоздаёт `init` при живом хабе, и это
+    // нормально. Проверка идёт до первой записи этого пути — до reuse, дампа и попытки.
+    refuse_while_in_use(pool).await?;
 
     let tool = HubDump { tools, database };
     // База позади начала попытки: её откатили дальше, и тот дамп не про неё.
