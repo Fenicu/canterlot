@@ -2782,6 +2782,12 @@ impl Supervisor {
                     dispatch_attempt: key.1,
                     machine_time_ms: now_ms(),
                 }))?;
+            // Рецепт форка ветки расходуется первым же намерением передачи: даже если
+            // байты не ушли, доказать это нельзя, а повторный форк источника исполнил бы
+            // ввод дважды. Перезапуск CLI продолжит родную сессию ребёнка.
+            if let Some(adapter) = self.adapter.as_mut() {
+                adapter.retire_fork_recipe();
+            }
             // Передача может ждать доказательства от CLI секундами: хаб узнаёт о ней сразу.
             // Отказ журнала здесь выходит наружу до передачи: начавшаяся остановка не должна
             // открывать новый ход.
@@ -4105,10 +4111,12 @@ impl Supervisor {
         }
         self.pending_steers.clear();
         // Форк не удался до передачи: первый ещё не переданный ввод отклоняется
-        // причиной `fork_failed`, чтобы хаб повторил ветку текстом. После передачи
-        // (или при остановке владельцем) остаётся обычный путь.
+        // причиной `fork_failed`, чтобы хаб повторил ветку текстом. Пока ни один ввод
+        // исполнения не передан — иначе возможная передача уже была, и повторный текст
+        // исполнил бы ввод дважды.
         let mut fork_failure = self.fork_pending
             && !self.fork_accepted
+            && self.transmitted.is_empty()
             && self.started.is_some()
             && matches!(
                 cause,
@@ -4707,6 +4715,8 @@ mod tests {
         fork_cut: Option<String>,
         /// Тексты, ушедшие в адаптер.
         transmit_texts: Vec<String>,
+        /// Порядок «рецепт израсходован» и «ввод ушёл в адаптер».
+        calls: Vec<&'static str>,
     }
 
     struct StubAdapter {
@@ -4736,6 +4746,10 @@ mod tests {
             self.state.lock().unwrap().fork_cut.clone()
         }
 
+        fn retire_fork_recipe(&mut self) {
+            self.state.lock().unwrap().calls.push("retire");
+        }
+
         async fn start(
             &mut self,
             _spec: &StartSpec,
@@ -4755,6 +4769,7 @@ mod tests {
             _group: &dyn Containment,
         ) -> TransmitOutcome {
             let mut state = self.state.lock().unwrap();
+            state.calls.push("transmit");
             state.transmit_calls.push(input.command_id);
             state.transmit_texts.push(input.text.clone());
             drop(state);
@@ -6460,6 +6475,69 @@ mod tests {
         assert_eq!(cut.harness, "codex");
         assert_eq!(cut.cut, "parent-uuid");
         assert!(!supervisor.fork_pending);
+    }
+
+    #[tokio::test]
+    async fn the_first_delivery_retires_the_branch_recipe_before_the_first_byte() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.fork_pending = true;
+        supervisor.harness = "claude_code".into();
+        supervisor.started = Some(CliStarted {
+            pid: 0,
+            start_ticks: 0,
+            native_conversation_id: "native".into(),
+        });
+        queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        // Намерение передачи уже в журнале: даже если байты не ушли, доказать это нельзя,
+        // и перезапуск не вправе форкнуть источник второй раз.
+        assert_eq!(state.lock().unwrap().calls, ["retire", "transmit"]);
+    }
+
+    #[tokio::test]
+    async fn a_queued_input_behind_a_transmitted_branch_input_is_not_a_fork_failure() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        // Первый ввод передан, но приём ещё не доказан: рецепт не израсходован приёмом.
+        state.lock().unwrap().transmit_queued = true;
+        supervisor.fork_pending = true;
+        supervisor.harness = "claude_code".into();
+        supervisor.started = Some(CliStarted {
+            pid: 0,
+            start_ticks: 0,
+            native_conversation_id: "native".into(),
+        });
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        assert!(
+            matches!(supervisor.inputs[&first].state, InputState::Transmitting),
+            "the first input is transmitted"
+        );
+        let second = queue_owner(&mut supervisor);
+        supervisor
+            .begin_stop(
+                StopCause::Exited {
+                    code: Some(1),
+                    signal: None,
+                },
+                false,
+            )
+            .unwrap();
+        supervisor.finish_stop().unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            !bodies.iter().any(|body| matches!(
+                body,
+                Body::InputRejected(rejected) if rejected.command_id == second.0.to_string()
+            )),
+            "a different input was already transmitted: {bodies:?}"
+        );
+        assert!(
+            bodies.iter().any(|body| matches!(
+                body,
+                Body::DispatchDeferred(deferred) if deferred.command_id == second.0.to_string()
+            )),
+            "the queued input stays for the next start: {bodies:?}"
+        );
     }
 
     #[tokio::test]

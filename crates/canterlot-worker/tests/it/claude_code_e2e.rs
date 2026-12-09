@@ -3954,6 +3954,70 @@ async fn fork_restarted_before_its_first_turn_stays_a_copy_of_the_parent() {
     assert_eq!(second[id + 1], started.native_conversation_id);
 }
 
+/// Приём доказан кадром `started` раньше `system/init` (двойник его не шлёт). Перезапуск
+/// со сменой инструкций после приёма обязан продолжить родную сессию ребёнка: первый ввод
+/// уже мог уйти, и повторный форк источника исполнил бы его дважды.
+#[tokio::test]
+async fn branch_restarted_after_acceptance_before_init_resumes_the_child() {
+    let mut fake = Fake::new(vec![vec![
+        json!({"type":"command_lifecycle","command_uuid":"@input","state":"started"}),
+        json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":["@input"]}),
+    ]]);
+    std::fs::write(fake.dir.path().join("init-mode"), "none").unwrap();
+    fake.spec.native_conversation_id = None;
+    fake.spec.permission_mode = "bypass".into();
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "source-native".into(),
+        cut: Some("parent-of-N".into()),
+        side_mcp: false,
+    });
+    fake.permit = Some(CLI_GATE.lock().await);
+    let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    assert!(started.fresh_fork);
+    // Первый ввод принят до init: рецепт израсходован приёмом.
+    fake.send(&tx(Uuid::now_v7())).await;
+    std::fs::remove_file(fake.dir.path().join("args.json")).unwrap();
+    let mut change = tx(Uuid::now_v7());
+    change.settings = Some(adapter::SettingsChange {
+        instructions: Some(InstructionSpec {
+            mode: InstructionMode::Clean,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        }),
+        ..Default::default()
+    });
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(40),
+        fake.adapter.transmit(&change, &fake.group),
+    )
+    .await
+    .expect("transmit in time");
+    assert!(
+        matches!(outcome, TransmitOutcome::Accepted(_)),
+        "{outcome:?}"
+    );
+    let args: Vec<String> = serde_json::from_value(recorded(&fake, "args.json").await).unwrap();
+    fake.adapter
+        .close(CloseMode::Force, &fake.group)
+        .await
+        .unwrap();
+    fake.permit.take();
+    assert!(
+        !args.contains(&"--fork-session".to_string()),
+        "the source must not be forked again: {args:?}"
+    );
+    let resume = args
+        .iter()
+        .position(|argument| argument == "--resume")
+        .unwrap_or_else(|| panic!("the relaunch must resume the child: {args:?}"));
+    assert_eq!(args[resume + 1], started.native_conversation_id);
+}
+
 #[tokio::test]
 async fn goal_command_sends_slash_input_and_publishes_the_reply() {
     let reply = json!({

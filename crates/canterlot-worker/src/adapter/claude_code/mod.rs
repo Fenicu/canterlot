@@ -88,6 +88,9 @@ pub struct ClaudeCodeAdapter {
     fork_parent: Option<String>,
     /// Точка разреза нативной ветки: та же на всех перезапусках до первого ввода.
     fork_cut: Option<String>,
+    /// Рецепт форка израсходован: ввод исполнения мог уйти ребёнку, перезапуск
+    /// продолжает его родную сессию. Ставится по журналу сопровождения и приёмом.
+    recipe_spent: bool,
     /// Точки разреза принятых вводов: `parentUuid` записи сообщения в родной сессии.
     cuts: HashMap<Uuid, String>,
     /// Строки stdout, дочитанные во время остановки CLI: разбор ждёт конца дочитывания.
@@ -158,6 +161,7 @@ impl ClaudeCodeAdapter {
             resumed: false,
             fork_parent: None,
             fork_cut: None,
+            recipe_spent: false,
             cuts: HashMap::new(),
             drained: Vec::new(),
             eof: false,
@@ -743,19 +747,22 @@ impl ClaudeCodeAdapter {
 
     /// Аргумент беседы для нового процесса: `--resume` отказывает без записанной
     /// беседы («No conversation found»), повторный `--session-id` — при записанной
-    /// («already in use»). Запись появляется только с первым ходом. Свежий форк до
-    /// первого хода повторяется форком с тем же id: один `--session-id` поднял бы
-    /// пустую сессию без истории родителя.
+    /// («already in use»). Запись появляется только с первым ходом. Нативная ветка до
+    /// передачи первого ввода повторяет форк с тем же id: один `--session-id` поднял бы
+    /// пустую сессию без истории родителя. После возможной передачи (`recipe_spent`)
+    /// источник не форкается снова: даже без `system/init` это уже своя сессия.
     fn relaunch_session(&self) -> SessionArg {
         match Uuid::parse_str(&self.native_id) {
-            Ok(id) if !self.initialized && !self.resumed => match &self.fork_parent {
-                Some(parent) => SessionArg::Fork {
-                    parent: parent.clone(),
-                    new_id: Some(id),
-                    cut: self.fork_cut.clone(),
-                },
-                None => SessionArg::New(id),
-            },
+            Ok(id) if !self.recipe_spent && !self.initialized && !self.resumed => {
+                match &self.fork_parent {
+                    Some(parent) => SessionArg::Fork {
+                        parent: parent.clone(),
+                        new_id: Some(id),
+                        cut: self.fork_cut.clone(),
+                    },
+                    None => SessionArg::New(id),
+                }
+            }
             _ => SessionArg::Resume(self.native_id.clone()),
         }
     }
@@ -1556,6 +1563,10 @@ impl Adapter for ClaudeCodeAdapter {
         self.cuts.get(&command_id).cloned()
     }
 
+    fn retire_fork_recipe(&mut self) {
+        self.recipe_spent = true;
+    }
+
     fn supports_goals(&self) -> bool {
         true
     }
@@ -1780,6 +1791,9 @@ impl Adapter for ClaudeCodeAdapter {
         if let TransmitOutcome::Accepted(proof) = &outcome {
             let command_id = proof.command_id;
             self.record_cut(command_id);
+            // Приём доказан: рецепт израсходован, даже если сопровождение не успело
+            // назвать его до байта.
+            self.recipe_spent = true;
         }
         if matches!(
             outcome,
@@ -2150,6 +2164,13 @@ mod fork_cut_tests {
         }
         // После init рецепт израсходован: продолжается своя сессия.
         adapter.initialized = true;
+        assert!(matches!(
+            adapter.relaunch_session(),
+            SessionArg::Resume(id) if id == child.to_string()
+        ));
+        // Приём или намерение передачи до init тоже расходуют рецепт.
+        adapter.initialized = false;
+        adapter.retire_fork_recipe();
         assert!(matches!(
             adapter.relaunch_session(),
             SessionArg::Resume(id) if id == child.to_string()
