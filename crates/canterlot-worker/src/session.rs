@@ -817,11 +817,18 @@ fn default_runtime_dir(_: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Границы журнала умершего сопровождения: последняя целая запись, первая хранимая и
-/// сохранённый ACK. Только чтение: оборванный или запечатанный хвост остаётся как есть.
-fn scan_dead_journal(
-    dir: &Path,
-) -> Result<Option<(Uuid, u64, u64, u64, bool)>, canterlot_journal::JournalError> {
+/// Границы журнала умершего сопровождения: последняя целая запись, первая хранимая,
+/// сохранённый ACK и признак настоящей потери. Только чтение: оборванный или
+/// запечатанный хвост остаётся как есть.
+struct DeadJournal {
+    journal_id: Uuid,
+    first_stored_seq: u64,
+    last_intact_seq: u64,
+    acked_seq: u64,
+    cut: bool,
+}
+
+fn scan_dead_journal(dir: &Path) -> Result<Option<DeadJournal>, canterlot_journal::JournalError> {
     if !canterlot_journal::is_unlocked(dir)? {
         // Живое сопровождение: его журнал не наш.
         return Ok(None);
@@ -832,21 +839,21 @@ fn scan_dead_journal(
         if let Ok(journal) = canterlot_journal::Journal::open_read_only(dir)
             && journal.last_seq() > pending.last_intact_seq
         {
-            return Ok(Some((
-                journal.id().0,
-                journal.first_seq(),
-                journal.last_seq(),
-                journal.acked_seq(),
-                false,
-            )));
+            return Ok(Some(DeadJournal {
+                journal_id: journal.id().0,
+                first_stored_seq: journal.first_seq(),
+                last_intact_seq: journal.last_seq(),
+                acked_seq: journal.acked_seq(),
+                cut: false,
+            }));
         }
-        return Ok(Some((
-            pending.journal_id.0,
-            pending.first_stored_seq,
-            pending.last_intact_seq,
-            pending.acked_seq,
-            true,
-        )));
+        return Ok(Some(DeadJournal {
+            journal_id: pending.journal_id.0,
+            first_stored_seq: pending.first_stored_seq,
+            last_intact_seq: pending.last_intact_seq,
+            acked_seq: pending.acked_seq,
+            cut: true,
+        }));
     }
     // Запечатанный журнал уже не пишется: писать нечего, а потерянный хвост называет
     // объявление журнала при восстановлении исполнения.
@@ -854,13 +861,13 @@ fn scan_dead_journal(
         return Ok(None);
     }
     match canterlot_journal::Journal::open_read_only(dir) {
-        Ok(journal) => Ok(Some((
-            journal.id().0,
-            journal.first_seq(),
-            journal.last_seq(),
-            journal.acked_seq(),
-            journal.incomplete(),
-        ))),
+        Ok(journal) => Ok(Some(DeadJournal {
+            journal_id: journal.id().0,
+            first_stored_seq: journal.first_seq(),
+            last_intact_seq: journal.last_seq(),
+            acked_seq: journal.acked_seq(),
+            cut: journal.incomplete(),
+        })),
         // Порча до хвоста: объявление потерянного журнала назовёт снимок неполным.
         Err(canterlot_journal::JournalError::Corrupted { .. }) => Ok(None),
         Err(canterlot_journal::JournalError::Io(error))
@@ -2069,15 +2076,15 @@ impl Worker {
                 continue;
             }
             match scan_dead_journal(&dir) {
-                Ok(Some((journal_id, first_stored_seq, last_intact_seq, acked_seq, cut))) => {
+                Ok(Some(dead)) => {
                     candidates.push(TruncationCandidate {
-                        journal_id,
+                        journal_id: dead.journal_id,
                         kind: JournalKind::Sj,
-                        first_stored_seq,
-                        last_intact_seq,
-                        acked_seq,
+                        first_stored_seq: dead.first_stored_seq,
+                        last_intact_seq: dead.last_intact_seq,
+                        acked_seq: dead.acked_seq,
                         dir,
-                        cut,
+                        cut: dead.cut,
                     });
                 }
                 Ok(None) => {}

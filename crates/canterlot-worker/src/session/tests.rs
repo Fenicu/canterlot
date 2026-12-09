@@ -44,9 +44,10 @@ fn the_preflight_scan_leaves_a_torn_dead_journal_incomplete() {
     let bytes = std::fs::read(&segment).unwrap();
     std::fs::write(&segment, &bytes[..bytes.len() - 3]).unwrap();
 
-    let (_, _, cut, _, lost) = scan_dead_journal(&sj).unwrap().unwrap();
+    let dead = scan_dead_journal(&sj).unwrap().unwrap();
+    let cut = dead.last_intact_seq;
     assert_eq!(cut, 1);
-    assert!(lost);
+    assert!(dead.cut);
     assert!(Journal::open_read_only(&sj).unwrap().incomplete());
 
     // Сверка не восстанавливает хвост: снимок остаётся неполным и после неё.
