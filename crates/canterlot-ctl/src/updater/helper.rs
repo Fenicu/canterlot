@@ -188,6 +188,41 @@ pub async fn run(config: HelperConfig) -> Result<RunRecord, CtlError> {
         );
     }
 
+    // Сначала новый init снимет дамп и мигрирует базу, и старый хаб не должен писать в неё
+    // под ним. Остановка до `up -d`, но после pull: стек стоит только на время установки.
+    // Остановленное без файлов — половина работы, поэтому отказ возвращает файлы и
+    // поднимает старый выпуск тем же путём, что и прочие отказы до миграций.
+    set_phase(&config, &mut run, "stopping")?;
+    step(&config, &mut run, "stopping the running stack")?;
+    // Свой предел вместо `up_timeout`: `stop` ждёт `stop_grace_period` воркера (60 с), а не
+    // медленный старт нового хаба.
+    let stopped = compose
+        .run(&config.docker, &["stop", "hub", "worker"], None)
+        .await;
+    if !matches!(&stopped, Ok(output) if output.succeeded()) {
+        // На липком повторе файлы уже новые: назад нельзя, но и новый init над живым хабом
+        // тоже. Владелец увидит отказ и разберётся.
+        if run.sticky_no_restore {
+            return finish(
+                &config,
+                run,
+                State::Failed,
+                "failed",
+                Some("stop_failed"),
+                true,
+            );
+        }
+        return restore(
+            &config,
+            &compose,
+            &replaced,
+            run,
+            Some("stop_failed"),
+            &target,
+        )
+        .await;
+    }
+
     set_phase(&config, &mut run, "starting")?;
     run.state = State::WaitingInit;
     step(&config, &mut run, "starting the stack")?;

@@ -96,7 +96,7 @@ use std::time::Duration;
 use canterlot_ctl::{error::CtlError, updater::docker::Invocation};
 use std::sync::Arc;
 
-use updater_support::{FakeDocker, FakeOutput, ReleaseServer};
+use updater_support::{Call, FakeDocker, FakeOutput, ReleaseServer};
 
 #[tokio::test]
 async fn docker_shim_sees_argv_cwd_and_home() {
@@ -1413,6 +1413,20 @@ fn helper_config(
 
 fn script_pull(fake: &FakeDocker, output: FakeOutput) {
     fake.on_containing(&["pull"], output);
+    // За успешным pull идёт остановка стека перед `up -d`: без ответа заглушка отказала бы.
+    fake.on_containing(&["stop", "hub", "worker"], FakeOutput::ok(""));
+}
+
+/// Хвост argv вызова compose: без общих `-p`, `-f` и `--env-file`.
+fn compose_tail(call: &Call) -> Vec<String> {
+    let mut index = 1;
+    while index < call.argv.len() {
+        match call.argv[index].as_str() {
+            "-p" | "-f" | "--env-file" => index += 2,
+            _ => break,
+        }
+    }
+    call.argv[index..].to_vec()
 }
 
 fn script_ps(fake: &FakeDocker, output: FakeOutput) {
@@ -1698,6 +1712,148 @@ async fn init_exit_3_restores_and_starts_the_old_stack() {
         .filter(|call| call.argv.iter().any(|arg| arg == "up"))
         .count();
     assert_eq!(ups, 2, "{:?}", fake.calls());
+}
+
+#[tokio::test]
+async fn the_stack_is_stopped_before_up() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    fake.on_containing(&["up", "-d"], FakeOutput::ok(""));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[
+            ("init", "exited", 0, ""),
+            ("hub", "running", 0, "healthy"),
+        ])),
+    );
+    script_init_inspect(&fake, "exited", 0, "2030-01-01T00:00:00Z");
+    fake.on(&["images", "--digests"], FakeOutput::ok(""));
+
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Done, "{record:#?}");
+    // Новый init снимает дамп и мигрирует базу: старый хаб обязан быть уже остановлен.
+    let compose: Vec<Vec<String>> = fake
+        .calls_starting(&["compose"])
+        .iter()
+        .map(compose_tail)
+        .collect();
+    let stop = compose
+        .iter()
+        .position(|tail| *tail == ["stop", "hub", "worker"])
+        .unwrap_or_else(|| panic!("no `stop hub worker` before `up -d`: {compose:?}"));
+    let up = compose
+        .iter()
+        .position(|tail| *tail == ["up", "-d"])
+        .unwrap_or_else(|| panic!("no `up -d`: {compose:?}"));
+    assert!(stop < up, "{compose:?}");
+}
+
+#[tokio::test]
+async fn stop_failure_returns_the_files_and_starts_the_old_stack() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    // Демон занят: остановить старый стек не удалось, значит и новой установке хода нет.
+    fake.on_containing(&["pull"], FakeOutput::ok(""));
+    fake.on_containing(
+        &["stop", "hub", "worker"],
+        FakeOutput::fail(1, "daemon busy"),
+    );
+    fake.on_containing(&["up", "-d"], FakeOutput::ok(""));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[
+            ("init", "exited", 0, ""),
+            ("hub", "running", 0, "healthy"),
+        ])),
+    );
+    fake.on(&["images", "--digests"], FakeOutput::ok(""));
+
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Restored, "{record:#?}");
+    assert_eq!(record.outcome.as_deref(), Some("restored"));
+    assert_eq!(record.error_code.as_deref(), Some("stop_failed"));
+    assert!(!record.sticky_no_restore);
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
+    // Ни одного нового init: единственный `up -d` поднял старый выпуск.
+    assert_eq!(
+        fake.calls_starting(&["compose"])
+            .iter()
+            .filter(|call| compose_tail(call) == ["up", "-d"])
+            .count(),
+        1,
+        "{:?}",
+        fake.calls()
+    );
+}
+
+#[tokio::test]
+async fn init_refusal_of_a_live_client_restores_with_its_code() {
+    let install = helper_install();
+    let state = tempfile::tempdir().unwrap();
+    std::fs::write(install.path().join(".env"), "A=1\n").unwrap();
+    write_release(state.path(), "1.1.0");
+    helper_run_record(state.path());
+    let fake = FakeDocker::new();
+    script_pull(&fake, FakeOutput::ok(""));
+    // Новый init отказал до миграций: к базе подключён старый хаб.
+    fake.on_containing(
+        &["up", "-d"],
+        FakeOutput::fail(1, "dependency failed").times(1),
+    );
+    fake.on_containing(&["up", "-d"], FakeOutput::ok("").times(1));
+    script_ps(
+        &fake,
+        FakeOutput::ok(ps_json(&[
+            ("init", "exited", 3, ""),
+            ("hub", "running", 0, "healthy"),
+        ])),
+    );
+    script_init_inspect(&fake, "exited", 3, "2030-01-01T00:00:00Z");
+    fake.on(
+        &["logs"],
+        FakeOutput::ok("hub_still_running: canterlot-hub pid=42\n"),
+    );
+
+    let record = helper::run(helper_config(
+        &fake,
+        install.path(),
+        state.path(),
+        Duration::from_secs(5),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(record.state, RunState::Restored, "{record:#?}");
+    assert_eq!(record.error_code.as_deref(), Some("hub_still_running"));
+    assert_eq!(
+        std::fs::read_to_string(install.path().join("compose.yaml")).unwrap(),
+        compose_file("1.0.0")
+    );
 }
 
 #[tokio::test]
