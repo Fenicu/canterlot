@@ -928,7 +928,7 @@ fn model_work(kind: &str) -> bool {
 /// замком, что и откат разговора: либо откат видит захват и отказывает, либо захват
 /// видит откат и гасит команду.
 pub async fn claim_for_send(pool: &PgPool, row: &CommandRow) -> Result<Option<Claim>, sqlx::Error> {
-    claim_for_send_with_capabilities(pool, row, &[]).await
+    claim_for_send_inner(pool, row, None).await
 }
 
 /// Захват с перепроверкой нативного форка на соединении, которое будет исполнять команду.
@@ -938,12 +938,20 @@ pub async fn claim_for_send_with_capabilities(
     row: &CommandRow,
     capabilities: &[String],
 ) -> Result<Option<Claim>, sqlx::Error> {
+    claim_for_send_inner(pool, row, Some(capabilities)).await
+}
+
+async fn claim_for_send_inner(
+    pool: &PgPool,
+    row: &CommandRow,
+    capabilities: Option<&[String]>,
+) -> Result<Option<Claim>, sqlx::Error> {
     let id = row.id;
     let attempt = row.dispatch_attempt;
     let conversation_id = row.conversation_id;
     let kind = row.kind.clone();
     let execution_id = row.execution_id;
-    let capabilities = capabilities.to_vec();
+    let capabilities = capabilities.map(<[String]>::to_vec);
     let lock_queue = kind == "deliver_input" || model_work(&kind) || kind == "start_execution";
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
@@ -955,22 +963,48 @@ pub async fn claim_for_send_with_capabilities(
                 .execute(&mut *conn)
                 .await?;
             }
+            // Перепроверка нужна только старту, который несёт рецепт форка, и только на
+            // свежем захвате: повторный захват мог уже уйти в транспорт, и менять его payload
+            // нельзя. Дальше такую команду решает защита при сборке (`to_proto_with_capability`).
             if kind == "start_execution"
                 && let Some(conversation_id) = conversation_id
-                && crate::branches::revalidate_start_in_tx(
-                    &mut *conn,
-                    conversation_id,
-                    &capabilities,
-                )
-                .await?
-                .is_some()
             {
-                // Ветка стала текстовой: рецепт больше не отправляется ни этой выдачей, ни
-                // повторной. Путь в ветке уже переписан перепроверкой.
-                sqlx::query("update commands set payload = payload - 'fork_recipe' where id=$1")
-                    .bind(id)
-                    .execute(&mut *conn)
-                    .await?;
+                let pending: Option<(bool, Value)> = sqlx::query_as(
+                    "select dispatch_claimed_at is null, payload from commands
+                      where id=$1 and dispatch_attempt=$2 and delivery_state='pending'
+                      for update",
+                )
+                .bind(id)
+                .bind(attempt)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if let Some((fresh, payload)) = pending
+                    && fresh
+                    && payload.pointer("/fork_recipe").is_some()
+                {
+                    let Some(capabilities) = capabilities.as_deref() else {
+                        // Возможности соединения неизвестны: пусть команда достанется
+                        // следующему обходу, а не перепроверке против пустого набора.
+                        return Ok(None);
+                    };
+                    if crate::branches::revalidate_start_in_tx(
+                        &mut *conn,
+                        conversation_id,
+                        capabilities,
+                    )
+                    .await?
+                    .is_some()
+                    {
+                        // Ветка стала текстовой: рецепт больше не отправляется ни этой
+                        // выдачей, ни повторной. Путь в ветке уже переписан перепроверкой.
+                        sqlx::query(
+                            "update commands set payload = payload - 'fork_recipe' where id=$1",
+                        )
+                        .bind(id)
+                        .execute(&mut *conn)
+                        .await?;
+                    }
+                }
             }
             if model_work(&kind)
                 && let Some(execution_id) = execution_id
@@ -1456,22 +1490,22 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
             if row.kind == "start_execution" && !registry.is_reconciled(machine) {
                 continue;
             }
-            let (row, fresh) = match claim_for_send_with_capabilities(
-                &pool,
-                &row,
-                &registry
-                    .capabilities_for_connection(machine, connection)
-                    .unwrap_or_default(),
-            )
-            .await
-            {
-                Ok(Some(claim)) => (claim.row, claim.newly_claimed),
-                Ok(None) => continue,
-                Err(_) => {
-                    eprintln!("outbox_database_error");
-                    continue;
-                }
+            // Возможности нужны перепроверке старта с рецептом форка. Соединение могло
+            // смениться между чтением строки и захватом: с неизвестными возможностями
+            // команду не трогаем, её возьмёт следующий обход.
+            let Some(capabilities) = registry.capabilities_for_connection(machine, connection)
+            else {
+                continue;
             };
+            let (row, fresh) =
+                match claim_for_send_with_capabilities(&pool, &row, &capabilities).await {
+                    Ok(Some(claim)) => (claim.row, claim.newly_claimed),
+                    Ok(None) => continue,
+                    Err(_) => {
+                        eprintln!("outbox_database_error");
+                        continue;
+                    }
+                };
             let command = match to_proto_for_connection(&row, &registry, connection) {
                 Ok(command) => command,
                 Err(OutboxError::SessionChanged) => {

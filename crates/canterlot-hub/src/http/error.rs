@@ -777,6 +777,7 @@ impl From<ExecutionError> for ApiError {
             }
             ExecutionError::ParentRewinding => refusal("side_parent_busy"),
             ExecutionError::ProviderBusy => ApiError::new(ErrorCode::DbUnavailable),
+            ExecutionError::BranchUnconfirmed => refusal("unconfirmed_delivery"),
             ExecutionError::InvalidTransition { .. } => ApiError::new(ErrorCode::InvalidState),
             ExecutionError::Db(error) => error.into(),
         }

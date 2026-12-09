@@ -715,36 +715,49 @@ async fn cut_point(
 }
 
 /// Принимает ли выбранная модель картинки. `None` — модели нет в каталоге; внутренний
-/// `None` — каталог о картинках молчит.
+/// `None` — каталог о картинках молчит. Настоящие отчёты воркеров заполняют признак только
+/// у харнесса, а у модели оставляют пусто: тогда решает признак харнесса.
 async fn model_images(
     conn: &mut PgConnection,
     machine_id: Uuid,
     harness: &str,
     model: &str,
 ) -> Result<Option<Option<bool>>, sqlx::Error> {
-    let models: Option<sqlx::types::Json<Value>> = sqlx::query_scalar(
-        "select models from machine_harnesses where machine_id=$1 and harness=$2",
+    let row: Option<(sqlx::types::Json<Value>, Option<bool>)> = sqlx::query_as(
+        "select models,images from machine_harnesses where machine_id=$1 and harness=$2",
     )
     .bind(machine_id)
     .bind(harness)
     .fetch_optional(conn)
     .await?;
-    Ok(models.and_then(|sqlx::types::Json(models)| {
+    Ok(row.and_then(|(sqlx::types::Json(models), harness_images)| {
         models
             .as_array()?
             .iter()
             .find(|entry| entry["id"] == model)
-            .map(|entry| entry["images"].as_bool())
+            .map(|entry| entry["images"].as_bool().or(harness_images))
     }))
 }
 
 /// В истории до точки есть картинки: вложения владельца и картинки, которые смотрел агент.
+/// Нативная ветка держит унаследованную историю в родной сессии, поэтому у ветки от ветки
+/// смотреть надо и историю источника до её первого ввода: своих строк о тех картинках у
+/// ребёнка нет. Текстовая ветка несёт историю текстом, без самих картинок.
 async fn history_has_images(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     before: i64,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
+    history_has_images_from(conn, conversation_id, before, 0).await
+}
+
+async fn history_has_images_from(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    before: i64,
+    depth: u8,
+) -> Result<bool, sqlx::Error> {
+    let own: bool = sqlx::query_scalar(
         "select exists(
            select 1 from inputs i,
                        jsonb_array_elements(case when jsonb_typeof(i.content)='array'
@@ -757,7 +770,37 @@ async fn history_has_images(
     )
     .bind(conversation_id)
     .bind(before)
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
+    .await?;
+    if own || depth >= 16 {
+        return Ok(own);
+    }
+    let source: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "select source_conversation_id,source_input_id from conversation_branches
+          where conversation_id=$1 and start_path='native'
+            and source_conversation_id is not null and source_input_id is not null",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((source_conversation, source_input)) = source else {
+        return Ok(false);
+    };
+    let source_seq: Option<i64> =
+        sqlx::query_scalar("select feed_seq from inputs where id=$1 and conversation_id=$2")
+            .bind(source_input)
+            .bind(source_conversation)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(source_seq) = source_seq else {
+        return Ok(false);
+    };
+    Box::pin(history_has_images_from(
+        conn,
+        source_conversation,
+        source_seq,
+        depth + 1,
+    ))
     .await
 }
 
@@ -836,6 +879,19 @@ pub(crate) async fn decide(
     if inherited.is_some_and(|branch| {
         branch.input_id == source_input_id && branch.start_path == BranchStartPath::Text
     }) {
+        return Ok(BranchDecision::text(BranchStartReason::PrefixInsideCut));
+    }
+    // Ввод, засеявший откат, несёт историю внутри собственного хода: форк перед ходом
+    // оставил бы её за точкой. Признак живёт в команде ввода, а не в самой ленте.
+    let rewound_into: bool = sqlx::query_scalar(
+        "select exists(select 1 from inputs i join commands c on c.id=i.command_id
+                        where i.id=$1 and i.conversation_id=$2 and c.payload ? 'rewind_id')",
+    )
+    .bind(source_input_id)
+    .bind(source_conversation_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if rewound_into {
         return Ok(BranchDecision::text(BranchStartReason::PrefixInsideCut));
     }
     let Some(images) = model_images(&mut *conn, machine_id, harness, model).await? else {
@@ -1161,14 +1217,16 @@ pub(crate) async fn delivered_content_in_tx(
 
 /// Родную сессию источника форкнуть не удалось до передачи первого ввода: ветка продолжается
 /// текстом. Обновляет путь, убирает рецепт у исполнений и пишет причину в ленту служебной
-/// строкой. Возвращает `false`, если ветка уже не нативная.
+/// строкой. Строка адресована только владельцу: агенту она не нужна и не должна попасть в
+/// следующую передачу. Возвращает `false`, если ветка уже не нативная или разговор удалён:
+/// тогда журнал принимает квитанцию без заметки.
 pub(crate) async fn fallback_to_text_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     let owner_id: Option<Uuid> =
-        sqlx::query_scalar("select owner_id from conversations where id=$1")
+        sqlx::query_scalar("select owner_id from conversations where id=$1 and trashed_at is null")
             .bind(conversation_id)
             .fetch_optional(&mut *conn)
             .await?;
@@ -1200,19 +1258,91 @@ pub(crate) async fn fallback_to_text_in_tx(
             conversation_id,
             idempotency_key: format!("branch-fallback-{}", conversation_id.simple()),
             content: vec![ContentBlock::Text {
-                text: format!(
-                    "_Нативную ветку создать не удалось ({}). Ветка продолжена текстом._",
-                    BranchStartReason::ForkFailed.as_str()
-                ),
+                text: "_Нативную ветку создать не удалось: родная сессия источника не продолжилась. Ветка продолжена текстом._".to_owned(),
             }],
             received_at: chrono::Utc::now(),
             correlation_id,
-            origin: None,
+            // Карточка владельцу, как у «Ход завис»: в следующую передачу агенту не идёт.
+            origin: Some(json!({
+                "kind": "event",
+                "chain_depth": 0,
+                "event": {"kind": "branch_fallback", "branch_fallback": true},
+            })),
         },
     )
     .await
     .map_err(|_| sqlx::Error::Protocol("branch fallback note".into()))?;
     Ok(true)
+}
+
+/// Первый ввод нативной ветки, которая ещё не пережила приём: только у него бывает
+/// окончательный отказ форка.
+pub(crate) async fn pending_native_first_input_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    input_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(select 1 from conversation_branches
+                        where conversation_id=$1 and input_id=$2 and start_path='native')",
+    )
+    .bind(conversation_id)
+    .bind(input_id)
+    .fetch_one(conn)
+    .await
+}
+
+/// Форк не удался до передачи: исполнение закрывается исходом `fork_failed`, а ветка
+/// поднимается заново уже текстом. Занятая строка провайдера откладывает запуск, как у
+/// повторного запуска после отката. Отменённый ввод нового старта не ждёт.
+pub(crate) async fn fail_branch_execution_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    execution_id: Uuid,
+    restart: bool,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    match crate::executions::set_state_in_tx(
+        conn,
+        execution_id,
+        crate::model::ExecutionState::Failed,
+        Some(crate::executions::FORK_FAILED_OUTCOME),
+        correlation_id,
+    )
+    .await
+    {
+        Ok(()) => {}
+        // Исполнение уже закрыто: ветку всё равно поднимаем.
+        Err(crate::executions::ExecutionError::InvalidTransition { .. }) => {}
+        Err(crate::executions::ExecutionError::Db(error)) => return Err(error),
+        Err(_) => {}
+    }
+    if !restart {
+        return Ok(());
+    }
+    let owner_id: Uuid = sqlx::query_scalar("select owner_id from conversations where id=$1")
+        .bind(conversation_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    match crate::executions::start_held_in_tx(conn, owner_id, conversation_id, correlation_id).await
+    {
+        Ok(_) | Err(crate::executions::ExecutionError::AlreadyLive { .. }) => {}
+        Err(crate::executions::ExecutionError::Db(error)) => return Err(error),
+        Err(crate::executions::ExecutionError::ProviderBusy) => {
+            sqlx::query("update executions set restart_due=true where id=$1")
+                .bind(execution_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        // Поднять текстовую ветку можно не всегда; ввод остаётся в очереди, и владелец
+        // увидит причину в ленте.
+        Err(refused) => tracing::warn!(
+            conversation_id = %conversation_id,
+            reason = %refused,
+            "branch text fallback restart refused"
+        ),
+    }
+    Ok(())
 }
 
 /// Создание ветки в транзакции создания сессии: хаб выводит историю и базу заново, заводит
@@ -1429,11 +1559,24 @@ pub(crate) async fn views(
     .collect()
 }
 
-/// Исходная сессия удаляется окончательно: ветки остаются, ссылка и название — нет.
+/// Исходная сессия удаляется окончательно: ветки остаются, ссылка и название — нет. Ветку,
+/// которая ещё не израсходовала рецепт форка, удалённый источник оставляет без родной сессии:
+/// её старт повторяется текстом, как при окончательном отказе форка.
 pub(crate) async fn forget_source_in_tx(
     conn: &mut PgConnection,
     source: Uuid,
 ) -> Result<(), sqlx::Error> {
+    let pending: Vec<Uuid> = sqlx::query_scalar(
+        "select b.conversation_id from conversation_branches b
+          where b.source_conversation_id=$1 and b.start_path='native'
+            and not exists(select 1 from inputs i
+                             join commands c on c.id=i.command_id
+                             join executions e on e.id=c.execution_id
+                            where e.conversation_id=b.conversation_id and i.state='accepted')",
+    )
+    .bind(source)
+    .fetch_all(&mut *conn)
+    .await?;
     let branches: Vec<Uuid> = sqlx::query_scalar(
         "update conversation_branches
             set source_conversation_id=null, source_input_id=null, source_title=''
@@ -1442,6 +1585,30 @@ pub(crate) async fn forget_source_in_tx(
     .bind(source)
     .fetch_all(&mut *conn)
     .await?;
+    if !pending.is_empty() {
+        sqlx::query(
+            "update conversation_branches
+                set start_path='text', start_reason=$2, fork_harness=null,
+                    fork_native_session_id=null, fork_cut=null
+              where conversation_id = any($1)",
+        )
+        .bind(&pending)
+        .bind(BranchStartReason::ForkFailed.as_str())
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query("update executions set fork_recipe=null where conversation_id = any($1)")
+            .bind(&pending)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "update commands set payload = payload - 'fork_recipe'
+              where kind='start_execution' and conversation_id = any($1)
+                and payload ? 'fork_recipe'",
+        )
+        .bind(&pending)
+        .execute(&mut *conn)
+        .await?;
+    }
     for branch in branches {
         sqlx::query(
             "update events set payload=payload||

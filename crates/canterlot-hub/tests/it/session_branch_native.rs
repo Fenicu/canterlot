@@ -5,7 +5,7 @@ use axum::http::Method;
 use canterlot_hub::{
     delivery::{
         dispatch::{self, DispatchOutcome, GateInputs},
-        receipts::{InputReceipt, apply_input_receipt},
+        receipts::{ApplyOutcome, InputReceipt, apply_input_receipt},
     },
     executions,
     model::ExecutionState,
@@ -13,6 +13,7 @@ use canterlot_hub::{
     session::{CAPABILITY_FORK_AT_V1, TestLease},
     testkit::{self, TestResponse},
 };
+use canterlot_proto::worker::v1::{ForkCut, InputAccepted};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -191,6 +192,51 @@ impl Native {
         (input, texts)
     }
 
+    /// Ребёнок принял первый ввод и получил собственную родную сессию с точкой разреза.
+    async fn accept_native_child(
+        &self,
+        conversation: Uuid,
+        execution: Uuid,
+        native: &str,
+        cut: &str,
+    ) {
+        let (first, _) = self.first_input(conversation).await;
+        sqlx::query("update executions set native_conversation_id=$2 where id=$1")
+            .bind(execution)
+            .bind(native)
+            .execute(&self.f.pool)
+            .await
+            .unwrap();
+        sqlx::query("update inputs set state='accepted',feed_seq=300 where id=$1")
+            .bind(first)
+            .execute(&self.f.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update commands c set execution_id=$2
+               from inputs i where i.id=$1 and c.id=i.command_id",
+        )
+        .bind(first)
+        .bind(execution)
+        .execute(&self.f.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into input_fork_cuts
+               (input_id,command_id,execution_id,harness,native_session_id,cut)
+             select id,command_id,$2,'claude_code',$3,$4 from inputs where id=$1
+             on conflict (input_id) do update set execution_id=excluded.execution_id,
+               native_session_id=excluded.native_session_id,cut=excluded.cut",
+        )
+        .bind(first)
+        .bind(execution)
+        .bind(native)
+        .bind(cut)
+        .execute(&self.f.pool)
+        .await
+        .unwrap();
+    }
+
     async fn start_command(&self, conversation: Uuid) -> (Uuid, i32, Value) {
         sqlx::query_as(
             "select id,dispatch_attempt,payload from commands
@@ -214,6 +260,10 @@ impl Native {
     }
 
     async fn dispatch_first(&self, conversation: Uuid) -> Value {
+        self.dispatch_first_full(conversation).await.2
+    }
+
+    async fn dispatch_first_full(&self, conversation: Uuid) -> (Uuid, i32, Value) {
         let execution: Uuid = sqlx::query_scalar(
             "select id from executions where conversation_id=$1 order by generation desc limit 1",
         )
@@ -231,22 +281,28 @@ impl Native {
             machine_reconciled: true,
             session_capabilities: claude_caps(),
         };
-        let DispatchOutcome::Dispatched { command_id, .. } =
-            dispatch::dispatch_next(&self.f.pool, conversation, gate, Uuid::now_v7())
-                .await
-                .unwrap()
+        let DispatchOutcome::Dispatched {
+            command_id,
+            attempt,
+            ..
+        } = dispatch::dispatch_next(&self.f.pool, conversation, gate, Uuid::now_v7())
+            .await
+            .unwrap()
         else {
             panic!("first input not dispatched");
         };
-        sqlx::query_scalar("select payload->'content' from commands where id=$1")
+        let content = sqlx::query_scalar("select payload->'content' from commands where id=$1")
             .bind(command_id)
             .fetch_one(&self.f.pool)
             .await
-            .unwrap()
+            .unwrap();
+        (command_id, attempt, content)
     }
 }
 
 async fn seed_harness(pool: &PgPool, machine: Uuid, harness: &str, images: bool) {
+    // Настоящий отчёт машины заполняет признак картинок у харнесса, а у модели оставляет
+    // пусто: решение «нативно или текстом» обязано смотреть на признак харнесса.
     sqlx::query(
         "insert into machine_harnesses
            (machine_id,harness,provider,title,images,settings_midsession,permission_modes,
@@ -254,7 +310,7 @@ async fn seed_harness(pool: &PgPool, machine: Uuid, harness: &str, images: bool)
          values($1,$2,$2,$2,$3,true,'[\"bypass\"]'::jsonb,
                 jsonb_build_array(jsonb_build_object(
                   'id',$4,'title',$4,'efforts',jsonb_build_array('low','high'),
-                  'images',$3)),true)
+                  'images',null)),true)
          on conflict (machine_id,harness) do nothing",
     )
     .bind(machine)
@@ -431,14 +487,12 @@ async fn compaction_and_media_close_the_native_path(pool: PgPool) {
         .execute(&n.f.pool)
         .await
         .unwrap();
-    // Модель без картинок в каталоге.
+    // Модель без картинок: признак стоит у харнесса, у модели он пуст, как в настоящем
+    // отчёте машины.
     sqlx::query(
-        "update machine_harnesses set models=jsonb_build_array(jsonb_build_object(
-           'id',$2,'title',$2,'efforts',jsonb_build_array('low'),'images',false))
-          where machine_id=$1 and harness='claude_code'",
+        "update machine_harnesses set images=false where machine_id=$1 and harness='claude_code'",
     )
     .bind(n.f.machine)
-    .bind(NATIVE_MODEL)
     .execute(&n.f.pool)
     .await
     .unwrap();
@@ -633,7 +687,7 @@ async fn a_recreated_start_keeps_the_recipe_until_acceptance(pool: PgPool) {
     assert!(start.get("fork_recipe").is_none(), "{start}");
 }
 
-async fn dispatch_revalidates_on_the_executing_connection(pool: PgPool) {
+async fn dispatch_revalidates_only_a_recipe_on_a_fresh_claim(pool: PgPool) {
     let n = Native::new(pool).await;
     let (branch, _) = n.branched("продолжай").await;
     let (command, _, _) = n.start_command(branch).await;
@@ -642,21 +696,38 @@ async fn dispatch_revalidates_on_the_executing_connection(pool: PgPool) {
         .fetch_one(&n.f.pool)
         .await
         .unwrap();
-    // Первая очередь: возможность ещё есть, рецепт остаётся.
+    // Свежий захват: возможность ещё есть, рецепт остаётся.
     let first = claim_for_send_with_capabilities(&n.f.pool, &row, &claude_caps())
         .await
         .unwrap()
         .unwrap();
+    assert!(first.newly_claimed);
     assert_eq!(first.row.payload["fork_recipe"]["cut"], CUT);
-    // Повторная выдача на соединении без возможности: ветка становится текстовой.
+    assert_eq!(n.path(branch).await.0, "native");
+    // Повторный захват уже мог уйти в транспорт: payload и путь не меняются даже без
+    // возможности, решение оставит сборка команды.
     let second = claim_for_send_with_capabilities(&n.f.pool, &row, &caps_without_fork())
         .await
         .unwrap()
         .unwrap();
+    assert!(!second.newly_claimed);
+    assert_eq!(second.row.payload["fork_recipe"]["cut"], CUT);
+    assert_eq!(n.path(branch).await.0, "native");
+    // Новый свежий захват без возможности: ветка становится текстовой, рецепт снимается.
+    sqlx::query("update commands set dispatch_claimed_at=null where id=$1")
+        .bind(command)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    let third = claim_for_send_with_capabilities(&n.f.pool, &row, &caps_without_fork())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(third.newly_claimed);
     assert!(
-        second.row.payload.get("fork_recipe").is_none(),
+        third.row.payload.get("fork_recipe").is_none(),
         "{}",
-        second.row.payload
+        third.row.payload
     );
     assert_eq!(n.path(branch).await.0, "text");
 }
@@ -701,8 +772,13 @@ async fn fork_failed_before_transmission_recreates_as_text(pool: PgPool) {
     .unwrap();
     assert!(
         note.as_ref()
-            .is_some_and(|text| text.contains("fork_failed")),
+            .is_some_and(|text| text.contains("Ветка продолжена текстом")),
         "{note:?}"
+    );
+    assert!(
+        note.as_ref()
+            .is_none_or(|text| !text.contains("fork_failed")),
+        "raw code in a user-facing note: {note:?}"
     );
     let (_, _, start) = sqlx::query_as::<_, (Uuid, i32, Value)>(
         "select id,dispatch_attempt,payload from commands
@@ -820,6 +896,654 @@ async fn first_input_rejection_falls_back_to_text(pool: PgPool) {
     assert_eq!(state, "queued", "the input is delivered again as text");
 }
 
+async fn a_rewind_seeded_input_is_prefix_inside_cut(pool: PgPool) {
+    let n = Native::new(pool).await;
+    // Ввод, засеявший откат, несёт историю внутри собственного хода.
+    sqlx::query(
+        "update commands set payload = payload || jsonb_build_object('rewind_id', $2::text)
+           where id = (select command_id from inputs where id=$1)",
+    )
+    .bind(n.input)
+    .bind(Uuid::now_v7().to_string())
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    let preview = n.preview(n.input, "claude_code", NATIVE_MODEL).await;
+    assert_eq!(preview["start_path"], "text");
+    assert_eq!(preview["start_reason"], "prefix_inside_cut");
+}
+
+async fn an_image_history_uses_the_harness_flag(pool: PgPool) {
+    let n = Native::new(pool).await;
+    // Признак картинок стоит у харнесса, у модели он пуст: история с картинкой остаётся
+    // нативной, раз харнесс их принимает.
+    let image =
+        n.f.ready_in(n.id, "shot.png", "image/png", b"\x89PNG\r\n\x1a\n")
+            .await;
+    n.f.submit_to(n.id, &Uuid::now_v7().to_string(), "картинка", &[image])
+        .await;
+    sqlx::query(
+        "update inputs set state='accepted',feed_seq=50
+          where id=(select id from inputs where conversation_id=$1 and feed_seq is null limit 1)",
+    )
+    .bind(n.id)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    let preview = n.preview(n.input, "claude_code", NATIVE_MODEL).await;
+    assert_eq!(preview["start_path"], "native", "{preview}");
+}
+
+async fn a_branch_of_a_native_branch_sees_inherited_images(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let image =
+        n.f.ready_in(n.id, "shot.png", "image/png", b"\x89PNG\r\n\x1a\n")
+            .await;
+    n.f.submit_to(n.id, &Uuid::now_v7().to_string(), "картинка", &[image])
+        .await;
+    sqlx::query(
+        "update inputs set state='accepted',feed_seq=50
+          where id=(select id from inputs where conversation_id=$1 and feed_seq is null limit 1)",
+    )
+    .bind(n.id)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    let (branch, execution) = n.branched("шаг").await;
+    n.accept_native_child(branch, execution, "child-session", "child-cut")
+        .await;
+    // Своих строк о картинке у ребёнка нет: она осталась в истории источника, которую
+    // нативная ветка унаследовала в родной сессии.
+    sqlx::query("update machine_harnesses set images=false where machine_id=$1")
+        .bind(n.f.machine)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    let (first, _) = n.first_input(branch).await;
+    let response = n
+        .f
+        .client
+        .send(
+            Method::GET,
+            &format!(
+                "/api/v1/conversations/{branch}/branch?at={first}&harness=claude_code&model={NATIVE_MODEL}"
+            ),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(response.status, 200, "{:?}", response.body);
+    let preview = response.json::<Value>();
+    assert_eq!(preview["start_path"], "text", "{preview}");
+    assert_eq!(preview["start_reason"], "media_incompatible", "{preview}");
+}
+
+async fn an_accepted_child_is_not_revalidated_by_a_later_start(pool: PgPool) {
+    let mut n = Native::new(pool).await;
+    let (branch, execution) = n.branched("шаг").await;
+    n.accept_native_child(branch, execution, "child-session", "child-cut")
+        .await;
+    // Источник отгорожен откатом, а соединение больше не объявляет форк: новую ветку это
+    // сделало бы текстовой, но принятого ребёнка перепроверять уже нельзя.
+    sqlx::query(
+        "insert into conversation_rewinds
+           (id,conversation_id,input_id,cut_input_id,from_seq,fence_generation,excerpt,
+            restore_text,state,created_seq)
+         values($1,$2,$3,$3,150,1,'','', 'pending',200)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(n.id)
+    .bind(n.input)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    drop(n._lease.take());
+    let _old = n.f.state.registry.connect_for_tests(n.f.machine, &[]);
+    sqlx::query("update executions set state='stopped' where id=$1")
+        .bind(execution)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    executions::start(&n.f.pool, n.f.owner, branch, Uuid::now_v7())
+        .await
+        .unwrap();
+    let (_, _, start): (Uuid, i32, Value) = sqlx::query_as(
+        "select id,dispatch_attempt,payload from commands
+          where kind='start_execution' and conversation_id=$1
+          order by created_at desc,id desc limit 1",
+    )
+    .bind(branch)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(start["native_conversation_id"], "child-session");
+    assert!(start.get("fork_recipe").is_none(), "{start}");
+    assert_eq!(n.path(branch).await.0, "native");
+}
+
+async fn an_unconfirmed_first_input_refuses_a_new_start(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, execution) = n.branched("шаг").await;
+    let (first, _) = n.first_input(branch).await;
+    sqlx::query(
+        "update commands c set execution_id=$2
+           from inputs i where i.id=$1 and c.id=i.command_id",
+    )
+    .bind(first)
+    .bind(execution)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    sqlx::query("update inputs set state='acceptance_unconfirmed' where id=$1")
+        .bind(first)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update executions set state='stopped' where id=$1")
+        .bind(execution)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    let error = executions::start(&n.f.pool, n.f.owner, branch, Uuid::now_v7())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, executions::ExecutionError::BranchUnconfirmed),
+        "{error:?}"
+    );
+    let executions: i64 =
+        sqlx::query_scalar("select count(*) from executions where conversation_id=$1")
+            .bind(branch)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(executions, 1, "no fresh empty session");
+    let starts: i64 = sqlx::query_scalar(
+        "select count(*) from commands where conversation_id=$1 and kind='start_execution'",
+    )
+    .bind(branch)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(starts, 1, "no recipe re-offer");
+    assert_eq!(n.path(branch).await.0, "native");
+}
+
+async fn input_fork_failed_restarts_as_text(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, first_execution) = n.branched("продолжай").await;
+    let (command, attempt, content) = n.dispatch_first_full(branch).await;
+    assert!(
+        content
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block["type"] != "text"
+                || !block["text"].as_str().unwrap().starts_with("Это ветка")),
+        "native delivery has no preface: {content}"
+    );
+    // Воркер не смог создать форк до передачи: ввод отклонён, ветка идёт текстом.
+    let outcome = apply_input_receipt(
+        &n.f.pool,
+        command,
+        attempt,
+        InputReceipt::RejectedBeforeTransmission {
+            reason: "fork_failed".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        ApplyOutcome::Applied {
+            input_state: canterlot_hub::model::InputState::Queued
+        }
+    );
+    assert_eq!(n.path(branch).await.0, "text");
+    let (state, stored): (String, Option<String>) =
+        sqlx::query_as("select state,outcome from executions where id=$1")
+            .bind(first_execution)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "failed");
+    assert_eq!(stored.as_deref(), Some("fork_failed"));
+    let executions: i64 =
+        sqlx::query_scalar("select count(*) from executions where conversation_id=$1")
+            .bind(branch)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(executions, 2, "the branch is started again as text");
+    let (first, _) = n.first_input(branch).await;
+    let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(first)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "queued");
+
+    let content = n.dispatch_first(branch).await;
+    let blocks = content.as_array().unwrap();
+    assert!(
+        blocks.iter().any(|block| block["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Это ветка"))),
+        "the text delivery carries the preface: {content}"
+    );
+    assert!(
+        blocks.iter().all(|block| !block["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Нативную ветку"))),
+        "the owner-only note does not ride the input: {content}"
+    );
+    let (new_attempt, current): (i32, String) =
+        sqlx::query_as("select dispatch_attempt,delivery_state from commands where id=$1")
+            .bind(command)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(new_attempt, attempt + 1);
+    assert_ne!(current, "completed");
+
+    // Повтор старой квитанции ничего не меняет.
+    let replay = apply_input_receipt(
+        &n.f.pool,
+        command,
+        attempt,
+        InputReceipt::RejectedBeforeTransmission {
+            reason: "fork_failed".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(replay, ApplyOutcome::Ignored(_)), "{replay:?}");
+    let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(first)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "dispatched");
+}
+
+async fn input_fork_failed_after_transmission_is_not_requeued(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, _) = n.branched("продолжай").await;
+    let (command, attempt, _) = n.dispatch_first_full(branch).await;
+    apply_input_receipt(
+        &n.f.pool,
+        command,
+        attempt,
+        InputReceipt::TransmissionStarted,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let outcome = apply_input_receipt(
+        &n.f.pool,
+        command,
+        attempt,
+        InputReceipt::ExplicitRejection {
+            reason: "fork_failed".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        ApplyOutcome::Applied {
+            input_state: canterlot_hub::model::InputState::Rejected
+        }
+    );
+    let (first, _) = n.first_input(branch).await;
+    let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(first)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "rejected", "a transmitted input is never requeued");
+    let executions: i64 =
+        sqlx::query_scalar("select count(*) from executions where conversation_id=$1")
+            .bind(branch)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(executions, 1);
+    let notes: i64 =
+        sqlx::query_scalar("select count(*) from inputs where conversation_id=$1 and service_note")
+            .bind(branch)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(notes, 0);
+    assert_eq!(n.path(branch).await.0, "native");
+}
+
+async fn a_cancelled_first_input_is_not_requeued_on_fork_failure(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, first_execution) = n.branched("продолжай").await;
+    let (command, attempt, _) = n.dispatch_first_full(branch).await;
+    let (first, _) = n.first_input(branch).await;
+    sqlx::query("update inputs set cancel_requested=true where id=$1")
+        .bind(first)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    let outcome = apply_input_receipt(
+        &n.f.pool,
+        command,
+        attempt,
+        InputReceipt::RejectedBeforeTransmission {
+            reason: "fork_failed".into(),
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        ApplyOutcome::Applied {
+            input_state: canterlot_hub::model::InputState::Cancelled
+        }
+    );
+    assert_eq!(n.path(branch).await.0, "text");
+    let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(first)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "cancelled");
+    let executions: i64 =
+        sqlx::query_scalar("select count(*) from executions where conversation_id=$1")
+            .bind(branch)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(executions, 1, "no start waits for a cancelled input");
+    let state: String = sqlx::query_scalar("select state from executions where id=$1")
+        .bind(first_execution)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "failed");
+}
+
+async fn a_trashed_branch_falls_back_without_a_note(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, execution) = n.branched("продолжай").await;
+    let (command, attempt, _) = n.start_command(branch).await;
+    sqlx::query("update conversations set trashed_at=now() where id=$1")
+        .bind(branch)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    let mut tx = n.f.pool.begin().await.unwrap();
+    canterlot_hub::ingest::apply_command_rejected_in_tx(
+        &mut tx,
+        n.f.machine,
+        command,
+        attempt,
+        "fork_failed",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let notes: i64 =
+        sqlx::query_scalar("select count(*) from inputs where conversation_id=$1 and service_note")
+            .bind(branch)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(notes, 0, "a deleted conversation takes no note");
+    let (state, stored): (String, Option<String>) =
+        sqlx::query_as("select state,outcome from executions where id=$1")
+            .bind(execution)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "failed");
+    assert_eq!(stored.as_deref(), Some("start_rejected"));
+    assert_eq!(n.path(branch).await.0, "native");
+}
+
+fn cut_fact(
+    command: Uuid,
+    attempt: i32,
+    execution: Uuid,
+    harness: &str,
+    native: &str,
+    cut: &str,
+) -> InputAccepted {
+    InputAccepted {
+        command_id: command.to_string(),
+        dispatch_attempt: attempt as u32,
+        machine_time_ms: 0,
+        fork_cut: Some(ForkCut {
+            harness: harness.into(),
+            execution_id: execution.to_string(),
+            native_session_id: native.into(),
+            cut: cut.into(),
+        }),
+    }
+}
+
+async fn record_fork_cut_in_tx_checks(pool: PgPool) {
+    let n = Native::new(pool).await;
+    sqlx::query("delete from input_fork_cuts where input_id=$1")
+        .bind(n.input)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update commands c set execution_id=$2
+           from inputs i where i.id=$1 and c.id=i.command_id",
+    )
+    .bind(n.input)
+    .bind(n.execution)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    let (command, attempt): (Uuid, i32) = sqlx::query_as(
+        "select c.id,c.dispatch_attempt from commands c join inputs i on i.command_id=c.id
+          where i.id=$1",
+    )
+    .bind(n.input)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    let count = |pool: PgPool, input: Uuid| async move {
+        let count: i64 =
+            sqlx::query_scalar("select count(*) from input_fork_cuts where input_id=$1")
+                .bind(input)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        count
+    };
+    let record = |fact: InputAccepted| {
+        let pool = n.f.pool.clone();
+        let machine = n.f.machine;
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            canterlot_hub::ingest::record_fork_cut_in_tx(&mut tx, machine, &fact)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    };
+
+    // Валидная точка и повтор: точка одна.
+    record(cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        CUT,
+    ))
+    .await;
+    assert_eq!(count(n.f.pool.clone(), n.input).await, 1);
+    record(cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        CUT,
+    ))
+    .await;
+    assert_eq!(count(n.f.pool.clone(), n.input).await, 1);
+
+    let reset = || {
+        let pool = n.f.pool.clone();
+        let input = n.input;
+        async move {
+            sqlx::query("delete from input_fork_cuts where input_id=$1")
+                .bind(input)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    };
+
+    // Чужой харнесс, попытка или исполнение точки не дают.
+    reset().await;
+    record(cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "codex",
+        NATIVE_SESSION,
+        CUT,
+    ))
+    .await;
+    assert_eq!(count(n.f.pool.clone(), n.input).await, 0);
+    record(cut_fact(
+        command,
+        attempt + 1,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        CUT,
+    ))
+    .await;
+    assert_eq!(count(n.f.pool.clone(), n.input).await, 0);
+    record(cut_fact(
+        command,
+        attempt,
+        Uuid::now_v7(),
+        "claude_code",
+        NATIVE_SESSION,
+        CUT,
+    ))
+    .await;
+    assert_eq!(count(n.f.pool.clone(), n.input).await, 0);
+    // Родная сессия точки должна совпасть с сессией исполнения.
+    record(cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "claude_code",
+        "another-session",
+        CUT,
+    ))
+    .await;
+    assert_eq!(count(n.f.pool.clone(), n.input).await, 0);
+
+    // Вливание точки не несёт.
+    let steer = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands
+           (id,machine_id,conversation_id,kind,delivery_state,dispatch_attempt,execution_id,payload)
+         values($1,$2,$3,'steer_input','pending',1,$4,$5)",
+    )
+    .bind(steer)
+    .bind(n.f.machine)
+    .bind(n.id)
+    .bind(n.execution)
+    .bind(json!({"target_command_id": command, "target_dispatch_attempt": attempt}))
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    record(cut_fact(
+        steer,
+        attempt,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        CUT,
+    ))
+    .await;
+    assert_eq!(count(n.f.pool.clone(), n.input).await, 0);
+
+    // Поздний приём: точка появляется только вместе с принятым вводом.
+    sqlx::query("update inputs set state='acceptance_unconfirmed' where id=$1")
+        .bind(n.input)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    record(cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        CUT,
+    ))
+    .await;
+    assert_eq!(count(n.f.pool.clone(), n.input).await, 0);
+    sqlx::query("update inputs set state='accepted' where id=$1")
+        .bind(n.input)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    record(cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        CUT,
+    ))
+    .await;
+    assert_eq!(count(n.f.pool.clone(), n.input).await, 1);
+
+    // Испорченный идентификатор — это отсутствие точки, а не ошибка приёма.
+    reset().await;
+    let mut broken = cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        CUT,
+    );
+    broken.fork_cut.as_mut().unwrap().execution_id = "not-a-uuid".into();
+    record(broken).await;
+    assert_eq!(count(n.f.pool.clone(), n.input).await, 0);
+
+    // Отброшенная квитанция точку не заводит.
+    sqlx::query("update inputs set state='rejected' where id=$1")
+        .bind(n.input)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    record(cut_fact(
+        command,
+        attempt,
+        n.execution,
+        "claude_code",
+        NATIVE_SESSION,
+        CUT,
+    ))
+    .await;
+    assert_eq!(count(n.f.pool.clone(), n.input).await, 0);
+}
+
 #[tokio::test]
 async fn native_branch_table() {
     let pool = testkit::db().await;
@@ -830,15 +1554,25 @@ async fn native_branch_table() {
         a_rewind_after_the_message_fences_it,
         a_steered_input_has_no_cut,
         a_prefix_inside_the_cut_is_text,
+        a_rewind_seeded_input_is_prefix_inside_cut,
         compaction_and_media_close_the_native_path,
+        an_image_history_uses_the_harness_flag,
+        a_branch_of_a_native_branch_sees_inherited_images,
         native_first_input_carries_only_words_and_attachments,
         a_text_branch_still_carries_the_preface,
         an_attachment_only_edit_reaches_a_native_branch,
         a_native_branch_of_a_native_branch,
         a_recreated_start_keeps_the_recipe_until_acceptance,
-        dispatch_revalidates_on_the_executing_connection,
+        dispatch_revalidates_only_a_recipe_on_a_fresh_claim,
+        an_accepted_child_is_not_revalidated_by_a_later_start,
+        an_unconfirmed_first_input_refuses_a_new_start,
         fork_failed_before_transmission_recreates_as_text,
         fork_failed_after_transmission_is_not_recreated,
         first_input_rejection_falls_back_to_text,
+        input_fork_failed_restarts_as_text,
+        input_fork_failed_after_transmission_is_not_requeued,
+        a_cancelled_first_input_is_not_requeued_on_fork_failure,
+        a_trashed_branch_falls_back_without_a_note,
+        record_fork_cut_in_tx_checks,
     );
 }

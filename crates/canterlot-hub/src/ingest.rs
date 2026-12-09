@@ -25,12 +25,12 @@ use uuid::Uuid;
 use crate::{
     blocks::{self, BlockOutcome, ExecutionRef},
     delivery::receipts::{
-        InputReceipt, apply_input_receipt_in_tx, apply_run_finished_in_tx, sanitize_reason,
-        store_machine_time_in_tx,
+        ApplyOutcome, InputReceipt, apply_input_receipt_in_tx, apply_run_finished_in_tx,
+        sanitize_reason, store_machine_time_in_tx,
     },
     events::{self, NewEvent, Scope},
     executions::{self, ExecutionError},
-    model::{ExecutionState, HoldReason, PauseReason, RunSlot},
+    model::{ExecutionState, HoldReason, InputState, PauseReason, RunSlot},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1637,7 +1637,7 @@ async fn apply_body(
             }
         }
         Body::InputAccepted(fact) => {
-            timed_receipt(
+            let applied = timed_receipt(
                 conn,
                 machine_id,
                 &fact.command_id,
@@ -1647,7 +1647,16 @@ async fn apply_body(
                 correlation_id,
             )
             .await?;
-            record_fork_cut_in_tx(conn, machine_id, fact).await?;
+            // Точку храним только у действительно принятого ввода: отклонённая или
+            // повтором отброшенная квитанция точку не заводит.
+            if matches!(
+                applied,
+                Some(ApplyOutcome::Applied {
+                    input_state: InputState::Accepted
+                })
+            ) {
+                record_fork_cut_in_tx(conn, machine_id, fact).await?;
+            }
         }
         Body::AcceptanceUnconfirmed(fact) => {
             receipt(
@@ -2081,10 +2090,10 @@ async fn apply_body(
     Ok(false)
 }
 
-/// Точка разреза родной сессии для «Ветки отсюда». Принимается только от обычной доставки,
-/// привязанной к тому же исполнению и харнессу: влитый ввод точки не несёт, а неоднозначную
-/// точку хаб не хранит — ветка от неё будет текстовой.
-async fn record_fork_cut_in_tx(
+/// Точка разреза родной сессии для «Ветки отсюда». Принимается только от принятой обычной
+/// доставки, привязанной к тому же исполнению, харнессу и родной сессии: влитый ввод точки
+/// не несёт, а неоднозначную точку хаб не хранит — ветка от неё будет текстовой.
+pub async fn record_fork_cut_in_tx(
     conn: &mut PgConnection,
     machine_id: Uuid,
     fact: &canterlot_proto::worker::v1::InputAccepted,
@@ -2092,15 +2101,21 @@ async fn record_fork_cut_in_tx(
     let Some(cut) = &fact.fork_cut else {
         return Ok(());
     };
-    if cut.execution_id.is_empty() || cut.native_session_id.is_empty() || cut.cut.is_empty() {
+    if cut.native_session_id.is_empty() || cut.cut.is_empty() {
         return Ok(());
     }
+    // Испорченный идентификатор исполнения — не повод отклонять уже принятую квитанцию:
+    // точки просто не будет, ветка останется текстовой.
+    let Ok(execution_id) = parse_id(&cut.execution_id) else {
+        return Ok(());
+    };
     let command_id = parse_id(&fact.command_id)?;
     let dispatch_attempt = attempt(fact.dispatch_attempt)?;
-    let execution_id = parse_id(&cut.execution_id)?;
-    let target: Option<(Uuid, Uuid, String)> = sqlx::query_as(
-        "select c.conversation_id,c.execution_id,cv.harness
-           from commands c join conversations cv on cv.id=c.conversation_id
+    let target: Option<(Uuid, Uuid, String, Option<String>)> = sqlx::query_as(
+        "select c.conversation_id,c.execution_id,cv.harness,e.native_conversation_id
+           from commands c
+           join conversations cv on cv.id=c.conversation_id
+           join executions e on e.id=c.execution_id
           where c.id=$1 and c.machine_id=$2 and c.kind='deliver_input'
             and c.dispatch_attempt=$3 and c.execution_id=$4",
     )
@@ -2110,17 +2125,22 @@ async fn record_fork_cut_in_tx(
     .bind(execution_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((conversation_id, accepting_execution, harness)) = target else {
+    let Some((conversation_id, accepting_execution, harness, native)) = target else {
         return Ok(());
     };
     if harness != cut.harness {
+        return Ok(());
+    }
+    // Точка принадлежит родной сессии исполнения, которое приняло ввод: чужая сессия или
+    // ещё не отчёванный старт точки не дают.
+    if native.as_deref() != Some(cut.native_session_id.as_str()) {
         return Ok(());
     }
     sqlx::query(
         "insert into input_fork_cuts
            (input_id,command_id,execution_id,harness,native_session_id,cut)
          select i.id,$1,$2,$3,$4,$5 from inputs i
-          where i.command_id=$1 and i.conversation_id=$6
+          where i.command_id=$1 and i.conversation_id=$6 and i.state='accepted'
          on conflict (input_id) do nothing",
     )
     .bind(command_id)
@@ -2267,37 +2287,45 @@ async fn reject_start(
         && let Some(execution_id) = target.execution_id
         && fork_failed_before_transmission(conn, execution_id).await?
     {
-        let (conversation_id, owner_id): (Uuid, Uuid) = sqlx::query_as(
-            "select c.id,c.owner_id from executions e join conversations c on c.id=e.conversation_id
-              where e.id=$1",
-        )
-        .bind(execution_id)
-        .fetch_one(&mut *conn)
-        .await?;
-        crate::branches::fallback_to_text_in_tx(conn, conversation_id, correlation_id).await?;
-        apply_execution_fact(
-            conn,
-            execution_id,
-            ExecutionState::Failed,
-            Some(executions::FORK_FAILED_OUTCOME),
-            correlation_id,
-        )
-        .await?;
-        complete_rejected(conn, command_id, dispatch_attempt, reason).await?;
-        match executions::start_held_in_tx(conn, owner_id, conversation_id, correlation_id).await {
-            Ok(_) | Err(executions::ExecutionError::AlreadyLive { .. }) => {}
-            Err(executions::ExecutionError::Db(_)) => {
-                return Err(IngestError::Database);
+        let (conversation_id, owner_id): (Uuid, Uuid) =
+            sqlx::query_as("select c.id,c.owner_id from executions e join conversations c on c.id=e.conversation_id where e.id=$1")
+                .bind(execution_id)
+                .fetch_one(&mut *conn)
+                .await?;
+        // Удалённый разговор не принимает заметку: тогда это обычный отказ старта.
+        if crate::branches::fallback_to_text_in_tx(conn, conversation_id, correlation_id).await? {
+            apply_execution_fact(
+                conn,
+                execution_id,
+                ExecutionState::Failed,
+                Some(executions::FORK_FAILED_OUTCOME),
+                correlation_id,
+            )
+            .await?;
+            complete_rejected(conn, command_id, dispatch_attempt, reason).await?;
+            match executions::start_held_in_tx(conn, owner_id, conversation_id, correlation_id)
+                .await
+            {
+                Ok(_) | Err(executions::ExecutionError::AlreadyLive { .. }) => {}
+                Err(executions::ExecutionError::ProviderBusy) => {
+                    sqlx::query("update executions set restart_due=true where id=$1")
+                        .bind(execution_id)
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                Err(executions::ExecutionError::Db(_)) => {
+                    return Err(IngestError::Database);
+                }
+                // Поднять текстовую ветку можно не всегда; ввод остаётся в очереди, как у
+                // любой остановленной сессии, и владелец увидит причину в ленте.
+                Err(refused) => tracing::warn!(
+                    conversation_id = %conversation_id,
+                    reason = %refused,
+                    "branch text fallback refused"
+                ),
             }
-            // Поднять текстовую ветку можно не всегда; ввод остаётся в очереди, как у любой
-            // остановленной сессии, и владелец увидит причину в ленте.
-            Err(refused) => tracing::warn!(
-                conversation_id = %conversation_id,
-                reason = %refused,
-                "branch text fallback refused"
-            ),
+            return Ok(());
         }
-        return Ok(());
     }
     if let Some(execution_id) = target.execution_id {
         apply_execution_fact(
@@ -4355,13 +4383,13 @@ async fn timed_receipt(
     receipt: InputReceipt,
     machine_time_ms: u64,
     correlation_id: Uuid,
-) -> Result<(), IngestError> {
+) -> Result<Option<ApplyOutcome>, IngestError> {
     let command_id = parse_id(command_id)?;
     let dispatch_attempt = attempt(dispatch_attempt)?;
     if command(conn, machine_id, command_id).await?.is_some() {
         let machine_time_ms =
             i64::try_from(machine_time_ms).map_err(|_| IngestError::InvalidRecord)?;
-        apply_input_receipt_in_tx(
+        let outcome = apply_input_receipt_in_tx(
             conn,
             command_id,
             dispatch_attempt,
@@ -4377,8 +4405,9 @@ async fn timed_receipt(
             machine_time_ms,
         )
         .await?;
+        return Ok(Some(outcome));
     }
-    Ok(())
+    Ok(None)
 }
 
 async fn complete_unsuccessful_start(

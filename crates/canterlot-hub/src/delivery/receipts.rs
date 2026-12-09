@@ -134,25 +134,46 @@ pub async fn apply_input_receipt_in_tx(
         .state
         .parse()
         .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-    // Родную сессию источника форкнуть не удалось до передачи: ветка повторяется текстом,
-    // а ввод возвращается в очередь. Это единственный запасной путь; всё, что передавалось
-    // хотя бы частично, идёт обычной сверкой и не повторяется.
+    // Родную сессию источника форкнуть не удалось до передачи: ветка повторяется текстом.
+    // Ввод мог передаваться и не быть принят, но не дошёл, поэтому его возвращает в очередь
+    // новый старт: исполнение закрывается, а первый ввод уходит следующей выдачей с
+    // предисловием, которое снималось только для нативного пути.
     if !steer
         && attempt == target.dispatch_attempt
         && target.last_status_rank < 2
-        && !matches!(state, InputState::Accepted)
+        && !matches!(
+            state,
+            InputState::Accepted | InputState::Rejected | InputState::Cancelled
+        )
         && let InputReceipt::ExplicitRejection { reason }
         | InputReceipt::RejectedBeforeTransmission { reason } = &receipt
         && reason == crate::executions::FORK_FAILED_OUTCOME
+        && let Some(execution_id) = target.execution_id
+        && crate::branches::pending_native_first_input_in_tx(
+            conn,
+            queue.conversation_id,
+            target.input_id,
+        )
+        .await?
         && crate::branches::fallback_to_text_in_tx(conn, queue.conversation_id, correlation_id)
             .await?
     {
-        sqlx::query("update inputs set state='queued', reject_reason=null where id=$1")
-            .bind(target.input_id)
-            .execute(&mut *conn)
-            .await?;
+        Box::pin(crate::branches::fail_branch_execution_in_tx(
+            conn,
+            queue.conversation_id,
+            execution_id,
+            !target.cancel_requested,
+            correlation_id,
+        ))
+        .await?;
+        // Отменённый ввод не возвращается в очередь: владелец уже отказался от него.
+        let (next, cause) = if target.cancel_requested {
+            (InputState::Cancelled, "fork_failed_cancelled")
+        } else {
+            (InputState::Queued, "fork_failed")
+        };
         sqlx::query(
-            "update commands set delivery_state='held', last_status=$2, last_status_rank=1,
+            "update commands set delivery_state='completed', last_status=$2, last_status_rank=3,
                     result=$3, dispatch_claimed_at=null,
                     completed_at=coalesce(completed_at, now())
               where id=$1",
@@ -162,6 +183,11 @@ pub async fn apply_input_receipt_in_tx(
         .bind(json!({"reason": "fork_failed"}))
         .execute(&mut *conn)
         .await?;
+        sqlx::query("update inputs set state=$2, reject_reason=null where id=$1")
+            .bind(target.input_id)
+            .bind(next.as_str())
+            .execute(&mut *conn)
+            .await?;
         let mut slot = queue.slot()?;
         if matches!(slot, RunSlot::Dispatching { input_id, .. } if input_id == target.input_id) {
             slot = RunSlot::Free;
@@ -178,15 +204,13 @@ pub async fn apply_input_receipt_in_tx(
                 kind: "input_state_changed",
                 conversation_id: Some(queue.conversation_id),
                 execution_id: target.execution_id,
-                payload: json!({"input_id": target.input_id, "state": InputState::Queued,
-                                "attempt": attempt, "cause": "fork_failed"}),
+                payload: json!({"input_id": target.input_id, "state": next,
+                                "attempt": attempt, "cause": cause}),
                 correlation_id,
             },
         )
         .await?;
-        return Ok(ApplyOutcome::Applied {
-            input_state: InputState::Queued,
-        });
+        return Ok(ApplyOutcome::Applied { input_state: next });
     }
     if steer
         && matches!(

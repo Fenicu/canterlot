@@ -577,6 +577,7 @@ pub(crate) async fn with_service_notes(
                 or exists(select 1 from inputs carrier where carrier.id=n.note_attached_to
                           and carrier.state in ('cancelled','rejected')))
            and coalesce(n.origin#>>'{event,turn_hung_notice}','') <> 'true'
+           and coalesce(n.origin#>>'{event,branch_fallback}','') <> 'true'
            and not exists(select 1 from conversation_rewinds r
                            where r.conversation_id=n.conversation_id and r.state<>'undone'
                              and n.feed_seq<r.created_seq)

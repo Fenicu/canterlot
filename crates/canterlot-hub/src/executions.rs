@@ -46,6 +46,11 @@ pub enum ExecutionError {
     /// Старт ещё ничего не изменил: транзакцию повторяют или запуск откладывают.
     #[error("provider row is busy")]
     ProviderBusy,
+    /// Первый ввод нативной ветки мог уйти, а своя родная сессия ещё неизвестна: новый
+    /// старт поднял бы пустую сессию и повторил ввод. Это сообщённый сбой восстановления,
+    /// а не повод форкать источник заново.
+    #[error("branch delivery is unconfirmed")]
+    BranchUnconfirmed,
     #[error("invalid execution transition from {from:?} to {to:?}")]
     InvalidTransition {
         from: ExecutionState,
@@ -192,31 +197,61 @@ impl ForkRecipe {
     }
 }
 
+/// Что делать со стартом ветки, чей рецепт форка ещё не израсходован.
+enum PendingFork {
+    /// Рецепт сохранён: пересоздание старта идёт по нему же.
+    Recipe(ForkRecipe),
+    /// Первый ввод мог уйти, а своя родная сессия ещё неизвестна. Новый старт дал бы
+    /// пустую сессию и повторную передачу, поэтому он отказывает.
+    Unconfirmed,
+    /// Ветки нет или её рецепт уже не нужен.
+    None,
+}
+
 /// Рецепт ветки, которую ещё не принял ни один ввод: пересоздание старта идёт по нему же.
 /// После приёма первого ввода рецепт больше не предлагается — продолжается своя сессия ветки.
-async fn pending_branch_recipe(
+/// Граница та же, что у запасного текстового пути: передача, приём и неподтверждённый приём
+/// первого ввода означают, что форкать источник заново нельзя.
+async fn pending_branch(
     conn: &mut PgConnection,
     conversation_id: Uuid,
-) -> Result<Option<ForkRecipe>, sqlx::Error> {
-    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
-        "select fork_harness,fork_native_session_id,fork_cut
-           from conversation_branches
-          where conversation_id=$1 and start_path='native'
-            and not exists(select 1 from inputs i
-                             join commands c on c.id=i.command_id
-                             join executions e on e.id=c.execution_id
-                            where e.conversation_id=$1 and i.state='accepted')",
+) -> Result<PendingFork, sqlx::Error> {
+    #[derive(sqlx::FromRow)]
+    struct PendingRow {
+        fork_harness: Option<String>,
+        fork_native_session_id: Option<String>,
+        fork_cut: Option<String>,
+        unconfirmed: bool,
+    }
+    let row: Option<PendingRow> = sqlx::query_as(
+        "select b.fork_harness,b.fork_native_session_id,b.fork_cut,
+                exists(select 1 from inputs i
+                         join commands c on c.id=i.command_id
+                         join executions e on e.id=c.execution_id
+                        where e.conversation_id=$1
+                          and i.state in ('transmitting','accepted','acceptance_unconfirmed')) unconfirmed
+           from conversation_branches b
+          where b.conversation_id=$1 and b.start_path='native'",
     )
     .bind(conversation_id)
     .fetch_optional(conn)
     .await?;
-    Ok(row.and_then(|(harness, native, cut)| {
+    let Some(row) = row else {
+        return Ok(PendingFork::None);
+    };
+    if row.unconfirmed {
+        return Ok(PendingFork::Unconfirmed);
+    }
+    let recipe = (|| {
         Some(ForkRecipe {
-            harness: harness.filter(|value| !value.is_empty())?,
-            native_session_id: native.filter(|value| !value.is_empty())?,
-            cut: cut.filter(|value| !value.is_empty())?,
+            harness: row.fork_harness.filter(|value| !value.is_empty())?,
+            native_session_id: row
+                .fork_native_session_id
+                .filter(|value| !value.is_empty())?,
+            cut: row.fork_cut.filter(|value| !value.is_empty())?,
         })
-    }))
+    })();
+    Ok(recipe.map_or(PendingFork::None, PendingFork::Recipe))
 }
 
 /// Состояние отката и родная сессия родителя одним запросом, то есть одним снимком, и без
@@ -417,11 +452,17 @@ pub async fn start_in_tx_with_native(
         None => resumable_native_id(&mut *conn, conversation_id).await?,
     };
     // Своя родная сессия уже есть: рецепт форка больше не нужен. Иначе — явный рецепт
-    // создания или сохранённый веткой до приёма первого ввода.
+    // создания или сохранённый веткой до приёма первого ввода. Если первый ввод мог уйти,
+    // а своей сессии ещё нет, новый старт невозможен: он был бы пустой сессией и повторной
+    // передачей.
     let fork_recipe = match (&native, fork) {
         (Some(_), _) => None,
         (None, Some(recipe)) => Some(recipe.clone()),
-        (None, None) => pending_branch_recipe(&mut *conn, conversation_id).await?,
+        (None, None) => match pending_branch(&mut *conn, conversation_id).await? {
+            PendingFork::Recipe(recipe) => Some(recipe),
+            PendingFork::Unconfirmed => return Err(ExecutionError::BranchUnconfirmed),
+            PendingFork::None => None,
+        },
     };
     if queue.closed {
         return Err(ExecutionError::ConversationClosed);
@@ -1080,7 +1121,7 @@ pub const FORK_FAILED_OUTCOME: &str = "fork_failed";
 pub fn start_rejected_outcome(reason: &str) -> &'static str {
     WORKTREE_OUTCOMES
         .into_iter()
-        .chain([SANDBOX_OUTCOME, FORK_FAILED_OUTCOME])
+        .chain([SANDBOX_OUTCOME])
         .find(|known| *known == reason)
         .unwrap_or("start_rejected")
 }
@@ -1092,6 +1133,9 @@ fn legal_transition(from: ExecutionState, to: ExecutionState, outcome: Option<&s
         (Created, Created | Starting | OwnerLost, None)
             | (Created, Stopped, Some("start_cancelled"))
             | (Created, Failed, Some("start_rejected"))
+            // Отказ форка приходит и на живом исполнении: ввод отклонён до передачи,
+            // ветка перезапускается текстом.
+            | (Created | Starting | Running, Failed, Some("fork_failed"))
             | (
                 Created,
                 Failed,
@@ -1100,7 +1144,6 @@ fn legal_transition(from: ExecutionState, to: ExecutionState, outcome: Option<&s
                         | "worktree_base_unknown"
                         | "worktree_failed"
                         | "codex_sandbox_unavailable"
-                        | "fork_failed"
                 )
             )
             | (Starting, Running | Stopping | OwnerLost, None)
