@@ -147,6 +147,8 @@
 	function actionFailed(err: unknown, fallback: string): void {
 		actionError = errorText(err, fallback);
 		loginRequired = err instanceof ApiError && err.code === 'harness_auth_required';
+		// Отказ входа показываем в шапке: там рядом с текстом стоит кнопка входа.
+		if (loginRequired) menuOpen = false;
 	}
 
 	async function handleUnsnooze() {
