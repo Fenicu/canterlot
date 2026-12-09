@@ -1665,7 +1665,7 @@ impl Adapter for ClaudeCodeAdapter {
                     new_id: Some(
                         fork.cut
                             .as_ref()
-                            .and_then(|_| spec.native_conversation_id.as_deref())
+                            .and(spec.native_conversation_id.as_deref())
                             .and_then(|native| Uuid::parse_str(native).ok())
                             .unwrap_or_else(Uuid::now_v7),
                     ),

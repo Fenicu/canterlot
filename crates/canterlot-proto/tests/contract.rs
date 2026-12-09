@@ -1520,6 +1520,11 @@ fn start_execution_capabilities_machine_report_os_and_limits_snapshot_roundtrip(
         disable_claude_auto_memory: true,
         source_workdir: "/h/work/src".into(),
         mcp_servers_v1: true,
+        fork_recipe: Some(ForkRecipe {
+            harness: "claude_code".into(),
+            native_session_id: "source".into(),
+            cut: "cut".into(),
+        }),
     });
     assert_roundtrip(ipc::CompactRequest {
         command_id: "command".into(),
