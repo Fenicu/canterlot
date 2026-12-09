@@ -1779,7 +1779,10 @@ pub(crate) async fn create_in_tx(
     if let Some(provider) = canterlot_proto::harness::provider_of(&req.harness) {
         let account = crate::limits::harness_account(conn, req.machine_id, &req.harness).await?;
         crate::limits::share_provider(conn, provider, &account).await?;
-        holds.extend(crate::crunch::initial_holds_in_tx(conn, provider, &account).await?);
+        // Модель проверена по каталогу выше: точный id без подписки не держится чужим резервом.
+        if !crate::limits_exemption::exempt(&req.harness, &req.model, true) {
+            holds.extend(crate::crunch::initial_holds_in_tx(conn, provider, &account).await?);
+        }
     }
     let id = Uuid::now_v7();
     let isolated = req
@@ -2192,6 +2195,10 @@ pub async fn change_settings(
         // Глубину размышлений часть харнессов меняет только перезапуском (старые воркеры Claude Code).
         if live && effort_patched && effort != row.try_get::<String, _>("effort")? && !row.try_get::<Option<bool>, _>("settings_midsession_effort")?.unwrap_or(true) { return Err(SettingsError::MidsessionUnsupported); }
         sqlx::query("update conversations set pending_settings=$2,settings_rev=settings_rev+1 where id=$1").bind(id).bind(&pending).execute(&mut *conn).await?;
+        // Ожидающая смена уже определяет следующую доставку: переход на модель без
+        // подписки снимает лимитные удержания пары харнесса, и ввод со сменой уходит.
+        let mut queue: crate::delivery::LockedQueue = sqlx::query_as("select * from queue_state where conversation_id=$1 for update").bind(id).fetch_one(&mut *conn).await?;
+        crate::crunch::reconcile_exemption_in_tx(&mut *conn, id, &mut queue, correlation_id).await?;
         let view = detail(conn, owner_id, id).await?.ok_or(SettingsError::NotFound)?.settings;
         append(conn, Scope::Conversation { id }, "conversation_settings_changed", Some(id), serde_json::to_value(&view).map_err(|e| sqlx::Error::Encode(Box::new(e)))?, correlation_id).await?;
         Ok(view)
@@ -2310,6 +2317,14 @@ async fn apply_sent_settings(
         }
     }
     sqlx::query("update conversations set model=$2,effort=$3,permission_mode=$4,instruction_profile=$6,instruction_preset_revision=$7,pending_settings=$5 where id=$1").bind(id).bind(model).bind(effort).bind(permission).bind(pending).bind(profile).bind(revision).execute(&mut *conn).await?;
+    // Подтверждённая смена модели: переход на модель без подписки снимает лимитные
+    // удержания пары харнесса под очередью, доставка получает сигнал.
+    let mut queue: crate::delivery::LockedQueue =
+        sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
+            .bind(id)
+            .fetch_one(&mut *conn)
+            .await?;
+    crate::crunch::reconcile_exemption_in_tx(&mut *conn, id, &mut queue, correlation).await?;
     let view = detail(conn, owner, id)
         .await?
         .ok_or(sqlx::Error::RowNotFound)?

@@ -397,17 +397,24 @@ async fn admit_inner(
         .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?;
     let executor = if let Some(conversation_id) = existing_conversation {
         // Модель — из авторитетной строки: проекция `conversation_derived`
-        // отстаёт от подтверждённой смены настроек.
-        let row: (String, Option<String>) =
-            sqlx::query_as("select c.harness, c.model from conversations c where c.id = $1")
-                .bind(conversation_id)
-                .fetch_one(&mut *conn)
-                .await
-                .map_err(|_| Skip::new(RunState::Failed, "conversation_not_found"))?;
+        // отстаёт от подтверждённой смены настроек. Ожидающая смена главнее: её несёт
+        // следующий ввод, и окна проверяются по ней.
+        let row: (String, Option<String>, Option<Value>) = sqlx::query_as(
+            "select c.harness, c.model, c.pending_settings from conversations c where c.id = $1",
+        )
+        .bind(conversation_id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(|_| Skip::new(RunState::Failed, "conversation_not_found"))?;
+        let model = crate::limits_exemption::next_model(
+            row.1.as_deref().unwrap_or_default(),
+            row.2.as_ref(),
+        )
+        .to_owned();
         ResolvedExecutor {
             harness: row.0,
             // Окно Fable существующей сессии — по её действующей модели.
-            model: row.1.unwrap_or_default(),
+            model,
             effort: String::new(),
             preset: "clean".to_owned(),
             mode: None,
@@ -435,6 +442,8 @@ async fn admit_inner(
         let (skip, probe) = limits_skip(
             &mut conn,
             schedule.owner_id,
+            machine_id,
+            &executor.harness,
             provider,
             &account,
             &executor.model,
@@ -669,6 +678,8 @@ async fn schedule_account(
 async fn limits_skip(
     conn: &mut PgConnection,
     owner_id: Uuid,
+    machine_id: Uuid,
+    harness: &str,
     provider: &str,
     account: &str,
     model: &str,
@@ -685,12 +696,31 @@ async fn limits_skip(
             .await
             .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?;
     }
+    let mut model = model.to_owned();
     if let Some(conversation_id) = existing_conversation {
         sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
             .bind(conversation_id)
             .fetch_optional(&mut *conn)
             .await
             .map_err(|_| Skip::new(RunState::Failed, "queue_unavailable"))?;
+        // Авторитетная модель под замком очереди: её меняет транзакция подтверждённых
+        // настроек, проекция может отставать. Ожидающая смена важнее действующей.
+        // Решение здесь и в итоговой выдаче одно.
+        if let Some(delivery) = crate::limits_exemption::next_delivery_in_tx(conn, conversation_id)
+            .await
+            .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?
+        {
+            model = delivery.model;
+            if delivery.exempt {
+                return Ok((None, json!({"limits": "unmetered"})));
+            }
+        }
+    } else if crate::limits_exemption::launch_delivery_in_tx(conn, machine_id, harness, &model)
+        .await
+        .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?
+        .exempt
+    {
+        return Ok((None, json!({"limits": "unmetered"})));
     }
     let settings = limit_settings::effective(conn, owner_id, config)
         .await
@@ -1145,6 +1175,8 @@ async fn dispatch(
         let (skip, probe) = limits_skip(
             &mut tx,
             schedule.owner_id,
+            schedule_machine,
+            &executor.harness,
             &provider,
             &account,
             &executor.model,

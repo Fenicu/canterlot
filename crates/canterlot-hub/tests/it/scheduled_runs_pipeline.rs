@@ -2189,6 +2189,116 @@ async fn pending_model_change_is_checked_against_its_own_limit_window() {
     assert_eq!(inputs_with_text(&pool, "ожидающая смена").await, 0);
 }
 
+/// Сессия на модели без подписки проходит проверку расписания и при заявке, и при выдаче:
+/// красное окно Go её не пропускает только у модели, которая Go тратит.
+#[tokio::test]
+async fn exempt_model_passes_the_limit_check_early_and_at_dispatch() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = testkit::fake_session(&f.state.registry, f.seed.machine_id, &caps(), true);
+    let models = json!([
+        {"id": "opencode-go/deepseek-v4.1-flash", "title": "Go", "efforts": ["low", "high"]},
+        {"id": "anthropic/claude-opus-4-8", "title": "API", "efforts": ["low", "high"]},
+    ]);
+    sqlx::query(
+        "insert into machine_harnesses
+            (machine_id,harness,provider,title,account,models,permission_modes,settings_midsession)
+         values($1,'opencode','opencode','OpenCode','owner',$2,'[\"bypass\"]'::jsonb,true)
+         on conflict (machine_id,harness) do update set models=excluded.models",
+    )
+    .bind(f.seed.machine_id)
+    .bind(&models)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let conversation = |model: &'static str| {
+        let pool = pool.clone();
+        async move {
+            let id = testkit::seed_conversation(&pool, f.seed.owner_id, f.seed.machine_id).await;
+            sqlx::query(
+                "update conversations set harness='opencode',model=$2,effort='low',permission_mode='bypass' where id=$1",
+            )
+            .bind(id)
+            .bind(model)
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let exempt = conversation("anthropic/claude-opus-4-8").await;
+    let metered = conversation("opencode-go/deepseek-v4.1-flash").await;
+    let now = Utc::now();
+    let mut tx = pool.begin().await.unwrap();
+    record_observation_in_tx(
+        &mut tx,
+        f.seed.owner_id,
+        &Observation {
+            provider: "opencode".into(),
+            account: "owner".into(),
+            window: Window::Weekly,
+            used_permille: 990,
+            resets_at: Some(now + TimeDelta::days(2)),
+            observed_at: now,
+            source: ObservationSource::Session,
+            data_confidence: DataConfidence::Exact,
+            machine_id: f.seed.machine_id,
+            execution_id: None,
+        },
+        now,
+        &Default::default(),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    let target = |id: Uuid| json!({"kind": "existing_session", "conversation_id": id});
+    let schedule = |id: Uuid| {
+        let f = &f;
+        let target = target(id);
+        async move {
+            let r = f
+                .client
+                .send(
+                    Method::POST,
+                    "/api/v1/schedules",
+                    Some(&format!("exempt-{}", Uuid::now_v7())),
+                    Some(json!({
+                        "name": "Модель вне подписки",
+                        "cron": "0 9 * * *",
+                        "target": target,
+                        "prompt": "посмотреть коммиты",
+                    })),
+                )
+                .await;
+            assert_eq!(
+                r.status.as_u16(),
+                200,
+                "{}",
+                String::from_utf8_lossy(&r.body)
+            );
+            r.json::<Value>()["id"].as_str().unwrap().to_owned()
+        }
+    };
+    // Бесплатная модель проходит и раннюю проверку, и выдачу.
+    let id = schedule(exempt).await;
+    due(&pool, &id, now - TimeDelta::seconds(30)).await;
+    scheduler(&f).tick(now).await.unwrap();
+    let rid = run_id(&pool, &id).await;
+    wait_state(&pool, rid, "started").await;
+    assert_eq!(inputs_with_text(&pool, "посмотреть коммиты").await, 1);
+    // Та же красная неделя пропускает модель, которая Go тратит.
+    let id = schedule(metered).await;
+    due(&pool, &id, now + TimeDelta::seconds(30)).await;
+    scheduler(&f)
+        .tick(now + TimeDelta::seconds(60))
+        .await
+        .unwrap();
+    let rid = run_id(&pool, &id).await;
+    let detail = wait_state(&pool, rid, "skipped_limits").await;
+    assert_eq!(detail["window"], "weekly", "{detail}");
+}
+
 /// 5: занятость в приёме считается тем же запросом, что в маршрутизации:
 /// сессия с ожидающим толчком держит слот и при явном исполнителе.
 #[tokio::test]

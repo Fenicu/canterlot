@@ -202,8 +202,9 @@ async fn past_reset_keeps_the_unknown_reset_retry(pool: PgPool) {
     assert_eq!(wake_at, now + secs(1800));
 }
 
-/// Модель Pi без подписки в реестре: показания Kimi не применяются.
-async fn model_without_subscription_keeps_the_unknown_reset_retry(pool: PgPool) {
+/// Модель Pi без подписки: «кранч» не ждёт сброса Kimi. Факт записывается, но сессия
+/// получает обычную короткую паузу с повтором, без удержания и пробуждения.
+async fn exempt_model_takes_the_short_pause_instead_of_a_crunch_hold(pool: PgPool) {
     let env = Env::new(&pool).await;
     let id = pi_conversation(&env, "home-gemma/27b", true).await;
     let now = start();
@@ -215,11 +216,28 @@ async fn model_without_subscription_keeps_the_unknown_reset_retry(pool: PgPool) 
         now - secs(60),
     )
     .await;
-    let wake_at = held(
-        env.limit_reached(id, "pi", Window::FiveHour, None, now)
-            .await,
+    let effect = env
+        .limit_reached(id, "pi", Window::FiveHour, None, now)
+        .await;
+    assert_eq!(effect, LimitReachedEffect::Paused);
+    let (pauses, holds, _) = queue(&pool, id).await;
+    assert_eq!(
+        pauses,
+        vec![PauseReason::LimitReached {
+            provider: Some("pi".into()),
+            account: "owner".into(),
+            window: Some("five_hour".into()),
+            resets_at: None,
+        }]
     );
-    assert_eq!(wake_at, now + secs(1800));
+    assert!(!has_quota(&holds));
+    assert!(wakes_of(&pool, id).await.is_empty());
+    assert!(events_of(&pool, id, "crunch_held").await.is_empty());
+    assert!(!resume_pending(&pool, id).await);
+    // Факт лимита записывается как всегда.
+    let facts = events_of(&pool, id, "limit_reached").await;
+    assert_eq!(facts.len(), 1);
+    assert!(facts[0]["resets_at"].is_null());
 }
 
 /// Без «кранча» пауза тоже кончается сбросом Kimi, и событие называет тот же срок.
@@ -359,7 +377,7 @@ async fn kimi_reset_cases() {
         no_readings_keeps_the_unknown_reset_retry,
         other_account_readings_keep_the_unknown_reset_retry,
         past_reset_keeps_the_unknown_reset_retry,
-        model_without_subscription_keeps_the_unknown_reset_retry,
+        exempt_model_takes_the_short_pause_instead_of_a_crunch_hold,
         fact_reset_wins_over_stored_reading,
         non_crunch_pause_uses_the_kimi_reset,
         non_crunch_pause_without_readings_keeps_no_reset,

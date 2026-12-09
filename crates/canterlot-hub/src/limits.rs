@@ -443,7 +443,17 @@ pub(crate) async fn record_in_tx(
         }).bind(&o.provider).bind(i32::from(o.used_permille)).bind(o.resets_at).bind(observed_at).bind(o.data_confidence.as_str()).bind(now).bind(&o.account).execute(&mut *conn).await?;
     }
     if newer && o.window == Window::Weekly {
-        weekly_stage(conn, owner_id, o, observed_at, now, config).await?;
+        // Наблюдение сессии на модели без подписки харнесса записывается, но резерв его
+        // подписки не двигает: эти расходы не её, и другие разговоры она не останавливает.
+        let from_exempt_session = match o.execution_id {
+            Some(execution_id) => {
+                crate::limits_exemption::exempt_for_execution_in_tx(conn, execution_id).await?
+            }
+            None => false,
+        };
+        if !from_exempt_session {
+            weekly_stage(conn, owner_id, o, observed_at, now, config).await?;
+        }
     }
     // Свежее показание сперва попадает в `provider_limits`, поэтому условие будильника
     // оценивается уже по новой строке. Строка провайдера заперта выше: порядок блокировок
@@ -725,7 +735,12 @@ pub async fn on_limit_reached_in_tx(
         .bind(run.conversation_id)
         .fetch_one(&mut *conn)
         .await?;
-    if crunch {
+    // Модель без подписки не платит подписку харнесса: «кранч» не ждёт её сброса, и сессия
+    // получает обычную короткую паузу с повтором. Сам факт лимита записывается как всегда.
+    let exempt = crate::limits_exemption::next_delivery_in_tx(conn, run.conversation_id)
+        .await?
+        .is_some_and(|delivery| delivery.exempt);
+    if crunch && !exempt {
         return crate::crunch::hold_quota_in_tx(
             conn,
             owner_id,

@@ -67,6 +67,13 @@ pub(crate) async fn derived_reserve(
     else {
         return Ok(None);
     };
+    // Следующая доставка на модель без подписки резерв харнесса не тратит.
+    if crate::limits_exemption::next_delivery_in_tx(&mut *conn, conversation_id)
+        .await?
+        .is_some_and(|delivery| delivery.exempt)
+    {
+        return Ok(None);
+    }
     // Резерв считается по учётной записи харнесса на машине разговора: чужая подписка
     // этот разговор не держит.
     let account = crate::limits::harness_account(&mut *conn, machine_id, &harness).await?;
@@ -100,6 +107,33 @@ pub async fn dispatch_next(
             .await?;
     let slot = queue.slot()?;
     let live = executions::live(&mut *conn, conversation_id).await?;
+    // Следующая доставка на модель без подписки снимает лимитные удержания пары харнесса:
+    // удержание помнит свою пару, поэтому снимаются только её строки. Чужие причины
+    // (остановка владельцем и т.п.) остаются. Снятие чинит и удержания, поставленные
+    // до появления правила: следующая же выдача их не видит.
+    if let Some(delivery) = crate::limits_exemption::next_delivery_in_tx(&mut *conn, conversation_id)
+        .await?
+        .filter(|delivery| delivery.exempt)
+        && let Some(provider) = canterlot_proto::harness::provider_of(&delivery.harness)
+    {
+        let before = queue.hold_reasons.0.len();
+        let account = delivery.account;
+        queue.hold_reasons.0.retain(|hold| {
+            !matches!(
+                hold,
+                HoldReason::QuotaExhausted { provider: p, account: a, .. }
+                    | HoldReason::WeeklyReserve { provider: p, account: a, .. }
+                    if p == provider && a == &account
+            )
+        });
+        if queue.hold_reasons.0.len() != before {
+            queue
+                .save(&mut *conn, &slot, live.map(|(id, _, _)| id), correlation_id)
+                .await?;
+            crate::crunch::release_held_notifications_in_tx(&mut *conn, conversation_id, chrono::Utc::now())
+                .await?;
+        }
+    }
     let mut reasons = Vec::new();
     // Забор отката: отгороженному исполнению ввод не уходит, пока оно не кончится.
     let retiring = crate::rewinds::live_fenced(&mut *conn, conversation_id).await?;

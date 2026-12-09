@@ -213,7 +213,10 @@ async fn settings(
     let result = conversations::change_settings(&s.pool, o.owner_id, id, &key, patch, c)
         .await
         .map_err(ApiError::from);
-    Ok(Json(deleted_or(&s, o.owner_id, id, result).await?))
+    let view = deleted_or(&s, o.owner_id, id, result).await?;
+    // Сверка удержаний при смене модели могла освободить очередь: сигнал выдаче.
+    s.dispatcher.trigger(id);
+    Ok(Json(view))
 }
 #[derive(Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]

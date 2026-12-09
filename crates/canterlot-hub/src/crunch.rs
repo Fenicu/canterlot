@@ -730,9 +730,15 @@ pub async fn release_relabelled_in_tx(
             continue;
         }
         clear_resume_in_tx(conn, id, None, correlation_id).await?;
-        for hold in initial_holds_in_tx(conn, provider, new_account).await? {
-            if !queue.hold_reasons.0.iter().any(|h| h.same_reserve(&hold)) {
-                queue.hold_reasons.0.push(hold);
+        // Модель без подписки новой записи тоже не держится: резерв не возвращается.
+        if !crate::limits_exemption::next_delivery_in_tx(conn, id)
+            .await?
+            .is_some_and(|delivery| delivery.exempt)
+        {
+            for hold in initial_holds_in_tx(conn, provider, new_account).await? {
+                if !queue.hold_reasons.0.iter().any(|h| h.same_reserve(&hold)) {
+                    queue.hold_reasons.0.push(hold);
+                }
             }
         }
         let slot = queue.slot()?;
@@ -741,6 +747,68 @@ pub async fn release_relabelled_in_tx(
         released.push(id);
     }
     Ok(released)
+}
+
+/// Сверка лимитных удержаний с моделью следующей доставки: переход на модель без подписки
+/// снимает удержание, паузу и ожидание сброса пары харнесса под уже взятой очередью.
+/// Удержание помнит свою пару, поэтому снимаются только её строки; остановка владельцем и
+/// прочие причины остаются. Обратный переход ничего не ставит: это делает обычный допуск.
+/// `true` — очередь изменилась и выдаче нужен толчок.
+pub(crate) async fn reconcile_exemption_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    queue: &mut LockedQueue,
+    correlation_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let Some(delivery) =
+        crate::limits_exemption::next_delivery_in_tx(conn, conversation_id).await?
+    else {
+        return Ok(false);
+    };
+    if !delivery.exempt {
+        return Ok(false);
+    }
+    let Some(provider) = canterlot_proto::harness::provider_of(&delivery.harness) else {
+        return Ok(false);
+    };
+    let account = delivery.account.as_str();
+    let holds = queue.hold_reasons.0.len();
+    queue.hold_reasons.0.retain(|hold| {
+        !matches!(
+            hold,
+            HoldReason::QuotaExhausted { provider: p, account: a, .. }
+                | HoldReason::WeeklyReserve { provider: p, account: a, .. }
+                if p == provider && a == account
+        )
+    });
+    let pauses = queue.pause_reasons.0.len();
+    queue.pause_reasons.0.retain(|pause| {
+        !matches!(pause, PauseReason::LimitReached { provider: p, account: a, .. }
+            if p.as_deref().is_none_or(|p| p == provider) && a == account)
+    });
+    // Ожидающие пробуждения пары больше ничего не сторожат.
+    let cancelled = sqlx::query(
+        "update scheduled_jobs set state='cancelled',result='{\"reason\":\"model_unmetered\"}',updated_at=clock_timestamp()
+          where conversation_id=$1 and kind='wake' and state='pending'
+            and payload->>'provider'=$2 and coalesce(payload->>'account','owner')=$3",
+    )
+    .bind(conversation_id)
+    .bind(provider)
+    .bind(account)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if queue.hold_reasons.0.len() == holds
+        && queue.pause_reasons.0.len() == pauses
+        && cancelled == 0
+    {
+        return Ok(false);
+    }
+    clear_resume_in_tx(conn, conversation_id, None, correlation_id).await?;
+    let slot = queue.slot()?;
+    queue.save(conn, &slot, None, correlation_id).await?;
+    release_held_notifications_in_tx(conn, conversation_id, Utc::now()).await?;
+    Ok(true)
 }
 
 async fn schedule_limit_check(
@@ -842,6 +910,7 @@ pub async fn apply_weekly_rule_in_tx(
             .fetch_all(&mut *conn)
             .await?;
     let queues = lock_queues(conn, &ids).await?;
+    let deliveries = crate::limits_exemption::next_deliveries_in_tx(conn, &ids).await?;
     let overridden: Vec<Uuid> = sqlx::query_scalar(
         "select id from conversations where id=any($1) and reserve_override_until > $2 order by id",
     )
@@ -856,6 +925,22 @@ pub async fn apply_weekly_rule_in_tx(
     };
     for mut queue in queues {
         let id = queue.conversation_id;
+        if deliveries.get(&id).is_some_and(|delivery| delivery.exempt) {
+            // Модель без подписки резерв этого провайдера не тратит: удержание пары,
+            // оставшееся от прежней модели, снимается тем же замком очереди.
+            let before = queue.hold_reasons.0.len();
+            queue
+                .hold_reasons
+                .0
+                .retain(|h| !is_weekly(h, provider, account));
+            if queue.hold_reasons.0.len() != before {
+                let slot = queue.slot()?;
+                queue.save(conn, &slot, None, correlation_id).await?;
+                release_held_notifications_in_tx(conn, id, now).await?;
+                effect.left.push(id);
+            }
+            continue;
+        }
         if queue.closed || overridden.contains(&id) {
             continue;
         }

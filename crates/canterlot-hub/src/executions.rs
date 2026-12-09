@@ -407,6 +407,18 @@ pub async fn start_in_tx_with_native(
             .bind(conversation_id)
             .fetch_one(&mut *conn)
             .await?;
+    // Запуск несёт действующие настройки, включая только что подтверждённую смену модели.
+    // Модель без подписки снимает лимитные удержания пары харнесса под очередью; обратный
+    // переход оставляет их обычному допуску.
+    let launch = crate::limits_exemption::launch_delivery_in_tx(
+        conn,
+        machine_id,
+        &row.try_get::<String, _>("harness")?,
+        &model,
+    )
+    .await?;
+    crate::crunch::reconcile_exemption_in_tx(conn, conversation_id, &mut queue, correlation_id)
+        .await?;
     // Сессии до выбора режима в форме хранят пустоту: воркер принимает только явный режим.
     let permission_mode = if permission_mode.is_empty() {
         "owner".to_owned()
@@ -566,7 +578,7 @@ pub async fn start_in_tx_with_native(
     let overridden = row
         .try_get::<Option<chrono::DateTime<chrono::Utc>>, _>("reserve_override_until")?
         .is_some_and(|until| until > chrono::Utc::now());
-    if let Some(provider) = provider.filter(|_| !overridden) {
+    if let Some(provider) = provider.filter(|_| !overridden && !launch.exempt) {
         for hold in crate::crunch::initial_holds_in_tx(conn, provider, &account).await? {
             if !queue.hold_reasons.0.iter().any(|h| h.same_reserve(&hold)) {
                 queue.hold_reasons.0.push(hold);
