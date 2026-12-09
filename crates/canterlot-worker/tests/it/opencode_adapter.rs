@@ -6808,6 +6808,43 @@ async fn go_access_refusal_stops_the_session_with_its_own_reason() {
     bench.close(CloseMode::Graceful).await;
 }
 
+// Регион аккаунта OpenCode: сервер отдаёт 403 `RegionError`, а любой 401/403 приходит типом
+// `provider.auth`. Вход тут в порядке, и предлагать его заново нельзя.
+#[tokio::test]
+async fn region_refusal_stops_the_session_with_its_own_reason() {
+    let mut bench = bench_with_turns(vec![(
+        None,
+        TurnEnd::Failed(json!({
+            "type": "provider.auth",
+            "message": "RegionError: This model is not available in your country",
+            "status": 403,
+        })),
+    )]);
+    bench.start_ok().await;
+    let input = bench.input("x");
+    bench.accepted(&input).await;
+    bench.until_finished(input.command_id).await;
+    let more = bench
+        .until(|event| matches!(event, AdapterEvent::Diagnostic { kind, .. } if *kind == "provider_region"))
+        .await;
+    let Some(AdapterEvent::Diagnostic {
+        event_type,
+        required,
+        ..
+    }) = more.last()
+    else {
+        panic!("diagnostic");
+    };
+    assert_eq!(event_type, "provider_region");
+    assert!(required, "без правки региона ход не пройдёт");
+    assert!(
+        more.iter()
+            .all(|event| !matches!(event, AdapterEvent::Diagnostic { kind, .. } if *kind == "auth_required")),
+        "вход заново не предлагается"
+    );
+    bench.close(CloseMode::Graceful).await;
+}
+
 #[tokio::test]
 async fn failed_compaction_with_an_overflow_exhausts_the_context_after_the_turn() {
     let mut script = failing_turn(json!({"type": "unknown", "message": "после сжатия"}));

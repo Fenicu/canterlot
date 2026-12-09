@@ -23,6 +23,26 @@ pub const AUTH_FAILURE: &str = "provider.auth";
 pub const GO_ACCESS: &str = "provider.go-access";
 const FIVE_HOURS_MS: u64 = 5 * 60 * 60 * 1000;
 
+/// Регион аккаунта, в котором провайдер не даёт модель. OpenCode сводит такой отказ (403) к
+/// `provider.auth`, но вход тут в порядке: смена ключа не поможет, нужна другая модель или
+/// другой регион в настройках аккаунта.
+const REGION_TEXTS: [&str; 6] = [
+    "regionerror",
+    "not available in your country",
+    "not available in your region",
+    "unsupported_country",
+    "country, region, or territory not supported",
+    "user location is not supported",
+];
+
+pub fn is_region_refusal(failure: &RunFailure) -> bool {
+    if failure.kind != AUTH_FAILURE {
+        return false;
+    }
+    let message = failure.message.to_lowercase();
+    REGION_TEXTS.iter().any(|text| message.contains(text))
+}
+
 /// Шаблоны `provider-error.ts` версии 2.1.4 без регулярных выражений. Тип ошибки переполнение
 /// не отличает. Пропуск не страшен: остаётся блок ошибки и проверка на застревание.
 const OVERFLOW_TEXTS: [&str; 22] = [
@@ -355,6 +375,33 @@ mod tests {
         assert!(!is_transient_db_lock(&failure(
             "provider.invalid-request",
             "database is locked",
+            None
+        )));
+    }
+
+    // Отказ по региону аккаунта приходит как ошибка доступа, но вход тут ни при чём.
+    #[test]
+    fn a_region_refusal_is_recognised_in_the_auth_failure() {
+        for text in [
+            "RegionError: This model is not available in your country",
+            "This model is not available in your REGION",
+            "unsupported_country",
+            "The country, region, or territory not supported",
+            "User location is not supported for the API use",
+        ] {
+            assert!(
+                is_region_refusal(&failure("provider.auth", text, None)),
+                "{text}"
+            );
+        }
+        assert!(!is_region_refusal(&failure(
+            "provider.auth",
+            "invalid api key",
+            None
+        )));
+        assert!(!is_region_refusal(&failure(
+            "provider.quota",
+            "RegionError",
             None
         )));
     }

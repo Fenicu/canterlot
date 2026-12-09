@@ -1581,7 +1581,15 @@ impl OpenCodeAdapter {
             required: false,
             field_names: Vec::new(),
         }];
-        if failure.kind == failure::AUTH_FAILURE {
+        if failure.kind == failure::AUTH_FAILURE && failure::is_region_refusal(failure) {
+            // Вход в порядке: провайдер не даёт модель в регионе аккаунта, и вход заново не поможет.
+            follow.push(AdapterEvent::Diagnostic {
+                kind: "provider_region",
+                event_type: "provider_region".into(),
+                required: true,
+                field_names: Vec::new(),
+            });
+        } else if failure.kind == failure::AUTH_FAILURE {
             follow.push(AdapterEvent::Diagnostic {
                 kind: "auth_required",
                 event_type: "auth_required".into(),
