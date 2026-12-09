@@ -908,7 +908,7 @@ impl ProviderStatusConfig {
 pub struct ModelBenchmarksConfig {
     /// Файл с ключом API Artificial Analysis. Нет файла в настройке — функция выключена.
     pub key_file: Option<PathBuf>,
-    /// Период обновления снимка в часах; не меньше шести.
+    /// Период обновления снимка в часах; не меньше одного.
     pub refresh_hours: u64,
     /// Адрес API; заменяется только для проверок.
     pub url: String,
@@ -921,7 +921,7 @@ impl Default for ModelBenchmarksConfig {
     fn default() -> Self {
         Self {
             key_file: None,
-            refresh_hours: 24,
+            refresh_hours: 3,
             url: "https://artificialanalysis.ai/api/v2/language/models/free".into(),
             key: None,
         }
@@ -929,7 +929,7 @@ impl Default for ModelBenchmarksConfig {
 }
 
 impl ModelBenchmarksConfig {
-    pub const MIN_REFRESH_HOURS: u64 = 6;
+    pub const MIN_REFRESH_HOURS: u64 = 1;
 
     pub fn enabled(&self) -> bool {
         self.key.is_some()

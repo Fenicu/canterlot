@@ -379,7 +379,7 @@ pub async fn run(pool: PgPool, config: ModelBenchmarksConfig, shutdown: watch::R
             return;
         }
     };
-    let interval = Duration::from_secs(config.refresh_hours.max(6) * 3600);
+    let interval = Duration::from_secs(config.refresh_hours.max(1) * 3600);
     let url = config.url.clone();
     let work_shutdown = shutdown.clone();
     let work_pool = pool.clone();
