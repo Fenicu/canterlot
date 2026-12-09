@@ -2225,6 +2225,7 @@ impl Supervisor {
                     })
                 }),
         };
+        self.faults.abort_at("before_adapter_start");
         let outcome = timeout(
             timers.ready_deadline,
             adapter.start(&spec, &*self.containment),

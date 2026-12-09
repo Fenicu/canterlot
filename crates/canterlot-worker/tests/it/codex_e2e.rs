@@ -31,7 +31,7 @@ const WAIT: Duration = Duration::from_secs(15);
 // Перезаписи: id ответов, clientId userMessage за ходом, omitted → фикстура,
 // err → stderr, неизвестный метод → `{}` (или фикстура), `@exit` → выход,
 // `__raw__` → сырая строка, `dir: sleep` → пауза на `data` мс.
-const REPLAY: &str = r#"#!/usr/bin/env python3
+pub(crate) const REPLAY: &str = r#"#!/usr/bin/env python3
 import json, sys, pathlib, time
 d = pathlib.Path(__file__).parent
 if '--version' in sys.argv:
@@ -110,7 +110,7 @@ for raw in sys.stdin:
         print(json.dumps({'id':msg['id'],'result':f if f is not None else {}}),flush=True)
 "#;
 
-fn repo_fixtures() -> PathBuf {
+pub(crate) fn repo_fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/codex")
 }
 
@@ -3932,6 +3932,13 @@ async fn compaction_turn_without_its_item_is_a_failure() {
     );
 }
 
+/// Сценарий двойника для убийств ветки в сопровождении: рукопожатие с форком и один ход.
+pub(crate) fn branch_supervisor_evidence(child: &str, turn: &str) -> Vec<String> {
+    let mut lines = fork_handshake(child);
+    lines.extend(turn_exchange(10, child, turn));
+    lines
+}
+
 fn fork_handshake(new_thread: &str) -> Vec<String> {
     vec![
         w_in(0, "initialize", json!({"clientInfo": {"name": "t"}})),
@@ -4058,6 +4065,148 @@ async fn branch_fork_is_persistent_with_before_turn_and_the_branch_policy() {
     assert_eq!(params["model"], "gpt-6-luna");
     assert!(params["cwd"].as_str().is_some_and(|cwd| !cwd.is_empty()));
     assert!(params["developerInstructions"].as_str().is_some());
+}
+
+/// До передачи рецепт цел: второй старт по тому же рецепту снова форкает источник с тем же
+/// `beforeTurnId` (копия пересоздаётся), и промпт уходит ровно один раз.
+#[tokio::test]
+async fn branch_recopied_before_the_first_delivery_forks_the_recipe_once() {
+    let mut first = Fake::new(fork_handshake("thread-first"));
+    first.spec.native_conversation_id = None;
+    first.spec.permission_mode = "bypass".into();
+    first.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("turn-of-N".into()),
+        side_mcp: false,
+    });
+    let started = tokio::time::timeout(WAIT, first.adapter.start(&first.spec, &first.group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    assert_eq!(started.native_conversation_id, "thread-first");
+    let entries = stdin_entries(&first.dir);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["method"] == "thread/fork")
+            .count(),
+        1
+    );
+    assert!(
+        entries.iter().all(|entry| entry["method"] != "turn/start"),
+        "no prompt before the kill"
+    );
+    first.close().await;
+
+    let mut lines = fork_handshake("thread-second");
+    lines.extend(turn_exchange(10, "thread-second", "turn-second"));
+    let mut second = Fake::new(lines);
+    second.spec.native_conversation_id = None;
+    second.spec.permission_mode = "bypass".into();
+    second.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("turn-of-N".into()),
+        side_mcp: false,
+    });
+    second.start().await;
+    let id = second.start_turn("the prompt").await;
+    let entries = stdin_entries(&second.dir);
+    let forks: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["method"] == "thread/fork")
+        .collect();
+    assert_eq!(forks.len(), 1);
+    assert_eq!(forks[0]["params"]["threadId"], "thread-source");
+    assert_eq!(forks[0]["params"]["beforeTurnId"], "turn-of-N");
+    let prompts = entries
+        .iter()
+        .filter(|entry| {
+            entry["method"] == "turn/start"
+                && entry["params"]["clientUserMessageId"] == id.to_string()
+        })
+        .count();
+    assert_eq!(prompts, 1, "the prompt is delivered once");
+    second.close().await;
+}
+
+/// Решающее убийство: ребёнок принял первый ввод, квитанция не дошла, а перезапуск со
+/// сменой инструкций продолжает тред ребёнка. Источник не форкается второй раз, и первый
+/// промпт не повторяется.
+#[tokio::test]
+async fn branch_restarted_after_acceptance_resumes_the_child_and_never_forks_again() {
+    let mut lines = fork_handshake("thread-branch");
+    lines.extend(turn_exchange(10, "thread-branch", "turn-of-N"));
+    lines.push(w_out(json!({
+        "method": "turn/completed",
+        "params": {"threadId": "thread-branch",
+            "turn": {"id": "turn-of-N", "status": "completed", "items": []}},
+    })));
+    // Второй процесс двойника: рукопожатие повторяется с начала, затем resume треда.
+    lines.push(w_in(11, "thread/resume", json!({})));
+    lines.push(w_out(json!({
+        "id": 11,
+        "result": thread_result("thread-branch", "gpt-6-luna"),
+    })));
+    lines.extend(turn_exchange(12, "thread-branch", "turn-of-Next"));
+    let mut fake = Fake::new(lines);
+    fake.spec.permission_mode = "bypass".into();
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("turn-of-N".into()),
+        side_mcp: false,
+    });
+    let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    assert_eq!(started.native_conversation_id, "thread-branch");
+    let first = fake.start_turn("first").await;
+    fake.finish(first).await;
+    assert_eq!(fake.adapter.fork_cut(first).as_deref(), Some("turn-of-N"));
+
+    let mut change = fake.tx("second");
+    change.settings = Some(adapter::SettingsChange {
+        instructions: Some(canterlot_worker::adapter::InstructionSpec {
+            mode: canterlot_worker::adapter::InstructionMode::Owner,
+            text: "changed instructions".into(),
+            preset_id: None,
+            revision: 1,
+            title: String::new(),
+        }),
+        ..Default::default()
+    });
+    let second = change.command_id;
+    match tokio::time::timeout(WAIT, fake.adapter.transmit(&change, &fake.group))
+        .await
+        .unwrap()
+    {
+        TransmitOutcome::Accepted(proof) => assert_eq!(proof.command_id, second),
+        other => panic!("delivery after the restart: {other:?}"),
+    }
+    let entries = stdin_entries(&fake.dir);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["method"] == "thread/fork")
+            .count(),
+        1,
+        "the source is forked exactly once: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|entry| {
+            entry["method"] == "thread/resume" && entry["params"]["threadId"] == "thread-branch"
+        }),
+        "the restart resumes the child: {entries:?}"
+    );
+    let prompts = entries
+        .iter()
+        .filter(|entry| {
+            entry["method"] == "turn/start"
+                && entry["params"]["clientUserMessageId"] == first.to_string()
+        })
+        .count();
+    assert_eq!(prompts, 1, "the first prompt is not repeated");
+    fake.close().await;
 }
 
 #[tokio::test]

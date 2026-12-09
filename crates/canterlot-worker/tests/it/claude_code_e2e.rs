@@ -4018,6 +4018,79 @@ async fn branch_restarted_after_acceptance_before_init_resumes_the_child() {
     assert_eq!(args[resume + 1], started.native_conversation_id);
 }
 
+/// До передачи рецепт цел: второй старт по тому же рецепту с уже названным id ребёнка
+/// создаёт ту же копию заново, а промпт уходит ровно один раз.
+#[tokio::test]
+async fn branch_recopied_before_the_first_delivery_forks_the_same_child_once() {
+    let mut first = Fake::new(vec![]);
+    first.spec.native_conversation_id = None;
+    first.spec.permission_mode = "bypass".into();
+    first.spec.fork = Some(ForkSpec {
+        parent_native_id: "source-native".into(),
+        cut: Some("parent-of-N".into()),
+        side_mcp: false,
+    });
+    first.permit = Some(CLI_GATE.lock().await);
+    let child = tokio::time::timeout(WAIT, first.adapter.start(&first.spec, &first.group))
+        .await
+        .expect("start must finish")
+        .expect("start")
+        .native_conversation_id;
+    let args: Vec<String> = serde_json::from_value(recorded(&first, "args.json").await).unwrap();
+    assert!(args.contains(&"--fork-session".to_string()));
+    // Убийство до первой доставки: CLI оставлен без ввода.
+    first
+        .adapter
+        .close(CloseMode::Force, &first.group)
+        .await
+        .unwrap();
+    first.permit.take();
+    let stdin = std::fs::read_to_string(first.dir.path().join("stdin.log")).unwrap_or_default();
+    assert!(stdin.is_empty(), "the killed child saw no prompt: {stdin}");
+
+    let mut second = Fake::new(vec![vec![
+        json!({"type":"command_lifecycle","command_uuid":"@input","state":"started"}),
+    ]]);
+    second.spec.native_conversation_id = Some(child.clone());
+    second.spec.permission_mode = "bypass".into();
+    second.spec.fork = Some(ForkSpec {
+        parent_native_id: "source-native".into(),
+        cut: Some("parent-of-N".into()),
+        side_mcp: false,
+    });
+    second.permit = Some(CLI_GATE.lock().await);
+    let again = tokio::time::timeout(WAIT, second.adapter.start(&second.spec, &second.group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    assert_eq!(again.native_conversation_id, child);
+    let args: Vec<String> = serde_json::from_value(recorded(&second, "args.json").await).unwrap();
+    second.send(&tx(Uuid::now_v7())).await;
+    let stdin = std::fs::read_to_string(second.dir.path().join("stdin.log")).unwrap_or_default();
+    second
+        .adapter
+        .close(CloseMode::Force, &second.group)
+        .await
+        .unwrap();
+    second.permit.take();
+    assert_eq!(
+        stdin.lines().count(),
+        1,
+        "the prompt is delivered once: {stdin}"
+    );
+    let resume = args
+        .iter()
+        .position(|argument| argument == "--resume")
+        .unwrap();
+    assert_eq!(args[resume + 1], "source-native");
+    assert!(args.contains(&"--fork-session".to_string()));
+    let id = args
+        .iter()
+        .position(|argument| argument == "--session-id")
+        .unwrap();
+    assert_eq!(args[id + 1], child);
+}
+
 #[tokio::test]
 async fn goal_command_sends_slash_input_and_publishes_the_reply() {
     let reply = json!({
