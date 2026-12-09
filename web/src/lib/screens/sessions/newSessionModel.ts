@@ -27,6 +27,7 @@ const FIELD_OF: Record<string, Field> = {
   machine_is_runner: "machine",
   harness_unknown: "harness",
   model_unknown: "model",
+  model_not_in_catalog: "model",
   effort_not_allowed: "effort",
   permission_mode_unknown: "permission",
   codex_sandbox_unavailable: "permission",
@@ -46,6 +47,8 @@ const MESSAGE: Record<string, string> = {
   machine_is_runner: RUNNER_PROBLEM,
   harness_unknown: "Агент неизвестен",
   model_unknown: "Модель неизвестна",
+  model_not_in_catalog:
+    "Модели нет в каталоге машины: включите провайдера в «Модели OpenCode»",
   effort_not_allowed: "Усилие недоступно",
   permission_mode_unknown: "Режим разрешений неизвестен",
   codex_sandbox_unavailable: "Песочница Codex недоступна на этой машине",

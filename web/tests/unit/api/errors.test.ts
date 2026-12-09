@@ -4,6 +4,7 @@ import { describe, it, expect } from "vitest";
 import {
   describeError,
   errorText,
+  modelNotInCatalogText,
   REASON_TEXT,
   type ErrorAction,
   type ErrorReason,
@@ -66,6 +67,7 @@ const ALL_ERROR_CODES: ErrorCode[] = [
   "limits_mismatch",
   "harness_unknown",
   "model_unknown",
+  "model_not_in_catalog",
   "effort_not_allowed",
   "permission_mode_unknown",
   "codex_sandbox_unavailable",
@@ -180,7 +182,7 @@ describe("api/errors", () => {
   });
 
   it("error_actions_cover_every_code_in_the_api_error_table", () => {
-    expect(ALL_ERROR_CODES.length).toBe(127);
+    expect(ALL_ERROR_CODES.length).toBe(128);
 
     for (const code of ALL_ERROR_CODES) {
       const err = new ApiError(
@@ -246,6 +248,15 @@ describe("api/errors", () => {
     const retried = describeError(unknown);
     expect(retried.action).toBe("retry_same_key");
     expect(retried.correlationId).toBe("corr-retry");
+  });
+
+  it("model_not_in_catalog_names_the_model_and_points_at_the_catalog", () => {
+    expect(modelNotInCatalogText("opencode-go/x")).toBe(
+      "Модели нет в каталоге машины: opencode-go/x. Включите провайдера в «Модели OpenCode»",
+    );
+    expect(modelNotInCatalogText()).toBe(
+      "Модели нет в каталоге машины. Включите провайдера в «Модели OpenCode»",
+    );
   });
 
   it("error_text_never_shows_a_latin_code_to_the_owner", () => {

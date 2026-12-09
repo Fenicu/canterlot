@@ -244,6 +244,7 @@ describe("sessions/new", () => {
       ["machine_is_runner", "machine"],
       ["harness_unknown", "harness"],
       ["model_unknown", "model"],
+      ["model_not_in_catalog", "model"],
       ["effort_not_allowed", "effort"],
       ["permission_mode_unknown", "permission"],
       ["profile_unknown", "profile"],

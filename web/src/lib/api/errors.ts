@@ -252,6 +252,11 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "none",
     message: "Модель отсутствует в каталоге харнесса",
   },
+  model_not_in_catalog: {
+    action: "none",
+    message:
+      "Модели нет в каталоге машины. Включите провайдера в «Модели OpenCode»",
+  },
   effort_not_allowed: {
     action: "none",
     message: "Усилие недоступно для модели",
@@ -604,6 +609,14 @@ export function errorReason(err: unknown): ErrorReason | undefined {
     : undefined;
 }
 
+/** Текст отказа запуска: модель из подробностей, если хаб её прислал. */
+export function modelNotInCatalogText(model?: string): string {
+  const named = model
+    ? `Модели нет в каталоге машины: ${model}`
+    : "Модели нет в каталоге машины";
+  return `${named}. Включите провайдера в «Модели OpenCode»`;
+}
+
 const NETWORK_TEXT = "Нет связи с хабом";
 const UNAVAILABLE_TEXT = "Хаб недоступен, повторяю";
 
@@ -612,6 +625,9 @@ export function errorText(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
     const reason = errorReason(err);
     if (reason) return REASON_TEXT[reason];
+    if (err.code === "model_not_in_catalog") {
+      return modelNotInCatalogText(err.details?.model ?? undefined);
+    }
     const known = (ERROR_TABLE as Partial<Record<string, ErrorDescriptor>>)[
       err.code
     ];
