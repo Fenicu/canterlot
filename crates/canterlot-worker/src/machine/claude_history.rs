@@ -109,7 +109,12 @@ pub fn find_transcript(workdir: &str, config_dir: &Path, id: &str) -> Transcript
     if id.starts_with('/') {
         let path = Path::new(id);
         return match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_file() => TranscriptLookup::Found(path.to_path_buf()),
+            Ok(meta)
+                if meta.file_type().is_file()
+                    && path.extension().is_some_and(|ext| ext == "jsonl") =>
+            {
+                TranscriptLookup::Found(path.to_path_buf())
+            }
             _ => TranscriptLookup::Missing,
         };
     }
@@ -139,8 +144,8 @@ pub fn find_transcript(workdir: &str, config_dir: &Path, id: &str) -> Transcript
     found.map_or(TranscriptLookup::Missing, TranscriptLookup::Found)
 }
 
-/// Есть ли в записи сообщение с этим uuid: сама запись N ссылается на точку как на
-/// `parentUuid`, а `--resume-session-at` режет по uuid записи. Битые строки
+/// Есть ли в записи сообщение с этим uuid: `--resume-session-at` режет по uuid записи,
+/// поэтому одной ссылки `parentUuid` на пропавшую запись мало. Битые строки
 /// пропускаются, как и при чтении превью.
 pub fn contains_uuid(path: &Path, uuid: &str) -> bool {
     let Ok(uuid) = Uuid::parse_str(uuid) else {
@@ -162,9 +167,7 @@ pub fn contains_uuid(path: &Path, uuid: &str) -> bool {
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
-        if value.get("uuid").and_then(Value::as_str) == Some(needle.as_str())
-            || value.get("parentUuid").and_then(Value::as_str) == Some(needle.as_str())
-        {
+        if value.get("uuid").and_then(Value::as_str) == Some(needle.as_str()) {
             return true;
         }
     }
@@ -466,5 +469,17 @@ mod tests {
         assert!(contains_uuid(&path, &next));
         assert!(!contains_uuid(&path, &Uuid::now_v7().to_string()));
         assert!(!contains_uuid(&path, "not-a-uuid"));
+        // Ссылка parentUuid на пропавшую запись точкой разреза не становится.
+        let ghost = Uuid::now_v7().to_string();
+        let other = Uuid::now_v7().to_string();
+        history_file(
+            &dir,
+            &other,
+            &[&format!(
+                r#"{{"type":"user","uuid":"{other}","parentUuid":"{ghost}"}}"#
+            )],
+        );
+        let broken = dir.join(format!("{other}.jsonl"));
+        assert!(!contains_uuid(&broken, &ghost));
     }
 }
