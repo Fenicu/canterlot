@@ -1412,6 +1412,9 @@ impl Worker {
         });
         // Воркер готов принимать работу; с этого места главный цикл шлёт пинги.
         self.systemd_watchdog.ready();
+        // Наблюдатель за задержкой: отдельный поток ОС, потому что под перегрузкой
+        // памяти голодает сам tokio-runtime, а сказать о зависании нужно до сторожа.
+        let _lag_observer = self.systemd_watchdog.start_lag_observer();
         loop {
             self.systemd_watchdog.ping();
             self.metrics_epoch = self.metrics_epoch.wrapping_add(1);
@@ -1541,6 +1544,9 @@ impl Worker {
                         ..=cap.as_nanos().min(u64::MAX as u128) as u64,
                 ))
             });
+            // Пауза переподключения — намеренное ожидание, а не задержка главного цикла:
+            // и прибор в цикле, и наблюдатель молчат, пока идёт этот сон.
+            self.systemd_watchdog.wait_start();
             tokio::select! {
                 biased;
                 _ = stopped(&mut shutdown) => {
@@ -1549,7 +1555,7 @@ impl Worker {
                 }
                 _ = sleep(delay) => {},
             }
-            self.systemd_watchdog.ping();
+            self.systemd_watchdog.ping_after_wait();
             cap = cap.saturating_mul(2).min(self.config.timers.backoff_max);
         }
     }
@@ -1572,7 +1578,6 @@ impl Worker {
         });
         let mut cap = self.config.timers.backoff_min;
         loop {
-            self.systemd_watchdog.ping();
             let delay = Duration::from_nanos(rand::random_range(
                 self.config
                     .timers
@@ -1581,6 +1586,8 @@ impl Worker {
                     .min(u64::MAX as u128) as u64
                     ..=cap.as_nanos().min(u64::MAX as u128) as u64,
             ));
+            // Ожидание диска — намеренная пауза: она не задержка главного цикла.
+            self.systemd_watchdog.wait_start();
             tokio::select! {
                 biased;
                 _ = stopped(shutdown) => {
@@ -1589,7 +1596,7 @@ impl Worker {
                 }
                 _ = sleep(delay) => {}
             }
-            self.systemd_watchdog.ping();
+            self.systemd_watchdog.ping_after_wait();
             if crate::exec::storage_probe(&data_dir).is_ok() {
                 tracing::warn!(
                     kind = "disk_recovered",
