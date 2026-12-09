@@ -331,6 +331,23 @@ fn state_from_native(layout: &Layout, native: &NativeInstall) -> InstallState {
     }
 }
 
+/// Состояние для новой подготовки: поля, выведенные из нативной установки, собраны
+/// заново, учёт установщика (созданные пути, воркер, uid и gid хаба) сохранён.
+fn refreshed_state(
+    layout: &Layout,
+    existing: &InstallState,
+    native: &NativeInstall,
+) -> InstallState {
+    let mut state = state_from_native(layout, native);
+    state.components = existing.components.clone();
+    state.worker_user = existing.worker_user.clone();
+    state.worker_home = existing.worker_home.clone();
+    state.hub_uid = existing.hub_uid;
+    state.hub_gid = existing.hub_gid;
+    state.created_paths = existing.created_paths.clone();
+    state
+}
+
 /// Команда `psql` суперпользователем нативного кластера; SQL идёт только через stdin.
 fn native_psql(database: &str, sql: &str) -> Cmd {
     let mut c = cmd(
@@ -1627,11 +1644,11 @@ impl Job<'_> {
         }
 
         // 2. Каталоги установщика; созданное запоминается для --purge, принятое — нет.
-        let mut state = self.state.clone();
+        // Всё, что выводится из нативной установки (монтирования, GeoIP, вложения,
+        // ключ уведомлений, адреса, сокет диктовки), берётся с хоста заново: прежняя
+        // попытка могла видеть другую установку, а `hub.toml` рендерится с нынешней.
+        let mut state = refreshed_state(self.layout, &self.state, native);
         state.adopted_paths = adopted_paths(self.layout, native);
-        // Сокет диктовки мог появиться или исчезнуть с прошлой попытки: состояние
-        // берётся с хоста заново, иначе монтирование и `[dictation]` разойдутся.
-        (state.speech_socket, state.speech_gid) = speech_state(native);
         for (dir, mode) in [
             (self.layout.root.join("etc/canterlot"), 0o755),
             (self.layout.compose_dir(), 0o700),
@@ -2059,6 +2076,24 @@ impl Job<'_> {
                     path.display()
                 )));
             }
+        }
+
+        // Дальше группа меняется рекурсивно: файл внутри с другим владельцем потерял бы
+        // доступ учётной записи службы, поэтому такой потомок называется до первой записи.
+        let mut trees = vec![native.attachments.display().to_string()];
+        if let Some(dir) = native.geoip.parent() {
+            trees.push(dir.display().to_string());
+        }
+        let mut find = cmd("find", &[]);
+        find.args = trees;
+        find.args
+            .extend(["!", "-user", &unit_user, "-print", "-quit"].map(str::to_owned));
+        let foreign = run_ok(self.runner, "find foreign files", find).await?;
+        let foreign = stdout(&foreign);
+        if !foreign.is_empty() {
+            return Err(CtlError::NativeConfigUnsupported(format!(
+                "{foreign} is not owned by {unit_user}, the account the native hub runs as; adopt changes the group of everything under the data directories, so fix the owner first"
+            )));
         }
 
         let hub = self.layout.hub_etc();

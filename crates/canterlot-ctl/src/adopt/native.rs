@@ -295,6 +295,9 @@ impl NativeInstall {
             ("tls_cert", Some(&self.tls.cert)),
             ("tls_key", Some(&self.tls.key)),
             ("tls_ca", self.tls.ca_cert.as_ref()),
+            // Ключ УЦ копируется в каталог установщика: смена ключа посреди операции
+            // сделала бы копию чужой.
+            ("tls_ca_key", self.tls.ca_key.as_ref()),
             ("manifest", Some(&self.manifest)),
             ("notify", self.notify_token.as_ref()),
         ] {
@@ -1220,6 +1223,19 @@ weekly_reserve_pct = 95
         fs::write(root.join("etc/canterlot/proxy.secret"), "rotated").unwrap();
         let second = read(&layout(root)).unwrap().fingerprint();
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn fingerprint_covers_the_copied_ca_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        let first = read(&layout(root)).unwrap();
+        let key = first.tls.ca_key.clone().expect("the fixture has a CA key");
+        let before = first.fingerprint();
+        fs::write(&key, "another key").unwrap();
+        let after = read(&layout(root)).unwrap().fingerprint();
+        assert_ne!(before, after);
     }
 
     #[test]

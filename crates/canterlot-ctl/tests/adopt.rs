@@ -143,6 +143,8 @@ struct World {
     native_rows: BTreeMap<String, u64>,
     /// Содержимое последнего дампа: восстановление льёт именно его, а не нативную базу.
     dump_rows: BTreeMap<String, u64>,
+    /// Файл внутри каталога данных с другим владельцем: `find ! -user` называет его.
+    foreign_file: Option<PathBuf>,
     /// Объекты, которые кто-то создал в базе вне таблиц дампа (например, в другой схеме).
     extra_objects: BTreeMap<String, u64>,
     /// Владелец файлов после `chown`: файлы без записи принадлежат `0:0`, как созданные
@@ -183,6 +185,7 @@ impl World {
                 .map(|(name, count)| ((*name).into(), *count))
                 .collect(),
             dump_rows: BTreeMap::new(),
+            foreign_file: None,
             extra_objects: BTreeMap::new(),
             owners: BTreeMap::new(),
             rows: BTreeMap::new(),
@@ -284,6 +287,15 @@ impl World {
             }
             "chgrp" | "chmod" => self.must_exist(cmd),
             "stat" => self.stat(cmd),
+            "find" => {
+                let found = self
+                    .foreign_file
+                    .as_ref()
+                    .filter(|file| cmd.args.iter().any(|a| file.starts_with(a)));
+                ok(found
+                    .map(|f| format!("{}\n", f.display()))
+                    .unwrap_or_default())
+            }
             "systemctl" => self.systemctl(cmd),
             "runuser" => self.runuser(cmd),
             "sh" => self.redirect(cmd),
@@ -2586,4 +2598,61 @@ async fn status_reports_the_pending_operation() {
     assert_eq!(report.record.kind, OpKind::Adopt);
     assert_eq!(report.record.phase, "fence");
     assert!(report.next.is_empty());
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_descendant_with_another_owner_before_the_recursive_change() {
+    let fx = Fixture::new();
+    let foreign = fx
+        .layout
+        .root
+        .join("etc/canterlot/attachments/sub/foreign.bin");
+    fx.world().foreign_file = Some(foreign.clone());
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("foreign.bin"), "{err}");
+    assert!(
+        !fx.runner
+            .calls()
+            .iter()
+            .any(|c| (c.program == "chgrp" || c.program == "chmod") && has(c, &["-R"])),
+        "no recursive change may run"
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_attempt_rebuilds_everything_derived_from_the_native_install() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let aborted = fx.run(AdoptPhase::Abort).await;
+    assert!(matches!(
+        aborted.record.result,
+        Some(OpResult::Aborted { .. })
+    ));
+    let before = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    assert!(before.contains("gotify.token"), "{before}");
+    // Владелец переехал на другие вложения и убрал Gotify между попытками.
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let text = text
+        .replace(
+            "[notify.gotify]\nurl = \"https://gotify.example.com\"\ntoken_file = \"gotify.token\"\n",
+            "",
+        )
+        .replace("blob_dir = \"attachments\"", "blob_dir = \"blobs\"");
+    assert!(!text.contains("gotify"), "{text}");
+    fs::write(&config, text).unwrap();
+    fs::create_dir_all(fx.layout.root.join("etc/canterlot/blobs")).unwrap();
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert_eq!(report.record.phase, "fence", "{report}");
+    let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    let blobs = fx.layout.root.join("etc/canterlot/blobs");
+    assert!(!compose.contains("gotify.token"), "{compose}");
+    assert!(
+        compose.contains(&format!("{}:{}", blobs.display(), blobs.display())),
+        "{compose}"
+    );
+    assert!(!compose.contains("etc/canterlot/attachments:"), "{compose}");
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert!(state.notify_token_file.is_none());
+    assert_eq!(state.attachments_dir.as_deref(), Some(blobs.as_path()));
 }
