@@ -2,7 +2,7 @@
 	import { onMount } from 'svelte';
 	import { resolve } from '$app/paths';
 	import { delegation } from '#lib/api/client.js';
-	import { modelLabel } from '#lib/format/labels.js';
+	import { catalogModelName } from '#lib/format/modelResolution.js';
 	import { fmt } from '#lib/format/ru.js';
 	import type { Runtime } from '#lib/app/runtime.js';
 	import { getRuntime } from '#lib/app/runtime.js';
@@ -69,6 +69,12 @@
 	);
 	const sessionsLabel = $derived(`Завершённые · ${olderSessions.length}`);
 	const modelTitles = $derived(catalogTitles(runtime?.machines.items.values() ?? []));
+	// Модели называет каталог той машины, на которой идёт сессия: у каждой он свой.
+	const chatMachineId = $derived((chat.detail as { machine?: { id?: string } } | null)?.machine?.id ?? '');
+	const chatMachine = $derived(runtime && chatMachineId ? (runtime.machines.items.get(chatMachineId) ?? null) : null);
+	const chatHarness = $derived((chat.detail?.harness as { id?: string } | undefined)?.id ?? '');
+	const sessionModel = (row: ListRow): string =>
+		catalogModelName(row.harness.id, row.model, runtime?.machines.items.get(row.machine.id));
 	$effect(() => {
 		if (chat.spawnQueue.some((item) => item.task_type)) routingTitles.ensure(runtime?.list.routingRevision ?? null);
 	});
@@ -129,7 +135,7 @@
 		<span class="grow node-info">
 			<span class="subagent-name">{node.subagent && !isMainAgent(node.subagent.name) ? node.subagent.name : 'Субагент'}</span>
 			{#if node.subagent?.model}
-				<span class="subagent-model">· {modelLabel(node.subagent.model)}</span>
+				<span class="subagent-model">· {catalogModelName(chatHarness, node.subagent.model, chatMachine)}</span>
 			{/if}
 			{#if node.task}
 				<small class="node-task"> · {toolTitle({ toolName: node.tool_name, summary: node.task }).argument}</small>
@@ -154,7 +160,7 @@
 		<span class="branch">└</span>
 		<span class="grow node-info session-info">
 			<span class="session-name">{row.title}</span>
-			<small class="node-task">{[modelLabel(row.model), workedSession(row)].filter(Boolean).join(' · ')}</small>
+			<small class="node-task">{[sessionModel(row), workedSession(row)].filter(Boolean).join(' · ')}</small>
 		</span>
 		<span class={sessionLine(row).tone}>{sessionLine(row).text}</span>
 	</a>

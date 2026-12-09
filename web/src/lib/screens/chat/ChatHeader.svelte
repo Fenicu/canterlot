@@ -8,8 +8,8 @@
 	import StateChip from './StateChip.svelte';
 	import { chatStateLine, effectiveActivity } from './stateLine';
 	import { criticalLimit } from './criticalLimit';
-	import { modelAliasNote, modelLabel, resolvedModelLabel } from '#lib/format/labels.js';
-	import { DOWNGRADE_LABEL, downgradeTitle, type PreviousResolution } from '#lib/format/modelResolution.js';
+	import { modelAliasNote } from '#lib/format/labels.js';
+	import { DOWNGRADE_LABEL, catalogModelName, downgradeTitle, resolvedCatalogModelName, type CatalogMachine, type PreviousResolution } from '#lib/format/modelResolution.js';
 	import { fmt } from '#lib/format/ru.js';
 	import { ticker } from '#lib/ticker.svelte.js';
 	import Icon from '#lib/ui/Icon.svelte';
@@ -57,8 +57,8 @@
 		pending?: { model?: string };
 	}
 
-	/** Только то, что нужно тихому уведомлению о простое машины. */
-	interface MachineLike {
+	/** Только то, что нужно тихому уведомлению о простое машины и названию модели из каталога. */
+	interface MachineLike extends CatalogMachine {
 		availability?: string;
 		availability_since?: string | null;
 	}
@@ -224,13 +224,15 @@
 	const requestedModel = $derived(settings?.effective?.model || detail?.model || 'opus-5.5');
 	// Конкретная версия относится к модели сессии: после смены модели её ещё не знают.
 	const resolvedModel = $derived(detail?.model === requestedModel ? (detail?.model_resolved ?? null) : null);
-	const effectiveModel = $derived(resolvedModelLabel(requestedModel, resolvedModel));
+	const modelHarness = $derived(detail?.harness?.id ?? '');
+	// Имя модели берётся из каталога машины сессии: OpenCode и Pi называют модели не по id.
+	const effectiveModel = $derived(resolvedCatalogModelName(requestedModel, resolvedModel, modelHarness, machine));
 	const aliasNote = $derived(modelAliasNote(requestedModel, resolvedModel));
 	// Прежнюю версию, с которой сравнивать, называет хаб; помечается только понижение.
 	const downgradedFrom = $derived(
 		resolvedModel && detail?.model_change?.direction === 'downgrade' ? detail.model_change.previous : ''
 	);
-	const pendingModel = $derived(settings?.pending?.model && modelLabel(settings.pending.model));
+	const pendingModel = $derived(settings?.pending?.model && catalogModelName(modelHarness, settings.pending.model, machine));
 
 	const subtitleHarness = $derived(`${harnessTitle} · `);
 	const subtitleTail = $derived(

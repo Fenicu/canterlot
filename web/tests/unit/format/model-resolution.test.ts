@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { modelLabel } from "#lib/format/labels.js";
 import {
   catalogModelLabel,
+  catalogModelName,
   changeSeen,
   markChangeSeen,
   resolutionChange,
   resolutionHint,
+  resolvedCatalogModelName,
   sessionResolutionNote,
 } from "#lib/format/modelResolution.js";
 
@@ -81,5 +84,44 @@ describe("format/model resolution", () => {
     markChangeSeen(key);
     expect(changeSeen(key)).toBe(true);
     expect(changeSeen("fable[1m]:claude-fable-5-3")).toBe(false);
+  });
+});
+
+// Каталог машины в том виде, в каком его читает пикер модели.
+const machine = {
+  harnesses: [
+    {
+      id: "opencode",
+      models: [
+        { id: "opencode-go/deepseek-v4.1-flash", title: "DeepSeek V4.1 Flash" },
+        { id: "opencode-go/glm-5.1", title: "GLM 5.1" },
+      ],
+    },
+    { id: "claude_code", models: [{ id: "opus[1m]", title: "Opus 1M" }] },
+  ],
+};
+
+describe("format/catalog model name", () => {
+  it("prefers_the_catalog_name_of_the_session_machine", () => {
+    expect(catalogModelName("opencode", "opencode-go/deepseek-v4.1-flash", machine)).toBe("DeepSeek V4.1 Flash");
+    expect(catalogModelName("opencode", "opencode-go/glm-5.1", machine)).toBe("GLM 5.1");
+  });
+
+  it("falls_back_to_model_label_for_ids_the_catalog_does_not_know", () => {
+    expect(catalogModelName("opencode", "kimi-coding/k3", machine)).toBe(modelLabel("kimi-coding/k3"));
+    expect(catalogModelName("pi", "mock/pi-1", null)).toBe("pi-1");
+    expect(catalogModelName("pi", "mock/pi-1", { harnesses: [] })).toBe("pi-1");
+  });
+
+  it("keeps_claude_and_gpt_names_as_model_label_gives_them", () => {
+    expect(catalogModelName("claude_code", "claude-opus-5-5", null)).toBe("Opus 5.5");
+    expect(catalogModelName("codex", "gpt-6.1-sol", machine)).toBe("GPT-6.1 Sol");
+    expect(catalogModelName("claude_code", "claude-sonnet-4-5-20250929", null)).toBe("Sonnet 4.5");
+  });
+
+  it("names_the_concrete_version_from_the_catalog_and_keeps_the_1m_variant", () => {
+    expect(resolvedCatalogModelName("opus[1m]", "claude-opus-5-5", "claude_code", machine)).toBe("Opus 5.5 1M");
+    expect(resolvedCatalogModelName("opus[1m]", null, "claude_code", machine)).toBe("Opus 1M");
+    expect(resolvedCatalogModelName("opus[1m]", "claude-opus-5-5", "claude_code", null)).toBe("Opus 5.5 1M");
   });
 });

@@ -1,5 +1,6 @@
 import type { ListRow } from '#lib/stores/list.svelte.js';
 import type { MachineRecord } from '#lib/stores/machines.svelte.js';
+import { catalogModelTitle } from '#lib/format/modelResolution.js';
 import { modelShortName } from '#lib/vendors/vendor.js';
 import { waitFactsFromActivity } from '#lib/requests/waitCopy.js';
 import { activityLine, type Activity, type Tone } from './activityText';
@@ -18,8 +19,7 @@ export interface RowLine {
 
 /** Название модели из каталога машины, на которой идёт сессия. */
 export function catalogTitle(item: ListRow, machine: MachineRecord | null | undefined): string | null {
-  const harness = machine?.harnesses.find((entry) => entry.id === item.harness.id);
-  return harness?.models.find((model) => model.id === item.model)?.title ?? null;
+  return catalogModelTitle(item.harness.id, item.model, machine);
 }
 
 /** Сколько машин владельца на связи: при двух и больше строка называет машину. */

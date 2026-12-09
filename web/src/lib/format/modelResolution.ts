@@ -69,6 +69,44 @@ export function catalogModelLabel(entry: CatalogModelLike): string {
   return `${entry.title || modelLabel(entry.id)} — сейчас ${modelLabel(resolved)}`;
 }
 
+/** Каталог машины так, как его читает пикер модели: название модели — `title`. */
+export interface CatalogMachine {
+  harnesses?: { id: string; models: { id: string; title: string }[] }[];
+}
+
+/** Название модели из каталога машины, на которой идёт сессия; `null` — каталог её не знает. */
+export function catalogModelTitle(
+  harness: string,
+  model: string,
+  machine?: CatalogMachine | null,
+): string | null {
+  const entry = machine?.harnesses?.find((item) => item.id === harness);
+  return entry?.models.find((item) => item.id === model)?.title?.trim() || null;
+}
+
+/**
+ * Имя модели для списков и шапки: каталог машины, где он её знает, иначе подпись
+ * по идентификатору (`modelLabel`).
+ */
+export function catalogModelName(harness: string, model: string, machine?: CatalogMachine | null): string {
+  return catalogModelTitle(harness, model, machine) ?? modelLabel(model);
+}
+
+/**
+ * Имя модели сессии с конкретной версией: псевдоним остаётся, когда версии ещё нет,
+ * а `1M` не теряется, если каталог не назвал его сам.
+ */
+export function resolvedCatalogModelName(
+  model: string,
+  resolved: string | null | undefined,
+  harness: string,
+  machine?: CatalogMachine | null,
+): string {
+  if (!resolved || resolved === model) return catalogModelName(harness, model, machine);
+  const wide = /\[1m\]$/i.test(model) && !/\[1m\]$/i.test(resolved);
+  return `${catalogModelName(harness, resolved, machine)}${wide ? ' 1M' : ''}`;
+}
+
 /** Строка под выбором: во что псевдоним разрешился и когда это видели. */
 export function resolutionHint(entry: CatalogModelLike | null | undefined, now: number): string {
   const resolution = entry?.resolved;
