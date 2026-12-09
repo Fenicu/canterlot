@@ -7,9 +7,13 @@
 
 use canterlot_proto::worker::v1::ListClaudeHistories;
 use canterlot_worker::{
+    adapter::cli_version::CliVersion,
     config::WorkerConfig,
     machine::{claude_history, owner_instructions},
-    session::{advertised_capabilities, claude_histories_reply, owner_roots, polled_providers},
+    session::{
+        advertised_capabilities, claude_histories_reply, fork_at_capabilities, owner_roots,
+        polled_providers,
+    },
 };
 use std::{collections::HashSet, ffi::OsString, fs, path::Path};
 use uuid::Uuid;
@@ -59,6 +63,33 @@ fn without_the_table_the_histories_capability_is_not_advertised() {
     assert!(ignored.iter().any(|cap| cap == "owner_instructions_v1"));
     let enabled = advertised_capabilities(&config("[claude_code]\n"));
     assert!(enabled.iter().any(|cap| cap == "claude_histories_v1"));
+}
+
+#[test]
+fn fork_at_is_advertised_per_harness_only_from_the_probed_version() {
+    let both = config("[claude_code]\n[codex]\n");
+    let claude_new = CliVersion::Verified("2.1.332".into());
+    let claude_old = CliVersion::Verified("2.1.311".into());
+    let codex_new = CliVersion::Verified("0.172.0".into());
+    let codex_old = CliVersion::Verified("0.169.0".into());
+    assert_eq!(
+        fork_at_capabilities(&both, Some(&claude_new), Some(&codex_new)),
+        vec!["fork_at_v1:claude_code", "fork_at_v1:codex"]
+    );
+    // Старая версия харнесса не объявляет его форк.
+    assert_eq!(
+        fork_at_capabilities(&both, Some(&claude_old), Some(&codex_old)),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        fork_at_capabilities(&both, Some(&claude_old), Some(&codex_new)),
+        vec!["fork_at_v1:codex"]
+    );
+    // Без таблицы харнесса возможности нет, даже если версия подходит.
+    assert_eq!(
+        fork_at_capabilities(&config("[opencode]\n"), Some(&claude_new), Some(&codex_new)),
+        Vec::<String>::new()
+    );
 }
 
 #[test]

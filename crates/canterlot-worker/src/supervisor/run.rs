@@ -6385,6 +6385,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_branch_fork_rejects_the_first_input_before_transmission() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        supervisor.fork_pending = true;
+        supervisor.harness = "claude_code".into();
+        supervisor.started = Some(CliStarted {
+            pid: 0,
+            start_ticks: 0,
+            native_conversation_id: "native".into(),
+        });
+        let first = queue_owner(&mut supervisor);
+        supervisor
+            .begin_stop(
+                StopCause::Exited {
+                    code: Some(1),
+                    signal: None,
+                },
+                false,
+            )
+            .unwrap();
+        supervisor.finish_stop().unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            bodies.iter().any(|body| matches!(
+                body,
+                Body::InputRejected(rejected)
+                    if rejected.command_id == first.0.to_string()
+                        && rejected.reason == "fork_failed"
+            )),
+            "the first input is rejected as fork_failed: {bodies:?}"
+        );
+        assert!(
+            !bodies
+                .iter()
+                .any(|body| matches!(body, Body::DispatchDeferred(_))),
+            "not a generic deferral: {bodies:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn an_accepted_input_carries_the_cut_of_its_native_turn() {
         let (_dir, mut supervisor, state) = test_supervisor();
         state.lock().unwrap().fork_cut = Some("parent-uuid".into());

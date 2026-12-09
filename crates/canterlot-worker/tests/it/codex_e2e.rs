@@ -3993,6 +3993,69 @@ async fn fork_uses_ephemeral_read_only_params_and_reports_the_new_thread() {
     }
 }
 
+/// Нативная ветка: постоянный форк с разрезом перед ходом N и своей политикой.
+#[tokio::test]
+async fn a_refused_branch_fork_is_a_fork_failure() {
+    let mut handshake = fork_handshake("thread-branch");
+    // Последний ответ рукопожатия: отказ сервера на thread/fork.
+    *handshake.last_mut().unwrap() =
+        w_out(json!({"id": 3, "error": {"code": -32602, "message": "invalid beforeTurnId"}}));
+    let mut fake = Fake::new(handshake);
+    fake.spec.native_conversation_id = None;
+    fake.spec.permission_mode = "bypass".into();
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("missing-turn".into()),
+        side_mcp: false,
+    });
+    let result = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish");
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::StartFailed(
+                "fork_failed"
+            ))
+        ),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn branch_fork_is_persistent_with_before_turn_and_the_branch_policy() {
+    let mut fake = Fake::new(fork_handshake("thread-branch"));
+    fake.spec.native_conversation_id = None;
+    fake.spec.permission_mode = "bypass".into();
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("turn-of-N".into()),
+        side_mcp: false,
+    });
+    let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    assert!(started.fresh_fork);
+    assert_eq!(started.native_conversation_id, "thread-branch");
+    let entries = stdin_entries(&fake.dir);
+    let fork = entries
+        .iter()
+        .find(|entry| entry["method"] == "thread/fork")
+        .expect("thread/fork");
+    let params = &fork["params"];
+    assert_eq!(params["threadId"], "thread-source");
+    assert_eq!(params["beforeTurnId"], "turn-of-N");
+    assert_eq!(params["excludeTurns"], true);
+    // Не помощник бокового чата: тред постоянный, права ветки явные.
+    assert_eq!(params["ephemeral"], false);
+    assert_eq!(params["sandbox"], "danger-full-access");
+    assert_eq!(params["approvalPolicy"], "never");
+    assert_eq!(params["model"], "gpt-6-luna");
+    assert!(params["cwd"].as_str().is_some_and(|cwd| !cwd.is_empty()));
+    assert!(params["developerInstructions"].as_str().is_some());
+}
+
 #[tokio::test]
 async fn later_side_start_forks_again_instead_of_resuming_the_dead_ephemeral_id() {
     let mut fake = Fake::new(fork_handshake("thread-second"));

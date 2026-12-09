@@ -3823,6 +3823,41 @@ async fn fork_starts_a_fresh_copy_and_reports_its_own_id() {
     fake.permit.take();
 }
 
+/// Нативная ветка: форк источника с разрезом перед ходом N и собственными правами.
+#[tokio::test]
+async fn branch_fork_passes_the_cut_and_the_branch_permission_mode() {
+    let mut fake = Fake::new(vec![]);
+    fake.spec.native_conversation_id = None;
+    fake.spec.permission_mode = "bypass".into();
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "source-native".into(),
+        cut: Some("parent-of-N".into()),
+        side_mcp: false,
+    });
+    fake.permit = Some(CLI_GATE.lock().await);
+    let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    assert!(started.fresh_fork);
+    let args: Vec<String> = serde_json::from_value(recorded(&fake, "args.json").await).unwrap();
+    let resume = args.iter().position(|x| x == "--resume").unwrap();
+    assert_eq!(args[resume + 1], "source-native");
+    assert!(args.contains(&"--fork-session".to_string()));
+    let cut = args
+        .iter()
+        .position(|x| x == "--resume-session-at")
+        .unwrap();
+    assert_eq!(args[cut + 1], "parent-of-N");
+    let mode = args.iter().position(|x| x == "--permission-mode").unwrap();
+    assert_eq!(args[mode + 1], "bypassPermissions");
+    fake.adapter
+        .close(CloseMode::Force, &fake.group)
+        .await
+        .unwrap();
+    fake.permit.take();
+}
+
 #[tokio::test]
 async fn fork_reforks_when_the_side_record_is_gone() {
     let mut fake = Fake::new(vec![]);

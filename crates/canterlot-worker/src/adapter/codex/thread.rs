@@ -429,3 +429,40 @@ pub fn parse_thread_result(result: &Value) -> Result<Effective, StartError> {
             .to_owned(),
     })
 }
+
+#[cfg(test)]
+mod fork_at_params_tests {
+    use super::*;
+
+    #[test]
+    fn a_branch_fork_is_persistent_and_carries_the_branch_own_policy() {
+        let params = thread_fork_at_params(
+            PermissionMode::Bypass,
+            "source-thread",
+            "turn-of-N",
+            Some("gpt-5.5"),
+            Path::new("/srv/branch"),
+            "branch instructions",
+        );
+        assert_eq!(params["threadId"], "source-thread");
+        assert_eq!(params["beforeTurnId"], "turn-of-N");
+        assert_eq!(params["excludeTurns"], true);
+        // Не помощник бокового чата: постоянный тред, а не эфемерный.
+        assert_eq!(params["ephemeral"], false);
+        assert_eq!(params["cwd"], "/srv/branch");
+        assert_eq!(params["model"], "gpt-5.5");
+        assert_eq!(params["developerInstructions"], "branch instructions");
+        assert_eq!(params["approvalPolicy"], "never");
+        assert_eq!(params["sandbox"], "danger-full-access");
+        let read_only = thread_fork_at_params(
+            PermissionMode::ReadOnly,
+            "source-thread",
+            "turn-of-N",
+            None,
+            Path::new("/srv/branch"),
+            "",
+        );
+        assert_eq!(read_only["sandbox"], "read-only");
+        assert_eq!(read_only["approvalPolicy"], "on-request");
+    }
+}

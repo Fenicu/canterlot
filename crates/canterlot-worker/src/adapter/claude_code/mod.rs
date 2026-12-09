@@ -1660,7 +1660,15 @@ impl Adapter for ClaudeCodeAdapter {
             (_, Some(fork)) => (
                 SessionArg::Fork {
                     parent: fork.parent_native_id.clone(),
-                    new_id: Some(Uuid::now_v7()),
+                    // Пересоздание ветки до первого ввода сохраняет уже названный хабу
+                    // родной id: иначе на каждый перезапуск появлялась бы новая сессия.
+                    new_id: Some(
+                        fork.cut
+                            .as_ref()
+                            .and_then(|_| spec.native_conversation_id.as_deref())
+                            .and_then(|native| Uuid::parse_str(native).ok())
+                            .unwrap_or_else(Uuid::now_v7),
+                    ),
                     cut: fork.cut.clone(),
                 },
                 true,
