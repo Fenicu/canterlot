@@ -464,6 +464,9 @@ pub struct CatalogModel {
 pub struct HarnessCatalog {
     pub models: Vec<CatalogModel>,
     pub modes: Vec<String>,
+    /// Провайдеры с потерянным входом по пометке воркера и имя машины для подсказки.
+    pub auth_required: std::collections::BTreeMap<String, String>,
+    pub machine_name: String,
 }
 
 impl HarnessCatalog {
@@ -497,14 +500,16 @@ pub async fn load_catalogs(
     conn: &mut PgConnection,
     machine: Uuid,
 ) -> Result<HashMap<String, HarnessCatalog>, sqlx::Error> {
-    let rows: Vec<(String, Value, Value)> = sqlx::query_as(
-        "select harness,models,permission_modes from machine_harnesses where machine_id=$1",
+    let rows: Vec<(String, Value, Value, Value, String)> = sqlx::query_as(
+        "select h.harness,h.models,h.permission_modes,h.auth_required,m.name
+           from machine_harnesses h join machines m on m.id=h.machine_id
+          where h.machine_id=$1",
     )
     .bind(machine)
     .fetch_all(conn)
     .await?;
     let mut out = HashMap::new();
-    for (harness, models, modes) in rows {
+    for (harness, models, modes, auth, machine_name) in rows {
         let models = models
             .as_array()
             .map(|items| {
@@ -540,7 +545,29 @@ pub async fn load_catalogs(
                     .collect()
             })
             .unwrap_or_default();
-        out.insert(harness, HarnessCatalog { models, modes });
+        let auth_required = auth
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        Some((
+                            item["provider"].as_str()?.to_owned(),
+                            item["reason"].as_str().unwrap_or_default().to_owned(),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.insert(
+            harness,
+            HarnessCatalog {
+                models,
+                modes,
+                auth_required,
+                machine_name,
+            },
+        );
     }
     Ok(out)
 }
@@ -885,6 +912,23 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
                 continue;
             }
         };
+        // Пометка воркера о потерянном входе: модели провайдера ещё в каталоге, но ход
+        // на них не пройдёт. Пропускаем с причиной, по которой владелец знает, что делать.
+        let model_provider = resolved
+            .id
+            .split_once('/')
+            .map(|(provider, _)| provider)
+            .unwrap_or_else(|| {
+                canterlot_proto::harness::provider_of(&candidate.harness).unwrap_or_default()
+            });
+        if catalog.auth_required.contains_key(model_provider) {
+            considered.push(skip(
+                candidate,
+                "skipped",
+                format!("OpenCode на машине {} потерял вход", catalog.machine_name),
+            ));
+            continue;
+        }
         // Усилие: явное важнее; без него уровень, если модель его знает; иначе default.
         let effort = match candidate.effort.as_deref() {
             Some(effort) if resolved.efforts.iter().any(|known| known == effort) => {
@@ -1968,6 +2012,8 @@ mod tests {
                 })
                 .collect(),
             modes: modes.iter().map(|mode| mode.to_string()).collect(),
+            auth_required: Default::default(),
+            machine_name: "synthetic".into(),
         }
     }
 

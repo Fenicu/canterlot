@@ -119,6 +119,8 @@ pub enum ToolErrorCode {
     ChainDepthExceeded,
     SpawnDepthExceeded,
     HarnessUnknown,
+    /// Вход провайдера на машине потерян: маршрут такой кандидат пропускает.
+    HarnessAuthRequired,
     ModelUnknown,
     /// Модели нет в каталоге машины: провайдер выключен в «Модели OpenCode».
     ModelNotInCatalog,
@@ -188,6 +190,7 @@ impl ToolErrorCode {
         Self::ChainDepthExceeded,
         Self::SpawnDepthExceeded,
         Self::HarnessUnknown,
+        Self::HarnessAuthRequired,
         Self::ModelUnknown,
         Self::ModelNotInCatalog,
         Self::EffortNotAllowed,
@@ -246,6 +249,7 @@ impl ToolErrorCode {
             Self::ChainDepthExceeded => "chain_depth_exceeded",
             Self::SpawnDepthExceeded => "spawn_depth_exceeded",
             Self::HarnessUnknown => "harness_unknown",
+            Self::HarnessAuthRequired => "harness_auth_required",
             Self::ModelUnknown => "model_unknown",
             Self::ModelNotInCatalog => "model_not_in_catalog",
             Self::EffortNotAllowed => "effort_not_allowed",
@@ -305,6 +309,7 @@ impl ToolErrorCode {
             Self::ChainDepthExceeded => "The message chain between agents is too deep",
             Self::SpawnDepthExceeded => "Too many nested delegated sessions",
             Self::HarnessUnknown => "Unknown harness",
+            Self::HarnessAuthRequired => "The OpenCode sign-in on this machine is lost",
             Self::ModelUnknown => "Unknown model",
             Self::ModelNotInCatalog => "The model is not in the catalog of this machine",
             Self::EffortNotAllowed => "This effort is not available for the model",
@@ -379,6 +384,9 @@ impl ToolErrorCode {
                 "Do the work in this session, or ask the owner to raise the nesting limit."
             }
             Self::HarnessUnknown => "Pass harness claude_code, codex, opencode or pi.",
+            Self::HarnessAuthRequired => {
+                "Ask the owner to sign in to OpenCode in the app, then retry on another model or harness."
+            }
             Self::ModelUnknown => {
                 "Pass a catalog model id, or call route_preview to let the policy choose."
             }

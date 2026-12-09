@@ -142,6 +142,7 @@ error_codes! {
     CapabilityMissing => "capability_missing", 409, Delivery, AfterCondition, "Требуется обновление воркера";
     LimitsMismatch => "limits_mismatch", 409, Browser, Never, "Лимиты вложений машины не совпадают";
     HarnessUnknown => "harness_unknown", 422, Browser, Never, "Харнесс отсутствует в каталоге машины";
+    HarnessAuthRequired => "harness_auth_required", 409, Delivery, Never, "Вход OpenCode на машине потерян";
     ModelUnknown => "model_unknown", 422, Browser, Never, "Модель отсутствует в каталоге харнесса";
     ModelNotInCatalog => "model_not_in_catalog", 409, Browser, Never, "Модели нет в каталоге машины";
     EffortNotAllowed => "effort_not_allowed", 422, Browser, Never, "Усилие недоступно для модели";
