@@ -277,24 +277,30 @@ pub fn join_agents_from_env() {
     }
 }
 
-/// Записать свой pid в `agents/cgroup.procs`. Путь пришёл из окружения, поэтому сначала
-/// проверяется форма: это должен быть `cgroup.procs` каталога `agents` внутри корня
-/// раскладки, рядом с которым лежат `control` и `cgroup.controllers`. Файл открывается
-/// без создания и обрезки: чужой путь не должен ни появиться, ни опустеть.
+/// Записать свой pid в `agents/cgroup.procs`. Путь пришёл из окружения, поэтому он
+/// сверяется с собственной cgroup процесса: это должен быть ровно `agents/cgroup.procs`
+/// рядом с тем `control`, в котором процесс живёт. Чужой каталог с теми же именами файлов
+/// так не пройдёт, даже если в нём есть `control` и `cgroup.controllers`. Файл
+/// открывается без создания и обрезки: чужой путь не должен ни появиться, ни опустеть.
 fn join_agents(path: &Path) -> io::Result<()> {
-    if path.file_name() != Some(OsStr::new("cgroup.procs")) {
-        return Err(invalid("not a cgroup.procs file"));
+    let proc_self = fs::read_to_string("/proc/self/cgroup")?;
+    join_agents_at(&proc_self, Path::new("/sys/fs/cgroup"), path)
+}
+
+fn join_agents_at(proc_self_cgroup: &str, mount_root: &Path, path: &Path) -> io::Result<()> {
+    let control = cgroup::own_cgroup_path(proc_self_cgroup, mount_root)
+        .ok_or_else(|| invalid("not a cgroup v2 process"))?;
+    if control.file_name() != Some(OsStr::new(CONTROL_SUBGROUP)) {
+        return Err(invalid("the process is not in a control sub-cgroup"));
     }
-    let agents = path
+    let permitted = control
         .parent()
-        .filter(|parent| parent.file_name() == Some(OsStr::new(AGENTS_SUBGROUP)))
-        .ok_or_else(|| invalid("the procs file is not in an agents sub-cgroup"))?;
-    let root = agents
-        .parent()
-        .ok_or_else(|| invalid("the agents sub-cgroup has no parent"))?;
-    if !root.join("cgroup.controllers").is_file() || !root.join(CONTROL_SUBGROUP).is_dir() {
+        .ok_or_else(|| invalid("the control sub-cgroup has no layout root"))?
+        .join(AGENTS_SUBGROUP)
+        .join("cgroup.procs");
+    if path != permitted {
         return Err(invalid(
-            "the agents sub-cgroup is not inside the layout root",
+            "the procs file is not the agents cgroup of this layout",
         ));
     }
     use std::io::Write;
@@ -683,7 +689,7 @@ mod tests {
         fs::create_dir(unit.join(AGENTS_SUBGROUP)).unwrap();
         fs::write(unit.join(AGENTS_SUBGROUP).join("cgroup.procs"), "").unwrap();
         let path = unit.join(AGENTS_SUBGROUP).join("cgroup.procs");
-        join_agents(&path).expect("a real layout procs file");
+        join_agents_at(&control_self(&unit, root), root, &path).expect("a real layout procs file");
         assert_eq!(
             fs::read_to_string(&path).unwrap().trim(),
             std::process::id().to_string()
@@ -694,20 +700,42 @@ mod tests {
     fn join_agents_refuses_a_foreign_path_without_creating_it() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
+        let unit = fake_unit(root, 4242);
+        let proc_self = control_self(&unit, root);
         let foreign = root.join("agents/cgroup.procs");
-        assert!(join_agents(&foreign).is_err());
+        assert!(join_agents_at(&proc_self, root, &foreign).is_err());
         assert!(!foreign.exists(), "the file is not created");
-        // Рядом нет корня раскладки: `control` и `cgroup.controllers` отсутствуют.
         fs::create_dir_all(root.join("agents")).unwrap();
         fs::write(&foreign, "1\n").unwrap();
-        assert!(join_agents(&foreign).is_err());
+        assert!(join_agents_at(&proc_self, root, &foreign).is_err());
         assert_eq!(
             fs::read_to_string(&foreign).unwrap(),
             "1\n",
             "the file is not truncated"
         );
-        assert!(join_agents(&root.join("cgroup.procs")).is_err());
-        assert!(join_agents(&root.join("agents/other")).is_err());
+        assert!(join_agents_at(&proc_self, root, &root.join("cgroup.procs")).is_err());
+        assert!(join_agents_at(&proc_self, root, &root.join("agents/other")).is_err());
+    }
+
+    #[test]
+    fn join_agents_refuses_a_decoy_layout_with_the_same_file_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let unit = fake_unit(root, 4242);
+        // Чужой каталог повторяет имена: `control`, `cgroup.controllers`, `agents`.
+        let decoy = root.join("decoy");
+        fs::create_dir_all(decoy.join(AGENTS_SUBGROUP)).unwrap();
+        fs::create_dir(decoy.join(CONTROL_SUBGROUP)).unwrap();
+        fs::write(decoy.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
+        let decoy_procs = decoy.join(AGENTS_SUBGROUP).join("cgroup.procs");
+        fs::write(&decoy_procs, "").unwrap();
+        let error = join_agents_at(&control_self(&unit, root), root, &decoy_procs).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+        assert_eq!(
+            fs::read_to_string(&decoy_procs).unwrap(),
+            "",
+            "the decoy file is not touched"
+        );
     }
 
     #[test]
