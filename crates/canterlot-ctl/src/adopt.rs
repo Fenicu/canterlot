@@ -132,10 +132,48 @@ pub async fn adopt(
     {
         return Err(CtlError::Unfinished(rec.clone()));
     }
+    // Отказы, которым не нужна запись, называются до чтения нативной конфигурации.
+    if unfinished.is_none() {
+        match args.phase {
+            AdoptPhase::Admit => {
+                return Err(CtlError::Other(
+                    "no_adopt: no adopt operation is in progress; nothing to admit".into(),
+                ));
+            }
+            AdoptPhase::Abort if last_adopt(&ops_dir)? == Some(OpResult::Done) => {
+                return Err(CtlError::ForwardOnly);
+            }
+            AdoptPhase::Abort => {
+                return Err(CtlError::Other(
+                    "no_adopt: no adopt operation is in progress; nothing to abort".into(),
+                ));
+            }
+            _ => {}
+        }
+        if last_adopt(&ops_dir)? == Some(OpResult::Done) {
+            return Err(CtlError::AlreadyAdopted);
+        }
+        if !has_native_install(layout) {
+            return Err(CtlError::AdoptNoNative);
+        }
+    }
 
-    // Нативная конфигурация нужна подготовке, окну и отчёту; для admit после сбоя
-    // её отсутствие не мешает точке фиксации.
-    let native = native::read(layout).ok();
+    // Нативная конфигурация нужна подготовке, окну и точке решения. Отказ чтения
+    // называется своим именем: молча подменять его на «нет установки» нельзя.
+    let needs_native = match &unfinished {
+        Some(rec) => {
+            matches!(
+                args.phase,
+                AdoptPhase::Prepare | AdoptPhase::Run | AdoptPhase::Switch
+            ) && rec.phase != "awaiting_admit"
+        }
+        None => true,
+    };
+    let native = if needs_native {
+        Some(native::read(layout)?)
+    } else {
+        native::read(layout).ok()
+    };
     let state = match InstallState::load(layout)? {
         Some(existing) => existing,
         None => match &native {
@@ -160,7 +198,6 @@ pub async fn adopt(
                 AdoptPhase::Abort => job.abort(&mut rec).await?,
                 AdoptPhase::Admit => job.admit_phase(&mut rec).await?,
                 AdoptPhase::Prepare | AdoptPhase::Run | AdoptPhase::Switch => {
-                    job.require_native(&rec)?;
                     job.check_fingerprint(&rec)?;
                     job.drive(&mut rec, args.phase).await?
                 }
@@ -169,26 +206,6 @@ pub async fn adopt(
             Ok(job.report(rec))
         }
         None => {
-            if args.phase == AdoptPhase::Admit {
-                return Err(CtlError::Other(
-                    "no_adopt: no adopt operation is in progress; nothing to admit".into(),
-                ));
-            }
-            if args.phase == AdoptPhase::Abort {
-                if last_adopt(&ops_dir)? == Some(OpResult::Done) {
-                    return Err(CtlError::ForwardOnly);
-                }
-                return Err(CtlError::Other(
-                    "no_adopt: no adopt operation is in progress; nothing to abort".into(),
-                ));
-            }
-            if last_adopt(&ops_dir)? == Some(OpResult::Done) {
-                return Err(CtlError::AlreadyAdopted);
-            }
-            if !has_native_install(layout) {
-                return Err(CtlError::AdoptNoNative);
-            }
-            job.require_native_state()?;
             let target = job.target_version().await?;
             let rec = OpRecord::new(OpKind::Adopt, Some(target));
             let mut rec = ops::begin(&job.ops_dir, rec)?;
@@ -403,13 +420,6 @@ impl Job<'_> {
             next: next_steps(self.layout, &rec),
             record: rec,
         }
-    }
-
-    fn require_native_state(&self) -> Result<(), CtlError> {
-        if self.native.is_none() {
-            return Err(CtlError::AdoptNoNative);
-        }
-        Ok(())
     }
 
     fn require_native(&self, _rec: &OpRecord) -> Result<&NativeInstall, CtlError> {
@@ -1026,6 +1036,10 @@ impl Job<'_> {
         if let Some(ca) = &native.tls.ca_cert {
             copy_identical(ca, &hub.join("tls/ca.crt"), 0o640)?;
             copy_identical(ca, &self.layout.ca_dir().join("ca.crt"), 0o644)?;
+        } else {
+            rec.details.warnings.push(
+                "the native CA certificate is not on this host; join codes will be unavailable until it is added".into(),
+            );
         }
         if let Some(key) = &native.tls.ca_key {
             copy_identical(key, &self.layout.ca_dir().join("ca.key"), 0o600)?;

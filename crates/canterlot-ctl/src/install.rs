@@ -597,11 +597,15 @@ fn write_hub_files(
         fsx::write_atomic_mode(&tls_dir.join("hub.crt"), cert.as_bytes(), 0o640)?;
     }
     fsx::write_atomic_mode(&tls_dir.join("ca.crt"), ca.cert_pem.as_bytes(), 0o640)?;
-    fsx::write_atomic_mode(
-        &hub.join("hub.toml"),
-        render::render_hub_toml(state, version).as_bytes(),
-        0o640,
-    )?;
+    // Принятая из нативной установки конфигурация остаётся: в ней таблицы, которых
+    // установщик не знает (лимиты, уведомления, задачи). Переустановка не должна их терять.
+    if state.adopted_paths.is_empty() || !hub.join("hub.toml").is_file() {
+        fsx::write_atomic_mode(
+            &hub.join("hub.toml"),
+            render::render_hub_toml(state, version).as_bytes(),
+            0o640,
+        )?;
+    }
     for name in [
         "db.url",
         "proxy.secret",

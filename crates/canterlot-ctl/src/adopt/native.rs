@@ -63,6 +63,13 @@ fn resolve(config_dir: &Path, value: &str, key: &str) -> Result<PathBuf, CtlErro
     if value.is_empty() {
         return Err(invalid(format!("{key} is empty")));
     }
+    // Двоеточие, кавычка и перевод строки ломают строку монтирования compose; такие
+    // пути перенос не поддерживает и называет настройку.
+    if value.contains([':', '"', '\n', '\r']) {
+        return Err(invalid(format!(
+            "{key} = {value} has characters not allowed in a compose mount"
+        )));
+    }
     let path = Path::new(value);
     let joined = if path.is_absolute() {
         path.to_path_buf()
@@ -544,8 +551,14 @@ pub fn read_at(layout: &Layout, config: &Path) -> Result<NativeInstall, CtlError
         Some(toml::Value::String(_)) => Some(path_key("tls_ca")?),
         Some(_) => return Err(invalid("tls_ca is not a string")),
     };
-    for (key, path) in [("tls_cert", &tls_cert), ("tls_key", &tls_key)] {
-        if !path.is_file() {
+    for (key, path) in [
+        ("tls_cert", Some(&tls_cert)),
+        ("tls_key", Some(&tls_key)),
+        ("tls_ca", tls_ca.as_ref()),
+    ] {
+        if let Some(path) = path
+            && !path.is_file()
+        {
             return Err(CtlError::Other(format!(
                 "native_tls_missing: {key} {}",
                 path.display()
@@ -631,15 +644,25 @@ fn endpoint_from_listen(listen: &str, port: u16) -> Result<Endpoint, CtlError> {
 /// Всё, что перенос не меняет, сохраняется как есть.
 pub fn render_hub_toml(native: &NativeInstall, v: &Version) -> String {
     let mut doc = native.doc.clone();
-    let mut set = |key: &str, value: &str| {
+    fn set_str(doc: &mut toml::Table, key: &str, value: &str) {
         doc.insert(key.into(), toml::Value::String(value.into()));
-    };
-    set("database_url_file", "/etc/canterlot/hub/db.url");
-    set("grpc_listen", "0.0.0.0:7443");
-    set("tls_cert", "/etc/canterlot/hub/tls/hub.crt");
-    set("tls_key", "/etc/canterlot/hub/tls/hub.key");
-    set("tls_ca", "/etc/canterlot/hub/tls/ca.crt");
-    set("manifest", "/etc/canterlot/manifest/installation.toml");
+    }
+    set_str(&mut doc, "database_url_file", "/etc/canterlot/hub/db.url");
+    set_str(&mut doc, "grpc_listen", "0.0.0.0:7443");
+    set_str(&mut doc, "tls_cert", "/etc/canterlot/hub/tls/hub.crt");
+    set_str(&mut doc, "tls_key", "/etc/canterlot/hub/tls/hub.key");
+    // Без сертификата УЦ на хосте ключ не задаётся вовсе: путь на отсутствующий файл
+    // не дал бы хабу запуститься (enroll читает tls_ca при старте).
+    if native.tls.ca_cert.is_some() {
+        set_str(&mut doc, "tls_ca", "/etc/canterlot/hub/tls/ca.crt");
+    } else {
+        doc.remove("tls_ca");
+    }
+    set_str(
+        &mut doc,
+        "manifest",
+        "/etc/canterlot/manifest/installation.toml",
+    );
 
     let http = doc
         .entry("http")
@@ -978,6 +1001,24 @@ weekly_reserve_pct = 95
         assert!(!one.contains("s3cr@t"), "{one}");
         // Файл разбирается как hub.toml целевого хаба.
         let _: toml::Table = toml::from_str(&one).unwrap();
+    }
+
+    #[test]
+    fn a_hub_without_tls_ca_does_not_point_at_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let text = fs::read_to_string(&config)
+            .unwrap()
+            .replace("tls_ca = \"tls/ca.crt\"\n", "");
+        fs::write(&config, text).unwrap();
+        fs::remove_file(root.join("etc/canterlot/tls/ca.crt")).unwrap();
+        let got = read(&layout(root)).unwrap();
+        assert!(got.tls.ca_cert.is_none());
+        let doc: toml::Table =
+            toml::from_str(&render_hub_toml(&got, &Version::parse("2.0.0").unwrap())).unwrap();
+        // Путь на отсутствующий файл не дал бы хабу запуститься.
+        assert!(!doc.contains_key("tls_ca"), "{doc:?}");
     }
 
     #[test]

@@ -737,6 +737,18 @@ async fn prepare_copies_secrets_and_tls_unchanged() {
 }
 
 #[tokio::test]
+async fn unknown_native_setting_is_refused_by_name_and_writes_no_record() {
+    let fx = Fixture::new();
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let text = fs::read_to_string(&config).unwrap()
+        + "\n[telemetry]\nendpoint = \"https://collector.example.com\"\n";
+    fs::write(&config, text).unwrap();
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("[telemetry]"), "{err}");
+    assert!(ops::unfinished(&fx.layout.ops_dir()).unwrap().is_none());
+}
+
+#[tokio::test]
 async fn prepare_never_touches_native_links_units_or_database() {
     let fx = Fixture::new();
     fx.run(AdoptPhase::Prepare).await;
@@ -1060,6 +1072,90 @@ async fn abort_after_admit_refuses_as_forward_only() {
     // Повторный перенос после admit запрещён: установка уже в compose.
     let err = fx.run_err(AdoptPhase::Run).await;
     assert!(matches!(err, CtlError::AlreadyAdopted), "{err}");
+}
+
+#[tokio::test]
+async fn resume_after_a_crash_at_any_phase_does_not_repeat_the_move() {
+    // Фаза, на которой «умирает» процесс, и признак команды этой фазы.
+    type CrashFn = Arc<dyn Fn(&World, &Cmd) -> bool + Send + Sync>;
+    let cases: [(&str, CrashFn); 4] = [
+        (
+            "postgres",
+            Arc::new(|_, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["up"])
+                    && cmd.args.last().map(String::as_str) == Some("postgres")
+            }),
+        ),
+        (
+            "identity",
+            Arc::new(|_, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["exec", "-T", "postgres", "psql"])
+                    && arg_after(cmd, "-d").as_deref() == Some("canterlot")
+                    && stdin(cmd).contains("from installation")
+            }),
+        ),
+        (
+            "probe",
+            Arc::new(|_, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["up"])
+                    && cmd.args.last().map(String::as_str) == Some("hub")
+                    && cmd.args.iter().any(|a| a.ends_with("compose.fenced.yaml"))
+            }),
+        ),
+        (
+            "switchback",
+            Arc::new(|world: &World, cmd: &Cmd| {
+                cmd.program == "systemctl"
+                    && has(cmd, &["is-enabled"])
+                    && world.events.iter().any(|e| e.starts_with("probe ok"))
+            }),
+        ),
+    ];
+    for (phase, pred) in cases {
+        let fx = Fixture::new();
+        let crashed = fx.crash(AdoptPhase::Run, pred).await;
+        assert!(crashed, "{phase}: the crash must happen");
+        let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+        assert_eq!(rec.phase, phase);
+        let report = fx.run(AdoptPhase::Run).await;
+        assert_eq!(report.record.phase, "awaiting_admit", "{phase}: {report}");
+        assert_eq!(fx.world().dump_count, 1, "{phase}: dump must not repeat");
+        assert_eq!(
+            fx.world().restore_count,
+            1,
+            "{phase}: restore must not repeat"
+        );
+    }
+}
+
+#[tokio::test]
+async fn purge_never_removes_paths_adopted_from_the_native_install() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    let opt = fx.layout.root.join("opt/canterlot");
+    assert!(!removed.iter().any(|p| p.starts_with(&opt)), "{removed:?}");
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path.starts_with(&opt) && item.reason.contains("adopted")),
+        "{manual:?}"
+    );
+    // Нативное дерево и данные целы.
+    assert!(
+        opt.join("releases/0123456789ab/bin/canterlot-hub")
+            .is_file()
+    );
+    assert!(
+        fx.layout
+            .root
+            .join("etc/canterlot/attachments/file.bin")
+            .is_file()
+    );
 }
 
 #[tokio::test]
