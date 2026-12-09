@@ -424,6 +424,11 @@ pub enum ConfigErrorCategory {
     },
     /// `[jobs].env_file` не абсолютный путь.
     JobsEnvFile,
+    /// Проценты `MemTotal` для подcgroup агентов вне 1..=100 или `high` выше `max`.
+    AgentsMemoryLimits {
+        high: u8,
+        max: u8,
+    },
 }
 
 impl ConfigError {
@@ -518,6 +523,11 @@ impl fmt::Display for ConfigError {
                 "{}: jobs.env_file must be an absolute path",
                 self.path.display()
             ),
+            ConfigErrorCategory::AgentsMemoryLimits { high, max } => write!(
+                f,
+                "{}: machine.agents_memory_high_percent and agents_memory_max_percent must be 1 to 100 with high not above max (got {high} and {max})",
+                self.path.display()
+            ),
         }
     }
 }
@@ -584,6 +594,18 @@ pub fn load(path: &Path) -> Result<WorkerConfig, ConfigError> {
         .is_some_and(|path| !path.is_absolute())
     {
         return Err(ConfigError::new(path, ConfigErrorCategory::JobsEnvFile));
+    }
+    if !valid_agents_memory_limits(
+        config.machine.agents_memory_high_percent,
+        config.machine.agents_memory_max_percent,
+    ) {
+        return Err(ConfigError::new(
+            path,
+            ConfigErrorCategory::AgentsMemoryLimits {
+                high: config.machine.agents_memory_high_percent,
+                max: config.machine.agents_memory_max_percent,
+            },
+        ));
     }
     if config
         .runners
@@ -656,6 +678,11 @@ pub fn valid_delegate_mcp_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
+/// Проценты `MemTotal` для подcgroup агентов: 1..=100 и `high` не выше `max`.
+pub fn valid_agents_memory_limits(high: u8, max: u8) -> bool {
+    (1..=100).contains(&high) && (1..=100).contains(&max) && high <= max
+}
+
 pub fn read_token(path: &Path) -> Result<String, ConfigError> {
     let mut file = File::open(path).map_err(|error| file_io(path, error))?;
     #[cfg(unix)]
@@ -709,6 +736,11 @@ pub struct MachineConfig {
     /// Свободного места меньше этого — отчёт сторожа уходит хабу сразу, не дожидаясь
     /// пятиминутного. Совпадает с порогом хаба `[machines].disk_warn_free_gb`.
     pub disk_warn_free_gb: u64,
+    /// `memory.high` подcgroup агентов в процентах `MemTotal`: ядро сначала тормозит
+    /// агентские сборки, а не вытесняет в своп самого воркера.
+    pub agents_memory_high_percent: u8,
+    /// `memory.max` подcgroup агентов в процентах `MemTotal`: жёсткий предел.
+    pub agents_memory_max_percent: u8,
     /// Живая, но простаивающая рабочая копия теряет `incremental`, `target/lint` и
     /// старые тестовые бинарники, когда сборка не писала дольше этого.
     pub idle_cache_hours: u64,
@@ -759,6 +791,9 @@ impl Default for MachineConfig {
             lease_slots: None,
             hotspot_roots: None,
             disk_warn_free_gb: 30,
+            agents_memory_high_percent:
+                crate::machine::cgroup_isolation::DEFAULT_MEMORY_HIGH_PERCENT,
+            agents_memory_max_percent: crate::machine::cgroup_isolation::DEFAULT_MEMORY_MAX_PERCENT,
             idle_cache_hours: 3,
             released_target_hours: 6,
         }

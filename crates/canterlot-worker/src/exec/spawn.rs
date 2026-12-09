@@ -241,6 +241,11 @@ pub(super) fn spawn_supervisor(
             command.env(crate::containment::LEASE_SOCKET_ENV, socket);
         }
         command.env(crate::containment::WORKER_BIN_ENV, worker_bin);
+        // Сопровождение само войдёт в подcgroup агентов до запуска CLI: воркер не успевает
+        // записать pid после `spawn`, а дерево CLI должно целиком попасть под предел.
+        if let Some(procs) = crate::machine::cgroup_isolation::agents_procs() {
+            command.env(crate::machine::cgroup_isolation::AGENTS_PROCS_ENV, procs);
+        }
         command.spawn()
     })?;
     // Дерево агента умирает под OOM раньше воркера. Значение наследуют CLI и все его

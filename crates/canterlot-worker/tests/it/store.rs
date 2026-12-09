@@ -541,6 +541,52 @@ fn config_loads_with_defaults() {
 }
 
 #[test]
+fn config_agents_memory_limits_default_and_override() {
+    let dir = private_dir();
+    let path = dir.path().join("worker.toml");
+    fs::write(&path, config_text()).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(config.machine.agents_memory_high_percent, 75);
+    assert_eq!(config.machine.agents_memory_max_percent, 90);
+
+    fs::write(
+        &path,
+        format!(
+            "{}\n[machine]\nagents_memory_high_percent = 60\nagents_memory_max_percent = 80\n",
+            config_text()
+        ),
+    )
+    .unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(config.machine.agents_memory_high_percent, 60);
+    assert_eq!(config.machine.agents_memory_max_percent, 80);
+}
+
+#[test]
+fn config_rejects_agents_memory_limits_out_of_order_or_range() {
+    for (high, max) in [(80, 70), (0, 90), (75, 101)] {
+        let dir = private_dir();
+        let path = dir.path().join("worker.toml");
+        fs::write(
+            &path,
+            format!(
+                "{}\n[machine]\nagents_memory_high_percent = {high}\nagents_memory_max_percent = {max}\n",
+                config_text()
+            ),
+        )
+        .unwrap();
+        let error = load(&path).unwrap_err();
+        assert!(
+            matches!(
+                error.category,
+                canterlot_worker::config::ConfigErrorCategory::AgentsMemoryLimits { .. }
+            ),
+            "{high}/{max}: {error}"
+        );
+    }
+}
+
+#[test]
 fn config_execution_build_jobs_can_be_set() {
     let dir = private_dir();
     let path = dir.path().join("worker.toml");

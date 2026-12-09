@@ -20,6 +20,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 pub mod cgroup;
+pub mod cgroup_isolation;
 pub mod claude_history;
 pub mod cli_versions;
 pub mod codexbar;

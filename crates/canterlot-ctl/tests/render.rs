@@ -302,6 +302,10 @@ fn worker_unit_runs_current_release() {
         "ExecStart=%h/.local/opt/canterlot/current/bin/canterlot-worker run --config %h/.config/canterlot/worker.toml\n"
     ));
     assert!(unit.contains("KillMode=process\n"));
+    assert!(
+        unit.contains("Delegate=yes\n"),
+        "the worker owns the sub-cgroups of its own unit"
+    );
     assert!(unit.contains("Type=notify\n"));
     assert!(
         unit.contains("WatchdogSec=180\n"),

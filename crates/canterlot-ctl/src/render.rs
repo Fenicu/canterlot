@@ -462,6 +462,7 @@ RestartSec=3s
 TimeoutStartSec=5min
 WatchdogSec=180
 KillMode=process
+Delegate=yes
 LimitNOFILE=65536
 
 [Install]

@@ -831,7 +831,8 @@ impl Watcher {
             .find(|(name, _)| name == "PATH")
             .map(|(_, path)| path)
             .unwrap_or_default();
-        let child = tokio::process::Command::new(&rt.shim_exe)
+        let mut command = tokio::process::Command::new(&rt.shim_exe);
+        command
             .arg(state::SHIM_ARG)
             .arg(&self.dir)
             .env_clear()
@@ -839,8 +840,12 @@ impl Watcher {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(shim_log)
-            .kill_on_drop(false)
-            .spawn()?;
+            .kill_on_drop(false);
+        // Хранитель входит в подcgroup агентов сам, до запуска оболочки и команды.
+        if let Some(procs) = crate::machine::cgroup_isolation::agents_procs() {
+            command.env(crate::machine::cgroup_isolation::AGENTS_PROCS_ENV, procs);
+        }
+        let child = command.spawn()?;
         if let Some(pid) = child.id()
             && let Err(error) = crate::containment::lower_oom_priority(pid)
         {
