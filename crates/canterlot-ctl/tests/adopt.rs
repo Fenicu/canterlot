@@ -122,6 +122,11 @@ fn probe_json(ready: bool, version: &str) -> String {
 struct World {
     layout: Layout,
     native_hub: bool,
+    /// Юнит `canterlot-hub` включён: перезагрузка хоста поднимает только включённый.
+    hub_enabled: bool,
+    /// Хаб запускается снова посреди следующего дампа (один раз): после снимка в
+    /// нативную базу успевает попасть запись.
+    restart_during_dump: bool,
     /// `ActiveEnterTimestamp` нативного хаба: юнит остаётся включённым, и перезагрузка
     /// поднимает его сама — время запуска меняется.
     active_since: String,
@@ -163,6 +168,8 @@ impl World {
         Self {
             layout,
             native_hub: true,
+            hub_enabled: true,
+            restart_during_dump: false,
             active_since: "native-hub-boot-1".into(),
             compose_hub: None,
             caddy_up: false,
@@ -230,6 +237,20 @@ impl World {
             .map(|(i, (name, count))| (name.clone(), if i < tables { *count } else { 0 }))
             .collect();
         self.rows.insert(db.to_owned(), rows);
+    }
+
+    /// Запись в нативную базу, пока хаб жив.
+    fn native_write(&mut self, table: &str, rows: u64) {
+        *self.native_rows.entry(table.to_owned()).or_default() += rows;
+        self.events.push(format!("native write {table}"));
+    }
+
+    /// Перезагрузка хоста: поднимается только включённый юнит хаба.
+    fn reboot(&mut self) {
+        self.events.push("reboot".into());
+        if self.hub_enabled && !self.native_hub {
+            self.restart_native_hub();
+        }
     }
 
     /// Нативное время запуска меняется, когда юнит поднимается снова.
@@ -343,8 +364,25 @@ impl World {
         if has(cmd, &["show", "-p", "ActiveEnterTimestamp"]) {
             return ok(format!("{}\n", self.active_since));
         }
+        if has(cmd, &["is-enabled", "canterlot-hub"]) {
+            return if self.hub_enabled {
+                ok("enabled\n")
+            } else {
+                Some(Output::failed(1, "disabled"))
+            };
+        }
         if has(cmd, &["is-enabled"]) {
             return ok("enabled\n");
+        }
+        if has(cmd, &["enable", "canterlot-hub"]) {
+            self.events.push("enable canterlot-hub".into());
+            self.hub_enabled = true;
+            return ok("");
+        }
+        if has(cmd, &["disable", "canterlot-hub"]) {
+            self.events.push("unit canterlot-hub disabled".into());
+            self.hub_enabled = false;
+            return ok("");
         }
         if has(cmd, &["is-active", "canterlot-hub"]) {
             return if self.native_hub {
@@ -379,6 +417,7 @@ impl World {
                 return Some(Output::failed(1, "simulated failure"));
             }
             self.events.push("disable canterlot-hub".into());
+            self.hub_enabled = false;
             self.native_hub = false;
             return ok("");
         }
@@ -460,6 +499,11 @@ impl World {
                 self.dump_rows = self.native_rows.clone();
                 self.events.push("dump".into());
                 fs::write(&file, "PGDMP fake").unwrap();
+                if std::mem::take(&mut self.restart_during_dump) {
+                    // Хаб поднялся, пока шёл дамп, и записал в базу уже после снимка.
+                    self.restart_native_hub();
+                    self.native_write("sessions", 1);
+                }
                 return ok("");
             }
             assert!(file.is_file(), "native pg_restore reads {file:?}");
@@ -1515,6 +1559,79 @@ async fn resume_after_a_crash_at_the_dump_dumps_once() {
     assert_eq!(report.record.phase, "awaiting_admit");
     assert_eq!(fx.world().dump_count, 1, "the dump must not repeat");
     assert_eq!(fx.world().restore_count, 1);
+}
+
+#[tokio::test]
+async fn a_reboot_during_the_dump_does_not_start_the_fenced_native_hub() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "sh" && cmd.args.iter().any(|a| a == "pg_dump")
+            }),
+        )
+        .await;
+    assert!(crashed);
+    // Юнит выключен ограждением: перезагрузка его не поднимает.
+    fx.world().reboot();
+    assert!(!fx.world().native_hub);
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert_eq!(fx.world().dump_count, 1);
+    assert!(!fx.events().iter().any(|e| e == "native hub restarted"));
+}
+
+#[tokio::test]
+async fn a_native_hub_that_runs_during_the_dump_makes_the_dump_stale_and_it_is_taken_again() {
+    let fx = Fixture::new();
+    fx.world().restart_during_dump = true;
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert_eq!(fx.world().dump_count, 2, "the stale dump is refused");
+    // Первый дамп убран с диска: остался один файл, и он последний.
+    let dumps: Vec<_> = fs::read_dir(fx.layout.backups())
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "dump"))
+        .collect();
+    assert_eq!(dumps.len(), 1);
+    assert_eq!(report.record.dump.as_ref(), Some(&dumps[0].path()));
+    // Запись, сделанная хабом после первого снимка, есть в копии: счётчики новые.
+    let rows = fx.world().rows_of("canterlot").cloned().unwrap();
+    assert_eq!(rows["sessions"], 8);
+    assert!(!fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn an_insert_before_the_fence_does_not_fail_a_healthy_restore() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    // Воркеры писали в живую базу после подготовки и до остановки хаба.
+    fx.world().native_write("sessions", 1);
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert_eq!(fx.world().rows_of("canterlot").unwrap()["sessions"], 8);
+}
+
+#[tokio::test]
+async fn the_fence_disables_the_native_unit_and_every_way_back_enables_it() {
+    let fx = Fixture::new();
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.details.adopt.hub_was_enabled, Some(true));
+    assert!(!fx.world().hub_enabled, "a reboot must not start the hub");
+    // Окно ещё открыто: перезагрузка не поднимает нативный хаб.
+    fx.world().reboot();
+    assert!(!fx.world().native_hub);
+    fx.run(AdoptPhase::Abort).await;
+    assert!(fx.world().hub_enabled, "abort enables the unit again");
+    assert!(fx.world().native_hub);
+
+    // Отказ окна возвращает юнит так же.
+    let fx = Fixture::new();
+    fx.world().fail.insert("candidate");
+    fx.run(AdoptPhase::Run).await;
+    assert!(fx.world().hub_enabled && fx.world().native_hub);
 }
 
 #[tokio::test]

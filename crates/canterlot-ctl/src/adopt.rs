@@ -43,6 +43,8 @@ use crate::{
 };
 
 const GIB: u64 = 1 << 30;
+/// Сколько раз подряд дамп снимается заново, если хаб успел запуститься посреди него.
+const DUMP_ATTEMPTS: usize = 3;
 /// Нативный юнит хаба и служба PostgreSQL в раскладке пилота.
 const NATIVE_HUB_UNIT: &str = "canterlot-hub";
 const NATIVE_PG_UNIT: &str = "postgresql";
@@ -598,11 +600,45 @@ impl Job<'_> {
         Ok(stdout(&out))
     }
 
-    async fn native_restarted(&self, rec: &OpRecord) -> Result<bool, CtlError> {
-        let Some(fenced) = rec.details.adopt.fence_active_since.as_deref() else {
+    async fn native_hub_active(&self) -> Result<bool, CtlError> {
+        let out = self
+            .runner
+            .run(cmd("systemctl", &["is-active", NATIVE_HUB_UNIT]))
+            .await?;
+        Ok(out.status == 0)
+    }
+
+    /// Нативный хаб после записанной остановки запускался или работает: его база могла
+    /// уйти вперёд относительно снимка. Без записанной остановки сравнивать не с чем.
+    async fn native_state_changed(&self, rec: &OpRecord) -> Result<bool, CtlError> {
+        let Some(baseline) = rec.details.adopt.fence_active_since.as_deref() else {
             return Ok(false);
         };
-        Ok(self.native_active_since().await? != fenced)
+        Ok(self.native_active_since().await? != baseline || self.native_hub_active().await?)
+    }
+
+    /// Выключает юнит хаба, чтобы перезагрузка не подняла его посреди окна. Прежнее
+    /// состояние записывается до выключения, и возврат включает юнит обратно.
+    async fn disable_native_hub(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        if rec.details.adopt.hub_was_enabled.is_none() {
+            let enabled = self
+                .runner
+                .run(cmd("systemctl", &["is-enabled", NATIVE_HUB_UNIT]))
+                .await?
+                .status
+                == 0;
+            rec.details.adopt.hub_was_enabled = Some(enabled);
+            self.checkpoint(rec)?;
+        }
+        if rec.details.adopt.hub_was_enabled == Some(true) {
+            run_ok(
+                self.runner,
+                "systemctl disable canterlot-hub",
+                cmd("systemctl", &["disable", NATIVE_HUB_UNIT]),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     /// Учётная запись нативного юнита: под ней он работает и после abort.
@@ -632,7 +668,7 @@ impl Job<'_> {
 
     /// Проверка перед фазами, где остаток окна уже опирается на снятый дамп.
     async fn refuse_if_native_restarted(&self, rec: &OpRecord) -> Result<(), CtlError> {
-        if self.native_restarted(rec).await? {
+        if self.native_state_changed(rec).await? {
             return Err(CtlError::Other(format!(
                 "native_hub_restarted: canterlot-hub started again after the dump ({}); its database may be newer than the copy in compose, so the window cannot continue — run `canterlot adopt abort` and start over",
                 rec.id
@@ -736,6 +772,20 @@ impl Job<'_> {
                     compose_file.display()
                 ));
             }
+        }
+        // Ограждение выключило юнит хаба: возврат включает его обратно, иначе
+        // перезагрузка оставила бы установку без хаба.
+        if rec.details.adopt.hub_was_enabled == Some(true)
+            && let Err(err) = run_ok(
+                self.runner,
+                "systemctl enable canterlot-hub",
+                cmd("systemctl", &["enable", NATIVE_HUB_UNIT]),
+            )
+            .await
+        {
+            problems.push(format!(
+                "canterlot-hub was not enabled again ({err}); run `systemctl enable canterlot-hub`"
+            ));
         }
         for (unit, label) in [
             (NATIVE_PG_UNIT, "postgresql"),
@@ -880,6 +930,8 @@ impl Job<'_> {
         self.checkpoint(rec)?;
         let result = async {
             web::set_maintenance(self.layout)?;
+            // Юнит выключается до остановки: перезагрузка между ними не поднимет хаб.
+            self.disable_native_hub(rec).await?;
             self.stop_native_hub().await?;
             self.wait_native_idle().await?;
             // После остановки база та же: сверка полного тождества источника.
@@ -889,30 +941,84 @@ impl Job<'_> {
                 native_psql(LIVE_DB, identity::IDENTITY_SQL),
             )
             .await?;
-            check_identity(&source, &got)?;
-            self.native_active_since().await
+            check_identity(&source, &got)
         }
         .await;
         match result {
-            Ok(since) => {
-                rec.details.adopt.fence_active_since = Some(since);
-                self.checkpoint(rec)?;
-                self.advance(rec, "dump")
-            }
+            Ok(()) => self.advance(rec, "dump"),
             Err(err) => self.to_native(rec, format!("fence failed: {err}")).await,
         }
     }
 
+    /// Снимок нативной базы. Остановленное состояние хаба записывается до дампа и
+    /// сверяется после него: хаб, запустившийся посреди дампа, делает снимок
+    /// негодным, и он снимается заново. Принятый дамп действует, пока хаб не
+    /// запускался.
     async fn dump(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let target = self.target(rec)?;
-        if self.native_restarted(rec).await? {
-            // Дамп снят до повторного запуска нативного хаба: он мог записать в базу,
-            // и копия устарела. Файл выбрасывается, окно повторяет остановку и дамп.
-            if let Some(path) = rec.dump.take() {
-                let _ = fs::remove_file(crate::db::partial_path(&path));
-                let _ = fs::remove_file(&path);
+        for _ in 0..DUMP_ATTEMPTS {
+            match self.dump_attempt(rec, &target).await {
+                Ok(true) => return self.advance(rec, "postgres"),
+                // Хаб работал во время дампа: файл выброшен, окно повторяет остановку.
+                Ok(false) => {}
+                Err(err) => {
+                    if let Some(path) = rec.dump.clone()
+                        && !path.is_file()
+                    {
+                        rec.dump = None;
+                    }
+                    return self.to_native(rec, format!("dump failed: {err}")).await;
+                }
             }
-            rec.details.adopt.restore_finished = false;
+        }
+        self.to_native(
+            rec,
+            format!("canterlot-hub started again during {DUMP_ATTEMPTS} dump attempts in a row"),
+        )
+        .await
+    }
+
+    /// Выбрасывает дамп и всё, что опиралось на него.
+    fn discard_dump(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        if let Some(path) = rec.dump.take() {
+            let _ = fs::remove_file(crate::db::partial_path(&path));
+            let _ = fs::remove_file(&path);
+        }
+        rec.details.adopt.dump_accepted = false;
+        rec.details.adopt.restore_finished = false;
+        self.checkpoint(rec)
+    }
+
+    /// `true` — дамп принят; `false` — хаб запускался, дамп выброшен.
+    async fn dump_attempt(&self, rec: &mut OpRecord, target: &Version) -> Result<bool, CtlError> {
+        if rec.details.adopt.dump_accepted {
+            if !self.native_state_changed(rec).await? {
+                return Ok(true);
+            }
+            self.discard_dump(rec)?;
+        }
+        // Запуск после записанной остановки обесценивает всё, что с ней связано.
+        let fresh = rec.details.adopt.fence_active_since.is_none()
+            || self.native_state_changed(rec).await?;
+        if fresh {
+            self.discard_dump(rec)?;
+        }
+        let source = self.source_identity(rec)?;
+        // Остановка повторяется: после ручного запуска юнит мог подняться.
+        self.stop_native_hub().await?;
+        self.wait_native_idle().await?;
+        let got = identity::db_identity_cmd(
+            self.runner,
+            "native psql identity",
+            native_psql(LIVE_DB, identity::IDENTITY_SQL),
+        )
+        .await?;
+        check_identity(&source, &got)?;
+        if fresh {
+            // Новая точка отсчёта и счётчики берутся уже при остановленном хабе:
+            // воркеры могли писать в базу до ограждения.
+            rec.details.adopt.fence_active_since = Some(self.native_active_since().await?);
+            self.refresh_native_facts(rec).await?;
             self.checkpoint(rec)?;
         }
         if rec.dump.is_none() {
@@ -925,44 +1031,40 @@ impl Job<'_> {
             self.checkpoint(rec)?;
         }
         let path = rec.dump.clone().unwrap_or_default();
-        let source = self.source_identity(rec)?;
-        let result = async {
-            // Остановка повторяется: после перезагрузки юнит мог подняться сам.
-            self.stop_native_hub().await?;
-            self.wait_native_idle().await?;
-            let got = identity::db_identity_cmd(
-                self.runner,
-                "native psql identity",
-                native_psql(LIVE_DB, identity::IDENTITY_SQL),
-            )
-            .await?;
-            check_identity(&source, &got)?;
-            let tools = NativeDump {
-                runner: self.runner,
-            };
-            if path.is_file() {
-                // Дамп уже дописан в прошлом запуске: только проверка.
-                canterlot_dbtools::verify(&tools, &path).await
-            } else {
-                canterlot_dbtools::dump_verified(&tools, &path).await
-            }
+        let tools = NativeDump {
+            runner: self.runner,
+        };
+        if path.is_file() {
+            // Дамп уже дописан в прошлом запуске, хаб с тех пор не запускался: проверка.
+            canterlot_dbtools::verify(&tools, &path).await?;
+        } else {
+            canterlot_dbtools::dump_verified(&tools, &path).await?;
         }
-        .await;
-        match result {
-            Ok(()) => {
-                // После остановки время запуска фиксируется заново: следующая проверка
-                // увидит любой более поздний запуск юнита.
-                rec.details.adopt.fence_active_since = Some(self.native_active_since().await?);
-                self.checkpoint(rec)?;
-                self.advance(rec, "postgres")
-            }
-            Err(err) => {
-                if !path.is_file() {
-                    rec.dump = None;
-                }
-                self.to_native(rec, format!("dump failed: {err}")).await
-            }
+        if self.native_state_changed(rec).await? {
+            rec.details.adopt.fence_active_since = None;
+            self.discard_dump(rec)?;
+            return Ok(false);
         }
+        rec.details.adopt.dump_accepted = true;
+        self.checkpoint(rec)?;
+        Ok(true)
+    }
+
+    /// Миграции, число таблиц и построчные счётчики нативной базы. Миграции, ушедшие
+    /// от прочитанных при подготовке, значат другой хаб: проверка совместимости с
+    /// целевым была сделана не для них.
+    async fn refresh_native_facts(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let migrations = self.native_migrations().await?;
+        if !rec.details.migrations.is_empty() && migrations != rec.details.migrations {
+            return Err(CtlError::Other(
+                "native_migrations_changed: the native database migrated after prepare; start a new adopt"
+                    .into(),
+            ));
+        }
+        rec.details.migrations = migrations;
+        rec.details.tables = Some(self.native_table_count().await?);
+        rec.details.adopt.table_rows = Some(self.native_table_rows().await?);
+        Ok(())
     }
 
     async fn compose_postgres(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
@@ -1420,14 +1522,24 @@ impl Job<'_> {
     async fn switchback(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let source = self.source_identity(rec)?;
         let result = async {
-            // Нативные юниты включены: abort поднимет ровно их.
-            for unit in [NATIVE_PG_UNIT, NATIVE_HUB_UNIT] {
-                run_ok(
-                    self.runner,
-                    "systemctl is-enabled",
-                    cmd("systemctl", &["is-enabled", unit]),
-                )
-                .await?;
+            // Юнит хаба выключен ограждением и был включён до него: abort включит его
+            // обратно и поднимет оба юнита. База остаётся включённой с самого начала.
+            run_ok(
+                self.runner,
+                "systemctl is-enabled",
+                cmd("systemctl", &["is-enabled", NATIVE_PG_UNIT]),
+            )
+            .await?;
+            if rec.details.adopt.hub_was_enabled != Some(true) {
+                return Err(CtlError::Other(
+                    "native_unit_not_enabled: canterlot-hub was not enabled before the fence, abort would not bring it back"
+                        .into(),
+                ));
+            }
+            if self.native_hub_active().await? {
+                return Err(CtlError::Other(
+                    "native_hub_restarted: canterlot-hub is running during the window".into(),
+                ));
             }
             // Нативная база не тронута с фаз fence.
             let got = identity::db_identity_cmd(
@@ -1647,10 +1759,6 @@ impl Job<'_> {
         if rec.details.migrations.is_empty() {
             rec.details.migrations = self.native_migrations().await?;
             rec.details.tables = Some(self.native_table_count().await?);
-            self.checkpoint(rec)?;
-        }
-        if rec.details.adopt.table_rows.is_none() {
-            rec.details.adopt.table_rows = Some(self.native_table_rows().await?);
             self.checkpoint(rec)?;
         }
         rec.details.adopt.native_version = self.native_version().await.map(|v| v.to_string());
