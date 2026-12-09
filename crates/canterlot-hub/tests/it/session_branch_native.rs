@@ -1331,6 +1331,57 @@ fn cut_fact(
     }
 }
 
+async fn deleting_the_source_flips_a_pending_native_branch(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, execution) = n.branched("продолжай").await;
+    sqlx::query("update executions set state='stopped' where conversation_id=$1")
+        .bind(n.id)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    for path in [
+        format!("/api/v1/conversations/{}", n.id),
+        format!("/api/v1/conversations/{}/trash", n.id),
+    ] {
+        let response =
+            n.f.client
+                .send(
+                    Method::DELETE,
+                    &path,
+                    Some(&Uuid::now_v7().to_string()),
+                    None,
+                )
+                .await;
+        assert_eq!(response.status, 204, "{:?}", response.body);
+    }
+    assert_eq!(n.path(branch).await, ("text".into(), "fork_failed".into()));
+    let (native, cut): (Option<String>, Option<String>) = sqlx::query_as(
+        "select fork_native_session_id,fork_cut from conversation_branches where conversation_id=$1",
+    )
+    .bind(branch)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(native, None);
+    assert_eq!(cut, None);
+    let recipe: Option<Value> =
+        sqlx::query_scalar("select fork_recipe from executions where id=$1")
+            .bind(execution)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(recipe, None);
+    let start: Option<Value> = sqlx::query_scalar(
+        "select payload->'fork_recipe' from commands
+          where kind='start_execution' and conversation_id=$1",
+    )
+    .bind(branch)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(start, None);
+}
+
 async fn record_fork_cut_in_tx_checks(pool: PgPool) {
     let n = Native::new(pool).await;
     sqlx::query("delete from input_fork_cuts where input_id=$1")
@@ -1573,6 +1624,7 @@ async fn native_branch_table() {
         input_fork_failed_after_transmission_is_not_requeued,
         a_cancelled_first_input_is_not_requeued_on_fork_failure,
         a_trashed_branch_falls_back_without_a_note,
+        deleting_the_source_flips_a_pending_native_branch,
         record_fork_cut_in_tx_checks,
     );
 }
