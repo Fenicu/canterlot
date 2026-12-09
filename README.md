@@ -18,6 +18,23 @@ Canterlot — self-hosted хаб для агентов программиров�
 
 Разработка идёт в [Forgejo](https://git.fenicu.com/Fenicu/canterlot); GitHub — зеркало.
 
+## Установка
+
+Проще всего — Docker «всё в одном»: хаб, PWA, воркер с агентами и диктовка поднимаются одним файлом, на хосте нужен только Docker с compose (x86_64):
+
+```bash
+curl -fsSLO https://github.com/Fenicu/canterlot/releases/latest/download/compose.yaml
+docker compose up -d && docker compose logs init   # ссылка первого входа на http://localhost:8480
+```
+
+CLI агентов воркер скачивает из npm при первом старте. Доступ с телефона, переменные, обновление (в том числе одной кнопкой с необязательным `compose.updater.yaml`) и ограничения — в [docs/deploy/compose.md](docs/deploy/compose.md).
+
+Другие способы:
+
+- **Установщик одной строкой**: `curl -fsSL https://github.com/Fenicu/canterlot/releases/latest/download/install.sh | bash` ставит хаб, базу, Caddy и PWA в Docker, а воркер — службой на хосте ([подробнее](docs/deploy/release-archives.md#установка-одной-строкой)).
+- **Из архивов выпуска**: собранные хаб, воркер и PWA для x86_64 и glibc 2.41 и новее (Debian 13, Ubuntu 25.04) лежат в [выпусках на GitHub](https://github.com/Fenicu/canterlot/releases); понадобятся PostgreSQL 18, Caddy и CLI нужных агентов (`claude`, `codex`, `opencode`, `pi`). Пошагово, вместе со второй машиной, раннерами и обновлением, — в [docs/deploy/release-archives.md](docs/deploy/release-archives.md).
+- **Из исходников** — в [docs/development.md](docs/development.md).
+
 ## Скриншоты
 
 Все данные на картинках выдуманы. Снимки делает `npm run screenshots` в `web/` ([как](docs/development.md#скриншоты-readme)).
@@ -63,33 +80,10 @@ Canterlot — self-hosted хаб для агентов программиров�
 
 Подробнее — в [docs/design](docs/design/README.md).
 
-## Попробовать в Docker
-
-Хаб, PWA, воркер с агентами и диктовка поднимаются одним файлом, на хосте нужен только Docker с compose (x86_64):
-
-```bash
-curl -fsSLO https://github.com/Fenicu/canterlot/releases/latest/download/compose.yaml
-docker compose up -d && docker compose logs init   # ссылка первого входа на http://localhost:8480
-```
-
-CLI агентов воркер скачивает из npm при первом старте. Доступ с телефона, переменные, обновление (в том числе одной кнопкой с необязательным `compose.updater.yaml`) и ограничения — в [docs/deploy/compose.md](docs/deploy/compose.md).
-
-## Быстрый старт
-
-На хосте с Docker одной строкой `curl -fsSL https://github.com/Fenicu/canterlot/releases/latest/download/install.sh | bash` ставятся хаб, база, Caddy, PWA и воркер ([установка одной строкой](docs/deploy/release-archives.md#установка-одной-строкой)). Без неё — по шагам:
-
-В [выпусках на GitHub](https://github.com/Fenicu/canterlot/releases) лежат собранные хаб, воркер и PWA для x86_64 и glibc 2.41 и новее (Debian 13, Ubuntu 25.04). Понадобятся PostgreSQL 18, Caddy и CLI нужных агентов (`claude`, `codex`, `opencode`, `pi`) на рабочих машинах.
-
-1. Скачайте архивы выпуска и проверьте `SHA256SUMS`.
-2. Поставьте хаб: база, `hub.toml`, `canterlot-hub init`, служба systemd. Первый вход — по одноразовой ссылке `canterlot-hub auth recovery-link`.
-3. Разверните PWA за Caddy и передайте ему строку CSP из выпуска.
-4. Выпустите машину командой `canterlot-hub machine add` и запустите на ней воркер пользовательской службой.
-
-Команды и конфигурация по шагам — в [docs/deploy/release-archives.md](docs/deploy/release-archives.md); там же вторая машина, раннеры и обновление. Сборка из исходников — в [docs/development.md](docs/development.md).
-
 ## Документация
 
 - [Возможности](docs/features.md) — полный перечень того, что умеют интерфейс и инструменты агента.
+- [Docker «всё в одном»](docs/deploy/compose.md) — установка одним файлом compose, доступ с телефона, обновление.
 - [Развёртывание из архивов](docs/deploy/release-archives.md) и [пилотный контур](docs/deploy/pilot.md) — установка, Caddy, выкат и обновление.
 - [Конфигурация](docs/configuration.md) — `hub.toml` и `worker.toml`, адаптеры и версии CLI, лимиты, пуши, раннеры.
 - [HTTP и вход](docs/http.md) — вход владельца, сеансы, CSRF, Caddy и WSS.
