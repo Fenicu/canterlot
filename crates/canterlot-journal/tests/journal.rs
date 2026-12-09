@@ -1545,3 +1545,104 @@ fn read_only_snapshot_of_a_truncated_journal_is_incomplete() {
     assert_eq!(view.last_seq(), 1);
     assert_records(&view.read_from(1, usize::MAX).unwrap(), &[(1, b"one")]);
 }
+
+/// Сверка и печать не возвращают хвост: снимок после них обязан остаться неполным,
+/// иначе объявление потерянного журнала вернуло бы ввод в очередь.
+#[test]
+fn read_only_snapshot_stays_incomplete_after_reconciliation_or_seal() {
+    let resumed = TempDir::new().unwrap();
+    truncated_journal(resumed.path());
+    canterlot_journal::resolve_truncation_at(resumed.path(), 1, TruncationDecision::Resume)
+        .unwrap();
+    assert!(!resumed.path().join("truncated").exists());
+    assert!(
+        Journal::open_read_only(resumed.path())
+            .unwrap()
+            .incomplete()
+    );
+
+    let sealed = TempDir::new().unwrap();
+    truncated_journal(sealed.path());
+    canterlot_journal::resolve_truncation_at(sealed.path(), 1, TruncationDecision::Seal).unwrap();
+    assert!(sealed.path().join("sealed").is_file());
+    assert!(Journal::open_read_only(sealed.path()).unwrap().incomplete());
+
+    // Карантин тоже переживает сверку: скопированного хвоста в журнале уже нет.
+    let quarantined = TempDir::new().unwrap();
+    created_with_records(quarantined.path());
+    let segment = segments(quarantined.path()).remove(0);
+    let mut bytes = fs::read(&segment).unwrap();
+    bytes.truncate(bytes.len() - 3);
+    fs::write(&segment, &bytes).unwrap();
+    let (journal, report) = Journal::open(quarantined.path(), JournalOptions::default()).unwrap();
+    assert!(report.corrupted_tail.is_some());
+    assert!(journal.truncated_from().is_some());
+    drop(journal);
+    assert!(
+        Journal::open_read_only(quarantined.path())
+            .unwrap()
+            .incomplete()
+    );
+}
+
+fn created_with_records(dir: &Path) {
+    let mut journal = create(dir);
+    journal.append(b"one").unwrap();
+    journal.append(b"two").unwrap();
+    journal.ack(1).unwrap();
+}
+
+/// Ошибка записи с неудавшимся откатом могла оставить байты записи, номер которой
+/// ещё не выдавался: `reopen` не должен ставить `truncated` и отказывать в записи.
+#[test]
+fn reopen_after_a_torn_append_does_not_mark_a_number_that_was_never_issued() {
+    let dir = TempDir::new().unwrap();
+    let mut journal = create(dir.path());
+    journal.append(b"one").unwrap();
+    journal.ack(1).unwrap();
+    let segment = segments(dir.path()).remove(0);
+    // Первые байты заголовка записи 2: короче заголовка, значит доказуемо оборванный
+    // append, хотя его номер так и не был выдан.
+    let mut torn = vec![0u8; 5];
+    torn[..4].copy_from_slice(&3u32.to_le_bytes());
+    torn[4] = 0;
+    OpenOptions::new()
+        .append(true)
+        .open(&segment)
+        .unwrap()
+        .write_all(&torn)
+        .unwrap();
+
+    let report = journal.reopen().unwrap();
+    assert_eq!(report.truncated_from, None);
+    assert_eq!(journal.truncated_from(), None);
+    assert!(!dir.path().join("truncated").exists());
+    assert_eq!(journal.append(b"two").unwrap(), 2);
+}
+
+/// Целый конец файла ниже курсора получателя: маркера нет, но номера выше чистого
+/// конца уже выданы и потеряны, поэтому журнал запечатывается, а не нумеруется заново.
+#[test]
+fn seal_above_refuses_to_reuse_numbers_after_a_clean_cut() {
+    let dir = TempDir::new().unwrap();
+    let mut journal = create(dir.path());
+    journal.append(b"one").unwrap();
+    journal.append(b"two").unwrap();
+    journal.append(b"three").unwrap();
+    drop(journal);
+    let segment = segments(dir.path()).remove(0);
+    let boundary = (RECORD_HEADER_BYTES as u64 + 3) * 2;
+    let file = OpenOptions::new().write(true).open(&segment).unwrap();
+    file.set_len(boundary).unwrap();
+    drop(file);
+
+    let (mut journal, report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
+    assert_eq!(report.truncated_from, None);
+    assert_eq!(journal.last_seq(), 2);
+    journal.seal_above(2).unwrap();
+    assert_eq!(journal.is_sealed(), Some(3));
+    assert!(matches!(
+        journal.append(b"four"),
+        Err(JournalError::Sealed { from_seq: 3 })
+    ));
+}

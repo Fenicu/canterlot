@@ -209,12 +209,21 @@ impl Journal {
     /// читается с диска теми же проверками, что в `open`. При ошибке объект
     /// остаётся прежним: чтение работает, изменения отклоняются.
     pub fn reopen(&mut self) -> Result<OpenReport, JournalError> {
-        let (recovered, report) = Recovered::load(&self.dir, self.options.max_record_bytes)?;
+        let before = self.last_seq;
+        let (recovered, mut report) = Recovered::load(&self.dir, self.options.max_record_bytes)?;
         self.segments = recovered.segments;
         self.last_seq = recovered.last_seq;
         self.acked_seq = recovered.acked_seq;
         self.sealed_from = recovered.sealed_from;
         self.truncated_from = recovered.truncated_from;
+        // Оборванный хвост мог остаться от append, который не вернулся: номер выше
+        // `before` не выдавался получателю, и сверять его не с чем. Иначе новый append
+        // упёрся бы в `Truncated`, а живому сопровождению его некому снять.
+        if self.truncated_from.is_some_and(|cut| cut >= before) {
+            clear_truncated(&self.dir)?;
+            self.truncated_from = None;
+            report.truncated_from = None;
+        }
         self.failed = false;
         Ok(report)
     }
@@ -253,6 +262,18 @@ impl Journal {
                 self.sealed_from = Some(from_seq);
             }
         }
+        self.truncated_from = None;
+        Ok(())
+    }
+
+    /// Запечатывает журнал, чей целый конец на диске ниже курсора получателя: целый
+    /// сегмент потерян или снимок диска откатился. Точка обрезки здесь не записана,
+    /// потому что чистый конец файла не говорит о потере сам по себе.
+    pub fn seal_above(&mut self, last_intact_seq: u64) -> Result<(), JournalError> {
+        let from_seq = next_seq(last_intact_seq)?;
+        segment::atomic_replace(&self.dir, "sealed", &format::encode_ack(from_seq))?;
+        clear_truncated(&self.dir)?;
+        self.sealed_from = Some(from_seq);
         self.truncated_from = None;
         Ok(())
     }
@@ -575,7 +596,14 @@ impl Recovered {
             }
             segments.push(segment);
         }
-        let truncated_from = truncated_from.map(|cut| cut.min(last_seq));
+        let mut truncated_from = truncated_from.map(|cut| cut.min(last_seq));
+        // Старая версия воркера могла дописать журнал поверх несверенного маркера.
+        // Конец файла выше точки значит, что потерянных номеров между ними нет:
+        // маркер не описывает этот журнал, и сверка пойдёт по чистому концу.
+        if truncated_from.is_some_and(|cut| cut < last_seq) {
+            clear_truncated(dir)?;
+            truncated_from = None;
+        }
         report.truncated_from = truncated_from;
         for segment in &segments {
             OpenOptions::new()
@@ -647,6 +675,26 @@ fn clear_truncated(dir: &Path) -> Result<(), JournalError> {
     Ok(())
 }
 
+/// Свободен ли журнал: нет ли живого писателя. Замок берётся и сразу отпускается,
+/// поэтому журнал умершего владельца можно прочитать, не открывая на запись.
+pub fn is_unlocked(dir: &Path) -> Result<bool, JournalError> {
+    match lock_directory(dir) {
+        Ok(lock) => {
+            drop(lock);
+            Ok(true)
+        }
+        Err(JournalError::Locked) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Идентификатор журнала без открытия: им называют журнал, когда чтение снимка
+/// не удалось и другой возможности узнать его нет.
+pub fn journal_id(dir: &Path) -> Result<JournalId, JournalError> {
+    let (id, _) = format::decode_header(&segment::read_metadata(dir, "header")?)?;
+    Ok(id)
+}
+
 /// Точка обрезки, ещё не сверенная с получателем. Читается без замка каталога: так
 /// вызывающий узнаёт о потере хвоста до открытия журнала на запись. Запечатанный
 /// журнал точки обрезки не имеет.
@@ -671,9 +719,11 @@ pub fn pending_truncation(dir: &Path) -> Result<Option<PendingTruncation>, Journ
     }))
 }
 
-/// Разрешает точку обрезки на диске, не открывая журнал на запись. Так запечатывается
-/// журнал умершего сопровождения, который новый писатель не откроет: снимок только для
-/// чтения уже назвал последнюю целую запись.
+/// Разрешает точку обрезки на диске, не открывая журнал на запись и не трогая хвост.
+/// `Resume` только снимает маркер `truncated`; `Seal` пишет `sealed` и снимает маркер.
+/// Карантина и обрезки здесь нет: снимок только для чтения уже назвал последнюю целую
+/// запись, и осколок хвоста остаётся на месте. Так запечатывается журнал умершего
+/// сопровождения, который новый писатель не откроет.
 pub fn resolve_truncation_at(
     dir: &Path,
     last_intact_seq: u64,

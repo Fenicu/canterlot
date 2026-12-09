@@ -1,3 +1,4 @@
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -50,6 +51,8 @@ impl ReadOnlyJournal {
 
     /// Хвост журнала потерян: снимок — только целый префикс. Всё, что могло лежать
     /// выше `last_seq`, неизвестно, и по снимку нельзя доказать отсутствие факта.
+    /// Журнал, уже прошедший сверку, тоже неполон: точка обрезки (`truncated`),
+    /// печать или карантин означают, что прежний хвост отсюда не вернуть.
     pub fn incomplete(&self) -> bool {
         self.incomplete
     }
@@ -96,7 +99,12 @@ fn snapshot(
     let last_index = paths.len() - 1;
     let mut last_seq = paths[0].0 - 1;
     let mut segments = Vec::with_capacity(paths.len());
-    let mut incomplete = false;
+    // Журнал, обрезанный или запечатанный прежним запуском, и карантин: хвост уже
+    // потерян, и целый конец файла этого не отменяет. Без этих признаков потерянный
+    // хвост после сверки выглядел бы целым, и ввод вернулся бы в очередь.
+    let mut incomplete = any_entry(dir.join("truncated"))?
+        || any_entry(dir.join("sealed"))?
+        || any_entry(dir.join("quarantine"))?;
     for (index, (first_seq, path)) in paths.into_iter().enumerate() {
         if last_seq.checked_add(1) != Some(first_seq) {
             return Err(JournalError::Corrupted {
@@ -123,4 +131,12 @@ fn snapshot(
         acked_seq,
         incomplete,
     })
+}
+
+/// Есть ли по пути файл или хотя бы одна запись каталога. Отсутствие — `false`.
+fn any_entry(path: PathBuf) -> io::Result<bool> {
+    if path.is_dir() {
+        return Ok(fs::read_dir(path)?.next().is_some());
+    }
+    path.try_exists()
 }

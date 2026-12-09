@@ -419,3 +419,27 @@ fn overlapping_create_returns_locked_after_another_creator_publishes() {
     assert_eq!(journal.last_seq(), 1);
     assert!(report.corrupted_tail.is_none());
 }
+
+/// Старая версия дописала журнал поверх несверенного маркера: маркер ниже конца файла
+/// не описывает потерю, иначе здоровый журнал запечатался бы при следующем старте.
+#[test]
+fn a_marker_below_the_file_end_is_stale_and_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut journal = Journal::create(
+        dir.path(),
+        JournalId(uuid::Uuid::now_v7()),
+        JournalOptions::default(),
+    )
+    .unwrap();
+    journal.append(b"one").unwrap();
+    journal.append(b"two").unwrap();
+    journal.ack(1).unwrap();
+    drop(journal);
+    std::fs::write(dir.path().join("truncated"), crate::format::encode_ack(1)).unwrap();
+
+    let (journal, report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
+    assert_eq!(report.truncated_from, None);
+    assert_eq!(journal.truncated_from(), None);
+    assert!(!dir.path().join("truncated").exists());
+    assert_eq!(journal.last_seq(), 2);
+}
