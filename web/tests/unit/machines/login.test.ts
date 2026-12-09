@@ -5,6 +5,7 @@ import {
   bannerTitle,
   loginCountdown,
   loginReasonText,
+  modelOnLostProvider,
   opencodeAuthMark,
   resumeLabel,
   showResumeRow,
@@ -31,6 +32,13 @@ describe('machines screen: OpenCode sign-in', () => {
     expect(
       opencodeAuthMark({ harnesses: [{ id: 'opencode', auth: 'required', auth_reason: 'sso_required' }] }),
     ).toEqual({ required: true, sso: true });
+  });
+
+  it('keeps the session banner on the providers the lost sign-in belongs to', () => {
+    expect(modelOnLostProvider('opencode-go/muse-spark')).toBe(true);
+    expect(modelOnLostProvider('opencode/zen')).toBe(true);
+    expect(modelOnLostProvider('claude-code/opus')).toBe(false);
+    expect(modelOnLostProvider(null)).toBe(true);
   });
 
   it('names the machine in the banner', () => {

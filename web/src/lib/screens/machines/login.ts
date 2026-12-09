@@ -88,6 +88,15 @@ export function resumeLabel(count: number): string {
   return `Продолжить ${count} ${fmt.plural(count, ['упавшую сессию', 'упавшие сессии', 'упавших сессий'])}`;
 }
 
+/**
+ * Модель принадлежит провайдерам, чей вход OpenCode общий: пометка харнесса относится
+ * и к `opencode`, и к `opencode-go`. Неизвестная модель не прячет плашку.
+ */
+export function modelOnLostProvider(model: string | null | undefined): boolean {
+  const provider = model?.split('/')[0];
+  return !provider || provider === 'opencode' || provider === 'opencode-go';
+}
+
 /** Строка продолжения нужна после удачного входа и уже во время него, когда есть что продолжать. */
 export function showResumeRow(
   view: Pick<LoginView, 'state' | 'resumable_count'>,

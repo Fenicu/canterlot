@@ -37,7 +37,7 @@
 	import SessionSheet from '#lib/screens/sessions/SessionSheet.svelte';
 	import OpenCodeLoginBanner from '#lib/screens/machines/OpenCodeLoginBanner.svelte';
 	import OpenCodeLoginSheet from '#lib/screens/machines/OpenCodeLoginSheet.svelte';
-	import { opencodeAuthMark } from '#lib/screens/machines/login.js';
+	import { modelOnLostProvider, opencodeAuthMark } from '#lib/screens/machines/login.js';
 	import StepUpPrompt from '#lib/auth/StepUpPrompt.svelte';
 	import { authApi } from '#lib/auth/api.js';
 	import { childLive } from '#lib/screens/sessions/grouping.js';
@@ -115,8 +115,12 @@
 		machine ?? (runtime && machineId ? (runtime.machines.items.get(machineId) ?? null) : null)
 	);
 	const authMark = $derived(opencodeAuthMark(resolvedMachine));
+	const sessionModel = $derived(
+		(chat.settings.effective as { model?: string } | null | undefined)?.model ?? null
+	);
 	const sessionOpenCode = $derived(
-		(chat.detail as { harness?: { id?: string } } | null)?.harness?.id === 'opencode'
+		(chat.detail as { harness?: { id?: string } } | null)?.harness?.id === 'opencode' &&
+			modelOnLostProvider(sessionModel)
 	);
 	const loginChange = $derived(machineId ? (runtime?.machines.logins.get(machineId) ?? null) : null);
 	const sessionAuthFailed = $derived(

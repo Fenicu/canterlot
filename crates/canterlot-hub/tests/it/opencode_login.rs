@@ -313,6 +313,50 @@ async fn pending_expires_on_the_hub_clock_and_fails_when_the_machine_drops() -> 
 }
 
 #[tokio::test]
+async fn deleting_a_machine_scrubs_the_login_link_from_events() -> TestResult {
+    let mut fx = Fixture::new().await;
+    let (status, _) = fx.start().await;
+    assert_eq!(status, 200);
+    let request_id = fx.request_id();
+    opencode_login::apply_state(
+        &fx.pool,
+        fx.machine,
+        &OpenCodeLoginState {
+            request_id: request_id.to_string(),
+            state: "pending".into(),
+            url: "https://opencode.ai/auth/device?user_code=AB12".into(),
+            user_code: "AB12".into(),
+            expires_at_ms: (Utc::now().timestamp_millis() + 600_000) as u64,
+            ..Default::default()
+        },
+        Utc::now(),
+    )
+    .await?;
+    assert!(
+        fx.events()
+            .await
+            .iter()
+            .any(|event| !event["url"].is_null())
+    );
+    sqlx::query("update machines set pending_enrollment=true where id=$1")
+        .bind(fx.machine)
+        .execute(&fx.pool)
+        .await?;
+    canterlot_hub::enroll::revoke_pending(&fx.pool, fx.owner, fx.machine).await?;
+    let events: Vec<Value> = sqlx::query_scalar(
+        "select payload from events where kind='harness_login_changed'
+           and payload->>'machine_id'=$1 order by scope_seq",
+    )
+    .bind(fx.machine.to_string())
+    .fetch_all(&fx.pool)
+    .await?;
+    assert!(!events.is_empty(), "the events outlive the machine row");
+    assert!(events.iter().all(|event| event["url"].is_null()));
+    assert!(events.iter().all(|event| event["user_code"].is_null()));
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_card_shows_auth_required_from_the_worker_mark() -> TestResult {
     let fx = Fixture::new().await;
     notify::configure(

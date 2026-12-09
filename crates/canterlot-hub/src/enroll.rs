@@ -388,6 +388,8 @@ pub async fn revoke_pending(
         Box::pin(async move {
             lock_pending(conn, owner_id, machine_id).await?;
             forget_secrets(conn, machine_id).await?;
+            // Строка попытки уйдёт каскадом, но ссылка и код в событиях остались бы.
+            crate::opencode_login::scrub_events(conn, owner_id, machine_id).await?;
             let mut savepoint = conn.begin().await?; // db::begin: savepoint
             let deleted = sqlx::query("delete from machines where id = $1")
                 .bind(machine_id)
