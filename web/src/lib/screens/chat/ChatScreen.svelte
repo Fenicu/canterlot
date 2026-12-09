@@ -343,6 +343,7 @@
 			acceptError = null;
 			showAccept = true;
 		}}
+		onOpenLogin={machineId ? () => (loginOpen = true) : undefined}
 		{parentTitle}
 		childRunning={childRunning}
 		hasChildren={childSessions.length > 0 || hasPlan}

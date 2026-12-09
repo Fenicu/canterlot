@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy } from 'svelte';
 	import { errorText } from '#lib/api/errors.js';
+	import { ApiError } from '#lib/api/http.js';
 	import { resolve } from '$app/paths';
 	import type { ChatStore } from '#lib/stores/chat.svelte.js';
 	import type { InterruptControl } from '#lib/composer/interrupt.svelte.js';
@@ -84,6 +85,7 @@
 		onOpenGoal,
 		onOpenRoute,
 		onAccept,
+		onOpenLogin,
 		parentTitle = null,
 		childRunning = 0,
 		hasChildren = false
@@ -111,6 +113,8 @@
 		/** Решение маршрута, выбравшее исполнителя этой сессии. */
 		onOpenRoute?: () => void;
 		onAccept?: () => void;
+		/** Сессию не запустить: открыть лист входа OpenCode. */
+		onOpenLogin?: () => void;
 		/** Название сессии, запустившей эту; пусто, пока список её не знает. */
 		parentTitle?: string | null;
 		/** Живых делегированных сессий: идут в счётчик делегирования. */
@@ -137,6 +141,13 @@
 	const running = $derived(delegated ? runningCount(liveNodes(chat)) + childRunning : 0);
 	let confirmingForce = $state(false);
 	let actionError = $state<string | null>(null);
+	let loginRequired = $state(false);
+
+	/** Отказ входа OpenCode не только текст: рядом будет кнопка входа. */
+	function actionFailed(err: unknown, fallback: string): void {
+		actionError = errorText(err, fallback);
+		loginRequired = err instanceof ApiError && err.code === 'harness_auth_required';
+	}
 
 	async function handleUnsnooze() {
 		actionError = null;
@@ -269,6 +280,7 @@
 
 	async function handleStop(force = false) {
 		actionError = null;
+		loginRequired = false;
 		try {
 			const { data } = await stopSession(chat.id, { force });
 			confirmingForce = false;
@@ -278,38 +290,41 @@
 			}
 			menuOpen = false;
 		} catch (err: unknown) {
-			actionError = errorText(err, 'Не удалось остановить сессию');
+			actionFailed(err, 'Не удалось остановить сессию');
 		}
 	}
 
 	async function handleResolve() {
 		actionError = null;
+		loginRequired = false;
 		try {
 			await resolveOwnerLost(chat.id);
 			menuOpen = false;
 			confirmingForce = false;
 		} catch (err: unknown) {
-			actionError = errorText(err, 'Не удалось завершить исполнение');
+			actionFailed(err, 'Не удалось завершить исполнение');
 		}
 	}
 
 	async function handleRun() {
 		actionError = null;
+		loginRequired = false;
 		try {
 			await resumeSession(chat.id, { continue_queue: continueOnRun(chat.queue.pause_reasons) });
 			menuOpen = false;
 		} catch (err: unknown) {
-			actionError = errorText(err, 'Не удалось запустить сессию');
+			actionFailed(err, 'Не удалось запустить сессию');
 		}
 	}
 
 	async function handleContinueQueue() {
 		actionError = null;
+		loginRequired = false;
 		try {
 			await continueSessionQueue(chat.id);
 			menuOpen = false;
 		} catch (err: unknown) {
-			actionError = errorText(err, 'Не удалось продолжить очередь');
+			actionFailed(err, 'Не удалось продолжить очередь');
 		}
 	}
 
@@ -445,6 +460,9 @@
 		<p class="header-status" role="status">Останавливаю сессию</p>
 	{:else if actionError && !menuOpen}
 		<p class="header-status header-error" role="alert">{actionError}</p>
+		{#if loginRequired && onOpenLogin}
+			<button type="button" class="login-action" onclick={onOpenLogin}>Войти в OpenCode</button>
+		{/if}
 	{:else if machineDown}
 		<p class="header-status machine-down" data-machine-down>{machineDown}</p>
 	{/if}
@@ -795,6 +813,14 @@
 	}
 	.header-error {
 		color: var(--danger);
+	}
+	.login-action {
+		margin: 0 var(--gutter) var(--s2);
+		min-height: var(--target);
+		padding: var(--s0) var(--s3);
+		background: var(--transparent);
+		color: var(--accent-link);
+		font-size: var(--fs-meta);
 	}
 	/* Отложенная сессия говорит тихо: срок и возврат в одной строке. */
 	.snoozed-line { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; }
