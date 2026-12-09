@@ -1279,27 +1279,42 @@ async fn ask_reaches_the_owner_and_the_decision_goes_once() {
         .unwrap();
     assert!(matches!(accept, Accept::Duplicate), "{accept:?}");
     env.manager().handle(decision, accept).await.unwrap();
-    // Другая команда с тем же запросом: второе решение владельца.
-    env.send(env.decide(&request, "permission", &allow())).await;
+    // Другая команда с тем же запросом: второе решение владельца. Причина отказа зависит от
+    // того, записал ли супервизор подтверждение хаба (раз в 500 мс): до записи он помнит
+    // переданное решение (`already_transmitted`), после — отвеченный запрос уже забыт
+    // (`request_closed`). Хабу обе значат одно: это решение не применено.
+    let second = env.decide(&request, "permission", &allow());
+    let Some(Kind::DeliverDecision(DeliverDecision {
+        decision_id: second_id,
+        ..
+    })) = second.kind.clone()
+    else {
+        unreachable!()
+    };
+    env.send(second).await;
     env.wait("second decision refused", |bodies| {
-        bodies.iter().any(
-            |body| matches!(body, Body::DecisionNotApplied(f) if f.reason == "already_transmitted"),
-        )
+        bodies.iter().any(|body| {
+            matches!(body, Body::DecisionNotApplied(f)
+                if f.decision_id == second_id
+                    && (f.reason == "already_transmitted" || f.reason == "request_closed"))
+        })
     })
     .await;
     env.wait_finished(input).await;
     let replies = env.replies();
     assert_eq!(replies.len(), 1, "{replies:?}");
     assert_eq!(replies[0]["body"], json!({"decision": "once"}));
-    let applied = env
+    let applied: Vec<_> = env
         .bodies
         .iter()
-        .find_map(|body| match body {
+        .filter_map(|body| match body {
             Body::DecisionApplied(f) => Some(f),
             _ => None,
         })
-        .unwrap();
-    assert_eq!(applied.proof_kind, "opencode_reply_accepted");
+        .collect();
+    assert_eq!(applied.len(), 1, "{applied:?}");
+    assert_ne!(applied[0].decision_id, second_id);
+    assert_eq!(applied[0].proof_kind, "opencode_reply_accepted");
     env.stop().await;
     env.fake().wait_gone().await;
 }
