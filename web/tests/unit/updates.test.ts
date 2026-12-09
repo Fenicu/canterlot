@@ -59,17 +59,17 @@ describe('текст ленты обновлений', () => {
 
 	it('добавленные и убранные модели перечисляются одной строкой', () => {
 		expect(updateText(item('models_added', { models: ['claude-fable-5-5', 'gpt-6.1-sol'] })))
-			.toBe('Добавлены модели: claude-fable-5-5, gpt-6.1-sol');
+			.toBe('Добавлены модели: Fable 5.5, GPT-6.1 Sol');
 		expect(updateText(item('models_removed', { models: ['gpt-6.1-sol'] })))
-			.toBe('Убраны модели: gpt-6.1-sol');
+			.toBe('Убраны модели: GPT-6.1 Sol');
 	});
 
-	it('длинный список моделей сворачивается до пяти и счётчика', () => {
+	it('длинный список моделей сворачивается до счётчика по провайдерам', () => {
 		const models = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
 		expect(foldModels(models)).toBe('a, b, c, d, e и ещё 3');
 		expect(foldModels(models.slice(0, 5))).toBe('a, b, c, d, e');
 		expect(foldModels([])).toBe('—');
-		expect(updateText(item('models_added', { models }))).toBe('Добавлены модели: a, b, c, d, e и ещё 3');
+		expect(updateText(item('models_added', { models }))).toBe('Добавлено 8 моделей без провайдера');
 	});
 
 	it('неизвестный вид даёт спокойную русскую строку без сырого идентификатора', () => {
@@ -145,5 +145,55 @@ describe('правило закрытия баннера', () => {
 		storage.setItem(dismissKey('owner-1'), JSON.stringify({ id: 'only-id' }));
 		expect(readDismiss('owner-1', storage)).toBeNull();
 		expect(shouldShowBanner([newest], readDismiss('owner-1', storage))).toBe(true);
+	});
+});
+
+describe('краткий текст изменения каталога моделей', () => {
+	const models = (count: number, provider = 'openrouter', vendor = 'anthropic'): string[] =>
+		Array.from({ length: count }, (_, n) => `${provider}/${vendor}/model-${n}`);
+
+	it('до пяти моделей называет по читаемой подписи без провайдера', () => {
+		expect(updateText(item('models_added', {
+			models: ['openrouter/anthropic/aion-2.0', 'openrouter/google/gemini-3']
+		}))).toBe('Добавлены модели: anthropic/aion-2.0, google/gemini-3');
+		expect(updateText(item('models_removed', {
+			models: ['gpt-6.1-sol', 'claude-fable-5-5']
+		}))).toBe('Убраны модели: GPT-6.1 Sol, Fable 5.5');
+	});
+
+	it('одинаковые подписи моделей не сокращаются до неоднозначности', () => {
+		expect(updateText(item('models_added', {
+			models: ['alpha/model', 'beta/model']
+		}))).toBe('Добавлены модели: alpha/model, beta/model');
+	});
+
+	it('большое изменение одного провайдера сводится к числу и провайдеру', () => {
+		expect(updateText(item('models_added', { models: models(337) })))
+			.toBe('Добавлено 337 моделей openrouter');
+		expect(updateText(item('models_removed', { models: models(323) })))
+			.toBe('Убраны 323 модели openrouter');
+	});
+
+	it('согласует число моделей во всех формах', () => {
+		expect(updateText(item('models_added', { models: models(6) }))).toBe('Добавлено 6 моделей openrouter');
+		expect(updateText(item('models_added', { models: models(11) }))).toBe('Добавлено 11 моделей openrouter');
+		expect(updateText(item('models_added', { models: models(21) }))).toBe('Добавлено 21 модель openrouter');
+		expect(updateText(item('models_added', { models: models(22) }))).toBe('Добавлено 22 модели openrouter');
+		expect(updateText(item('models_removed', { models: models(21) }))).toBe('Убрана 21 модель openrouter');
+		expect(updateText(item('models_removed', { models: models(0) }))).toBe('Убраны модели: —');
+	});
+
+	it('несколько провайдеров перечисляются с числами, большие первыми', () => {
+		expect(updateText(item('models_added', {
+			models: [...models(3, 'opencode', 'openai'), ...models(337)]
+		}))).toBe('Добавлено 340 моделей: openrouter 337, opencode 3');
+		expect(updateText(item('models_removed', {
+			models: [...models(3, 'opencode', 'openai'), ...models(337)]
+		}))).toBe('Убрано 340 моделей: openrouter 337, opencode 3');
+	});
+
+	it('пустой список остаётся спокойной прочеркой', () => {
+		expect(updateText(item('models_added', { models: [] }))).toBe('Добавлены модели: —');
+		expect(updateText(item('models_removed', {}))).toBe('Убраны модели: —');
 	});
 });

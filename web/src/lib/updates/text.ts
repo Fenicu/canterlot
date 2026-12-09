@@ -1,5 +1,8 @@
 /** Тексты ленты обновлений CLI и моделей: одна строка на запись, без сырых идентификаторов. */
 
+import { modelLabel } from '#lib/format/labels.js';
+import { fmt } from '#lib/format/ru.js';
+
 export type UpdateKind =
 	| 'version_available'
 	| 'below_minimum'
@@ -52,6 +55,59 @@ export function foldModels(models: string[] | undefined, limit = 5): string {
 	return list.length > limit ? `${shown} и ещё ${list.length - limit}` : shown;
 }
 
+const NAMED_MODELS_MAX = 5;
+const NO_PROVIDER = 'без провайдера';
+const MODEL_FORMS: [string, string, string] = ['модель', 'модели', 'моделей'];
+const REMOVED_FORMS: [string, string, string] = ['Убрана', 'Убраны', 'Убрано'];
+
+function cleanModels(models: string[] | undefined): string[] {
+	return (Array.isArray(models) ? models : []).filter(
+		(value): value is string => typeof value === 'string' && value.trim().length > 0
+	);
+}
+
+function providerOf(id: string): string {
+	return id.includes('/') ? id.slice(0, id.indexOf('/')) : NO_PROVIDER;
+}
+
+/** Несколько моделей называют по подписи; одинаковые подписи остаются полными идентификаторами. */
+function namedModels(list: string[]): string {
+	const labels = list.map((id) => modelLabel(id) || id);
+	const seen = new Map<string, number>();
+	for (const label of labels) seen.set(label, (seen.get(label) ?? 0) + 1);
+	return list.map((id, index) => (seen.get(labels[index]!)! > 1 ? id : labels[index]!)).join(', ');
+}
+
+/**
+ * Текст изменения каталога: до пяти моделей — именами, дальше — числом моделей по провайдерам.
+ * Полный список остаётся в ленте обновлений.
+ */
+export function modelsChangeText(kind: 'models_added' | 'models_removed', models: string[] | undefined): string {
+	const list = cleanModels(models);
+	const prefix = kind === 'models_added' ? 'Добавлены модели' : 'Убраны модели';
+	if (list.length === 0) return `${prefix}: —`;
+	if (list.length <= NAMED_MODELS_MAX) return `${prefix}: ${namedModels(list)}`;
+
+	const byProvider = new Map<string, number>();
+	for (const id of list) {
+		const provider = providerOf(id);
+		byProvider.set(provider, (byProvider.get(provider) ?? 0) + 1);
+	}
+	const total = list.length;
+	const countText = `${total} ${fmt.plural(total, MODEL_FORMS)}`;
+	if (byProvider.size === 1) {
+		const [provider, count] = [...byProvider][0]!;
+		if (kind === 'models_added') return `Добавлено ${count} ${fmt.plural(count, MODEL_FORMS)} ${provider}`;
+		return `${fmt.plural(count, REMOVED_FORMS)} ${count} ${fmt.plural(count, MODEL_FORMS)} ${provider}`;
+	}
+	const providers = [...byProvider]
+		.sort(([a, countA], [b, countB]) => countB - countA || a.localeCompare(b))
+		.map(([provider, count]) => `${provider} ${count}`)
+		.join(', ');
+	if (kind === 'models_added') return `Добавлено ${countText}: ${providers}`;
+	return `${fmt.plural(total, REMOVED_FORMS)} ${countText}: ${providers}`;
+}
+
 export function isVersionKind(kind: string): boolean {
 	return VERSION_KINDS.has(kind);
 }
@@ -94,9 +150,9 @@ export function updateText(item: UpdateItem): string {
 		case 'cli_updated':
 			return `${harness} обновился сам: ${item.payload.from || 'неизвестная'} → ${item.payload.to || 'неизвестная'}`;
 		case 'models_added':
-			return `Добавлены модели: ${foldModels(item.payload.models)}`;
+			return modelsChangeText('models_added', item.payload.models);
 		case 'models_removed':
-			return `Убраны модели: ${foldModels(item.payload.models)}`;
+			return modelsChangeText('models_removed', item.payload.models);
 		default:
 			return 'Новое обновление';
 	}
