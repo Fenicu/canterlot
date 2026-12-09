@@ -4,7 +4,9 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use canterlot_journal::{Journal, JournalError, JournalId, JournalOptions};
+use canterlot_journal::{
+    Journal, JournalError, JournalId, JournalOptions, PendingTruncation, TruncationDecision,
+};
 use canterlot_proto::limits::{self, LimitError, MAX_MESSAGE_BYTES};
 use canterlot_proto::worker::ipc::OwnershipPhase;
 use canterlot_proto::worker::v1::{
@@ -219,9 +221,9 @@ impl WorkerStore {
         if cj.is_sealed().is_some() {
             return Err(StoreError::CjSealed);
         }
-        let inbox = open_journal(&data_dir.join("inbox"))?;
+        let inbox = open_local_journal(&data_dir.join("inbox"))?;
         recover_receipts_rewrite(data_dir)?;
-        let receipts = open_journal(&data_dir.join("receipts"))?;
+        let receipts = open_local_journal(&data_dir.join("receipts"))?;
         for (name, journal) in [("inbox", &inbox), ("receipts", &receipts)] {
             if journal.is_sealed().is_some() {
                 return Err(StoreError::LocalSealed(name));
@@ -386,6 +388,11 @@ impl WorkerStore {
             }
         }
         for (inbox_seq, cmd) in pending {
+            // Точка обрезки `CJ` ещё не сверена с хабом: запись стала бы новым номером
+            // в потерянном диапазоне. Восстановление повторится после сверки.
+            if self.cj.truncated_from().is_some() {
+                break;
+            }
             let command_id = receipt_id(&cmd.command_id);
             if self.forgotten.contains_key(&command_id) {
                 continue;
@@ -1098,6 +1105,29 @@ impl WorkerStore {
         })
     }
 
+    /// Точка обрезки `CJ`, ещё не сверенная с курсором хаба. Пока она есть, журнал
+    /// не пишет: новый номер мог бы лечь в уже закоммиченный хабом диапазон.
+    pub fn cj_pending_truncation(&self) -> Result<Option<PendingTruncation>, StoreError> {
+        self.ensure_open()?;
+        Ok(canterlot_journal::pending_truncation(
+            &self.data_dir.join("cj"),
+        )?)
+    }
+
+    /// Решение сверки точки обрезки `CJ`: продолжить нумерацию или запечатать журнал.
+    /// После продолжения восстановление, отложенное открытием, повторяется.
+    pub fn resolve_cj_truncation(
+        &mut self,
+        decision: TruncationDecision,
+    ) -> Result<(), StoreError> {
+        self.ensure_open()?;
+        self.cj.resolve_truncation(decision)?;
+        if decision == TruncationDecision::Resume {
+            self.reconcile()?;
+        }
+        Ok(())
+    }
+
     pub fn cj_records_from(
         &self,
         from_seq: u64,
@@ -1304,6 +1334,23 @@ pub(crate) fn open_journal(path: &Path) -> Result<Journal, StoreError> {
     } else {
         Ok(Journal::create(path, JournalId(Uuid::now_v7()), options)?)
     }
+}
+
+/// Журнал без получателя на хабе (inbox, квитанции, принадлежность): потерянный хвост
+/// продолжается с той же нумерации, как и раньше. Сверять его не с кем, а записи этого
+/// журнала не уходят в сеть.
+pub(crate) fn open_local_journal(path: &Path) -> Result<Journal, StoreError> {
+    let mut journal = open_journal(path)?;
+    if journal.truncated_from().is_some() {
+        tracing::warn!(
+            kind = "journal_truncation_resumed",
+            journal = %path.file_name().unwrap_or_default().to_string_lossy(),
+            last_intact_seq = journal.truncated_from().unwrap_or_default(),
+            "local journal continues after a lost tail"
+        );
+        journal.resolve_truncation(TruncationDecision::Resume)?;
+    }
+    Ok(journal)
 }
 
 #[derive(Clone, Copy)]

@@ -13,7 +13,7 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::store::{StoreError, open_journal, write_private_atomic};
+use crate::store::{StoreError, open_local_journal, write_private_atomic};
 
 #[derive(Default, Deserialize, Serialize)]
 struct Snapshot {
@@ -32,7 +32,7 @@ pub struct OwnershipStore {
 
 impl OwnershipStore {
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
-        let journal = open_journal(path)?;
+        let journal = open_local_journal(path)?;
         if journal.is_sealed().is_some() {
             return Err(StoreError::LocalSealed("ownership"));
         }

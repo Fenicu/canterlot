@@ -20,6 +20,7 @@ struct Range {
 pub(super) fn committed(
     hello: &Hello,
     accepted: &Accepted,
+    sealed: &std::collections::HashSet<Uuid>,
 ) -> Result<HashMap<Uuid, u64>, WorkerError> {
     let mut committed = HashMap::new();
     for cursor in &hello.cursors {
@@ -30,13 +31,23 @@ pub(super) fn committed(
             .find(|c| c.journal_id == cursor.journal_id)
             .map_or(0, |c| c.committed_seq);
         if cursor.journal_id != hello.cj_journal_id
+            && !sealed.contains(&id)
             && (seq > cursor.last_seq
                 || seq < cursor.acked_seq_known_to_worker
                 || cursor.first_stored_seq > seq.saturating_add(1))
         {
             return Err(WorkerError::StateDivergence);
         }
-        committed.insert(id, seq);
+        // Запечатанный журнал не переигрывается: хаб уже видел записи выше точки
+        // обрезки, и его больший курсор — не расхождение.
+        committed.insert(
+            id,
+            if sealed.contains(&id) {
+                cursor.last_seq
+            } else {
+                seq
+            },
+        );
     }
     Ok(committed)
 }
@@ -46,7 +57,8 @@ pub(super) fn session_committed(
     accepted: &Accepted,
     manager: &ExecutionManager,
 ) -> Result<HashMap<Uuid, u64>, WorkerError> {
-    let mut cursors = committed(hello, accepted)?;
+    let cursors = committed(hello, accepted, &manager.sealed_journals())?;
+    let mut cursors = cursors;
     for local in manager.journal_cursors() {
         let id = Uuid::parse_str(&local.journal_id).map_err(|_| WorkerError::Protocol)?;
         cursors.entry(id).or_insert(local.acked_seq_known_to_worker);

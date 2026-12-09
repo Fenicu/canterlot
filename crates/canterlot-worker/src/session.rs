@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use canterlot_journal::TruncationDecision;
 use canterlot_proto::{
     limits::{MAX_EVENT_BATCH_BYTES, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, check_record_batch},
     worker::v1::{
@@ -43,6 +44,23 @@ mod data;
 /// Код выхода, когда хранилище снова доступно для записи: служба должна
 /// перезапустить воркер штатно, чтобы восстановление после сбоя прошло целиком.
 pub const STORAGE_RESTART_EXIT_CODE: u8 = 75;
+
+/// Журнал с потерянным хвостом, который ещё не сверен с курсором хаба.
+#[derive(Clone, Debug)]
+struct TruncationCandidate {
+    journal_id: Uuid,
+    kind: JournalKind,
+    first_stored_seq: u64,
+    last_intact_seq: u64,
+    acked_seq: u64,
+    dir: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JournalKind {
+    Cj,
+    Sj,
+}
 
 /// Первый отчёт сторожа после подключения: размеры к этому времени ещё могут меряться.
 const WATCH_FIRST_DELAY: Duration = Duration::from_secs(90);
@@ -189,7 +207,12 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_RUNNERS_V1,
     CAPABILITY_SHUTDOWN_STOP_V1,
     CAPABILITY_FORGET_CONVERSATION_V1,
+    CAPABILITY_JOURNAL_SEAL_V1,
 ];
+
+/// Точка обрезки журнала сверяется с курсором хаба на рукопожатии: без неё воркер с
+/// потерянным хвостом не пишет и не может отличить продолжение от запечатывания.
+pub const CAPABILITY_JOURNAL_SEAL_V1: &str = "journal_seal_v1";
 
 /// Возможности, которые воркер объявляет хабу. Без таблицы `[claude_code]` Claude Code
 /// игнорируется целиком, поэтому истории его бесед не объявляются.
@@ -498,6 +521,7 @@ impl WorkerError {
             }
             Self::InvalidConfig => Some(crate::fatal::CONFIG),
             Self::Config(error) => error.fatal_reason(),
+            Self::Store(error) => error.fatal_reason(),
             _ => None,
         }
     }
@@ -1298,10 +1322,23 @@ impl Worker {
         }
         // До проверки владения: она отличает остановку с контейнером от гибели сопровождения.
         manager.set_container(self.config.container.clone());
+        let boot_id =
+            tokio::task::spawn_blocking(|| fs::read_to_string("/proc/sys/kernel/random/boot_id"))
+                .await
+                .map_err(|_| WorkerError::StoreThread)??;
+        let boot_id = Uuid::parse_str(boot_id.trim())
+            .map_err(|_| WorkerError::Protocol)?
+            .to_string();
+        // Потерянный хвост сверяется с курсором хаба до первой записи: `startup_verify`
+        // дописывает `CJ`, и новый номер не должен лечь в закоммиченный хабом диапазон.
+        let sealed_journals = self.reconcile_truncation(&boot_id, &mut shutdown).await?;
         manager
             .startup_verify()
             .await
             .map_err(|_| WorkerError::Execution)?;
+        for journal in sealed_journals {
+            manager.mark_sealed(journal);
+        }
         // Уборка файлов секретов при старте и раз в 10 минут: срок жизни и каталоги
         // разговоров, которых воркер больше не ведёт.
         self.sweeper = Some(tokio::spawn(crate::secret::run_sweeper(
@@ -1352,13 +1389,6 @@ impl Worker {
         {
             return Err(WorkerError::InvalidConfig);
         }
-        let boot_id =
-            tokio::task::spawn_blocking(|| fs::read_to_string("/proc/sys/kernel/random/boot_id"))
-                .await
-                .map_err(|_| WorkerError::StoreThread)??;
-        let boot_id = Uuid::parse_str(boot_id.trim())
-            .map_err(|_| WorkerError::Protocol)?
-            .to_string();
         let mut cap = self.config.timers.backoff_min;
         let mut read_retries = 0;
         let mut refusal = None;
@@ -1615,6 +1645,309 @@ impl Worker {
         }
     }
 
+    /// Кандидаты на сверку точки обрезки: `CJ` из хранилища и `SJ` умерших сопровождений
+    /// с диска. Снимок только для чтения называет последнюю целую запись, ничего не пишет.
+    async fn truncation_candidates(&mut self) -> Result<Vec<TruncationCandidate>, WorkerError> {
+        let mut candidates = Vec::new();
+        if let Some(pending) = self
+            .store
+            .call(|slot| Ok(store_mut(slot)?.cj_pending_truncation()?))
+            .await?
+        {
+            candidates.push(TruncationCandidate {
+                journal_id: pending.journal_id.0,
+                kind: JournalKind::Cj,
+                first_stored_seq: pending.first_stored_seq,
+                last_intact_seq: pending.last_intact_seq,
+                acked_seq: pending.acked_seq,
+                dir: self.config.data_dir.join("cj"),
+            });
+        }
+        let executions = self.config.data_dir.join("executions");
+        let entries = match std::fs::read_dir(&executions) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidates),
+            Err(error) => return Err(error.into()),
+        };
+        for entry in entries {
+            let dir = entry?.path().join("sj");
+            if !dir.join("header").try_exists()? {
+                continue;
+            }
+            // Открытие на запись берёт замок: живое сопровождение держит его, и его
+            // журнал не трогаем. Журнал умершего открывается и сам сохраняет точку
+            // обрезки, а испорченный хвост запечатывает по обычному правилу.
+            let Ok((journal, _)) = canterlot_journal::Journal::open(
+                &dir,
+                canterlot_journal::JournalOptions::default(),
+            ) else {
+                continue;
+            };
+            let Some(last_intact_seq) = journal.truncated_from() else {
+                continue;
+            };
+            candidates.push(TruncationCandidate {
+                journal_id: journal.id().0,
+                kind: JournalKind::Sj,
+                first_stored_seq: journal.first_seq(),
+                last_intact_seq,
+                acked_seq: journal.acked_seq(),
+                dir,
+            });
+        }
+        Ok(candidates)
+    }
+
+    /// Один control-сеанс без `data`: `Hello` называет потерянные хвосты, ответ даёт
+    /// закоммиченный номер каждого журнала. Данные после этого не нужны.
+    async fn truncation_handshake(
+        &mut self,
+        boot_id: &str,
+        candidates: &[TruncationCandidate],
+    ) -> Result<Accepted, WorkerError> {
+        let configured = self.config.restore_generation;
+        let (cursor, generation) = self
+            .store
+            .call(move |slot| {
+                let store = store_mut(slot)?;
+                initialize_generation(store, configured)?;
+                Ok((
+                    store.cj_cursor()?,
+                    store.restore_generation()?.ok_or(WorkerError::Protocol)?,
+                ))
+            })
+            .await?;
+        let token_file = self.config.token_file.clone();
+        let ca_cert = self.config.ca_cert.clone();
+        let (token, ca) = tokio::task::spawn_blocking(move || {
+            Ok::<_, WorkerError>((read_token(&token_file)?, fs::read(ca_cert)?))
+        })
+        .await
+        .map_err(|_| WorkerError::StoreThread)??;
+        let mut metadata: MetadataValue<Ascii> = format!("Bearer {token}")
+            .parse()
+            .map_err(|_| WorkerError::InvalidConfig)?;
+        metadata.set_sensitive(true);
+        let auth = Bearer(metadata);
+        let endpoint = Endpoint::from_shared(self.config.hub_url.clone())
+            .map_err(|_| WorkerError::InvalidConfig)?
+            .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))
+            .map_err(|_| WorkerError::Transport)?
+            .connect_timeout(self.config.timers.handshake)
+            .http2_keep_alive_interval(self.config.timers.http2_keepalive_interval)
+            .keep_alive_timeout(self.config.timers.http2_keepalive_timeout)
+            .keep_alive_while_idle(true)
+            .buffer_size(8);
+        let dial = self
+            .config
+            .hub_dial_path()
+            .map_err(|_| WorkerError::InvalidConfig)?;
+        let connection_id = Uuid::now_v7();
+        let hello = Hello {
+            machine_time_ms: crate::machine::now_ms(),
+            installation_id: self.config.installation_id.to_string(),
+            machine_id: self.config.machine_id.to_string(),
+            restore_generation: generation.to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            connection_id: connection_id.to_string(),
+            cj_journal_id: cursor.journal_id.clone(),
+            cursors: candidates
+                .iter()
+                .map(|candidate| JournalCursor {
+                    journal_id: candidate.journal_id.to_string(),
+                    first_stored_seq: candidate.first_stored_seq,
+                    last_seq: candidate.last_intact_seq,
+                    acked_seq_known_to_worker: candidate.acked_seq,
+                })
+                .collect(),
+            boot_id: boot_id.to_owned(),
+            secrets_epoch: crate::secret::epoch(&self.config.secrets, boot_id),
+            stream_kind: StreamKind::Control as i32,
+            required_capabilities: vec![],
+            optional_capabilities: advertised_capabilities(&self.config),
+            truncated: candidates
+                .iter()
+                .map(|candidate| JournalTruncation {
+                    journal_id: candidate.journal_id.to_string(),
+                    last_intact_seq: candidate.last_intact_seq,
+                })
+                .collect(),
+        };
+        timeout(self.config.timers.handshake, async {
+            let control = dial_hub(&endpoint, dial.as_deref())
+                .await
+                .map_err(|_| WorkerError::Transport)?;
+            let mut control = WorkerControlClient::with_interceptor(control, auth)
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_MESSAGE_BYTES);
+            let (tx, rx) = mpsc::channel(1);
+            let restore_generation = hello.restore_generation.clone();
+            send(
+                &tx,
+                ControlUp {
+                    msg: Some(control_up::Msg::Hello(hello)),
+                },
+                self.config.timers.handshake,
+            )
+            .await?;
+            let mut inbound = control
+                .control(ReceiverStream::new(rx))
+                .await
+                .map_err(status_error)?
+                .into_inner();
+            match inbound
+                .message()
+                .await
+                .map_err(status_error)?
+                .and_then(|message| message.msg)
+            {
+                Some(control_down::Msg::HelloReply(reply)) => {
+                    let accepted = accept(reply)?;
+                    check_generation(
+                        Uuid::parse_str(&restore_generation).map_err(|_| WorkerError::Protocol)?,
+                        &accepted,
+                    )?;
+                    Ok(accepted)
+                }
+                _ => Err(WorkerError::Protocol),
+            }
+        })
+        .await
+        .map_err(|_| WorkerError::Timeout)?
+    }
+
+    /// Сверяет точку обрезки с курсором хаба: выше точки — журнал запечатывается и новых
+    /// номеров не получает, иначе нумерация продолжается как раньше. Без возможности
+    /// `journal_seal_v1` у хаба воркер не пишет и останавливается: хаб обновляют первым.
+    async fn reconcile_truncation(
+        &mut self,
+        boot_id: &str,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Vec<Uuid>, WorkerError> {
+        let candidates = self.truncation_candidates().await?;
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut cap = self.config.timers.backoff_min;
+        loop {
+            self.transition(SessionState::Connecting);
+            match self.truncation_handshake(boot_id, &candidates).await {
+                Ok(accepted) => return self.apply_truncation(&candidates, &accepted).await,
+                Err(
+                    error @ (WorkerError::RestoreGenerationChanged
+                    | WorkerError::GenerationMismatch
+                    | WorkerError::StateDivergence
+                    | WorkerError::InvalidConfig),
+                ) => return Err(error),
+                Err(
+                    error @ WorkerError::Rejected {
+                        retryable: false, ..
+                    },
+                ) => {
+                    self.transition(SessionState::Rejected {
+                        reason: match &error {
+                            WorkerError::Rejected { reason, .. } => *reason,
+                            _ => RejectReason::Unspecified as i32,
+                        },
+                        retryable: false,
+                    });
+                    return Err(error);
+                }
+                Err(error) => {
+                    tracing::warn!(error_kind = ?error.kind(), "journal truncation reconcile failed");
+                    let delay = Duration::from_nanos(rand::random_range(
+                        0..=cap.as_nanos().min(u64::MAX as u128) as u64,
+                    ));
+                    tokio::select! {
+                        _ = stopped(shutdown) => return Err(WorkerError::Transport),
+                        _ = sleep(delay) => {}
+                    }
+                    cap = cap.saturating_mul(2).min(self.config.timers.backoff_max);
+                }
+            }
+        }
+    }
+
+    async fn apply_truncation(
+        &mut self,
+        candidates: &[TruncationCandidate],
+        accepted: &Accepted,
+    ) -> Result<Vec<Uuid>, WorkerError> {
+        if !accepted
+            .capabilities
+            .iter()
+            .any(|cap| cap == CAPABILITY_JOURNAL_SEAL_V1)
+        {
+            tracing::error!(
+                kind = "journal_seal_unsupported",
+                "hub does not reconcile lost journal tails; updating the hub first is required"
+            );
+            return Err(WorkerError::StateDivergence);
+        }
+        let mut sealed_cj = false;
+        let mut sealed_sj = Vec::new();
+        for candidate in candidates {
+            let committed = accepted
+                .committed
+                .iter()
+                .find(|cursor| cursor.journal_id == candidate.journal_id.to_string())
+                .map_or(0, |cursor| cursor.committed_seq);
+            let decision = if committed > candidate.last_intact_seq {
+                TruncationDecision::Seal
+            } else {
+                TruncationDecision::Resume
+            };
+            if decision == TruncationDecision::Seal {
+                tracing::error!(
+                    kind = "journal_sealed",
+                    journal_id = %candidate.journal_id,
+                    journal_kind = match candidate.kind {
+                        JournalKind::Cj => "cj",
+                        JournalKind::Sj => "sj",
+                    },
+                    last_intact_seq = candidate.last_intact_seq,
+                    committed_seq = committed,
+                    "storage lost journal records below the hub cursor; the journal is sealed"
+                );
+            } else {
+                tracing::warn!(
+                    kind = "journal_truncation_resumed",
+                    journal_id = %candidate.journal_id,
+                    last_intact_seq = candidate.last_intact_seq,
+                    committed_seq = committed,
+                    "journal continues after a lost tail"
+                );
+            }
+            match candidate.kind {
+                JournalKind::Cj => {
+                    sealed_cj = decision == TruncationDecision::Seal;
+                    self.store
+                        .call(move |slot| {
+                            store_mut(slot)?.resolve_cj_truncation(decision)?;
+                            Ok(())
+                        })
+                        .await?;
+                }
+                JournalKind::Sj => {
+                    canterlot_journal::resolve_truncation_at(
+                        &candidate.dir,
+                        candidate.last_intact_seq,
+                        decision,
+                    )
+                    .map_err(StoreError::from)?;
+                    if decision == TruncationDecision::Seal {
+                        sealed_sj.push(candidate.journal_id);
+                    }
+                }
+            }
+        }
+        if sealed_cj {
+            // Запечатанный `CJ` не пишется: владельцу нужно сбросить локальное состояние.
+            return Err(WorkerError::Store(StoreError::CjSealed));
+        }
+        Ok(sealed_sj)
+    }
+
     async fn attempt(
         &mut self,
         boot_id: &str,
@@ -1703,6 +2036,7 @@ impl Worker {
             stream_kind: StreamKind::Control as i32,
             required_capabilities: vec![],
             optional_capabilities: advertised_capabilities(&self.config),
+            truncated: Vec::new(),
         };
         let mut control = WorkerControlClient::with_interceptor(control, auth.clone())
             .max_decoding_message_size(MAX_MESSAGE_BYTES)

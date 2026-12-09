@@ -8,7 +8,7 @@ use canterlot_hub::{
 use canterlot_proto::worker::v1::{CancelInput, Command, ControlDown, command, control_down};
 use canterlot_worker::{
     config::{WorkerConfig, WorkerTimers},
-    session::{SessionState, StoreErrorKind, Worker, WorkerError},
+    session::{ErrorKind, SessionState, StoreErrorKind, Worker, WorkerError},
     store::WorkerStore,
 };
 use sqlx::PgPool;
@@ -206,6 +206,129 @@ async fn cj_record_the_hub_cannot_read_stops_the_session_and_stays_on_the_worker
     let store = WorkerStore::open(&config.data_dir).unwrap();
     let cursor = store.cj_cursor().unwrap();
     assert_eq!((cursor.last_seq, cursor.acked_seq_known_to_worker), (1, 0));
+}
+
+/// Порча хранилища стирает записи `CJ` выше сохранённого ACK, а хаб их уже закоммитил:
+/// нумерация продолжилась бы поверх них, и новые факты пропали бы молча. Журнал
+/// сверяет точку обрезки с курсором хаба, запечатывается и пишет стоп.
+#[tokio::test]
+async fn cj_truncation_above_the_hub_cursor_is_sealed_and_shown() {
+    let pool = canterlot_hub::testkit::db().await;
+    use canterlot_journal::Journal;
+    let hub = spawn_test_hub(pool.clone(), hub_timers()).await;
+    let (_directory, _secrets, config, store) = fixture(&pool, &hub).await;
+    let machine = config.machine_id;
+    let journal = store.cj_journal_id().unwrap();
+    drop(store);
+    truncate_cj_after_one_record(&config.data_dir, journal);
+    // Хаб видел записи 2 и 3: точка обрезки ниже его курсора.
+    sqlx::query(
+        "insert into journal_cursors (machine_id, journal_id, kind, committed_seq)
+         values ($1, $2, 'cj', 3)
+         on conflict (journal_id) do update set committed_seq = excluded.committed_seq",
+    )
+    .bind(machine)
+    .bind(journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let store = WorkerStore::open(&config.data_dir).unwrap();
+    let error = Worker::new(config.clone(), store)
+        .run(watch::channel(false).1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.kind(), ErrorKind::Store(StoreErrorKind::CjSealed)),
+        "{error:?}"
+    );
+    let stopped: Vec<(String, i64, String)> =
+        sqlx::query_as("select kind, seq, reason from journal_stops where journal_id = $1")
+            .bind(journal)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stopped,
+        [("cj".to_owned(), 4, "storage_lost_data".to_owned())]
+    );
+    // Запечатанный журнал больше не открывается: владельцу нужно локальное решение.
+    assert!(WorkerStore::open(&config.data_dir).is_err());
+    stop_hub(hub).await;
+
+    // Запись 2 не выдавалась заново: на диске осталась только первая.
+    let cj = Journal::open_read_only(&config.data_dir.join("cj")).unwrap();
+    assert_eq!(cj.last_seq(), 1);
+}
+
+/// Курсор хаба не выше точки обрезки: потерянный хвост не был у хаба, нумерация
+/// продолжается как раньше, и воркер выходит в live.
+#[tokio::test]
+async fn cj_truncation_at_the_hub_cursor_continues() {
+    let pool = canterlot_hub::testkit::db().await;
+    let hub = spawn_test_hub(pool.clone(), hub_timers()).await;
+    let (_directory, _secrets, config, store) = fixture(&pool, &hub).await;
+    let machine = config.machine_id;
+    let journal = store.cj_journal_id().unwrap();
+    drop(store);
+    truncate_cj_after_one_record(&config.data_dir, journal);
+    sqlx::query(
+        "insert into journal_cursors (machine_id, journal_id, kind, committed_seq)
+         values ($1, $2, 'cj', 1)
+         on conflict (journal_id) do update set committed_seq = excluded.committed_seq",
+    )
+    .bind(machine)
+    .bind(journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let store = WorkerStore::open(&config.data_dir).unwrap();
+    let (stop, mut state, join) = start(config.clone(), store);
+    wait_state(&mut state, SessionState::Live).await;
+    let stopped: i64 = sqlx::query_scalar("select count(*) from journal_stops")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stopped, 0);
+    stop_worker(stop, join).await;
+    stop_hub(hub).await;
+    let store = WorkerStore::open(&config.data_dir).unwrap();
+    assert!(store.cj_cursor().unwrap().last_seq >= 1);
+}
+
+/// Журнал с тремя записями, у которого подтверждена только первая, обрезан посреди
+/// второй: снимок кончается на записи 1, как после потери синхронизированного хвоста.
+fn truncate_cj_after_one_record(data_dir: &Path, journal: Uuid) {
+    use canterlot_journal::Journal;
+    let path = data_dir.join("cj");
+    let (mut cj, _) = Journal::open(&path, canterlot_journal::JournalOptions::default()).unwrap();
+    assert_eq!(cj.id().0, journal);
+    let payload = |command: &str| {
+        use canterlot_proto::worker::v1::{CommandStored, RecordBody, record_body};
+        use prost::Message;
+        RecordBody {
+            body: Some(record_body::Body::CommandStored(CommandStored {
+                command_id: command.into(),
+                dispatch_attempt: 1,
+                machine_time_ms: 1,
+            })),
+        }
+        .encode_to_vec()
+    };
+    for command in ["c1", "c2", "c3"] {
+        cj.append(&payload(command)).unwrap();
+    }
+    cj.ack(1).unwrap();
+    drop(cj);
+    let segment = fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "log"))
+        .unwrap();
+    let bytes = fs::read(&segment).unwrap();
+    let first = 16 + payload("c1").len();
+    fs::write(&segment, &bytes[..first + 5]).unwrap();
 }
 
 #[tokio::test]

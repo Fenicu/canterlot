@@ -273,7 +273,6 @@ pub(crate) struct ExecInfo {
     /// исполнение для наблюдений уже списано.
     pub lost_journal: bool,
 }
-
 #[cfg(test)]
 pub(crate) struct TestActor(mpsc::UnboundedReceiver<Msg>);
 
@@ -327,6 +326,9 @@ pub(crate) struct Shared {
     pub hub: watch::Sender<Option<Arc<HashMap<Uuid, u64>>>>,
     pub shutdown: watch::Receiver<bool>,
     pub infos: Mutex<HashMap<Uuid, ExecInfo>>,
+    /// Журналы, запечатанные после потери хвоста: хаб уже видел записи выше точки
+    /// обрезки, и сверка не считает расхождением его больший курсор.
+    pub sealed_journals: Mutex<HashSet<Uuid>>,
     pub probes: Mutex<HashMap<Uuid, crate::machine::metrics::ExecutionProbe>>,
     pub actors: Mutex<HashMap<Uuid, mpsc::UnboundedSender<Msg>>>,
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -1000,6 +1002,7 @@ impl ExecutionManager {
                 hub: watch::channel(None).0,
                 shutdown: shutdown_rx,
                 infos: Mutex::default(),
+                sealed_journals: Mutex::default(),
                 probes: Mutex::default(),
                 actors: Mutex::default(),
                 tasks: Mutex::default(),
@@ -1232,6 +1235,24 @@ impl ExecutionManager {
         list.sort();
         list.dedup();
         list
+    }
+
+    /// Журнал запечатан после потери хвоста: сверка с хабом не считает его больший
+    /// курсор расхождением и не переигрывает записи.
+    pub fn mark_sealed(&self, journal: Uuid) {
+        self.shared
+            .sealed_journals
+            .lock()
+            .expect("sealed journals lock")
+            .insert(journal);
+    }
+
+    pub fn sealed_journals(&self) -> HashSet<Uuid> {
+        self.shared
+            .sealed_journals
+            .lock()
+            .expect("sealed journals lock")
+            .clone()
     }
 
     pub fn journal_cursors(&self) -> Vec<JournalCursor> {
