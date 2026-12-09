@@ -1641,21 +1641,6 @@ impl Job<'_> {
             &hub_user,
         )
         .await?;
-        // Манифест читает контейнер (uid 980), а пишет нативный хаб: файл принадлежит
-        // root и группе хаба, поэтому копия root:root 0640 контейнеру не видна.
-        let manifest = self.layout.manifest_dir().join("installation.toml");
-        install::chown(
-            self.runner,
-            &format!("0:{}", state.hub_gid),
-            std::slice::from_ref(&manifest),
-        )
-        .await?;
-        run_ok(
-            self.runner,
-            "chmod manifest",
-            cmd("chmod", &["0640", "--", &manifest.display().to_string()]),
-        )
-        .await?;
         install::chown(
             self.runner,
             &format!("{POSTGRES_UID}:{POSTGRES_UID}"),
@@ -1674,7 +1659,15 @@ impl Job<'_> {
         if let Some(token) = &native.notify_token {
             native_paths.push(token.clone());
         }
-        for path in &native_paths {
+        // Манифест читает контейнер (uid 980), а пишет нативный хаб. Если он лежит на
+        // своём же месте, это файл службы: владельца не меняем, только группу.
+        let manifest = self.layout.manifest_dir().join("installation.toml");
+        let manifest_same = native.manifest == manifest;
+        let mut owned = native_paths.clone();
+        if manifest_same {
+            owned.push(manifest.clone());
+        }
+        for path in &owned {
             let owner = self.owner_of(path).await?;
             if owner != unit_user {
                 return Err(CtlError::NativeConfigUnsupported(format!(
@@ -1683,6 +1676,18 @@ impl Job<'_> {
                 )));
             }
         }
+        let owner = if manifest_same {
+            format!("{unit_user}:{}", state.hub_gid)
+        } else {
+            format!("0:{}", state.hub_gid)
+        };
+        install::chown(self.runner, &owner, std::slice::from_ref(&manifest)).await?;
+        run_ok(
+            self.runner,
+            "chmod manifest",
+            cmd("chmod", &["0640", "--", &manifest.display().to_string()]),
+        )
+        .await?;
         let group_paths = native_paths.clone();
         install::chown(self.runner, &format!(":{}", state.hub_gid), &group_paths).await?;
         let mut chgrp = vec!["-R".to_owned(), state.hub_gid.to_string(), "--".to_owned()];
@@ -1844,24 +1849,33 @@ impl Job<'_> {
         }
         self.advance(rec, "abort")?;
         // Копия базы из окна возврату не нужна: нативная база не тронута. Без уборки
-        // повторный перенос упёрся бы в непустую базу compose и отказал бы.
-        if let Some(expected) = rec.details.adopt.compose_system_identifier.clone()
-            && let Ok(now) = db::system_identifier(self.runner, self.layout).await
-            && now == expected
-        {
-            for old in db::scratch_databases(self.runner, self.layout, &[]).await? {
-                let _ = db::drop_scratch(self.runner, self.layout, &old).await;
-            }
+        // повторный перенос упёрся бы в непустую базу compose и отказал бы. Кластер
+        // поднимается на время уборки, даже если стек успел остановиться.
+        if let Some(expected) = rec.details.adopt.compose_system_identifier.clone() {
             let _ = run_ok(
                 self.runner,
-                "psql drop abandoned copy",
-                psql(
-                    self.layout,
-                    "postgres",
-                    &format!("drop database if exists \"{LIVE_DB}\";\n"),
-                ),
+                "compose up postgres",
+                compose(self.layout, &["up", "-d", "postgres"]),
             )
             .await;
+            let _ = self.wait_postgres().await;
+            if let Ok(now) = db::system_identifier(self.runner, self.layout).await
+                && now == expected
+            {
+                for old in db::scratch_databases(self.runner, self.layout, &[]).await? {
+                    let _ = db::drop_scratch(self.runner, self.layout, &old).await;
+                }
+                let _ = run_ok(
+                    self.runner,
+                    "psql drop abandoned copy",
+                    psql(
+                        self.layout,
+                        "postgres",
+                        &format!("drop database if exists \"{LIVE_DB}\";\n"),
+                    ),
+                )
+                .await;
+            }
         }
         // Сбой остановки стека оставляет запись на фазе abort: повтор доводит возврат.
         run_ok(self.runner, "compose down", compose(self.layout, &["down"])).await?;

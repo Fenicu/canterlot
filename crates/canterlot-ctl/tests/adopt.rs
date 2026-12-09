@@ -330,6 +330,10 @@ impl World {
     fn runuser(&mut self, cmd: &Cmd) -> Option<Output> {
         if has(cmd, &["test"]) {
             let path = cmd.args.last()?;
+            if self.fail.contains("unreadable") {
+                self.events.push(format!("native unreadable {path}"));
+                return failed();
+            }
             return if Path::new(path).exists() {
                 ok("")
             } else {
@@ -480,6 +484,10 @@ impl World {
             return if handled { ok("") } else { failed() };
         }
         if has(cmd, &["down"]) {
+            if self.fail.remove("down") {
+                self.events.push("compose down failed".into());
+                return failed();
+            }
             self.events.push("compose down".into());
             self.compose_hub = None;
             self.caddy_up = false;
@@ -1768,6 +1776,36 @@ async fn a_missing_speech_directory_disables_dictation_with_a_warning() {
     );
     let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
     assert!(!compose.contains("canterlot-speech"), "{compose}");
+}
+
+#[tokio::test]
+async fn a_failed_window_that_cannot_return_asks_for_manual_steps() {
+    let fx = Fixture::new();
+    fx.world().fail.insert("candidate");
+    fx.world().fail.insert("down");
+    let err = fx.run_err(AdoptPhase::Run).await;
+    assert!(err.to_string().contains("stop it by hand"), "{err}");
+    // «Нативный хаб работает» не печатается, если это не проверено: запись остаётся
+    // незавершённой с ручными шагами.
+    let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(rec.details.manual.iter().any(|s| s.contains("compose")));
+}
+
+#[tokio::test]
+async fn a_native_account_that_cannot_read_its_files_stops_before_admit() {
+    let fx = Fixture::new();
+    fx.world().fail.insert("unreadable");
+    let report = fx.run(AdoptPhase::Run).await;
+    assert!(
+        matches!(
+            report.record.result,
+            Some(OpResult::FailedBeforeChange { .. })
+        ),
+        "{report}"
+    );
+    assert!(fx.world().native_hub);
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(report.record.phase, "done");
 }
 
 #[tokio::test]
