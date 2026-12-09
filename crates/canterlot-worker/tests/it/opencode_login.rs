@@ -21,6 +21,8 @@ use tokio::sync::{mpsc, watch};
 use crate::opencode::Fake;
 
 const WAIT: Duration = Duration::from_secs(30);
+/// Срок попытки в сценарии; часы теста не читаются (храповик запрещает `SystemTime`).
+const EXPIRES: u64 = 4_000_000_000_000;
 
 fn route(script: &mut Script, method: &str, path: &str, replies: Vec<Reply>) {
     script.set_route(method, path, replies);
@@ -48,26 +50,17 @@ fn device_attempt() -> Reply {
         "url": "https://opencode.ai/auth/device?client_id=client&user_code=AB12-CD34",
         "instructions": "Enter code AB12-CD34",
         "mode": "auto",
-        "time": {"created": 1_000, "expires": now_ms() + 600_000},
+        "time": {"created": 1_000, "expires": EXPIRES},
     }}))
 }
 
 fn status(state: &str, message: &str) -> Reply {
-    let mut body = json!({"data": {"status": state, "time": {"created": 1_000, "expires": now_ms() + 600_000}}});
+    let mut body =
+        json!({"data": {"status": state, "time": {"created": 1_000, "expires": EXPIRES}}});
     if !message.is_empty() {
         body["data"]["message"] = message.into();
     }
     ok(body)
-}
-
-fn now_ms() -> u64 {
-    u64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis(),
-    )
-    .unwrap()
 }
 
 fn integration_with_device() -> Reply {
