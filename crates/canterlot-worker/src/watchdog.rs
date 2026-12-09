@@ -2,12 +2,14 @@
 //!
 //! `WATCHDOG=1` шлёт только главный цикл воркера, а не отдельный таймер:
 //! если цикл завис, пинги прекращаются и systemd перезапускает службу.
-//! Без `NOTIFY_SOCKET` (тесты, ручной запуск) всё это — no-op.
+//! Там же, на поворотах цикла, меряется задержка: она пишется в журнал заранее,
+//! вместе с памятью cgroup юнита, чтобы перегрузку было видно до перезапуска.
+//! Без `NOTIFY_SOCKET` (тесты, ручной запуск) пинги — no-op, а задержки видны.
 
 use std::{
     env,
     os::unix::net::UnixDatagram,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -45,6 +47,8 @@ pub struct LoopLag {
     in_episode: bool,
     last_lag: Duration,
     max_lag: Duration,
+    /// Каталог своей cgroup для памяти в предупреждении; `None` — cgroup v1 или нет пути.
+    memory_dir: Option<PathBuf>,
 }
 
 impl LoopLag {
@@ -55,7 +59,15 @@ impl LoopLag {
             in_episode: false,
             last_lag: Duration::ZERO,
             max_lag: Duration::ZERO,
+            memory_dir: None,
         }
+    }
+
+    /// Память какой cgroup показывать рядом с задержкой. Каталог снимается один раз при
+    /// старте: это cgroup юнита, в которой живут и воркер, и агентские деревья.
+    pub fn with_memory_dir(mut self, directory: Option<PathBuf>) -> Self {
+        self.memory_dir = directory;
+        self
     }
 
     /// Новый отсчёт (после `READY=1`): длинный старт до первого поворота не эпизод.
@@ -99,12 +111,29 @@ impl LoopLag {
             LagEvent::Warned { lag, max } => ("worker_loop_lag", lag, max),
             LagEvent::Recovered { lag, max } => ("worker_loop_lag_recovered", lag, max),
         };
-        tracing::warn!(
-            kind,
-            lag_ms = millis(lag),
-            max_lag_ms = millis(max),
-            "main loop turn took too long"
-        );
+        // Память cgroup юнита показывает, была ли задержка следствием перегрузки: вместе
+        // с воркером в ней живут агентские деревья и сборки.
+        match self
+            .memory_dir
+            .as_deref()
+            .and_then(crate::machine::cgroup::own_memory)
+        {
+            Some(memory) => tracing::warn!(
+                kind = kind,
+                lag_ms = millis(lag),
+                max_lag_ms = millis(max),
+                memory_current_bytes = memory.current_bytes,
+                memory_peak_bytes = memory.peak_bytes.unwrap_or(0),
+                memory_swap_peak_bytes = memory.swap_peak_bytes.unwrap_or(0),
+                "main loop turn took too long"
+            ),
+            None => tracing::warn!(
+                kind = kind,
+                lag_ms = millis(lag),
+                max_lag_ms = millis(max),
+                "main loop turn took too long"
+            ),
+        }
     }
 
     pub fn last_lag(&self) -> Duration {
@@ -130,7 +159,14 @@ impl SystemdWatchdog {
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|micros| *micros >= 4)
             .map(Duration::from_micros);
-        Self::new(target, period)
+        let memory_dir = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|text| {
+                crate::machine::cgroup::own_cgroup_path(&text, Path::new("/sys/fs/cgroup"))
+            });
+        let mut watchdog = Self::new(target, period);
+        watchdog.lag = watchdog.lag.with_memory_dir(memory_dir);
+        watchdog
     }
 
     fn new(target: Option<PathBuf>, watchdog_period: Option<Duration>) -> Self {

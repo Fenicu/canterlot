@@ -110,6 +110,48 @@ impl Cgroup {
     }
 }
 
+/// Путь своей cgroup в унифицированной иерархии: строка `0::<путь>` из `/proc/self/cgroup`
+/// под корнем монтирования. `None` — cgroup v1 или строки нет.
+pub fn own_cgroup_path(proc_self_cgroup: &str, mount_root: &Path) -> Option<PathBuf> {
+    let relative = proc_self_cgroup
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))?
+        .trim();
+    if !relative.starts_with('/') {
+        return None;
+    }
+    Some(mount_root.join(relative.trim_start_matches('/')))
+}
+
+/// Память своей cgroup. Пиковые значения есть не на каждом ядре: `None` — файла нет.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OwnMemory {
+    pub current_bytes: u64,
+    pub peak_bytes: Option<u64>,
+    pub swap_peak_bytes: Option<u64>,
+}
+
+/// `None`, если нет `memory.current`: cgroup v1, контроллер памяти не включён или файла нет.
+pub fn own_memory(directory: &Path) -> Option<OwnMemory> {
+    let current = read(directory.join("memory.current"))
+        .ok()
+        .flatten()?
+        .trim()
+        .parse()
+        .ok()?;
+    let number = |name: &str| {
+        read(directory.join(name))
+            .ok()
+            .flatten()
+            .and_then(|text| text.trim().parse().ok())
+    };
+    Some(OwnMemory {
+        current_bytes: current,
+        peak_bytes: number("memory.peak"),
+        swap_peak_bytes: number("memory.swap.peak"),
+    })
+}
+
 /// Число процессоров для умолчаний очереди: квота cgroup, а без неё CPU из `/proc`.
 pub fn cpu_count(cgroup_root: &Path, proc_root: &Path) -> Option<f64> {
     if let Some(quota) = Cgroup::new(cgroup_root.to_owned())
@@ -140,4 +182,59 @@ pub fn cpu_utilisation_per_mille(delta_usec: u64, elapsed: Duration, cpus: f64) 
     (delta_usec as f64 / elapsed_usec / cpus * 1000.0)
         .round()
         .clamp(0.0, 1000.0) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_cgroup_path_reads_the_unified_hierarchy_line() {
+        let text = "1:name=systemd:/user.slice/x\n0::/user.slice/user-1000.slice/user@1000.service/app.slice/canterlot-worker.service\n";
+        assert_eq!(
+            own_cgroup_path(text, Path::new("/sys/fs/cgroup")),
+            Some(PathBuf::from(
+                "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice/canterlot-worker.service"
+            ))
+        );
+        assert_eq!(
+            own_cgroup_path("0::/\n", Path::new("/sys/fs/cgroup")),
+            Some(PathBuf::from("/sys/fs/cgroup"))
+        );
+        assert_eq!(
+            own_cgroup_path("1:name=systemd:/x\n", Path::new("/sys/fs/cgroup")),
+            None,
+            "cgroup v1 has no unified line"
+        );
+        assert_eq!(
+            own_cgroup_path("0::relative\n", Path::new("/sys/fs/cgroup")),
+            None
+        );
+    }
+
+    #[test]
+    fn own_memory_reads_current_and_optional_peaks() {
+        let directory = tempfile::tempdir().unwrap();
+        fs::write(directory.path().join("memory.current"), "123\n").unwrap();
+        fs::write(directory.path().join("memory.peak"), "456\n").unwrap();
+        assert_eq!(
+            own_memory(directory.path()),
+            Some(OwnMemory {
+                current_bytes: 123,
+                peak_bytes: Some(456),
+                swap_peak_bytes: None,
+            })
+        );
+        fs::write(directory.path().join("memory.swap.peak"), "789\n").unwrap();
+        assert_eq!(
+            own_memory(directory.path()).unwrap().swap_peak_bytes,
+            Some(789)
+        );
+        fs::remove_file(directory.path().join("memory.current")).unwrap();
+        assert_eq!(
+            own_memory(directory.path()),
+            None,
+            "without memory.current there is no cgroup v2 memory to report"
+        );
+    }
 }
