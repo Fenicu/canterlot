@@ -1920,6 +1920,23 @@ async fn prepare_refuses_a_target_hub_incompatible_with_the_native_migrations() 
 }
 
 #[tokio::test]
+async fn a_native_config_without_dictation_renders_it_disabled() {
+    let fx = Fixture::new();
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let cut = text.find("[dictation]").unwrap();
+    let end = text.find("[enroll]").unwrap();
+    fs::write(&config, format!("{}{}", &text[..cut], &text[end..])).unwrap();
+    fs::remove_dir_all(fx.layout.root.join("run/canterlot-speech")).unwrap();
+    fx.run(AdoptPhase::Prepare).await;
+    let hub = fs::read_to_string(fx.layout.hub_etc().join("hub.toml")).unwrap();
+    let doc: toml::Table = toml::from_str(&hub).unwrap();
+    // Без таблицы хаб включил бы диктовку по умолчанию.
+    assert_eq!(doc["dictation"]["enabled"].as_bool(), Some(false), "{hub}");
+    assert!(doc["dictation"].get("socket").is_none(), "{hub}");
+}
+
+#[tokio::test]
 async fn a_missing_speech_directory_disables_dictation_with_a_warning() {
     let fx = Fixture::new();
     fs::remove_dir_all(fx.layout.root.join("run/canterlot-speech")).unwrap();

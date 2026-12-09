@@ -852,23 +852,23 @@ pub fn render_hub_toml(native: &NativeInstall, v: &Version) -> String {
         .as_ref()
         .filter(|socket| socket.parent().is_some_and(Path::is_dir));
     if v.key() > crate::render::LAST_HUB_WITHOUT_DICTATION {
-        if speech.is_some() || doc.contains_key("dictation") {
-            let dictation = doc
-                .entry("dictation")
-                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-            if let toml::Value::Table(dictation) = dictation {
-                match speech {
-                    Some(socket) => {
-                        dictation.insert("enabled".into(), toml::Value::Boolean(true));
-                        dictation.insert(
-                            "socket".into(),
-                            toml::Value::String(socket.display().to_string()),
-                        );
-                    }
-                    None => {
-                        dictation.insert("enabled".into(), toml::Value::Boolean(false));
-                        dictation.remove("socket");
-                    }
+        // Таблица пишется всегда: без неё хаб включает диктовку по умолчанию, хотя
+        // сокета в контейнере нет.
+        let dictation = doc
+            .entry("dictation")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(dictation) = dictation {
+            match speech {
+                Some(socket) => {
+                    dictation.insert("enabled".into(), toml::Value::Boolean(true));
+                    dictation.insert(
+                        "socket".into(),
+                        toml::Value::String(socket.display().to_string()),
+                    );
+                }
+                None => {
+                    dictation.insert("enabled".into(), toml::Value::Boolean(false));
+                    dictation.remove("socket");
                 }
             }
         }
