@@ -677,12 +677,14 @@ async fn a_restart_resumes_the_attachment_only_while_assigned() {
         fx.hello_count() > before
     })
     .await;
-    assert!(
+    // Приветствие воркера приходит из отдельного цикла раньше, чем туннель запишет started.
+    until("the resumed runner to be reported started", || {
         cloud
             .outcomes()
             .iter()
             .any(|outcome| outcome.code() == "started")
-    );
+    })
+    .await;
     let _ = stop.send(true);
     let _ = join.await;
 }
