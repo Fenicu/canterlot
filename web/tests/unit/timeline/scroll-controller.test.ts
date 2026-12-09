@@ -246,4 +246,29 @@ describe("timeline/ScrollController", () => {
     vi.advanceTimersByTime(500);
     expect(controller.ownerActive).toBe(false);
   });
+
+  it("a_cost_line_growing_under_the_finger_at_the_bottom_does_not_move_the_feed", () => {
+    const view = scroller(1000, 500, 500);
+    const controller = new ScrollController(view.el);
+    // Палец на прижатой ленте: строка расхода под ответом становится выше.
+    view.emit("touchstart");
+    (view.el as unknown as { scrollHeight: number }).scrollHeight = 1030;
+    controller.onContentChange("resize");
+    expect(view.el.scrollTop).toBe(500);
+  });
+
+  it("a_drag_back_to_the_bottom_while_touching_pins_only_after_the_finger_lifts", () => {
+    const view = scroller(1200, 500, 700);
+    const controller = new ScrollController(view.el);
+    view.emit("touchstart");
+    view.scroll(500);
+    // Владелец вернулся к низу, но палец ещё на ленте.
+    view.scroll(660);
+    expect(controller.pinned).toBe(false);
+    (view.el as unknown as { scrollHeight: number }).scrollHeight = 1230;
+    controller.onContentChange("resize");
+    expect(view.el.scrollTop).toBe(660);
+    view.emit("touchend");
+    expect(controller.pinned).toBe(true);
+  });
 });
