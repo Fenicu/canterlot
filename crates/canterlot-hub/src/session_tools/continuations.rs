@@ -692,6 +692,24 @@ async fn resume_job_in_tx(
     let Some(facts) = facts else {
         return drop_in_tx(conn, target, job.id, "session_gone", correlation_id).await;
     };
+    // Остановленное отказом входа исполнение начинает заново; пауза `fatal_error` и
+    // удержание `NoLiveExecution` — это и есть отказ, с которым владелец борется входом.
+    // Остальные паузы и удержания остаются и по-прежнему мешают.
+    let restarting = kind == ResumeKind::Login
+        && matches!(
+            facts.execution_state.as_str(),
+            "failed" | "stopped" | "owner_lost"
+        );
+    let paused = facts
+        .pause_reasons
+        .0
+        .iter()
+        .any(|reason| !(restarting && *reason == PauseReason::FatalError));
+    let held = facts
+        .hold_reasons
+        .0
+        .iter()
+        .any(|reason| !(restarting && *reason == HoldReason::NoLiveExecution));
     let slot = RunSlot::from_columns(
         &facts.run_slot,
         facts.run_slot_input_id,
@@ -723,13 +741,22 @@ async fn resume_job_in_tx(
         // устареть, а удачный или чужой ход не должен получить «владелец вошёл снова».
         Some("not_auth_failure")
     } else if !facts.current_generation
-        || facts.execution_state != "running"
         || crate::rewinds::fenced(&mut *conn, facts.execution_id).await?
     {
         Some("execution_changed")
+    } else if facts.execution_state != "running"
+        && !(kind == ResumeKind::Login
+            && matches!(
+                facts.execution_state.as_str(),
+                "failed" | "stopped" | "owner_lost"
+            ))
+    {
+        // Остановленное отказом входа исполнение продолжение начинает заново; всё
+        // остальное не в `running` — это чужое вмешательство.
+        Some("execution_changed")
     } else if facts.queued || slot != RunSlot::Free {
         Some("queue_busy")
-    } else if !facts.pause_reasons.0.is_empty() || !facts.hold_reasons.0.is_empty() {
+    } else if paused || held {
         Some("queue_held")
     } else {
         None
@@ -807,6 +834,58 @@ async fn resume_job_in_tx(
         }
         Machine::Unknown => {
             return drop_in_tx(conn, target, job.id, "machine_unavailable", correlation_id).await;
+        }
+    }
+    // Исполнение, остановленное отказом входа, начинается заново тем же путём, что
+    // ручное «Продолжить»: сначала старт, затем ввод продолжения.
+    if restarting {
+        use crate::executions::ExecutionError;
+        // Строка пары провайдера могла не понадобиться прежнему исполнению: ручной
+        // «Продолжить» создаёт её до очереди, а здесь очередь уже занята. Создаём её без
+        // замка, чтобы старт взял свободную строку, а занятую отложил на повтор.
+        let harness: String = sqlx::query_scalar("select harness from conversations where id=$1")
+            .bind(target)
+            .fetch_one(&mut *conn)
+            .await?;
+        if let Some(provider) = canterlot_proto::harness::provider_of(&harness) {
+            let account = crate::limits::harness_account(conn, facts.machine_id, &harness).await?;
+            sqlx::query(
+                "insert into provider_limits(provider,account) values($1,$2)
+                 on conflict do nothing",
+            )
+            .bind(provider)
+            .bind(&account)
+            .execute(&mut *conn)
+            .await?;
+        }
+        match crate::executions::start_held_in_tx(conn, facts.owner_id, target, correlation_id)
+            .await
+        {
+            Ok(_) => {
+                // Старт оставил паузы как были: отказ входа снят, остальные причины — нет.
+                if facts.pause_reasons.0.contains(&PauseReason::FatalError) {
+                    let mut pauses = facts.pause_reasons.0.clone();
+                    pauses.retain(|reason| *reason != PauseReason::FatalError);
+                    sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
+                        .bind(target)
+                        .bind(Json(&pauses))
+                        .execute(&mut *conn)
+                        .await?;
+                }
+            }
+            // Строку пары провайдера держит другая транзакция: старт ничего не изменил,
+            // задание повторяется, а не теряется.
+            Err(ExecutionError::ProviderBusy) => {
+                return Ok(JobOutcome::Retry {
+                    at: now + TimeDelta::seconds(WAIT_SECONDS),
+                    poll: false,
+                });
+            }
+            Err(ExecutionError::AlreadyLive { .. }) => {}
+            Err(ExecutionError::Db(error)) => return Err(SubmitError::Db(error)),
+            Err(_) => {
+                return drop_in_tx(conn, target, job.id, "execution_changed", correlation_id).await;
+            }
         }
     }
     let category = kind.category(&payload);

@@ -914,6 +914,72 @@ async fn allow_resume(pool: &PgPool, machine: Uuid, resume: bool) {
 }
 
 #[tokio::test]
+async fn a_turn_stopped_by_the_auth_diagnostic_is_restarted_and_continued() -> TestResult {
+    let (pool, mut run) = login_fixture().await;
+    failed_run(&mut run, &pool).await;
+    let machine = run.seed.machine_id;
+    let now = Utc::now();
+    // `provider.auth` останавливает исполнение: это упавший ход, а не живой, и ручное
+    // «Продолжить» начинало бы исполнение заново.
+    canterlot_hub::executions::set_state(
+        &pool,
+        run.execution.execution_id,
+        canterlot_hub::model::ExecutionState::Stopping,
+        None,
+        Uuid::now_v7(),
+    )
+    .await?;
+    canterlot_hub::executions::set_state(
+        &pool,
+        run.execution.execution_id,
+        canterlot_hub::model::ExecutionState::Failed,
+        Some("auth_required"),
+        Uuid::now_v7(),
+    )
+    .await?;
+    assert_eq!(
+        opencode_login::resumable_count(&pool, machine, now).await?,
+        1
+    );
+    allow_resume(&pool, machine, true).await;
+    let mut tx = pool.begin().await.unwrap();
+    opencode_login::schedule_resume_in_tx(&mut tx, machine, now).await?;
+    tx.commit().await.unwrap();
+    let job = resume_job(&pool, &run).await;
+    let mut tx = pool.begin().await.unwrap();
+    let outcome =
+        continuations::run_login_job_in_tx(&mut tx, &job, None, Utc::now(), Uuid::now_v7())
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        matches!(outcome, canterlot_hub::crunch::JobOutcome::Done(_)),
+        "{outcome:?}"
+    );
+    let latest: i64 =
+        sqlx::query_scalar("select max(generation) from executions where conversation_id=$1")
+            .bind(run.seed.conversation_id)
+            .fetch_one(&pool)
+            .await?;
+    assert!(
+        latest > run.execution.generation,
+        "the stopped execution is started again"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from inputs where conversation_id=$1
+               and origin->>'kind'='login_resume'",
+        )
+        .bind(run.seed.conversation_id)
+        .fetch_one(&pool)
+        .await?,
+        1,
+        "the continuation input goes to the new execution"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_login_resume_job_stops_when_the_toggle_went_off() -> TestResult {
     let (pool, mut run) = login_fixture().await;
     failed_run(&mut run, &pool).await;
