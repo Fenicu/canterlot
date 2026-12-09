@@ -1118,8 +1118,91 @@ pub(crate) async fn revalidate_start_in_tx(
     conversation_id: Uuid,
     capabilities: &[String],
 ) -> Result<Option<BranchStartReason>, sqlx::Error> {
+    let Some(row) = native_branch_start(conn, conversation_id).await? else {
+        return Ok(None);
+    };
+    let decision = decide(
+        &mut *conn,
+        row.source,
+        row.input,
+        &row.harness,
+        &row.model,
+        row.machine_id,
+        capabilities,
+    )
+    .await?;
+    let Some(reason) = decision.reason else {
+        return Ok(None);
+    };
+    flip_start_to_text_in_tx(conn, conversation_id, reason).await?;
+    Ok(Some(reason))
+}
+
+/// Уже выданный старт перед повторной отправкой: возможность могла пропасть (воркер
+/// понизили), а точка — устареть (откат источника, новая квитанция). `None` — прежний
+/// рецепт ещё верен; `Some(None)` — ветка идёт текстом; `Some(Some(recipe))` — рецепт
+/// заменяется новым. Payload повторной команды нельзя менять в том же номере попытки:
+/// воркер счёл бы её повтором уже применённой, поэтому вызывающий переиздаёт команду.
+pub(crate) async fn reconcile_claimed_start_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    capabilities: &[String],
+    current: &ForkRecipe,
+) -> Result<Option<Option<ForkRecipe>>, sqlx::Error> {
+    let Some(row) = native_branch_start(conn, conversation_id).await? else {
+        return Ok(None);
+    };
+    let decision = decide(
+        &mut *conn,
+        row.source,
+        row.input,
+        &row.harness,
+        &row.model,
+        row.machine_id,
+        capabilities,
+    )
+    .await?;
+    match decision.recipe {
+        Some(recipe) if recipe == *current => Ok(None),
+        Some(recipe) => {
+            sqlx::query(
+                "update conversation_branches
+                    set fork_harness=$2, fork_native_session_id=$3, fork_cut=$4
+                  where conversation_id=$1 and start_path='native'",
+            )
+            .bind(conversation_id)
+            .bind(&recipe.harness)
+            .bind(&recipe.native_session_id)
+            .bind(&recipe.cut)
+            .execute(&mut *conn)
+            .await?;
+            Ok(Some(Some(recipe)))
+        }
+        None => {
+            let reason = decision
+                .reason
+                .unwrap_or(BranchStartReason::CapabilityMissing);
+            flip_start_to_text_in_tx(conn, conversation_id, reason).await?;
+            Ok(Some(None))
+        }
+    }
+}
+
+/// Сохранённый старт нативной ветки с источником: без источника перепроверять нечего.
+struct NativeStart {
+    source: Uuid,
+    input: Uuid,
+    harness: String,
+    model: String,
+    machine_id: Uuid,
+}
+
+async fn native_branch_start(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<Option<NativeStart>, sqlx::Error> {
     #[derive(sqlx::FromRow)]
-    struct BranchStart {
+    struct Row {
         source_conversation_id: Option<Uuid>,
         source_input_id: Option<Uuid>,
         start_path: String,
@@ -1127,7 +1210,7 @@ pub(crate) async fn revalidate_start_in_tx(
         model: String,
         machine_id: Uuid,
     }
-    let row: Option<BranchStart> = sqlx::query_as(
+    let row: Option<Row> = sqlx::query_as(
         "select b.source_conversation_id,b.source_input_id,b.start_path,
                 c.harness,c.model,c.machine_id
            from conversation_branches b join conversations c on c.id=b.conversation_id
@@ -1142,23 +1225,24 @@ pub(crate) async fn revalidate_start_in_tx(
     if BranchStartPath::parse(&row.start_path) != BranchStartPath::Native {
         return Ok(None);
     }
-    let (Some(source), Some(input_id)) = (row.source_conversation_id, row.source_input_id) else {
+    let (Some(source), Some(input)) = (row.source_conversation_id, row.source_input_id) else {
         return Ok(None);
     };
-    let (harness, model, machine_id) = (row.harness, row.model, row.machine_id);
-    let decision = decide(
-        &mut *conn,
+    Ok(Some(NativeStart {
         source,
-        input_id,
-        &harness,
-        &model,
-        machine_id,
-        capabilities,
-    )
-    .await?;
-    let Some(reason) = decision.reason else {
-        return Ok(None);
-    };
+        input,
+        harness: row.harness,
+        model: row.model,
+        machine_id: row.machine_id,
+    }))
+}
+
+/// Путь ветки становится текстовым: рецепт больше не предлагается ни одной выдачей.
+async fn flip_start_to_text_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    reason: BranchStartReason,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "update conversation_branches
             set start_path='text', start_reason=$2, fork_harness=null,
@@ -1173,7 +1257,7 @@ pub(crate) async fn revalidate_start_in_tx(
         .bind(conversation_id)
         .execute(&mut *conn)
         .await?;
-    Ok(Some(reason))
+    Ok(())
 }
 
 /// Первый блок первого ввода: предисловие, история и подводка к словам владельца.

@@ -713,7 +713,7 @@ async fn a_recreated_start_keeps_the_recipe_until_acceptance(pool: PgPool) {
     assert!(start.get("fork_recipe").is_none(), "{start}");
 }
 
-async fn dispatch_revalidates_only_a_recipe_on_a_fresh_claim(pool: PgPool) {
+async fn dispatch_reconciles_a_claimed_start_before_resending(pool: PgPool) {
     let n = Native::new(pool).await;
     let (branch, _) = n.branched("продолжай").await;
     let (command, _, _) = n.start_command(branch).await;
@@ -730,21 +730,15 @@ async fn dispatch_revalidates_only_a_recipe_on_a_fresh_claim(pool: PgPool) {
     assert!(first.newly_claimed);
     assert_eq!(first.row.payload["fork_recipe"]["cut"], CUT);
     assert_eq!(n.path(branch).await.0, "native");
-    // Повторный захват уже мог уйти в транспорт: payload и путь не меняются даже без
-    // возможности, решение оставит сборка команды.
-    let second = claim_for_send_with_capabilities(&n.f.pool, &row, &caps_without_fork())
+    // Повторный захват с той же возможностью: рецепт ещё верен, команда не переиздаётся.
+    let second = claim_for_send_with_capabilities(&n.f.pool, &row, &claude_caps())
         .await
         .unwrap()
         .unwrap();
     assert!(!second.newly_claimed);
     assert_eq!(second.row.payload["fork_recipe"]["cut"], CUT);
-    assert_eq!(n.path(branch).await.0, "native");
-    // Новый свежий захват без возможности: ветка становится текстовой, рецепт снимается.
-    sqlx::query("update commands set dispatch_claimed_at=null where id=$1")
-        .bind(command)
-        .execute(&n.f.pool)
-        .await
-        .unwrap();
+    // Возможность пропала (воркер понизили): старый payload уже мог уйти воркеру, поэтому
+    // рецепт снимается вместе с новой попыткой — иначе воркер счёл бы команду повтором.
     let third = claim_for_send_with_capabilities(&n.f.pool, &row, &caps_without_fork())
         .await
         .unwrap()
@@ -755,7 +749,61 @@ async fn dispatch_revalidates_only_a_recipe_on_a_fresh_claim(pool: PgPool) {
         "{}",
         third.row.payload
     );
+    assert_eq!(third.row.dispatch_attempt, row.dispatch_attempt + 1);
     assert_eq!(n.path(branch).await.0, "text");
+    let stored: (i32, Option<Value>) =
+        sqlx::query_as("select dispatch_attempt, payload->'fork_recipe' from commands where id=$1")
+            .bind(command)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, (row.dispatch_attempt + 1, None));
+}
+
+async fn dispatch_reconciles_a_stale_cut_in_a_claimed_start(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, _) = n.branched("продолжай").await;
+    let (command, _, _) = n.start_command(branch).await;
+    let row: CommandRow = sqlx::query_as("select * from commands where id=$1")
+        .bind(command)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    claim_for_send_with_capabilities(&n.f.pool, &row, &claude_caps())
+        .await
+        .unwrap()
+        .unwrap();
+    // Квитанция переписала точку: прежний рецепт устарел.
+    sqlx::query("update input_fork_cuts set cut='fresh-cut' where input_id=$1")
+        .bind(n.input)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    let again = claim_for_send_with_capabilities(&n.f.pool, &row, &claude_caps())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(again.newly_claimed);
+    assert_eq!(again.row.payload["fork_recipe"]["cut"], "fresh-cut");
+    assert_eq!(again.row.dispatch_attempt, row.dispatch_attempt + 1);
+    let (native, cut): (Option<String>, Option<String>) = sqlx::query_as(
+        "select fork_native_session_id,fork_cut from conversation_branches where conversation_id=$1",
+    )
+    .bind(branch)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(native.as_deref(), Some(NATIVE_SESSION));
+    assert_eq!(cut.as_deref(), Some("fresh-cut"));
+    let execution: Option<String> = sqlx::query_scalar(
+        "select fork_recipe->>'cut' from executions where conversation_id=$1
+          order by generation desc limit 1",
+    )
+    .bind(branch)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(execution.as_deref(), Some("fresh-cut"));
 }
 
 async fn fork_failed_before_transmission_recreates_as_text(pool: PgPool) {
@@ -2053,7 +2101,8 @@ async fn native_branch_table() {
         a_recreated_start_keeps_the_recipe_until_acceptance,
         acceptance_persists_the_consumed_recipe,
         a_rewind_of_an_accepted_native_branch_starts_text,
-        dispatch_revalidates_only_a_recipe_on_a_fresh_claim,
+        dispatch_reconciles_a_claimed_start_before_resending,
+        dispatch_reconciles_a_stale_cut_in_a_claimed_start,
         an_accepted_child_is_not_revalidated_by_a_later_start,
         an_unconfirmed_first_input_refuses_a_new_start,
         fork_failed_before_transmission_recreates_as_text,

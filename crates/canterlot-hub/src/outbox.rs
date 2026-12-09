@@ -947,7 +947,7 @@ async fn claim_for_send_inner(
     capabilities: Option<&[String]>,
 ) -> Result<Option<Claim>, sqlx::Error> {
     let id = row.id;
-    let attempt = row.dispatch_attempt;
+    let mut attempt = row.dispatch_attempt;
     let conversation_id = row.conversation_id;
     let kind = row.kind.clone();
     let execution_id = row.execution_id;
@@ -963,14 +963,16 @@ async fn claim_for_send_inner(
                 .execute(&mut *conn)
                 .await?;
             }
-            // Перепроверка нужна только старту, который несёт рецепт форка, и только на
-            // свежем захвате: повторный захват мог уже уйти в транспорт, и менять его payload
-            // нельзя. Дальше такую команду решает защита при сборке (`to_proto_with_capability`).
+            // Перепроверка старта с рецептом форка. Свежий захват ещё не уходил воркеру:
+            // его payload можно поправить на месте. Повторный захват мог уже уйти, поэтому
+            // исправленный рецепт идёт только с новой попыткой — воркер отличает её от
+            // применённой команды по номеру. Без новой попытки он счёл бы изменения повтором
+            // и оставил прежний рецепт (или отказал бы `capability_missing`).
             if kind == "start_execution"
                 && let Some(conversation_id) = conversation_id
             {
-                let pending: Option<(bool, Value)> = sqlx::query_as(
-                    "select dispatch_claimed_at is null, payload from commands
+                let pending: Option<(bool, i32, Value)> = sqlx::query_as(
+                    "select dispatch_claimed_at is null, dispatch_attempt, payload from commands
                       where id=$1 and dispatch_attempt=$2 and delivery_state='pending'
                       for update",
                 )
@@ -978,31 +980,74 @@ async fn claim_for_send_inner(
                 .bind(attempt)
                 .fetch_optional(&mut *conn)
                 .await?;
-                if let Some((fresh, payload)) = pending
-                    && fresh
-                    && payload.pointer("/fork_recipe").is_some()
+                if let Some((fresh, pending_attempt, payload)) = pending
+                    && let Some(current) = payload
+                        .get("fork_recipe")
+                        .and_then(crate::executions::ForkRecipe::from_json)
                 {
                     let Some(capabilities) = capabilities.as_deref() else {
                         // Возможности соединения неизвестны: пусть команда достанется
                         // следующему обходу, а не перепроверке против пустого набора.
                         return Ok(None);
                     };
-                    if crate::branches::revalidate_start_in_tx(
-                        &mut *conn,
-                        conversation_id,
-                        capabilities,
-                    )
-                    .await?
-                    .is_some()
+                    if fresh {
+                        if crate::branches::revalidate_start_in_tx(
+                            &mut *conn,
+                            conversation_id,
+                            capabilities,
+                        )
+                        .await?
+                        .is_some()
+                        {
+                            // Ветка стала текстовой: рецепт больше не отправляется ни этой
+                            // выдачей, ни повторной. Путь в ветке уже переписан перепроверкой.
+                            sqlx::query(
+                                "update commands set payload = payload - 'fork_recipe' where id=$1",
+                            )
+                            .bind(id)
+                            .execute(&mut *conn)
+                            .await?;
+                        }
+                    } else if let Some(replacement) =
+                        crate::branches::reconcile_claimed_start_in_tx(
+                            &mut *conn,
+                            conversation_id,
+                            capabilities,
+                            &current,
+                        )
+                        .await?
                     {
-                        // Ветка стала текстовой: рецепт больше не отправляется ни этой
-                        // выдачей, ни повторной. Путь в ветке уже переписан перепроверкой.
+                        let mut payload = payload;
+                        match replacement {
+                            Some(recipe) => {
+                                payload["fork_recipe"] = recipe.to_json();
+                                if let Some(execution_id) = execution_id {
+                                    sqlx::query("update executions set fork_recipe=$2 where id=$1")
+                                        .bind(execution_id)
+                                        .bind(sqlx::types::Json(recipe.to_json()))
+                                        .execute(&mut *conn)
+                                        .await?;
+                                }
+                            }
+                            None => {
+                                if let Some(map) = payload.as_object_mut() {
+                                    map.remove("fork_recipe");
+                                }
+                            }
+                        }
                         sqlx::query(
-                            "update commands set payload = payload - 'fork_recipe' where id=$1",
+                            "update commands set payload=$3, dispatch_attempt=dispatch_attempt+1,
+                                    dispatch_claimed_at=null, last_status=null, last_status_rank=0,
+                                    result=null, stored_at=null, machine_stored_at_ms=null,
+                                    completed_at=null
+                              where id=$1 and dispatch_attempt=$2 and delivery_state='pending'",
                         )
                         .bind(id)
+                        .bind(pending_attempt)
+                        .bind(&payload)
                         .execute(&mut *conn)
                         .await?;
+                        attempt = pending_attempt + 1;
                     }
                 }
             }
