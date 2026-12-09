@@ -108,8 +108,7 @@
       <span class="l2">
         <span class="activity" data-tone={line.tone} data-preview={line.preview ? '' : undefined}>
           <span class="sr-only">{vendor ? VENDOR_TITLES[vendor] : ''}</span>
-          {#if line.live}<span class="live" aria-hidden="true"></span>{/if}<span class="text" use:swapOn={{ text: line.text, key: `${mark.state}:${line.tone}` }}></span>
-          {#if line.who}<span class="who" title={modelNote}>· {line.who}</span>{/if}
+          {#if line.who}<span class="who" title={modelNote}>{line.who}</span><span class="sep" aria-hidden="true">·</span>{/if}{#if line.live}<span class="live" aria-hidden="true"></span>{/if}<span class="text" use:swapOn={{ text: line.text, key: `${mark.state}:${line.tone}` }}></span>
         </span>
         {#if depth > 0 && item.working_ms && !line.timed}
           <span class="worked" data-worked title={`работала ${fmt.durationCoarse(item.working_ms)}`}><span class="sr-only">{workedPrefix}</span>{fmt.durationCoarse(item.working_ms)}</span>
@@ -153,10 +152,11 @@
   .title { flex: 1; min-width: 0; overflow: hidden; font-weight: var(--weight-semibold); text-overflow: ellipsis; white-space: nowrap; }
   time { flex: none; color: var(--time); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
   .activity { flex: 1; min-width: 0; overflow: hidden; color: var(--muted); font-size: var(--fs-meta); white-space: nowrap; display: flex; align-items: baseline; gap: var(--s1); }
-  /* Состояние занимает ровно свою ширину: короткий статус не добивается отступом до хвоста. */
-  .text { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
-  /* Хвост «модель · машина» забирает остаток и сжимается первым. */
-  .who { flex: 1 1 0; min-width: 0; overflow: hidden; color: var(--secondary); text-overflow: ellipsis; }
+  /* Модель стоит первой и держит свою ширину, но не занимает больше половины строки. */
+  .who { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; color: var(--secondary); text-overflow: ellipsis; }
+  .sep { flex: none; }
+  /* Состояние забирает остаток и сжимается первым. */
+  .text { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
   .activity[data-tone='accent'] .text { color: var(--accent-link); }
   /* Связь пропала: живой акцент замирает вместе с часами, слово остаётся. */
   :global([data-stale]) .activity[data-tone='accent'] .text { color: var(--muted); }
@@ -193,7 +193,7 @@
   :global([data-layout='phone']) .title { font-size: var(--fs-input); }
   /* Состояние важнее размера: 12 px хватает, чтобы «Ждёт разрешения · Bash · 12 мин» влезло на 360 px даже со счётчиком. */
   :global([data-layout='phone']) .activity { font-size: var(--fs-sm); }
-  /* На телефоне строка отдаёт состояние первой: отступы уже, чтобы «Ждёт разрешения · Bash · 12 мин» влезло целиком. */
+  /* На телефоне отступы уже, чтобы «модель · Ждёт разрешения · Bash · 12 мин» влезло целиком. */
   :global([data-layout='phone']) .row:not(.child) a { gap: var(--s4); padding-inline-start: var(--s4); }
   /* Делегированная сессия: компактная строка под родителем. */
   .row.child a { gap: var(--s4); min-height: calc(var(--avatar-small) + var(--s5)); padding-block: var(--s2); }
