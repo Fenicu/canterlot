@@ -57,6 +57,18 @@ pub struct InstallState {
     /// Группа сокета речи: контейнер получает её в `group_add`, когда она не равна его gid.
     #[serde(default)]
     pub speech_gid: Option<u32>,
+    /// Каталог данных, унаследованный от нативной установки: монтируется в контейнер по
+    /// тому же пути, чтобы хаб писал в те же файлы и после переноса.
+    #[serde(default)]
+    pub attachments_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub geoip_dir: Option<PathBuf>,
+    /// Файл ключа уведомлений (Gotify), смонтированный только на чтение.
+    #[serde(default)]
+    pub notify_token_file: Option<PathBuf>,
+    /// Каталог внешнего манифеста, записанный установкой: проверяется против раскладки.
+    #[serde(default)]
+    pub manifest_dir: Option<PathBuf>,
     pub hub_uid: u32,
     pub hub_gid: u32,
     #[serde(default)]

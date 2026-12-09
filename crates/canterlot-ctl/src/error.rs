@@ -114,6 +114,20 @@ pub enum CtlError {
     NativeConfigUnsupported(String),
     #[error("native_config_invalid: {0}")]
     NativeConfigInvalid(String),
+    #[error("native_config_changed: {0}")]
+    NativeConfigChanged(String),
+    #[error(
+        "adopt_no_native_install: no native canterlot hub is installed here (no /etc/canterlot/hub.toml or /opt/canterlot/current/bin/canterlot-hub); use `canterlot install` on a fresh host"
+    )]
+    AdoptNoNative,
+    #[error(
+        "already_adopted: this host already runs the installer stack; use `canterlot status` and `canterlot update`"
+    )]
+    AlreadyAdopted,
+    #[error(
+        "forward_only: the adopt is committed after admit; there is no way back (docs/deploy/release-archives.md)"
+    )]
+    ForwardOnly,
     #[error("cancelled")]
     Cancelled,
     #[error(

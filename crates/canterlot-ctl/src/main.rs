@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use canterlot_ctl::{
+    adopt,
     cli::{Cli, Command, TlsCommand, UpdaterCommand},
     error::CtlError,
     hub_update::{HostRoute, host_route, update},
@@ -102,7 +103,19 @@ async fn run(cli: Cli) -> Result<bool, CtlError> {
             print!("{report}");
             Ok(true)
         }
-        Command::Adopt => Err(CtlError::NotImplemented("adopt")),
+        Command::Adopt(args) => {
+            let report = adopt::adopt(
+                &args,
+                &layout,
+                &runner,
+                &ReleaseSource::default(),
+                &Host::from_env(),
+            )
+            .await?;
+            let ok = report.succeeded();
+            print!("{report}");
+            Ok(ok)
+        }
         Command::Update(args) => {
             // Обычный пользователь обновляет свой воркер, sudo — весь хост хаба.
             let worker_layout = user_layout();

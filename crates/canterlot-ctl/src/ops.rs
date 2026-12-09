@@ -83,6 +83,34 @@ pub struct DbIdentity {
     pub owner_id: Uuid,
 }
 
+/// Что `canterlot adopt` знает о нативной установке и перенесённой базе: с этими
+/// фактами продолжение после сбоя не снимает второй дамп и не восстанавливает дважды.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AdoptDetails {
+    /// Отпечаток нативных настроек: продолжение сверяет его, чтобы не переносить
+    /// изменившуюся установку по старой записи.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
+    /// Тождество нативной базы до переноса (кластер и база — источника).
+    #[serde(default)]
+    pub source_identity: Option<DbIdentity>,
+    /// Тождество базы в compose после восстановления (кластер compose).
+    #[serde(default)]
+    pub moved_identity: Option<DbIdentity>,
+    /// Кластер compose: по нему проверяется, что удаляется именно служебная база.
+    #[serde(default)]
+    pub compose_system_identifier: Option<String>,
+    /// Маркер завершённого `pg_restore`: повтор не восстанавливает дамп второй раз.
+    #[serde(default)]
+    pub restore_marker: Option<PathBuf>,
+    /// Откуда взяты деревья прежних сборок PWA для слияния чанков.
+    #[serde(default)]
+    pub previous_web: Option<PathBuf>,
+    /// Версия нативного бинаря, названная им самим.
+    #[serde(default)]
+    pub native_version: Option<String>,
+}
+
 /// Подробности обновления хаба, нужные продолжению после сбоя: всё, что откат и проверка
 /// восстановленной базы должны знать о состоянии до обновления.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -115,6 +143,9 @@ pub struct OpDetails {
     /// знал, что можно удалить `--purge`.
     #[serde(default)]
     pub created_paths: Vec<PathBuf>,
+    /// Перенос нативной установки: источник, перенесённая база, маркер восстановления.
+    #[serde(default)]
+    pub adopt: AdoptDetails,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

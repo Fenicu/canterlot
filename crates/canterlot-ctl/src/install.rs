@@ -31,7 +31,7 @@ use crate::{
 };
 
 /// uid пользователя postgres в официальном образе на Debian.
-const POSTGRES_UID: u32 = 999;
+pub(crate) const POSTGRES_UID: u32 = 999;
 const MIN_FREE_BYTES: u64 = 5_000_000_000;
 const MIN_GLIBC: (u32, u32) = (2, 41);
 
@@ -359,6 +359,10 @@ fn answers(args: &InstallArgs, host: &Host) -> Result<InstallState, CtlError> {
         worker_home: None,
         speech_socket,
         speech_gid,
+        attachments_dir: None,
+        geoip_dir: None,
+        notify_token_file: None,
+        manifest_dir: None,
         hub_uid: HUB_UID,
         hub_gid: HUB_GID,
         created_paths: Vec::new(),
@@ -476,7 +480,7 @@ fn db_password(url: &str) -> Result<String, CtlError> {
         .ok_or_else(|| CtlError::BadOutput("db.url".into()))
 }
 
-fn role_sql(password: &str) -> String {
+pub(crate) fn role_sql(password: &str) -> String {
     // Пароль — hex, кавычки в нём невозможны; идёт только через stdin psql.
     format!(
         "SELECT 'CREATE ROLE canterlot LOGIN' WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'canterlot')\\gexec\n\
@@ -504,7 +508,7 @@ fn merge_created(paths: &mut Vec<PathBuf>, candidate: &Path) {
 
 /// Список сразу пишется в запись операции: если установка прервётся между созданием
 /// каталога и сохранением install.toml, повтор знает, что именно создал первый запуск.
-fn remember(
+pub(crate) fn remember(
     layout: &Layout,
     state: &mut InstallState,
     rec: &mut OpRecord,
@@ -650,7 +654,11 @@ fn write_hub_files(
     })
 }
 
-async fn chown(runner: &dyn Runner, owner: &str, paths: &[PathBuf]) -> Result<(), CtlError> {
+pub(crate) async fn chown(
+    runner: &dyn Runner,
+    owner: &str,
+    paths: &[PathBuf],
+) -> Result<(), CtlError> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -662,7 +670,7 @@ async fn chown(runner: &dyn Runner, owner: &str, paths: &[PathBuf]) -> Result<()
     Ok(())
 }
 
-fn install_self(layout: &Layout, host: &Host) -> Result<Option<PathBuf>, CtlError> {
+pub(crate) fn install_self(layout: &Layout, host: &Host) -> Result<Option<PathBuf>, CtlError> {
     let Some(exe) = &host.self_exe else {
         return Ok(None);
     };

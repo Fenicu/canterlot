@@ -11,7 +11,7 @@ use crate::{
     stack::{psql, run_ok, stdout},
 };
 
-const IDENTITY_SQL: &str = "select (select system_identifier from pg_control_system()), \
+pub const IDENTITY_SQL: &str = "select (select system_identifier from pg_control_system()), \
      (select oid from pg_database where datname = current_database()), \
      installation_id, restore_generation, owner_id from installation;\n";
 
@@ -46,6 +46,45 @@ pub fn check_identity(expected: &DbIdentity, got: &DbIdentity) -> Result<(), Ctl
 struct Manifest {
     #[serde(default)]
     restore_in_progress: bool,
+}
+
+/// Идентификаторы внешнего манифеста: с ними сверяется база перед запуском на ней хаба.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ManifestIds {
+    pub installation_id: uuid::Uuid,
+    pub restore_generation: uuid::Uuid,
+}
+
+/// Читает манифест и отвергает незавершённое восстановление.
+pub fn manifest_ids(path: &std::path::Path) -> Result<ManifestIds, CtlError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(CtlError::Other(format!(
+                "manifest_missing: {}",
+                path.display()
+            )));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let doc: toml::Table = toml::from_str(&text)?;
+    if doc
+        .get("restore_in_progress")
+        .and_then(toml::Value::as_bool)
+        == Some(true)
+    {
+        return Err(CtlError::RestoreInProgress);
+    }
+    let id = |key: &str| -> Result<uuid::Uuid, CtlError> {
+        doc.get(key)
+            .and_then(toml::Value::as_str)
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| CtlError::BadOutput(format!("manifest {key}")))
+    };
+    Ok(ManifestIds {
+        installation_id: id("installation_id")?,
+        restore_generation: id("restore_generation")?,
+    })
 }
 
 pub fn parse_identity(line: &str) -> Result<DbIdentity, CtlError> {
@@ -84,6 +123,16 @@ pub async fn db_identity(runner: &dyn Runner, layout: &Layout) -> Result<DbIdent
     db_identity_of(runner, layout, "canterlot").await
 }
 
+/// Тождество из произвольной команды `psql` (нативный кластер, compose, служебная база).
+pub async fn db_identity_cmd(
+    runner: &dyn Runner,
+    label: &str,
+    cmd: crate::runner::Cmd,
+) -> Result<DbIdentity, CtlError> {
+    let out = run_ok(runner, label, cmd).await?;
+    parse_identity(&stdout(&out))
+}
+
 /// Тождество произвольной базы кластера без проверки манифеста: так откат читает
 /// восстановленную копию до того, как она станет `canterlot`.
 pub async fn db_identity_of(
@@ -91,13 +140,12 @@ pub async fn db_identity_of(
     layout: &Layout,
     database: &str,
 ) -> Result<DbIdentity, CtlError> {
-    let out = run_ok(
+    db_identity_cmd(
         runner,
         "psql identity",
         psql(layout, database, IDENTITY_SQL),
     )
-    .await?;
-    parse_identity(&stdout(&out))
+    .await
 }
 
 #[cfg(test)]

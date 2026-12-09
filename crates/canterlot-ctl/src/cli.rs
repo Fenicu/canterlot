@@ -98,7 +98,8 @@ impl Cli {
 pub enum Command {
     Install(InstallArgs),
     Join(JoinArgs),
-    Adopt,
+    /// Перенести нативную установку хаба в раскладку установщика.
+    Adopt(AdoptArgs),
     Update(UpdateArgs),
     Uninstall(UninstallArgs),
     Status(StatusArgs),
@@ -170,6 +171,43 @@ pub struct JoinArgs {
     /// Каталог уже скачанного выпуска: сеть не используется, версия берётся из каталога.
     #[arg(long, conflicts_with = "version")]
     pub from_dir: Option<PathBuf>,
+}
+
+/// Фазы `canterlot adopt`. Аргумент необязателен: без него выполняются подготовка и окно
+/// (до точки фиксации), а `admit`/`abort` остаются отдельными решениями владельца.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default, Serialize, Deserialize)]
+pub enum AdoptPhase {
+    /// Подготовка и окно до точки фиксации: нативный хаб остаётся единственным живым.
+    #[default]
+    Run,
+    /// Только подготовка: ничего нативного не останавливается.
+    Prepare,
+    /// Окно: ограждение, остановка нативного хаба, дамп, перенос базы и проверки.
+    Switch,
+    /// Точка фиксации: снять обслуживание, опубликовать gRPC, погасить нативные юниты.
+    Admit,
+    /// Вернуть нативную установку; только до admit.
+    Abort,
+    /// Что записано в текущей операции переноса.
+    Status,
+}
+
+#[derive(Debug, Args, Clone, PartialEq, Default)]
+pub struct AdoptArgs {
+    #[arg(value_enum, default_value_t = AdoptPhase::Run)]
+    pub phase: AdoptPhase,
+    /// Выпуск, который ставится в compose; по умолчанию версия нативного хаба.
+    #[arg(long)]
+    pub version: Option<Version>,
+    /// Каталог уже скачанного выпуска: сеть не используется, версия берётся из каталога.
+    #[arg(long, conflicts_with = "version")]
+    pub from_dir: Option<PathBuf>,
+    /// Каталог со старыми сборками PWA с прежнего веб-хоста: их чанки переживут переключение.
+    #[arg(long)]
+    pub previous_web: Option<PathBuf>,
+    /// Точка gRPC, если нативный `grpc_listen` слушает все адреса.
+    #[arg(long)]
+    pub grpc_endpoint: Option<String>,
 }
 
 #[derive(Debug, Args, Clone, PartialEq, Default)]
@@ -322,6 +360,34 @@ mod tests {
                 name: "hub.example.internal".into()
             })
         );
+
+        // `canterlot adopt` без фазы — подготовка и окно; фазы разбираются словами.
+        assert_eq!(
+            Cli::try_parse_from(["canterlot", "adopt"])
+                .unwrap()
+                .command(),
+            Command::Adopt(AdoptArgs::default())
+        );
+        {
+            use crate::cli::AdoptPhase;
+            assert_eq!(AdoptArgs::default().phase, AdoptPhase::Run);
+            let adopt = Cli::try_parse_from([
+                "canterlot",
+                "adopt",
+                "switch",
+                "--previous-web",
+                "/srv/old-web",
+            ])
+            .unwrap();
+            match adopt.command() {
+                Command::Adopt(args) => {
+                    assert_eq!(args.phase, AdoptPhase::Switch);
+                    assert_eq!(args.previous_web, Some(PathBuf::from("/srv/old-web")));
+                }
+                other => panic!("expected adopt, got {other:?}"),
+            }
+            assert!(Cli::try_parse_from(["canterlot", "adopt", "later"]).is_err());
+        }
 
         // Служебная команда сборки образа web не показывается в помощи, но разбирается.
         assert_eq!(

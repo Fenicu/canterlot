@@ -30,6 +30,10 @@ pub const DEFAULT_GRPC_PORT: u16 = 7443;
 pub const EXTERNAL_BACKEND_PORT: u16 = 8080;
 /// Где Caddy установщика читает секрет прокси: compose монтирует туда один файл.
 const INSTALLER_PROXY_SECRET: &str = "/run/secrets/canterlot-proxy";
+/// Каталоги данных раскладки установщика; унаследованные пути совпадают с ними и не
+/// монтируются второй раз.
+const DEFAULT_ATTACHMENTS: &str = "/var/lib/canterlot/hub/attachments";
+const DEFAULT_GEOIP_DIR: &str = "/var/lib/canterlot/hub/geoip";
 /// В образе web секрет лежит в томе `proxy-secret`, смонтированном в `/run/secrets/proxy`:
 /// туда `canterlot-hub bootstrap secrets` пишет файл `secret`.
 const AIO_PROXY_SECRET: &str = "/run/secrets/proxy/secret";
@@ -132,6 +136,26 @@ fn hub_volumes(out: &mut String, s: &InstallState, release: &str, manifest_rw: b
         && let Some(dir) = socket.parent()
     {
         let _ = writeln!(out, "      - {}:{}:ro", dir.display(), dir.display());
+    }
+    // Данные, унаследованные от нативной установки, остаются на своих путях: хаб в
+    // контейнере читает и пишет ровно те файлы, что и нативный. Совпадающий с раскладкой
+    // путь уже смонтирован выше и второй раз не добавляется.
+    let mut mount = |path: &Path, read_only: bool| {
+        let text = path.display().to_string();
+        if text == DEFAULT_ATTACHMENTS || text == DEFAULT_GEOIP_DIR {
+            return;
+        }
+        let ro = if read_only { ":ro" } else { "" };
+        let _ = writeln!(out, "      - {text}:{text}{ro}");
+    };
+    if let Some(dir) = &s.attachments_dir {
+        mount(dir, false);
+    }
+    if let Some(dir) = &s.geoip_dir {
+        mount(dir, false);
+    }
+    if let Some(file) = &s.notify_token_file {
+        mount(file, true);
     }
 }
 

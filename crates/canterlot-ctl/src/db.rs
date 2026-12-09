@@ -62,7 +62,7 @@ impl ScratchDb {
 
 /// Команда, у которой stdout или stdin перенаправлены в файл хоста. Дамп не проходит
 /// через память утилиты; путь — отдельный аргумент `sh`, не часть текста скрипта.
-fn redirect(file: &Path, input: bool, inner: Cmd) -> Cmd {
+pub(crate) fn redirect(file: &Path, input: bool, inner: Cmd) -> Cmd {
     let script = if input {
         "f=$1; shift; exec \"$@\" < \"$f\""
     } else {

@@ -448,6 +448,10 @@ pub fn install_state(root: &Path) -> InstallState {
         worker_home: None,
         speech_socket: None,
         speech_gid: None,
+        attachments_dir: None,
+        geoip_dir: None,
+        notify_token_file: None,
+        manifest_dir: None,
         hub_uid: 980,
         hub_gid: 980,
         created_paths: vec![
