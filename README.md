@@ -27,7 +27,7 @@ curl -fsSLO https://github.com/Fenicu/canterlot/releases/latest/download/compose
 docker compose up -d && docker compose logs init   # ссылка первого входа на http://localhost:8480
 ```
 
-CLI агентов воркер скачивает из npm при первом старте. Вход в провайдеров делается внутри контейнера воркера, для OpenCode — командой `canterlot-worker opencode auth login`. Доступ с телефона, переменные, обновление (в том числе кнопкой в настройках с необязательным `compose.updater.yaml`) и ограничения — в [docs/deploy/compose.md](docs/deploy/compose.md).
+CLI агентов воркер скачивает из npm при первом старте. Вход в провайдеров делается внутри контейнера воркера, для OpenCode — командой `canterlot-worker opencode auth login`; на машине с новым воркером OpenCode можно подключить из приложения на карточке машины. Доступ с телефона, переменные, обновление (в том числе кнопкой в настройках с необязательным `compose.updater.yaml`) и ограничения — в [docs/deploy/compose.md](docs/deploy/compose.md).
 
 Другие способы:
 
