@@ -56,6 +56,8 @@ mod session_accept;
 mod session_api;
 #[path = "it/session_branch.rs"]
 mod session_branch;
+#[path = "it/session_branch_native.rs"]
+mod session_branch_native;
 #[path = "it/session_domains.rs"]
 mod session_domains;
 #[path = "it/session_send.rs"]
