@@ -479,4 +479,111 @@ mod layout {
             assert_eq!(get(secret), None);
         }
     }
+
+    fn build_env(pairs: &[(&str, &str)], layout: &DataLayout) -> Vec<(String, String)> {
+        base_env(env(pairs).into_iter(), layout, Path::new("/t"))
+            .into_iter()
+            .map(|(key, value)| {
+                (
+                    key.to_string_lossy().into_owned(),
+                    value.to_string_lossy().into_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn value<'a>(built: &'a [(String, String)], wanted: &str) -> Option<&'a str> {
+        built
+            .iter()
+            .find(|(key, _)| key == wanted)
+            .map(|(_, value)| value.as_str())
+    }
+
+    #[test]
+    fn tool_caches_use_the_owner_locations() {
+        let layout = DataLayout::for_worker(&OpenCodeConfig::default(), Path::new("/srv/data"));
+        let built = build_env(&[("HOME", "/home/owner")], &layout);
+        for (name, expected) in [
+            ("UV_CACHE_DIR", "/home/owner/.cache/uv"),
+            (
+                "UV_PYTHON_INSTALL_DIR",
+                "/home/owner/.local/share/uv/python",
+            ),
+            ("PIP_CACHE_DIR", "/home/owner/.cache/pip"),
+            ("HF_HOME", "/home/owner/.cache/huggingface"),
+            (
+                "PLAYWRIGHT_BROWSERS_PATH",
+                "/home/owner/.cache/ms-playwright",
+            ),
+            ("GOCACHE", "/home/owner/.cache/go-build"),
+            ("TORCH_HOME", "/home/owner/.cache/torch"),
+        ] {
+            assert_eq!(value(&built, name), Some(expected), "{name}");
+        }
+        // Изоляция самого OpenCode не меняется.
+        assert_eq!(
+            value(&built, "XDG_CACHE_HOME"),
+            Some("/srv/data/opencode/cache")
+        );
+        assert_eq!(
+            value(&built, "XDG_DATA_HOME"),
+            Some("/srv/data/opencode/data")
+        );
+        assert_eq!(
+            value(&built, "XDG_STATE_HOME"),
+            Some("/srv/data/opencode/state")
+        );
+    }
+
+    #[test]
+    fn owner_xdg_roots_come_before_home() {
+        let layout = DataLayout::for_worker(&OpenCodeConfig::default(), Path::new("/srv/data"));
+        let built = build_env(
+            &[
+                ("HOME", "/home/owner"),
+                ("XDG_CACHE_HOME", "/opt/cache"),
+                ("XDG_DATA_HOME", "/opt/data"),
+            ],
+            &layout,
+        );
+        assert_eq!(value(&built, "UV_CACHE_DIR"), Some("/opt/cache/uv"));
+        assert_eq!(
+            value(&built, "UV_PYTHON_INSTALL_DIR"),
+            Some("/opt/data/uv/python")
+        );
+        assert_eq!(
+            value(&built, "PLAYWRIGHT_BROWSERS_PATH"),
+            Some("/opt/cache/ms-playwright")
+        );
+        // Относительный `XDG_CACHE_HOME` инструменты не используют: остаётся `$HOME/.cache`.
+        let built = build_env(
+            &[("HOME", "/home/owner"), ("XDG_CACHE_HOME", "cache")],
+            &layout,
+        );
+        assert_eq!(
+            value(&built, "PIP_CACHE_DIR"),
+            Some("/home/owner/.cache/pip")
+        );
+    }
+
+    #[test]
+    fn parent_tool_cache_values_win() {
+        let layout = DataLayout::for_worker(&OpenCodeConfig::default(), Path::new("/srv/data"));
+        let built = build_env(
+            &[
+                ("HOME", "/home/owner"),
+                ("UV_CACHE_DIR", "/mnt/fast/uv"),
+                ("GOCACHE", "/mnt/fast/go"),
+                ("HF_HOME", "/mnt/fast/hf"),
+            ],
+            &layout,
+        );
+        assert_eq!(value(&built, "UV_CACHE_DIR"), Some("/mnt/fast/uv"));
+        assert_eq!(value(&built, "GOCACHE"), Some("/mnt/fast/go"));
+        assert_eq!(value(&built, "HF_HOME"), Some("/mnt/fast/hf"));
+        assert_eq!(
+            value(&built, "PIP_CACHE_DIR"),
+            Some("/home/owner/.cache/pip")
+        );
+    }
 }

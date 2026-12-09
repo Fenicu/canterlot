@@ -17,6 +17,7 @@ use tokio::{
 };
 
 /// Ровно это наследуется от воркера: ключи провайдеров и служебные переменные отрезаны.
+/// Переменные кешей инструментов разбираются отдельно, в [`TOOL_CACHES`].
 const INHERITED_ENV: [&str; 7] = [
     "PATH",
     "HOME",
@@ -26,6 +27,29 @@ const INHERITED_ENV: [&str; 7] = [
     "XDG_CONFIG_HOME",
     "CARGO_BUILD_JOBS",
 ];
+
+/// Куда инструменты, запускаемые агентом в shell, кладут свои кеши по умолчанию:
+/// переменная, корень владельца (кеш или данные) и подкаталог. Значения совпадают
+/// с умолчаниями самих инструментов, поэтому без нашей изоляции не отличались бы.
+const TOOL_CACHES: [(&str, OwnerRoot, &str); 7] = [
+    ("UV_CACHE_DIR", OwnerRoot::Cache, "uv"),
+    ("UV_PYTHON_INSTALL_DIR", OwnerRoot::Data, "uv/python"),
+    ("PIP_CACHE_DIR", OwnerRoot::Cache, "pip"),
+    ("HF_HOME", OwnerRoot::Cache, "huggingface"),
+    (
+        "PLAYWRIGHT_BROWSERS_PATH",
+        OwnerRoot::Cache,
+        "ms-playwright",
+    ),
+    ("GOCACHE", OwnerRoot::Cache, "go-build"),
+    ("TORCH_HOME", OwnerRoot::Cache, "torch"),
+];
+
+#[derive(Clone, Copy)]
+enum OwnerRoot {
+    Cache,
+    Data,
+}
 
 /// Каталоги canterlot для OpenCode. База, журнал и файлы shell лежат здесь:
 /// база владельца не годится, сервер на ней подхватит чужие исполнения.
@@ -111,6 +135,15 @@ fn env_value<'a>(env: &'a [(OsString, OsString)], key: &str) -> Option<&'a OsStr
         .filter(|value| !value.is_empty())
 }
 
+/// Каталог владельца: `XDG_*_HOME`, если он абсолютный, иначе обычное место под `$HOME`.
+/// Относительный путь инструменты понимают иначе, чем владелец, поэтому он не годится.
+fn owner_root(env: &[(OsString, OsString)], xdg: &str, home_sub: &str) -> Option<PathBuf> {
+    env_value(env, xdg)
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env_value(env, "HOME").map(|home| Path::new(home).join(home_sub)))
+}
+
 // Симлинк не должен скрывать совпадение: путь сравнивается по самому длинному
 // существующему предку.
 fn resolved(path: &Path) -> std::io::Result<PathBuf> {
@@ -164,8 +197,11 @@ pub fn base_env(
     layout: &DataLayout,
     tmp: &Path,
 ) -> Vec<(OsString, OsString)> {
+    let parent: Vec<(OsString, OsString)> = parent.collect();
     let mut env: Vec<(OsString, OsString)> = parent
+        .iter()
         .filter(|(key, _)| INHERITED_ENV.iter().any(|name| key == name))
+        .cloned()
         .collect();
     env.extend([
         ("XDG_DATA_HOME".into(), layout.data_home().into_os_string()),
@@ -180,6 +216,22 @@ pub fn base_env(
         ("TMPDIR".into(), tmp.as_os_str().to_owned()),
         ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
     ]);
+    // Кеши инструментов остаются у владельца: изолированный `XDG_CACHE_HOME` увёл бы
+    // их в данные воркера. Заданное владельцем значение важнее умолчания.
+    let cache = owner_root(&parent, "XDG_CACHE_HOME", ".cache");
+    let data = owner_root(&parent, "XDG_DATA_HOME", ".local/share");
+    for (name, root, sub) in TOOL_CACHES {
+        let value = env_value(&parent, name).map(OsStr::to_owned).or_else(|| {
+            let root = match root {
+                OwnerRoot::Cache => cache.as_ref(),
+                OwnerRoot::Data => data.as_ref(),
+            }?;
+            Some(root.join(sub).into_os_string())
+        });
+        if let Some(value) = value {
+            env.push((name.into(), value));
+        }
+    }
     env
 }
 
