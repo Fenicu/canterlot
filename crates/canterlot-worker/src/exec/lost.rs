@@ -756,6 +756,60 @@ mod tests {
         );
     }
 
+    /// Сверка `Resume` или `Seal` не возвращает признак потери: снимок после неё остаётся
+    /// неполным, поэтому потерянный ввод после рестарта снова получает неопределённость,
+    /// а не возвращается в очередь.
+    #[test]
+    fn preflight_reconciliation_keeps_a_torn_transmission_undetermined() {
+        use canterlot_journal::{Journal, JournalId, JournalOptions, TruncationDecision};
+        use canterlot_proto::worker::v1::InputTransmissionStarted;
+
+        for decision in [TruncationDecision::Resume, TruncationDecision::Seal] {
+            let dir = tempfile::tempdir().unwrap();
+            let sj = dir.path().join("sj");
+            let mut journal =
+                Journal::create(&sj, JournalId(Uuid::now_v7()), JournalOptions::default()).unwrap();
+            journal
+                .append(
+                    &RecordBody {
+                        body: Some(Body::TransmissionStarted(InputTransmissionStarted {
+                            command_id: "sent".into(),
+                            dispatch_attempt: 1,
+                            machine_time_ms: 1,
+                        })),
+                    }
+                    .encode_to_vec(),
+                )
+                .unwrap();
+            journal.append(b"next record").unwrap();
+            drop(journal);
+            let segment = sj.join(format!("seg-{:020}.log", 1));
+            let bytes = std::fs::read(&segment).unwrap();
+            std::fs::write(&segment, &bytes[..bytes.len() - 3]).unwrap();
+
+            // Предполётный снимок только читает: точка обрезки — последняя целая запись.
+            let view = Journal::open_read_only(&sj).unwrap();
+            assert!(view.incomplete());
+            let cut = view.last_seq();
+            drop(view);
+            canterlot_journal::resolve_truncation_at(&sj, cut, decision).unwrap();
+
+            // Рестарт воркера: объявление потерянного журнала снова читает его с диска.
+            let view = Journal::open_read_only(&sj).unwrap();
+            assert!(view.incomplete(), "{decision:?}");
+            let facts = close_commands(
+                &[deliver("sent")],
+                &HashSet::new(),
+                view.incomplete(),
+                "supervisor_died",
+            );
+            assert!(
+                matches!(&facts[..], [Body::AcceptanceUnconfirmed(f)] if f.command_id == "sent"),
+                "{decision:?}: {facts:?}"
+            );
+        }
+    }
+
     #[test]
     fn cancel_and_withdraw_of_an_untransmitted_input_win() {
         let target = |id: &str| (id.to_owned(), 1);

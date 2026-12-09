@@ -1063,6 +1063,38 @@ fn hub_client_provider_offers_post_quantum_hybrid_first() {
     );
 }
 
+/// Запечатанный `SJ` после рестарта не считается расхождением: набор печатей живёт в
+/// файле `sealed`, и объявление потерянного журнала возвращает его до рукопожатия.
+/// Иначе больший курсор хаба уронил бы воркер фатальным `StateDivergence`.
+#[test]
+fn a_sealed_sj_is_not_a_state_divergence_after_a_restart() {
+    let sealed_id = Uuid::now_v7();
+    let hello = Hello {
+        cj_journal_id: Uuid::now_v7().to_string(),
+        cursors: vec![JournalCursor {
+            journal_id: sealed_id.to_string(),
+            first_stored_seq: 1,
+            last_seq: 2,
+            acked_seq_known_to_worker: 2,
+        }],
+        ..Default::default()
+    };
+    let accepted = Accepted {
+        committed: vec![JournalCommitted {
+            journal_id: sealed_id.to_string(),
+            committed_seq: 5,
+        }],
+        ..Default::default()
+    };
+    assert!(matches!(
+        super::data::committed(&hello, &accepted, &HashSet::new()),
+        Err(WorkerError::StateDivergence)
+    ));
+    let sealed = HashSet::from([sealed_id]);
+    let committed = super::data::committed(&hello, &accepted, &sealed).unwrap();
+    assert_eq!(committed.get(&sealed_id), Some(&2));
+}
+
 #[test]
 fn instruction_queue_does_not_displace_a_waiting_request() {
     let mut queue = std::collections::VecDeque::new();
