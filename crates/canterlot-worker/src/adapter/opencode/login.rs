@@ -115,19 +115,56 @@ fn has_device(reply: &Value) -> bool {
         .any(|method| method.get("id").and_then(Value::as_str) == Some("device"))
 }
 
-/// Ждём метод `device`: ранний ответ 404 или 503 — «ещё нет», а не отказ.
-async fn wait_ready(http: &Http) -> Result<(), &'static str> {
+/// Готовность интеграции к входу.
+enum Readiness {
+    Ok,
+    /// Владелец отменил попытку, не дождавшись метода `device`.
+    Cancelled,
+    NotReady,
+}
+
+/// Отмена: `Err` от `changed()` значит, что отправителя больше нет (соединение ушло);
+/// это отмена, а не повод ждать дальше.
+fn is_cancelled(
+    changed: Result<(), watch::error::RecvError>,
+    cancel: &watch::Receiver<bool>,
+) -> bool {
+    changed.is_err() || *cancel.borrow()
+}
+
+/// Ждём метод `device`: ранний ответ 404 или 503 — «ещё нет», а не отказ. Отмена видна
+/// и во время ожидания ответа, и в паузе между опросами.
+async fn wait_ready(http: &Http, cancel: &mut watch::Receiver<bool>) -> Readiness {
     let deadline = tokio::time::Instant::now() + READY_CEILING;
     loop {
-        if let Ok(reply) = http.get(INTEGRATION, REQUEST_WAIT).await
-            && has_device(&reply)
-        {
-            return Ok(());
+        if *cancel.borrow() {
+            return Readiness::Cancelled;
+        }
+        tokio::select! {
+            reply = http.get(INTEGRATION, REQUEST_WAIT) => {
+                if let Ok(reply) = reply
+                    && has_device(&reply)
+                {
+                    return Readiness::Ok;
+                }
+            }
+            changed = cancel.changed() => {
+                if is_cancelled(changed, cancel) {
+                    return Readiness::Cancelled;
+                }
+            }
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err("not_ready");
+            return Readiness::NotReady;
         }
-        tokio::time::sleep(READY_POLL).await;
+        tokio::select! {
+            _ = tokio::time::sleep(READY_POLL) => {}
+            changed = cancel.changed() => {
+                if is_cancelled(changed, cancel) {
+                    return Readiness::Cancelled;
+                }
+            }
+        }
     }
 }
 
@@ -316,8 +353,15 @@ async fn run_attempt(
     out: &mpsc::UnboundedSender<Update>,
     mut cancel: watch::Receiver<bool>,
 ) -> LoginState {
-    if let Err(reason) = wait_ready(http).await {
-        return LoginState::terminal("failed", reason).tap_publish(snapshot, out);
+    match wait_ready(http, &mut cancel).await {
+        Readiness::Ok => {}
+        // Отмена до `connect`: ссылки и кода ещё нет, наружу уходит только исход.
+        Readiness::Cancelled => {
+            return LoginState::terminal("cancelled", "cancelled").tap_publish(snapshot, out);
+        }
+        Readiness::NotReady => {
+            return LoginState::terminal("failed", "not_ready").tap_publish(snapshot, out);
+        }
     }
     let connect = http
         .post(
@@ -337,6 +381,12 @@ async fn run_attempt(
             return LoginState::terminal("failed", "server_error").tap_publish(snapshot, out);
         }
     };
+    // Отмена, пришедшая во время `connect`: попытку гасим, но ссылку и код не публикуем.
+    if *cancel.borrow() {
+        let path = format!("{INTEGRATION}/connect/oauth/{}", attempt.id);
+        let _ = http.delete(&path, &[], REQUEST_WAIT).await;
+        return LoginState::terminal("cancelled", "cancelled").tap_publish(snapshot, out);
+    }
     publish(
         snapshot,
         out,
@@ -354,7 +404,7 @@ async fn run_attempt(
         .then(|| tokio::time::Instant::now() + Duration::from_millis(remaining) + EXPIRY_MARGIN);
     loop {
         let cancelled_now = tokio::select! {
-            _ = cancel.changed() => *cancel.borrow(),
+            changed = cancel.changed() => is_cancelled(changed, &cancel),
             _ = tokio::time::sleep(ATTEMPT_POLL) => false,
         };
         if cancelled_now {
@@ -421,6 +471,10 @@ async fn attempt(
     out: &mpsc::UnboundedSender<Update>,
     cancel: watch::Receiver<bool>,
 ) -> LoginState {
+    // Отмена до запуска сервера: поднимать `opencode serve` не для кого.
+    if *cancel.borrow() {
+        return LoginState::terminal("cancelled", "cancelled");
+    }
     let layout = DataLayout::for_worker(cfg, data_dir);
     let env = match tokio::task::spawn_blocking({
         let cfg = cfg.clone();

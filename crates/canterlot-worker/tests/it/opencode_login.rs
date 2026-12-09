@@ -248,6 +248,72 @@ async fn a_cancel_reports_cancelled_and_a_cancel_that_completed_reports_complete
     }
 }
 
+/// Отмена на этапе готовности, до `connect`: ни ссылка, ни код наружу не уходят.
+#[tokio::test]
+async fn a_cancel_during_readiness_publishes_no_url_or_code() {
+    let mut script = Script {
+        version: "opencode v2.4.6".into(),
+        ..Default::default()
+    };
+    // Метода `device` нет: попытка стоит в готовности, пока её не отменят.
+    route(
+        &mut script,
+        "GET",
+        "/api/integration/opencode",
+        vec![integration_before_device()],
+    );
+    route(
+        &mut script,
+        "POST",
+        "/api/integration/opencode/connect/oauth",
+        vec![device_attempt()],
+    );
+    let fake = Fake::new(script);
+    let root = tempfile::TempDir::new().unwrap();
+    let snapshot: Snapshot = Arc::new(Mutex::new(None));
+    let (cancel, cancel_rx) = watch::channel(false);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    cancel.send(true).unwrap();
+    tokio::time::timeout(
+        WAIT,
+        login::run(
+            config(&fake),
+            root.path().to_path_buf(),
+            snapshot.clone(),
+            tx,
+            cancel_rx,
+        ),
+    )
+    .await
+    .expect("cancel must finish");
+
+    let mut states = Vec::new();
+    while let Ok(update) = rx.try_recv() {
+        if let Update::State(state) = update {
+            states.push(state);
+        }
+    }
+    assert!(
+        states
+            .iter()
+            .all(|state| state.url.is_empty() && state.user_code.is_empty()),
+        "{states:?}"
+    );
+    assert_eq!(
+        snapshot.lock().unwrap().as_ref().unwrap().state,
+        "cancelled"
+    );
+    assert!(
+        crate::opencode::find_exact(
+            &fake.requests(),
+            "POST",
+            "/api/integration/opencode/connect/oauth"
+        )
+        .is_none(),
+        "no connect after the owner cancelled"
+    );
+}
+
 /// Срок OpenCode: истёкшая попытка сообщается как `expired`.
 #[tokio::test]
 async fn an_expired_attempt_is_reported_as_expired() {
