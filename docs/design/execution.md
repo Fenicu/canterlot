@@ -27,7 +27,7 @@
 | Состояние | `outcome` |
 | --- | --- |
 | `stopped` | `user_stop`, `normal_exit`, `machine_rebooted` (§9.4 «прерванным»), `machine_shutdown` (остановка перед выключением машины, [recovery.md](recovery.md) R4), `start_cancelled`, `force_stopped` |
-| `failed` | `start_rejected`, `worktree_not_git`, `worktree_base_unknown`, `worktree_failed`, `codex_sandbox_unavailable`, `start_failed`, `cli_incompatible`, `auth_required`, `provider_go_access`, `provider_region`, `crashed`, `protocol_incompatible`, `storage_failure`, `supervisor_died`, `admin_resolved`, `context_exhausted` |
+| `failed` | `start_rejected`, `worktree_not_git`, `worktree_base_unknown`, `worktree_failed`, `codex_sandbox_unavailable`, `start_failed`, `cli_incompatible`, `auth_required`, `provider_go_access`, `provider_region`, `provider_account_disabled`, `provider_billing`, `crashed`, `protocol_incompatible`, `storage_failure`, `supervisor_died`, `admin_resolved`, `context_exhausted` |
 
 ```mermaid
 stateDiagram-v2
