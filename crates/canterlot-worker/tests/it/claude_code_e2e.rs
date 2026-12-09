@@ -879,6 +879,138 @@ async fn authentication_error_requires_login_without_retry() {
     )));
 }
 
+/// Отключённая организация приходит как `unknown` со статусом 400: вход тут в порядке,
+/// и предлагать его заново нельзя.
+#[tokio::test]
+async fn disabled_organization_stops_with_its_own_reason() {
+    let text = "API Error: 400 This organization has been disabled. An organization admin can appeal at https://console.anthropic.com/appeal";
+    for frames in [
+        vec![assistant_error("unknown", 400, text), result(400, text)],
+        vec![result(400, text)],
+    ] {
+        let events = error_turn(frames).await;
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AdapterEvent::Diagnostic {
+                    kind: "provider_account_disabled",
+                    required: true,
+                    ..
+                }
+            )),
+            "{events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                AdapterEvent::Diagnostic {
+                    kind: "auth_required",
+                    ..
+                }
+            )),
+            "вход заново не предлагается: {events:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_held_account_is_a_disabled_account() {
+    let events = error_turn(vec![
+        assistant_error("account_on_hold", 400, "Your account is on hold"),
+        result(400, "Your account is on hold"),
+    ])
+    .await;
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AdapterEvent::Diagnostic {
+                kind: "provider_account_disabled",
+                required: true,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+}
+
+/// Подписка или оплата: тоже не вход, поэтому не `auth_required`, но и не отключённый аккаунт.
+#[tokio::test]
+async fn payment_refusals_are_billing_not_sign_in() {
+    let subscription = "Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead";
+    for (kind, text) in [
+        ("oauth_org_not_allowed", subscription),
+        ("billing_error", "Your credit balance is too low"),
+        ("unknown", "Your credit balance is too low"),
+        ("unknown", "Your payment is past due"),
+    ] {
+        let events = error_turn(vec![assistant_error(kind, 400, text), result(400, text)]).await;
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AdapterEvent::Diagnostic {
+                    kind: "provider_billing",
+                    required: true,
+                    ..
+                }
+            )),
+            "{kind} {text}: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                AdapterEvent::Diagnostic {
+                    kind: "auth_required",
+                    ..
+                }
+            )),
+            "{kind} {text}: вход заново не предлагается: {events:?}"
+        );
+        let errors = events
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    AdapterEvent::BlockStarted {
+                        kind: BlockKind::Error,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(errors, 1, "{kind} {text}: one failure, one error block");
+    }
+}
+
+#[tokio::test]
+async fn authentication_failure_still_requires_login() {
+    let events = error_turn(vec![
+        assistant_error("authentication_failed", 401, "Please log in"),
+        result(401, "Please log in"),
+    ])
+    .await;
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AdapterEvent::Diagnostic {
+                kind: "auth_required",
+                required: true,
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            AdapterEvent::Diagnostic {
+                kind: "provider_account_disabled" | "provider_billing",
+                ..
+            }
+        )),
+        "{events:?}"
+    );
+}
+
 #[tokio::test]
 async fn unknown_model_finishes_with_error_block() {
     let frames = outgoing("service_failure");

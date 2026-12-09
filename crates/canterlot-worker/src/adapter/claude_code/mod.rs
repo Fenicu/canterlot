@@ -48,6 +48,25 @@ pub const READ_ONLY_EXIT_PLAN: &str = "This session is read-only by design and c
 /// Сколько кнопочное сжатие ждёт `compact_boundary`, прежде чем признать отказ.
 const COMPACT_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Отказ провайдера по аккаунту или оплате. Вход тут в порядке, поэтому это не `auth_required`:
+/// отключённую организацию CLI называет `unknown` со статусом 400, а подписку — `oauth_org_not_allowed`.
+fn provider_refusal(kind: &str, text: &str) -> Option<&'static str> {
+    let lower = text.to_lowercase();
+    if kind == "account_on_hold"
+        || lower.contains("organization has been disabled")
+        || lower.contains("account has been disabled")
+    {
+        return Some("provider_account_disabled");
+    }
+    if matches!(kind, "oauth_org_not_allowed" | "billing_error")
+        || lower.contains("payment is past due")
+        || lower.contains("credit balance is too low")
+    {
+        return Some("provider_billing");
+    }
+    None
+}
+
 pub struct ClaudeCodeAdapter {
     cfg: ClaudeCodeConfig,
     exec_dir: PathBuf,
@@ -542,9 +561,12 @@ impl ClaudeCodeAdapter {
                 }
                 let detail = text.unwrap_or_default();
                 let lower = detail.to_lowercase();
-                if matches!(
+                if let Some(refusal) = provider_refusal(&kind, &detail) {
+                    // Аккаунт или оплата: смена ключа и вход заново не помогут, ход не пройдёт.
+                    self.diagnostic(refusal, true);
+                } else if matches!(
                     kind.as_str(),
-                    "authentication_failed" | "oauth_org_not_allowed" | "cloud_credential_error"
+                    "authentication_failed" | "cloud_credential_error"
                 ) || lower.contains("/login")
                     || lower.contains("log in")
                     || lower.contains("not logged in")
@@ -572,7 +594,10 @@ impl ClaudeCodeAdapter {
                 }
                 let error = error.unwrap_or_else(|| "API error".into());
                 let lower = error.to_lowercase();
-                if visible
+                if let Some(refusal) = provider_refusal("", &error) {
+                    // Тот же отказ, что и кадром `assistant`: статус и тип его не отличают.
+                    self.diagnostic(refusal, true);
+                } else if visible
                     && (status == Some(401)
                         || lower.contains("/login")
                         || lower.contains("log in")
