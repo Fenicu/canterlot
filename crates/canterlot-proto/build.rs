@@ -100,6 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".canterlot.worker.v1.RunnerToken",
             ".canterlot.worker.v1.OwnerJobSubmit",
             ".canterlot.worker.v1.OwnerJobFinished",
+            ".canterlot.worker.v1.OpenCodeLoginState",
         ])
         .build_server(true)
         .build_client(true)

@@ -146,6 +146,9 @@ message ControlUp {
     // Только при согласованной возможности opencode_catalog_v1: провайдеры и модели
     // OpenCode этой машины для настройки каталога. Ключей и адресов здесь нет.
     OpenCodeCatalogOverview opencode_catalog = 25;
+    // Только при согласованной возможности opencode_login_v1: состояние входа в OpenCode.
+    // Непостоянное сообщение: в журнал не пишется, адрес и код живут только в нём.
+    OpenCodeLoginState opencode_login = 26;
   }
 }
 
@@ -193,6 +196,42 @@ message OpenCodeCatalogOverview {
   OpenCodeModelFilter local = 4;
   // Идентификаторы каталога при фильтре предпросмотра.
   repeated string models = 5;
+}
+
+// Начать вход в OpenCode на машине или вернуть идущую попытку: одна попытка на машину.
+message RequestOpenCodeLogin {
+  string request_id = 1;
+}
+
+// Отменить идущую попытку. Отмена может закончиться входом: исход сообщается как есть.
+message CancelOpenCodeLogin {
+  string request_id = 1;
+}
+
+// Состояние входа в OpenCode. Это не запись журнала: адрес и код не хранятся.
+message OpenCodeLoginState {
+  string request_id = 1;
+  // pending, complete, failed, expired или cancelled.
+  string state = 2;
+  // Только у pending: ссылка на страницу входа OpenCode.
+  string url = 3;
+  // Только у pending: код со страницы, если он есть в ссылке.
+  string user_code = 4;
+  // Только у pending: срок попытки по часам OpenCode; 0 — неизвестен.
+  uint64 expires_at_ms = 5;
+  // Только у complete: подпись подключения, к которому привязана машина.
+  string account_label = 6;
+  // Только у failed: not_ready, unexpected_flow, denied, expired, server_error или
+  // cancelled.
+  string reason = 7;
+}
+
+// Потерянный вход провайдера в отчёте каталога. Пустая причина — вход OpenCode потерян и
+// лечится входом по коду устройства; sso_required — вход идёт через SSO, код не поможет.
+message ProviderAuthRequirement {
+  // Провайдер каталога (`opencode`, `opencode-go`), чьи модели держатся прошлым списком.
+  string provider = 1;
+  string reason = 2;
 }
 
 // Запрос списка настроенных MCP-серверов; ответ приходит `McpServersOverview` с тем же
@@ -344,6 +383,12 @@ message ControlDown {
     // приложения (при подключении и при смене) и запрос провайдеров с предпросмотром.
     OpenCodeCatalogSetting opencode_catalog_setting = 22;
     RequestOpenCodeCatalog request_opencode_catalog = 23;
+    // Только при согласованной возможности opencode_login_v1: начать вход в OpenCode на
+    // машине или вернуть идущую попытку. Непостоянное сообщение: повтор после
+    // переподключения не должен открывать вход, которого никто не просил.
+    RequestOpenCodeLogin request_opencode_login = 24;
+    // Только при согласованной возможности opencode_login_v1: отменить идущую попытку.
+    CancelOpenCodeLogin cancel_opencode_login = 25;
   }
 }
 
@@ -1416,6 +1461,9 @@ message HarnessInfo {
   // (и у старого воркера). Непусто — короткий код (`bwrap_namespace_denied` и т. д.,
   // docs/configuration.md), а `read_only` из `permission_modes` убран.
   string sandbox_unavailable = 16;
+  // Только при согласованной возможности opencode_login_v1: провайдеры, чей вход потерян.
+  // Пусто у старого воркера и когда вход в порядке.
+  repeated ProviderAuthRequirement auth_required = 17;
 }
 
 // Строка меню slash-команд: имя, короткое описание, вид и подсказка аргумента.

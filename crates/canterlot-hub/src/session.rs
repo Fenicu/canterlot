@@ -65,6 +65,8 @@ pub const CAPABILITY_MCP_SERVERS_V1: &str = "mcp_servers_v1";
 pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
 /// Воркер принимает настройку каталога моделей OpenCode и отвечает о провайдерах.
 pub const CAPABILITY_OPENCODE_CATALOG_V1: &str = "opencode_catalog_v1";
+/// Воркер умеет вход в OpenCode из приложения и держит прошлый список моделей.
+pub const CAPABILITY_OPENCODE_LOGIN_V1: &str = "opencode_login_v1";
 pub const CAPABILITY_CLAUDE_HISTORIES_V1: &str = "claude_histories_v1";
 pub const CAPABILITY_PATH_PROBE_V1: &str = "path_probe_v1";
 pub const CAPABILITY_WATCHDOG_V1: &str = "watchdog_v1";
