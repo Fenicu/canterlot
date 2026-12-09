@@ -232,12 +232,12 @@
   .link { align-self: flex-start; color: var(--accent-link); min-height: var(--target); display: inline-flex; align-items: center; }
   .command { font-family: var(--font-mono); font-size: var(--fs-sm); overflow-wrap: anywhere; white-space: pre-wrap; background: var(--raised); border-radius: var(--radius); padding: var(--s3) var(--s4); }
   .code { display: flex; flex-direction: column; gap: var(--s1); align-items: flex-start; min-height: var(--target); padding: var(--s3) var(--s4); background: var(--raised); border-radius: var(--radius); color: var(--text); text-align: left; }
-  .code strong { font-family: var(--font-mono); font-size: var(--fs-title); letter-spacing: 0.08em; }
+  .code strong { font-family: var(--font-mono); font-size: var(--fs-title); }
   .code span { color: var(--muted); font-size: var(--fs-meta); }
   .resume { display: flex; align-items: center; justify-content: space-between; gap: var(--s6); min-height: var(--target); cursor: pointer; }
   .switch { position: relative; display: inline-flex; width: var(--toggle-width); height: var(--toggle-height); flex-shrink: 0; }
   .switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; }
-  .track { width: 100%; height: 100%; border-radius: var(--radius-pill); background: var(--control-line); padding: var(--s2); pointer-events: none; }
+  .track { width: 100%; height: 100%; border-radius: var(--radius-pill); background: var(--control-line); padding: var(--s2); pointer-events: none; white-space: nowrap; }
   .track::after { content: ''; display: block; width: var(--toggle-knob); height: var(--toggle-knob); border-radius: var(--radius-round); background: var(--surface); }
   .switch input:checked + .track { background: var(--accent); }
   .switch input:checked + .track::after { margin-left: auto; background: var(--accent-ink); }
