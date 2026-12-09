@@ -123,11 +123,15 @@ fn ports_bind_the_native_address_and_mounts_are_quoted() {
         text.contains("      - \"/srv/attachments mug:/srv/attachments mug\"\n"),
         "{text}"
     );
-    assert!(text.contains("      - \"192.0.2.10:7444:7443\"\n"), "{text}");
+    assert!(
+        text.contains("      - \"192.0.2.10:7444:7443\"\n"),
+        "{text}"
+    );
     assert!(text.contains("      - \"192.0.2.10:8080:80\"\n"), "{text}");
 }
 
-/// Диктовка в стеке: таблица, каталог сокета и группа контейнера.#[test]
+/// Диктовка в стеке: таблица, каталог сокета и группа контейнера.
+#[test]
 fn dictation_renders_only_with_a_native_socket_for_hubs_that_know_it() {
     let socket = Path::new("/run/canterlot-speech/speech.sock");
     let mut s = state(TlsMode::External);

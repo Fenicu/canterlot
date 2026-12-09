@@ -217,9 +217,9 @@ pub async fn adopt(
 }
 
 fn adopted(dir: &Path) -> Result<bool, CtlError> {
-    Ok(ops::all(dir)?.iter().any(|rec| {
-        rec.kind == OpKind::Adopt && matches!(rec.result, Some(OpResult::Done))
-    }))
+    Ok(ops::all(dir)?
+        .iter()
+        .any(|rec| rec.kind == OpKind::Adopt && matches!(rec.result, Some(OpResult::Done))))
 }
 
 fn has_native_install(layout: &Layout) -> bool {
@@ -578,7 +578,13 @@ impl Job<'_> {
             "systemctl show canterlot-hub",
             cmd(
                 "systemctl",
-                &["show", "-p", "ActiveEnterTimestamp", "--value", NATIVE_HUB_UNIT],
+                &[
+                    "show",
+                    "-p",
+                    "ActiveEnterTimestamp",
+                    "--value",
+                    NATIVE_HUB_UNIT,
+                ],
             ),
         )
         .await?;
@@ -1007,8 +1013,9 @@ impl Job<'_> {
                     .find(|(want, have)| want != have)
                     .map(|(want, have)| format!("{want} in the native database, {have} restored"))
                     .or_else(|| {
-                        (rows.len() != got.len())
-                            .then(|| format!("{} tables native, {} restored", rows.len(), got.len()))
+                        (rows.len() != got.len()).then(|| {
+                            format!("{} tables native, {} restored", rows.len(), got.len())
+                        })
                     })
                     .unwrap_or_default();
                 return Err(CtlError::BadOutput(format!(
@@ -1102,14 +1109,7 @@ impl Job<'_> {
             run_ok(
                 self.runner,
                 "compose up fenced hub",
-                self.compose_fenced(&[
-                    "up",
-                    "-d",
-                    "--force-recreate",
-                    "--no-deps",
-                    "hub",
-                    "caddy",
-                ]),
+                self.compose_fenced(&["up", "-d", "--force-recreate", "--no-deps", "hub", "caddy"]),
             )
             .await?;
             crate::hub_update::probe(self.runner, self.layout, self.host, &target).await
@@ -1373,7 +1373,9 @@ impl Job<'_> {
 
         // 8. Целевой хаб обязан уметь применить миграции нативной базы: проверка та же,
         // что у обновления, и до окна — иначе окно начнётся впустую.
-        let manifest = crate::hub_update::migrations_manifest(self.runner, self.layout, &state, &target).await?;
+        let manifest =
+            crate::hub_update::migrations_manifest(self.runner, self.layout, &state, &target)
+                .await?;
         db::compare_migrations(&manifest, &rec.details.migrations)
             .map_err(CtlError::MigrationsIncompatible)?;
 
@@ -1511,13 +1513,13 @@ impl Job<'_> {
             }
         }
         // Мягкая проверка диктовки.
-        if let Some(socket) = &self.native.as_ref().and_then(|n| n.speech_socket.as_ref()) {
-            if !socket.parent().is_some_and(Path::is_dir) {
-                rec.details.warnings.push(format!(
-                    "dictation socket directory for {} is missing; the hub starts without dictation",
-                    socket.display()
-                ));
-            }
+        if let Some(socket) = &self.native.as_ref().and_then(|n| n.speech_socket.as_ref())
+            && !socket.parent().is_some_and(Path::is_dir)
+        {
+            rec.details.warnings.push(format!(
+                "dictation socket directory for {} is missing; the hub starts without dictation",
+                socket.display()
+            ));
         }
         if let Some(socket) = &state.speech_socket {
             let mut groups = vec![state.hub_gid];
@@ -1645,7 +1647,7 @@ impl Job<'_> {
         install::chown(
             self.runner,
             &format!("0:{}", state.hub_gid),
-            &[manifest.clone()],
+            std::slice::from_ref(&manifest),
         )
         .await?;
         run_ok(

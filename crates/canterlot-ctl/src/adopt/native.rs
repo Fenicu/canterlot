@@ -491,14 +491,14 @@ pub fn read_at(
     let http_listen_ip = match http.get("listen") {
         None => None,
         Some(toml::Value::String(text)) => {
-            let (host, _) = text.rsplit_once(':').ok_or_else(|| {
-                invalid(format!("[http].listen = {text} is not address:port"))
-            })?;
-            let ip: std::net::IpAddr = host
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .parse()
-                .map_err(|_| invalid(format!("[http].listen = {text} is not an address")))?;
+            let (host, _) = text
+                .rsplit_once(':')
+                .ok_or_else(|| invalid(format!("[http].listen = {text} is not address:port")))?;
+            let ip: std::net::IpAddr =
+                host.trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse()
+                    .map_err(|_| invalid(format!("[http].listen = {text} is not an address")))?;
             (!ip.is_unspecified()).then_some(ip)
         }
         Some(_) => return Err(invalid("[http].listen is not a string")),
@@ -741,7 +741,8 @@ fn refuse_unmounted_settings(doc: &toml::Table) -> Result<(), CtlError> {
     Ok(())
 }
 
-fn path_key_string(doc: &toml::Table, key: &str) -> Result<String, CtlError> {    match doc.get(key) {
+fn path_key_string(doc: &toml::Table, key: &str) -> Result<String, CtlError> {
+    match doc.get(key) {
         Some(toml::Value::String(s)) => Ok(s.clone()),
         Some(_) => Err(invalid(format!("{key} is not a string"))),
         None => Err(invalid(format!("{key} is missing"))),
@@ -1200,9 +1201,10 @@ weekly_reserve_pct = 95
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let config = native(root);
-            let text = fs::read_to_string(&config)
-                .unwrap()
-                .replace("blob_dir = \"attachments\"", &format!("blob_dir = \"{value}\""));
+            let text = fs::read_to_string(&config).unwrap().replace(
+                "blob_dir = \"attachments\"",
+                &format!("blob_dir = \"{value}\""),
+            );
             fs::write(&config, text).unwrap();
             let err = read(&layout(root)).unwrap_err();
             assert!(err.to_string().contains(needle), "{value}: {err}");
@@ -1232,7 +1234,11 @@ weekly_reserve_pct = 95
             .replace("owner_login = \"owner\"", "owner_login = \"admin\"");
         fs::write(&config, text).unwrap();
         let second = read(&layout(root)).unwrap();
-        eprintln!("proxy path {:?} content {:?}", second.proxy_secret, fs::read(&second.proxy_secret));
+        eprintln!(
+            "proxy path {:?} content {:?}",
+            second.proxy_secret,
+            fs::read(&second.proxy_secret)
+        );
         assert_ne!(first.fingerprint(), second.fingerprint());
         assert_eq!(first.fingerprint(), first.clone().fingerprint());
     }

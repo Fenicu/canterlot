@@ -30,6 +30,9 @@ SyslogIdentifier=canterlot-speech
 # Права сокета служба ставит сама после bind: umask ниже их бы закрыл.
 RuntimeDirectory=canterlot-speech
 RuntimeDirectoryMode=0750
+# Каталог переживает перезапуск службы: в контейнер хаба смонтирован именно он, и
+# после пересоздания каталога bind смотрел бы на удалённый inode, а не на новый сокет.
+RuntimeDirectoryPreserve=yes
 # Кэш оптимизированных графов ONNX Runtime: /var/cache/canterlot-speech, хозяин —
 # служба, каталог живёт между перезапусками. Первая загрузка собирает кэш около
 # 50 с, дальше загрузка занимает около 10 с. Служба держит graphs/ с 0700.

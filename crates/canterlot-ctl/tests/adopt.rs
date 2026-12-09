@@ -199,7 +199,10 @@ impl World {
 
     /// Полная заливка базы: все таблицы нативной базы.
     fn load_all(&mut self, db: &str) {
-        let rows = TABLES.iter().map(|(name, count)| ((*name).into(), *count)).collect();
+        let rows = TABLES
+            .iter()
+            .map(|(name, count)| ((*name).into(), *count))
+            .collect();
         self.rows.insert(db.to_owned(), rows);
     }
 
@@ -983,8 +986,14 @@ async fn prepare_copies_secrets_and_tls_unchanged() {
         "{compose}"
     );
     // Порт публикуется на адресе, который слушал нативный хаб, а не на всех.
-    assert!(compose.contains("      - \"192.0.2.10:8080:80\"\n"), "{compose}");
-    assert!(compose.contains("      - \"192.0.2.10:7443:7443\"\n"), "{compose}");
+    assert!(
+        compose.contains("      - \"192.0.2.10:8080:80\"\n"),
+        "{compose}"
+    );
+    assert!(
+        compose.contains("      - \"192.0.2.10:7443:7443\"\n"),
+        "{compose}"
+    );
 }
 
 #[tokio::test]
@@ -1031,10 +1040,7 @@ async fn prepare_never_touches_native_links_units_or_database() {
         if cmd.program == "docker" {
             let readonly = cmd.args == ["compose", "version"]
                 || (has(&cmd, &["run"]) && has(&cmd, &["migrations", "manifest"]));
-            assert!(
-                readonly,
-                "prepare must not run the stack: {cmd:?}"
-            );
+            assert!(readonly, "prepare must not run the stack: {cmd:?}");
         }
         assert_ne!(
             cmd.program, "sh",
@@ -1229,7 +1235,9 @@ async fn resume_after_a_crash_at_the_dump_dumps_once() {
     let crashed = fx
         .crash(
             AdoptPhase::Run,
-            Arc::new(|_: &mut World, cmd: &Cmd| cmd.program == "sh" && cmd.args.iter().any(|a| a == "pg_dump")),
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "sh" && cmd.args.iter().any(|a| a == "pg_dump")
+            }),
         )
         .await;
     assert!(crashed, "the crash must happen at the dump");
@@ -1424,44 +1432,56 @@ async fn purge_never_removes_paths_adopted_from_the_native_install() {
 
 #[tokio::test]
 async fn a_kill_inside_pg_restore_never_swaps_the_partial_copy() {
-    let fx = Fixture::new();
-    // `pg_restore` успел залить только `_sqlx_migrations` и `installation`: остальные
-    // таблицы пусты, индексов и ограничений нет, но `installation` читается.
-    let crashed = fx
-        .crash(
-            AdoptPhase::Run,
-            Arc::new(|world: &mut World, cmd: &Cmd| {
-                if cmd.program == "sh" && has(cmd, &["--exit-on-error"]) {
-                    if let Some(db) = arg_after(cmd, "-d") {
-                        world.load_partial(&db, 2);
+    // `pg_restore` может умереть после любой таблицы: созданы все, данные — только
+    // первые. Ни одна такая копия не должна попасть в обмен имён.
+    for tables in 1..TABLES.len() {
+        let fx = Fixture::new();
+        let crashed = fx
+            .crash(
+                AdoptPhase::Run,
+                Arc::new(move |world: &mut World, cmd: &Cmd| {
+                    if cmd.program == "sh" && has(cmd, &["--exit-on-error"]) {
+                        if let Some(db) = arg_after(cmd, "-d") {
+                            world.load_partial(&db, tables);
+                        }
+                        return true;
                     }
-                    return true;
-                }
-                false
-            }),
-        )
-        .await;
-    assert!(crashed, "the crash must happen inside pg_restore");
-    let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
-    assert_eq!(rec.phase, "restore");
-    assert!(
-        !rec.details.adopt.restore_finished,
-        "pg_restore did not return success"
-    );
-    let report = fx.run(AdoptPhase::Run).await;
-    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
-    assert_eq!(fx.world().dump_count, 1);
-    assert_eq!(
-        fx.world().restore_count, 1,
-        "the interrupted copy is dropped and restored once"
-    );
-    let ev = fx.events();
-    assert!(
-        ev.iter()
-            .any(|e| e.starts_with("drop compose database canterlot_restore_")),
-        "{ev:#?}"
-    );
-    assert!(ev.iter().any(|e| e.starts_with("swap ")), "{ev:#?}");
+                    false
+                }),
+            )
+            .await;
+        assert!(crashed, "{tables}: the crash must happen inside pg_restore");
+        let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+        assert_eq!(rec.phase, "restore");
+        assert!(
+            !rec.details.adopt.restore_finished,
+            "{tables}: pg_restore did not return success"
+        );
+        let report = fx.run(AdoptPhase::Run).await;
+        assert_eq!(report.record.phase, "awaiting_admit", "{tables}: {report}");
+        assert_eq!(fx.world().dump_count, 1, "{tables}");
+        assert_eq!(
+            fx.world().restore_count,
+            1,
+            "{tables}: the interrupted copy is dropped and restored once"
+        );
+        let ev = fx.events();
+        assert!(
+            ev.iter()
+                .any(|e| e.starts_with("drop compose database canterlot_restore_")),
+            "{tables}: {ev:#?}"
+        );
+        assert!(
+            ev.iter().any(|e| e.starts_with("swap ")),
+            "{tables}: {ev:#?}"
+        );
+        let rows = fx.world().rows_of("canterlot").cloned().unwrap();
+        assert_eq!(
+            rows.len(),
+            TABLES.len(),
+            "{tables}: the live copy is complete"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1556,7 +1576,10 @@ async fn a_native_restart_after_the_dump_stops_every_later_phase() {
         let crashed = fx.crash(AdoptPhase::Run, pred).await;
         assert!(crashed, "{phase}: the crash must happen");
         assert_eq!(
-            ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap().phase,
+            ops::unfinished(&fx.layout.ops_dir())
+                .unwrap()
+                .unwrap()
+                .phase,
             phase
         );
         // Хост перезагрузился: включённый юнит поднял нативный хаб уже после дампа.
@@ -1716,8 +1739,9 @@ async fn prepare_refuses_a_native_cluster_with_other_databases() {
 #[tokio::test]
 async fn prepare_refuses_a_target_hub_incompatible_with_the_native_migrations() {
     let fx = Fixture::new();
-    fx.world().migrations_manifest =
-        Some("{\"migrations\":[{\"version\":1,\"description\":\"m\",\"checksum\":\"ff\"}]}\n".into());
+    fx.world().migrations_manifest = Some(
+        "{\"migrations\":[{\"version\":1,\"description\":\"m\",\"checksum\":\"ff\"}]}\n".into(),
+    );
     let err = fx.run_err(AdoptPhase::Prepare).await;
     assert!(err.to_string().contains("migrations_incompatible"), "{err}");
 }

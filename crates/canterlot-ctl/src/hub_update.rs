@@ -769,8 +769,7 @@ impl Job<'_> {
         // Миграции: применённые в базе — начало списка целевого бинаря.
         let manifest = migrations_manifest(self.runner, self.layout, &self.state, target).await?;
         let applied = db::applied_migrations(self.runner, self.layout, LIVE_DB).await?;
-        db::compare_migrations(&manifest, &applied)
-            .map_err(CtlError::MigrationsIncompatible)?;
+        db::compare_migrations(&manifest, &applied).map_err(CtlError::MigrationsIncompatible)?;
         rec.details.migrations = applied;
         rec.details.tables = Some(db::table_count(self.runner, self.layout, LIVE_DB).await?);
 

@@ -232,7 +232,11 @@ pub async fn scratch_databases(
     )
     .await?;
     let mut found = Vec::new();
-    for name in stdout(&out).lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for name in stdout(&out)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+    {
         if keep.contains(&name) {
             continue;
         }
@@ -242,7 +246,6 @@ pub async fn scratch_databases(
     }
     Ok(found)
 }
-
 
 /// Обмен имён одной транзакцией: живая база становится `failed`, восстановленная — `canterlot`.
 /// Сбой посередине откатывает оба переименования.
