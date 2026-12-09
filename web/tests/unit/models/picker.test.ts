@@ -62,17 +62,18 @@ describe('группы выбора модели', () => {
 });
 
 describe('строка справки Artificial Analysis', () => {
-	it('собирает известные части и округляет', () => {
-		expect(
-			benchmarkLine({ intelligence_index: 59.4, output_tokens_per_second: 85.2, price_input_per_1m: 5, price_output_per_1m: 25 })
-		).toBe('интеллект 59 · 85 ток/с · API $5 / $25 за 1M');
+	it('собирает индекс и место в рейтинге', () => {
+		expect(benchmarkLine({ intelligence_index: 59.4, intelligence_rank: 4, ranked_total: 312 })).toBe(
+			'интеллект 59 · место 4 из 312'
+		);
 	});
 
-	it('показывает только то, что известно', () => {
+	it('без места показывает только индекс', () => {
 		expect(benchmarkLine({ intelligence_index: 47 })).toBe('интеллект 47');
-		expect(benchmarkLine({ output_tokens_per_second: 115.6 })).toBe('116 ток/с');
-		expect(benchmarkLine({ price_input_per_1m: 0.8 })).toBe('API $0.8 за 1M');
-		expect(benchmarkLine({ price_output_per_1m: 3.125 })).toBe('API $3.13 за 1M');
+	});
+
+	it('без индекса строки нет', () => {
+		expect(benchmarkLine({ intelligence_rank: 4, ranked_total: 312 })).toBe('');
 		expect(benchmarkLine(null)).toBe('');
 		expect(benchmarkLine({})).toBe('');
 	});
