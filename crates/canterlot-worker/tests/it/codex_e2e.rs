@@ -1179,6 +1179,12 @@ async fn retried_input_found_in_a_finished_turn_finishes_at_once_and_queue_moves
             }
             other => panic!("{status}: {other:?}"),
         }
+        // Ход найден в истории и после процесса, который его вёл: он и есть точка разреза.
+        assert_eq!(
+            fake.adapter.fork_cut(command).as_deref(),
+            Some("turn-old"),
+            "{status}"
+        );
         let finished = tokio::time::timeout(Duration::from_secs(3), fake.finish(command))
             .await
             .unwrap_or_else(|_| panic!("{status}: no RunFinished for the retried input"));

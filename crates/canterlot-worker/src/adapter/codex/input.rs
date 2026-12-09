@@ -459,6 +459,9 @@ pub struct Outbox {
     // Ход, начатый каждым вводом: точка разреза нативной ветки. Переживает конец хода,
     // потому что поздняя квитанция приходит уже после него.
     turns: HashMap<Uuid, String>,
+    // Доказанный ход ввода. Автономное продолжение приписывается той же команде через
+    // `attach`, но точку разреза не сдвигает.
+    proven: HashMap<Uuid, String>,
 }
 
 impl fmt::Debug for Outbox {
@@ -467,6 +470,7 @@ impl fmt::Debug for Outbox {
             .field("has_active", &self.active.is_some())
             .field("known_turns", &self.known_turns.len())
             .field("announced_turns", &self.announced_turns.len())
+            .field("proven", &self.proven.len())
             .finish_non_exhaustive()
     }
 }
@@ -479,12 +483,24 @@ impl Outbox {
             announced_turns: HashSet::new(),
             adopted: None,
             turns: HashMap::new(),
+            proven: HashMap::new(),
         }
     }
 
-    /// Ход, начатый вводом: точка разреза для «Ветки отсюда».
+    /// Ход, начатый вводом: точка разреза для «Ветки отсюда». Доказанный ход главнее
+    /// текущей привязки: автономное продолжение не переписывает разрез.
     pub fn turn_of(&self, command_id: Uuid) -> Option<String> {
-        self.turns.get(&command_id).cloned()
+        self.proven
+            .get(&command_id)
+            .or_else(|| self.turns.get(&command_id))
+            .cloned()
+    }
+
+    /// Запомнить доказанный ход ввода один раз: первое доказательство главнее.
+    pub fn prove(&mut self, command_id: Uuid, turn_id: &str) {
+        self.proven
+            .entry(command_id)
+            .or_insert_with(|| turn_id.to_owned());
     }
 
     pub fn active(&self) -> Option<&ActiveTurn> {
@@ -503,6 +519,7 @@ impl Outbox {
             });
         }
         self.turns.insert(command_id, turn_id.to_owned());
+        self.prove(command_id, turn_id);
         self.active = Some(ActiveTurn {
             turn_id: turn_id.to_owned(),
             command_id,
@@ -523,6 +540,7 @@ impl Outbox {
     pub fn adopt(&mut self, turn_id: &str, command_id: Uuid) {
         self.adopted = Some(turn_id.to_owned());
         self.turns.insert(command_id, turn_id.to_owned());
+        self.prove(command_id, turn_id);
         self.active = Some(ActiveTurn {
             turn_id: turn_id.to_owned(),
             command_id,

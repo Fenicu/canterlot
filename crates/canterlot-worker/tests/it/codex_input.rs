@@ -252,6 +252,32 @@ fn turn_started_before_the_response_is_not_a_merge() {
 }
 
 #[test]
+fn the_cut_of_a_command_is_its_own_turn_not_a_later_autonomous_turn() {
+    let command = command_id();
+    let mut outbox = Outbox::new();
+    outbox.on_turn_response(command, "turn-of-N");
+    // Автономное продолжение приписывается последней команде через `attach`; точка
+    // разреза остаётся ходом, который начал ввод.
+    outbox.attach("turn-of-continuation", command);
+    assert_eq!(outbox.turn_of(command).as_deref(), Some("turn-of-N"));
+    // Позднее доказательство того же ввода не сдвигает уже доказанный ход.
+    outbox.prove(command, "turn-of-late-proof");
+    assert_eq!(outbox.turn_of(command).as_deref(), Some("turn-of-N"));
+}
+
+#[test]
+fn a_turn_proven_from_history_is_the_cut_even_when_this_process_never_ran_it() {
+    let command = command_id();
+    let mut outbox = Outbox::new();
+    outbox.prove(command, "turn-from-history");
+    assert_eq!(
+        outbox.turn_of(command).as_deref(),
+        Some("turn-from-history")
+    );
+    assert_eq!(outbox.turn_of(Uuid::now_v7()), None);
+}
+
+#[test]
 fn merged_turn_id_stops_the_queue() {
     let active = "01a171c0-a0ee-7bb1-8143-c946003ee0ea";
     let mut outbox = Outbox::new();
