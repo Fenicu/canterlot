@@ -64,6 +64,7 @@ pub mod model_benchmarks;
 pub mod model_resolution;
 pub mod notify;
 pub mod opencode_catalog;
+pub mod opencode_login;
 pub mod outbox;
 pub mod owner_auth;
 pub mod presence;

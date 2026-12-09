@@ -60,6 +60,7 @@ pub mod message_snippets;
 pub mod nudge;
 pub mod openapi;
 pub mod opencode_catalog;
+pub mod opencode_login;
 pub mod plan;
 pub mod presence;
 pub mod presets;
@@ -281,6 +282,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(alarms::routes())
         .merge(plan::routes())
         .merge(opencode_catalog::routes())
+        .merge(opencode_login::routes())
         .merge(presence::routes())
         .merge(nudge::routes())
         .merge(routing::routes())
