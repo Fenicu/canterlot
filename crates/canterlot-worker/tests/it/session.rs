@@ -458,6 +458,26 @@ async fn a_hub_without_journal_seal_exits_with_its_own_fatal_reason() {
     assert_eq!(error.fatal_reason(), Some("journal_seal_unsupported"));
 }
 
+/// Отказ в учётных данных во время ожидания сверки не повторяется вечно: воркер
+/// выходит с обычным словом `unauthenticated`, как и на первом подключении.
+#[tokio::test]
+async fn unauthenticated_during_the_truncation_wait_is_terminal() {
+    let (hub, store) = ProtocolHub::start(Behavior {
+        status: Some((tonic::Code::Unauthenticated, "invalid machine credential")),
+        ..Default::default()
+    })
+    .await;
+    let journal = store.cj_journal_id().unwrap();
+    drop(store);
+    truncate_cj_after_one_record(&hub.config.data_dir, journal);
+    let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+    let error = Worker::new(hub.config.clone(), store)
+        .run(watch::channel(false).1)
+        .await
+        .unwrap_err();
+    assert_eq!(error.fatal_reason(), Some("unauthenticated"), "{error:?}");
+}
+
 #[tokio::test]
 async fn worker_connects_and_goes_live() {
     let pool = canterlot_hub::testkit::db().await;
