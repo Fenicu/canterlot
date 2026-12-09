@@ -2242,6 +2242,7 @@ fn quota_hold(provider: &str, window: &str, wake_at: DateTime<Utc>) -> HoldReaso
         account: "owner".into(),
         window: window.into(),
         wake_at,
+        unmetered: false,
     }
 }
 

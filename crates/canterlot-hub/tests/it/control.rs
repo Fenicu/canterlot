@@ -1045,6 +1045,7 @@ async fn continue_removes_only_releasable_reasons_and_preserves_holds() -> TestR
             account: "owner".into(),
             window: None,
             resets_at: None,
+            unmetered: false,
         },
         PauseReason::OwnerLost,
         PauseReason::UnconfirmedDelivery {

@@ -107,33 +107,15 @@ pub async fn dispatch_next(
             .await?;
     let slot = queue.slot()?;
     let live = executions::live(&mut *conn, conversation_id).await?;
-    // Следующая доставка на модель без подписки снимает лимитные удержания пары харнесса:
-    // удержание помнит свою пару, поэтому снимаются только её строки. Чужие причины
-    // (остановка владельцем и т.п.) остаются. Снятие чинит и удержания, поставленные
-    // до появления правила: следующая же выдача их не видит.
-    if let Some(delivery) = crate::limits_exemption::next_delivery_in_tx(&mut *conn, conversation_id)
-        .await?
-        .filter(|delivery| delivery.exempt)
-        && let Some(provider) = canterlot_proto::harness::provider_of(&delivery.harness)
-    {
-        let before = queue.hold_reasons.0.len();
-        let account = delivery.account;
-        queue.hold_reasons.0.retain(|hold| {
-            !matches!(
-                hold,
-                HoldReason::QuotaExhausted { provider: p, account: a, .. }
-                    | HoldReason::WeeklyReserve { provider: p, account: a, .. }
-                    if p == provider && a == &account
-            )
-        });
-        if queue.hold_reasons.0.len() != before {
-            queue
-                .save(&mut *conn, &slot, live.map(|(id, _, _)| id), correlation_id)
-                .await?;
-            crate::crunch::release_held_notifications_in_tx(&mut *conn, conversation_id, chrono::Utc::now())
-                .await?;
-        }
-    }
+    // Повторная проверка ожидающих настроек идёт раньше решения об освобождении: модель,
+    // отброшенная ею, не считается следующей доставкой, и судится подтверждённая.
+    let (mut pending, rev, switch_blocked) =
+        crate::conversations::revalidate_pending_in_tx(&mut *conn, conversation_id, correlation_id)
+            .await?;
+    // Сверка удержаний с моделью следующей доставки — тот же путь, что при смене настроек:
+    // удержания, паузы и ожидания пары харнесса снимаются или возвращаются в одном месте.
+    crate::crunch::reconcile_exemption_in_tx(&mut *conn, conversation_id, &mut queue, correlation_id)
+        .await?;
     let mut reasons = Vec::new();
     // Забор отката: отгороженному исполнению ввод не уходит, пока оно не кончится.
     let retiring = crate::rewinds::live_fenced(&mut *conn, conversation_id).await?;
@@ -279,9 +261,6 @@ pub async fn dispatch_next(
             input_id,
         }]));
     }
-    let (mut pending, rev, switch_blocked) =
-        crate::conversations::revalidate_pending_in_tx(&mut *conn, conversation_id, correlation_id)
-            .await?;
     // Владелец просил `read_only`, а применить его нечем: ввод ждёт в очереди, переключение —
     // в настройках.
     if switch_blocked {

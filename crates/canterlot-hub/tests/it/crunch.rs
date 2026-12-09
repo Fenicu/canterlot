@@ -75,6 +75,7 @@ fn quota_hold(provider: &str, window: &str, wake_at: DateTime<Utc>) -> HoldReaso
         account: "owner".into(),
         window: window.into(),
         wake_at,
+        unmetered: false,
     }
 }
 fn has_weekly(holds: &[HoldReason], provider: &str) -> bool {
@@ -542,6 +543,7 @@ async fn five_hour_limit_without_crunch_pauses_with_reset_time() {
             account: "owner".into(),
             window: Some("five_hour".into()),
             resets_at: Some(reset),
+            unmetered: false,
         }]
     );
     assert!(!has_quota(&holds));
@@ -3038,6 +3040,7 @@ async fn disabling_crunch_turns_quota_hold_into_limit_pause_and_cancels_wakes() 
             account: "owner".into(),
             window: Some("five_hour".into()),
             resets_at: Some(reset),
+            unmetered: false,
         }]
     );
     assert!(!resume_pending(&pool, id).await);

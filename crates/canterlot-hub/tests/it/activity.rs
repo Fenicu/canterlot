@@ -161,6 +161,7 @@ fn state_table_matches_pilot_section_9() {
         account: "owner".into(),
         window: "five_hour".into(),
         wake_at: base.now,
+        unmetered: false,
     });
     rows.push((
         i,
@@ -218,6 +219,7 @@ fn running_turn_beats_quota_hold() {
         account: "owner".into(),
         window: None,
         resets_at: None,
+        unmetered: false,
     });
     assert!(
         matches!(activity::compute(&i, &thresholds()).evidence, E::QuotaPaused { reason, .. } if reason == "limit_reached")

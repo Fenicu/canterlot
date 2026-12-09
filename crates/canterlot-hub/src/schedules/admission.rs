@@ -395,10 +395,12 @@ async fn admit_inner(
         .acquire()
         .await
         .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?;
+    let copy_model = matches!(&schedule.target, ScheduleTarget::SessionReport { .. });
     let executor = if let Some(conversation_id) = existing_conversation {
         // Модель — из авторитетной строки: проекция `conversation_derived`
         // отстаёт от подтверждённой смены настроек. Ожидающая смена главнее: её несёт
-        // следующий ввод, и окна проверяются по ней.
+        // следующий ввод, и окна проверяются по ней. Копия отчёта идёт на подтверждённой
+        // модели родителя, поэтому ожидающую смену не берёт.
         let row: (String, Option<String>, Option<Value>) = sqlx::query_as(
             "select c.harness, c.model, c.pending_settings from conversations c where c.id = $1",
         )
@@ -406,11 +408,15 @@ async fn admit_inner(
         .fetch_one(&mut *conn)
         .await
         .map_err(|_| Skip::new(RunState::Failed, "conversation_not_found"))?;
-        let model = crate::limits_exemption::next_model(
-            row.1.as_deref().unwrap_or_default(),
-            row.2.as_ref(),
-        )
-        .to_owned();
+        let model = if copy_model {
+            row.1.unwrap_or_default()
+        } else {
+            crate::limits_exemption::next_model(
+                row.1.as_deref().unwrap_or_default(),
+                row.2.as_ref(),
+            )
+            .to_owned()
+        };
         ResolvedExecutor {
             harness: row.0,
             // Окно Fable существующей сессии — по её действующей модели.
@@ -448,6 +454,7 @@ async fn admit_inner(
             &account,
             &executor.model,
             existing_conversation,
+            copy_model,
             scheduler.limits_config(),
             Utc::now(),
         )
@@ -684,6 +691,7 @@ async fn limits_skip(
     account: &str,
     model: &str,
     existing_conversation: Option<Uuid>,
+    copy_model: bool,
     config: &LimitsConfig,
     now: DateTime<Utc>,
 ) -> Result<(Option<Value>, Value), Skip> {
@@ -703,16 +711,29 @@ async fn limits_skip(
             .fetch_optional(&mut *conn)
             .await
             .map_err(|_| Skip::new(RunState::Failed, "queue_unavailable"))?;
-        // Авторитетная модель под замком очереди: её меняет транзакция подтверждённых
-        // настроек, проекция может отставать. Ожидающая смена важнее действующей.
-        // Решение здесь и в итоговой выдаче одно.
-        if let Some(delivery) = crate::limits_exemption::next_delivery_in_tx(conn, conversation_id)
-            .await
-            .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?
-        {
-            model = delivery.model;
-            if delivery.exempt {
+        if copy_model {
+            // Копия отчёта идёт на подтверждённой модели родителя, а не на ожидающей
+            // смене: сверка по ней же решает, тратит ли копия подписку харнесса.
+            if crate::limits_exemption::confirmed_delivery_in_tx(conn, conversation_id)
+                .await
+                .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?
+                .is_some_and(|delivery| delivery.exempt)
+            {
                 return Ok((None, json!({"limits": "unmetered"})));
+            }
+        } else {
+            // Авторитетная модель под замком очереди: её меняет транзакция подтверждённых
+            // настроек, проекция может отставать. Ожидающая смена важнее действующей.
+            // Решение здесь и в итоговой выдаче одно.
+            if let Some(delivery) =
+                crate::limits_exemption::next_delivery_in_tx(conn, conversation_id)
+                    .await
+                    .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))?
+            {
+                model = delivery.model;
+                if delivery.exempt {
+                    return Ok((None, json!({"limits": "unmetered"})));
+                }
             }
         }
     } else if crate::limits_exemption::launch_delivery_in_tx(conn, machine_id, harness, &model)
@@ -1152,10 +1173,15 @@ async fn dispatch(
         // поэтому окна проверяются по ней, если она есть: решение и выдача
         // читают одну и ту же строку под одним замком очереди и не расходятся.
         let fresh: Option<String> = sqlx::query_scalar(
-            "select coalesce(nullif(c.pending_settings->>'model', ''), c.model)
+            "select case when $2 then c.model
+                        else coalesce(nullif(c.pending_settings->>'model', ''), c.model) end
                    from conversations c where c.id = $1",
         )
         .bind(conversation_id)
+        .bind(matches!(
+            &schedule.target,
+            ScheduleTarget::SessionReport { .. }
+        ))
         .fetch_optional(&mut *tx)
         .await
         .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
@@ -1181,6 +1207,7 @@ async fn dispatch(
             &account,
             &executor.model,
             existing,
+            matches!(&schedule.target, ScheduleTarget::SessionReport { .. }),
             scheduler.limits_config(),
             Utc::now(),
         )

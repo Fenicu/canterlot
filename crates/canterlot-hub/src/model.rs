@@ -124,6 +124,10 @@ pub fn is_owner_account(account: &String) -> bool {
     account == canterlot_proto::limits::OWNER_ACCOUNT
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum PauseReason {
@@ -141,6 +145,11 @@ pub enum PauseReason {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[serde(with = "optional_utc_time")]
         resets_at: Option<DateTime<Utc>>,
+        /// Своя пауза разговора на модели вне подписки харнесса: её ставит лимит самого
+        /// провайдера сессии, а не подписка харнесса, поэтому сверка смены модели её не
+        /// снимает, пока модель остаётся без подписки.
+        #[serde(default, skip_serializing_if = "is_false")]
+        unmetered: bool,
     },
     UnconfirmedDelivery {
         input_id: Uuid,
@@ -200,6 +209,7 @@ impl FromStr for PauseReason {
                 account: owner_account(),
                 window: None,
                 resets_at: None,
+                unmetered: false,
             }),
             "unconfirmed_delivery" => Err(ModelError::MissingReasonData("unconfirmed_delivery")),
             "owner_lost" => Ok(Self::OwnerLost),
@@ -238,6 +248,11 @@ pub enum HoldReason {
         window: String,
         #[serde(with = "utc_time")]
         wake_at: DateTime<Utc>,
+        /// Своя короткая пауза разговора на модели вне подписки харнесса: пробуждение
+        /// снимает её по часам, а сверка смены модели и выдача её не трогают, пока модель
+        /// остаётся без подписки. Так удержание отличается от поставленного подпиской.
+        #[serde(default, skip_serializing_if = "is_false")]
+        unmetered: bool,
     },
     WeeklyReserve {
         provider: String,
@@ -399,6 +414,8 @@ impl From<HoldReason> for HoldView {
                 account,
                 window,
                 wake_at,
+                // Своя пауза модели вне подписки видна клиенту той же карточкой удержания.
+                unmetered: _,
             } => Self::QuotaExhausted {
                 provider,
                 account,

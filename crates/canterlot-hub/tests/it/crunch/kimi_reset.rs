@@ -202,12 +202,14 @@ async fn past_reset_keeps_the_unknown_reset_retry(pool: PgPool) {
     assert_eq!(wake_at, now + secs(1800));
 }
 
-/// Модель Pi без подписки: «кранч» не ждёт сброса Kimi. Факт записывается, но сессия
-/// получает обычную короткую паузу с повтором, без удержания и пробуждения.
-async fn exempt_model_takes_the_short_pause_instead_of_a_crunch_hold(pool: PgPool) {
-    let env = Env::new(&pool).await;
+/// Модель Pi без подписки: «кранч» не ждёт сброса Kimi. Факт записывается, а сессия
+/// получает свою короткую паузу с пробуждением; пробуждение снимает её по часам, без
+/// показаний подписки.
+async fn exempt_model_takes_its_own_short_pause_and_resumes(pool: PgPool) {
+    let mut env = Env::new(&pool).await;
     let id = pi_conversation(&env, "home-gemma/27b", true).await;
     let now = start();
+    // Исчерпанное окно Kimi не должно стать сроком паузы: подписка харнесса не участвует.
     env.observe(
         "kimi",
         Window::FiveHour,
@@ -219,25 +221,126 @@ async fn exempt_model_takes_the_short_pause_instead_of_a_crunch_hold(pool: PgPoo
     let effect = env
         .limit_reached(id, "pi", Window::FiveHour, None, now)
         .await;
-    assert_eq!(effect, LimitReachedEffect::Paused);
-    let (pauses, holds, _) = queue(&pool, id).await;
-    assert_eq!(
-        pauses,
-        vec![PauseReason::LimitReached {
-            provider: Some("pi".into()),
-            account: "owner".into(),
-            window: Some("five_hour".into()),
-            resets_at: None,
-        }]
-    );
-    assert!(!has_quota(&holds));
-    assert!(wakes_of(&pool, id).await.is_empty());
-    assert!(events_of(&pool, id, "crunch_held").await.is_empty());
-    assert!(!resume_pending(&pool, id).await);
+    let retry = now + TimeDelta::from_std(env.config.unknown_reset_retry).unwrap();
+    assert_eq!(held(effect), retry);
+    let (pauses, holds_now, _) = queue(&pool, id).await;
+    assert!(pauses.is_empty(), "not a plain pause: {pauses:?}");
+    assert!(matches!(
+        holds_now.as_slice(),
+        [HoldReason::QuotaExhausted {
+            provider,
+            window,
+            wake_at,
+            unmetered: true,
+            ..
+        }] if provider == "pi" && window == "five_hour" && *wake_at == retry
+    ));
+    assert!(resume_pending(&pool, id).await);
+    let wakes = wakes_of(&pool, id).await;
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].state, "pending");
+    assert_eq!(wakes[0].payload["unmetered"], true);
+    assert_eq!(events_of(&pool, id, "crunch_held").await.len(), 1);
     // Факт лимита записывается как всегда.
     let facts = events_of(&pool, id, "limit_reached").await;
     assert_eq!(facts.len(), 1);
     assert!(facts[0]["resets_at"].is_null());
+    // Пробуждение снимает свою паузу по часам, не дожидаясь показаний Kimi.
+    env.triggered();
+    let report = env.tick(retry + secs(30)).await;
+    assert_eq!(report.fired, 1);
+    assert!(!has_quota(&holds(&pool, id).await));
+    assert_eq!(
+        wake_texts(&pool, id).await,
+        vec![env.config.default_resume_text.clone()]
+    );
+    assert!(!resume_pending(&pool, id).await);
+    assert!(env.take_polls().is_empty(), "no subscription poll");
+    assert_eq!(events_of(&pool, id, "crunch_woken").await.len(), 1);
+}
+
+/// «Продолжить при сбросе» на модели без подписки: одноразовое удержание снимается по
+/// часам, показания подписки харнесса ему не нужны.
+async fn resume_at_reset_works_on_an_exempt_model(pool: PgPool) {
+    let mut env = Env::new(&pool).await;
+    let id = pi_conversation(&env, "home-gemma/27b", false).await;
+    let now = start();
+    let reset = now + TimeDelta::hours(2);
+    env.observe("kimi", Window::FiveHour, 1000, Some(reset), now - secs(60))
+        .await;
+    let effect = env
+        .limit_reached(id, "pi", Window::FiveHour, Some(reset), now)
+        .await;
+    assert_eq!(effect, LimitReachedEffect::Paused);
+    let (pauses, hold_now, _) = queue(&pool, id).await;
+    assert!(matches!(
+        pauses.as_slice(),
+        [PauseReason::LimitReached {
+            unmetered: true,
+            ..
+        }]
+    ));
+    assert!(!has_quota(&hold_now));
+    let armed = crunch::resume_at_reset(
+        &pool,
+        env.owner,
+        id,
+        "auto-exempt",
+        &env.config,
+        now,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(armed, crunch::ResumeAtResetOutcome::Armed));
+    let hold_now = holds(&pool, id).await;
+    assert!(matches!(
+        hold_now.as_slice(),
+        [HoldReason::QuotaExhausted {
+            unmetered: true,
+            wake_at,
+            ..
+        }] if *wake_at == reset
+    ));
+    let wakes = wakes_of(&pool, id).await;
+    assert_eq!(wakes.len(), 1);
+    assert_eq!(wakes[0].payload["one_shot"], true);
+    assert!(resume_pending(&pool, id).await);
+    let report = env.tick(reset + secs(30)).await;
+    assert_eq!(report.fired, 1);
+    assert!(!has_quota(&holds(&pool, id).await));
+    assert_eq!(
+        wake_texts(&pool, id).await,
+        vec![env.config.default_resume_text.clone()]
+    );
+    assert!(env.take_polls().is_empty(), "no subscription poll");
+}
+
+/// Pi с пустым или голым id — «неизвестно»: действует обычное правило харнесса.
+async fn pi_unknown_model_keeps_the_harness_rule(pool: PgPool) {
+    let env = Env::new(&pool).await;
+    for (model, name) in [("", "empty"), ("gemma-27b", "bare")] {
+        let id = pi_conversation(&env, model, true).await;
+        let now = start();
+        let effect = env
+            .limit_reached(id, "pi", Window::FiveHour, Some(now + secs(600)), now)
+            .await;
+        assert!(
+            matches!(effect, LimitReachedEffect::Held { .. }),
+            "{name}: unknown model keeps the harness hold, got {effect:?}"
+        );
+        let hold_now = holds(&pool, id).await;
+        assert!(
+            hold_now.iter().any(|hold| matches!(
+                hold,
+                HoldReason::QuotaExhausted {
+                    unmetered: false,
+                    ..
+                }
+            )),
+            "{name}: {hold_now:?}"
+        );
+    }
 }
 
 /// Без «кранча» пауза тоже кончается сбросом Kimi, и событие называет тот же срок.
@@ -260,6 +363,7 @@ async fn non_crunch_pause_uses_the_kimi_reset(pool: PgPool) {
             account: "owner".into(),
             window: Some("five_hour".into()),
             resets_at: Some(reset),
+            unmetered: false,
         }]
     );
     assert!(!has_quota(&holds));
@@ -286,6 +390,7 @@ async fn non_crunch_pause_without_readings_keeps_no_reset(pool: PgPool) {
             account: "owner".into(),
             window: Some("five_hour".into()),
             resets_at: None,
+            unmetered: false,
         }]
     );
     let facts = events_of(&pool, id, "limit_reached").await;
@@ -377,7 +482,9 @@ async fn kimi_reset_cases() {
         no_readings_keeps_the_unknown_reset_retry,
         other_account_readings_keep_the_unknown_reset_retry,
         past_reset_keeps_the_unknown_reset_retry,
-        exempt_model_takes_the_short_pause_instead_of_a_crunch_hold,
+        exempt_model_takes_its_own_short_pause_and_resumes,
+        resume_at_reset_works_on_an_exempt_model,
+        pi_unknown_model_keeps_the_harness_rule,
         fact_reset_wins_over_stored_reading,
         non_crunch_pause_uses_the_kimi_reset,
         non_crunch_pause_without_readings_keeps_no_reset,

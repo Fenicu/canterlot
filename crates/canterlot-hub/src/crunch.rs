@@ -344,11 +344,14 @@ async fn schedule_wake(
 }
 
 /// Ветка «кранча» `limits::on_limit_reached_in_tx`: идущий ход и процесс не трогаются.
+/// `unmetered` — сессия на модели вне подписки харнесса: своя короткая пауза с повтором.
+#[allow(clippy::too_many_arguments)]
 pub async fn hold_quota_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     run: &ExecutionRef,
     fact: &LimitReached,
+    unmetered: bool,
     config: &LimitsConfig,
     now: DateTime<Utc>,
     correlation_id: Uuid,
@@ -385,6 +388,7 @@ pub async fn hold_quota_in_tx(
         resets_at,
         pending,
         false,
+        unmetered,
         Some(run.execution_id),
         config,
         now,
@@ -530,6 +534,8 @@ pub(crate) async fn subscription_reset_in_tx(
 /// Общее с «кранчем» удержание: очередь уже заблокирована вызывающим, строка провайдера — тоже.
 /// `one_shot` помечает одноразовое продолжение: пробуждение не откажется продолжить сессию
 /// с выключенным «кранчем», но следующая остановка лимитом снова будет обычной паузой.
+/// `unmetered` — своя короткая пауза разговора на модели вне подписки харнесса: сброс
+/// подписки её не продлевает, а пробуждение снимает удержание по часам.
 #[allow(clippy::too_many_arguments)]
 async fn hold_quota_core_in_tx(
     conn: &mut PgConnection,
@@ -542,13 +548,17 @@ async fn hold_quota_core_in_tx(
     resets_at: Option<DateTime<Utc>>,
     pending: bool,
     one_shot: bool,
+    unmetered: bool,
     execution_id: Option<Uuid>,
     config: &LimitsConfig,
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<LimitReachedEffect, sqlx::Error> {
+    // Модель без подписки не ждёт сброса подписки харнесса: без названного срока
+    // повторяется через обычную короткую паузу.
     let resolved = match resets_at {
         Some(at) => Some(at),
+        None if unmetered => None,
         None => subscription_reset_in_tx(conn, conversation_id, account, window, now).await?,
     };
     let candidate = millis(resolved.unwrap_or(now + delta(config.unknown_reset_retry)?));
@@ -567,6 +577,7 @@ async fn hold_quota_core_in_tx(
                     account: account.into(),
                     window: window.as_str().into(),
                     wake_at: candidate,
+                    unmetered,
                 };
                 (candidate, true)
             }
@@ -577,6 +588,7 @@ async fn hold_quota_core_in_tx(
                 account: account.into(),
                 window: window.as_str().into(),
                 wake_at: candidate,
+                unmetered,
             });
             (candidate, true)
         }
@@ -609,6 +621,9 @@ async fn hold_quota_core_in_tx(
     }
     if one_shot {
         payload["one_shot"] = json!(true);
+    }
+    if unmetered {
+        payload["unmetered"] = json!(true);
     }
     let wake_job = schedule_wake(
         conn,
@@ -780,42 +795,76 @@ pub(crate) async fn reconcile_exemption_in_tx(
     else {
         return Ok(false);
     };
-    if !delivery.exempt {
-        return Ok(false);
-    }
-    let Some(provider) = canterlot_proto::harness::provider_of(&delivery.harness) else {
-        return Ok(false);
-    };
-    let account = delivery.account.as_str();
+    let provider = canterlot_proto::harness::provider_of(&delivery.harness);
     let holds = queue.hold_reasons.0.len();
-    queue.hold_reasons.0.retain(|hold| {
-        !matches!(
-            hold,
-            HoldReason::QuotaExhausted { provider: p, account: a, .. }
-                | HoldReason::WeeklyReserve { provider: p, account: a, .. }
-                if p == provider && a == account
-        )
-    });
     let pauses = queue.pause_reasons.0.len();
-    queue.pause_reasons.0.retain(|pause| {
-        !matches!(pause, PauseReason::LimitReached { provider: p, account: a, .. }
-            if p.as_deref().is_none_or(|p| p == provider) && a == account)
-    });
-    // Ожидающие пробуждения пары больше ничего не сторожат.
-    let cancelled = sqlx::query(
-        "update scheduled_jobs set state='cancelled',result='{\"reason\":\"model_unmetered\"}',updated_at=clock_timestamp()
+    if delivery.exempt {
+        queue.hold_reasons.0.retain(|hold| {
+            !matches!(
+                hold,
+                HoldReason::QuotaExhausted { provider: p, unmetered: false, .. }
+                    | HoldReason::WeeklyReserve { provider: p, .. }
+                    if Some(p.as_str()) == provider
+            )
+        });
+        // Обычная пауза лимита поставлена правилом подписки харнесса; своя пауза модели
+        // без подписки остаётся.
+        queue.pause_reasons.0.retain(|pause| {
+            !matches!(pause, PauseReason::LimitReached { provider: p, unmetered: false, .. }
+                if p.as_deref().is_none_or(|p| Some(p) == provider))
+        });
+    } else {
+        // Модель снова тратит подписку: свои паузы снятой модели больше не нужны.
+        queue.hold_reasons.0.retain(|hold| {
+            !matches!(
+                hold,
+                HoldReason::QuotaExhausted {
+                    unmetered: true,
+                    ..
+                }
+            )
+        });
+        queue.pause_reasons.0.retain(|pause| {
+            !matches!(
+                pause,
+                PauseReason::LimitReached {
+                    unmetered: true,
+                    ..
+                }
+            )
+        });
+    }
+    // Ожидающие пробуждения снятой стороны больше ничего не сторожат. Строки задания
+    // берутся без ожидания: под очередью ждать `scheduled_jobs` нельзя, а занятое
+    // задание уже обрабатывается и само увидит, что удержания нет (`hold_gone`).
+    let cancelled = sqlx::query_scalar::<_, Uuid>(
+        "select id from scheduled_jobs
           where conversation_id=$1 and kind='wake' and state='pending'
-            and payload->>'provider'=$2 and coalesce(payload->>'account','owner')=$3",
+            and (case when $2 then payload->>'provider'=$3 and coalesce(payload->>'unmetered','')<>'true'
+                      else payload->>'unmetered'='true' end)
+          order by id for update skip locked",
     )
     .bind(conversation_id)
+    .bind(delivery.exempt)
     .bind(provider)
-    .bind(account)
-    .execute(&mut *conn)
-    .await?
-    .rows_affected();
+    .fetch_all(&mut *conn)
+    .await?;
+    if !cancelled.is_empty() {
+        sqlx::query(
+            "update scheduled_jobs set state='cancelled',
+                    result=case when $2 then '{\"reason\":\"model_unmetered\"}'::jsonb
+                                else '{\"reason\":\"model_metered\"}'::jsonb end,
+                    updated_at=clock_timestamp()
+              where id=any($1)",
+        )
+        .bind(&cancelled)
+        .bind(delivery.exempt)
+        .execute(&mut *conn)
+        .await?;
+    }
     if queue.hold_reasons.0.len() == holds
         && queue.pause_reasons.0.len() == pauses
-        && cancelled == 0
+        && cancelled.is_empty()
     {
         return Ok(false);
     }
@@ -1441,18 +1490,21 @@ pub async fn handle_wake_in_tx(
                 .bind(id)
                 .fetch_optional(&mut *conn)
                 .await?;
-        let wake_at = holds.and_then(|h| {
+        let hold = holds.and_then(|h| {
             h.0.into_iter().find_map(|h| match h {
                 HoldReason::QuotaExhausted {
                     provider: p,
                     account: a,
                     window: w,
                     wake_at,
-                } if p == provider && a == account && w == window.as_str() => Some(wake_at),
+                    unmetered,
+                } if p == provider && a == account && w == window.as_str() => {
+                    Some((wake_at, unmetered))
+                }
                 _ => None,
             })
         });
-        let Some(wake_at) = wake_at else {
+        let Some((wake_at, unmetered)) = hold else {
             return Ok(JobOutcome::Cancelled("hold_gone"));
         };
         episode_wake_at = Some(wake_at);
@@ -1463,31 +1515,41 @@ pub async fn handle_wake_in_tx(
                 poll: false,
             });
         }
-        let readings_provider = readings_provider_in_tx(conn, id, provider, account).await?;
-        match check_reset_confirmed(
-            conn,
-            readings_provider.unwrap_or(provider),
-            account,
-            window,
-            wake_at,
-        )
-        .await?
-        {
-            ResetCheck::Verified => {}
-            ResetCheck::NoReading if now >= wake_at + delta(config.unverified_wake_after)? => {
-                by_clock = true;
-                tracing::warn!(
-                    kind = "crunch_wake_unverified",
-                    provider,
-                    window = window.as_str(),
-                    "crunch hold released by the clock without a fresh reading"
-                );
-            }
-            ResetCheck::NotReset | ResetCheck::NoReading => {
-                return Ok(JobOutcome::Retry {
-                    at: now + delta(verify_delay(config, job.attempts))?,
-                    poll: true,
-                });
+        // Своя пауза модели вне подписки снимается по часам, пока следующая доставка
+        // остаётся на такой модели: подписка харнесса к ней не относится, и её
+        // показания не нужны.
+        let still_exempt = crate::limits_exemption::next_delivery_in_tx(conn, id)
+            .await?
+            .is_some_and(|delivery| delivery.exempt);
+        if unmetered && still_exempt {
+            by_clock = true;
+        } else {
+            let readings_provider = readings_provider_in_tx(conn, id, provider, account).await?;
+            match check_reset_confirmed(
+                conn,
+                readings_provider.unwrap_or(provider),
+                account,
+                window,
+                wake_at,
+            )
+            .await?
+            {
+                ResetCheck::Verified => {}
+                ResetCheck::NoReading if now >= wake_at + delta(config.unverified_wake_after)? => {
+                    by_clock = true;
+                    tracing::warn!(
+                        kind = "crunch_wake_unverified",
+                        provider,
+                        window = window.as_str(),
+                        "crunch hold released by the clock without a fresh reading"
+                    );
+                }
+                ResetCheck::NotReset | ResetCheck::NoReading => {
+                    return Ok(JobOutcome::Retry {
+                        at: now + delta(verify_delay(config, job.attempts))?,
+                        poll: true,
+                    });
+                }
             }
         }
     }
@@ -1850,6 +1912,7 @@ pub(crate) async fn disable_in_tx(
             account,
             window,
             wake_at,
+            unmetered,
         } = hold
         else {
             queue.hold_reasons.0.push(hold);
@@ -1869,6 +1932,7 @@ pub(crate) async fn disable_in_tx(
             account,
             window: Some(window),
             resets_at,
+            unmetered,
         };
         if !queue.pause_reasons.0.contains(&pause) {
             queue.pause_reasons.0.push(pause);
@@ -2067,12 +2131,15 @@ async fn resume_at_reset_in_tx(
                 provider: Some(provider),
                 account,
                 window: Some(window),
+                unmetered,
                 ..
-            } if window_from_wire(&window).is_some() => Some((provider, account, window)),
+            } if window_from_wire(&window).is_some() => {
+                Some((provider, account, window, unmetered))
+            }
             _ => None,
         })
     });
-    let Some((provider, account, window)) = pause else {
+    let Some((provider, account, window, unmetered)) = pause else {
         // Повтор после уже взведённого одноразового продолжения не ошибка.
         let armed: bool = sqlx::query_scalar(
             "select exists(select 1 from scheduled_jobs where conversation_id=$1 and kind='wake'
@@ -2118,6 +2185,7 @@ async fn resume_at_reset_in_tx(
         resets_at,
         pending,
         true,
+        unmetered,
         None,
         &config,
         now,
@@ -2218,12 +2286,19 @@ async fn cancel_resume_at_reset_in_tx(
     else {
         return Ok(CancelResumeOutcome::NotPending);
     };
-    queue.hold_reasons.0.remove(position);
+    let unmetered = matches!(
+        queue.hold_reasons.0.remove(position),
+        HoldReason::QuotaExhausted {
+            unmetered: true,
+            ..
+        }
+    );
     let pause = PauseReason::LimitReached {
         provider: Some(payload.provider.clone()),
         account: payload.account.clone(),
         window: Some(window.as_str().into()),
         resets_at: payload.resets_at,
+        unmetered,
     };
     if !queue.pause_reasons.0.contains(&pause) {
         queue.pause_reasons.0.push(pause);

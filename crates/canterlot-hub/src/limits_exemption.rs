@@ -51,7 +51,9 @@ fn qualified(harness: &str, model: &str) -> bool {
         .is_some_and(|(provider, id)| !provider.is_empty() && !id.is_empty())
 }
 
-/// Точный id каталога без подписки харнесса. `listed` — id нашёлся в каталоге машины.
+/// Точный id каталога без подписки харнесса. `listed` — id нашёлся в каталоге машины;
+/// он нужен только ожидающей смене: подтверждённую модель каталог уже проверил при
+/// выборе, и её пропажа из карточки машины (фильтр каталога) доказательство не отменяет.
 pub fn exempt(harness: &str, model: &str, listed: bool) -> bool {
     !model.is_empty()
         && listed
@@ -70,6 +72,33 @@ pub async fn next_delivery_in_tx(
     Ok(deliveries.remove(&conversation_id))
 }
 
+/// Модель, на которой шёл ход, сообщивший факт или показание: ожидающая смена его не
+/// меняет. Факт судится по ней, а не по модели следующей доставки.
+pub async fn confirmed_delivery_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<Option<NextDelivery>, sqlx::Error> {
+    let row: Option<(String, String, String, bool)> = sqlx::query_as(
+        "select c.harness, c.model, coalesce(h.account,'owner'),
+                exists(select 1 from jsonb_array_elements(coalesce(h.models,'[]'::jsonb)) m where m->>'id' = c.model)
+           from conversations c
+           left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness
+          where c.id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|(harness, model, account, listed)| {
+        let exempt = exempt(&harness, &model, listed);
+        NextDelivery {
+            harness,
+            model,
+            account,
+            exempt,
+        }
+    }))
+}
+
 /// То же для набора разговоров одним запросом: планировщик обходит очереди пачкой.
 pub async fn next_deliveries_in_tx(
     conn: &mut PgConnection,
@@ -78,12 +107,13 @@ pub async fn next_deliveries_in_tx(
     if conversation_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(Uuid, String, Option<String>, String, bool)> = sqlx::query_as(
+    let rows: Vec<(Uuid, String, Option<String>, String, bool, bool)> = sqlx::query_as(
         "select c.id, c.harness,
                 coalesce(nullif(c.pending_settings->>'model',''), c.model) as model,
                 coalesce(h.account,'owner') as account,
-                exists(select 1 from jsonb_array_elements(h.models) m
-                        where m->>'id' = coalesce(nullif(c.pending_settings->>'model',''), c.model)) as listed
+                nullif(c.pending_settings->>'model','') is not null as pending,
+                exists(select 1 from jsonb_array_elements(coalesce(h.models,'[]'::jsonb)) m
+                        where m->>'id' = nullif(c.pending_settings->>'model','')) as pending_listed
            from conversations c
            left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness
           where c.id = any($1)",
@@ -93,9 +123,9 @@ pub async fn next_deliveries_in_tx(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, harness, model, account, listed)| {
+        .map(|(id, harness, model, account, pending, pending_listed)| {
             let model = model.unwrap_or_default();
-            let exempt = exempt(&harness, &model, listed);
+            let exempt = exempt(&harness, &model, !pending || pending_listed);
             (
                 id,
                 NextDelivery {
@@ -139,25 +169,6 @@ pub async fn launch_delivery_in_tx(
     })
 }
 
-/// Признак освобождения для исполнения: его разговор и следующая доставка. Наблюдение
-/// лимита от сессии на модели без подписки не двигает резерв подписки харнесса.
-pub async fn exempt_for_execution_in_tx(
-    conn: &mut PgConnection,
-    execution_id: Uuid,
-) -> Result<bool, sqlx::Error> {
-    let conversation: Option<Uuid> =
-        sqlx::query_scalar("select conversation_id from executions where id=$1")
-            .bind(execution_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    let Some(conversation) = conversation else {
-        return Ok(false);
-    };
-    Ok(next_delivery_in_tx(conn, conversation)
-        .await?
-        .is_some_and(|delivery| delivery.exempt))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,7 +181,6 @@ mod tests {
         // Пустой и голый id, модель не из каталога — «неизвестно».
         assert!(!exempt("opencode", "", true));
         assert!(!exempt("pi", "gemma-27b", true));
-        assert!(!exempt("opencode", "anthropic/claude-opus-4-8", false));
         // Модель подписки остаётся под правилом харнесса.
         assert!(!exempt("opencode", "opencode-go/deepseek-v4.1-flash", true));
         assert!(!exempt("pi", "kimi-coding/k3", true));

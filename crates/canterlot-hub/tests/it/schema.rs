@@ -274,6 +274,7 @@ fn model_enums_roundtrip() {
                 account: "owner".into(),
                 window: None,
                 resets_at: None,
+                unmetered: false,
             },
             "limit_reached",
             json!({"reason": "limit_reached"}),
@@ -533,6 +534,7 @@ fn quota_hold_and_limit_pause_json_roundtrip() {
         account: "owner".into(),
         window: "five_hour".into(),
         wake_at: at,
+        unmetered: false,
     };
     assert_eq!(quota.as_str(), "quota_exhausted");
     assert_json_roundtrip(
@@ -562,6 +564,7 @@ fn quota_hold_and_limit_pause_json_roundtrip() {
         account: "owner".into(),
         window: Some("weekly".into()),
         resets_at: Some(at),
+        unmetered: false,
     };
     assert_eq!(pause.as_str(), "limit_reached");
     assert_json_roundtrip(
@@ -582,7 +585,8 @@ fn legacy_limit_reached_pause_json_still_parses() {
             provider: None,
             account: "owner".into(),
             window: None,
-            resets_at: None
+            resets_at: None,
+            unmetered: false,
         }
     );
     assert_eq!(
@@ -635,6 +639,7 @@ fn derived_holds_serialise_in_the_view_but_never_parse_as_stored_holds() {
             account: "owner".into(),
             window: "five_hour".into(),
             wake_at: "2026-10-27T12:00:00Z".parse().unwrap(),
+            unmetered: false,
         },
         HoldReason::WeeklyReserve {
             provider: "codex".into(),
