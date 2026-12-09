@@ -204,8 +204,10 @@ export class MachinesStore {
 		if (kind === 'machine_journal_stops_changed' && event.kind === 'machine_journal_stops_changed') {
 			const machine = this.items.get(event.payload.machine_id);
 			if (!machine) return;
-			const kept = machine.warnings.filter(warning => !warning.endsWith('_journal_stopped'));
-			this.items.set(machine.id, { ...machine, warnings: [...kept, ...event.payload.stopped.map(kind => `${kind}_journal_stopped`)] });
+			const kept = machine.warnings.filter(warning => !warning.endsWith('_journal_stopped') && !warning.endsWith('_journal_sealed'));
+			const sealed = new Set(event.payload.sealed);
+			const warnings = event.payload.stopped.map(kind => `${kind}_journal_${sealed.has(kind) ? 'sealed' : 'stopped'}`);
+			this.items.set(machine.id, { ...machine, warnings: [...kept, ...warnings] });
 			return;
 		}
 		if (kind === 'machine_watch_changed' && event.kind === 'machine_watch_changed') {

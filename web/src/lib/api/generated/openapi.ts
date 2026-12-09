@@ -5088,7 +5088,7 @@ export interface components {
             worker_version?: string | null;
         };
         /** @enum {string} */
-        MachineWarning: "disk_usage_high" | "metrics_stale" | "limits_mismatch" | "cj_journal_stopped" | "sj_journal_stopped" | "memory_low" | "processes_leaked";
+        MachineWarning: "disk_usage_high" | "metrics_stale" | "limits_mismatch" | "cj_journal_stopped" | "sj_journal_stopped" | "cj_journal_sealed" | "sj_journal_sealed" | "memory_low" | "processes_leaked";
         MachinesSnapshot: {
             items: components["schemas"]["MachineView"][];
         };

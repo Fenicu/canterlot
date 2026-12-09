@@ -98,13 +98,21 @@ it('journal_stops_name_their_scope_and_ask_for_an_update', () => {
     'Хаб не принимает журнал сессии: её события не доставляются, пока не обновлён хаб или воркер'
   ]);
 });
+it('sealed_journals_say_storage_lost_data_and_need_the_owner', () => {
+  expect(machineWarnings(['cj_journal_sealed', 'sj_journal_sealed'])).toEqual([
+    'Хранилище машины потеряло записи журнала команд: сессии и команды стоят, пока владелец не сбросит локальное состояние',
+    'Хранилище машины потеряло записи журнала сессии: её события не доставляются, нужно решение владельца'
+  ]);
+});
 it('journal_stop_event_replaces_only_journal_warnings', () => {
   const id = '00000000-0000-4000-8000-000000000001';
   const store = new MachinesStore({ api: { snapshot: vi.fn(), events: vi.fn() }, connection: {} as never, clock: { now: () => 0 } });
   store.applier.applySnapshot({ items: [{ id, name: 'Машина', os: null, availability: 'available', warnings: ['limits_mismatch', 'sj_journal_stopped'], metrics: null, harnesses: [] }] }, '0');
-  const stops = (stopped: string[]) => store.applier.applyEvents([{ event: { kind: 'machine_journal_stops_changed', committed_at: '2026-10-31T00:00:00Z', payload: { machine_id: id, stopped } } }] as never);
+  const stops = (stopped: string[], sealed: string[] = []) => store.applier.applyEvents([{ event: { kind: 'machine_journal_stops_changed', committed_at: '2026-10-31T00:00:00Z', payload: { machine_id: id, stopped, sealed } } }] as never);
   stops(['cj']);
   expect(store.items.get(id)?.warnings).toEqual(['limits_mismatch', 'cj_journal_stopped']);
+  stops(['cj'], ['cj']);
+  expect(store.items.get(id)?.warnings).toEqual(['limits_mismatch', 'cj_journal_sealed']);
   stops([]);
   expect(store.items.get(id)?.warnings).toEqual(['limits_mismatch']);
   expect(store.unknownKinds).toBe(0);

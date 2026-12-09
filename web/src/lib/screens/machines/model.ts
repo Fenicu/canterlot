@@ -35,7 +35,7 @@ export function diskTone(freeBytes: number, limits: DiskLimits): DiskTone {
 }
 
 export function machineWarnings(values: string[]): string[] {
-  const labels: Record<string, string> = { disk_usage_high: 'Мало свободного места на диске', metrics_stale: 'Данные устарели', limits_mismatch: 'Лимиты машины не совпадают с настройками хаба', cj_journal_stopped: 'Хаб не принимает журнал машины: все её сессии и команды стоят, пока не обновлён хаб или воркер', sj_journal_stopped: 'Хаб не принимает журнал сессии: её события не доставляются, пока не обновлён хаб или воркер' };
+  const labels: Record<string, string> = { disk_usage_high: 'Мало свободного места на диске', metrics_stale: 'Данные устарели', limits_mismatch: 'Лимиты машины не совпадают с настройками хаба', cj_journal_stopped: 'Хаб не принимает журнал машины: все её сессии и команды стоят, пока не обновлён хаб или воркер', sj_journal_stopped: 'Хаб не принимает журнал сессии: её события не доставляются, пока не обновлён хаб или воркер', cj_journal_sealed: 'Хранилище машины потеряло записи журнала команд: сессии и команды стоят, пока владелец не сбросит локальное состояние', sj_journal_sealed: 'Хранилище машины потеряло записи журнала сессии: её события не доставляются, нужно решение владельца' };
   return values.flatMap(value => labels[value] ? [labels[value]!] : []);
 }
 
@@ -47,7 +47,7 @@ export function generalWarnings(values: string[]): string[] {
 }
 
 export function journalStops(values: string[]): string[] {
-  return machineWarnings(values.filter(value => value.endsWith('_journal_stopped')));
+  return machineWarnings(values.filter(value => value.endsWith('_journal_stopped') || value.endsWith('_journal_sealed')));
 }
 
 export function diskView(disk: components['schemas']['DiskView'], roots: string[], limits: DiskLimits) {

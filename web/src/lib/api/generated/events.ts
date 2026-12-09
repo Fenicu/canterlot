@@ -1631,6 +1631,7 @@ export interface MachineJournalStopsChanged {
   payload: {
     machine_id: Uuid;
     stopped: ("cj" | "sj")[];
+    sealed: ("cj" | "sj")[];
   };
 }
 export interface MachineWatchChanged {
