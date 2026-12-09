@@ -66,6 +66,7 @@ const ALL_ERROR_CODES: ErrorCode[] = [
   "capability_missing",
   "limits_mismatch",
   "harness_unknown",
+  "harness_auth_required",
   "model_unknown",
   "model_not_in_catalog",
   "effort_not_allowed",

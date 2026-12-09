@@ -175,6 +175,9 @@
       "$ref": "#/$defs/machine_update"
     },
     {
+      "$ref": "#/$defs/harness_login_changed"
+    },
+    {
       "$ref": "#/$defs/hidden"
     },
     {
@@ -8764,6 +8767,9 @@
                   "$ref": "#/$defs/machine_update"
                 },
                 {
+                  "$ref": "#/$defs/harness_login_changed"
+                },
+                {
                   "$ref": "#/$defs/hidden"
                 },
                 {
@@ -11088,6 +11094,134 @@
         "created_at",
         "started_at",
         "finished_at"
+      ],
+      "additionalProperties": false
+    },
+    "harness_login_changed": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "scope_seq": {
+          "$ref": "#/$defs/Seq"
+        },
+        "scope_seq_from": {
+          "$ref": "#/$defs/Seq"
+        },
+        "committed_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "committed_at_from": {
+          "$ref": "#/$defs/Time"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "kind": {
+          "const": "harness_login_changed"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "machine_id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "state": {
+              "enum": [
+                "pending",
+                "complete",
+                "failed",
+                "expired",
+                "cancelled"
+              ]
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "user_code": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expires_at": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Time"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "account_label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "machine_id",
+            "state",
+            "url",
+            "user_code",
+            "expires_at",
+            "account_label",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "scope",
+        "scope_seq",
+        "scope_seq_from",
+        "committed_at",
+        "committed_at_from",
+        "conversation_id",
+        "execution_id",
+        "correlation_id",
+        "kind",
+        "payload"
       ],
       "additionalProperties": false
     },

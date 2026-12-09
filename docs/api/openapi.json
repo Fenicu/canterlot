@@ -12145,6 +12145,262 @@
         }
       }
     },
+    "/api/v1/machines/{id}/harnesses/opencode/login": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get__api_v1_machines__id__harnesses_opencode_login",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Состояние входа OpenCode и число сессий, которые можно продолжить",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Машины нет у владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post__api_v1_machines__id__harnesses_opencode_login",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "resume",
+            "in": "query",
+            "description": "Продолжать ли сессии, упавшие на входе, после удачного входа. По умолчанию да.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Попытка начата или возвращена идущая",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "reauth_required",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Машины нет у владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "409": {
+            "description": "machine_unavailable или capability_missing",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "delete__api_v1_machines__id__harnesses_opencode_login",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Попытка отменена или отменять нечего",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginView"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Машины нет у владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/machines/{id}/join-code": {
       "post": {
         "tags": [
@@ -21550,6 +21806,7 @@
           "capability_missing",
           "limits_mismatch",
           "harness_unknown",
+          "harness_auth_required",
           "model_unknown",
           "model_not_in_catalog",
           "effort_not_allowed",
@@ -22570,12 +22827,24 @@
           "goals",
           "permission_modes",
           "models",
+          "auth",
           "catalog"
         ],
         "properties": {
           "account": {
             "type": "string",
             "description": "Учётная запись лимитов харнесса (`account` в worker.toml); `owner` по умолчанию."
+          },
+          "auth": {
+            "type": "string",
+            "description": "Вход провайдера по пометке воркера: `ok` или `required`."
+          },
+          "auth_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Почему вход потерян: `sso_required`, если вход идёт через SSO и код устройства не\nпоможет; `null` — обычная потеря входа или вход в порядке."
           },
           "catalog": {
             "type": "array",
@@ -24968,6 +25237,80 @@
             "format": "int64",
             "description": "Размер журнала, когда он известен.",
             "minimum": 0
+          }
+        }
+      },
+      "LoginView": {
+        "type": "object",
+        "description": "Состояние попытки для карточки машины и листа входа.",
+        "required": [
+          "supported",
+          "resume",
+          "resumable_count"
+        ],
+        "properties": {
+          "account_label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Только у `complete`: подпись подключения, к которому привязана машина."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Только у `pending`: срок попытки."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Причина отказа: закрытый набор."
+          },
+          "resumable_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Сколько сессий этой машины и харнесса упало на входе и ждёт продолжения.",
+            "minimum": 0
+          },
+          "resume": {
+            "type": "boolean",
+            "description": "Переключатель «Продолжить упавшие сессии»; по умолчанию включён."
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`pending`, `complete`, `failed`, `expired` или `cancelled`; `null` — попыток не было."
+          },
+          "supported": {
+            "type": "boolean",
+            "description": "Живой воркер умеет вход из приложения."
+          },
+          "unavailable_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`machine_unavailable` или `capability_missing`; `null` — вход доступен."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Только у `pending`: ссылка на страницу входа OpenCode."
+          },
+          "user_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Только у `pending`: код со страницы, если он есть в ссылке."
           }
         }
       },

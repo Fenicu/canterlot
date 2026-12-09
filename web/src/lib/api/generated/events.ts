@@ -56,6 +56,7 @@ export type WireEvent =
   | MachineLeaseChanged
   | JobChanged
   | MachineUpdate
+  | HarnessLoginChanged
   | Hidden
   | PhaseChanged
   | Oversized
@@ -1795,6 +1796,28 @@ export interface MachineUpdate {
     harness: string;
     created_at: Time;
     payload: {};
+  };
+}
+export interface HarnessLoginChanged {
+  v: 1;
+  id: Uuid;
+  scope: Scope;
+  scope_seq: Seq;
+  scope_seq_from: Seq;
+  committed_at: Time;
+  committed_at_from: Time;
+  conversation_id: Uuid | null;
+  execution_id: Uuid | null;
+  correlation_id: Uuid;
+  kind: "harness_login_changed";
+  payload: {
+    machine_id: Uuid;
+    state: "pending" | "complete" | "failed" | "expired" | "cancelled";
+    url: string | null;
+    user_code: string | null;
+    expires_at: Time | null;
+    account_label: string | null;
+    reason: string | null;
   };
 }
 export interface Hidden {
