@@ -2249,6 +2249,7 @@ impl Supervisor {
                     Ok(Err(crate::adapter::AdapterError::StartFailed(reason))) => {
                         safe_event_type(reason)
                     }
+                    Ok(Err(crate::adapter::AdapterError::ForkFailed)) => "fork_failed".into(),
                     Ok(Err(_)) => "adapter_error".into(),
                     _ => "adapter_start_timeout".into(),
                 };
@@ -2259,9 +2260,7 @@ impl Supervisor {
                     ..Default::default()
                 }))?;
                 let cause = match &other {
-                    Ok(Err(crate::adapter::AdapterError::StartFailed(reason))) => {
-                        start_failure_cause(Some(*reason))
-                    }
+                    Ok(Err(error)) => start_cause(error),
                     _ => StopCause::StartFailed,
                 };
                 return self.begin_stop(cause, false);
@@ -2813,11 +2812,10 @@ impl Supervisor {
                     self.record(Body::InputAccepted(accepted))?;
                 }
                 TransmitOutcome::Rejected(reason) => {
-                    let reason: String = reason.chars().take(128).collect();
                     self.record(Body::InputRejected(InputRejected {
                         command_id: key.0.to_string(),
                         dispatch_attempt: key.1,
-                        reason,
+                        reason: journal_rejection(&reason),
                     }))?;
                     if let Some(input) = self.inputs.get_mut(&key) {
                         input.state = InputState::Done;
@@ -3280,7 +3278,7 @@ impl Supervisor {
                     self.record(Body::InputRejected(InputRejected {
                         command_id: key.0.to_string(),
                         dispatch_attempt: key.1,
-                        reason: reason.chars().take(128).collect(),
+                        reason: journal_rejection(&reason),
                     }))?;
                 }
             }
@@ -4181,12 +4179,33 @@ impl Supervisor {
     }
 }
 
+/// Причина отказа ввода для журнала. `fork_failed` зарезервирована за типизированным
+/// отказом шага форка: свободный текст CLI с тем же значением остаётся обычной причиной
+/// и не запускает текстовый запасной путь хаба после передачи.
+fn journal_rejection(reason: &str) -> String {
+    let reason: String = reason.chars().take(128).collect();
+    if reason == "fork_failed" {
+        "rejected".into()
+    } else {
+        reason
+    }
+}
+
+/// Причина остановки по ошибке запуска адаптера: `ForkFailed` — типизированный отказ
+/// шага форка ветки, остальные коды — общий отказ запуска.
+fn start_cause(error: &crate::adapter::AdapterError) -> StopCause {
+    match error {
+        crate::adapter::AdapterError::StartFailed(reason) => start_failure_cause(Some(*reason)),
+        crate::adapter::AdapterError::ForkFailed => StopCause::ForkFailed,
+        _ => StopCause::StartFailed,
+    }
+}
+
 /// Причина остановки по отказу запуска: застрявший перенос базы Codex — свой исход.
 fn start_failure_cause(reason: Option<&str>) -> StopCause {
     match reason {
         Some("cli_too_old") => StopCause::CliIncompatible,
         Some("codex_state_backfill_stuck") => StopCause::CodexStateBackfillStuck,
-        Some("fork_failed") => StopCause::ForkFailed,
         _ => StopCause::StartFailed,
     }
 }
@@ -4715,6 +4734,8 @@ mod tests {
         fork_cut: Option<String>,
         /// Тексты, ушедшие в адаптер.
         transmit_texts: Vec<String>,
+        /// Текст отказа, который адаптер вернёт вместо приёма ввода.
+        reject_reason: Option<String>,
         /// Порядок «рецепт израсходован» и «ввод ушёл в адаптер».
         calls: Vec<&'static str>,
     }
@@ -4775,6 +4796,9 @@ mod tests {
             drop(state);
             if self.state.lock().unwrap().transmit_queued {
                 return TransmitOutcome::Transmitting;
+            }
+            if let Some(reason) = self.state.lock().unwrap().reject_reason.clone() {
+                return TransmitOutcome::Rejected(reason);
             }
             TransmitOutcome::Accepted(crate::adapter::Proof {
                 command_id: input.command_id,
@@ -6538,6 +6562,42 @@ mod tests {
             )),
             "the queued input stays for the next start: {bodies:?}"
         );
+    }
+
+    #[test]
+    fn a_typed_fork_failure_is_a_fork_failure_not_a_free_code() {
+        assert!(matches!(
+            start_cause(&crate::adapter::AdapterError::ForkFailed),
+            StopCause::ForkFailed
+        ));
+        assert!(matches!(
+            start_cause(&crate::adapter::AdapterError::StartFailed("resume_failed")),
+            StopCause::StartFailed
+        ));
+        // Свободный код причины не становится отказом форка, даже если совпал строкой.
+        assert!(matches!(
+            start_cause(&crate::adapter::AdapterError::StartFailed("fork_failed")),
+            StopCause::StartFailed
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_rejection_text_equal_to_fork_failed_stays_an_ordinary_reason() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        // Свободный текст CLI не должен выдавать себя за зарезервированную причину
+        // отказа форка: хаб по ней повторил бы ветку текстом уже после передачи.
+        state.lock().unwrap().reject_reason = Some("fork_failed".into());
+        queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let reasons: Vec<String> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::InputRejected(rejected) => Some(rejected.reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, ["rejected"], "{bodies:?}");
     }
 
     #[tokio::test]

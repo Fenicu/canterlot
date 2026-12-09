@@ -4014,9 +4014,7 @@ async fn a_refused_branch_fork_is_a_fork_failure() {
     assert!(
         matches!(
             result,
-            Err(canterlot_worker::adapter::AdapterError::StartFailed(
-                "fork_failed"
-            ))
+            Err(canterlot_worker::adapter::AdapterError::ForkFailed)
         ),
         "{result:?}"
     );

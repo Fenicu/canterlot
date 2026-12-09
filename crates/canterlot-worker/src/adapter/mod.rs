@@ -1072,6 +1072,10 @@ pub enum CloseMode {
 pub enum AdapterError {
     #[error("{0}")]
     StartFailed(&'static str),
+    /// Форк нативной ветки не создался до передачи первого ввода: хаб повторит ветку
+    /// текстом. Отдельный вариант — чтобы свободный текст отказа не выдал себя за него.
+    #[error("native branch fork failed")]
+    ForkFailed,
     #[error("adapter I/O failed")]
     Io(#[from] std::io::Error),
     #[error("containment failed")]

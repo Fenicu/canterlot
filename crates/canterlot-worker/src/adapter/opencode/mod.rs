@@ -1093,7 +1093,7 @@ impl OpenCodeAdapter {
         spec: &StartSpec,
         parent: &str,
     ) -> Result<String, AdapterError> {
-        let failed = |_| AdapterError::StartFailed("fork_failed");
+        let failed = |_| AdapterError::ForkFailed;
         let created = self
             .http()?
             .post(
@@ -1106,7 +1106,7 @@ impl OpenCodeAdapter {
         let id = created
             .pointer("/data/id")
             .and_then(Value::as_str)
-            .ok_or(AdapterError::StartFailed("fork_failed"))?;
+            .ok_or(AdapterError::ForkFailed)?;
         let path = format!("/api/session/{id}");
         let body = json!({"permissions": self.session_rules()});
         self.http()?

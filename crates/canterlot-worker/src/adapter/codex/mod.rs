@@ -1241,9 +1241,9 @@ impl CodexAdapter {
                 .await
             }
             .ok_or(AdapterError::StartFailed("app_server_failed"))?
-            .map_err(|_| AdapterError::StartFailed("fork_failed"))?;
-            let effective = thread::parse_thread_result(&result)
-                .map_err(|_| AdapterError::StartFailed("fork_failed"))?;
+            .map_err(|_| AdapterError::ForkFailed)?;
+            let effective =
+                thread::parse_thread_result(&result).map_err(|_| AdapterError::ForkFailed)?;
             if fork.is_branch() {
                 self.record_seen(&effective.thread_id, Seen::of(&spec.instructions));
             }
