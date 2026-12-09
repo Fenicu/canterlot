@@ -22,7 +22,7 @@ use axum::{
 use canterlot_hub::{
     config::ModelBenchmarksConfig,
     http::{self, AppState},
-    model_benchmarks::{self, BenchmarkKey},
+    model_benchmarks::{self, BenchmarkKey, RefreshOutcome, RefreshRefusal},
     testkit::{self, TestClient},
 };
 use chrono::Utc;
@@ -325,13 +325,21 @@ async fn a_fresh_snapshot_is_not_fetched_again() {
     let fake = Fake::default();
     let url = serve(fake.clone()).await;
     let (shutdown, receiver) = watch::channel(false);
-    let task = tokio::spawn(model_benchmarks::run(pool.clone(), config(url), receiver));
+    let (handle, refresh) =
+        model_benchmarks::Handle::channel(true, Duration::from_secs(24 * 3600));
+    let task = tokio::spawn(model_benchmarks::run(
+        pool.clone(),
+        config(url),
+        refresh,
+        receiver,
+    ));
     shutdown.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(10), task)
         .await
         .expect("the task stops on shutdown")
         .unwrap();
     assert_eq!(fake.requests(), 0, "a fresh snapshot burned the quota");
+    drop(handle);
 
     // Старый снимок снова делает запрос нужным.
     sqlx::query("update model_benchmarks set fetched_at=now()-interval '2 days'")
@@ -414,7 +422,9 @@ async fn the_key_never_reaches_the_logs() {
     let fake = Fake::default().status(StatusCode::INTERNAL_SERVER_ERROR);
     let url = serve(fake.clone()).await;
     let (shutdown, receiver) = watch::channel(false);
-    let task = tokio::spawn(model_benchmarks::run(pool, config(url), receiver));
+    let (_handle, refresh) =
+        model_benchmarks::Handle::channel(true, Duration::from_secs(24 * 3600));
+    let task = tokio::spawn(model_benchmarks::run(pool, config(url), refresh, receiver));
     // Ждём строку отказа в журнале, потом останавливаем службу.
     if tokio::time::timeout(Duration::from_secs(20), capture.seen.acquire())
         .await
@@ -488,6 +498,192 @@ async fn the_api_shows_benchmarks_only_for_a_mapped_model() {
         .find(|model| model["id"] == "synthetic-large")
         .unwrap();
     assert!(large.get("benchmarks").is_none());
+}
+
+/// Снимок, которому обновление не нужно: плановый цикл спит, пока тест шлёт ручной запрос.
+async fn fresh_snapshot(pool: &PgPool) {
+    sqlx::query("insert into model_benchmarks(slug,name,fetched_at) values('fresh','Fresh',now())")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn start(
+    pool: &PgPool,
+    url: String,
+    hours: u64,
+) -> (
+    model_benchmarks::Handle,
+    watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (shutdown, receiver) = watch::channel(false);
+    let (handle, refresh) =
+        model_benchmarks::Handle::channel(true, Duration::from_secs(hours * 3600));
+    let mut config = config(url);
+    config.refresh_hours = hours;
+    let task = tokio::spawn(model_benchmarks::run(
+        pool.clone(),
+        config,
+        refresh,
+        receiver,
+    ));
+    (handle, shutdown, task)
+}
+
+async fn stop(shutdown: watch::Sender<bool>, task: tokio::task::JoinHandle<()>) {
+    shutdown.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the task stops on shutdown")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn manual_refresh_fetches_once_and_resets_the_schedule() {
+    let pool = testkit::db().await;
+    fresh_snapshot(&pool).await;
+    let fake = Fake::default().page(&page(&[model("alpha-one", Some(59.0))], false, 1));
+    let url = serve(fake.clone()).await;
+    let (handle, shutdown, task) = start(&pool, url, 3).await;
+
+    let outcome = handle.refresh().await;
+    let RefreshOutcome::Done(status) = outcome else {
+        panic!("manual refresh was not done: {outcome:?}");
+    };
+    assert_eq!(fake.requests(), 1);
+    assert_eq!(snapshot(&pool).await, [("alpha-one".to_owned(), Some(59.0))]);
+    assert!(status.last_error.is_none());
+    let next = status.next_refresh_at.expect("next refresh is known");
+    let next = chrono::DateTime::parse_from_rfc3339(&next).unwrap();
+    assert!(
+        next > Utc::now() + chrono::Duration::hours(2),
+        "the schedule did not reset: {next}"
+    );
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn manual_refresh_is_refused_within_ten_minutes() {
+    let pool = testkit::db().await;
+    fresh_snapshot(&pool).await;
+    sqlx::query("update model_benchmarks_state set last_attempt_at=now()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let fake = Fake::default().page(&page(&[model("alpha-one", Some(59.0))], false, 1));
+    let url = serve(fake.clone()).await;
+    let (handle, shutdown, task) = start(&pool, url, 3).await;
+
+    match handle.refresh().await {
+        RefreshOutcome::Refused(RefreshRefusal::TooSoon { allowed_at }) => {
+            assert!(allowed_at > Utc::now());
+        }
+        other => panic!("expected too soon, got {other:?}"),
+    }
+    assert_eq!(fake.requests(), 0);
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn manual_refresh_is_refused_when_the_budget_is_low() {
+    let pool = testkit::db().await;
+    fresh_snapshot(&pool).await;
+    // Четыре страницы в снимке, а осталось меньше восьми запросов.
+    sqlx::query(
+        "update model_benchmarks_state set rate_limit_remaining=7, page_count=4, \
+         rate_limit_reset_at=now()+interval '1 hour'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fake = Fake::default().page(&page(&[model("alpha-one", Some(59.0))], false, 1));
+    let url = serve(fake.clone()).await;
+    let (handle, shutdown, task) = start(&pool, url, 3).await;
+
+    match handle.refresh().await {
+        RefreshOutcome::Refused(RefreshRefusal::BudgetLow { reset_at }) => {
+            assert!(reset_at.is_some());
+        }
+        other => panic!("expected low budget, got {other:?}"),
+    }
+    assert_eq!(fake.requests(), 0);
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn manual_refresh_without_a_key_is_disabled() {
+    let handle = model_benchmarks::Handle::default();
+    assert_eq!(
+        handle.refresh().await,
+        RefreshOutcome::Refused(RefreshRefusal::Disabled)
+    );
+}
+
+#[tokio::test]
+async fn a_failed_manual_refresh_keeps_the_snapshot_and_reports_the_error() {
+    let pool = testkit::db().await;
+    fresh_snapshot(&pool).await;
+    let fake = Fake::default().status(StatusCode::INTERNAL_SERVER_ERROR);
+    let url = serve(fake.clone()).await;
+    let (handle, shutdown, task) = start(&pool, url, 3).await;
+
+    let RefreshOutcome::Done(status) = handle.refresh().await else {
+        panic!("a failed fetch answers with the status");
+    };
+    assert_eq!(status.last_error.as_deref(), Some("model_benchmarks_http_error"));
+    assert_eq!(snapshot(&pool).await, [("fresh".to_owned(), None)]);
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn two_manual_refreshes_never_fetch_twice() {
+    let pool = testkit::db().await;
+    fresh_snapshot(&pool).await;
+    let fake = Fake::default().page(&page(&[model("alpha-one", Some(59.0))], false, 1));
+    let url = serve(fake.clone()).await;
+    let (handle, shutdown, task) = start(&pool, url, 3).await;
+
+    let (first, second) = tokio::join!(handle.refresh(), handle.refresh());
+    assert_eq!(fake.requests(), 1, "two requests fetched twice");
+    let outcomes = [first, second];
+    let done = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, RefreshOutcome::Done(_)))
+        .count();
+    let refused = outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, RefreshOutcome::Refused(_)))
+        .count();
+    assert_eq!((done, refused), (1, 1));
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
+async fn the_endpoints_report_status_and_refuse_without_a_key() {
+    let pool = testkit::db().await;
+    let (deps, _dir) = testkit::test_app_deps(pool, testkit::test_http_config(), None).await;
+    let client = TestClient::in_process(http::router(AppState::new(deps))).as_owner();
+
+    let response = client
+        .send(axum::http::Method::GET, "/api/v1/model-benchmarks", None, None)
+        .await;
+    assert_eq!(response.status, 200);
+    let status: Value = response.json();
+    assert_eq!(status["enabled"], false);
+    assert!(status.get("fetched_at").is_none());
+
+    let response = client
+        .send(
+            axum::http::Method::POST,
+            "/api/v1/model-benchmarks/refresh",
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(response.status, 409);
+    let error: Value = response.json();
+    assert_eq!(error["error"]["code"], "benchmarks_disabled");
 }
 
 #[tokio::test]

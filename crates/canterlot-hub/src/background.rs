@@ -30,8 +30,12 @@ pub struct BackgroundDeps {
     pub owner_push: Option<crate::notify::Sender>,
     /// Опрос страниц статуса провайдеров; `None` — выключен (и у тестовых стендов).
     pub provider_status: Option<crate::config::ProviderStatusConfig>,
-    /// `[model_benchmarks]` вместе с прочитанным ключом; без ключа ничего не делает.
-    pub model_benchmarks: Option<crate::config::ModelBenchmarksConfig>,
+    /// `[model_benchmarks]` вместе с прочитанным ключом и каналом ручных обновлений;
+    /// без ключа ничего не делает.
+    pub model_benchmarks: Option<(
+        crate::config::ModelBenchmarksConfig,
+        tokio::sync::mpsc::Receiver<crate::model_benchmarks::RefreshRequest>,
+    )>,
     /// Проверка новых выпусков; `None` — выключена или установка не compose.
     pub release_check: Option<std::sync::Arc<crate::updates::Checker>>,
     /// Служба облачных окон; `None` без `[runners.cloud]` (и у тестовых стендов).
@@ -200,12 +204,15 @@ impl Background {
                 )),
             ));
         }
-        if let Some(config) = model_benchmarks.filter(|config| config.enabled()) {
+        if let Some((config, refresh)) =
+            model_benchmarks.filter(|(config, _)| config.enabled())
+        {
             tasks.push((
                 "model_benchmarks_task_error",
                 tokio::spawn(crate::model_benchmarks::run(
                     pool.clone(),
                     config,
+                    refresh,
                     stopped.clone(),
                 )),
             ));

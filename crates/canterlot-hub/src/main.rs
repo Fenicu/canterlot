@@ -786,6 +786,13 @@ async fn serve(
             "release check disabled: only compose installations with check = true ask GitHub"
         );
     }
+    // Ручка HTTP и приёмник фонового цикла: ручное обновление идёт через тот же цикл.
+    let benchmark_interval =
+        std::time::Duration::from_secs(model_benchmarks.refresh_hours.max(1) * 3600);
+    let (benchmark_handle, benchmark_refresh) = canterlot_hub::model_benchmarks::Handle::channel(
+        model_benchmarks.enabled(),
+        benchmark_interval,
+    );
     let (dispatcher, dispatch_rx) = dispatcher::Dispatcher::channel();
     let scheduler = canterlot_hub::scheduler::Scheduler::new(
         pool.clone(),
@@ -842,7 +849,7 @@ async fn serve(
         attachments: Some((blobs.clone(), attachments.clone())),
         owner_push,
         provider_status: Some(provider_status),
-        model_benchmarks: Some(model_benchmarks),
+        model_benchmarks: Some((model_benchmarks, benchmark_refresh)),
         release_check: Some(release_check.clone()),
         cloud: cloud.clone(),
         secrets_ready: None,
@@ -904,6 +911,7 @@ async fn serve(
             passwords: Default::default(),
             deployment: deployment.kind,
             release_check,
+            model_benchmarks: benchmark_handle,
             shutdown: http_root.clone(),
         });
         let result = http::serve(app, listener, http_root.clone().cancelled_owned()).await;

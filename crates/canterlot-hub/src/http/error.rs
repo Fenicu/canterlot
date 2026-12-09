@@ -209,6 +209,9 @@ error_codes! {
     FileDropped => "file_dropped", 409, Browser, Never, "В новом выпуске нет файла, который использует установка";
     PrepareTimeout => "prepare_timeout", 409, Browser, AfterCondition, "Подготовка обновления не уложилась в срок";
     UpdaterRejected => "updater_rejected", 409, Browser, Never, "Обновлялка не приняла заявку: версии протокола не совпадают";
+    BenchmarksRefreshTooSoon => "benchmarks_refresh_too_soon", 409, Browser, AfterCondition, "Справочные данные обновлялись только что";
+    BenchmarksBudgetLow => "benchmarks_budget_low", 409, Browser, AfterCondition, "Лимит запросов Artificial Analysis почти исчерпан";
+    BenchmarksDisabled => "benchmarks_disabled", 409, Browser, Never, "Ключ Artificial Analysis не задан";
 }
 
 /// Причины отказа в `details.reason` и код, с которым каждая уходит владельцу:
@@ -482,10 +485,15 @@ pub struct ErrorDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub candidates: Option<Vec<crate::session_tools::routing::Considered>>,
-    /// Ближайший сброс лимита провайдера (`no_executor_available`).
+    /// Ближайший сброс лимита провайдера (`no_executor_available`) или квоты
+    /// Artificial Analysis (`benchmarks_budget_low`).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub nearest_reset: Option<chrono::DateTime<chrono::Utc>>,
+    /// Когда ручное обновление снова разрешено (`benchmarks_refresh_too_soon`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub retry_at: Option<chrono::DateTime<chrono::Utc>>,
     /// Нарушенные пороги стража машины (`machine_busy`).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]

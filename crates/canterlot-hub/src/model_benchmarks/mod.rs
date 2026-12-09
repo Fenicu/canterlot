@@ -9,7 +9,7 @@ use std::{collections::HashMap, fmt, time::Duration};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, Row};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use utoipa::ToSchema;
 
 use crate::config::ModelBenchmarksConfig;
@@ -398,6 +398,220 @@ pub struct FetchOutcome {
     pub pages: u32,
 }
 
+/// Остаток квоты API в статусе.
+#[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
+pub struct BudgetView {
+    pub remaining: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<String>,
+}
+
+/// Состояние справочных данных для PWA: когда обновлено, когда обновится снова,
+/// последняя попытка и остаток квоты.
+#[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
+pub struct StatusView {
+    pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_refresh_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetView>,
+}
+
+/// Почему ручное обновление не началось.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RefreshRefusal {
+    /// Ключа нет или служба не запущена.
+    Disabled,
+    TooSoon { allowed_at: DateTime<Utc> },
+    BudgetLow { reset_at: Option<DateTime<Utc>> },
+    /// Состояние в базе не прочиталось или не записалось.
+    Unavailable,
+}
+
+/// Что ответило ручное обновление.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RefreshOutcome {
+    Done(StatusView),
+    Refused(RefreshRefusal),
+}
+
+/// Запрос ручного обновления; ответ приходит в `Handle::refresh`.
+pub struct RefreshRequest {
+    reply: oneshot::Sender<Result<StatusView, RefreshRefusal>>,
+}
+
+/// Ручка HTTP-слоя к единственному циклу обновления: ручной запрос встаёт в ту же
+/// очередь, что и плановый, поэтому два запроса никогда не ходят в API сразу.
+#[derive(Clone)]
+pub struct Handle {
+    enabled: bool,
+    interval: Duration,
+    tx: Option<mpsc::Sender<RefreshRequest>>,
+}
+
+impl Default for Handle {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval: Duration::from_secs(3 * 3600),
+            tx: None,
+        }
+    }
+}
+
+impl Handle {
+    /// Пара «ручка и приёмник» для `run`. Без ключа ручка ничего не принимает.
+    pub fn channel(
+        enabled: bool,
+        interval: Duration,
+    ) -> (Self, mpsc::Receiver<RefreshRequest>) {
+        let (tx, rx) = mpsc::channel(4);
+        (
+            Self {
+                enabled,
+                interval,
+                tx: enabled.then_some(tx),
+            },
+            rx,
+        )
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    pub async fn refresh(&self) -> RefreshOutcome {
+        let Some(tx) = self.tx.as_ref().filter(|_| self.enabled) else {
+            return RefreshOutcome::Refused(RefreshRefusal::Disabled);
+        };
+        let (reply, answer) = oneshot::channel();
+        if tx.send(RefreshRequest { reply }).await.is_err() {
+            return RefreshOutcome::Refused(RefreshRefusal::Disabled);
+        }
+        match answer.await {
+            Ok(Ok(status)) => RefreshOutcome::Done(status),
+            Ok(Err(refusal)) => RefreshOutcome::Refused(refusal),
+            // Служба остановилась между запросом и ответом.
+            Err(_) => RefreshOutcome::Refused(RefreshRefusal::Disabled),
+        }
+    }
+}
+
+/// Ближайший срок обновления: от последнего снимка или попытки, что позже.
+async fn next_due(
+    conn: &mut PgConnection,
+    interval: Duration,
+) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+    let fetched: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select max(fetched_at) from model_benchmarks")
+            .fetch_one(&mut *conn)
+            .await?;
+    let last_attempt: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select last_attempt_at from model_benchmarks_state")
+            .fetch_one(&mut *conn)
+            .await?;
+    let base = fetched.max(last_attempt);
+    Ok(base.map(|at| {
+        at + chrono::Duration::from_std(interval).unwrap_or(chrono::Duration::MAX)
+    }))
+}
+
+/// Статус для PWA: снимок, расписание, последняя попытка и квота.
+pub async fn status(
+    pool: &PgPool,
+    enabled: bool,
+    interval: Duration,
+) -> Result<StatusView, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    let fetched: Option<DateTime<Utc>> =
+        sqlx::query_scalar("select max(fetched_at) from model_benchmarks")
+            .fetch_one(&mut *conn)
+            .await?;
+    let state = load_state(&mut conn).await?;
+    let next = next_due(&mut conn, interval).await?;
+    Ok(StatusView {
+        enabled,
+        fetched_at: fetched.map(crate::conversations::time),
+        next_refresh_at: next.map(crate::conversations::time),
+        last_attempt_at: state.last_attempt_at.map(crate::conversations::time),
+        last_error: state.last_error,
+        budget: state.remaining.map(|remaining| BudgetView {
+            remaining,
+            reset_at: state.reset_at.map(crate::conversations::time),
+        }),
+    })
+}
+
+/// Проверяет запреты и выполняет одно ручное обновление. Вызывается только из цикла
+/// `run`, поэтому проверка «не чаще раза в 10 минут» не гоняется с запросом.
+async fn manual_refresh(
+    pool: &PgPool,
+    client: &reqwest::Client,
+    url: &str,
+    key: &BenchmarkKey,
+    interval: Duration,
+    request: RefreshRequest,
+) {
+    let now = Utc::now();
+    let state = match pool.acquire().await {
+        Ok(mut conn) => load_state(&mut conn).await,
+        Err(error) => Err(error),
+    };
+    let state = match state {
+        Ok(state) => state,
+        Err(_) => {
+            let _ = request.reply.send(Err(RefreshRefusal::Unavailable));
+            return;
+        }
+    };
+    const MIN_GAP: chrono::Duration = chrono::Duration::minutes(10);
+    if let Some(last) = state.last_attempt_at {
+        let allowed_at = last + MIN_GAP;
+        if now < allowed_at {
+            let _ = request
+                .reply
+                .send(Err(RefreshRefusal::TooSoon { allowed_at }));
+            return;
+        }
+    }
+    // Два полных снимка: столько страниц должно остаться, чтобы кнопка не съела квоту.
+    if let (Some(remaining), Some(pages)) = (state.remaining, state.page_count) {
+        if remaining < 2 * i64::from(pages) {
+            let _ = request.reply.send(Err(RefreshRefusal::BudgetLow {
+                reset_at: state.reset_at,
+            }));
+            return;
+        }
+    }
+    let result = refresh_once(pool, client, url, key, now).await;
+    let mut status = match status(pool, true, interval).await {
+        Ok(status) => status,
+        Err(_) => StatusView {
+            enabled: true,
+            fetched_at: None,
+            next_refresh_at: None,
+            last_attempt_at: None,
+            last_error: None,
+            budget: None,
+        },
+    };
+    if let Err(error) = result {
+        // Снимок прежний, а статус несёт код ошибки запроса.
+        status.last_error = Some(error.code.to_owned());
+    }
+    let _ = request.reply.send(Ok(status));
+}
+
 /// Все страницы одним проходом. Снимок не пишет: сбой оставляет прежний, но остаток
 /// квоты из заголовков сохраняется после каждой страницы.
 pub async fn fetch_all(
@@ -499,8 +713,14 @@ async fn store(
     tx.commit().await
 }
 
-/// Фоновое обновление под advisory lock: второй хаб не тратит квоту.
-pub async fn run(pool: PgPool, config: ModelBenchmarksConfig, shutdown: watch::Receiver<bool>) {
+/// Фоновое обновление под advisory lock: второй хаб не тратит квоту. Ручные
+/// запросы обслуживает тот же цикл, поэтому два обновления не идут одновременно.
+pub async fn run(
+    pool: PgPool,
+    config: ModelBenchmarksConfig,
+    refresh: mpsc::Receiver<RefreshRequest>,
+    shutdown: watch::Receiver<bool>,
+) {
     let Some(key) = config.key.clone() else {
         return;
     };
@@ -516,6 +736,7 @@ pub async fn run(pool: PgPool, config: ModelBenchmarksConfig, shutdown: watch::R
     };
     let interval = Duration::from_secs(config.refresh_hours.max(1) * 3600);
     let url = config.url.clone();
+    let refresh = std::sync::Arc::new(Mutex::new(Some(refresh)));
     let work_shutdown = shutdown.clone();
     let work_pool = pool.clone();
     crate::singleton::supervise(&pool, "model_benchmarks", shutdown, move || {
@@ -523,32 +744,61 @@ pub async fn run(pool: PgPool, config: ModelBenchmarksConfig, shutdown: watch::R
         let client = client.clone();
         let key = key.clone();
         let url = url.clone();
+        let refresh = refresh.clone();
         let mut shutdown = work_shutdown.clone();
         async move {
             loop {
                 if *shutdown.borrow() {
                     return;
                 }
-                let wait = match latest_fetched_at(&pool).await {
-                    Ok(Some(fetched_at)) => {
-                        let elapsed = Utc::now().signed_duration_since(fetched_at);
-                        interval.saturating_sub(elapsed.to_std().unwrap_or_default())
-                    }
-                    Ok(None) => Duration::ZERO,
+                let wait = match pool.acquire().await {
+                    Ok(mut conn) => match next_due(&mut conn, interval).await {
+                        Ok(Some(at)) => (at - Utc::now()).to_std().unwrap_or_default(),
+                        Ok(None) => Duration::ZERO,
+                        Err(error) => {
+                            tracing::warn!(
+                                kind = "model_benchmarks_database",
+                                error = %crate::dberr::describe(&error),
+                                "model benchmarks snapshot not readable"
+                            );
+                            interval
+                        }
+                    },
                     Err(error) => {
                         tracing::warn!(
                             kind = "model_benchmarks_database",
                             error = %crate::dberr::describe(&error),
-                            "model benchmarks snapshot not readable"
+                            "model benchmarks schedule not readable"
                         );
                         interval
                     }
                 };
-                if !wait.is_zero() {
-                    tokio::select! {
+                // Приёмник один на все заходы работы: замок singleton может потеряться,
+                // и следующая работа должна получить тот же канал.
+                let mut manual = refresh.lock().await;
+                let request = match manual.as_mut() {
+                    Some(receiver) => tokio::select! {
                         _ = crate::dispatcher::wait_for_shutdown(&mut shutdown) => return,
-                        _ = tokio::time::sleep(wait) => {}
+                        _ = tokio::time::sleep(wait) => None,
+                        request = receiver.recv() => {
+                            if request.is_none() {
+                                *manual = None;
+                            }
+                            request
+                        }
+                    },
+                    None => {
+                        tokio::select! {
+                            _ = crate::dispatcher::wait_for_shutdown(&mut shutdown) => return,
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                        None
                     }
+                };
+                drop(manual);
+                if let Some(request) = request {
+                    manual_refresh(&pool, &client, &url, &key, interval, request).await;
+                    continue;
                 }
                 match refresh_once(&pool, &client, &url, &key, Utc::now()).await {
                     Ok(count) => tracing::info!(
@@ -573,10 +823,4 @@ pub async fn run(pool: PgPool, config: ModelBenchmarksConfig, shutdown: watch::R
         }
     })
     .await;
-}
-
-async fn latest_fetched_at(pool: &PgPool) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
-    sqlx::query_scalar("select max(fetched_at) from model_benchmarks")
-        .fetch_one(pool)
-        .await
 }

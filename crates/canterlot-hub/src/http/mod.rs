@@ -54,6 +54,7 @@ pub mod limit_display;
 pub mod limit_settings;
 pub mod limits;
 pub mod machines;
+pub mod model_benchmarks;
 pub mod media;
 pub mod memory;
 pub mod message_snippets;
@@ -151,6 +152,8 @@ pub struct AppDeps {
     pub deployment: DeploymentKind,
     /// Проверка новых выпусков: последний известный и ручной запуск.
     pub release_check: Arc<crate::updates::Checker>,
+    /// Ручка к циклу обновления справочных данных Artificial Analysis.
+    pub model_benchmarks: crate::model_benchmarks::Handle,
     pub shutdown: CancellationToken,
 }
 
@@ -192,6 +195,8 @@ pub struct AppState {
     pub passwords: crate::owner_auth::password::Passwords,
     /// Проверка новых выпусков: последний известный и ручной запуск.
     pub release_check: Arc<crate::updates::Checker>,
+    /// Ручка к циклу обновления справочных данных Artificial Analysis.
+    pub model_benchmarks: crate::model_benchmarks::Handle,
     /// Место по IP из `[auth.geoip].path`; файл перечитывается при смене.
     pub geo: Arc<crate::owner_auth::geo::Geo>,
     /// Проверяющая сторона WebAuthn из `[auth]`; `None`, если origin для неё не годится.
@@ -248,6 +253,7 @@ impl AppState {
             deployment: deps.deployment,
             passwords: deps.passwords,
             release_check: deps.release_check,
+            model_benchmarks: deps.model_benchmarks,
             ws_tasks: tokio_util::task::TaskTracker::new(),
             #[cfg(feature = "fault-injection")]
             ws_faults: Default::default(),
@@ -306,6 +312,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(hibernate::routes())
         .merge(dictation::routes())
         .merge(machines::routes())
+        .merge(model_benchmarks::routes())
         .merge(enroll::routes())
         .merge(jobs::routes())
         .merge(cloud::routes())

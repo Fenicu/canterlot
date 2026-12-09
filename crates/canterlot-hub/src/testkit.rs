@@ -183,6 +183,7 @@ pub async fn test_app_deps(
             &Default::default(),
             Default::default(),
         )),
+        model_benchmarks: Default::default(),
         shutdown: tokio_util::sync::CancellationToken::new(),
     };
     (deps, directory)
@@ -457,6 +458,7 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
                     &Default::default(),
                     Default::default(),
                 )),
+                model_benchmarks: Default::default(),
                 shutdown: root.clone(),
             });
             (
