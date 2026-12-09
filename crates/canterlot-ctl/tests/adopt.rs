@@ -1809,6 +1809,30 @@ async fn a_native_account_that_cannot_read_its_files_stops_before_admit() {
 }
 
 #[tokio::test]
+async fn a_speech_socket_that_disappears_between_attempts_is_unmounted() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Prepare,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "chgrp" && cmd.args.iter().any(|a| a == "-R")
+            }),
+        )
+        .await;
+    assert!(crashed, "the crash must happen inside prepare");
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert!(state.speech_socket.is_some());
+    // Служба речи с прошлой попытки исчезла: монтирование не должно остаться.
+    fs::remove_dir_all(fx.layout.root.join("run/canterlot-speech")).unwrap();
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert_eq!(report.record.phase, "fence");
+    let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    assert!(!compose.contains("canterlot-speech"), "{compose}");
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert!(state.speech_socket.is_none());
+}
+
+#[tokio::test]
 async fn status_reports_the_pending_operation() {
     let fx = Fixture::new();
     fx.run(AdoptPhase::Prepare).await;

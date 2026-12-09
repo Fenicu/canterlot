@@ -276,19 +276,26 @@ fn next_steps(layout: &Layout, rec: &OpRecord) -> Vec<String> {
     ]
 }
 
-/// Собирает состояние установщика из нативной конфигурации.
-fn state_from_native(layout: &Layout, native: &NativeInstall) -> InstallState {
-    let speech_socket = native
+/// Сокет диктовки и группа, если каталог сокета действительно есть на хосте: путь на
+/// отсутствующий каталог дал бы контейнеру монтирование в никуда.
+fn speech_state(native: &NativeInstall) -> (Option<PathBuf>, Option<u32>) {
+    let socket = native
         .speech_socket
         .clone()
         .filter(|socket| socket.parent().is_some_and(Path::is_dir));
-    let speech_gid = speech_socket.as_ref().and_then(|socket| {
+    let gid = socket.as_ref().and_then(|socket| {
         use std::os::unix::fs::MetadataExt as _;
         fs::metadata(socket)
             .or_else(|_| fs::metadata(socket.parent().unwrap_or(Path::new("/"))))
             .ok()
             .map(|meta| meta.gid())
     });
+    (socket, gid)
+}
+
+/// Собирает состояние установщика из нативной конфигурации.
+fn state_from_native(layout: &Layout, native: &NativeInstall) -> InstallState {
+    let (speech_socket, speech_gid) = speech_state(native);
     InstallState {
         format: state::FORMAT,
         components: Components {
@@ -1224,6 +1231,9 @@ impl Job<'_> {
         // 2. Каталоги установщика; созданное запоминается для --purge, принятое — нет.
         let mut state = self.state.clone();
         state.adopted_paths = adopted_paths(self.layout, native);
+        // Сокет диктовки мог появиться или исчезнуть с прошлой попытки: состояние
+        // берётся с хоста заново, иначе монтирование и `[dictation]` разойдутся.
+        (state.speech_socket, state.speech_gid) = speech_state(native);
         for (dir, mode) in [
             (self.layout.root.join("etc/canterlot"), 0o755),
             (self.layout.compose_dir(), 0o700),
@@ -1617,6 +1627,33 @@ impl Job<'_> {
     }
 
     async fn chown_files(&self, state: &InstallState) -> Result<(), CtlError> {
+        let native = self.require_native_state_native()?;
+        let unit_user = self.native_unit_user().await?;
+        // Манифест читает контейнер (uid 980), а пишет нативный хаб. Если он лежит на
+        // своём же месте, это файл службы: владельца не меняем, только группу.
+        let manifest = self.layout.manifest_dir().join("installation.toml");
+        let manifest_same = native.manifest == manifest;
+        let mut native_paths = vec![native.attachments.clone()];
+        if let Some(dir) = native.geoip.parent() {
+            native_paths.push(dir.to_path_buf());
+        }
+        if let Some(token) = &native.notify_token {
+            native_paths.push(token.clone());
+        }
+        let mut owned = native_paths.clone();
+        if manifest_same {
+            owned.push(manifest.clone());
+        }
+        for path in &owned {
+            let owner = self.owner_of(path).await?;
+            if owner != unit_user {
+                return Err(CtlError::NativeConfigUnsupported(format!(
+                    "{} is owned by {owner}, but the native hub runs as {unit_user}; adopt changes only the group of the service's own files",
+                    path.display()
+                )));
+            }
+        }
+
         let hub = self.layout.hub_etc();
         install::chown(
             self.runner,
@@ -1632,13 +1669,26 @@ impl Job<'_> {
             ],
         )
         .await?;
-        let mut hub_user = vec![self.layout.manifest_dir(), self.layout.hub_data()];
-        hub_user.push(self.layout.hub_data().join("attachments"));
-        hub_user.push(self.layout.hub_data().join("geoip"));
+        // Каталог манифеста службы остаётся её: хаб при необходимости создаст в нём файл.
+        let manifest_dir_owner = if manifest_same {
+            format!("{unit_user}:{}", state.hub_gid)
+        } else {
+            format!("{}:{}", state.hub_uid, state.hub_gid)
+        };
+        install::chown(
+            self.runner,
+            &manifest_dir_owner,
+            std::slice::from_ref(&self.layout.manifest_dir()),
+        )
+        .await?;
         install::chown(
             self.runner,
             &format!("{}:{}", state.hub_uid, state.hub_gid),
-            &hub_user,
+            &[
+                self.layout.hub_data(),
+                self.layout.hub_data().join("attachments"),
+                self.layout.hub_data().join("geoip"),
+            ],
         )
         .await?;
         install::chown(
@@ -1647,47 +1697,27 @@ impl Job<'_> {
             &[self.layout.pg_data()],
         )
         .await?;
-        // Нативные данные остаются на своих путях: контейнер пишет в них как группа хаба.
-        // Группа меняется только у файлов самой службы: если владелец другой (например,
-        // root:canterlot 0640), abort поднял бы хаб без доступа к его конфигурации.
-        let native = self.require_native_state_native()?;
-        let unit_user = self.native_unit_user().await?;
-        let mut native_paths = vec![native.attachments.clone()];
-        if let Some(dir) = native.geoip.parent() {
-            native_paths.push(dir.to_path_buf());
-        }
-        if let Some(token) = &native.notify_token {
-            native_paths.push(token.clone());
-        }
-        // Манифест читает контейнер (uid 980), а пишет нативный хаб. Если он лежит на
-        // своём же месте, это файл службы: владельца не меняем, только группу.
-        let manifest = self.layout.manifest_dir().join("installation.toml");
-        let manifest_same = native.manifest == manifest;
-        let mut owned = native_paths.clone();
-        if manifest_same {
-            owned.push(manifest.clone());
-        }
-        for path in &owned {
-            let owner = self.owner_of(path).await?;
-            if owner != unit_user {
-                return Err(CtlError::NativeConfigUnsupported(format!(
-                    "{} is owned by {owner}, but the native hub runs as {unit_user}; adopt changes only the group of the service's own files",
-                    path.display()
-                )));
-            }
-        }
-        let owner = if manifest_same {
+        let manifest_owner = if manifest_same {
             format!("{unit_user}:{}", state.hub_gid)
         } else {
             format!("0:{}", state.hub_gid)
         };
-        install::chown(self.runner, &owner, std::slice::from_ref(&manifest)).await?;
+        install::chown(
+            self.runner,
+            &manifest_owner,
+            std::slice::from_ref(&manifest),
+        )
+        .await?;
         run_ok(
             self.runner,
             "chmod manifest",
             cmd("chmod", &["0640", "--", &manifest.display().to_string()]),
         )
         .await?;
+
+        // Нативные данные остаются на своих путях: контейнер пишет в них как группа хаба.
+        // Группа меняется только у файлов самой службы: если владелец другой (например,
+        // root:canterlot 0640), abort поднял бы хаб без доступа к его конфигурации.
         let group_paths = native_paths.clone();
         install::chown(self.runner, &format!(":{}", state.hub_gid), &group_paths).await?;
         let mut chgrp = vec!["-R".to_owned(), state.hub_gid.to_string(), "--".to_owned()];
