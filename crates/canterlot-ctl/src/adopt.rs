@@ -57,9 +57,11 @@ pub struct AdoptReport {
 
 impl AdoptReport {
     pub fn succeeded(&self) -> bool {
-        matches!(self.record.result, Some(OpResult::Done))
-            || (self.record.result.is_none()
-                && matches!(self.record.phase.as_str(), "fence" | "awaiting_admit"))
+        matches!(
+            self.record.result,
+            Some(OpResult::Done | OpResult::Aborted { .. })
+        ) || (self.record.result.is_none()
+            && matches!(self.record.phase.as_str(), "fence" | "awaiting_admit"))
     }
 }
 
@@ -73,6 +75,10 @@ impl fmt::Display for AdoptReport {
             )?,
             Some(OpResult::FailedBeforeChange { reason }) => {
                 writeln!(f, "The adopt failed before any change: {reason}")?;
+                writeln!(f, "The native hub is running.")?
+            }
+            Some(OpResult::Aborted { reason }) => {
+                writeln!(f, "The adopt was aborted: {reason}")?;
                 writeln!(f, "The native hub is running.")?
             }
             Some(OpResult::NeedsOwner { steps }) => {
@@ -1403,29 +1409,102 @@ impl Job<'_> {
 
     // ---- точка фиксации и отказ ------------------------------------------------------
 
+    /// Точка фиксации. Пока обслуживание включено, откат ещё возможен; после публикации
+    /// gRPC и снятия обслуживания — только вперёд.
     async fn admit_phase(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         match rec.phase.as_str() {
-            "awaiting_admit" | "admit" => {
-                return Err(CtlError::Other(
-                    "adopt_admit_pending: admit is not implemented in this build".into(),
-                ));
+            "awaiting_admit" | "admit" => {}
+            other => {
+                return Err(CtlError::Other(format!(
+                    "adopt_not_ready: the operation is at phase {other}; run `canterlot adopt switch` first"
+                )));
             }
-            other => Err(CtlError::Other(format!(
-                "adopt_not_ready: the operation is at phase {other}; run `canterlot adopt switch` first"
-            ))),
+        }
+        self.advance(rec, "admit")?;
+        let target = self.target(rec)?;
+        let result = async {
+            // gRPC публикуется до снятия обслуживания: иначе мутации дошли бы до хаба,
+            // к которому не могут подключиться воркеры. Порядок — как в обновлении.
+            run_ok(
+                self.runner,
+                "compose up public hub",
+                compose(
+                    self.layout,
+                    &["up", "-d", "--force-recreate", "--no-deps", "hub"],
+                ),
+            )
+            .await?;
+            crate::hub_update::probe(self.runner, self.layout, self.host, &target).await?;
+            web::clear_maintenance(self.layout)
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                // Точка фиксации: с этого места отката нет.
+                rec.traffic = Traffic::Admitted;
+                self.checkpoint(rec)?;
+                for unit in [NATIVE_HUB_UNIT, NATIVE_PG_UNIT] {
+                    if let Err(err) = run_ok(
+                        self.runner,
+                        "systemctl disable",
+                        cmd("systemctl", &["disable", "--now", unit]),
+                    )
+                    .await
+                    {
+                        return Err(CtlError::AdmitFailed(format!(
+                            "traffic is admitted, but `systemctl disable --now {unit}` failed: {err}; run `canterlot adopt admit` again to finish (the database is kept)"
+                        )));
+                    }
+                }
+                self.advance(rec, "admitted")?;
+                self.finish(rec, OpResult::Done)
+            }
+            Err(err) => {
+                rec.details.warnings.push(format!("admit: {err}"));
+                self.advance(rec, "awaiting_admit")?;
+                Err(CtlError::Other(format!(
+                    "admit_failed: {err}; the stack is still fenced, retry `canterlot adopt admit` or run `canterlot adopt abort`"
+                )))
+            }
         }
     }
 
+    /// Возврат к нативной установке: допустим, пока трафик не допущен. Нативная база не
+    /// менялась с дампа, поэтому восстанавливать нечего.
     async fn abort(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
-        match rec.phase.as_str() {
-            "awaiting_admit" => Err(CtlError::Other(
-                "adopt_abort_pending: abort is not implemented in this build".into(),
-            )),
-            "admit" | "done" => Err(CtlError::ForwardOnly),
-            _ => Err(CtlError::Other(
-                "adopt_abort_pending: abort is not implemented in this build".into(),
-            )),
+        if rec.traffic == Traffic::Admitted || rec.phase == "admitted" {
+            return Err(CtlError::ForwardOnly);
         }
+        self.advance(rec, "abort")?;
+        let source = rec.details.adopt.source_identity.clone();
+        if let Err(err) = run_ok(self.runner, "compose down", compose(self.layout, &["down"])).await
+        {
+            rec.details
+                .warnings
+                .push(format!("compose down: {err}; stop the stack by hand"));
+        }
+        web::clear_maintenance(self.layout)?;
+        run_ok(
+            self.runner,
+            "systemctl start postgresql",
+            cmd("systemctl", &["start", NATIVE_PG_UNIT]),
+        )
+        .await?;
+        run_ok(
+            self.runner,
+            "systemctl start canterlot-hub",
+            cmd("systemctl", &["start", NATIVE_HUB_UNIT]),
+        )
+        .await?;
+        rec.traffic = Traffic::Admitted;
+        rec.db_identity = source;
+        self.advance(rec, "aborted")?;
+        self.finish(
+            rec,
+            OpResult::Aborted {
+                reason: "the native installation is running again; switch the front proxy back and run the proxy check".into(),
+            },
+        )
     }
 }
 

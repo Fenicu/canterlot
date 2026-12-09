@@ -52,6 +52,7 @@ pub enum OpResult {
     Done,
     FailedBeforeChange { reason: String },
     RolledBack { reason: String },
+    Aborted { reason: String },
     NeedsOwner { steps: Vec<String> },
 }
 
@@ -62,6 +63,7 @@ impl fmt::Display for OpResult {
             Self::Done => f.write_str("done"),
             Self::FailedBeforeChange { reason } => write!(f, "failed before change: {reason}"),
             Self::RolledBack { reason } => write!(f, "rolled back: {reason}"),
+            Self::Aborted { reason } => write!(f, "aborted: {reason}"),
             Self::NeedsOwner { .. } => f.write_str("needs owner"),
         }
     }
@@ -297,6 +299,7 @@ pub fn last_identity(dir: &Path) -> Result<Option<DbIdentity>, CtlError> {
                 Some(
                     OpResult::Done
                         | OpResult::RolledBack { .. }
+                        | OpResult::Aborted { .. }
                         | OpResult::FailedBeforeChange { .. }
                 )
             )

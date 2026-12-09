@@ -108,6 +108,9 @@ impl fmt::Display for UpdateReport {
                     )?;
                 }
             }
+            Some(OpResult::Aborted { reason }) => {
+                writeln!(f, "The update to {to} was aborted: {reason}")?
+            }
             Some(OpResult::NeedsOwner { steps }) => {
                 writeln!(
                     f,

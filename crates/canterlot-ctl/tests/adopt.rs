@@ -26,7 +26,7 @@ use canterlot_ctl::{
     error::CtlError,
     install::Host,
     layout::Layout,
-    ops::{self, OpKind, OpResult},
+    ops::{self, OpKind, OpResult, Traffic},
     release::ReleaseSource,
     runner::{Cmd, FakeRunner, Output, Runner},
     state::InstallState,
@@ -197,6 +197,19 @@ impl World {
         }
         if has(cmd, &["start", "postgresql"]) {
             self.events.push("start native postgresql".into());
+            return ok("");
+        }
+        if has(cmd, &["disable", "--now", "canterlot-hub"]) {
+            if self.fail.remove("disable") {
+                self.events.push("disable canterlot-hub failed".into());
+                return Some(Output::failed(1, "simulated failure"));
+            }
+            self.events.push("disable canterlot-hub".into());
+            self.native_hub = false;
+            return ok("");
+        }
+        if has(cmd, &["disable", "--now", "postgresql"]) {
+            self.events.push("disable postgresql".into());
             return ok("");
         }
         failed()
@@ -609,6 +622,18 @@ impl Fixture {
         }
     }
 
+    async fn run_err(&self, phase: AdoptPhase) -> CtlError {
+        adopt(
+            &self.args(phase),
+            &self.layout,
+            &self.runner,
+            &src(),
+            &host(),
+        )
+        .await
+        .unwrap_err()
+    }
+
     async fn run(&self, phase: AdoptPhase) -> AdoptReport {
         adopt(
             &self.args(phase),
@@ -961,6 +986,80 @@ async fn resume_after_a_crash_during_the_restore_swaps_once() {
     assert_eq!(report.record.phase, "awaiting_admit");
     assert_eq!(fx.world().dump_count, 1);
     assert_eq!(fx.world().restore_count, 1, "the restore must not repeat");
+}
+
+// ---- admit и abort --------------------------------------------------------------------
+
+#[tokio::test]
+async fn admit_publishes_grpc_and_disables_native_units() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    assert!(fx.world().compose_hub.is_some());
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(report.record.result, Some(OpResult::Done));
+    assert_eq!(report.record.traffic, Traffic::Admitted);
+    let ev = fx.events();
+    let public = pos(&ev, "compose up hub 1.7.0 public");
+    let disable_hub = pos(&ev, "disable canterlot-hub");
+    let disable_pg = pos(&ev, "disable postgresql");
+    assert!(public < disable_hub && disable_hub < disable_pg, "{ev:#?}");
+    // Обслуживание снято, публичный хаб проверен.
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(ev.iter().filter(|e| e.starts_with("probe ok")).count() >= 2);
+    assert!(!fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn admit_that_cannot_disable_is_forward_only_and_retries() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.world().fail.insert("disable");
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert!(err.to_string().contains("admitted"), "{err}");
+    // Трафик уже допущен: откат после admit запрещён.
+    let err = fx.run_err(AdoptPhase::Abort).await;
+    assert!(matches!(err, CtlError::ForwardOnly), "{err}");
+    // Повтор доводит выключение нативных юнитов.
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(report.record.result, Some(OpResult::Done));
+    assert!(!fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn abort_before_admit_restores_the_native_units() {
+    let fx = Fixture::new();
+    let before = fx.run(AdoptPhase::Run).await;
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(matches!(
+        report.record.result,
+        Some(OpResult::Aborted { .. })
+    ));
+    assert_eq!(report.record.traffic, Traffic::Admitted);
+    assert_eq!(
+        report.record.db_identity,
+        before.record.details.adopt.source_identity
+    );
+    let ev = fx.events();
+    let down = pos(&ev, "compose down");
+    let start = pos(&ev, "start native hub");
+    assert!(down < start, "{ev:#?}");
+    assert!(fx.world().native_hub);
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+}
+
+#[tokio::test]
+async fn abort_after_admit_refuses_as_forward_only() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.run(AdoptPhase::Admit).await;
+    let err = fx.run_err(AdoptPhase::Abort).await;
+    assert!(matches!(err, CtlError::ForwardOnly), "{err}");
+    // Повторный перенос после admit запрещён: установка уже в compose.
+    let err = fx.run_err(AdoptPhase::Run).await;
+    assert!(matches!(err, CtlError::AlreadyAdopted), "{err}");
 }
 
 #[tokio::test]
