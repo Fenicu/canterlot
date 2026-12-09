@@ -1245,6 +1245,7 @@ fn n_minus_one_decoders_skip_new_fields() {
             native_session_id: "source".into(),
             cut: "cut".into(),
         }),
+        fork_at: true,
     };
     assert_eq!(
         OldStartExecution::decode(new.encode_to_vec().as_slice()).unwrap(),
@@ -1525,6 +1526,7 @@ fn start_execution_capabilities_machine_report_os_and_limits_snapshot_roundtrip(
             native_session_id: "source".into(),
             cut: "cut".into(),
         }),
+        fork_at_v1: true,
     });
     assert_roundtrip(ipc::CompactRequest {
         command_id: "command".into(),
@@ -3061,4 +3063,24 @@ fn enroll_debug_redacts_code_and_token() {
     };
     assert!(!format!("{request:?}").contains("SECRETCODE"));
     assert!(!format!("{response:?}").contains("SECRETTOKEN"));
+}
+
+#[test]
+fn the_negotiated_fork_flag_is_start_execution_20_and_start_cli_23() {
+    use canterlot_proto::worker::ipc;
+    let start = StartExecution {
+        fork_at: true,
+        ..Default::default()
+    };
+    assert_eq!(start.encode_to_vec(), [0xA0, 0x01, 1]);
+    assert_roundtrip(start);
+    let cli = ipc::StartCli {
+        fork_at_v1: true,
+        ..Default::default()
+    };
+    assert_eq!(cli.encode_to_vec(), [0xB8, 0x01, 1]);
+    assert_roundtrip(cli);
+    // Старый получатель пропускает поле, а отсутствие флага — прежнее поведение.
+    assert!(StartExecution::default().encode_to_vec().is_empty());
+    assert!(ipc::StartCli::default().encode_to_vec().is_empty());
 }

@@ -3542,6 +3542,7 @@ async fn start_codex_branch(harness: &mut Harness) {
                 native_session_id: BRANCH_SOURCE.into(),
                 cut: BRANCH_CUT.into(),
             }),
+            fork_at_v1: true,
             ..Default::default()
         }))
         .await;
@@ -3725,6 +3726,7 @@ async fn start_branch(harness: &mut Harness) {
                 native_session_id: BRANCH_SOURCE.into(),
                 cut: BRANCH_CUT.into(),
             }),
+            fork_at_v1: true,
             ..Default::default()
         }))
         .await;

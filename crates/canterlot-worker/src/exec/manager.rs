@@ -2111,6 +2111,7 @@ impl Actor {
                 prompt_suggestions: prompt_suggestions_enabled(start),
                 fork_from_native: start.fork_from_native.clone(),
                 fork_recipe: start.fork_recipe.clone(),
+                fork_at_v1: start.fork_at,
                 canterlot_mcp: start.canterlot_mcp.clone(),
                 disable_claude_auto_memory: start.disable_claude_auto_memory,
                 source_workdir: start_cli_source(start, self.validated_source.as_deref()),

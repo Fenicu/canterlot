@@ -371,6 +371,27 @@ async fn native_start_path(pool: PgPool) {
     assert_eq!(start["fork_recipe"]["cut"], CUT);
 }
 
+/// Согласованная на рукопожатии возможность доходит до старта воркера флагом:
+/// по нему воркер считает точки разреза и может отдать `fork_failed`.
+async fn the_start_command_carries_the_negotiated_fork_flag(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, _) = n.branched("продолжай").await;
+    let (command, _, _) = n.start_command(branch).await;
+    let row: CommandRow = sqlx::query_as("select * from commands where id=$1")
+        .bind(command)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    let proto = canterlot_hub::outbox::to_proto_for_session(&row, &n.f.state.registry).unwrap();
+    let Some(canterlot_proto::worker::v1::command::Kind::StartExecution(start)) = proto.kind else {
+        panic!("not a start command: {proto:?}");
+    };
+    assert!(
+        start.fork_at,
+        "the negotiated claude_code capability must reach the worker"
+    );
+}
+
 async fn every_condition_must_hold(pool: PgPool) {
     let mut n = Native::new(pool).await;
     for (harness, model, reason) in [
@@ -2086,6 +2107,7 @@ async fn native_branch_table() {
     Snapshot::take(&pool).await;
     run_cases!(pool.clone(), before = restore;
         native_start_path,
+        the_start_command_carries_the_negotiated_fork_flag,
         every_condition_must_hold,
         a_rewind_after_the_message_fences_it,
         a_steered_input_has_no_cut,

@@ -282,6 +282,9 @@ struct Supervisor {
     provider: String,
     /// Харнесс запуска: имя в точке разреза и в решении о форке.
     harness: String,
+    /// Соединение объявило нативный форк для этого харнесса: только тогда считаются
+    /// точки разреза и существует исход `fork_failed`.
+    fork_at_v1: bool,
     /// Старт ветки по рецепту, первый ввод ещё не принят: до приёма форк одноразовый.
     fork_pending: bool,
     /// Первый ввод нативной ветки принят: дальше продолжается своя родная сессия.
@@ -522,6 +525,7 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         todo_drop_reported: false,
         provider: String::new(),
         harness: String::new(),
+        fork_at_v1: false,
         fork_pending: false,
         fork_accepted: false,
         fork_workdir_note: false,
@@ -746,8 +750,10 @@ impl Supervisor {
     /// Квитанция принятия с точкой разреза, если она известна. Принятие первого ввода
     /// ветки расходует рецепт: дальше запуск продолжает свою родную сессию.
     fn input_accepted(&mut self, command_id: String, attempt: u32) -> InputAccepted {
-        let cut = Uuid::parse_str(&command_id)
-            .ok()
+        let cut = self
+            .fork_at_v1
+            .then(|| Uuid::parse_str(&command_id).ok())
+            .flatten()
             .and_then(|id| self.fork_cut(id));
         if cut.is_some() || self.fork_pending {
             self.fork_pending = false;
@@ -2171,7 +2177,8 @@ impl Supervisor {
         self.session_tools_v1 = start.session_tools_v1;
         self.prompt_suggestions = start.prompt_suggestions && !start.isolate_mcp;
         self.harness = start.profile.clone();
-        self.fork_pending = start.fork_recipe.is_some();
+        self.fork_at_v1 = start.fork_at_v1;
+        self.fork_pending = start.fork_at_v1 && start.fork_recipe.is_some();
         self.fork_workdir_note = self.fork_pending;
         self.workdir = Some(PathBuf::from(&start.workdir));
         self.source_workdir =
@@ -2261,7 +2268,7 @@ impl Supervisor {
                     ..Default::default()
                 }))?;
                 let cause = match &other {
-                    Ok(Err(error)) => start_cause(error),
+                    Ok(Err(error)) => start_cause(error, self.fork_pending),
                     _ => StopCause::StartFailed,
                 };
                 return self.begin_stop(cause, false);
@@ -4193,11 +4200,12 @@ fn journal_rejection(reason: &str) -> String {
 }
 
 /// Причина остановки по ошибке запуска адаптера: `ForkFailed` — типизированный отказ
-/// шага форка ветки, остальные коды — общий отказ запуска.
-fn start_cause(error: &crate::adapter::AdapterError) -> StopCause {
+/// шага форка ветки, остальные коды — общий отказ запуска. Без рецепта ветки и
+/// согласованной возможности это обычный отказ: так жил боковой чат OpenCode до T2.
+fn start_cause(error: &crate::adapter::AdapterError, fork_pending: bool) -> StopCause {
     match error {
         crate::adapter::AdapterError::StartFailed(reason) => start_failure_cause(Some(*reason)),
-        crate::adapter::AdapterError::ForkFailed => StopCause::ForkFailed,
+        crate::adapter::AdapterError::ForkFailed if fork_pending => StopCause::ForkFailed,
         _ => StopCause::StartFailed,
     }
 }
@@ -4980,6 +4988,7 @@ mod tests {
             todo_drop_reported: false,
             provider: "claude_code".into(),
             harness: "claude_code".into(),
+            fork_at_v1: false,
             fork_pending: false,
             fork_accepted: false,
             fork_workdir_note: false,
@@ -6469,6 +6478,7 @@ mod tests {
     #[tokio::test]
     async fn a_late_acceptance_also_carries_the_cut() {
         let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.fork_at_v1 = true;
         state.lock().unwrap().fork_cut = Some("parent-uuid".into());
         state.lock().unwrap().transmit_queued = true;
         supervisor.harness = "codex".into();
@@ -6568,16 +6578,28 @@ mod tests {
     #[test]
     fn a_typed_fork_failure_is_a_fork_failure_not_a_free_code() {
         assert!(matches!(
-            start_cause(&crate::adapter::AdapterError::ForkFailed),
+            start_cause(&crate::adapter::AdapterError::ForkFailed, true),
             StopCause::ForkFailed
         ));
+        // Без рецепта ветки и согласованной возможности — обычный отказ запуска:
+        // так заканчивается отказ форка бокового чата OpenCode.
         assert!(matches!(
-            start_cause(&crate::adapter::AdapterError::StartFailed("resume_failed")),
+            start_cause(&crate::adapter::AdapterError::ForkFailed, false),
+            StopCause::StartFailed
+        ));
+        assert!(matches!(
+            start_cause(
+                &crate::adapter::AdapterError::StartFailed("resume_failed"),
+                true
+            ),
             StopCause::StartFailed
         ));
         // Свободный код причины не становится отказом форка, даже если совпал строкой.
         assert!(matches!(
-            start_cause(&crate::adapter::AdapterError::StartFailed("fork_failed")),
+            start_cause(
+                &crate::adapter::AdapterError::StartFailed("fork_failed"),
+                true
+            ),
             StopCause::StartFailed
         ));
     }
@@ -6643,6 +6665,7 @@ mod tests {
     #[tokio::test]
     async fn an_accepted_input_carries_the_cut_of_its_native_turn() {
         let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.fork_at_v1 = true;
         state.lock().unwrap().fork_cut = Some("parent-uuid".into());
         supervisor.harness = "claude_code".into();
         supervisor.fork_pending = true;
@@ -6673,6 +6696,34 @@ mod tests {
         assert!(supervisor.fork_accepted);
     }
 
+    /// Старый хаб не согласовал нативный форк: квитанция без точки, как до T2.
+    #[tokio::test]
+    async fn an_accepted_input_without_the_negotiated_bit_carries_no_cut() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().fork_cut = Some("parent-uuid".into());
+        supervisor.harness = "claude_code".into();
+        supervisor.started = Some(CliStarted {
+            pid: 0,
+            start_ticks: 0,
+            native_conversation_id: "native".into(),
+        });
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let accepted = bodies
+            .iter()
+            .find_map(|body| match body {
+                Body::InputAccepted(accepted) if accepted.command_id == first.0.to_string() => {
+                    Some(accepted)
+                }
+                _ => None,
+            })
+            .expect("accepted receipt");
+        assert!(
+            accepted.fork_cut.is_none(),
+            "no cut without the negotiated bit: {accepted:?}"
+        );
+    }
     #[tokio::test]
     async fn retry_event_becomes_a_generating_phase_with_the_typed_payload() {
         let (_dir, mut supervisor, _state) = test_supervisor();
