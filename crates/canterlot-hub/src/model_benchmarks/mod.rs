@@ -584,13 +584,13 @@ async fn manual_refresh(
         }
     }
     // Два полных снимка: столько страниц должно остаться, чтобы кнопка не съела квоту.
-    if let (Some(remaining), Some(pages)) = (state.remaining, state.page_count) {
-        if remaining < 2 * i64::from(pages) {
-            let _ = request.reply.send(Err(RefreshRefusal::BudgetLow {
-                reset_at: state.reset_at,
-            }));
-            return;
-        }
+    if let (Some(remaining), Some(pages)) = (state.remaining, state.page_count)
+        && remaining < 2 * i64::from(pages)
+    {
+        let _ = request.reply.send(Err(RefreshRefusal::BudgetLow {
+            reset_at: state.reset_at,
+        }));
+        return;
     }
     let result = refresh_once(pool, client, url, key, now).await;
     let mut status = match status(pool, true, interval).await {
