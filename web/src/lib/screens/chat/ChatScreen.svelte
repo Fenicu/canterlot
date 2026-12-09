@@ -35,6 +35,11 @@
 	import { errorText } from '#lib/api/errors.js';
 	import { fmt } from '#lib/format/ru.js';
 	import SessionSheet from '#lib/screens/sessions/SessionSheet.svelte';
+	import OpenCodeLoginBanner from '#lib/screens/machines/OpenCodeLoginBanner.svelte';
+	import OpenCodeLoginSheet from '#lib/screens/machines/OpenCodeLoginSheet.svelte';
+	import { opencodeAuthMark } from '#lib/screens/machines/login.js';
+	import StepUpPrompt from '#lib/auth/StepUpPrompt.svelte';
+	import { authApi } from '#lib/auth/api.js';
 	import { childLive } from '#lib/screens/sessions/grouping.js';
 	import { sideHint as sideHintFor } from './side.js';
 	import { pane } from '#lib/shell/pane.svelte.js';
@@ -79,6 +84,7 @@
 			runtime = rt;
 			rt.machines.open();
 		});
+		void authApi.methods().then((value) => (methods = value)).catch(() => {});
 	});
 
 	// Прервать ход можно из живой строки хода и из меню сессии: у них одно состояние.
@@ -108,6 +114,19 @@
 	const resolvedMachine = $derived(
 		machine ?? (runtime && machineId ? (runtime.machines.items.get(machineId) ?? null) : null)
 	);
+	const authMark = $derived(opencodeAuthMark(resolvedMachine));
+	const sessionAuthFailed = $derived(
+		chat.activity?.state === 'failed' &&
+			(chat.activity.evidence as { reason?: string } | undefined)?.reason === 'auth_required'
+	);
+	const loginLost = $derived(Boolean(machineId) && (authMark.required || sessionAuthFailed));
+	const machineName = $derived(
+		resolvedMachine?.name ??
+			(chat.detail as { machine?: { name?: string } } | null)?.machine?.name ??
+			'этой машине'
+	);
+	let loginOpen = $state(false);
+	let methods = $state({ password: false, passkey: false });
 
 	let showSettings = $state(false);
 	let showDiagnostics = $state(false);
@@ -328,6 +347,9 @@
 		childRunning={childRunning}
 		hasChildren={childSessions.length > 0 || hasPlan}
 	/>
+	{#if loginLost}
+		<OpenCodeLoginBanner machineName={machineName} sso={authMark.sso} onclick={() => (loginOpen = true)} />
+	{/if}
 	{#if continuedFromAt}
 		<p class="continuation" data-role="continuation">Продолжение истории Claude Code от {fmt.stamp(Date.parse(continuedFromAt), now)}</p>
 	{/if}
@@ -540,6 +562,17 @@
 			onclose={() => (infoRunId = null)}
 		/>
 	{/if}
+
+	{#if loginOpen && machineId}
+		<OpenCodeLoginSheet
+			{runtime}
+			open={loginOpen}
+			machineId={machineId}
+			machineName={machineName}
+			onclose={() => (loginOpen = false)}
+		/>
+	{/if}
+	<StepUpPrompt password={methods.password} passkey={methods.passkey} />
 </section>
 
 <style>
