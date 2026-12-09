@@ -510,7 +510,6 @@ impl Ingest {
         .fetch_all(&self.pool)
         .await?;
         let (mut up_to_seq, mut last_digest) = checked_cursor(machine_id, kind, rows)?;
-        let lost_from = lost_from_seq(&self.pool, journal_id).await?;
         let frees_queue = batch.records.iter().any(|record| {
             record
                 .body
@@ -539,6 +538,13 @@ impl Ingest {
             }
             return Ok(outcome);
         }
+        // Точка обрезки нужна только повтору уже закоммиченного номера: обычный пакет
+        // новых записей лишнего запроса не делает.
+        let lost_from = if batch.records.iter().any(|record| record.seq <= up_to_seq) {
+            lost_from_seq(&self.pool, journal_id).await?
+        } else {
+            None
+        };
         let mut execution_id = None;
         let mut reused = Vec::new();
         for record in &batch.records {
@@ -798,7 +804,11 @@ impl Ingest {
         let prices = self.prices.clone();
         let credential = credential.to_owned();
         let notes_credential = credential.clone();
-        let lost_from = lost_from_seq(&self.pool, journal_id).await?;
+        let lost_from = if batch.records.iter().any(|record| record.seq < up_to_seq) {
+            lost_from_seq(&self.pool, journal_id).await?
+        } else {
+            None
+        };
         let mut reused = Vec::new();
         let pending: Vec<(canterlot_proto::worker::v1::JournalRecord, Option<Vec<u8>>)> = batch
             .records
