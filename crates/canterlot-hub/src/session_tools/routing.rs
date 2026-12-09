@@ -1442,6 +1442,13 @@ pub async fn save_policy(
     if let Some(policy) = policy {
         validate(policy).map_err(SavePolicyError::Invalid)?;
     }
+    // Пороги `providers.pi` — прежний ключ: старые политики читаются с ним, а первая же
+    // запись через эту точку его теряет. Остальные ключи не трогаются.
+    let stored: Option<Value> = policy.map(|policy| {
+        let mut policy = policy.clone();
+        policy.providers.remove("pi");
+        serde_json::to_value(&policy).unwrap_or(Value::Null)
+    });
     let current: i64 =
         sqlx::query_scalar("select routing_policy_revision from owners where id=$1 for update")
             .bind(owner)
@@ -1455,7 +1462,7 @@ pub async fn save_policy(
           where id=$1 returning routing_policy_revision",
     )
     .bind(owner)
-    .bind(policy.map(|value| serde_json::to_value(value).unwrap_or(Value::Null)))
+    .bind(stored)
     .fetch_one(&mut *conn)
     .await?;
     Ok(revision)

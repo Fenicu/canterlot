@@ -667,6 +667,58 @@ async fn routing_policy_http_roundtrip() {
 }
 
 #[tokio::test]
+async fn saved_policy_loses_only_the_old_pi_thresholds() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (deps, _dir) =
+        testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+    let owner = deps.installation.owner_id;
+    let client = TestClient::in_process(http::router(http::AppState::new(deps))).as_owner();
+    // Старая политика с порогами `providers.pi` читается как есть.
+    let old = json!({
+        "task_types": {"smoke": {"title": "Проверка", "candidates": [
+            {"harness": "pi", "model": "kimi-coding/k3"}
+        ]}},
+        "providers": {
+            "pi": {"max_weekly_percent": 80.0},
+            "kimi": {"max_monthly_percent": 90.0}
+        }
+    });
+    sqlx::query("update owners set routing_policy=$2,routing_policy_revision=3 where id=$1")
+        .bind(owner)
+        .bind(&old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let read = client
+        .send(Method::GET, "/api/v1/routing-policy", None, None)
+        .await;
+    assert_eq!(read.status, 200);
+    let body = read.json::<Value>();
+    assert_eq!(body["revision"], 3);
+    assert_eq!(
+        body["policy"]["providers"]["pi"]["max_weekly_percent"],
+        80.0
+    );
+    // Ближайшее сохранение теряет только этот ключ.
+    let saved = client
+        .send(
+            Method::PUT,
+            "/api/v1/routing-policy",
+            Some("policy-with-pi"),
+            Some(json!({"policy": old, "revision": 3})),
+        )
+        .await;
+    assert_eq!(saved.status, 200, "{:?}", saved.body);
+    let saved = saved.json::<Value>();
+    assert!(saved["policy"]["providers"].get("pi").is_none());
+    assert_eq!(
+        saved["policy"]["providers"]["kimi"]["max_monthly_percent"],
+        90.0
+    );
+    assert!(saved["policy"]["task_types"]["smoke"].is_object());
+}
+
+#[tokio::test]
 async fn routing_preview_http_matches_tool() {
     let pool = canterlot_hub::testkit::db().await;
     let (deps, _dir) =
