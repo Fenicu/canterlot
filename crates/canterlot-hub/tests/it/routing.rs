@@ -718,6 +718,45 @@ async fn saved_policy_loses_only_the_old_pi_thresholds() {
     assert!(saved["policy"]["task_types"]["smoke"].is_object());
 }
 
+/// Старая ревизия политики с `providers.pi` по-прежнему отказывается: снятие ключа
+/// не ослабляет проверку ревизии.
+#[tokio::test]
+async fn stale_revision_with_pi_thresholds_is_refused() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (deps, _dir) =
+        testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+    let owner = deps.installation.owner_id;
+    let client = TestClient::in_process(http::router(http::AppState::new(deps))).as_owner();
+    let old = json!({
+        "task_types": {"smoke": {"title": "Проверка", "candidates": [
+            {"harness": "pi", "model": "kimi-coding/k3"}
+        ]}},
+        "providers": {"pi": {"max_weekly_percent": 80.0}}
+    });
+    sqlx::query("update owners set routing_policy=$2,routing_policy_revision=5 where id=$1")
+        .bind(owner)
+        .bind(&old)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = client
+        .send(
+            Method::PUT,
+            "/api/v1/routing-policy",
+            Some("stale-policy-with-pi"),
+            Some(json!({"policy": old, "revision": 3})),
+        )
+        .await;
+    assert_eq!(refused.status, 409, "{:?}", refused.body);
+    let revision: i64 =
+        sqlx::query_scalar("select routing_policy_revision from owners where id=$1")
+            .bind(owner)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(revision, 5, "the stale save changed nothing");
+}
+
 #[tokio::test]
 async fn routing_preview_http_matches_tool() {
     let pool = canterlot_hub::testkit::db().await;

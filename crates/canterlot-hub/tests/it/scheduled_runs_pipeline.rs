@@ -2299,6 +2299,117 @@ async fn exempt_model_passes_the_limit_check_early_and_at_dispatch() {
     assert_eq!(detail["window"], "weekly", "{detail}");
 }
 
+/// Новый сеанс, выбранный маршрутом на модель без подписки, проходит проверку
+/// расписания, хотя недельное окно Go красное.
+#[tokio::test]
+async fn routed_new_session_on_an_exempt_model_passes_the_limit_check() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = testkit::fake_session(&f.state.registry, f.seed.machine_id, &caps(), true);
+    sqlx::query("update machines set availability='available' where id=$1")
+        .bind(f.seed.machine_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into machine_harnesses
+            (machine_id,harness,provider,title,account,models,permission_modes,settings_midsession)
+         values($1,'opencode','opencode','OpenCode','owner',$2,'[\"bypass\"]'::jsonb,true)
+         on conflict (machine_id,harness) do update set
+            models=excluded.models, permission_modes=excluded.permission_modes",
+    )
+    .bind(f.seed.machine_id)
+    .bind(json!([
+        {"id": "opencode-go/deepseek-v4.1-flash", "title": "Go", "efforts": ["low", "high"]},
+        {"id": "anthropic/claude-opus-4-8", "title": "API", "efforts": ["low", "high"]},
+    ]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update owners set routing_policy=$2, spawn_whitelist=$3 where id=$1")
+        .bind(f.seed.owner_id)
+        .bind(
+            json!({"task_types": {"audit": {"title": "Проверка", "candidates": [
+                {"harness": "opencode", "model": "anthropic/claude-opus-4-8", "effort": "low"}
+            ]}}}),
+        )
+        .bind(json!([{"harness": "opencode", "model": "anthropic/claude-opus-4-8"}]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    observe(&pool, &f, "opencode", limits::Window::Weekly, 990).await;
+    let id = create(
+        &f,
+        json!({
+            "kind": "new_session",
+            "machine_id": f.seed.machine_id,
+            "workdir": "/tmp/scheduled-exempt-route",
+            "route": {"task_type": "audit"},
+        }),
+        "0 9 * * *",
+    )
+    .await;
+    due(&pool, &id, Utc::now() - TimeDelta::seconds(30)).await;
+    scheduler(&f).tick(Utc::now()).await.unwrap();
+    let rid = run_id(&pool, &id).await;
+    wait_state(&pool, rid, "started").await;
+    let model: String = sqlx::query_scalar(
+        "select c.model from conversations c join schedule_runs r on r.session_id=c.id where r.id=$1",
+    )
+    .bind(rid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(model, "anthropic/claude-opus-4-8");
+}
+
+/// Неизвестная модель — пустой или голый id — остаётся под правилом харнесса: красное
+/// недельное окно Go останавливает расписание.
+#[tokio::test]
+async fn schedule_on_an_unknown_model_keeps_the_harness_rule() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = testkit::fake_session(&f.state.registry, f.seed.machine_id, &caps(), true);
+    sqlx::query(
+        "insert into machine_harnesses
+            (machine_id,harness,provider,title,account,models,permission_modes,settings_midsession)
+         values($1,'opencode','opencode','OpenCode','owner',$2,'[\"bypass\"]'::jsonb,true)
+         on conflict (machine_id,harness) do update set models=excluded.models",
+    )
+    .bind(f.seed.machine_id)
+    .bind(json!([
+        {"id": "opencode-go/deepseek-v4.1-flash", "title": "Go", "efforts": ["low", "high"]},
+        {"id": "gemma-27b", "title": "Bare", "efforts": ["low", "high"]},
+    ]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let now = Utc::now();
+    observe(&pool, &f, "opencode", limits::Window::Weekly, 990).await;
+    for model in ["", "gemma-27b"] {
+        let id = testkit::seed_conversation(&pool, f.seed.owner_id, f.seed.machine_id).await;
+        sqlx::query(
+            "update conversations set harness='opencode',model=$2,effort='low',permission_mode='bypass' where id=$1",
+        )
+        .bind(id)
+        .bind(model)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let schedule = create(
+            &f,
+            json!({"kind": "existing_session", "conversation_id": id}),
+            "0 9 * * *",
+        )
+        .await;
+        due(&pool, &schedule, now - TimeDelta::seconds(30)).await;
+        scheduler(&f).tick(now).await.unwrap();
+        let rid = run_id(&pool, &schedule).await;
+        let detail = wait_state(&pool, rid, "skipped_limits").await;
+        assert_eq!(detail["window"], "weekly", "{model:?}: {detail}");
+    }
+}
+
 /// 5: занятость в приёме считается тем же запросом, что в маршрутизации:
 /// сессия с ожидающим толчком держит слот и при явном исполнителе.
 #[tokio::test]

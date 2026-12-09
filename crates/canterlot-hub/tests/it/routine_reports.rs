@@ -854,3 +854,85 @@ async fn deleting_a_schedule_dismisses_every_card_before_removing_any_copy() {
     assert!(copies(&pool, parent).await.is_empty());
     assert!(open_cards(&pool, schedule).await.is_empty());
 }
+
+/// Отчёт идёт на подтверждённой модели родителя: ожидающая смена её не меняет, а
+/// модель без подписки не ждёт красного окна харнесса.
+#[tokio::test]
+async fn session_report_runs_on_the_confirmed_model_and_ignores_the_harness_window() {
+    use canterlot_hub::limits::{self, DataConfidence, Observation, ObservationSource, Window};
+
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool.clone()).await;
+    let _session = session(&f);
+    with_native(&f).await;
+    let parent = f.seed.conversation_id;
+    sqlx::query(
+        "insert into machine_harnesses
+            (machine_id,harness,provider,title,account,models,permission_modes,settings_midsession)
+         values($1,'opencode','opencode','OpenCode','owner',$2,'[\"bypass\"]'::jsonb,true)
+         on conflict (machine_id,harness) do update set
+            models=excluded.models, permission_modes=excluded.permission_modes",
+    )
+    .bind(f.seed.machine_id)
+    .bind(json!([
+        {"id": "opencode-go/deepseek-v4.1-flash", "title": "Go", "efforts": ["low", "high"]},
+        {"id": "anthropic/claude-opus-4-8", "title": "API", "efforts": ["low", "high"]},
+    ]))
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Родитель на модели без подписки; ожидающая смена на Go копию не касается.
+    sqlx::query(
+        "update conversations set harness='opencode',model='anthropic/claude-opus-4-8',
+                effort='low',permission_mode='bypass',
+                pending_settings='{\"model\":\"opencode-go/deepseek-v4.1-flash\"}'::jsonb
+          where id=$1",
+    )
+    .bind(parent)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let now = Utc::now();
+    let mut tx = pool.begin().await.unwrap();
+    limits::record_observation_in_tx(
+        &mut tx,
+        f.seed.owner_id,
+        &Observation {
+            provider: "opencode".into(),
+            account: "owner".into(),
+            window: Window::Weekly,
+            used_permille: 990,
+            resets_at: Some(now + TimeDelta::days(2)),
+            observed_at: now,
+            source: ObservationSource::Session,
+            data_confidence: DataConfidence::Exact,
+            machine_id: f.seed.machine_id,
+            execution_id: None,
+        },
+        now,
+        &Default::default(),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let schedule = make_schedule(&f, "Отчёт на модели без подписки").await;
+    fire(&f, schedule).await;
+    let copy: (String, String) = sqlx::query_as(
+        "select model,pending_settings::text from conversations
+          where side_of=$1 and side_kind='report'",
+    )
+    .bind(parent)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        copy.0, "anthropic/claude-opus-4-8",
+        "the copy runs on the confirmed model"
+    );
+    assert_eq!(
+        copy.1, "{}",
+        "the copy does not carry the parent's pending switch"
+    );
+}
