@@ -1239,10 +1239,44 @@ fn n_minus_one_decoders_skip_new_fields() {
         disable_claude_auto_memory: true,
         remote: true,
         delegate_mcp: None,
-        fork_recipe: None,
+        fork_recipe: Some(ForkRecipe {
+            harness: "claude_code".into(),
+            native_session_id: "source".into(),
+            cut: "cut".into(),
+        }),
     };
     assert_eq!(
         OldStartExecution::decode(new.encode_to_vec().as_slice()).unwrap(),
+        old
+    );
+    assert_roundtrip(new);
+    #[derive(Clone, PartialEq, Message)]
+    struct OldInputAccepted {
+        #[prost(string, tag = "1")]
+        command_id: String,
+        #[prost(uint32, tag = "2")]
+        dispatch_attempt: u32,
+        #[prost(uint64, tag = "3")]
+        machine_time_ms: u64,
+    }
+    let old = OldInputAccepted {
+        command_id: "command".into(),
+        dispatch_attempt: 3,
+        machine_time_ms: 1002,
+    };
+    let new = InputAccepted {
+        command_id: old.command_id.clone(),
+        dispatch_attempt: old.dispatch_attempt,
+        machine_time_ms: old.machine_time_ms,
+        fork_cut: Some(ForkCut {
+            harness: "claude_code".into(),
+            execution_id: "execution".into(),
+            native_session_id: "native".into(),
+            cut: "cut".into(),
+        }),
+    };
+    assert_eq!(
+        OldInputAccepted::decode(new.encode_to_vec().as_slice()).unwrap(),
         old
     );
     assert_roundtrip(new);
