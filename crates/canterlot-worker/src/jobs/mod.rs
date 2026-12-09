@@ -960,6 +960,18 @@ impl Watcher {
         let duration = finished_at.saturating_sub(started);
         let timed_out =
             code == 124 || (code == 137 && duration >= u64::from(spec.timeout_seconds) * 1000);
+        // Отмена шлёт TERM участникам сессии по одному, и оболочка, получившая его позже
+        // команды, успевает записать код её смерти от этого сигнала. Неуспешный выход после
+        // принятой отмены — её итог, кто бы ни заметил выход первым. Кода у отменённой
+        // попытки по контракту нет.
+        if code != 0
+            && state::cancel_accepted_ms(&self.manager.rt.data_dir, &self.job_id, self.attempt)
+                .is_some_and(|accepted| finished_at >= accepted)
+        {
+            self.finish(JobOutcome::Canceled, None, Some(finished_at))
+                .await;
+            return;
+        }
         let outcome = if code == 0 {
             JobOutcome::Succeeded
         } else if timed_out {
@@ -1387,6 +1399,75 @@ mod tests {
         }
         watcher.cancel_group(leader).await;
         assert!(watcher.dir.join(state::RESULT).exists());
+    }
+
+    /// Участники сессии получают TERM по одному, и оболочка, получившая его последней, успевает
+    /// записать код выхода команды, убитой раньше неё. Такой выход после принятой отмены —
+    /// отмена, а выход до неё остаётся своим итогом.
+    #[tokio::test]
+    async fn an_exit_after_the_accepted_cancel_ends_as_canceled() {
+        let data = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let leader = Leader {
+            pid: child.id(),
+            start_ticks: crate::containment::start_ticks(child.id()).unwrap_or_default(),
+        };
+        child.wait().unwrap();
+        let (_stop, shutdown) = watch::channel(false);
+        let rt = JobsRuntime::new(
+            data.path().to_owned(),
+            Vec::new(),
+            JobsConfig::default(),
+            PathBuf::new(),
+            None,
+        );
+        let manager = JobManager::new(rt, Arc::new(NoSink), shutdown);
+        let accepted = std::time::UNIX_EPOCH + Duration::from_secs(1_000);
+        let outcome = async |exit: &str| {
+            let mut watcher =
+                Watcher::new(manager.clone(), uuid::Uuid::now_v7().to_string(), 1, false);
+            fs::create_dir_all(&watcher.dir).unwrap();
+            write_json(
+                &watcher.dir.join(state::SPEC),
+                &Spec {
+                    job_id: watcher.job_id.clone(),
+                    attempt: 1,
+                    command_id: String::new(),
+                    dispatch_attempt: 1,
+                    workdir: String::new(),
+                    allowed_roots: Vec::new(),
+                    shell: String::new(),
+                    env: Vec::new(),
+                    timeout_seconds: 60,
+                    lease: "none".into(),
+                    lease_socket: None,
+                    log_max_bytes: 1,
+                    label: String::new(),
+                },
+            )
+            .unwrap();
+            state::persist_cancel(&watcher.dir).unwrap();
+            fs::File::options()
+                .write(true)
+                .open(watcher.dir.join(state::CANCEL))
+                .unwrap()
+                .set_modified(accepted)
+                .unwrap();
+            fs::write(watcher.dir.join(state::EXIT_CODE), exit).unwrap();
+            watcher.cancel_group(leader).await;
+            let finished = read_json::<Finished>(&watcher.dir.join(state::RESULT)).unwrap();
+            (finished.outcome, finished.exit_code)
+        };
+
+        assert_eq!(
+            outcome("143 1000002\n").await,
+            ("canceled".to_owned(), None)
+        );
+        assert_eq!(outcome("1 999998\n").await, ("failed".to_owned(), Some(1)));
+        assert_eq!(
+            outcome("0 1000002\n").await,
+            ("succeeded".to_owned(), Some(0))
+        );
     }
 
     #[test]

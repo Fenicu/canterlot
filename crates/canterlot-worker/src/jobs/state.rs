@@ -279,6 +279,22 @@ pub fn cancel_requested(data_dir: &Path, job_id: &str, attempt: u32) -> bool {
         || early_cancel_path(data_dir, job_id, attempt).exists()
 }
 
+/// Когда отмена принята, в миллисекундах UNIX: время создания самой ранней из её отметок.
+/// Отметка пишется один раз и больше не трогается, поэтому её время не сдвигается.
+pub fn cancel_accepted_ms(data_dir: &Path, job_id: &str, attempt: u32) -> Option<u64> {
+    [
+        attempt_dir(data_dir, job_id, attempt).join(CANCEL),
+        early_cancel_path(data_dir, job_id, attempt),
+    ]
+    .iter()
+    .filter_map(|path| fs::metadata(path).and_then(|meta| meta.modified()).ok())
+    .map(|at| {
+        at.duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64)
+    })
+    .min()
+}
+
 /// Процесс жив и это тот же самый процесс: совпадают pid и время старта, он не зомби.
 pub fn is_same_process(leader: Leader) -> bool {
     crate::containment::start_ticks(leader.pid).is_ok_and(|ticks| ticks == leader.start_ticks)
