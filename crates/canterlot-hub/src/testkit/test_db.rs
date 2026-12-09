@@ -238,7 +238,13 @@ impl<'m> Setup<'m> {
         PgPoolOptions::new()
             .max_connections(10)
             .idle_timeout(Some(Duration::from_secs(1)))
-            .connect_with(self.master.clone().database(name))
+            // Своё имя: `init` пропускает соединения тестовой базы в проверке перед дампом.
+            .connect_with(
+                self.master
+                    .clone()
+                    .database(name)
+                    .application_name(crate::db::TEST_APPLICATION_NAME),
+            )
             .await
     }
 

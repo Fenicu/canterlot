@@ -21,7 +21,7 @@ use canterlot_hub::{
 };
 use futures_util::FutureExt;
 use sqlx::{
-    ConnectOptions, PgPool, SqlSafeStr,
+    ConnectOptions, Connection as _, PgPool, SqlSafeStr,
     migrate::{Migration, MigrationType, Migrator},
 };
 use uuid::Uuid;
@@ -1731,6 +1731,50 @@ async fn backup_before_migration_verified() -> TestResult {
         "dumped after the migration"
     );
     assert!(has_table(&pool, "aio_first").await);
+    Ok(())
+}
+
+/// Живой клиент в базе — это старый хаб: `init` отказывает до дампа и миграций.
+#[tokio::test]
+async fn live_client_blocks_the_update_before_the_dump() -> TestResult {
+    let (pool, fx) = installed().await;
+    // Как у хаба прежних выпусков: имя не задано. Оно и не должно спасать от отказа.
+    let unnamed = (*pool.connect_options()).clone().application_name("");
+    let foreign = sqlx::PgConnection::connect_with(&unnamed).await?;
+
+    let error = upgrade(&fx, &[FIRST]).await.unwrap_err().to_string();
+    assert!(error.starts_with("hub_still_running:"), "{error}");
+    assert!(
+        error.contains("unnamed pid="),
+        "the refusal does not name the client: {error}"
+    );
+    assert!(
+        !has_table(&pool, "aio_first").await,
+        "migrated over a live client"
+    );
+    assert!(
+        dumps(&fx).is_empty(),
+        "dumped over a live client: {:?}",
+        dumps(&fx)
+    );
+    assert!(!fx.paths.backups.join("attempt.json").exists());
+    assert!(!fx.paths.attempt_copy().exists());
+
+    // Новый хаб называет себя, и отказ называет его же.
+    foreign.close().await?;
+    let named = (*pool.connect_options())
+        .clone()
+        .application_name("canterlot-hub");
+    let foreign = sqlx::PgConnection::connect_with(&named).await?;
+    let error = upgrade(&fx, &[FIRST]).await.unwrap_err().to_string();
+    assert!(error.contains("canterlot-hub"), "{error}");
+    assert!(!has_table(&pool, "aio_first").await);
+
+    // Без чужого соединения обновление идёт как раньше.
+    foreign.close().await?;
+    upgrade(&fx, &[FIRST]).await?;
+    assert!(has_table(&pool, "aio_first").await);
+    assert_eq!(dumps(&fx).len(), 1, "{:?}", dumps(&fx));
     Ok(())
 }
 

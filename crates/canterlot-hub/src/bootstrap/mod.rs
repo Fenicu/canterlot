@@ -175,6 +175,10 @@ pub enum BootstrapError {
     Restore { step: &'static str, reason: String },
     #[error("bootstrap failed at database: db_unreachable")]
     DbUnreachable,
+    /// К базе подключён кто-то ещё, обычно старый хаб: дамп и миграции под пишущим
+    /// клиентом запрещены. Отказ до миграций: код выхода — [`EXIT_PRE_MIGRATION`].
+    #[error("hub_still_running: {0}")]
+    HubStillRunning(String),
     #[error("bootstrap failed at {step}: {detail}")]
     Failed { step: &'static str, detail: String },
 }
@@ -196,7 +200,7 @@ impl BootstrapError {
                 AFTER.contains(step)
             }
             // Оба отказа случаются до первого шага.
-            Self::Env(_) | Self::DbUnreachable => false,
+            Self::Env(_) | Self::DbUnreachable | Self::HubStillRunning(_) => false,
         }
     }
 
@@ -378,7 +382,7 @@ async fn wait_for_database(url: &str, env: &BootstrapEnv) -> Result<PgPool, Boot
         if now >= deadline {
             return Err(BootstrapError::DbUnreachable);
         }
-        if let Ok(Ok(pool)) = timeout(deadline - now, crate::db::connect(url)).await {
+        if let Ok(Ok(pool)) = timeout(deadline - now, crate::db::connect_bootstrap(url)).await {
             return Ok(pool);
         }
         sleep_until((Instant::now() + Duration::from_millis(500)).min(deadline)).await;

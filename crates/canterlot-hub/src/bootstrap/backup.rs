@@ -25,6 +25,7 @@ use sqlx::{PgPool, migrate::Migrator};
 use tokio::process::Command;
 
 use super::{AioPaths, BootstrapError, fsx};
+use crate::db::{BOOTSTRAP_APPLICATION_NAME, TEST_APPLICATION_NAME};
 
 /// Сколько дампов остаётся после успешного обновления.
 const KEEP: usize = 5;
@@ -306,6 +307,58 @@ fn dump_name(paths: &AioPaths, from: i64, to: i64, mut at: DateTime<Utc>) -> io:
     }
 }
 
+/// Клиенты, которых проверка под дампом не считает чужими: сам `init`, healthcheck базы
+/// (`pg_isready` представляется этим именем в `pg_stat_activity`) и пул тестовой базы.
+/// Имя нового хаба (`canterlot-hub`) в список не входит: он и есть тот, кого нельзя
+/// пускать под дамп. Хаб прежних выпусков не называет себя вовсе, и он тоже чужой.
+const NOT_A_LIVE_CLIENT: [&str; 3] = [
+    BOOTSTRAP_APPLICATION_NAME,
+    TEST_APPLICATION_NAME,
+    "pg_isready",
+];
+
+/// Перед дампом и миграциями: в базе не должно быть ни одного чужого клиента. Новый `init`
+/// под живым хабом снял бы дамп без его последних записей, а прежний бинарь увидел бы
+/// схему, которой не знает. Остановить стек — дело обновлялки (`docker compose stop hub
+/// worker`); здесь только отказ, и он до первой записи.
+async fn refuse_while_in_use(pool: &PgPool) -> Result<(), BootstrapError> {
+    // Имя клиента — его собственный текст: в журнал идёт только печатное и короткое.
+    let clients: Vec<(String, i32)> = sqlx::query_as(
+        "select coalesce(nullif(application_name, ''), 'unnamed'), pid
+           from pg_stat_activity
+          where datname = current_database()
+            and pid <> pg_backend_pid()
+            and backend_type = 'client backend'
+            and coalesce(application_name, '') <> all($1::text[])
+          order by pid",
+    )
+    .bind(
+        NOT_A_LIVE_CLIENT
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<String>>(),
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(|error| BootstrapError::db("backup", &error))?;
+    if clients.is_empty() {
+        return Ok(());
+    }
+    let who = clients
+        .iter()
+        .map(|(name, pid)| {
+            let name: String = name
+                .chars()
+                .map(|ch| if ch.is_ascii_graphic() { ch } else { '?' })
+                .take(64)
+                .collect();
+            format!("{name} pid={pid}")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(BootstrapError::HubStillRunning(who))
+}
+
 /// Вызывается под блокировкой `bootstrap` для базы с установкой, до миграций.
 pub(super) async fn before_migration(
     pool: &PgPool,
@@ -314,6 +367,7 @@ pub(super) async fn before_migration(
     paths: &AioPaths,
     migrator: &Migrator,
 ) -> Result<(), BootstrapError> {
+    refuse_while_in_use(pool).await?;
     let crate::db::SchemaState { from, to, pending } = crate::db::schema_state(pool, migrator)
         .await
         .map_err(|error| BootstrapError::db("backup", &error))?;

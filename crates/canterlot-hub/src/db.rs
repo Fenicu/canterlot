@@ -1,3 +1,5 @@
+use std::str::FromStr as _;
+
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// Каждая миграция, вшитая в бинарь: версия, описание и контрольная сумма в hex
@@ -272,9 +274,28 @@ pub fn listener_pool(pool: &PgPool) -> PgPool {
         .connect_lazy_with((*pool.connect_options()).clone())
 }
 
+/// Имя соединений хаба в `pg_stat_activity`: по нему `init` показывает, кто держит базу.
+pub const HUB_APPLICATION_NAME: &str = "canterlot-hub";
+/// Имя соединений `init`: проверка перед дампом отличает по нему свои соединения от хаба.
+pub const BOOTSTRAP_APPLICATION_NAME: &str = "canterlot-bootstrap";
+/// Имя соединений тестовой базы: их заводят `testkit` и `sqlx::test`, и проверка перед
+/// дампом пропускает их так же, как свои. Проверка не полагается на имена чужих клиентов:
+/// хаб прежних выпусков без имени всё равно останавливает обновление.
+pub const TEST_APPLICATION_NAME: &str = "canterlot-test";
+
 /// Пулы sqlx::test создаются отдельно и не используют этот after_connect.
 pub async fn connect(url: &str) -> Result<sqlx::PgPool, sqlx::Error> {
     connect_with(url, &crate::config::DatabaseConfig::default()).await
+}
+
+/// Пул `init`: те же настройки, что у хаба, но своё имя в `pg_stat_activity`.
+pub async fn connect_bootstrap(url: &str) -> Result<sqlx::PgPool, sqlx::Error> {
+    connect_named(
+        url,
+        &crate::config::DatabaseConfig::default(),
+        BOOTSTRAP_APPLICATION_NAME,
+    )
+    .await
 }
 
 /// Пул боевого хаба: размер и срок ожидания соединения берутся из `[database]`.
@@ -283,6 +304,17 @@ pub async fn connect_with(
     url: &str,
     config: &crate::config::DatabaseConfig,
 ) -> Result<sqlx::PgPool, sqlx::Error> {
+    connect_named(url, config, HUB_APPLICATION_NAME).await
+}
+
+async fn connect_named(
+    url: &str,
+    config: &crate::config::DatabaseConfig,
+    application_name: &str,
+) -> Result<sqlx::PgPool, sqlx::Error> {
+    // Имя уходит в стартовом пакете: между соединением и проверкой нет окна без него.
+    let options =
+        sqlx::postgres::PgConnectOptions::from_str(url)?.application_name(application_name);
     sqlx::postgres::PgPoolOptions::new()
         .max_connections(config.max_connections)
         .acquire_timeout(config.acquire_timeout)
@@ -292,7 +324,7 @@ pub async fn connect_with(
                 Ok(())
             })
         })
-        .connect(url)
+        .connect_with(options)
         .await
 }
 
