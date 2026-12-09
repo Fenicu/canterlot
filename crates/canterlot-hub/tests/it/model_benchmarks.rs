@@ -39,6 +39,7 @@ struct Fake {
     pages: Arc<Mutex<Vec<Option<String>>>>,
     status: Arc<Mutex<StatusCode>>,
     retry_after: Arc<Mutex<Option<String>>>,
+    rate: Arc<Mutex<Option<(String, String)>>>,
     requests: Arc<AtomicUsize>,
     headers: Arc<Mutex<Vec<HeaderMap>>>,
 }
@@ -49,6 +50,7 @@ impl Default for Fake {
             pages: Default::default(),
             status: Arc::new(Mutex::new(StatusCode::OK)),
             retry_after: Default::default(),
+            rate: Default::default(),
             requests: Default::default(),
             headers: Default::default(),
         }
@@ -71,6 +73,11 @@ impl Fake {
         self
     }
 
+    fn rate(self, remaining: &str, reset: &str) -> Self {
+        *self.rate.lock().unwrap() = Some((remaining.to_owned(), reset.to_owned()));
+        self
+    }
+
     fn requests(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
     }
@@ -87,7 +94,8 @@ async fn serve(fake: Fake) -> String {
                     fake.requests.fetch_add(1, Ordering::SeqCst);
                     fake.headers.lock().unwrap().push(headers);
                     let status = *fake.status.lock().unwrap();
-                    if !status.is_success() {
+                    let rate = fake.rate.lock().unwrap().clone();
+                    let mut response = if !status.is_success() {
                         let retry = fake.retry_after.lock().unwrap().clone();
                         let mut response = (status, String::new()).into_response();
                         if let Some(retry) = retry {
@@ -95,21 +103,31 @@ async fn serve(fake: Fake) -> String {
                                 .headers_mut()
                                 .insert(header::RETRY_AFTER, retry.parse().unwrap());
                         }
-                        return response;
+                        response
+                    } else {
+                        let page: usize = query
+                            .get("page")
+                            .and_then(|page| page.parse().ok())
+                            .unwrap_or(1);
+                        let body = fake
+                            .pages
+                            .lock()
+                            .unwrap()
+                            .get(page - 1)
+                            .cloned()
+                            .flatten()
+                            .unwrap_or_default();
+                        (StatusCode::OK, body).into_response()
+                    };
+                    if let Some((remaining, reset)) = rate {
+                        response
+                            .headers_mut()
+                            .insert("x-ratelimit-remaining", remaining.parse().unwrap());
+                        response
+                            .headers_mut()
+                            .insert("x-ratelimit-reset", reset.parse().unwrap());
                     }
-                    let page: usize = query
-                        .get("page")
-                        .and_then(|page| page.parse().ok())
-                        .unwrap_or(1);
-                    let body = fake
-                        .pages
-                        .lock()
-                        .unwrap()
-                        .get(page - 1)
-                        .cloned()
-                        .flatten()
-                        .unwrap_or_default();
-                    (StatusCode::OK, body).into_response()
+                    response
                 }
             },
         ),
@@ -159,6 +177,7 @@ fn page(models: &[String], has_more: bool, total_pages: u32) -> String {
 
 #[tokio::test]
 async fn collects_all_pages_and_prefers_performance_v3() {
+    let pool = testkit::db().await;
     let fake = Fake::default()
         .page(&page(
             &[model("alpha-one", Some(59.0)), model("beta-two", None)],
@@ -169,9 +188,11 @@ async fn collects_all_pages_and_prefers_performance_v3() {
     let url = serve(fake.clone()).await;
     let client = model_benchmarks::client().unwrap();
     let fetched_at = Utc::now();
-    let models = model_benchmarks::fetch_all(&client, &url, &key(), fetched_at)
+    let fetched = model_benchmarks::fetch_all(&pool, &client, &url, &key(), fetched_at)
         .await
         .unwrap();
+    let models = fetched.models;
+    assert_eq!(fetched.pages, 2);
     assert_eq!(
         models
             .iter()
@@ -210,6 +231,57 @@ async fn snapshot(pool: &PgPool) -> Vec<(String, Option<f64>)> {
         .fetch_all(pool)
         .await
         .unwrap()
+}
+
+async fn state(pool: &PgPool) -> model_benchmarks::State {
+    // Свежее соединение читает только базу: так проверяется, что состояние переживает
+    // перезапуск, а не живёт в памяти задачи.
+    let mut conn = pool.acquire().await.unwrap();
+    model_benchmarks::load_state(&mut conn).await.unwrap()
+}
+
+#[tokio::test]
+async fn budget_headers_are_stored_and_survive_a_restart() {
+    let pool = testkit::db().await;
+    let reset = 1_800_000_000;
+    let fake = Fake::default()
+        .rate("93", &reset.to_string())
+        .page(&page(&[model("alpha-one", Some(1.0))], false, 1));
+    let url = serve(fake).await;
+    let client = model_benchmarks::client().unwrap();
+    model_benchmarks::refresh_once(&pool, &client, &url, &key(), Utc::now())
+        .await
+        .unwrap();
+
+    let state = state(&pool).await;
+    assert_eq!(state.remaining, Some(93));
+    assert_eq!(state.reset_at, chrono::DateTime::from_timestamp(reset, 0));
+    assert_eq!(state.page_count, Some(1));
+    assert!(state.last_error.is_none());
+    assert!(state.last_attempt_at.is_some());
+}
+
+#[tokio::test]
+async fn a_failed_attempt_keeps_the_snapshot_and_reports_the_budget() {
+    let pool = testkit::db().await;
+    old_snapshot(&pool).await;
+    let fake = Fake::default()
+        .status(StatusCode::INTERNAL_SERVER_ERROR)
+        .rate("7", "1800000000");
+    let url = serve(fake).await;
+    let client = model_benchmarks::client().unwrap();
+    let error = model_benchmarks::refresh_once(&pool, &client, &url, &key(), Utc::now())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "model_benchmarks_http_error");
+    assert_eq!(snapshot(&pool).await, [("old-model".to_owned(), Some(1.0))]);
+    let state = state(&pool).await;
+    assert_eq!(state.last_error.as_deref(), Some("model_benchmarks_http_error"));
+    // Заголовки отказа тоже несут остаток квоты: он сохранён.
+    assert_eq!(state.remaining, Some(7));
+    assert!(state.last_attempt_at.is_some());
+    // Число страниц прежнего снимка сбой не затирает.
+    assert_eq!(state.page_count, None);
 }
 
 #[tokio::test]

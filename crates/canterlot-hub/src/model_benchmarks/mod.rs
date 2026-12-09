@@ -163,11 +163,20 @@ pub fn client() -> Result<reqwest::Client, reqwest::Error> {
         .build()
 }
 
-/// Ошибка запроса: короткий код и, для 429, пауза из `Retry-After`.
+/// Остаток квоты API из заголовков ответа: `x-ratelimit-remaining` и
+/// `x-ratelimit-reset` (unix seconds). Чего нет в ответе, то не меняется.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RateLimit {
+    pub remaining: Option<i64>,
+    pub reset_at: Option<DateTime<Utc>>,
+}
+
+/// Ошибка запроса: короткий код, для 429 пауза из `Retry-After` и остаток квоты.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchError {
     pub code: &'static str,
     pub retry_after: Option<Duration>,
+    pub rate: RateLimit,
 }
 
 impl FetchError {
@@ -175,6 +184,7 @@ impl FetchError {
         Self {
             code,
             retry_after: None,
+            rate: RateLimit::default(),
         }
     }
 }
@@ -264,7 +274,7 @@ async fn fetch_page(
     url: &str,
     key: &BenchmarkKey,
     page: u32,
-) -> Result<FreePage, FetchError> {
+) -> Result<(FreePage, RateLimit), FetchError> {
     let mut response = client
         .get(url)
         .query(&[("page", page.to_string())])
@@ -272,6 +282,7 @@ async fn fetch_page(
         .send()
         .await
         .map_err(|_| FetchError::new("model_benchmarks_unreachable"))?;
+    let rate = rate_limit(response.headers());
     if !response.status().is_success() {
         let retry_after = (response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS)
             .then(|| retry_after(response.headers()))
@@ -279,6 +290,7 @@ async fn fetch_page(
         return Err(FetchError {
             code: "model_benchmarks_http_error",
             retry_after,
+            rate,
         });
     }
     let mut body = Vec::new();
@@ -292,7 +304,8 @@ async fn fetch_page(
         }
         body.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&body).map_err(|_| FetchError::new("model_benchmarks_unreadable"))
+    let page = serde_json::from_slice(&body).map_err(|_| FetchError::new("model_benchmarks_unreadable"))?;
+    Ok((page, rate))
 }
 
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
@@ -301,31 +314,132 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(seconds.min(24 * 60 * 60)))
 }
 
-/// Все страницы одним проходом. Ничего не пишет: сбой оставляет прежний снимок.
+/// Остаток и сброс квоты из заголовков ответа; битое значение считается отсутствующим.
+fn rate_limit(headers: &reqwest::header::HeaderMap) -> RateLimit {
+    let number = |name: &str| -> Option<i64> {
+        headers.get(name)?.to_str().ok()?.trim().parse().ok()
+    };
+    RateLimit {
+        remaining: number("x-ratelimit-remaining"),
+        reset_at: number("x-ratelimit-reset")
+            .and_then(|seconds| DateTime::from_timestamp(seconds, 0)),
+    }
+}
+
+/// Состояние обновления: квота API, последняя попытка и её ошибка.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct State {
+    pub last_attempt_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub remaining: Option<i64>,
+    pub reset_at: Option<DateTime<Utc>>,
+    /// Страниц в последнем удачном снимке: по нему считается цена полного обновления.
+    pub page_count: Option<u32>,
+}
+
+pub async fn load_state(conn: &mut PgConnection) -> Result<State, sqlx::Error> {
+    let row = sqlx::query(
+        "select last_attempt_at,last_error,rate_limit_remaining,rate_limit_reset_at,page_count
+           from model_benchmarks_state",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(State {
+        last_attempt_at: row.get("last_attempt_at"),
+        last_error: row.get("last_error"),
+        remaining: row.get("rate_limit_remaining"),
+        reset_at: row.get("rate_limit_reset_at"),
+        page_count: row
+            .get::<Option<i32>, _>("page_count")
+            .and_then(|count| u32::try_from(count).ok()),
+    })
+}
+
+/// Последний увиденный остаток квоты: пишется после каждой страницы, чтобы перезапуск
+/// не забыл израсходованное.
+async fn record_rate(pool: &PgPool, rate: RateLimit) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update model_benchmarks_state set
+           rate_limit_remaining = coalesce($1, rate_limit_remaining),
+           rate_limit_reset_at = coalesce($2, rate_limit_reset_at),
+           updated_at = now()",
+    )
+    .bind(rate.remaining)
+    .bind(rate.reset_at)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+async fn record_attempt(
+    pool: &PgPool,
+    at: DateTime<Utc>,
+    error: Option<&str>,
+    page_count: Option<u32>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update model_benchmarks_state set
+           last_attempt_at = $1,
+           last_error = $2,
+           page_count = coalesce($3, page_count),
+           updated_at = now()",
+    )
+    .bind(at)
+    .bind(error)
+    .bind(page_count.map(|count| count as i32))
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+/// Что дал полный проход: модели и число страниц.
+pub struct FetchOutcome {
+    pub models: Vec<Benchmark>,
+    pub pages: u32,
+}
+
+/// Все страницы одним проходом. Снимок не пишет: сбой оставляет прежний, но остаток
+/// квоты из заголовков сохраняется после каждой страницы.
 pub async fn fetch_all(
+    pool: &PgPool,
     client: &reqwest::Client,
     url: &str,
     key: &BenchmarkKey,
     fetched_at: DateTime<Utc>,
-) -> Result<Vec<Benchmark>, FetchError> {
+) -> Result<FetchOutcome, FetchError> {
     let mut models = Vec::new();
     let mut page = 1;
-    loop {
-        let body = fetch_page(client, url, key, page).await?;
-        models.extend(
-            body.data
-                .into_iter()
-                .map(|model| model.into_benchmark(fetched_at)),
-        );
-        if !body.pagination.has_more || page >= body.pagination.total_pages || page >= MAX_PAGES {
-            break;
+    let pages = loop {
+        match fetch_page(client, url, key, page).await {
+            Ok((body, rate)) => {
+                record_rate(pool, rate)
+                    .await
+                    .map_err(|_| FetchError::new("model_benchmarks_database"))?;
+                models.extend(
+                    body.data
+                        .into_iter()
+                        .map(|model| model.into_benchmark(fetched_at)),
+                );
+                if !body.pagination.has_more
+                    || page >= body.pagination.total_pages
+                    || page >= MAX_PAGES
+                {
+                    break page;
+                }
+                page += 1;
+            }
+            Err(error) => {
+                // Ответ мог принести заголовки квоты: сохраняем их и при ошибке.
+                let _ = record_rate(pool, error.rate).await;
+                return Err(error);
+            }
         }
-        page += 1;
-    }
-    Ok(models)
+    };
+    Ok(FetchOutcome { models, pages })
 }
 
-/// Запрос и замена снимка одной транзакцией. Ошибка запроса базу не трогает.
+/// Запрос и замена снимка одной транзакцией. Ошибка запроса базу не трогает,
+/// кроме отметки попытки и остатка квоты.
 pub async fn refresh_once(
     pool: &PgPool,
     client: &reqwest::Client,
@@ -333,14 +447,27 @@ pub async fn refresh_once(
     key: &BenchmarkKey,
     now: DateTime<Utc>,
 ) -> Result<usize, FetchError> {
-    let models = fetch_all(client, url, key, now).await?;
-    store(pool, &models)
-        .await
-        .map_err(|_| FetchError::new("model_benchmarks_database"))?;
-    Ok(models.len())
+    match fetch_all(pool, client, url, key, now).await {
+        Ok(outcome) => {
+            store(pool, &outcome.models, now, outcome.pages)
+                .await
+                .map_err(|_| FetchError::new("model_benchmarks_database"))?;
+            Ok(outcome.models.len())
+        }
+        Err(error) => {
+            let _ = record_attempt(pool, now, Some(error.code), None).await;
+            Err(error)
+        }
+    }
 }
 
-async fn store(pool: &PgPool, models: &[Benchmark]) -> Result<(), sqlx::Error> {
+/// Заменяет снимок и отмечает удачную попытку одной транзакцией.
+async fn store(
+    pool: &PgPool,
+    models: &[Benchmark],
+    at: DateTime<Utc>,
+    pages: u32,
+) -> Result<(), sqlx::Error> {
     let mut tx = crate::db::begin(pool).await?;
     sqlx::query("delete from model_benchmarks")
         .execute(&mut *tx)
@@ -361,6 +488,14 @@ async fn store(pool: &PgPool, models: &[Benchmark]) -> Result<(), sqlx::Error> {
             .push_bind(model.fetched_at);
     });
     insert.build().execute(&mut *tx).await?;
+    sqlx::query(
+        "update model_benchmarks_state set
+           last_attempt_at = $1, last_error = null, page_count = $2, updated_at = now()",
+    )
+    .bind(at)
+    .bind(pages as i32)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await
 }
 
