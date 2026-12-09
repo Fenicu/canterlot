@@ -5737,6 +5737,12 @@ export interface components {
             reason: "limit_reached";
             /** Format: date-time */
             resets_at?: string | null;
+            /**
+             * @description Своя пауза разговора на модели вне подписки харнесса: её ставит лимит самого
+             *     провайдера сессии, а не подписка харнесса, поэтому сверка смены модели её не
+             *     снимает, пока модель остаётся без подписки.
+             */
+            unmetered?: boolean;
             window?: string | null;
         } | {
             /** Format: uuid */
