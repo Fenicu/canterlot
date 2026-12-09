@@ -303,6 +303,10 @@ fn worker_unit_runs_current_release() {
     ));
     assert!(unit.contains("KillMode=process\n"));
     assert!(unit.contains("Type=notify\n"));
+    assert!(
+        unit.contains("WatchdogSec=180\n"),
+        "overload must not kill the service; a real hang still does"
+    );
 }
 
 #[test]

@@ -460,7 +460,7 @@ ExecStart=%h/.local/opt/canterlot/current/bin/canterlot-worker run --config %h/.
 Restart=always
 RestartSec=3s
 TimeoutStartSec=5min
-WatchdogSec=60
+WatchdogSec=180
 KillMode=process
 LimitNOFILE=65536
 
