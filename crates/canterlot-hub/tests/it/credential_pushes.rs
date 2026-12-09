@@ -246,3 +246,28 @@ async fn auth_required_pushes_once_per_episode_and_rearms_after_a_successful_tur
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_region_refusal_is_not_a_lost_sign_in() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let s = testkit::seed(&pool).await;
+    enable_pushes(&pool).await;
+    settle(
+        &pool,
+        s.conversation_id,
+        Settled::Failed,
+        &Evidence::Failed {
+            reason: "provider_region".into(),
+        },
+        Utc::now(),
+        "region-1",
+    )
+    .await;
+    assert!(
+        push_rows(&pool, notify::KIND_CREDENTIAL_AUTH)
+            .await
+            .is_empty(),
+        "вход в порядке: пуша о конце входа быть не должно"
+    );
+    Ok(())
+}

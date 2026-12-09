@@ -1186,6 +1186,7 @@ fn legal_transition(from: ExecutionState, to: ExecutionState, outcome: Option<&s
                         | "cli_incompatible"
                         | "auth_required"
                         | "provider_go_access"
+                        | "provider_region"
                         | "crashed"
                         | "protocol_incompatible"
                         | "storage_failure"
@@ -1247,6 +1248,15 @@ mod tests {
             ExecutionState::Stopping,
             ExecutionState::Failed,
             Some("provider_go_access"),
+        ));
+    }
+
+    #[test]
+    fn a_region_refusal_stops_the_execution_with_its_own_outcome() {
+        assert!(legal_transition(
+            ExecutionState::Stopping,
+            ExecutionState::Failed,
+            Some("provider_region"),
         ));
     }
 }
