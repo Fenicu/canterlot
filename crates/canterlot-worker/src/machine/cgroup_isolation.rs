@@ -235,7 +235,8 @@ fn has_controller(list: &str, name: &str) -> bool {
 /// Поставить предел, только если он отличается от уже записанного. Повторная запись того
 /// же `memory.high` при использовании выше него заставляет ядро синхронно вытеснять
 /// агентские страницы — на перегруженной машине это задерживает старт и может уронить
-/// воркер в OOM. Ядро хранит пределы страницами, поэтому сравнение округляет вверх.
+/// воркер в OOM. Ядро хранит пределы страницами и округляет записанные байты вниз
+/// (`page_counter_memparse`), поэтому обе стороны сравниваются в целых страницах.
 fn set_limit(fs: &dyn CgroupFs, path: &Path, wanted: u64) -> io::Result<()> {
     let page = rustix::param::page_size() as u64;
     let current = fs.read(path).ok();
@@ -243,7 +244,7 @@ fn set_limit(fs: &dyn CgroupFs, path: &Path, wanted: u64) -> io::Result<()> {
         current
             .trim()
             .parse::<u64>()
-            .is_ok_and(|current| current.div_ceil(page) == wanted.div_ceil(page))
+            .is_ok_and(|current| current / page == wanted / page)
     });
     if matches {
         return Ok(());
@@ -380,8 +381,16 @@ mod tests {
                     return Err(busy("cgroup has processes"));
                 }
             }
+            // Ядро хранит пределы страницами и округляет байты вниз; `max` остаётся как есть.
+            let rounded = matches!(name, "memory.high" | "memory.max")
+                .then(|| value.trim().parse::<u64>().ok())
+                .flatten()
+                .map(|bytes| {
+                    let page = rustix::param::page_size() as u64;
+                    (bytes / page * page).to_string()
+                });
             self.writes.lock().unwrap().push(path.to_path_buf());
-            fs::write(path, value)
+            fs::write(path, rounded.as_deref().unwrap_or(value))
         }
 
         fn create_dir(&self, path: &Path) -> io::Result<()> {
@@ -430,7 +439,7 @@ mod tests {
         let unit = fake_unit(root, 4242);
         let fs = TestFs::new();
         let layout =
-            setup(&fs, &control_self(&unit, root), root, 7_500, 9_000).expect("a delegated unit");
+            setup(&fs, &control_self(&unit, root), root, 8_192, 12_288).expect("a delegated unit");
         assert_eq!(layout.root, unit);
         assert_eq!(layout.control, unit.join(CONTROL_SUBGROUP));
         assert_eq!(
@@ -458,13 +467,13 @@ mod tests {
             fs::read_to_string(layout.agents.join("memory.high"))
                 .unwrap()
                 .trim(),
-            "7500"
+            "8192"
         );
         assert_eq!(
             fs::read_to_string(layout.agents.join("memory.max"))
                 .unwrap()
                 .trim(),
-            "9000"
+            "12288"
         );
         assert_eq!(
             layout.agents_procs(),
@@ -562,17 +571,36 @@ mod tests {
     }
 
     #[test]
-    fn setup_compares_memory_limits_in_pages() {
+    fn setup_does_not_rewrite_a_limit_the_kernel_rounded_down() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        // Ядро округляет записанное вверх до страницы: 8193 байта читаются как 12288.
-        let unit = layout_with_limits(root, "12288\n", "12288\n");
-        let fs = TestFs::new();
-        setup(&fs, &control_self(&unit, root), root, 8_193, 12_288).expect("reuse");
+        let unit = fake_unit(root, 4242);
+        fs::create_dir(unit.join(AGENTS_SUBGROUP)).unwrap();
+        fs::write(unit.join("cgroup.subtree_control"), "memory pids\n").unwrap();
+        // Пределы из `limits()` — доля `MemTotal`, а не страницы: ядро округлит их вниз.
+        let total = mem_total_bytes("MemTotal:       16382952 kB\n").unwrap();
+        let (high, max) = limits(total, 75, 90);
+        assert_ne!(high % 4096, 0, "the wanted share is not page-aligned");
+        assert_ne!(max % 4096, 0, "the wanted share is not page-aligned");
+        let first = TestFs::new();
+        setup(&first, &control_self(&unit, root), root, high, max).expect("the first start");
         assert!(
-            !fs.wrote(&unit.join(AGENTS_SUBGROUP).join("memory.high")),
-            "a limit in the same pages is not rewritten: {:?}",
-            fs.writes()
+            first.wrote(&unit.join(AGENTS_SUBGROUP).join("memory.high")),
+            "the first start writes the limit"
+        );
+        assert!(first.wrote(&unit.join(AGENTS_SUBGROUP).join("memory.max")));
+        // Ядро прочитает записанное как число страниц: второй старт видит те же пределы.
+        let second = TestFs::new();
+        setup(&second, &control_self(&unit, root), root, high, max).expect("the second start");
+        assert!(
+            !second.wrote(&unit.join(AGENTS_SUBGROUP).join("memory.high")),
+            "a limit the kernel rounded down is not rewritten: {:?}",
+            second.writes()
+        );
+        assert!(
+            !second.wrote(&unit.join(AGENTS_SUBGROUP).join("memory.max")),
+            "a limit the kernel rounded down is not rewritten: {:?}",
+            second.writes()
         );
     }
 
