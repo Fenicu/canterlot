@@ -41,6 +41,12 @@ pub fn budget(nproc: u32, weight: u32, slots: u32) -> u32 {
     (nproc.saturating_mul(weight) / slots).max(2)
 }
 
+/// Предел сборки одной сессии, когда `[execution].build_jobs` не задан. Две сессии с таким
+/// пределом не займут больше половины машины, а очередь делит ядра между слотами.
+pub fn build_jobs_default(nproc: u32, slots: u32) -> u32 {
+    (nproc / (2 * slots.max(1))).max(2)
+}
+
 /// Воркеры Playwright: `max(1, (nproc / 2) * weight / slots)`.
 pub fn playwright_workers(nproc: u32, weight: u32, slots: u32) -> u32 {
     let slots = slots.max(1);
@@ -215,6 +221,18 @@ pub fn to_proto(snapshot: &Snapshot) -> canterlot_proto::worker::v1::LeaseState 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_jobs_default_keeps_two_sessions_under_half_the_machine() {
+        assert_eq!(build_jobs_default(36, 2), 9);
+        assert_eq!(build_jobs_default(8, 2), 2);
+        assert_eq!(build_jobs_default(4, 8), 2, "never below two jobs");
+        assert_eq!(
+            build_jobs_default(0, 0),
+            2,
+            "slots of zero still divide once"
+        );
+    }
 
     #[test]
     fn caps_follow_spec_formula() {

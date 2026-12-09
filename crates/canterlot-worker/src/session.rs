@@ -900,6 +900,7 @@ impl Worker {
         let watchdog = crate::machine::watch::Watchdog::new(
             PathBuf::from(crate::machine::worktree_root(&config.data_dir)),
             config.machine.hotspot_roots(),
+            config.lease_slots(),
         );
         let runners = (!config.runners.ssh.is_empty()).then(|| {
             let (bridge, assigned) = crate::carrier::bridge::ControlBridge::new();
@@ -1137,8 +1138,18 @@ impl Worker {
             crate::exec::maintenance::ensure_test_runtime_allowed(runtime_dir.as_deref()).is_ok();
         let jobs_socket =
             crate::owner_jobs::socket_path(runtime_dir.as_deref(), &self.config.data_dir);
+        // Предел сборки сессии: явный ключ или вывод из машины. Обе величины нужны до
+        // создания менеджера, потому что он передаёт их сопровождениям.
+        let lease_slots = self.config.lease_slots();
+        let mut execution = self.config.execution.clone();
+        if execution.build_jobs.is_none() {
+            execution.build_jobs = Some(crate::lease::build_jobs_default(
+                crate::lease::nproc(),
+                lease_slots,
+            ));
+        }
         let manager = ExecutionManager::new_with_attachments_and_runtime_dir(
-            self.config.execution.clone(),
+            execution,
             self.store.client(),
             sender,
             self.config.attachments.clone(),
@@ -1148,18 +1159,7 @@ impl Worker {
             let mut lease = crate::lease::server::ServerConfig::new(
                 runtime_dir.as_deref(),
                 &self.config.data_dir,
-                self.config.machine.lease_slots(
-                    self.config
-                        .container
-                        .enabled
-                        .then(|| {
-                            crate::machine::cgroup::cpu_count(
-                                "/sys/fs/cgroup".as_ref(),
-                                "/proc".as_ref(),
-                            )
-                        })
-                        .flatten(),
-                ),
+                lease_slots,
             );
             lease.worker_status = Some(self.status_source(&manager));
             self.lease = Some(crate::lease::server::LeaseServer::start(

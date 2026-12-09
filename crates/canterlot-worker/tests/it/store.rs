@@ -536,7 +536,7 @@ fn config_loads_with_defaults() {
     assert_eq!(config.timers.backoff_min, Duration::from_millis(250));
     assert_eq!(config.timers.backoff_max, Duration::from_secs(30));
     assert_eq!(config.timers.backoff_reset_after, Duration::from_secs(30));
-    assert_eq!(config.execution.build_jobs, 6);
+    assert_eq!(config.execution.build_jobs, None);
     assert_eq!(config.execution.agent_nice, 10);
 }
 
@@ -596,7 +596,7 @@ fn config_execution_build_jobs_can_be_set() {
     )
     .unwrap();
     let config = load(&path).unwrap();
-    assert_eq!(config.execution.build_jobs, 2);
+    assert_eq!(config.execution.build_jobs, Some(2));
 }
 
 #[test]

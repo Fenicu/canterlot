@@ -216,6 +216,15 @@ impl WorkerConfig {
         Ok(Some(path.to_path_buf()))
     }
 
+    /// Ёмкость очереди тяжёлых задач: квота CPU контейнера, иначе значение по умолчанию.
+    /// Ею же считается предел сборок сессии и порог сборок вне очереди.
+    pub fn lease_slots(&self) -> u32 {
+        let container_cpus = self.container.enabled.then(|| {
+            crate::machine::cgroup::cpu_count(Path::new("/sys/fs/cgroup"), Path::new("/proc"))
+        });
+        self.machine.lease_slots(container_cpus.flatten())
+    }
+
     /// Учётная запись лимитов провайдера этой машины (`claude`, `codex`, `opencode`);
     /// провайдер без таблицы и неизвестное имя дают `owner`.
     pub fn account_for_provider(&self, provider: &str) -> &str {
@@ -271,7 +280,8 @@ pub struct ExecutionConfig {
     #[serde(with = "humantime_serde")]
     pub spawn_timeout: Duration,
     /// Предел параллельной сборки для запускаемых сессий; не перекрывает уже заданный `CARGO_BUILD_JOBS`.
-    pub build_jobs: u32,
+    /// `None` — вывести из машины: `lease::build_jobs_default`.
+    pub build_jobs: Option<u32>,
     /// Приоритет (nice) процессов агентских CLI и их потомков; 0 выключает понижение.
     pub agent_nice: u32,
     pub supervisor: SupervisorTimers,
@@ -286,7 +296,7 @@ impl Default for ExecutionConfig {
             allowed_workdir_roots: Vec::new(),
             supervisor_exe: None,
             spawn_timeout: Duration::from_secs(10),
-            build_jobs: 6,
+            build_jobs: None,
             agent_nice: 10,
             supervisor: SupervisorTimers::default(),
             delegate_mcp_servers: Vec::new(),

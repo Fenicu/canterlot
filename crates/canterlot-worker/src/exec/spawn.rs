@@ -193,15 +193,18 @@ pub(super) fn prepare(
     })
 }
 
-fn build_jobs_env(configured: u32, inherited: Option<&OsStr>) -> Option<String> {
-    inherited.is_none().then(|| configured.max(1).to_string())
+fn build_jobs_env(configured: Option<u32>, inherited: Option<&OsStr>) -> Option<String> {
+    if inherited.is_some() {
+        return None;
+    }
+    configured.map(|jobs| jobs.max(1).to_string())
 }
 
 /// Сопровождение запускается отдельным процессом без привязки к жизни этого; ждём его только ради zombie.
 pub(super) fn spawn_supervisor(
     exe: &Path,
     dir: &Path,
-    configured_build_jobs: u32,
+    configured_build_jobs: Option<u32>,
     lease_socket: Option<&Path>,
     worker_bin: &Path,
 ) -> std::io::Result<Spawned> {
@@ -371,8 +374,13 @@ mod tests {
 
     #[test]
     fn cargo_build_jobs_defaults_but_never_overrides_the_parent() {
-        assert_eq!(build_jobs_env(6, None).as_deref(), Some("6"));
-        assert_eq!(build_jobs_env(6, Some("12".as_ref())), None);
+        assert_eq!(build_jobs_env(Some(6), None).as_deref(), Some("6"));
+        assert_eq!(build_jobs_env(Some(6), Some("12".as_ref())), None);
+        assert_eq!(
+            build_jobs_env(None, None),
+            None,
+            "without a resolved default cargo keeps its own choice"
+        );
     }
 
     #[tokio::test]
@@ -382,7 +390,7 @@ mod tests {
         let child = spawn_supervisor(
             std::path::Path::new("/bin/true"),
             directory.path(),
-            1,
+            Some(1),
             None,
             std::path::Path::new("/bin/true"),
         );
@@ -398,7 +406,8 @@ mod tests {
         let script = directory.path().join("fake-supervisor");
         std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut child = spawn_supervisor(&script, directory.path(), 1, None, &script).unwrap();
+        let mut child =
+            spawn_supervisor(&script, directory.path(), Some(1), None, &script).unwrap();
         let pid = child.id().expect("supervisor pid");
         let value = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).unwrap();
         assert_eq!(

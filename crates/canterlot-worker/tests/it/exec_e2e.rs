@@ -422,7 +422,7 @@ impl Fixture {
                 } else {
                     Duration::from_secs(30)
                 },
-                build_jobs: 6,
+                build_jobs: Some(6),
                 agent_nice: 0,
                 supervisor: SupervisorTimers {
                     stop_grace: Duration::from_millis(500),

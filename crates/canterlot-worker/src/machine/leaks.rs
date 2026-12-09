@@ -13,6 +13,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs, io,
     path::Path,
+    time::Duration,
 };
 
 use canterlot_proto::{limits::MAX_WATCH_LEAKED, worker::v1::LeakedProcess};
@@ -103,15 +104,36 @@ fn unleased_build(info: &ProcInfo) -> bool {
         && info.env.as_ref().is_some_and(|env| !env.lease_held)
 }
 
+/// Верхняя сборка без аренды: её родитель сам не сборка.
+fn unleased_root(info: &ProcInfo, all: &HashMap<u32, ProcInfo>) -> bool {
+    unleased_build(info)
+        && !all
+            .get(&info.ppid)
+            .is_some_and(|parent| BUILD_COMMS.contains(&parent.comm.as_str()))
+}
+
 /// Сборки без аренды: верхние процессы сборки, чей родитель сам не сборка.
 pub fn unleased_count(all: &HashMap<u32, ProcInfo>) -> u32 {
+    let count = all.values().filter(|info| unleased_root(info, all)).count();
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// То же, но только сборки, живущие не меньше `min_age`: короткая вспышка `cargo`
+/// не повод предупреждать, а долгая — повод.
+pub fn unleased_roots_older_than(
+    all: &HashMap<u32, ProcInfo>,
+    uptime_ticks: u64,
+    ticks_per_second: u64,
+    min_age: Duration,
+) -> u32 {
+    let ticks = u64::try_from(min_age.as_millis())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(ticks_per_second)
+        / 1000;
     let count = all
         .values()
-        .filter(|info| unleased_build(info))
-        .filter(|info| {
-            !all.get(&info.ppid)
-                .is_some_and(|parent| BUILD_COMMS.contains(&parent.comm.as_str()))
-        })
+        .filter(|info| unleased_root(info, all))
+        .filter(|info| uptime_ticks.saturating_sub(info.start_ticks) >= ticks)
         .count();
     u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -306,6 +328,31 @@ mod tests {
             proc(50, 1, 50, "cargo", None),
         ]);
         assert_eq!(unleased_count(&all), 2);
+    }
+
+    #[test]
+    fn only_builds_older_than_the_threshold_count_as_sustained() {
+        let free = Some(ProcEnv::default());
+        // 10 тиков в секунду, uptime 1000: возраст = (1000 - start) / 10 секунд.
+        let all = table(vec![
+            proc(1, 0, 1, "bash", free.clone()),
+            proc(10, 1, 400, "cargo", free.clone()),
+            proc(11, 1, 100, "cargo", free.clone()),
+            proc(12, 1, 950, "cargo", free.clone()),
+        ]);
+        assert_eq!(
+            unleased_roots_older_than(&all, 1000, 10, Duration::from_secs(60)),
+            2,
+            "60 and 90 seconds count, the 5-second burst does not"
+        );
+        assert_eq!(
+            unleased_roots_older_than(&all, 1000, 10, Duration::from_secs(30)),
+            2
+        );
+        assert_eq!(
+            unleased_roots_older_than(&all, 1000, 10, Duration::from_secs(120)),
+            0
+        );
     }
 
     #[test]
