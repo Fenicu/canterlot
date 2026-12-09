@@ -304,7 +304,7 @@ REQUIRED_HARNESSES_FALLBACK="${REQUIRED_HARNESSES:-claude_code codex opencode}"
 # Возможности, которые воркер объявляет только при выполнении условия в worker.toml
 # (advertised_capabilities в crates/canterlot-worker/src/session.rs). Только имена.
 # Guard-тест scripts/deploy/tests/capability-sync-check.py сверяет список с фильтрами.
-CONDITIONAL_CAPABILITIES="claude_histories_v1 runners_v1"
+CONDITIONAL_CAPABILITIES="claude_histories_v1 opencode_login_v1 runners_v1"
 EXPECT_FILE="${DIST_BASE:-${REPO_ROOT}/dist}/${WORKER_SHA}/EXPECT"
 EXPECT_SOURCE=""
 REQUIRED_CAPABILITIES=""
@@ -358,6 +358,8 @@ PY
     # Воркер объявляет часть возможностей только при выполнении условия в worker.toml
     # (advertised_capabilities). Требуем от машины лишь те из EXPECT, что он объявит:
     # runners_v1 — с непустым [[runners.ssh]], claude_histories_v1 — с таблицей [claude_code].
+    # opencode_login_v1 зависит от установленной версии OpenCode, которой в worker.toml нет,
+    # поэтому от машины она не требуется никогда.
     # Все прочие возможности остаются строго обязательными. В журнал идут только
     # имена и причина, без значений конфигурации.
     [[ "${caps}" =~ ^[a-z0-9_\ ]+$ ]] || die "bad capability names in ${EXPECT_SOURCE}"
@@ -380,11 +382,14 @@ def declared(name):
     if name == "runners_v1":
         runners = cfg.get("runners")
         return isinstance(runners, dict) and bool(runners.get("ssh"))
+    if name == "opencode_login_v1":
+        return False
     raise SystemExit(f"unknown conditional capability: {name}")
 
 reasons = {
     "claude_histories_v1": "worker.toml has no [claude_code] table, so the worker does not declare it",
     "runners_v1": "worker.toml has no [[runners.ssh]] entry, so the worker is not a carrier",
+    "opencode_login_v1": "the worker declares it only for a supported OpenCode version, which worker.toml does not name",
 }
 kept, dropped = [], []
 for cap in required:

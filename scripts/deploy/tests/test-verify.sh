@@ -759,6 +759,16 @@ unset FAKE_CAPABILITIES
 teardown_case
 case_end
 
+case_begin "verify never requires opencode_login_v1"
+setup_verify conditional-opencode-login
+write_expect "opencode_login_v1 path_probe_v1" "claude_code"
+export FAKE_CAPABILITIES="path_probe_v1,pilot_v1,session_tools_v1"
+if run_verify; then case_ok "verify PASS without opencode_login_v1"; else case_fail "verify failed"; grep -E 'HARD|FATAL' "${FAKE_ROOT}/verify.log" | head -5; fi
+assert_contains "${FAKE_ROOT}/verify.log" "capability opencode_login_v1 is not required: the worker declares it only for a supported OpenCode version, which worker.toml does not name" "opencode_login_v1 dropped with a reason"
+unset FAKE_CAPABILITIES
+teardown_case
+case_end
+
 case_begin "verify keeps every other EXPECT capability strictly required"
 setup_verify conditional-other-required
 write_expect "claude_histories_v1 runners_v1 path_probe_v1" "claude_code"
