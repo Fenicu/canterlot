@@ -1062,7 +1062,16 @@ pub(crate) async fn revalidate_start_in_tx(
     conversation_id: Uuid,
     capabilities: &[String],
 ) -> Result<Option<BranchStartReason>, sqlx::Error> {
-    let row: Option<(Option<Uuid>, Option<Uuid>, String, String, String, Uuid)> = sqlx::query_as(
+    #[derive(sqlx::FromRow)]
+    struct BranchStart {
+        source_conversation_id: Option<Uuid>,
+        source_input_id: Option<Uuid>,
+        start_path: String,
+        harness: String,
+        model: String,
+        machine_id: Uuid,
+    }
+    let row: Option<BranchStart> = sqlx::query_as(
         "select b.source_conversation_id,b.source_input_id,b.start_path,
                 c.harness,c.model,c.machine_id
            from conversation_branches b join conversations c on c.id=b.conversation_id
@@ -1071,12 +1080,16 @@ pub(crate) async fn revalidate_start_in_tx(
     .bind(conversation_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((Some(source), Some(input_id), start_path, harness, model, machine_id)) = row else {
+    let Some(row) = row else {
         return Ok(None);
     };
-    if BranchStartPath::parse(&start_path) != BranchStartPath::Native {
+    if BranchStartPath::parse(&row.start_path) != BranchStartPath::Native {
         return Ok(None);
     }
+    let (Some(source), Some(input_id)) = (row.source_conversation_id, row.source_input_id) else {
+        return Ok(None);
+    };
+    let (harness, model, machine_id) = (row.harness, row.model, row.machine_id);
     let decision = decide(
         &mut *conn,
         source,

@@ -101,7 +101,7 @@ pub fn fork_at_capability(harness: &str) -> String {
 /// Соединение объявило нативный форк этого харнесса.
 pub fn supports_fork_at(capabilities: &[String], harness: &str) -> bool {
     let wanted = fork_at_capability(harness);
-    capabilities.iter().any(|capability| *capability == wanted)
+    capabilities.contains(&wanted)
 }
 
 /// Параллельных предпроверок на машину: одна попытка на расписание.
