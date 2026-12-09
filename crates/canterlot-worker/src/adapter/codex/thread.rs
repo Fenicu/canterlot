@@ -321,7 +321,6 @@ pub fn thread_fork_at_params(
     params.insert("beforeTurnId".to_owned(), cut.into());
     params.insert("excludeTurns".to_owned(), true.into());
     params.insert("ephemeral".to_owned(), false.into());
-    params.insert("serviceName".to_owned(), "canterlot".into());
     Value::Object(params)
 }
 
