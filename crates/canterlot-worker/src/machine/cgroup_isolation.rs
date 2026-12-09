@@ -212,8 +212,8 @@ pub fn setup(
     if !missing.is_empty() {
         fs.write(&root.join("cgroup.subtree_control"), missing.trim_end())?;
     }
-    fs.write(&agents.join("memory.high"), &memory_high_bytes.to_string())?;
-    fs.write(&agents.join("memory.max"), &memory_max_bytes.to_string())?;
+    set_limit(fs, &agents.join("memory.high"), memory_high_bytes)?;
+    set_limit(fs, &agents.join("memory.max"), memory_max_bytes)?;
     Ok(Layout {
         root,
         control,
@@ -230,6 +230,25 @@ fn is_service_unit(path: &Path) -> bool {
 
 fn has_controller(list: &str, name: &str) -> bool {
     list.split_whitespace().any(|entry| entry == name)
+}
+
+/// Поставить предел, только если он отличается от уже записанного. Повторная запись того
+/// же `memory.high` при использовании выше него заставляет ядро синхронно вытеснять
+/// агентские страницы — на перегруженной машине это задерживает старт и может уронить
+/// воркер в OOM. Ядро хранит пределы страницами, поэтому сравнение округляет вверх.
+fn set_limit(fs: &dyn CgroupFs, path: &Path, wanted: u64) -> io::Result<()> {
+    let page = rustix::param::page_size() as u64;
+    let current = fs.read(path).ok();
+    let matches = current.is_some_and(|current| {
+        current
+            .trim()
+            .parse::<u64>()
+            .is_ok_and(|current| current.div_ceil(page) == wanted.div_ceil(page))
+    });
+    if matches {
+        return Ok(());
+    }
+    fs.write(path, &wanted.to_string())
 }
 
 fn ensure_dir(fs: &dyn CgroupFs, path: &Path) -> io::Result<()> {
@@ -484,6 +503,71 @@ mod tests {
             "already enabled controllers are not written again"
         );
         assert!(!fs.wrote(&unit.join(CONTROL_SUBGROUP).join("cgroup.procs")));
+    }
+
+    /// Раскладка с готовыми пределами: перезапуск не должен переписывать то же значение.
+    fn layout_with_limits(root: &Path, high: &str, max: &str) -> PathBuf {
+        let unit = fake_unit(root, 4242);
+        fs::create_dir(unit.join(AGENTS_SUBGROUP)).unwrap();
+        fs::write(unit.join(AGENTS_SUBGROUP).join("cgroup.procs"), "").unwrap();
+        fs::write(unit.join("cgroup.subtree_control"), "memory pids\n").unwrap();
+        fs::write(unit.join(AGENTS_SUBGROUP).join("memory.high"), high).unwrap();
+        fs::write(unit.join(AGENTS_SUBGROUP).join("memory.max"), max).unwrap();
+        unit
+    }
+
+    #[test]
+    fn setup_skips_memory_limits_that_already_match() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let unit = layout_with_limits(root, "8192\n", "12288\n");
+        let fs = TestFs::new();
+        setup(&fs, &control_self(&unit, root), root, 8_192, 12_288).expect("reuse");
+        assert!(
+            !fs.wrote(&unit.join(AGENTS_SUBGROUP).join("memory.high")),
+            "an unchanged memory.high is not rewritten: {:?}",
+            fs.writes()
+        );
+        assert!(
+            !fs.wrote(&unit.join(AGENTS_SUBGROUP).join("memory.max")),
+            "an unchanged memory.max is not rewritten"
+        );
+    }
+
+    #[test]
+    fn setup_rewrites_only_the_memory_limit_that_differs() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let unit = layout_with_limits(root, "8192\n", "12288\n");
+        let fs = TestFs::new();
+        setup(&fs, &control_self(&unit, root), root, 16_384, 12_288).expect("reuse");
+        assert!(
+            fs.wrote(&unit.join(AGENTS_SUBGROUP).join("memory.high")),
+            "a new memory.high is written"
+        );
+        assert_eq!(
+            fs::read_to_string(unit.join(AGENTS_SUBGROUP).join("memory.high")).unwrap(),
+            "16384"
+        );
+        assert!(
+            !fs.wrote(&unit.join(AGENTS_SUBGROUP).join("memory.max")),
+            "the equal memory.max is left alone"
+        );
+    }
+
+    #[test]
+    fn setup_compares_memory_limits_in_pages() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        // Ядро округляет записанное вверх до страницы: 8193 байта читаются как 12288.
+        let unit = layout_with_limits(root, "12288\n", "12288\n");
+        let fs = TestFs::new();
+        setup(&fs, &control_self(&unit, root), root, 8_193, 12_288).expect("reuse");
+        assert!(
+            !fs.wrote(&unit.join(AGENTS_SUBGROUP).join("memory.high")),
+            "a limit in the same pages is not rewritten: {:?}",
+            fs.writes()
+        );
     }
 
     #[test]
