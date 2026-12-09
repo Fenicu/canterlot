@@ -52,7 +52,7 @@ use crate::{
     adapter::{
         Adapter, AdapterContext, AdapterEvent, AgentCallResult, BackgroundKind, BackgroundState,
         BackgroundTask, CloseMode, CompactOutcome, DecisionOutcome, GoalCommandOutcome,
-        InstructionSpec, InterruptOutcome, LimitFact, LocalFile, MediaSource, Phase,
+        InstructionSpec, InterruptOutcome, LimitFact, LimitWindow, LocalFile, MediaSource, Phase,
         SettingsChange, StartSpec, SteerOutcome, TodoStatus, Transmission, TransmitOutcome,
         frame_names, registry_with,
     },
@@ -688,6 +688,21 @@ async fn terminate_result(
 }
 
 impl Supervisor {
+    fn limit_reached(&self, window: LimitWindow, resets_at_ms: Option<u64>, model: String) -> Body {
+        Body::LimitReached(canterlot_proto::worker::v1::LimitReached {
+            execution_id: self.spec.execution_id.to_string(),
+            provider: self.provider.clone(),
+            window: window.into(),
+            resets_at_ms: resets_at_ms.unwrap_or(0),
+            input_command_id: self
+                .active_turn
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+            account: self.spec.limit_account(&self.provider).into(),
+            model,
+        })
+    }
+
     fn record(&mut self, body: Body) -> Result<u64, SupervisorError> {
         if canterlot_proto::is_stream_progress(&body) {
             self.last_progress_record = Some(Instant::now());
@@ -3064,17 +3079,12 @@ impl Supervisor {
                         LimitFact::Reached {
                             window: w,
                             resets_at_ms,
-                        } => Body::LimitReached(canterlot_proto::worker::v1::LimitReached {
-                            execution_id: self.spec.execution_id.to_string(),
-                            provider: self.provider.clone(),
-                            window: w.into(),
-                            resets_at_ms: resets_at_ms.unwrap_or(0),
-                            input_command_id: self
-                                .active_turn
-                                .map(|id| id.to_string())
-                                .unwrap_or_default(),
-                            account: self.spec.limit_account(&self.provider).into(),
-                        }),
+                        } => self.limit_reached(w, resets_at_ms, String::new()),
+                        LimitFact::ModelReached {
+                            model,
+                            window: w,
+                            resets_at_ms,
+                        } => self.limit_reached(w, resets_at_ms, model),
                         LimitFact::CredentialExpires { expires_at_ms } => Body::ProviderCredential(
                             canterlot_proto::worker::v1::ProviderCredential {
                                 provider: self.provider.clone(),

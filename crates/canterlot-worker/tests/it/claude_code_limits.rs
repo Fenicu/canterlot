@@ -50,6 +50,11 @@ fn key(fact: &LimitFact) -> Fact {
         LimitFact::Reached {
             window,
             resets_at_ms,
+        }
+        | LimitFact::ModelReached {
+            window,
+            resets_at_ms,
+            ..
         } => ("reached", *window, None, *resets_at_ms),
         LimitFact::CredentialExpires { expires_at_ms } => (
             "credential",
@@ -255,7 +260,9 @@ fn fable_weekly_window_is_observed_separate_from_the_weekly_one() {
                 resets_at_ms: resets_at_ms.unwrap_or_default(),
                 ..Default::default()
             }),
-            LimitFact::Reached { .. } | LimitFact::CredentialExpires { .. } => None,
+            LimitFact::Reached { .. }
+            | LimitFact::ModelReached { .. }
+            | LimitFact::CredentialExpires { .. } => None,
         })
         .collect();
     assert_eq!(

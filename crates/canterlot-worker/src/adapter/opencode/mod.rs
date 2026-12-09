@@ -1572,7 +1572,7 @@ impl OpenCodeAdapter {
                 return Vec::new();
             }
         };
-        if let Some(fact) = failure::limit_fact(failure, now_ms()) {
+        if let Some(fact) = failure::limit_fact(failure, &self.model, now_ms()) {
             self.events.push_back(AdapterEvent::Limit(fact));
         }
         let mut follow = vec![AdapterEvent::Diagnostic {

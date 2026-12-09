@@ -15,6 +15,7 @@ pub(crate) const LIMIT_KINDS: [&str; 5] = [
     "provider.chatgpt-limit",
     "provider.budget-limit",
 ];
+const FREE_LIMIT: &str = "provider.free-limit";
 const INVALID_REQUEST: &str = "provider.invalid-request";
 pub const AUTH_FAILURE: &str = "provider.auth";
 /// 2.4.6 отличает отказ подписки OpenCode Go (приостановлена, истекла, закончилась) от отказа
@@ -59,7 +60,7 @@ pub fn is_overflow(kind: &str, message: &str, body: &str) -> bool {
 
 /// Упор в лимит. Окна в отказе нет: дальше пяти часов сброс может быть только у длинного окна.
 /// Месячного окна у хаба нет.
-pub fn limit_fact(failure: &RunFailure, now_ms: u64) -> Option<LimitFact> {
+pub fn limit_fact(failure: &RunFailure, model: &str, now_ms: u64) -> Option<LimitFact> {
     if !LIMIT_KINDS.contains(&failure.kind.as_str()) {
         return None;
     }
@@ -67,11 +68,21 @@ pub fn limit_fact(failure: &RunFailure, now_ms: u64) -> Option<LimitFact> {
         Some(wait) if wait > FIVE_HOURS_MS => LimitWindow::Weekly,
         _ => LimitWindow::FiveHour,
     };
+    let resets_at_ms = failure
+        .retry_after_ms
+        .and_then(|wait| now_ms.checked_add(wait));
+    // Бесплатный лимит не относится к подписке: подписка Go при этом жива, и платные модели
+    // харнесса работают. Окно и сброс остаются заполненными для старого хаба.
+    if failure.kind == FREE_LIMIT && !model.is_empty() {
+        return Some(LimitFact::ModelReached {
+            model: model.to_owned(),
+            window,
+            resets_at_ms,
+        });
+    }
     Some(LimitFact::Reached {
         window,
-        resets_at_ms: failure
-            .retry_after_ms
-            .and_then(|wait| now_ms.checked_add(wait)),
+        resets_at_ms,
     })
 }
 
@@ -154,10 +165,43 @@ mod tests {
         }
     }
 
+    const MODEL: &str = "opencode/deepseek-v4.1-flash-free";
+
+    // Бесплатный лимит не относится к подписке: Go жива, и пауза на весь провайдер была бы ложной.
+    #[test]
+    fn a_free_limit_names_the_model() {
+        let fact = limit_fact(
+            &failure("provider.free-limit", "x", Some(80_814_000)),
+            MODEL,
+            1_000,
+        );
+        assert_eq!(
+            fact,
+            Some(LimitFact::ModelReached {
+                model: MODEL.into(),
+                window: LimitWindow::Weekly,
+                resets_at_ms: Some(80_815_000),
+            })
+        );
+    }
+
+    #[test]
+    fn a_free_limit_without_a_known_model_stays_a_provider_limit() {
+        let fact = limit_fact(&failure("provider.free-limit", "x", None), "", 5);
+        assert_eq!(
+            fact,
+            Some(LimitFact::Reached {
+                window: LimitWindow::FiveHour,
+                resets_at_ms: None,
+            })
+        );
+    }
+
     #[test]
     fn long_wait_goes_to_the_long_window() {
         let fact = limit_fact(
-            &failure("provider.free-limit", "x", Some(80_814_000)),
+            &failure("provider.quota", "x", Some(80_814_000)),
+            MODEL,
             1_000,
         );
         assert_eq!(
@@ -171,7 +215,7 @@ mod tests {
 
     #[test]
     fn short_wait_and_no_wait_go_to_the_short_window() {
-        let fact = limit_fact(&failure("provider.quota", "x", Some(3_600_000)), 5);
+        let fact = limit_fact(&failure("provider.quota", "x", Some(3_600_000)), MODEL, 5);
         assert_eq!(
             fact,
             Some(LimitFact::Reached {
@@ -179,7 +223,7 @@ mod tests {
                 resets_at_ms: Some(3_600_005),
             })
         );
-        let fact = limit_fact(&failure("provider.quota", "x", None), 5);
+        let fact = limit_fact(&failure("provider.quota", "x", None), MODEL, 5);
         assert_eq!(
             fact,
             Some(LimitFact::Reached {
@@ -199,7 +243,7 @@ mod tests {
             "provider.budget-limit",
         ] {
             assert_eq!(
-                limit_fact(&failure(kind, "x", Some(3_600_000)), 5),
+                limit_fact(&failure(kind, "x", Some(3_600_000)), MODEL, 5),
                 Some(LimitFact::Reached {
                     window: LimitWindow::FiveHour,
                     resets_at_ms: Some(3_600_005),
@@ -212,9 +256,13 @@ mod tests {
     #[test]
     fn other_failures_and_a_huge_wait_are_harmless() {
         for kind in ["provider.rate-limit", "provider.model-budget-limit"] {
-            assert_eq!(limit_fact(&failure(kind, "x", Some(1)), 5), None, "{kind}");
+            assert_eq!(
+                limit_fact(&failure(kind, "x", Some(1)), MODEL, 5),
+                None,
+                "{kind}"
+            );
         }
-        let fact = limit_fact(&failure("provider.quota", "x", Some(u64::MAX)), 5);
+        let fact = limit_fact(&failure("provider.quota", "x", Some(u64::MAX)), MODEL, 5);
         assert_eq!(
             fact,
             Some(LimitFact::Reached {
@@ -233,7 +281,7 @@ mod tests {
             "The inference service is overloaded. Please try again later.",
         ] {
             let overload = failure("provider.rate-limit", message, None);
-            assert_eq!(limit_fact(&overload, 5), None, "{message}");
+            assert_eq!(limit_fact(&overload, MODEL, 5), None, "{message}");
             assert_eq!(overload.category(), Some("overloaded"), "{message}");
         }
     }

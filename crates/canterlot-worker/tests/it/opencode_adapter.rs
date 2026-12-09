@@ -6707,10 +6707,11 @@ async fn failed_turns_name_their_cause() {
     let events = bench.until_finished(input.command_id).await;
     assert!(matches!(
         limit_of(&events),
-        Some(LimitFact::Reached {
+        Some(LimitFact::ModelReached {
+            model,
             window: LimitWindow::Weekly,
             ..
-        })
+        }) if model == "fake/fake-1"
     ));
 
     // Чужой сбой не предел и называет только свой вид.

@@ -295,6 +295,14 @@ pub enum LimitFact {
         window: LimitWindow,
         resets_at_ms: Option<u64>,
     },
+    /// Упор в бесплатный лимит провайдера моделей (OpenCode): подписка провайдера жива, платные модели
+    /// работают, а лимит общий для бесплатных. `model` — та, что в него упёрлась. `window` и сброс заполнены, чтобы старый хаб вёл себя
+    /// как при `Reached`.
+    ModelReached {
+        model: String,
+        window: LimitWindow,
+        resets_at_ms: Option<u64>,
+    },
     /// Конец входа провайдера (claude.ai) на этой машине: дата из кадра `result`.
     CredentialExpires { expires_at_ms: u64 },
 }

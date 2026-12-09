@@ -853,6 +853,7 @@ fn pilot_records_roundtrip() {
                 resets_at_ms: 456789,
                 input_command_id: "input".into(),
                 account: "b-opencode".into(),
+                model: "opencode/deepseek-v4.1-flash-free".into(),
             }),
         ),
         (

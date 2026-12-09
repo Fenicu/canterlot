@@ -229,7 +229,9 @@ mod tests {
     fn blamed(facts: &[LimitFact]) -> Option<LimitWindow> {
         facts.iter().find_map(|fact| match fact {
             LimitFact::Reached { window, .. } => Some(*window),
-            LimitFact::Observed { .. } | LimitFact::CredentialExpires { .. } => None,
+            LimitFact::Observed { .. }
+            | LimitFact::ModelReached { .. }
+            | LimitFact::CredentialExpires { .. } => None,
         })
     }
 
@@ -256,7 +258,9 @@ mod tests {
         assert_eq!(
             fact.as_ref().map(|f| match f {
                 LimitFact::Reached { window, .. } => *window,
-                LimitFact::Observed { .. } | LimitFact::CredentialExpires { .. } => {
+                LimitFact::Observed { .. }
+                | LimitFact::ModelReached { .. }
+                | LimitFact::CredentialExpires { .. } => {
                     unreachable!()
                 }
             }),
@@ -281,7 +285,9 @@ mod tests {
         assert_ne!(
             fact.as_ref().map(|f| match f {
                 LimitFact::Reached { window, .. } => *window,
-                LimitFact::Observed { .. } | LimitFact::CredentialExpires { .. } => {
+                LimitFact::Observed { .. }
+                | LimitFact::ModelReached { .. }
+                | LimitFact::CredentialExpires { .. } => {
                     unreachable!()
                 }
             }),

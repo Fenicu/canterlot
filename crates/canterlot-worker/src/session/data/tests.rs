@@ -164,6 +164,7 @@ fn fable_frame_records() -> Vec<JournalRecord> {
                 }),
             }),
             crate::adapter::LimitFact::Reached { .. }
+            | crate::adapter::LimitFact::ModelReached { .. }
             | crate::adapter::LimitFact::CredentialExpires { .. } => None,
         })
         .collect()
