@@ -240,7 +240,7 @@ async fn emit(
 
 /// После конца попытки ссылка и код стираются и из строки, и из уже записанных событий:
 /// перезагрузка листа не должна показать код прошедшего входа.
-async fn scrub_events(
+pub(crate) async fn scrub_events(
     conn: &mut PgConnection,
     owner: Uuid,
     machine: Uuid,
@@ -925,6 +925,37 @@ fn candidates_sql() -> &'static str {
                          and x2.id<>latest.execution_id
                          and x2.created_at>(select r3.started_at from runs r3
                                             where r3.input_command_id=latest.input_command_id))"
+}
+
+/// Вход провайдера модели потерян по пометке воркера: старт такой сессии отказывает.
+/// Пометка живёт на харнессе, а провайдер берётся из идентификатора модели.
+pub async fn model_auth_required(
+    pool: &PgPool,
+    machine: Uuid,
+    harness: &str,
+    model: &str,
+) -> Result<bool, sqlx::Error> {
+    let marks: Option<Value> = sqlx::query_scalar(
+        "select auth_required from machine_harnesses where machine_id=$1 and harness=$2",
+    )
+    .bind(machine)
+    .bind(harness)
+    .fetch_optional(pool)
+    .await?;
+    let Some(marks) = marks else {
+        return Ok(false);
+    };
+    let provider = model
+        .split_once('/')
+        .map(|(provider, _)| provider)
+        .or_else(|| canterlot_proto::harness::provider_of(harness));
+    Ok(provider.is_some_and(|provider| {
+        marks.as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["provider"].as_str() == Some(provider))
+        })
+    }))
 }
 
 /// Модель принадлежит провайдерам, чей вход OpenCode общий: `opencode` и `opencode-go`.

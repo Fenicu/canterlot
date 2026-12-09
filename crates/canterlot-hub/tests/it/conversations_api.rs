@@ -380,6 +380,63 @@ async fn opencode_resume_after_the_model_left_the_catalog_works(f: &mut Fixture)
 fn opencode_model(id: &str) -> Value {
     json!({"id": id, "title": id, "efforts": ["low", "high"]})
 }
+/// Пометка воркера: вход `opencode-go` на машине потерян.
+async fn mark_opencode_lost(f: &mut Fixture) {
+    sqlx::query(
+        "update machine_harnesses set auth_required=$2
+          where machine_id=$1 and harness='opencode'",
+    )
+    .bind(f.machine)
+    .bind(json!([{"provider": "opencode-go", "reason": ""}]))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
+async fn opencode_create_on_a_lost_sign_in_is_refused(f: &mut Fixture) {
+    f.opencode_catalog(json!([opencode_model("opencode-go/known")]))
+        .await;
+    mark_opencode_lost(f).await;
+    let refused = f
+        .request(
+            Method::POST,
+            "/api/v1/conversations",
+            Some(f.opencode_body("opencode-go/known")),
+            409,
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], "harness_auth_required");
+    // Другой провайдер той же машины пометкой не задет.
+    f.request(Method::POST, "/api/v1/conversations", Some(f.body()), 201)
+        .await;
+}
+
+async fn opencode_resume_on_a_lost_sign_in_is_refused(f: &mut Fixture) {
+    f.opencode_catalog(json!([opencode_model("opencode-go/known")]))
+        .await;
+    let id = f
+        .create(json!({"harness":"opencode","model":"opencode-go/known"}))
+        .await;
+    mark_opencode_lost(f).await;
+    let refused = f
+        .request(
+            Method::POST,
+            &format!("/api/v1/conversations/{id}/resume"),
+            Some(json!({"continue_queue":false})),
+            409,
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], "harness_auth_required");
+    let refused = f
+        .request(
+            Method::POST,
+            &format!("/api/v1/conversations/{id}/executions"),
+            None,
+            409,
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], "harness_auth_required");
+}
 
 async fn create_is_idempotent_by_key(f: &mut Fixture) {
     let a = f
@@ -2836,6 +2893,8 @@ async fn create_and_archive_cases() {
         opencode_model_switch_outside_the_catalog_is_refused,
         opencode_settings_change_works_after_the_model_left_the_catalog,
         opencode_resume_after_the_model_left_the_catalog_works,
+        opencode_create_on_a_lost_sign_in_is_refused,
+        opencode_resume_on_a_lost_sign_in_is_refused,
         create_is_idempotent_by_key,
         create_with_start_queues_start_execution_with_settings,
         new_conversation_has_queue_state_and_no_live_execution_hold,

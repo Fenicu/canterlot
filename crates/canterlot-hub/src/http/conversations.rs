@@ -103,6 +103,24 @@ async fn require_instructions_capability(
     Ok(())
 }
 
+/// Вход провайдера модели потерян: старт или продолжение такой сессии отказывают, как
+/// явный запуск делегата. Пометка снимается только новым отчётом воркера.
+async fn require_model_auth(s: &AppState, owner: Uuid, id: Uuid) -> Result<(), ApiError> {
+    let row: Option<(Uuid, String, String)> = sqlx::query_as(
+        "select machine_id, harness, model from conversations where id=$1 and owner_id=$2",
+    )
+    .bind(id)
+    .bind(owner)
+    .fetch_optional(&s.pool)
+    .await?;
+    if let Some((machine, harness, model)) = row
+        && crate::opencode_login::model_auth_required(&s.pool, machine, &harness, &model).await?
+    {
+        return Err(ApiError::new(ErrorCode::HarnessAuthRequired));
+    }
+    Ok(())
+}
+
 #[derive(Default, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ResumeBody {
@@ -119,6 +137,7 @@ async fn start_execution(
     Correlation(c): Correlation,
 ) -> Result<(StatusCode, Json<crate::executions::StartedExecution>), ApiError> {
     require_instructions_capability(&s, o.owner_id, id).await?;
+    require_model_auth(&s, o.owner_id, id).await?;
     let value = crate::executions::start_with_key(
         &s.pool,
         o.owner_id,
@@ -145,6 +164,7 @@ async fn resume(
     ApiJson(body): ApiJson<ResumeBody>,
 ) -> Result<(StatusCode, Json<crate::executions::StartedExecution>), ApiError> {
     require_instructions_capability(&s, o.owner_id, id).await?;
+    require_model_auth(&s, o.owner_id, id).await?;
     let value = crate::executions::start_with_key(
         &s.pool,
         o.owner_id,
@@ -995,6 +1015,14 @@ async fn create(
         (None, _, None, _) => return Err(invalid_field("model")),
         (None, ..) => return Err(invalid_field("effort")),
     };
+    // Явный запуск на модели с потерянным входом отказывает так же, как делегат: приложение
+    // по этому коду показывает «Войти в OpenCode». Маршрут пропускает такого провайдера сам.
+    if route.is_none()
+        && crate::opencode_login::model_auth_required(&s.pool, b.machine_id, &harness, &model)
+            .await?
+    {
+        return Err(ApiError::new(ErrorCode::HarnessAuthRequired));
+    }
     let registry = s.registry.clone();
     let request = NewConversation {
         owner_id: o.owner_id,
