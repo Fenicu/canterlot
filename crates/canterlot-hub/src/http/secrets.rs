@@ -45,7 +45,7 @@ async fn list(
 #[utoipa::path(post,path="/api/v1/secret-requests/{id}/answer",tag="secrets",params(("id"=Uuid,Path,description="Запрос секрета")),request_body=AnswerBody,responses(
     (status=200,description="Ответ принят; для значения — доставка началась",body=SecretRequestView),
     (status=404,description="Запрос не найден",body=super::error::ErrorEnvelope),
-    (status=409,description="Машина не на связи, запрос закрыт или превышен предел",body=super::error::ErrorEnvelope),
+    (status=409,description="Машина не на связи, сессия не работает (session_not_running), запрос закрыт или превышен предел",body=super::error::ErrorEnvelope),
     (status=413,description="Значение больше 16 КиБ",body=super::error::ErrorEnvelope)
 ))]
 async fn answer(

@@ -17329,7 +17329,7 @@
             }
           },
           "409": {
-            "description": "Машина не на связи, запрос закрыт или превышен предел",
+            "description": "Машина не на связи, сессия не работает (session_not_running), запрос закрыт или превышен предел",
             "headers": {
               "X-Server-Time-Ms": {
                 "schema": {
@@ -21429,6 +21429,7 @@
           "outside_root",
           "parent_missing",
           "create_not_allowed",
+          "session_not_running",
           "not_open",
           "not_delivered",
           "limit",

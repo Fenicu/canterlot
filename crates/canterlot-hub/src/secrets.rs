@@ -38,6 +38,12 @@ pub const MAX_NAME_CHARS: usize = 80;
 pub const MAX_PURPOSE_CHARS: usize = 300;
 /// Подпись потерянного запроса в карточке PWA и в списке.
 pub const NOTE_LOST: &str = "Значение не дошло до машины, введите снова";
+/// Воркер отказал, потому что исполнение разговора закончилось уже после проверки
+/// хаба: вводить снова бесполезно, пока сессия не продолжена.
+pub const NOTE_NOT_RUNNING: &str =
+    "Сессия не работала, когда пришло значение. Продолжите сессию и передайте снова";
+/// Причина отказа воркера, когда у разговора нет живого исполнения.
+const REASON_UNKNOWN_CONVERSATION: &str = "unknown_conversation";
 /// Сколько воркер держит файл после доставки.
 pub const FILE_TTL_HOURS: i64 = 24;
 /// База и предел роста паузы между повторами отзыва.
@@ -185,6 +191,8 @@ pub enum SecretError {
     InvalidPurpose,
     #[error("conversation not found")]
     ConversationNotFound,
+    #[error("conversation has no live execution")]
+    SessionNotRunning,
     #[error("conversation is stopped by the owner")]
     OwnerStopped,
     #[error("conversation is being rewound")]
@@ -554,6 +562,14 @@ async fn deliver(
         return Err(SecretError::MachineOffline);
     };
     let _ = connection.connection_id;
+    // Воркер отдаёт значение только живому исполнению; без него карточка зациклилась
+    // бы на отказах. Проверка идёт под блокировкой разговора, как и сама выдача.
+    if crate::executions::live(&mut tx, conversation_id)
+        .await?
+        .is_none()
+    {
+        return Err(SecretError::SessionNotRunning);
+    }
     let expires_at = Utc::now() + chrono::TimeDelta::hours(FILE_TTL_HOURS);
     let deadline = Utc::now() + registry.secret_attempt_timeout();
     // Прежнее поколение (потерянный запрос заполняют снова) становится
@@ -875,6 +891,13 @@ pub async fn apply_failed_in_tx(
         .bind(conversation_id)
         .execute(&mut *conn)
         .await?;
+    // Воркер объясняет отказ: если исполнение закончилось после проверки хаба,
+    // повторный ввод без продолжения сессии снова упрётся в тот же отказ.
+    let note = if fact.reason == REASON_UNKNOWN_CONVERSATION {
+        NOTE_NOT_RUNNING
+    } else {
+        NOTE_LOST
+    };
     let row: Option<SecretRequestRow> = sqlx::query_as(
         "update secret_requests
          set state = 'lost', note = $3, revision = revision + 1, updated_at = now()
@@ -884,7 +907,7 @@ pub async fn apply_failed_in_tx(
     )
     .bind(request_id)
     .bind(machine_id)
-    .bind(NOTE_LOST)
+    .bind(note)
     .bind(generation)
     .bind(conversation_id)
     .fetch_optional(&mut *conn)

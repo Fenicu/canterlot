@@ -181,6 +181,7 @@
 | `ca_unavailable` | 409 | `browser` | `never` | В настройках хаба не задан корневой сертификат tls_ca |
 | `enroll_endpoint_missing` | 409 | `browser` | `never` | В настройках хаба не задан адрес для новых машин [enroll] grpc_endpoint |
 | `machine_offline` | 409 | `delivery` | `after_condition` | Машина не на связи |
+| `session_not_running` | 409 | `browser` | `after_condition` | Сессия не работает: сначала продолжите её |
 | `not_open` | 409 | `browser` | `never` | Запрос секрета уже закрыт |
 | `not_delivered` | 409 | `browser` | `never` | Значение ещё не доставлено |
 | `limit` | 409 | `browser` | `after_condition` | Слишком много запросов секрета, ответьте на открытые |

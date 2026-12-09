@@ -81,6 +81,45 @@ impl Fx {
         .unwrap_or_else(|error| panic!("open {name}: {error:?}"))
     }
 
+    /// Запрос в `sending` первого поколения: значение «ушло», ответа воркера ещё нет.
+    async fn sending_request(&self, name: &str) -> Uuid {
+        let row = self.open(name).await;
+        sqlx::query(
+            "update secret_requests set state='sending', generation=1,
+                    secrets_epoch='epoch-a', send_deadline_at=now() + interval '60 seconds'
+             where id=$1",
+        )
+        .bind(row.id)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        row.id
+    }
+
+    /// Исполнение разговора закончилось: удалить разговор можно только так.
+    async fn stop_execution(&self) {
+        sqlx::query("update executions set state='stopped' where conversation_id=$1")
+            .bind(self.seed.conversation_id)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    /// Применяет отказ воркера записать файл.
+    async fn failed(&self, request: Uuid, generation: u64, reason: &str) {
+        let fact = canterlot_proto::worker::v1::SecretFailed {
+            request_id: request.to_string(),
+            conversation_id: self.seed.conversation_id.to_string(),
+            generation,
+            reason: reason.into(),
+        };
+        let mut tx = self.pool.begin().await.unwrap();
+        secrets::apply_failed_in_tx(&mut tx, self.seed.machine_id, &fact, Uuid::now_v7())
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
     async fn post(&self, path: &str, key: &str, body: Option<Value>) -> testkit::TestResponse {
         self.client
             .send(axum::http::Method::POST, path, Some(key), body)
@@ -317,6 +356,15 @@ async fn seed_for(pool: &PgPool, owner: Uuid) -> Seed {
         .await
         .unwrap();
     let conversation_id = testkit::seed_conversation(pool, owner, machine).await;
+    // Хаб отдаёт значение только живому исполнению: по умолчанию разговор запущен.
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'running')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(conversation_id)
+    .execute(pool)
+    .await
+    .unwrap();
     Seed {
         owner_id: owner,
         machine_id: machine,
@@ -437,6 +485,58 @@ async fn an_offline_machine_refuses_the_value_and_keeps_the_request_open(fx: &mu
     assert_eq!(fx.state(row.id).await, "open");
     assert!(fx.obligation(row.id).await.is_none(), "nothing was issued");
     assert_absent_everywhere(&fx.pool, "canterlot-secret-PROBE-offline").await;
+}
+
+async fn a_session_without_a_live_execution_refuses_the_value_and_keeps_the_request_open(
+    fx: &mut Fx,
+) {
+    let row = fx.open("Ключ").await;
+    let mut worker = fx.connect(CAPS, "epoch-1").await;
+    fx.stop_execution().await;
+    let response = fx
+        .answer(row.id, json!({"value": "canterlot-secret-PROBE-stopped"}))
+        .await;
+    assert_eq!(response.status, axum::http::StatusCode::CONFLICT);
+    assert_eq!(
+        response.json::<Value>()["error"]["code"],
+        "session_not_running"
+    );
+    let kept = fx.row(row.id).await;
+    assert_eq!(kept.state, secrets::SecretState::Open);
+    assert_eq!(kept.generation, 0, "no generation was issued");
+    assert!(fx.obligation(row.id).await.is_none(), "nothing was issued");
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
+    while let Ok(Ok(Some(message))) =
+        tokio::time::timeout_at(deadline, worker.stream.message()).await
+    {
+        assert!(
+            !matches!(message.msg, Some(control_down::Msg::SecretDeliver(_))),
+            "nothing went to the worker"
+        );
+    }
+    assert_absent_everywhere(&fx.pool, "canterlot-secret-PROBE-stopped").await;
+}
+
+async fn an_unknown_conversation_refusal_tells_the_owner_the_session_was_not_running(
+    fx: &mut Fx,
+) {
+    let refused = fx.sending_request("Отказ воркера").await;
+    fx.failed(refused, 1, "unknown_conversation").await;
+    let lost = fx.row(refused).await;
+    assert_eq!(lost.state, secrets::SecretState::Lost);
+    assert_eq!(lost.note.as_deref(), Some(secrets::NOTE_NOT_RUNNING));
+    assert_eq!(
+        fx.obligation(refused).await,
+        Some((1, "failed".into(), 0)),
+        "the revocation obligation stays"
+    );
+
+    let other = fx.sending_request("Другая причина").await;
+    fx.failed(other, 1, "io").await;
+    let lost = fx.row(other).await;
+    assert_eq!(lost.state, secrets::SecretState::Lost);
+    assert_eq!(lost.note.as_deref(), Some(secrets::NOTE_LOST));
+    assert_eq!(fx.obligation(other).await, Some((1, "failed".into(), 0)));
 }
 
 async fn a_v1_only_worker_gets_no_deliver_and_no_revoke(fx: &mut Fx) {
@@ -750,6 +850,7 @@ async fn session_end_revokes_every_generation_that_may_have_materialised(fx: &mu
         .execute(&fx.pool)
         .await
         .unwrap();
+    fx.stop_execution().await;
     let response = fx
         .client
         .send(
@@ -791,6 +892,7 @@ async fn purge_keeps_the_obligation_and_a_later_receipt_completes_it(fx: &mut Fx
     .execute(&fx.pool)
     .await
     .unwrap();
+    fx.stop_execution().await;
     let trash = fx
         .client
         .send(
@@ -803,6 +905,7 @@ async fn purge_keeps_the_obligation_and_a_later_receipt_completes_it(fx: &mut Fx
     assert_eq!(trash.status, axum::http::StatusCode::NO_CONTENT);
     assert_eq!(fx.state(row.id).await, "revoking");
 
+    fx.stop_execution().await;
     let purge = fx
         .client
         .send(
@@ -1844,6 +1947,8 @@ async fn answer_cases() {
         a_value_is_delivered_once_over_the_live_stream_and_never_stored,
         a_decline_answers_the_card_and_tells_the_agent,
         an_offline_machine_refuses_the_value_and_keeps_the_request_open,
+        a_session_without_a_live_execution_refuses_the_value_and_keeps_the_request_open,
+        an_unknown_conversation_refusal_tells_the_owner_the_session_was_not_running,
         a_v1_only_worker_gets_no_deliver_and_no_revoke,
         the_idempotency_header_of_the_answer_leaves_no_row,
         a_value_over_16_kib_answers_413,

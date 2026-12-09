@@ -135,6 +135,7 @@ error_codes! {
     OutsideRoot => "outside_root", 409, Browser, Never, "Файл вне разрешённого каталога";
     ParentMissing => "parent_missing", 409, Browser, Never, "Каталог файла не существует";
     CreateNotAllowed => "create_not_allowed", 409, Browser, Never, "Создавать файл можно только в рабочем каталоге или корне репозитория";
+    SessionNotRunning => "session_not_running", 409, Browser, AfterCondition, "Сессия не работает: сначала продолжите её";
     NotOpen => "not_open", 409, Browser, Never, "Запрос секрета уже закрыт";
     NotDelivered => "not_delivered", 409, Browser, Never, "Значение ещё не доставлено";
     Limit => "limit", 409, Browser, AfterCondition, "Слишком много запросов секрета, ответьте на открытые";
@@ -663,6 +664,7 @@ impl From<crate::secrets::SecretError> for ApiError {
             E::NotFound | E::ConversationNotFound => Self::new(ErrorCode::NotFound),
             E::NotOpen => Self::new(ErrorCode::NotOpen),
             E::OwnerStopped => Self::new(ErrorCode::ConversationClosed),
+            E::SessionNotRunning => Self::new(ErrorCode::SessionNotRunning),
             E::Rewinding => refusal("rewind_retiring"),
             E::NotDelivered => Self::new(ErrorCode::NotDelivered),
             E::MachineOffline => Self::new(ErrorCode::MachineOffline),

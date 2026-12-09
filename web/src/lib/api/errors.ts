@@ -220,6 +220,10 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "restore_connection",
     message: "Машина не на связи, попробуйте позже",
   },
+  session_not_running: {
+    action: "none",
+    message: "Сессия не работает: сначала продолжите её",
+  },
   not_open: {
     action: "none",
     message: "Запрос секрета уже закрыт",
