@@ -1209,45 +1209,70 @@ impl CodexAdapter {
         // мёртвый эфемерный id никогда не resume'ится. Родительский тред этим
         // вызовом не трогается: вопросы и ответы бокового чата его не видят.
         let (effective, fresh_fork) = if let Some(fork) = spec.fork.as_ref() {
-            let result = if fork.is_branch() {
+            if fork.is_branch() {
                 // Нативная ветка: постоянный форк с разрезом перед ходом N. Права,
-                // песочница, модель и каталог ветки задаются явно.
-                self.rpc_round(
-                    "thread/fork",
-                    thread::thread_fork_at_params(
-                        self.mode,
-                        &fork.parent_native_id,
-                        fork.cut.as_deref().unwrap_or_default(),
-                        model.as_deref(),
-                        &spec.workdir,
-                        &instructions,
-                    ),
-                    self.handshake_step,
-                )
-                .await
+                // песочница, модель и каталог ветки задаются явно — режим владельца
+                // тоже называется значениями, иначе форк унаследовал бы политику источника.
+                let (approval, sandbox) = thread::fork_policy(self.mode, &self.owner);
+                let result = self
+                    .rpc_round(
+                        "thread/fork",
+                        thread::thread_fork_at_params(
+                            &approval,
+                            &sandbox,
+                            &fork.parent_native_id,
+                            fork.cut.as_deref().unwrap_or_default(),
+                            model.as_deref(),
+                            &spec.workdir,
+                            &instructions,
+                        ),
+                        self.handshake_step,
+                    )
+                    .await
+                    .ok_or(AdapterError::StartFailed("app_server_failed"))?
+                    .map_err(|_| AdapterError::ForkFailed)?;
+                let effective =
+                    thread::parse_thread_result(&result).map_err(|_| AdapterError::ForkFailed)?;
+                if !thread::verify_branch_fork(
+                    &result,
+                    &effective,
+                    &fork.parent_native_id,
+                    &spec.workdir,
+                    model.as_deref(),
+                    &approval,
+                    &sandbox,
+                ) {
+                    tracing::warn!(
+                        kind = "codex_branch_fork_mismatch",
+                        "the forked thread is not the requested branch"
+                    );
+                    return Err(AdapterError::ForkFailed);
+                }
+                // 0.172 не применяет developerInstructions на форке: инструкции ветки
+                // доедут служебным блоком первого хода, а «видел» запишет его приём.
+                self.queue_unseen_instructions(&fork.parent_native_id);
+                (effective, true)
             } else {
                 // Форк наследует историю родителя: сверяется запись родителя.
                 self.queue_unseen_instructions(&fork.parent_native_id);
-                self.rpc_round(
-                    "thread/fork",
-                    thread::thread_fork_params(
-                        &fork.parent_native_id,
-                        model.as_deref(),
-                        &spec.workdir,
-                        &instructions,
-                    ),
-                    self.handshake_step,
-                )
-                .await
+                let result = self
+                    .rpc_round(
+                        "thread/fork",
+                        thread::thread_fork_params(
+                            &fork.parent_native_id,
+                            model.as_deref(),
+                            &spec.workdir,
+                            &instructions,
+                        ),
+                        self.handshake_step,
+                    )
+                    .await
+                    .ok_or(AdapterError::StartFailed("app_server_failed"))?
+                    .map_err(|_| AdapterError::ForkFailed)?;
+                let effective =
+                    thread::parse_thread_result(&result).map_err(|_| AdapterError::ForkFailed)?;
+                (effective, true)
             }
-            .ok_or(AdapterError::StartFailed("app_server_failed"))?
-            .map_err(|_| AdapterError::ForkFailed)?;
-            let effective =
-                thread::parse_thread_result(&result).map_err(|_| AdapterError::ForkFailed)?;
-            if fork.is_branch() {
-                self.record_seen(&effective.thread_id, Seen::of(&spec.instructions));
-            }
-            (effective, true)
         } else if let Some(native) = spec.native_conversation_id.as_deref() {
             self.queue_unseen_instructions(native);
             let launch = ResumeLaunch {

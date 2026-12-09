@@ -3508,6 +3508,7 @@ fn codex_branch_fake(child: &str, turn: &str) -> TempDir {
         *line = format!("{line}\n");
     }
     fs::write(dir.path().join("evidence.jsonl"), evidence.concat()).unwrap();
+    fs::write(dir.path().join("version"), "codex-cli 0.172.0").unwrap();
     std::os::unix::fs::symlink(
         crate::codex_e2e::repo_fixtures(),
         dir.path().join("fixtures"),
