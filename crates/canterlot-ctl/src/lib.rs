@@ -6,6 +6,7 @@
 
 pub mod cli;
 pub mod db;
+pub mod dictation;
 pub mod error;
 pub mod fsx;
 pub mod hub_update;

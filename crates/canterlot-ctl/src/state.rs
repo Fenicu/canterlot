@@ -51,6 +51,12 @@ pub struct InstallState {
     pub worker_user: Option<String>,
     #[serde(default)]
     pub worker_home: Option<PathBuf>,
+    /// Сокет нативной службы распознавания речи, если она есть на хосте.
+    #[serde(default)]
+    pub speech_socket: Option<PathBuf>,
+    /// Группа сокета речи: контейнер получает её в `group_add`, когда она не равна его gid.
+    #[serde(default)]
+    pub speech_gid: Option<u32>,
     pub hub_uid: u32,
     pub hub_gid: u32,
     #[serde(default)]

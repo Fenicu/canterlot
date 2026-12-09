@@ -36,6 +36,9 @@ const AIO_PROXY_SECRET: &str = "/run/secrets/proxy/secret";
 /// Последний выпуск, хаб которого не знает `[deployment]`: он отверг бы такой hub.toml
 /// (`deny_unknown_fields`), а утилита умеет ставить и прежние выпуски (`--version`).
 const LAST_HUB_WITHOUT_DEPLOYMENT: (u64, u64, u64) = (1, 69, 0);
+/// Последний выпуск, хаб которого не знает `[dictation]` (таблица появилась в 1.34.0):
+/// старый конфиг с ней не стартует, поэтому для прежних версий она не пишется.
+const LAST_HUB_WITHOUT_DICTATION: (u64, u64, u64) = (1, 33, 0);
 /// Пример адреса PWA, с которым выпуск публикует `canterlot-csp-X.txt`.
 const CSP_SAMPLE_WSS: &str = "wss://chat.example.com";
 
@@ -117,12 +120,19 @@ pub fn aio_csp(csp_txt: &str) -> Result<String, CtlError> {
     Ok(csp.replace(CSP_SAMPLE_WSS, "{$CANTERLOT_WS_ORIGIN}"))
 }
 
-fn hub_volumes(out: &mut String, release: &str, manifest_rw: bool) {
+fn hub_volumes(out: &mut String, s: &InstallState, release: &str, manifest_rw: bool) {
     let manifest = if manifest_rw { "" } else { ":ro" };
     let _ = write!(
         out,
         "    volumes:\n      - {release}:/opt/canterlot/hub/current:ro\n      - /etc/canterlot/hub:/etc/canterlot/hub:ro\n      - /etc/canterlot/manifest:/etc/canterlot/manifest{manifest}\n      - /var/lib/canterlot/hub:/var/lib/canterlot/hub\n"
     );
+    // Сокет диктовки живёт в каталоге службы, который пересоздаётся при её рестарте:
+    // монтируется каталог, а не файл, иначе после рестарта в контейнере остался бы старый.
+    if let Some(socket) = &s.speech_socket
+        && let Some(dir) = socket.parent()
+    {
+        let _ = writeln!(out, "      - {}:{}:ro", dir.display(), dir.display());
+    }
 }
 
 fn command(args: &[&str]) -> String {
@@ -144,7 +154,12 @@ pub fn render_compose(s: &InstallState, v: &Version) -> String {
         "  hub:\n    image: {HUB_IMAGE}\n    restart: unless-stopped\n    user: {user}\n    command: {}\n    depends_on:\n      - postgres\n",
         command(&[HUB_BIN, "serve", "--config", HUB_CONFIG])
     );
-    hub_volumes(&mut out, &release, false);
+    // Группа сокета диктовки может не совпадать с gid хаба: группу хоста контейнер
+    // получает дополнением, иначе 0660-сокет ему недоступен.
+    if let Some(gid) = s.speech_gid.filter(|gid| *gid != s.hub_gid) {
+        let _ = write!(out, "    group_add:\n      - \"{gid}\"\n");
+    }
+    hub_volumes(&mut out, s, &release, false);
     let _ = write!(
         out,
         "    ports:\n      - \"{}:7443\"\n    networks:\n      - canterlot\n",
@@ -156,7 +171,10 @@ pub fn render_compose(s: &InstallState, v: &Version) -> String {
         "  hub-init:\n    image: {HUB_IMAGE}\n    profiles:\n      - init\n    user: {user}\n    command: {}\n    depends_on:\n      - postgres\n",
         command(&[HUB_BIN, "init", "--config", HUB_CONFIG])
     );
-    hub_volumes(&mut out, &release, true);
+    if let Some(gid) = s.speech_gid.filter(|gid| *gid != s.hub_gid) {
+        let _ = write!(out, "    group_add:\n      - \"{gid}\"\n");
+    }
+    hub_volumes(&mut out, s, &release, true);
     out.push_str("    networks:\n      - canterlot\n");
     // Каталог Caddyfile монтируется целиком: атомарная замена файла меняет inode,
     // и смонтированный по отдельности файл остался бы старым.
@@ -401,6 +419,16 @@ blob_dir = "/var/lib/canterlot/hub/attachments"
 path = "/var/lib/canterlot/hub/geoip/dbip-city-lite.mmdb"
 "#,
     );
+    // Нативная служба речи остаётся на хосте: хаб подключается к её сокету напрямую.
+    if let Some(socket) = &s.speech_socket
+        && v.key() > LAST_HUB_WITHOUT_DICTATION
+    {
+        let _ = write!(
+            out,
+            "\n[dictation]\nenabled = true\nsocket = {}\n",
+            q(&socket.to_string_lossy())
+        );
+    }
     if let Some(endpoint) = &s.grpc_endpoint {
         let _ = write!(out, "\n[enroll]\ngrpc_endpoint = {}\n", q(endpoint));
     }

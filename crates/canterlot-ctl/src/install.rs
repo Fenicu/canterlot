@@ -241,6 +241,20 @@ fn endpoint(text: &str) -> Result<String, CtlError> {
     }
 }
 
+/// Сокет нативной службы речи по умолчанию (`docs/deploy/canterlot-speech.service`).
+pub const SPEECH_SOCKET: &str = "/run/canterlot-speech/speech.sock";
+
+/// Нативная служба речи на этом хосте: сокет и его группа. Без сокета диктовка в
+/// контейнере не настраивается, и установка её не ждёт.
+fn detect_speech() -> (Option<PathBuf>, Option<u32>) {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    let path = PathBuf::from(SPEECH_SOCKET);
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.file_type().is_socket() => (Some(path), Some(meta.gid())),
+        _ => (None, None),
+    }
+}
+
 /// Ответы на вопросы установки: из флагов, затем из терминала, иначе `missing_answer`.
 fn answers(args: &InstallArgs, host: &Host) -> Result<InstallState, CtlError> {
     let mut q = Questions {
@@ -331,6 +345,7 @@ fn answers(args: &InstallArgs, host: &Host) -> Result<InstallState, CtlError> {
     if mode == TlsMode::SelfSigned {
         q.confirm(SELF_SIGNED_LIMITS)?;
     }
+    let (speech_socket, speech_gid) = detect_speech();
     Ok(InstallState {
         format: state::FORMAT,
         components: Components::default(),
@@ -342,6 +357,8 @@ fn answers(args: &InstallArgs, host: &Host) -> Result<InstallState, CtlError> {
         owner_login: Some(owner_login),
         worker_user: None,
         worker_home: None,
+        speech_socket,
+        speech_gid,
         hub_uid: HUB_UID,
         hub_gid: HUB_GID,
         created_paths: Vec::new(),
@@ -964,6 +981,14 @@ pub async fn install(
     if worker_user.is_some() {
         state.worker_user = worker_user.clone();
         state.worker_home = worker_home.clone();
+    }
+    // Мягкая проверка сокета диктовки: она никогда не останавливает установку.
+    if let Some(socket) = &state.speech_socket {
+        let mut groups = vec![state.hub_gid];
+        if let Some(gid) = state.speech_gid {
+            groups.push(gid);
+        }
+        warnings.extend(crate::dictation::preflight(runner, socket, &groups).await);
     }
 
     ops::advance(&ops_dir, &mut rec, "fetch")?;

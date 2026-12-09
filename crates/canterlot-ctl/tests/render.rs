@@ -40,6 +40,8 @@ fn state(mode: TlsMode) -> InstallState {
         hub_names: Vec::new(),
         worker_user: None,
         worker_home: None,
+        speech_socket: None,
+        speech_gid: None,
         hub_uid: 980,
         hub_gid: 980,
         created_paths: Vec::new(),
@@ -97,6 +99,52 @@ fn hub_toml_names_the_installer_only_for_hubs_that_know_the_table() {
             "{version}"
         );
     }
+}
+
+/// Диктовка в стеке: таблица, каталог сокета и группа контейнера.
+#[test]
+fn dictation_renders_only_with_a_native_socket_for_hubs_that_know_it() {
+    let socket = Path::new("/run/canterlot-speech/speech.sock");
+    let mut s = state(TlsMode::External);
+    s.speech_socket = Some(socket.into());
+    s.speech_gid = Some(980);
+    let hub = Version::parse("2.0.0").unwrap();
+    let text = render_hub_toml(&s, &hub);
+    let table: toml::Table = toml::from_str(&text).unwrap();
+    assert_eq!(table["dictation"]["enabled"].as_bool(), Some(true));
+    assert_eq!(
+        table["dictation"]["socket"].as_str(),
+        Some("/run/canterlot-speech/speech.sock")
+    );
+
+    let compose = render_compose(&s, &hub);
+    assert!(
+        compose.contains("      - /run/canterlot-speech:/run/canterlot-speech:ro\n"),
+        "{compose}"
+    );
+    // Группа сокета, не равная gid хаба, добавляется контейнеру: без неё 0660 недоступен.
+    let mut other = s.clone();
+    other.speech_gid = Some(44);
+    let compose = render_compose(&other, &hub);
+    assert!(
+        compose.contains("    group_add:\n      - \"44\"\n"),
+        "{compose}"
+    );
+    assert!(
+        !render_compose(&s, &hub).contains("group_add"),
+        "same gid needs no add"
+    );
+
+    // Без сокета таблицы нет, даже у нового хаба.
+    let plain = render_hub_toml(&state(TlsMode::Acme), &hub);
+    assert!(!plain.contains("[dictation]"), "{plain}");
+    // Старый хаб отверг бы таблицу.
+    for version in ["1.33.0", "1.9.9"] {
+        let old = render_hub_toml(&s, &Version::parse(version).unwrap());
+        assert!(!old.contains("[dictation]"), "{version}: {old}");
+    }
+    let newer = render_hub_toml(&s, &Version::parse("1.34.0").unwrap());
+    assert!(newer.contains("[dictation]"), "{newer}");
 }
 
 #[test]

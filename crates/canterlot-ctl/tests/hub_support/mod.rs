@@ -446,6 +446,8 @@ pub fn install_state(root: &Path) -> InstallState {
         hub_names: vec!["192.0.2.10".into()],
         worker_user: None,
         worker_home: None,
+        speech_socket: None,
+        speech_gid: None,
         hub_uid: 980,
         hub_gid: 980,
         created_paths: vec![
