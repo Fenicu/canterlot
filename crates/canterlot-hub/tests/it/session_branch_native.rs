@@ -4,6 +4,7 @@
 use axum::http::Method;
 use canterlot_hub::{
     config::HubTimers,
+    deletion,
     delivery::{
         dispatch::{self, DispatchOutcome, GateInputs},
         receipts::{ApplyOutcome, InputReceipt, apply_input_receipt},
@@ -11,14 +12,16 @@ use canterlot_hub::{
     executions,
     grpc::PROTOCOL_VERSION,
     http,
+    ingest::JournalKind,
     model::ExecutionState,
     outbox::{CommandRow, claim_for_send_with_capabilities},
     session::{CAPABILITY_FORK_AT_V1, TestLease, fork_at_capability},
     testkit::{self, TestClient, TestResponse},
 };
 use canterlot_proto::worker::v1::{
-    ControlUp, ForkCut, Hello, HelloReply, InputAccepted, StreamKind, control_down, control_up,
-    hello_reply, worker_control_client,
+    ControlUp, ExecutionState as FactExecutionState, ForkCut, Hello, HelloReply, InputAccepted,
+    JournalOpened, JournalRecord, JournalRecords, RecordBody, StreamKind, control_down, control_up,
+    hello_reply, record_body::Body, worker_control_client,
 };
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -1333,6 +1336,148 @@ async fn a_trashed_branch_falls_back_without_a_note(pool: PgPool) {
     assert_eq!(n.path(branch).await.0, "native");
 }
 
+/// Журнал сопровождения ветки: `JournalOpened` и терминальный факт конца. Обычный
+/// порядок выключения: супервизор пишет `failed/fork_failed` и ждёт подтверждения хаба.
+async fn send_terminal_fork_failure(n: &Native, execution: Uuid) {
+    let credential = vec![7u8; 32];
+    sqlx::query(
+        "insert into machine_credentials(machine_id,token_sha256) values($1,$2)
+         on conflict do nothing",
+    )
+    .bind(n.f.machine)
+    .bind(&credential)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    let generation: i64 = sqlx::query_scalar("select generation from executions where id=$1")
+        .bind(execution)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    let generation = u64::try_from(generation).unwrap();
+    let batch = JournalRecords {
+        journal_id: Uuid::now_v7().to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 1,
+                body: Some(RecordBody {
+                    body: Some(Body::JournalOpened(JournalOpened {
+                        execution_id: execution.to_string(),
+                        generation,
+                        supervisor_protocol_version: 1,
+                    })),
+                }),
+            },
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(Body::ExecutionState(FactExecutionState {
+                        execution_id: execution.to_string(),
+                        generation,
+                        state: "failed".into(),
+                        outcome: "fork_failed".into(),
+                        ..Default::default()
+                    })),
+                }),
+            },
+        ],
+    };
+    canterlot_hub::ingest::Ingest::new(n.f.pool.clone())
+        .apply_batch(n.f.machine, &credential, JournalKind::Sj, &batch)
+        .await
+        .unwrap();
+}
+
+async fn branch_executions_and_notes(n: &Native, branch: Uuid) -> (i64, i64) {
+    sqlx::query_as(
+        "select (select count(*) from executions where conversation_id=$1),
+                (select count(*) from inputs where conversation_id=$1 and service_note)",
+    )
+    .bind(branch)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap()
+}
+
+/// Терминальный `fork_failed` — последнее слово супервизора: отказ команды приходит уже
+/// после подтверждения журнала и теряется, а ветка всё равно продолжается текстом.
+async fn a_terminal_fork_failed_fact_restarts_the_branch_as_text(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, first_execution) = n.branched("продолжай").await;
+    let (first, _) = n.first_input(branch).await;
+    sqlx::query(
+        "update commands c set execution_id=$2 from inputs i where i.id=$1 and c.id=i.command_id",
+    )
+    .bind(first)
+    .bind(first_execution)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    send_terminal_fork_failure(&n, first_execution).await;
+    assert_eq!(n.path(branch).await, ("text".into(), "fork_failed".into()));
+    assert_eq!(branch_executions_and_notes(&n, branch).await, (2, 1));
+    let recipe: Option<Value> = sqlx::query_scalar(
+        "select payload->'fork_recipe' from commands
+          where kind='start_execution' and conversation_id=$1 and execution_id<>$2",
+    )
+    .bind(branch)
+    .bind(first_execution)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(recipe, None);
+
+    // Поздний отказ команды уже ничего не меняет.
+    let (command, attempt, _) = n.start_command(branch).await;
+    let mut tx = n.f.pool.begin().await.unwrap();
+    canterlot_hub::ingest::apply_command_rejected_in_tx(
+        &mut tx,
+        n.f.machine,
+        command,
+        attempt,
+        "fork_failed",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(branch_executions_and_notes(&n, branch).await, (2, 1));
+    assert_eq!(n.path(branch).await.0, "text");
+}
+
+/// Отказ команды пришёл раньше факта: повтор того же перехода и записи не делают.
+async fn a_terminal_fork_failed_fact_after_the_rejection_changes_nothing(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, first_execution) = n.branched("продолжай").await;
+    let (first, _) = n.first_input(branch).await;
+    sqlx::query(
+        "update commands c set execution_id=$2 from inputs i where i.id=$1 and c.id=i.command_id",
+    )
+    .bind(first)
+    .bind(first_execution)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    let (command, attempt, _) = n.start_command(branch).await;
+    let mut tx = n.f.pool.begin().await.unwrap();
+    canterlot_hub::ingest::apply_command_rejected_in_tx(
+        &mut tx,
+        n.f.machine,
+        command,
+        attempt,
+        "fork_failed",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(branch_executions_and_notes(&n, branch).await, (2, 1));
+
+    send_terminal_fork_failure(&n, first_execution).await;
+    assert_eq!(branch_executions_and_notes(&n, branch).await, (2, 1));
+    assert_eq!(n.path(branch).await, ("text".into(), "fork_failed".into()));
+}
+
 fn cut_fact(
     command: Uuid,
     attempt: i32,
@@ -1358,10 +1503,10 @@ fn cut_fact(
 /// и записи тредов. Ветки при этом переживают источник.
 async fn delete_source(n: &Native) {
     let key = Uuid::now_v7().to_string();
-    canterlot_hub::deletion::trash(&n.f.pool, n.f.owner, n.id, &key, Uuid::now_v7())
+    deletion::trash(&n.f.pool, n.f.owner, n.id, &key, Uuid::now_v7())
         .await
         .unwrap();
-    canterlot_hub::deletion::purge_retained(
+    deletion::purge_retained(
         &n.f.pool,
         None,
         n.f.owner,
@@ -1832,6 +1977,8 @@ async fn native_branch_table() {
         an_unconfirmed_first_input_refuses_a_new_start,
         fork_failed_before_transmission_recreates_as_text,
         fork_failed_after_transmission_is_not_recreated,
+        a_terminal_fork_failed_fact_restarts_the_branch_as_text,
+        a_terminal_fork_failed_fact_after_the_rejection_changes_nothing,
         first_input_rejection_falls_back_to_text,
         input_fork_failed_restarts_as_text,
         input_fork_failed_after_transmission_is_not_requeued,

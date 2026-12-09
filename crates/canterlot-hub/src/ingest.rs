@@ -1876,6 +1876,39 @@ async fn apply_body(
                         )
                         .await?;
                     }
+                    // Окончательный отказ форка до передачи: ветка продолжается текстом.
+                    // Обычно тот же отказ приходит и отказом команды, но супервизор пишет
+                    // факт конца и закрывает журнал раньше, чем менеджер шлёт отказ, поэтому
+                    // факт — единственный надёжный признак. Повтор ничего не меняет: путь
+                    // ветки уже текстовый.
+                    if to == ExecutionState::Failed
+                        && stored_outcome.as_deref() == Some(executions::FORK_FAILED_OUTCOME)
+                        && fork_failed_before_transmission(conn, execution_id).await?
+                    {
+                        let (conversation_id, owner_id): (Uuid, Uuid) = sqlx::query_as(
+                            "select c.id,c.owner_id from executions e
+                               join conversations c on c.id=e.conversation_id where e.id=$1",
+                        )
+                        .bind(execution_id)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                        if crate::branches::fallback_to_text_in_tx(
+                            conn,
+                            conversation_id,
+                            correlation_id,
+                        )
+                        .await?
+                        {
+                            restart_branch_as_text(
+                                conn,
+                                conversation_id,
+                                owner_id,
+                                execution_id,
+                                correlation_id,
+                            )
+                            .await?;
+                        }
+                    }
                     if matches!(to, ExecutionState::Stopped | ExecutionState::Failed) {
                         // Ход, оборванный смертью CLI, хаб уже закрыл этим переходом.
                         if let Some(git) = &fact.interrupted_git {
@@ -2396,27 +2429,14 @@ async fn reject_start(
             )
             .await?;
             complete_rejected(conn, command_id, dispatch_attempt, reason).await?;
-            match executions::start_held_in_tx(conn, owner_id, conversation_id, correlation_id)
-                .await
-            {
-                Ok(_) | Err(executions::ExecutionError::AlreadyLive { .. }) => {}
-                Err(executions::ExecutionError::ProviderBusy) => {
-                    sqlx::query("update executions set restart_due=true where id=$1")
-                        .bind(execution_id)
-                        .execute(&mut *conn)
-                        .await?;
-                }
-                Err(executions::ExecutionError::Db(_)) => {
-                    return Err(IngestError::Database);
-                }
-                // Поднять текстовую ветку можно не всегда; ввод остаётся в очереди, как у
-                // любой остановленной сессии, и владелец увидит причину в ленте.
-                Err(refused) => tracing::warn!(
-                    conversation_id = %conversation_id,
-                    reason = %refused,
-                    "branch text fallback refused"
-                ),
-            }
+            restart_branch_as_text(
+                conn,
+                conversation_id,
+                owner_id,
+                execution_id,
+                correlation_id,
+            )
+            .await?;
             return Ok(());
         }
     }
@@ -2455,6 +2475,35 @@ async fn fork_failed_before_transmission(
     .bind(execution_id)
     .fetch_one(conn)
     .await
+}
+
+/// Поднять текстовую ветку после окончательного отказа форка до передачи. Занятая пара
+/// откладывает запуск, отказ запуска оставляет ввод в очереди: владелец увидит причину в ленте.
+async fn restart_branch_as_text(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    owner_id: Uuid,
+    execution_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<(), IngestError> {
+    match executions::start_held_in_tx(conn, owner_id, conversation_id, correlation_id).await {
+        Ok(_) | Err(executions::ExecutionError::AlreadyLive { .. }) => {}
+        Err(executions::ExecutionError::ProviderBusy) => {
+            sqlx::query("update executions set restart_due=true where id=$1")
+                .bind(execution_id)
+                .execute(&mut *conn)
+                .await?;
+        }
+        Err(executions::ExecutionError::Db(_)) => {
+            return Err(IngestError::Database);
+        }
+        Err(refused) => tracing::warn!(
+            conversation_id = %conversation_id,
+            reason = %refused,
+            "branch text fallback refused"
+        ),
+    }
+    Ok(())
 }
 
 /// Исходный каталог не git: рабочая копия не появилась, но приём должен её пропустить.
