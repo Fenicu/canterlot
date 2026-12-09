@@ -619,6 +619,31 @@ async fn manual_refresh_is_refused_when_the_budget_is_low() {
 }
 
 #[tokio::test]
+async fn manual_refresh_after_the_budget_reset_is_allowed() {
+    let pool = testkit::db().await;
+    fresh_snapshot(&pool).await;
+    // Остаток мал, но его сброс уже прошёл: квота снова полная.
+    sqlx::query(
+        "update model_benchmarks_state set rate_limit_remaining=7, page_count=4, \
+         rate_limit_reset_at=now()-interval '1 minute'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fake = Fake::default().page(&page(&[model("alpha-one", Some(59.0))], false, 1));
+    let url = serve(fake.clone()).await;
+    let (handle, shutdown, task) = start(&pool, url, 3).await;
+
+    let outcome = handle.refresh().await;
+    assert!(
+        matches!(outcome, RefreshOutcome::Done(_)),
+        "refresh after the reset was refused: {outcome:?}"
+    );
+    assert_eq!(fake.requests(), 1);
+    stop(shutdown, task).await;
+}
+
+#[tokio::test]
 async fn manual_refresh_without_a_key_is_disabled() {
     let handle = model_benchmarks::Handle::default();
     assert_eq!(

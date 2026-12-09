@@ -584,8 +584,10 @@ async fn manual_refresh(
         }
     }
     // Два полных снимка: столько страниц должно остаться, чтобы кнопка не съела квоту.
+    // Остаток из заголовков действует до сброса: после него квота снова полная.
     if let (Some(remaining), Some(pages)) = (state.remaining, state.page_count)
         && remaining < 2 * i64::from(pages)
+        && state.reset_at.is_none_or(|reset| reset > now)
     {
         let _ = request.reply.send(Err(RefreshRefusal::BudgetLow {
             reset_at: state.reset_at,
