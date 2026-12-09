@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import Sheet from '#lib/ui/Sheet.svelte';
+  import { benchmarkErrorText, errorText } from '#lib/api/errors.js';
   import { benchmarkLine, BENCHMARK_SOURCE, BENCHMARK_SOURCE_URL, groupModels, recentModels, rememberModel, searchModels, type ModelOption } from './picker.js';
+  import { benchmarkRefresh, benchmarkService, benchmarkUpdated, type BenchmarkStatus } from './benchmarks.js';
 
   // Лист длинного списка моделей грузится куском при первом открытии: поиск, группы и недавние
   // нужны только внутри него, а не во входном маршруте.
@@ -26,6 +28,48 @@
   let query = $state('');
   // Лист монтируется заново на каждое открытие: недавние читаются один раз при открытии.
   let recent = $state<ModelOption[]>(untrack(() => recentModels(harness, choices)));
+  // Статус справочных данных: без службы (в тестах) кнопки нет, как и в старом хабе.
+  let benchmark = $state<BenchmarkStatus | null>(null);
+  let busy = $state(false);
+  let failure = $state('');
+  const refresh = $derived(benchmarkRefresh(benchmark));
+  const updated = $derived(benchmarkUpdated(benchmark));
+  // Недоступная кнопка остаётся в фокусе и читается вместе с причиной.
+  const inert = $derived(refresh.disabled || busy ? { 'aria-disabled': true } : {});
+
+  onMount(() => {
+    const service = benchmarkService();
+    if (service) void load(service);
+  });
+
+  async function load(service = benchmarkService()) {
+    if (!service) return;
+    try {
+      benchmark = await service.status();
+    } catch {
+      // Статус не пришёл: строки и кнопки просто нет.
+      benchmark = null;
+    }
+  }
+
+  async function refreshNow() {
+    const service = benchmarkService();
+    if (!service || busy || refresh.disabled) return;
+    busy = true;
+    failure = '';
+    try {
+      const next = await service.refresh();
+      benchmark = next;
+      if (next.last_error) failure = 'Не удалось обновить данные Artificial Analysis';
+      // Новые числа уже на хабе: перечитываем снимок машин, а не ждём события.
+      service.reload?.();
+    } catch (error) {
+      failure = benchmarkErrorText(error) ?? errorText(error, 'Не удалось обновить данные');
+      void load(service);
+    } finally {
+      busy = false;
+    }
+  }
 
   const found = $derived(searchModels(choices, query));
   const sections = $derived([
@@ -81,6 +125,16 @@
     {#if choices.some((item) => benchmarkLine(item.benchmarks))}
       <p class="source"><a href={BENCHMARK_SOURCE_URL} target="_blank" rel="external noopener noreferrer">{BENCHMARK_SOURCE}</a></p>
     {/if}
+    {#if refresh.visible}
+      <div class="refresh">
+        {#if updated}<span class="updated">{updated}</span>{/if}
+        <button type="button" class="inline" {...inert} onclick={refreshNow}>
+          {busy ? 'Обновляю…' : 'Обновить'}
+        </button>
+      </div>
+      {#if refresh.reason}<p class="reason">{refresh.reason}</p>{/if}
+    {/if}
+    {#if failure}<p class="reason" role="status">{failure}</p>{/if}
   </div>
 </Sheet>
 
@@ -101,6 +155,11 @@
   .bench { color: var(--muted); font-size: var(--fs-sm); }
   .source { margin: var(--s6) var(--s5) 0; color: var(--muted); font-size: var(--fs-sm); text-align: center; }
   .source a { color: inherit; }
+  .refresh { display: flex; align-items: center; justify-content: center; gap: var(--s3); margin-top: var(--s2); }
+  .updated { color: var(--muted); font-size: var(--fs-sm); }
+  .inline { min-height: var(--target); padding-inline: var(--s2); border: var(--s0); border-radius: var(--radius-sm); background: var(--transparent); color: var(--accent-link); font-size: var(--fs-meta); white-space: nowrap; }
+  .inline[aria-disabled='true'] { color: var(--muted); }
+  .reason { margin: var(--s1) var(--s5) 0; color: var(--muted); font-size: var(--fs-sm); text-align: center; }
   .free { flex: none; color: var(--muted); font-size: var(--fs-sm); }
   .empty { color: var(--muted); text-align: center; }
 </style>

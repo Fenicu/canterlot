@@ -143,6 +143,9 @@ const ALL_ERROR_CODES: ErrorCode[] = [
   "file_dropped",
   "prepare_timeout",
   "updater_rejected",
+  "benchmarks_refresh_too_soon",
+  "benchmarks_budget_low",
+  "benchmarks_disabled",
 ];
 
 const VALID_ACTIONS: ErrorAction[] = [
@@ -182,7 +185,7 @@ describe("api/errors", () => {
   });
 
   it("error_actions_cover_every_code_in_the_api_error_table", () => {
-    expect(ALL_ERROR_CODES.length).toBe(128);
+    expect(ALL_ERROR_CODES.length).toBe(131);
 
     for (const code of ALL_ERROR_CODES) {
       const err = new ApiError(

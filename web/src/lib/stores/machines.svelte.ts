@@ -75,7 +75,7 @@ export class MachinesStore {
 	unknownKinds = $state(0);
 	/** Живые записи ленты обновлений приходят в области машин, без опроса ленты. */
 	onUpdate: ((item: UpdateItem) => void) | null = null;
-	#sub: { release(): void; resync(): void; readonly status: ScopeStatus } | null = null;
+	#sub: { release(): void; resync(quiet?: boolean): void; readonly status: ScopeStatus } | null = null;
 
 	constructor(
 		private deps: {
@@ -119,6 +119,11 @@ export class MachinesStore {
 	close(): void {
 		this.#sub?.release();
 		this.#sub = null;
+	}
+
+	/** Перечитать снимок: после ручного обновления справочных данных. */
+	resync(quiet = false): void {
+		this.#sub?.resync(quiet);
 	}
 
 	/** Принять задачи из ответа хаба; то, что событие уже довело дальше, остаётся как есть. */

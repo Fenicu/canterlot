@@ -74,6 +74,18 @@ export function snapshotMachines(
   );
 }
 
+export function modelBenchmarks(
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["get__api_v1_model_benchmarks"]>>> {
+  return http("GET", "/api/v1/model-benchmarks", undefined, opts);
+}
+
+export function refreshModelBenchmarks(
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["post__api_v1_model_benchmarks_refresh"]>>> {
+  return http("POST", "/api/v1/model-benchmarks/refresh", undefined, opts);
+}
+
 export function conversationSnapshot(
   conversationId: string,
   opts?: RequestOptions,

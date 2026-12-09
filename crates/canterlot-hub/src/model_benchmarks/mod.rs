@@ -400,7 +400,7 @@ pub struct FetchOutcome {
 
 /// Остаток квоты API в статусе.
 #[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
-pub struct BudgetView {
+pub struct BenchmarkBudgetView {
     pub remaining: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<String>,
@@ -409,7 +409,7 @@ pub struct BudgetView {
 /// Состояние справочных данных для PWA: когда обновлено, когда обновится снова,
 /// последняя попытка и остаток квоты.
 #[derive(Clone, Debug, PartialEq, Serialize, ToSchema)]
-pub struct StatusView {
+pub struct BenchmarkStatusView {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fetched_at: Option<String>,
@@ -420,7 +420,7 @@ pub struct StatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub budget: Option<BudgetView>,
+    pub budget: Option<BenchmarkBudgetView>,
 }
 
 /// Почему ручное обновление не началось.
@@ -437,13 +437,13 @@ pub enum RefreshRefusal {
 /// Что ответило ручное обновление.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RefreshOutcome {
-    Done(StatusView),
+    Done(BenchmarkStatusView),
     Refused(RefreshRefusal),
 }
 
 /// Запрос ручного обновления; ответ приходит в `Handle::refresh`.
 pub struct RefreshRequest {
-    reply: oneshot::Sender<Result<StatusView, RefreshRefusal>>,
+    reply: oneshot::Sender<Result<BenchmarkStatusView, RefreshRefusal>>,
 }
 
 /// Ручка HTTP-слоя к единственному циклу обновления: ручной запрос встаёт в ту же
@@ -531,7 +531,7 @@ pub async fn status(
     pool: &PgPool,
     enabled: bool,
     interval: Duration,
-) -> Result<StatusView, sqlx::Error> {
+) -> Result<BenchmarkStatusView, sqlx::Error> {
     let mut conn = pool.acquire().await?;
     let fetched: Option<DateTime<Utc>> =
         sqlx::query_scalar("select max(fetched_at) from model_benchmarks")
@@ -539,13 +539,13 @@ pub async fn status(
             .await?;
     let state = load_state(&mut conn).await?;
     let next = next_due(&mut conn, interval).await?;
-    Ok(StatusView {
+    Ok(BenchmarkStatusView {
         enabled,
         fetched_at: fetched.map(crate::conversations::time),
         next_refresh_at: next.map(crate::conversations::time),
         last_attempt_at: state.last_attempt_at.map(crate::conversations::time),
         last_error: state.last_error,
-        budget: state.remaining.map(|remaining| BudgetView {
+        budget: state.remaining.map(|remaining| BenchmarkBudgetView {
             remaining,
             reset_at: state.reset_at.map(crate::conversations::time),
         }),
@@ -596,7 +596,7 @@ async fn manual_refresh(
     let result = refresh_once(pool, client, url, key, now).await;
     let mut status = match status(pool, true, interval).await {
         Ok(status) => status,
-        Err(_) => StatusView {
+        Err(_) => BenchmarkStatusView {
             enabled: true,
             fetched_at: None,
             next_refresh_at: None,

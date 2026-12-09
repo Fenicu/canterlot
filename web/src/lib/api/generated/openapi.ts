@@ -2438,6 +2438,38 @@ export interface paths {
         patch: operations["patch__api_v1_message_snippets__id_"];
         trace?: never;
     };
+    "/api/v1/model-benchmarks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_model_benchmarks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/model-benchmarks/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_model_benchmarks_refresh"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/openapi.json": {
         parameters: {
             query?: never;
@@ -3149,6 +3181,24 @@ export interface components {
             /** @description `running`, `completed`, `failed` или `stopped`. */
             state: string;
             task_id: string;
+        };
+        /** @description Остаток квоты API в статусе. */
+        BenchmarkBudgetView: {
+            /** Format: int64 */
+            remaining: number;
+            reset_at?: string | null;
+        };
+        /**
+         * @description Состояние справочных данных для PWA: когда обновлено, когда обновится снова,
+         *     последняя попытка и остаток квоты.
+         */
+        BenchmarkStatusView: {
+            budget?: components["schemas"]["BenchmarkBudgetView"] | null;
+            enabled: boolean;
+            fetched_at?: string | null;
+            last_attempt_at?: string | null;
+            last_error?: string | null;
+            next_refresh_at?: string | null;
         };
         /** @description Что API отдаёт у модели каталога. Нет значения — поля нет. */
         BenchmarkView: {
@@ -3955,7 +4005,7 @@ export interface components {
             scope: components["schemas"]["ErrorScope"];
         };
         /** @enum {string} */
-        ErrorCode: "unauthenticated" | "invalid_credentials" | "too_many_attempts" | "session_revoked" | "session_expired" | "reauth_required" | "wrong_password" | "qr_expired" | "qr_approvals_exhausted" | "passkey_rejected" | "no_passkeys" | "passkeys_unavailable" | "origin_rejected" | "invalid_request" | "invalid_offset" | "not_found" | "method_not_allowed" | "idempotency_conflict" | "draft_revision_conflict" | "stale_revision" | "decision_conflict" | "request_not_open" | "decision_invalid" | "cloud_hours_out_of_range" | "resource_limit" | "not_implemented" | "too_many_requests" | "db_unavailable" | "internal" | "queue_full" | "conversation_closed" | "execution_already_live" | "invalid_state" | "not_pending" | "schedule_time_out_of_range" | "too_many_scheduled" | "schedule_invalid" | "schedule_revision_conflict" | "machine_not_found" | "machine_unavailable" | "machine_is_runner" | "machine_not_pending" | "ca_unavailable" | "enroll_endpoint_missing" | "system_conversation" | "machine_offline" | "changed_on_disk" | "too_large" | "invalid_encoding" | "symlink" | "not_regular" | "outside_root" | "parent_missing" | "create_not_allowed" | "session_not_running" | "not_open" | "not_delivered" | "limit" | "capability_missing" | "limits_mismatch" | "harness_unknown" | "model_unknown" | "model_not_in_catalog" | "effort_not_allowed" | "permission_mode_unknown" | "codex_sandbox_unavailable" | "settings_midsession_unsupported" | "profile_unknown" | "workdir_not_allowed" | "resume_harness_unsupported" | "group_not_found" | "group_name_taken" | "archive_active" | "conversation_deleted" | "conversation_live" | "attachment_not_ready" | "attachment_not_uploadable" | "attachment_unsupported" | "attachment_unavailable" | "offset_mismatch" | "upload_in_progress" | "checksum_mismatch" | "attachment_conflict" | "preset_not_found" | "preset_builtin" | "preset_revision_conflict" | "preset_title_taken" | "preset_limit_reached" | "preset_invalid" | "message_snippet_not_found" | "message_snippet_revision_conflict" | "message_snippet_title_taken" | "message_snippet_limit_reached" | "message_snippet_invalid" | "spawn_whitelist_invalid" | "limit_settings_invalid" | "provider_billing_invalid" | "routing_policy_invalid" | "routing_policy_conflict" | "task_type_unknown" | "no_executor_available" | "machine_busy" | "not_delegated" | "worktree_removed" | "worktree_not_removed" | "too_many_terms" | "term_empty" | "term_too_long" | "duplicate_term" | "version_conflict" | "looks_like_secret" | "subject_exists" | "domain_full" | "bad_level" | "not_latest" | "not_enabled" | "unavailable" | "running" | "half_updated" | "downgrade_refused" | "unknown_release" | "no_restore" | "environment_mismatch" | "low_disk" | "verify_failed" | "file_dropped" | "prepare_timeout" | "updater_rejected";
+        ErrorCode: "unauthenticated" | "invalid_credentials" | "too_many_attempts" | "session_revoked" | "session_expired" | "reauth_required" | "wrong_password" | "qr_expired" | "qr_approvals_exhausted" | "passkey_rejected" | "no_passkeys" | "passkeys_unavailable" | "origin_rejected" | "invalid_request" | "invalid_offset" | "not_found" | "method_not_allowed" | "idempotency_conflict" | "draft_revision_conflict" | "stale_revision" | "decision_conflict" | "request_not_open" | "decision_invalid" | "cloud_hours_out_of_range" | "resource_limit" | "not_implemented" | "too_many_requests" | "db_unavailable" | "internal" | "queue_full" | "conversation_closed" | "execution_already_live" | "invalid_state" | "not_pending" | "schedule_time_out_of_range" | "too_many_scheduled" | "schedule_invalid" | "schedule_revision_conflict" | "machine_not_found" | "machine_unavailable" | "machine_is_runner" | "machine_not_pending" | "ca_unavailable" | "enroll_endpoint_missing" | "system_conversation" | "machine_offline" | "changed_on_disk" | "too_large" | "invalid_encoding" | "symlink" | "not_regular" | "outside_root" | "parent_missing" | "create_not_allowed" | "session_not_running" | "not_open" | "not_delivered" | "limit" | "capability_missing" | "limits_mismatch" | "harness_unknown" | "model_unknown" | "model_not_in_catalog" | "effort_not_allowed" | "permission_mode_unknown" | "codex_sandbox_unavailable" | "settings_midsession_unsupported" | "profile_unknown" | "workdir_not_allowed" | "resume_harness_unsupported" | "group_not_found" | "group_name_taken" | "archive_active" | "conversation_deleted" | "conversation_live" | "attachment_not_ready" | "attachment_not_uploadable" | "attachment_unsupported" | "attachment_unavailable" | "offset_mismatch" | "upload_in_progress" | "checksum_mismatch" | "attachment_conflict" | "preset_not_found" | "preset_builtin" | "preset_revision_conflict" | "preset_title_taken" | "preset_limit_reached" | "preset_invalid" | "message_snippet_not_found" | "message_snippet_revision_conflict" | "message_snippet_title_taken" | "message_snippet_limit_reached" | "message_snippet_invalid" | "spawn_whitelist_invalid" | "limit_settings_invalid" | "provider_billing_invalid" | "routing_policy_invalid" | "routing_policy_conflict" | "task_type_unknown" | "no_executor_available" | "machine_busy" | "not_delegated" | "worktree_removed" | "worktree_not_removed" | "too_many_terms" | "term_empty" | "term_too_long" | "duplicate_term" | "version_conflict" | "looks_like_secret" | "subject_exists" | "domain_full" | "bad_level" | "not_latest" | "not_enabled" | "unavailable" | "running" | "half_updated" | "downgrade_refused" | "unknown_release" | "no_restore" | "environment_mismatch" | "low_disk" | "verify_failed" | "file_dropped" | "prepare_timeout" | "updater_rejected" | "benchmarks_refresh_too_soon" | "benchmarks_budget_low" | "benchmarks_disabled";
         /** @description Детали ответа владельцу; содержимое решения не должно попадать в журналы ошибок. */
         ErrorDetails: {
             /** @description Разбор кандидатов маршрута (`no_executor_available`): не текст в `reason`. */
@@ -4002,7 +4052,8 @@ export interface components {
             model?: string;
             /**
              * Format: date-time
-             * @description Ближайший сброс лимита провайдера (`no_executor_available`).
+             * @description Ближайший сброс лимита провайдера (`no_executor_available`) или квоты
+             *     Artificial Analysis (`benchmarks_budget_low`).
              */
             nearest_reset?: string;
             question_id?: string;
@@ -4013,6 +4064,11 @@ export interface components {
              * @description Через сколько секунд повторить попытку входа (`too_many_attempts`).
              */
             retry_after_seconds?: number;
+            /**
+             * Format: date-time
+             * @description Когда ручное обновление снова разрешено (`benchmarks_refresh_too_soon`).
+             */
+            retry_at?: string;
             /** @description Отказ «Запустить сейчас» (`spawn_refused`): код, сообщение и состояние элемента. */
             spawn_refusal?: components["schemas"]["SpawnRefusal"];
             /** @description Нарушенные пороги стража машины (`machine_busy`). */
@@ -16195,6 +16251,105 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MessageSnippet"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_model_benchmarks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Состояние справочных данных Artificial Analysis */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BenchmarkStatusView"];
+                };
+            };
+            /** @description Требуется вход владельца */
+            401: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_model_benchmarks_refresh: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Обновление выполнено или не удалось: код ошибки в last_error */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BenchmarkStatusView"];
+                };
+            };
+            /** @description Требуется вход владельца */
+            401: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Обновление запрещено: ключ, недавняя попытка или мало квоты */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */

@@ -9,7 +9,7 @@ use super::{
     auth::Owner,
     error::{ApiError, ErrorCode, ErrorDetails},
 };
-use crate::model_benchmarks::{self, RefreshOutcome, RefreshRefusal, StatusView};
+use crate::model_benchmarks::{self, RefreshOutcome, RefreshRefusal, BenchmarkStatusView};
 
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -22,14 +22,14 @@ pub fn routes() -> OpenApiRouter<AppState> {
     path="/api/v1/model-benchmarks",
     tag="machines",
     responses(
-        (status=200,description="Состояние справочных данных Artificial Analysis",body=StatusView),
+        (status=200,description="Состояние справочных данных Artificial Analysis",body=BenchmarkStatusView),
         (status=401,description="Требуется вход владельца",body=super::error::ErrorEnvelope)
     )
 )]
 async fn status(
     State(state): State<AppState>,
     _owner: Owner,
-) -> Result<Json<StatusView>, ApiError> {
+) -> Result<Json<BenchmarkStatusView>, ApiError> {
     Ok(Json(
         model_benchmarks::status(
             &state.pool,
@@ -45,7 +45,7 @@ async fn status(
     path="/api/v1/model-benchmarks/refresh",
     tag="machines",
     responses(
-        (status=200,description="Обновление выполнено или не удалось: код ошибки в last_error",body=StatusView),
+        (status=200,description="Обновление выполнено или не удалось: код ошибки в last_error",body=BenchmarkStatusView),
         (status=409,description="Обновление запрещено: ключ, недавняя попытка или мало квоты",body=super::error::ErrorEnvelope),
         (status=401,description="Требуется вход владельца",body=super::error::ErrorEnvelope)
     )
@@ -53,7 +53,7 @@ async fn status(
 async fn refresh(
     State(state): State<AppState>,
     _owner: Owner,
-) -> Result<Json<StatusView>, ApiError> {
+) -> Result<Json<BenchmarkStatusView>, ApiError> {
     match state.model_benchmarks.refresh().await {
         RefreshOutcome::Done(status) => Ok(Json(status)),
         RefreshOutcome::Refused(RefreshRefusal::TooSoon { allowed_at }) => {

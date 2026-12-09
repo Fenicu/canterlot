@@ -23,6 +23,10 @@ import {
 } from "#lib/stores/machines.svelte.js";
 import { UpdatesStore } from "#lib/updates/store.svelte.js";
 import { SnippetsStore } from "#lib/snippets/store.svelte.js";
+import {
+  defaultBenchmarkService,
+  setBenchmarkService,
+} from "#lib/models/benchmarks.js";
 import { browserLifecycle } from "#lib/sync/lifecycle.js";
 import type { RangeResult } from "#lib/sync/scope.js";
 import { ConnectionManager } from "#lib/sync/connection.js";
@@ -215,6 +219,10 @@ export async function createRuntime(deps: RuntimeDeps): Promise<Runtime> {
       },
     });
     machines.open();
+    setBenchmarkService({
+      ...defaultBenchmarkService,
+      reload: () => machines.resync(),
+    });
     const updates = new UpdatesStore({
       ownerId,
       storage: typeof localStorage === "undefined"
@@ -251,6 +259,7 @@ export async function createRuntime(deps: RuntimeDeps): Promise<Runtime> {
         list.counts = { all: 0, pinned: 0, archived: 0, trashed: 0, groups: [] };
         machines.close();
         machines.items.clear();
+        setBenchmarkService(null);
         updates.reset();
         snippets.items = [];
         snippets.loaded = false;

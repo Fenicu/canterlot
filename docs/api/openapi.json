@@ -15043,6 +15043,159 @@
         }
       }
     },
+    "/api/v1/model-benchmarks": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get__api_v1_model_benchmarks",
+        "responses": {
+          "200": {
+            "description": "Состояние справочных данных Artificial Analysis",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchmarkStatusView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Требуется вход владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/model-benchmarks/refresh": {
+      "post": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "post__api_v1_model_benchmarks_refresh",
+        "responses": {
+          "200": {
+            "description": "Обновление выполнено или не удалось: код ошибки в last_error",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchmarkStatusView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Требуется вход владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Обновление запрещено: ключ, недавняя попытка или мало квоты",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/openapi.json": {
       "get": {
         "tags": [
@@ -18858,6 +19011,71 @@
           }
         }
       },
+      "BenchmarkBudgetView": {
+        "type": "object",
+        "description": "Остаток квоты API в статусе.",
+        "required": [
+          "remaining"
+        ],
+        "properties": {
+          "remaining": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reset_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "BenchmarkStatusView": {
+        "type": "object",
+        "description": "Состояние справочных данных для PWA: когда обновлено, когда обновится снова,\nпоследняя попытка и остаток квоты.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "budget": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BenchmarkBudgetView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "fetched_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_attempt_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "next_refresh_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "BenchmarkView": {
         "type": "object",
         "description": "Что API отдаёт у модели каталога. Нет значения — поля нет.",
@@ -21616,7 +21834,10 @@
           "verify_failed",
           "file_dropped",
           "prepare_timeout",
-          "updater_rejected"
+          "updater_rejected",
+          "benchmarks_refresh_too_soon",
+          "benchmarks_budget_low",
+          "benchmarks_disabled"
         ]
       },
       "ErrorDetails": {
@@ -21691,7 +21912,7 @@
           "nearest_reset": {
             "type": "string",
             "format": "date-time",
-            "description": "Ближайший сброс лимита провайдера (`no_executor_available`)."
+            "description": "Ближайший сброс лимита провайдера (`no_executor_available`) или квоты\nArtificial Analysis (`benchmarks_budget_low`)."
           },
           "question_id": {
             "type": "string"
@@ -21710,6 +21931,11 @@
             "format": "int64",
             "description": "Через сколько секунд повторить попытку входа (`too_many_attempts`).",
             "minimum": 0
+          },
+          "retry_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Когда ручное обновление снова разрешено (`benchmarks_refresh_too_soon`)."
           },
           "spawn_refusal": {
             "$ref": "#/components/schemas/SpawnRefusal",

@@ -526,6 +526,18 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "none",
     message: "Обновлялка не приняла заявку: версии протокола не совпадают",
   },
+  benchmarks_refresh_too_soon: {
+    action: "none",
+    message: "Не чаще раза в 10 минут",
+  },
+  benchmarks_budget_low: {
+    action: "none",
+    message: "Лимит запросов Artificial Analysis почти исчерпан",
+  },
+  benchmarks_disabled: {
+    action: "none",
+    message: "Ключ Artificial Analysis не задан",
+  },
 };
 
 export interface DescribedError {
@@ -620,9 +632,36 @@ export function modelNotInCatalogText(model?: string): string {
 const NETWORK_TEXT = "Нет связи с хабом";
 const UNAVAILABLE_TEXT = "Хаб недоступен, повторяю";
 
+/** Время суток «14:20» из отметки хаба; без отметки — null. */
+function clock(value?: string | null): string | null {
+  if (!value) return null;
+  const at = new Date(value);
+  if (Number.isNaN(at.getTime())) return null;
+  return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
+}
+
+/** Отказ ручного обновления Artificial Analysis: срок из подробностей, если он есть. */
+export function benchmarkErrorText(err: unknown): string | undefined {
+  if (!(err instanceof ApiError)) return undefined;
+  if (err.code === "benchmarks_refresh_too_soon") {
+    const at = clock(err.details?.retry_at);
+    return at ? `Не чаще раза в 10 минут, можно в ${at}` : "Не чаще раза в 10 минут";
+  }
+  if (err.code === "benchmarks_budget_low") {
+    const at = clock(err.details?.nearest_reset);
+    return at
+      ? `Лимит запросов Artificial Analysis почти исчерпан, сброс в ${at}`
+      : "Лимит запросов Artificial Analysis почти исчерпан";
+  }
+  if (err.code === "benchmarks_disabled") return "Ключ Artificial Analysis не задан";
+  return undefined;
+}
+
 /** Текст для экрана: причина, затем код по таблице, затем сообщение хаба; латиницу владельцу не показываем. */
 export function errorText(err: unknown, fallback: string): string {
   if (err instanceof ApiError) {
+    const benchmark = benchmarkErrorText(err);
+    if (benchmark) return benchmark;
     const reason = errorReason(err);
     if (reason) return REASON_TEXT[reason];
     if (err.code === "model_not_in_catalog") {
