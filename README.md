@@ -41,11 +41,16 @@ CLI агентов воркер скачивает из npm при первом 
   <a href="docs/screenshots/desktop-dark.png"><img src="docs/screenshots/desktop-dark.png" width="100%" alt="Рабочий стол: список сессий, чат оркестратора с карточками плана и правая панель плана и делегатов"></a>
 </p>
 <p align="center">
-  <a href="docs/screenshots/sessions-dark.png"><img src="docs/screenshots/sessions-dark.png" width="19%" alt="Телефон: список сессий с разделом «Ждут вас» и остатком лимитов"></a>
-  <a href="docs/screenshots/chat-light.png"><img src="docs/screenshots/chat-light.png" width="19%" alt="Телефон: чат с правкой файла, прогоном тестов и сообщением в очереди"></a>
-  <a href="docs/screenshots/permission-dark.png"><img src="docs/screenshots/permission-dark.png" width="19%" alt="Телефон: карточка разрешения на команду"></a>
-  <a href="docs/screenshots/limits-light.png"><img src="docs/screenshots/limits-light.png" width="19%" alt="Телефон: лимиты четырёх подписок"></a>
-  <a href="docs/screenshots/delegation-dark.png"><img src="docs/screenshots/delegation-dark.png" width="19%" alt="Телефон: лист делегирования с состоянием делегатов"></a>
+  <a href="docs/screenshots/sessions-dark.png"><img src="docs/screenshots/sessions-dark.png" width="24%" alt="Телефон: список сессий с разделом «Ждут вас» и лимитами четырёх подписок"></a>
+  <a href="docs/screenshots/chat-light.png"><img src="docs/screenshots/chat-light.png" width="24%" alt="Телефон: чат с правкой файла, прогоном тестов и сообщением в очереди"></a>
+  <a href="docs/screenshots/permission-dark.png"><img src="docs/screenshots/permission-dark.png" width="24%" alt="Телефон: карточка разрешения на команду"></a>
+  <a href="docs/screenshots/delegation-dark.png"><img src="docs/screenshots/delegation-dark.png" width="24%" alt="Телефон: лист делегирования с состоянием делегатов"></a>
+</p>
+<p align="center">
+  <a href="docs/screenshots/limits-light.png"><img src="docs/screenshots/limits-light.png" width="24%" alt="Телефон: окна Claude, Codex, OpenCode Go и Kimi"></a>
+  <a href="docs/screenshots/branch-light.png"><img src="docs/screenshots/branch-light.png" width="24%" alt="Телефон: «Ветка отсюда» к другому агенту и модели с поправленным сообщением"></a>
+  <a href="docs/screenshots/models-dark.png"><img src="docs/screenshots/models-dark.png" width="24%" alt="Телефон: выбор модели с недавними и группами провайдеров и вендоров"></a>
+  <a href="docs/screenshots/machines-dark.png"><img src="docs/screenshots/machines-dark.png" width="24%" alt="Телефон: ресурсы машины и очередь тяжёлых задач"></a>
 </p>
 <p align="center">
   <a href="docs/screenshots/desktop-light.png"><img src="docs/screenshots/desktop-light.png" width="100%" alt="Рабочий стол в светлой теме: список сессий и чат с раскрытой правкой файла"></a>

@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { FakeHub, FakeHubApi, seedMachine } from '../../testing/fake-hub';
+import { leaseEntry, seedLease } from '../../testing/fake-hub/seed';
 import { installChatRoutes, seedSecondaryScreens } from '../../testing/fake-hub/http-playwright';
 import { seedConversation } from '../../testing/fake-hub/seed';
 import { Feed, hubText } from '../../testing/fixtures/feed-cards';
@@ -24,8 +25,9 @@ const MACHINES = {
 } as const;
 
 const OPUS = 'claude-opus-5-5';
-const GPT = 'gpt-6.1-sol';
-const DEEPSEEK = 'deepseek';
+const GPT = 'gpt-6.1';
+const GLM = 'opencode-go/glm-5.1';
+const DEEPSEEK = 'opencode-go/deepseek-v4';
 const KIMI = 'kimi-coding/k3.1-pro';
 const WORKDIR = '/srv/lighthouse';
 
@@ -34,11 +36,47 @@ const CODEX = { id: 'codex', title: 'Codex', provider: 'codex' };
 const OPENCODE = { id: 'opencode', title: 'OpenCode', provider: 'opencode' };
 const PI = { id: 'pi', title: 'Pi', provider: 'pi' };
 
+const EFFORTS = ['low', 'medium', 'high'];
+const MODES = ['owner', 'ask', 'bypass', 'read_only'];
+
+/**
+ * Каталог OpenCode: подписка opencode-go и OpenRouter. У OpenRouter больше двадцати моделей,
+ * поэтому лист выбора делит его по вендорам; модели с `:free` помечены «бесплатно».
+ */
+const OPENCODE_MODELS = [
+  ['opencode-go/glm-5.1', 'GLM 5.1'],
+  ['opencode-go/deepseek-v4', 'DeepSeek V4'],
+  ['opencode-go/kimi-k3', 'Kimi K3'],
+  ['opencode-go/qwen3.5-coder', 'Qwen3.5 Coder'],
+  ['opencode-go/minimax-m3', 'MiniMax M3'],
+  ['openrouter/anthropic/claude-sonnet-5.5', 'Claude Sonnet 5.5'],
+  ['openrouter/anthropic/claude-haiku-5.5', 'Claude Haiku 5.5'],
+  ['openrouter/deepseek/deepseek-v4', 'DeepSeek V4'],
+  ['openrouter/deepseek/deepseek-r2:free', 'DeepSeek R2 (free)'],
+  ['openrouter/google/gemini-3-pro', 'Gemini 3 Pro'],
+  ['openrouter/google/gemini-3-flash', 'Gemini 3 Flash'],
+  ['openrouter/google/gemma-4-27b:free', 'Gemma 4 27B (free)'],
+  ['openrouter/meta-llama/llama-5-maverick', 'Llama 5 Maverick'],
+  ['openrouter/meta-llama/llama-5-scout:free', 'Llama 5 Scout (free)'],
+  ['openrouter/mistralai/devstral-2', 'Devstral 2'],
+  ['openrouter/mistralai/codestral-3', 'Codestral 3'],
+  ['openrouter/mistralai/mistral-small-4:free', 'Mistral Small 4 (free)'],
+  ['openrouter/moonshotai/kimi-k3', 'Kimi K3'],
+  ['openrouter/openai/gpt-6.1-mini', 'GPT-6.1 mini'],
+  ['openrouter/openai/gpt-oss-2-120b:free', 'gpt-oss-2 120B (free)'],
+  ['openrouter/qwen/qwen3.5-coder', 'Qwen3.5 Coder'],
+  ['openrouter/qwen/qwen3.5-coder:free', 'Qwen3.5 Coder (free)'],
+  ['openrouter/qwen/qwen3.5-max', 'Qwen3.5 Max'],
+  ['openrouter/x-ai/grok-code-2', 'Grok Code 2'],
+  ['openrouter/z-ai/glm-5.1', 'GLM 5.1'],
+  ['openrouter/z-ai/glm-5-air:free', 'GLM 5 Air (free)']
+].map(([id, title]) => ({ id: id!, title: title!, efforts: EFFORTS, free: id!.startsWith('openrouter/') ? id!.endsWith(':free') : false }));
+
 const HARNESSES = [
-  { ...CLAUDE, models: [{ id: OPUS, title: 'Opus 5.5', efforts: ['low', 'medium', 'high'] }], permission_modes: ['owner', 'ask', 'bypass', 'read_only'] },
-  { ...CODEX, models: [{ id: GPT, title: 'GPT-6.1 Sol', efforts: ['low', 'medium', 'high'] }], permission_modes: ['owner', 'ask', 'bypass', 'read_only'] },
-  { ...OPENCODE, models: [{ id: DEEPSEEK, title: 'Deepseek', efforts: ['low', 'medium', 'high'] }], permission_modes: ['owner', 'ask', 'bypass', 'read_only'] },
-  { ...PI, models: [{ id: KIMI, title: 'Kimi K3.1 Pro', efforts: ['low', 'medium', 'high'] }], permission_modes: ['owner', 'ask', 'bypass', 'read_only'] }
+  { ...CLAUDE, models: [{ id: OPUS, title: 'Opus 5.5', efforts: EFFORTS }, { id: 'claude-sonnet-5-5', title: 'Sonnet 5.5', efforts: EFFORTS }], permission_modes: MODES },
+  { ...CODEX, models: [{ id: GPT, title: 'GPT-6.1', efforts: EFFORTS }, { id: 'gpt-6.1-mini', title: 'GPT-6.1 mini', efforts: EFFORTS }], permission_modes: MODES },
+  { ...OPENCODE, models: OPENCODE_MODELS, permission_modes: MODES },
+  { ...PI, models: [{ id: KIMI, title: 'Kimi K3.1 Pro', efforts: EFFORTS }], permission_modes: MODES }
 ];
 
 function stamp(minutes: number): string {
@@ -64,6 +102,13 @@ function seedLimits(api: FakeHubApi): void {
       weekly_reserve_active: false,
       five_hour_absent: true,
       weekly: { used_permille: 420, resets_at: stamp(4 * 24 * 60), observed_at: stamp(-1) }
+    },
+    {
+      provider: 'opencode',
+      weekly_reserve_active: false,
+      five_hour: { used_permille: 90, resets_at: stamp(4 * 60), observed_at: stamp(-1) },
+      weekly: { used_permille: 260, resets_at: stamp(6 * 24 * 60), observed_at: stamp(-1) },
+      monthly: { used_permille: 120, resets_at: stamp(20 * 24 * 60), observed_at: stamp(-1) }
     },
     {
       provider: 'kimi',
@@ -118,7 +163,7 @@ function seedWorld(api: FakeHubApi): World {
     color: 'blue',
     groups: [project],
     unread_count: 2,
-    model: DEEPSEEK,
+    model: GLM,
     harness: OPENCODE,
     created_at: stamp(-90),
     last_activity_at: stamp(-6),
@@ -153,6 +198,20 @@ function seedWorld(api: FakeHubApi): World {
     last_activity_at: stamp(-27),
     preview: 'Два замечания по индексу',
     activity: { state: 'idle', evidence: { kind: 'idle', last_turn_at: stamp(-27) }, since: stamp(-27) }
+  } as never);
+
+  seedConversation(api, {
+    ...common,
+    title: 'Тесты оформления заказа',
+    color: 'blue',
+    groups: [project],
+    model: GPT,
+    harness: CODEX,
+    machine: MACHINES.mini,
+    created_at: stamp(-240),
+    last_activity_at: stamp(-41),
+    preview: '18 новых тестов, все зелёные',
+    activity: { state: 'idle', evidence: { kind: 'idle', last_turn_at: stamp(-41) }, since: stamp(-41) }
   } as never);
 
   api.counts = api.recount();
@@ -207,6 +266,30 @@ function fillChat(api: FakeHubApi, id: string): void {
   api.hub.reach(`conversation:${id}`, String(feed.seq));
   api.pushContext(id, 127_600, 200_000);
   api.hub.flush();
+}
+
+/**
+ * Два доставленных сообщения: ветка берётся со второго, поэтому в листе есть история до него
+ * и коммит того хода.
+ */
+function fillBranchChat(api: FakeHubApi, id: string): void {
+  const feed = new Feed(api, NOW_MS - 30 * 60_000);
+  const first = api.id();
+  feed.input('Добавь экспорт заказов в CSV, даты в ISO 8601.');
+  feed.text(first, 'Экспорт живёт в `orders/export.rs`: заголовок и по строке на заказ.');
+  feed.call(first, 'edit', 'Edit', { file_path: EXPORT_RS, old_string: EXPORT_OLD, new_string: EXPORT_NEW }, `The file ${EXPORT_RS} has been updated.`);
+  feed.call(first, 'tests', 'Bash', { command: 'cargo test -p lighthouse orders::export', description: 'Тесты экспорта заказов' }, EXPORT_TESTS, {}, { summary: 'exit 0' });
+  feed.text(first, 'Три теста зелёные, изменения в коммите `Выгружать заказы в CSV`.');
+  const second = api.id();
+  feed.input('Теперь добавь фильтр по статусу заказа.');
+  feed.text(second, 'Фильтр готов: `GET /api/orders.csv?status=paid,shipped`. Неизвестный статус отвечает 400 со списком допустимых.');
+  api.histories.set(id, feed.items);
+  api.bindConversation(id);
+  api.hub.reach(`conversation:${id}`, String(feed.seq));
+  api.hub.flush();
+  // Ветка начинается с коммита хода, на который отвечало сообщение.
+  const preview = api.branchPreview.bind(api);
+  api.branchPreview = (conversation, at) => ({ ...preview(conversation, at), base: { commit: 'e85a1d4c9b07f2a36d18e5c4b7a90f1d2c3b4a56', source: 'message', branch: null } });
 }
 
 /** Сессия ждёт разрешения на команду: перед карточкой видны шаги, которые к ней привели. */
@@ -345,16 +428,8 @@ function seedOrchestrator(api: FakeHubApi): OrchestratorSeed {
   return { orchestrator, executors: { mail, load, search, payments, exportCsv } };
 }
 
-/** Третий провайдер и история за неделю: экран лимитов показывает окна, скорость и расход по сессиям. */
+/** История за неделю: экран лимитов показывает окна четырёх подписок, скорость и расход по сессиям. */
 async function seedLimitsHistory(page: Page, api: FakeHubApi, world: World): Promise<void> {
-  api.limits.push({
-    provider: 'opencode',
-    weekly_reserve_active: false,
-    data_confidence: 'estimated',
-    five_hour: { used_permille: 90, resets_at: stamp(4 * 60), observed_at: stamp(-1) },
-    weekly: { used_permille: 260, resets_at: stamp(6 * 24 * 60), observed_at: stamp(-1) },
-    monthly: { used_permille: 120, resets_at: stamp(20 * 24 * 60), observed_at: stamp(-1) }
-  });
   await page.route('**/api/v1/limits/history?*', async (route) => {
     const query = new URL(route.request().url()).searchParams;
     const provider = query.get('provider') ?? 'claude';
@@ -372,7 +447,7 @@ async function seedLimitsHistory(page: Page, api: FakeHubApi, world: World): Pro
       today: { runs: 4, tokens_per_second: today, first_token_ms: first },
       period: { runs: 38, tokens_per_second: period, first_token_ms: first + 150 }
     }];
-    const speed = { claude: rate(OPUS, 74.8, 71.2, 1900), codex: rate(GPT, 88.4, 84.6, 1300), opencode: rate(DEEPSEEK, 132.6, 126.4, 700) }[provider] ?? [];
+    const speed = { claude: rate(OPUS, 74.8, 71.2, 1900), codex: rate(GPT, 88.4, 84.6, 1300), opencode: rate(GLM, 132.6, 126.4, 700) }[provider] ?? [];
     const points = (base: number, step: number) => days.map((day, index) => {
       const used = base + index * step;
       return { observed_at: day.toISOString(), used_permille: used, used_pct: used / 10 };
@@ -400,13 +475,13 @@ async function seedLimitsHistory(page: Page, api: FakeHubApi, world: World): Pro
         usageRow({ conversation_id: world.payments, model: OPUS, input_tokens: 18_000, output_tokens: 1_200, weekly_delta_permille: 2 })
       ],
       codex: [],
-      opencode: [usageRow({ conversation_id: world.catalog, model: DEEPSEEK, input_tokens: 84_000, output_tokens: 5_200, cache_write_tokens: 1_800, weekly_delta_permille: 12, runs: 2 })]
+      opencode: [usageRow({ conversation_id: world.catalog, model: GLM, input_tokens: 84_000, output_tokens: 5_200, cache_write_tokens: 1_800, weekly_delta_permille: 12, runs: 2 })]
     }[provider] ?? [];
     await route.fulfill({ json: { series, usage, speed } });
   });
 }
 
-async function prepare(page: Page, palette: 'aquamarine' | 'standard' | 'vscode' | 'nord', theme: 'dark' | 'light'): Promise<void> {
+async function prepare(page: Page, palette: 'aquamarine' | 'standard' | 'vscode' | 'nord' | 'forest' | 'graphite' | 'slate', theme: 'dark' | 'light'): Promise<void> {
   await page.addInitScript(({ palette, theme }) => {
     localStorage.setItem('canterlot.palette', palette);
     localStorage.setItem('canterlot.theme', theme);
@@ -444,11 +519,66 @@ async function alignSecondary(page: Page, selector: string): Promise<void> {
   await body.evaluate((node, value) => { node.scrollTop = Math.max(0, value); }, box.y - frame.y + current - 8);
 }
 
+/** То же для элемента, найденного по тексту: `pad` — отступ над ним в пикселях. */
+async function alignSecondaryTo(page: Page, target: ReturnType<Page['getByText']>, pad: number): Promise<void> {
+  const body = page.locator('.secondary-body');
+  const frame = (await body.boundingBox())!;
+  const box = (await target.first().boundingBox())!;
+  const current = await body.evaluate((node) => node.scrollTop);
+  await body.evaluate((node, value) => { node.scrollTop = Math.max(0, value); }, box.y - frame.y + current - pad);
+}
+
 async function shoot(page: Page, name: string): Promise<void> {
   await settle(page);
   const path = resolve(OUT, name);
   await page.screenshot({ path, animations: 'disabled' });
   optimize(path);
+}
+
+/** Карточка машины: модели OpenCode и MCP-серверы, как их отдаёт хаб. */
+async function seedMachineCards(page: Page): Promise<void> {
+  const models = OPENCODE_MODELS.map((model) => model.id);
+  const count = (prefix: string, free: boolean) => OPENCODE_MODELS.filter((model) => model.id.startsWith(prefix) && (!free || model.free)).length;
+  await page.route('**/api/v1/machines/*/opencode-catalog', (route) => route.fulfill({ json: {
+    available: true,
+    providers: [
+      { id: 'opencode-go', models: count('opencode-go/', false), free: 0 },
+      { id: 'openrouter', models: count('openrouter/', false), free: count('openrouter/', true) }
+    ],
+    models,
+    setting: { providers: ['openrouter'], only_free: false, provider_models: {}, default_model: GLM },
+    local: null,
+    unavailable_reason: null
+  } }));
+  const server = (name: string, transport: string, command: string, host: string, enabled = true) =>
+    ({ name, scope: 'user', transport, command, host, enabled, needs_auth: false, env_keys: [], header_keys: [] });
+  await page.route('**/api/v1/machines/*/mcp-servers', (route) => route.fulfill({ json: {
+    delegate_defaults: ['github'],
+    delegate_mcp_servers: ['github', 'postgres'],
+    clis: [
+      { harness: 'claude_code', installed: true, source: '~/.claude.json', error: '', digest: 'a1', servers: [server('github', 'stdio', 'github-mcp-server', ''), server('postgres', 'stdio', 'postgres-mcp', ''), server('docs', 'http', '', 'docs.example.com')] },
+      { harness: 'codex', installed: true, source: '~/.codex/config.toml', error: '', digest: 'b2', servers: [server('github', 'stdio', 'github-mcp-server', '')] },
+      { harness: 'opencode', installed: true, source: 'opencode.json', error: '', digest: 'c3', servers: [server('postgres', 'stdio', 'postgres-mcp', '', false)] }
+    ]
+  } }));
+}
+
+/** Открывает чат и лист «Ветка отсюда» на последнем доставленном сообщении владельца. */
+async function openBranch(page: Page, id: string) {
+  await page.goto(`/c/${id}`);
+  await expect(page.locator('[data-ready]')).toBeVisible({ timeout: 15_000 });
+  await page.getByRole('button', { name: 'Ветка отсюда' }).last().click();
+  const sheet = page.getByRole('dialog', { name: 'Ветка отсюда' });
+  await expect(sheet.getByRole('textbox', { name: 'Сообщение' })).toBeVisible({ timeout: 15_000 });
+  return sheet;
+}
+
+/** Выбирает модель в листе выбора по её идентификатору. */
+async function pickModel(page: Page, sheet: ReturnType<Page['getByRole']>, model: string) {
+  await sheet.getByRole('button', { name: /^Модель:/ }).click();
+  const picker = page.getByRole('dialog', { name: 'Модель' });
+  await picker.locator(`[data-model="${model}"]`).click();
+  await expect(picker).toBeHidden();
 }
 
 async function boot(page: Page, palette: Parameters<typeof prepare>[1], theme: Parameters<typeof prepare>[2]): Promise<{ hub: FakeHub; api: FakeHubApi; world: World }> {
@@ -490,11 +620,11 @@ test.describe('скриншоты README для телефона', () => {
     const { world } = await boot(page, 'aquamarine', 'dark');
     await page.goto('/sessions');
     await expect(page.locator('[data-list-ready]')).toBeVisible({ timeout: 15_000 });
-    await expect(page.locator('[data-session]')).toHaveCount(4);
+    await expect(page.locator('[data-session]')).toHaveCount(5);
     // Раздел ожидания наверху, остаток в кольцах лимитов и состояние в начале строки.
     await expect(page.getByRole('button', { name: 'Ждут вас · 2' })).toBeVisible();
     await expect(page.locator(`[data-waiting="${world.payments}"]`)).toContainText('Ждёт разрешения · Bash · 12 мин');
-    await expect(page.locator('[data-limits-view="icons"] [data-pair]')).toHaveCount(3);
+    await expect(page.locator('[data-limits-view="icons"] [data-pair]')).toHaveCount(4);
     await expect(page.locator('[data-limits-view="icons"] [data-pair="kimi"]')).toContainText('42%');
     await expect(page.locator(`[data-session="${world.review}"]`)).toHaveAttribute('data-vendor', 'kimi');
     await shoot(page, 'sessions-dark.png');
@@ -547,6 +677,52 @@ test.describe('скриншоты README для телефона', () => {
     // Часы закреплены: показания минутной давности не должны выглядеть устаревшими.
     await expect(page.locator('[data-region="now"]')).not.toContainText('устарело');
     await shoot(page, 'limits-light.png');
+  });
+
+  test('ветка из сообщения в Лесу, светлая', async ({ page }) => {
+    const { api, world } = await boot(page, 'forest', 'light');
+    fillBranchChat(api, world.exportCsv);
+    const sheet = await openBranch(page, world.exportCsv);
+    // Ветка уходит к другому агенту и модели, текст сообщения поправлен перед отправкой.
+    await sheet.getByRole('radio', { name: 'OpenCode' }).check({ force: true });
+    await pickModel(page, sheet, GLM);
+    await sheet.getByRole('textbox', { name: 'Сообщение' }).fill('Добавь фильтр по статусу и по диапазону дат, а выгрузку пиши потоком: заказов бывает больше миллиона.');
+    await expect(sheet.locator('[data-role="branch-base"]')).toContainText('Код на момент этого сообщения');
+    await expect(sheet.locator('[data-role="branch-base"]')).toBeVisible();
+    await shoot(page, 'branch-light.png');
+  });
+
+  test('выбор модели в Графите, тёмная', async ({ page }) => {
+    const { api, world } = await boot(page, 'graphite', 'dark');
+    await page.addInitScript((recent) => {
+      localStorage.setItem('canterlot.recent-models:opencode', JSON.stringify(recent));
+    }, ['opencode-go/glm-5.1', 'openrouter/qwen/qwen3.5-coder:free', 'openrouter/anthropic/claude-sonnet-5.5']);
+    fillBranchChat(api, world.exportCsv);
+    const sheet = await openBranch(page, world.exportCsv);
+    await sheet.getByRole('radio', { name: 'OpenCode' }).check({ force: true });
+    await sheet.getByRole('button', { name: /^Модель:/ }).click();
+    const picker = page.getByRole('dialog', { name: 'Модель' });
+    await expect(picker.getByText('Недавние')).toBeVisible();
+    await expect(picker.getByText('openrouter · anthropic')).toBeVisible();
+    await shoot(page, 'models-dark.png');
+  });
+
+  test('машины в Сланце, тёмная', async ({ page }) => {
+    const { api, world } = await boot(page, 'slate', 'dark');
+    await seedSecondaryScreens(page, api, { machine: world.machine, pinned: world.exportCsv });
+    seedLease(api, world.machine, [
+      leaseEntry({ lease_id: 'gate-1', kind: 'gate', label: 'gate', conversation_id: world.exportCsv, since: stamp(-6), dir: WORKDIR })
+    ], [
+      leaseEntry({ lease_id: 'build-1', kind: 'build', label: 'cargo build --release', conversation_id: world.payments, requested_at: stamp(-3), position: 1, dir: WORKDIR })
+    ]);
+    await seedMachineCards(page);
+    await page.goto('/machines');
+    await expect(page.locator('[data-secondary-ready]')).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText('Не удалось прочитать')).toHaveCount(0);
+    // Сверху ресурсы машины, ниже очередь тяжёлых задач: гейт идёт, сборка ждёт.
+    await alignSecondaryTo(page, page.getByText('CPU', { exact: true }), 12);
+    await expect(page.getByText('Очередь тяжёлых задач')).toBeInViewport();
+    await shoot(page, 'machines-dark.png');
   });
 });
 
