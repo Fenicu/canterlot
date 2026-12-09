@@ -5,7 +5,7 @@ export type WhitelistEntry = components["schemas"]["WhitelistEntry"];
 export type WhitelistView = components["schemas"]["WhitelistView"];
 
 export type CatalogHarness = Pick<components["schemas"]["HarnessView"], "id" | "title"> & {
-  models: Pick<components["schemas"]["ModelView"], "id" | "title" | "free">[];
+  models: Pick<components["schemas"]["ModelView"], "id" | "title" | "free" | "benchmarks">[];
 };
 
 export interface EntryRow extends WhitelistEntry {
@@ -18,6 +18,7 @@ export interface PickerOption {
   value: string;
   label: string;
   free?: boolean | null;
+  benchmarks?: components["schemas"]["ModelView"]["benchmarks"];
 }
 
 export const MAX_ENTRIES = 64;
@@ -35,9 +36,12 @@ export function mergeCatalog(machines: { harnesses: CatalogHarness[] }[]): Catal
       const slot = out.get(harness.id) ?? { id: harness.id, title: harness.title, models: new Map() };
       for (const model of harness.models) {
         const known = slot.models.get(model.id);
-        if (!known) slot.models.set(model.id, { id: model.id, title: model.title, free: model.free });
-        // Старый воркер о цене не говорит: признак берётся у машины, которая его знает.
-        else known.free ??= model.free;
+        if (!known) slot.models.set(model.id, { id: model.id, title: model.title, free: model.free, benchmarks: model.benchmarks });
+        else {
+          // Старый воркер о цене не говорит: признак берётся у машины, которая его знает.
+          known.free ??= model.free;
+          known.benchmarks ??= model.benchmarks;
+        }
       }
       out.set(harness.id, slot);
     }
@@ -65,7 +69,7 @@ export function harnessOptions(catalog: CatalogHarness[]): PickerOption[] {
 
 export function modelOptions(catalog: CatalogHarness[], harnessId: string): PickerOption[] {
   const models = catalog.find((item) => item.id === harnessId)?.models ?? [];
-  return [{ value: DEFAULT_MODEL, label: DEFAULT_MODEL_LABEL }, ...models.map((model) => ({ value: model.id, label: model.title, free: model.free }))];
+  return [{ value: DEFAULT_MODEL, label: DEFAULT_MODEL_LABEL }, ...models.map((model) => ({ value: model.id, label: model.title, free: model.free, benchmarks: model.benchmarks }))];
 }
 
 export type AddResult = { ok: true; entries: WhitelistEntry[] } | { ok: false; error: string };

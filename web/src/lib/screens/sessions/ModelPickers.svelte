@@ -20,7 +20,7 @@
   } = $props();
 
   const entry = $derived(models.find((item) => item.id === modelId));
-  const modelOptions = $derived([{ value: '', label: 'Выбрать' }, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item), free: item.free }))]);
+  const modelOptions = $derived([{ value: '', label: 'Выбрать' }, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item), free: item.free, benchmarks: item.benchmarks }))]);
   const effortOptions = $derived([{ value: '', label: 'Выбрать' }, ...(entry?.efforts ?? []).map((item) => ({ value: item, label: effortLabel(item) }))]);
   const imagesNote = $derived(modelImagesNote(entry?.images));
 </script>

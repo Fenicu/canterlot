@@ -3,7 +3,7 @@
   import Icon from '#lib/ui/Icon.svelte';
   import Select from '#lib/ui/Select.svelte';
   import { loadLazy } from '#lib/pwa/lazy.js';
-  import type { ModelOption } from './picker.js';
+  import { benchmarkLine, BENCHMARK_SOURCE, BENCHMARK_SOURCE_URL, type ModelOption } from './picker.js';
   import type { Component } from 'svelte';
 
   /** До стольки пунктов привычный системный select удобнее листа. */
@@ -57,6 +57,7 @@
   const long = $derived(options.filter((item) => item.value !== '' && !item.missing).length > PLAIN_SELECT_MAX);
   const current = $derived(shown.find((item) => item.value === value));
   const title = $derived(current?.label ?? 'Выбрать');
+  const benchmark = $derived(benchmarkLine(current?.benchmarks));
 
   // Недоступная кнопка остаётся в фокусе и читается вместе с причиной под полем.
   const inert = $derived(disabled ? { 'aria-disabled': true } : {});
@@ -98,6 +99,11 @@
   {:else}
     <Select {label} {hint} {error} {id} {name} {disabled} options={shown} bind:value onchange={(event) => { remember(event.currentTarget.value); onchange?.(event.currentTarget.value); }} />
   {/if}
+  {#if benchmark}
+    <p class="bench">
+      {benchmark} · <a href={BENCHMARK_SOURCE_URL} target="_blank" rel="external noopener noreferrer">{BENCHMARK_SOURCE}</a>
+    </p>
+  {/if}
   {#if open && SheetComponent}
     <SheetComponent {label} {harness} {choices} current={value} onchoose={choose} onclose={() => (open = false)} />
   {/if}
@@ -108,5 +114,7 @@
   .trigger { display: flex; align-items: center; gap: var(--s4); width: 100%; min-height: var(--target); padding: var(--s5) var(--s8); border: 0; border-radius: var(--radius-pill); background: var(--field-bg, var(--raised)); font-size: var(--fs-input); color: inherit; text-align: left; white-space: nowrap; }
   .trigger[aria-disabled='true'] { color: var(--muted); cursor: default; }
   .value { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bench { margin: var(--s2) var(--s5) 0; color: var(--muted); font-size: var(--fs-sm); }
+  .bench a { color: inherit; }
   .trigger :global(svg) { color: var(--secondary); }
 </style>

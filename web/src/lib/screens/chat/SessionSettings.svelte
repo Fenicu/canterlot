@@ -234,7 +234,7 @@
 
 	// Модель сессии могли убрать из каталога: она остаётся видна, пока владелец не выберет другую.
 	const modelOptions = $derived([
-		...availableModels.map((m) => ({ value: m.id, label: catalogModelLabel(m), free: 'free' in m ? m.free : null })),
+		...availableModels.map((m) => ({ value: m.id, label: catalogModelLabel(m), free: 'free' in m ? m.free : null, benchmarks: m.benchmarks })),
 		...(effective.model && !availableModels.some((m) => m.id === effective.model)
 			? [{ value: effective.model, label: modelLabel(effective.model), missing: true }]
 			: [])

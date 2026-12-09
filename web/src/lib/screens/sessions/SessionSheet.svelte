@@ -162,7 +162,7 @@
   });
   const harness = $derived(machine?.harnesses.find((entry) => entry.id === item.harness.id));
   const known = (values: string[], current: string) => (values.includes(current) ? values : [current, ...values]);
-  const modelOptions = $derived(known(harness?.models.map((entry) => entry.id) ?? [], model).map((value) => { const entry = harness?.models.find((candidate) => candidate.id === value); return { value, label: entry ? catalogModelLabel(entry) : value, free: entry?.free, missing: !entry }; }));
+  const modelOptions = $derived(known(harness?.models.map((entry) => entry.id) ?? [], model).map((value) => { const entry = harness?.models.find((candidate) => candidate.id === value); return { value, label: entry ? catalogModelLabel(entry) : value, free: entry?.free, benchmarks: entry?.benchmarks, missing: !entry }; }));
   const effortOptions = $derived(known(harness?.models.find((entry) => entry.id === model)?.efforts ?? ['low', 'medium', 'high'], effort).map((value) => ({ value, label: effortLabel(value) })));
   const permissionOptions = $derived(known(
     harness?.permission_modes ?? [...PERMISSION_MODES],

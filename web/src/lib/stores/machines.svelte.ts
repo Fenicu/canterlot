@@ -22,7 +22,7 @@ export interface MachineRecord {
 	sessions?: components['schemas']['SessionView'][];
 	warnings: string[];
 	metrics: MachineMetrics | null;
-	harnesses: { id: string; title: string; provider: string; models: { id: string; title: string; efforts: string[]; images?: boolean | null; context_window?: number | null; free?: boolean | null }[]; permission_modes: string[]; sandbox_unavailable?: string | null; settings_midsession?: boolean; settings_midsession_effort?: boolean; catalog?: { name: string; description: string; kind: string; argument_hint: string }[] }[];
+	harnesses: { id: string; title: string; provider: string; models: { id: string; title: string; efforts: string[]; images?: boolean | null; context_window?: number | null; free?: boolean | null; benchmarks?: components['schemas']['BenchmarkView'] | null }[]; permission_modes: string[]; sandbox_unavailable?: string | null; settings_midsession?: boolean; settings_midsession_effort?: boolean; catalog?: { name: string; description: string; kind: string; argument_hint: string }[] }[];
 	/** CLI, обещанные образом контейнера и не установленные; на них сессию не начать. */
 	missing_harnesses?: { id: string; title: string; error?: string | null }[];
 	/** Конец входа провайдера на этой машине: по строке на провайдера с известной датой. */

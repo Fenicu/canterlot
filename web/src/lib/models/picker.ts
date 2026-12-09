@@ -1,12 +1,53 @@
 // Выбор модели из длинного списка: поиск, группы провайдеров и недавние этого устройства.
 
+/** Справочные данные Artificial Analysis у модели каталога (`ModelView.benchmarks`). */
+export interface ModelBenchmarks {
+  intelligence_index?: number | null;
+  output_tokens_per_second?: number | null;
+  time_to_first_token_seconds?: number | null;
+  price_input_per_1m?: number | null;
+  price_output_per_1m?: number | null;
+  source_slug?: string;
+  source_name?: string;
+  fetched_at?: string;
+}
+
 export interface ModelOption {
   value: string;
   label: string;
   /** Метка «бесплатно» только при `true`; нет значения — харнесс этого не знает. */
   free?: boolean | null;
+  /** Справка Artificial Analysis; нет данных — строки под названием нет. */
+  benchmarks?: ModelBenchmarks | null;
   /** Модели нет в каталоге: она стоит в списке только потому, что выбрана сейчас. */
   missing?: boolean;
+}
+
+const ADDRESS = 'https://artificialanalysis.ai';
+export const BENCHMARK_SOURCE = 'Данные: Artificial Analysis';
+export const BENCHMARK_SOURCE_URL = ADDRESS;
+
+/** Число без хвостовых нулей: 5, 5.5, 0.8. */
+const number = (value: number): string => {
+  const rounded = Math.round(value * 100) / 100;
+  return String(rounded);
+};
+
+/**
+ * Одна строка справки под названием модели: только известные части через «·».
+ * Цена подписана как цена API: у подписки это ориентир, а не счёт.
+ */
+export function benchmarkLine(benchmarks?: ModelBenchmarks | null): string {
+  if (!benchmarks) return '';
+  const parts: string[] = [];
+  if (benchmarks.intelligence_index != null) parts.push(`интеллект ${Math.round(benchmarks.intelligence_index)}`);
+  if (benchmarks.output_tokens_per_second != null) parts.push(`${Math.round(benchmarks.output_tokens_per_second)} ток/с`);
+  const input = benchmarks.price_input_per_1m;
+  const output = benchmarks.price_output_per_1m;
+  if (input != null && output != null) parts.push(`API $${number(input)} / $${number(output)} за 1M`);
+  else if (input != null) parts.push(`API $${number(input)} за 1M`);
+  else if (output != null) parts.push(`API $${number(output)} за 1M`);
+  return parts.join(' · ');
 }
 
 export interface ModelGroup {

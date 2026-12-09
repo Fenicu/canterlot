@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import Sheet from '#lib/ui/Sheet.svelte';
-  import { groupModels, recentModels, rememberModel, searchModels, type ModelOption } from './picker.js';
+  import { benchmarkLine, BENCHMARK_SOURCE, BENCHMARK_SOURCE_URL, groupModels, recentModels, rememberModel, searchModels, type ModelOption } from './picker.js';
 
   // Лист длинного списка моделей грузится куском при первом открытии: поиск, группы и недавние
   // нужны только внутри него, а не во входном маршруте.
@@ -66,7 +66,10 @@
           {#each section.items as item (item.value)}
             <li>
               <button type="button" class="option" data-model={item.value} aria-current={item.value === current ? 'true' : undefined} onclick={() => choose(item.value)}>
-                <span class="name">{item.label}</span>
+                <span class="text">
+                  <span class="name">{item.label}</span>
+                  {#if benchmarkLine(item.benchmarks)}<span class="bench">{benchmarkLine(item.benchmarks)}</span>{/if}
+                </span>
                 {#if item.free === true}<span class="free">бесплатно</span>{/if}
               </button>
             </li>
@@ -75,6 +78,9 @@
       </section>
     {/each}
     {#if found.length === 0}<p class="empty" role="status">Ничего не нашлось</p>{/if}
+    {#if choices.some((item) => benchmarkLine(item.benchmarks))}
+      <p class="source"><a href={BENCHMARK_SOURCE_URL} target="_blank" rel="external noopener noreferrer">{BENCHMARK_SOURCE}</a></p>
+    {/if}
   </div>
 </Sheet>
 
@@ -90,7 +96,11 @@
   .option { display: flex; align-items: center; gap: var(--s5); width: 100%; min-height: var(--target); padding: var(--s2) var(--s5); border: var(--s0); border-radius: var(--radius-sm); background: var(--transparent); color: var(--text); font-size: var(--fs-body); text-align: left; }
   @media (hover: hover) and (pointer: fine) { .option:hover { background: var(--popover-hover); } }
   .option[aria-current='true'] { background: var(--selected); color: var(--accent-link); font-weight: var(--weight-medium); }
-  .name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--s1); }
+  .name { overflow-wrap: anywhere; }
+  .bench { color: var(--muted); font-size: var(--fs-sm); }
+  .source { margin: var(--s6) var(--s5) 0; color: var(--muted); font-size: var(--fs-sm); text-align: center; }
+  .source a { color: inherit; }
   .free { flex: none; color: var(--muted); font-size: var(--fs-sm); }
   .empty { color: var(--muted); text-align: center; }
 </style>

@@ -128,7 +128,7 @@
     { value: '', label: 'По умолчанию' },
     ...['low', 'medium', 'high', 'xhigh'].map((value) => ({ value, label: value }))
   ]);
-  const modelOptions = $derived([{ value: '', label: 'Выбрать' }, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item), free: item.free }))]);
+  const modelOptions = $derived([{ value: '', label: 'Выбрать' }, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item), free: item.free, benchmarks: item.benchmarks }))]);
   const effortOptions = $derived([{ value: '', label: 'Выбрать' }, ...efforts.map((item) => ({ value: item, label: effortLabel(item) }))]);
   const permissionOptions = $derived(permissions.map((value) => ({ value, label: permissionLabel(value) })));
   const presetOptions = $derived(presets.map((item) => ({ value: item.id, label: item.title })));

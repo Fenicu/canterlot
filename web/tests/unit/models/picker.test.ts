@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { groupModels, type ModelOption } from '../../../src/lib/models/picker.js';
+import { benchmarkLine, groupModels, type ModelOption } from '../../../src/lib/models/picker.js';
 
 const option = (value: string): ModelOption => ({ value, label: value });
 
@@ -58,5 +58,22 @@ describe('группы выбора модели', () => {
 			['openrouter', undefined]
 		]);
 		expect(ids(groups[2]!.items)).toEqual(['openrouter/legacy-one', 'openrouter/legacy-two']);
+	});
+});
+
+describe('строка справки Artificial Analysis', () => {
+	it('собирает известные части и округляет', () => {
+		expect(
+			benchmarkLine({ intelligence_index: 59.4, output_tokens_per_second: 85.2, price_input_per_1m: 5, price_output_per_1m: 25 })
+		).toBe('интеллект 59 · 85 ток/с · API $5 / $25 за 1M');
+	});
+
+	it('показывает только то, что известно', () => {
+		expect(benchmarkLine({ intelligence_index: 47 })).toBe('интеллект 47');
+		expect(benchmarkLine({ output_tokens_per_second: 115.6 })).toBe('116 ток/с');
+		expect(benchmarkLine({ price_input_per_1m: 0.8 })).toBe('API $0.8 за 1M');
+		expect(benchmarkLine({ price_output_per_1m: 3.125 })).toBe('API $3.13 за 1M');
+		expect(benchmarkLine(null)).toBe('');
+		expect(benchmarkLine({})).toBe('');
 	});
 });
