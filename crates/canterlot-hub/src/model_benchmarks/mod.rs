@@ -46,10 +46,6 @@ pub struct Benchmark {
     pub slug: String,
     pub name: String,
     pub intelligence_index: Option<f64>,
-    pub output_tokens_per_second: Option<f64>,
-    pub time_to_first_token_seconds: Option<f64>,
-    pub price_input_per_1m: Option<f64>,
-    pub price_output_per_1m: Option<f64>,
     pub fetched_at: DateTime<Utc>,
 }
 
@@ -58,67 +54,54 @@ pub struct Benchmark {
 pub struct BenchmarkView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub intelligence_index: Option<f64>,
+    /// Место среди моделей снимка с индексом; равные индексы делят место.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub output_tokens_per_second: Option<f64>,
+    pub intelligence_rank: Option<u32>,
+    /// Сколько моделей снимка имеют индекс: знаменатель места.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub time_to_first_token_seconds: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub price_input_per_1m: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub price_output_per_1m: Option<f64>,
+    pub ranked_total: Option<u32>,
     pub source_slug: String,
     pub source_name: String,
     pub fetched_at: String,
 }
 
-impl From<&Benchmark> for BenchmarkView {
-    fn from(row: &Benchmark) -> Self {
-        Self {
-            intelligence_index: row.intelligence_index,
-            output_tokens_per_second: row.output_tokens_per_second,
-            time_to_first_token_seconds: row.time_to_first_token_seconds,
-            price_input_per_1m: row.price_input_per_1m,
-            price_output_per_1m: row.price_output_per_1m,
-            source_slug: row.slug.clone(),
-            source_name: row.name.clone(),
-            fetched_at: crate::conversations::time(row.fetched_at),
-        }
-    }
+/// Место в рейтинге снимка: место и общее число моделей с индексом.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rank {
+    place: u32,
+    total: u32,
 }
 
 /// Снимок целиком: по нему сопоставляются модели одной машины.
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     rows: HashMap<String, Benchmark>,
+    /// Места считаются при загрузке из всего снимка: отдельной колонки нет.
+    ranks: HashMap<String, Rank>,
 }
 
 impl Snapshot {
     pub async fn load(conn: &mut PgConnection) -> Result<Self, sqlx::Error> {
         let rows = sqlx::query(
-            "select slug,name,intelligence_index,output_tokens_per_second,
-                    time_to_first_token_seconds,price_input_per_1m,price_output_per_1m,fetched_at
+            "select slug,name,intelligence_index,fetched_at
                from model_benchmarks",
         )
         .fetch_all(conn)
         .await?;
-        Ok(Self {
-            rows: rows
-                .into_iter()
-                .map(|row| {
-                    let benchmark = Benchmark {
-                        slug: row.get("slug"),
-                        name: row.get("name"),
-                        intelligence_index: row.get("intelligence_index"),
-                        output_tokens_per_second: row.get("output_tokens_per_second"),
-                        time_to_first_token_seconds: row.get("time_to_first_token_seconds"),
-                        price_input_per_1m: row.get("price_input_per_1m"),
-                        price_output_per_1m: row.get("price_output_per_1m"),
-                        fetched_at: row.get("fetched_at"),
-                    };
-                    (benchmark.slug.clone(), benchmark)
-                })
-                .collect(),
-        })
+        let rows: HashMap<String, Benchmark> = rows
+            .into_iter()
+            .map(|row| {
+                let benchmark = Benchmark {
+                    slug: row.get("slug"),
+                    name: row.get("name"),
+                    intelligence_index: row.get("intelligence_index"),
+                    fetched_at: row.get("fetched_at"),
+                };
+                (benchmark.slug.clone(), benchmark)
+            })
+            .collect();
+        let ranks = rank(&rows);
+        Ok(Self { rows, ranks })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -132,8 +115,42 @@ impl Snapshot {
     }
 
     pub fn view(&self, slug: &str) -> Option<BenchmarkView> {
-        self.rows.get(slug).map(BenchmarkView::from)
+        let row = self.rows.get(slug)?;
+        let rank = self.ranks.get(slug);
+        Some(BenchmarkView {
+            intelligence_index: row.intelligence_index,
+            intelligence_rank: rank.map(|rank| rank.place),
+            ranked_total: rank.map(|rank| rank.total),
+            source_slug: row.slug.clone(),
+            source_name: row.name.clone(),
+            fetched_at: crate::conversations::time(row.fetched_at),
+        })
     }
+}
+
+/// Место каждой модели с индексом: сортировка по убыванию, равные делят место,
+/// следующее за ними место пропускается (1, 2, 2, 4).
+fn rank(rows: &HashMap<String, Benchmark>) -> HashMap<String, Rank> {
+    let mut indexed: Vec<(&str, f64)> = rows
+        .values()
+        .filter_map(|row| {
+            row.intelligence_index
+                .map(|index| (row.slug.as_str(), index))
+        })
+        .collect();
+    indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let total = u32::try_from(indexed.len()).unwrap_or(u32::MAX);
+    let mut ranks = HashMap::with_capacity(indexed.len());
+    let mut place = 0;
+    let mut previous: Option<f64> = None;
+    for (position, (slug, index)) in indexed.into_iter().enumerate() {
+        if previous != Some(index) {
+            place = u32::try_from(position + 1).unwrap_or(u32::MAX);
+            previous = Some(index);
+        }
+        ranks.insert(slug.to_owned(), Rank { place, total });
+    }
+    ranks
 }
 
 /// Свежий ли снимок: с `fetched_at` не старше `interval` запрос не нужен.
@@ -209,12 +226,6 @@ struct ApiModel {
     name: String,
     #[serde(default)]
     evaluations: Option<Evaluations>,
-    #[serde(default)]
-    pricing: Option<Pricing>,
-    #[serde(default)]
-    performance: Option<Performance>,
-    #[serde(default)]
-    performance_v3: Option<Performance>,
 }
 
 #[derive(Deserialize)]
@@ -223,47 +234,14 @@ struct Evaluations {
     artificial_analysis_intelligence_index: Option<f64>,
 }
 
-#[derive(Deserialize)]
-struct Pricing {
-    #[serde(default)]
-    price_1m_input_tokens: Option<f64>,
-    #[serde(default)]
-    price_1m_output_tokens: Option<f64>,
-}
-
-#[derive(Deserialize)]
-struct Performance {
-    #[serde(default)]
-    median_output_tokens_per_second: Option<f64>,
-    #[serde(default)]
-    median_time_to_first_token_seconds: Option<f64>,
-    #[serde(default)]
-    mean_output_tokens_per_second: Option<f64>,
-    #[serde(default)]
-    mean_time_to_first_token_seconds: Option<f64>,
-}
-
 impl ApiModel {
     fn into_benchmark(self, fetched_at: DateTime<Utc>) -> Benchmark {
-        let performance = self.performance_v3.as_ref().or(self.performance.as_ref());
-        let speed = performance.and_then(|p| {
-            p.mean_output_tokens_per_second
-                .or(p.median_output_tokens_per_second)
-        });
-        let first_token = performance.and_then(|p| {
-            p.mean_time_to_first_token_seconds
-                .or(p.median_time_to_first_token_seconds)
-        });
         Benchmark {
             slug: self.slug,
             name: self.name,
             intelligence_index: self
                 .evaluations
                 .and_then(|e| e.artificial_analysis_intelligence_index),
-            output_tokens_per_second: speed,
-            time_to_first_token_seconds: first_token,
-            price_input_per_1m: self.pricing.as_ref().and_then(|p| p.price_1m_input_tokens),
-            price_output_per_1m: self.pricing.as_ref().and_then(|p| p.price_1m_output_tokens),
             fetched_at,
         }
     }
@@ -688,18 +666,12 @@ async fn store(
         .execute(&mut *tx)
         .await?;
     let mut insert = sqlx::QueryBuilder::new(
-        "insert into model_benchmarks \
-         (slug,name,intelligence_index,output_tokens_per_second,time_to_first_token_seconds,\
-          price_input_per_1m,price_output_per_1m,fetched_at) ",
+        "insert into model_benchmarks (slug,name,intelligence_index,fetched_at) ",
     );
     insert.push_values(models, |mut row, model| {
         row.push_bind(&model.slug)
             .push_bind(&model.name)
             .push_bind(model.intelligence_index)
-            .push_bind(model.output_tokens_per_second)
-            .push_bind(model.time_to_first_token_seconds)
-            .push_bind(model.price_input_per_1m)
-            .push_bind(model.price_output_per_1m)
             .push_bind(model.fetched_at);
     });
     insert.build().execute(&mut *tx).await?;
