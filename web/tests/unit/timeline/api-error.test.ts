@@ -143,6 +143,44 @@ describe('timeline/apiError region', () => {
   });
 });
 
+describe('timeline/apiError account refusals', () => {
+  const disabled =
+    'unknown: API Error: 400 This organization has been disabled. An organization admin can appeal at https://console.anthropic.com/appeal';
+  const billing =
+    "oauth_org_not_allowed: Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead";
+
+  it('a disabled organization is not a sign-in problem', () => {
+    for (const text of [disabled, disabled.replace('unknown: ', '')]) {
+      expect(providerApiError(text, 'claude'), text).toMatchObject({
+        provider: 'claude',
+        kind: 'account_disabled',
+        href: 'https://console.anthropic.com/appeal'
+      });
+    }
+  });
+
+  it('a billing refusal is its own kind', () => {
+    for (const text of [billing, `unknown: ${billing}`]) {
+      expect(providerApiError(text, 'claude'), text).toMatchObject({
+        provider: 'claude',
+        kind: 'billing',
+        href: 'https://claude.ai/settings/billing'
+      });
+    }
+    for (const text of [
+      'unknown: API Error: 400 Your credit balance is too low',
+      '400: API Error: Your payment is past due'
+    ])
+      expect(providerApiError(text, 'claude'), text).toMatchObject({ kind: 'billing' });
+  });
+
+  it('an ordinary auth refusal stays an account problem', () => {
+    expect(providerApiError('401: Please run /login', 'claude')).toMatchObject({
+      kind: 'account'
+    });
+  });
+});
+
 describe('timeline/apiError non provider errors', () => {
   it('tool failures, adapter errors and owner stops are left alone', () => {
     for (const text of [

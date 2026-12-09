@@ -133,6 +133,20 @@ describe("format/labels", () => {
     );
   });
 
+  it("provider account refusals have their own russian reasons", () => {
+    for (const [reason, contains] of [
+      ["provider_account_disabled", "апелляция"],
+      ["provider_billing", "продлите"],
+    ] as const) {
+      expect(failureLabel(reason)).not.toMatch(RAW);
+      expect(failureLabel(reason)).not.toBe(failureLabel("something_new"));
+      expect(failureLabel(reason)).toContain(contains);
+      expect(executionOutcomeLabel(reason)).not.toBe(
+        executionOutcomeLabel("something_new"),
+      );
+    }
+  });
+
   it("unknown_values_get_a_neutral_russian_fallback_never_the_raw_string", () => {
     const raw = "brand_new_value";
     for (const present of [

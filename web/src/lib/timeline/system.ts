@@ -387,6 +387,10 @@ function apiErrorTitle(error: ProviderApiError): string {
       return `${name}: нужен повторный вход`;
     case 'region':
       return `${name}: модель недоступна в регионе`;
+    case 'account_disabled':
+      return `${name}: организация отключена`;
+    case 'billing':
+      return `${name}: подписка не оплачена`;
     case 'rate_limit':
       return `${name}: слишком много запросов`;
     case 'overloaded':
@@ -413,6 +417,10 @@ function apiErrorReason(error: ProviderApiError): string {
       return error.provider === 'opencode'
         ? 'OpenCode не даёт эту модель в регионе, выбранном в настройках аккаунта. Вход заново не поможет: выберите другую модель или смените регион в настройках OpenCode, затем отправьте сообщение снова.'
         : 'Провайдер не даёт эту модель в вашем регионе. Вход заново не поможет: выберите другую модель, затем отправьте сообщение снова.';
+    case 'account_disabled':
+      return 'Провайдер отключил организацию или аккаунт. Вход заново не поможет: нужна апелляция у провайдера.';
+    case 'billing':
+      return 'Подписка или оплата приостановлены. Вход заново не поможет: продлите подписку у провайдера.';
     case 'rate_limit':
       return 'Провайдер ограничил частоту запросов. Повторите запрос позже.';
     case 'overloaded':
