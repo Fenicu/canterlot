@@ -247,6 +247,51 @@ pub async fn scratch_databases(
     Ok(found)
 }
 
+/// Число пользовательских объектов базы во всех схемах: отношения (таблицы,
+/// представления, последовательности), схемы кроме `public`, функции, перечисления и
+/// домены, расширения кроме `plpgsql`. Ноль — база действительно пуста.
+pub const USER_OBJECTS_SQL: &str = "select ((select count(*) from pg_class c join pg_namespace n on n.oid = c.relnamespace where n.nspname !~ '^(pg_|information_schema$)' and c.relkind not in ('i', 'I', 't')) + (select count(*) from pg_namespace where nspname !~ '^pg_' and nspname not in ('public', 'information_schema')) + (select count(*) from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname !~ '^(pg_|information_schema$)') + (select count(*) from pg_type t join pg_namespace n on n.oid = t.typnamespace where n.nspname !~ '^(pg_|information_schema$)' and t.typtype in ('e', 'd')) + (select count(*) from pg_extension where extname <> 'plpgsql')) as user_objects;\n";
+
+pub async fn user_objects(
+    runner: &dyn Runner,
+    layout: &Layout,
+    database: &str,
+) -> Result<u64, CtlError> {
+    let out = run_ok(
+        runner,
+        "psql user objects",
+        psql(layout, database, USER_OBJECTS_SQL),
+    )
+    .await?;
+    stdout(&out)
+        .parse()
+        .map_err(|_| CtlError::BadOutput("user object count".into()))
+}
+
+/// Удаляет базу, только если её имя — `canterlot` или служебное и её oid тот же, что
+/// записала операция: проверка и `DROP` идут одним запросом, поэтому подменённая база
+/// с тем же именем не удалится. Выполнился ли `DROP`, проверяет вызывающий по [`oids`].
+pub async fn drop_if_oid(
+    runner: &dyn Runner,
+    layout: &Layout,
+    name: &str,
+    oid: u32,
+) -> Result<(), CtlError> {
+    if name != LIVE_DB {
+        ScratchDb::parse(name)?;
+    }
+    let sql = format!(
+        "select format('drop database %I', datname) from pg_database where datname = '{name}' and oid = {oid}\\gexec\n"
+    );
+    run_ok(
+        runner,
+        "psql drop database by oid",
+        psql(layout, "postgres", &sql),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Обмен имён одной транзакцией: живая база становится `failed`, восстановленная — `canterlot`.
 /// Сбой посередине откатывает оба переименования.
 pub async fn swap(

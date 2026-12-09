@@ -135,6 +135,8 @@ struct World {
     native_rows: BTreeMap<String, u64>,
     /// Содержимое последнего дампа: восстановление льёт именно его, а не нативную базу.
     dump_rows: BTreeMap<String, u64>,
+    /// Объекты, которые кто-то создал в базе вне таблиц дампа (например, в другой схеме).
+    extra_objects: BTreeMap<String, u64>,
     /// Владелец файлов после `chown`: файлы без записи принадлежат `0:0`, как созданные
     /// установщиком от root.
     owners: BTreeMap<PathBuf, (u32, u32)>,
@@ -170,6 +172,7 @@ impl World {
                 .map(|(name, count)| ((*name).into(), *count))
                 .collect(),
             dump_rows: BTreeMap::new(),
+            extra_objects: BTreeMap::new(),
             owners: BTreeMap::new(),
             rows: BTreeMap::new(),
             dump_count: 0,
@@ -227,12 +230,6 @@ impl World {
             .map(|(i, (name, count))| (name.clone(), if i < tables { *count } else { 0 }))
             .collect();
         self.rows.insert(db.to_owned(), rows);
-    }
-
-    /// Запись в нативную базу, пока хаб жив.
-    fn native_write(&mut self, table: &str, rows: u64) {
-        *self.native_rows.entry(table.to_owned()).or_default() += rows;
-        self.events.push(format!("native write {table}"));
     }
 
     /// Нативное время запуска меняется, когда юнит поднимается снова.
@@ -554,6 +551,26 @@ impl World {
             }
             return if handled { ok("") } else { failed() };
         }
+        if has(cmd, &["stop"]) {
+            if self.fail.remove("stop") {
+                self.events.push("compose stop failed".into());
+                return failed();
+            }
+            self.events.push("compose stop".into());
+            self.compose_hub = None;
+            self.caddy_up = false;
+            return ok("");
+        }
+        if has(cmd, &["ps", "--status", "running"]) {
+            let mut out = String::new();
+            if self.compose_hub.is_some() {
+                out.push_str("hubcontainer\n");
+            }
+            if self.caddy_up {
+                out.push_str("caddycontainer\n");
+            }
+            return ok(out);
+        }
         if has(cmd, &["down"]) {
             if self.fail.remove("down") {
                 self.events.push("compose down failed".into());
@@ -656,6 +673,25 @@ impl World {
         text[start..].split(':').next().unwrap().to_owned()
     }
 
+    /// Хаб в compose держит соединения с живой базой: `DROP` и `RENAME` базы с активными
+    /// клиентами сервер отвергает.
+    fn has_clients(&self, db: &str) -> bool {
+        db == "canterlot" && self.compose_hub.is_some()
+    }
+
+    fn can_drop(&mut self, db: &str) -> bool {
+        if self.fail.contains("drop") {
+            self.events.push(format!("drop {db} failed"));
+            return false;
+        }
+        if self.has_clients(db) {
+            self.events
+                .push(format!("drop {db} refused: active clients"));
+            return false;
+        }
+        true
+    }
+
     fn compose_sql(&mut self, db: &str, sql: &str) -> Option<Output> {
         let lower = sql.to_lowercase();
         if lower.contains("pg_database_size") {
@@ -713,10 +749,51 @@ impl World {
             }
             return ok(out);
         }
+        if lower.contains("drop database %i") {
+            // `select format(...) from pg_database where datname = '<имя>' and oid = <oid>`:
+            // `DROP` выполняется, только если база с таким именем имеет такой oid.
+            let name = sql
+                .split("datname = '")
+                .nth(1)
+                .and_then(|t| t.split('\'').next());
+            let oid = sql
+                .split("oid = ")
+                .nth(1)
+                .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next())
+                .and_then(|t| t.parse::<u32>().ok());
+            let (Some(name), Some(oid)) = (name, oid) else {
+                return failed();
+            };
+            if self.dbs.get(name) == Some(&oid) {
+                if !self.can_drop(name) {
+                    return failed();
+                }
+                self.dbs.remove(name);
+                self.rows.remove(name);
+                self.events.push(format!("drop compose database {name}"));
+            }
+            return ok("");
+        }
+        if lower.contains("as user_objects") {
+            return match self.rows_of(db) {
+                Some(rows) => ok(format!(
+                    "{}\n",
+                    rows.len() as u64 + self.extra_objects.get(db).copied().unwrap_or(0)
+                )),
+                None if self.dbs.contains_key(db) => ok(format!(
+                    "{}\n",
+                    self.extra_objects.get(db).copied().unwrap_or(0)
+                )),
+                None => failed(),
+            };
+        }
         if lower.starts_with("drop database if exists") {
             let Some(name) = quoted(sql).into_iter().next() else {
                 return failed();
             };
+            if !self.can_drop(&name) {
+                return failed();
+            }
             self.dbs.remove(&name);
             self.rows.remove(&name);
             self.events.push(format!("drop compose database {name}"));
@@ -741,6 +818,11 @@ impl World {
             };
             let mut dbs = self.dbs.clone();
             for (from, to) in [(from1, to1), (from2, to2)] {
+                if self.has_clients(from) {
+                    self.events
+                        .push(format!("rename {from} refused: active clients"));
+                    return failed();
+                }
                 let Some(oid) = dbs.remove(from) else {
                     return failed();
                 };
@@ -1005,6 +1087,14 @@ fn src() -> ReleaseSource {
         download_base: "http://127.0.0.1:9/".parse().unwrap(),
         repo: "Fenicu/canterlot".into(),
     }
+}
+
+/// Позиция события, совпавшего целиком (имя базы без продолжения).
+fn pos_eq(events: &[String], exact: &str) -> usize {
+    events
+        .iter()
+        .position(|e| e == exact)
+        .unwrap_or_else(|| panic!("missing event {exact:?} in {events:#?}"))
 }
 
 fn pos(events: &[String], prefix: &str) -> usize {
@@ -1356,6 +1446,11 @@ async fn candidate_failure_returns_to_the_native_install() {
     );
     assert!(fx.world().native_hub);
     assert!(!web::maintenance_flag(&fx.layout).exists());
+    // Автоматический возврат убирает копию так же, как abort: хаб остановлен до `DROP`.
+    let stop = pos(&ev, "compose stop");
+    let drop = pos_eq(&ev, "drop compose database canterlot");
+    assert!(stop < drop, "{ev:#?}");
+    assert!(fx.world().dbs.keys().all(|n| !n.starts_with("canterlot")));
 }
 
 // ---- продолжение после сбоя ----------------------------------------------------------
@@ -1505,6 +1600,230 @@ async fn abort_before_admit_restores_the_native_units() {
     assert!(down < start, "{ev:#?}");
     assert!(fx.world().native_hub);
     assert!(!web::maintenance_flag(&fx.layout).exists());
+}
+
+/// Предикат сбоя: `psql` кластера compose с запросом, содержащим `needle`.
+fn crash_on_compose_psql(needle: &'static str) -> CrashPred {
+    Arc::new(move |_: &mut World, cmd: &Cmd| {
+        cmd.program == "docker"
+            && has(cmd, &["exec", "-T", "postgres", "psql"])
+            && stdin(cmd).contains(needle)
+    })
+}
+
+#[tokio::test]
+async fn abort_after_a_crash_before_the_shell_check_keeps_a_preexisting_database() {
+    let fx = Fixture::new();
+    // В кластере compose уже есть база `canterlot` и служебная база чужой операции.
+    let foreign = "canterlot_restore_00000000000000000000000000000001";
+    {
+        let mut world = fx.world();
+        world.dbs.insert("canterlot".into(), 31000);
+        world
+            .rows
+            .insert("canterlot".into(), BTreeMap::from([("legacy".into(), 5)]));
+        world.dbs.insert(foreign.into(), 31001);
+    }
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            crash_on_compose_psql("from pg_database where datname in"),
+        )
+        .await;
+    assert!(crashed, "the crash must come right after the cluster id");
+    let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.phase, "restore");
+    assert!(rec.details.adopt.compose_system_identifier.is_some());
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(matches!(
+        report.record.result,
+        Some(OpResult::Aborted { .. })
+    ));
+    let world = fx.world();
+    assert_eq!(
+        world.dbs.get("canterlot"),
+        Some(&31000),
+        "{:#?}",
+        world.events
+    );
+    assert_eq!(world.rows["canterlot"]["legacy"], 5);
+    assert_eq!(world.dbs.get(foreign), Some(&31001));
+    assert!(world.native_hub);
+}
+
+#[tokio::test]
+async fn a_preexisting_compose_database_is_refused_and_left_alone() {
+    let fx = Fixture::new();
+    fx.world().dbs.insert("canterlot".into(), 31000);
+    let report = fx.run(AdoptPhase::Run).await;
+    assert!(
+        matches!(
+            report.record.result,
+            Some(OpResult::FailedBeforeChange { .. })
+        ),
+        "{report}"
+    );
+    assert!(report.to_string().contains("did not create"), "{report}");
+    let world = fx.world();
+    assert_eq!(world.dbs.get("canterlot"), Some(&31000));
+    assert!(!world.events.iter().any(|e| e.starts_with("swap ")));
+    assert!(world.native_hub);
+}
+
+#[tokio::test]
+async fn a_shell_that_gained_objects_during_the_restore_is_neither_swapped_nor_dropped() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|world: &mut World, cmd: &Cmd| {
+                // Пока идёт долгое восстановление, кто-то создал объект в другой схеме.
+                if cmd.program == "sh" && has(cmd, &["--exit-on-error"]) {
+                    world.extra_objects.insert("canterlot".into(), 1);
+                }
+                false
+            }),
+        )
+        .await;
+    assert!(!crashed);
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    let Some(OpResult::NeedsOwner { steps }) = &rec.result else {
+        panic!("{rec:#?}");
+    };
+    assert!(steps.iter().any(|s| s.contains("not empty")), "{steps:#?}");
+    let world = fx.world();
+    assert!(!world.events.iter().any(|e| e.starts_with("swap ")));
+    assert!(world.dbs.contains_key("canterlot"), "the shell is kept");
+    assert!(
+        !world
+            .dbs
+            .keys()
+            .any(|n| n.starts_with("canterlot_restore_")),
+        "the copy is dropped"
+    );
+    assert!(world.native_hub, "the native install is back");
+}
+
+#[tokio::test]
+async fn a_replaced_shell_is_not_swapped_and_not_dropped() {
+    let fx = Fixture::new();
+    fx.crash(
+        AdoptPhase::Run,
+        Arc::new(|world: &mut World, cmd: &Cmd| {
+            if cmd.program == "sh" && has(cmd, &["--exit-on-error"]) {
+                // Оболочку заменили чужой базой с тем же именем.
+                world.dbs.insert("canterlot".into(), 99999);
+            }
+            false
+        }),
+    )
+    .await;
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(
+        matches!(rec.result, Some(OpResult::FailedBeforeChange { .. })),
+        "{rec:#?}"
+    );
+    let world = fx.world();
+    assert!(!world.events.iter().any(|e| e.starts_with("swap ")));
+    assert_eq!(world.dbs.get("canterlot"), Some(&99999));
+    assert!(world.native_hub);
+}
+
+#[tokio::test]
+async fn a_completed_restore_is_not_swapped_over_a_shell_that_gained_objects() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(AdoptPhase::Run, crash_on_compose_psql("from installation"))
+        .await;
+    assert!(crashed, "the crash comes after pg_restore finished");
+    let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(rec.details.adopt.restore_finished);
+    fx.world().extra_objects.insert("canterlot".into(), 1);
+    let report = fx.run(AdoptPhase::Run).await;
+    assert!(
+        matches!(report.record.result, Some(OpResult::NeedsOwner { .. })),
+        "{report}"
+    );
+    assert!(!fx.events().iter().any(|e| e.starts_with("swap ")));
+}
+
+#[tokio::test]
+async fn abort_stops_the_compose_hub_before_it_drops_the_copy() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    assert!(
+        fx.world().compose_hub.is_some(),
+        "the fenced hub is connected"
+    );
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(
+        matches!(report.record.result, Some(OpResult::Aborted { .. })),
+        "{report}"
+    );
+    let ev = fx.events();
+    let stop = pos(&ev, "compose stop");
+    let drop = pos_eq(&ev, "drop compose database canterlot");
+    let start = pos(&ev, "start native hub");
+    assert!(stop < drop && drop < start, "{ev:#?}");
+    assert!(
+        !ev.iter().any(|e| e.contains("refused")),
+        "no drop met an active client: {ev:#?}"
+    );
+    let world = fx.world();
+    assert!(
+        !world.dbs.contains_key("canterlot"),
+        "the copy is gone: {:?}",
+        world.dbs
+    );
+    assert!(world.dbs.keys().all(|n| !n.starts_with("canterlot_")));
+}
+
+#[tokio::test]
+async fn abort_never_starts_the_native_hub_while_the_compose_hub_may_still_run() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.world().fail.insert("stop");
+    let err = fx.run_err(AdoptPhase::Abort).await;
+    assert!(err.to_string().contains("NOT started"), "{err}");
+    {
+        let world = fx.world();
+        assert!(!world.native_hub, "two hubs must never share the database");
+        assert!(world.dbs.contains_key("canterlot"), "nothing was dropped");
+        assert!(
+            !world
+                .events
+                .iter()
+                .any(|e| e == "drop compose database canterlot"),
+            "{:#?}",
+            world.events
+        );
+    }
+    // Повтор после того, как владелец устранил причину, доводит возврат.
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(matches!(
+        report.record.result,
+        Some(OpResult::Aborted { .. })
+    ));
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn abort_that_cannot_drop_the_copy_is_not_reported_as_aborted() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.world().fail.insert("drop");
+    let report = fx.run(AdoptPhase::Abort).await;
+    let Some(OpResult::NeedsOwner { steps }) = &report.record.result else {
+        panic!("{report}");
+    };
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.contains("drop the database `canterlot`")),
+        "{steps:#?}"
+    );
+    assert!(!report.succeeded());
+    assert!(fx.world().native_hub, "the native install is running");
 }
 
 #[tokio::test]
@@ -1824,7 +2143,15 @@ async fn abort_after_prepare_only_brings_the_native_install_back() {
     ));
     assert!(fx.world().native_hub);
     assert!(!web::maintenance_flag(&fx.layout).exists());
-    assert!(fx.events().iter().any(|e| e == "compose down"));
+    // Стек compose в этой операции не поднимался: возврату нечего в нём останавливать.
+    assert!(
+        !fx.runner.calls().iter().any(|c| c.program == "docker"
+            && !has(c, &["config"])
+            && !has(c, &["run"])
+            && c.args != ["compose", "version"]),
+        "{:#?}",
+        fx.runner.calls()
+    );
 }
 
 #[tokio::test]

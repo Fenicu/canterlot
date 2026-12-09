@@ -120,6 +120,17 @@ pub struct AdoptDetails {
     /// часть таблиц пустыми, и такая копия не должна пройти проверку.
     #[serde(default)]
     pub table_rows: Option<Vec<String>>,
+    /// Намерение создать пустую оболочку `canterlot` в кластере compose записано до
+    /// создания: после сбоя посередине такая база признаётся своей, а любая другая нет.
+    #[serde(default)]
+    pub shell_intent: bool,
+    /// oid пустой оболочки `canterlot`, созданной этой операцией (после обмена она
+    /// называется `canterlot_failed_<op>`).
+    #[serde(default)]
+    pub shell_oid: Option<u32>,
+    /// oid служебной копии нативной базы (после обмена она называется `canterlot`).
+    #[serde(default)]
+    pub copy_oid: Option<u32>,
     /// Откуда взяты деревья прежних сборок PWA для слияния чанков.
     #[serde(default)]
     pub previous_web: Option<PathBuf>,

@@ -705,16 +705,37 @@ impl Job<'_> {
     }
 
     /// Возврат к нативной установке: база не тронута, службы поднимаются, обслуживание
-    /// снимается. Стек compose останавливается, если он успел подняться. Об успехе
-    /// сообщается только после проверки: иначе «нативный хаб работает» было бы догадкой.
-    async fn to_native(&self, rec: &mut OpRecord, reason: String) -> Result<(), CtlError> {
+    /// снимается. Хаб compose останавливается и проверяется до любого шага, который
+    /// мог бы поднять нативный: два хаба на одной базе никогда не работают вместе.
+    /// Об успехе сообщается только после проверки: иначе «нативный хаб работает» было бы
+    /// догадкой. Возвращает ручные шаги для копии базы, которую удалить не вышло.
+    async fn return_to_native(&self, rec: &mut OpRecord) -> Result<Vec<String>, CtlError> {
         let mut problems = Vec::new();
-        if let Err(err) = run_ok(self.runner, "compose down", compose(self.layout, &["down"])).await
-        {
-            problems.push(format!(
-                "the compose stack did not stop ({err}); stop it by hand: docker compose -f {}/compose.yaml down",
-                self.layout.compose_dir().display()
-            ));
+        let mut leftovers = Vec::new();
+        let compose_file = self.layout.compose_dir().join("compose.yaml");
+        if self.compose_touched(rec) {
+            if let Err(err) = self.stop_compose_hub().await {
+                rec.details.manual = vec![
+                    format!(
+                        "the compose hub did not stop ({err}); the native hub was NOT started, so that two hubs never share the database"
+                    ),
+                    format!(
+                        "stop it by hand: docker compose -f {} stop hub caddy; then run `canterlot adopt abort` again",
+                        compose_file.display()
+                    ),
+                ];
+                let _ = self.checkpoint(rec);
+                return Err(CtlError::Ambiguous(rec.clone()));
+            }
+            leftovers = self.cleanup_compose_copy(rec).await;
+            if let Err(err) =
+                run_ok(self.runner, "compose down", compose(self.layout, &["down"])).await
+            {
+                problems.push(format!(
+                    "the compose stack did not stop ({err}); stop it by hand: docker compose -f {} down",
+                    compose_file.display()
+                ));
+            }
         }
         for (unit, label) in [
             (NATIVE_PG_UNIT, "postgresql"),
@@ -744,13 +765,113 @@ impl Job<'_> {
             problems.push(format!("the maintenance flag was not cleared: {err}"));
         }
         if problems.is_empty() {
-            rec.traffic = Traffic::Admitted;
-            self.finish(rec, OpResult::FailedBeforeChange { reason })
+            Ok(leftovers)
         } else {
+            problems.extend(leftovers);
             rec.details.manual = problems;
             let _ = self.checkpoint(rec);
             Err(CtlError::Ambiguous(rec.clone()))
         }
+    }
+
+    async fn to_native(&self, rec: &mut OpRecord, reason: String) -> Result<(), CtlError> {
+        let leftovers = self.return_to_native(rec).await?;
+        rec.traffic = Traffic::Admitted;
+        if leftovers.is_empty() {
+            return self.finish(rec, OpResult::FailedBeforeChange { reason });
+        }
+        let mut steps = vec![format!(
+            "The adopt failed ({reason}); the native installation is running again, but a copy of the database was left in the compose cluster:"
+        )];
+        steps.extend(leftovers);
+        self.finish(rec, OpResult::NeedsOwner { steps })
+    }
+
+    /// Стек compose мог быть поднят этой операцией: с фазы `postgres` или раньше, чем
+    /// записан кластер.
+    fn compose_touched(&self, rec: &OpRecord) -> bool {
+        rec.details.adopt.compose_system_identifier.is_some()
+            || rec.history.iter().any(|(_, phase)| {
+                matches!(
+                    phase.as_str(),
+                    "postgres"
+                        | "restore"
+                        | "identity"
+                        | "recreate"
+                        | "probe"
+                        | "switchback"
+                        | "awaiting_admit"
+                        | "admit"
+                )
+            })
+    }
+
+    /// Останавливает хаб и Caddy compose и проверяет, что оба не работают: хаб держит
+    /// соединения с базой, а Caddy — порт, который вернётся нативному хабу.
+    async fn stop_compose_hub(&self) -> Result<(), CtlError> {
+        run_ok(
+            self.runner,
+            "compose stop",
+            compose(self.layout, &["stop", "hub", "caddy"]),
+        )
+        .await?;
+        let running = run_ok(
+            self.runner,
+            "compose ps",
+            compose(
+                self.layout,
+                &["ps", "--status", "running", "--quiet", "hub", "caddy"],
+            ),
+        )
+        .await?;
+        if !stdout(&running).is_empty() {
+            return Err(CtlError::NotReady(
+                "the compose hub is still running after stop".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Уборка копии базы: postgres compose поднимается на время уборки, даже если стек
+    /// успел остановиться; кластер сверяется с записанным до любого `DROP`.
+    async fn cleanup_compose_copy(&self, rec: &OpRecord) -> Vec<String> {
+        let a = &rec.details.adopt;
+        let Some(expected) = a.compose_system_identifier.clone() else {
+            return Vec::new();
+        };
+        if a.shell_oid.is_none() && a.copy_oid.is_none() && !a.shell_intent {
+            return Vec::new();
+        }
+        let file = self.layout.compose_dir().join("compose.yaml");
+        let cannot = |why: String| {
+            vec![format!(
+                "the compose postgres could not be reached to remove the copy of the database ({why}); start it (docker compose -f {} up -d postgres) and drop `canterlot` and the `canterlot_restore_*` and `canterlot_failed_*` databases that this adopt created",
+                file.display()
+            )]
+        };
+        if let Err(err) = run_ok(
+            self.runner,
+            "compose up postgres",
+            compose(self.layout, &["up", "-d", "postgres"]),
+        )
+        .await
+        {
+            return cannot(err.to_string());
+        }
+        if let Err(err) = self.wait_postgres().await {
+            return cannot(err.to_string());
+        }
+        match db::system_identifier(self.runner, self.layout).await {
+            Ok(now) if now == expected => {}
+            Ok(_) => {
+                return vec![
+                    "the compose postgres is not the cluster this adopt created; no database was dropped, check it by hand"
+                        .into(),
+                ];
+            }
+            Err(err) => return cannot(err.to_string()),
+        }
+        self.drop_owned_databases(rec).await
     }
 
     async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
@@ -895,11 +1016,6 @@ impl Job<'_> {
         rec.details.failed_db = Some(failed.as_str().to_owned());
         let marker = self.restore_marker(rec);
         self.checkpoint(rec)?;
-        let password = self
-            .native
-            .as_ref()
-            .map(|native| native.db.password.clone())
-            .ok_or(CtlError::AdoptNoNative)?;
         let result = async {
             // Кластер compose тот же, что записан: иначе удалять в нём базы нельзя.
             let now = db::system_identifier(self.runner, self.layout).await?;
@@ -916,10 +1032,30 @@ impl Job<'_> {
             let names = [LIVE_DB, restore.as_str(), failed.as_str()];
             let oids = db::oids(self.runner, self.layout, &names).await?;
             if oids.contains_key(failed.as_str()) && !oids.contains_key(restore.as_str()) {
-                // Сбой после обмена до маркера: живая база уже перенесённая.
+                // Сбой после обмена до маркера: живая база должна быть той копией, а
+                // служебная — той оболочкой, что создала эта операция.
+                let a = &rec.details.adopt;
+                let swapped = a.copy_oid.is_some()
+                    && oids.get(LIVE_DB).copied() == a.copy_oid
+                    && oids.get(failed.as_str()).copied() == a.shell_oid;
+                if !swapped {
+                    return Err(self.ambiguous_err(
+                        rec,
+                        "the compose databases after the swap are not the ones this operation created; inspect them by hand",
+                    ));
+                }
                 return fsx::write_atomic_mode(&marker, b"restored\n", 0o644);
             }
-            if oids.contains_key(restore.as_str()) {
+            if let Some(&oid) = oids.get(restore.as_str()) {
+                if rec.details.adopt.copy_oid.is_some_and(|copy| copy != oid) {
+                    return Err(self.ambiguous_err(
+                        rec,
+                        &format!(
+                            "{} is not the database this operation created; inspect it by hand",
+                            restore.as_str()
+                        ),
+                    ));
+                }
                 if rec.details.adopt.restore_finished {
                     // Запись утверждает, что `pg_restore` дошёл до конца: копия
                     // принимается только при полном совпадении с нативной базой.
@@ -934,57 +1070,38 @@ impl Job<'_> {
                                 ),
                             )
                         })?;
-                    db::swap(self.runner, self.layout, &restore, &failed).await?;
-                    fsx::write_atomic_mode(&marker, b"restored\n", 0o644)?;
-                    let _ = db::drop_scratch(self.runner, self.layout, &failed).await;
+                    self.swap_in(rec, &restore, &failed, &marker).await?;
                     return Ok(());
                 }
                 // Остаток прерванного восстановления: любая недолитая таблица делает
-                // его непригодным, поэтому он удаляется и восстанавливается заново.
-                db::drop_scratch(self.runner, self.layout, &restore).await?;
+                // его непригодным. Имя несёт идентификатор этой операции, поэтому база
+                // своя; она удаляется и восстанавливается заново.
+                db::drop_if_oid(self.runner, self.layout, restore.as_str(), oid).await?;
+                let left = db::oids(self.runner, self.layout, &[restore.as_str()]).await?;
+                if left.contains_key(restore.as_str()) {
+                    return Err(self.ambiguous_err(
+                        rec,
+                        &format!("{} could not be dropped; drop it by hand", restore.as_str()),
+                    ));
+                }
+                rec.details.adopt.copy_oid = None;
+                self.checkpoint(rec)?;
             }
-            // Живая база в кластере compose создана этой операцией и пуста.
-            let oids = db::oids(self.runner, self.layout, &[LIVE_DB]).await?;
-            if !oids.contains_key(LIVE_DB) {
-                run_ok(
-                    self.runner,
-                    "psql create role",
-                    psql(self.layout, "postgres", &install::role_sql(&password)?),
-                )
-                .await?;
-            }
-            // Пустая оболочка предполагается, а не проверяется: хаб, уже написавший
-            // в базу, не должен быть переименован и брошен.
-            let live_tables = db::table_count(self.runner, self.layout, LIVE_DB).await?;
-            if live_tables != 0 {
-                return Err(self.ambiguous_err(
-                    rec,
-                    &format!(
-                        "the compose database already has {live_tables} table(s); refusing to swap it out; stop the stack and inspect it"
-                    ),
-                ));
-            }
-            // Служебные базы прежних попыток только занимают место; имена проверены типом.
-            for old in db::scratch_databases(
-                self.runner,
-                self.layout,
-                &[restore.as_str(), failed.as_str()],
-            )
-            .await?
-            {
-                let _ = db::drop_scratch(self.runner, self.layout, &old).await;
-            }
+            self.ensure_shell(rec).await?;
             db::create_scratch(self.runner, self.layout, &restore).await?;
+            let created = db::oids(self.runner, self.layout, &[restore.as_str()]).await?;
+            let copy = created.get(restore.as_str()).copied().ok_or_else(|| {
+                CtlError::BadOutput("the restore database was not created".into())
+            })?;
+            rec.details.adopt.copy_oid = Some(copy);
+            self.checkpoint(rec)?;
             db::restore_into(self.runner, self.layout, &dump, &restore).await?;
             // Точка «восстановление дошло до конца»: без неё остаток служебной базы
             // с недолитыми таблицами нельзя отличить от полной копии.
             rec.details.adopt.restore_finished = true;
             self.checkpoint(rec)?;
             self.verify_restored(&restore, &source, rec).await?;
-            db::swap(self.runner, self.layout, &restore, &failed).await?;
-            fsx::write_atomic_mode(&marker, b"restored\n", 0o644)?;
-            // Пустая оболочка прежней базы больше не нужна; имя проверено типом.
-            let _ = db::drop_scratch(self.runner, self.layout, &failed).await;
+            self.swap_in(rec, &restore, &failed, &marker).await?;
             Ok(())
         }
         .await;
@@ -992,6 +1109,175 @@ impl Job<'_> {
             Ok(()) => self.advance(rec, "identity"),
             Err(err) => self.to_native(rec, format!("restore failed: {err}")).await,
         }
+    }
+
+    /// Пустая оболочка `canterlot` в кластере compose, созданная этой операцией. Чужая
+    /// база с тем же именем не принимается: она не меняется и не удаляется.
+    async fn ensure_shell(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let password = self
+            .native
+            .as_ref()
+            .map(|native| native.db.password.clone())
+            .ok_or(CtlError::AdoptNoNative)?;
+        let live = db::oids(self.runner, self.layout, &[LIVE_DB])
+            .await?
+            .get(LIVE_DB)
+            .copied();
+        match (live, rec.details.adopt.shell_oid) {
+            (Some(live), Some(shell)) if live == shell => {}
+            (Some(live), None) if rec.details.adopt.shell_intent => {
+                // Сбой между созданием и записью oid: намерение записано до создания,
+                // поэтому пустая база с этим именем создана нами.
+                rec.details.adopt.shell_oid = Some(live);
+                self.checkpoint(rec)?;
+            }
+            (Some(_), _) => {
+                return Err(self.ambiguous_err(
+                    rec,
+                    "the compose cluster already holds a database `canterlot` that this operation did not create; adopt does not touch it: move or drop it, then start over",
+                ));
+            }
+            (None, _) => {
+                rec.details.adopt.shell_intent = true;
+                rec.details.adopt.shell_oid = None;
+                self.checkpoint(rec)?;
+                run_ok(
+                    self.runner,
+                    "psql create role",
+                    psql(self.layout, "postgres", &install::role_sql(&password)?),
+                )
+                .await?;
+                let created = db::oids(self.runner, self.layout, &[LIVE_DB])
+                    .await?
+                    .get(LIVE_DB)
+                    .copied()
+                    .ok_or_else(|| {
+                        CtlError::BadOutput("the compose database was not created".into())
+                    })?;
+                rec.details.adopt.shell_oid = Some(created);
+                self.checkpoint(rec)?;
+            }
+        }
+        let objects = db::user_objects(self.runner, self.layout, LIVE_DB).await?;
+        if objects != 0 {
+            return Err(self.ambiguous_err(
+                rec,
+                &format!(
+                    "the compose database already holds {objects} object(s); refusing to swap it out; stop the stack and inspect it"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Обмен имён. Сразу перед ним проверяется, что живая база — всё ещё пустая
+    /// оболочка этой операции, а служебная — её копия.
+    async fn swap_in(
+        &self,
+        rec: &mut OpRecord,
+        restore: &crate::db::ScratchDb,
+        failed: &crate::db::ScratchDb,
+        marker: &Path,
+    ) -> Result<(), CtlError> {
+        let oids = db::oids(self.runner, self.layout, &[LIVE_DB, restore.as_str()]).await?;
+        let a = &rec.details.adopt;
+        let shell_ok = a.shell_oid.is_some() && oids.get(LIVE_DB).copied() == a.shell_oid;
+        let copy_ok = a.copy_oid.is_some() && oids.get(restore.as_str()).copied() == a.copy_oid;
+        if !shell_ok || !copy_ok {
+            return Err(self.ambiguous_err(
+                rec,
+                "the compose databases changed since this operation created them; refusing to swap",
+            ));
+        }
+        let objects = db::user_objects(self.runner, self.layout, LIVE_DB).await?;
+        if objects != 0 {
+            return Err(self.ambiguous_err(
+                rec,
+                &format!(
+                    "the compose database `canterlot` holds {objects} object(s) now; refusing to swap it out"
+                ),
+            ));
+        }
+        db::swap(self.runner, self.layout, restore, failed).await?;
+        fsx::write_atomic_mode(marker, b"restored\n", 0o644)?;
+        // Пустая оболочка прежней базы больше не нужна: её oid записан.
+        if let Some(shell) = rec.details.adopt.shell_oid
+            && let Err(err) =
+                db::drop_if_oid(self.runner, self.layout, failed.as_str(), shell).await
+        {
+            rec.details.warnings.push(format!(
+                "the empty database {} was left in the compose cluster ({err}); drop it by hand",
+                failed.as_str()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Удаляет в кластере compose только базы, чьё происхождение от этой операции
+    /// доказано её записанными oid. Всё остальное остаётся на месте; возвращаются ручные
+    /// шаги для того, что должно было исчезнуть, но осталось.
+    async fn drop_owned_databases(&self, rec: &OpRecord) -> Vec<String> {
+        let (Ok(restore), Ok(failed)) = (
+            crate::db::ScratchDb::restore(&rec.id),
+            crate::db::ScratchDb::failed(&rec.id),
+        ) else {
+            return Vec::new();
+        };
+        let a = &rec.details.adopt;
+        let file = self.layout.compose_dir().join("compose.yaml");
+        let hand = |name: &str| {
+            format!(
+                "drop the database `{name}` of the compose cluster by hand: docker compose -f {} exec postgres psql -U postgres -c 'drop database \"{name}\"'",
+                file.display()
+            )
+        };
+        let names = [LIVE_DB, restore.as_str(), failed.as_str()];
+        let found = match db::oids(self.runner, self.layout, &names).await {
+            Ok(found) => found,
+            Err(err) => {
+                return vec![format!(
+                    "the databases of the compose cluster could not be listed ({err}); check for `canterlot`, {} and {} and drop what this adopt created",
+                    restore.as_str(),
+                    failed.as_str()
+                )];
+            }
+        };
+        let mut left = Vec::new();
+        for (name, oid) in found {
+            let owned = if name == LIVE_DB {
+                // Копия нативной базы после обмена, либо оболочка, в которую никто не писал.
+                Some(oid) == a.copy_oid
+                    || (Some(oid) == a.shell_oid
+                        && db::user_objects(self.runner, self.layout, LIVE_DB)
+                            .await
+                            .is_ok_and(|objects| objects == 0))
+            } else if name == restore.as_str() {
+                // Имя несёт идентификатор операции; записанный oid, если он есть, совпадает.
+                a.copy_oid.is_none_or(|copy| copy == oid)
+            } else {
+                a.shell_oid == Some(oid)
+            };
+            if !owned {
+                // Чужая или тронутая база: не удаляется. Тронутая оболочка названа,
+                // чужую молча оставляем.
+                if Some(oid) == a.shell_oid {
+                    left.push(format!(
+                        "the compose database `{name}` was created by this adopt but is not empty now; it was kept: {}",
+                        hand(&name)
+                    ));
+                }
+                continue;
+            }
+            if let Err(err) = db::drop_if_oid(self.runner, self.layout, &name, oid).await {
+                left.push(format!("`{name}` was not dropped ({err}); {}", hand(&name)));
+                continue;
+            }
+            match db::oids(self.runner, self.layout, &[name.as_str()]).await {
+                Ok(after) if !after.contains_key(&name) => {}
+                _ => left.push(format!("`{name}` is still there; {}", hand(&name))),
+            }
+        }
+        left
     }
 
     /// Полнота восстановленной копии: тождество установки, строки миграций и построчные
@@ -1890,77 +2176,29 @@ impl Job<'_> {
         if rec.details.adopt.committed || rec.phase == "admitted" {
             return Err(CtlError::ForwardOnly);
         }
-        self.advance(rec, "abort")?;
-        // Копия базы из окна возврату не нужна: нативная база не тронута. Без уборки
-        // повторный перенос упёрся бы в непустую базу compose и отказал бы. Кластер
-        // поднимается на время уборки, даже если стек успел остановиться.
-        if let Some(expected) = rec.details.adopt.compose_system_identifier.clone() {
-            let _ = run_ok(
-                self.runner,
-                "compose up postgres",
-                compose(self.layout, &["up", "-d", "postgres"]),
-            )
-            .await;
-            let _ = self.wait_postgres().await;
-            if let Ok(now) = db::system_identifier(self.runner, self.layout).await
-                && now == expected
-            {
-                for old in db::scratch_databases(self.runner, self.layout, &[]).await? {
-                    let _ = db::drop_scratch(self.runner, self.layout, &old).await;
-                }
-                let _ = run_ok(
-                    self.runner,
-                    "psql drop abandoned copy",
-                    psql(
-                        self.layout,
-                        "postgres",
-                        &format!("drop database if exists \"{LIVE_DB}\";\n"),
-                    ),
-                )
-                .await;
-            }
+        if rec.phase != "abort" {
+            self.advance(rec, "abort")?;
         }
-        // Сбой остановки стека оставляет запись на фазе abort: повтор доводит возврат.
-        run_ok(self.runner, "compose down", compose(self.layout, &["down"])).await?;
-        web::clear_maintenance(self.layout)?;
-        run_ok(
-            self.runner,
-            "systemctl start postgresql",
-            cmd("systemctl", &["start", NATIVE_PG_UNIT]),
-        )
-        .await?;
-        run_ok(
-            self.runner,
-            "systemctl start canterlot-hub",
-            cmd("systemctl", &["start", NATIVE_HUB_UNIT]),
-        )
-        .await?;
-        for (unit, label) in [
-            (NATIVE_PG_UNIT, "postgresql"),
-            (NATIVE_HUB_UNIT, "canterlot-hub"),
-        ] {
-            run_ok(
-                self.runner,
-                "systemctl is-active",
-                cmd("systemctl", &["is-active", unit]),
-            )
-            .await
-            .map_err(|err| {
-                CtlError::Other(format!(
-                    "native_start_failed: {label} is not active after start: {err}"
-                ))
-            })?;
-        }
+        // Сбой остановки хаба compose или запуска нативных юнитов оставляет запись на
+        // фазе abort с ручными шагами: повтор доводит возврат.
+        let leftovers = self.return_to_native(rec).await?;
         rec.traffic = Traffic::Admitted;
         // Тождество нативной базы здесь не записывается: `canterlot update` живёт в
         // compose, а сюда установка вернулась, и запись не должна вводить его в заблуждение.
         self.advance(rec, "aborted")?;
-        self.finish(
-            rec,
-            OpResult::Aborted {
-                reason: "the native installation is running again; switch the front proxy back and run the proxy check".into(),
-            },
-        )
+        if leftovers.is_empty() {
+            return self.finish(
+                rec,
+                OpResult::Aborted {
+                    reason: "the native installation is running again; switch the front proxy back and run the proxy check".into(),
+                },
+            );
+        }
+        let mut steps = vec![
+            "The native installation is running again; switch the front proxy back and run the proxy check. A copy of the database was left in the compose cluster:".to_owned(),
+        ];
+        steps.extend(leftovers);
+        self.finish(rec, OpResult::NeedsOwner { steps })
     }
 }
 
