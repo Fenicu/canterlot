@@ -134,6 +134,20 @@ describe("выбор модели", () => {
     expect(current.map((row) => row.dataset.model)).toEqual(["opencode-go/spark"]);
   });
 
+  it("большой провайдер делится по вендору в заголовках групп", async () => {
+    const big = [
+      ...Array.from({ length: 11 }, (_, n) => option(`openrouter/anthropic/m${n}`, `Anthropic ${n}`)),
+      ...Array.from({ length: 11 }, (_, n) => option(`openrouter/google/g${n}`, `Google ${n}`)),
+    ];
+    render({ options: [option("", "Выбрать"), ...big], value: "openrouter/google/g0" });
+    await open();
+    expect(groups().map((group) => group.heading)).toEqual([
+      "openrouter · google",
+      "openrouter · anthropic",
+    ]);
+    expect(groups()[0]!.ids).toHaveLength(11);
+  });
+
   it("ищет по названию и идентификатору все слова без учёта регистра", async () => {
     render();
     await open();

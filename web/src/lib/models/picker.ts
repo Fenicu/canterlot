@@ -12,6 +12,8 @@ export interface ModelOption {
 export interface ModelGroup {
   /** Часть идентификатора до первого `/`; пусто у идентификаторов без провайдера. */
   provider: string;
+  /** Вендор внутри большого провайдера: вторая часть `provider/vendor/model`. */
+  vendor?: string;
   items: ModelOption[];
 }
 
@@ -33,6 +35,15 @@ export function searchModels(options: ModelOption[], query: string): ModelOption
 
 const providerOf = (id: string): string => (id.includes('/') ? id.slice(0, id.indexOf('/')) : '');
 
+const vendorOf = (id: string, provider: string): string | undefined => {
+  if (!provider) return undefined;
+  const rest = id.slice(provider.length + 1);
+  return rest.includes('/') ? rest.slice(0, rest.indexOf('/')) : undefined;
+};
+
+/** Провайдер, у которого больше стольки моделей, делится по вендорам. */
+const SPLIT_ABOVE = 20;
+
 /** Пункты без провайдера, за ними провайдер текущей модели, остальные по алфавиту. */
 export function groupModels(options: ModelOption[], current: string): ModelGroup[] {
   const groups = new Map<string, ModelOption[]>();
@@ -42,11 +53,33 @@ export function groupModels(options: ModelOption[], current: string): ModelGroup
     if (items) items.push(option);
     else groups.set(provider, [option]);
   }
-  const first = providerOf(current);
-  const rank = (provider: string): number => (provider === '' ? 0 : provider === first ? 1 : 2);
+  const firstProvider = providerOf(current);
+  const firstVendor = vendorOf(current, firstProvider);
+  const rank = (provider: string): number => (provider === '' ? 0 : provider === firstProvider ? 1 : 2);
   return [...groups]
     .sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
-    .map(([provider, items]) => ({ provider, items }));
+    .flatMap(([provider, items]): ModelGroup[] => {
+      const vendors = new Map<string, ModelOption[]>();
+      const plain: ModelOption[] = [];
+      for (const item of items) {
+        const vendor = vendorOf(item.value, provider);
+        if (!vendor) {
+          plain.push(item);
+          continue;
+        }
+        const known = vendors.get(vendor);
+        if (known) known.push(item);
+        else vendors.set(vendor, [item]);
+      }
+      if (items.length <= SPLIT_ABOVE || vendors.size === 0) return [{ provider, items }];
+      const vendorRank = (vendor: string): number =>
+        provider === firstProvider && vendor === firstVendor ? 0 : 1;
+      const ordered: ModelGroup[] = [...vendors]
+        .sort(([a], [b]) => vendorRank(a) - vendorRank(b) || a.localeCompare(b))
+        .map(([vendor, entries]) => ({ provider, vendor, items: entries }));
+      if (plain.length > 0) ordered.push({ provider, items: plain });
+      return ordered;
+    });
 }
 
 function stored(harness: string): string[] {

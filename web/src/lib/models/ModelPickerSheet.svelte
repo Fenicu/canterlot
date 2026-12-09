@@ -30,7 +30,11 @@
   const found = $derived(searchModels(choices, query));
   const sections = $derived([
     ...(query.trim() === '' && recent.length > 0 ? [{ key: 'recent', heading: 'Недавние', items: recent }] : []),
-    ...groupModels(found, current).map((group) => ({ key: `provider:${group.provider}`, heading: group.provider, items: group.items }))
+    ...groupModels(found, current).map((group) => ({
+      key: `provider:${group.provider}${group.vendor ? `:vendor:${group.vendor}` : ''}`,
+      heading: group.provider ? `${group.provider}${group.vendor ? ` · ${group.vendor}` : ''}` : '',
+      items: group.items
+    }))
   ]);
 
   function choose(next: string) {
