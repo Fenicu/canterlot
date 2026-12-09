@@ -3,23 +3,37 @@
 
 use axum::http::Method;
 use canterlot_hub::{
+    config::HubTimers,
     delivery::{
         dispatch::{self, DispatchOutcome, GateInputs},
         receipts::{ApplyOutcome, InputReceipt, apply_input_receipt},
     },
     executions,
+    grpc::PROTOCOL_VERSION,
+    http,
     model::ExecutionState,
     outbox::{CommandRow, claim_for_send_with_capabilities},
-    session::{CAPABILITY_FORK_AT_V1, TestLease},
-    testkit::{self, TestResponse},
+    session::{CAPABILITY_FORK_AT_V1, TestLease, fork_at_capability},
+    testkit::{self, TestClient, TestResponse},
 };
-use canterlot_proto::worker::v1::{ForkCut, InputAccepted};
+use canterlot_proto::worker::v1::{
+    ControlUp, ForkCut, Hello, HelloReply, InputAccepted, StreamKind, control_down, control_up,
+    hello_reply, worker_control_client,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{
+    Request,
+    transport::{Certificate, ClientTlsConfig, Endpoint},
+};
 use uuid::Uuid;
 
 use crate::support::cases::{Snapshot, restore, run_cases};
 use crate::support::task9::Fixture;
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const NATIVE_MODEL: &str = "claude-test";
 const NATIVE_SESSION: &str = "5f0c1a52-0000-7000-8000-000000000001";
@@ -61,6 +75,15 @@ impl Native {
             .state
             .registry
             .connect_for_tests(f.machine, &claude_caps());
+        Self::seed(f, Some(lease)).await
+    }
+
+    /// Источник без подставленного соединения: возможности приходят настоящим `Hello`.
+    async fn with_fixture(f: Fixture) -> Self {
+        Self::seed(f, None).await
+    }
+
+    async fn seed(f: Fixture, lease: Option<TestLease>) -> Self {
         sqlx::query(
             "update machines set availability='available',limits_ok=true,
                     worktree_root='/data/worktrees' where id=$1",
@@ -118,7 +141,7 @@ impl Native {
             id,
             execution,
             input: input_id,
-            _lease: Some(lease),
+            _lease: lease,
         }
     }
 
@@ -1593,6 +1616,88 @@ async fn record_fork_cut_in_tx_checks(pool: PgPool) {
     ))
     .await;
     assert_eq!(count(n.f.pool.clone(), n.input).await, 0);
+}
+
+/// Настоящее рукопожатие: возможности нативного форка приходят в `Hello`, остаются в
+/// реестре и доходят до решения о ветке. Подставленное соединение (`connect_for_tests`)
+/// эту дорогу не проверяет: оно минует фильтр хаба.
+#[tokio::test]
+async fn a_real_hello_negotiates_native_fork_up_to_the_branch_decision() -> TestResult {
+    let pool = testkit::db().await;
+    let hub = testkit::spawn_test_hub_http(
+        pool.clone(),
+        HubTimers::default(),
+        testkit::test_http_config(),
+    )
+    .await;
+    let mut f = Fixture::new(pool.clone()).await;
+    f.client = TestClient::in_process(http::router(hub.app().clone())).as_owner();
+    let machine = f.machine;
+    let n = Native::with_fixture(f).await;
+
+    let hello = Hello {
+        installation_id: hub.installation.installation_id.to_string(),
+        machine_id: machine.to_string(),
+        restore_generation: hub.installation.restore_generation.to_string(),
+        protocol_version: PROTOCOL_VERSION,
+        connection_id: Uuid::now_v7().to_string(),
+        cj_journal_id: Uuid::now_v7().to_string(),
+        boot_id: Uuid::now_v7().to_string(),
+        stream_kind: StreamKind::Control as i32,
+        optional_capabilities: claude_caps()
+            .into_iter()
+            .chain([fork_at_capability("codex")])
+            .collect(),
+        ..Default::default()
+    };
+    let token = canterlot_hub::machines::rotate_token(&pool, machine, false, true)
+        .await?
+        .unwrap();
+    let endpoint = Endpoint::from_shared(format!("https://{}", hub.addr))?.tls_config(
+        ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(&hub.pki.ca_pem))
+            .domain_name("localhost"),
+    )?;
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(ControlUp {
+        msg: Some(control_up::Msg::Hello(hello)),
+    })
+    .await?;
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse()?);
+    let mut client = worker_control_client::WorkerControlClient::new(endpoint.connect().await?);
+    let mut control = client.control(req).await?.into_inner();
+    let reply = control.message().await?.expect("hello reply");
+    let Some(control_down::Msg::HelloReply(HelloReply {
+        result: Some(hello_reply::Result::Accepted(accepted)),
+    })) = reply.msg
+    else {
+        panic!("hello not accepted: {reply:?}");
+    };
+    for harness in ["claude_code", "codex"] {
+        let capability = fork_at_capability(harness);
+        assert!(
+            accepted.capabilities.contains(&capability),
+            "the hub dropped {capability}: {:?}",
+            accepted.capabilities
+        );
+        assert!(
+            hub.registry.has_capability(machine, &capability),
+            "the registry lost {capability}"
+        );
+    }
+
+    // Та же согласованная возможность доходит до решения о ветке.
+    let response = n.create(n.body(n.input, "продолжай")).await;
+    assert_eq!(response.status, 201, "{:?}", response.body);
+    let branch = id_of(&response.json::<Value>()["conversation_id"]);
+    assert_eq!(n.path(branch).await, ("native".into(), String::new()));
+
+    drop(control);
+    hub.shutdown.send(()).unwrap();
+    hub.join.await??;
+    Ok(())
 }
 
 #[tokio::test]

@@ -1627,6 +1627,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_negotiated_fork_capabilities_are_the_worker_names() {
+        for (harness, known) in [
+            (
+                "claude_code",
+                crate::session::CAPABILITY_FORK_AT_V1_CLAUDE_CODE,
+            ),
+            ("codex", crate::session::CAPABILITY_FORK_AT_V1_CODEX),
+        ] {
+            assert_eq!(crate::session::fork_at_capability(harness), known);
+        }
+    }
+
+    #[test]
     fn a_cut_inside_a_code_block_reopens_it() {
         let full = format!("```\n{}```\n\nконец", "строка кода\n".repeat(8_000));
         let (excerpt, truncated) = capped(full);

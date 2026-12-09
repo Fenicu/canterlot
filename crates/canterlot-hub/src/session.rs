@@ -93,6 +93,12 @@ pub const CAPABILITY_FORGET_CONVERSATION_V1: &str = "forget_conversation_v1";
 /// возможность целиком.
 pub const CAPABILITY_FORK_AT_V1: &str = "fork_at_v1";
 
+/// Строки нативного форка в том виде, в каком их объявляет воркер. Список возможностей хаба
+/// хранит `&'static str`, поэтому строки выписаны рядом с префиксом, а тест сверяет их с
+/// [`fork_at_capability`]: разойтись молча они не могут.
+pub const CAPABILITY_FORK_AT_V1_CLAUDE_CODE: &str = "fork_at_v1:claude_code";
+pub const CAPABILITY_FORK_AT_V1_CODEX: &str = "fork_at_v1:codex";
+
 /// Возможность нативного форка для одного харнесса.
 pub fn fork_at_capability(harness: &str) -> String {
     format!("{CAPABILITY_FORK_AT_V1}:{harness}")
