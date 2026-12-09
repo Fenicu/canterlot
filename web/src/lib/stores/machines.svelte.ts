@@ -205,8 +205,7 @@ export class MachinesStore {
 			const machine = this.items.get(event.payload.machine_id);
 			if (!machine) return;
 			const kept = machine.warnings.filter(warning => !warning.endsWith('_journal_stopped') && !warning.endsWith('_journal_sealed'));
-			const sealed = new Set(event.payload.sealed);
-			const warnings = event.payload.stopped.map(kind => `${kind}_journal_${sealed.has(kind) ? 'sealed' : 'stopped'}`);
+			const warnings = event.payload.stopped.map(kind => `${kind}_journal_${event.payload.sealed.includes(kind) ? 'sealed' : 'stopped'}`);
 			this.items.set(machine.id, { ...machine, warnings: [...kept, ...warnings] });
 			return;
 		}
