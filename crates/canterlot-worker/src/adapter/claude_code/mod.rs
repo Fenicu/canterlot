@@ -2123,4 +2123,36 @@ mod fork_cut_tests {
         // Чужой команды в записи нет.
         assert_eq!(parent_of_command(&path, "third"), None);
     }
+
+    #[test]
+    fn a_relaunch_before_the_first_turn_repeats_the_fork_and_after_it_resumes() {
+        let mut adapter = ClaudeCodeAdapter::new(
+            ClaudeCodeConfig::default(),
+            PathBuf::from("/tmp/exec"),
+            Duration::from_secs(1),
+        );
+        let child = Uuid::now_v7();
+        adapter.native_id = child.to_string();
+        adapter.fork_parent = Some("source".into());
+        adapter.fork_cut = Some("cut".into());
+        // До init беседа ещё не записана: повторяем тот же форк с тем же id.
+        match adapter.relaunch_session() {
+            SessionArg::Fork {
+                parent,
+                new_id,
+                cut,
+            } => {
+                assert_eq!(parent, "source");
+                assert_eq!(new_id, Some(child));
+                assert_eq!(cut.as_deref(), Some("cut"));
+            }
+            _ => panic!("before the first turn the fork is repeated"),
+        }
+        // После init рецепт израсходован: продолжается своя сессия.
+        adapter.initialized = true;
+        assert!(matches!(
+            adapter.relaunch_session(),
+            SessionArg::Resume(id) if id == child.to_string()
+        ));
+    }
 }

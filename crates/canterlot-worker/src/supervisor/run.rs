@@ -4705,6 +4705,8 @@ mod tests {
         goal_outcome: Option<crate::adapter::GoalCommandOutcome>,
         /// Точка разреза, которую адаптер назовёт для принятого ввода.
         fork_cut: Option<String>,
+        /// Тексты, ушедшие в адаптер.
+        transmit_texts: Vec<String>,
     }
 
     struct StubAdapter {
@@ -4752,11 +4754,10 @@ mod tests {
             input: &Transmission,
             _group: &dyn Containment,
         ) -> TransmitOutcome {
-            self.state
-                .lock()
-                .unwrap()
-                .transmit_calls
-                .push(input.command_id);
+            let mut state = self.state.lock().unwrap();
+            state.transmit_calls.push(input.command_id);
+            state.transmit_texts.push(input.text.clone());
+            drop(state);
             if self.state.lock().unwrap().transmit_queued {
                 return TransmitOutcome::Transmitting;
             }
@@ -6382,6 +6383,83 @@ mod tests {
             state.lock().unwrap().transmit_calls,
             vec![first.0, second.0]
         );
+    }
+
+    #[tokio::test]
+    async fn the_first_branch_delivery_names_the_new_working_directory_once() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.fork_workdir_note = true;
+        supervisor.workdir = Some("/srv/branch".into());
+        queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        let first = state.lock().unwrap().transmit_texts[0].clone();
+        assert!(
+            first.starts_with("[canterlot] This branch runs in a new working copy at /srv/branch."),
+            "{first}"
+        );
+        assert!(
+            first.contains("held input"),
+            "the owner words are kept: {first}"
+        );
+        // Второй доставке пометка не нужна.
+        supervisor
+            .on_adapter_event(AdapterEvent::RunFinished {
+                input_command_id: supervisor.active_turn.unwrap(),
+                usage: Vec::new(),
+                context_tokens: 0,
+                context_window_tokens: 0,
+                end: crate::adapter::RunEnd::Completed,
+                error_category: None,
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingInput,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(state.lock().unwrap().transmit_texts[1], "held input");
+    }
+
+    #[tokio::test]
+    async fn a_late_acceptance_also_carries_the_cut() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().fork_cut = Some("parent-uuid".into());
+        state.lock().unwrap().transmit_queued = true;
+        supervisor.harness = "codex".into();
+        supervisor.fork_pending = true;
+        supervisor.started = Some(CliStarted {
+            pid: 0,
+            start_ticks: 0,
+            native_conversation_id: "native".into(),
+        });
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        // Доказательство пришло позже срока: квитанция всё равно несёт точку.
+        supervisor
+            .on_adapter_event(AdapterEvent::InputAccepted {
+                command_id: first.0,
+            })
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let cut = bodies
+            .iter()
+            .find_map(|body| match body {
+                Body::InputAccepted(accepted) if accepted.command_id == first.0.to_string() => {
+                    accepted.fork_cut.clone()
+                }
+                _ => None,
+            })
+            .expect("late receipt with a cut");
+        assert_eq!(cut.harness, "codex");
+        assert_eq!(cut.cut, "parent-uuid");
+        assert!(!supervisor.fork_pending);
     }
 
     #[tokio::test]
