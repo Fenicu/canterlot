@@ -156,6 +156,8 @@ const FAILURES: Record<string, string> = {
   auth_required: "агенту нужна авторизация",
   provider_go_access:
     "подписка OpenCode Go не активна: приостановлена, истекла или закончилась, продлите её в OpenCode Console",
+  provider_region:
+    "модель недоступна в регионе, выбранном в настройках OpenCode: выберите другую модель или смените регион в настройках OpenCode",
   storage_failure: "ошибка хранилища на машине",
   supervisor_died: "процесс сопровождения завершился",
   admin_resolved: "закрыто администратором",

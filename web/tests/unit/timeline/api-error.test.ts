@@ -125,6 +125,24 @@ describe('timeline/apiError opencode', () => {
   });
 });
 
+describe('timeline/apiError region', () => {
+  it('a region refusal is its own kind for any provider', () => {
+    for (const text of [
+      'Ошибка OpenCode (provider.auth): RegionError: This model is not available in your country',
+      '403: API Error: User location is not supported for the API use',
+      'unsupported_country'
+    ]) {
+      expect(providerApiError(text, null), text).toMatchObject({ kind: 'region' });
+    }
+  });
+
+  it('an ordinary auth refusal stays an account problem', () => {
+    expect(
+      providerApiError('Ошибка OpenCode (provider.auth): invalid api key', 'opencode')
+    ).toMatchObject({ kind: 'account' });
+  });
+});
+
 describe('timeline/apiError non provider errors', () => {
   it('tool failures, adapter errors and owner stops are left alone', () => {
     for (const text of [

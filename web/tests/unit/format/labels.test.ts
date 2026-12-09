@@ -123,6 +123,16 @@ describe("format/labels", () => {
     );
   });
 
+  it("a region refusal has its own russian reason", () => {
+    const reason = "provider_region";
+    expect(failureLabel(reason)).not.toMatch(RAW);
+    expect(failureLabel(reason)).not.toBe(failureLabel("something_new"));
+    expect(failureLabel(reason)).toContain("настройках OpenCode");
+    expect(executionOutcomeLabel(reason)).not.toBe(
+      executionOutcomeLabel("something_new"),
+    );
+  });
+
   it("unknown_values_get_a_neutral_russian_fallback_never_the_raw_string", () => {
     const raw = "brand_new_value";
     for (const present of [

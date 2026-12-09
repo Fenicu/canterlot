@@ -2,10 +2,11 @@
 export type ProviderId = 'claude' | 'codex' | 'opencode';
 
 /**
- * `account` — вход или проверка аккаунта, `rate_limit` — 429 и упор в квоту,
- * `overloaded` — 529 и явная перегрузка, `server` — прочие 5xx, `api_other` — остальное.
+ * `account` — вход или проверка аккаунта, `region` — модель недоступна в регионе аккаунта,
+ * `rate_limit` — 429 и упор в квоту, `overloaded` — 529 и явная перегрузка, `server` — прочие 5xx,
+ * `api_other` — остальное.
  */
-export type ApiErrorKind = 'account' | 'rate_limit' | 'overloaded' | 'server' | 'api_other';
+export type ApiErrorKind = 'account' | 'region' | 'rate_limit' | 'overloaded' | 'server' | 'api_other';
 
 /** Разобранная ошибка API провайдера: вид, статус, ссылка действия и исходный текст. */
 export type ProviderApiError = {
@@ -57,6 +58,24 @@ function kindOfStatus(status: number): ApiErrorKind {
   if (status === 529) return 'overloaded';
   if (status >= 500) return 'server';
   return 'api_other';
+}
+
+/**
+ * Регион аккаунта, в котором провайдер не даёт модель. OpenCode сводит такой отказ (403) к
+ * `provider.auth`, поэтому текст проверяется раньше типа: вход тут в порядке, и предлагать его
+ * заново нельзя ни у одного провайдера.
+ */
+const REGION_TEXT = [
+  /regionerror/iu,
+  /not available in your country/iu,
+  /not available in your region/iu,
+  /unsupported_country/iu,
+  /country, region, or territory not supported/iu,
+  /user location is not supported/iu
+];
+
+function isRegionText(text: string): boolean {
+  return REGION_TEXT.some((pattern) => pattern.test(text));
 }
 
 const STATUS_LABEL = /\b(?:HTTP|status|code|API error)\s*[:/]?\s*(\d{3})\b/iu;
@@ -186,18 +205,23 @@ export function providerApiError(text: string, provider: ProviderId | null = nul
   if (!trimmed) return null;
   const owner = provider ?? providerFromText(trimmed);
   let found: Found | null;
-  switch (owner) {
-    case 'claude':
-      found = claudeError(trimmed, owner);
-      break;
-    case 'codex':
-      found = codexError(trimmed, owner);
-      break;
-    case 'opencode':
-      found = opencodeError(trimmed, owner);
-      break;
-    default:
-      found = genericError(trimmed);
+  // Регион важнее типа отказа: `provider.auth` у OpenCode и 403 у остальных значат не про вход.
+  if (isRegionText(trimmed)) {
+    found = { provider: owner, kind: 'region', status: statusOf(trimmed) };
+  } else {
+    switch (owner) {
+      case 'claude':
+        found = claudeError(trimmed, owner);
+        break;
+      case 'codex':
+        found = codexError(trimmed, owner);
+        break;
+      case 'opencode':
+        found = opencodeError(trimmed, owner);
+        break;
+      default:
+        found = genericError(trimmed);
+    }
   }
   if (!found) return null;
   return { ...found, href: linkIn(trimmed), text };

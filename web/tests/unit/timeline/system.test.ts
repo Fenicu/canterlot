@@ -466,6 +466,32 @@ describe('timeline/system api error', () => {
     ).toMatchObject({ title: 'OpenCode: нужен повторный вход' });
   });
 
+  it('a region refusal says that signing in again will not help', () => {
+    const region =
+      'Ошибка OpenCode (provider.auth): RegionError: This model is not available in your country';
+    expect(
+      apiErrorView(
+        { kind: 'error', text: region },
+        { id: 'opencode', provider: 'opencode' }
+      )
+    ).toMatchObject({
+      title: 'OpenCode: модель недоступна в регионе',
+      tone: 'danger',
+      reason:
+        'OpenCode не даёт эту модель в регионе, выбранном в настройках аккаунта. Вход заново не поможет: выберите другую модель или смените регион в настройках OpenCode, затем отправьте сообщение снова.'
+    });
+    expect(
+      apiErrorView(
+        { kind: 'error', text: '403: API Error: User location is not supported for the API use' },
+        HARNESS
+      )
+    ).toMatchObject({
+      title: 'Claude: модель недоступна в регионе',
+      reason:
+        'Провайдер не даёт эту модель в вашем регионе. Вход заново не поможет: выберите другую модель, затем отправьте сообщение снова.'
+    });
+  });
+
   it('a non provider error stays a notice inside the card', () => {
     for (const text of [
       'Ошибка Codex',
