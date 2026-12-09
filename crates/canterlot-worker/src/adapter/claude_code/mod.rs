@@ -781,29 +781,72 @@ impl ClaudeCodeAdapter {
     /// `parentUuid` записи сообщения N. Пустой или отсутствующий родитель значит, что N —
     /// первое сообщение родной сессии: точки разреза нет.
     fn transcript_parent(&self, command_id: &str) -> Option<String> {
-        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let config_dir = crate::config::claude_config_dir(
-            &home,
-            std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
-        );
         let path = crate::machine::claude_history::transcript(
             &self.workdir.to_string_lossy(),
-            &config_dir,
+            &self.config_dir(),
             &self.native_id,
         )?;
         parent_of_command(&path, command_id)
     }
 
+    /// Каталог истории CLI: явный из конфигурации (тесты), иначе `CLAUDE_CONFIG_DIR`
+    /// или `~/.claude`.
+    fn config_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.cfg.config_dir {
+            return dir.clone();
+        }
+        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        crate::config::claude_config_dir(&home, std::env::var_os("CLAUDE_CONFIG_DIR").as_deref())
+    }
+
     /// Есть ли записанная беседа для resume: тот же поиск, что у проверки
     /// `resume_transcript_missing` в exec manager, чтобы решения совпадали.
-    fn transcript_exists(workdir: &std::path::Path, native: &str) -> bool {
-        let home = std::env::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
-        let config_dir = crate::config::claude_config_dir(
-            &home,
-            std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
-        );
-        crate::machine::claude_history::transcript(&workdir.to_string_lossy(), &config_dir, native)
-            .is_some()
+    fn transcript_exists(&self, workdir: &std::path::Path, native: &str) -> bool {
+        crate::machine::claude_history::transcript(
+            &workdir.to_string_lossy(),
+            &self.config_dir(),
+            native,
+        )
+        .is_some()
+    }
+
+    /// Запись источника нативной ветки до первой доставки: ищем её по машине, как CLI
+    /// для `--resume <id>`, и проверяем точку разреза. Ошибка — типизированный отказ
+    /// форка, пока хаб ещё может повторить ветку текстом. Путь отдаём абсолютным: так
+    /// CLI не выбирает между одинаковыми id в разных проектах, а берёт проверенную запись.
+    fn branch_source(
+        &self,
+        workdir: &std::path::Path,
+        fork: &ForkSpec,
+    ) -> Result<String, AdapterError> {
+        let cut = fork.cut.as_deref().unwrap_or_default();
+        let path = match crate::machine::claude_history::find_transcript(
+            &workdir.to_string_lossy(),
+            &self.config_dir(),
+            &fork.parent_native_id,
+        ) {
+            crate::machine::claude_history::TranscriptLookup::Found(path) => path,
+            crate::machine::claude_history::TranscriptLookup::Missing
+            | crate::machine::claude_history::TranscriptLookup::Ambiguous => {
+                tracing::warn!(
+                    kind = "claude_branch_source_missing",
+                    reason = "not_found",
+                    "the branch source transcript is not available"
+                );
+                return Err(AdapterError::ForkFailed);
+            }
+        };
+        if !crate::machine::claude_history::contains_uuid(&path, cut) {
+            tracing::warn!(
+                kind = "claude_branch_source_missing",
+                reason = "cut_not_found",
+                "the branch cut is not in the source transcript"
+            );
+            return Err(AdapterError::ForkFailed);
+        }
+        path.into_os_string()
+            .into_string()
+            .map_err(|_| AdapterError::ForkFailed)
     }
 
     /// Остановить старый CLI для перезапуска между ходами: stdin EOF, до 5 с
@@ -1665,25 +1708,35 @@ impl Adapter for ClaudeCodeAdapter {
         // Запись могла пропасть между перезапусками; resume тогда невозможен, и хаб
         // покажет «Начато заново от свежей копии сессии».
         let (session, fresh_fork) = match (&spec.native_conversation_id, &spec.fork) {
-            (Some(native), Some(fork)) if Self::transcript_exists(&spec.workdir, native) => {
+            (Some(native), Some(fork)) if self.transcript_exists(&spec.workdir, native) => {
                 (SessionArg::Resume(native.clone()), false)
             }
-            (_, Some(fork)) => (
-                SessionArg::Fork {
-                    parent: fork.parent_native_id.clone(),
-                    // Пересоздание ветки до первого ввода сохраняет уже названный хабу
-                    // родной id: иначе на каждый перезапуск появлялась бы новая сессия.
-                    new_id: Some(
-                        fork.cut
-                            .as_ref()
-                            .and(spec.native_conversation_id.as_deref())
-                            .and_then(|native| Uuid::parse_str(native).ok())
-                            .unwrap_or_else(Uuid::now_v7),
-                    ),
-                    cut: fork.cut.clone(),
-                },
-                true,
-            ),
+            (_, Some(fork)) => {
+                // Нативная ветка: до запуска CLI проверяем сам источник и точку разреза.
+                // Claude сообщает готовность сразу после spawn, и пропажа нашлась бы уже
+                // на первом вводе — за границей безопасного текстового запасного пути.
+                let parent = if fork.is_branch() {
+                    self.branch_source(&spec.workdir, fork)?
+                } else {
+                    fork.parent_native_id.clone()
+                };
+                (
+                    SessionArg::Fork {
+                        parent,
+                        // Пересоздание ветки до первого ввода сохраняет уже названный хабу
+                        // родной id: иначе на каждый перезапуск появлялась бы новая сессия.
+                        new_id: Some(
+                            fork.cut
+                                .as_ref()
+                                .and(spec.native_conversation_id.as_deref())
+                                .and_then(|native| Uuid::parse_str(native).ok())
+                                .unwrap_or_else(Uuid::now_v7),
+                        ),
+                        cut: fork.cut.clone(),
+                    },
+                    true,
+                )
+            }
             (Some(native), None) => (SessionArg::Resume(native.clone()), false),
             (None, None) => (SessionArg::New(Uuid::now_v7()), false),
         };

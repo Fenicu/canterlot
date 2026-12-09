@@ -3678,7 +3678,22 @@ fn branch_fake(turns: &[&str]) -> TempDir {
     for (index, turn) in turns.iter().enumerate() {
         fs::write(dir.path().join(format!("turn{}.json", index + 1)), turn).unwrap();
     }
+    fs::write(dir.path().join("version"), "2.1.332").unwrap();
     dir
+}
+
+/// Каталог истории Claude Code с записью источника и точкой разреза.
+fn branch_claude_config(fake: &Path) -> PathBuf {
+    let project = fake.join("claude-config").join("projects").join(
+        canterlot_worker::machine::claude_history::project_slug("/srv/source"),
+    );
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join(format!("{BRANCH_SOURCE}.jsonl")),
+        format!("{{\"type\":\"user\",\"uuid\":\"{BRANCH_CUT}\"}}\n"),
+    )
+    .unwrap();
+    fake.join("claude-config")
 }
 
 async fn branch_harness(fake: &TempDir, env: &[(&str, &str)]) -> Harness {
@@ -3686,7 +3701,11 @@ async fn branch_harness(fake: &TempDir, env: &[(&str, &str)]) -> Harness {
         "[claude_code]\nexecutable = \"{}\"\nallow_paid_model_poll = false\n",
         fake.path().join("fake-claude").display()
     );
-    Harness::start_with(env, "60s", &spec).await
+    let config = branch_claude_config(fake.path());
+    let config = config.to_str().unwrap().to_owned();
+    let mut all = env.to_vec();
+    all.push(("CLAUDE_CONFIG_DIR", config.as_str()));
+    Harness::start_with(&all, "60s", &spec).await
 }
 
 async fn start_branch(harness: &mut Harness) {
