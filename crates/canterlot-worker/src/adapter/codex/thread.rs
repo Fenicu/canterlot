@@ -305,6 +305,26 @@ pub fn thread_fork_params(
     Value::Object(params)
 }
 
+/// Параметры `thread/fork` нативной ветки: постоянный форк (не эфемерный помощник
+/// бокового чата) с разрезом перед ходом `cut`. Права, песочница, модель и каталог ветки
+/// задаются явно, а не наследуются от источника.
+pub fn thread_fork_at_params(
+    mode: PermissionMode,
+    parent_thread_id: &str,
+    cut: &str,
+    model: Option<&str>,
+    workdir: &Path,
+    developer_instructions: &str,
+) -> Value {
+    let mut params = base_params(mode, model, workdir, developer_instructions);
+    params.insert("threadId".to_owned(), parent_thread_id.into());
+    params.insert("beforeTurnId".to_owned(), cut.into());
+    params.insert("excludeTurns".to_owned(), true.into());
+    params.insert("ephemeral".to_owned(), false.into());
+    params.insert("serviceName".to_owned(), "canterlot".into());
+    Value::Object(params)
+}
+
 pub fn thread_resume_params(
     thread_id: &str,
     mode: PermissionMode,

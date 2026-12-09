@@ -6,7 +6,7 @@ use super::thread::{OwnerDefaults, PermissionMode, turn_policy};
 use crate::adapter::{AdapterEvent, LocalFile, SettingsChange, Transmission, limit_note};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 use uuid::Uuid;
@@ -456,6 +456,9 @@ pub struct Outbox {
     // Ходы из turn/started: порядок с ответом схема не задаёт, слиянием не считаются.
     announced_turns: HashSet<String>,
     adopted: Option<String>,
+    // Ход, начатый каждым вводом: точка разреза нативной ветки. Переживает конец хода,
+    // потому что поздняя квитанция приходит уже после него.
+    turns: HashMap<Uuid, String>,
 }
 
 impl fmt::Debug for Outbox {
@@ -475,7 +478,13 @@ impl Outbox {
             known_turns: HashSet::new(),
             announced_turns: HashSet::new(),
             adopted: None,
+            turns: HashMap::new(),
         }
+    }
+
+    /// Ход, начатый вводом: точка разреза для «Ветки отсюда».
+    pub fn turn_of(&self, command_id: Uuid) -> Option<String> {
+        self.turns.get(&command_id).cloned()
     }
 
     pub fn active(&self) -> Option<&ActiveTurn> {
@@ -493,6 +502,7 @@ impl Outbox {
                 field_names: Vec::new(),
             });
         }
+        self.turns.insert(command_id, turn_id.to_owned());
         self.active = Some(ActiveTurn {
             turn_id: turn_id.to_owned(),
             command_id,
@@ -512,6 +522,7 @@ impl Outbox {
     // turn/started раньше ответа turn/start: ход активен, ответ только подтвердит его.
     pub fn adopt(&mut self, turn_id: &str, command_id: Uuid) {
         self.adopted = Some(turn_id.to_owned());
+        self.turns.insert(command_id, turn_id.to_owned());
         self.active = Some(ActiveTurn {
             turn_id: turn_id.to_owned(),
             command_id,
@@ -535,6 +546,7 @@ impl Outbox {
     // Привязка к живому ходу после проверки истории: без диагностики слияния.
     pub fn attach(&mut self, turn_id: &str, command_id: Uuid) {
         self.known_turns.insert(turn_id.to_owned());
+        self.turns.insert(command_id, turn_id.to_owned());
         self.active = Some(ActiveTurn {
             turn_id: turn_id.to_owned(),
             command_id,

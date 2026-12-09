@@ -3795,6 +3795,7 @@ async fn fork_starts_a_fresh_copy_and_reports_its_own_id() {
     fake.spec.permission_mode = "read_only".into();
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "parent-native".into(),
+        cut: None,
         side_mcp: true,
     });
     fake.permit = Some(CLI_GATE.lock().await);
@@ -3829,6 +3830,7 @@ async fn fork_reforks_when_the_side_record_is_gone() {
     fake.spec.permission_mode = "read_only".into();
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "parent-native".into(),
+        cut: None,
         side_mcp: true,
     });
     fake.permit = Some(CLI_GATE.lock().await);
@@ -3862,6 +3864,7 @@ async fn fork_restarted_before_its_first_turn_stays_a_copy_of_the_parent() {
     fake.spec.native_conversation_id = None;
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "parent-native".into(),
+        cut: None,
         side_mcp: true,
     });
     fake.permit = Some(CLI_GATE.lock().await);

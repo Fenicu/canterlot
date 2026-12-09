@@ -3957,6 +3957,7 @@ async fn fork_uses_ephemeral_read_only_params_and_reports_the_new_thread() {
     fake.spec.permission_mode = "read_only".into();
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "thread-parent".into(),
+        cut: None,
         side_mcp: true,
     });
     let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
@@ -3999,6 +4000,7 @@ async fn later_side_start_forks_again_instead_of_resuming_the_dead_ephemeral_id(
     fake.spec.permission_mode = "read_only".into();
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "thread-parent".into(),
+        cut: None,
         side_mcp: true,
     });
     let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))

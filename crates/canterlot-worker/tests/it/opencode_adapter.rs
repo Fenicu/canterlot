@@ -7534,6 +7534,7 @@ async fn fork_creates_a_fresh_session_and_sets_side_rules_and_model() {
     bench.spec.permission_mode = "read_only".into();
     bench.spec.fork = Some(ForkSpec {
         parent_native_id: parent.into(),
+        cut: None,
         side_mcp: true,
     });
     let started = bench.start_ok().await;
@@ -7586,6 +7587,7 @@ async fn side_start_resumes_the_live_session_without_forking() {
     bench.spec.permission_mode = "read_only".into();
     bench.spec.fork = Some(ForkSpec {
         parent_native_id: parent.into(),
+        cut: None,
         side_mcp: true,
     });
     let started = bench.start_ok().await;
@@ -7605,6 +7607,7 @@ async fn side_start_reforks_when_the_side_session_is_gone() {
     bench.spec.permission_mode = "read_only".into();
     bench.spec.fork = Some(ForkSpec {
         parent_native_id: parent.into(),
+        cut: None,
         side_mcp: true,
     });
     let started = bench.start_ok().await;

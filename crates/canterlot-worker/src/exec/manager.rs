@@ -1534,7 +1534,8 @@ pub(super) struct Actor {
     ipc_socket: Option<PathBuf>,
     supervisor: Option<(u32, u64)>,
     journal_id: Option<Uuid>,
-    start_command: Option<(String, u32)>,
+    /// Команда старта: по ней же пишется отказ `fork_failed`, если форк не создался.
+    start_command: Option<Command>,
     start: Option<StartExecution>,
     start_cli_sent: bool,
     /// Канонический репозиторий-источник, прошедший проверку при запуске: из него собрана
@@ -1859,7 +1860,7 @@ impl Actor {
             source,
             conversation_id,
         } = request;
-        self.start_command = Some((command.command_id.clone(), command.dispatch_attempt));
+        self.start_command = Some(command.clone());
         self.start = Some(start.clone());
         self.validated_source = source.clone();
         #[cfg(feature = "fault-injection")]
@@ -2109,6 +2110,7 @@ impl Actor {
                 send_now_v1: start.capabilities.iter().any(|c| c == "send_now_v1"),
                 prompt_suggestions: prompt_suggestions_enabled(start),
                 fork_from_native: start.fork_from_native.clone(),
+                fork_recipe: start.fork_recipe.clone(),
                 canterlot_mcp: start.canterlot_mcp.clone(),
                 disable_claude_auto_memory: start.disable_claude_auto_memory,
                 source_workdir: start_cli_source(start, self.validated_source.as_deref()),
@@ -2161,7 +2163,11 @@ impl Actor {
             record.released_reason = "start_cancelled".into();
         })
         .await?;
-        let mut terminal: Vec<(String, u32)> = self.start_command.iter().cloned().collect();
+        let mut terminal: Vec<(String, u32)> = self
+            .start_command
+            .iter()
+            .map(|command| (command.command_id.clone(), command.dispatch_attempt))
+            .collect();
         let mut rest = Vec::new();
         for message in self.pending.drain(..) {
             if let Msg::Command(command) = message {
@@ -2207,7 +2213,9 @@ impl Actor {
 
     async fn mark_start_terminal(&mut self) -> Result<(), ExecError> {
         if let Some(start) = self.start_command.take() {
-            self.shared.cj(vec![], vec![start]).await?;
+            self.shared
+                .cj(vec![], vec![(start.command_id, start.dispatch_attempt)])
+                .await?;
         }
         Ok(())
     }
@@ -2649,11 +2657,12 @@ impl Actor {
                 self.finished = true;
                 self.reconnect_at = None;
                 let outcome = exited.reason;
+                let fork_failed = outcome == "fork_failed";
                 // Итог сопровождения виден в журнале воркера: отказ запуска не должен
                 // оставаться только в `supervisor.log`, который удаляется с каталогом.
                 if matches!(
                     outcome.as_str(),
-                    "start_failed" | "crashed" | "protocol_incompatible"
+                    "start_failed" | "crashed" | "protocol_incompatible" | "fork_failed"
                 ) {
                     tracing::warn!(
                         execution_id = %self.id,
@@ -2672,14 +2681,24 @@ impl Actor {
                 self.shared.with_info(self.id, |info| {
                     if info.state != "stopped" && info.state != "failed" {
                         info.state = match outcome.as_str() {
-                            "start_failed" | "crashed" | "protocol_incompatible" => "failed",
+                            "start_failed"
+                            | "crashed"
+                            | "protocol_incompatible"
+                            | "fork_failed" => "failed",
                             _ => "stopped",
                         }
                         .into();
                         info.outcome = outcome;
                     }
                 });
-                self.mark_start_terminal().await?;
+                // Форк не создался до передачи: отказ старта несёт `fork_failed`, по нему
+                // хаб повторяет ветку текстом. Прочие итоги закрывают команду молча.
+                if fork_failed && let Some(command) = self.start_command.clone() {
+                    self.start_command = None;
+                    reject(&self.shared, &command, "fork_failed").await?;
+                } else {
+                    self.mark_start_terminal().await?;
+                }
                 if self.closed_seq.is_none() {
                     self.closed_seq = Some(self.last_seq);
                 }
@@ -2825,7 +2844,7 @@ impl Actor {
         match command.kind.clone() {
             Some(Kind::StartExecution(start)) => {
                 if self.start_command.is_none() {
-                    self.start_command = Some((cid_text, attempt));
+                    self.start_command = Some(command.clone());
                 }
                 if self.cli_started || self.finished {
                     return self.mark_start_terminal().await;

@@ -86,6 +86,10 @@ pub struct ClaudeCodeAdapter {
     resumed: bool,
     /// Родитель свежего форка: до первого `system/init` перезапуск повторяет форк.
     fork_parent: Option<String>,
+    /// Точка разреза нативной ветки: та же на всех перезапусках до первого ввода.
+    fork_cut: Option<String>,
+    /// Точки разреза принятых вводов: `parentUuid` записи сообщения в родной сессии.
+    cuts: HashMap<Uuid, String>,
     /// Строки stdout, дочитанные во время остановки CLI: разбор ждёт конца дочитывания.
     drained: Vec<String>,
     eof: bool,
@@ -153,6 +157,8 @@ impl ClaudeCodeAdapter {
             cli_ready: false,
             resumed: false,
             fork_parent: None,
+            fork_cut: None,
+            cuts: HashMap::new(),
             drained: Vec::new(),
             eof: false,
             exited: false,
@@ -377,13 +383,20 @@ impl ClaudeCodeAdapter {
     }
 
     fn on_parsed(&mut self, parsed: Parsed) {
+        let mut accepted = None;
         if let Some(queue) = &mut self.queue
             && let Some(proof) = queue.on_parsed(&parsed)
-            && self.unconfirmed.remove(&proof.command_id)
         {
-            self.events.push_back(AdapterEvent::InputAccepted {
-                command_id: proof.command_id,
-            });
+            accepted = Some((proof.command_id, queue.is_steered(proof.command_id)));
+        }
+        if let Some((command_id, steered)) = accepted {
+            if !steered {
+                self.record_cut(command_id);
+            }
+            if self.unconfirmed.remove(&command_id) {
+                self.events
+                    .push_back(AdapterEvent::InputAccepted { command_id });
+            }
         }
         // CLI снял влитое сообщение с очереди, не начав исполнять: точный отказ вместо
         // «приём не подтверждён» по сроку простоя, дубля тут быть не может.
@@ -739,11 +752,39 @@ impl ClaudeCodeAdapter {
                 Some(parent) => SessionArg::Fork {
                     parent: parent.clone(),
                     new_id: Some(id),
+                    cut: self.fork_cut.clone(),
                 },
                 None => SessionArg::New(id),
             },
             _ => SessionArg::Resume(self.native_id.clone()),
         }
+    }
+
+    /// Запомнить точку разреза принятого ввода: `parentUuid` его записи в родной сессии.
+    /// Запись уже лежит в файле к моменту доказательства доставки.
+    fn record_cut(&mut self, command_id: Uuid) {
+        if self.cuts.contains_key(&command_id) {
+            return;
+        }
+        if let Some(cut) = self.transcript_parent(&command_id.to_string()) {
+            self.cuts.insert(command_id, cut);
+        }
+    }
+
+    /// `parentUuid` записи сообщения N. Пустой или отсутствующий родитель значит, что N —
+    /// первое сообщение родной сессии: точки разреза нет.
+    fn transcript_parent(&self, command_id: &str) -> Option<String> {
+        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let config_dir = crate::config::claude_config_dir(
+            &home,
+            std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
+        );
+        let path = crate::machine::claude_history::transcript(
+            &self.workdir.to_string_lossy(),
+            &config_dir,
+            &self.native_id,
+        )?;
+        parent_of_command(&path, command_id)
     }
 
     /// Есть ли записанная беседа для resume: тот же поиск, что у проверки
@@ -1511,6 +1552,10 @@ impl Adapter for ClaudeCodeAdapter {
         }
     }
 
+    fn fork_cut(&self, command_id: Uuid) -> Option<String> {
+        self.cuts.get(&command_id).cloned()
+    }
+
     fn supports_goals(&self) -> bool {
         true
     }
@@ -1616,6 +1661,7 @@ impl Adapter for ClaudeCodeAdapter {
                 SessionArg::Fork {
                     parent: fork.parent_native_id.clone(),
                     new_id: Some(Uuid::now_v7()),
+                    cut: fork.cut.clone(),
                 },
                 true,
             ),
@@ -1627,6 +1673,7 @@ impl Adapter for ClaudeCodeAdapter {
             SessionArg::Fork { parent, .. } => Some(parent.clone()),
             _ => None,
         };
+        self.fork_cut = spec.fork.as_ref().and_then(|fork| fork.cut.clone());
         self.native_id = match &session {
             SessionArg::New(id) => id.to_string(),
             SessionArg::Resume(id) => id.clone(),
@@ -1722,6 +1769,10 @@ impl Adapter for ClaudeCodeAdapter {
     }
     async fn transmit(&mut self, input: &Transmission, group: &dyn Containment) -> TransmitOutcome {
         let outcome = self.transmit_once(input, group).await;
+        if let TransmitOutcome::Accepted(proof) = &outcome {
+            let command_id = proof.command_id;
+            self.record_cut(command_id);
+        }
         if matches!(
             outcome,
             TransmitOutcome::Undetermined | TransmitOutcome::Transmitting
@@ -2013,5 +2064,55 @@ impl Adapter for ClaudeCodeAdapter {
             self.exited = true;
         }
         Ok(())
+    }
+}
+
+/// `parentUuid` записи сообщения N в файле родной сессии. Пустой или отсутствующий
+/// родитель значит, что N — первое сообщение сессии: точки разреза нет.
+fn parent_of_command(path: &std::path::Path, command_id: &str) -> Option<String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("user")
+            || value.get("uuid").and_then(Value::as_str) != Some(command_id)
+        {
+            continue;
+        }
+        return value
+            .get("parentUuid")
+            .and_then(Value::as_str)
+            .filter(|parent| !parent.is_empty())
+            .map(str::to_owned);
+    }
+    None
+}
+
+#[cfg(test)]
+mod fork_cut_tests {
+    use super::*;
+
+    fn transcript(lines: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_cut_is_the_parent_of_the_command_record() {
+        let dir = transcript(&[
+            r#"{"type":"user","uuid":"first","parentUuid":null}"#,
+            r#"{"type":"attachment","uuid":"attach","parentUuid":"first"}"#,
+            r#"{"type":"user","uuid":"second","parentUuid":"attach"}"#,
+        ]);
+        let path = dir.path().join("session.jsonl");
+        assert_eq!(parent_of_command(&path, "second"), Some("attach".into()));
+        // Первое сообщение сессии точки не даёт.
+        assert_eq!(parent_of_command(&path, "first"), None);
+        // Чужой команды в записи нет.
+        assert_eq!(parent_of_command(&path, "third"), None);
     }
 }

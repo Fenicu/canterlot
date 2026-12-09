@@ -458,6 +458,11 @@ impl InputQueue {
         limit_note::next_threshold(weekly, self.weekly_noted, "Claude")
     }
 
+    /// Ввод влит в чужой ход: точки разреза у него нет.
+    pub fn is_steered(&self, command_id: Uuid) -> bool {
+        self.steer_proven.contains_key(&command_id)
+    }
+
     /// Доказательство доставки, конец хода, ответы на управляющие запросы.
     pub fn on_parsed(&mut self, parsed: &Parsed) -> Option<Proof> {
         // Обычный ход идёт `queued`, `started`, `init`, кадры модели. `init` или модель

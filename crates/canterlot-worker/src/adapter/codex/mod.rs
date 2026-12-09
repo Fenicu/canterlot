@@ -1194,7 +1194,9 @@ impl CodexAdapter {
         self.seen = CodexHome::resolve(&self.cfg, &self.exec_dir, &owner_env(&self.cfg))
             .ok()
             .and_then(|home| SeenStore::beside_home(&home.path));
-        self.ephemeral_thread = spec.fork.is_some();
+        // Эфемерный только боковой чат: нативная ветка живёт своим тредом и переживает
+        // перезапуск.
+        self.ephemeral_thread = spec.fork.as_ref().is_some_and(|fork| !fork.is_branch());
         let instructions = thread::compose_developer_instructions(
             &spec.instructions,
             &self.owner,
@@ -1207,10 +1209,26 @@ impl CodexAdapter {
         // мёртвый эфемерный id никогда не resume'ится. Родительский тред этим
         // вызовом не трогается: вопросы и ответы бокового чата его не видят.
         let (effective, fresh_fork) = if let Some(fork) = spec.fork.as_ref() {
-            // Форк наследует историю родителя: сверяется запись родителя.
-            self.queue_unseen_instructions(&fork.parent_native_id);
-            let result = self
-                .rpc_round(
+            let result = if fork.is_branch() {
+                // Нативная ветка: постоянный форк с разрезом перед ходом N. Права,
+                // песочница, модель и каталог ветки задаются явно.
+                self.rpc_round(
+                    "thread/fork",
+                    thread::thread_fork_at_params(
+                        self.mode,
+                        &fork.parent_native_id,
+                        fork.cut.as_deref().unwrap_or_default(),
+                        model.as_deref(),
+                        &spec.workdir,
+                        &instructions,
+                    ),
+                    self.handshake_step,
+                )
+                .await
+            } else {
+                // Форк наследует историю родителя: сверяется запись родителя.
+                self.queue_unseen_instructions(&fork.parent_native_id);
+                self.rpc_round(
                     "thread/fork",
                     thread::thread_fork_params(
                         &fork.parent_native_id,
@@ -1221,10 +1239,14 @@ impl CodexAdapter {
                     self.handshake_step,
                 )
                 .await
-                .ok_or(AdapterError::StartFailed("app_server_failed"))?
-                .map_err(|_| AdapterError::StartFailed("fork_failed"))?;
+            }
+            .ok_or(AdapterError::StartFailed("app_server_failed"))?
+            .map_err(|_| AdapterError::StartFailed("fork_failed"))?;
             let effective = thread::parse_thread_result(&result)
                 .map_err(|_| AdapterError::StartFailed("fork_failed"))?;
+            if fork.is_branch() {
+                self.record_seen(&effective.thread_id, Seen::of(&spec.instructions));
+            }
             (effective, true)
         } else if let Some(native) = spec.native_conversation_id.as_deref() {
             self.queue_unseen_instructions(native);
@@ -2242,6 +2264,10 @@ impl Adapter for CodexAdapter {
             background_work: Support::Supported,
             interrupt_keeps_process: true,
         }
+    }
+
+    fn fork_cut(&self, command_id: Uuid) -> Option<String> {
+        self.outbox.turn_of(command_id)
     }
 
     fn supports_goals(&self) -> bool {

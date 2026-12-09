@@ -704,6 +704,7 @@ fn fork_passes_resume_parent_fork_session_and_the_allocated_id() {
         session: SessionArg::Fork {
             parent: "parent-native".into(),
             new_id: Some(fork_id),
+            cut: None,
         },
         model: "haiku",
         effort: "low",

@@ -17,6 +17,9 @@ pub enum SessionArg {
     Fork {
         parent: String,
         new_id: Option<Uuid>,
+        /// Точка разреза нативной ветки: `--resume-session-at` включительный, поэтому
+        /// здесь родитель сообщения N.
+        cut: Option<String>,
     },
 }
 
@@ -336,13 +339,21 @@ pub fn build_args(
             args.push("--resume".into());
             args.push(id.clone().into());
         }
-        SessionArg::Fork { parent, new_id } => {
+        SessionArg::Fork {
+            parent,
+            new_id,
+            cut,
+        } => {
             args.push("--resume".into());
             args.push(parent.clone().into());
             args.push("--fork-session".into());
             if let Some(id) = new_id {
                 args.push("--session-id".into());
                 args.push(id.to_string().into());
+            }
+            if let Some(cut) = cut {
+                args.push("--resume-session-at".into());
+                args.push(cut.clone().into());
             }
         }
     }

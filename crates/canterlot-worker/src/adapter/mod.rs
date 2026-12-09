@@ -60,12 +60,22 @@ pub struct StartSpec {
     pub fork: Option<ForkSpec>,
 }
 
-/// Боковой чат: нативный id родителя для форка и профиль MCP этого запуска.
+/// Форк родной сессии: боковой чат или нативная ветка.
 #[derive(Clone)]
 pub struct ForkSpec {
     pub parent_native_id: String,
     /// Профиль MCP canterlot `"side"`: только мост разрешений и вопросов.
     pub side_mcp: bool,
+    /// Точка разреза нативной ветки: `parentUuid` у Claude Code, `turnId` у Codex.
+    /// `None` у бокового чата и обычного форка без разреза.
+    pub cut: Option<String>,
+}
+
+impl ForkSpec {
+    /// Нативная ветка «Ветка отсюда»: форк с точкой разреза, не боковой чат.
+    pub fn is_branch(&self) -> bool {
+        self.cut.is_some()
+    }
 }
 #[derive(Debug)]
 pub struct Started {
@@ -1079,6 +1089,12 @@ pub const DEFAULT_TRANSMIT_DEADLINE: Duration = Duration::from_secs(10);
 #[async_trait::async_trait]
 pub trait Adapter: Send {
     fn capabilities(&self) -> Capabilities;
+    /// Точка разреза родной сессии для принятого ввода: `parentUuid` у Claude Code,
+    /// `turnId` у Codex. `None` у харнесса без нативного форка, у влитого ввода и
+    /// когда ввод не открыл свой ход.
+    fn fork_cut(&self, _command_id: Uuid) -> Option<String> {
+        None
+    }
     /// Умеет ли адаптер запуститься без MCP-серверов владельца. Без этого делегированная
     /// сессия не стартует: молчаливый запуск с серверами владельца запрещён.
     fn isolates_mcp(&self) -> bool {

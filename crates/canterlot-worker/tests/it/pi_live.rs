@@ -1627,6 +1627,7 @@ async fn side_chat_forks_the_parent_and_resumes_its_own_file() {
     let mut side = Bench::new(side_lab, Uuid::now_v7());
     side.spec.fork = Some(ForkSpec {
         parent_native_id: parent_session.clone(),
+        cut: None,
         side_mcp: true,
     });
     side.spec.isolate_mcp = true;
@@ -1652,6 +1653,7 @@ async fn side_chat_forks_the_parent_and_resumes_its_own_file() {
     let mut resume = Bench::new(side.lab, Uuid::now_v7());
     resume.spec.fork = Some(ForkSpec {
         parent_native_id: parent_session,
+        cut: None,
         side_mcp: true,
     });
     resume.spec.isolate_mcp = true;
