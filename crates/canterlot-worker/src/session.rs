@@ -1423,6 +1423,11 @@ impl Worker {
                 return Ok(());
             }
             let mut live_since = None;
+            // Соединение и рукопожатие ограничены сроком; отклик на недоступный хаб —
+            // не задержка цикла, пока не истёк этот срок с запасом. Две попытки
+            // рукопожатия (control и data) идут подряд, каждая со своим сроком.
+            self.systemd_watchdog
+                .wait_start(self.config.timers.handshake.saturating_mul(2));
             self.transition(SessionState::Connecting);
             let result = tokio::select! {
                 biased;
@@ -1545,8 +1550,9 @@ impl Worker {
                 ))
             });
             // Пауза переподключения — намеренное ожидание, а не задержка главного цикла:
-            // и прибор в цикле, и наблюдатель молчат, пока идёт этот сон.
-            self.systemd_watchdog.wait_start();
+            // и прибор в цикле, и наблюдатель молчат, пока идёт этот сон, и говорят,
+            // только если цикл не вернулся к его сроку с запасом.
+            self.systemd_watchdog.wait_start(delay);
             tokio::select! {
                 biased;
                 _ = stopped(&mut shutdown) => {
@@ -1586,8 +1592,9 @@ impl Worker {
                     .min(u64::MAX as u128) as u64
                     ..=cap.as_nanos().min(u64::MAX as u128) as u64,
             ));
-            // Ожидание диска — намеренная пауза: она не задержка главного цикла.
-            self.systemd_watchdog.wait_start();
+            // Ожидание диска — намеренная пауза: она не задержка главного цикла, пока
+            // цикл просыпается к своему сроку с запасом.
+            self.systemd_watchdog.wait_start(delay);
             tokio::select! {
                 biased;
                 _ = stopped(shutdown) => {

@@ -24,6 +24,9 @@ use std::{
 pub const LOOP_LAG_WARN: Duration = Duration::from_secs(10);
 /// Как часто отдельный поток смотрит на время последнего поворота.
 pub const LOOP_LAG_OBSERVER_INTERVAL: Duration = Duration::from_secs(2);
+/// Запас после ожидаемого пробуждения намеренной паузы. Планировщик под нагрузкой может
+/// разбудить поток позже, и это ещё не зависание; дальше сон уже не объясняет тишину.
+pub const DELIBERATE_WAIT_MARGIN: Duration = Duration::from_secs(5);
 
 pub struct SystemdWatchdog {
     socket: Option<UnixDatagram>,
@@ -49,12 +52,19 @@ pub enum LagEvent {
 struct LagState {
     /// Время последнего поворота; `None` до `READY=1` и после него.
     last_beat: Option<Instant>,
-    /// Главный цикл ушёл в намеренное ожидание (пауза переподключения, ожидание диска):
-    /// его длительность — не задержка цикла, и наблюдатель молчит.
-    deliberate: bool,
+    /// Главный цикл ушёл в намеренное ожидание (пауза переподключения, ожидание диска,
+    /// попытка соединения): его длительность — не задержка цикла. Наблюдатель молчит,
+    /// пока не истёк ожидаемый срок пробуждения с запасом.
+    wait: Option<Wait>,
     in_episode: bool,
     last_lag: Duration,
     max_lag: Duration,
+}
+
+/// Намеренное ожидание: когда цикл должен был проснуться.
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    expected: Instant,
 }
 
 /// Задержка между поворотами главного цикла: сторож шлёт `WATCHDOG=1` только из него,
@@ -76,7 +86,7 @@ impl LoopLag {
             warn_after,
             state: Arc::new(Mutex::new(LagState {
                 last_beat: None,
-                deliberate: false,
+                wait: None,
                 in_episode: false,
                 last_lag: Duration::ZERO,
                 max_lag: Duration::ZERO,
@@ -103,7 +113,7 @@ impl LoopLag {
     pub fn reset(&self) {
         let mut state = self.lock();
         state.last_beat = None;
-        state.deliberate = false;
+        state.wait = None;
         state.in_episode = false;
     }
 
@@ -111,11 +121,25 @@ impl LoopLag {
     pub fn beat_at(&self, now: Instant) -> Option<LagEvent> {
         let mut state = self.lock();
         let previous = state.last_beat.replace(now)?;
-        let lag = now.saturating_duration_since(previous);
-        if state.deliberate {
-            // Отметка внутри намеренной паузы — просто новый отсчёт, не поворот.
-            return None;
+        if let Some(wait) = state.wait.take() {
+            // Поворот закончил намеренную паузу. Ожидаемая длительность — не задержка,
+            // а вот возврат заметно позже срока означает, что цикл замер во сне.
+            let overrun = now.saturating_duration_since(wait.expected);
+            if overrun < DELIBERATE_WAIT_MARGIN {
+                return None;
+            }
+            state.last_lag = overrun;
+            state.max_lag = state.max_lag.max(overrun);
+            if state.in_episode {
+                return None;
+            }
+            state.in_episode = true;
+            return Some(LagEvent::Warned {
+                lag: overrun,
+                max: state.max_lag,
+            });
         }
+        let lag = now.saturating_duration_since(previous);
         state.last_lag = lag;
         state.max_lag = state.max_lag.max(lag);
         if lag >= self.warn_after {
@@ -139,44 +163,52 @@ impl LoopLag {
         None
     }
 
-    /// Началась намеренная пауза: наблюдатель перестаёт считать её задержкой.
-    pub fn wait_at(&self, _now: Instant) {
-        self.lock().deliberate = true;
+    /// Началась намеренная пауза: наблюдатель молчит, пока не пройдёт `expected_after`,
+    /// а затем запас `DELIBERATE_WAIT_MARGIN`. Сон, который не кончился к этому сроку,
+    /// считается зависанием: превышение срока видно и из наблюдателя, и из поворота.
+    pub fn wait_at(&self, now: Instant, expected_after: Duration) {
+        self.lock().wait = Some(Wait {
+            expected: now + expected_after,
+        });
     }
 
     /// Пауза кончилась: отсчёт начинается заново, эпизод не закрывается сам.
     pub fn resume_at(&self, now: Instant) {
         let mut state = self.lock();
-        state.deliberate = false;
+        state.wait = None;
         state.last_beat = Some(now);
     }
 
     /// Взгляд наблюдателя: цикл не поворачивался дольше порога, но ещё не вернулся.
-    /// Ровно та же ратификация эпизода, что и у поворота: одна строка на эпизод.
+    /// Закрыть эпизод наблюдатель не может: сразу после медленного поворота последняя
+    /// отметка молода, и это не признак восстановления. Восстановление — только
+    /// закончившийся быстрый поворот.
     pub fn poll_at(&self, now: Instant) -> Option<LagEvent> {
         let mut state = self.lock();
-        if state.deliberate {
-            return None;
-        }
-        let age = now.saturating_duration_since(state.last_beat?);
-        if age < self.warn_after {
-            if !state.in_episode {
-                return None;
+        let lag = match state.wait {
+            Some(wait) => {
+                let overrun = now.saturating_duration_since(wait.expected);
+                if overrun < DELIBERATE_WAIT_MARGIN {
+                    return None;
+                }
+                overrun
             }
-            state.in_episode = false;
-            return Some(LagEvent::Recovered {
-                lag: age,
-                max: state.max_lag,
-            });
-        }
+            None => {
+                let age = now.saturating_duration_since(state.last_beat?);
+                if age < self.warn_after {
+                    return None;
+                }
+                age
+            }
+        };
         if state.in_episode {
             return None;
         }
         state.in_episode = true;
-        state.last_lag = age;
-        state.max_lag = state.max_lag.max(age);
+        state.last_lag = lag;
+        state.max_lag = state.max_lag.max(lag);
         Some(LagEvent::Warned {
-            lag: age,
+            lag,
             max: state.max_lag,
         })
     }
@@ -189,8 +221,8 @@ impl LoopLag {
     }
 
     /// Намеренная пауза началась; пинг не нужен, предыдущий только что был.
-    pub fn wait_start(&self) {
-        self.wait_at(Instant::now());
+    pub fn wait_start(&self, expected_after: Duration) {
+        self.wait_at(Instant::now(), expected_after);
     }
 
     /// Пауза кончилась: новый отсчёт и `WATCHDOG=1`, если его пора слать.
@@ -337,9 +369,10 @@ impl SystemdWatchdog {
         self.send_ping();
     }
 
-    /// Намеренная пауза главного цикла: её время не считается задержкой.
-    pub fn wait_start(&mut self) {
-        self.lag.wait_start();
+    /// Намеренная пауза главного цикла: её время не считается задержкой, пока не истёк
+    /// ожидаемый срок с запасом.
+    pub fn wait_start(&mut self, expected_after: Duration) {
+        self.lag.wait_start(expected_after);
     }
 
     /// Пинг после намеренной паузы: отсчёт задержки начинается с этого места.
@@ -621,11 +654,47 @@ mod tests {
         );
         assert_eq!(
             lag.poll_at(start + Duration::from_secs(46)),
+            None,
+            "the observer never closes an episode: a young timestamp right after a slow turn is not recovery"
+        );
+        assert_eq!(
+            lag.beat_at(start + Duration::from_secs(46)),
             Some(LagEvent::Recovered {
                 lag: Duration::from_secs(1),
                 max: Duration::from_secs(44),
             }),
-            "the observer closes the episode once the loop is back"
+            "a completed fast turn closes the episode"
+        );
+    }
+
+    #[test]
+    fn alternating_slow_turns_do_not_flip_between_warning_and_recovery() {
+        let start = base();
+        let lag = LoopLag::new(Duration::from_secs(10));
+        lag.beat_at(start);
+        let mut now = start;
+        let mut warned = 0;
+        let mut recovered = 0;
+        for _ in 0..4 {
+            now += Duration::from_secs(12);
+            warned += u32::from(matches!(lag.beat_at(now), Some(LagEvent::Warned { .. })));
+            // Наблюдатель просыпается через две секунды после медленного поворота.
+            now += Duration::from_secs(2);
+            recovered += u32::from(matches!(lag.poll_at(now), Some(LagEvent::Recovered { .. })));
+            now -= Duration::from_secs(2);
+        }
+        assert_eq!(
+            (warned, recovered),
+            (1, 0),
+            "a slow turn is one open episode, not a warning and recovery per pair"
+        );
+        assert_eq!(
+            lag.beat_at(now + Duration::from_secs(1)),
+            Some(LagEvent::Recovered {
+                lag: Duration::from_secs(1),
+                max: Duration::from_secs(12),
+            }),
+            "only a completed fast turn closes the episode"
         );
     }
 
@@ -653,7 +722,7 @@ mod tests {
         let start = base();
         let lag = LoopLag::new(Duration::from_secs(10));
         lag.beat_at(start);
-        lag.wait_at(start + Duration::from_secs(1));
+        lag.wait_at(start + Duration::from_secs(1), Duration::from_secs(24));
         assert_eq!(
             lag.poll_at(start + Duration::from_secs(25)),
             None,
@@ -681,5 +750,69 @@ mod tests {
             "the turn after the wait is fast"
         );
         assert_eq!(lag.max_lag(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_deliberate_sleep_that_overruns_its_deadline_reports_lag() {
+        let start = base();
+        let lag = LoopLag::new(Duration::from_secs(10));
+        lag.beat_at(start);
+        // Пауза переподключения на 20 с: цикл должен проснуться на двадцатой секунде.
+        lag.wait_at(start, Duration::from_secs(20));
+        assert_eq!(
+            lag.poll_at(start + Duration::from_secs(24)),
+            None,
+            "within the margin the observer is quiet"
+        );
+        assert_eq!(
+            lag.poll_at(start + Duration::from_secs(26)),
+            Some(LagEvent::Warned {
+                lag: Duration::from_secs(6),
+                max: Duration::from_secs(6),
+            }),
+            "a sleep that outlives its deadline and the margin is a stall"
+        );
+        assert_eq!(
+            lag.beat_at(start + Duration::from_secs(30)),
+            None,
+            "the episode is already open"
+        );
+        assert_eq!(
+            lag.beat_at(start + Duration::from_secs(31)),
+            Some(LagEvent::Recovered {
+                lag: Duration::from_secs(1),
+                max: Duration::from_secs(10),
+            }),
+            "the next completed fast turn closes the episode"
+        );
+    }
+
+    #[test]
+    fn a_ten_second_connection_attempt_is_not_a_loop_lag() {
+        let start = base();
+        let lag = LoopLag::new(Duration::from_secs(10));
+        lag.beat_at(start);
+        // Неудачная попытка к недоступному хабу занимает весь срок рукопожатия.
+        lag.wait_at(start, Duration::from_secs(10));
+        assert_eq!(
+            lag.poll_at(start + Duration::from_secs(10)),
+            None,
+            "a responsive worker waiting on an unreachable hub is not lagging"
+        );
+        assert_eq!(
+            lag.beat_at(start + Duration::from_secs(10)),
+            None,
+            "the attempt returned on time"
+        );
+        // Зависание всё равно видно: после срока и запаса наблюдатель говорит.
+        lag.wait_at(start + Duration::from_secs(10), Duration::from_secs(10));
+        assert_eq!(lag.poll_at(start + Duration::from_secs(24)), None);
+        assert!(
+            matches!(
+                lag.poll_at(start + Duration::from_secs(26)),
+                Some(LagEvent::Warned { .. })
+            ),
+            "a frozen connection attempt is reported"
+        );
     }
 }
