@@ -1688,6 +1688,13 @@ impl Adapter for ClaudeCodeAdapter {
         .await
         {
             Ok(found) => {
+                if spec.fork.as_ref().is_some_and(|fork| fork.is_branch())
+                    && !version::supports_fork(&found)
+                {
+                    // Исполняемый файл мог смениться после рукопожатия: форк проверен
+                    // только с этой версии, а отказ до передачи ещё даёт текстовую ветку.
+                    return Err(AdapterError::ForkFailed);
+                }
                 if matches!(found, version::CliVersion::UntestedNewer(_)) {
                     self.diagnostic("untested_cli_version", false);
                 }

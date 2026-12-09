@@ -4242,6 +4242,30 @@ async fn a_branch_fork_in_owner_mode_passes_the_owner_policy_explicitly() {
     assert_eq!(fork["params"]["ephemeral"], false);
 }
 
+/// Версия CLI могла смениться после `Hello`: слишком старый форк — отказ до передачи.
+#[tokio::test]
+async fn a_branch_fork_with_an_old_cli_is_a_fork_failure() {
+    let mut fake = Fake::new(fork_handshake("thread-branch"));
+    std::fs::write(fake.dir.path().join("version"), "codex-cli 0.171.0").unwrap();
+    fake.spec.native_conversation_id = None;
+    fake.spec.permission_mode = "bypass".into();
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("turn-of-N".into()),
+        side_mcp: false,
+    });
+    let result = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish");
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+        ),
+        "{result:?}"
+    );
+}
+
 /// Отказ до передачи, если сервер вернул не того ребёнка: чужой id, каталог, модель
 /// или политика означают, что ветка продолжила бы не то, что просили.
 #[tokio::test]
@@ -4359,6 +4383,7 @@ async fn branch_restarted_after_acceptance_resumes_the_child_and_never_forks_aga
     })));
     lines.extend(turn_exchange(12, "thread-branch", "turn-of-Next"));
     let mut fake = Fake::new(lines);
+    fork_version(&fake.dir);
     fake.spec.permission_mode = "bypass".into();
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "thread-source".into(),

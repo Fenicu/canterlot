@@ -2368,17 +2368,14 @@ impl Adapter for CodexAdapter {
             return Err(AdapterError::AlreadyStarted);
         }
         self.start_attempted = true;
-        match version::check_with_cache(
+        let found = match version::check_with_cache(
             &self.cfg.executable,
             self.cli_version_probe,
             self.cli_version_cache.as_deref(),
         )
         .await
         {
-            Ok(version::CliVersion::UntestedNewer(_)) => {
-                self.diagnostic("untested_cli_version", false)
-            }
-            Ok(_) => {}
+            Ok(found) => found,
             Err(version::VersionError::NotFound) => {
                 return Err(AdapterError::StartFailed("cli_not_found"));
             }
@@ -2389,6 +2386,16 @@ impl Adapter for CodexAdapter {
                 return Err(AdapterError::StartFailed("cli_version_timeout"));
             }
             Err(_) => return Err(AdapterError::StartFailed("cli_version_failed")),
+        };
+        if spec.fork.as_ref().is_some_and(|fork| fork.is_branch())
+            && !version::supports_fork(&found)
+        {
+            // Исполняемый файл мог смениться после рукопожатия: форк проверен только
+            // с этой версии, а отказ до передачи ещё даёт текстовую ветку.
+            return Err(AdapterError::ForkFailed);
+        }
+        if matches!(found, version::CliVersion::UntestedNewer(_)) {
+            self.diagnostic("untested_cli_version", false);
         }
         self.mode = PermissionMode::parse(&spec.permission_mode)
             .map_err(|_| AdapterError::StartFailed("unknown_permission_mode"))?;

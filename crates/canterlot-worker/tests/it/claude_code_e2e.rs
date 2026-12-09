@@ -4090,6 +4090,23 @@ async fn branch_restarted_after_acceptance_before_init_resumes_the_child() {
     assert_eq!(args[resume + 1], started.native_conversation_id);
 }
 
+/// Версия CLI могла смениться после `Hello`: слишком старый форк — отказ до передачи.
+#[tokio::test]
+async fn a_branch_fork_with_an_old_cli_is_a_fork_failure() {
+    let mut fake = branch_fake(vec![]);
+    source_transcript(&fake);
+    std::fs::write(fake.dir.path().join("version"), "2.1.311").unwrap();
+    branch_spec(&mut fake, BRANCH_SOURCE);
+    let result = branch_start(&mut fake).await;
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+        ),
+        "{result:?}"
+    );
+}
+
 /// Нет записи источника — отказ до первой доставки, а не сбой на первом вводе.
 #[tokio::test]
 async fn a_branch_fork_without_the_source_transcript_is_a_fork_failure() {
