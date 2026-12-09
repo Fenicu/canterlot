@@ -201,6 +201,28 @@ describe("chat/pauseCards", () => {
     );
   });
 
+  it("a_free_limit_names_the_free_tier_instead_of_the_provider_window", () => {
+    const q: QueueView = {
+      pause_reasons: [
+        {
+          reason: "limit_reached",
+          provider: "opencode",
+          window: "weekly",
+          resets_at: RESET_AT_ISO,
+          model: "opencode/deepseek-v4.1-flash-free",
+        },
+      ],
+      hold_reasons: [],
+      queued: 0,
+    };
+    const card = pauseHoldCards(q, { ...OPENCODE, liveExecution: true })[0]!;
+    expect(card.title).toBe(
+      `Остановлена: бесплатный лимит OpenCode Zen до ${RESET_AT_FMT}; без «кранча» продолжение не отправляется`,
+    );
+    expect(card.title).not.toContain("deepseek");
+    expect(card.title).not.toContain("сброс");
+  });
+
   it("pause_hold_cards_cover_every_reason_with_the_exact_action", () => {
     // Table over every PauseReason
     const pauseCases: {

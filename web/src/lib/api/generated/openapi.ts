@@ -4071,6 +4071,8 @@ export interface components {
         } | {
             /** @enum {string} */
             kind: "quota_paused";
+            /** @description Не пусто: исчерпан бесплатный лимит провайдера моделей, а не окно подписки; модель, упёршаяся в него. */
+            model?: string | null;
             provider?: string | null;
             reason: string;
             /** Format: date-time */
@@ -5767,6 +5769,11 @@ export interface components {
         } | {
             /** @description Учётная запись провайдера; для `owner` ключа в JSON нет. */
             account?: string;
+            /**
+             * @description Не пусто: исчерпан бесплатный лимит провайдера моделей (OpenCode), а не окно подписки; здесь модель,
+             *     которая в него упёрлась.
+             */
+            model?: string | null;
             provider?: string | null;
             /** @enum {string} */
             reason: "limit_reached";

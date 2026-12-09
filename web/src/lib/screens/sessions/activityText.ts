@@ -1,4 +1,4 @@
-import { failureLabel, providerLabel, retryText, type RetryFacts } from "#lib/format/labels.js";
+import { failureLabel, freeLimitText, providerLabel, retryText, type RetryFacts } from "#lib/format/labels.js";
 import { fmt } from "#lib/format/ru.js";
 import { leaseWaitText } from "#lib/format/lease.js";
 import { waitStatusText, type WaitFacts } from "#lib/requests/waitCopy.js";
@@ -19,6 +19,8 @@ export interface ActivityEvidence {
   last_event_at?: string;
   reason?: string;
   provider?: string | null;
+  /** Модель, упёршаяся в бесплатный лимит харнесса: есть вместо окна подписки. */
+  model?: string | null;
   until?: string | null;
   outcome?: string;
   /** Жив ли процесс CLI в простое; хаб без телеметрии поле не присылает. */
@@ -207,6 +209,14 @@ function quota(
   const until = evidence.until ? Date.parse(evidence.until) : Number.NaN;
   if (evidence.reason === "weekly_reserve")
     return { text: "Ожидание: недельный лимит", tone: "warning", live: false };
+  if (evidence.reason === "limit_reached" && evidence.model) {
+    const when = Number.isFinite(until) ? fmt.resetAt(until, now) : "";
+    return {
+      text: freeLimitText(evidence.model, when),
+      tone: "warning",
+      live: false,
+    };
+  }
   if (evidence.reason === "limit_reached") {
     const who = providerLabel(evidence.provider ?? "claude");
     const when = Number.isFinite(until) ? fmt.resetAt(until, now) : "";

@@ -184,6 +184,39 @@ describe("sessions/activity", () => {
       }).text,
     ).toBe("Остановлена: лимит OpenCode");
     expect(
+      line({
+        state: "quota_paused",
+        evidence: {
+          reason: "limit_reached",
+          provider: "opencode",
+          model: "opencode/deepseek-v4.1-flash-free",
+          until: new Date(now).toISOString(),
+        },
+      }).text,
+    ).toMatch(/^Бесплатный лимит OpenCode Zen до /);
+    expect(
+      line({
+        state: "quota_paused",
+        evidence: {
+          reason: "limit_reached",
+          provider: "opencode",
+          model: "opencode/deepseek-v4.1-flash-free",
+        },
+      }).text,
+    ).toBe("Бесплатный лимит OpenCode Zen");
+    // Провайдеры одного харнесса называются каждый своим именем; без названия — id.
+    for (const [model, text] of [
+      ["opencode-go/c-free", "Бесплатный лимит OpenCode Go"],
+      ["other/x-free", "Бесплатный лимит other"],
+    ] as const) {
+      expect(
+        line({
+          state: "quota_paused",
+          evidence: { reason: "limit_reached", provider: "opencode", model },
+        }).text,
+      ).toBe(text);
+    }
+    expect(
       line({ state: "failed", evidence: { reason: "owner_lost" } }),
     ).toEqual({
       text: "Сбой: потерян владелец исполнения",

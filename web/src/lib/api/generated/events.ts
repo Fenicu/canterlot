@@ -1376,6 +1376,7 @@ export interface LimitReached {
     provider: string;
     window: "five_hour" | "weekly" | "weekly_fable";
     resets_at: Time | null;
+    model?: string;
   };
 }
 export interface AttachmentStateChanged {

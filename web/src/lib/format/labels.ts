@@ -417,6 +417,27 @@ export const modelLabel = (value: string): string => {
   return value.slice(value.indexOf('/') + 1);
 };
 
+/** Провайдеры моделей одного харнесса: у OpenCode это Zen и подписка Go, бесплатный лимит у каждого свой. */
+const MODEL_PROVIDERS: Record<string, string> = {
+  opencode: "OpenCode Zen",
+  "opencode-go": "OpenCode Go",
+};
+
+/** Название провайдера по началу id модели (`opencode/big-pickle`); без названия — сам id. */
+export function modelProviderLabel(model: string): string {
+  const id = model.includes("/") ? model.slice(0, model.indexOf("/")) : model;
+  return lookup(MODEL_PROVIDERS, id) ?? id;
+}
+
+/**
+ * Бесплатный лимит называет провайдера моделей, а не модель: он общий для его бесплатных
+ * моделей на машине. «Бесплатный лимит OpenCode Zen до 00:00».
+ */
+export function freeLimitText(model: string, when = ""): string {
+  const label = `Бесплатный лимит ${modelProviderLabel(model)}`;
+  return when ? `${label} до ${when}` : label;
+}
+
 /**
  * Модель сессии для шапки и строки: конкретная версия, если хаб её знает
  * (`fable[1m]` → «Fable 5.2 1M»), иначе имя псевдонима.

@@ -1,4 +1,4 @@
-import { compactionLabel, failureLabel, providerLabel } from "#lib/format/labels.js";
+import { compactionLabel, failureLabel, freeLimitText, providerLabel } from "#lib/format/labels.js";
 import { untilText } from "#lib/format/countdown.js";
 import { fmt } from "#lib/format/ru.js";
 import { originLabel } from "#lib/timeline/origin.js";
@@ -207,7 +207,9 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
           : "";
         const until = p.resets_at ? untilText(Date.parse(p.resets_at) - ctx.now) : "";
         const reset = resetTime ? `, сброс ${until ? `${until} (${resetTime})` : resetTime}` : "";
-        const title = `Остановлена: достигнут лимит ${name}${reset}; без «кранча» продолжение не отправляется`;
+        const title = p.model
+          ? `Остановлена: ${freeLimitText(p.model, resetTime).replace(/^Б/, "б")}; без «кранча» продолжение не отправляется`
+          : `Остановлена: достигнут лимит ${name}${reset}; без «кранча» продолжение не отправляется`;
         cards.push({
           key: "pause:limit_reached",
           tone: "warning",
