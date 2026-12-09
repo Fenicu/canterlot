@@ -3150,6 +3150,22 @@ export interface components {
             state: string;
             task_id: string;
         };
+        /** @description Что API отдаёт у модели каталога. Нет значения — поля нет. */
+        BenchmarkView: {
+            fetched_at: string;
+            /** Format: double */
+            intelligence_index?: number | null;
+            /** Format: double */
+            output_tokens_per_second?: number | null;
+            /** Format: double */
+            price_input_per_1m?: number | null;
+            /** Format: double */
+            price_output_per_1m?: number | null;
+            source_name: string;
+            source_slug: string;
+            /** Format: double */
+            time_to_first_token_seconds?: number | null;
+        };
         /**
          * Format: binary
          * @description Двоичное содержимое файла.
@@ -5362,6 +5378,7 @@ export interface components {
             output_tokens: number;
         };
         ModelView: {
+            benchmarks?: components["schemas"]["BenchmarkView"] | null;
             /**
              * Format: int64
              * @description Окно контекста модели в токенах, если харнесс его знает.

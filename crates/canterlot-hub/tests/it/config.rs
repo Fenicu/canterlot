@@ -755,3 +755,59 @@ fn provider_status_includes_opencode_with_its_own_format_and_override() {
     .unwrap();
     assert!(HubConfig::load(&path).is_err());
 }
+
+#[test]
+fn model_benchmarks_need_a_readable_key_file_and_six_hours() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.toml");
+    let key = dir.path().join("aa-key");
+    fs::write(&key, "fake-key\n").unwrap();
+
+    // Без key_file функция выключена, даже если остальное в порядке.
+    fs::write(&path, format!("{PILOT_BASE}[model_benchmarks]\n")).unwrap();
+    let config = HubConfig::load(&path).unwrap();
+    assert!(!config.model_benchmarks.enabled());
+    assert_eq!(config.model_benchmarks.refresh_hours, 24);
+
+    // Несуществующий файл ключа останавливает запуск.
+    fs::write(
+        &path,
+        format!("{PILOT_BASE}[model_benchmarks]\nkey_file = 'absent'\n"),
+    )
+    .unwrap();
+    assert!(HubConfig::load(&path).is_err());
+
+    // Период обновления меньше шести часов не принимается.
+    fs::write(
+        &path,
+        format!(
+            "{PILOT_BASE}[model_benchmarks]\nkey_file = '{key}'\nrefresh_hours = 5\n",
+            key = key.display()
+        ),
+    )
+    .unwrap();
+    assert!(HubConfig::load(&path).is_err());
+
+    // Неизвестный ключ в таблице тоже не принимается.
+    fs::write(
+        &path,
+        format!(
+            "{PILOT_BASE}[model_benchmarks]\nkey_file = '{key}'\nmisspelled = true\n",
+            key = key.display()
+        ),
+    )
+    .unwrap();
+    assert!(HubConfig::load(&path).is_err());
+
+    // Шесть часов и прочитанный ключ включают функцию.
+    fs::write(
+        &path,
+        format!("{PILOT_BASE}[model_benchmarks]\nkey_file = '{key}'\nrefresh_hours = 6\nurl = 'http://127.0.0.1:9/api'\n", key = key.display()),
+    )
+    .unwrap();
+    let config = HubConfig::load(&path).unwrap();
+    assert!(config.model_benchmarks.enabled());
+    assert_eq!(config.model_benchmarks.refresh_hours, 6);
+    let rendered = format!("{:?}", config.model_benchmarks);
+    assert!(!rendered.contains("fake-key"), "{rendered}");
+}

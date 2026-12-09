@@ -161,7 +161,7 @@ check_base() {
     jq -e '.services.worker.security_opt == null' "$json" >/dev/null || fail "$label: песочница ослаблена по умолчанию"
     # Метки hub — ровно переменные из hub.toml с теми же значениями, что получает init.
     jq -e --arg prefix "$hub_marker" '(.services.init.environment) as $init
-        | (.services.hub.labels // {}) == ([["CANTERLOT_DICTATION", "CANTERLOT_GRPC_PUBLIC", "CANTERLOT_ORIGIN", "CANTERLOT_OWNER_LOGIN", "CANTERLOT_RELEASE_BASE", "CANTERLOT_RELEASE_CHECK", "CANTERLOT_UPSTREAM_SUBNET"][] | {($prefix + .): $init[.]}] | add)' \
+        | (.services.hub.labels // {}) == ([["CANTERLOT_DICTATION", "CANTERLOT_GRPC_PUBLIC", "CANTERLOT_MODEL_BENCHMARKS_KEY_FILE", "CANTERLOT_ORIGIN", "CANTERLOT_OWNER_LOGIN", "CANTERLOT_RELEASE_BASE", "CANTERLOT_RELEASE_CHECK", "CANTERLOT_UPSTREAM_SUBNET"][] | {($prefix + .): $init[.]}] | add)' \
         "$json" >/dev/null || fail "$label: метки пересоздания hub не совпадают с окружением init"
     # То же для worker: init пишет из этих переменных worker.toml, а воркер читает его на старте.
     jq -e --arg prefix "$worker_marker" '(.services.init.environment) as $init

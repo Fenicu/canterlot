@@ -59,6 +59,7 @@ pub mod media;
 pub mod memory;
 pub mod message_snippets;
 pub mod model;
+pub mod model_benchmarks;
 pub mod model_resolution;
 pub mod notify;
 pub mod opencode_catalog;

@@ -57,6 +57,8 @@ pub struct BootstrapEnv {
     pub opencode_provider_models: BTreeMap<String, Vec<String>>,
     /// Модель, которая идёт первой в каталоге OpenCode.
     pub opencode_default_model: Option<String>,
+    /// Файл с ключом Artificial Analysis; `None` — справочные данные выключены.
+    pub model_benchmarks_key_file: Option<PathBuf>,
     /// База без пароля; пароль берётся из `pg-secret`.
     pub database: Url,
     pub database_wait: Duration,
@@ -160,6 +162,8 @@ impl BootstrapEnv {
                     .ok_or(invalid("CANTERLOT_OPENCODE_DEFAULT_MODEL"))
             })
             .transpose()?;
+        let model_benchmarks_key_file =
+            get("CANTERLOT_MODEL_BENCHMARKS_KEY_FILE").map(PathBuf::from);
         Ok(Self {
             origin,
             tls,
@@ -176,6 +180,7 @@ impl BootstrapEnv {
             opencode_providers,
             opencode_provider_models,
             opencode_default_model,
+            model_benchmarks_key_file,
             database: Url::parse("postgres://canterlot@postgres/canterlot")
                 .map_err(|_| invalid("database"))?,
             database_wait: Duration::from_secs(60),
@@ -290,6 +295,12 @@ pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
         .as_ref()
         .map(|value| format!("base = {}\n", text(value)))
         .unwrap_or_default();
+    // Ключ лежит в смонтированном файле; без переменной таблицы нет и запросов нет.
+    let model_benchmarks = env
+        .model_benchmarks_key_file
+        .as_ref()
+        .map(|file| format!("[model_benchmarks]\nkey_file = {}\n\n", path(file.clone())))
+        .unwrap_or_default();
     format!(
         "# Файл пересоздаётся при каждом запуске `canterlot-hub bootstrap`: правки руками\n\
          # пропадут. Настройки задаются переменными в `.env`.\n\
@@ -321,6 +332,7 @@ pub fn render_hub_toml(env: &BootstrapEnv, paths: &AioPaths) -> String {
          check = {release_check}\n\
          {release_base}\
          \n\
+         {model_benchmarks}\
          [enroll]\n\
          grpc_endpoint = {endpoint}\n\
          \n\

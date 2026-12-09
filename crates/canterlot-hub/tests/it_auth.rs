@@ -91,6 +91,8 @@ mod memory_settings;
 mod memory_tools;
 #[path = "it/message_snippets.rs"]
 mod message_snippets;
+#[path = "it/model_benchmarks.rs"]
+mod model_benchmarks;
 #[path = "it/model_resolution.rs"]
 mod model_resolution;
 #[path = "it/notifications_muted.rs"]

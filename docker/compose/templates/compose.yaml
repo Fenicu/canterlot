@@ -54,6 +54,7 @@ services:
       CANTERLOT_DICTATION: ${CANTERLOT_DICTATION:-on}
       CANTERLOT_RELEASE_CHECK: ${CANTERLOT_RELEASE_CHECK:-on}
       CANTERLOT_RELEASE_BASE: ${CANTERLOT_RELEASE_BASE:-}
+      CANTERLOT_MODEL_BENCHMARKS_KEY_FILE: ${CANTERLOT_MODEL_BENCHMARKS_KEY_FILE:-}
       CANTERLOT_UID: ${CANTERLOT_UID:-1000}
       CANTERLOT_GID: ${CANTERLOT_GID:-1000}
       CANTERLOT_OPENCODE_PROVIDERS: ${CANTERLOT_OPENCODE_PROVIDERS:-}
@@ -88,6 +89,7 @@ services:
       io.github.fenicu.canterlot.hub-toml.CANTERLOT_DICTATION: ${CANTERLOT_DICTATION:-on}
       io.github.fenicu.canterlot.hub-toml.CANTERLOT_RELEASE_CHECK: ${CANTERLOT_RELEASE_CHECK:-on}
       io.github.fenicu.canterlot.hub-toml.CANTERLOT_RELEASE_BASE: ${CANTERLOT_RELEASE_BASE:-}
+      io.github.fenicu.canterlot.hub-toml.CANTERLOT_MODEL_BENCHMARKS_KEY_FILE: ${CANTERLOT_MODEL_BENCHMARKS_KEY_FILE:-}
     volumes:
       - hub-etc:/etc/canterlot:ro
       - hub-data:/var/lib/canterlot/hub

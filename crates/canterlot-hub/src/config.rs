@@ -59,6 +59,9 @@ pub struct HubConfig {
     pub auth: AuthConfig,
     #[serde(default)]
     pub provider_status: ProviderStatusConfig,
+    /// `[model_benchmarks]`: справочные данные Artificial Analysis для моделей каталога.
+    #[serde(default)]
+    pub model_benchmarks: ModelBenchmarksConfig,
     #[serde(default)]
     pub dictation: DictationConfig,
     /// `[runners.cloud]`: облачные окна раннеров. Нет таблицы — облако выключено.
@@ -370,6 +373,10 @@ impl HubConfig {
             });
         }
         config.provider_status.validate().map_err(|mut error| {
+            error.path = path.to_owned();
+            error
+        })?;
+        config.model_benchmarks.resolve(base).map_err(|mut error| {
             error.path = path.to_owned();
             error
         })?;
@@ -891,6 +898,79 @@ impl ProviderStatusConfig {
                 &self.opencode,
             ),
         ]
+    }
+}
+
+/// `[model_benchmarks]`: справочные данные Artificial Analysis (индекс интеллекта,
+/// скорость и цена API) для моделей каталога. Без `key_file` ничего не запрашивается.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelBenchmarksConfig {
+    /// Файл с ключом API Artificial Analysis. Нет файла в настройке — функция выключена.
+    pub key_file: Option<PathBuf>,
+    /// Период обновления снимка в часах; не меньше шести.
+    pub refresh_hours: u64,
+    /// Адрес API; заменяется только для проверок.
+    pub url: String,
+    /// Ключ, прочитанный при старте. В `Debug` не виден.
+    #[serde(skip)]
+    pub key: Option<crate::model_benchmarks::BenchmarkKey>,
+}
+
+impl Default for ModelBenchmarksConfig {
+    fn default() -> Self {
+        Self {
+            key_file: None,
+            refresh_hours: 24,
+            url: "https://artificialanalysis.ai/api/v2/language/models/free".into(),
+            key: None,
+        }
+    }
+}
+
+impl ModelBenchmarksConfig {
+    pub const MIN_REFRESH_HOURS: u64 = 6;
+
+    pub fn enabled(&self) -> bool {
+        self.key.is_some()
+    }
+
+    fn resolve(&mut self, base: &Path) -> Result<(), ConfigError> {
+        let invalid = |category| ConfigError {
+            path: PathBuf::new(),
+            category,
+            location: None,
+        };
+        if self.refresh_hours < Self::MIN_REFRESH_HOURS || absolute_http_uri(&self.url).is_none() {
+            return Err(invalid("config_invalid_model_benchmarks"));
+        }
+        let Some(key_file) = &mut self.key_file else {
+            return Ok(());
+        };
+        if key_file.is_relative() {
+            *key_file = base.join(&*key_file);
+        }
+        let unreadable = || ConfigError {
+            path: key_file.clone(),
+            category: "model_benchmarks_key_file_unreadable",
+            location: None,
+        };
+        let bytes = fs::read(&key_file).map_err(|_| unreadable())?;
+        let key = std::str::from_utf8(&bytes)
+            .ok()
+            .map(str::trim)
+            .filter(|key| {
+                !key.is_empty()
+                    && key.len() <= 512
+                    && key.bytes().all(|byte| byte.is_ascii_graphic())
+            })
+            .ok_or_else(|| ConfigError {
+                path: key_file.clone(),
+                category: "model_benchmarks_key_file_invalid",
+                location: None,
+            })?;
+        self.key = Some(crate::model_benchmarks::BenchmarkKey::new(key));
+        Ok(())
     }
 }
 

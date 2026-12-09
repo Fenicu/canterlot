@@ -277,6 +277,7 @@ pub(crate) async fn load_stored(
         .await?
         .ok_or(sqlx::Error::RowNotFound)?;
     let resolutions = crate::model_resolution::machine_resolutions(&mut *conn, id).await?;
+    let benchmarks = crate::model_benchmarks::Snapshot::load(&mut *conn).await?;
     let harnesses =
         sqlx::query("select * from machine_harnesses where machine_id=$1 order by harness")
             .bind(id)
@@ -288,8 +289,18 @@ pub(crate) async fn load_stored(
                 let mut models: Value = h.try_get("models")?;
                 for model in models.as_array_mut().into_iter().flatten() {
                     let alias = model["id"].as_str().unwrap_or_default().to_owned();
-                    if let Some(resolved) = resolutions.get(&(harness.clone(), alias)) {
+                    if let Some(resolved) = resolutions.get(&(harness.clone(), alias.clone())) {
                         model["resolved"] = json!(resolved);
+                    }
+                    let resolved = resolutions
+                        .get(&(harness.clone(), alias.clone()))
+                        .map(|resolved| resolved.model.as_str());
+                    if let Some(view) = benchmarks
+                        .slug_for(&alias, resolved)
+                        .and_then(|slug| benchmarks.view(&slug))
+                    {
+                        model["benchmarks"] = serde_json::to_value(view)
+                            .map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
                     }
                 }
                 let version = |column: &str| -> Result<Option<String>, sqlx::Error> {
@@ -1505,6 +1516,8 @@ pub struct ModelView {
     pub free: Option<bool>,
     /// Во что псевдоним разрешился на этой машине в последний раз; нет — не наблюдали.
     pub resolved: Option<crate::model_resolution::ResolutionView>,
+    /// Справочные данные Artificial Analysis; нет ключа, снимка или совпадения — поля нет.
+    pub benchmarks: Option<crate::model_benchmarks::BenchmarkView>,
 }
 #[derive(ToSchema)]
 pub struct MetricsView {

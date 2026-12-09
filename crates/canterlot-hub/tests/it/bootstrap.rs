@@ -1541,6 +1541,10 @@ fn hub_toml_says_it_is_regenerated_and_can_disable_dictation() -> TestResult {
     let env = env_with(&[
         ("CANTERLOT_DICTATION", "off"),
         ("CANTERLOT_RELEASE_CHECK", "off"),
+        (
+            "CANTERLOT_MODEL_BENCHMARKS_KEY_FILE",
+            "/run/secrets/artificial-analysis/key",
+        ),
     ])?;
     let text = render_hub_toml(&env, &AioPaths::default());
     assert!(text.starts_with("# Файл пересоздаётся при каждом запуске"));
@@ -1561,6 +1565,14 @@ fn hub_toml_says_it_is_regenerated_and_can_disable_dictation() -> TestResult {
         value["http"]["proxy_secret_file"].as_str(),
         Some("/run/secrets/proxy/secret")
     );
+    // Ключ Artificial Analysis необязателен: переменная задаёт файл, таблица без неё пуста.
+    assert_eq!(
+        value["model_benchmarks"]["key_file"].as_str(),
+        Some("/run/secrets/artificial-analysis/key")
+    );
+    let plain: toml::Value =
+        toml::from_str(&render_hub_toml(&env_with(&[])?, &AioPaths::default()))?;
+    assert!(plain.get("model_benchmarks").is_none());
     Ok(())
 }
 
