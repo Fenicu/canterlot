@@ -457,6 +457,10 @@ impl World {
             return ok("");
         }
         if has(cmd, &["config"]) {
+            if self.fail.contains("config") {
+                self.events.push("compose config failed".into());
+                return failed();
+            }
             return Some(self.check_compose_files(cmd));
         }
         if has(cmd, &["up"]) {
@@ -1091,6 +1095,7 @@ async fn prepare_never_touches_native_links_units_or_database() {
         }
         if cmd.program == "docker" {
             let readonly = cmd.args == ["compose", "version"]
+                || has(&cmd, &["config", "--quiet"])
                 || (has(&cmd, &["run"]) && has(&cmd, &["migrations", "manifest"]));
             assert!(readonly, "prepare must not run the stack: {cmd:?}");
         }
@@ -1102,6 +1107,50 @@ async fn prepare_never_touches_native_links_units_or_database() {
     let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
     assert!(rec.dump.is_none());
     assert!(rec.details.adopt.source_identity.is_some());
+}
+
+#[tokio::test]
+async fn prepare_validates_both_compose_files_before_anything_native_is_touched() {
+    let fx = Fixture::new();
+    // Речь и Gotify дают монтирования `:ro`: их запись проверяет и подделка.
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert_eq!(report.record.phase, "fence", "{report}");
+    let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    assert!(compose.contains("canterlot-speech") && compose.contains("gotify.token"));
+    let configs: Vec<Cmd> = fx
+        .runner
+        .calls()
+        .into_iter()
+        .filter(|c| c.program == "docker" && has(c, &["config"]))
+        .collect();
+    assert_eq!(configs.len(), 2, "{configs:#?}");
+    assert!(
+        configs
+            .iter()
+            .any(|c| c.args.iter().any(|a| a.ends_with("compose.fenced.yaml")))
+    );
+    assert!(
+        configs
+            .iter()
+            .any(|c| !c.args.iter().any(|a| a.ends_with("compose.fenced.yaml")))
+    );
+    assert!(fx.world().native_hub);
+    assert!(!fx.events().iter().any(|e| e.starts_with("stop native hub")));
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_compose_file_that_does_not_validate() {
+    let fx = Fixture::new();
+    fx.world().fail.insert("config");
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("compose_config_invalid"), "{err}");
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(matches!(
+        rec.result,
+        Some(OpResult::FailedBeforeChange { .. })
+    ));
+    assert!(fx.world().native_hub, "no native unit was stopped");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
 }
 
 #[tokio::test]

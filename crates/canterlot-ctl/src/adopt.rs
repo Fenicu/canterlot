@@ -1487,6 +1487,19 @@ impl Job<'_> {
         if !matches!(docker, Ok(ref out) if out.status == 0) {
             return Err(CtlError::DockerMissing);
         }
+        // Оба файла compose разбираются до первой остановки нативного: иначе ошибка в
+        // монтировании всплыла бы уже при подъёме базы, когда нативный хаб остановлен.
+        for (label, command) in [
+            ("base", compose(self.layout, &["config", "--quiet"])),
+            ("fenced", self.compose_fenced(&["config", "--quiet"])),
+        ] {
+            if let Err(err) = run_ok(self.runner, "docker compose config", command).await {
+                return Err(CtlError::Other(format!(
+                    "compose_config_invalid: the {label} compose configuration does not validate ({err}); inspect {}",
+                    self.layout.compose_dir().display()
+                )));
+            }
+        }
         // Место: дамп и вторая копия базы при восстановлении.
         let size = self.native_database_size().await?;
         let need = 2 * size + GIB;
