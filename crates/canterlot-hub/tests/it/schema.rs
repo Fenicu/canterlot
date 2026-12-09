@@ -275,6 +275,7 @@ fn model_enums_roundtrip() {
                 window: None,
                 resets_at: None,
                 unmetered: false,
+                model: None,
             },
             "limit_reached",
             json!({"reason": "limit_reached"}),
@@ -565,11 +566,24 @@ fn quota_hold_and_limit_pause_json_roundtrip() {
         window: Some("weekly".into()),
         resets_at: Some(at),
         unmetered: false,
+        model: None,
     };
     assert_eq!(pause.as_str(), "limit_reached");
     assert_json_roundtrip(
         pause,
         json!({"reason":"limit_reached", "provider":"claude", "window":"weekly", "resets_at":"2026-10-27T12:00:00.000Z"}),
+    );
+    let model_pause = PauseReason::LimitReached {
+        provider: Some("opencode".into()),
+        account: "owner".into(),
+        window: Some("weekly".into()),
+        resets_at: Some(at),
+        unmetered: false,
+        model: Some("opencode/deepseek-v4.1-flash-free".into()),
+    };
+    assert_json_roundtrip(
+        model_pause,
+        json!({"reason":"limit_reached", "provider":"opencode", "window":"weekly", "resets_at":"2026-10-27T12:00:00.000Z", "model":"opencode/deepseek-v4.1-flash-free"}),
     );
     for name in ["quota_exhausted", "weekly_reserve"] {
         assert!(name.parse::<HoldReason>().is_err());
@@ -587,6 +601,7 @@ fn legacy_limit_reached_pause_json_still_parses() {
             window: None,
             resets_at: None,
             unmetered: false,
+            model: None,
         }
     );
     assert_eq!(

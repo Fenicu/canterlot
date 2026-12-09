@@ -131,6 +131,9 @@ pub enum Evidence {
         window: Option<String>,
         #[serde(with = "optional_time")]
         until: Option<DateTime<Utc>>,
+        /// Не пусто: исчерпан бесплатный лимит провайдера моделей, а не окно подписки; модель, упёршаяся в него.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     Failed {
         reason: String,
@@ -638,6 +641,7 @@ pub fn compute(i: &ActivityInputs, t: &Thresholds) -> Activity {
                     provider,
                     window,
                     until,
+                    model: None,
                 },
             };
         }
@@ -648,6 +652,7 @@ pub fn compute(i: &ActivityInputs, t: &Thresholds) -> Activity {
                 provider,
                 window,
                 resets_at,
+                model,
                 ..
             } => {
                 return Activity {
@@ -657,6 +662,7 @@ pub fn compute(i: &ActivityInputs, t: &Thresholds) -> Activity {
                         provider: provider.clone(),
                         window: window.clone(),
                         until: *resets_at,
+                        model: model.clone(),
                     },
                 };
             }

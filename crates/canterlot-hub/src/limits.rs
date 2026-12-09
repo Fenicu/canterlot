@@ -721,10 +721,25 @@ pub async fn on_limit_reached_in_tx(
         return Ok(LimitReachedEffect::Stale);
     }
     let mut queue:LockedQueue=sqlx::query_as("select q.* from queue_state q join conversations c on c.id=q.conversation_id join executions e on e.conversation_id=c.id where e.id=$1 and c.id=$2 and c.machine_id=$3 for update of q").bind(run.execution_id).bind(run.conversation_id).bind(run.machine_id).fetch_one(&mut *conn).await?;
-    let crunch: bool = sqlx::query_scalar("select crunch_enabled from conversations where id=$1")
-        .bind(run.conversation_id)
-        .fetch_one(&mut *conn)
+    let (crunch, harness): (bool, String) =
+        sqlx::query_as("select crunch_enabled,harness from conversations where id=$1")
+            .bind(run.conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    // Бесплатный лимит запоминается раньше любой ветки: маршрутизация не должна выбирать
+    // бесплатные модели снова, даже если эту беседу ведёт «кранч» или пауза уже стоит.
+    let model = Some(fact.model.as_str()).filter(|model| !model.is_empty());
+    if let Some(model) = model {
+        crate::free_tier::record_in_tx(
+            conn,
+            run.machine_id,
+            &harness,
+            model,
+            timestamp(fact.resets_at_ms)?,
+            now,
+        )
         .await?;
+    }
     // Модель без подписки не платит подписку харнесса: «кранч» не ждёт её сброса, и сессия
     // получает свою короткую паузу с повтором. Факт судится по модели хода, который его
     // сообщил: ожидающая смена ещё не вступила в силу и здесь не считается.
@@ -763,8 +778,9 @@ pub async fn on_limit_reached_in_tx(
     }
     // Пока пауза по этому окну стоит, повторный факт ничего не добавляет.
     if queue.pause_reasons.0.iter().any(|reason| {
-        matches!(reason, PauseReason::LimitReached { provider, account: stored_account, window: stored, .. }
-            if provider.as_deref() == Some(fact.provider.as_str()) && stored_account == account && stored.as_deref() == Some(window.as_str()))
+        matches!(reason, PauseReason::LimitReached { provider, account: stored_account, window: stored, model: stored_model, .. }
+            if provider.as_deref() == Some(fact.provider.as_str()) && stored_account == account && stored.as_deref() == Some(window.as_str())
+                && stored_model.as_deref() == model)
     }) {
         return Ok(LimitReachedEffect::Paused);
     }
@@ -781,12 +797,22 @@ pub async fn on_limit_reached_in_tx(
         window: Some(window.as_str().into()),
         resets_at,
         unmetered,
+        model: model.map(str::to_owned),
     });
     let slot = queue.slot()?;
     queue
         .save(conn, &slot, Some(run.execution_id), correlation_id)
         .await?;
-    limit_reached_event(conn, run, &fact.provider, window, resets_at, correlation_id).await?;
+    limit_reached_event(
+        conn,
+        run,
+        &fact.provider,
+        window,
+        resets_at,
+        model,
+        correlation_id,
+    )
+    .await?;
     Ok(LimitReachedEffect::Paused)
 }
 pub(crate) async fn limit_reached_event(
@@ -795,9 +821,27 @@ pub(crate) async fn limit_reached_event(
     provider: &str,
     window: Window,
     resets_at: Option<DateTime<Utc>>,
+    model: Option<&str>,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    events::append(conn,NewEvent{scope:Scope::Conversation{id:run.conversation_id},kind:"limit_reached",conversation_id:Some(run.conversation_id),execution_id:Some(run.execution_id),payload:json!({"provider":provider,"window":window,"resets_at":resets_at.map(|at|at.to_rfc3339_opts(chrono::SecondsFormat::Millis,true))}),correlation_id}).await?;
+    let mut payload = json!({"provider":provider,"window":window,"resets_at":resets_at.map(|at|at.to_rfc3339_opts(chrono::SecondsFormat::Millis,true))});
+    if let Some(model) = model {
+        payload["model"] = json!(model);
+    }
+    events::append(
+        conn,
+        NewEvent {
+            scope: Scope::Conversation {
+                id: run.conversation_id,
+            },
+            kind: "limit_reached",
+            conversation_id: Some(run.conversation_id),
+            execution_id: Some(run.execution_id),
+            payload,
+            correlation_id,
+        },
+    )
+    .await?;
     Ok(())
 }
 pub(crate) fn timestamp(ms: u64) -> Result<Option<DateTime<Utc>>, sqlx::Error> {

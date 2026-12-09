@@ -6681,6 +6681,9 @@
                   "type": "null"
                 }
               ]
+            },
+            "model": {
+              "type": "string"
             }
           },
           "required": [

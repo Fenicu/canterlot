@@ -393,6 +393,7 @@ async fn accepted_switch_releases_holds_and_pauses_for_good(pool: PgPool) {
             window: Some("weekly".into()),
             resets_at: Some(reset),
             unmetered: false,
+            model: None,
         }]))
         .execute(&pool)
         .await
@@ -414,6 +415,7 @@ async fn accepted_switch_releases_holds_and_pauses_for_good(pool: PgPool) {
             resets_at_ms: reset.timestamp_millis() as u64,
             input_command_id: String::new(),
             account: String::new(),
+            ..Default::default()
         },
         &env.config,
         now,
@@ -495,6 +497,7 @@ async fn reconciliation_releases_a_hold_of_an_earlier_account(pool: PgPool) {
             window: Some("weekly".into()),
             resets_at: None,
             unmetered: false,
+            model: None,
         }]))
         .execute(&pool)
         .await

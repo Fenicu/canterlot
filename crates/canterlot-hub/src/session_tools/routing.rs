@@ -24,7 +24,9 @@ use super::{
     Caller, ToolContext, ToolError, ToolErrorCode,
     whitelist::{self, WhitelistEntry},
 };
-use crate::{limits::Window, limits_forecast::Forecast, subscription_registry};
+use crate::{
+    free_tier::FreeTierExhaustion, limits::Window, limits_forecast::Forecast, subscription_registry,
+};
 
 /// Имя встроенного пресета исполнителя: ищется по названию среди пресетов
 /// владельца с назначением `instructions` (если нет — без пресета).
@@ -453,6 +455,8 @@ pub struct CatalogModel {
     pub id: String,
     pub title: Option<String>,
     pub efforts: Vec<String>,
+    /// Метка «бесплатная» из каталога машины; нет значения — харнесс этого не знает.
+    pub free: Option<bool>,
 }
 
 /// Каталог одного харнесса на машине родителя.
@@ -510,6 +514,7 @@ pub async fn load_catalogs(
                         Some(CatalogModel {
                             id: item["id"].as_str()?.to_owned(),
                             title: item["title"].as_str().map(str::to_owned),
+                            free: item["free"].as_bool(),
                             efforts: item["efforts"]
                                 .as_array()
                                 .map(|efforts| {
@@ -597,6 +602,7 @@ pub async fn route_on_machine(
     let list = whitelist::view(conn, owner).await?;
     let limits = limits_view(conn, machine).await?;
     let live = live_counts(conn, owner, machine).await?;
+    let exhausted = crate::free_tier::active_in_tx(conn, machine, now).await?;
     Ok(route(RouteInputs {
         policy,
         revision,
@@ -608,6 +614,7 @@ pub async fn route_on_machine(
         now,
         request,
         bypass_limits: false,
+        exhausted: &exhausted,
         schedule_rules: None,
     }))
 }
@@ -747,6 +754,8 @@ pub struct RouteInputs<'a> {
     pub request: &'a RouteRequest,
     /// «Запустить сейчас»: лимиты провайдеров не оцениваются вовсе.
     pub bypass_limits: bool,
+    /// Исчерпанные бесплатные лимиты провайдеров моделей на целевой машине. Действуют и на `unlimited_models`.
+    pub exhausted: &'a [FreeTierExhaustion],
     /// Правила расписаний (спека §39): только окна 5ч/неделя по свежим
     /// показаниям, неизвестность не пропускает, месячное не смотрим.
     /// Пороги и прогнозы дочерней политики не применяются: красным окно
@@ -821,6 +830,7 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
         now,
         request,
         bypass_limits,
+        exhausted,
         schedule_rules,
     } = inputs;
     let task = policy.task_types.get(&request.task_type).ok_or_else(|| {
@@ -930,6 +940,35 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
                 candidate,
                 "excluded_workdir",
                 format!("excluded for workdir {prefix}"),
+            ));
+            continue;
+        }
+        // 5а. Бесплатный лимит харнесса (OpenCode): общий для всех его бесплатных моделей на
+        // машине. Подписка жива и платные модели работают, поэтому это не окно: пропуск идёт и
+        // для `unlimited_models`.
+        if !bypass_limits
+            && let Some(entry) = exhausted
+                .iter()
+                .filter(|entry| entry.resets_at > now)
+                .filter(|entry| entry.covers(&candidate.harness, &resolved.id, resolved.free))
+                .max_by_key(|entry| entry.resets_at)
+        {
+            let until = entry.resets_at;
+            if nearest_reset.is_none_or(|known| until < known) {
+                nearest_reset = Some(until);
+            }
+            considered.push(skip(
+                candidate,
+                "model_exhausted",
+                format!(
+                    "free limit of {} until {}",
+                    if entry.provider.is_empty() {
+                        candidate.harness.as_str()
+                    } else {
+                        entry.provider.as_str()
+                    },
+                    until.format("%H:%M UTC")
+                ),
             ));
             continue;
         }
@@ -1375,7 +1414,9 @@ pub fn queue_reason(
     for entry in considered {
         match entry.verdict.as_str() {
             "parallel_busy" => return Some("concurrency"),
-            "limits_over" | "projected_over_threshold" | "quota_paused" => limits = true,
+            "limits_over" | "projected_over_threshold" | "quota_paused" | "model_exhausted" => {
+                limits = true
+            }
             _ => {}
         }
     }
@@ -1393,7 +1434,11 @@ pub fn blocked_by_limits(considered: &[Considered]) -> bool {
     considered.iter().any(|entry| {
         matches!(
             entry.verdict.as_str(),
-            "limits_over" | "projected_over_threshold" | "quota_paused" | "limits_unknown"
+            "limits_over"
+                | "projected_over_threshold"
+                | "quota_paused"
+                | "model_exhausted"
+                | "limits_unknown"
         )
     })
 }
@@ -1843,6 +1888,7 @@ pub async fn preview(
         None => None,
     };
     let existing = policy.task_types.contains_key(task_type);
+    let exhausted = crate::free_tier::active_in_tx(&mut tx, machine, now).await?;
     match route(RouteInputs {
         policy: &policy,
         revision,
@@ -1854,6 +1900,7 @@ pub async fn preview(
         now,
         request: &request,
         bypass_limits: false,
+        exhausted: &exhausted,
         schedule_rules: None,
     }) {
         Ok(decision) => {
@@ -1916,6 +1963,7 @@ mod tests {
                 .map(|(id, efforts)| CatalogModel {
                     id: id.to_string(),
                     title: None,
+                    free: None,
                     efforts: efforts.iter().map(|effort| effort.to_string()).collect(),
                 })
                 .collect(),
@@ -2059,6 +2107,7 @@ mod tests {
                     now: now(),
                     request: &req,
                     bypass_limits: false,
+                    exhausted: &[],
                     schedule_rules: None,
                 }),
                 Err(RouteError::NoExecutor { .. })
@@ -2076,6 +2125,7 @@ mod tests {
             now: now(),
             request: &req,
             bypass_limits: true,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2095,6 +2145,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2127,6 +2178,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2154,6 +2206,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         }) {
             Ok(decision) => decision.considered,
@@ -2207,6 +2260,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2254,6 +2308,7 @@ mod tests {
             now: now(),
             request: &request("review"),
             bypass_limits: bypass,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap()
@@ -2368,6 +2423,7 @@ mod tests {
             now: now(),
             request: &with_level,
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2390,6 +2446,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         });
         let error = decision.unwrap_err();
@@ -2419,6 +2476,7 @@ mod tests {
             now: now(),
             request: &request("review"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2460,6 +2518,7 @@ mod tests {
             now: now(),
             request: &request("probe"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2499,6 +2558,7 @@ mod tests {
             now: now(),
             request: &request("probe"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2538,6 +2598,7 @@ mod tests {
             now: now(),
             request: &request("probe"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2578,6 +2639,7 @@ mod tests {
             now: now(),
             request: &request("probe"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap_err();
@@ -2600,6 +2662,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2635,6 +2698,7 @@ mod tests {
             now: now(),
             request: &request,
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2709,6 +2773,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2740,6 +2805,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2767,6 +2833,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2794,6 +2861,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -2867,6 +2935,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap_err();
@@ -2918,10 +2987,254 @@ mod tests {
             now: now(),
             request: &request("fast"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
         assert_eq!(decision.model, "opencode-go/beam-free");
+    }
+
+    const FREE_A: &str = "opencode/free-a-free";
+    const FREE_B: &str = "opencode/free-b-free";
+    const PAID: &str = "opencode-go/deepseek-v4.1-flash";
+    /// Бесплатная модель подписки Go: у неё свой провайдер, лимит Zen её не касается.
+    const GO_FREE: &str = "opencode-go/c-free";
+    /// Бесплатная модель Zen, которую каталог не пометил: её выдаёт суффикс `-free`.
+    const UNMARKED_FREE: &str = "opencode/unmarked-free";
+
+    /// Две бесплатные модели Zen, платная Go и модель Zen без метки «бесплатная».
+    fn free_tier_catalogs() -> HashMap<String, HarnessCatalog> {
+        let model = |id: &str, free: Option<bool>| CatalogModel {
+            id: id.to_owned(),
+            title: None,
+            free,
+            efforts: vec!["low".to_owned()],
+        };
+        HashMap::from([(
+            "opencode".to_owned(),
+            HarnessCatalog {
+                models: vec![
+                    model(FREE_A, Some(true)),
+                    model(FREE_B, Some(true)),
+                    model("opencode/big-paid", Some(false)),
+                    model(GO_FREE, Some(true)),
+                    model(UNMARKED_FREE, None),
+                    model(PAID, None),
+                ],
+                modes: vec!["bypass".to_owned()],
+            },
+        )])
+    }
+
+    fn free_tier_entries() -> Vec<WhitelistEntry> {
+        [
+            FREE_A,
+            FREE_B,
+            "opencode/big-paid",
+            GO_FREE,
+            UNMARKED_FREE,
+            PAID,
+        ]
+        .iter()
+        .map(|model| WhitelistEntry {
+            harness: "opencode".to_owned(),
+            model: (*model).to_owned(),
+        })
+        .collect()
+    }
+
+    /// Свободные модели первыми, затем платные: так же владелец пишет политику.
+    fn free_then_paid_policy() -> Policy {
+        let candidate = |model: &str| Candidate {
+            harness: "opencode".to_owned(),
+            model: model.to_owned(),
+            effort: None,
+            levels: None,
+            preset: None,
+            nudge: None,
+            exclude_workdirs: vec![],
+            watchdog_minutes: None,
+        };
+        let mut policy = Policy::default();
+        policy.task_types.insert(
+            "fast".to_owned(),
+            TaskType {
+                title: "Быстро".to_owned(),
+                candidates: vec![
+                    candidate(FREE_A),
+                    candidate(FREE_B),
+                    candidate("opencode/big-paid"),
+                    candidate(GO_FREE),
+                    candidate(UNMARKED_FREE),
+                    candidate(PAID),
+                ],
+                preset: None,
+                isolated: None,
+                expected_minutes: DEFAULT_EXPECTED_MINUTES,
+            },
+        );
+        policy.unlimited_models = vec![FREE_A.to_owned(), FREE_B.to_owned()];
+        policy
+    }
+
+    fn route_exhausted(
+        policy: &Policy,
+        exhausted: &[FreeTierExhaustion],
+        bypass_limits: bool,
+        rules: Option<ScheduleRules>,
+    ) -> Result<Decision, RouteError> {
+        route(RouteInputs {
+            policy,
+            revision: 0,
+            whitelist: &free_tier_entries(),
+            catalogs: &free_tier_catalogs(),
+            limits: &limits_with(10.0),
+            live: &HashMap::new(),
+            stale: Duration::from_secs(1800),
+            now: now(),
+            request: &request("fast"),
+            bypass_limits,
+            exhausted,
+            schedule_rules: rules,
+        })
+    }
+
+    fn exhaustion(model: &str, resets_in: chrono::TimeDelta) -> FreeTierExhaustion {
+        FreeTierExhaustion {
+            harness: "opencode".to_owned(),
+            provider: crate::free_tier::provider_of(model).to_owned(),
+            model: model.to_owned(),
+            resets_at: now() + resets_in,
+        }
+    }
+
+    #[test]
+    fn a_free_model_hitting_the_limit_skips_every_free_model_of_the_harness() {
+        let active = [exhaustion(FREE_A, chrono::TimeDelta::hours(3))];
+        let decision = route_exhausted(&free_then_paid_policy(), &active, false, None).unwrap();
+        // Обе бесплатные модели пропущены, даже из `unlimited_models`; выбрана первая не бесплатная.
+        assert_eq!(decision.model, "opencode/big-paid");
+        let verdicts: Vec<_> = decision
+            .considered
+            .iter()
+            .map(|entry| (entry.model.as_str(), entry.verdict.as_str()))
+            .collect();
+        assert_eq!(
+            verdicts,
+            [
+                (FREE_A, "model_exhausted"),
+                (FREE_B, "model_exhausted"),
+                ("opencode/big-paid", "chosen"),
+            ]
+        );
+        let reason = &decision.considered[1].reason;
+        assert!(
+            reason.starts_with("free limit of opencode until "),
+            "{reason}"
+        );
+        assert!(reason.ends_with(" UTC"), "{reason}");
+    }
+
+    // Один харнесс ведёт нескольких провайдеров: лимит Zen не трогает бесплатные модели Go.
+    #[test]
+    fn a_free_suffix_marks_a_model_the_catalog_left_unmarked() {
+        let mut policy = free_then_paid_policy();
+        policy
+            .task_types
+            .get_mut("fast")
+            .unwrap()
+            .candidates
+            .retain(|candidate| candidate.model == UNMARKED_FREE || candidate.model == PAID);
+        let active = [exhaustion(FREE_A, chrono::TimeDelta::hours(3))];
+        let decision = route_exhausted(&policy, &active, false, None).unwrap();
+        assert_eq!(decision.model, PAID);
+        assert_eq!(decision.considered[0].verdict, "model_exhausted");
+    }
+
+    #[test]
+    fn a_free_model_of_another_provider_is_not_affected() {
+        let mut policy = free_then_paid_policy();
+        policy
+            .task_types
+            .get_mut("fast")
+            .unwrap()
+            .candidates
+            .retain(|candidate| candidate.model != "opencode/big-paid");
+        let active = [exhaustion(FREE_A, chrono::TimeDelta::hours(3))];
+        let decision = route_exhausted(&policy, &active, false, None).unwrap();
+        assert_eq!(decision.model, GO_FREE);
+        assert_eq!(decision.considered.len(), 3);
+    }
+
+    #[test]
+    fn a_paid_model_of_the_same_harness_is_not_affected() {
+        let mut policy = free_then_paid_policy();
+        policy
+            .task_types
+            .get_mut("fast")
+            .unwrap()
+            .candidates
+            .retain(|candidate| candidate.model == PAID);
+        let active = [exhaustion(FREE_A, chrono::TimeDelta::hours(3))];
+        let decision = route_exhausted(&policy, &active, false, None).unwrap();
+        assert_eq!(decision.model, PAID);
+    }
+
+    #[test]
+    fn an_expired_exhaustion_chooses_the_free_model_again() {
+        let past = [exhaustion(FREE_A, chrono::TimeDelta::minutes(-1))];
+        let decision = route_exhausted(&free_then_paid_policy(), &past, false, None).unwrap();
+        assert_eq!(decision.model, FREE_A);
+    }
+
+    #[test]
+    fn an_exhaustion_of_another_harness_changes_nothing() {
+        let mut other = exhaustion(FREE_A, chrono::TimeDelta::hours(3));
+        other.harness = "pi".to_owned();
+        let decision = route_exhausted(&free_then_paid_policy(), &[other], false, None).unwrap();
+        assert_eq!(decision.model, FREE_A);
+    }
+
+    #[test]
+    fn bypass_limits_ignores_the_free_tier_exhaustion() {
+        let active = [exhaustion(FREE_A, chrono::TimeDelta::hours(3))];
+        let decision = route_exhausted(&free_then_paid_policy(), &active, true, None).unwrap();
+        assert_eq!(decision.model, FREE_A);
+    }
+
+    #[test]
+    fn schedule_rules_skip_the_free_tier_too() {
+        let active = [exhaustion(FREE_A, chrono::TimeDelta::hours(3))];
+        let rules = Some(ScheduleRules {
+            danger_remaining_pct: 5.0,
+            fresh_for: Duration::from_secs(1800),
+        });
+        let decision = route_exhausted(&free_then_paid_policy(), &active, false, rules).unwrap();
+        assert_eq!(decision.model, "opencode/big-paid");
+    }
+
+    // Когда выбрать нечего, срок сброса ведёт очередь: запуск ждёт его, а не отказывает.
+    #[test]
+    fn the_free_tier_reset_is_the_queue_reason_for_a_spawn() {
+        let mut policy = free_then_paid_policy();
+        policy
+            .task_types
+            .get_mut("fast")
+            .unwrap()
+            .candidates
+            .truncate(2);
+        let at = chrono::TimeDelta::hours(3);
+        let Err(RouteError::NoExecutor { considered, reset }) =
+            route_exhausted(&policy, &[exhaustion(FREE_A, at)], false, None)
+        else {
+            panic!("only exhausted free candidates must not be chosen");
+        };
+        assert_eq!(reset, Some(now() + at));
+        assert!(blocked_by_limits(&considered));
+        assert_eq!(
+            queue_reason(&considered, reset, now(), Duration::from_secs(6 * 3600)),
+            Some("limits")
+        );
     }
 
     /// Правила расписаний применяются раньше исключения `unlimited_models`:
@@ -2971,6 +3284,7 @@ mod tests {
             now: now(),
             request: &request("fast"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: Some(ScheduleRules {
                 danger_remaining_pct: 5.0,
                 fresh_for: Duration::from_secs(1800),
@@ -3005,6 +3319,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -3033,6 +3348,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         });
         let decision = error_or_next.unwrap();
@@ -3158,6 +3474,7 @@ mod tests {
                     now: now(),
                     request: &req,
                     bypass_limits: false,
+                    exhausted: &[],
                     schedule_rules,
                 })
             };
@@ -3222,6 +3539,7 @@ mod tests {
                 now: now(),
                 request: &req,
                 bypass_limits: false,
+                exhausted: &[],
                 schedule_rules: rules,
             })
         };
@@ -3332,6 +3650,7 @@ mod tests {
             now: now(),
             request,
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
     }
@@ -3409,6 +3728,7 @@ mod tests {
             now: now(),
             request: &request("one"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
     }
@@ -3591,6 +3911,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -3624,6 +3945,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -3732,6 +4054,7 @@ mod tests {
             now: now(),
             request: &with_home,
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -3759,6 +4082,7 @@ mod tests {
             now: now(),
             request: &shop,
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap();
@@ -3846,6 +4170,7 @@ mod tests {
             now: now(),
             request: &request("nope"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         })
         .unwrap_err();
@@ -3919,6 +4244,7 @@ mod tests {
             now: now(),
             request: &request("bugfix"),
             bypass_limits: false,
+            exhausted: &[],
             schedule_rules: None,
         }) {
             Ok(decision) => decision.considered,

@@ -54,6 +54,8 @@ mod held_delivery;
 #[path = "it/instructions.rs"]
 mod instructions;
 
+#[path = "it/free_tier.rs"]
+mod free_tier;
 #[path = "it/hibernate.rs"]
 mod hibernate;
 #[path = "it/hub_cli.rs"]

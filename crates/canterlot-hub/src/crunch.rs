@@ -395,7 +395,8 @@ pub async fn hold_quota_in_tx(
         correlation_id,
     )
     .await?;
-    limits::limit_reached_event(conn, run, provider, window, resets_at, correlation_id).await?;
+    limits::limit_reached_event(conn, run, provider, window, resets_at, None, correlation_id)
+        .await?;
     Ok(effect)
 }
 
@@ -1933,6 +1934,7 @@ pub(crate) async fn disable_in_tx(
             window: Some(window),
             resets_at,
             unmetered,
+            model: None,
         };
         if !queue.pause_reasons.0.contains(&pause) {
             queue.pause_reasons.0.push(pause);
@@ -2299,6 +2301,7 @@ async fn cancel_resume_at_reset_in_tx(
         window: Some(window.as_str().into()),
         resets_at: payload.resets_at,
         unmetered,
+        model: None,
     };
     if !queue.pause_reasons.0.contains(&pause) {
         queue.pause_reasons.0.push(pause);

@@ -201,6 +201,7 @@ async fn limits_endpoint_exposes_reserve_state_and_holds() {
             resets_at_ms: reset.timestamp_millis() as u64,
             input_command_id: String::new(),
             account: String::new(),
+            ..Default::default()
         },
         &LimitsConfig::default(),
         now,

@@ -364,6 +364,7 @@ async fn non_crunch_pause_uses_the_kimi_reset(pool: PgPool) {
             window: Some("five_hour".into()),
             resets_at: Some(reset),
             unmetered: false,
+            model: None,
         }]
     );
     assert!(!has_quota(&holds));
@@ -391,6 +392,7 @@ async fn non_crunch_pause_without_readings_keeps_no_reset(pool: PgPool) {
             window: Some("five_hour".into()),
             resets_at: None,
             unmetered: false,
+            model: None,
         }]
     );
     let facts = events_of(&pool, id, "limit_reached").await;

@@ -956,6 +956,7 @@ pub(crate) async fn validate_routed(
     let list = whitelist::view(conn, caller.owner_id).await?;
     let limits = super::routing::limits_view(conn, machine).await?;
     let live = super::routing::live_counts(conn, caller.owner_id, machine).await?;
+    let exhausted = crate::free_tier::active_in_tx(conn, machine, now).await?;
     let place = place_for(
         conn,
         parent.id,
@@ -997,6 +998,7 @@ pub(crate) async fn validate_routed(
         now,
         request: &request,
         bypass_limits: bypass_queue,
+        exhausted: &exhausted,
         schedule_rules: None,
     }) {
         Ok(decision) => decision,

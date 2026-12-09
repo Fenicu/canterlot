@@ -586,6 +586,9 @@ async fn resolve_route(
         fresh_for: scheduler.limits_config().stale_after,
     };
     let now = Utc::now();
+    let exhausted = crate::free_tier::active_in_tx(conn, machine_id, now)
+        .await
+        .map_err(|_| Skip::new(RunState::Failed, "limits_unavailable"))?;
     // Корневые умолчания нового сеанса (10): пропущенный режим — режим
     // создания (`bypass`), а не дочерний (`read_only`). Иначе маршрутизация
     // отбрасывает харнесс, у которого нет дочернего режима, хотя creation
@@ -613,6 +616,7 @@ async fn resolve_route(
         now,
         request: &request,
         bypass_limits: run_anyway,
+        exhausted: &exhausted,
         schedule_rules: Some(rules),
     })
     .map_err(|error| match error {
@@ -626,6 +630,7 @@ async fn resolve_route(
                         "limits_over"
                             | "projected_over_threshold"
                             | "quota_paused"
+                            | "model_exhausted"
                             | "limits_unknown"
                             | "parallel_busy"
                     )

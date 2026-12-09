@@ -1046,6 +1046,7 @@ async fn continue_removes_only_releasable_reasons_and_preserves_holds() -> TestR
             window: None,
             resets_at: None,
             unmetered: false,
+            model: None,
         },
         PauseReason::OwnerLost,
         PauseReason::UnconfirmedDelivery {

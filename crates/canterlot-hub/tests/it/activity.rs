@@ -171,6 +171,7 @@ fn state_table_matches_pilot_section_9() {
             provider: Some("claude".into()),
             window: Some("five_hour".into()),
             until: Some(base.now),
+            model: None,
         },
     ));
     let mut i = base.clone();
@@ -220,6 +221,7 @@ fn running_turn_beats_quota_hold() {
         window: None,
         resets_at: None,
         unmetered: false,
+        model: None,
     });
     assert!(
         matches!(activity::compute(&i, &thresholds()).evidence, E::QuotaPaused { reason, .. } if reason == "limit_reached")

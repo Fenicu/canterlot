@@ -150,6 +150,10 @@ pub enum PauseReason {
         /// снимает, пока модель остаётся без подписки.
         #[serde(default, skip_serializing_if = "is_false")]
         unmetered: bool,
+        /// Не пусто: исчерпан бесплатный лимит провайдера моделей (OpenCode), а не окно подписки; здесь модель,
+        /// которая в него упёрлась.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     UnconfirmedDelivery {
         input_id: Uuid,
@@ -210,6 +214,7 @@ impl FromStr for PauseReason {
                 window: None,
                 resets_at: None,
                 unmetered: false,
+                model: None,
             }),
             "unconfirmed_delivery" => Err(ModelError::MissingReasonData("unconfirmed_delivery")),
             "owner_lost" => Ok(Self::OwnerLost),

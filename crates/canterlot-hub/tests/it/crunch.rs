@@ -252,6 +252,7 @@ impl Env {
                 resets_at_ms: resets_at.map_or(0, |at| at.timestamp_millis() as u64),
                 input_command_id: String::new(),
                 account: account.into(),
+                ..Default::default()
             },
             &self.config,
             now,
@@ -544,6 +545,7 @@ async fn five_hour_limit_without_crunch_pauses_with_reset_time() {
             window: Some("five_hour".into()),
             resets_at: Some(reset),
             unmetered: false,
+            model: None,
         }]
     );
     assert!(!has_quota(&holds));
@@ -583,6 +585,7 @@ async fn five_hour_limit_with_crunch_holds_and_schedules_wake_at_reset_plus_grac
         resets_at_ms: reset.timestamp_millis() as u64,
         input_command_id: input.command_id.to_string(),
         account: String::new(),
+        ..Default::default()
     })])
     .await;
     let (pauses, holds, slot) = queue(&pool, id).await;
@@ -1715,6 +1718,7 @@ async fn rereview_sj_stop_marker_blocks_old_turn_but_allows_new_turn() {
             resets_at_ms: reset.timestamp_millis() as u64,
             input_command_id: command.to_string(),
             account: String::new(),
+            ..Default::default()
         })
     };
     let late = fact(first.command_id, reset);
@@ -1742,6 +1746,7 @@ async fn rereview_sj_stop_marker_blocks_old_turn_but_allows_new_turn() {
         resets_at_ms: (reset + secs(7200)).timestamp_millis() as u64,
         input_command_id: second.command_id.to_string(),
         account: String::new(),
+        ..Default::default()
     })])
     .await;
     assert!(
@@ -3041,6 +3046,7 @@ async fn disabling_crunch_turns_quota_hold_into_limit_pause_and_cancels_wakes() 
             window: Some("five_hour".into()),
             resets_at: Some(reset),
             unmetered: false,
+            model: None,
         }]
     );
     assert!(!resume_pending(&pool, id).await);
