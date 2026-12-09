@@ -1354,30 +1354,30 @@ fn cut_fact(
     }
 }
 
-async fn deleting_the_source_flips_a_pending_native_branch(pool: PgPool) {
-    let n = Native::new(pool).await;
-    let (branch, execution) = n.branched("продолжай").await;
-    sqlx::query("update executions set state='stopped' where conversation_id=$1")
-        .bind(n.id)
-        .execute(&n.f.pool)
+/// Окончательно удаляет источник ветки так же, как корзина и её уборка: строки, копии
+/// и записи тредов. Ветки при этом переживают источник.
+async fn delete_source(n: &Native) {
+    let key = Uuid::now_v7().to_string();
+    canterlot_hub::deletion::trash(&n.f.pool, n.f.owner, n.id, &key, Uuid::now_v7())
         .await
         .unwrap();
-    for path in [
-        format!("/api/v1/conversations/{}", n.id),
-        format!("/api/v1/conversations/{}/trash", n.id),
-    ] {
-        let response =
-            n.f.client
-                .send(
-                    Method::DELETE,
-                    &path,
-                    Some(&Uuid::now_v7().to_string()),
-                    None,
-                )
-                .await;
-        assert_eq!(response.status, 204, "{:?}", response.body);
-    }
-    assert_eq!(n.path(branch).await, ("text".into(), "fork_failed".into()));
+    canterlot_hub::deletion::purge_retained(
+        &n.f.pool,
+        None,
+        n.f.owner,
+        n.id,
+        chrono::Utc::now() + chrono::TimeDelta::seconds(1),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+}
+
+/// Рецепт форка у ветки и у её последнего исполнения; `None` — рецепта нет.
+async fn branch_recipe(
+    n: &Native,
+    branch: Uuid,
+) -> (Option<String>, Option<String>, Option<Value>) {
     let (native, cut): (Option<String>, Option<String>) = sqlx::query_as(
         "select fork_native_session_id,fork_cut from conversation_branches where conversation_id=$1",
     )
@@ -1385,15 +1385,23 @@ async fn deleting_the_source_flips_a_pending_native_branch(pool: PgPool) {
     .fetch_one(&n.f.pool)
     .await
     .unwrap();
-    assert_eq!(native, None);
-    assert_eq!(cut, None);
-    let recipe: Option<Value> =
-        sqlx::query_scalar("select fork_recipe from executions where id=$1")
-            .bind(execution)
-            .fetch_one(&n.f.pool)
-            .await
-            .unwrap();
-    assert_eq!(recipe, None);
+    let recipe: Option<Value> = sqlx::query_scalar(
+        "select fork_recipe from executions where conversation_id=$1 order by generation desc limit 1",
+    )
+    .bind(branch)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    (native, cut, recipe)
+}
+
+/// Старт ещё не уходил с хаба: удаление источника переводит ветку в текст.
+async fn deleting_the_source_before_the_start_is_sent_makes_the_branch_text(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, _) = n.branched("продолжай").await;
+    delete_source(&n).await;
+    assert_eq!(n.path(branch).await, ("text".into(), "fork_failed".into()));
+    assert_eq!(branch_recipe(&n, branch).await, (None, None, None));
     let start: Option<Value> = sqlx::query_scalar(
         "select payload->'fork_recipe' from commands
           where kind='start_execution' and conversation_id=$1",
@@ -1403,6 +1411,106 @@ async fn deleting_the_source_flips_a_pending_native_branch(pool: PgPool) {
     .await
     .unwrap();
     assert_eq!(start, None);
+}
+
+/// Захваченный, но ещё не отправленный старт уже мог уйти воркеру: путь не меняется,
+/// а отказ форка разберёт обычная сверка.
+async fn deleting_the_source_keeps_a_claimed_start_native(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, _) = n.branched("продолжай").await;
+    sqlx::query(
+        "update commands set dispatch_claimed_at=now()
+          where kind='start_execution' and conversation_id=$1",
+    )
+    .bind(branch)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    delete_source(&n).await;
+    assert_eq!(n.path(branch).await, ("native".into(), String::new()));
+    let (native, cut, recipe) = branch_recipe(&n, branch).await;
+    assert_eq!(native.as_deref(), Some(NATIVE_SESSION));
+    assert_eq!(cut.as_deref(), Some(CUT));
+    assert_eq!(recipe.as_ref().unwrap()["cut"], CUT);
+}
+
+/// Отданный первому вводу воркер не вернуть: ветка остаётся нативной, а не текст, и
+/// пробуждение не поднимает пустую сессию.
+async fn deleting_the_source_keeps_a_transmitting_start_native(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, execution) = n.branched("продолжай").await;
+    let (first, _) = n.first_input(branch).await;
+    sqlx::query(
+        "update commands c set execution_id=$2 from inputs i where i.id=$1 and c.id=i.command_id",
+    )
+    .bind(first)
+    .bind(execution)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    sqlx::query("update inputs set state='transmitting' where id=$1")
+        .bind(first)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    delete_source(&n).await;
+    assert_eq!(n.path(branch).await, ("native".into(), String::new()));
+    let (native, cut, _) = branch_recipe(&n, branch).await;
+    assert_eq!(native.as_deref(), Some(NATIVE_SESSION));
+    assert_eq!(cut.as_deref(), Some(CUT));
+    let error = executions::start(&n.f.pool, n.f.owner, branch, Uuid::now_v7())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, executions::ExecutionError::BranchUnconfirmed),
+        "{error:?}"
+    );
+}
+
+/// Приём не подтверждён: та же граница, что у передачи, — старт отказывает даже после
+/// удаления источника.
+async fn deleting_the_source_keeps_an_unconfirmed_start_native(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, execution) = n.branched("продолжай").await;
+    let (first, _) = n.first_input(branch).await;
+    sqlx::query(
+        "update commands c set execution_id=$2 from inputs i where i.id=$1 and c.id=i.command_id",
+    )
+    .bind(first)
+    .bind(execution)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    sqlx::query("update inputs set state='acceptance_unconfirmed' where id=$1")
+        .bind(first)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    delete_source(&n).await;
+    assert_eq!(n.path(branch).await, ("native".into(), String::new()));
+    let (native, cut, _) = branch_recipe(&n, branch).await;
+    assert_eq!(native.as_deref(), Some(NATIVE_SESSION));
+    assert_eq!(cut.as_deref(), Some(CUT));
+    let error = executions::start(&n.f.pool, n.f.owner, branch, Uuid::now_v7())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, executions::ExecutionError::BranchUnconfirmed),
+        "{error:?}"
+    );
+}
+
+/// Принятый первый ввод: ребёнок уже живёт своей сессией, снимать рецепт поздно.
+async fn deleting_the_source_keeps_an_accepted_child_native(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, execution) = n.branched("продолжай").await;
+    n.accept_native_child(branch, execution, "child-session", "child-cut")
+        .await;
+    delete_source(&n).await;
+    assert_eq!(n.path(branch).await, ("native".into(), String::new()));
+    let (native, cut, _) = branch_recipe(&n, branch).await;
+    assert_eq!(native.as_deref(), Some(NATIVE_SESSION));
+    assert_eq!(cut.as_deref(), Some(CUT));
 }
 
 async fn record_fork_cut_in_tx_checks(pool: PgPool) {
@@ -1729,7 +1837,11 @@ async fn native_branch_table() {
         input_fork_failed_after_transmission_is_not_requeued,
         a_cancelled_first_input_is_not_requeued_on_fork_failure,
         a_trashed_branch_falls_back_without_a_note,
-        deleting_the_source_flips_a_pending_native_branch,
+        deleting_the_source_before_the_start_is_sent_makes_the_branch_text,
+        deleting_the_source_keeps_a_claimed_start_native,
+        deleting_the_source_keeps_a_transmitting_start_native,
+        deleting_the_source_keeps_an_unconfirmed_start_native,
+        deleting_the_source_keeps_an_accepted_child_native,
         record_fork_cut_in_tx_checks,
     );
 }

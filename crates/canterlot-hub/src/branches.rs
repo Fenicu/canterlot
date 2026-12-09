@@ -1560,19 +1560,47 @@ pub(crate) async fn views(
 }
 
 /// Исходная сессия удаляется окончательно: ветки остаются, ссылка и название — нет. Ветку,
-/// которая ещё не израсходовала рецепт форка, удалённый источник оставляет без родной сессии:
-/// её старт повторяется текстом, как при окончательном отказе форка.
+/// чей старт доказуемо ещё не уходил с хаба, удалённый источник оставляет без родной сессии:
+/// её старт повторяется текстом, как при окончательном отказе форка. Захваченный или
+/// переданный старт сохраняет выбранный путь: его разбирает сверка и защита при сборке
+/// команды, а отказ форка — обычный текстовый запасной путь.
 pub(crate) async fn forget_source_in_tx(
     conn: &mut PgConnection,
     source: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // Очередь ребёнка — тот же замок, что у захвата его старта: между проверкой «старт не
+    // уходил» и стиранием рецепта воркер не получит этот старт.
+    let children: Vec<Uuid> = sqlx::query_scalar(
+        "select conversation_id from conversation_branches
+          where source_conversation_id=$1 and start_path='native'
+          order by conversation_id",
+    )
+    .bind(source)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !children.is_empty() {
+        sqlx::query(
+            "select conversation_id from queue_state
+              where conversation_id=any($1) order by conversation_id for update",
+        )
+        .bind(&children)
+        .fetch_all(&mut *conn)
+        .await?;
+    }
     let pending: Vec<Uuid> = sqlx::query_scalar(
         "select b.conversation_id from conversation_branches b
           where b.source_conversation_id=$1 and b.start_path='native'
             and not exists(select 1 from inputs i
                              join commands c on c.id=i.command_id
                              join executions e on e.id=c.execution_id
-                            where e.conversation_id=b.conversation_id and i.state='accepted')",
+                            where e.conversation_id=b.conversation_id
+                              and i.state in ('transmitting','accepted','acceptance_unconfirmed'))
+            and not exists(select 1 from commands c
+                            where c.conversation_id=b.conversation_id
+                              and c.kind='start_execution'
+                              and (c.dispatch_claimed_at is not null
+                                   or c.delivery_state <> 'pending'))
+          order by b.conversation_id",
     )
     .bind(source)
     .fetch_all(&mut *conn)
