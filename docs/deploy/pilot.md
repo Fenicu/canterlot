@@ -1010,6 +1010,8 @@ cd web && npm ci && npm run build && cd ..
 
 ## 11. Выкат скриптом `scripts/deploy`
 
+Уже работающую ручную установку (юниты `canterlot-hub` и `postgresql`, конфигурация в `/etc/canterlot/`) в раскладку установщика переводит `canterlot adopt`; его фазы, окно и возврат описаны в [release-archives.md](release-archives.md#перенос-ручной-установки-canterlot-adopt). Раздел ниже остаётся ручным путём выката до одного успешного выпуска через `canterlot update` (27.11, этап 2, шаг 6).
+
 Штатный выкат production — только этот набор (решение владельца после 1.19.0: до этого каждый выкат писал свой cutover-скрипт, и пять выкатов подряд, 1.16.0–1.18.1, падали на его пути записи). Сборку делает `scripts/build-release.sh` (контейнер Debian 13 на сборочной машине), а `scripts/deploy` проверяет готовый dist, раскладывает его, репетирует и выполняет один scripted cutover, проверяет результат и чистит старые релизы. Своего `build.sh` у набора нет.
 
 Идентичность релиза — 12 hex-символов коммита; dist лежит в `.superpowers/deploy/dist/<sha12>`. Все хосты, пути и юниты — в `scripts/deploy/deploy.conf` (секретов там нет), а умолчания там и в `build-release.sh`/`gate-remote.sh` — нейтральный пример: значения своего стенда кладут в `.superpowers/site.env` (путь переопределяет `CANTERLOT_SITE_ENV`), образец — `docs/deploy/site.env.example`; явная переменная окружения главнее файла. Значения токенов, `credential`, манифеста, спек и `spec.toml` не читаются и не печатаются; `docker inspect` — только с `--format`, `printenv` — только для `CANTERLOT_CSP`/`GODEBUG`.

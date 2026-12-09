@@ -32,7 +32,7 @@ CLI агентов воркер скачивает из npm при первом 
 Другие способы:
 
 - **Установщик одной строкой**: `curl -fsSL https://github.com/Fenicu/canterlot/releases/latest/download/install.sh | bash` ставит хаб, базу, Caddy и PWA в Docker, а воркер — службой на хосте ([подробнее](docs/deploy/release-archives.md#установка-одной-строкой)).
-- **Из архивов выпуска**: собранные хаб, воркер и PWA для x86_64 и glibc 2.41 и новее (Debian 13, Ubuntu 25.04) лежат в [выпусках на GitHub](https://github.com/Fenicu/canterlot/releases); понадобятся PostgreSQL 18, Caddy и CLI нужных агентов (`claude`, `codex`, `opencode`, `pi`). Пошагово, вместе со второй машиной, раннерами и обновлением, — в [docs/deploy/release-archives.md](docs/deploy/release-archives.md).
+- **Из архивов выпуска**: собранные хаб, воркер и PWA для x86_64 и glibc 2.41 и новее (Debian 13, Ubuntu 25.04) лежат в [выпусках на GitHub](https://github.com/Fenicu/canterlot/releases); понадобятся PostgreSQL 18, Caddy и CLI нужных агентов (`claude`, `codex`, `opencode`, `pi`). Пошагово, вместе со второй машиной, раннерами и обновлением, — в [docs/deploy/release-archives.md](docs/deploy/release-archives.md). Уже работающую ручную установку в установщик переводит `sudo canterlot adopt` (фазы и возврат — в том же документе).
 - **Из исходников** — в [docs/development.md](docs/development.md).
 
 ## Скриншоты
