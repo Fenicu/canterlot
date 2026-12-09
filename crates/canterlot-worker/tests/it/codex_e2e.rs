@@ -4050,6 +4050,24 @@ fn fork_version(dir: &TempDir) {
     std::fs::write(dir.path().join("version"), "codex-cli 0.172.0").unwrap();
 }
 
+/// История источника для двойника: разрез перед `turn-of-N` оставляет первые два хода.
+fn source_history(dir: &TempDir) {
+    std::fs::write(
+        dir.path().join("source-history.json"),
+        json!({
+            "threadId": "thread-source",
+            "turns": [
+                {"id": "turn-1", "text": "ALPHA"},
+                {"id": "turn-2", "text": "BRAVO"},
+                {"id": "turn-of-N", "text": "N"},
+                {"id": "turn-4", "text": "LATER"},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
 fn stdin_entries(dir: &TempDir) -> Vec<Value> {
     std::fs::read_to_string(dir.path().join("stdin.log"))
         .unwrap_or_default()
@@ -4296,6 +4314,86 @@ async fn a_branch_fork_with_a_foreign_child_is_a_fork_failure() {
             ),
             "{overrides}: {result:?}"
         );
+    }
+}
+
+/// Ветка в другом рабочем каталоге: двойник разыгрывает историю источника до разреза.
+/// До N сохраняется, N и позже нет, источник не меняется, первый ход идёт в каталоге
+/// ветки, а политика строже и мягче источника применяется как заказана.
+#[tokio::test]
+async fn a_branch_in_another_worktree_keeps_history_before_the_cut() {
+    for (source_mode, branch_mode, approval, sandbox) in [
+        ("bypass", "read_only", "on-request", "read-only"),
+        ("read_only", "bypass", "never", "danger-full-access"),
+    ] {
+        let mut evidence = fork_handshake("thread-branch");
+        evidence.extend(turn_exchange(10, "thread-branch", "turn-branch"));
+        let mut fake = Fake::new(evidence);
+        fork_version(&fake.dir);
+        source_history(&fake.dir);
+        let source = fake.dir.path().join("source-copy");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("policy"), source_mode).unwrap();
+        let source_file = fake.dir.path().join("source-history.json");
+        let original = std::fs::read(&source_file).unwrap();
+        fake.spec.native_conversation_id = None;
+        fake.spec.permission_mode = branch_mode.into();
+        fake.spec.fork = Some(ForkSpec {
+            parent_native_id: "thread-source".into(),
+            cut: Some("turn-of-N".into()),
+            side_mcp: false,
+        });
+        let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+            .await
+            .expect("start must finish")
+            .expect("start");
+        assert!(started.fresh_fork);
+        let entries = stdin_entries(&fake.dir);
+        let fork = entries
+            .iter()
+            .find(|entry| entry["method"] == "thread/fork")
+            .expect("thread/fork");
+        assert_eq!(fork["params"]["threadId"], "thread-source");
+        assert_eq!(fork["params"]["beforeTurnId"], "turn-of-N");
+        assert_eq!(
+            fork["params"]["cwd"].as_str().unwrap(),
+            fake.dir.path().to_string_lossy()
+        );
+        assert_eq!(fork["params"]["approvalPolicy"], approval);
+        assert_eq!(fork["params"]["sandbox"], sandbox);
+
+        fake.start_turn("the prompt").await;
+        let history: Value = serde_json::from_str(
+            &std::fs::read_to_string(fake.dir.path().join("branch-history.json")).unwrap(),
+        )
+        .unwrap();
+        let texts: Vec<&str> = history["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|turn| turn["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["ALPHA", "BRAVO"], "only the turns before N");
+        assert_eq!(
+            std::fs::read(&source_file).unwrap(),
+            original,
+            "the source history is unchanged"
+        );
+        let policy: Value = serde_json::from_str(
+            &std::fs::read_to_string(fake.dir.path().join("fork-policy.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(policy["approvalPolicy"], approval);
+        assert_eq!(policy["sandbox"], sandbox);
+        let cwd = std::fs::read_to_string(fake.dir.path().join("first-turn-cwd")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&cwd).unwrap(),
+            std::fs::canonicalize(fake.dir.path()).unwrap()
+        );
+        fake.adapter
+            .close(CloseMode::Force, &fake.group)
+            .await
+            .unwrap();
     }
 }
 

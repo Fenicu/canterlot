@@ -586,7 +586,8 @@ async fn recorded(f: &Fake, name: &str) -> Value {
 // --- нативная ветка: источник в другом рабочем каталоге ----------------------
 
 const BRANCH_SOURCE: &str = "018f0a10-0000-7000-8000-0000000000c1";
-const BRANCH_CUT: &str = "018f0a10-0000-7000-8000-0000000000c2";
+/// `parentUuid` записи сообщения N: последняя запись перед N.
+const BRANCH_CUT: &str = "018f0a10-0000-7000-8000-0000000000c4";
 const BRANCH_N: &str = "018f0a10-0000-7000-8000-0000000000c3";
 
 /// Двойник ветки с каталогом истории CLI внутри своего каталога и версией, где форк
@@ -605,11 +606,11 @@ fn branch_config(fake: &Fake) -> PathBuf {
 
 fn transcript_lines() -> Vec<Value> {
     vec![
-        json!({"type":"user","uuid":BRANCH_CUT,"parentUuid":null,
+        json!({"type":"user","uuid":"018f0a10-0000-7000-8000-0000000000c2","parentUuid":null,
             "message":{"role":"user","content":"ALPHA"}}),
-        json!({"type":"assistant","uuid":"018f0a10-0000-7000-8000-0000000000c4","parentUuid":BRANCH_CUT,
+        json!({"type":"assistant","uuid":BRANCH_CUT,"parentUuid":"018f0a10-0000-7000-8000-0000000000c2",
             "message":{"role":"assistant","content":[{"type":"text","text":"reply ALPHA"}]}}),
-        json!({"type":"user","uuid":BRANCH_N,"parentUuid":"018f0a10-0000-7000-8000-0000000000c4",
+        json!({"type":"user","uuid":BRANCH_N,"parentUuid":BRANCH_CUT,
             "message":{"role":"user","content":"BRAVO"}}),
         json!({"type":"assistant","uuid":"018f0a10-0000-7000-8000-0000000000c5","parentUuid":BRANCH_N,
             "message":{"role":"assistant","content":[{"type":"text","text":"reply BRAVO"}]}}),
@@ -644,6 +645,18 @@ fn source_transcript(fake: &Fake) -> PathBuf {
         BRANCH_SOURCE,
         &transcript_lines(),
     )
+}
+
+fn record_text(value: &Value) -> String {
+    match value.pointer("/message/content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
 }
 
 fn branch_spec(fake: &mut Fake, parent: &str) {
@@ -4188,6 +4201,73 @@ async fn a_branch_fork_accepts_the_transcript_path_in_place_of_the_id() {
         .close(CloseMode::Force, &fake.group)
         .await
         .unwrap();
+}
+
+/// До передачи рецепт цел: второй старт по тому же рецепту с уже названным id ребёнка
+/// создаёт ту же копию заново, а промпт уходит ровно один раз.
+#[tokio::test]
+async fn a_branch_in_another_worktree_keeps_history_before_the_cut() {
+    // Ветка строже и мягче источника: режим задаётся явно, а не наследуется.
+    for (source_mode, branch_mode, expected) in [
+        ("bypass", "read_only", "plan"),
+        ("read_only", "bypass", "bypassPermissions"),
+    ] {
+        let mut fake = branch_fake(vec![answer_turn()]);
+        let source = fake.dir.path().join("source-copy");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("policy"), source_mode).unwrap();
+        let transcript = write_transcript(
+            &branch_config(&fake),
+            source.to_str().unwrap(),
+            BRANCH_SOURCE,
+            &transcript_lines(),
+        );
+        let original = std::fs::read(&transcript).unwrap();
+        branch_spec(&mut fake, BRANCH_SOURCE);
+        fake.spec.permission_mode = branch_mode.into();
+        let started = branch_start(&mut fake).await.expect("start");
+        assert!(started.fresh_fork);
+        let args: Vec<String> = serde_json::from_value(recorded(&fake, "args.json").await).unwrap();
+        let resume = args.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(args[resume + 1], transcript.to_string_lossy());
+        let cut = args
+            .iter()
+            .position(|a| a == "--resume-session-at")
+            .unwrap();
+        assert_eq!(args[cut + 1], BRANCH_CUT);
+        let mode = args.iter().position(|a| a == "--permission-mode").unwrap();
+        assert_eq!(args[mode + 1], expected);
+
+        fake.send(&tx(Uuid::now_v7())).await;
+        let history =
+            std::fs::read_to_string(fake.dir.path().join("branch-history.jsonl")).unwrap();
+        let texts: Vec<String> = history
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|value| record_text(&value))
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == "ALPHA"),
+            "history before N is kept: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.contains("BRAVO") && !text.contains("CHARLIE")),
+            "N and later turns are cut: {texts:?}"
+        );
+        // Источник не тронут, а первый ход шёл в каталоге ветки.
+        assert_eq!(std::fs::read(&transcript).unwrap(), original);
+        let cwd = std::fs::read_to_string(fake.dir.path().join("first-turn-cwd")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&cwd).unwrap(),
+            std::fs::canonicalize(fake.dir.path()).unwrap()
+        );
+        fake.adapter
+            .close(CloseMode::Force, &fake.group)
+            .await
+            .unwrap();
+    }
 }
 
 /// До передачи рецепт цел: второй старт по тому же рецепту с уже названным id ребёнка
