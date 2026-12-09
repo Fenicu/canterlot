@@ -15,6 +15,7 @@ create table input_fork_cuts (
   created_at timestamptz not null default clock_timestamp()
 );
 create index input_fork_cuts_execution on input_fork_cuts (execution_id);
+create index input_fork_cuts_command on input_fork_cuts (command_id);
 
 -- Решение «нативно или текстом» фиксируется при создании ветки и перепроверяется перед
 -- отправкой старта. Части первого ввода хранятся раздельно: строка родословной с историей
