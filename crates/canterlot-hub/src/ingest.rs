@@ -1646,7 +1646,8 @@ async fn apply_body(
                 fact.machine_time_ms,
                 correlation_id,
             )
-            .await?
+            .await?;
+            record_fork_cut_in_tx(conn, machine_id, fact).await?;
         }
         Body::AcceptanceUnconfirmed(fact) => {
             receipt(
@@ -2080,6 +2081,59 @@ async fn apply_body(
     Ok(false)
 }
 
+/// Точка разреза родной сессии для «Ветки отсюда». Принимается только от обычной доставки,
+/// привязанной к тому же исполнению и харнессу: влитый ввод точки не несёт, а неоднозначную
+/// точку хаб не хранит — ветка от неё будет текстовой.
+async fn record_fork_cut_in_tx(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    fact: &canterlot_proto::worker::v1::InputAccepted,
+) -> Result<(), IngestError> {
+    let Some(cut) = &fact.fork_cut else {
+        return Ok(());
+    };
+    if cut.execution_id.is_empty() || cut.native_session_id.is_empty() || cut.cut.is_empty() {
+        return Ok(());
+    }
+    let command_id = parse_id(&fact.command_id)?;
+    let dispatch_attempt = attempt(fact.dispatch_attempt)?;
+    let execution_id = parse_id(&cut.execution_id)?;
+    let target: Option<(Uuid, Uuid, String)> = sqlx::query_as(
+        "select c.conversation_id,c.execution_id,cv.harness
+           from commands c join conversations cv on cv.id=c.conversation_id
+          where c.id=$1 and c.machine_id=$2 and c.kind='deliver_input'
+            and c.dispatch_attempt=$3 and c.execution_id=$4",
+    )
+    .bind(command_id)
+    .bind(machine_id)
+    .bind(dispatch_attempt)
+    .bind(execution_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((conversation_id, accepting_execution, harness)) = target else {
+        return Ok(());
+    };
+    if harness != cut.harness {
+        return Ok(());
+    }
+    sqlx::query(
+        "insert into input_fork_cuts
+           (input_id,command_id,execution_id,harness,native_session_id,cut)
+         select i.id,$1,$2,$3,$4,$5 from inputs i
+          where i.command_id=$1 and i.conversation_id=$6
+         on conflict (input_id) do nothing",
+    )
+    .bind(command_id)
+    .bind(accepting_execution)
+    .bind(&cut.harness)
+    .bind(&cut.native_session_id)
+    .bind(&cut.cut)
+    .bind(conversation_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Отказ машины принять команду: тот же итог, пришёл ли он записью журнала
 /// или хаб сам не может отправить команду этому сеансу.
 pub async fn apply_command_rejected_in_tx(
@@ -2206,6 +2260,45 @@ async fn reject_start(
     if target.delivery_state == "completed" || target.dispatch_attempt != dispatch_attempt {
         return Ok(());
     }
+    // Нативный форк не создался до передачи: ветка повторяется текстом. Решение и рецепт
+    // уже не годятся, первый ввод ещё не уходил, поэтому новый старт безопасен. Любой сбой
+    // после возможной передачи сюда не попадает: ввод уже передаётся или принят.
+    if reason == executions::FORK_FAILED_OUTCOME
+        && let Some(execution_id) = target.execution_id
+        && fork_failed_before_transmission(conn, execution_id).await?
+    {
+        let (conversation_id, owner_id): (Uuid, Uuid) = sqlx::query_as(
+            "select c.id,c.owner_id from executions e join conversations c on c.id=e.conversation_id
+              where e.id=$1",
+        )
+        .bind(execution_id)
+        .fetch_one(&mut *conn)
+        .await?;
+        crate::branches::fallback_to_text_in_tx(conn, conversation_id, correlation_id).await?;
+        apply_execution_fact(
+            conn,
+            execution_id,
+            ExecutionState::Failed,
+            Some(executions::FORK_FAILED_OUTCOME),
+            correlation_id,
+        )
+        .await?;
+        complete_rejected(conn, command_id, dispatch_attempt, reason).await?;
+        match executions::start_held_in_tx(conn, owner_id, conversation_id, correlation_id).await {
+            Ok(_) | Err(executions::ExecutionError::AlreadyLive { .. }) => {}
+            Err(executions::ExecutionError::Db(_)) => {
+                return Err(IngestError::Database);
+            }
+            // Поднять текстовую ветку можно не всегда; ввод остаётся в очереди, как у любой
+            // остановленной сессии, и владелец увидит причину в ленте.
+            Err(refused) => tracing::warn!(
+                conversation_id = %conversation_id,
+                reason = %refused,
+                "branch text fallback refused"
+            ),
+        }
+        return Ok(());
+    }
     if let Some(execution_id) = target.execution_id {
         apply_execution_fact(
             conn,
@@ -2221,6 +2314,26 @@ async fn reject_start(
         }
     }
     complete_rejected(conn, command_id, dispatch_attempt, reason).await
+}
+
+/// Нативная ветка, чей старт ещё не мог ничего передать: ни один ввод исполнения не
+/// передаётся и не принят.
+async fn fork_failed_before_transmission(
+    conn: &mut PgConnection,
+    execution_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(select 1 from conversation_branches b
+                        join executions e on e.conversation_id=b.conversation_id
+                       where e.id=$1 and b.start_path='native')
+            and not exists(select 1 from inputs i
+                             join commands c on c.id=i.command_id
+                            where c.execution_id=$1
+                              and i.state in ('transmitting','accepted','acceptance_unconfirmed'))",
+    )
+    .bind(execution_id)
+    .fetch_one(conn)
+    .await
 }
 
 /// Исходный каталог не git: рабочая копия не появилась, но приём должен её пропустить.

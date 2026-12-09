@@ -1139,7 +1139,7 @@ pub async fn create(
                         branches::create_in_tx(conn, req, from, limits, correlation_id, &registry)
                             .await
                     }
-                    None => create_in_tx(conn, req, limits, correlation_id, &registry).await,
+                    None => create_in_tx(conn, req, limits, correlation_id, &registry, None).await,
                 }
             })
         },
@@ -1261,7 +1261,8 @@ pub async fn create_routed(
                 req.harness = decision.harness.clone();
                 req.model = decision.model.clone();
                 req.effort = decision.effort.clone();
-                let created = create_in_tx(conn, req, limits, correlation_id, &registry).await?;
+                let created =
+                    create_in_tx(conn, req, limits, correlation_id, &registry, None).await?;
                 sqlx::query("update conversations set routing=$2 where id=$1")
                     .bind(created.conversation_id)
                     .bind(sqlx::types::Json(&decision))
@@ -1646,6 +1647,7 @@ pub(crate) async fn create_in_tx(
     limits: LimitsConfig,
     correlation_id: Uuid,
     registry: &Registry,
+    fork: Option<&executions::ForkRecipe>,
 ) -> Result<Created, CreateError> {
     lock_owner(conn, req.owner_id).await?;
     let m = sqlx::query("select * from machines where id=$1 and owner_id=$2 for no key update")
@@ -1843,6 +1845,7 @@ pub(crate) async fn create_in_tx(
                 id,
                 correlation_id,
                 req.resume_native_id.as_deref(),
+                fork,
             )
             .await
             .map_err(|e| match e {

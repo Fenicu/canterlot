@@ -19,6 +19,7 @@ use crate::{
     conversations::{self, CreateError, Created, NewConversation, WorktreeSource},
     delivery::{ContentBlock, SubmitInput, submit::submit_owner_forwarded_input_in_tx},
     events::{self, NewEvent, Scope},
+    executions::ForkRecipe,
     history::{AttachmentView, InputContentBlock},
     session::Registry,
 };
@@ -97,6 +98,94 @@ pub struct BranchMessage {
     pub attachments: Vec<AttachmentView>,
 }
 
+/// Зафиксированный путь старта ветки: нативный форк родной сессии источника или передача
+/// истории текстом.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchStartPath {
+    Native,
+    Text,
+}
+
+impl BranchStartPath {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Text => "text",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "native" => Self::Native,
+            _ => Self::Text,
+        }
+    }
+}
+
+/// Почему ветка не может быть нативной. Пусто у нативной записи.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchStartReason {
+    /// Агент ветки не Claude Code или не Codex.
+    HarnessUnsupported,
+    /// Агент ветки отличается от агента источника.
+    HarnessDiffers,
+    /// Ветка оказалась на другой машине, чем родная сессия источника.
+    MachineMismatch,
+    /// У сообщения нет точки разреза: это влитый ввод или старый воркер.
+    NoCutPoint,
+    /// Точка за забором отката: исполнение, принявшее сообщение, знает откаченное.
+    ExecutionRewound,
+    /// Нужная часть истории лежит внутри вырезаемого ввода (первый ввод текстовой ветки).
+    PrefixInsideCut,
+    /// Соединение воркера не объявило нативный форк этого харнесса.
+    CapabilityMissing,
+    /// Точка лежит за границей сжатия контекста Claude Code.
+    CompactionBoundary,
+    /// Выбранной модели нет в каталоге харнесса.
+    ModelUnknown,
+    /// В истории до точки есть картинки, а модель их не принимает или это неизвестно.
+    MediaIncompatible,
+    /// Родную сессию источника не удалось форкнуть до передачи первого ввода.
+    ForkFailed,
+}
+
+impl BranchStartReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HarnessUnsupported => "harness_unsupported",
+            Self::HarnessDiffers => "harness_differs",
+            Self::MachineMismatch => "machine_mismatch",
+            Self::NoCutPoint => "no_cut_point",
+            Self::ExecutionRewound => "execution_rewound",
+            Self::PrefixInsideCut => "prefix_inside_cut",
+            Self::CapabilityMissing => "capability_missing",
+            Self::CompactionBoundary => "compaction_boundary",
+            Self::ModelUnknown => "model_unknown",
+            Self::MediaIncompatible => "media_incompatible",
+            Self::ForkFailed => "fork_failed",
+        }
+    }
+}
+
+/// Решение «нативно или текстом» и рецепт форка, если оно нативное.
+pub(crate) struct BranchDecision {
+    pub path: BranchStartPath,
+    pub reason: Option<BranchStartReason>,
+    pub recipe: Option<ForkRecipe>,
+}
+
+impl BranchDecision {
+    fn text(reason: BranchStartReason) -> Self {
+        Self {
+            path: BranchStartPath::Text,
+            reason: Some(reason),
+            recipe: None,
+        }
+    }
+}
+
 /// Что получит ветка, если создать её с этого сообщения.
 #[derive(Serialize, ToSchema)]
 pub struct BranchPreview {
@@ -117,6 +206,10 @@ pub struct BranchPreview {
     pub excerpt_bytes: i64,
     /// Начало истории опущено по пределу размера.
     pub truncated: bool,
+    /// Путь старта, пересчитанный для запрошенных агента и модели.
+    pub start_path: BranchStartPath,
+    /// Причина текстового пути; `null` у нативного.
+    pub start_reason: Option<BranchStartReason>,
 }
 
 /// Строка ленты: эта сессия — ветка другой.
@@ -202,16 +295,22 @@ fn stored_content(value: Value) -> Result<Vec<InputContentBlock>, sqlx::Error> {
 struct Inherited {
     input_id: Uuid,
     excerpt: String,
+    /// Путь этой ветки: нативная не держит историю внутри первого ввода.
+    start_path: BranchStartPath,
 }
 
 async fn inherited(conn: &mut PgConnection, id: Uuid) -> Result<Option<Inherited>, sqlx::Error> {
-    let row: Option<(Uuid, String)> = sqlx::query_as(
-        "select input_id,excerpt from conversation_branches where conversation_id=$1",
+    let row: Option<(Uuid, String, String)> = sqlx::query_as(
+        "select input_id,excerpt,start_path from conversation_branches where conversation_id=$1",
     )
     .bind(id)
     .fetch_optional(conn)
     .await?;
-    Ok(row.map(|(input_id, excerpt)| Inherited { input_id, excerpt }))
+    Ok(row.map(|(input_id, excerpt, start_path)| Inherited {
+        input_id,
+        excerpt,
+        start_path: BranchStartPath::parse(&start_path),
+    }))
 }
 
 /// Это первый ввод ветки в виде, в каком его поставил хаб: предисловие и сообщение двумя
@@ -577,6 +676,192 @@ async fn last_known_head(
     Ok(commit_of(git, "head_after"))
 }
 
+/// Харнессы, чей родной форк безопасен на живом источнике (боковые чаты форкают их же).
+fn native_harness(harness: &str) -> bool {
+    matches!(harness, "claude_code" | "codex")
+}
+
+/// Точка разреза, сохранённая квитанцией принятия.
+struct CutPoint {
+    harness: String,
+    native_session_id: String,
+    cut: String,
+    execution_id: Uuid,
+}
+
+async fn cut_point(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    input_id: Uuid,
+) -> Result<Option<CutPoint>, sqlx::Error> {
+    let row: Option<(String, String, String, Uuid)> = sqlx::query_as(
+        "select f.harness,f.native_session_id,f.cut,f.execution_id
+           from input_fork_cuts f
+           join executions e on e.id=f.execution_id
+          where f.input_id=$1 and e.conversation_id=$2",
+    )
+    .bind(input_id)
+    .bind(conversation_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(
+        row.map(|(harness, native_session_id, cut, execution_id)| CutPoint {
+            harness,
+            native_session_id,
+            cut,
+            execution_id,
+        }),
+    )
+}
+
+/// Принимает ли выбранная модель картинки. `None` — модели нет в каталоге; внутренний
+/// `None` — каталог о картинках молчит.
+async fn model_images(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    harness: &str,
+    model: &str,
+) -> Result<Option<Option<bool>>, sqlx::Error> {
+    let models: Option<sqlx::types::Json<Value>> = sqlx::query_scalar(
+        "select models from machine_harnesses where machine_id=$1 and harness=$2",
+    )
+    .bind(machine_id)
+    .bind(harness)
+    .fetch_optional(conn)
+    .await?;
+    Ok(models.and_then(|sqlx::types::Json(models)| {
+        models
+            .as_array()?
+            .iter()
+            .find(|entry| entry["id"] == model)
+            .map(|entry| entry["images"].as_bool())
+    }))
+}
+
+/// В истории до точки есть картинки: вложения владельца и картинки, которые смотрел агент.
+async fn history_has_images(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    before: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(
+           select 1 from inputs i,
+                       jsonb_array_elements(case when jsonb_typeof(i.content)='array'
+                                                 then i.content else '[]'::jsonb end) block
+            where i.conversation_id=$1 and i.feed_seq is not null and i.feed_seq < $2
+              and block->>'type'='attachment' and block->>'image'='true')
+        or exists(
+           select 1 from block_media m
+            where m.conversation_id=$1 and m.attached_at is not null and m.attached_seq < $2)",
+    )
+    .bind(conversation_id)
+    .bind(before)
+    .fetch_one(conn)
+    .await
+}
+
+/// У Claude Code сжатие контекста переписало расшифровку: точка до границы больше не
+/// разрезается. У Codex сжатие не мешает (проба q8).
+async fn compacted_after(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    feed_seq: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(select 1 from compactions
+                        where conversation_id=$1 and ok and created_seq is not null
+                          and created_seq > $2)",
+    )
+    .bind(conversation_id)
+    .bind(feed_seq)
+    .fetch_one(conn)
+    .await
+}
+
+/// «Нативно или текстом» по условиям спецификации §2. Харнесс и модель — те, с которыми
+/// ветку создают или пересчитывают; возможности — соединения, которое будет исполнять старт.
+pub(crate) async fn decide(
+    conn: &mut PgConnection,
+    source_conversation_id: Uuid,
+    source_input_id: Uuid,
+    harness: &str,
+    model: &str,
+    machine_id: Uuid,
+    capabilities: &[String],
+) -> Result<BranchDecision, sqlx::Error> {
+    let source: Option<(Uuid, String)> =
+        sqlx::query_as("select machine_id,harness from conversations where id=$1")
+            .bind(source_conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((source_machine, source_harness)) = source else {
+        return Ok(BranchDecision::text(BranchStartReason::HarnessDiffers));
+    };
+    if !native_harness(harness) {
+        return Ok(BranchDecision::text(BranchStartReason::HarnessUnsupported));
+    }
+    if harness != source_harness {
+        return Ok(BranchDecision::text(BranchStartReason::HarnessDiffers));
+    }
+    if machine_id != source_machine {
+        return Ok(BranchDecision::text(BranchStartReason::MachineMismatch));
+    }
+    // Возможность соединения, которое будет исполнять старт. Старый воркер её не объявил.
+    if !crate::session::supports_fork_at(capabilities, harness) {
+        return Ok(BranchDecision::text(BranchStartReason::CapabilityMissing));
+    }
+    let Some(cut) = cut_point(&mut *conn, source_conversation_id, source_input_id).await? else {
+        return Ok(BranchDecision::text(BranchStartReason::NoCutPoint));
+    };
+    if cut.harness != harness || cut.native_session_id.is_empty() || cut.cut.is_empty() {
+        return Ok(BranchDecision::text(BranchStartReason::NoCutPoint));
+    }
+    // Забор отката — по неотменённому порогу поколения, а не по ленте до N: откат,
+    // отмеченный после N, отгораживает исполнение, принявшее N.
+    if crate::rewinds::fenced(&mut *conn, cut.execution_id).await? {
+        return Ok(BranchDecision::text(BranchStartReason::ExecutionRewound));
+    }
+    let Some(feed_seq): Option<i64> =
+        sqlx::query_scalar("select feed_seq from inputs where id=$1 and conversation_id=$2")
+            .bind(source_input_id)
+            .bind(source_conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?
+    else {
+        return Ok(BranchDecision::text(BranchStartReason::NoCutPoint));
+    };
+    // Первый ввод текстовой ветки: её унаследованная история лежит внутри этого же ввода.
+    let inherited = inherited(&mut *conn, source_conversation_id).await?;
+    if inherited.is_some_and(|branch| {
+        branch.input_id == source_input_id && branch.start_path == BranchStartPath::Text
+    }) {
+        return Ok(BranchDecision::text(BranchStartReason::PrefixInsideCut));
+    }
+    let Some(images) = model_images(&mut *conn, machine_id, harness, model).await? else {
+        return Ok(BranchDecision::text(BranchStartReason::ModelUnknown));
+    };
+    if harness == "claude_code"
+        && compacted_after(&mut *conn, source_conversation_id, feed_seq).await?
+    {
+        return Ok(BranchDecision::text(BranchStartReason::CompactionBoundary));
+    }
+    if images != Some(true)
+        && history_has_images(&mut *conn, source_conversation_id, feed_seq).await?
+    {
+        return Ok(BranchDecision::text(BranchStartReason::MediaIncompatible));
+    }
+    Ok(BranchDecision {
+        path: BranchStartPath::Native,
+        reason: None,
+        recipe: Some(ForkRecipe {
+            harness: harness.to_owned(),
+            native_session_id: cut.native_session_id,
+            cut: cut.cut,
+        }),
+    })
+}
+
 async fn derive(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -713,8 +998,23 @@ pub async fn preview(
     owner_id: Uuid,
     conversation_id: Uuid,
     input_id: Uuid,
+    harness: Option<&str>,
+    model: Option<&str>,
+    capabilities: &[String],
 ) -> Result<BranchPreview, BranchError> {
     let derived = derive(conn, owner_id, conversation_id, input_id).await?;
+    let harness = harness.unwrap_or(&derived.harness);
+    let model = model.unwrap_or(&derived.model);
+    let decision = decide(
+        &mut *conn,
+        conversation_id,
+        input_id,
+        harness,
+        model,
+        derived.machine_id,
+        capabilities,
+    )
+    .await?;
     Ok(BranchPreview {
         conversation_id,
         input_id,
@@ -730,6 +1030,8 @@ pub async fn preview(
         excerpt_bytes: derived.excerpt.len() as i64,
         excerpt: derived.excerpt,
         truncated: derived.truncated,
+        start_path: decision.path,
+        start_reason: decision.reason,
     })
 }
 
@@ -751,10 +1053,153 @@ pub(crate) async fn preface_of(
     .await
 }
 
+/// Перепроверка пути перед отправкой старта: возможности и забор отката могли измениться с
+/// создания ветки, в том числе при повторной выдаче из очереди. Нативная ветка, переставшая
+/// быть возможной, становится текстовой; обратно путь не меняется. Возвращает причину, если
+/// старт надо отправить текстом.
+pub(crate) async fn revalidate_start_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    capabilities: &[String],
+) -> Result<Option<BranchStartReason>, sqlx::Error> {
+    let row: Option<(Option<Uuid>, Option<Uuid>, String, String, String, Uuid)> = sqlx::query_as(
+        "select b.source_conversation_id,b.source_input_id,b.start_path,
+                c.harness,c.model,c.machine_id
+           from conversation_branches b join conversations c on c.id=b.conversation_id
+          where b.conversation_id=$1",
+    )
+    .bind(conversation_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((Some(source), Some(input_id), start_path, harness, model, machine_id)) = row else {
+        return Ok(None);
+    };
+    if BranchStartPath::parse(&start_path) != BranchStartPath::Native {
+        return Ok(None);
+    }
+    let decision = decide(
+        &mut *conn,
+        source,
+        input_id,
+        &harness,
+        &model,
+        machine_id,
+        capabilities,
+    )
+    .await?;
+    let Some(reason) = decision.reason else {
+        return Ok(None);
+    };
+    sqlx::query(
+        "update conversation_branches
+            set start_path='text', start_reason=$2, fork_harness=null,
+                fork_native_session_id=null, fork_cut=null
+          where conversation_id=$1 and start_path='native'",
+    )
+    .bind(conversation_id)
+    .bind(reason.as_str())
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("update executions set fork_recipe=null where conversation_id=$1")
+        .bind(conversation_id)
+        .execute(&mut *conn)
+        .await?;
+    Ok(Some(reason))
+}
+
 /// Первый блок первого ввода: предисловие, история и подводка к словам владельца.
 fn preface(title: &str, excerpt: &str) -> String {
     let title = crate::session_tools::origin::clean_title(title);
     format!("{PREFACE_HEAD} «{title}». {}\n", preface_tail(excerpt))
+}
+
+/// Содержимое первого ввода по зафиксированному пути старта. Нативная ветка несёт только
+/// слова владельца и вложения: блок родословной с историей уже есть в родной сессии. У
+/// текстовой ветки всё остаётся как раньше. Правка ввода сохраняет блок предисловия первым,
+/// поэтому снимается ровно он, а не любой текст.
+pub(crate) async fn delivered_content_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    input_id: Uuid,
+    content: Value,
+) -> Result<Value, sqlx::Error> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "select start_path,preface from conversation_branches
+          where conversation_id=$1 and input_id=$2",
+    )
+    .bind(conversation_id)
+    .bind(input_id)
+    .fetch_optional(conn)
+    .await?;
+    let Some((start_path, preface)) = row else {
+        return Ok(content);
+    };
+    if BranchStartPath::parse(&start_path) != BranchStartPath::Native {
+        return Ok(content);
+    }
+    let mut blocks = content.as_array().cloned().unwrap_or_default();
+    if let Some(at) = blocks.iter().position(|block| {
+        block["type"] == "text" && block["text"].as_str() == Some(preface.as_str())
+    }) {
+        blocks.remove(at);
+    }
+    Ok(Value::Array(blocks))
+}
+
+/// Родную сессию источника форкнуть не удалось до передачи первого ввода: ветка продолжается
+/// текстом. Обновляет путь, убирает рецепт у исполнений и пишет причину в ленту служебной
+/// строкой. Возвращает `false`, если ветка уже не нативная.
+pub(crate) async fn fallback_to_text_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let owner_id: Option<Uuid> =
+        sqlx::query_scalar("select owner_id from conversations where id=$1")
+            .bind(conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(owner_id) = owner_id else {
+        return Ok(false);
+    };
+    let changed: Option<Uuid> = sqlx::query_scalar(
+        "update conversation_branches
+            set start_path='text', start_reason=$2, fork_harness=null,
+                fork_native_session_id=null, fork_cut=null
+          where conversation_id=$1 and start_path='native'
+          returning input_id",
+    )
+    .bind(conversation_id)
+    .bind(BranchStartReason::ForkFailed.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+    if changed.is_none() {
+        return Ok(false);
+    }
+    sqlx::query("update executions set fork_recipe=null where conversation_id=$1")
+        .bind(conversation_id)
+        .execute(&mut *conn)
+        .await?;
+    crate::delivery::submit_service_note_in_tx(
+        conn,
+        &SubmitInput {
+            owner_id,
+            conversation_id,
+            idempotency_key: format!("branch-fallback-{}", conversation_id.simple()),
+            content: vec![ContentBlock::Text {
+                text: format!(
+                    "_Нативную ветку создать не удалось ({}). Ветка продолжена текстом._",
+                    BranchStartReason::ForkFailed.as_str()
+                ),
+            }],
+            received_at: chrono::Utc::now(),
+            correlation_id,
+            origin: None,
+        },
+    )
+    .await
+    .map_err(|_| sqlx::Error::Protocol("branch fallback note".into()))?;
+    Ok(true)
 }
 
 /// Создание ветки в транзакции создания сессии: хаб выводит историю и базу заново, заводит
@@ -796,13 +1241,35 @@ pub(crate) async fn create_in_tx(
         });
     }
     let title = req.title.clone();
-    let created = conversations::create_in_tx(conn, req, limits, correlation_id, registry).await?;
+    // Решение фиксируется при создании и перепроверяется перед отправкой старта. Возможности
+    // берутся у машины: соединение, которое будет исполнять старт, может оказаться старее.
+    let decision = decide(
+        &mut *conn,
+        from.conversation_id,
+        from.input_id,
+        &req.harness,
+        &req.model,
+        req.machine_id,
+        &registry.capabilities(req.machine_id),
+    )
+    .await?;
+    let created = conversations::create_in_tx(
+        conn,
+        req,
+        limits,
+        correlation_id,
+        registry,
+        decision.recipe.as_ref(),
+    )
+    .await?;
     let id = created.conversation_id;
 
     // Всегда два блока, даже с пустым вторым: по ним предисловие отличается от сообщения.
+    // Нативная ветка доставит только второй блок и вложения, текстовая — оба.
+    let preface = preface(&derived.title, &derived.excerpt);
     let content = vec![
         ContentBlock::Text {
-            text: preface(&derived.title, &derived.excerpt),
+            text: preface.clone(),
         },
         ContentBlock::Text {
             text: from.text.clone(),
@@ -841,21 +1308,28 @@ pub(crate) async fn create_in_tx(
         &derived,
         &from,
         submitted.input_id,
+        &preface,
+        &decision,
         correlation_id,
     )
     .await?;
     Ok(created)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record(
     conn: &mut PgConnection,
     conversation_id: Uuid,
     derived: &Derived,
     from: &BranchFrom,
     input_id: Uuid,
+    preface: &str,
+    decision: &BranchDecision,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     let id = Uuid::now_v7();
+    let recipe = decision.recipe.as_ref();
+    let reason = decision.reason.map(BranchStartReason::as_str).unwrap_or("");
     // Событие встаёт раньше места первого ввода в ленте: то назначается квитанцией.
     let event = events::append(
         conn,
@@ -882,8 +1356,9 @@ async fn record(
     sqlx::query(
         "insert into conversation_branches
            (conversation_id,id,source_conversation_id,source_input_id,source_title,input_id,
-            base_commit,base_source,excerpt,created_seq,created_at)
-         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            base_commit,base_source,excerpt,start_path,start_reason,preface,
+            fork_harness,fork_native_session_id,fork_cut,created_seq,created_at)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
     )
     .bind(conversation_id)
     .bind(id)
@@ -894,6 +1369,12 @@ async fn record(
     .bind(&derived.base.commit)
     .bind(derived.base.source.as_str())
     .bind(&derived.excerpt)
+    .bind(decision.path.as_str())
+    .bind(reason)
+    .bind(preface)
+    .bind(recipe.map(|recipe| recipe.harness.as_str()))
+    .bind(recipe.map(|recipe| recipe.native_session_id.as_str()))
+    .bind(recipe.map(|recipe| recipe.cut.as_str()))
     .bind(event.scope_seq)
     .bind(event.committed_at)
     .execute(&mut *conn)

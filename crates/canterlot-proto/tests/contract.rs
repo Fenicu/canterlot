@@ -441,6 +441,7 @@ fn exec_records_roundtrip() {
         command_id: "command".into(),
         dispatch_attempt: 3,
         machine_time_ms: 1002,
+        fork_cut: None,
     });
 
     let final_block = BlockFinal {
@@ -1238,6 +1239,7 @@ fn n_minus_one_decoders_skip_new_fields() {
         disable_claude_auto_memory: true,
         remote: true,
         delegate_mcp: None,
+        fork_recipe: None,
     };
     assert_eq!(
         OldStartExecution::decode(new.encode_to_vec().as_slice()).unwrap(),

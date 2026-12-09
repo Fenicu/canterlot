@@ -943,6 +943,10 @@ pub struct CreateBody {
 pub struct BranchParams {
     /// Сообщение владельца, с которого начнётся ветка.
     pub at: Uuid,
+    /// Пересчитать путь для этого агента; по умолчанию агент источника.
+    pub harness: Option<String>,
+    /// Пересчитать путь для этой модели; по умолчанию модель источника.
+    pub model: Option<String>,
 }
 #[derive(Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -1040,12 +1044,30 @@ async fn branch_preview(
     ApiPath(id): ApiPath<Uuid>,
     ApiQuery(p): ApiQuery<BranchParams>,
 ) -> Result<Json<BranchPreview>, ApiError> {
+    let machine: Option<Uuid> =
+        sqlx::query_scalar("select machine_id from conversations where id=$1 and owner_id=$2")
+            .bind(id)
+            .bind(o.owner_id)
+            .fetch_optional(&s.pool)
+            .await?;
+    let capabilities = machine.map(|machine| s.registry.capabilities(machine));
     let result = crate::db::in_tx(&s.pool, move |conn| {
         Box::pin(async move {
             sqlx::query("set transaction isolation level repeatable read read only")
                 .execute(&mut *conn)
                 .await?;
-            Ok::<_, ApiError>(branches::preview(&mut *conn, o.owner_id, id, p.at).await?)
+            Ok::<_, ApiError>(
+                branches::preview(
+                    &mut *conn,
+                    o.owner_id,
+                    id,
+                    p.at,
+                    p.harness.as_deref(),
+                    p.model.as_deref(),
+                    &capabilities.unwrap_or_default(),
+                )
+                .await?,
+            )
         })
     })
     .await;

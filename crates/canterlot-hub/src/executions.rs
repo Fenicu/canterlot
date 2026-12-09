@@ -166,6 +166,59 @@ pub(crate) struct ForkSource {
     pub native: Option<String>,
 }
 
+/// Рецепт нативного форка «Ветки отсюда»: родная сессия источника и точка разреза.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForkRecipe {
+    pub harness: String,
+    pub native_session_id: String,
+    pub cut: String,
+}
+
+impl ForkRecipe {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "harness": self.harness,
+            "native_session_id": self.native_session_id,
+            "cut": self.cut,
+        })
+    }
+
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            harness: value.get("harness")?.as_str()?.to_owned(),
+            native_session_id: value.get("native_session_id")?.as_str()?.to_owned(),
+            cut: value.get("cut")?.as_str()?.to_owned(),
+        })
+    }
+}
+
+/// Рецепт ветки, которую ещё не принял ни один ввод: пересоздание старта идёт по нему же.
+/// После приёма первого ввода рецепт больше не предлагается — продолжается своя сессия ветки.
+async fn pending_branch_recipe(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<Option<ForkRecipe>, sqlx::Error> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "select fork_harness,fork_native_session_id,fork_cut
+           from conversation_branches
+          where conversation_id=$1 and start_path='native'
+            and not exists(select 1 from inputs i
+                             join commands c on c.id=i.command_id
+                             join executions e on e.id=c.execution_id
+                            where e.conversation_id=$1 and i.state='accepted')",
+    )
+    .bind(conversation_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.and_then(|(harness, native, cut)| {
+        Some(ForkRecipe {
+            harness: harness.filter(|value| !value.is_empty())?,
+            native_session_id: native.filter(|value| !value.is_empty())?,
+            cut: cut.filter(|value| !value.is_empty())?,
+        })
+    }))
+}
+
 /// Состояние отката и родная сессия родителя одним запросом, то есть одним снимком, и без
 /// замков на строках родителя. Граница «до отката или после» — это чтение: старт, не увидевший
 /// отката, считается созданным раньше него и форкает прежнюю запись, даже если откат
@@ -206,7 +259,7 @@ pub(crate) async fn start_held_in_tx(
     conversation_id: Uuid,
     correlation_id: Uuid,
 ) -> Result<StartedExecution, ExecutionError> {
-    start_in_tx_with_native(conn, owner_id, conversation_id, correlation_id, None).await
+    start_in_tx_with_native(conn, owner_id, conversation_id, correlation_id, None, None).await
 }
 
 /// Строка пары провайдера раньше очереди: путь, который держит очередь и потом запускает
@@ -258,15 +311,22 @@ pub(crate) fn worktree_gone(worktree: &serde_json::Value) -> bool {
 /// `native_override` — новая сессия продолжает готовую историю: её беседа известна
 /// до первого хода, и `--resume` получает именно этот идентификатор.
 ///
+/// `fork` — рецепт нативного форка «Ветки отсюда» на первом старте. Если его нет, но у
+/// ветки ещё не принят первый ввод, рецепт берётся из записи о ветвлении: пересоздание
+/// старта до передачи идёт строго по тому же рецепту. После приёма ввода рецепт не
+/// предлагается никогда — продолжается родная сессия самой ветки.
+///
 /// Строку пары провайдера вызывающий уже взял. Учётная запись могла смениться между его
 /// чтением и замком, поэтому здесь она читается заново и берётся только без ожидания: под
 /// очередью новую пару ждать нельзя.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_in_tx_with_native(
     conn: &mut PgConnection,
     owner_id: Uuid,
     conversation_id: Uuid,
     correlation_id: Uuid,
     native_override: Option<&str>,
+    fork: Option<&ForkRecipe>,
 ) -> Result<StartedExecution, ExecutionError> {
     let found: Option<(String, Uuid, String)> = sqlx::query_as(
         "select c.harness, c.machine_id, m.role from conversations c join machines m on m.id = c.machine_id
@@ -355,6 +415,13 @@ pub async fn start_in_tx_with_native(
     let native = match native_override {
         Some(native) => Some(native.to_owned()),
         None => resumable_native_id(&mut *conn, conversation_id).await?,
+    };
+    // Своя родная сессия уже есть: рецепт форка больше не нужен. Иначе — явный рецепт
+    // создания или сохранённый веткой до приёма первого ввода.
+    let fork_recipe = match (&native, fork) {
+        (Some(_), _) => None,
+        (None, Some(recipe)) => Some(recipe.clone()),
+        (None, None) => pending_branch_recipe(&mut *conn, conversation_id).await?,
     };
     if queue.closed {
         return Err(ExecutionError::ConversationClosed);
@@ -454,18 +521,27 @@ pub async fn start_in_tx_with_native(
         .fetch_one(&mut *conn)
         .await?;
     sqlx::query(
-        "insert into executions (id, conversation_id, generation, state, native_conversation_id)
-         values ($1, $2, $3, 'created', $4)",
+        "insert into executions (id, conversation_id, generation, state, native_conversation_id,
+                                 fork_recipe)
+         values ($1, $2, $3, 'created', $4, $5)",
     )
     .bind(started.execution_id)
     .bind(conversation_id)
     .bind(generation)
     .bind(&native)
+    .bind(
+        fork_recipe
+            .as_ref()
+            .map(|recipe| sqlx::types::Json(recipe.to_json())),
+    )
     .execute(&mut *conn)
     .await?;
     let mut payload = json!({"harness": row.try_get::<String,_>("harness")?, "workdir": row.try_get::<String,_>("workdir")?,
         "model":model,"effort":effort,"permission_mode":permission_mode,"instructions":instructions,
         "native_conversation_id":native});
+    if let Some(recipe) = &fork_recipe {
+        payload["fork_recipe"] = recipe.to_json();
+    }
     // Делегированной сессию делает глубина, а не родитель: потомок удалённого родителя остаётся таким.
     let delegated = row
         .try_get::<Option<Uuid>, _>("parent_conversation_id")?
@@ -797,7 +873,13 @@ pub async fn set_state_in_tx(
             if !retired
                 && !matches!(
                     stored_outcome,
-                    Some("user_stop" | "start_cancelled" | "force_stopped" | "hibernated")
+                    Some(
+                        "user_stop"
+                            | "start_cancelled"
+                            | "force_stopped"
+                            | "hibernated"
+                            | "fork_failed"
+                    )
                 )
             {
                 add_once(
@@ -989,12 +1071,16 @@ pub const WORKTREE_OUTCOMES: [&str; 3] = [
 /// (`refuse_missing_sandbox`), поэтому исход носит то же имя.
 pub const SANDBOX_OUTCOME: &str = "codex_sandbox_unavailable";
 
+/// Форк родной сессии источника не создан: ветка окончательно отказала до передачи первого
+/// ввода. Хаб повторяет её старт текстом.
+pub const FORK_FAILED_OUTCOME: &str = "fork_failed";
+
 /// Причина отказа воркера как исход исполнения: причины рабочей копии и песочницы Codex
 /// владелец и родитель видят как есть, прочие сворачиваются в `start_rejected`.
 pub fn start_rejected_outcome(reason: &str) -> &'static str {
     WORKTREE_OUTCOMES
         .into_iter()
-        .chain([SANDBOX_OUTCOME])
+        .chain([SANDBOX_OUTCOME, FORK_FAILED_OUTCOME])
         .find(|known| *known == reason)
         .unwrap_or("start_rejected")
 }
@@ -1014,6 +1100,7 @@ fn legal_transition(from: ExecutionState, to: ExecutionState, outcome: Option<&s
                         | "worktree_base_unknown"
                         | "worktree_failed"
                         | "codex_sandbox_unavailable"
+                        | "fork_failed"
                 )
             )
             | (Starting, Running | Stopping | OwnerLost, None)
@@ -1049,6 +1136,7 @@ fn legal_transition(from: ExecutionState, to: ExecutionState, outcome: Option<&s
                         | "worktree_not_git"
                         | "worktree_base_unknown"
                         | "worktree_failed"
+                        | "fork_failed"
                         | "start_failed"
                         | "codex_state_backfill_stuck"
                         | "invalid_instructions"

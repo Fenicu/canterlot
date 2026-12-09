@@ -730,6 +730,21 @@ message StartExecution {
   // владельца для делегата. Отсутствие — воркер берёт `[execution].delegate_mcp_servers`;
   // пустой список — владелец снял все переключатели.
   McpDelegation delegate_mcp = 18;
+  // Только при согласованной возможности fork_at_v1: «Ветка отсюда» продолжает родную
+  // сессию источника, разрезанную перед ходом `cut`. Пусто — обычный запуск.
+  ForkRecipe fork_recipe = 19;
+}
+
+// Рецепт нативного форка: родная сессия источника и точка разреза. До возможной передачи
+// первого ввода пересоздание старта идёт строго по нему; после приёма ввода — уже по своей
+// родной сессии ветки.
+message ForkRecipe {
+  // claude_code или codex.
+  string harness = 1;
+  string native_session_id = 2;
+  // parentUuid записи сообщения N у Claude Code (флаг resume включительный), turnId хода N
+  // у Codex (форк — `beforeTurnId` с `excludeTurns: true`).
+  string cut = 3;
 }
 
 message McpDelegation {
@@ -1078,6 +1093,20 @@ message InputAccepted {
   string command_id = 1;
   uint32 dispatch_attempt = 2;
   uint64 machine_time_ms = 3;
+  // Только при согласованной возможности fork_at_v1: точка разреза родной сессии, если
+  // принятый ввод открыл собственный ход. У влитого ввода точки нет.
+  ForkCut fork_cut = 4;
+}
+
+// Точка разреза родной сессии для «Ветки отсюда», привязанная к исполнению, сессии и
+// команде ввода. Пустая или неоднозначная точка означает текстовую ветку.
+message ForkCut {
+  // claude_code или codex.
+  string harness = 1;
+  string execution_id = 2;
+  string native_session_id = 3;
+  // parentUuid у Claude Code, turnId у Codex.
+  string cut = 4;
 }
 
 message InputAcceptanceUnconfirmed {

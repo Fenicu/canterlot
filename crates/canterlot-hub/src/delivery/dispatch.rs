@@ -436,11 +436,21 @@ pub async fn dispatch_next(
             .is_none_or(|payload| crate::rewinds::fits_with_content(payload, content))
     };
     let noted = with_service_notes(&mut *conn, conversation_id, input_id, &fits).await?;
+    // Нативная ветка несёт только слова владельца и вложения: блок родословной с историей
+    // уже есть в родной сессии. Путь зафиксирован при создании и мог смениться на текстовый
+    // только до этой выдачи.
+    let content = crate::branches::delivered_content_in_tx(
+        &mut *conn,
+        conversation_id,
+        input_id,
+        noted.content,
+    )
+    .await?;
     // Всегда: после отложенной или отозванной выдачи в команде остаётся прежний текст с
     // заметками, которые могли перестать помещаться.
     sqlx::query("update commands set payload=jsonb_set(payload,'{content}',$2::jsonb) where id=$1")
         .bind(command_id)
-        .bind(&noted.content)
+        .bind(&content)
         .execute(&mut *conn)
         .await?;
     let (attempt, machine_id): (i32, Uuid) = sqlx::query_as(

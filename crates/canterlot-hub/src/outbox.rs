@@ -7,9 +7,9 @@ use canterlot_proto::{
     limits::{MAX_MESSAGE_BYTES, check_deliver_input},
     worker::v1::{
         CancelInput, Command, CompactSession, ContentBlock, ControlDown, DeliverDecision,
-        DeliverInput, Instructions, Interrupt, RemoveWorktree, ResolveOwnerLost, SettingsOverride,
-        StartExecution, SteerInput, StopExecution, WithdrawInput, WorktreeSpec, command,
-        control_down,
+        DeliverInput, ForkRecipe, Instructions, Interrupt, RemoveWorktree, ResolveOwnerLost,
+        SettingsOverride, StartExecution, SteerInput, StopExecution, WithdrawInput, WorktreeSpec,
+        command, control_down,
     },
 };
 use prost::Message;
@@ -261,6 +261,18 @@ fn to_proto_with_capability(
                 .and_then(Value::as_str)
                 .is_some_and(|native| !native.is_empty()))
         && !has(crate::session::CAPABILITY_SIDE_CHAT_V1)
+    {
+        return Err(OutboxError::CapabilityMissing);
+    }
+    // Нативный форк ветки понимает только соединение, объявившее его для этого харнесса.
+    // Обычный путь перепроверки (захват outbox) к этому моменту уже переводит ветку в текст,
+    // поэтому здесь остаётся защита от вызова в обход.
+    if row.kind == "start_execution"
+        && let Some(harness) = row
+            .payload
+            .pointer("/fork_recipe/harness")
+            .and_then(Value::as_str)
+        && !crate::session::supports_fork_at(capabilities, harness)
     {
         return Err(OutboxError::CapabilityMissing);
     }
@@ -518,6 +530,15 @@ pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxErro
                         .map_err(|_| OutboxError::InvalidCommand)
                 })
                 .transpose()?,
+            fork_recipe: row
+                .payload
+                .get("fork_recipe")
+                .and_then(crate::executions::ForkRecipe::from_json)
+                .map(|recipe| ForkRecipe {
+                    harness: recipe.harness,
+                    native_session_id: recipe.native_session_id,
+                    cut: recipe.cut,
+                }),
         }),
         "cancel_input" => {
             let (target_command_id, target_dispatch_attempt) = target(&row.payload)?;
@@ -907,12 +928,23 @@ fn model_work(kind: &str) -> bool {
 /// замком, что и откат разговора: либо откат видит захват и отказывает, либо захват
 /// видит откат и гасит команду.
 pub async fn claim_for_send(pool: &PgPool, row: &CommandRow) -> Result<Option<Claim>, sqlx::Error> {
+    claim_for_send_with_capabilities(pool, row, &[]).await
+}
+
+/// Захват с перепроверкой нативного форка на соединении, которое будет исполнять команду.
+/// Возможности нужны именно его: ветка, созданная при одном воркере, может уйти другому.
+pub async fn claim_for_send_with_capabilities(
+    pool: &PgPool,
+    row: &CommandRow,
+    capabilities: &[String],
+) -> Result<Option<Claim>, sqlx::Error> {
     let id = row.id;
     let attempt = row.dispatch_attempt;
     let conversation_id = row.conversation_id;
     let kind = row.kind.clone();
     let execution_id = row.execution_id;
-    let lock_queue = kind == "deliver_input" || model_work(&kind);
+    let capabilities = capabilities.to_vec();
+    let lock_queue = kind == "deliver_input" || model_work(&kind) || kind == "start_execution";
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             if lock_queue && let Some(conversation_id) = conversation_id {
@@ -922,6 +954,23 @@ pub async fn claim_for_send(pool: &PgPool, row: &CommandRow) -> Result<Option<Cl
                 .bind(conversation_id)
                 .execute(&mut *conn)
                 .await?;
+            }
+            if kind == "start_execution"
+                && let Some(conversation_id) = conversation_id
+                && crate::branches::revalidate_start_in_tx(
+                    &mut *conn,
+                    conversation_id,
+                    &capabilities,
+                )
+                .await?
+                .is_some()
+            {
+                // Ветка стала текстовой: рецепт больше не отправляется ни этой выдачей, ни
+                // повторной. Путь в ветке уже переписан перепроверкой.
+                sqlx::query("update commands set payload = payload - 'fork_recipe' where id=$1")
+                    .bind(id)
+                    .execute(&mut *conn)
+                    .await?;
             }
             if model_work(&kind)
                 && let Some(execution_id) = execution_id
@@ -1407,7 +1456,15 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
             if row.kind == "start_execution" && !registry.is_reconciled(machine) {
                 continue;
             }
-            let (row, fresh) = match claim_for_send(&pool, &row).await {
+            let (row, fresh) = match claim_for_send_with_capabilities(
+                &pool,
+                &row,
+                &registry
+                    .capabilities_for_connection(machine, connection)
+                    .unwrap_or_default(),
+            )
+            .await
+            {
                 Ok(Some(claim)) => (claim.row, claim.newly_claimed),
                 Ok(None) => continue,
                 Err(_) => {

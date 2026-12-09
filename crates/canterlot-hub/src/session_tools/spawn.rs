@@ -1188,6 +1188,7 @@ pub(crate) async fn start_child(
         LimitsConfig::default(),
         correlation_id,
         registry,
+        None,
     )
     .await
     .map_err(create_error)?;

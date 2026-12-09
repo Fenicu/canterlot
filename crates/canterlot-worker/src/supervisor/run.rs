@@ -2431,6 +2431,7 @@ impl Supervisor {
                     command_id: command.command_id.clone(),
                     dispatch_attempt: attempt,
                     machine_time_ms: now_ms(),
+                    fork_cut: None,
                 }))?;
                 self.send(ack(command.command_id.clone(), attempt, "steer_accepted"));
             }
@@ -2713,6 +2714,7 @@ impl Supervisor {
                         command_id: key.0.to_string(),
                         dispatch_attempt: key.1,
                         machine_time_ms: now_ms(),
+                        fork_cut: None,
                     }))?;
                 }
                 TransmitOutcome::Rejected(reason) => {
@@ -3169,6 +3171,7 @@ impl Supervisor {
                         command_id: key.0.to_string(),
                         dispatch_attempt: key.1,
                         machine_time_ms: now_ms(),
+                        fork_cut: None,
                     }))?;
                 }
             }

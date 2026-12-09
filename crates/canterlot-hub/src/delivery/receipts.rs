@@ -134,6 +134,60 @@ pub async fn apply_input_receipt_in_tx(
         .state
         .parse()
         .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+    // Родную сессию источника форкнуть не удалось до передачи: ветка повторяется текстом,
+    // а ввод возвращается в очередь. Это единственный запасной путь; всё, что передавалось
+    // хотя бы частично, идёт обычной сверкой и не повторяется.
+    if !steer
+        && attempt == target.dispatch_attempt
+        && target.last_status_rank < 2
+        && !matches!(state, InputState::Accepted)
+        && let InputReceipt::ExplicitRejection { reason }
+        | InputReceipt::RejectedBeforeTransmission { reason } = &receipt
+        && reason == crate::executions::FORK_FAILED_OUTCOME
+        && crate::branches::fallback_to_text_in_tx(conn, queue.conversation_id, correlation_id)
+            .await?
+    {
+        sqlx::query("update inputs set state='queued', reject_reason=null where id=$1")
+            .bind(target.input_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query(
+            "update commands set delivery_state='held', last_status=$2, last_status_rank=1,
+                    result=$3, dispatch_claimed_at=null,
+                    completed_at=coalesce(completed_at, now())
+              where id=$1",
+        )
+        .bind(command_id)
+        .bind("fork_failed")
+        .bind(json!({"reason": "fork_failed"}))
+        .execute(&mut *conn)
+        .await?;
+        let mut slot = queue.slot()?;
+        if matches!(slot, RunSlot::Dispatching { input_id, .. } if input_id == target.input_id) {
+            slot = RunSlot::Free;
+        }
+        queue
+            .save(conn, &slot, target.execution_id, correlation_id)
+            .await?;
+        events::append(
+            conn,
+            NewEvent {
+                scope: Scope::Conversation {
+                    id: queue.conversation_id,
+                },
+                kind: "input_state_changed",
+                conversation_id: Some(queue.conversation_id),
+                execution_id: target.execution_id,
+                payload: json!({"input_id": target.input_id, "state": InputState::Queued,
+                                "attempt": attempt, "cause": "fork_failed"}),
+                correlation_id,
+            },
+        )
+        .await?;
+        return Ok(ApplyOutcome::Applied {
+            input_state: InputState::Queued,
+        });
+    }
     if steer
         && matches!(
             receipt,

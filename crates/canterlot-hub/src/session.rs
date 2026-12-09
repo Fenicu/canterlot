@@ -87,6 +87,22 @@ pub const CAPABILITY_GIT_MERGE_PROBE_V1: &str = "git_merge_probe_v1";
 /// разговора. Хаб ставит команду только машине, которая это объявила; со старым воркером записи
 /// остаются, как раньше.
 pub const CAPABILITY_FORGET_CONVERSATION_V1: &str = "forget_conversation_v1";
+/// Нативный форк родной сессии для «Ветки отсюда». Возможность объявляется отдельной
+/// записью на каждый поддерживаемый харнесс: `fork_at_v1:claude_code`, `fork_at_v1:codex`.
+/// Перечень харнессов в одном значении ломал бы разбор и старый хаб видел бы незнакомую
+/// возможность целиком.
+pub const CAPABILITY_FORK_AT_V1: &str = "fork_at_v1";
+
+/// Возможность нативного форка для одного харнесса.
+pub fn fork_at_capability(harness: &str) -> String {
+    format!("{CAPABILITY_FORK_AT_V1}:{harness}")
+}
+
+/// Соединение объявило нативный форк этого харнесса.
+pub fn supports_fork_at(capabilities: &[String], harness: &str) -> bool {
+    let wanted = fork_at_capability(harness);
+    capabilities.iter().any(|capability| *capability == wanted)
+}
 
 /// Параллельных предпроверок на машину: одна попытка на расписание.
 pub const MAX_PRECHECKS_PER_MACHINE: usize = 4;

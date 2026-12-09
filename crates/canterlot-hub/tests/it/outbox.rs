@@ -260,6 +260,7 @@ impl Worker {
                 machine_time_ms: 0,
                 command_id: command.command_id.clone(),
                 dispatch_attempt: command.dispatch_attempt,
+                fork_cut: None,
             }),
             record_body::Body::RunFinished(RunFinished {
                 execution_id: command.execution_id.clone(),

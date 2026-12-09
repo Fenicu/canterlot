@@ -250,6 +250,7 @@ fn accepted(command_id: Uuid) -> record_body::Body {
         machine_time_ms: 0,
         command_id: command_id.to_string(),
         dispatch_attempt: 1,
+        fork_cut: None,
     })
 }
 
@@ -2251,6 +2252,7 @@ async fn machine_times_are_stored_from_records(pool: PgPool) -> TestResult {
                         command_id: input.command_id.to_string(),
                         dispatch_attempt: 1,
                         machine_time_ms: 404,
+                        fork_cut: None,
                     }),
                 ],
             ),
@@ -2450,6 +2452,7 @@ async fn machine_times_survive_late_receipts_and_reset_for_new_attempt(pool: PgP
                         command_id: input.command_id.to_string(),
                         dispatch_attempt: 2,
                         machine_time_ms: 400,
+                        fork_cut: None,
                     }),
                     time_fact(2, 200),
                     record_body::Body::TransmissionStarted(InputTransmissionStarted {
@@ -2659,6 +2662,7 @@ async fn steered_input_gets_agent_confirmation_time(pool: PgPool) -> TestResult 
                     command_id: steer.to_string(),
                     dispatch_attempt: 0,
                     machine_time_ms: 505,
+                    fork_cut: None,
                 })],
             ),
         )

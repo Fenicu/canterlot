@@ -1284,6 +1284,7 @@ async fn dispatch(
                 LimitsConfig::default(),
                 Uuid::now_v7(),
                 scheduler.registry().expect("registry checked earlier"),
+                None,
             )
             .await
             .map_err(|error| match error {

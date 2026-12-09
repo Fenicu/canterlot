@@ -140,6 +140,7 @@ pub fn accepted(command: Uuid, ms: i64) -> Body {
         command_id: command.to_string(),
         dispatch_attempt: 1,
         machine_time_ms: ms as u64,
+        fork_cut: None,
     })
 }
 pub fn finished(r: &Run, command: Uuid, ms: i64) -> Body {
