@@ -130,6 +130,11 @@ struct World {
     caddy_up: bool,
     /// Базы compose с oid; у неустановленной `canterlot` записи нет.
     dbs: BTreeMap<String, u32>,
+    /// Живые таблицы нативной базы и число строк: пока хаб работает, они растут, и
+    /// счётчик, снятый заранее, к моменту дампа устаревает.
+    native_rows: BTreeMap<String, u64>,
+    /// Содержимое последнего дампа: восстановление льёт именно его, а не нативную базу.
+    dump_rows: BTreeMap<String, u64>,
     /// Строки таблиц по базам: база без строки `installation` не читается как установка.
     rows: BTreeMap<String, BTreeMap<String, u64>>,
     dump_count: usize,
@@ -157,6 +162,11 @@ impl World {
             compose_hub: None,
             caddy_up: false,
             dbs: BTreeMap::new(),
+            native_rows: TABLES
+                .iter()
+                .map(|(name, count)| ((*name).into(), *count))
+                .collect(),
+            dump_rows: BTreeMap::new(),
             rows: BTreeMap::new(),
             dump_count: 0,
             restore_count: 0,
@@ -185,7 +195,8 @@ impl World {
     fn compose_identity(&self, db: &str) -> Option<String> {
         let oid = self.dbs.get(db)?;
         let rows = self.rows_of(db)?;
-        if !rows.contains_key("installation") {
+        // Пустая таблица `installation` не даёт строки тождества.
+        if rows.get("installation").copied().unwrap_or(0) == 0 {
             return None;
         }
         Some(identity_line(
@@ -197,23 +208,27 @@ impl World {
         ))
     }
 
-    /// Полная заливка базы: все таблицы нативной базы.
+    /// Полная заливка базы: все таблицы и строки из дампа.
     fn load_all(&mut self, db: &str) {
-        let rows = TABLES
+        self.rows.insert(db.to_owned(), self.dump_rows.clone());
+    }
+
+    /// Килл посреди `pg_restore`: схема создана целиком, данные залиты только в первые
+    /// таблицы, остальные остаются с нулём строк.
+    fn load_partial(&mut self, db: &str, tables: usize) {
+        let rows = self
+            .dump_rows
             .iter()
-            .map(|(name, count)| ((*name).into(), *count))
+            .enumerate()
+            .map(|(i, (name, count))| (name.clone(), if i < tables { *count } else { 0 }))
             .collect();
         self.rows.insert(db.to_owned(), rows);
     }
 
-    /// Килл посреди `pg_restore`: таблицы созданы все, данные — только первые.
-    fn load_partial(&mut self, db: &str, tables: usize) {
-        let rows = TABLES
-            .iter()
-            .take(tables)
-            .map(|(name, count)| ((*name).into(), *count))
-            .collect();
-        self.rows.insert(db.to_owned(), rows);
+    /// Запись в нативную базу, пока хаб жив.
+    fn native_write(&mut self, table: &str, rows: u64) {
+        *self.native_rows.entry(table.to_owned()).or_default() += rows;
+        self.events.push(format!("native write {table}"));
     }
 
     /// Нативное время запуска меняется, когда юнит поднимается снова.
@@ -349,7 +364,8 @@ impl World {
             return ok("1024\n");
         }
         if sql.contains("pg_stat_activity") {
-            return ok("0\n");
+            // Работающий хаб держит соединения; после остановки они закрываются.
+            return ok(if self.native_hub { "2\n" } else { "0\n" });
         }
         if sql.contains("datname not in (") {
             let mut out = String::new();
@@ -360,7 +376,7 @@ impl World {
         }
         if sql.contains("query_to_xml") {
             let mut out = String::new();
-            for (name, count) in TABLES {
+            for (name, count) in &self.native_rows {
                 let _ = writeln!(out, "{name} {count}");
             }
             return ok(out);
@@ -369,7 +385,7 @@ impl World {
             return ok("1 aa 1\n2 bb 1\n");
         }
         if sql.contains("pg_tables") {
-            return ok(format!("{}\n", TABLES.len()));
+            return ok(format!("{}\n", self.native_rows.len()));
         }
         if sql.contains("from installation") && sql.contains("pg_control_system") {
             if !self.native_hub {
@@ -394,6 +410,7 @@ impl World {
                     return failed();
                 }
                 self.dump_count += 1;
+                self.dump_rows = self.native_rows.clone();
                 self.events.push("dump".into());
                 fs::write(&file, "PGDMP fake").unwrap();
                 return ok("");
@@ -440,10 +457,10 @@ impl World {
             return ok("");
         }
         if has(cmd, &["config"]) {
-            return self.check_compose_files(cmd);
+            return Some(self.check_compose_files(cmd));
         }
         if has(cmd, &["up"]) {
-            if self.check_compose_files(cmd).is_none() {
+            if self.check_compose_files(cmd).status != 0 {
                 return failed();
             }
             let up = |world: &mut World, name: &str| match name {
@@ -531,7 +548,7 @@ impl World {
 
     /// Файлы compose и все их bind-монтирования должны существовать: Docker создал бы
     /// каталоги молча, а секрет-файл — нет; подделанный мир падает на любом.
-    fn check_compose_files(&mut self, cmd: &Cmd) -> Option<Output> {
+    fn check_compose_files(&mut self, cmd: &Cmd) -> Output {
         let files: Vec<&String> = cmd
             .args
             .windows(2)
@@ -539,29 +556,34 @@ impl World {
             .map(|w| &w[1])
             .collect();
         if files.is_empty() {
-            return failed();
+            return Output::failed(1, "no compose file");
         }
         for file in files {
             let Ok(text) = fs::read_to_string(file) else {
                 self.events.push(format!("compose file missing {file}"));
-                return failed();
+                return Output::failed(1, "compose file missing");
             };
             for line in text.lines() {
                 let Some(rest) = line.trim().strip_prefix("- ") else {
                     continue;
                 };
-                let rest = rest.trim_matches('"');
+                // Как разбирает YAML compose: закавыченный скаляр обязан кончаться на
+                // закрывающей кавычке, иначе `- "a:b":ro` не разбирается вовсе.
+                let Some(rest) = yaml_scalar(rest) else {
+                    self.events.push(format!("invalid yaml scalar {line}"));
+                    return Output::failed(1, "yaml: did not find expected key");
+                };
                 if !rest.starts_with('/') {
                     continue;
                 }
-                let host = rest.split(':').next().unwrap_or(rest);
+                let host = rest.split(':').next().unwrap_or(&rest);
                 if !self.mount_exists(host) {
                     self.events.push(format!("mount missing {host}"));
-                    return failed();
+                    return Output::failed(1, "mount missing");
                 }
             }
         }
-        ok("")
+        Output::ok("")
     }
 
     /// Пути в compose абсолютные (`/etc/canterlot/…`), а тесты живут во временном корне:
@@ -691,6 +713,28 @@ impl World {
         }
         failed()
     }
+}
+
+/// Значение элемента списка YAML: целиком закавыченный скаляр или простой текст. После
+/// закрывающей кавычки допустим только комментарий.
+fn yaml_scalar(text: &str) -> Option<String> {
+    let text = text.trim();
+    let Some(quote) = text.chars().next().filter(|c| *c == '"' || *c == '\'') else {
+        return Some(text.to_owned());
+    };
+    let mut out = String::new();
+    let mut chars = text[1..].char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' && quote == '"' {
+            out.push(chars.next()?.1);
+        } else if c == quote {
+            let rest = text[1 + i + 1..].trim();
+            return (rest.is_empty() || rest.starts_with('#')).then_some(out);
+        } else {
+            out.push(c);
+        }
+    }
+    None
 }
 
 fn world_runner(world: Arc<Mutex<World>>) -> FakeRunner {

@@ -124,6 +124,19 @@ pub fn aio_csp(csp_txt: &str) -> Result<String, CtlError> {
     Ok(csp.replace(CSP_SAMPLE_WSS, "{$CANTERLOT_WS_ORIGIN}"))
 }
 
+/// Монтирование одним скаляром YAML: `:ro` лежит внутри кавычек, иначе после закрывающей
+/// кавычки разбор файла compose падает. `\\` и `"` экранируются, `$` удваивается:
+/// compose подставляет переменные и в путях.
+fn mount_scalar(host: &Path, container: &Path, read_only: bool) -> String {
+    let ro = if read_only { ":ro" } else { "" };
+    let text = format!("{}:{}{ro}", host.display(), container.display());
+    let escaped = text
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "$$");
+    format!("\"{escaped}\"")
+}
+
 fn hub_volumes(out: &mut String, s: &InstallState, release: &str, manifest_rw: bool) {
     let manifest = if manifest_rw { "" } else { ":ro" };
     let _ = write!(
@@ -135,7 +148,7 @@ fn hub_volumes(out: &mut String, s: &InstallState, release: &str, manifest_rw: b
     if let Some(socket) = &s.speech_socket
         && let Some(dir) = socket.parent()
     {
-        let _ = writeln!(out, "      - \"{}:{}\":ro", dir.display(), dir.display());
+        let _ = writeln!(out, "      - {}", mount_scalar(dir, dir, true));
     }
     // Данные, унаследованные от нативной установки, остаются на своих путях: хаб в
     // контейнере читает и пишет ровно те файлы, что и нативный. Совпадающий с раскладкой
@@ -145,8 +158,7 @@ fn hub_volumes(out: &mut String, s: &InstallState, release: &str, manifest_rw: b
         if text == DEFAULT_ATTACHMENTS || text == DEFAULT_GEOIP_DIR {
             return;
         }
-        let ro = if read_only { ":ro" } else { "" };
-        let _ = writeln!(out, "      - \"{text}:{text}\"{ro}");
+        let _ = writeln!(out, "      - {}", mount_scalar(path, path, read_only));
     };
     if let Some(dir) = &s.attachments_dir {
         mount(dir, false);

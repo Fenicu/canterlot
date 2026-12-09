@@ -130,6 +130,34 @@ fn ports_bind_the_native_address_and_mounts_are_quoted() {
     assert!(text.contains("      - \"192.0.2.10:8080:80\"\n"), "{text}");
 }
 
+/// Каждое монтирование — один скаляр YAML: `:ro` внутри кавычек, иначе файл не разбирается.
+#[test]
+fn read_only_mounts_are_one_yaml_scalar() {
+    let mut s = state(TlsMode::External);
+    s.notify_token_file = Some(PathBuf::from("/srv/gotify.token"));
+    s.speech_socket = Some("/run/canterlot-speech/speech.sock".into());
+    s.attachments_dir = Some(PathBuf::from("/srv/with \"quote\" and $var"));
+    let text = render_compose(&s, &Version::parse("2.0.0").unwrap());
+    assert!(
+        text.contains("      - \"/srv/gotify.token:/srv/gotify.token:ro\"\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("      - \"/run/canterlot-speech:/run/canterlot-speech:ro\"\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "      - \"/srv/with \\\"quote\\\" and $$var:/srv/with \\\"quote\\\" and $$var\"\n"
+        ),
+        "{text}"
+    );
+    // Ни одна строка списка не оставляет текст после закрывающей кавычки.
+    for line in text.lines().filter(|l| l.trim_start().starts_with("- \"")) {
+        assert!(line.trim_end().ends_with('"'), "{line}");
+    }
+}
+
 /// Диктовка в стеке: таблица, каталог сокета и группа контейнера.
 #[test]
 fn dictation_renders_only_with_a_native_socket_for_hubs_that_know_it() {
@@ -148,7 +176,7 @@ fn dictation_renders_only_with_a_native_socket_for_hubs_that_know_it() {
 
     let compose = render_compose(&s, &hub);
     assert!(
-        compose.contains("      - \"/run/canterlot-speech:/run/canterlot-speech\":ro\n"),
+        compose.contains("      - \"/run/canterlot-speech:/run/canterlot-speech:ro\"\n"),
         "{compose}"
     );
     // Группа сокета, не равная gid хаба, добавляется контейнеру: без неё 0660 недоступен.
