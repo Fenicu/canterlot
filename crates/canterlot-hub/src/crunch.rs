@@ -714,18 +714,30 @@ pub async fn release_relabelled_in_tx(
                 if a == old_account && p.as_deref().is_none_or(|p| p == provider))
         });
         let had_pause = queue.pause_reasons.0.len() != pauses_before;
-        // Ожидающие пробуждения прежней записи больше ничего не сторожат.
-        let cancelled = sqlx::query(
-            "update scheduled_jobs set state='cancelled',result='{\"reason\":\"account_changed\"}',updated_at=clock_timestamp()
+        // Ожидающие пробуждения прежней записи больше ничего не сторожат. Строки задания
+        // берутся без ожидания: под очередью ждать `scheduled_jobs` нельзя.
+        let jobs: Vec<Uuid> = sqlx::query_scalar(
+            "select id from scheduled_jobs
               where conversation_id=$1 and kind='wake' and state='pending'
-                and payload->>'provider'=$2 and coalesce(payload->>'account','owner')=$3",
+                and payload->>'provider'=$2 and coalesce(payload->>'account','owner')=$3
+              order by id for update skip locked",
         )
         .bind(id)
         .bind(provider)
         .bind(old_account)
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
+        .fetch_all(&mut *conn)
+        .await?;
+        let cancelled = if jobs.is_empty() {
+            0
+        } else {
+            sqlx::query(
+                "update scheduled_jobs set state='cancelled',result='{\"reason\":\"account_changed\"}',updated_at=clock_timestamp() where id=any($1)",
+            )
+            .bind(&jobs)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+        };
         if !(had_hold || had_pause || cancelled > 0) {
             continue;
         }
@@ -749,10 +761,13 @@ pub async fn release_relabelled_in_tx(
     Ok(released)
 }
 
-/// Сверка лимитных удержаний с моделью следующей доставки: переход на модель без подписки
-/// снимает удержание, паузу и ожидание сброса пары харнесса под уже взятой очередью.
-/// Удержание помнит свою пару, поэтому снимаются только её строки; остановка владельцем и
-/// прочие причины остаются. Обратный переход ничего не ставит: это делает обычный допуск.
+/// Сверка лимитных удержаний с моделью следующей доставки под уже взятой очередью.
+/// Переход на модель без подписки снимает удержание, паузу и ожидание сброса пары
+/// харнесса. Удержание помнит свой провайдер, поэтому снимаются только его строки, у
+/// любой учётной записи: прежняя метка машины тоже. Остановка владельцем и прочие причины
+/// остаются. Своя короткая пауза модели вне подписки (`unmetered`) при этом остаётся, а
+/// уход с такой модели снимает её: модель снова тратит подписку харнесса. Обратный
+/// переход ничего не ставит: это делает обычный допуск.
 /// `true` — очередь изменилась и выдаче нужен толчок.
 pub(crate) async fn reconcile_exemption_in_tx(
     conn: &mut PgConnection,
