@@ -133,6 +133,10 @@ pub fn exit_outcome(
 }
 
 pub async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> {
+    // Сопровождение — корень агентского дерева: приоритет OOM ставится до первого
+    // ребёнка и наследуется CLI. Воркер пишет то же значение сразу после `spawn`;
+    // эта запись закрывает окно, пока воркер до неё не дошёл.
+    crate::containment::lower_own_oom_priority();
     run::run(exec_dir).await
 }
 

@@ -23,6 +23,28 @@ pub const GROUP_FILE: &str = "group.json";
 pub const LEASE_SOCKET_ENV: &str = "CANTERLOT_LEASE_SOCKET";
 pub const WORKER_BIN_ENV: &str = "CANTERLOT_WORKER_BIN";
 
+/// Приоритет OOM агентских деревьев: ядро убивает их раньше воркера и его хранилища.
+/// Значение наследуют все потомки, поэтому достаточно поставить его сопровождению и
+/// хранителю задачи. Повышать `oom_score_adj` можно без прав root.
+pub const AGENT_OOM_SCORE_ADJ: i16 = 500;
+
+/// Понизить приоритет процесса под OOM. Ошибка не фатальна: агент останется с прежним
+/// приоритетом, а воркер — работоспособным.
+pub fn lower_oom_priority(pid: u32) -> io::Result<()> {
+    fs::write(
+        format!("/proc/{pid}/oom_score_adj"),
+        AGENT_OOM_SCORE_ADJ.to_string(),
+    )
+}
+
+/// Понизить приоритет собственного процесса: так делают процессы, которые запускает
+/// воркер (сопровождение, хранитель задачи), — до того, как заведут детей.
+pub fn lower_own_oom_priority() {
+    if let Err(error) = lower_oom_priority(std::process::id()) {
+        tracing::debug!(reason = %error, "process keeps the default oom score");
+    }
+}
+
 /// Путь бинарника воркера для `CANTERLOT_WORKER_BIN`. Прод запускает воркер по ссылке
 /// `~/.local/opt/canterlot/current/bin/canterlot-worker`, а `current_exe` раскрывает её
 /// в каталог релиза, который после выкатки удаляется (`… (deleted)`). Поэтому сначала

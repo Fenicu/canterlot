@@ -841,6 +841,11 @@ impl Watcher {
             .stderr(shim_log)
             .kill_on_drop(false)
             .spawn()?;
+        if let Some(pid) = child.id()
+            && let Err(error) = crate::containment::lower_oom_priority(pid)
+        {
+            tracing::debug!(pid, reason = %error, "job keeper keeps the default oom score");
+        }
         self.child = Some(child);
         self.launched_at = Some(Instant::now());
         Ok(())

@@ -243,6 +243,14 @@ pub(super) fn spawn_supervisor(
         command.env(crate::containment::WORKER_BIN_ENV, worker_bin);
         command.spawn()
     })?;
+    // Дерево агента умирает под OOM раньше воркера. Значение наследуют CLI и все его
+    // потомки; сам процесс сопровождения повторяет запись при старте, закрывая окно
+    // между `spawn` и этой строкой.
+    if let Some(pid) = child.id()
+        && let Err(error) = crate::containment::lower_oom_priority(pid)
+    {
+        tracing::debug!(pid, reason = %error, "supervisor keeps the default oom score");
+    }
     Ok(Spawned(Some(child)))
 }
 
@@ -375,5 +383,24 @@ mod tests {
         );
         assert!(child.is_ok(), "{:?}", child.err());
         drop(child);
+    }
+
+    #[tokio::test]
+    async fn supervisor_tree_starts_with_a_low_oom_priority() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let script = directory.path().join("fake-supervisor");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = spawn_supervisor(&script, directory.path(), 1, None, &script).unwrap();
+        let pid = child.id().expect("supervisor pid");
+        let value = std::fs::read_to_string(format!("/proc/{pid}/oom_score_adj")).unwrap();
+        assert_eq!(
+            value.trim(),
+            "500",
+            "the agent tree is killed before the worker under OOM"
+        );
+        child.kill().await.unwrap();
     }
 }
