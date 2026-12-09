@@ -34,6 +34,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ".canterlot.worker.v1.DataUp.msg",
             "#[allow(clippy::large_enum_variant)]",
         )
+        // `StartExecution` растёт аддитивно (рецепт форка): форма oneof команды не меняется.
+        .type_attribute(
+            ".canterlot.worker.v1.Command.kind",
+            "#[allow(clippy::large_enum_variant)]",
+        )
         // `MediaHeader` растёт аддитивно (журнал задачи): форма oneof не меняется.
         .type_attribute(
             ".canterlot.worker.v1.MediaChunk.part",
