@@ -1688,6 +1688,133 @@ async fn records_of_one_machine_never_affect_another_machine(pool: PgPool) -> Te
     Ok(())
 }
 
+/// Сверка `Resume` не оставляет ложных расхождений: номера, выданные уже после
+/// продолжения, выше курсора хаба на момент отчёта, и их повтор — обычная доставка.
+async fn a_replay_after_a_resume_is_not_a_mismatch(pool: PgPool) -> TestResult {
+    let (seed, _, input) = setup(&pool).await;
+    let journal = Uuid::now_v7();
+    let ingest = Ingest::new(pool.clone());
+    assert_eq!(
+        ingest
+            .apply_batch(
+                seed.machine_id,
+                &seed.credential_digest(),
+                JournalKind::Cj,
+                &batch(journal, vec![stored(input.command_id)]),
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 1 }
+    );
+    // Потерянный хвост сверен как `Resume`: точка обрезки и курсор хаба совпали на 1.
+    sqlx::query(
+        "insert into journal_losses (journal_id, machine_id, last_intact_seq, committed_seq)
+         values ($1, $2, 1, 1)",
+    )
+    .bind(journal)
+    .bind(seed.machine_id)
+    .execute(&pool)
+    .await?;
+    let later = batch(
+        journal,
+        vec![stored(input.command_id), stored(input.command_id)],
+    );
+    let later = JournalRecords {
+        journal_id: later.journal_id,
+        records: later
+            .records
+            .into_iter()
+            .enumerate()
+            .map(|(index, mut record)| {
+                record.seq = index as u64 + 2;
+                record
+            })
+            .collect(),
+    };
+    assert_eq!(
+        ingest
+            .apply_batch(
+                seed.machine_id,
+                &seed.credential_digest(),
+                JournalKind::Cj,
+                &later,
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    // Потерянный ACK: те же записи 2 и 3 пришли снова.
+    assert_eq!(
+        ingest
+            .apply_batch(
+                seed.machine_id,
+                &seed.credential_digest(),
+                JournalKind::Cj,
+                &later,
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let mismatches: i64 =
+        sqlx::query_scalar("select count(*) from events where kind = 'journal_record_mismatch'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(mismatches, 0);
+    Ok(())
+}
+
+/// Терминальное исполнение снимает стоп своего `SJ`: предупреждение на экране машины
+/// не должно висеть после конца исполнения.
+async fn a_terminal_execution_clears_its_sj_journal_stop(pool: PgPool) -> TestResult {
+    let (seed, execution, _) = setup(&pool).await;
+    let journal = Uuid::now_v7();
+    sqlx::query(
+        "insert into journal_cursors (machine_id, journal_id, kind, committed_seq, execution_id)
+         values ($1, $2, 'sj', 0, $3)",
+    )
+    .bind(seed.machine_id)
+    .bind(journal)
+    .bind(execution.execution_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "insert into journal_stops (journal_id, machine_id, kind, seq, reason)
+         values ($1, $2, 'sj', 1, 'storage_lost_data')",
+    )
+    .bind(journal)
+    .bind(seed.machine_id)
+    .execute(&pool)
+    .await?;
+    let mut terminal = execution_fact(execution.execution_id, execution.generation, "failed");
+    if let record_body::Body::ExecutionState(fact) = &mut terminal {
+        fact.outcome = "supervisor_died".into();
+    }
+    Ingest::new(pool.clone())
+        .apply_batch(
+            seed.machine_id,
+            &seed.credential_digest(),
+            JournalKind::Cj,
+            &batch(Uuid::now_v7(), vec![terminal]),
+        )
+        .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from journal_stops where journal_id = $1")
+            .bind(journal)
+            .fetch_one(&pool)
+            .await?,
+        0
+    );
+    assert!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from events where kind = 'machine_journal_stops_changed'
+               and payload->>'machine_id' = $1",
+        )
+        .bind(seed.machine_id.to_string())
+        .fetch_one(&pool)
+        .await?
+            >= 1
+    );
+    Ok(())
+}
+
 async fn latest_record_replays_compare_committed_body_digest(pool: PgPool) -> TestResult {
     use prost::Message;
     use sha2::{Digest, Sha256};
@@ -1792,11 +1919,16 @@ async fn every_reused_committed_number_records_a_mismatch(pool: PgPool) -> TestR
             .await?,
         IngestOutcome::Committed { up_to_seq: 3 }
     );
-    // Хранилище машины потеряло хвост после записи 1: номера 2 и 3 выше точки обрезки.
-    sqlx::query("insert into journal_losses (journal_id, last_intact_seq) values ($1, 1)")
-        .bind(journal)
-        .execute(&pool)
-        .await?;
+    // Хранилище машины потеряло хвост после записи 1: номера 2 и 3 выше точки обрезки,
+    // а курсор хаба на момент отчёта был 3.
+    sqlx::query(
+        "insert into journal_losses (journal_id, machine_id, last_intact_seq, committed_seq)
+         values ($1, $2, 1, 3)",
+    )
+    .bind(journal)
+    .bind(seed.machine_id)
+    .execute(&pool)
+    .await?;
     // Другие записи с теми же номерами 2 и 3: последняя отличается digest, вторая —
     // нет, и раньше она пропускалась без события.
     let reused = JournalRecords {
@@ -2965,6 +3097,8 @@ async fn sj_and_phase_cases() {
         records_of_one_machine_never_affect_another_machine,
         latest_record_replays_compare_committed_body_digest,
         every_reused_committed_number_records_a_mismatch,
+        a_replay_after_a_resume_is_not_a_mismatch,
+        a_terminal_execution_clears_its_sj_journal_stop,
         sj_batch_for_foreign_execution_is_rejected,
         sj_record_before_journal_opened_is_invalid,
         phase_changed_updates_execution_phase,

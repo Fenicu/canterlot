@@ -1377,6 +1377,55 @@ async fn machines_endpoint_shows_a_journal_stop_until_its_cursor_passes(f: &mut 
         json!([])
     );
 }
+/// Сброс локального состояния машины снимает запечатанные журналы: новых журналов
+/// прежние стопы и точки потерь не касаются, и предупреждение исчезает без удаления
+/// разговоров.
+async fn machines_endpoint_clears_sealed_warnings_after_a_local_state_reset(f: &mut Fixture) {
+    metrics(f, 30_500_000_000, 1).await;
+    let (cj, sj) = (Uuid::now_v7(), Uuid::now_v7());
+    for (journal, kind) in [(cj, "cj"), (sj, "sj")] {
+        sqlx::query(
+            "insert into journal_stops(journal_id,machine_id,kind,seq,reason)
+             values($1,$2,$3,6,'storage_lost_data')",
+        )
+        .bind(journal)
+        .bind(f.machine)
+        .bind(kind)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "insert into journal_losses(journal_id,machine_id,last_intact_seq,committed_seq)
+             values($1,$2,5,6)",
+        )
+        .bind(journal)
+        .bind(f.machine)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+    let path = format!("/api/v1/machines/{}", f.machine);
+    let warnings = |m: Value| m["warnings"].clone();
+    assert_eq!(
+        warnings(f.request(Method::GET, &path, None, 200).await),
+        json!(["cj_journal_sealed", "sj_journal_sealed"])
+    );
+    canterlot_hub::machines::rotate_token(&f.pool, f.machine, true, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        warnings(f.request(Method::GET, &path, None, 200).await),
+        json!([])
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from journal_losses where machine_id = $1")
+            .bind(f.machine)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        0
+    );
+}
 async fn limits_fixture(f: &Fixture) {
     let id = f.create(json!({"start":true})).await;
     sqlx::query("insert into provider_limits(provider,weekly_used_permille,weekly_observed_at,five_hour_used_permille,five_hour_observed_at,weekly_reserve_active) values('claude',954,clock_timestamp(),123,clock_timestamp(),true) on conflict(provider,account) do update set weekly_used_permille=excluded.weekly_used_permille,weekly_observed_at=excluded.weekly_observed_at,five_hour_used_permille=excluded.five_hour_used_permille,five_hour_observed_at=excluded.five_hour_observed_at,weekly_reserve_active=true").execute(&f.pool).await.unwrap();
@@ -2849,6 +2898,7 @@ async fn machines_and_limits_cases() {
         machines_endpoint_lists_catalog_os_metrics_and_disk_warning,
         machines_endpoint_flags_limits_mismatch_and_stale_metrics,
         machines_endpoint_shows_a_journal_stop_until_its_cursor_passes,
+        machines_endpoint_clears_sealed_warnings_after_a_local_state_reset,
         limits_endpoint_returns_current_reserve_flag_and_history_grouped_by_day_session_model,
         limits_history_has_five_hour_series_and_agent_breakdown,
         limits_history_reports_median_speed_per_model_for_today_and_the_period,

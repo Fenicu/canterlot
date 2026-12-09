@@ -303,6 +303,17 @@ async fn rotate_token_in_tx(
             .bind(machine_id)
             .execute(&mut *conn)
             .await?;
+        // Машина начинает с чистых журналов: прежние стопы и потери к новым не относятся,
+        // и предупреждение обязано сняться, а не висеть до удаления разговоров.
+        sqlx::query("delete from journal_stops where machine_id = $1")
+            .bind(machine_id)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("delete from journal_losses where machine_id = $1")
+            .bind(machine_id)
+            .execute(&mut *conn)
+            .await?;
+        crate::ingest::emit_journal_stops(&mut *conn, machine_id, Uuid::now_v7()).await?;
     }
     notify_revoke(&mut *conn, machine_id).await?;
     Ok(Some(token))

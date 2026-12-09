@@ -825,10 +825,15 @@ async fn a_reused_committed_sj_seq_is_never_applied() -> TestResult {
     .await?;
     let reused = Uuid::now_v7();
     // Хранилище машины потеряло хвост после записи 1: номера 2 и 3 выданы заново.
-    sqlx::query("insert into journal_losses (journal_id, last_intact_seq) values ($1, 1)")
-        .bind(run.journal)
-        .execute(&pool)
-        .await?;
+    sqlx::query(
+        "insert into journal_losses (journal_id, machine_id, last_intact_seq, committed_seq)
+         values ($1, $2, 1, $3)",
+    )
+    .bind(run.journal)
+    .bind(run.seed.machine_id)
+    .bind(boundary.0)
+    .execute(&pool)
+    .await?;
     for seq in [3, 2] {
         run.seq = seq - 1;
         let batch = run.batch(vec![start(reused)]);

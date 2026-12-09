@@ -1812,6 +1812,13 @@ async fn apply_body(
             if owned.is_some() {
                 let outcome = (!fact.outcome.is_empty()).then_some(fact.outcome.as_str());
                 apply_execution_fact(conn, execution_id, to, outcome, correlation_id).await?;
+                // Терминальное исполнение больше не пишет `SJ`: его стоп исчерпан.
+                if matches!(
+                    to,
+                    ExecutionState::Stopped | ExecutionState::Failed | ExecutionState::OwnerLost
+                ) {
+                    clear_execution_journal_stops(conn, machine_id, execution_id).await?;
+                }
                 let (state, stored_outcome): (String, Option<String>) =
                     sqlx::query_as("select state, outcome from executions where id = $1")
                         .bind(execution_id)
@@ -2710,7 +2717,11 @@ impl Ingest {
             return Ok(());
         };
         crate::db::in_tx::<(), IngestError, _>(&self.pool, move |conn| {
-            Box::pin(emit_journal_stops(conn, machine_id, Uuid::now_v7()))
+            Box::pin(async move {
+                emit_journal_stops(conn, machine_id, Uuid::now_v7())
+                    .await
+                    .map_err(IngestError::from)
+            })
         })
         .await?;
         tracing::info!(kind = "journal_resumed", machine_id = %machine_id,
@@ -2803,19 +2814,23 @@ impl Ingest {
 /// продолжать его нельзя, пока владелец не решит, что делать с локальным состоянием.
 pub(crate) const STORAGE_LOST_DATA: &str = "storage_lost_data";
 
-/// Последняя целая запись журнала, о потере хвоста которого сообщил воркер.
-async fn lost_from_seq(pool: &PgPool, journal_id: Uuid) -> Result<Option<i64>, IngestError> {
-    Ok(
-        sqlx::query_scalar("select last_intact_seq from journal_losses where journal_id = $1")
-            .bind(journal_id)
-            .fetch_optional(pool)
-            .await?,
+/// Точка обрезки и курсор хаба на момент отчёта. Номер выше точки и не выше курсора
+/// был потерян и выдан заново; номера выше курсора выданы уже после продолжения.
+async fn lost_from_seq(pool: &PgPool, journal_id: Uuid) -> Result<Option<(i64, i64)>, IngestError> {
+    Ok(sqlx::query_as(
+        "select last_intact_seq, committed_seq from journal_losses where journal_id = $1",
     )
+    .bind(journal_id)
+    .fetch_optional(pool)
+    .await?)
 }
 
-/// Номер выше точки обрезки был потерян и выдан заново: его запись хабу неизвестна.
-fn is_reused(seq: u64, lost_from: Option<i64>) -> bool {
-    lost_from.is_some_and(|cut| i64::try_from(seq).is_ok_and(|seq| seq > cut))
+/// Номер выше точки обрезки, но не выше курсора хаба на момент отчёта, был потерян и
+/// выдан заново: его запись хабу неизвестна. Номер выше курсора — новая запись после
+/// продолжения, её повтор не событие.
+fn is_reused(seq: u64, lost_from: Option<(i64, i64)>) -> bool {
+    lost_from
+        .is_some_and(|(cut, cursor)| i64::try_from(seq).is_ok_and(|seq| seq > cut && seq <= cursor))
 }
 
 /// Одна строка стопа журнала; `false` — такая же уже стоит. Общая для отказа записи и
@@ -2895,25 +2910,45 @@ pub(crate) async fn note_truncated_journals(
             .map_or(0, |cursor| cursor.committed_seq);
         let last_intact =
             i64::try_from(truncation.last_intact_seq).map_err(|_| IngestError::InvalidRecord)?;
-        let sealed = committed_seq > truncation.last_intact_seq;
+        let committed_seq = i64::try_from(committed_seq).map_err(|_| IngestError::InvalidRecord)?;
+        let sealed = committed_seq > last_intact;
         // Стоп стоит за последней закоммиченной записью: подтверждение старых записей
         // его не снимет, а продолжение журнала началось бы с потерянного номера.
         let seq = committed_seq
             .checked_add(1)
-            .and_then(|seq| i64::try_from(seq).ok())
             .ok_or(IngestError::InvalidRecord)?;
         let changed = crate::db::in_tx::<bool, IngestError, _>(pool, move |conn| {
             Box::pin(async move {
+                // Чужой журнал не заводит строку: машина отвечает только за свои журналы.
+                let owned: bool = sqlx::query_scalar(
+                    "select exists(select 1 from journal_cursors
+                                    where journal_id = $1 and machine_id = $2)
+                         or exists(select 1 from machines
+                                    where id = $2 and cj_journal_id = $1)",
+                )
+                .bind(journal_id)
+                .bind(machine_id)
+                .fetch_one(&mut *conn)
+                .await?;
+                if !owned {
+                    return Ok(false);
+                }
+                // Последний отчёт — истина: точка может опуститься после отката, а
+                // `greatest` оставил бы старую высокую точку и ложные расхождения.
                 sqlx::query(
-                    "insert into journal_losses (journal_id, last_intact_seq)
-                     values ($1, $2)
+                    "insert into journal_losses
+                         (journal_id, machine_id, last_intact_seq, committed_seq)
+                     values ($1, $2, $3, $4)
                      on conflict (journal_id) do update
-                       set last_intact_seq = greatest(
-                               journal_losses.last_intact_seq, excluded.last_intact_seq),
+                       set machine_id = excluded.machine_id,
+                           last_intact_seq = excluded.last_intact_seq,
+                           committed_seq = excluded.committed_seq,
                            reported_at = clock_timestamp()",
                 )
                 .bind(journal_id)
+                .bind(machine_id)
                 .bind(last_intact)
+                .bind(committed_seq)
                 .execute(&mut *conn)
                 .await?;
                 if !sealed {
@@ -2942,7 +2977,11 @@ pub(crate) async fn note_truncated_journals(
     }
     if noted {
         crate::db::in_tx::<(), IngestError, _>(pool, move |conn| {
-            Box::pin(emit_journal_stops(conn, machine_id, Uuid::now_v7()))
+            Box::pin(async move {
+                emit_journal_stops(conn, machine_id, Uuid::now_v7())
+                    .await
+                    .map_err(IngestError::from)
+            })
         })
         .await?;
     }
@@ -2987,11 +3026,37 @@ pub(crate) async fn sealed_journals(
     .await
 }
 
-async fn emit_journal_stops(
+/// Исполнение стало терминальным: стоп его журнала больше не нужен. Пока строки нет,
+/// предупреждение `sj_journal_sealed` висело бы до удаления разговора.
+async fn clear_execution_journal_stops(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    execution_id: Uuid,
+) -> Result<(), IngestError> {
+    let cleared = sqlx::query(
+        "delete from journal_stops s
+           using journal_cursors c
+          where s.journal_id = c.journal_id
+            and s.machine_id = $1
+            and c.execution_id = $2
+            and s.kind = 'sj'",
+    )
+    .bind(machine_id)
+    .bind(execution_id)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if cleared > 0 {
+        emit_journal_stops(conn, machine_id, Uuid::now_v7()).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn emit_journal_stops(
     conn: &mut PgConnection,
     machine_id: Uuid,
     correlation_id: Uuid,
-) -> Result<(), IngestError> {
+) -> Result<(), sqlx::Error> {
     let owner_id: Uuid = sqlx::query_scalar("select owner_id from machines where id = $1")
         .bind(machine_id)
         .fetch_one(&mut *conn)
