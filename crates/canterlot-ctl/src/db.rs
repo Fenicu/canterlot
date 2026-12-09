@@ -170,6 +170,21 @@ pub async fn restore_into(
     Ok(())
 }
 
+/// Идентификатор кластера compose: по нему проверяется, что удаляется именно его база.
+pub async fn system_identifier(runner: &dyn Runner, layout: &Layout) -> Result<String, CtlError> {
+    let out = run_ok(
+        runner,
+        "psql system identifier",
+        psql(
+            layout,
+            "postgres",
+            "select system_identifier from pg_control_system();\n",
+        ),
+    )
+    .await?;
+    Ok(stdout(&out))
+}
+
 pub async fn create_scratch(
     runner: &dyn Runner,
     layout: &Layout,

@@ -42,6 +42,28 @@ pub fn check_identity(expected: &DbIdentity, got: &DbIdentity) -> Result<(), Ctl
     )))
 }
 
+/// Сравнивает только идентичность установки: кластер и oid у перенесённой базы свои,
+/// а installation_id, restore_generation и владелец обязаны совпасть с источником.
+pub fn check_installation(expected: &DbIdentity, got: &DbIdentity) -> Result<(), CtlError> {
+    let mut differ = Vec::new();
+    if expected.installation_id != got.installation_id {
+        differ.push("installation_id");
+    }
+    if expected.restore_generation != got.restore_generation {
+        differ.push("restore_generation");
+    }
+    if expected.owner_id != got.owner_id {
+        differ.push("owner_id");
+    }
+    if differ.is_empty() {
+        return Ok(());
+    }
+    Err(CtlError::IdentityMismatch(format!(
+        "{} differ; see docs/deploy/pilot.md §8.2 for recovery",
+        differ.join(", ")
+    )))
+}
+
 #[derive(Deserialize)]
 struct Manifest {
     #[serde(default)]

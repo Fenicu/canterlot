@@ -30,14 +30,14 @@ use crate::{
     error::CtlError,
     fsx,
     hub_update::elevate,
-    identity,
+    identity::{self, check_identity, db_identity},
     install::{self, Host, POSTGRES_UID},
     layout::Layout,
-    ops::{self, OpKind, OpRecord, OpResult},
+    ops::{self, DbIdentity, OpKind, OpRecord, OpResult, Traffic},
     release::{self, ReleaseSource, Staged},
     render::{self, EXTERNAL_BACKEND_PORT},
     runner::{Cmd, Runner},
-    stack::{cmd, run_ok, stdout},
+    stack::{cmd, compose, psql, run_ok, stdout},
     state::{self, Components, InstallState},
     web,
 };
@@ -322,7 +322,6 @@ fn native_psql(database: &str, sql: &str) -> Cmd {
     c
 }
 
-#[allow(dead_code)]
 fn native_tool(program: &str, args: &[&str]) -> Cmd {
     let mut all = vec!["-u", "postgres", "--", program];
     all.extend_from_slice(args);
@@ -330,7 +329,6 @@ fn native_tool(program: &str, args: &[&str]) -> Cmd {
 }
 
 /// Инструменты дампа нативного кластера: `pg_dump` и `pg_restore` от имени postgres.
-#[allow(dead_code)]
 struct NativeDump<'a> {
     runner: &'a dyn Runner,
 }
@@ -493,7 +491,15 @@ impl Job<'_> {
                         return Ok(());
                     }
                 }
-                "fence" => self.switch_pending(rec)?,
+                "fence" => self.fence(rec).await?,
+                "dump" => self.dump(rec).await?,
+                "postgres" => self.compose_postgres(rec).await?,
+                "restore" => self.restore(rec).await?,
+                "identity" => self.verify_identity(rec).await?,
+                "recreate" => self.recreate(rec).await?,
+                "probe" => self.probe(rec).await?,
+                "switchback" => self.switchback(rec).await?,
+                "awaiting_admit" | "done" => return Ok(()),
                 other => {
                     return Err(self.ambiguous(
                         rec,
@@ -507,12 +513,438 @@ impl Job<'_> {
         }
     }
 
-    /// Окно подключается следующим шагом; запись операции уже ведёт к нему.
-    fn switch_pending(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
-        Err(CtlError::Other(format!(
-            "adopt_switch_pending: preparation is recorded for operation {}; the switch window is not implemented in this build",
-            rec.id
-        )))
+    // ---- окно ----------------------------------------------------------------------
+
+    fn source_identity(&self, rec: &OpRecord) -> Result<DbIdentity, CtlError> {
+        rec.details.adopt.source_identity.clone().ok_or_else(|| {
+            self.ambiguous_err(rec, "the record holds no identity of the native database")
+        })
+    }
+
+    fn ambiguous_err(&self, rec: &OpRecord, why: &str) -> CtlError {
+        let mut rec = rec.clone();
+        rec.details.manual = vec![why.to_owned()];
+        CtlError::Ambiguous(rec)
+    }
+
+    async fn stop_native_hub(&self) -> Result<(), CtlError> {
+        run_ok(
+            self.runner,
+            "systemctl stop canterlot-hub",
+            cmd("systemctl", &["stop", NATIVE_HUB_UNIT]),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Ни одного соединения нативной базы, кроме собственного: окно начинается только
+    /// когда нативный хаб действительно отпустил базу.
+    async fn wait_native_idle(&self) -> Result<(), CtlError> {
+        let mut last = String::from("no attempt");
+        for attempt in 0..self.host.retries.max(1) {
+            if attempt > 0 {
+                tokio::time::sleep(self.host.retry_delay).await;
+            }
+            let out = run_ok(
+                self.runner,
+                "native psql connections",
+                native_psql(
+                    "postgres",
+                    "select count(*) from pg_stat_activity where datname = 'canterlot' and pid <> pg_backend_pid();\n",
+                ),
+            )
+            .await?;
+            let count = stdout(&out);
+            if count.trim() == "0" {
+                return Ok(());
+            }
+            last = format!("{count} connection(s) to the native database");
+        }
+        Err(CtlError::NotReady(last))
+    }
+
+    async fn wait_postgres(&self) -> Result<(), CtlError> {
+        let mut last = String::from("no attempt");
+        for attempt in 0..self.host.retries.max(1) {
+            if attempt > 0 {
+                tokio::time::sleep(self.host.retry_delay).await;
+            }
+            let out = self
+                .runner
+                .run(compose(
+                    self.layout,
+                    &["exec", "-T", "postgres", "pg_isready", "-U", "postgres"],
+                ))
+                .await;
+            match out {
+                Ok(out) if out.status == 0 => return Ok(()),
+                Ok(out) => last = format!("pg_isready exited with {}", out.status),
+                Err(err) => last = err.to_string(),
+            }
+        }
+        Err(CtlError::NotReady(last))
+    }
+
+    fn compose_fenced(&self, args: &[&str]) -> Cmd {
+        let dir = self.layout.compose_dir();
+        let mut all = vec![
+            "compose".to_owned(),
+            "-f".into(),
+            dir.join("compose.yaml").display().to_string(),
+            "-f".into(),
+            dir.join("compose.fenced.yaml").display().to_string(),
+        ];
+        all.extend(args.iter().map(|a| (*a).to_owned()));
+        let mut c = cmd("docker", &[]);
+        c.args = all;
+        c
+    }
+
+    /// Возврат к нативной установке: база не тронута, службы поднимаются, обслуживание
+    /// снимается. Стек compose останавливается, если он успел подняться.
+    async fn to_native(&self, rec: &mut OpRecord, reason: String) -> Result<(), CtlError> {
+        let _ = run_ok(self.runner, "compose down", compose(self.layout, &["down"])).await;
+        let _ = run_ok(
+            self.runner,
+            "systemctl start postgresql",
+            cmd("systemctl", &["start", NATIVE_PG_UNIT]),
+        )
+        .await;
+        let _ = run_ok(
+            self.runner,
+            "systemctl start canterlot-hub",
+            cmd("systemctl", &["start", NATIVE_HUB_UNIT]),
+        )
+        .await;
+        let _ = web::clear_maintenance(self.layout);
+        rec.traffic = Traffic::Admitted;
+        self.finish(rec, OpResult::FailedBeforeChange { reason })
+    }
+
+    async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let source = self.source_identity(rec)?;
+        rec.traffic = Traffic::Fenced;
+        self.checkpoint(rec)?;
+        let result = async {
+            web::set_maintenance(self.layout)?;
+            self.stop_native_hub().await?;
+            self.wait_native_idle().await?;
+            // После остановки база та же: сверка полного тождества источника.
+            let got = identity::db_identity_cmd(
+                self.runner,
+                "native psql identity",
+                native_psql(LIVE_DB, identity::IDENTITY_SQL),
+            )
+            .await?;
+            check_identity(&source, &got)
+        }
+        .await;
+        match result {
+            Ok(()) => self.advance(rec, "dump"),
+            Err(err) => self.to_native(rec, format!("fence failed: {err}")).await,
+        }
+    }
+
+    async fn dump(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let target = self.target(rec)?;
+        if rec.dump.is_none() {
+            let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%SZ");
+            rec.dump = Some(
+                self.layout
+                    .backups()
+                    .join(format!("adopt-native-{target}-{stamp}.dump")),
+            );
+            self.checkpoint(rec)?;
+        }
+        let path = rec.dump.clone().unwrap_or_default();
+        let source = self.source_identity(rec)?;
+        let result = async {
+            // Остановка повторяется: после перезагрузки юнит мог подняться сам.
+            self.stop_native_hub().await?;
+            self.wait_native_idle().await?;
+            let got = identity::db_identity_cmd(
+                self.runner,
+                "native psql identity",
+                native_psql(LIVE_DB, identity::IDENTITY_SQL),
+            )
+            .await?;
+            check_identity(&source, &got)?;
+            let tools = NativeDump {
+                runner: self.runner,
+            };
+            if path.is_file() {
+                // Дамп уже дописан в прошлом запуске: только проверка.
+                canterlot_dbtools::verify(&tools, &path).await
+            } else {
+                canterlot_dbtools::dump_verified(&tools, &path).await
+            }
+        }
+        .await;
+        match result {
+            Ok(()) => self.advance(rec, "postgres"),
+            Err(err) => {
+                if !path.is_file() {
+                    rec.dump = None;
+                }
+                self.to_native(rec, format!("dump failed: {err}")).await
+            }
+        }
+    }
+
+    async fn compose_postgres(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let result = async {
+            run_ok(
+                self.runner,
+                "compose up postgres",
+                compose(self.layout, &["up", "-d", "postgres"]),
+            )
+            .await?;
+            self.wait_postgres().await?;
+            db::system_identifier(self.runner, self.layout).await
+        }
+        .await;
+        match result {
+            Ok(identifier) => {
+                rec.details.adopt.compose_system_identifier = Some(identifier);
+                self.checkpoint(rec)?;
+                self.advance(rec, "restore")
+            }
+            Err(err) => {
+                self.to_native(rec, format!("compose postgres failed: {err}"))
+                    .await
+            }
+        }
+    }
+
+    fn restore_marker(&self, rec: &mut OpRecord) -> PathBuf {
+        if let Some(marker) = &rec.details.adopt.restore_marker {
+            return marker.clone();
+        }
+        let marker = self
+            .layout
+            .backups()
+            .join(format!("adopt-{}-restore.ok", rec.id.0));
+        rec.details.adopt.restore_marker = Some(marker.clone());
+        marker
+    }
+
+    async fn restore(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let Some(dump) = rec.dump.clone().filter(|dump| dump.is_file()) else {
+            return Err(self.ambiguous_err(rec, "the record names no verified dump"));
+        };
+        let Some(compose_id) = rec.details.adopt.compose_system_identifier.clone() else {
+            return Err(self.ambiguous_err(rec, "the compose cluster identity is not recorded"));
+        };
+        let source = self.source_identity(rec)?;
+        let restore = crate::db::ScratchDb::restore(&rec.id)?;
+        let failed = crate::db::ScratchDb::failed(&rec.id)?;
+        rec.details.restore_db = Some(restore.as_str().to_owned());
+        rec.details.failed_db = Some(failed.as_str().to_owned());
+        let marker = self.restore_marker(rec);
+        self.checkpoint(rec)?;
+        let password = self
+            .native
+            .as_ref()
+            .map(|native| native.db.password.clone())
+            .ok_or(CtlError::AdoptNoNative)?;
+        let result = async {
+            // Кластер compose тот же, что записан: иначе удалять в нём базы нельзя.
+            let now = db::system_identifier(self.runner, self.layout).await?;
+            if now != compose_id {
+                return Err(CtlError::Other(
+                    "compose_cluster_changed: the compose postgres is not the cluster this operation created"
+                        .into(),
+                ));
+            }
+            if marker.is_file() {
+                // Обмен имён уже прошёл: восстановление не повторяется.
+                return Ok::<(), CtlError>(());
+            }
+            let names = [LIVE_DB, restore.as_str(), failed.as_str()];
+            let oids = db::oids(self.runner, self.layout, &names).await?;
+            if oids.contains_key(failed.as_str()) && !oids.contains_key(restore.as_str()) {
+                // Сбой после обмена до маркера: живая база уже перенесённая.
+                return fsx::write_atomic_mode(&marker, b"restored\n", 0o644);
+            }
+            if oids.contains_key(restore.as_str()) {
+                // Остаток прерванного восстановления: принимается только полная копия.
+                if self.verify_restored(&restore, &source, rec).await.is_ok() {
+                    db::swap(self.runner, self.layout, &restore, &failed).await?;
+                    fsx::write_atomic_mode(&marker, b"restored\n", 0o644)?;
+                    let _ = db::drop_scratch(self.runner, self.layout, &failed).await;
+                    return Ok(());
+                }
+                db::drop_scratch(self.runner, self.layout, &restore).await?;
+            }
+            // Живая база в кластере compose создана этой операцией и пуста.
+            let oids = db::oids(self.runner, self.layout, &[LIVE_DB]).await?;
+            if !oids.contains_key(LIVE_DB) {
+                run_ok(
+                    self.runner,
+                    "psql create role",
+                    psql(self.layout, "postgres", &install::role_sql(&password)),
+                )
+                .await?;
+            }
+            db::create_scratch(self.runner, self.layout, &restore).await?;
+            db::restore_into(self.runner, self.layout, &dump, &restore).await?;
+            self.verify_restored(&restore, &source, rec).await?;
+            db::swap(self.runner, self.layout, &restore, &failed).await?;
+            fsx::write_atomic_mode(&marker, b"restored\n", 0o644)?;
+            // Пустая оболочка прежней базы больше не нужна; имя проверено типом.
+            let _ = db::drop_scratch(self.runner, self.layout, &failed).await;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => self.advance(rec, "identity"),
+            Err(err) => self.to_native(rec, format!("restore failed: {err}")).await,
+        }
+    }
+
+    /// Полнота восстановленной копии: тождество установки, строки миграций и число таблиц
+    /// те же, что у нативной базы до переноса.
+    async fn verify_restored(
+        &self,
+        restore: &crate::db::ScratchDb,
+        source: &DbIdentity,
+        rec: &OpRecord,
+    ) -> Result<(), CtlError> {
+        let got =
+            crate::identity::db_identity_of(self.runner, self.layout, restore.as_str()).await?;
+        identity::check_installation(source, &got)?;
+        let migrations = db::applied_migrations(self.runner, self.layout, restore.as_str()).await?;
+        if !rec.details.migrations.is_empty() && migrations != rec.details.migrations {
+            return Err(CtlError::BadOutput(
+                "restored _sqlx_migrations differ from the native database".into(),
+            ));
+        }
+        if let Some(tables) = rec.details.tables {
+            let got = db::table_count(self.runner, self.layout, restore.as_str()).await?;
+            if got != tables {
+                return Err(CtlError::BadOutput(format!(
+                    "restored copy has {got} tables, {tables} in the native database"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_identity(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let source = self.source_identity(rec)?;
+        let result = async {
+            let got = db_identity(self.runner, self.layout).await?;
+            identity::check_installation(&source, &got)?;
+            let manifest = self.layout.manifest_dir().join("installation.toml");
+            let ids = identity::manifest_ids(&manifest)?;
+            if ids.installation_id != got.installation_id
+                || ids.restore_generation != got.restore_generation
+            {
+                return Err(CtlError::IdentityMismatch(
+                    "the manifest and the moved database disagree on installation_id or restore_generation"
+                        .into(),
+                ));
+            }
+            Ok(got)
+        }
+        .await;
+        match result {
+            Ok(got) => {
+                rec.details.adopt.moved_identity = Some(got);
+                self.checkpoint(rec)?;
+                self.advance(rec, "recreate")
+            }
+            Err(err) => {
+                self.to_native(rec, format!("identity check failed: {err}"))
+                    .await
+            }
+        }
+    }
+
+    async fn recreate(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let Some(moved) = rec.details.adopt.moved_identity.clone() else {
+            return Err(self.ambiguous_err(rec, "the moved database identity is not recorded"));
+        };
+        let result = async {
+            run_ok(
+                self.runner,
+                "compose recreate postgres",
+                compose(
+                    self.layout,
+                    &["up", "-d", "--force-recreate", "--no-deps", "postgres"],
+                ),
+            )
+            .await?;
+            self.wait_postgres().await?;
+            let got = db_identity(self.runner, self.layout).await?;
+            // Полное тождество: данные пережили пересоздание контейнера, значит каталог
+            // данных действительно смонтирован.
+            check_identity(&moved, &got)?;
+            Ok::<(), CtlError>(())
+        }
+        .await;
+        match result {
+            Ok(()) => self.advance(rec, "probe"),
+            Err(err) => {
+                self.to_native(rec, format!("postgres data mount check failed: {err}"))
+                    .await
+            }
+        }
+    }
+
+    async fn probe(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let target = self.target(rec)?;
+        let result = async {
+            run_ok(
+                self.runner,
+                "compose up fenced hub",
+                self.compose_fenced(&["up", "-d", "--force-recreate", "--no-deps", "hub"]),
+            )
+            .await?;
+            crate::hub_update::probe(self.runner, self.layout, self.host, &target).await
+        }
+        .await;
+        match result {
+            Ok(()) => self.advance(rec, "switchback"),
+            Err(err) => {
+                self.to_native(rec, format!("fenced hub {target} failed: {err}"))
+                    .await
+            }
+        }
+    }
+
+    async fn switchback(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let source = self.source_identity(rec)?;
+        let result = async {
+            // Нативные юниты включены: abort поднимет ровно их.
+            for unit in [NATIVE_PG_UNIT, NATIVE_HUB_UNIT] {
+                run_ok(
+                    self.runner,
+                    "systemctl is-enabled",
+                    cmd("systemctl", &["is-enabled", unit]),
+                )
+                .await?;
+            }
+            // Нативная база не тронута с фаз fence.
+            let got = identity::db_identity_cmd(
+                self.runner,
+                "native psql identity",
+                native_psql(LIVE_DB, identity::IDENTITY_SQL),
+            )
+            .await?;
+            check_identity(&source, &got)
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                rec.traffic = Traffic::Fenced;
+                self.advance(rec, "awaiting_admit")
+            }
+            Err(err) => {
+                self.to_native(rec, format!("switch-back check failed: {err}"))
+                    .await
+            }
+        }
     }
 
     // ---- prepare --------------------------------------------------------------------
@@ -667,6 +1099,11 @@ impl Job<'_> {
             rec.details.adopt.source_identity = Some(got);
             self.checkpoint(rec)?;
         }
+        if rec.details.migrations.is_empty() {
+            rec.details.migrations = self.native_migrations().await?;
+            rec.details.tables = Some(self.native_table_count().await?);
+            self.checkpoint(rec)?;
+        }
 
         // 7. Предпроверки: Docker, место, юниты, мягкий сокет диктовки.
         self.preflight(rec, &state).await?;
@@ -813,6 +1250,39 @@ impl Job<'_> {
             self.checkpoint(rec)?;
         }
         Ok(())
+    }
+
+    async fn native_migrations(&self) -> Result<Vec<String>, CtlError> {
+        let out = run_ok(
+            self.runner,
+            "native psql migrations",
+            native_psql(
+                LIVE_DB,
+                "select version::text || ' ' || encode(checksum, 'hex') || ' ' || success::int::text from _sqlx_migrations order by version;\n",
+            ),
+        )
+        .await?;
+        Ok(stdout(&out)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    async fn native_table_count(&self) -> Result<u64, CtlError> {
+        let out = run_ok(
+            self.runner,
+            "native psql table count",
+            native_psql(
+                LIVE_DB,
+                "select count(*) from pg_tables where schemaname = 'public';\n",
+            ),
+        )
+        .await?;
+        stdout(&out)
+            .parse()
+            .map_err(|_| CtlError::BadOutput("native table count".into()))
     }
 
     async fn native_database_size(&self) -> Result<u64, CtlError> {
