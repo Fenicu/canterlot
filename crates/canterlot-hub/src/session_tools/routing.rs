@@ -917,15 +917,13 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
         }
         // 6. Лимиты провайдера.
         // Квоту определяет подписка пары харнесс + модель; без подписки лимиты не проверяются.
-        // Приём расписаний пока судит по харнессу, и его правила здесь те же.
+        // Приём расписаний судит тем же правилом, что маршрутизация и итоговая выдача:
+        // модель без подписки не держится окнами харнесса.
         // Публичный статус провайдера по-прежнему идёт за харнессом.
         let harness_provider =
             canterlot_proto::harness::provider_of(&candidate.harness).unwrap_or_default();
-        let quota = if schedule_rules.is_some() {
-            Some(harness_provider)
-        } else {
-            subscription_registry::subscription_of(&candidate.harness, &resolved.id).map(|s| s.id)
-        };
+        let quota =
+            subscription_registry::subscription_of(&candidate.harness, &resolved.id).map(|s| s.id);
         let provider = quota.unwrap_or(harness_provider).to_owned();
         let fable = provider == "claude" && is_fable_model(&resolved.id);
         let unlimited = policy.unlimited_models.iter().any(|entry| {
