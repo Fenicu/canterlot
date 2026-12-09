@@ -188,6 +188,41 @@ async fn a_pending_attempt_shows_the_link_and_complete_erases_it() -> TestResult
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_concurrent_starts_make_one_attempt() -> TestResult {
+    let fx = Fixture::new().await;
+    // Два POST приходят одновременно: запрос воркера должен уйти только один, а строка
+    // попытки и её событие остаться в единственном числе.
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let start = |barrier: std::sync::Arc<tokio::sync::Barrier>| {
+        let pool = fx.pool.clone();
+        let machine = fx.machine;
+        tokio::spawn(async move {
+            barrier.wait().await;
+            opencode_login::start_or_current(&pool, machine, true, Utc::now()).await
+        })
+    };
+    let (first, second) = tokio::join!(start(barrier.clone()), start(barrier));
+    let (first, second) = (first??, second??);
+    let started: Vec<Uuid> = [first.1, second.1].into_iter().flatten().collect();
+    assert_eq!(started.len(), 1, "one start, one request: {started:?}");
+    let stored: Uuid =
+        sqlx::query_scalar("select request_id from machine_login_attempts where machine_id=$1")
+            .bind(fx.machine)
+            .fetch_one(&fx.pool)
+            .await?;
+    assert_eq!(stored, started[0], "the shown attempt is the one started");
+    let pending: i64 = sqlx::query_scalar(
+        "select count(*) from events where kind='harness_login_changed'
+           and payload->>'machine_id'=$1 and payload->>'state'='pending'",
+    )
+    .bind(fx.machine.to_string())
+    .fetch_one(&fx.pool)
+    .await?;
+    assert_eq!(pending, 1, "one start, one event");
+    Ok(())
+}
+
 #[tokio::test]
 async fn the_hub_rechecks_the_login_url() -> TestResult {
     let mut fx = Fixture::new().await;

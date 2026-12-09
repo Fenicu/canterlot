@@ -160,22 +160,29 @@ pub async fn view(
     machine: Uuid,
     now: DateTime<Utc>,
 ) -> Result<LoginView, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    expire_in_tx(&mut conn, machine, now).await?;
-    let mut view = match attempt(&mut conn, machine).await? {
-        Some(row) => view_of(&row, now),
-        None => LoginView {
-            supported: true,
-            resume: true,
-            ..Default::default()
-        },
-    };
-    view.resumable_count = resumable_count_in_tx(&mut conn, machine, now).await?;
-    Ok(view)
+    crate::db::in_tx(pool, move |conn| {
+        Box::pin(async move {
+            owner_of(conn, machine).await?;
+            expire_in_tx(conn, machine, now).await?;
+            let mut view = match attempt(conn, machine).await? {
+                Some(row) => view_of(&row, now),
+                None => LoginView {
+                    supported: true,
+                    resume: true,
+                    ..Default::default()
+                },
+            };
+            view.resumable_count = resumable_count_in_tx(conn, machine, now).await?;
+            Ok(view)
+        })
+    })
+    .await
 }
 
 async fn owner_of(conn: &mut PgConnection, machine: Uuid) -> Result<Option<Uuid>, sqlx::Error> {
-    sqlx::query_scalar("select owner_id from machines where id=$1")
+    // Блокировка строки машины сериализует все обращения к попытке входа, даже когда
+    // самой строки попытки ещё нет: иначе два одновременных POST вставили бы две.
+    sqlx::query_scalar("select owner_id from machines where id=$1 for update")
         .bind(machine)
         .fetch_optional(&mut *conn)
         .await
@@ -446,122 +453,126 @@ pub async fn start_or_current(
     resume: bool,
     now: DateTime<Utc>,
 ) -> Result<(LoginView, Option<Uuid>), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    let owner = owner_of(&mut conn, machine)
-        .await?
-        .ok_or(sqlx::Error::RowNotFound)?;
-    let mut request = None;
-    let mut row = attempt(&mut conn, machine).await?;
-    // Просроченная попытка не возвращается как идущая: сначала её конец.
-    if let Some(current) = &row
-        && current.state == "pending"
-        && current.expires_at.is_none_or(|at| at <= now)
-    {
-        expire_in_tx(&mut conn, machine, now).await?;
-        row = attempt(&mut conn, machine).await?;
-    }
-    match row {
-        Some(current) if current.state == "pending" => {
-            sqlx::query(
-                "update machine_login_attempts set resume=$2,updated_at=clock_timestamp()
-                 where machine_id=$1 and state='pending'",
-            )
-            .bind(machine)
-            .bind(resume)
-            .execute(&mut *conn)
-            .await?;
-            row = attempt(&mut conn, machine).await?;
-        }
-        Some(current) if current.state == "complete" => {
-            let mut schedule = false;
-            if resume != current.resume {
+    crate::db::in_tx(pool, move |conn| {
+        Box::pin(async move {
+            let owner = owner_of(conn, machine)
+                .await?
+                .ok_or(sqlx::Error::RowNotFound)?;
+            let mut request = None;
+            let mut row = attempt(conn, machine).await?;
+            // Просроченная попытка не возвращается как идущая: сначала её конец.
+            if let Some(current) = &row
+                && current.state == "pending"
+                && current.expires_at.is_none_or(|at| at <= now)
+            {
+                expire_in_tx(conn, machine, now).await?;
+                row = attempt(conn, machine).await?;
+            }
+            match row {
+                Some(current) if current.state == "pending" => {
+                    sqlx::query(
+                        "update machine_login_attempts set resume=$2,updated_at=clock_timestamp()
+                         where machine_id=$1 and state='pending'",
+                    )
+                    .bind(machine)
+                    .bind(resume)
+                    .execute(&mut *conn)
+                    .await?;
+                    row = attempt(conn, machine).await?;
+                }
+                Some(current) if current.state == "complete" => {
+                    let mut schedule = false;
+                    if resume != current.resume {
+                        sqlx::query(
+                            "update machine_login_attempts set resume=$2,updated_at=clock_timestamp()
+                             where machine_id=$1",
+                        )
+                        .bind(machine)
+                        .bind(resume)
+                        .execute(&mut *conn)
+                        .await?;
+                    }
+                    if resume && !current.resume_scheduled {
+                        schedule = true;
+                    }
+                    if schedule {
+                        let queued = schedule_resume_in_tx(conn, machine, now).await?;
+                        sqlx::query(
+                            "update machine_login_attempts set resume_scheduled=true,
+                               updated_at=clock_timestamp() where machine_id=$1",
+                        )
+                        .bind(machine)
+                        .execute(&mut *conn)
+                        .await?;
+                        tracing::info!(
+                            kind = "opencode_login_resume",
+                            machine_id = %machine,
+                            queued,
+                            "login continuation scheduled"
+                        );
+                    }
+                    row = attempt(conn, machine).await?;
+                }
+                Some(_) => {}
+                None => {}
+            }
+            if row
+                .as_ref()
+                .is_none_or(|current| current.state != "pending")
+                && row
+                    .as_ref()
+                    .is_none_or(|current| current.state != "complete")
+            {
+                let request_id = Uuid::now_v7();
+                let expires_at = now + ATTEMPT_LIFETIME;
                 sqlx::query(
-                    "update machine_login_attempts set resume=$2,updated_at=clock_timestamp()
-                     where machine_id=$1",
+                    "insert into machine_login_attempts(machine_id,request_id,state,expires_at,resume,
+                       started_at,ended_at,updated_at)
+                     values($1,$2,'pending',$3,$4,$5,null,clock_timestamp())
+                     on conflict(machine_id) do update set
+                       request_id=excluded.request_id,state='pending',url=null,user_code=null,
+                       expires_at=excluded.expires_at,account_label=null,reason=null,
+                       resume=excluded.resume,resume_scheduled=false,
+                       started_at=excluded.started_at,ended_at=null,updated_at=clock_timestamp()",
                 )
                 .bind(machine)
+                .bind(request_id)
+                .bind(expires_at)
                 .bind(resume)
+                .bind(now)
                 .execute(&mut *conn)
                 .await?;
-            }
-            if resume && !current.resume_scheduled {
-                schedule = true;
-            }
-            if schedule {
-                let queued = schedule_resume_in_tx(&mut conn, machine, now).await?;
-                sqlx::query(
-                    "update machine_login_attempts set resume_scheduled=true,
-                       updated_at=clock_timestamp() where machine_id=$1",
+                row = attempt(conn, machine).await?;
+                emit(
+                    conn,
+                    owner,
+                    machine,
+                    LoginEvent {
+                        state: "pending",
+                        url: None,
+                        user_code: None,
+                        expires_at: Some(expires_at),
+                        account_label: None,
+                        reason: None,
+                    },
+                    Uuid::now_v7(),
                 )
-                .bind(machine)
-                .execute(&mut *conn)
                 .await?;
-                tracing::info!(
-                    kind = "opencode_login_resume",
-                    machine_id = %machine,
-                    queued,
-                    "login continuation scheduled"
-                );
+                request = Some(request_id);
             }
-            row = attempt(&mut conn, machine).await?;
-        }
-        Some(_) => {}
-        None => {}
-    }
-    if row
-        .as_ref()
-        .is_none_or(|current| current.state != "pending")
-        && row
-            .as_ref()
-            .is_none_or(|current| current.state != "complete")
-    {
-        let request_id = Uuid::now_v7();
-        let expires_at = now + ATTEMPT_LIFETIME;
-        sqlx::query(
-            "insert into machine_login_attempts(machine_id,request_id,state,expires_at,resume,
-               started_at,ended_at,updated_at)
-             values($1,$2,'pending',$3,$4,$5,null,clock_timestamp())
-             on conflict(machine_id) do update set
-               request_id=excluded.request_id,state='pending',url=null,user_code=null,
-               expires_at=excluded.expires_at,account_label=null,reason=null,
-               resume=excluded.resume,resume_scheduled=false,
-               started_at=excluded.started_at,ended_at=null,updated_at=clock_timestamp()",
-        )
-        .bind(machine)
-        .bind(request_id)
-        .bind(expires_at)
-        .bind(resume)
-        .bind(now)
-        .execute(&mut *conn)
-        .await?;
-        row = attempt(&mut conn, machine).await?;
-        emit(
-            &mut conn,
-            owner,
-            machine,
-            LoginEvent {
-                state: "pending",
-                url: None,
-                user_code: None,
-                expires_at: Some(expires_at),
-                account_label: None,
-                reason: None,
-            },
-            Uuid::now_v7(),
-        )
-        .await?;
-        request = Some(request_id);
-    }
-    let mut view = match &row {
-        Some(current) => view_of(current, now),
-        None => LoginView {
-            supported: true,
-            resume,
-            ..Default::default()
-        },
-    };
-    view.resumable_count = resumable_count_in_tx(&mut conn, machine, now).await?;
-    Ok((view, request))
+            let mut view = match &row {
+                Some(current) => view_of(current, now),
+                None => LoginView {
+                    supported: true,
+                    resume,
+                    ..Default::default()
+                },
+            };
+            view.resumable_count = resumable_count_in_tx(conn, machine, now).await?;
+            Ok((view, request))
+        })
+    })
+    .await
 }
 
 /// Отмена: воркер получает запрос и сообщает исход сам. Нет попытки — отменять нечего.
@@ -570,22 +581,27 @@ pub async fn cancel(
     machine: Uuid,
     now: DateTime<Utc>,
 ) -> Result<(LoginView, Option<Uuid>), sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    expire_in_tx(&mut conn, machine, now).await?;
-    let row = attempt(&mut conn, machine).await?;
-    let request = row
-        .as_ref()
-        .and_then(|current| (current.state == "pending").then_some(current.request_id));
-    let mut view = match &row {
-        Some(current) => view_of(current, now),
-        None => LoginView {
-            supported: true,
-            resume: true,
-            ..Default::default()
-        },
-    };
-    view.resumable_count = resumable_count_in_tx(&mut conn, machine, now).await?;
-    Ok((view, request))
+    crate::db::in_tx(pool, move |conn| {
+        Box::pin(async move {
+            owner_of(conn, machine).await?;
+            expire_in_tx(conn, machine, now).await?;
+            let row = attempt(conn, machine).await?;
+            let request = row
+                .as_ref()
+                .and_then(|current| (current.state == "pending").then_some(current.request_id));
+            let mut view = match &row {
+                Some(current) => view_of(current, now),
+                None => LoginView {
+                    supported: true,
+                    resume: true,
+                    ..Default::default()
+                },
+            };
+            view.resumable_count = resumable_count_in_tx(conn, machine, now).await?;
+            Ok((view, request))
+        })
+    })
+    .await
 }
 
 /// Состояние от воркера. Запоздавшее и чужое состояние (другой `request_id`) отбрасывается.
@@ -598,145 +614,152 @@ pub async fn apply_state(
     let Ok(request_id) = Uuid::parse_str(&reply.request_id) else {
         return Ok(());
     };
-    let state = reply.state.as_str();
-    if !valid_state(state) {
+    if !valid_state(reply.state.as_str()) {
         return Ok(());
     }
-    let mut conn = pool.acquire().await?;
-    let Some(owner) = owner_of(&mut conn, machine).await? else {
-        return Ok(());
-    };
-    let Some(current) = attempt(&mut conn, machine).await? else {
-        return Ok(());
-    };
-    if current.request_id != request_id || terminal(&current.state) {
-        return Ok(());
-    }
-    if state == "pending" {
-        let raw_url = reply.url.as_str();
-        let (url, code, reason) = if raw_url.is_empty() {
-            (None, None, None)
-        } else if login_url_allowed(raw_url) {
-            (
-                Some(bounded(raw_url, 2048)),
-                optional(&bounded(&reply.user_code, 64)),
-                None,
-            )
-        } else {
-            // Адрес проверяется ещё раз на хабе: воркер мог быть старым или сломанным.
-            (None, None, Some("unexpected_flow"))
-        };
-        let expires_at = if reply.expires_at_ms == 0 {
-            current.expires_at.or(Some(now + ATTEMPT_LIFETIME))
-        } else {
-            DateTime::from_timestamp_millis(i64::try_from(reply.expires_at_ms).unwrap_or(i64::MAX))
-                .map(|at| at.with_timezone(&Utc))
-                .or(current.expires_at)
-        };
-        if let Some(reason) = reason {
-            fail_in_tx(&mut conn, owner, machine, reason, now, Uuid::now_v7()).await?;
-            return Ok(());
-        }
-        let changed = url != current.url
-            || code != current.user_code
-            || expires_at != current.expires_at
-            || current.state != "pending";
-        sqlx::query(
-            "update machine_login_attempts set state='pending',url=$2,user_code=$3,
-               expires_at=$4,reason=null,updated_at=clock_timestamp()
-             where machine_id=$1",
-        )
-        .bind(machine)
-        .bind(&url)
-        .bind(&code)
-        .bind(expires_at)
-        .execute(&mut *conn)
-        .await?;
-        if changed {
-            emit(
-                &mut conn,
-                owner,
-                machine,
-                LoginEvent {
-                    state: "pending",
-                    url: url.as_deref(),
-                    user_code: code.as_deref(),
-                    expires_at,
-                    account_label: None,
-                    reason: None,
-                },
-                Uuid::now_v7(),
-            )
-            .await?;
-        }
-        return Ok(());
-    }
-    if state == "complete" {
-        let label = optional(&bounded(&reply.account_label, 200));
-        sqlx::query(
-            "update machine_login_attempts set state='complete',url=null,user_code=null,
-               account_label=$2,reason=null,ended_at=$3,updated_at=clock_timestamp()
-             where machine_id=$1",
-        )
-        .bind(machine)
-        .bind(&label)
-        .bind(now)
-        .execute(&mut *conn)
-        .await?;
-        scrub_events(&mut conn, owner, machine).await?;
-        emit(
-            &mut conn,
-            owner,
-            machine,
-            LoginEvent {
-                state: "complete",
-                url: None,
-                user_code: None,
-                expires_at: None,
-                account_label: label.as_deref(),
-                reason: None,
-            },
-            Uuid::now_v7(),
-        )
-        .await?;
-        // Продолжение — только по решению владельца: переключатель по умолчанию включён.
-        let (resume, scheduled): (bool, bool) = sqlx::query_as(
-            "select resume,resume_scheduled from machine_login_attempts where machine_id=$1",
-        )
-        .bind(machine)
-        .fetch_one(&mut *conn)
-        .await?;
-        if resume && !scheduled {
-            let queued = schedule_resume_in_tx(&mut conn, machine, now).await?;
-            sqlx::query(
-                "update machine_login_attempts set resume_scheduled=true,
-                   updated_at=clock_timestamp() where machine_id=$1",
-            )
-            .bind(machine)
-            .execute(&mut *conn)
-            .await?;
-            tracing::info!(
-                kind = "opencode_login_resume",
-                machine_id = %machine,
-                queued,
-                "login continuation scheduled"
-            );
-        }
-        return Ok(());
-    }
-    // `failed`, `expired` и `cancelled`: воркер назвал причину, хаб сводит её к набору.
-    let reason = match state {
-        "cancelled" => "cancelled",
-        "expired" => "expired",
-        _ => {
-            if FAIL_REASONS.contains(&reply.reason.as_str()) {
-                reply.reason.as_str()
-            } else {
-                "server_error"
+    let reply = reply.clone();
+    crate::db::in_tx(pool, move |conn| {
+        Box::pin(async move {
+            let state = reply.state.as_str();
+            let Some(owner) = owner_of(conn, machine).await? else {
+                return Ok(());
+            };
+            let Some(current) = attempt(conn, machine).await? else {
+                return Ok(());
+            };
+            if current.request_id != request_id || terminal(&current.state) {
+                return Ok(());
             }
-        }
-    };
-    fail_in_tx(&mut conn, owner, machine, reason, now, Uuid::now_v7()).await
+            if state == "pending" {
+                let raw_url = reply.url.as_str();
+                let (url, code, reason) = if raw_url.is_empty() {
+                    (None, None, None)
+                } else if login_url_allowed(raw_url) {
+                    (
+                        Some(bounded(raw_url, 2048)),
+                        optional(&bounded(&reply.user_code, 64)),
+                        None,
+                    )
+                } else {
+                    // Адрес проверяется ещё раз на хабе: воркер мог быть старым или сломанным.
+                    (None, None, Some("unexpected_flow"))
+                };
+                let expires_at = if reply.expires_at_ms == 0 {
+                    current.expires_at.or(Some(now + ATTEMPT_LIFETIME))
+                } else {
+                    DateTime::from_timestamp_millis(
+                        i64::try_from(reply.expires_at_ms).unwrap_or(i64::MAX),
+                    )
+                    .map(|at| at.with_timezone(&Utc))
+                    .or(current.expires_at)
+                };
+                if let Some(reason) = reason {
+                    fail_in_tx(conn, owner, machine, reason, now, Uuid::now_v7()).await?;
+                    return Ok(());
+                }
+                let changed = url != current.url
+                    || code != current.user_code
+                    || expires_at != current.expires_at
+                    || current.state != "pending";
+                sqlx::query(
+                    "update machine_login_attempts set state='pending',url=$2,user_code=$3,
+                       expires_at=$4,reason=null,updated_at=clock_timestamp()
+                     where machine_id=$1",
+                )
+                .bind(machine)
+                .bind(&url)
+                .bind(&code)
+                .bind(expires_at)
+                .execute(&mut *conn)
+                .await?;
+                if changed {
+                    emit(
+                        conn,
+                        owner,
+                        machine,
+                        LoginEvent {
+                            state: "pending",
+                            url: url.as_deref(),
+                            user_code: code.as_deref(),
+                            expires_at,
+                            account_label: None,
+                            reason: None,
+                        },
+                        Uuid::now_v7(),
+                    )
+                    .await?;
+                }
+                return Ok(());
+            }
+            if state == "complete" {
+                let label = optional(&bounded(&reply.account_label, 200));
+                sqlx::query(
+                    "update machine_login_attempts set state='complete',url=null,user_code=null,
+                       account_label=$2,reason=null,ended_at=$3,updated_at=clock_timestamp()
+                     where machine_id=$1",
+                )
+                .bind(machine)
+                .bind(&label)
+                .bind(now)
+                .execute(&mut *conn)
+                .await?;
+                scrub_events(conn, owner, machine).await?;
+                emit(
+                    conn,
+                    owner,
+                    machine,
+                    LoginEvent {
+                        state: "complete",
+                        url: None,
+                        user_code: None,
+                        expires_at: None,
+                        account_label: label.as_deref(),
+                        reason: None,
+                    },
+                    Uuid::now_v7(),
+                )
+                .await?;
+                // Продолжение — только по решению владельца: переключатель по умолчанию включён.
+                let (resume, scheduled): (bool, bool) = sqlx::query_as(
+                    "select resume,resume_scheduled from machine_login_attempts where machine_id=$1",
+                )
+                .bind(machine)
+                .fetch_one(&mut *conn)
+                .await?;
+                if resume && !scheduled {
+                    let queued = schedule_resume_in_tx(conn, machine, now).await?;
+                    sqlx::query(
+                        "update machine_login_attempts set resume_scheduled=true,
+                           updated_at=clock_timestamp() where machine_id=$1",
+                    )
+                    .bind(machine)
+                    .execute(&mut *conn)
+                    .await?;
+                    tracing::info!(
+                        kind = "opencode_login_resume",
+                        machine_id = %machine,
+                        queued,
+                        "login continuation scheduled"
+                    );
+                }
+                return Ok(());
+            }
+            // `failed`, `expired` и `cancelled`: воркер назвал причину, хаб сводит её к набору.
+            let reason = match state {
+                "cancelled" => "cancelled",
+                "expired" => "expired",
+                _ => {
+                    if FAIL_REASONS.contains(&reply.reason.as_str()) {
+                        reply.reason.as_str()
+                    } else {
+                        "server_error"
+                    }
+                }
+            };
+            fail_in_tx(conn, owner, machine, reason, now, Uuid::now_v7()).await
+        })
+    })
+    .await
 }
 
 async fn fail_in_tx(
@@ -864,8 +887,10 @@ pub async fn resumable_count(
     machine: Uuid,
     now: DateTime<Utc>,
 ) -> Result<u64, sqlx::Error> {
-    let mut conn = pool.acquire().await?;
-    resumable_count_in_tx(&mut conn, machine, now).await
+    crate::db::in_tx(pool, move |conn| {
+        Box::pin(async move { resumable_count_in_tx(conn, machine, now).await })
+    })
+    .await
 }
 
 async fn resumable_count_in_tx(
