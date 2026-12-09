@@ -115,6 +115,9 @@
 		machine ?? (runtime && machineId ? (runtime.machines.items.get(machineId) ?? null) : null)
 	);
 	const authMark = $derived(opencodeAuthMark(resolvedMachine));
+	const sessionOpenCode = $derived(
+		(chat.detail as { harness?: { id?: string } } | null)?.harness?.id === 'opencode'
+	);
 	const loginChange = $derived(machineId ? (runtime?.machines.logins.get(machineId) ?? null) : null);
 	const sessionAuthFailed = $derived(
 		chat.activity?.state === 'failed' &&
@@ -127,7 +130,9 @@
 				Date.parse((chat.activity?.since as string | undefined) ?? '0')
 	);
 	const loginLost = $derived(
-		Boolean(machineId) && (authMark.required || (sessionAuthFailed && !sessionAuthHealed))
+		Boolean(machineId) &&
+			sessionOpenCode &&
+			(authMark.required || (sessionAuthFailed && !sessionAuthHealed))
 	);
 	const machineName = $derived(
 		resolvedMachine?.name ??
