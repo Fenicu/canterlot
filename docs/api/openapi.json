@@ -25305,6 +25305,8 @@
           "limits_mismatch",
           "cj_journal_stopped",
           "sj_journal_stopped",
+          "cj_journal_sealed",
+          "sj_journal_sealed",
           "memory_low",
           "processes_leaked"
         ]

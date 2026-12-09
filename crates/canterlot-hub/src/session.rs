@@ -104,6 +104,10 @@ pub fn supports_fork_at(capabilities: &[String], harness: &str) -> bool {
     capabilities.contains(&wanted)
 }
 
+/// Воркер присылает в `Hello` потерянные хвосты журналов и сверяет их точку обрезки
+/// с закоммиченным номером. Хаб тогда показывает стоп с причиной `storage_lost_data`.
+pub const CAPABILITY_JOURNAL_SEAL_V1: &str = "journal_seal_v1";
+
 /// Параллельных предпроверок на машину: одна попытка на расписание.
 pub const MAX_PRECHECKS_PER_MACHINE: usize = 4;
 /// Форма спрашивает по одному запросу с паузой на ввод, остальным ждать незачем.

@@ -11,8 +11,8 @@ use canterlot_proto::{
     },
     worker::v1::{
         AdapterDiagnostic, DecisionApplied, DecisionNotApplied, DecisionTransmissionStarted,
-        DecisionUnconfirmed, JournalRecords, ReconcileReport, RequestClosed, RequestOpened,
-        record_body::Body,
+        DecisionUnconfirmed, Hello, JournalCommitted, JournalRecords, ReconcileReport,
+        RequestClosed, RequestOpened, record_body::Body,
     },
 };
 use prost::Message;
@@ -510,6 +510,7 @@ impl Ingest {
         .fetch_all(&self.pool)
         .await?;
         let (mut up_to_seq, mut last_digest) = checked_cursor(machine_id, kind, rows)?;
+        let lost_from = lost_from_seq(&self.pool, journal_id).await?;
         let frees_queue = batch.records.iter().any(|record| {
             record
                 .body
@@ -539,16 +540,23 @@ impl Ingest {
             return Ok(outcome);
         }
         let mut execution_id = None;
+        let mut reused = Vec::new();
         for record in &batch.records {
-            // Записи старше снимка не требуют сравнения с последним digest.
-            if record.seq < up_to_seq {
-                continue;
-            }
             let digest = record
                 .body
                 .as_ref()
                 .map(|body| Sha256::digest(body.encode_to_vec()).to_vec());
+            if record.seq < up_to_seq {
+                // Номер закоммичен, и запись с ним пришла снова. Расхождение — только
+                // номер выше потерянной точки обрезки: он занят записью, которую
+                // хранилище машины не сохранило. Обычный повтор ниже неё не событие.
+                if is_reused(record.seq, lost_from) {
+                    reused.push(record.seq);
+                }
+                continue;
+            }
             if record.seq == up_to_seq && (last_digest.is_none() || last_digest == digest) {
+                // Точная копия последней закоммиченной записи: повтор после потерянного ACK.
                 continue;
             }
             let mut tx = crate::db::begin(&self.pool).await?;
@@ -583,7 +591,12 @@ impl Ingest {
                 }
             }
             if record.seq <= up_to_seq {
-                if record.seq == up_to_seq && last_digest.is_some() && last_digest != digest {
+                // Номер уже закоммичен, а запись с ним пришла снова с другим digest.
+                if record.seq == up_to_seq
+                    && last_digest
+                        .as_ref()
+                        .is_some_and(|expected| Some(expected) != digest.as_ref())
+                {
                     let owner_id =
                         match sqlx::query_scalar("select owner_id from machines where id = $1")
                             .bind(machine_id)
@@ -702,10 +715,54 @@ impl Ingest {
                 self.ignored.fetch_add(1, Ordering::Relaxed);
             }
         }
+        if !reused.is_empty() {
+            self.note_reused_numbers(machine_id, credential, journal_id, &reused)
+                .await?;
+        }
         if frees_queue {
             self.trigger_dispatcher(machine_id).await?;
         }
         Ok(IngestOutcome::Committed { up_to_seq })
+    }
+
+    /// Номера выше потерянной точки обрезки, выданные заново: каждому пишется
+    /// `journal_record_mismatch`. Замок курсора не берётся: обычный повтор после
+    /// потерянного ACK не должен ждать транзакцию, которая этот курсор держит.
+    async fn note_reused_numbers(
+        &self,
+        machine_id: Uuid,
+        credential: &[u8],
+        journal_id: Uuid,
+        seqs: &[u64],
+    ) -> Result<(), IngestError> {
+        let seqs = seqs.to_vec();
+        let credential = credential.to_vec();
+        crate::db::in_tx::<(), IngestError, _>(&self.pool, move |conn| {
+            Box::pin(async move {
+                require_active(&mut *conn, machine_id, &credential).await?;
+                let owner_id: Uuid =
+                    sqlx::query_scalar("select owner_id from machines where id = $1")
+                        .bind(machine_id)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                for seq in seqs {
+                    events::append(
+                        &mut *conn,
+                        NewEvent {
+                            scope: Scope::Conversations { owner_id },
+                            kind: "journal_record_mismatch",
+                            conversation_id: None,
+                            execution_id: None,
+                            payload: json!({"journal_id": journal_id, "seq": seq}),
+                            correlation_id: Uuid::now_v7(),
+                        },
+                    )
+                    .await?;
+                }
+                Ok(())
+            })
+        })
+        .await
     }
 
     async fn apply_sj_batch(
@@ -740,17 +797,25 @@ impl Ingest {
         let limits_cfg = self.limits.clone();
         let prices = self.prices.clone();
         let credential = credential.to_owned();
+        let notes_credential = credential.clone();
+        let lost_from = lost_from_seq(&self.pool, journal_id).await?;
+        let mut reused = Vec::new();
         let pending: Vec<(canterlot_proto::worker::v1::JournalRecord, Option<Vec<u8>>)> = batch
             .records
             .iter()
             .filter_map(|record| {
-                if record.seq < up_to_seq {
-                    return None;
-                }
                 let digest = record
                     .body
                     .as_ref()
                     .map(|body| Sha256::digest(body.encode_to_vec()).to_vec());
+                if record.seq < up_to_seq {
+                    // Номер закоммичен: расхождение — только номер выше потерянной
+                    // точки обрезки. Обычный повтор после потерянного ACK не событие.
+                    if is_reused(record.seq, lost_from) {
+                        reused.push(record.seq);
+                    }
+                    return None;
+                }
                 if record.seq == up_to_seq && (last_digest.is_none() || last_digest == digest) {
                     return None;
                 }
@@ -758,6 +823,8 @@ impl Ingest {
             })
             .collect();
         if pending.is_empty() {
+            self.note_reused_numbers(machine_id, &notes_credential, journal_id, &reused)
+                .await?;
             return Ok(IngestOutcome::Committed { up_to_seq });
         }
         let last_seq = pending.iter().map(|(record, _)| record.seq).max();
@@ -891,7 +958,12 @@ impl Ingest {
                 locked = true;
             }
             if record.seq <= up_to_seq {
-                if record.seq == up_to_seq && last_digest.is_some() && last_digest != *digest {
+                // Номер закоммичен, а запись с ним пришла снова с другим digest.
+                if record.seq == up_to_seq
+                    && last_digest
+                        .as_ref()
+                        .is_some_and(|expected| Some(expected) != digest.as_ref())
+                {
                     diagnostics.push((
                         "journal_record_mismatch",
                         json!({"journal_id": journal_id, "seq": record.seq}),
@@ -1035,6 +1107,10 @@ impl Ingest {
                 return Err(error);
             }
         };
+        if !reused.is_empty() {
+            self.note_reused_numbers(machine_id, &notes_credential, journal_id, &reused)
+                .await?;
+        }
         if limit_records {
             // Факт лимита мог поставить пробуждение или правило резерва.
             crate::scheduler::notify_pool(&self.pool);
@@ -2580,49 +2656,20 @@ impl Ingest {
         let event_type = format!("{reason} seq={seq}");
         let noted = crate::db::in_tx::<bool, IngestError, _>(&self.pool, move |conn| {
             Box::pin(async move {
-                let changed = sqlx::query(
-                    "insert into journal_stops (journal_id, machine_id, kind, seq, reason)
-                     values ($1, $2, $3, $4, $5)
-                     on conflict (journal_id) do update
-                       set seq = excluded.seq, reason = excluded.reason,
-                           stopped_at = clock_timestamp()
-                     where journal_stops.machine_id = excluded.machine_id
-                       and (journal_stops.seq, journal_stops.reason)
-                           is distinct from (excluded.seq, excluded.reason)",
+                let changed = insert_journal_stop(
+                    &mut *conn,
+                    machine_id,
+                    journal_id,
+                    kind,
+                    stored_seq,
+                    &reason,
+                    &event_type,
                 )
-                .bind(journal_id)
-                .bind(machine_id)
-                .bind(kind.as_str())
-                .bind(stored_seq)
-                .bind(&reason)
-                .execute(&mut *conn)
-                .await?
-                .rows_affected();
-                if changed == 0 {
+                .await?;
+                if !changed {
                     return Ok(false);
                 }
-                let correlation_id = Uuid::now_v7();
-                let execution: Option<Uuid> = sqlx::query_scalar(
-                    "select execution_id from journal_cursors where journal_id = $1",
-                )
-                .bind(journal_id)
-                .fetch_optional(&mut *conn)
-                .await?
-                .flatten();
-                if let Some(execution) = execution
-                    && let Some(run) =
-                        owned_execution(&mut *conn, machine_id, execution, None).await?
-                {
-                    execution_event(
-                        &mut *conn,
-                        &run,
-                        "adapter_diagnostic",
-                        json!({"kind": "journal_stopped", "event_type": event_type}),
-                        correlation_id,
-                    )
-                    .await?;
-                }
-                emit_journal_stops(&mut *conn, machine_id, correlation_id).await?;
+                emit_journal_stops(&mut *conn, machine_id, Uuid::now_v7()).await?;
                 Ok(true)
             })
         })
@@ -2742,6 +2789,156 @@ impl Ingest {
     }
 }
 
+/// Причина стопа, когда потерял данные не хаб, а хранилище машины: журнал запечатан, и
+/// продолжать его нельзя, пока владелец не решит, что делать с локальным состоянием.
+pub(crate) const STORAGE_LOST_DATA: &str = "storage_lost_data";
+
+/// Последняя целая запись журнала, о потере хвоста которого сообщил воркер.
+async fn lost_from_seq(pool: &PgPool, journal_id: Uuid) -> Result<Option<i64>, IngestError> {
+    Ok(
+        sqlx::query_scalar("select last_intact_seq from journal_losses where journal_id = $1")
+            .bind(journal_id)
+            .fetch_optional(pool)
+            .await?,
+    )
+}
+
+/// Номер выше точки обрезки был потерян и выдан заново: его запись хабу неизвестна.
+fn is_reused(seq: u64, lost_from: Option<i64>) -> bool {
+    lost_from.is_some_and(|cut| i64::try_from(seq).is_ok_and(|seq| seq > cut))
+}
+
+/// Одна строка стопа журнала; `false` — такая же уже стоит. Общая для отказа записи и
+/// для запечатанного журнала: экран машины, событие и диагностика одинаковы.
+async fn insert_journal_stop(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    journal_id: Uuid,
+    kind: JournalKind,
+    seq: i64,
+    reason: &str,
+    event_type: &str,
+) -> Result<bool, IngestError> {
+    let changed = sqlx::query(
+        "insert into journal_stops (journal_id, machine_id, kind, seq, reason)
+         values ($1, $2, $3, $4, $5)
+         on conflict (journal_id) do update
+           set seq = excluded.seq, reason = excluded.reason,
+               stopped_at = clock_timestamp()
+         where journal_stops.machine_id = excluded.machine_id
+           and (journal_stops.seq, journal_stops.reason)
+               is distinct from (excluded.seq, excluded.reason)",
+    )
+    .bind(journal_id)
+    .bind(machine_id)
+    .bind(kind.as_str())
+    .bind(seq)
+    .bind(reason)
+    .execute(&mut *conn)
+    .await?
+    .rows_affected();
+    if changed == 0 {
+        return Ok(false);
+    }
+    let correlation_id = Uuid::now_v7();
+    let execution: Option<Uuid> =
+        sqlx::query_scalar("select execution_id from journal_cursors where journal_id = $1")
+            .bind(journal_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+    if let Some(execution) = execution
+        && let Some(run) = owned_execution(&mut *conn, machine_id, execution, None).await?
+    {
+        execution_event(
+            &mut *conn,
+            &run,
+            "adapter_diagnostic",
+            json!({"kind": "journal_stopped", "event_type": event_type}),
+            correlation_id,
+        )
+        .await?;
+    }
+    Ok(true)
+}
+
+/// Воркер назвал потерянный хвост журнала. Точка обрезки запоминается: по ней хаб
+/// отличает потерянный номер, выданный заново, от обычного повтора. Если хаб закоммитил
+/// записи выше точки, журнал на машине запечатан, приём стоит, и владелец видит причину.
+pub(crate) async fn note_truncated_journals(
+    pool: &PgPool,
+    machine_id: Uuid,
+    hello: &Hello,
+    committed: &[JournalCommitted],
+) -> Result<(), IngestError> {
+    let mut noted = false;
+    for truncation in &hello.truncated {
+        let journal_id = parse_id(&truncation.journal_id)?;
+        let kind = if truncation.journal_id == hello.cj_journal_id {
+            JournalKind::Cj
+        } else {
+            JournalKind::Sj
+        };
+        let committed_seq = committed
+            .iter()
+            .find(|cursor| cursor.journal_id == truncation.journal_id)
+            .map_or(0, |cursor| cursor.committed_seq);
+        let last_intact =
+            i64::try_from(truncation.last_intact_seq).map_err(|_| IngestError::InvalidRecord)?;
+        let sealed = committed_seq > truncation.last_intact_seq;
+        // Стоп стоит за последней закоммиченной записью: подтверждение старых записей
+        // его не снимет, а продолжение журнала началось бы с потерянного номера.
+        let seq = committed_seq
+            .checked_add(1)
+            .and_then(|seq| i64::try_from(seq).ok())
+            .ok_or(IngestError::InvalidRecord)?;
+        let changed = crate::db::in_tx::<bool, IngestError, _>(pool, move |conn| {
+            Box::pin(async move {
+                sqlx::query(
+                    "insert into journal_losses (journal_id, last_intact_seq)
+                     values ($1, $2)
+                     on conflict (journal_id) do update
+                       set last_intact_seq = greatest(
+                               journal_losses.last_intact_seq, excluded.last_intact_seq),
+                           reported_at = clock_timestamp()",
+                )
+                .bind(journal_id)
+                .bind(last_intact)
+                .execute(&mut *conn)
+                .await?;
+                if !sealed {
+                    return Ok(false);
+                }
+                insert_journal_stop(
+                    &mut *conn,
+                    machine_id,
+                    journal_id,
+                    kind,
+                    seq,
+                    STORAGE_LOST_DATA,
+                    STORAGE_LOST_DATA,
+                )
+                .await
+            })
+        })
+        .await?;
+        if changed {
+            noted = true;
+            tracing::error!(kind = "journal_sealed", machine_id = %machine_id,
+                journal_id = %journal_id, journal_kind = kind.as_str(),
+                last_intact_seq = truncation.last_intact_seq, committed_seq,
+                "worker storage lost journal records below the hub cursor");
+        }
+    }
+    if noted {
+        crate::db::in_tx::<(), IngestError, _>(pool, move |conn| {
+            Box::pin(emit_journal_stops(conn, machine_id, Uuid::now_v7()))
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 /// Виды журналов машины, приём которых стоит. Запись о стопе живёт вне транзакции пакета,
 /// поэтому истиной остаётся курсор: прошедший её журнал больше не стоит.
 pub(crate) async fn stopped_journals(
@@ -2760,6 +2957,26 @@ pub(crate) async fn stopped_journals(
     .await
 }
 
+/// Виды стоящих журналов, у которых потеряно хранилище машины, а не разошлись версии:
+/// владельцу нужно решение о локальном состоянии, а не обновление.
+pub(crate) async fn sealed_journals(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select distinct s.kind from journal_stops s
+         left join journal_cursors c on c.journal_id = s.journal_id
+         where s.machine_id = $1 and s.reason = $2
+           and s.seq > coalesce(c.committed_seq, 0)
+           and not coalesce(c.discarded, false)
+         order by s.kind",
+    )
+    .bind(machine_id)
+    .bind(STORAGE_LOST_DATA)
+    .fetch_all(conn)
+    .await
+}
+
 async fn emit_journal_stops(
     conn: &mut PgConnection,
     machine_id: Uuid,
@@ -2770,6 +2987,7 @@ async fn emit_journal_stops(
         .fetch_one(&mut *conn)
         .await?;
     let stopped = stopped_journals(&mut *conn, machine_id).await?;
+    let sealed = sealed_journals(&mut *conn, machine_id).await?;
     events::append(
         conn,
         NewEvent {
@@ -2777,7 +2995,7 @@ async fn emit_journal_stops(
             kind: "machine_journal_stops_changed",
             conversation_id: None,
             execution_id: None,
-            payload: json!({"machine_id": machine_id, "stopped": stopped}),
+            payload: json!({"machine_id": machine_id, "stopped": stopped, "sealed": sealed}),
             correlation_id,
         },
     )

@@ -200,6 +200,10 @@ pub enum MachineWarning {
     LimitsMismatch,
     CjJournalStopped,
     SjJournalStopped,
+    /// Журнал запечатан: хранилище машины потеряло записи выше курсора хаба.
+    CjJournalSealed,
+    /// Журнал сессии запечатан: её события не доставляются, нужно решение владельца.
+    SjJournalSealed,
     /// Открыт эпизод `mem_low`.
     MemoryLow,
     /// Свежий отчёт сторожа называет процессы, пережившие свои исполнения.
@@ -375,11 +379,14 @@ pub(crate) async fn load_stored(
     if !limits_ok {
         warnings.push(MachineWarning::LimitsMismatch)
     }
+    let sealed = crate::ingest::sealed_journals(&mut *conn, id).await?;
     for kind in crate::ingest::stopped_journals(&mut *conn, id).await? {
-        warnings.push(if kind == "cj" {
-            MachineWarning::CjJournalStopped
-        } else {
-            MachineWarning::SjJournalStopped
+        let is_sealed = sealed.contains(&kind);
+        warnings.push(match (kind.as_str(), is_sealed) {
+            ("cj", true) => MachineWarning::CjJournalSealed,
+            ("cj", false) => MachineWarning::CjJournalStopped,
+            (_, true) => MachineWarning::SjJournalSealed,
+            (_, false) => MachineWarning::SjJournalStopped,
         });
     }
     if crate::machine_watch::memory_low(&mut *conn, id).await? {

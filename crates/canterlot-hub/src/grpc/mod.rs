@@ -90,6 +90,7 @@ pub const KNOWN_OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_RUNNERS_V1,
     crate::session::CAPABILITY_SHUTDOWN_STOP_V1,
     crate::session::CAPABILITY_FORGET_CONVERSATION_V1,
+    crate::session::CAPABILITY_JOURNAL_SEAL_V1,
     crate::session::CAPABILITY_GOALS_V1,
     crate::memory::CAPABILITY_MEMORY_SCOPE_V1,
     crate::session::CAPABILITY_MCP_SERVERS_V1,
@@ -670,6 +671,13 @@ impl HubGrpc {
             .collect::<Result<Vec<_>, Status>>()?;
         #[cfg(feature = "fault-injection")]
         self.faults.accepted(&committed);
+        if !hello.truncated.is_empty()
+            && let Err(error) =
+                crate::ingest::note_truncated_journals(&self.pool, machine_id, hello, &committed)
+                    .await
+        {
+            return Err(Status::internal(error.to_string()));
+        }
         Ok(HelloReply {
             result: Some(hello_reply::Result::Accepted(Accepted {
                 capabilities: KNOWN_OPTIONAL_CAPABILITIES

@@ -1767,6 +1767,83 @@ async fn latest_record_replays_compare_committed_body_digest(pool: PgPool) -> Te
     Ok(())
 }
 
+// Переиспользованный потерянный номер — это потеря, даже если он не последний:
+// digest хабу известен только у последней записи, а точка обрезки — у всех.
+async fn every_reused_committed_number_records_a_mismatch(pool: PgPool) -> TestResult {
+    let (seed, _, input) = setup(&pool).await;
+    let journal = Uuid::now_v7();
+    let ingest = Ingest::new(pool.clone());
+    let first = batch(
+        journal,
+        vec![
+            stored(input.command_id),
+            stored(input.command_id),
+            stored(input.command_id),
+        ],
+    );
+    assert_eq!(
+        ingest
+            .apply_batch(
+                seed.machine_id,
+                &seed.credential_digest(),
+                JournalKind::Cj,
+                &first
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    // Хранилище машины потеряло хвост после записи 1: номера 2 и 3 выше точки обрезки.
+    sqlx::query("insert into journal_losses (journal_id, last_intact_seq) values ($1, 1)")
+        .bind(journal)
+        .execute(&pool)
+        .await?;
+    // Другие записи с теми же номерами 2 и 3: последняя отличается digest, вторая —
+    // нет, и раньше она пропускалась без события.
+    let reused = JournalRecords {
+        journal_id: journal.to_string(),
+        records: vec![
+            JournalRecord {
+                seq: 2,
+                body: Some(RecordBody {
+                    body: Some(accepted(input.command_id)),
+                }),
+            },
+            JournalRecord {
+                seq: 3,
+                body: Some(RecordBody {
+                    body: Some(accepted(input.command_id)),
+                }),
+            },
+        ],
+    };
+    assert_eq!(
+        ingest
+            .apply_batch(
+                seed.machine_id,
+                &seed.credential_digest(),
+                JournalKind::Cj,
+                &reused
+            )
+            .await?,
+        IngestOutcome::Committed { up_to_seq: 3 }
+    );
+    let diagnostics: Vec<Value> = sqlx::query_scalar(
+        "select payload from events where kind = 'journal_record_mismatch'
+         order by (payload->>'seq')::bigint",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(
+        diagnostics,
+        vec![
+            json!({"journal_id": journal, "seq": 2}),
+            json!({"journal_id": journal, "seq": 3}),
+        ]
+    );
+    assert_eq!(cursor(&pool, journal).await, 3);
+    Ok(())
+}
+
 fn opened(execution: &executions::StartedExecution) -> record_body::Body {
     record_body::Body::JournalOpened(JournalOpened {
         execution_id: execution.execution_id.to_string(),
@@ -2887,6 +2964,7 @@ async fn sj_and_phase_cases() {
     run_cases!(pool.clone(), before = restore;
         records_of_one_machine_never_affect_another_machine,
         latest_record_replays_compare_committed_body_digest,
+        every_reused_committed_number_records_a_mismatch,
         sj_batch_for_foreign_execution_is_rejected,
         sj_record_before_journal_opened_is_invalid,
         phase_changed_updates_execution_phase,

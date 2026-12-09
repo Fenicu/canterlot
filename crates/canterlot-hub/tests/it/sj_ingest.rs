@@ -807,8 +807,9 @@ async fn failed_sj_commit_never_acks_a_prefix() -> TestResult {
 }
 
 /// Воркер, у которого повреждение журнала унесло уже подтверждённый хвост, выдаёт те же
-/// номера заново. Хаб такую запись не применяет; расхождение на границе курсора он ещё и
-/// называет. Номера старше границы пропускаются без сравнения: дайджест хранится один.
+/// номера заново. Хаб такую запись не применяет и называет расхождение для каждого
+/// переиспользованного номера выше точки обрезки; обычный повтор ниже неё событием не
+/// считается.
 #[tokio::test]
 async fn a_reused_committed_sj_seq_is_never_applied() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
@@ -823,6 +824,11 @@ async fn a_reused_committed_sj_seq_is_never_applied() -> TestResult {
     .fetch_one(&pool)
     .await?;
     let reused = Uuid::now_v7();
+    // Хранилище машины потеряло хвост после записи 1: номера 2 и 3 выданы заново.
+    sqlx::query("insert into journal_losses (journal_id, last_intact_seq) values ($1, 1)")
+        .bind(run.journal)
+        .execute(&pool)
+        .await?;
     for seq in [3, 2] {
         run.seq = seq - 1;
         let batch = run.batch(vec![start(reused)]);
@@ -842,13 +848,18 @@ async fn a_reused_committed_sj_seq_is_never_applied() -> TestResult {
         .fetch_one(&pool)
         .await?;
     assert_eq!(applied, 0);
-    let mismatches: Vec<Value> =
-        sqlx::query_scalar("select payload from events where kind = 'journal_record_mismatch'")
-            .fetch_all(&pool)
-            .await?;
+    let mismatches: Vec<Value> = sqlx::query_scalar(
+        "select payload from events where kind = 'journal_record_mismatch'
+         order by (payload->>'seq')::bigint",
+    )
+    .fetch_all(&pool)
+    .await?;
     assert_eq!(
         mismatches,
-        vec![serde_json::json!({"journal_id": run.journal, "seq": 3})]
+        vec![
+            serde_json::json!({"journal_id": run.journal, "seq": 2}),
+            serde_json::json!({"journal_id": run.journal, "seq": 3}),
+        ]
     );
     let kept: (i64, Vec<u8>) = sqlx::query_as(
         "select committed_seq, last_record_digest from journal_cursors where journal_id = $1",
