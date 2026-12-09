@@ -758,6 +758,8 @@ pub struct Worker {
     systemd_watchdog: crate::watchdog::SystemdWatchdog,
     workdirs: crate::machine::workdirs::WorkdirSuggester,
     catalogs: std::sync::Arc<catalog::Catalogs>,
+    /// Одна попытка входа в OpenCode на машину: живёт дольше соединения.
+    login: std::sync::Arc<crate::adapter::opencode::login::Login>,
     catalog_retry_delays: Option<Vec<Duration>>,
     catalog_tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Уборка файлов секретов: живёт столько же, сколько менеджер исполнений.
@@ -1031,6 +1033,7 @@ impl Worker {
             cj_open_checked: false,
             workdirs,
             catalogs,
+            login: crate::adapter::opencode::login::Login::new(),
             catalog_retry_delays: None,
             catalog_tasks: Vec::new(),
             sweeper: None,
@@ -2643,15 +2646,16 @@ impl Worker {
         // Ответы о каталоге OpenCode считаются сразу по последней пробе.
         let mut opencode_outbound: std::collections::VecDeque<ControlUp> =
             std::collections::VecDeque::new();
-        // Вход в OpenCode: одна попытка на машину. Сообщения непостоянные, в журнал не идут.
-        let (login_tx, mut login_updates) =
-            tokio::sync::mpsc::unbounded_channel::<crate::adapter::opencode::login::Update>();
-        let mut login_task: Option<tokio::task::JoinHandle<()>> = None;
-        let mut login_cancel: Option<tokio::sync::watch::Sender<bool>> = None;
-        let mut login_snapshot: Option<crate::adapter::opencode::login::Snapshot> = None;
-        let mut login_request: Option<String> = None;
+        // Вход в OpenCode: одна попытка на машину. Она живёт на воркере, поэтому обрыв
+        // управления её не рвёт, а новое соединение переотправляет хабу последнее
+        // состояние под его `request_id`.
+        let login = self.login.clone();
+        let mut login_updates = login.connect();
         let mut login_outbound: std::collections::VecDeque<ControlUp> =
             std::collections::VecDeque::new();
+        if opencode_login_enabled && let Some(update) = &login_updates.current {
+            login_outbound.push_back(opencode_login_message(&update.request_id, &update.state));
+        }
         type McpFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
         let mut mcp_operation: Option<McpFuture> = None;
         // Правки конфигураций идут по одной на машину: файлы и команды CLI не любят гонок.
@@ -3248,30 +3252,20 @@ impl Worker {
                             )) });
                         }
                         Some(control_down::Msg::RequestOpencodeLogin(request)) if opencode_login_enabled => {
-                            if let Some(state) = running_login(login_snapshot.as_ref()) {
-                                // Повторный старт отдаёт идущую попытку, а не открывает новую.
-                                login_outbound.push_back(opencode_login_message(&request.request_id, &state));
-                            } else if let Some(opencode) = self.config.opencode.clone() {
-                                let (cancel, cancel_rx) = tokio::sync::watch::channel(false);
-                                let snapshot: crate::adapter::opencode::login::Snapshot =
-                                    std::sync::Arc::new(std::sync::Mutex::new(None));
-                                login_snapshot = Some(snapshot.clone());
-                                login_cancel = Some(cancel);
-                                login_request = Some(request.request_id.clone());
-                                let data_dir = self.config.data_dir.clone();
-                                let out = login_tx.clone();
-                                login_task = Some(tokio::spawn(async move {
-                                    crate::adapter::opencode::login::run(
+                            match self.config.opencode.clone() {
+                                Some(opencode) => {
+                                    let started = login.request(
+                                        &request.request_id,
                                         opencode,
-                                        data_dir,
-                                        snapshot,
-                                        out,
-                                        cancel_rx,
-                                    )
-                                    .await;
-                                }));
-                            } else {
-                                login_outbound.push_back(opencode_login_message(
+                                        self.config.data_dir.clone(),
+                                    );
+                                    // Повторный старт того же запроса отдаёт идущую попытку
+                                    // с её последним состоянием.
+                                    if let crate::adapter::opencode::login::Started::Running(Some(state)) = started {
+                                        login_outbound.push_back(opencode_login_message(&request.request_id, &state));
+                                    }
+                                }
+                                None => login_outbound.push_back(opencode_login_message(
                                     &request.request_id,
                                     &crate::adapter::opencode::login::LoginState {
                                         state: "failed",
@@ -3281,13 +3275,14 @@ impl Worker {
                                         account_label: String::new(),
                                         reason: "server_error",
                                     },
-                                ));
+                                )),
                             }
                         }
                         Some(control_down::Msg::CancelOpencodeLogin(request)) if opencode_login_enabled => {
-                            match login_cancel.as_ref() {
-                                Some(cancel) => { let _ = cancel.send(true); }
-                                None => login_outbound.push_back(opencode_login_message(
+                            // Отменить можно только идущую попытку с тем же запросом; её
+                            // исход задача сообщит сама.
+                            if !login.cancel(&request.request_id) {
+                                login_outbound.push_back(opencode_login_message(
                                     &request.request_id,
                                     &crate::adapter::opencode::login::LoginState {
                                         state: "cancelled",
@@ -3297,7 +3292,7 @@ impl Worker {
                                         account_label: String::new(),
                                         reason: "cancelled",
                                     },
-                                )),
+                                ));
                             }
                         }
                         Some(control_down::Msg::McpConfig(request)) if mcp_config_enabled => {
@@ -3571,18 +3566,9 @@ impl Worker {
                 reply=async{mcp_config_operation.as_mut().unwrap().await}, if mcp_config_operation.is_some()=>{
                     mcp_config_operation=None;mcp_config_outbound=Some(reply);
                 }
-                update = login_updates.recv(), if login_task.is_some() => {
-                    match update {
-                        Some(crate::adapter::opencode::login::Update::State(state)) => {
-                            let request_id = login_request.clone().unwrap_or_default();
-                            login_outbound.push_back(opencode_login_message(&request_id, &state));
-                        }
-                        Some(crate::adapter::opencode::login::Update::Done) | None => {
-                            login_task = None;
-                            login_cancel = None;
-                            login_snapshot = None;
-                            login_request = None;
-                        }
+                update = login_updates.recv() => {
+                    if let Some(update) = update {
+                        login_outbound.push_back(opencode_login_message(&update.request_id, &update.state));
                     }
                 }
                 changed = async { lease_updates.as_mut().unwrap().changed().await }, if lease_updates.is_some() => {
@@ -3776,13 +3762,6 @@ fn opencode_login_message(
             },
         )),
     }
-}
-
-/// Идущая попытка входа: повторный старт отдаёт её, а не открывает новую.
-pub fn running_login(
-    snapshot: Option<&crate::adapter::opencode::login::Snapshot>,
-) -> Option<crate::adapter::opencode::login::LoginState> {
-    snapshot.and_then(|snapshot| snapshot.lock().ok().and_then(|state| state.clone()))
 }
 
 fn check_generation(generation: Uuid, accepted: &Accepted) -> Result<(), WorkerError> {

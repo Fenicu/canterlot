@@ -10,7 +10,7 @@ use std::{
 use canterlot_worker::{
     adapter::opencode::{
         auth_cli,
-        login::{self, LoginState, Snapshot, Update},
+        login::{self, Login, LoginState, Started},
         replay::{Reply, Script},
     },
     config::OpenCodeConfig,
@@ -133,26 +133,40 @@ fn config(fake: &Fake) -> OpenCodeConfig {
     }
 }
 
+/// Запустить попытку через держателя и собрать состояния до терминального.
 async fn run(
     fake: &Fake,
     data_dir: &std::path::Path,
-    cancel: watch::Receiver<bool>,
-    snapshot: Snapshot,
+    login: Arc<Login>,
+    request_id: &str,
 ) -> Vec<LoginState> {
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    tokio::time::timeout(
-        WAIT,
-        login::run(config(fake), data_dir.to_path_buf(), snapshot, tx, cancel),
-    )
+    let mut connection = login.connect();
+    login.request(request_id, config(fake), data_dir.to_path_buf());
+    let mut states = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let update = connection.recv().await.expect("update");
+            let state = update.state;
+            let terminal = matches!(state.state, "complete" | "failed" | "expired" | "cancelled");
+            states.push(state);
+            if terminal {
+                return;
+            }
+        }
+    })
     .await
     .expect("login must finish");
-    let mut states = Vec::new();
-    while let Ok(update) = rx.try_recv() {
-        if let Update::State(state) = update {
-            states.push(state);
-        }
-    }
     states
+}
+
+/// Держатель попытки: одно поле воркера на все соединения.
+fn holder() -> Arc<Login> {
+    Login::new()
+}
+
+/// Последнее состояние попытки: его переотправляет новое соединение.
+fn last(login: &Login) -> LoginState {
+    login.connect().current.expect("final state").state
 }
 
 /// Ожидание метода `device`, `connect`, `pending` с кодом из ссылки, `complete` с
@@ -165,9 +179,8 @@ async fn a_login_pends_completes_and_writes_the_stamp() {
         "Owner Account",
     ));
     let root = tempfile::TempDir::new().unwrap();
-    let snapshot: Snapshot = Arc::new(Mutex::new(None));
-    let (_cancel, cancel_rx) = watch::channel(false);
-    let states = run(&fake, root.path(), cancel_rx, snapshot.clone()).await;
+    let login = holder();
+    let states = run(&fake, root.path(), login.clone(), "request-1").await;
 
     assert_eq!(states[0].state, "pending");
     assert_eq!(
@@ -175,9 +188,10 @@ async fn a_login_pends_completes_and_writes_the_stamp() {
         "https://opencode.ai/auth/device?client_id=client&user_code=AB12-CD34"
     );
     assert_eq!(states[0].user_code, "AB12-CD34");
-    let last = states.last().unwrap();
-    assert_eq!(last.state, "complete");
-    assert_eq!(last.account_label, "Owner Account");
+    let final_state = states.last().unwrap();
+    assert_eq!(final_state.state, "complete");
+    assert_eq!(final_state.account_label, "Owner Account");
+    assert_eq!(last(&login).state, "complete");
 
     // Метка входа лежит в раскладке воркера: по ней каталог пойдёт в пробу заново.
     let stamp = root.path().join("opencode").join(auth_cli::STAMP);
@@ -189,6 +203,49 @@ async fn a_login_pends_completes_and_writes_the_stamp() {
             .expect("connect request");
     assert_eq!(connect["body"], json!({"methodID": "device"}));
     assert!(connect["body"].get("answer").is_none());
+}
+
+/// Доставка состояний идёт подписке соединения, а не задаче: обрыв соединения их не
+/// теряет.
+#[tokio::test]
+async fn a_reconnect_mid_attempt_reports_the_result_on_the_new_connection() {
+    let fake = Fake::new(script(
+        device_attempt(),
+        vec![status("pending", ""), status("complete", "")],
+        "Owner Account",
+    ));
+    let root = tempfile::TempDir::new().unwrap();
+    let login = holder();
+    let mut first = login.connect();
+    assert!(matches!(
+        login.request("request-1", config(&fake), root.path().to_path_buf()),
+        Started::Started
+    ));
+    let pending = tokio::time::timeout(WAIT, first.recv())
+        .await
+        .expect("pending must arrive")
+        .expect("update");
+    assert_eq!(pending.request_id, "request-1");
+    assert_eq!(pending.state.state, "pending");
+    // Обрыв управления посреди попытки: подписка пропала, задача осталась.
+    drop(first);
+
+    let mut second = login.connect();
+    let current = second.current.clone().expect("re-reported state");
+    assert_eq!(current.request_id, "request-1");
+    assert_eq!(current.state.state, "pending");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let update = second.recv().await.expect("update");
+            if update.state.state == "complete" {
+                assert_eq!(update.request_id, "request-1");
+                assert_eq!(update.state.account_label, "Owner Account");
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the success must be reported on the new connection");
 }
 
 /// Отмена гасит сервер и сообщает `cancelled`; отмена может закончиться входом, и тогда
@@ -204,36 +261,30 @@ async fn a_cancel_reports_cancelled_and_a_cancel_that_completed_reports_complete
     ] {
         let fake = Fake::new(script(device_attempt(), statuses, "Owner Account"));
         let root = tempfile::TempDir::new().unwrap();
-        let snapshot: Snapshot = Arc::new(Mutex::new(None));
-        let (cancel, cancel_rx) = watch::channel(false);
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let task = tokio::spawn(login::run(
-            config(&fake),
-            root.path().to_path_buf(),
-            snapshot.clone(),
-            tx,
-            cancel_rx,
+        let login = holder();
+        let mut connection = login.connect();
+        assert!(matches!(
+            login.request("request-1", config(&fake), root.path().to_path_buf()),
+            Started::Started
         ));
         // Ждём `pending`: попытка открыта, отменять есть что.
-        let mut opened = false;
-        while let Some(Update::State(state)) = rx.recv().await {
-            if state.state == "pending" {
-                opened = true;
-                break;
+        let final_state = tokio::time::timeout(WAIT, async {
+            loop {
+                let update = connection.recv().await.expect("update");
+                match update.state.state {
+                    "pending" => assert!(login.cancel("request-1")),
+                    "cancelled" | "complete" => return update.state,
+                    _ => {}
+                }
             }
-        }
-        assert!(opened);
-        cancel.send(true).unwrap();
-        tokio::time::timeout(WAIT, task)
-            .await
-            .expect("cancel must finish")
-            .unwrap();
-        let last = snapshot.lock().unwrap().clone().expect("final state");
-        assert_eq!(last.state, expected);
+        })
+        .await
+        .expect("cancel must finish");
+        assert_eq!(final_state.state, expected);
         if expected == "cancelled" {
-            assert_eq!(last.reason, "cancelled");
+            assert_eq!(final_state.reason, "cancelled");
         } else {
-            assert_eq!(last.account_label, "Owner Account");
+            assert_eq!(final_state.account_label, "Owner Account");
         }
         let requests = fake.requests();
         assert!(
@@ -270,39 +321,31 @@ async fn a_cancel_during_readiness_publishes_no_url_or_code() {
     );
     let fake = Fake::new(script);
     let root = tempfile::TempDir::new().unwrap();
-    let snapshot: Snapshot = Arc::new(Mutex::new(None));
-    let (cancel, cancel_rx) = watch::channel(false);
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    cancel.send(true).unwrap();
-    tokio::time::timeout(
-        WAIT,
-        login::run(
-            config(&fake),
-            root.path().to_path_buf(),
-            snapshot.clone(),
-            tx,
-            cancel_rx,
-        ),
-    )
+    let login = holder();
+    let mut connection = login.connect();
+    login.request("request-1", config(&fake), root.path().to_path_buf());
+    assert!(login.cancel("request-1"));
+    let mut states = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let update = connection.recv().await.expect("update");
+            let state = update.state;
+            let terminal = matches!(state.state, "complete" | "failed" | "expired" | "cancelled");
+            states.push(state);
+            if terminal {
+                return;
+            }
+        }
+    })
     .await
     .expect("cancel must finish");
-
-    let mut states = Vec::new();
-    while let Ok(update) = rx.try_recv() {
-        if let Update::State(state) = update {
-            states.push(state);
-        }
-    }
     assert!(
         states
             .iter()
             .all(|state| state.url.is_empty() && state.user_code.is_empty()),
         "{states:?}"
     );
-    assert_eq!(
-        snapshot.lock().unwrap().as_ref().unwrap().state,
-        "cancelled"
-    );
+    assert_eq!(last(&login).state, "cancelled");
     assert!(
         crate::opencode::find_exact(
             &fake.requests(),
@@ -314,6 +357,57 @@ async fn a_cancel_during_readiness_publishes_no_url_or_code() {
     );
 }
 
+/// Соединение ушло: отправитель отмены потерян, и это отмена, а не повод крутить
+/// запросы к серверу до самого срока.
+#[tokio::test]
+async fn a_dropped_cancel_stops_the_attempt_without_spinning() {
+    let fake = Fake::new(script(
+        device_attempt(),
+        vec![status("pending", ""), status("pending", "")],
+        "Owner Account",
+    ));
+    let root = tempfile::TempDir::new().unwrap();
+    let (out, mut states) = mpsc::unbounded_channel();
+    let (cancel, cancel_rx) = watch::channel(false);
+    let task = tokio::spawn(login::run(
+        config(&fake),
+        root.path().to_path_buf(),
+        out,
+        cancel_rx,
+    ));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let state = states.recv().await.expect("state");
+            if state.state == "pending" {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("pending must arrive");
+    // Соединение ушло: отправитель отмены пропал, и это отмена.
+    drop(cancel);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("a dropped cancel must stop the attempt")
+        .unwrap();
+    let mut final_state = None;
+    while let Ok(state) = states.try_recv() {
+        final_state = Some(state);
+    }
+    assert_eq!(final_state.expect("final state").state, "cancelled");
+    let polls = fake
+        .requests()
+        .iter()
+        .filter(|request| {
+            request["method"] == "GET"
+                && crate::opencode::path_of(request)
+                    == "/api/integration/opencode/connect/oauth/con_test"
+        })
+        .count();
+    assert!(polls <= 2, "the attempt polled {polls} times");
+}
+
 /// Срок OpenCode: истёкшая попытка сообщается как `expired`.
 #[tokio::test]
 async fn an_expired_attempt_is_reported_as_expired() {
@@ -323,9 +417,8 @@ async fn an_expired_attempt_is_reported_as_expired() {
         "Owner Account",
     ));
     let root = tempfile::TempDir::new().unwrap();
-    let snapshot: Snapshot = Arc::new(Mutex::new(None));
-    let (_cancel, cancel_rx) = watch::channel(false);
-    let states = run(&fake, root.path(), cancel_rx, snapshot).await;
+    let login = holder();
+    let states = run(&fake, root.path(), login, "request-1").await;
     assert_eq!(states.last().unwrap().state, "expired");
 }
 
@@ -351,12 +444,11 @@ async fn a_bad_flow_fails_with_unexpected_flow() {
             "Owner Account",
         ));
         let root = tempfile::TempDir::new().unwrap();
-        let snapshot: Snapshot = Arc::new(Mutex::new(None));
-        let (_cancel, cancel_rx) = watch::channel(false);
-        let states = run(&fake, root.path(), cancel_rx, snapshot).await;
-        let last = states.last().unwrap();
-        assert_eq!(last.state, "failed");
-        assert_eq!(last.reason, "unexpected_flow");
+        let login = holder();
+        let states = run(&fake, root.path(), login, "request-1").await;
+        let final_state = states.last().unwrap();
+        assert_eq!(final_state.state, "failed");
+        assert_eq!(final_state.reason, "unexpected_flow");
         assert!(
             crate::opencode::find(
                 &fake.requests(),
@@ -379,8 +471,7 @@ async fn the_url_and_code_never_reach_the_log() {
         "Owner Account",
     ));
     let root = tempfile::TempDir::new().unwrap();
-    let snapshot: Snapshot = Arc::new(Mutex::new(None));
-    let (_cancel, cancel_rx) = watch::channel(false);
+    let login = holder();
     let bytes = Arc::new(Mutex::new(Vec::new()));
     let writer = Capture(bytes.clone());
     let subscriber = tracing_subscriber::fmt()
@@ -388,7 +479,7 @@ async fn the_url_and_code_never_reach_the_log() {
         .with_max_level(tracing::level_filters::LevelFilter::TRACE)
         .finish();
     let guard = tracing::subscriber::set_default(subscriber);
-    let states = run(&fake, root.path(), cancel_rx, snapshot).await;
+    let states = run(&fake, root.path(), login, "request-1").await;
     drop(guard);
     assert_eq!(states.last().unwrap().state, "complete");
     let log = String::from_utf8_lossy(&bytes.lock().unwrap()).into_owned();
@@ -483,19 +574,77 @@ async fn the_catalog_probe_reads_needs_auth_from_the_integration() {
     }
 }
 
-/// Повторный старт отдаёт идущую попытку, а не открывает вторую.
-#[test]
-fn a_repeated_start_returns_the_running_attempt() {
-    let snapshot: Snapshot = Arc::new(Mutex::new(Some(LoginState {
-        state: "pending",
-        url: "https://opencode.ai/auth/device?user_code=AB".into(),
-        user_code: "AB".into(),
-        expires_at_ms: 5,
-        account_label: String::new(),
-        reason: "",
-    })));
-    let running = canterlot_worker::session::running_login(Some(&snapshot)).expect("running");
-    assert_eq!(running.state, "pending");
-    assert_eq!(running.user_code, "AB");
-    assert!(canterlot_worker::session::running_login(None).is_none());
+/// Второй запрос в окне готовности, когда метода `device` ещё нет, продолжает ту же
+/// попытку: второго `opencode serve` и второго потока устройств не будет.
+#[tokio::test]
+async fn two_requests_during_readiness_start_one_server() {
+    let fake = Fake::new(script(
+        device_attempt(),
+        vec![status("complete", "")],
+        "Owner Account",
+    ));
+    let root = tempfile::TempDir::new().unwrap();
+    let login = holder();
+    let mut connection = login.connect();
+    assert!(matches!(
+        login.request("request-1", config(&fake), root.path().to_path_buf()),
+        Started::Started
+    ));
+    assert!(!matches!(
+        login.request("request-1", config(&fake), root.path().to_path_buf()),
+        Started::Started
+    ));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let update = connection.recv().await.expect("update");
+            if update.state.state == "complete" {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the one attempt must finish");
+    fake.wait_gone().await;
+    let boots = fake
+        .entries()
+        .iter()
+        .filter(|entry| entry["boot"] == true)
+        .count();
+    assert_eq!(boots, 1, "one opencode serve for two requests");
+}
+
+/// Запрос с другим идентификатором отменяет идущую попытку: сервер один.
+#[tokio::test]
+async fn a_new_request_cancels_the_running_attempt() {
+    let fake = Fake::new(script(
+        device_attempt(),
+        vec![status("complete", "")],
+        "Owner Account",
+    ));
+    let root = tempfile::TempDir::new().unwrap();
+    let login = holder();
+    let mut connection = login.connect();
+    login.request("request-1", config(&fake), root.path().to_path_buf());
+    assert!(matches!(
+        login.request("request-2", config(&fake), root.path().to_path_buf()),
+        Started::Started
+    ));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let update = connection.recv().await.expect("update");
+            if update.state.state == "complete" {
+                assert_eq!(update.request_id, "request-2");
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the second attempt must finish");
+    fake.wait_gone().await;
+    let boots = fake
+        .entries()
+        .iter()
+        .filter(|entry| entry["boot"] == true)
+        .count();
+    assert_eq!(boots, 2, "each attempt opens its own server");
 }

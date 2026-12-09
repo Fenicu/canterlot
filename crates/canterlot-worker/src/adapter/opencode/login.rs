@@ -91,15 +91,188 @@ impl LoginState {
     }
 }
 
-/// Сообщения задачи входа циклу сеанса: состояние попытки и конец задачи.
-pub enum Update {
-    State(LoginState),
-    /// Задача сняла сервер: попытки больше нет, повторный старт начнёт новую.
-    Done,
+/// Обновление попытки для соединения: состояние и запрос хаба, к которому оно относится.
+#[derive(Clone, Debug)]
+pub struct Update {
+    pub request_id: String,
+    pub state: LoginState,
 }
 
-/// Общая с циклом сеанса последняя попытка: повторный старт отдаёт её, не открывая новую.
-pub type Snapshot = Arc<Mutex<Option<LoginState>>>;
+/// Одна попытка входа на машину. Живёт на воркере, а не на соединении: обрыв управления
+/// её не обрывает, а новое соединение получает последнее состояние под запросом хаба.
+pub struct Login {
+    shared: Mutex<Shared>,
+}
+
+#[derive(Default)]
+struct Shared {
+    running: Option<Running>,
+    /// Последнее состояние попытки: его переотправляет новое соединение.
+    current: Option<Update>,
+    subscribers: Vec<mpsc::UnboundedSender<Update>>,
+}
+
+struct Running {
+    request_id: String,
+    cancel: watch::Sender<bool>,
+    /// Попытка закончилась: сервер снят, можно открывать следующую.
+    finished: Arc<tokio::sync::Notify>,
+}
+
+/// Чем кончился запрос на новую попытку.
+pub enum Started {
+    /// Попытка с этим запросом уже идёт; состояние — последнее, что она сообщила.
+    Running(Option<LoginState>),
+    /// Открыта новая попытка; состояние придёт обновлением.
+    Started,
+}
+
+/// Подписка соединения: текущее состояние и поток следующих.
+pub struct Connection {
+    /// Последнее состояние попытки: новое соединение переотправляет его хабу.
+    pub current: Option<Update>,
+    updates: mpsc::UnboundedReceiver<Update>,
+}
+
+impl Connection {
+    pub async fn recv(&mut self) -> Option<Update> {
+        self.updates.recv().await
+    }
+}
+
+/// Снимает попытку с держателя даже при панике задачи: иначе следующая попытка ждала бы
+/// сигнал о конце вечно.
+struct AttemptEnd {
+    login: Arc<Login>,
+    request_id: String,
+    finished: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for AttemptEnd {
+    fn drop(&mut self) {
+        self.login.finish(&self.request_id);
+        self.finished.notify_one();
+    }
+}
+
+impl Login {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            shared: Mutex::new(Shared::default()),
+        })
+    }
+
+    /// Подписка на попытку. Соединение забирает последнее состояние и все следующие.
+    pub fn connect(&self) -> Connection {
+        let (sender, updates) = mpsc::unbounded_channel();
+        let mut shared = self.shared.lock().expect("login lock");
+        shared.subscribers.push(sender);
+        let current = shared.current.clone();
+        drop(shared);
+        Connection { current, updates }
+    }
+
+    /// Запустить попытку или отдать идущую с тем же запросом. Запрос с другим
+    /// идентификатором отменяет старую попытку: `opencode serve` на машине один.
+    pub fn request(
+        self: &Arc<Self>,
+        request_id: &str,
+        cfg: OpenCodeConfig,
+        data_dir: PathBuf,
+    ) -> Started {
+        let mut shared = self.shared.lock().expect("login lock");
+        if let Some(running) = &shared.running
+            && running.request_id == request_id
+        {
+            let state = shared.current.as_ref().map(|update| update.state.clone());
+            return Started::Running(state);
+        }
+        let (cancel, cancel_rx) = watch::channel(false);
+        let finished = Arc::new(tokio::sync::Notify::new());
+        let previous = shared.running.replace(Running {
+            request_id: request_id.to_owned(),
+            cancel,
+            finished: finished.clone(),
+        });
+        shared.current = None;
+        drop(shared);
+        let login = Arc::clone(self);
+        let id = request_id.to_owned();
+        tokio::spawn(async move {
+            let _end = AttemptEnd {
+                login: login.clone(),
+                request_id: id.clone(),
+                finished,
+            };
+            if let Some(previous) = previous {
+                let _ = previous.cancel.send(true);
+                previous.finished.notified().await;
+            }
+            // Задача сообщает свои состояния, держатель решает, чьи они: так позднее
+            // состояние отменённой попытки не затирает новую.
+            let (out, mut states) = mpsc::unbounded_channel();
+            let pump = {
+                let login = login.clone();
+                let id = id.clone();
+                tokio::spawn(async move {
+                    while let Some(state) = states.recv().await {
+                        login.publish(&id, state);
+                    }
+                })
+            };
+            run(cfg, data_dir, out, cancel_rx).await;
+            let _ = pump.await;
+        });
+        Started::Started
+    }
+
+    /// Отменить идущую попытку с этим запросом; исход она сообщит сама.
+    pub fn cancel(&self, request_id: &str) -> bool {
+        let shared = self.shared.lock().expect("login lock");
+        match &shared.running {
+            Some(running) if running.request_id == request_id => running.cancel.send(true).is_ok(),
+            _ => false,
+        }
+    }
+
+    fn publish(&self, request_id: &str, state: LoginState) {
+        let mut shared = self.shared.lock().expect("login lock");
+        if !shared
+            .running
+            .as_ref()
+            .is_some_and(|running| running.request_id == request_id)
+        {
+            // Состояние заменённой или уже снятой попытки: у хаба другой запрос.
+            return;
+        }
+        if shared
+            .current
+            .as_ref()
+            .is_some_and(|update| update.request_id == request_id && update.state == state)
+        {
+            return;
+        }
+        let update = Update {
+            request_id: request_id.to_owned(),
+            state,
+        };
+        shared.current = Some(update.clone());
+        shared
+            .subscribers
+            .retain(|sender| sender.send(update.clone()).is_ok());
+    }
+
+    fn finish(&self, request_id: &str) {
+        let mut shared = self.shared.lock().expect("login lock");
+        if shared
+            .running
+            .as_ref()
+            .is_some_and(|running| running.request_id == request_id)
+        {
+            shared.running = None;
+        }
+    }
+}
 
 fn body(reply: &Value) -> &Value {
     reply.get("data").unwrap_or(reply)
@@ -302,27 +475,16 @@ async fn stop_and_wait(mut proc: ServerProcess) {
     }
 }
 
-fn publish(snapshot: &Snapshot, out: &mpsc::UnboundedSender<Update>, state: LoginState) {
-    if let Ok(mut current) = snapshot.lock() {
-        if current.as_ref() == Some(&state) {
-            return;
-        }
-        *current = Some(state.clone());
-    }
-    let _ = out.send(Update::State(state));
-}
-
 async fn cancelled(
     http: &Http,
     attempt: &Attempt,
     stamp: &Path,
-    snapshot: &Snapshot,
-    out: &mpsc::UnboundedSender<Update>,
+    out: &mpsc::UnboundedSender<LoginState>,
 ) -> LoginState {
     let path = format!("{INTEGRATION}/connect/oauth/{}", attempt.id);
     let _ = http.delete(&path, &[], REQUEST_WAIT).await;
     // Отмена может закончиться входом: исход читается, а не предполагается.
-    match http.get(&path, REQUEST_WAIT).await {
+    let state = match http.get(&path, REQUEST_WAIT).await {
         Ok(reply) => match status_of(&reply) {
             ("complete", _) => complete(http, stamp).await,
             ("pending", _) => LoginState::terminal("cancelled", "cancelled"),
@@ -331,36 +493,25 @@ async fn cancelled(
             _ => LoginState::terminal("cancelled", "cancelled"),
         },
         Err(_) => LoginState::terminal("cancelled", "cancelled"),
-    }
-    .tap_publish(snapshot, out)
-}
-
-trait TapPublish {
-    fn tap_publish(self, snapshot: &Snapshot, out: &mpsc::UnboundedSender<Update>) -> Self;
-}
-
-impl TapPublish for LoginState {
-    fn tap_publish(self, snapshot: &Snapshot, out: &mpsc::UnboundedSender<Update>) -> Self {
-        publish(snapshot, out, self.clone());
-        self
-    }
+    };
+    let _ = out.send(state.clone());
+    state
 }
 
 async fn run_attempt(
     http: &Http,
     stamp: &Path,
-    snapshot: &Snapshot,
-    out: &mpsc::UnboundedSender<Update>,
+    out: &mpsc::UnboundedSender<LoginState>,
     mut cancel: watch::Receiver<bool>,
 ) -> LoginState {
     match wait_ready(http, &mut cancel).await {
         Readiness::Ok => {}
         // Отмена до `connect`: ссылки и кода ещё нет, наружу уходит только исход.
         Readiness::Cancelled => {
-            return LoginState::terminal("cancelled", "cancelled").tap_publish(snapshot, out);
+            return LoginState::terminal("cancelled", "cancelled");
         }
         Readiness::NotReady => {
-            return LoginState::terminal("failed", "not_ready").tap_publish(snapshot, out);
+            return LoginState::terminal("failed", "not_ready");
         }
     }
     let connect = http
@@ -374,28 +525,24 @@ async fn run_attempt(
         Ok(reply) => match attempt_of(&reply) {
             Ok(attempt) => attempt,
             Err(reason) => {
-                return LoginState::terminal("failed", reason).tap_publish(snapshot, out);
+                return LoginState::terminal("failed", reason);
             }
         },
         Err(_) => {
-            return LoginState::terminal("failed", "server_error").tap_publish(snapshot, out);
+            return LoginState::terminal("failed", "server_error");
         }
     };
     // Отмена, пришедшая во время `connect`: попытку гасим, но ссылку и код не публикуем.
     if *cancel.borrow() {
         let path = format!("{INTEGRATION}/connect/oauth/{}", attempt.id);
         let _ = http.delete(&path, &[], REQUEST_WAIT).await;
-        return LoginState::terminal("cancelled", "cancelled").tap_publish(snapshot, out);
+        return LoginState::terminal("cancelled", "cancelled");
     }
-    publish(
-        snapshot,
-        out,
-        LoginState::pending(
-            attempt.url.clone(),
-            attempt.code.clone(),
-            attempt.expires_at_ms,
-        ),
-    );
+    let _ = out.send(LoginState::pending(
+        attempt.url.clone(),
+        attempt.code.clone(),
+        attempt.expires_at_ms,
+    ));
     let path = format!("{INTEGRATION}/connect/oauth/{}", attempt.id);
     let remaining = attempt
         .expires_at_ms
@@ -408,11 +555,11 @@ async fn run_attempt(
             _ = tokio::time::sleep(ATTEMPT_POLL) => false,
         };
         if cancelled_now {
-            return cancelled(http, &attempt, stamp, snapshot, out).await;
+            return cancelled(http, &attempt, stamp, out).await;
         }
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             let state = LoginState::terminal("expired", "expired");
-            publish(snapshot, out, state.clone());
+            let _ = out.send(state.clone());
             return state;
         }
         let reply = match http.get(&path, REQUEST_WAIT).await {
@@ -425,50 +572,47 @@ async fn run_attempt(
             "pending" => continue,
             "complete" => {
                 let state = complete(http, stamp).await;
-                publish(snapshot, out, state.clone());
+                let _ = out.send(state.clone());
                 return state;
             }
             "failed" => {
                 let state = LoginState::terminal("failed", failure_reason(message));
-                publish(snapshot, out, state.clone());
+                let _ = out.send(state.clone());
                 return state;
             }
             // Терминальное состояние живёт у OpenCode минуту: пропавшая попытка
             // считается истёкшей, а не удачной.
             _ => {
                 let state = LoginState::terminal("expired", "expired");
-                publish(snapshot, out, state.clone());
+                let _ = out.send(state.clone());
                 return state;
             }
         }
     }
 }
 
-/// Запустить одну попытку входа. Возвращает терминальное состояние; промежуточные уже
-/// отправлены в `out`, последнее лежит в `snapshot`.
+/// Одна попытка входа. Возвращает терминальное состояние; промежуточные уже отправлены
+/// в `out` в порядке появления.
 pub async fn run(
     cfg: OpenCodeConfig,
     data_dir: PathBuf,
-    snapshot: Snapshot,
-    out: mpsc::UnboundedSender<Update>,
+    out: mpsc::UnboundedSender<LoginState>,
     cancel: watch::Receiver<bool>,
 ) {
-    let state = attempt(&cfg, &data_dir, &snapshot, &out, cancel).await;
+    let state = attempt(&cfg, &data_dir, &out, cancel).await;
     tracing::info!(
         kind = "opencode_login_finished",
         state = state.state,
         reason = state.reason,
         "OpenCode login attempt finished"
     );
-    publish(&snapshot, &out, state);
-    let _ = out.send(Update::Done);
+    let _ = out.send(state);
 }
 
 async fn attempt(
     cfg: &OpenCodeConfig,
     data_dir: &Path,
-    snapshot: &Snapshot,
-    out: &mpsc::UnboundedSender<Update>,
+    out: &mpsc::UnboundedSender<LoginState>,
     cancel: watch::Receiver<bool>,
 ) -> LoginState {
     // Отмена до запуска сервера: поднимать `opencode serve` не для кого.
@@ -511,7 +655,7 @@ async fn attempt(
             Err(_) => return LoginState::terminal("failed", "server_error"),
         };
         let stamp = layout.root().join(auth_cli::STAMP);
-        run_attempt(&http, &stamp, snapshot, out, cancel).await
+        run_attempt(&http, &stamp, out, cancel).await
     }
     .await;
     stop_and_wait(proc).await;
