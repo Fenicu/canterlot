@@ -1070,6 +1070,8 @@ async fn only_overloaded_and_server_errors_start_a_series() {
     for category in [
         "rate_limit",
         "authentication_failed",
+        "oauth_org_not_allowed",
+        "account_on_hold",
         "billing_error",
         "invalid_request",
         "max_output_tokens",

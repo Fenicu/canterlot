@@ -23,6 +23,12 @@ const WORKER_TERMINALS: &[(&[ExecutionState], ExecutionState, &str)] = &[
     (&[Starting, Stopping], Failed, "auth_required"),
     (&[Starting, Running, Stopping], Failed, "provider_go_access"),
     (&[Starting, Running, Stopping], Failed, "provider_region"),
+    (
+        &[Starting, Running, Stopping],
+        Failed,
+        "provider_account_disabled",
+    ),
+    (&[Starting, Running, Stopping], Failed, "provider_billing"),
     (&[Starting, Stopping], Failed, "cli_incompatible"),
     (&[Starting, Stopping], Failed, "context_exhausted"),
     (&[Starting, Stopping], Failed, "protocol_incompatible"),
