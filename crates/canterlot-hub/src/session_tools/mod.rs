@@ -182,7 +182,7 @@ pub enum ToolErrorCode {
 }
 
 impl ToolErrorCode {
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 55] = [
         Self::UnknownTool,
         Self::SessionNotFound,
         Self::ReadOnlySession,

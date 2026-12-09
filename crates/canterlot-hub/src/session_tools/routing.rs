@@ -3068,6 +3068,8 @@ mod tests {
                     model(PAID, None),
                 ],
                 modes: vec!["bypass".to_owned()],
+                auth_required: Default::default(),
+                machine_name: "synthetic".into(),
             },
         )])
     }

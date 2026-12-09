@@ -1845,7 +1845,10 @@ impl Worker {
             secrets_epoch: crate::secret::epoch(&self.config.secrets, boot_id),
             stream_kind: StreamKind::Control as i32,
             required_capabilities: vec![],
-            optional_capabilities: advertised_capabilities(&self.config),
+            optional_capabilities: advertised_capabilities(
+                &self.config,
+                self.catalogs.opencode_login_capable(&self.config),
+            ),
             truncated: candidates
                 .iter()
                 .map(|candidate| JournalTruncation {

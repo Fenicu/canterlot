@@ -183,7 +183,7 @@ describe("api/errors", () => {
   });
 
   it("error_actions_cover_every_code_in_the_api_error_table", () => {
-    expect(ALL_ERROR_CODES.length).toBe(128);
+    expect(ALL_ERROR_CODES.length).toBe(129);
 
     for (const code of ALL_ERROR_CODES) {
       const err = new ApiError(
