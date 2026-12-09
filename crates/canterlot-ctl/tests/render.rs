@@ -303,8 +303,20 @@ fn worker_unit_runs_current_release() {
     ));
     assert!(unit.contains("KillMode=process\n"));
     assert!(
-        unit.contains("Delegate=yes\n"),
-        "the worker owns the sub-cgroups of its own unit"
+        unit.contains("Delegate=memory pids\n"),
+        "the worker owns the memory and pids controllers of its own unit"
+    );
+    assert!(
+        unit.contains("DelegateSubgroup=control\n"),
+        "systemd starts the main process in <unit>/control, not in the unit cgroup"
+    );
+    assert!(
+        unit.contains("OOMPolicy=continue\n"),
+        "a kill inside agents must not stop the service"
+    );
+    assert!(
+        !unit.contains("Delegate=yes\n"),
+        "Delegate=yes also enables cpu for every app.slice unit"
     );
     assert!(unit.contains("Type=notify\n"));
     assert!(

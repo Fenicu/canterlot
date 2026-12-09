@@ -1044,8 +1044,8 @@ impl Worker {
     }
 
     async fn run_inner(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<(), WorkerError> {
-        // Изоляция агентских деревьев до первого запуска: пробы каталогов ниже тоже
-        // запускают CLI, и в cgroup юнита не должно остаться никого, кроме воркера.
+        // Изоляция агентских деревьев до первого запуска: пробы каталогов и служебные
+        // команды запускаются из `control`, а сопровождения должны попасть в `agents`.
         crate::machine::cgroup_isolation::start(&self.config);
         let configured = self.config.restore_generation;
         self.store

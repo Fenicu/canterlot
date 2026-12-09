@@ -462,7 +462,11 @@ RestartSec=3s
 TimeoutStartSec=5min
 WatchdogSec=180
 KillMode=process
-Delegate=yes
+# Подcgroup агентов: systemd сам держит главный процесс в <unit>/control,
+# а воркер заводит рядом agents со своими memory.high и memory.max.
+Delegate=memory pids
+DelegateSubgroup=control
+OOMPolicy=continue
 LimitNOFILE=65536
 
 [Install]

@@ -1,16 +1,20 @@
-//! Изоляция агентских деревьев в собственной подcgroup воркера.
+//! Изоляция агентских деревьев в подcgroup `agents` делегированного юнита.
 //!
-//! Служба получает `Delegate=yes`, и воркер заводит в своей cgroup два листа:
-//! `control` — сам воркер и его служебные команды, `agents` — сопровождения, хранители
-//! задач и всё, что они запускают, с пределами `memory.high` и `memory.max`. Пока
-//! агентские сборки живут в одной cgroup с воркером, перегрузка машины вытесняет в своп
-//! страницы самого воркера, и главный цикл перестаёт поворачиваться.
+//! С `Delegate=memory pids` и `DelegateSubgroup=control` systemd сам запускает главный
+//! процесс в `<unit>/control` и отдаёт воркеру остальное поддерево. Воркер заводит рядом
+//! `agents` — сопровождения, хранители задач и всё, что они запускают, с пределами
+//! `memory.high` и `memory.max`. Пока агентские сборки живут в одной cgroup с воркером,
+//! перегрузка машины вытесняет в своп страницы самого воркера, и главный цикл перестаёт
+//! поворачиваться.
 //!
-//! Раскладка не обязательна: без cgroup v2, без делегирования, в контейнере и при любой
-//! ошибке записи воркер пишет одну строку `cgroup_isolation_unavailable` и работает как
-//! раньше. Старт из-за неё не отказывает никогда.
+//! Изоляция включается только там: воркер, запущенный прямо в cgroup службы, в scope,
+//! в контейнере или на cgroup v1, не трогает ни одного файла cgroupfs. Свой pid он не
+//! перевозит никогда — systemd позаботился об этом сам, — и контроллеры в собственном
+//! `control` не включает: иначе новый главный процесс службы некуда будет посадить и
+//! перезапуск упадёт с `EBUSY`. Старт из-за изоляции не отказывает никогда.
 
 use std::{
+    ffi::OsStr,
     fs, io,
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -22,6 +26,11 @@ use super::cgroup;
 /// при запуске сопровождения и хранителя задачи.
 pub const AGENTS_PROCS_ENV: &str = "CANTERLOT_CGROUP_AGENTS";
 
+/// Лист, в который systemd кладёт главный процесс при `DelegateSubgroup=control`.
+pub const CONTROL_SUBGROUP: &str = "control";
+/// Подcgroup агентских деревьев рядом с `control`.
+pub const AGENTS_SUBGROUP: &str = "agents";
+
 /// Доля `MemTotal` по умолчанию для `memory.high`: дальше ядро сначала тормозит агентов.
 pub const DEFAULT_MEMORY_HIGH_PERCENT: u8 = 75;
 /// Доля `MemTotal` по умолчанию для `memory.max`: жёсткий предел агентской подcgroup.
@@ -29,9 +38,9 @@ pub const DEFAULT_MEMORY_MAX_PERCENT: u8 = 90;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
-    /// Каталог cgroup юнита: в нём лежат `control` и `agents`.
-    pub unit: PathBuf,
-    /// Лист самого воркера.
+    /// Корень раскладки — cgroup юнита; в нём лежат `control` и `agents`.
+    pub root: PathBuf,
+    /// Лист самого воркера: его выбрал systemd, воркер сюда не переезжает.
     pub control: PathBuf,
     /// Подcgroup агентских деревьев.
     pub agents: PathBuf,
@@ -47,14 +56,45 @@ impl Layout {
 pub enum Unavailable {
     #[error("not a cgroup v2 hierarchy")]
     NotUnified,
-    #[error("the worker cgroup is not delegated to the worker")]
-    NotDelegated,
-    #[error("the unit cgroup has processes other than the worker")]
-    NotAlone,
-    #[error("the memory controller is not available to the worker cgroup")]
+    #[error("the worker was not started in the control sub-cgroup of a service unit")]
+    NotInControl,
+    #[error("the unit cgroup still has processes")]
+    RootNotEmpty,
+    #[error("the memory controller is not available to the unit cgroup")]
     NoMemoryController,
     #[error("cgroup I/O failed: {0}")]
     Io(#[from] io::Error),
+}
+
+/// Часть cgroupfs, нужная раскладке. Тесты подменяют её каталогом, который отказывает в
+/// записях так же, как ядро: процесс нельзя поселить в cgroup с включёнными для детей
+/// контроллерами, а контроллеры нельзя включить в cgroup, где уже есть процессы.
+pub trait CgroupFs {
+    fn read(&self, path: &Path) -> io::Result<String>;
+    fn write(&self, path: &Path, value: &str) -> io::Result<()>;
+    fn create_dir(&self, path: &Path) -> io::Result<()>;
+    fn is_dir(&self, path: &Path) -> bool;
+}
+
+/// Настоящая cgroupfs.
+pub struct RealCgroupFs;
+
+impl CgroupFs for RealCgroupFs {
+    fn read(&self, path: &Path) -> io::Result<String> {
+        fs::read_to_string(path)
+    }
+
+    fn write(&self, path: &Path, value: &str) -> io::Result<()> {
+        fs::write(path, value)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        fs::create_dir(path)
+    }
+
+    fn is_dir(&self, path: &Path) -> bool {
+        path.is_dir()
+    }
 }
 
 /// `MemTotal` из `/proc/meminfo` в байтах.
@@ -97,9 +137,9 @@ pub fn start(config: &crate::config::WorkerConfig) -> Option<Layout> {
     );
     let proc_self = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     match setup(
+        &RealCgroupFs,
         &proc_self,
         Path::new("/sys/fs/cgroup"),
-        std::process::id(),
         high,
         max,
     ) {
@@ -125,89 +165,79 @@ pub fn start(config: &crate::config::WorkerConfig) -> Option<Layout> {
     }
 }
 
-/// Завести или переиспользовать раскладку в cgroup, названной `/proc/self/cgroup`.
-/// `mount_root` — корень cgroupfs (в тестах подменяется временным каталогом).
+/// Завести или переиспользовать раскладку по строке `/proc/self/cgroup`.
+///
+/// Единственное доказательство делегирования — сам факт запуска внутри `<unit>/control`:
+/// не делегированный юнит не кладёт туда главный процесс. Права записи на `cgroup.procs`
+/// и `cgroup.subtree_control` ничего не доказывают: в пользовательском юните эти файлы и
+/// так принадлежат пользователю.
 pub fn setup(
+    fs: &dyn CgroupFs,
     proc_self_cgroup: &str,
     mount_root: &Path,
-    pid: u32,
     memory_high_bytes: u64,
     memory_max_bytes: u64,
 ) -> Result<Layout, Unavailable> {
-    let unit =
+    let control =
         cgroup::own_cgroup_path(proc_self_cgroup, mount_root).ok_or(Unavailable::NotUnified)?;
-    // Делегирование: писать в оба файла вправе только владелец поддерева. Проверка
-    // открытием ничего не меняет, а старый юнит без `Delegate=yes` на этом и уходит
-    // в запасной путь, если файлы закрыты.
-    for name in ["cgroup.procs", "cgroup.subtree_control"] {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(unit.join(name))
-            .map_err(|_| Unavailable::NotDelegated)?;
+    if control.file_name() != Some(OsStr::new(CONTROL_SUBGROUP)) {
+        return Err(Unavailable::NotInControl);
     }
-    let controllers = fs::read_to_string(unit.join("cgroup.controllers"))?;
-    if !controllers.split_whitespace().any(|name| name == "memory") {
+    // Корень раскладки — родитель `control`. Служба, а не scope: у scope главный процесс
+    // тоже мог бы оказаться в `control`, но тогда раскладка принадлежит чужому юниту.
+    let root = control
+        .parent()
+        .filter(|parent| is_service_unit(parent))
+        .ok_or(Unavailable::NotInControl)?
+        .to_path_buf();
+    let controllers = fs.read(&root.join("cgroup.controllers"))?;
+    if !has_controller(&controllers, "memory") {
         return Err(Unavailable::NoMemoryController);
     }
-    // Раскладка заводится, только когда в cgroup юнита остался один воркер. Иначе это
-    // чужой процесс (в тестах — живой воркер машины, после обновления — сопровождения
-    // прежнего выпуска), и перетаскивать его под новый предел вслепую нельзя.
-    if !only_self(&fs::read_to_string(unit.join("cgroup.procs"))?, pid) {
-        return Err(Unavailable::NotAlone);
+    // Включить контроллеры детям можно, только пока в корне нет процессов. После
+    // обновления здесь могут жить сопровождения прежнего выпуска: ждём, пока они выйдут.
+    if !fs.read(&root.join("cgroup.procs"))?.trim().is_empty() {
+        return Err(Unavailable::RootNotEmpty);
     }
 
-    let control = unit.join("control");
-    let agents = unit.join("agents");
-    create_dir(&control)?;
-    create_dir(&agents)?;
-    // cgroup v2 не даёт включить контроллеры детям, пока в самой cgroup есть процессы:
-    // сначала переезжает сам воркер, и только потом включается память.
-    write_value(&control.join("cgroup.procs"), pid)?;
-    write_value(&unit.join("cgroup.subtree_control"), "+memory")?;
-    write_value(&agents.join("memory.high"), memory_high_bytes)?;
-    write_value(&agents.join("memory.max"), memory_max_bytes)?;
+    let agents = root.join(AGENTS_SUBGROUP);
+    ensure_dir(fs, &agents)?;
+    // `pids` не задаёт пределов, но без него агентская сборка может занять все pid машины.
+    let enabled = fs.read(&root.join("cgroup.subtree_control"))?;
+    let missing: String = ["memory", "pids"]
+        .into_iter()
+        .filter(|name| has_controller(&controllers, name) && !has_controller(&enabled, name))
+        .map(|name| format!("+{name} "))
+        .collect();
+    if !missing.is_empty() {
+        fs.write(&root.join("cgroup.subtree_control"), missing.trim_end())?;
+    }
+    fs.write(&agents.join("memory.high"), &memory_high_bytes.to_string())?;
+    fs.write(&agents.join("memory.max"), &memory_max_bytes.to_string())?;
     Ok(Layout {
-        unit,
+        root,
         control,
         agents,
     })
 }
 
-/// В cgroup юнита ровно один процесс — сам воркер.
-fn only_self(procs: &str, pid: u32) -> bool {
-    let mut seen = false;
-    for line in procs.lines() {
-        let Ok(other) = line.trim().parse::<u32>() else {
-            continue;
-        };
-        if other == pid {
-            seen = true;
-        } else {
-            return false;
-        }
-    }
-    seen
+/// Воркер запущен внутри `<unit>/control` службы.
+fn is_service_unit(path: &Path) -> bool {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| name.len() > ".service".len() && name.ends_with(".service"))
 }
 
-fn create_dir(path: &Path) -> io::Result<()> {
-    match fs::create_dir(path) {
+fn has_controller(list: &str, name: &str) -> bool {
+    list.split_whitespace().any(|entry| entry == name)
+}
+
+fn ensure_dir(fs: &dyn CgroupFs, path: &Path) -> io::Result<()> {
+    match fs.create_dir(path) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if fs::metadata(path)?.is_dir() {
-                Ok(())
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} is not a directory", path.display()),
-                ))
-            }
-        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists && fs.is_dir(path) => Ok(()),
         Err(error) => Err(error),
     }
-}
-
-fn write_value(path: &Path, value: impl std::fmt::Display) -> io::Result<()> {
-    fs::write(path, value.to_string())
 }
 
 /// Войти в подcgroup агентов до первого ребёнка. Переменную ставит воркер; без неё
@@ -219,9 +249,44 @@ pub fn join_agents_from_env() {
     let Some(path) = std::env::var_os(AGENTS_PROCS_ENV).map(PathBuf::from) else {
         return;
     };
-    if let Err(error) = write_value(&path, std::process::id()) {
-        tracing::debug!(reason = %error, "agent process stays in the worker cgroup");
+    if let Err(error) = join_agents(&path) {
+        tracing::debug!(
+            reason = %error,
+            path = %path.display(),
+            "agent process stays in the worker cgroup"
+        );
     }
+}
+
+/// Записать свой pid в `agents/cgroup.procs`. Путь пришёл из окружения, поэтому сначала
+/// проверяется форма: это должен быть `cgroup.procs` каталога `agents` внутри корня
+/// раскладки, рядом с которым лежат `control` и `cgroup.controllers`. Файл открывается
+/// без создания и обрезки: чужой путь не должен ни появиться, ни опустеть.
+fn join_agents(path: &Path) -> io::Result<()> {
+    if path.file_name() != Some(OsStr::new("cgroup.procs")) {
+        return Err(invalid("not a cgroup.procs file"));
+    }
+    let agents = path
+        .parent()
+        .filter(|parent| parent.file_name() == Some(OsStr::new(AGENTS_SUBGROUP)))
+        .ok_or_else(|| invalid("the procs file is not in an agents sub-cgroup"))?;
+    let root = agents
+        .parent()
+        .ok_or_else(|| invalid("the agents sub-cgroup has no parent"))?;
+    if !root.join("cgroup.controllers").is_file() || !root.join(CONTROL_SUBGROUP).is_dir() {
+        return Err(invalid(
+            "the agents sub-cgroup is not inside the layout root",
+        ));
+    }
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .write_all(std::process::id().to_string().as_bytes())
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message.to_owned())
 }
 
 /// Файл `cgroup.procs` подcgroup агентов: его передают места запуска. `None`, пока
@@ -235,14 +300,90 @@ static AGENTS_PROCS: OnceLock<Option<PathBuf>> = OnceLock::new();
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        os::unix::{net::UnixListener, net::UnixStream},
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
 
-    fn fake_unit(root: &Path, procs: &str) -> PathBuf {
-        let unit = root.join("user.slice/canterlot-worker.service");
-        fs::create_dir_all(&unit).unwrap();
-        fs::write(unit.join("cgroup.procs"), procs).unwrap();
+    /// Настоящий каталог с правилами ядра на записях: так старый `EBUSY` на включении
+    /// контроллеров при живом процессе в cgroup проваливает тест, а не проходит молча.
+    struct TestFs {
+        writes: Mutex<Vec<PathBuf>>,
+    }
+
+    impl TestFs {
+        fn new() -> Self {
+            Self {
+                writes: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn writes(&self) -> Vec<PathBuf> {
+            self.writes.lock().unwrap().clone()
+        }
+
+        fn wrote(&self, path: &Path) -> bool {
+            self.writes().iter().any(|written| written == path)
+        }
+    }
+
+    fn busy(message: &str) -> io::Error {
+        io::Error::new(io::ErrorKind::ResourceBusy, message.to_owned())
+    }
+
+    impl CgroupFs for TestFs {
+        fn read(&self, path: &Path) -> io::Result<String> {
+            fs::read_to_string(path)
+        }
+
+        fn write(&self, path: &Path, value: &str) -> io::Result<()> {
+            let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+            let directory = path.parent().expect("cgroup file has a directory");
+            if name == "cgroup.procs" {
+                // Правило «нет внутренних процессов»: в cgroup с включёнными для детей
+                // контроллерами процесса быть не может.
+                let subtree = fs::read_to_string(directory.join("cgroup.subtree_control"))
+                    .unwrap_or_default();
+                if !subtree.trim().is_empty() {
+                    return Err(busy("cgroup has controllers enabled for children"));
+                }
+            }
+            if name == "cgroup.subtree_control" {
+                let procs = fs::read_to_string(directory.join("cgroup.procs")).unwrap_or_default();
+                if !procs.trim().is_empty() {
+                    return Err(busy("cgroup has processes"));
+                }
+            }
+            self.writes.lock().unwrap().push(path.to_path_buf());
+            fs::write(path, value)
+        }
+
+        fn create_dir(&self, path: &Path) -> io::Result<()> {
+            fs::create_dir(path)
+        }
+
+        fn is_dir(&self, path: &Path) -> bool {
+            path.is_dir()
+        }
+    }
+
+    /// Корень раскладки: cgroup юнита с пустым `cgroup.procs`; главный процесс systemd
+    /// держит в `control`.
+    fn fake_unit(root: &Path, pid: u32) -> PathBuf {
+        let unit = root.join(
+            "user.slice/user-1000.slice/user@1000.service/app.slice/canterlot-worker.service",
+        );
+        fs::create_dir_all(unit.join(CONTROL_SUBGROUP)).unwrap();
+        fs::write(unit.join("cgroup.procs"), "").unwrap();
         fs::write(unit.join("cgroup.subtree_control"), "").unwrap();
         fs::write(unit.join("cgroup.controllers"), "cpu memory pids\n").unwrap();
         fs::write(unit.join("memory.current"), "0\n").unwrap();
+        fs::write(
+            unit.join(CONTROL_SUBGROUP).join("cgroup.procs"),
+            format!("{pid}\n"),
+        )
+        .unwrap();
         unit
     }
 
@@ -253,30 +394,40 @@ mod tests {
         )
     }
 
+    fn control_self(unit: &Path, root: &Path) -> String {
+        self_cgroup(&unit.join(CONTROL_SUBGROUP), root)
+    }
+
     #[test]
-    fn setup_builds_the_layout_and_writes_the_limits() {
-        let root = tempfile::tempdir().unwrap();
-        let unit = fake_unit(root.path(), "4242\n");
-        let layout = setup(
-            &self_cgroup(&unit, root.path()),
-            root.path(),
-            4242,
-            7_500,
-            9_000,
-        )
-        .expect("delegated cgroup");
-        assert_eq!(layout.unit, unit);
+    fn setup_isolates_in_the_control_leaf_and_never_moves_itself() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let unit = fake_unit(root, 4242);
+        let fs = TestFs::new();
+        let layout =
+            setup(&fs, &control_self(&unit, root), root, 7_500, 9_000).expect("a delegated unit");
+        assert_eq!(layout.root, unit);
+        assert_eq!(layout.control, unit.join(CONTROL_SUBGROUP));
         assert_eq!(
-            fs::read_to_string(layout.control.join("cgroup.procs"))
+            fs::read_to_string(unit.join(CONTROL_SUBGROUP).join("cgroup.procs"))
                 .unwrap()
                 .trim(),
-            "4242"
+            "4242",
+            "the worker left its pid where systemd put it"
+        );
+        assert!(
+            !fs.wrote(&unit.join(CONTROL_SUBGROUP).join("cgroup.procs")),
+            "the worker must not write its own cgroup.procs"
+        );
+        assert!(
+            !fs.wrote(&unit.join(CONTROL_SUBGROUP).join("cgroup.subtree_control")),
+            "the worker must not enable controllers in its own leaf"
         );
         assert_eq!(
             fs::read_to_string(unit.join("cgroup.subtree_control"))
                 .unwrap()
                 .trim(),
-            "+memory"
+            "+memory +pids"
         );
         assert_eq!(
             fs::read_to_string(layout.agents.join("memory.high"))
@@ -298,41 +449,87 @@ mod tests {
     }
 
     #[test]
-    fn setup_reuses_an_existing_layout_and_keeps_its_members() {
-        let root = tempfile::tempdir().unwrap();
-        let unit = fake_unit(root.path(), "4242\n");
-        fs::create_dir(unit.join("control")).unwrap();
-        fs::create_dir(unit.join("agents")).unwrap();
-        fs::write(unit.join("agents/cgroup.procs"), "777\n").unwrap();
-        let layout =
-            setup(&self_cgroup(&unit, root.path()), root.path(), 4242, 1, 2).expect("reuse");
+    fn setup_refuses_the_unit_cgroup_itself_and_writes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let unit = fake_unit(root, 4242);
+        let fs = TestFs::new();
+        let error = setup(&fs, &self_cgroup(&unit, root), root, 1, 2).unwrap_err();
+        assert!(matches!(error, Unavailable::NotInControl), "{error}");
+        assert!(
+            fs.writes().is_empty(),
+            "a unit without DelegateSubgroup gets no writes at all: {:?}",
+            fs.writes()
+        );
+        assert!(!unit.join(AGENTS_SUBGROUP).exists());
+    }
+
+    #[test]
+    fn setup_reuses_agents_with_members_and_keeps_the_worker_in_place() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let unit = fake_unit(root, 4242);
+        fs::create_dir(unit.join(AGENTS_SUBGROUP)).unwrap();
+        fs::write(unit.join(AGENTS_SUBGROUP).join("cgroup.procs"), "777\n").unwrap();
+        fs::write(unit.join("cgroup.subtree_control"), "memory pids\n").unwrap();
+        let fs = TestFs::new();
+        let layout = setup(&fs, &control_self(&unit, root), root, 1, 2).expect("reuse");
         assert_eq!(
             fs::read_to_string(layout.agents.join("cgroup.procs")).unwrap(),
             "777\n",
             "a supervisor from the previous worker stays in agents"
         );
+        assert!(
+            !fs.wrote(&unit.join("cgroup.subtree_control")),
+            "already enabled controllers are not written again"
+        );
+        assert!(!fs.wrote(&unit.join(CONTROL_SUBGROUP).join("cgroup.procs")));
     }
 
     #[test]
-    fn setup_refuses_a_cgroup_shared_with_other_processes() {
-        let root = tempfile::tempdir().unwrap();
-        let unit = fake_unit(root.path(), "4242\n999\n");
-        let error = setup(&self_cgroup(&unit, root.path()), root.path(), 4242, 1, 2).unwrap_err();
-        assert!(matches!(error, Unavailable::NotAlone), "{error}");
-        assert!(
-            !unit.join("control").exists(),
-            "nothing is created before the decision"
-        );
+    fn setup_refuses_a_non_control_leaf() {
+        for leaf in [AGENTS_SUBGROUP, "other"] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let unit = fake_unit(root, 4242);
+            fs::create_dir(unit.join(leaf)).unwrap();
+            fs::write(unit.join(leaf).join("cgroup.procs"), "4242\n").unwrap();
+            let fs = TestFs::new();
+            let error = setup(&fs, &self_cgroup(&unit.join(leaf), root), root, 1, 2).unwrap_err();
+            assert!(
+                matches!(error, Unavailable::NotInControl),
+                "{leaf}: {error}"
+            );
+            assert!(fs.writes().is_empty());
+        }
+    }
+
+    #[test]
+    fn setup_refuses_a_scope_even_inside_control() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let scope = root
+            .join("user.slice/user-1000.slice/user@1000.service/app.slice/canterlot-test.scope");
+        fs::create_dir_all(scope.join(CONTROL_SUBGROUP)).unwrap();
+        fs::write(scope.join("cgroup.procs"), "").unwrap();
+        fs::write(scope.join("cgroup.controllers"), "memory pids\n").unwrap();
+        fs::write(scope.join("cgroup.subtree_control"), "").unwrap();
+        let fs = TestFs::new();
+        let error = setup(&fs, &control_self(&scope, root), root, 1, 2).unwrap_err();
+        assert!(matches!(error, Unavailable::NotInControl), "{error}");
+        assert!(fs.writes().is_empty());
     }
 
     #[test]
     fn setup_refuses_a_cgroup_v1_process() {
-        let root = tempfile::tempdir().unwrap();
-        let unit = fake_unit(root.path(), "4242\n");
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let unit = fake_unit(root, 4242);
+        let fs = TestFs::new();
         let error = setup(
+            &fs,
             &format!("1:name=systemd:{}\n", unit.display()),
-            root.path(),
-            4242,
+            root,
             1,
             2,
         )
@@ -342,23 +539,91 @@ mod tests {
 
     #[test]
     fn setup_refuses_a_cgroup_without_the_memory_controller() {
-        let root = tempfile::tempdir().unwrap();
-        let unit = fake_unit(root.path(), "4242\n");
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let unit = fake_unit(root, 4242);
         fs::write(unit.join("cgroup.controllers"), "cpu pids\n").unwrap();
-        let error = setup(&self_cgroup(&unit, root.path()), root.path(), 4242, 1, 2).unwrap_err();
+        let fs = TestFs::new();
+        let error = setup(&fs, &control_self(&unit, root), root, 1, 2).unwrap_err();
         assert!(matches!(error, Unavailable::NoMemoryController), "{error}");
-        assert!(!unit.join("control").exists());
+        assert!(!unit.join(AGENTS_SUBGROUP).exists());
     }
 
     #[test]
-    fn setup_refuses_a_cgroup_it_cannot_write() {
-        let root = tempfile::tempdir().unwrap();
-        let unit = fake_unit(root.path(), "4242\n");
-        // Нет файла, в который вправе писать только владелец поддерева.
-        fs::remove_file(unit.join("cgroup.subtree_control")).unwrap();
-        let error = setup(&self_cgroup(&unit, root.path()), root.path(), 4242, 1, 2).unwrap_err();
-        assert!(matches!(error, Unavailable::NotDelegated), "{error}");
-        assert!(!unit.join("control").exists());
+    fn setup_refuses_a_unit_cgroup_that_still_has_processes() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let unit = fake_unit(root, 4242);
+        // Сопровождения прежнего выпуска остались в корне cgroup юнита.
+        fs::write(unit.join("cgroup.procs"), "777\n").unwrap();
+        let fs = TestFs::new();
+        let error = setup(&fs, &control_self(&unit, root), root, 1, 2).unwrap_err();
+        assert!(matches!(error, Unavailable::RootNotEmpty), "{error}");
+        assert!(fs.writes().is_empty());
+    }
+
+    #[test]
+    fn the_fake_filesystem_refuses_the_kernel_rules() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let unit = fake_unit(root, 4242);
+        let fs = TestFs::new();
+        fs::write(unit.join("cgroup.procs"), "777\n").unwrap();
+        assert_eq!(
+            fs.write(&unit.join("cgroup.subtree_control"), "+memory")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ResourceBusy,
+            "controllers cannot be enabled while the cgroup has processes"
+        );
+        fs::write(unit.join("cgroup.procs"), "").unwrap();
+        fs::write(
+            unit.join(CONTROL_SUBGROUP).join("cgroup.subtree_control"),
+            "memory",
+        )
+        .unwrap();
+        assert_eq!(
+            fs.write(&unit.join(CONTROL_SUBGROUP).join("cgroup.procs"), "4242")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::ResourceBusy,
+            "a process cannot move into a cgroup with controllers enabled for children"
+        );
+    }
+
+    #[test]
+    fn join_agents_writes_only_into_the_layout_root() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let unit = fake_unit(root, 4242);
+        fs::create_dir(unit.join(AGENTS_SUBGROUP)).unwrap();
+        fs::write(unit.join(AGENTS_SUBGROUP).join("cgroup.procs"), "").unwrap();
+        let path = unit.join(AGENTS_SUBGROUP).join("cgroup.procs");
+        join_agents(&path).expect("a real layout procs file");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap().trim(),
+            std::process::id().to_string()
+        );
+    }
+
+    #[test]
+    fn join_agents_refuses_a_foreign_path_without_creating_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let foreign = root.join("agents/cgroup.procs");
+        assert!(join_agents(&foreign).is_err());
+        assert!(!foreign.exists(), "the file is not created");
+        // Рядом нет корня раскладки: `control` и `cgroup.controllers` отсутствуют.
+        fs::create_dir_all(root.join("agents")).unwrap();
+        fs::write(&foreign, "1\n").unwrap();
+        assert!(join_agents(&foreign).is_err());
+        assert_eq!(
+            fs::read_to_string(&foreign).unwrap(),
+            "1\n",
+            "the file is not truncated"
+        );
+        assert!(join_agents(&root.join("cgroup.procs")).is_err());
+        assert!(join_agents(&root.join("agents/other")).is_err());
     }
 
     #[test]
@@ -380,59 +645,245 @@ mod tests {
         assert_eq!(mem_total_bytes("MemTotal: 100\n"), None);
     }
 
+    /// Настоящая cgroup: тест запускает себя временной пользовательской службой с
+    /// `DelegateSubgroup=control`, заводит раскладку, оставляет живого ребёнка в `agents`
+    /// и перезапускает службу. Это ровно тот перезапуск, который падал с `EBUSY`, когда
+    /// воркер включал контроллеры в собственной cgroup.
+    ///
+    /// По умолчанию не идёт: нужен живой пользовательский systemd 254 или новее.
+    /// Чужую службу тест не трогает: имя содержит pid, юнит временный и снимается в конце.
     #[test]
-    fn only_self_accepts_the_worker_alone() {
-        assert!(only_self("4242\n", 4242));
-        assert!(!only_self("", 4242), "an empty cgroup is not the worker");
-        assert!(!only_self("4242\n7\n", 4242));
-        assert!(!only_self("7\n", 4242));
-    }
-
-    /// Настоящая cgroup: тест перезапускает себя в отдельном делегированном scope через
-    /// `systemd-run --user` и проверяет раскладку. По умолчанию не идёт: нужен живой
-    /// пользовательский systemd и `XDG_RUNTIME_DIR`; чужую службу тест не трогает,
-    /// временный scope исчезает вместе с процессом.
-    #[test]
-    #[ignore = "needs a live user systemd (systemd-run --user)"]
-    fn real_delegated_scope_gets_the_layout() {
+    #[ignore = "needs a live user systemd with systemd 254 or newer (systemd-run --user)"]
+    fn real_service_restart_keeps_the_layout() {
         const CHILD: &str = "CANTERLOT_CGROUP_REAL_CHILD";
-        const TEST: &str = "machine::cgroup_isolation::tests::real_delegated_scope_gets_the_layout";
+        const STATE: &str = "CANTERLOT_CGROUP_REAL_STATE";
+        const SOCKET: &str = "CANTERLOT_CGROUP_REAL_SOCKET";
+        const TEST: &str =
+            "machine::cgroup_isolation::tests::real_service_restart_keeps_the_layout";
         if std::env::var_os(CHILD).is_some() {
-            let proc_self = fs::read_to_string("/proc/self/cgroup").unwrap();
-            let layout = setup(
-                &proc_self,
-                Path::new("/sys/fs/cgroup"),
-                std::process::id(),
-                64 << 20,
-                128 << 20,
-            )
-            .expect("a delegated scope");
-            assert!(layout.control.is_dir());
-            assert!(layout.agents.is_dir());
-            assert_eq!(
-                fs::read_to_string(layout.agents.join("memory.max"))
-                    .unwrap()
-                    .trim(),
-                (128 << 20).to_string()
-            );
+            child_of_real_service(&real_state(), &real_socket());
             return;
         }
-        let name = format!("canterlot-cgroup-test-{}", std::process::id());
-        let status = std::process::Command::new("systemd-run")
-            .args([
-                "--user",
-                "--scope",
-                "--unit",
-                &name,
-                "-p",
-                "Delegate=yes",
-                "--",
-            ])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--ignored", "--nocapture"])
-            .env(CHILD, "1")
-            .status()
-            .expect("systemd-run");
-        assert!(status.success(), "the delegated scope run failed");
+
+        let state = tempfile::Builder::new()
+            .prefix("cg561")
+            .tempdir_in("/tmp")
+            .expect("state directory");
+        let socket_path = state.path().join("ready.sock");
+        let listener = Arc::new(UnixListener::bind(&socket_path).expect("ready socket"));
+        let name = format!("canterlot-test-561-{}", std::process::id());
+        let unit = format!("{name}.service");
+        let mut cleanup = Cleanup {
+            name: name.clone(),
+            unit: unit.clone(),
+            supervisor: None,
+        };
+
+        let started = systemd_command(
+            "systemd-run",
+            &[
+                "--user".to_owned(),
+                format!("--unit={name}"),
+                "--property=Type=exec".to_owned(),
+                "--property=Delegate=memory pids".to_owned(),
+                "--property=DelegateSubgroup=control".to_owned(),
+                "--property=KillMode=process".to_owned(),
+                "--property=OOMPolicy=continue".to_owned(),
+                format!("--setenv={CHILD}=1"),
+                format!("--setenv={STATE}={}", state.path().display()),
+                format!("--setenv={SOCKET}={}", socket_path.display()),
+                "--".to_owned(),
+                std::env::current_exe()
+                    .expect("test binary")
+                    .display()
+                    .to_string(),
+                "--exact".to_owned(),
+                TEST.to_owned(),
+                "--ignored".to_owned(),
+                "--nocapture".to_owned(),
+            ],
+        );
+        assert!(started, "systemd-run --user start failed");
+
+        let first = Ready::parse(&listen_for_ready(&listener));
+        cleanup.supervisor = Some(first.supervisor);
+        assert!(
+            Path::new(&format!("/proc/{}", first.supervisor)).exists(),
+            "the supervisor is alive after start"
+        );
+
+        assert!(
+            user_systemctl(&["restart", &unit]),
+            "restart with a live supervisor in agents failed"
+        );
+        let second = Ready::parse(&listen_for_ready(&listener));
+        assert_ne!(
+            first.main, second.main,
+            "systemd started a new main process"
+        );
+        assert_eq!(
+            first.supervisor, second.supervisor,
+            "the supervisor in agents survived the restart"
+        );
+
+        let agents = PathBuf::from(&second.agents);
+        assert_eq!(
+            fs::read_to_string(agents.join("cgroup.procs"))
+                .unwrap()
+                .trim(),
+            second.supervisor.to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(agents.join("memory.high"))
+                .unwrap()
+                .trim(),
+            (64 << 20).to_string()
+        );
+        assert_eq!(
+            fs::read_to_string(agents.join("memory.max"))
+                .unwrap()
+                .trim(),
+            (128 << 20).to_string()
+        );
+    }
+
+    /// Временная служба и её ребёнок снимаются при любом исходе теста.
+    struct Cleanup {
+        name: String,
+        unit: String,
+        supervisor: Option<u32>,
+    }
+
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = user_systemctl(&["stop", &self.unit]);
+            if let Some(pid) = self.supervisor
+                && let Some(pid) = rustix::process::Pid::from_raw(pid as i32)
+            {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+            let _ = user_systemctl(&["reset-failed", &self.name]);
+        }
+    }
+
+    #[derive(Debug)]
+    struct Ready {
+        main: u32,
+        supervisor: u32,
+        agents: String,
+    }
+
+    impl Ready {
+        fn parse(text: &str) -> Self {
+            let mut main = 0;
+            let mut supervisor = 0;
+            let mut agents = String::new();
+            for line in text.lines() {
+                if let Some(value) = line.strip_prefix("main ") {
+                    main = value.trim().parse().expect("main pid");
+                } else if let Some(value) = line.strip_prefix("supervisor ") {
+                    supervisor = value.trim().parse().expect("supervisor pid");
+                } else if let Some(value) = line.strip_prefix("agents ") {
+                    agents = value.trim().to_owned();
+                }
+            }
+            Self {
+                main,
+                supervisor,
+                agents,
+            }
+        }
+    }
+
+    fn real_state() -> PathBuf {
+        PathBuf::from(std::env::var_os("CANTERLOT_CGROUP_REAL_STATE").expect("state path"))
+    }
+
+    fn real_socket() -> PathBuf {
+        PathBuf::from(std::env::var_os("CANTERLOT_CGROUP_REAL_SOCKET").expect("socket path"))
+    }
+
+    /// Тело временной службы: завести раскладку, при первом запуске оставить ребёнка в
+    /// `agents`, сообщить о готовности и ждать остановки юнита.
+    fn child_of_real_service(state: &Path, socket: &Path) {
+        let proc_self = fs::read_to_string("/proc/self/cgroup").unwrap();
+        let layout = setup(
+            &RealCgroupFs,
+            &proc_self,
+            Path::new("/sys/fs/cgroup"),
+            64 << 20,
+            128 << 20,
+        )
+        .expect("a service with DelegateSubgroup=control");
+        let marker = state.join("supervisor.pid");
+        let supervisor = match fs::read_to_string(&marker)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+        {
+            Some(pid) => pid,
+            None => {
+                // Ребёнок — стенд: его pid проверяет внешний тест, а убивает он же.
+                #[allow(clippy::zombie_processes)]
+                let child = std::process::Command::new("/bin/sleep")
+                    .arg("600")
+                    .spawn()
+                    .expect("sleep");
+                fs::write(layout.agents_procs(), child.id().to_string()).expect("join agents");
+                fs::write(&marker, child.id().to_string()).expect("marker");
+                child.id()
+            }
+        };
+        let mut stream = UnixStream::connect(socket).expect("ready socket");
+        use std::io::Write;
+        let _ = writeln!(stream, "main {}", std::process::id());
+        let _ = writeln!(stream, "supervisor {supervisor}");
+        let _ = writeln!(stream, "agents {}", layout.agents.display());
+        drop(stream);
+        // Главный процесс службы живёт, пока тест не остановит юнит: SIGTERM его снимет.
+        loop {
+            std::thread::park();
+        }
+    }
+
+    /// Ждём сообщение службы: сокет уже связан, служба подключается к нему сама.
+    /// Приём идёт в отдельном потоке, чтобы молчащая служба не держала тест вечно.
+    fn listen_for_ready(listener: &Arc<UnixListener>) -> String {
+        use std::io::Read;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = Arc::clone(listener);
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut text = String::new();
+            if stream.read_to_string(&mut text).is_ok() {
+                let _ = tx.send(text);
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(30))
+            .expect("the service does not report ready")
+    }
+
+    /// `systemctl --user` и `systemd-run --user` для теста; чужую службу не трогаем.
+    fn systemd_command(program: &str, arguments: &[String]) -> bool {
+        let mut command = std::process::Command::new(program);
+        command.args(arguments);
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            // Тест запускают и из окружения без сеанса: пользовательский менеджер живёт
+            // по обычному пути, его достаточно назвать.
+            let uid = rustix::process::getuid().as_raw();
+            let runtime = PathBuf::from(format!("/run/user/{uid}"));
+            if runtime.is_dir() {
+                command.env("XDG_RUNTIME_DIR", runtime);
+            }
+        }
+        command.status().is_ok_and(|status| status.success())
+    }
+
+    fn user_systemctl(arguments: &[&str]) -> bool {
+        let mut with_user = vec!["--user".to_owned()];
+        with_user.extend(arguments.iter().map(|arg| (*arg).to_owned()));
+        systemd_command("systemctl", &with_user)
     }
 }
