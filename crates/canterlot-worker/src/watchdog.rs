@@ -11,6 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Поворот главного цикла дольше этого — задержка, о которой стоит сказать заранее:
+/// до срабатывания сторожа остаётся ещё несколько таких поворотов.
+pub const LOOP_LAG_WARN: Duration = Duration::from_secs(10);
+
 pub struct SystemdWatchdog {
     socket: Option<UnixDatagram>,
     target: Option<PathBuf>,
@@ -18,6 +22,102 @@ pub struct SystemdWatchdog {
     /// главного цикла, пока пинг всё ещё заметно чаще `WatchdogSec`.
     ping_interval: Option<Duration>,
     last_ping: Option<Instant>,
+    lag: LoopLag,
+}
+
+/// Что случилось с задержкой на этом повороте. Отдельно от журнала, чтобы проверять
+/// прибор по неподвижным часам, без подписчика на `tracing`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LagEvent {
+    /// Начался эпизод: поворот занял больше порога.
+    Warned { lag: Duration, max: Duration },
+    /// Очередной поворот уложился в порог, эпизод закончился.
+    Recovered { lag: Duration, max: Duration },
+}
+
+/// Задержка между поворотами главного цикла: сторож шлёт `WATCHDOG=1` только из него,
+/// поэтому «цикл не поворачивался» и «пинга не было» — одно и то же событие. Журнал
+/// задержек даёт картину до того, как сторож перезапустит службу по-настоящему зависший
+/// цикл; сам пинг на отдельный поток не переезжает.
+pub struct LoopLag {
+    warn_after: Duration,
+    last: Option<Instant>,
+    in_episode: bool,
+    last_lag: Duration,
+    max_lag: Duration,
+}
+
+impl LoopLag {
+    pub fn new(warn_after: Duration) -> Self {
+        Self {
+            warn_after,
+            last: None,
+            in_episode: false,
+            last_lag: Duration::ZERO,
+            max_lag: Duration::ZERO,
+        }
+    }
+
+    /// Новый отсчёт (после `READY=1`): длинный старт до первого поворота не эпизод.
+    pub fn reset(&mut self) {
+        self.last = None;
+        self.in_episode = false;
+    }
+
+    /// Отметка поворота с часами снаружи: тесты подают неподвижные `Instant`.
+    pub fn beat_at(&mut self, now: Instant) -> Option<LagEvent> {
+        let previous = self.last.replace(now)?;
+        let lag = now.saturating_duration_since(previous);
+        self.last_lag = lag;
+        self.max_lag = self.max_lag.max(lag);
+        if lag >= self.warn_after {
+            // Один эпизод — одна строка: длинная серия медленных поворотов не топит журнал.
+            if self.in_episode {
+                return None;
+            }
+            self.in_episode = true;
+            return Some(LagEvent::Warned {
+                lag,
+                max: self.max_lag,
+            });
+        }
+        if self.in_episode {
+            self.in_episode = false;
+            return Some(LagEvent::Recovered {
+                lag,
+                max: self.max_lag,
+            });
+        }
+        None
+    }
+
+    pub fn beat(&mut self) {
+        let Some(event) = self.beat_at(Instant::now()) else {
+            return;
+        };
+        let (kind, lag, max) = match event {
+            LagEvent::Warned { lag, max } => ("worker_loop_lag", lag, max),
+            LagEvent::Recovered { lag, max } => ("worker_loop_lag_recovered", lag, max),
+        };
+        tracing::warn!(
+            kind,
+            lag_ms = millis(lag),
+            max_lag_ms = millis(max),
+            "main loop turn took too long"
+        );
+    }
+
+    pub fn last_lag(&self) -> Duration {
+        self.last_lag
+    }
+
+    pub fn max_lag(&self) -> Duration {
+        self.max_lag
+    }
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 impl SystemdWatchdog {
@@ -40,6 +140,7 @@ impl SystemdWatchdog {
             target,
             ping_interval: watchdog_period.map(|period| period / 4),
             last_ping: None,
+            lag: LoopLag::new(LOOP_LAG_WARN),
         }
     }
 
@@ -47,10 +148,14 @@ impl SystemdWatchdog {
     pub fn ready(&mut self) {
         self.notify("READY=1");
         self.last_ping = None;
+        self.lag.reset();
     }
 
     /// Пинг из главного цикла; чаще четверти `WATCHDOG_USEC` не отправляется.
+    /// Отметка поворота ставится всегда, даже без `NOTIFY_SOCKET`: задержки видны и при
+    /// ручном запуске, и в тестах.
     pub fn ping(&mut self) {
+        self.lag.beat();
         let Some(interval) = self.ping_interval else {
             return;
         };
@@ -196,5 +301,97 @@ mod tests {
         let mut watchdog = SystemdWatchdog::new(None, Some(Duration::from_millis(20)));
         watchdog.ready();
         watchdog.ping();
+    }
+
+    /// Часы неподвижны: Instant::now() — только точка отсчёта, ожиданий нет.
+    fn base() -> Instant {
+        Instant::now()
+    }
+
+    #[test]
+    fn loop_lag_warns_once_per_episode_and_reports_recovery() {
+        let start = base();
+        let mut lag = LoopLag::new(Duration::from_secs(10));
+        assert_eq!(
+            lag.beat_at(start),
+            None,
+            "the first beat has no previous turn"
+        );
+        assert_eq!(lag.beat_at(start + Duration::from_secs(3)), None);
+
+        let event = lag
+            .beat_at(start + Duration::from_secs(25))
+            .expect("slow turn");
+        assert_eq!(
+            event,
+            LagEvent::Warned {
+                lag: Duration::from_secs(22),
+                max: Duration::from_secs(22),
+            }
+        );
+        assert_eq!(
+            lag.beat_at(start + Duration::from_secs(26)),
+            Some(LagEvent::Recovered {
+                lag: Duration::from_secs(1),
+                max: Duration::from_secs(22),
+            }),
+            "the first fast turn closes the episode"
+        );
+        assert_eq!(
+            lag.beat_at(start + Duration::from_secs(27)),
+            None,
+            "a closed episode is not reported again"
+        );
+    }
+
+    #[test]
+    fn loop_lag_reports_one_line_for_a_run_of_slow_turns() {
+        let start = base();
+        let mut lag = LoopLag::new(Duration::from_secs(10));
+        lag.beat_at(start);
+        let mut warned = 0;
+        let mut now = start;
+        for _ in 0..5 {
+            now += Duration::from_secs(12);
+            if matches!(lag.beat_at(now), Some(LagEvent::Warned { .. })) {
+                warned += 1;
+            }
+        }
+        assert_eq!(warned, 1, "one episode, one warning");
+        assert_eq!(lag.max_lag(), Duration::from_secs(12));
+        assert_eq!(lag.last_lag(), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn loop_lag_threshold_is_inclusive_and_the_maximum_keeps_the_worst_turn() {
+        let start = base();
+        let mut lag = LoopLag::new(Duration::from_secs(10));
+        lag.beat_at(start);
+        assert_eq!(
+            lag.beat_at(start + Duration::from_secs(10)),
+            Some(LagEvent::Warned {
+                lag: Duration::from_secs(10),
+                max: Duration::from_secs(10),
+            }),
+            "a turn of exactly the threshold is a lag"
+        );
+        lag.beat_at(start + Duration::from_secs(11));
+        lag.beat_at(start + Duration::from_secs(40));
+        assert_eq!(lag.max_lag(), Duration::from_secs(29));
+    }
+
+    #[test]
+    fn loop_lag_reset_drops_the_baseline_but_keeps_the_worst_turn() {
+        let start = base();
+        let mut lag = LoopLag::new(Duration::from_secs(10));
+        lag.beat_at(start);
+        lag.beat_at(start + Duration::from_secs(30));
+        lag.reset();
+        assert_eq!(
+            lag.beat_at(start + Duration::from_secs(300)),
+            None,
+            "the gap before the new baseline is not an episode"
+        );
+        assert_eq!(lag.max_lag(), Duration::from_secs(30));
     }
 }

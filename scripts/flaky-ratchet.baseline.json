@@ -50,6 +50,12 @@
         "reason": "проверки срока выгрузки: ждём истечения idle_unload и повторного прогрева"
       }
     },
+    "crates/canterlot-worker/src/watchdog.rs": {
+      "rust_clock": {
+        "count": 1,
+        "reason": "прибор задержки главного цикла проверяется по неподвижным часам: Instant::now() — только точка отсчёта, ожиданий нет"
+      }
+    },
     "crates/canterlot-worker/tests/it/carrier.rs": {
       "rust_clock": {
         "count": 1,
@@ -260,6 +266,9 @@
     "crates/canterlot-worker/src/supervisor/run.rs": {
       "rust_clock": 5,
       "rust_sleep": 1
+    },
+    "crates/canterlot-worker/src/watchdog.rs": {
+      "rust_clock": 1
     },
     "crates/canterlot-worker/tests/it/adapter.rs": {
       "rust_clock": 3
