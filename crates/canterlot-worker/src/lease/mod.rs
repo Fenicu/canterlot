@@ -43,8 +43,10 @@ pub fn budget(nproc: u32, weight: u32, slots: u32) -> u32 {
 
 /// Предел сборки одной сессии, когда `[execution].build_jobs` не задан. Две сессии с таким
 /// пределом не займут больше половины машины, а очередь делит ядра между слотами.
+/// Потолок в шесть: инцидент 07.12 был по памяти, и на 36 ядрах две сессии по девять
+/// сборок уводили машину в своп; шесть — это уже двенадцать одновременных сборок.
 pub fn build_jobs_default(nproc: u32, slots: u32) -> u32 {
-    (nproc / (2 * slots.max(1))).max(2)
+    (nproc / (2 * slots.max(1))).clamp(2, 6)
 }
 
 /// Воркеры Playwright: `max(1, (nproc / 2) * weight / slots)`.
@@ -224,7 +226,13 @@ mod tests {
 
     #[test]
     fn build_jobs_default_keeps_two_sessions_under_half_the_machine() {
-        assert_eq!(build_jobs_default(36, 2), 9);
+        assert_eq!(
+            build_jobs_default(36, 2),
+            6,
+            "the incident machine must not get nine jobs per session"
+        );
+        assert_eq!(build_jobs_default(96, 2), 6, "the ceiling holds");
+        assert_eq!(build_jobs_default(12, 2), 3);
         assert_eq!(build_jobs_default(8, 2), 2);
         assert_eq!(build_jobs_default(4, 8), 2, "never below two jobs");
         assert_eq!(
