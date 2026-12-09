@@ -21437,6 +21437,7 @@
           "limits_mismatch",
           "harness_unknown",
           "model_unknown",
+          "model_not_in_catalog",
           "effort_not_allowed",
           "permission_mode_unknown",
           "codex_sandbox_unavailable",
@@ -21564,6 +21565,14 @@
             "format": "int32",
             "description": "Предел записей домена (`domain_full`).",
             "minimum": 0
+          },
+          "machine": {
+            "type": "string",
+            "description": "Машина отказа `model_not_in_catalog`."
+          },
+          "model": {
+            "type": "string",
+            "description": "Модель отказа `model_not_in_catalog`."
           },
           "nearest_reset": {
             "type": "string",

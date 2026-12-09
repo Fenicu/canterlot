@@ -523,7 +523,11 @@ async fn apply(
                 "codex_sandbox_unavailable",
                 "Песочница Codex недоступна на этой машине: смените режим сессии".into(),
             ),
-            E::NotFound | E::ModelUnknown | E::EffortNotAllowed | E::PermissionModeUnknown => {
+            E::NotFound
+            | E::ModelUnknown
+            | E::ModelNotInCatalog { .. }
+            | E::EffortNotAllowed
+            | E::PermissionModeUnknown => {
                 return Err(Status::internal("settings apply failed"));
             }
             E::Db(_) => return Err(Status::internal("database")),

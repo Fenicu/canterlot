@@ -123,6 +123,9 @@ pub enum CreateError {
     HarnessUnknown,
     #[error("model unknown")]
     ModelUnknown,
+    /// Модели нет в текущем каталоге машины: её провайдер выключен в «Модели OpenCode».
+    #[error("model {model} is not in the catalog of machine {machine}")]
+    ModelNotInCatalog { model: String, machine: Uuid },
     #[error("effort not allowed")]
     EffortNotAllowed,
     #[error("permission mode unknown")]
@@ -1680,15 +1683,28 @@ pub(crate) async fn create_in_tx(
         }
     }
     let models: Value = h.try_get("models")?;
-    let model = models
+    let listed = models
         .as_array()
-        .and_then(|ms| ms.iter().find(|m| m["id"] == req.model))
-        .ok_or(CreateError::ModelUnknown)?;
-    if !model["efforts"]
-        .as_array()
-        .is_some_and(|es| es.iter().any(|e| e == &req.effort))
-    {
-        return Err(CreateError::EffortNotAllowed);
+        .and_then(|ms| ms.iter().find(|m| m["id"] == req.model));
+    match listed {
+        Some(model) => {
+            if !model["efforts"]
+                .as_array()
+                .is_some_and(|es| es.iter().any(|e| e == &req.effort))
+            {
+                return Err(CreateError::EffortNotAllowed);
+            }
+        }
+        // Пустой каталог ничего не запрещает: воркер ещё не отчитался о моделях.
+        None if req.harness == "opencode"
+            && crate::opencode_catalog::model_allowed(&models, &req.model) => {}
+        None if req.harness == "opencode" => {
+            return Err(CreateError::ModelNotInCatalog {
+                model: req.model.clone(),
+                machine: req.machine_id,
+            });
+        }
+        None => return Err(CreateError::ModelUnknown),
     }
     let permission = req
         .permission_mode
@@ -2109,6 +2125,9 @@ pub enum SettingsError {
     NotFound,
     #[error("model unknown")]
     ModelUnknown,
+    /// Модели нет в текущем каталоге машины: её провайдер выключен в «Модели OpenCode».
+    #[error("model {model} is not in the catalog of machine {machine}")]
+    ModelNotInCatalog { model: String, machine: Uuid },
     #[error("capability missing")]
     CapabilityMissing,
     #[error("effort not allowed")]
@@ -2185,7 +2204,16 @@ pub async fn change_settings(
         let models: Option<Value> = row.try_get("models")?;
         let listed = models.as_ref().and_then(Value::as_array).and_then(|v| v.iter().find(|v| v["id"] == model));
         // Модель уже убрана из каталога, но сессия на ней живёт: выбрать её заново нельзя, менять остальное можно.
-        if listed.is_none() && pending.get("model").is_some() { return Err(SettingsError::ModelUnknown); }
+        if listed.is_none() && pending.get("model").is_some() {
+            let harness: String = row.try_get("harness")?;
+            if harness != "opencode" {
+                return Err(SettingsError::ModelUnknown);
+            }
+            let allowed = models.as_ref().is_none_or(|models| crate::opencode_catalog::model_allowed(models, &model));
+            if !allowed {
+                return Err(SettingsError::ModelNotInCatalog { model, machine: row.try_get("machine_id")? });
+            }
+        }
         if let Some(m) = listed && !m["efforts"].as_array().is_some_and(|v| v.iter().any(|v| v == &effort)) { return Err(SettingsError::EffortNotAllowed); }
         if needs_missing_sandbox(&row.try_get::<String, _>("harness")?, &permission, row.try_get::<Option<&str>, _>("sandbox_unavailable")?.unwrap_or_default()) { return Err(SettingsError::CodexSandboxUnavailable); }
         let modes: Option<Value> = row.try_get("permission_modes")?;

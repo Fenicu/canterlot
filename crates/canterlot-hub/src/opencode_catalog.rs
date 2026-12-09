@@ -136,6 +136,14 @@ impl OpenCodeSetting {
     }
 }
 
+/// Модель есть в каталоге харнесса (`machine_harnesses.models`). Пустой каталог или его
+/// отсутствие ничего не запрещают: воркер ещё не отчитался, и отказывать вслепую нельзя.
+pub fn model_allowed(models: &serde_json::Value, model: &str) -> bool {
+    models.as_array().is_none_or(|list| {
+        list.is_empty() || list.iter().any(|entry| entry["id"].as_str() == Some(model))
+    })
+}
+
 /// Провайдер машины, чьи модели отдаёт OpenCode.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 pub struct OpenCodeProvider {

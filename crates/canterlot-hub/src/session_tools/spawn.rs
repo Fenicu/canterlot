@@ -423,6 +423,7 @@ fn create_error(error: CreateError) -> ToolError {
         CreateError::CodexSandboxUnavailable => ToolErrorCode::CodexSandboxUnavailable,
         CreateError::HarnessUnknown => ToolErrorCode::HarnessUnknown,
         CreateError::ModelUnknown => ToolErrorCode::ModelUnknown,
+        CreateError::ModelNotInCatalog { .. } => ToolErrorCode::ModelNotInCatalog,
         CreateError::EffortNotAllowed => ToolErrorCode::EffortNotAllowed,
         CreateError::ProfileUnknown => ToolErrorCode::ProfileUnknown,
         CreateError::WorkdirNotAllowed | CreateError::ResumeHarnessUnsupported => {
@@ -444,6 +445,7 @@ fn create_error(error: CreateError) -> ToolError {
 
 /// Каталог харнесса на машине родителя.
 pub(crate) struct Catalog {
+    machine: Uuid,
     models: Vec<Value>,
     modes: Vec<Value>,
     /// `sandbox_unavailable` харнесса: пусто — песочница работает.
@@ -467,6 +469,7 @@ impl Catalog {
         let (models, modes, sandbox_unavailable) =
             row.ok_or_else(|| ToolError::new(ToolErrorCode::HarnessUnknown))?;
         Ok(Self {
+            machine,
             models: models.as_array().cloned().unwrap_or_default(),
             modes: modes.as_array().cloned().unwrap_or_default(),
             sandbox_unavailable,
@@ -495,14 +498,34 @@ impl Catalog {
                 ToolErrorCode::ModelUnknown,
                 catalog::ambiguous_message(requested.unwrap_or_default(), harness, &ids),
             )),
-            Err(catalog::ResolveError::Unknown) => Err(ToolError::with_message(
-                ToolErrorCode::ModelUnknown,
-                catalog::unknown_message(
-                    requested.unwrap_or(whitelist::DEFAULT_MODEL),
-                    harness,
-                    &models,
-                ),
-            )),
+            Err(catalog::ResolveError::Unknown) => {
+                // Для OpenCode каталог машины и есть список допустимых идентификаторов:
+                // отдельный код говорит, что модель выключена в «Модели OpenCode».
+                let code = if harness == "opencode" && !self.models.is_empty() {
+                    ToolErrorCode::ModelNotInCatalog
+                } else {
+                    ToolErrorCode::ModelUnknown
+                };
+                Err(ToolError::with_message(
+                    code,
+                    match code {
+                        ToolErrorCode::ModelNotInCatalog => format!(
+                            "{} Machine {}.",
+                            catalog::unknown_message(
+                                requested.unwrap_or(whitelist::DEFAULT_MODEL),
+                                harness,
+                                &models,
+                            ),
+                            self.machine
+                        ),
+                        _ => catalog::unknown_message(
+                            requested.unwrap_or(whitelist::DEFAULT_MODEL),
+                            harness,
+                            &models,
+                        ),
+                    },
+                ))
+            }
         }
     }
 

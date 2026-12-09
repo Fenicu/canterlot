@@ -1172,9 +1172,10 @@ async fn dispatch(
         // Ожидающая смена модели уходит с вводом при выдаче (delivery::dispatch),
         // поэтому окна проверяются по ней, если она есть: решение и выдача
         // читают одну и ту же строку под одним замком очереди и не расходятся.
-        let fresh: Option<String> = sqlx::query_scalar(
+        let fresh: Option<(String, bool)> = sqlx::query_as(
             "select case when $2 then c.model
-                        else coalesce(nullif(c.pending_settings->>'model', ''), c.model) end
+                        else coalesce(nullif(c.pending_settings->>'model', ''), c.model) end,
+                    not $2 and coalesce(c.pending_settings->>'model', '') <> ''
                    from conversations c where c.id = $1",
         )
         .bind(conversation_id)
@@ -1186,9 +1187,31 @@ async fn dispatch(
         .await
         .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
         .map_err(fail)?;
-        if let Some(model) = fresh
+        if let Some((model, pending)) = fresh
             && !model.is_empty()
         {
+            // Выбранную модель проверяем по каталогу машины: она могла уйти из него
+            // после смены настроек. Действующую модель жившей сессии не трогаем.
+            if pending && executor.harness == "opencode" {
+                let models: Option<Value> = sqlx::query_scalar(
+                    "select models from machine_harnesses where machine_id=$1 and harness=$2",
+                )
+                .bind(schedule_machine)
+                .bind(&executor.harness)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
+                .map_err(fail)?;
+                if let Some(models) = models
+                    && !crate::opencode_catalog::model_allowed(&models, &model)
+                {
+                    let _ = tx.rollback().await;
+                    return Err(fail(Skip::new(
+                        RunState::SkippedPrecheck,
+                        "model_not_in_catalog",
+                    )));
+                }
+            }
             executor.model = model;
         }
     }

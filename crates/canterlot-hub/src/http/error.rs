@@ -143,6 +143,7 @@ error_codes! {
     LimitsMismatch => "limits_mismatch", 409, Browser, Never, "Лимиты вложений машины не совпадают";
     HarnessUnknown => "harness_unknown", 422, Browser, Never, "Харнесс отсутствует в каталоге машины";
     ModelUnknown => "model_unknown", 422, Browser, Never, "Модель отсутствует в каталоге харнесса";
+    ModelNotInCatalog => "model_not_in_catalog", 409, Browser, Never, "Модели нет в каталоге машины";
     EffortNotAllowed => "effort_not_allowed", 422, Browser, Never, "Усилие недоступно для модели";
     PermissionModeUnknown => "permission_mode_unknown", 422, Browser, Never, "Режим разрешений отсутствует в каталоге";
     CodexSandboxUnavailable => "codex_sandbox_unavailable", 409, Browser, Never, "Песочница Codex недоступна на этой машине: режим «только чтение» и боковой чат выключены";
@@ -385,6 +386,13 @@ impl From<crate::conversations::SettingsError> for ApiError {
         Self::new(match error {
             E::NotFound => ErrorCode::NotFound,
             E::ModelUnknown => ErrorCode::ModelUnknown,
+            E::ModelNotInCatalog { model, machine } => {
+                return Self::new(ErrorCode::ModelNotInCatalog).with_details(ErrorDetails {
+                    model: Some(model),
+                    machine: Some(machine.to_string()),
+                    ..Default::default()
+                });
+            }
             E::CapabilityMissing => ErrorCode::CapabilityMissing,
             E::EffortNotAllowed => ErrorCode::EffortNotAllowed,
             E::PermissionModeUnknown => ErrorCode::PermissionModeUnknown,
@@ -518,6 +526,14 @@ pub struct ErrorDetails {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub detail: Option<String>,
+    /// Модель отказа `model_not_in_catalog`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub model: Option<String>,
+    /// Машина отказа `model_not_in_catalog`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub machine: Option<String>,
 }
 
 impl ErrorDetails {
@@ -790,6 +806,13 @@ impl From<crate::conversations::CreateError> for ApiError {
             E::CapabilityMissing => ErrorCode::CapabilityMissing,
             E::HarnessUnknown => ErrorCode::HarnessUnknown,
             E::ModelUnknown => ErrorCode::ModelUnknown,
+            E::ModelNotInCatalog { model, machine } => {
+                return Self::new(ErrorCode::ModelNotInCatalog).with_details(ErrorDetails {
+                    model: Some(model),
+                    machine: Some(machine.to_string()),
+                    ..Default::default()
+                });
+            }
             E::EffortNotAllowed => ErrorCode::EffortNotAllowed,
             E::PermissionModeUnknown => ErrorCode::PermissionModeUnknown,
             E::CodexSandboxUnavailable => ErrorCode::CodexSandboxUnavailable,

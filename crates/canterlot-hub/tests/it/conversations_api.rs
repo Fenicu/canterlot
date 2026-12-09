@@ -112,6 +112,23 @@ impl Fixture {
     fn body(&self) -> Value {
         json!({"machine_id":self.machine,"harness":"synthetic","workdir":"/tmp/w","model":"synthetic-small","effort":"high"})
     }
+    /// Каталог OpenCode на машине: модели, которые воркер отобрал настройкой.
+    async fn opencode_catalog(&self, models: Value) {
+        sqlx::query(
+            "insert into machine_harnesses(machine_id,harness,provider,title,permission_modes,models)
+             values($1,'opencode','opencode','OpenCode',$2,$3)
+             on conflict (machine_id,harness) do update set models=excluded.models,permission_modes=excluded.permission_modes",
+        )
+        .bind(self.machine)
+        .bind(json!(["bypass"]))
+        .bind(models)
+        .execute(&self.pool)
+        .await
+        .unwrap();
+    }
+    fn opencode_body(&self, model: &str) -> Value {
+        json!({"machine_id":self.machine,"harness":"opencode","workdir":"/tmp/w","model":model,"effort":"high"})
+    }
     async fn request(&self, method: Method, path: &str, body: Option<Value>, status: u16) -> Value {
         let r = self
             .client
@@ -254,6 +271,116 @@ async fn create_validates_against_machine_catalog_with_distinct_codes(f: &mut Fi
         0
     );
 }
+async fn opencode_start_outside_the_machine_catalog_is_refused(f: &mut Fixture) {
+    f.opencode_catalog(json!([opencode_model("opencode-go/known")]))
+        .await;
+    let before: i64 = sqlx::query_scalar("select count(*) from conversations")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let refused = f
+        .request(
+            Method::POST,
+            "/api/v1/conversations",
+            Some(f.opencode_body("opencode-go/outside")),
+            409,
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], "model_not_in_catalog");
+    assert_eq!(refused["error"]["details"]["model"], "opencode-go/outside");
+    assert_eq!(
+        refused["error"]["details"]["machine"],
+        f.machine.to_string()
+    );
+    let after: i64 = sqlx::query_scalar("select count(*) from conversations")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(after, before, "отказ ничего не создаёт");
+}
+
+async fn opencode_start_inside_the_machine_catalog_works(f: &mut Fixture) {
+    f.opencode_catalog(json!([opencode_model("opencode-go/known")]))
+        .await;
+    f.request(
+        Method::POST,
+        "/api/v1/conversations",
+        Some(f.opencode_body("opencode-go/known")),
+        201,
+    )
+    .await;
+}
+
+async fn opencode_start_with_no_catalog_is_not_blocked(f: &mut Fixture) {
+    f.opencode_catalog(json!([])).await;
+    f.request(
+        Method::POST,
+        "/api/v1/conversations",
+        Some(f.opencode_body("opencode-go/never-reported")),
+        201,
+    )
+    .await;
+}
+
+async fn opencode_model_switch_outside_the_catalog_is_refused(f: &mut Fixture) {
+    f.opencode_catalog(json!([opencode_model("opencode-go/known")]))
+        .await;
+    let id = f
+        .create(json!({"harness":"opencode","model":"opencode-go/known"}))
+        .await;
+    let refused = f
+        .request(
+            Method::PATCH,
+            &format!("/api/v1/conversations/{id}/settings"),
+            Some(json!({"model":"opencode-go/outside"})),
+            409,
+        )
+        .await;
+    assert_eq!(refused["error"]["code"], "model_not_in_catalog");
+    assert_eq!(refused["error"]["details"]["model"], "opencode-go/outside");
+}
+
+async fn opencode_settings_change_works_after_the_model_left_the_catalog(f: &mut Fixture) {
+    f.opencode_catalog(json!([opencode_model("opencode-go/known")]))
+        .await;
+    let id = f
+        .create(json!({"harness":"opencode","model":"opencode-go/known"}))
+        .await;
+    f.opencode_catalog(json!([opencode_model("opencode-go/other")]))
+        .await;
+    // Смена не модели: действующая модель вне каталога не мешает.
+    let changed = f
+        .patch_settings(id, json!({"permission_mode":"bypass"}))
+        .await;
+    assert_eq!(changed["effective"]["permission_mode"], "bypass");
+}
+
+async fn opencode_resume_after_the_model_left_the_catalog_works(f: &mut Fixture) {
+    use canterlot_hub::executions;
+    f.opencode_catalog(json!([opencode_model("opencode-go/known")]))
+        .await;
+    let id = f
+        .create(json!({"harness":"opencode","model":"opencode-go/known","start":true}))
+        .await;
+    f.opencode_catalog(json!([opencode_model("opencode-go/other")]))
+        .await;
+    sqlx::query("update executions set state='stopped',native_conversation_id='native-test' where conversation_id=$1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    testkit::seed_recorded_turn(&f.pool, id).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    executions::start_in_tx(&mut tx, f.owner, id, Uuid::now_v7())
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+}
+
+fn opencode_model(id: &str) -> Value {
+    json!({"id": id, "title": id, "efforts": ["low", "high"]})
+}
+
 async fn create_is_idempotent_by_key(f: &mut Fixture) {
     let a = f
         .client
@@ -2654,6 +2781,12 @@ async fn create_and_archive_cases() {
     let mut f = Fixture::new(canterlot_hub::testkit::db().await).await;
     run_cases!(&mut f, before = Fixture::reset;
         create_validates_against_machine_catalog_with_distinct_codes,
+        opencode_start_outside_the_machine_catalog_is_refused,
+        opencode_start_inside_the_machine_catalog_works,
+        opencode_start_with_no_catalog_is_not_blocked,
+        opencode_model_switch_outside_the_catalog_is_refused,
+        opencode_settings_change_works_after_the_model_left_the_catalog,
+        opencode_resume_after_the_model_left_the_catalog_works,
         create_is_idempotent_by_key,
         create_with_start_queues_start_execution_with_settings,
         new_conversation_has_queue_state_and_no_live_execution_hold,

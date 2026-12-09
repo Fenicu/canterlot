@@ -850,6 +850,24 @@ pub fn route(inputs: RouteInputs<'_>) -> Result<Decision, RouteError> {
             considered.push(skip(candidate, "skipped", "not available on this machine"));
             continue;
         };
+        // У OpenCode полный идентификатор и есть запись каталога: выключенный провайдер
+        // не должен доходить до запуска. Пустой каталог не судит, а короткое имя
+        // (семейство, `default`) канонизируется ниже.
+        if candidate.harness == "opencode"
+            && candidate.model.contains('/')
+            && !catalog.models.is_empty()
+            && !catalog
+                .models
+                .iter()
+                .any(|model| model.id == candidate.model)
+        {
+            considered.push(skip(
+                candidate,
+                "not_in_catalog",
+                format!("model {} is not in the machine catalog", candidate.model),
+            ));
+            continue;
+        }
         let resolved = match catalog.resolve_model(&candidate.model) {
             Some(model) => model,
             None => {
@@ -2088,6 +2106,65 @@ mod tests {
         assert_eq!(decision.expected_minutes, DEFAULT_EXPECTED_MINUTES);
         assert_eq!(decision.considered.len(), 1);
         assert_eq!(decision.considered[0].verdict, "chosen");
+    }
+
+    #[test]
+    fn candidate_outside_the_machine_catalog_is_skipped() {
+        let mut catalogs = catalogs();
+        catalogs
+            .get_mut("opencode")
+            .unwrap()
+            .models
+            .retain(|model| model.id != "opencode-go/deepseek-v4.1-flash");
+        let decision = route(RouteInputs {
+            policy: &policy(),
+            revision: 3,
+            whitelist: &entries(),
+            catalogs: &catalogs,
+            limits: &HashMap::new(),
+            live: &HashMap::new(),
+            stale: Duration::from_secs(1800),
+            now: now(),
+            request: &request("bugfix"),
+            bypass_limits: false,
+            schedule_rules: None,
+        })
+        .unwrap();
+        assert_eq!(decision.considered[0].verdict, "not_in_catalog");
+        assert_eq!(
+            decision.considered[0].model,
+            "opencode-go/deepseek-v4.1-flash"
+        );
+        assert_eq!(decision.model, "opencode-go/muse-spark-1.3-contributor");
+        assert_eq!(decision.considered[1].verdict, "chosen");
+    }
+
+    #[test]
+    fn an_empty_catalog_does_not_judge_a_candidate() {
+        let mut catalogs = catalogs();
+        catalogs.get_mut("opencode").unwrap().models.clear();
+        let considered = match route(RouteInputs {
+            policy: &policy(),
+            revision: 3,
+            whitelist: &entries(),
+            catalogs: &catalogs,
+            limits: &HashMap::new(),
+            live: &HashMap::new(),
+            stale: Duration::from_secs(1800),
+            now: now(),
+            request: &request("bugfix"),
+            bypass_limits: false,
+            schedule_rules: None,
+        }) {
+            Ok(decision) => decision.considered,
+            Err(RouteError::NoExecutor { considered, .. }) => considered,
+            Err(error) => panic!("unexpected route error: {error:?}"),
+        };
+        assert!(
+            !considered
+                .iter()
+                .any(|entry| entry.verdict == "not_in_catalog")
+        );
     }
 
     #[test]

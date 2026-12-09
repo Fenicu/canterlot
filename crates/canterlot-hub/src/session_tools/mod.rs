@@ -120,6 +120,8 @@ pub enum ToolErrorCode {
     SpawnDepthExceeded,
     HarnessUnknown,
     ModelUnknown,
+    /// Модели нет в каталоге машины: провайдер выключен в «Модели OpenCode».
+    ModelNotInCatalog,
     EffortNotAllowed,
     WorkdirNotAllowed,
     DomainMismatch,
@@ -178,7 +180,7 @@ pub enum ToolErrorCode {
 }
 
 impl ToolErrorCode {
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 54] = [
         Self::UnknownTool,
         Self::SessionNotFound,
         Self::ReadOnlySession,
@@ -187,6 +189,7 @@ impl ToolErrorCode {
         Self::SpawnDepthExceeded,
         Self::HarnessUnknown,
         Self::ModelUnknown,
+        Self::ModelNotInCatalog,
         Self::EffortNotAllowed,
         Self::WorkdirNotAllowed,
         Self::DomainMismatch,
@@ -244,6 +247,7 @@ impl ToolErrorCode {
             Self::SpawnDepthExceeded => "spawn_depth_exceeded",
             Self::HarnessUnknown => "harness_unknown",
             Self::ModelUnknown => "model_unknown",
+            Self::ModelNotInCatalog => "model_not_in_catalog",
             Self::EffortNotAllowed => "effort_not_allowed",
             Self::WorkdirNotAllowed => "workdir_not_allowed",
             Self::DomainMismatch => "domain_mismatch",
@@ -302,6 +306,7 @@ impl ToolErrorCode {
             Self::SpawnDepthExceeded => "Too many nested delegated sessions",
             Self::HarnessUnknown => "Unknown harness",
             Self::ModelUnknown => "Unknown model",
+            Self::ModelNotInCatalog => "The model is not in the catalog of this machine",
             Self::EffortNotAllowed => "This effort is not available for the model",
             Self::WorkdirNotAllowed => "This working directory is not allowed",
             Self::DomainMismatch => "The working directory belongs to another memory domain",
@@ -376,6 +381,9 @@ impl ToolErrorCode {
             Self::HarnessUnknown => "Pass harness claude_code, codex, opencode or pi.",
             Self::ModelUnknown => {
                 "Pass a catalog model id, or call route_preview to let the policy choose."
+            }
+            Self::ModelNotInCatalog => {
+                "Enable the model's provider in the machine OpenCode catalog, or pass another model."
             }
             Self::EffortNotAllowed => "Lower effort, or pass no effort for the model default.",
             Self::WorkdirNotAllowed => {
