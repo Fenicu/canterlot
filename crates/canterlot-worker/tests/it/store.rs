@@ -396,8 +396,9 @@ fn torn_tail_in_cj_waits_for_the_hub_cursor_before_writing() {
         "a lost tail must not renumber before the hub answers"
     );
     assert_eq!(store.accept_command(&cmd).unwrap(), Accept::Duplicate);
+    let cut = pending.last_intact_seq;
     store
-        .resolve_cj_truncation(TruncationDecision::Resume)
+        .resolve_cj_truncation(TruncationDecision::Resume, cut)
         .unwrap();
     // Восстановление, отложенное открытием, дописало отложенный `command_stored`.
     assert!(

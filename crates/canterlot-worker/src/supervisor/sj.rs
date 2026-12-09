@@ -599,6 +599,46 @@ mod tests {
         assert_eq!(Sj::create(root.path()).unwrap().acked_seq(), last);
     }
 
+    /// Ошибка записи с неудавшимся откатом оставляет оборванные байты записи, номер
+    /// которой не выдавался. `heal` открывает журнал заново и не ставит точку обрезки
+    /// на этот номер, поэтому следующая запись проходит, а не упирается в `Truncated`.
+    #[test]
+    fn heal_after_a_failed_rollback_resumes_without_a_truncation_marker() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let mut sj = Sj::create(root.path()).unwrap();
+        sj.append(filler(0)).unwrap();
+        sj.flush().unwrap();
+        assert_eq!(sj.last_seq(), 1);
+
+        let segment = std::fs::read_dir(root.path().join("sj"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "log"))
+            .unwrap();
+        // Недописанная запись 2, как после ошибки хранилища; откат её не убрал.
+        let mut torn = vec![0u8; 5];
+        torn[..4].copy_from_slice(&3u32.to_le_bytes());
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&segment)
+            .unwrap()
+            .write_all(&torn)
+            .unwrap();
+        // Запись и её откат отказывают: журнал требует переоткрытия, байты остаются.
+        std::fs::set_permissions(&segment, std::fs::Permissions::from_mode(0o400)).unwrap();
+        sj.append(filler(1)).unwrap();
+        assert!(sj.flush().is_err(), "the append and its rollback both fail");
+        std::fs::set_permissions(&segment, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        sj.append(filler(2)).unwrap();
+        sj.flush().unwrap();
+        assert_eq!(sj.journal.truncated_from(), None);
+        assert!(!root.path().join("sj").join("truncated").exists());
+        assert_eq!(sj.last_seq(), 3);
+    }
+
     /// Подтверждение хаба ложится в файл `ack` не на каждую запись, а по сроку:
     /// после падения хаб повторит хвост, а дубликаты пропустит по номеру записи.
     #[tokio::test(start_paused = true)]

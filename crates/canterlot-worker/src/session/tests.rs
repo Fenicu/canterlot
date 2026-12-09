@@ -11,6 +11,55 @@ fn test_runtime_dir_stays_inside_storage() {
     assert!(runtime.starts_with(root.path()));
 }
 
+/// Преflight не открывает журнал умершего сопровождения на запись: оборванный хвост
+/// остаётся, и объявление потерянного журнала по-прежнему видит снимок неполным.
+/// Иначе ввод, чья передача могла начаться, вернулся бы в очередь.
+#[test]
+fn the_preflight_scan_leaves_a_torn_dead_journal_incomplete() {
+    use canterlot_journal::{Journal, JournalId, JournalOptions};
+    use canterlot_proto::worker::v1::{InputTransmissionStarted, RecordBody, record_body};
+    use prost::Message;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sj = dir.path().join("sj");
+    let mut journal =
+        Journal::create(&sj, JournalId(Uuid::now_v7()), JournalOptions::default()).unwrap();
+    journal
+        .append(
+            &RecordBody {
+                body: Some(record_body::Body::TransmissionStarted(
+                    InputTransmissionStarted {
+                        command_id: "sent".into(),
+                        dispatch_attempt: 1,
+                        machine_time_ms: 1,
+                    },
+                )),
+            }
+            .encode_to_vec(),
+        )
+        .unwrap();
+    journal.append(b"next record").unwrap();
+    drop(journal);
+    let segment = sj.join(format!("seg-{:020}.log", 1));
+    let bytes = std::fs::read(&segment).unwrap();
+    std::fs::write(&segment, &bytes[..bytes.len() - 3]).unwrap();
+
+    let (_, _, cut, _, lost) = scan_dead_journal(&sj).unwrap().unwrap();
+    assert_eq!(cut, 1);
+    assert!(lost);
+    assert!(Journal::open_read_only(&sj).unwrap().incomplete());
+
+    // Сверка не восстанавливает хвост: снимок остаётся неполным и после неё.
+    canterlot_journal::resolve_truncation_at(&sj, cut, TruncationDecision::Resume).unwrap();
+    assert!(scan_dead_journal(&sj).unwrap().is_some());
+    assert!(Journal::open_read_only(&sj).unwrap().incomplete());
+
+    // Печать переживает рестарт: повторный скан её не трогает, снимок всё ещё неполон.
+    canterlot_journal::resolve_truncation_at(&sj, cut, TruncationDecision::Seal).unwrap();
+    assert!(scan_dead_journal(&sj).unwrap().is_none());
+    assert!(Journal::open_read_only(&sj).unwrap().incomplete());
+}
+
 #[test]
 fn hub_status_preserves_code_and_static_message() {
     for code in [

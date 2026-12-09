@@ -54,6 +54,9 @@ struct TruncationCandidate {
     last_intact_seq: u64,
     acked_seq: u64,
     dir: PathBuf,
+    /// Хвост действительно потерян (маркер, обрыв или порча), а не просто чистый конец
+    /// файла: без сверки старый хаб не отличит потерю от нормального рестарта.
+    cut: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,6 +450,7 @@ pub enum ErrorKind {
     StoreThread,
     Execution,
     Storage,
+    JournalSealUnsupported,
 }
 
 #[derive(Debug, Error)]
@@ -481,6 +485,10 @@ pub enum WorkerError {
     GenerationMismatch,
     #[error("hub and worker journal cursors diverged")]
     StateDivergence,
+    #[error("hub does not reconcile lost journal tails; updating the hub first is required")]
+    JournalSealUnsupported,
+    #[error("CJ is sealed; local recovery is required")]
+    CjSealed,
     #[error("invalid worker timers or credential metadata")]
     InvalidConfig,
 }
@@ -499,6 +507,8 @@ impl WorkerError {
             Self::RestoreGenerationChanged => ErrorKind::RestoreGenerationChanged,
             Self::GenerationMismatch => ErrorKind::GenerationMismatch,
             Self::StateDivergence => ErrorKind::StateDivergence,
+            Self::JournalSealUnsupported => ErrorKind::JournalSealUnsupported,
+            Self::CjSealed => ErrorKind::Store(StoreErrorKind::CjSealed),
             Self::InvalidConfig => ErrorKind::InvalidConfig,
             Self::StoreThread => ErrorKind::StoreThread,
             Self::Execution => ErrorKind::Execution,
@@ -519,6 +529,8 @@ impl WorkerError {
             Self::RestoreGenerationChanged | Self::GenerationMismatch | Self::StateDivergence => {
                 Some(crate::fatal::RESTORE_GENERATION)
             }
+            Self::JournalSealUnsupported => Some(crate::fatal::JOURNAL_SEAL_UNSUPPORTED),
+            Self::CjSealed => Some(crate::fatal::JOURNAL_SEALED),
             Self::InvalidConfig => Some(crate::fatal::CONFIG),
             Self::Config(error) => error.fatal_reason(),
             Self::Store(error) => error.fatal_reason(),
@@ -731,6 +743,8 @@ pub struct Worker {
     /// Эпоха отличает результат, начатый до переподключения.
     metrics_task: Option<(u64, MetricsFuture)>,
     metrics_epoch: u64,
+    /// Конец `CJ` при открытии уже сверен с курсором хаба на первом рукопожатии.
+    cj_open_checked: bool,
     watchdog: std::sync::Arc<crate::machine::watch::Watchdog>,
     /// systemd watchdog: пинги шлёт только главный цикл сессии.
     systemd_watchdog: crate::watchdog::SystemdWatchdog,
@@ -801,6 +815,61 @@ fn default_runtime_dir(data_dir: &Path) -> Option<PathBuf> {
 #[cfg(not(test))]
 fn default_runtime_dir(_: &Path) -> Option<PathBuf> {
     None
+}
+
+/// Границы журнала умершего сопровождения: последняя целая запись, первая хранимая и
+/// сохранённый ACK. Только чтение: оборванный или запечатанный хвост остаётся как есть.
+fn scan_dead_journal(
+    dir: &Path,
+) -> Result<Option<(Uuid, u64, u64, u64, bool)>, canterlot_journal::JournalError> {
+    if !canterlot_journal::is_unlocked(dir)? {
+        // Живое сопровождение: его журнал не наш.
+        return Ok(None);
+    }
+    if let Some(pending) = canterlot_journal::pending_truncation(dir)? {
+        // Старая версия могла дописать журнал поверх маркера: тогда маркер устарел,
+        // и сверка идёт по чистому концу, а не по низкой точке.
+        if let Ok(journal) = canterlot_journal::Journal::open_read_only(dir)
+            && journal.last_seq() > pending.last_intact_seq
+        {
+            return Ok(Some((
+                journal.id().0,
+                journal.first_seq(),
+                journal.last_seq(),
+                journal.acked_seq(),
+                false,
+            )));
+        }
+        return Ok(Some((
+            pending.journal_id.0,
+            pending.first_stored_seq,
+            pending.last_intact_seq,
+            pending.acked_seq,
+            true,
+        )));
+    }
+    // Запечатанный журнал уже не пишется: писать нечего, а потерянный хвост называет
+    // объявление журнала при восстановлении исполнения.
+    if dir.join("sealed").try_exists()? {
+        return Ok(None);
+    }
+    match canterlot_journal::Journal::open_read_only(dir) {
+        Ok(journal) => Ok(Some((
+            journal.id().0,
+            journal.first_seq(),
+            journal.last_seq(),
+            journal.acked_seq(),
+            journal.incomplete(),
+        ))),
+        // Порча до хвоста: объявление потерянного журнала назовёт снимок неполным.
+        Err(canterlot_journal::JournalError::Corrupted { .. }) => Ok(None),
+        Err(canterlot_journal::JournalError::Io(error))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 impl Worker {
@@ -944,6 +1013,7 @@ impl Worker {
             metrics: std::sync::Arc::new(metrics),
             metrics_task: None,
             metrics_epoch: 0,
+            cj_open_checked: false,
             workdirs,
             catalogs,
             catalog_retry_delays: None,
@@ -1331,7 +1401,16 @@ impl Worker {
             .to_string();
         // Потерянный хвост сверяется с курсором хаба до первой записи: `startup_verify`
         // дописывает `CJ`, и новый номер не должен лечь в закоммиченный хабом диапазон.
-        let sealed_journals = self.reconcile_truncation(&boot_id, &mut shutdown).await?;
+        // Готовность не ждёт сверки: без хаба она может длиться долго, а служба должна
+        // видеть пинги сторожа, а не убивать воркер по `TimeoutStartSec`.
+        self.systemd_watchdog.ready();
+        let sealed_journals = match self.reconcile_truncation(&boot_id, &mut shutdown).await? {
+            Some(sealed) => sealed,
+            None => {
+                self.transition(SessionState::Disconnected);
+                return Ok(());
+            }
+        };
         manager
             .startup_verify()
             .await
@@ -1440,8 +1519,7 @@ impl Worker {
                 shutdown.clone(),
             )))
         });
-        // Воркер готов принимать работу; с этого места главный цикл шлёт пинги.
-        self.systemd_watchdog.ready();
+        // Воркер готов принимать работу; главный цикл шлёт пинги с этого места.
         // Наблюдатель за задержкой: отдельный поток ОС, потому что под перегрузкой
         // памяти голодает сам tokio-runtime, а сказать о зависании нужно до сторожа.
         let _lag_observer = self.systemd_watchdog.start_lag_observer();
@@ -1520,6 +1598,8 @@ impl Worker {
                     | WorkerError::GenerationMismatch
                     | WorkerError::StateDivergence
                     | WorkerError::InvalidConfig
+                    | WorkerError::JournalSealUnsupported
+                    | WorkerError::CjSealed
                     | WorkerError::StoreThread
             ) || (matches!(&error, WorkerError::Config(_)) && !read_error);
             if store_failed && !fatal {
@@ -1559,6 +1639,8 @@ impl Worker {
                 | WorkerError::GenerationMismatch
                 | WorkerError::StateDivergence
                 | WorkerError::InvalidConfig
+                | WorkerError::JournalSealUnsupported
+                | WorkerError::CjSealed
                 | WorkerError::StoreThread) => return Err(error),
                 error @ WorkerError::Config(_) if !read_error => return Err(error),
                 _ => {}
@@ -1645,56 +1727,39 @@ impl Worker {
         }
     }
 
-    /// Кандидаты на сверку точки обрезки: `CJ` из хранилища и `SJ` умерших сопровождений
+    /// Кандидаты на сверку точки обрезки: `CJ` с маркером и `SJ` умерших сопровождений
     /// с диска. Снимок только для чтения называет последнюю целую запись, ничего не пишет.
+    /// Целый конец `CJ` без маркера сверяется на обычном рукопожатии. Журналы умерших
+    /// читаются без открытия на запись: такое открытие обрезало бы оборванный хвост и
+    /// стёрло бы единственный признак потери.
     async fn truncation_candidates(&mut self) -> Result<Vec<TruncationCandidate>, WorkerError> {
         let mut candidates = Vec::new();
-        if let Some(pending) = self
+        let (cursor, pending) = self
             .store
-            .call(|slot| Ok(store_mut(slot)?.cj_pending_truncation()?))
-            .await?
-        {
+            .call(|slot| {
+                let store = store_mut(slot)?;
+                Ok((store.cj_cursor()?, store.cj_pending_truncation()?))
+            })
+            .await?;
+        // Чистый конец `CJ` сверяется на обычном рукопожатии, а не здесь: иначе
+        // каждый старт ждал бы хаб зря. Предполётная сверка — только при настоящей потере.
+        if let Some(pending) = pending {
             candidates.push(TruncationCandidate {
-                journal_id: pending.journal_id.0,
+                journal_id: Uuid::parse_str(&cursor.journal_id)
+                    .map_err(|_| WorkerError::Protocol)?,
                 kind: JournalKind::Cj,
                 first_stored_seq: pending.first_stored_seq,
                 last_intact_seq: pending.last_intact_seq,
                 acked_seq: pending.acked_seq,
                 dir: self.config.data_dir.join("cj"),
+                cut: true,
             });
         }
         let executions = self.config.data_dir.join("executions");
-        let entries = match std::fs::read_dir(&executions) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidates),
-            Err(error) => return Err(error.into()),
-        };
-        for entry in entries {
-            let dir = entry?.path().join("sj");
-            if !dir.join("header").try_exists()? {
-                continue;
-            }
-            // Открытие на запись берёт замок: живое сопровождение держит его, и его
-            // журнал не трогаем. Журнал умершего открывается и сам сохраняет точку
-            // обрезки, а испорченный хвост запечатывает по обычному правилу.
-            let Ok((journal, _)) = canterlot_journal::Journal::open(
-                &dir,
-                canterlot_journal::JournalOptions::default(),
-            ) else {
-                continue;
-            };
-            let Some(last_intact_seq) = journal.truncated_from() else {
-                continue;
-            };
-            candidates.push(TruncationCandidate {
-                journal_id: journal.id().0,
-                kind: JournalKind::Sj,
-                first_stored_seq: journal.first_seq(),
-                last_intact_seq,
-                acked_seq: journal.acked_seq(),
-                dir,
-            });
-        }
+        let scanned = tokio::task::spawn_blocking(move || Self::scan_dead_supervisors(&executions))
+            .await
+            .map_err(|_| WorkerError::StoreThread)??;
+        candidates.extend(scanned);
         Ok(candidates)
     }
 
@@ -1819,26 +1884,53 @@ impl Worker {
     /// Сверяет точку обрезки с курсором хаба: выше точки — журнал запечатывается и новых
     /// номеров не получает, иначе нумерация продолжается как раньше. Без возможности
     /// `journal_seal_v1` у хаба воркер не пишет и останавливается: хаб обновляют первым.
+    /// `None` — службу остановили во время ожидания: главный цикл выходит штатно.
     async fn reconcile_truncation(
         &mut self,
         boot_id: &str,
         shutdown: &mut watch::Receiver<bool>,
-    ) -> Result<Vec<Uuid>, WorkerError> {
+    ) -> Result<Option<Vec<Uuid>>, WorkerError> {
         let candidates = self.truncation_candidates().await?;
         if candidates.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let mut cap = self.config.timers.backoff_min;
         loop {
+            self.systemd_watchdog.ping();
+            if *shutdown.borrow() {
+                return Ok(None);
+            }
             self.transition(SessionState::Connecting);
-            match self.truncation_handshake(boot_id, &candidates).await {
-                Ok(accepted) => return self.apply_truncation(&candidates, &accepted).await,
+            let handshake = tokio::select! {
+                _ = stopped(shutdown) => return Ok(None),
+                result = self.truncation_handshake(boot_id, &candidates) => result,
+            };
+            match handshake {
+                Ok(accepted) => {
+                    return self
+                        .apply_truncation(&candidates, &accepted)
+                        .await
+                        .map(Some);
+                }
                 Err(
                     error @ (WorkerError::RestoreGenerationChanged
                     | WorkerError::GenerationMismatch
                     | WorkerError::StateDivergence
-                    | WorkerError::InvalidConfig),
+                    | WorkerError::InvalidConfig
+                    | WorkerError::JournalSealUnsupported),
                 ) => return Err(error),
+                Err(
+                    error @ WorkerError::Hub {
+                        code: tonic::Code::Unauthenticated,
+                        ..
+                    },
+                ) => {
+                    self.transition(SessionState::Rejected {
+                        reason: RejectReason::CredentialRevoked as i32,
+                        retryable: false,
+                    });
+                    return Err(error);
+                }
                 Err(
                     error @ WorkerError::Rejected {
                         retryable: false, ..
@@ -1859,9 +1951,10 @@ impl Worker {
                         0..=cap.as_nanos().min(u64::MAX as u128) as u64,
                     ));
                     tokio::select! {
-                        _ = stopped(shutdown) => return Err(WorkerError::Transport),
+                        _ = stopped(shutdown) => return Ok(None),
                         _ = sleep(delay) => {}
                     }
+                    self.systemd_watchdog.ping();
                     cap = cap.saturating_mul(2).min(self.config.timers.backoff_max);
                 }
             }
@@ -1873,25 +1966,37 @@ impl Worker {
         candidates: &[TruncationCandidate],
         accepted: &Accepted,
     ) -> Result<Vec<Uuid>, WorkerError> {
-        if !accepted
-            .capabilities
+        // Возможность нужна только там, где есть что сверять: чистый конец файла и
+        // курсор не выше него — обычный рестарт, старый хаб его переживает.
+        let decisions: Vec<u64> = candidates
             .iter()
-            .any(|cap| cap == CAPABILITY_JOURNAL_SEAL_V1)
+            .map(|candidate| {
+                accepted
+                    .committed
+                    .iter()
+                    .find(|cursor| cursor.journal_id == candidate.journal_id.to_string())
+                    .map_or(0, |cursor| cursor.committed_seq)
+            })
+            .collect();
+        let needs_reconciliation = candidates
+            .iter()
+            .zip(&decisions)
+            .any(|(candidate, committed)| candidate.cut || *committed > candidate.last_intact_seq);
+        if needs_reconciliation
+            && !accepted
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_JOURNAL_SEAL_V1)
         {
             tracing::error!(
                 kind = "journal_seal_unsupported",
                 "hub does not reconcile lost journal tails; updating the hub first is required"
             );
-            return Err(WorkerError::StateDivergence);
+            return Err(WorkerError::JournalSealUnsupported);
         }
         let mut sealed_cj = false;
         let mut sealed_sj = Vec::new();
-        for candidate in candidates {
-            let committed = accepted
-                .committed
-                .iter()
-                .find(|cursor| cursor.journal_id == candidate.journal_id.to_string())
-                .map_or(0, |cursor| cursor.committed_seq);
+        for (candidate, committed) in candidates.iter().zip(decisions) {
             let decision = if committed > candidate.last_intact_seq {
                 TruncationDecision::Seal
             } else {
@@ -1921,9 +2026,10 @@ impl Worker {
             match candidate.kind {
                 JournalKind::Cj => {
                     sealed_cj = decision == TruncationDecision::Seal;
+                    let last_intact_seq = candidate.last_intact_seq;
                     self.store
                         .call(move |slot| {
-                            store_mut(slot)?.resolve_cj_truncation(decision)?;
+                            store_mut(slot)?.resolve_cj_truncation(decision, last_intact_seq)?;
                             Ok(())
                         })
                         .await?;
@@ -1948,6 +2054,51 @@ impl Worker {
         Ok(sealed_sj)
     }
 
+    /// Снимок умерших сопровождений: только чтение, в отдельном потоке. Живой писатель
+    /// держит замок и пропускается; запечатанный журнал уже не пишется и тоже не нужен.
+    fn scan_dead_supervisors(executions: &Path) -> Result<Vec<TruncationCandidate>, WorkerError> {
+        let entries = match std::fs::read_dir(executions) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut candidates = Vec::new();
+        for entry in entries {
+            let dir = entry?.path().join("sj");
+            if !dir.join("header").try_exists()? {
+                continue;
+            }
+            match scan_dead_journal(&dir) {
+                Ok(Some((journal_id, first_stored_seq, last_intact_seq, acked_seq, cut))) => {
+                    candidates.push(TruncationCandidate {
+                        journal_id,
+                        kind: JournalKind::Sj,
+                        first_stored_seq,
+                        last_intact_seq,
+                        acked_seq,
+                        dir,
+                        cut,
+                    });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    // Порчу до хвоста назовёт объявление потерянного журнала; здесь важно
+                    // не спутать её с обрывом и не стереть признак открытием на запись.
+                    let journal_id = canterlot_journal::journal_id(&dir)
+                        .map(|id| id.0.to_string())
+                        .unwrap_or_default();
+                    tracing::warn!(
+                        kind = "journal_preflight_unreadable",
+                        journal_id = %journal_id,
+                        error_kind = ?std::mem::discriminant(&error),
+                        "dead supervisor journal skipped by the truncation preflight"
+                    );
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
     async fn attempt(
         &mut self,
         boot_id: &str,
@@ -1955,7 +2106,7 @@ impl Worker {
     ) -> Result<(), WorkerError> {
         let connection_id = Uuid::now_v7();
         let configured = self.config.restore_generation;
-        let (cursor, generation) = self
+        let (cursor, generation, open_last_seq) = self
             .store
             .call(move |slot| {
                 let store = store_mut(slot)?;
@@ -1963,6 +2114,7 @@ impl Worker {
                 Ok((
                     store.cj_cursor()?,
                     store.restore_generation()?.ok_or(WorkerError::Protocol)?,
+                    store.cj_open_last_seq(),
                 ))
             })
             .await?;
@@ -2036,7 +2188,17 @@ impl Worker {
             stream_kind: StreamKind::Control as i32,
             required_capabilities: vec![],
             optional_capabilities: advertised_capabilities(&self.config),
-            truncated: Vec::new(),
+            // Чистый конец `CJ` тоже мог провалиться ниже курсора хаба (потерян
+            // последний сегмент или откатился снимок): хаб сверяет его и, если он
+            // выше, запечатывает журнал, а воркер проверяет ответ до первой записи.
+            // Только на первом рукопожатии: после него конец уже сверен.
+            truncated: (!self.cj_open_checked)
+                .then(|| JournalTruncation {
+                    journal_id: cursor.journal_id.clone(),
+                    last_intact_seq: open_last_seq,
+                })
+                .into_iter()
+                .collect(),
         };
         let mut control = WorkerControlClient::with_interceptor(control, auth.clone())
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
@@ -2124,6 +2286,40 @@ impl Worker {
         })
         .await
         .map_err(|_| WorkerError::Timeout)??;
+        if !self.cj_open_checked {
+            let committed = accepted
+                .committed
+                .iter()
+                .find(|remote| remote.journal_id == hello.cj_journal_id)
+                .map_or(0, |remote| remote.committed_seq);
+            if committed > open_last_seq {
+                if !accepted
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == CAPABILITY_JOURNAL_SEAL_V1)
+                {
+                    return Err(WorkerError::JournalSealUnsupported);
+                }
+                let last_intact_seq = open_last_seq;
+                self.store
+                    .call(move |slot| {
+                        store_mut(slot)?
+                            .resolve_cj_truncation(TruncationDecision::Seal, last_intact_seq)?;
+                        Ok(())
+                    })
+                    .await?;
+                tracing::error!(
+                    kind = "journal_sealed",
+                    journal_id = %hello.cj_journal_id,
+                    journal_kind = "cj",
+                    last_intact_seq = open_last_seq,
+                    committed_seq = committed,
+                    "storage lost journal records below the hub cursor; the journal is sealed"
+                );
+                return Err(WorkerError::CjSealed);
+            }
+            self.cj_open_checked = true;
+        }
         *self.hub_link.lock().expect("hub link lock") = (
             Some(accepted.hub_version.clone()).filter(|v| !v.is_empty()),
             Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),

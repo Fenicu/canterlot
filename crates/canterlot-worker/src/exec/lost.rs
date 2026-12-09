@@ -148,6 +148,15 @@ fn announce_journal(shared: &Shared, id: Uuid, record: &Ownership) {
         return;
     };
     let (journal_id, last, acked) = (journal.id().0, journal.last_seq(), journal.acked_seq());
+    // Печать переживает рестарт воркера; набор из одной сверки при старте — нет.
+    // Иначе сессия приняла бы больший курсор хаба за расхождение и уронила воркер.
+    if path.join("sealed").is_file() {
+        shared
+            .sealed_journals
+            .lock()
+            .expect("sealed journals lock")
+            .insert(journal_id);
+    }
     shared.with_info(id, |info| {
         info.sj_journal_id = Some(journal_id);
         info.last_seq = last;
@@ -659,6 +668,50 @@ mod tests {
     // Порча хранилища обрывает хвост `SJ`: запись о начатой передаче могла быть в нём,
     // и «не передано» по такому журналу не доказывается, поэтому ввод не возвращается
     // в очередь, а становится неопределённым.
+    /// Печать живёт в файле, а не только в памяти прошлого запуска: после рестарта
+    /// объявление потерянного журнала снова помечает его запечатанным, иначе сессия
+    /// приняла бы больший курсор хаба за расхождение и уронила воркер.
+    #[tokio::test]
+    async fn announcing_a_sealed_lost_journal_marks_it_sealed_after_a_restart() {
+        use crate::{exec::ExecutionManager, session_store::StoreThread, store::WorkerStore};
+        use canterlot_journal::{JournalId, JournalOptions};
+        let root = tempfile::tempdir().unwrap();
+        let store = WorkerStore::open(&root.path().join("store")).unwrap();
+        let thread = StoreThread::new(store);
+        let (relay, _rx) = mpsc::channel(1);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            Default::default(),
+            thread.client(),
+            relay,
+            Some(root.path().join("runtime")),
+        );
+        let execution = Uuid::now_v7();
+        let exec_dir = root.path().join("executions").join(execution.to_string());
+        let sj = exec_dir.join("sj");
+        std::fs::create_dir_all(&sj).unwrap();
+        let mut journal =
+            Journal::create(&sj, JournalId(Uuid::now_v7()), JournalOptions::default()).unwrap();
+        journal.append(b"one").unwrap();
+        journal.seal_above(1).unwrap();
+        let journal_id = journal.id().0;
+        drop(journal);
+
+        let record = Ownership {
+            execution_id: execution.to_string(),
+            exec_dir: exec_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let shared = manager.shared();
+        watch(&shared, record, None);
+        assert!(
+            shared
+                .sealed_journals
+                .lock()
+                .expect("sealed journals lock")
+                .contains(&journal_id)
+        );
+    }
+
     #[test]
     fn torn_tail_after_a_started_transmission_makes_delivery_undetermined() {
         use canterlot_journal::{Journal, JournalId, JournalOptions};

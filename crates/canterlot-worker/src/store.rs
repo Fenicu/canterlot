@@ -124,6 +124,9 @@ pub struct WorkerStore {
     fail_disk_full: bool,
     data_dir: PathBuf,
     cj: Journal,
+    /// Конец `CJ` при открытии, до восстановления: по нему первый рукопожатие ловит
+    /// потерю целого хвоста, которую чистый файл больше не показывает.
+    cj_open_last_seq: u64,
     inbox: Journal,
     receipts: Journal,
     ownership: OwnershipStore,
@@ -221,6 +224,7 @@ impl WorkerStore {
         if cj.is_sealed().is_some() {
             return Err(StoreError::CjSealed);
         }
+        let cj_open_last_seq = cj.last_seq();
         let inbox = open_local_journal(&data_dir.join("inbox"))?;
         recover_receipts_rewrite(data_dir)?;
         let receipts = open_local_journal(&data_dir.join("receipts"))?;
@@ -250,6 +254,7 @@ impl WorkerStore {
             fail_disk_full: false,
             data_dir: data_dir.to_path_buf(),
             cj,
+            cj_open_last_seq,
             inbox,
             receipts,
             ownership,
@@ -1112,22 +1117,42 @@ impl WorkerStore {
     }
 
     /// Точка обрезки `CJ`, ещё не сверенная с курсором хаба. Пока она есть, журнал
-    /// не пишет: новый номер мог бы лечь в уже закоммиченный хабом диапазон.
+    /// не пишет: новый номер мог бы лечь в уже закоммиченный хабом диапазон. Значение
+    /// берётся из открытого журнала: он уже ограничил точку концом файла, а повторное
+    /// чтение маркера вернуло бы неограниченную.
     pub fn cj_pending_truncation(&self) -> Result<Option<PendingTruncation>, StoreError> {
         self.ensure_open()?;
-        Ok(canterlot_journal::pending_truncation(
-            &self.data_dir.join("cj"),
-        )?)
+        Ok(self
+            .cj
+            .truncated_from()
+            .map(|last_intact_seq| PendingTruncation {
+                journal_id: self.cj.id(),
+                first_stored_seq: self.cj.first_seq(),
+                last_intact_seq,
+                acked_seq: self.cj.acked_seq(),
+            }))
+    }
+
+    /// Конец `CJ` при открытии, до восстановления: целый хвост, потерянный без маркера,
+    /// виден только в сравнении с курсором хаба.
+    pub fn cj_open_last_seq(&self) -> u64 {
+        self.cj_open_last_seq
     }
 
     /// Решение сверки точки обрезки `CJ`: продолжить нумерацию или запечатать журнал.
-    /// После продолжения восстановление, отложенное открытием, повторяется.
+    /// Точка обрезки нужна и чистому журналу: маркера у него нет, а хаб мог уйти выше
+    /// его конца. После продолжения восстановление, отложенное открытием, повторяется.
     pub fn resolve_cj_truncation(
         &mut self,
         decision: TruncationDecision,
+        last_intact_seq: u64,
     ) -> Result<(), StoreError> {
         self.ensure_open()?;
-        self.cj.resolve_truncation(decision)?;
+        if self.cj.truncated_from().is_some() {
+            self.cj.resolve_truncation(decision)?;
+        } else if decision == TruncationDecision::Seal {
+            self.cj.seal_above(last_intact_seq)?;
+        }
         if decision == TruncationDecision::Resume {
             self.reconcile()?;
         }

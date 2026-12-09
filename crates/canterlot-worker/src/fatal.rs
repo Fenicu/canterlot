@@ -16,6 +16,8 @@ pub const RESTORE_GENERATION: &str = "restore_generation";
 pub const CONFIG: &str = "config";
 /// Локальный журнал запечатан после порчи: нужен сброс локального состояния.
 pub const JOURNAL_SEALED: &str = "journal_sealed";
+/// Хаб не умеет сверять потерянный хвост: сначала обновляют хаб, состояние не трогают.
+pub const JOURNAL_SEAL_UNSUPPORTED: &str = "journal_seal_unsupported";
 
 /// Записывает слово причины; сбой записи не мешает выходу.
 pub fn write(data_dir: &Path, reason: &str) {

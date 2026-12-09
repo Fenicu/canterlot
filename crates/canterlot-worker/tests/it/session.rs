@@ -331,6 +331,133 @@ fn truncate_cj_after_one_record(data_dir: &Path, journal: Uuid) {
     fs::write(&segment, &bytes[..first + 5]).unwrap();
 }
 
+/// Файл обрезан ровно по границе записи: маркера и оборванного хвоста нет, но хаб
+/// закоммитил больше. Первое рукопожатие сравнивает конец при открытии с курсором и
+/// запечатывает журнал, не давая выдать потерянные номера заново.
+#[tokio::test]
+async fn cj_clean_boundary_cut_below_the_hub_cursor_is_sealed() {
+    let pool = canterlot_hub::testkit::db().await;
+    use canterlot_journal::Journal;
+    let hub = spawn_test_hub(pool.clone(), hub_timers()).await;
+    let (_directory, _secrets, config, store) = fixture(&pool, &hub).await;
+    let machine = config.machine_id;
+    let journal = store.cj_journal_id().unwrap();
+    drop(store);
+    truncate_cj_at_a_record_boundary(&config.data_dir, journal);
+    sqlx::query(
+        "insert into journal_cursors (machine_id, journal_id, kind, committed_seq)
+         values ($1, $2, 'cj', 3)
+         on conflict (journal_id) do update set committed_seq = excluded.committed_seq",
+    )
+    .bind(machine)
+    .bind(journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let store = WorkerStore::open(&config.data_dir).unwrap();
+    let error = Worker::new(config.clone(), store)
+        .run(watch::channel(false).1)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error.kind(), ErrorKind::Store(StoreErrorKind::CjSealed)),
+        "{error:?}"
+    );
+    let stopped: Vec<(String, i64, String)> =
+        sqlx::query_as("select kind, seq, reason from journal_stops where journal_id = $1")
+            .bind(journal)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stopped,
+        [("cj".to_owned(), 4, "storage_lost_data".to_owned())]
+    );
+    stop_hub(hub).await;
+    assert_eq!(
+        Journal::open_read_only(&config.data_dir.join("cj"))
+            .unwrap()
+            .last_seq(),
+        1
+    );
+}
+
+/// Три записи, подтверждена первая; файл обрезан по концу первой записи, без обрывка.
+fn truncate_cj_at_a_record_boundary(data_dir: &Path, journal: Uuid) {
+    use canterlot_journal::Journal;
+    let path = data_dir.join("cj");
+    let (mut cj, _) = Journal::open(&path, canterlot_journal::JournalOptions::default()).unwrap();
+    assert_eq!(cj.id().0, journal);
+    let payload = |command: &str| {
+        use canterlot_proto::worker::v1::{CommandStored, RecordBody, record_body};
+        use prost::Message;
+        RecordBody {
+            body: Some(record_body::Body::CommandStored(CommandStored {
+                command_id: command.into(),
+                dispatch_attempt: 1,
+                machine_time_ms: 1,
+            })),
+        }
+        .encode_to_vec()
+    };
+    for command in ["c1", "c2", "c3"] {
+        cj.append(&payload(command)).unwrap();
+    }
+    cj.ack(1).unwrap();
+    drop(cj);
+    let segment = fs::read_dir(&path)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "log"))
+        .unwrap();
+    let bytes = fs::read(&segment).unwrap();
+    let end_one = 16 + payload("c1").len();
+    fs::write(&segment, &bytes[..end_one]).unwrap();
+}
+
+/// Хаб молчит на рукопожатии сверки: старт ждёт её, но остановка службы выходит
+/// штатно, а не ошибкой транспорта.
+#[tokio::test]
+async fn shutdown_during_the_truncation_wait_exits_cleanly() {
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        hello_reply: false,
+        ..Default::default()
+    })
+    .await;
+    let (stop, _state, join) = start(hub.config.clone(), store);
+    let observed = timeout(Duration::from_secs(5), hub.events.recv())
+        .await
+        .unwrap();
+    assert!(matches!(
+        observed,
+        Some(crate::support::Observed::Hello(..))
+    ));
+    stop.send(true).unwrap();
+    let result = timeout(Duration::from_secs(5), join)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+}
+
+/// Старый хаб без `journal_seal_v1` не умеет сверять потерянный хвост. Это не
+/// расхождение поколений: носитель не должен стирать состояние, ему нужен новый хаб.
+#[tokio::test]
+async fn a_hub_without_journal_seal_exits_with_its_own_fatal_reason() {
+    let (hub, store) = ProtocolHub::start(Behavior::default()).await;
+    let journal = store.cj_journal_id().unwrap();
+    drop(store);
+    truncate_cj_after_one_record(&hub.config.data_dir, journal);
+    let store = WorkerStore::open(&hub.config.data_dir).unwrap();
+    let error = Worker::new(hub.config.clone(), store)
+        .run(watch::channel(false).1)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::JournalSealUnsupported, "{error:?}");
+    assert_eq!(error.fatal_reason(), Some("journal_seal_unsupported"));
+}
+
 #[tokio::test]
 async fn worker_connects_and_goes_live() {
     let pool = canterlot_hub::testkit::db().await;
