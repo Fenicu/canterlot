@@ -22,6 +22,9 @@ const FULL_PASS: Duration = Duration::from_secs(3600);
 const FIRST_PASS_DELAY: Duration = Duration::from_secs(60);
 /// Столько сборки вне очереди должны прожить, чтобы о них стоило предупредить.
 pub const UNLEASED_WARN_AFTER: Duration = Duration::from_secs(120);
+/// Пока перебор не кончился, предупреждение повторяется раз в полчаса. Проход сторожа
+/// идёт раз в `SHORT_PASS` (5 минут), значит через столько проходов.
+pub const UNLEASED_REPEAT_PASSES: u32 = 6;
 
 /// Что нужно от хранилища исполнений для правила утечки.
 #[derive(Clone, Debug, Default)]
@@ -40,8 +43,8 @@ pub struct Watchdog {
     proc_root: PathBuf,
     /// Ёмкость очереди сборок: больше этого числа сборок вне очереди — перебор.
     lease_slots: u32,
-    /// Эпизод перебора уже назван в журнале: одна строка на эпизод.
-    unleased_warned: Mutex<bool>,
+    /// Эпизод перебора и число проходов после последней строки журнала.
+    unleased: Mutex<UnleasedEpisode>,
 }
 
 impl Watchdog {
@@ -53,7 +56,7 @@ impl Watchdog {
             started: Mutex::new(None),
             proc_root: PathBuf::from("/proc"),
             lease_slots: lease_slots.max(1),
-            unleased_warned: Mutex::new(false),
+            unleased: Mutex::new(UnleasedEpisode::default()),
         }
     }
 
@@ -130,38 +133,70 @@ impl Watchdog {
         }
     }
 
-    /// Одна строка на эпизод перебора и одна на возврат: длинная серия медленных
-    /// проходов журнал не топит. Проверка идёт с проходом сторожа (раз в 5 минут).
+    /// Одна строка на эпизод перебора, повтор раз в полчаса и одна на возврат: длинная
+    /// серия медленных проходов журнал не топит. Проверка идёт с проходом сторожа.
     fn report_unleased(&self, sustained: u32) {
-        let mut warned = self.unleased_warned.lock().expect("unleased lock");
-        match unleased_alert(&mut warned, sustained, self.lease_slots) {
-            Some(true) => tracing::warn!(
-                kind = "unleased_builds",
-                count = sustained,
-                lease_slots = self.lease_slots,
-                min_age_s = UNLEASED_WARN_AFTER.as_secs(),
-                "builds run outside the lease queue"
-            ),
-            Some(false) => tracing::warn!(
+        let mut episode = self.unleased.lock().expect("unleased lock");
+        let Some(event) = unleased_alert(&mut episode, sustained, self.lease_slots) else {
+            return;
+        };
+        let repeat = event == UnleasedEvent::Repeated;
+        match event {
+            UnleasedEvent::Recovered => tracing::warn!(
                 kind = "unleased_builds_recovered",
                 lease_slots = self.lease_slots,
                 "builds outside the lease queue are gone"
             ),
-            None => {}
+            UnleasedEvent::Started | UnleasedEvent::Repeated => tracing::warn!(
+                kind = "unleased_builds",
+                count = sustained,
+                lease_slots = self.lease_slots,
+                min_age_s = UNLEASED_WARN_AFTER.as_secs(),
+                repeat,
+                "builds run outside the lease queue"
+            ),
         }
     }
 }
 
-/// Пора сказать о переборе или о его конце. `true` — начался эпизод, `false` — кончился.
-fn unleased_alert(warned: &mut bool, sustained: u32, lease_slots: u32) -> Option<bool> {
+/// Эпизод сборок вне очереди: строка уже была и сколько проходов прошло с неё.
+#[derive(Debug, Default)]
+struct UnleasedEpisode {
+    warned: bool,
+    passes: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnleasedEvent {
+    Started,
+    Repeated,
+    Recovered,
+}
+
+/// Пора сказать о переборе, повторить его или сказать о конце.
+fn unleased_alert(
+    episode: &mut UnleasedEpisode,
+    sustained: u32,
+    lease_slots: u32,
+) -> Option<UnleasedEvent> {
     if sustained > lease_slots.max(1) {
-        if *warned {
-            return None;
+        if !episode.warned {
+            episode.warned = true;
+            episode.passes = 0;
+            return Some(UnleasedEvent::Started);
         }
-        *warned = true;
-        return Some(true);
+        episode.passes = episode.passes.saturating_add(1);
+        if episode.passes >= UNLEASED_REPEAT_PASSES {
+            episode.passes = 0;
+            return Some(UnleasedEvent::Repeated);
+        }
+        return None;
     }
-    std::mem::take(warned).then_some(false)
+    if episode.warned {
+        *episode = UnleasedEpisode::default();
+        return Some(UnleasedEvent::Recovered);
+    }
+    None
 }
 
 /// Наименьший приоритет процессора у этого потока. Ввод-вывод без своего класса
@@ -203,27 +238,40 @@ mod tests {
 
     #[test]
     fn unleased_alert_fires_once_per_episode_and_once_on_recovery() {
-        let mut warned = false;
+        let mut episode = UnleasedEpisode::default();
         assert_eq!(
-            unleased_alert(&mut warned, 2, 2),
+            unleased_alert(&mut episode, 2, 2),
             None,
             "not more than the slots"
         );
-        assert_eq!(unleased_alert(&mut warned, 3, 2), Some(true));
         assert_eq!(
-            unleased_alert(&mut warned, 4, 2),
-            None,
-            "one line per episode"
+            unleased_alert(&mut episode, 3, 2),
+            Some(UnleasedEvent::Started)
         );
-        assert_eq!(unleased_alert(&mut warned, 2, 2), Some(false));
+        for _ in 0..(UNLEASED_REPEAT_PASSES - 1) {
+            assert_eq!(
+                unleased_alert(&mut episode, 4, 2),
+                None,
+                "one line per episode, no churn between repeats"
+            );
+        }
         assert_eq!(
-            unleased_alert(&mut warned, 2, 2),
+            unleased_alert(&mut episode, 4, 2),
+            Some(UnleasedEvent::Repeated),
+            "half an hour of overload is said again"
+        );
+        assert_eq!(
+            unleased_alert(&mut episode, 2, 2),
+            Some(UnleasedEvent::Recovered)
+        );
+        assert_eq!(
+            unleased_alert(&mut episode, 2, 2),
             None,
             "no second recovery line"
         );
         assert_eq!(
-            unleased_alert(&mut warned, 3, 2),
-            Some(true),
+            unleased_alert(&mut episode, 3, 2),
+            Some(UnleasedEvent::Started),
             "a new episode fires again"
         );
     }
