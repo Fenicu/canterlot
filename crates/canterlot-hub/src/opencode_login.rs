@@ -790,7 +790,7 @@ fn candidates_sql() -> &'static str {
          from harness_auth_episodes where machine_id=$1 and harness=$2
      ), latest as (
        select c.id conversation_id,r.input_command_id,r.finished_at,r.error_category,
-              e.model_requested,i.input_seq,e.id execution_id,
+              r.outcome,e.model_requested,i.input_seq,e.id execution_id,
               row_number() over (partition by c.id order by r.started_at desc) rn
          from conversations c
          join runs r on r.conversation_id=c.id
@@ -806,10 +806,14 @@ fn candidates_sql() -> &'static str {
        from latest,bounds
       where latest.rn=1
         and latest.finished_at is not null
+        -- Продолжается только упавший ход OpenCode: удачный и прерванный не трогаются,
+        -- а отказ входа другого провайдера к потерянному входу OpenCode не относится.
+        and latest.outcome='failed'
+        and split_part(coalesce(latest.model_requested,''),'/',1) in ('opencode','opencode-go')
         and latest.finished_at > greatest(bounds.since,$4::timestamptz)
         and (
           latest.error_category = any($5)
-          or (coalesce(latest.error_category,'')=''
+          or (latest.error_category is null
               and exists(select 1 from harness_auth_episodes ep
                           where ep.machine_id=$1 and ep.harness=$2
                             and ep.opened_at >= bounds.since))
@@ -823,6 +827,13 @@ fn candidates_sql() -> &'static str {
                          and x2.id<>latest.execution_id
                          and x2.created_at>(select r3.started_at from runs r3
                                             where r3.input_command_id=latest.input_command_id))"
+}
+
+/// Модель принадлежит провайдерам, чей вход OpenCode общий: `opencode` и `opencode-go`.
+pub fn lost_login_provider(model: Option<&str>) -> bool {
+    model
+        .and_then(|model| model.split_once('/'))
+        .is_some_and(|(provider, _)| matches!(provider, "opencode" | "opencode-go"))
 }
 
 /// Строка кандидата: разговор, ввод упавшего хода, номер конца, время и категория.

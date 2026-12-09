@@ -521,6 +521,8 @@ struct FireFacts {
     disconnected_at: Option<DateTime<Utc>>,
     archive_changed_at: Option<DateTime<Utc>>,
     job_created_at: DateTime<Utc>,
+    run_outcome: Option<String>,
+    model_requested: Option<String>,
 }
 
 /// Что сейчас известно о машине.
@@ -672,7 +674,8 @@ async fn resume_job_in_tx(
                          and qi.state='queued') as queued,
                 m.availability,m.disconnected_at,
                 c.archive_changed_at,
-                (select created_at from scheduled_jobs where id=$3) as job_created_at
+                (select created_at from scheduled_jobs where id=$3) as job_created_at,
+                r.outcome as run_outcome,e.model_requested
          from runs r
          join conversations c on c.id=r.conversation_id
          join inputs i on i.command_id=r.input_command_id and i.conversation_id=r.conversation_id
@@ -712,6 +715,13 @@ async fn resume_job_in_tx(
         Some("newer_input")
     } else if facts.owner_stop {
         Some("owner_stop")
+    } else if kind == ResumeKind::Login
+        && (facts.run_outcome.as_deref() != Some("failed")
+            || !crate::opencode_login::lost_login_provider(facts.model_requested.as_deref()))
+    {
+        // Ход, который не упал на входе OpenCode, не продолжается: отбор задания мог
+        // устареть, а удачный или чужой ход не должен получить «владелец вошёл снова».
+        Some("not_auth_failure")
     } else if !facts.current_generation
         || facts.execution_state != "running"
         || crate::rewinds::fenced(&mut *conn, facts.execution_id).await?

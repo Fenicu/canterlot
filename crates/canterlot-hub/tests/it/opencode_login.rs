@@ -362,6 +362,45 @@ async fn failed_run(run: &mut Run, pool: &PgPool) -> (Uuid, Uuid) {
     (input.input_id, command)
 }
 
+/// Ещё один ход того же исполнения: модель, исход и категория задаются явно.
+async fn turn(
+    run: &mut Run,
+    pool: &PgPool,
+    model: &str,
+    end: RunEnd,
+    category: &str,
+) -> (Uuid, Uuid) {
+    sqlx::query("update executions set model_requested=$2 where id=$1")
+        .bind(run.execution.execution_id)
+        .bind(model)
+        .execute(pool)
+        .await
+        .unwrap();
+    let input = run.input(pool).await;
+    let command: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
+        .bind(input.input_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let ms = Utc::now().timestamp_millis();
+    run.send(vec![accepted(command, ms)]).await;
+    run.send(vec![Body::RunFinished(RunFinished {
+        adopted: false,
+        execution_id: run.execution.execution_id.to_string(),
+        input_command_id: command.to_string(),
+        duration_ms: 1000,
+        machine_time_ms: ms as u64,
+        context_tokens: 10,
+        context_window_tokens: 1000,
+        usage: Vec::new(),
+        git: None,
+        end: end as i32,
+        error_category: category.into(),
+    })])
+    .await;
+    (input.input_id, command)
+}
+
 async fn login_fixture() -> (PgPool, Run) {
     let pool = testkit::db().await;
     let run = Run::new(&pool).await;
@@ -438,6 +477,99 @@ async fn only_untouched_sessions_that_failed_on_sign_in_are_resumed() -> TestRes
     assert_eq!(
         opencode_login::resumable_count(&pool, run.seed.machine_id, now).await?,
         1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_failed_turns_of_the_lost_providers_are_resumable() -> TestResult {
+    let (pool, mut run) = login_fixture().await;
+    let machine = run.seed.machine_id;
+    let count = |pool: &PgPool| {
+        let pool = pool.clone();
+        async move { opencode_login::resumable_count(&pool, machine, Utc::now()).await }
+    };
+
+    turn(&mut run, &pool, "opencode-go/pro", RunEnd::Completed, "").await;
+    assert_eq!(count(&pool).await?, 0, "a completed turn is not a failure");
+
+    turn(&mut run, &pool, "opencode-go/pro", RunEnd::Interrupted, "").await;
+    assert_eq!(count(&pool).await?, 0, "an interrupted turn is not resumed");
+
+    turn(
+        &mut run,
+        &pool,
+        "claude-code/opus",
+        RunEnd::Failed,
+        "authentication_failed",
+    )
+    .await;
+    assert_eq!(
+        count(&pool).await?,
+        0,
+        "another provider's auth failure is not this sign-in"
+    );
+
+    turn(
+        &mut run,
+        &pool,
+        "opencode-go/pro",
+        RunEnd::Failed,
+        "authentication_failed",
+    )
+    .await;
+    assert_eq!(
+        count(&pool).await?,
+        1,
+        "the failed OpenCode turn is resumed"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_login_resume_job_refuses_a_turn_that_did_not_fail_on_sign_in() -> TestResult {
+    let (pool, mut run) = login_fixture().await;
+    let (_, command) = turn(&mut run, &pool, "opencode-go/pro", RunEnd::Completed, "").await;
+    // Задание могло встать до того, как ход переписал свой исход: проверка при срабатывании
+    // не повторяет отбор вслепую.
+    let payload = serde_json::json!({
+        "action": "login_resume",
+        "trigger_run_id": command,
+        "finish": "1",
+        "category": "login",
+    });
+    let job_id = Uuid::now_v7();
+    sqlx::query(
+        "insert into scheduled_jobs(id,kind,owner_id,conversation_id,run_at,payload)
+         values($1,'session_task',$2,$3,now(),$4)",
+    )
+    .bind(job_id)
+    .bind(run.seed.owner_id)
+    .bind(run.seed.conversation_id)
+    .bind(&payload)
+    .execute(&pool)
+    .await?;
+    let job = ClaimedJob {
+        id: job_id,
+        kind: JobKind::SessionTask,
+        owner_id: run.seed.owner_id,
+        conversation_id: Some(run.seed.conversation_id),
+        run_at: Utc::now(),
+        payload,
+        attempts: 0,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let outcome =
+        continuations::run_login_job_in_tx(&mut tx, &job, None, Utc::now(), Uuid::now_v7())
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            canterlot_hub::crunch::JobOutcome::Cancelled("not_auth_failure")
+        ),
+        "{outcome:?}"
     );
     Ok(())
 }
