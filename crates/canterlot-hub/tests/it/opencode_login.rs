@@ -300,11 +300,37 @@ async fn the_card_shows_auth_required_from_the_worker_mark() -> TestResult {
         assert_eq!(body["harnesses"][0]["auth"], auth, "{body}");
     }
     // Пометка открывает эпизод один раз, а после снятия новая пометка — новый.
-    let pushes: i64 = sqlx::query_scalar("select count(*) from owner_pushes where kind=$1")
+    let mut pushes: i64 = sqlx::query_scalar("select count(*) from owner_pushes where kind=$1")
         .bind(notify::KIND_CREDENTIAL_AUTH)
         .fetch_one(&fx.pool)
         .await?;
     assert_eq!(pushes, 2, "one push per episode");
+    // Один вход Console гасит оба провайдера: две пометки — всё ещё один эпизод и пуш.
+    for marks in [
+        Vec::new(),
+        vec![
+            mark(),
+            ProviderAuthRequirement {
+                provider: "opencode".into(),
+                reason: String::new(),
+            },
+        ],
+    ] {
+        canterlot_hub::machine_info::apply_report_with_capabilities(
+            &fx.pool,
+            fx.owner,
+            fx.machine,
+            &report(marks),
+            &[CAPABILITY.to_owned()],
+            Uuid::now_v7(),
+        )
+        .await?;
+    }
+    pushes = sqlx::query_scalar("select count(*) from owner_pushes where kind=$1")
+        .bind(notify::KIND_CREDENTIAL_AUTH)
+        .fetch_one(&fx.pool)
+        .await?;
+    assert_eq!(pushes, 3, "both OpenCode providers share one episode");
     Ok(())
 }
 
@@ -359,6 +385,7 @@ async fn login_fixture() -> (PgPool, Run) {
         &mut tx,
         run.seed.machine_id,
         "opencode",
+        opencode_login::HARNESS,
         "opencode-go",
         "",
         Utc::now() - TimeDelta::minutes(5),

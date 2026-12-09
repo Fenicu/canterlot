@@ -209,14 +209,12 @@ pub async fn apply_report_with_capabilities(
     .bind(machine_id)
     .fetch_all(&mut *conn)
     .await?;
-    let previous_auth: Vec<(String, String)> = previous_auth
+    // Вход Console общий для провайдеров OpenCode: эпизод — на харнесс и интеграцию,
+    // а не на каждую пометку провайдера.
+    let previous_auth: Vec<String> = previous_auth
         .into_iter()
-        .flat_map(|(harness, marks)| {
-            marks
-                .0
-                .into_iter()
-                .map(move |mark| (harness.clone(), mark.provider))
-        })
+        .filter(|(_, marks)| !marks.0.is_empty())
+        .map(|(harness, _)| harness)
         .collect();
     sqlx::query("delete from machine_harnesses where machine_id=$1")
         .bind(machine_id)
@@ -224,7 +222,8 @@ pub async fn apply_report_with_capabilities(
         .await?;
 
     let now = Utc::now();
-    let mut current_auth: Vec<(String, String)> = Vec::new();
+    // Харнесс, интеграция, первый провайдер и причина пометки: один эпизод на интеграцию.
+    let mut current_auth: Vec<(String, String, String, String)> = Vec::new();
     for h in &report.harnesses {
         let models: Vec<_> = h
             .models
@@ -238,52 +237,40 @@ pub async fn apply_report_with_capabilities(
             .collect();
         let account = reported_account(&previous_accounts, h);
         let marks = auth_marks(h);
-        current_auth.extend(
-            marks
-                .iter()
-                .map(|mark| (h.harness.clone(), mark.provider.clone())),
-        );
+        if let Some(mark) = marks.first()
+            && !current_auth.iter().any(|(harness, _, _, _)| harness == &h.harness)
+        {
+            current_auth.push((
+                h.harness.clone(),
+                crate::opencode_login::HARNESS.to_owned(),
+                mark.provider.clone(),
+                mark.reason.clone(),
+            ));
+        }
         sqlx::query("insert into machine_harnesses(machine_id,harness,provider,title,images,settings_midsession,permission_modes,models,settings_midsession_effort,installed_version,latest_version,min_version,update_command,catalog,goals,account,sandbox_unavailable,auth_required) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)")
   .bind(machine_id).bind(&h.harness).bind(&h.provider).bind(&h.title).bind(h.images).bind(h.settings_midsession).bind(json!(h.permission_modes)).bind(json!(models)).bind(h.settings_midsession_effort.unwrap_or(true)).bind(&h.installed_version).bind(&h.latest_version).bind(&h.min_version).bind(&h.update_command).bind(json!(catalog)).bind(h.goals).bind(account).bind(&h.sandbox_unavailable).bind(sqlx::types::Json(&marks)).execute(&mut *conn).await?;
     }
     // Пометка появилась — новый эпизод и один пуш; снята — эпизод закрыт, и только
     // новая пометка откроет следующий.
-    for (harness, provider) in &current_auth {
-        if previous_auth
-            .iter()
-            .any(|(old_harness, old_provider)| old_harness == harness && old_provider == provider)
-        {
+    for (harness, integration, provider, reason) in &current_auth {
+        if previous_auth.iter().any(|old| old == harness) {
             continue;
         }
-        let reason = report
-            .harnesses
-            .iter()
-            .find(|h| &h.harness == harness)
-            .and_then(|h| {
-                h.auth_required
-                    .iter()
-                    .find(|mark| &mark.provider == provider)
-            })
-            .map(|mark| mark.reason.as_str())
-            .unwrap_or_default();
         crate::opencode_login::open_episode_in_tx(
             &mut *conn,
             machine_id,
             harness,
+            integration,
             provider,
-            if reason == "sso_required" {
-                "sso_required"
-            } else {
-                ""
-            },
+            reason,
             now,
         )
         .await?;
     }
-    for (harness, provider) in &previous_auth {
+    for harness in &previous_auth {
         if current_auth
             .iter()
-            .any(|(new_harness, new_provider)| new_harness == harness && new_provider == provider)
+            .any(|(new_harness, _, _, _)| new_harness == harness)
         {
             continue;
         }
@@ -291,7 +278,7 @@ pub async fn apply_report_with_capabilities(
             &mut *conn,
             machine_id,
             harness,
-            provider,
+            crate::opencode_login::HARNESS,
             now,
         )
         .await?;

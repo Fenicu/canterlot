@@ -910,19 +910,21 @@ pub async fn open_episode_in_tx(
     conn: &mut PgConnection,
     machine: Uuid,
     harness: &str,
+    integration: &str,
     provider: &str,
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<Uuid, sqlx::Error> {
     let id = Uuid::now_v7();
     sqlx::query(
-        "insert into harness_auth_episodes(id,machine_id,harness,provider,opened_at,reason)
-         values($1,$2,$3,$4,$5,$6)
-         on conflict (machine_id,harness,provider) where closed_at is null do nothing",
+        "insert into harness_auth_episodes(id,machine_id,harness,integration,provider,opened_at,reason)
+         values($1,$2,$3,$4,$5,$6,$7)
+         on conflict (machine_id,harness,integration) where closed_at is null do nothing",
     )
     .bind(id)
     .bind(machine)
     .bind(harness)
+    .bind(integration)
     .bind(provider)
     .bind(now)
     .bind(reason)
@@ -930,11 +932,11 @@ pub async fn open_episode_in_tx(
     .await?;
     let id: Uuid = sqlx::query_scalar(
         "select id from harness_auth_episodes
-          where machine_id=$1 and harness=$2 and provider=$3 and closed_at is null",
+          where machine_id=$1 and harness=$2 and integration=$3 and closed_at is null",
     )
     .bind(machine)
     .bind(harness)
-    .bind(provider)
+    .bind(integration)
     .fetch_one(&mut *conn)
     .await?;
     if crate::notify::credential_auth_required_in_tx(
@@ -959,16 +961,16 @@ pub async fn close_episode_in_tx(
     conn: &mut PgConnection,
     machine: Uuid,
     harness: &str,
-    provider: &str,
+    integration: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
     let closed = sqlx::query(
         "update harness_auth_episodes set closed_at=$4
-          where machine_id=$1 and harness=$2 and provider=$3 and closed_at is null",
+          where machine_id=$1 and harness=$2 and integration=$3 and closed_at is null",
     )
     .bind(machine)
     .bind(harness)
-    .bind(provider)
+    .bind(integration)
     .bind(now)
     .execute(conn)
     .await?
@@ -989,11 +991,16 @@ pub async fn push_pending_episodes_in_tx(
     .fetch_all(&mut *conn)
     .await?;
     for (id, harness, provider) in rows {
+        let provider = if provider.is_empty() {
+            HARNESS
+        } else {
+            provider.as_str()
+        };
         if crate::notify::credential_auth_required_in_tx(
             &mut *conn,
             machine,
             &harness,
-            &provider,
+            provider,
             Some(id),
         )
         .await?

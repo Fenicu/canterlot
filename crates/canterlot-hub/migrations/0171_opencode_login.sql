@@ -20,20 +20,22 @@ create table machine_login_attempts (
   updated_at timestamptz not null default clock_timestamp()
 );
 
--- Эпизод потерянного входа: своя строка на машину, харнесс и провайдер. Открывается
--- пометкой воркера и закрывается её снятием; пуш — один на эпизод.
+-- Эпизод потерянного входа: своя строка на машину, харнесс и интеграцию. Вход Console
+-- общий для провайдеров OpenCode, поэтому пометки `opencode` и `opencode-go` — один
+-- эпизод. Открывается пометкой воркера и закрывается её снятием; пуш — один на эпизод.
 create table harness_auth_episodes (
   id uuid primary key,
   machine_id uuid not null references machines(id) on delete cascade,
   harness text not null,
-  provider text not null,
+  integration text not null,
+  provider text not null default '',
   opened_at timestamptz not null default clock_timestamp(),
   closed_at timestamptz,
   pushed_at timestamptz,
   reason text not null default ''
 );
 create unique index harness_auth_episodes_open
-  on harness_auth_episodes (machine_id, harness, provider) where closed_at is null;
+  on harness_auth_episodes (machine_id, harness, integration) where closed_at is null;
 create index harness_auth_episodes_machine
   on harness_auth_episodes (machine_id, harness, opened_at desc);
 
