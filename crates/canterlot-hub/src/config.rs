@@ -901,8 +901,8 @@ impl ProviderStatusConfig {
     }
 }
 
-/// `[model_benchmarks]`: справочные данные Artificial Analysis (индекс интеллекта,
-/// скорость и цена API) для моделей каталога. Без `key_file` ничего не запрашивается.
+/// `[model_benchmarks]`: справочные данные Artificial Analysis (индекс интеллекта
+/// и место в рейтинге) для моделей каталога. Без `key_file` ничего не запрашивается.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelBenchmarksConfig {

@@ -19095,39 +19095,29 @@
             ],
             "format": "double"
           },
-          "output_tokens_per_second": {
+          "intelligence_rank": {
             "type": [
-              "number",
+              "integer",
               "null"
             ],
-            "format": "double"
+            "format": "int32",
+            "description": "Место среди моделей снимка с индексом; равные индексы делят место.",
+            "minimum": 0
           },
-          "price_input_per_1m": {
+          "ranked_total": {
             "type": [
-              "number",
+              "integer",
               "null"
             ],
-            "format": "double"
-          },
-          "price_output_per_1m": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
+            "format": "int32",
+            "description": "Сколько моделей снимка имеют индекс: знаменатель места.",
+            "minimum": 0
           },
           "source_name": {
             "type": "string"
           },
           "source_slug": {
             "type": "string"
-          },
-          "time_to_first_token_seconds": {
-            "type": [
-              "number",
-              "null"
-            ],
-            "format": "double"
           }
         }
       },
