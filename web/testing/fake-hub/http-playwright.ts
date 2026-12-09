@@ -1434,6 +1434,29 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     await route.fulfill({ headers: headers(), json: { items: api.pendingMachines } });
   });
 
+  // Вход OpenCode: состояние, старт с переключателем продолжения и отмена.
+  await page.route(/\/api\/v1\/machines\/[^/]+\/harnesses\/opencode\/login(?:\?.*)?$/, async (route) => {
+    const machineId = new URL(route.request().url()).pathname.split('/')[4] ?? '';
+    const method = route.request().method();
+    if (method === 'GET') {
+      await route.fulfill({ headers: headers(), json: api.loginFor(machineId) });
+      return;
+    }
+    if (method === 'POST') {
+      const value = new URL(route.request().url()).searchParams.get('resume');
+      const resume = value === null ? true : value === 'true';
+      api.loginCalls.push({ machine: machineId, method, resume });
+      await route.fulfill({ headers: headers(), json: api.startLogin(machineId, resume) });
+      return;
+    }
+    if (method === 'DELETE') {
+      api.loginCalls.push({ machine: machineId, method, resume: null });
+      await route.fulfill({ headers: headers(), json: api.cancelLogin(machineId) });
+      return;
+    }
+    return route.fallback();
+  });
+
   const joinCode = {
     machine_id: '00000000-0000-4000-8000-0000000000d1',
     code: 'ABCD-EFGH-JKLM-NPQR-STUV-WXYZ-23',
