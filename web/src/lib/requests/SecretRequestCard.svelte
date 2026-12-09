@@ -6,6 +6,9 @@
     secretRequestLine,
     secretRequestShowsField,
     secretRequestTitle,
+    secretSessionNotRunning,
+    SECRET_SESSION_NOT_RUNNING,
+    SecretRequestError,
     type SecretRequestAnswer,
     type SecretRequestView
   } from '#lib/requests/secretRequest.js';
@@ -15,11 +18,17 @@
     view,
     onAnswer,
     onRevoke,
+    onResume,
+    sessionLive = true,
     disabled = false
   }: {
     view: SecretRequestView;
     onAnswer: (body: SecretRequestAnswer) => Promise<void>;
     onRevoke: () => Promise<void>;
+    /** Продолжить остановленную сессию; без него карточка только объясняет. */
+    onResume?: () => Promise<void>;
+    /** Есть ли у сессии живое исполнение: значение принимает только оно. */
+    sessionLive?: boolean;
     disabled?: boolean;
   } = $props();
 
@@ -29,9 +38,16 @@
   let inputEl: HTMLInputElement | HTMLTextAreaElement | undefined = $state();
   let busy = $state<'sending' | 'revoking' | 'declining' | null>(null);
   let error = $state<string | null>(null);
+  // Хаб отказал с `session_not_running`: карточка остаётся открытой и просит продолжить сессию.
+  let refused = $state(false);
+  let resuming = $state(false);
+  const resumeBlocked = $derived(resuming || disabled);
+  const notRunning = $derived(secretSessionNotRunning(view, { sessionLive, refused }));
 
   const line = $derived(
-    busy === 'sending'
+    notRunning && busy === null
+      ? SECRET_SESSION_NOT_RUNNING
+      : busy === 'sending'
       ? 'Передаю на машину…'
       : busy === 'revoking'
         ? 'Отзываю…'
@@ -80,11 +96,16 @@
     const body: SecretRequestAnswer = { value };
     clearValue();
     error = null;
+    refused = false;
     busy = 'sending';
     try {
       await onAnswer(body);
     } catch (err) {
-      error = secretRequestErrorMessage(err);
+      if (err instanceof SecretRequestError && err.code === 'session_not_running') {
+        refused = true;
+      } else {
+        error = secretRequestErrorMessage(err);
+      }
     } finally {
       clearValue();
       busy = null;
@@ -103,6 +124,19 @@
     } finally {
       clearValue();
       busy = null;
+    }
+  }
+
+  async function resume() {
+    if (!onResume || resuming) return;
+    error = null;
+    resuming = true;
+    try {
+      await onResume();
+    } catch (err) {
+      error = err instanceof Error && err.message ? err.message : 'Не удалось продолжить сессию';
+    } finally {
+      resuming = false;
     }
   }
 
@@ -183,6 +217,20 @@
     >
       Несколько строк
     </button>
+  {/if}
+
+  {#if notRunning && onResume}
+    <div class="actions">
+      <button
+        type="button"
+        class="secondary"
+        data-secret-resume
+        use:disableIf={resumeBlocked}
+        onclick={resume}
+      >
+        Продолжить сессию
+      </button>
+    </div>
   {/if}
 
   {#if canAnswer || canRevoke}

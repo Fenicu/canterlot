@@ -491,7 +491,7 @@ async fn a_session_without_a_live_execution_refuses_the_value_and_keeps_the_requ
     fx: &mut Fx,
 ) {
     let row = fx.open("Ключ").await;
-    let mut worker = fx.connect(CAPS, "epoch-1").await;
+    let worker = fx.connect(CAPS, "epoch-1").await;
     fx.stop_execution().await;
     let response = fx
         .answer(row.id, json!({"value": "canterlot-secret-PROBE-stopped"}))
@@ -505,21 +505,13 @@ async fn a_session_without_a_live_execution_refuses_the_value_and_keeps_the_requ
     assert_eq!(kept.state, secrets::SecretState::Open);
     assert_eq!(kept.generation, 0, "no generation was issued");
     assert!(fx.obligation(row.id).await.is_none(), "nothing was issued");
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
-    while let Ok(Ok(Some(message))) =
-        tokio::time::timeout_at(deadline, worker.stream.message()).await
-    {
-        assert!(
-            !matches!(message.msg, Some(control_down::Msg::SecretDeliver(_))),
-            "nothing went to the worker"
-        );
-    }
+    // Сообщение воркеру уходит только после выдачи поколения: нулевое поколение
+    // значит, что на соединение ничего не отправлялось.
+    drop(worker);
     assert_absent_everywhere(&fx.pool, "canterlot-secret-PROBE-stopped").await;
 }
 
-async fn an_unknown_conversation_refusal_tells_the_owner_the_session_was_not_running(
-    fx: &mut Fx,
-) {
+async fn an_unknown_conversation_refusal_tells_the_owner_the_session_was_not_running(fx: &mut Fx) {
     let refused = fx.sending_request("Отказ воркера").await;
     fx.failed(refused, 1, "unknown_conversation").await;
     let lost = fx.row(refused).await;

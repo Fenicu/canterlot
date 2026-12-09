@@ -10,7 +10,7 @@
 	import Composer from '#lib/composer/Composer.svelte';
 	import { InterruptControl } from '#lib/composer/interrupt.svelte.js';
 	import { turnIsLive } from '#lib/composer/sendRules.js';
-	import type { ChatStore, OwnerInputView } from '#lib/stores/chat.svelte.js';
+	import { executionLive, type ChatStore, type OwnerInputView } from '#lib/stores/chat.svelte.js';
 	import PendingStrip from '#lib/timeline/PendingStrip.svelte';
 	import { sessionBookmarks, type ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
 	import type { BookmarkView } from '#lib/bookmarks/model.js';
@@ -30,7 +30,8 @@
 	import { ACCEPT_LABEL, acceptView, type AcceptDetail } from './accept';
 	import { branchingAllowed } from './branch.js';
 	import { rewindingAllowed } from './rewind.js';
-	import { acceptSession } from './controls';
+	import { acceptSession, resumeSession } from './controls';
+	import { continueOnRun } from './pauseCards';
 	import { errorText } from '#lib/api/errors.js';
 	import { fmt } from '#lib/format/ru.js';
 	import SessionSheet from '#lib/screens/sessions/SessionSheet.svelte';
@@ -277,6 +278,10 @@
 
 	const waitingId = $props.id();
 	const docked = $derived([...chat.requests.items.values()].filter(isDocked));
+	// Потерянное исполнение (`owner_lost`) хаб тоже считает живым: продолжать там нечего.
+	const secretSessionLive = $derived(
+		executionLive(chat.execution) || (chat.execution as { state?: string } | null)?.state === 'owner_lost'
+	);
 	const dockedSecrets = $derived([...chat.secretRequests.items.values()].filter(isSecretRequestDocked));
 	// Вопрос из активности без открытого запроса отвечать некуда: показываем его только для чтения.
 	const waitingQuestion = $derived.by((): string | null => {
@@ -371,6 +376,10 @@
 					}}
 					onRevoke={async () => {
 						await chat.revokeSecretRequest(secret.id);
+					}}
+					sessionLive={secretSessionLive}
+					onResume={async () => {
+						await resumeSession(chat.id, { continue_queue: continueOnRun(chat.queue.pause_reasons) });
 					}}
 				/>
 			{/each}

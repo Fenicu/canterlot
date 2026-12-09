@@ -67,6 +67,24 @@ export function isSecretRequestDocked(view: SecretRequestView): boolean {
   return secretRequestShowsField(view);
 }
 
+/** Что видит владелец, когда значение некому принять: у сессии нет живого исполнения. */
+export const SECRET_SESSION_NOT_RUNNING =
+  'Сессия не работает: сначала продолжите её, потом передайте значение';
+
+/**
+ * Карточка говорит «продолжите сессию» и предлагает это сделать, если хаб только что
+ * отказал (`session_not_running`) или потерянный запрос лежит в сессии без исполнения.
+ * Значение при этом не хранится: после отказа поле пусто, как после отправки.
+ */
+export function secretSessionNotRunning(
+  view: SecretRequestView,
+  context: { sessionLive: boolean; refused: boolean }
+): boolean {
+  if (context.sessionLive) return false;
+  if (view.state === 'open') return context.refused;
+  return view.state === 'lost';
+}
+
 export function secretRequestCanRevoke(view: SecretRequestView): boolean {
   return view.state === 'delivered';
 }
@@ -76,6 +94,8 @@ export function secretRequestErrorMessage(error: unknown): string {
     switch (error.code) {
       case 'machine_offline':
         return 'Машина не на связи, попробуйте позже';
+      case 'session_not_running':
+        return SECRET_SESSION_NOT_RUNNING;
       case 'not_open':
         return 'Запрос уже закрыт';
       case 'not_delivered':

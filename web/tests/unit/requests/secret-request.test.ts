@@ -4,8 +4,12 @@ import {
   SECRET_REQUEST_VALUE_LIMIT,
   isSecretRequestDocked,
   isSecretValueTooLarge,
+  SECRET_SESSION_NOT_RUNNING,
+  SecretRequestError,
   secretRequestCanRevoke,
+  secretRequestErrorMessage,
   secretRequestLine,
+  secretSessionNotRunning,
   secretRequestShowsField,
   type SecretRequestState,
   type SecretRequestView
@@ -79,5 +83,25 @@ describe('requests/secretRequest', () => {
 
   it('falls_back_to_a_short_line_without_an_expiry', () => {
     expect(secretRequestLine(view({ state: 'delivered' }))).toBe('Передан');
+  });
+
+  it('names_the_not_running_session_and_offers_to_resume_it', () => {
+    const text = 'Сессия не работает: сначала продолжите её, потом передайте значение';
+    expect(SECRET_SESSION_NOT_RUNNING).toBe(text);
+    // Отказ хаба: запрос остался открытым, сессия не работает.
+    expect(secretSessionNotRunning(view({ state: 'open' }), { sessionLive: false, refused: true })).toBe(true);
+    // Потерянный запрос в сессии без исполнения: повторный ввод упрётся в тот же отказ.
+    expect(secretSessionNotRunning(view({ state: 'lost' }), { sessionLive: false, refused: false })).toBe(true);
+    // Сессию продолжили: подсказка уходит, даже если отказ был.
+    expect(secretSessionNotRunning(view({ state: 'lost' }), { sessionLive: true, refused: true })).toBe(false);
+    expect(secretSessionNotRunning(view({ state: 'open' }), { sessionLive: true, refused: false })).toBe(false);
+    // Открытый запрос в остановленной сессии без отказа ничего не говорит.
+    expect(secretSessionNotRunning(view({ state: 'open' }), { sessionLive: false, refused: false })).toBe(false);
+    for (const state of ['sending', 'delivered', 'declined', 'revoking', 'revoked', 'expired', 'cancelled'] as SecretRequestState[]) {
+      expect(secretSessionNotRunning(view({ state }), { sessionLive: false, refused: true })).toBe(false);
+    }
+    expect(
+      secretRequestErrorMessage(new SecretRequestError(409, 'session_not_running', 'x'))
+    ).toBe(text);
   });
 });
