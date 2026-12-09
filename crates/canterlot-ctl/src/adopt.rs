@@ -48,6 +48,19 @@ const DUMP_ATTEMPTS: usize = 3;
 /// Нативный юнит хаба и служба PostgreSQL в раскладке пилота.
 const NATIVE_HUB_UNIT: &str = "canterlot-hub";
 const NATIVE_PG_UNIT: &str = "postgresql";
+/// Путь, которого нет и быть не может: условие drop-in'а никогда не выполняется.
+const FENCE_NEVER_PATH: &str = "/nonexistent/canterlot-adopt-fence";
+
+/// Drop-in ограждения нативного юнита хаба. Юнит лежит в `/etc/systemd/system`, поэтому
+/// `mask` невозможен (он положил бы ссылку на его место); невыполненное условие
+/// оставляет `start` успешным, но юнит неактивным.
+pub fn fence_dropin_path(layout: &Layout) -> PathBuf {
+    layout
+        .root
+        .join("etc/systemd/system")
+        .join(format!("{NATIVE_HUB_UNIT}.service.d"))
+        .join("adopt-fence.conf")
+}
 
 /// Отчёт `canterlot adopt`.
 #[derive(Debug)]
@@ -90,11 +103,19 @@ impl fmt::Display for AdoptReport {
                 }
             }
             Some(other) => writeln!(f, "The adopt finished: {other}")?,
-            None => writeln!(
-                f,
-                "The adopt is at phase {} (operation {}).",
-                rec.phase, rec.id
-            )?,
+            None => {
+                writeln!(
+                    f,
+                    "The adopt is at phase {} (operation {}).",
+                    rec.phase, rec.id
+                )?;
+                if !rec.details.manual.is_empty() {
+                    writeln!(f, "It stopped and needs attention:")?;
+                    for (n, step) in rec.details.manual.iter().enumerate() {
+                        writeln!(f, "  {}. {step}", n + 1)?;
+                    }
+                }
+            }
         }
         if let Some(dump) = &rec.dump {
             writeln!(f, "Dump of the native database: {}", dump.display())?;
@@ -253,9 +274,37 @@ fn status(layout: &Layout) -> Result<AdoptReport, CtlError> {
     })
 }
 
+/// Что запустить дальше. Незавершённая запись на фазах окна называет оба пути: после
+/// оборванного ssh-сеанса или перезагрузки хаб лежит, а выбор между «продолжить» и
+/// «вернуться» принадлежит владельцу.
 fn next_steps(layout: &Layout, rec: &OpRecord) -> Vec<String> {
-    if rec.phase != "awaiting_admit" {
+    if rec.result.is_some() {
         return Vec::new();
+    }
+    match rec.phase.as_str() {
+        "begin" | "prepare" => {
+            return vec![
+                "To start again:        sudo canterlot adopt prepare".into(),
+                "To go back instead:    sudo canterlot adopt abort".into(),
+            ];
+        }
+        "fence" | "dump" | "postgres" | "restore" | "identity" | "recreate" | "probe"
+        | "switchback" => {
+            return vec![
+                "To continue the window: sudo canterlot adopt switch".into(),
+                "To go back instead:     sudo canterlot adopt abort".into(),
+            ];
+        }
+        "admit" | "admitted" => {
+            return vec![
+                "Traffic is committed, there is no way back: sudo canterlot adopt admit".into(),
+            ];
+        }
+        "abort" => {
+            return vec!["To finish the return: sudo canterlot adopt abort".into()];
+        }
+        "awaiting_admit" => {}
+        _ => return Vec::new(),
     }
     let host = InstallState::load(layout)
         .ok()
@@ -558,14 +607,26 @@ impl Job<'_> {
                 "probe" => self.probe(rec).await?,
                 "switchback" => self.switchback(rec).await?,
                 "awaiting_admit" | "done" => return Ok(()),
+                "admit" | "admitted" => {
+                    return Err(CtlError::Other(format!(
+                        "adopt_wrong_command: the operation is at phase {}; run `sudo canterlot adopt admit` to finish it",
+                        rec.phase
+                    )));
+                }
+                "abort" | "aborted" => {
+                    return Err(CtlError::Other(format!(
+                        "adopt_wrong_command: the operation is at phase {}; run `sudo canterlot adopt abort` to finish the return",
+                        rec.phase
+                    )));
+                }
                 other => {
-                    return Err(self.ambiguous(
-                        rec,
-                        vec![format!(
-                            "unknown phase {other}; inspect {} and the stack and finish by hand",
-                            self.ops_dir.join(format!("{}.json", rec.id)).display()
-                        )],
+                    // Записанные ручные шаги остаются: к ним добавляется строка о фазе.
+                    let mut manual = rec.details.manual.clone();
+                    manual.push(format!(
+                        "unknown phase {other}; inspect {} and the stack and finish by hand",
+                        self.ops_dir.join(format!("{}.json", rec.id)).display()
                     ));
+                    return Err(self.ambiguous(rec, manual));
                 }
             }
         }
@@ -573,10 +634,23 @@ impl Job<'_> {
 
     // ---- окно ----------------------------------------------------------------------
 
-    fn source_identity(&self, rec: &OpRecord) -> Result<DbIdentity, CtlError> {
-        rec.details.adopt.source_identity.clone().ok_or_else(|| {
-            self.ambiguous_err(rec, "the record holds no identity of the native database")
-        })
+    fn source_identity(&self, rec: &mut OpRecord) -> Result<DbIdentity, CtlError> {
+        match rec.details.adopt.source_identity.clone() {
+            Some(identity) => Ok(identity),
+            None => Err(self.refuse(rec, "the record holds no identity of the native database")),
+        }
+    }
+
+    /// Отказ, который не возвращает установку сам: он записывается в запись операции
+    /// (его видит и `adopt status`) и называет `abort`.
+    fn refuse(&self, rec: &mut OpRecord, why: &str) -> CtlError {
+        self.ambiguous(
+            rec,
+            vec![
+                why.to_owned(),
+                "nothing was changed by this refusal; run `sudo canterlot adopt abort` to go back to the native hub".to_owned(),
+            ],
+        )
     }
 
     fn ambiguous_err(&self, rec: &OpRecord, why: &str) -> CtlError {
@@ -595,28 +669,6 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// Время последнего запуска нативного хаба. Юнит остаётся включённым, поэтому
-    /// перезагрузка хоста поднимает его сама; изменившееся время — признак, что он
-    /// работал после ограждения и мог записать в базу позже дампа.
-    async fn native_active_since(&self) -> Result<String, CtlError> {
-        let out = run_ok(
-            self.runner,
-            "systemctl show canterlot-hub",
-            cmd(
-                "systemctl",
-                &[
-                    "show",
-                    "-p",
-                    "ActiveEnterTimestamp",
-                    "--value",
-                    NATIVE_HUB_UNIT,
-                ],
-            ),
-        )
-        .await?;
-        Ok(stdout(&out))
-    }
-
     async fn native_hub_active(&self) -> Result<bool, CtlError> {
         let out = self
             .runner
@@ -625,17 +677,69 @@ impl Job<'_> {
         Ok(out.status == 0)
     }
 
-    /// Нативный хаб после записанной остановки запускался или работает: его база могла
-    /// уйти вперёд относительно снимка. Без записанной остановки сравнивать не с чем.
-    async fn native_state_changed(&self, rec: &OpRecord) -> Result<bool, CtlError> {
-        let Some(baseline) = rec.details.adopt.fence_active_since.as_deref() else {
-            return Ok(false);
-        };
-        Ok(self.native_active_since().await? != baseline || self.native_hub_active().await?)
+    async fn daemon_reload(&self) -> Result<(), CtlError> {
+        run_ok(
+            self.runner,
+            "systemctl daemon-reload",
+            cmd("systemctl", &["daemon-reload"]),
+        )
+        .await?;
+        Ok(())
     }
 
-    /// Выключает юнит хаба, чтобы перезагрузка не подняла его посреди окна. Прежнее
-    /// состояние записывается до выключения, и возврат включает юнит обратно.
+    /// Drop-in записан и перечитан systemd: юнит не запустится, пока файл на месте.
+    /// Флаг в записи ставится до файла, поэтому оборванный запуск не оставит файл,
+    /// о котором запись не знает. Повтор ничего не меняет, если файл уже такой.
+    async fn ensure_fence_dropin(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        if !rec.details.adopt.fence_dropin {
+            rec.details.adopt.fence_dropin = true;
+            self.checkpoint(rec)?;
+        }
+        let path = fence_dropin_path(self.layout);
+        let body = format!(
+            "# Written by `canterlot adopt`: keeps the native hub down while the window is open\n# and after the move. Remove this file and run `systemctl daemon-reload` to allow it again.\n[Unit]\nConditionPathExists={FENCE_NEVER_PATH}\n"
+        );
+        if fs::read_to_string(&path).is_ok_and(|have| have == body) {
+            return Ok(());
+        }
+        if let Some(dir) = path.parent() {
+            fsx::ensure_dir(&self.layout.root, dir, 0o755)?;
+        }
+        fsx::write_atomic_mode(&path, body.as_bytes(), 0o644)?;
+        self.daemon_reload().await
+    }
+
+    /// Снимает drop-in и перечитывает юниты. Вызывается до `enable` и `start`: пока
+    /// условие не выполнено, запуск молча ничего не делает.
+    async fn remove_fence_dropin(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let path = fence_dropin_path(self.layout);
+        if !rec.details.adopt.fence_dropin && !path.exists() {
+            return Ok(());
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        self.daemon_reload().await?;
+        rec.details.adopt.fence_dropin = false;
+        self.checkpoint(rec)
+    }
+
+    /// Нативный хаб после ограждения мог запускаться: юнит активен или drop-in пропал.
+    /// Время запуска systemd для этого не годится: у выключенного, остановленного и
+    /// ни на что не ссылающегося юнита оно пустое, а перезагрузка его обнуляет. Без
+    /// записанного ограждения сравнивать не с чем.
+    async fn native_state_changed(&self, rec: &OpRecord) -> Result<bool, CtlError> {
+        if !rec.details.adopt.fence_dropin {
+            return Ok(false);
+        }
+        Ok(!fence_dropin_path(self.layout).is_file() || self.native_hub_active().await?)
+    }
+
+    /// Выключает юнит хаба, чтобы перезагрузка не подняла его посреди окна, и ставит
+    /// drop-in. Юнит, выключенный ещё до ограждения, отвергается здесь, до остановки:
+    /// возврат не смог бы включить его обратно.
     async fn disable_native_hub(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         if rec.details.adopt.hub_was_enabled.is_none() {
             let enabled = self
@@ -644,9 +748,16 @@ impl Job<'_> {
                 .await?
                 .status
                 == 0;
-            rec.details.adopt.hub_was_enabled = Some(enabled);
+            if !enabled {
+                return Err(CtlError::Other(
+                    "native_unit_not_enabled: canterlot-hub is not enabled; abort would not bring it back, so nothing was stopped".into(),
+                ));
+            }
+            rec.details.adopt.hub_was_enabled = Some(true);
             self.checkpoint(rec)?;
         }
+        // Drop-in раньше `disable` и остановки: на каждом шаге хаб уже не поднимется.
+        self.ensure_fence_dropin(rec).await?;
         if rec.details.adopt.hub_was_enabled == Some(true) {
             run_ok(
                 self.runner,
@@ -776,6 +887,11 @@ impl Job<'_> {
                         "stop it by hand: docker compose -f {} stop hub caddy; then run `canterlot adopt abort` again",
                         compose_file.display()
                     ),
+                    format!(
+                        "last resort, only when Docker does not answer at all and the compose hub cannot be running: rm {}; systemctl daemon-reload; systemctl enable --now {NATIVE_HUB_UNIT}; rm -f {}",
+                        fence_dropin_path(self.layout).display(),
+                        web::maintenance_flag(self.layout).display()
+                    ),
                 ];
                 let _ = self.checkpoint(rec);
                 return Err(CtlError::Ambiguous(rec.clone()));
@@ -789,6 +905,14 @@ impl Job<'_> {
                     compose_file.display()
                 ));
             }
+        }
+        // Drop-in снимается и перечитывается до `enable` и `start`: пока условие не
+        // выполнено, запуск молча ничего не делает.
+        if let Err(err) = self.remove_fence_dropin(rec).await {
+            problems.push(format!(
+                "the fence drop-in was not removed ({err}); run `rm {}; systemctl daemon-reload`",
+                fence_dropin_path(self.layout).display()
+            ));
         }
         // Ограждение выключило юнит хаба: возврат включает его обратно, иначе
         // перезагрузка оставила бы установку без хаба.
@@ -887,7 +1011,18 @@ impl Job<'_> {
             "compose ps",
             compose(
                 self.layout,
-                &["ps", "--status", "running", "--quiet", "hub", "caddy"],
+                &[
+                    "ps",
+                    "--status",
+                    "running",
+                    "--status",
+                    "restarting",
+                    "--status",
+                    "paused",
+                    "--quiet",
+                    "hub",
+                    "caddy",
+                ],
             ),
         )
         .await?;
@@ -947,10 +1082,15 @@ impl Job<'_> {
         self.checkpoint(rec)?;
         let result = async {
             web::set_maintenance(self.layout)?;
-            // Юнит выключается до остановки: перезагрузка между ними не поднимет хаб.
+            // Drop-in и выключение юнита идут до остановки: ни перезагрузка, ни ручной
+            // `start` между ними не поднимут хаб.
             self.disable_native_hub(rec).await?;
             self.stop_native_hub().await?;
             self.wait_native_idle().await?;
+            // Живой хаб между подготовкой и остановкой создавал блобы `0600` и каталоги
+            // шардов `0700` под своей учётной записью: без этого прохода контейнер их
+            // не прочтёт и не запишет в них.
+            self.share_native_data(&self.state).await?;
             // После остановки база та же: сверка полного тождества источника.
             let got = identity::db_identity_cmd(
                 self.runner,
@@ -1014,14 +1154,14 @@ impl Job<'_> {
             }
             self.discard_dump(rec)?;
         }
-        // Запуск после записанной остановки обесценивает всё, что с ней связано.
-        let fresh = rec.details.adopt.fence_active_since.is_none()
-            || self.native_state_changed(rec).await?;
+        // Запуск после ограждения обесценивает всё, что с ним связано.
+        let fresh = !rec.details.adopt.facts_taken || self.native_state_changed(rec).await?;
         if fresh {
             self.discard_dump(rec)?;
         }
         let source = self.source_identity(rec)?;
-        // Остановка повторяется: после ручного запуска юнит мог подняться.
+        // Ограждение и остановка повторяются: сняли drop-in и запустили хаб вручную.
+        self.ensure_fence_dropin(rec).await?;
         self.stop_native_hub().await?;
         self.wait_native_idle().await?;
         let got = identity::db_identity_cmd(
@@ -1032,10 +1172,10 @@ impl Job<'_> {
         .await?;
         check_identity(&source, &got)?;
         if fresh {
-            // Новая точка отсчёта и счётчики берутся уже при остановленном хабе:
-            // воркеры могли писать в базу до ограждения.
-            rec.details.adopt.fence_active_since = Some(self.native_active_since().await?);
+            // Счётчики берутся уже при остановленном хабе: воркеры могли писать в
+            // базу до ограждения.
             self.refresh_native_facts(rec).await?;
+            rec.details.adopt.facts_taken = true;
             self.checkpoint(rec)?;
         }
         if rec.dump.is_none() {
@@ -1058,7 +1198,7 @@ impl Job<'_> {
             canterlot_dbtools::dump_verified(&tools, &path).await?;
         }
         if self.native_state_changed(rec).await? {
-            rec.details.adopt.fence_active_since = None;
+            rec.details.adopt.facts_taken = false;
             self.discard_dump(rec)?;
             return Ok(false);
         }
@@ -1122,11 +1262,23 @@ impl Job<'_> {
     }
 
     async fn restore(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        // Нативная база не менялась, поэтому без дампа или записи кластера безопасно
+        // вернуться к нативной установке и начать заново.
         let Some(dump) = rec.dump.clone().filter(|dump| dump.is_file()) else {
-            return Err(self.ambiguous_err(rec, "the record names no verified dump"));
+            return self
+                .to_native(
+                    rec,
+                    "restore failed: the record names no verified dump".into(),
+                )
+                .await;
         };
         let Some(compose_id) = rec.details.adopt.compose_system_identifier.clone() else {
-            return Err(self.ambiguous_err(rec, "the compose cluster identity is not recorded"));
+            return self
+                .to_native(
+                    rec,
+                    "restore failed: the compose cluster identity is not recorded".into(),
+                )
+                .await;
         };
         let source = self.source_identity(rec)?;
         let restore = crate::db::ScratchDb::restore(&rec.id)?;
@@ -1479,7 +1631,12 @@ impl Job<'_> {
 
     async fn recreate(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let Some(moved) = rec.details.adopt.moved_identity.clone() else {
-            return Err(self.ambiguous_err(rec, "the moved database identity is not recorded"));
+            return self
+                .to_native(
+                    rec,
+                    "recreate failed: the moved database identity is not recorded".into(),
+                )
+                .await;
         };
         let result = async {
             run_ok(
@@ -1911,6 +2068,20 @@ impl Job<'_> {
                 )));
             }
         }
+        // Образы подтягиваются здесь: в окне при остановленном нативном хабе сеть и
+        // реестр не должны решать, начнётся ли дамп. Образ хаба тянет проверка миграций.
+        run_ok(
+            self.runner,
+            "docker compose pull",
+            compose(self.layout, &["pull", "postgres", "caddy"]),
+        )
+        .await
+        .map_err(|err| {
+            CtlError::Other(format!(
+                "image_pull_failed: could not pull the postgres and caddy images ({err}); check the network and the registry, nothing native was touched"
+            ))
+        })?;
+        self.check_compose_cluster().await?;
         // Место: дамп и вторая копия базы при восстановлении.
         let size = self.native_database_size().await?;
         let need = 2 * size + GIB;
@@ -1965,6 +2136,43 @@ impl Job<'_> {
             }
             self.checkpoint(rec)?;
         }
+        Ok(())
+    }
+
+    /// Кластер compose до окна: `postgres` поднимается на время проверки и
+    /// останавливается. База `canterlot`, оставшаяся от прежней попытки, называется
+    /// здесь, а не после остановки нативного хаба и дампа: подготовка ничего в
+    /// кластере не создавала, поэтому любая такая база чужая.
+    async fn check_compose_cluster(&self) -> Result<(), CtlError> {
+        let checked = async {
+            run_ok(
+                self.runner,
+                "compose up postgres",
+                compose(self.layout, &["up", "-d", "postgres"]),
+            )
+            .await?;
+            self.wait_postgres().await?;
+            db::oids(self.runner, self.layout, &[LIVE_DB]).await
+        }
+        .await;
+        let stopped = run_ok(
+            self.runner,
+            "compose stop postgres",
+            compose(self.layout, &["stop", "postgres"]),
+        )
+        .await;
+        let found = checked.map_err(|err| {
+            CtlError::Other(format!(
+                "compose_cluster_unreachable: the compose postgres could not be checked before the window ({err}); nothing native was touched"
+            ))
+        })?;
+        if found.contains_key(LIVE_DB) {
+            return Err(CtlError::Other(format!(
+                "compose_database_present: the compose cluster already holds a database `{LIVE_DB}`, left by an earlier attempt; adopt does not touch it: drop or move it (docker compose -f {} exec postgres psql -U postgres), then prepare again",
+                self.layout.compose_dir().join("compose.yaml").display()
+            )));
+        }
+        stopped?;
         Ok(())
     }
 
@@ -2080,21 +2288,7 @@ impl Job<'_> {
 
         // Дальше группа меняется рекурсивно: файл внутри с другим владельцем потерял бы
         // доступ учётной записи службы, поэтому такой потомок называется до первой записи.
-        let mut trees = vec![native.attachments.display().to_string()];
-        if let Some(dir) = native.geoip.parent() {
-            trees.push(dir.display().to_string());
-        }
-        let mut find = cmd("find", &[]);
-        find.args = trees;
-        find.args
-            .extend(["!", "-user", &unit_user, "-print", "-quit"].map(str::to_owned));
-        let foreign = run_ok(self.runner, "find foreign files", find).await?;
-        let foreign = stdout(&foreign);
-        if !foreign.is_empty() {
-            return Err(CtlError::NativeConfigUnsupported(format!(
-                "{foreign} is not owned by {unit_user}, the account the native hub runs as; adopt changes the group of everything under the data directories, so fix the owner first"
-            )));
-        }
+        self.check_foreign_owners(native, &unit_user).await?;
 
         let hub = self.layout.hub_etc();
         let mut hub_group = vec![
@@ -2162,14 +2356,7 @@ impl Job<'_> {
         // root:canterlot 0640), abort поднял бы хаб без доступа к его конфигурации.
         let group_paths = native_paths.clone();
         install::chown(self.runner, &format!(":{}", state.hub_gid), &group_paths).await?;
-        let mut chgrp = vec!["-R".to_owned(), state.hub_gid.to_string(), "--".to_owned()];
-        chgrp.push(native.attachments.display().to_string());
-        if let Some(dir) = native.geoip.parent() {
-            chgrp.push(dir.display().to_string());
-        }
-        let mut c = cmd("chgrp", &[]);
-        c.args = chgrp;
-        run_ok(self.runner, "chgrp native data", c).await?;
+        self.share_native_trees(native, state.hub_gid).await?;
         if let Some(token) = &native.notify_token {
             run_ok(
                 self.runner,
@@ -2191,6 +2378,76 @@ impl Job<'_> {
             )
             .await?;
         }
+        Ok(())
+    }
+
+    /// Каталоги данных нативного хаба, которые рекурсивно открываются контейнеру.
+    fn native_data_trees(native: &NativeInstall) -> Vec<PathBuf> {
+        let mut trees = vec![native.attachments.clone()];
+        if let Some(dir) = native.geoip.parent() {
+            trees.push(dir.to_path_buf());
+        }
+        trees
+    }
+
+    /// Ни у одного потомка каталогов данных нет другого владельца, чем у учётной записи
+    /// нативного юнита. Файл, удалённый живым хабом посреди обхода, сбоем не считается.
+    async fn check_foreign_owners(
+        &self,
+        native: &NativeInstall,
+        unit_user: &str,
+    ) -> Result<(), CtlError> {
+        let trees = Self::native_data_trees(native);
+        let mut find = cmd("find", &[]);
+        find.args = trees.iter().map(|t| t.display().to_string()).collect();
+        find.args.extend(
+            [
+                "-ignore_readdir_race",
+                "!",
+                "-user",
+                unit_user,
+                "-print",
+                "-quit",
+            ]
+            .map(str::to_owned),
+        );
+        let out = self
+            .runner
+            .run(find)
+            .await
+            .ok()
+            .filter(|out| out.status == 0)
+            .ok_or_else(|| {
+                CtlError::Other(format!(
+                    "owner_check_failed: `find` could not check the owners of the files under {}; fix what it cannot read and run the command again",
+                    trees
+                        .iter()
+                        .map(|t| t.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            })?;
+        let foreign = stdout(&out);
+        if !foreign.is_empty() {
+            return Err(CtlError::NativeConfigUnsupported(format!(
+                "{foreign} is not owned by {unit_user}, the account the native hub runs as; adopt changes the group of everything under the data directories, so fix the owner first"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Рекурсивно отдаёт группе хаба чтение и запись во вложениях и GeoIP.
+    async fn share_native_trees(
+        &self,
+        native: &NativeInstall,
+        hub_gid: u32,
+    ) -> Result<(), CtlError> {
+        let trees = Self::native_data_trees(native);
+        let mut chgrp = vec!["-R".to_owned(), hub_gid.to_string(), "--".to_owned()];
+        chgrp.extend(trees.iter().map(|t| t.display().to_string()));
+        let mut c = cmd("chgrp", &[]);
+        c.args = chgrp;
+        run_ok(self.runner, "chgrp native data", c).await?;
         run_ok(
             self.runner,
             "chmod native attachments",
@@ -2214,6 +2471,15 @@ impl Job<'_> {
             .await?;
         }
         Ok(())
+    }
+
+    /// Повтор прохода подготовки уже при остановленном нативном хабе: проверка
+    /// владельцев потомков и смена группы и прав.
+    async fn share_native_data(&self, state: &InstallState) -> Result<(), CtlError> {
+        let native = self.require_native_state_native()?;
+        let unit_user = self.native_unit_user().await?;
+        self.check_foreign_owners(native, &unit_user).await?;
+        self.share_native_trees(native, state.hub_gid).await
     }
 
     fn require_native_state_native(&self) -> Result<&NativeInstall, CtlError> {

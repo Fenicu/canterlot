@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -43,6 +43,10 @@ const SYSID: &str = "7300000000000000001";
 const COMPOSE_SYSID: &str = "7300000000000000002";
 const NATIVE_OID: u32 = 16384;
 const COMPOSE_OID: u32 = 30000;
+/// Учётная запись нативного хаба и её группа: отличаются от uid/gid контейнера,
+/// иначе проверка доступа контейнера к данным ничего бы не проверяла.
+const NATIVE_UID: u32 = 1000;
+const NATIVE_GID: u32 = 1000;
 
 /// Таблицы нативной базы и число строк в них; порядок — алфавитный, как у `pg_restore`,
 /// который создаёт все таблицы сразу, а данные льёт по одной.
@@ -150,6 +154,9 @@ struct World {
     /// Владелец файлов после `chown`: файлы без записи принадлежат `0:0`, как созданные
     /// установщиком от root.
     owners: BTreeMap<PathBuf, (u32, u32)>,
+    /// Файлы и каталоги, созданные живым нативным хабом после подготовки: у них
+    /// собственный владелец и права (`0600` у блобов, `0700` у каталогов шардов).
+    native_created: BTreeSet<PathBuf>,
     /// Строки таблиц по базам: база без строки `installation` не читается как установка.
     rows: BTreeMap<String, BTreeMap<String, u64>>,
     dump_count: usize,
@@ -188,6 +195,7 @@ impl World {
             foreign_file: None,
             extra_objects: BTreeMap::new(),
             owners: BTreeMap::new(),
+            native_created: BTreeSet::new(),
             rows: BTreeMap::new(),
             dump_count: 0,
             restore_count: 0,
@@ -252,10 +260,14 @@ impl World {
         self.events.push(format!("native write {table}"));
     }
 
-    /// Перезагрузка хоста: поднимается только включённый юнит хаба.
+    /// Перезагрузка хоста: поднимается только включённый юнит хаба, если его не
+    /// блокирует drop-in ограждения; контейнеры с `restart: "no"` (хаб в ограждении)
+    /// остаются лежать. Время запуска юнита systemd после перезагрузки не помнит.
     fn reboot(&mut self) {
         self.events.push("reboot".into());
-        if self.hub_enabled && !self.native_hub {
+        self.active_since.clear();
+        self.compose_hub = None;
+        if self.hub_enabled && !self.native_hub && !self.dropin_exists() {
             self.restart_native_hub();
         }
     }
@@ -265,6 +277,38 @@ impl World {
         self.native_hub = true;
         self.active_since = format!("{}-again", self.active_since);
         self.events.push("native hub restarted".into());
+    }
+
+    fn dropin_exists(&self) -> bool {
+        canterlot_ctl::adopt::fence_dropin_path(&self.layout).is_file()
+    }
+
+    /// Кто-то снял drop-in и запустил нативный хаб: ни ограждение, ни перезагрузка этого
+    /// не допускают, поэтому состояние создаётся только руками.
+    fn lift_fence_and_start_native_hub(&mut self) {
+        let _ = fs::remove_file(canterlot_ctl::adopt::fence_dropin_path(&self.layout));
+        self.restart_native_hub();
+    }
+
+    /// Файл (или каталог шарда), созданный живым нативным хабом после подготовки:
+    /// владелец и права свои, а не установщика.
+    fn native_hub_file(&mut self, rel: &str, mode: u32) -> PathBuf {
+        let path = self.layout.root.join("etc/canterlot/attachments").join(rel);
+        for parent in path.ancestors().skip(1) {
+            if parent == self.layout.root.join("etc/canterlot/attachments") {
+                break;
+            }
+            fs::create_dir_all(parent).unwrap();
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+            self.native_created.insert(parent.to_path_buf());
+            self.owners
+                .insert(parent.to_path_buf(), (NATIVE_UID, NATIVE_GID));
+        }
+        write(&path, b"blob");
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        self.native_created.insert(path.clone());
+        self.owners.insert(path.clone(), (NATIVE_UID, NATIVE_GID));
+        path
     }
 
     fn table_rows_output(&self, db: &str) -> String {
@@ -285,9 +329,19 @@ impl World {
                 }
                 out
             }
-            "chgrp" | "chmod" => self.must_exist(cmd),
+            "chgrp" | "chmod" => {
+                let out = self.must_exist(cmd);
+                if out.as_ref().is_some_and(|o| o.status == 0) {
+                    self.apply_tree_change(cmd);
+                }
+                out
+            }
             "stat" => self.stat(cmd),
             "find" => {
+                if self.fail.contains("find") {
+                    self.events.push("find failed".into());
+                    return failed();
+                }
                 let found = self
                     .foreign_file
                     .as_ref()
@@ -314,7 +368,7 @@ impl World {
         };
         let mut rest = &cmd.args[start + 1..];
         // `chgrp -- <group> <path>…`: группа идёт первой и путём не является.
-        if cmd.program == "chgrp" {
+        if cmd.program == "chgrp" && !cmd.args.iter().any(|a| a == "-R") {
             rest = &rest[1..];
         }
         for path in rest {
@@ -324,6 +378,54 @@ impl World {
             }
         }
         ok("")
+    }
+
+    /// Рекурсивные `chgrp -R <gid> -- <путь>…` и `chmod -R g+rwX -- <путь>…` действуют
+    /// как настоящие: группа записывается в учёт владельцев, права меняются на диске.
+    /// Нерекурсивный `chgrp` меняет только названные пути.
+    fn apply_tree_change(&mut self, cmd: &Cmd) {
+        let Some(start) = cmd.args.iter().position(|a| a == "--") else {
+            return;
+        };
+        let recursive = cmd.args.iter().any(|a| a == "-R");
+        let mut rest = &cmd.args[start + 1..];
+        let mut gid = None;
+        if cmd.program == "chgrp" {
+            // `chgrp -R <gid> -- пути` или `chgrp -- <gid> пути`.
+            if recursive {
+                gid = cmd.args.get(1).and_then(|g| g.parse::<u32>().ok());
+            } else {
+                gid = rest.first().and_then(|g| g.parse::<u32>().ok());
+                rest = &rest[1..];
+            }
+        }
+        for path in rest {
+            let mut all = Vec::new();
+            if recursive {
+                walk(Path::new(path), &mut all);
+            } else {
+                all.push(PathBuf::from(path));
+            }
+            for entry in all {
+                if let Some(gid) = gid {
+                    self.owners.entry(entry.clone()).or_insert((0, 0)).1 = gid;
+                }
+                if cmd.program == "chmod" && recursive && has(cmd, &["g+rwX"]) {
+                    let Ok(meta) = fs::symlink_metadata(&entry) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let mode = meta.permissions().mode();
+                    let mut mode = mode | 0o060;
+                    if meta.is_dir() || mode & 0o111 != 0 {
+                        mode |= 0o010;
+                    }
+                    fs::set_permissions(&entry, fs::Permissions::from_mode(mode)).unwrap();
+                }
+            }
+        }
     }
 
     /// `chown -h <uid>:<gid> -- <path>…`; пустая часть оставляет прежнее значение.
@@ -337,7 +439,9 @@ impl World {
         let (user, group) = spec.split_once(':').unwrap_or((spec, ""));
         for path in &cmd.args[start + 1..] {
             let entry = self.owners.entry(PathBuf::from(path)).or_insert((0, 0));
-            if let Ok(uid) = user.parse() {
+            if user == self.stat_owner {
+                entry.0 = NATIVE_UID;
+            } else if let Ok(uid) = user.parse() {
                 entry.0 = uid;
             }
             if let Ok(gid) = group.parse() {
@@ -347,22 +451,26 @@ impl World {
     }
 
     /// Доступ на чтение для процесса с данным uid и gid по правам файла на диске и
-    /// владельцу, записанному `chown`.
+    /// владельцу, записанному `chown` и `chgrp`.
     fn readable_by(&self, path: &Path, uid: u32, gid: u32) -> bool {
-        use std::os::unix::fs::PermissionsExt as _;
+        self.can(path, uid, gid, 0o4)
+    }
+
+    /// Нужные биты доступа (`4` чтение, `2` запись, `1` обход) для данного uid и gid.
+    fn can(&self, path: &Path, uid: u32, gid: u32, need: u32) -> bool {
         let Ok(meta) = fs::metadata(path) else {
             return false;
         };
         let mode = meta.permissions().mode();
         let (owner, group) = self.owners.get(path).copied().unwrap_or((0, 0));
-        let bit = if uid == owner {
-            0o400
+        let shift = if uid == owner {
+            6
         } else if gid == group {
-            0o040
+            3
         } else {
-            0o004
+            0
         };
-        mode & bit != 0
+        (mode >> shift) & need == need
     }
 
     fn stat(&mut self, cmd: &Cmd) -> Option<Output> {
@@ -414,13 +522,35 @@ impl World {
                 Some(Output::failed(3, "inactive"))
             };
         }
+        if has(cmd, &["daemon-reload"]) {
+            self.events.push(format!(
+                "daemon-reload dropin={}",
+                if self.dropin_exists() {
+                    "present"
+                } else {
+                    "absent"
+                }
+            ));
+            return ok("");
+        }
         if has(cmd, &["stop", "canterlot-hub"]) {
             self.events
                 .push(format!("stop native hub maintenance={}", self.maint()));
             self.native_hub = false;
+            if !self.hub_enabled {
+                // Выключенный, остановленный юнит, на который никто не ссылается,
+                // systemd выгружает вместе с его состоянием.
+                self.active_since.clear();
+            }
             return ok("");
         }
         if has(cmd, &["start", "canterlot-hub"]) {
+            if self.dropin_exists() {
+                // Условие drop-in'а не выполнено: `start` успешен, юнит неактивен.
+                self.events
+                    .push("start native hub skipped by the fence".into());
+                return ok("");
+            }
             self.events
                 .push(format!("start native hub maintenance={}", self.maint()));
             self.native_hub = true;
@@ -461,9 +591,10 @@ impl World {
                 self.events.push(format!("native unreadable {path}"));
                 return failed();
             }
-            return if Path::new(path).exists() {
+            return if self.can(Path::new(path), NATIVE_UID, NATIVE_GID, 0o4) {
                 ok("")
             } else {
+                self.events.push(format!("native cannot read {path}"));
                 failed()
             };
         }
@@ -531,7 +662,7 @@ impl World {
                 fs::write(&file, "PGDMP fake").unwrap();
                 if std::mem::take(&mut self.restart_during_dump) {
                     // Хаб поднялся, пока шёл дамп, и записал в базу уже после снимка.
-                    self.restart_native_hub();
+                    self.lift_fence_and_start_native_hub();
                     self.native_write("sessions", 1);
                 }
                 return ok("");
@@ -590,7 +721,15 @@ impl World {
             }
             let up = |world: &mut World, name: &str| match name {
                 "postgres" => {
-                    world.events.push("compose up postgres".into());
+                    // Проверка кластера в подготовке идёт при работающем нативном хабе.
+                    world.events.push(
+                        if world.native_hub {
+                            "prepare check up postgres"
+                        } else {
+                            "compose up postgres"
+                        }
+                        .into(),
+                    );
                     ok("")
                 }
                 "hub" => {
@@ -624,6 +763,18 @@ impl World {
                 }
             }
             return if handled { ok("") } else { failed() };
+        }
+        if has(cmd, &["pull"]) {
+            self.events.push("compose pull".into());
+            return if self.fail.contains("pull") {
+                failed()
+            } else {
+                ok("")
+            };
+        }
+        if has(cmd, &["stop", "postgres"]) {
+            self.events.push("prepare check stopped postgres".into());
+            return ok("");
         }
         if has(cmd, &["stop"]) {
             if self.fail.remove("stop") {
@@ -925,6 +1076,18 @@ impl World {
     }
 }
 
+/// Путь и всё, что под ним лежит.
+fn walk(path: &Path, out: &mut Vec<PathBuf>) {
+    out.push(path.to_path_buf());
+    if path.is_dir()
+        && let Ok(entries) = fs::read_dir(path)
+    {
+        for entry in entries.filter_map(Result::ok) {
+            walk(&entry.path(), out);
+        }
+    }
+}
+
 /// Значение элемента списка YAML: целиком закавыченный скаляр или простой текст. После
 /// закрывающей кавычки допустим только комментарий.
 fn yaml_scalar(text: &str) -> Option<String> {
@@ -1180,6 +1343,17 @@ fn pos(events: &[String], prefix: &str) -> usize {
 
 // ---- подготовка ----------------------------------------------------------------------
 
+/// Команды docker, которые подготовка вправе выполнять: проверки, подтягивание образов и
+/// кластер postgres на время проверки; хаб и Caddy она не поднимает.
+fn prepare_may_run(cmd: &Cmd) -> bool {
+    cmd.args == ["compose", "version"]
+        || has(cmd, &["config", "--quiet"])
+        || has(cmd, &["pull"])
+        || (has(cmd, &["run"]) && has(cmd, &["migrations", "manifest"]))
+        || (cmd.args.iter().any(|a| a == "postgres")
+            && !cmd.args.iter().any(|a| a == "hub" || a == "caddy"))
+}
+
 #[tokio::test]
 async fn prepare_copies_secrets_and_tls_unchanged() {
     let fx = Fixture::new();
@@ -1308,10 +1482,10 @@ async fn prepare_never_touches_native_links_units_or_database() {
             );
         }
         if cmd.program == "docker" {
-            let readonly = cmd.args == ["compose", "version"]
-                || has(&cmd, &["config", "--quiet"])
-                || (has(&cmd, &["run"]) && has(&cmd, &["migrations", "manifest"]));
-            assert!(readonly, "prepare must not run the stack: {cmd:?}");
+            assert!(
+                prepare_may_run(&cmd),
+                "prepare must not run the stack: {cmd:?}"
+            );
         }
         assert_ne!(
             cmd.program, "sh",
@@ -1715,16 +1889,30 @@ async fn admit_that_cannot_disable_is_forward_only_and_retries() {
     let fx = Fixture::new();
     fx.run(AdoptPhase::Run).await;
     fx.world().fail.insert("disable");
+    let publishes = |fx: &Fixture| {
+        fx.runner
+            .calls()
+            .iter()
+            .filter(|c| {
+                c.program == "docker"
+                    && has(c, &["up"])
+                    && c.args.iter().any(|a| a == "hub")
+                    && !c.args.iter().any(|a| a.ends_with("compose.fenced.yaml"))
+            })
+            .count()
+    };
     let err = fx.run_err(AdoptPhase::Admit).await;
     assert!(err.to_string().contains("admitted"), "{err}");
+    assert_eq!(publishes(&fx), 1);
     // Трафик уже допущен: откат после admit запрещён.
     let err = fx.run_err(AdoptPhase::Abort).await;
     assert!(matches!(err, CtlError::ForwardOnly), "{err}");
-    // Повтор доводит выключение нативных юнитов.
+    // Повтор доводит выключение нативных юнитов и не публикует второй раз.
     let report = fx.run(AdoptPhase::Admit).await;
     assert!(report.succeeded(), "{report}");
     assert_eq!(report.record.result, Some(OpResult::Done));
     assert!(!fx.world().native_hub);
+    assert_eq!(publishes(&fx), 1, "the retry must not publish again");
 }
 
 #[tokio::test]
@@ -1769,8 +1957,8 @@ async fn a_retried_admit_rechecks_the_native_hub() {
         )
         .await;
     assert!(crashed);
-    // Кто-то запустил нативный хаб вручную, пока admit стоял на точке фиксации.
-    fx.world().restart_native_hub();
+    // Кто-то снял drop-in и запустил нативный хаб, пока admit стоял на точке фиксации.
+    fx.world().lift_fence_and_start_native_hub();
     let err = fx.run_err(AdoptPhase::Admit).await;
     assert!(err.to_string().contains("native_hub_active"), "{err}");
     assert!(
@@ -1863,7 +2051,9 @@ fn crash_on_compose_psql(needle: &'static str) -> CrashPred {
 #[tokio::test]
 async fn abort_after_a_crash_before_the_shell_check_keeps_a_preexisting_database() {
     let fx = Fixture::new();
-    // В кластере compose уже есть база `canterlot` и служебная база чужой операции.
+    fx.run(AdoptPhase::Prepare).await;
+    // После подготовки в кластере compose появились база `canterlot` и служебная база
+    // чужой операции (подготовка нашла бы их сама: здесь они возникают позже).
     let foreign = "canterlot_restore_00000000000000000000000000000001";
     {
         let mut world = fx.world();
@@ -1901,8 +2091,37 @@ async fn abort_after_a_crash_before_the_shell_check_keeps_a_preexisting_database
 }
 
 #[tokio::test]
-async fn a_preexisting_compose_database_is_refused_and_left_alone() {
+async fn a_preexisting_compose_database_is_refused_in_prepare_before_the_fence() {
     let fx = Fixture::new();
+    fx.world().dbs.insert("canterlot".into(), 31000);
+    let err = fx.run_err(AdoptPhase::Run).await;
+    assert!(
+        err.to_string().contains("compose_database_present"),
+        "{err}"
+    );
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(
+        matches!(rec.result, Some(OpResult::FailedBeforeChange { .. })),
+        "{rec:#?}"
+    );
+    let world = fx.world();
+    assert_eq!(world.dbs.get("canterlot"), Some(&31000));
+    assert!(
+        !world
+            .events
+            .iter()
+            .any(|e| e.starts_with("stop native hub")),
+        "the native hub was never stopped: {:#?}",
+        world.events
+    );
+    assert!(world.native_hub && !world.dropin_exists());
+    assert_eq!(world.dump_count, 0);
+}
+
+#[tokio::test]
+async fn a_database_created_between_prepare_and_restore_is_refused_and_left_alone() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
     fx.world().dbs.insert("canterlot".into(), 31000);
     let report = fx.run(AdoptPhase::Run).await;
     assert!(
@@ -2094,8 +2313,9 @@ async fn resume_after_a_crash_at_any_phase_does_not_repeat_the_move() {
     let cases: [(&str, CrashFn); 4] = [
         (
             "postgres",
-            Arc::new(|_: &mut World, cmd: &Cmd| {
-                cmd.program == "docker"
+            Arc::new(|world: &mut World, cmd: &Cmd| {
+                !world.native_hub
+                    && cmd.program == "docker"
                     && has(cmd, &["up"])
                     && cmd.args.last().map(String::as_str) == Some("postgres")
             }),
@@ -2264,8 +2484,9 @@ async fn a_native_restart_after_the_dump_stops_every_later_phase() {
     let cases: [(&str, CrashFn); 6] = [
         (
             "postgres",
-            Arc::new(|_: &mut World, cmd: &Cmd| {
-                cmd.program == "docker"
+            Arc::new(|world: &mut World, cmd: &Cmd| {
+                !world.native_hub
+                    && cmd.program == "docker"
                     && has(cmd, &["up"])
                     && cmd.args.iter().any(|a| a == "postgres")
             }),
@@ -2323,8 +2544,9 @@ async fn a_native_restart_after_the_dump_stops_every_later_phase() {
                 .phase,
             phase
         );
-        // Хост перезагрузился: включённый юнит поднял нативный хаб уже после дампа.
-        fx.world().restart_native_hub();
+        // Кто-то снял drop-in и запустил нативный хаб уже после дампа: перезагрузка
+        // этого не сделала бы, а ручной `start` при drop-in'е тоже.
+        fx.world().lift_fence_and_start_native_hub();
         let err = fx.run_err(AdoptPhase::Run).await;
         assert!(
             err.to_string().contains("native_hub_restarted"),
@@ -2335,22 +2557,45 @@ async fn a_native_restart_after_the_dump_stops_every_later_phase() {
 }
 
 #[tokio::test]
-async fn a_native_restart_at_the_dump_phase_discards_the_dump_and_dumps_again() {
+async fn a_native_restart_after_the_dump_was_taken_discards_it_and_dumps_again() {
     let fx = Fixture::new();
-    fx.run(AdoptPhase::Run).await;
-    let mut rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
-    ops::advance(&fx.layout.ops_dir(), &mut rec, "dump").unwrap();
-    fx.world().restart_native_hub();
+    // Процесс умирает сразу после готового дампа, до его принятия: запись остаётся на
+    // фазе `dump` с файлом на диске.
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|world: &mut World, cmd: &Cmd| {
+                cmd.program == "systemctl"
+                    && has(cmd, &["is-active", "canterlot-hub"])
+                    && world.dump_count == 1
+            }),
+        )
+        .await;
+    assert!(crashed, "the crash must come after the first dump");
+    let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.phase, "dump");
+    assert!(!rec.details.adopt.dump_accepted);
+    // Пока `adopt` не работал, хаб запустили вручную, дав ему записать в базу, и
+    // остановили: следа в systemd не осталось, но drop-in снят.
+    {
+        let mut world = fx.world();
+        world.lift_fence_and_start_native_hub();
+        world.native_write("sessions", 1);
+        world.native_hub = false;
+        world.active_since.clear();
+    }
     let report = fx.run(AdoptPhase::Run).await;
     assert_eq!(report.record.phase, "awaiting_admit", "{report}");
     assert_eq!(fx.world().dump_count, 2, "the stale dump is taken again");
+    assert_eq!(fx.world().rows_of("canterlot").unwrap()["sessions"], 8);
+    assert!(fx.world().dropin_exists(), "the fence is put back");
 }
 
 #[tokio::test]
 async fn admit_refuses_when_the_native_hub_restarted_after_the_dump() {
     let fx = Fixture::new();
     fx.run(AdoptPhase::Run).await;
-    fx.world().restart_native_hub();
+    fx.world().lift_fence_and_start_native_hub();
     let err = fx.run_err(AdoptPhase::Admit).await;
     assert!(err.to_string().contains("native_hub_restarted"), "{err}");
     // До точки фиксации возврат ещё возможен.
@@ -2392,14 +2637,21 @@ async fn abort_after_prepare_only_brings_the_native_install_back() {
     ));
     assert!(fx.world().native_hub);
     assert!(!web::maintenance_flag(&fx.layout).exists());
-    // Стек compose в этой операции не поднимался: возврату нечего в нём останавливать.
+    // Стек compose в этой операции не поднимался: возврату нечего в нём останавливать,
+    // а postgres проверки подготовки уже остановлен ею самой.
     assert!(
-        !fx.runner.calls().iter().any(|c| c.program == "docker"
-            && !has(c, &["config"])
-            && !has(c, &["run"])
-            && c.args != ["compose", "version"]),
+        fx.runner
+            .calls()
+            .iter()
+            .filter(|c| c.program == "docker")
+            .all(prepare_may_run),
         "{:#?}",
         fx.runner.calls()
+    );
+    let ev = fx.events();
+    assert!(
+        ev.iter().any(|e| e == "prepare check stopped postgres"),
+        "{ev:#?}"
     );
 }
 
@@ -2590,6 +2842,416 @@ async fn a_speech_socket_that_disappears_between_attempts_is_unmounted() {
     assert!(state.speech_socket.is_none());
 }
 
+// ---- ограждение юнита drop-in'ом ------------------------------------------------------
+
+fn dropin(fx: &Fixture) -> PathBuf {
+    canterlot_ctl::adopt::fence_dropin_path(&fx.layout)
+}
+
+#[tokio::test]
+async fn the_fence_writes_a_dropin_before_it_stops_the_hub_and_records_it() {
+    let fx = Fixture::new();
+    let report = fx.run(AdoptPhase::Run).await;
+    assert!(report.record.details.adopt.fence_dropin);
+    let text = fs::read_to_string(dropin(&fx)).unwrap();
+    assert!(
+        text.contains("[Unit]\nConditionPathExists=/"),
+        "an unmet condition keeps the unit down: {text}"
+    );
+    assert_eq!(
+        fs::metadata(dropin(&fx)).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+    let ev = fx.events();
+    let reload = pos_eq(&ev, "daemon-reload dropin=present");
+    let disable = pos_eq(&ev, "unit canterlot-hub disabled");
+    let stop = pos(&ev, "stop native hub");
+    assert!(reload < disable && disable < stop, "{ev:#?}");
+}
+
+#[tokio::test]
+async fn a_manual_start_during_the_window_does_not_start_the_native_hub_and_admit_completes() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    // Ручной `start` (или `systemctl restart` из привычки) при drop-in'е успешен,
+    // но юнит остаётся неактивным.
+    let out = fx
+        .runner
+        .run(Cmd {
+            program: "systemctl".into(),
+            args: vec!["start".into(), "canterlot-hub".into()],
+            stdin: None,
+            as_user: None,
+            env: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(out.status, 0);
+    assert!(!fx.world().native_hub, "the fence must hold");
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert_eq!(report.record.result, Some(OpResult::Done), "{report}");
+    assert!(
+        report.record.details.warnings.is_empty(),
+        "{:?}",
+        report.record.details.warnings
+    );
+}
+
+#[tokio::test]
+async fn a_reboot_with_an_empty_timestamp_does_not_stop_the_admit() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    // systemd после перезагрузки не помнит время запуска выключенного юнита.
+    fx.world().reboot();
+    assert!(fx.world().active_since.is_empty());
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert_eq!(report.record.result, Some(OpResult::Done), "{report}");
+    assert!(
+        report.record.details.warnings.is_empty(),
+        "no false warning after the commit: {:?}",
+        report.record.details.warnings
+    );
+    assert!(!fx.events().iter().any(|e| e == "native hub restarted"));
+}
+
+#[tokio::test]
+async fn a_reboot_inside_the_window_does_not_refuse_the_next_phases() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker" && has(cmd, &["--renew-anon-volumes"])
+            }),
+        )
+        .await;
+    assert!(crashed);
+    fx.world().reboot();
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert_eq!(fx.world().dump_count, 1);
+}
+
+#[tokio::test]
+async fn the_dropin_stays_after_a_successful_admit() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert_eq!(report.record.result, Some(OpResult::Done), "{report}");
+    assert!(
+        dropin(&fx).is_file(),
+        "the native hub must never start again"
+    );
+    fx.world().reboot();
+    assert!(!fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn abort_removes_the_dropin_and_reloads_before_the_native_start() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    assert!(dropin(&fx).is_file());
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(
+        matches!(report.record.result, Some(OpResult::Aborted { .. })),
+        "{report}"
+    );
+    assert!(!dropin(&fx).exists());
+    assert!(!report.record.details.adopt.fence_dropin);
+    let ev = fx.events();
+    let reload = pos_eq(&ev, "daemon-reload dropin=absent");
+    let enable = pos_eq(&ev, "enable canterlot-hub");
+    let start = pos(&ev, "start native hub");
+    assert!(reload < enable && enable < start, "{ev:#?}");
+    assert!(
+        !ev.iter().any(|e| e.contains("skipped by the fence")),
+        "{ev:#?}"
+    );
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn the_automatic_return_removes_the_dropin_before_it_starts_the_native_hub() {
+    let fx = Fixture::new();
+    fx.world().fail.insert("candidate");
+    let report = fx.run(AdoptPhase::Run).await;
+    assert!(!report.succeeded(), "{report}");
+    assert!(!dropin(&fx).exists());
+    let ev = fx.events();
+    assert!(
+        pos_eq(&ev, "daemon-reload dropin=absent") < pos(&ev, "start native hub"),
+        "{ev:#?}"
+    );
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_fence_that_fails_after_the_dropin_still_returns_with_the_dropin_removed() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    // Проверка владельцев после остановки хаба падает: возврат из ограждения.
+    fx.world().fail.insert("find");
+    let report = fx.run(AdoptPhase::Run).await;
+    assert!(
+        matches!(
+            report.record.result,
+            Some(OpResult::FailedBeforeChange { .. })
+        ),
+        "{report}"
+    );
+    assert!(!dropin(&fx).exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_disabled_native_unit_is_refused_at_the_fence_before_anything_is_stopped() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    fx.world().hub_enabled = false;
+    let report = fx.run(AdoptPhase::Run).await;
+    let rendered = report.to_string();
+    assert!(rendered.contains("native_unit_not_enabled"), "{rendered}");
+    let ev = fx.events();
+    assert!(
+        !ev.iter().any(|e| e.starts_with("stop native hub")),
+        "{ev:#?}"
+    );
+    assert!(!dropin(&fx).exists());
+    assert_eq!(fx.world().dump_count, 0);
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn the_compose_stop_that_fails_lists_the_last_resort_for_a_dead_docker() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.world().fail.insert("stop");
+    let err = fx.run_err(AdoptPhase::Abort).await;
+    let text = err.to_string();
+    assert!(text.contains("last resort"), "{text}");
+    assert!(text.contains("adopt-fence.conf"), "{text}");
+    assert!(text.contains("systemctl daemon-reload"), "{text}");
+    assert!(
+        text.contains("systemctl enable --now canterlot-hub"),
+        "{text}"
+    );
+    assert!(text.contains("maintenance"), "{text}");
+    // Запись хранит те же шаги, их печатает и `adopt status`.
+    let status = fx.run(AdoptPhase::Status).await;
+    assert!(status.to_string().contains("last resort"), "{}", status);
+    assert!(
+        dropin(&fx).exists(),
+        "the fence stays until the hub is down"
+    );
+}
+
+#[tokio::test]
+async fn the_compose_stop_check_lists_restarting_and_paused_containers() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.run(AdoptPhase::Abort).await;
+    let ps = fx
+        .runner
+        .calls()
+        .into_iter()
+        .find(|c| c.program == "docker" && has(c, &["ps", "--status", "running"]))
+        .expect("abort checks that the compose hub stopped");
+    assert!(has(&ps, &["--status", "restarting"]), "{ps:?}");
+    assert!(has(&ps, &["--status", "paused"]), "{ps:?}");
+}
+
+// ---- права на данные после остановки хаба ---------------------------------------------
+
+#[tokio::test]
+async fn an_attachment_written_by_the_native_hub_after_prepare_is_usable_by_the_container() {
+    use canterlot_ctl::render::{HUB_GID, HUB_UID};
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    // Между подготовкой и ограждением живой хаб принял загрузку: блоб `0600` в новом
+    // каталоге шарда `0700`, оба под своей учётной записью.
+    let (blob, shard) = {
+        let mut world = fx.world();
+        let blob = world.native_hub_file("ab/cd/blob.bin", 0o600);
+        (blob.clone(), blob.parent().unwrap().to_path_buf())
+    };
+    assert!(
+        !fx.world().readable_by(&blob, HUB_UID, HUB_GID),
+        "before the fence the container cannot read the blob"
+    );
+    fx.run(AdoptPhase::Run).await;
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert_eq!(report.record.result, Some(OpResult::Done), "{report}");
+    let world = fx.world();
+    assert!(world.readable_by(&blob, HUB_UID, HUB_GID), "{blob:?}");
+    assert!(
+        world.can(&blob, HUB_UID, HUB_GID, 0o6),
+        "the container may replace the blob"
+    );
+    assert!(
+        world.can(&shard, HUB_UID, HUB_GID, 0o7),
+        "the container may upload into the shard directory"
+    );
+    // Прежний вложенный файл подготовки остаётся доступен.
+    assert!(world.readable_by(
+        &fx.layout.root.join("etc/canterlot/attachments/file.bin"),
+        HUB_UID,
+        HUB_GID
+    ));
+}
+
+#[tokio::test]
+async fn the_fence_names_a_file_of_another_owner_created_after_prepare_and_returns() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let foreign = fx
+        .layout
+        .root
+        .join("etc/canterlot/attachments/ab/foreign.bin");
+    fx.world().foreign_file = Some(foreign);
+    let report = fx.run(AdoptPhase::Run).await;
+    let rendered = report.to_string();
+    assert!(rendered.contains("foreign.bin"), "{rendered}");
+    assert!(
+        matches!(
+            report.record.result,
+            Some(OpResult::FailedBeforeChange { .. })
+        ),
+        "{report}"
+    );
+    assert!(fx.world().native_hub, "back on the native hub");
+    assert!(!dropin(&fx).exists());
+    assert_eq!(fx.world().dump_count, 0);
+}
+
+#[tokio::test]
+async fn the_owner_check_names_what_failed_and_tolerates_a_vanishing_file() {
+    let fx = Fixture::new();
+    fx.world().fail.insert("find");
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("owner_check_failed"), "{text}");
+    assert!(text.contains("attachments"), "{text}");
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let find = fx
+        .runner
+        .calls()
+        .into_iter()
+        .find(|c| c.program == "find")
+        .unwrap();
+    assert!(has(&find, &["-ignore_readdir_race"]), "{find:?}");
+}
+
+// ---- подготовка тянет образы и проверяет кластер --------------------------------------
+
+#[tokio::test]
+async fn prepare_pulls_the_images_before_the_window() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    let ev = fx.events();
+    assert!(
+        pos_eq(&ev, "compose pull") < pos(&ev, "stop native hub"),
+        "{ev:#?}"
+    );
+    let pull = fx
+        .runner
+        .calls()
+        .into_iter()
+        .find(|c| c.program == "docker" && has(c, &["pull"]))
+        .unwrap();
+    assert!(has(&pull, &["postgres", "caddy"]), "{pull:?}");
+}
+
+#[tokio::test]
+async fn an_image_that_cannot_be_pulled_stops_before_anything_native_is_touched() {
+    let fx = Fixture::new();
+    fx.world().fail.insert("pull");
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("image_pull_failed"), "{err}");
+    assert!(fx.world().native_hub);
+}
+
+// ---- что делать после обрыва ----------------------------------------------------------
+
+#[tokio::test]
+async fn status_after_an_interrupted_restore_prints_switch_and_abort() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "sh" && has(cmd, &["--exit-on-error"])
+            }),
+        )
+        .await;
+    assert!(crashed);
+    let report = fx.run(AdoptPhase::Status).await;
+    assert_eq!(report.record.phase, "restore");
+    let text = report.to_string();
+    assert!(text.contains("sudo canterlot adopt switch"), "{text}");
+    assert!(text.contains("sudo canterlot adopt abort"), "{text}");
+    assert!(!text.contains("adopt admit"), "{text}");
+}
+
+#[tokio::test]
+async fn status_after_the_commit_point_prints_admit_only() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.world().fail.insert("candidate");
+    fx.run_err(AdoptPhase::Admit).await;
+    let report = fx.run(AdoptPhase::Status).await;
+    let text = report.next.join("\n");
+    assert!(text.contains("sudo canterlot adopt admit"), "{text}");
+    assert!(!text.contains("adopt abort"), "{text}");
+    // Команда окна на такой фазе называет `admit`, а не перезаписывает запись.
+    let err = fx.run_err(AdoptPhase::Run).await;
+    assert!(err.to_string().contains("adopt admit"), "{err}");
+}
+
+#[tokio::test]
+async fn the_window_command_at_an_abort_phase_names_abort_and_keeps_the_manual_steps() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Run).await;
+    fx.world().fail.insert("stop");
+    fx.run_err(AdoptPhase::Abort).await;
+    let before = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(before.phase, "abort");
+    assert!(!before.details.manual.is_empty());
+    let err = fx.run_err(AdoptPhase::Run).await;
+    assert!(err.to_string().contains("adopt abort"), "{err}");
+    let after = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(after.details.manual, before.details.manual);
+}
+
+#[tokio::test]
+async fn a_restore_without_its_dump_goes_back_to_native_and_is_saved() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["exec", "-T", "postgres", "psql"])
+                    && arg_after(cmd, "-d").is_some_and(|db| db.starts_with("canterlot_restore_"))
+            }),
+        )
+        .await;
+    assert!(crashed, "the crash must come in the restore phase");
+    let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    fs::remove_file(rec.dump.unwrap()).unwrap();
+    let report = fx.run(AdoptPhase::Run).await;
+    assert!(
+        matches!(
+            report.record.result,
+            Some(OpResult::FailedBeforeChange { .. })
+        ),
+        "{report}"
+    );
+    assert!(report.to_string().contains("no verified dump"), "{report}");
+    assert!(fx.world().native_hub);
+    assert!(!dropin(&fx).exists());
+}
+
 #[tokio::test]
 async fn status_reports_the_pending_operation() {
     let fx = Fixture::new();
@@ -2597,7 +3259,9 @@ async fn status_reports_the_pending_operation() {
     let report = fx.run(AdoptPhase::Status).await;
     assert_eq!(report.record.kind, OpKind::Adopt);
     assert_eq!(report.record.phase, "fence");
-    assert!(report.next.is_empty());
+    let next = report.next.join("\n");
+    assert!(next.contains("canterlot adopt switch"), "{next}");
+    assert!(next.contains("canterlot adopt abort"), "{next}");
 }
 
 #[tokio::test]
