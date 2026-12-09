@@ -54,12 +54,13 @@ describe('settings/compose update command', () => {
 
   afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-  it('saves the previous files, installs the release and recreates the stack', () => {
+  it('saves the previous files, stops the stack, installs the release and recreates it', () => {
     const result = run();
     expect(result.status, result.stderr).toBe(0);
     expect(installed()).toEqual(FILES.map((name) => `new ${name}\n`));
     for (const name of FILES) expect(read(join(project, `${name}.1.2.2.prev`))).toBe(`old ${name}\n`);
-    expect(docker()).toBe('compose pull\ncompose up -d\n');
+    // Старый хаб не должен работать, пока новый init снимает дамп и мигрирует базу.
+    expect(docker()).toBe('compose pull\ncompose stop hub worker\ncompose up -d\n');
   });
 
   it('stops at the first backup that fails, and the retry still saves the old file', () => {

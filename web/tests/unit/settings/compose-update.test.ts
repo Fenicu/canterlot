@@ -34,7 +34,7 @@ describe('settings/compose update notice', () => {
     expect(text).toContain('https://github.com/Fenicu/canterlot/releases/download/v$V');
     // Прежние файлы сохраняются под действующей версией и не перезаписываются повтором.
     expect(text).toContain('[ -f "$f.1.2.2.prev" ] ||');
-    const order = ['.prev', 'curl ', 'sha256sum ', 'docker compose pull', 'docker compose up -d'].map((step) => text.indexOf(step));
+    const order = ['.prev', 'curl ', 'sha256sum ', 'docker compose pull', 'docker compose stop hub worker', 'docker compose up -d'].map((step) => text.indexOf(step));
     expect(order.every((at, index) => at >= 0 && (index === 0 || at > order[index - 1]!))).toBe(true);
     expect(text).not.toContain('.env');
     expect(copy().disabled).toBe(false);
