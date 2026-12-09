@@ -118,6 +118,13 @@ async fn seed_everything(f: &Fixture, conversation: Uuid, machine: Uuid, group: 
         &[retry, conversation, owner, stored_command, input],
     )
     .await;
+    exec(
+        pool,
+        "insert into input_fork_cuts(input_id,command_id,execution_id,harness,native_session_id,cut)
+         values($1,$2,$3,'claude_code','native','cut')",
+        &[input, command, execution],
+    )
+    .await;
     let linked = f
         .ready_in(conversation, "a.txt", "text/plain", &content(64, 1))
         .await;
