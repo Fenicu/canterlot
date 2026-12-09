@@ -2270,7 +2270,9 @@ export class FakeHubApi {
 			},
 			excerpt,
 			excerpt_bytes: utf8Length(excerpt),
-			truncated: false
+			truncated: false,
+			start_path: 'text',
+			start_reason: 'no_cut_point'
 		};
 	}
 
