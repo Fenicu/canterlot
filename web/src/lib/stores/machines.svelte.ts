@@ -22,7 +22,7 @@ export interface MachineRecord {
 	sessions?: components['schemas']['SessionView'][];
 	warnings: string[];
 	metrics: MachineMetrics | null;
-	harnesses: { id: string; title: string; provider: string; models: { id: string; title: string; efforts: string[]; images?: boolean | null; context_window?: number | null; free?: boolean | null; benchmarks?: components['schemas']['BenchmarkView'] | null }[]; permission_modes: string[]; sandbox_unavailable?: string | null; settings_midsession?: boolean; settings_midsession_effort?: boolean; catalog?: { name: string; description: string; kind: string; argument_hint: string }[] }[];
+	harnesses: { id: string; title: string; provider: string; auth?: string | null; auth_reason?: string | null; models: { id: string; title: string; efforts: string[]; images?: boolean | null; context_window?: number | null; free?: boolean | null; benchmarks?: components['schemas']['BenchmarkView'] | null }[]; permission_modes: string[]; sandbox_unavailable?: string | null; settings_midsession?: boolean; settings_midsession_effort?: boolean; catalog?: { name: string; description: string; kind: string; argument_hint: string }[] }[];
 	/** CLI, обещанные образом контейнера и не установленные; на них сессию не начать. */
 	missing_harnesses?: { id: string; title: string; error?: string | null }[];
 	/** Конец входа провайдера на этой машине: по строке на провайдера с известной датой. */
@@ -53,6 +53,18 @@ export interface MachineRecord {
 
 export type JobRecord = components['schemas']['JobView'];
 
+/** Последнее состояние входа OpenCode с машины: лист входа следует за ним. */
+export type LoginChange = {
+	machine_id: string;
+	state: string;
+	url: string | null;
+	user_code: string | null;
+	expires_at: string | null;
+	account_label: string | null;
+	reason: string | null;
+	committed_at: string;
+};
+
 const JOB_RANK: Record<string, number> = { waiting_runner: 0, staging: 1, queued: 2, dispatched: 3, waiting_lease: 4, running: 5, collecting: 6 };
 
 /** Состояние задачи ведёт только вперёд: опоздавшая копия, список или событие, прежнее не затирает. */
@@ -70,6 +82,8 @@ export class MachinesStore {
 	readonly items = new SvelteMap<string, MachineRecord>();
 	/** Задачи на месте: события машин и списки, которые читали экраны. */
 	readonly jobs = new SvelteMap<string, JobRecord>();
+	/** Состояние попытки входа OpenCode по машине: живое событие поверх снимка. */
+	readonly logins = new SvelteMap<string, LoginChange>();
 	/** Растёт с каждой перезагрузкой снимка: события могли пропасть, экраны читают задачи заново. */
 	jobsEpoch = $state(0);
 	unknownKinds = $state(0);
@@ -227,6 +241,20 @@ export class MachinesStore {
 		}
 		if (kind === 'job_changed' && event.kind === 'job_changed') {
 			this.mergeJobs([event.payload.job]);
+			return;
+		}
+		if (kind === 'harness_login_changed' && event.kind === 'harness_login_changed') {
+			this.logins.set(event.payload.machine_id, { ...event.payload, committed_at: event.committed_at });
+			// Удачный вход снимает пометку сразу, не дожидаясь снимка: плашка гаснет по событию.
+			if (event.payload.state === 'complete') {
+				const machine = this.items.get(event.payload.machine_id);
+				if (machine) {
+					machine.harnesses = machine.harnesses.map((harness) =>
+						harness.id === 'opencode' ? { ...harness, auth: 'ok', auth_reason: null } : harness
+					);
+					this.items.set(machine.id, { ...machine });
+				}
+			}
 			return;
 		}
 		if (kind !== 'hidden') this.unknownKinds += 1;

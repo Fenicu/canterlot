@@ -125,6 +125,8 @@ mod opencode_e2e;
 mod opencode_events;
 #[cfg(feature = "opencode-live")]
 mod opencode_live;
+#[cfg(feature = "synthetic-adapter")]
+mod opencode_login;
 mod opencode_process;
 #[cfg(feature = "synthetic-adapter")]
 mod opencode_review_findings;

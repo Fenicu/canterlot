@@ -1,5 +1,34 @@
 use canterlot_hub::grpc::{KNOWN_CAPABILITIES, KNOWN_OPTIONAL_CAPABILITIES};
-use canterlot_worker::session::OPTIONAL_CAPABILITIES;
+use canterlot_worker::config::WorkerConfig;
+use canterlot_worker::session::{OPTIONAL_CAPABILITIES, advertised_capabilities};
+
+/// Вход OpenCode объявляется только когда версия CLI проверена T0: на другой версии API
+/// входа не обещан, и хаб не должен предлагать кнопку.
+#[test]
+fn the_open_code_login_capability_is_advertised_only_when_verified() {
+    let config: WorkerConfig = toml::from_str(
+        r#"
+hub_url = "https://localhost:1"
+ca_cert = "/srv/ca.pem"
+token_file = "/srv/token"
+machine_id = "00000000-0000-0000-0000-000000000001"
+installation_id = "00000000-0000-0000-0000-000000000002"
+restore_generation = "00000000-0000-0000-0000-000000000003"
+data_dir = "/srv/store"
+[opencode]
+executable = "/opt/opencode"
+"#,
+    )
+    .unwrap();
+    let has = |login: bool| {
+        advertised_capabilities(&config, login)
+            .iter()
+            .any(|cap| cap == "opencode_login_v1")
+    };
+    assert!(!has(false));
+    assert!(has(true));
+    assert!(OPTIONAL_CAPABILITIES.contains(&"opencode_login_v1"));
+}
 
 /// Хаб сохраняет у машины только знакомые ему возможности: предложенная воркером, но не
 /// внесённая в список хаба молча пропадает из `machines.capabilities`, и функция не

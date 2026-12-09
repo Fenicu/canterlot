@@ -105,6 +105,21 @@ impl fmt::Debug for crate::worker::v1::StartInPlaceJob {
 }
 
 // Вывод команды: в логи идут только размеры.
+impl fmt::Debug for crate::worker::v1::OpenCodeLoginState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenCodeLoginState")
+            .field("request_id", &self.request_id)
+            .field("state", &self.state)
+            .field("url_bytes", &self.url.len())
+            .field("user_code_bytes", &self.user_code.len())
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("account_label", &self.account_label)
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+// Вывод команды: в логи идут только размеры.
 impl fmt::Debug for crate::worker::v1::JobLogChunk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("JobLogChunk")

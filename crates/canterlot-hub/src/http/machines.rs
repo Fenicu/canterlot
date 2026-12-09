@@ -173,6 +173,11 @@ pub struct HarnessView {
     /// Почему песочница харнесса не работает на машине (сейчас только Codex): код вроде
     /// `bwrap_namespace_denied`; `null`, если работает или воркер старый.
     pub sandbox_unavailable: Option<String>,
+    /// Вход провайдера по пометке воркера: `ok` или `required`.
+    pub auth: String,
+    /// Почему вход потерян: `sso_required`, если вход идёт через SSO и код устройства не
+    /// поможет; `null` — обычная потеря входа или вход в порядке.
+    pub auth_reason: Option<String>,
     /// Команды и навыки, которые CLI может выполнить; пусто без `slash_catalog_v1`.
     #[schema(value_type=Vec<CatalogView>)]
     pub catalog: Value,
@@ -311,6 +316,8 @@ pub(crate) async fn load_stored(
                     let text: String = h.try_get(column)?;
                     Ok((!text.is_empty()).then_some(text))
                 };
+                let marks: sqlx::types::Json<Vec<crate::machine_info::AuthMark>> =
+                    h.try_get("auth_required")?;
                 Ok(HarnessView {
                     id: harness,
                     title: h.try_get("title")?,
@@ -327,6 +334,16 @@ pub(crate) async fn load_stored(
                     min_version: version("min_version")?,
                     update_command: version("update_command")?,
                     sandbox_unavailable: version("sandbox_unavailable")?,
+                    auth: if marks.0.is_empty() {
+                        "ok".into()
+                    } else {
+                        "required".into()
+                    },
+                    auth_reason: marks
+                        .0
+                        .iter()
+                        .find(|mark| !mark.reason.is_empty())
+                        .map(|mark| mark.reason.clone()),
                     catalog: h.try_get("catalog")?,
                 })
             })

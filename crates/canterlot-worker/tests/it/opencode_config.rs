@@ -227,6 +227,7 @@ fn harness_is_known_to_the_registry() {
 fn catalog_shows_the_harness_only_with_a_probe_result() {
     let catalog = adapter::opencode::OpenCodeCatalog {
         version: adapter::cli_version::CliVersion::Verified("2.1.4".into()),
+        auth_required: Vec::new(),
         models: vec![ModelEntry {
             id: "opencode-go/muse-spark".into(),
             title: "Muse Spark".into(),

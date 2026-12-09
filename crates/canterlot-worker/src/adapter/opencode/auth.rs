@@ -1,0 +1,306 @@
+//! Признак потерянного входа OpenCode и задержанный список моделей провайдеров.
+//!
+//! `GET /api/integration/opencode` отдаёт подключения; `status.status == "needs_auth"`
+//! значит, что Console больше не принимает вход. Ссылка в `status.url` — вход через SSO:
+//! код устройства его не заменит. Сам ответ несёт только подписи и адрес SSO, токенов в
+//! нём нет, и целиком он никуда не сохраняется.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::{
+    adapter::opencode::{catalog::ModelEntry, process::DataLayout},
+    config::OpenCodeConfig,
+    jobs::state::{read_json, write_json},
+};
+
+/// Последний хороший список моделей провайдеров с потерянным входом. Лежит рядом с
+/// `.opencode-catalog.json`: по нему список переживает перезапуск воркера.
+pub const AUTH_FILE: &str = ".opencode-auth.json";
+/// Просьба о повторной пробе каталога после отказа хода. Меняется по содержимому, чтобы
+/// проба увидела смену и не зависела от часов.
+pub const REPROBE_FILE: &str = ".opencode-reprobe";
+/// Ссылка `status.url` в подключении: вход через SSO, а не по коду устройства.
+pub const SSO_REQUIRED: &str = "sso_required";
+/// Провайдеры, чьи модели живут на учётной записи интеграции `opencode`: сам Zen и
+/// подписка Go. Вход в Console общий, поэтому потеря входа гасит оба.
+const ACCOUNT_PROVIDERS: [&str; 2] = ["opencode", "opencode-go"];
+
+/// Потерянный вход провайдера каталога.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthMark {
+    pub provider: String,
+    /// Пусто — вход потерян, помогает вход по коду устройства; `sso_required` — SSO.
+    #[serde(default)]
+    pub reason: String,
+}
+
+fn connections(reply: &Value) -> Option<&Vec<Value>> {
+    reply
+        .pointer("/data/connections")
+        .and_then(Value::as_array)
+        .or_else(|| reply.get("connections").and_then(Value::as_array))
+}
+
+fn status_of(connection: &Value) -> Option<&Value> {
+    connection.get("status")
+}
+
+/// Подключение потеряло вход. Отсутствие подключений — намеренный выход: это не потеря.
+pub fn needs_auth(reply: &Value) -> bool {
+    connections(reply).into_iter().flatten().any(|connection| {
+        status_of(connection)
+            .and_then(|status| status.get("status"))
+            .and_then(Value::as_str)
+            == Some("needs_auth")
+    })
+}
+
+/// Пометки провайдеров каталога по ответу интеграции `opencode`.
+pub fn marks(reply: &Value) -> Vec<AuthMark> {
+    let mut marks: BTreeMap<&str, String> = BTreeMap::new();
+    for connection in connections(reply).into_iter().flatten() {
+        let Some(status) = status_of(connection) else {
+            continue;
+        };
+        if status.get("status").and_then(Value::as_str) != Some("needs_auth") {
+            continue;
+        }
+        let reason = if status
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| !url.is_empty())
+        {
+            SSO_REQUIRED
+        } else {
+            ""
+        };
+        for provider in ACCOUNT_PROVIDERS {
+            marks.insert(provider, reason.to_owned());
+        }
+    }
+    marks
+        .into_iter()
+        .map(|(provider, reason)| AuthMark {
+            provider: provider.to_owned(),
+            reason,
+        })
+        .collect()
+}
+
+/// Подпись подключения, к которому привязана машина: последнее подключение ответа, у
+/// которого есть подпись. Пусто — OpenCode её не назвал.
+pub fn connection_label(reply: &Value) -> String {
+    connections(reply)
+        .into_iter()
+        .flatten()
+        .filter_map(|connection| connection.get("label").and_then(Value::as_str))
+        .rfind(|label| !label.is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Задержанные списки моделей: провайдер → причина пометки и последний хороший список.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retained {
+    #[serde(default)]
+    pub providers: BTreeMap<String, RetainedProvider>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetainedProvider {
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub models: Vec<ModelEntry>,
+}
+
+impl Retained {
+    pub fn load(data_dir: &Path) -> Self {
+        read_json(&data_dir.join(AUTH_FILE)).unwrap_or_default()
+    }
+
+    pub fn save(&self, data_dir: &Path) -> std::io::Result<()> {
+        if self.providers.is_empty() {
+            return match std::fs::remove_file(data_dir.join(AUTH_FILE)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            };
+        }
+        write_json(&data_dir.join(AUTH_FILE), self)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+
+    /// Список моделей провайдера в порядке прошлой пробы.
+    pub fn models(&self, provider: &str) -> Vec<ModelEntry> {
+        self.providers
+            .get(provider)
+            .map(|entry| entry.models.clone())
+            .unwrap_or_default()
+    }
+
+    /// Запомнить хороший список провайдера; повторная проба того же списка ничего не меняет.
+    pub fn remember(&mut self, provider: &str, models: Vec<ModelEntry>) {
+        let entry = self.providers.entry(provider.to_owned()).or_default();
+        if entry.models != models {
+            entry.models = models;
+        }
+    }
+
+    /// Поставить пометку провайдеру, сохранив его последний хороший список.
+    pub fn mark(&mut self, provider: &str, reason: &str) {
+        let entry = self.providers.entry(provider.to_owned()).or_default();
+        if entry.reason != reason {
+            entry.reason = reason.to_owned();
+        }
+    }
+
+    pub fn clear_marks(&mut self) {
+        for entry in self.providers.values_mut() {
+            entry.reason.clear();
+        }
+    }
+}
+
+/// Путь журнала просьб о пробе.
+pub fn reprobe_path(cfg: &OpenCodeConfig, data_dir: &Path) -> PathBuf {
+    DataLayout::for_worker(cfg, data_dir)
+        .root()
+        .join(REPROBE_FILE)
+}
+
+pub fn reprobe_at(root: &Path) -> PathBuf {
+    root.join(REPROBE_FILE)
+}
+
+/// Попросить повторную пробу каталога из корня данных OpenCode.
+pub fn request_reprobe_at(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, format!("{}\n", uuid::Uuid::now_v7()))
+}
+
+/// Попросить повторную пробу каталога: содержимое всегда новое.
+pub fn request_reprobe(cfg: &OpenCodeConfig, data_dir: &Path) -> std::io::Result<()> {
+    request_reprobe_at(&reprobe_path(cfg, data_dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn integration(connections: Value) -> Value {
+        json!({"data": {"id": "opencode", "connections": connections}})
+    }
+
+    #[test]
+    fn a_needs_auth_connection_marks_both_account_providers() {
+        let reply = integration(json!([
+            {"type": "credential", "id": "credential", "label": "OpenCode", "method": "key",
+             "status": {"status": "needs_auth", "message": "Reconnect"}}
+        ]));
+        assert!(needs_auth(&reply));
+        assert_eq!(
+            marks(&reply),
+            [
+                AuthMark {
+                    provider: "opencode".into(),
+                    reason: String::new()
+                },
+                AuthMark {
+                    provider: "opencode-go".into(),
+                    reason: String::new()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_sso_url_is_a_sso_requirement() {
+        let reply = integration(json!([
+            {"type": "credential", "id": "credential", "label": "OpenCode", "method": "oauth",
+             "status": {"status": "needs_auth", "message": "SSO", "url": "https://console.example/sso"}}
+        ]));
+        assert_eq!(marks(&reply)[0].reason, SSO_REQUIRED);
+    }
+
+    #[test]
+    fn no_connection_is_a_deliberate_sign_out_not_a_loss() {
+        let reply = integration(json!([]));
+        assert!(!needs_auth(&reply));
+        assert!(marks(&reply).is_empty());
+        // Старый сервер без поля: тоже не потеря.
+        assert!(marks(&json!({"data": {"id": "opencode"}})).is_empty());
+    }
+
+    #[test]
+    fn a_healthy_connection_has_no_marks() {
+        let reply = integration(json!([
+            {"type": "credential", "id": "credential", "label": "OpenCode", "method": "oauth"}
+        ]));
+        assert!(!needs_auth(&reply));
+        assert!(marks(&reply).is_empty());
+        assert_eq!(connection_label(&reply), "OpenCode");
+    }
+
+    #[test]
+    fn the_last_labelled_connection_names_the_account() {
+        let reply = integration(json!([
+            {"type": "credential", "id": "one", "label": "First", "method": "key"},
+            {"type": "credential", "id": "two", "label": "Second", "method": "oauth"},
+            {"type": "env", "name": "TOKEN"}
+        ]));
+        assert_eq!(connection_label(&reply), "Second");
+    }
+
+    #[test]
+    fn retained_lists_roundtrip_and_marks_keep_the_models() {
+        let root = tempfile::TempDir::new().unwrap();
+        let entry = ModelEntry {
+            id: "opencode-go/model".into(),
+            title: "Model".into(),
+            efforts: vec!["default".into()],
+            images: None,
+            context_window: None,
+            free: None,
+        };
+        let mut retained = Retained::default();
+        retained.remember("opencode-go", vec![entry.clone()]);
+        retained.mark("opencode-go", "sso_required");
+        retained.save(root.path()).unwrap();
+
+        let loaded = Retained::load(root.path());
+        assert_eq!(loaded.models("opencode-go"), [entry]);
+        assert_eq!(loaded.providers["opencode-go"].reason, "sso_required");
+
+        let mut cleared = loaded;
+        cleared.clear_marks();
+        assert_eq!(cleared.providers["opencode-go"].reason, "");
+        cleared.save(root.path()).unwrap();
+        // Пустой файл стирается: без пометок и списков его нет.
+        cleared.providers.clear();
+        cleared.save(root.path()).unwrap();
+        assert!(!root.path().join(AUTH_FILE).exists());
+    }
+
+    #[test]
+    fn a_reprobe_request_has_new_content_every_time() {
+        let root = tempfile::TempDir::new().unwrap();
+        let cfg = OpenCodeConfig::default();
+        request_reprobe(&cfg, root.path()).unwrap();
+        let first = std::fs::read_to_string(reprobe_path(&cfg, root.path())).unwrap();
+        request_reprobe(&cfg, root.path()).unwrap();
+        let second = std::fs::read_to_string(reprobe_path(&cfg, root.path())).unwrap();
+        assert_ne!(first, second);
+    }
+}

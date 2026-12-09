@@ -238,6 +238,13 @@ export class FakeHubApi {
 	readonly runs = new Map<string, RunInfo>();
 	readonly usage = new Map<string, components['schemas']['SessionUsageView']>();
 	readonly machines = new Map<string, MachineRecord>();
+	/** Последнее состояние входа OpenCode на машину: как `LoginView` из хаба. */
+	readonly logins = new Map<string, components['schemas']['LoginView']>();
+	/** Запросы входа: метод и переключатель продолжения, как их прислал экран. */
+	readonly loginCalls: { machine: string; method: string; resume: boolean | null }[] = [];
+	/** Живой воркер умеет вход из приложения; тест старого воркера выключает это. */
+	loginSupported = true;
+	loginUnavailableReason: string | null = null;
 	/** Ожидающие машины для экрана «Добавить машину»; по умолчанию пусто. */
 	pendingMachines: components['schemas']['PendingMachineView'][] = [];
 	/** Задачи на месте (`job_run`) по id: строка, как её отдаёт хаб, без вывода. */
@@ -1077,6 +1084,102 @@ export class FakeHubApi {
 	id(): string {
 		this.#seq += 1;
 		return `00000000-0000-4000-8000-${this.#seq.toString(16).padStart(12, '0')}`;
+	}
+
+	/** Состояние входа для карточки и листа; попытки ещё не было — пустое. */
+	loginFor(machineId: string): components['schemas']['LoginView'] {
+		return this.logins.get(machineId) ?? {
+			supported: this.loginSupported,
+			unavailable_reason: this.loginSupported ? null : this.loginUnavailableReason ?? 'capability_missing',
+			state: null,
+			url: null,
+			user_code: null,
+			expires_at: null,
+			account_label: null,
+			reason: null,
+			resume: true,
+			resumable_count: 0
+		};
+	}
+
+	/** Новое состояние попытки: запоминает его и шлёт событие в область машин. */
+	loginChanged(machineId: string, view: components['schemas']['LoginView']): components['schemas']['LoginView'] {
+		this.logins.set(machineId, view);
+		if (view.state) {
+			const live = view.state === 'pending';
+			this.hub.append('machines', {
+				kind: 'harness_login_changed',
+				payload: {
+					machine_id: machineId,
+					state: view.state,
+					url: live ? view.url : null,
+					user_code: live ? view.user_code : null,
+					expires_at: live ? view.expires_at : null,
+					account_label: view.account_label,
+					reason: view.reason
+				}
+			});
+			this.hub.flush();
+		}
+		return view;
+	}
+
+	/** Начать или вернуть идущую попытку; переключатель меняется отдельным вызовом. */
+	startLogin(machineId: string): components['schemas']['LoginView'] {
+		const current = this.loginFor(machineId);
+		const base = { ...current, supported: this.loginSupported };
+		if (current.state === 'pending' || current.state === 'complete') return this.loginChanged(machineId, base);
+		const now = Date.now();
+		return this.loginChanged(machineId, {
+			...base,
+			state: 'pending',
+			url: 'https://opencode.ai/auth/device?code=ABCD-EFGH',
+			user_code: 'ABCD-EFGH',
+			expires_at: new Date(now + 600_000).toISOString(),
+			account_label: null,
+			reason: null,
+			resumable_count: 2
+		});
+	}
+
+	/** Переключатель «Продолжить упавшие сессии» — отдельный вызов. */
+	setLoginResume(machineId: string, resume: boolean): components['schemas']['LoginView'] {
+		return this.loginChanged(machineId, { ...this.loginFor(machineId), resume });
+	}
+
+	cancelLogin(machineId: string): components['schemas']['LoginView'] {
+		const current = this.loginFor(machineId);
+		if (current.state !== 'pending') return current;
+		return this.loginChanged(machineId, {
+			...current,
+			state: 'cancelled',
+			url: null,
+			user_code: null,
+			expires_at: null,
+			reason: 'cancelled'
+		});
+	}
+
+	/** Удачный вход: подпись аккаунта, число продолжений и снятая пометка на машине. */
+	completeLogin(machineId: string, label = 'owner@example.com', resumable = 2): components['schemas']['LoginView'] {
+		const current = this.loginFor(machineId);
+		const machine = this.machines.get(machineId);
+		if (machine) {
+			machine.harnesses = machine.harnesses.map((harness) =>
+				harness.id === 'opencode' ? { ...harness, auth: 'ok', auth_reason: null } : harness
+			);
+		}
+		return this.loginChanged(machineId, {
+			...current,
+			supported: true,
+			state: 'complete',
+			url: null,
+			user_code: null,
+			expires_at: null,
+			account_label: label,
+			reason: null,
+			resumable_count: resumable
+		});
 	}
 
 	secretRequestMap(conversationId: string): Map<string, SecretRequestView> {

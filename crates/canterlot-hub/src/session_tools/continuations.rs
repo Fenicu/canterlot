@@ -521,6 +521,8 @@ struct FireFacts {
     disconnected_at: Option<DateTime<Utc>>,
     archive_changed_at: Option<DateTime<Utc>>,
     job_created_at: DateTime<Utc>,
+    run_outcome: Option<String>,
+    model_requested: Option<String>,
 }
 
 /// Что сейчас известно о машине.
@@ -564,6 +566,82 @@ pub async fn run_job_in_tx(
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<JobOutcome, SubmitError> {
+    resume_job_in_tx(
+        conn,
+        job,
+        registry,
+        now,
+        correlation_id,
+        ResumeKind::Transient,
+    )
+    .await
+}
+
+/// Продолжение после входа OpenCode: та же проверка «ничего не случилось с тех пор»,
+/// другой текст модели и другой ключ идемпотентности.
+pub async fn run_login_job_in_tx(
+    conn: &mut PgConnection,
+    job: &ClaimedJob,
+    registry: Option<&Registry>,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<JobOutcome, SubmitError> {
+    resume_job_in_tx(conn, job, registry, now, correlation_id, ResumeKind::Login).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeKind {
+    Transient,
+    Login,
+}
+
+impl ResumeKind {
+    fn category(self, payload: &JobPayload) -> String {
+        match self {
+            Self::Transient => payload
+                .category
+                .clone()
+                .unwrap_or_else(|| "server_error".into()),
+            Self::Login => "login".into(),
+        }
+    }
+
+    fn text(self, category: &str) -> String {
+        match self {
+            Self::Transient => format!(
+                "[canterlot] The previous turn stopped on a transient API error ({category}). \
+                 Continue from where you stopped."
+            ),
+            Self::Login => "[canterlot] The owner has signed in to OpenCode again. \
+                             Continue from where you stopped."
+                .into(),
+        }
+    }
+
+    fn origin_kind(self) -> &'static str {
+        match self {
+            Self::Transient => "continuation",
+            Self::Login => "login_resume",
+        }
+    }
+
+    fn idempotency_prefix(self) -> &'static str {
+        match self {
+            Self::Transient => "continuation",
+            Self::Login => "login_resume",
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resume_job_in_tx(
+    conn: &mut PgConnection,
+    job: &ClaimedJob,
+    registry: Option<&Registry>,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+    kind: ResumeKind,
+) -> Result<JobOutcome, SubmitError> {
     let Some(target) = job.conversation_id else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     };
@@ -596,7 +674,8 @@ pub async fn run_job_in_tx(
                          and qi.state='queued') as queued,
                 m.availability,m.disconnected_at,
                 c.archive_changed_at,
-                (select created_at from scheduled_jobs where id=$3) as job_created_at
+                (select created_at from scheduled_jobs where id=$3) as job_created_at,
+                r.outcome as run_outcome,e.model_requested
          from runs r
          join conversations c on c.id=r.conversation_id
          join inputs i on i.command_id=r.input_command_id and i.conversation_id=r.conversation_id
@@ -613,6 +692,24 @@ pub async fn run_job_in_tx(
     let Some(facts) = facts else {
         return drop_in_tx(conn, target, job.id, "session_gone", correlation_id).await;
     };
+    // Остановленное отказом входа исполнение начинает заново; пауза `fatal_error` и
+    // удержание `NoLiveExecution` — это и есть отказ, с которым владелец борется входом.
+    // Остальные паузы и удержания остаются и по-прежнему мешают.
+    let restarting = kind == ResumeKind::Login
+        && matches!(
+            facts.execution_state.as_str(),
+            "failed" | "stopped" | "owner_lost"
+        );
+    let paused = facts
+        .pause_reasons
+        .0
+        .iter()
+        .any(|reason| !(restarting && *reason == PauseReason::FatalError));
+    let held = facts
+        .hold_reasons
+        .0
+        .iter()
+        .any(|reason| !(restarting && *reason == HoldReason::NoLiveExecution));
     let slot = RunSlot::from_columns(
         &facts.run_slot,
         facts.run_slot_input_id,
@@ -636,18 +733,48 @@ pub async fn run_job_in_tx(
         Some("newer_input")
     } else if facts.owner_stop {
         Some("owner_stop")
+    } else if kind == ResumeKind::Login
+        && (facts.run_outcome.as_deref() != Some("failed")
+            || !crate::opencode_login::lost_login_provider(facts.model_requested.as_deref()))
+    {
+        // Ход, который не упал на входе OpenCode, не продолжается: отбор задания мог
+        // устареть, а удачный или чужой ход не должен получить «владелец вошёл снова».
+        Some("not_auth_failure")
     } else if !facts.current_generation
-        || facts.execution_state != "running"
         || crate::rewinds::fenced(&mut *conn, facts.execution_id).await?
     {
         Some("execution_changed")
+    } else if facts.execution_state != "running"
+        && !(kind == ResumeKind::Login
+            && matches!(
+                facts.execution_state.as_str(),
+                "failed" | "stopped" | "owner_lost"
+            ))
+    {
+        // Остановленное отказом входа исполнение продолжение начинает заново; всё
+        // остальное не в `running` — это чужое вмешательство.
+        Some("execution_changed")
     } else if facts.queued || slot != RunSlot::Free {
         Some("queue_busy")
-    } else if !facts.pause_reasons.0.is_empty() || !facts.hold_reasons.0.is_empty() {
+    } else if paused || held {
         Some("queue_held")
     } else {
         None
     };
+    // Переключатель перечитывается при срабатывании: выключенный после постановки
+    // задания останавливает и его.
+    if reason.is_none() && kind == ResumeKind::Login {
+        let attempt: Option<(String, bool)> =
+            sqlx::query_as("select state,resume from machine_login_attempts where machine_id=$1")
+                .bind(facts.machine_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        // Продолжение относится к удачному входу: новая идущая попытка (вторая потеря)
+        // отменяет задания прошлого `complete`.
+        if !attempt.is_some_and(|(state, resume)| state == "complete" && resume) {
+            reason = Some("resume_off");
+        }
+    }
     // Свой ход CLI без слота и без ввода: продолжение подождёт его конца.
     if reason.is_none() && executions::turn_in_progress(&mut *conn, target).await? {
         reason = Some("turn_in_progress");
@@ -665,26 +792,27 @@ pub async fn run_job_in_tx(
     if let Some(reason) = reason {
         return drop_in_tx(conn, target, job.id, reason, correlation_id).await;
     }
-    // Строка настройки `FOR SHARE`: встречное сохранение ждёт эту транзакцию или уже
-    // видно. Изменение после постановки задания — тоже вмешательство. Первое
-    // сохранение вставляет строку сама, и без строки здесь блокировать было бы нечего.
-    sqlx::query(
-        "insert into continuation_settings(owner_id,enabled,updated_at)
-         values($1,true,'epoch'::timestamptz) on conflict do nothing",
-    )
-    .bind(facts.owner_id)
-    .execute(&mut *conn)
-    .await?;
-    let setting: Option<(bool, DateTime<Utc>)> = sqlx::query_as(
-        "select enabled,updated_at from continuation_settings where owner_id=$1 for share",
-    )
-    .bind(facts.owner_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if let Some((enabled, updated_at)) = setting
-        && (!enabled || updated_at > facts.job_created_at)
-    {
-        return drop_in_tx(conn, target, job.id, "disabled", correlation_id).await;
+    // Явный переключатель владельца важнее общей настройки: общая про автоповтор после
+    // временной ошибки API, а не про продолжение после входа.
+    if kind == ResumeKind::Transient {
+        sqlx::query(
+            "insert into continuation_settings(owner_id,enabled,updated_at)
+             values($1,true,'epoch'::timestamptz) on conflict do nothing",
+        )
+        .bind(facts.owner_id)
+        .execute(&mut *conn)
+        .await?;
+        let setting: Option<(bool, DateTime<Utc>)> = sqlx::query_as(
+            "select enabled,updated_at from continuation_settings where owner_id=$1 for share",
+        )
+        .bind(facts.owner_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((enabled, updated_at)) = setting
+            && (!enabled || updated_at > facts.job_created_at)
+        {
+            return drop_in_tx(conn, target, job.id, "disabled", correlation_id).await;
+        }
     }
     match machine_state(&facts, registry) {
         Machine::Ready => {}
@@ -710,17 +838,67 @@ pub async fn run_job_in_tx(
             return drop_in_tx(conn, target, job.id, "machine_unavailable", correlation_id).await;
         }
     }
-    let category = payload.category.as_deref().unwrap_or("server_error");
-    let text = format!(
-        "[canterlot] The previous turn stopped on a transient API error ({category}). \
-         Continue from where you stopped."
-    );
+    // Исполнение, остановленное отказом входа, начинается заново тем же путём, что
+    // ручное «Продолжить»: сначала старт, затем ввод продолжения.
+    if restarting {
+        use crate::executions::ExecutionError;
+        // Строка пары провайдера могла не понадобиться прежнему исполнению: ручной
+        // «Продолжить» создаёт её до очереди, а здесь очередь уже занята. Создаём её без
+        // замка, чтобы старт взял свободную строку, а занятую отложил на повтор.
+        let harness: String = sqlx::query_scalar("select harness from conversations where id=$1")
+            .bind(target)
+            .fetch_one(&mut *conn)
+            .await?;
+        if let Some(provider) = canterlot_proto::harness::provider_of(&harness) {
+            let account = crate::limits::harness_account(conn, facts.machine_id, &harness).await?;
+            sqlx::query(
+                "insert into provider_limits(provider,account) values($1,$2)
+                 on conflict do nothing",
+            )
+            .bind(provider)
+            .bind(&account)
+            .execute(&mut *conn)
+            .await?;
+        }
+        match crate::executions::start_held_in_tx(conn, facts.owner_id, target, correlation_id)
+            .await
+        {
+            Ok(_) => {
+                // Старт оставил паузы как были: отказ входа снят, остальные причины — нет.
+                if facts.pause_reasons.0.contains(&PauseReason::FatalError) {
+                    let mut pauses = facts.pause_reasons.0.clone();
+                    pauses.retain(|reason| *reason != PauseReason::FatalError);
+                    sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
+                        .bind(target)
+                        .bind(Json(&pauses))
+                        .execute(&mut *conn)
+                        .await?;
+                }
+            }
+            // Строку пары провайдера держит другая транзакция: старт ничего не изменил,
+            // задание повторяется, а не теряется.
+            Err(ExecutionError::ProviderBusy) => {
+                return Ok(JobOutcome::Retry {
+                    at: now + TimeDelta::seconds(WAIT_SECONDS),
+                    poll: false,
+                });
+            }
+            Err(ExecutionError::AlreadyLive { .. }) => {}
+            Err(ExecutionError::Db(error)) => return Err(SubmitError::Db(error)),
+            Err(_) => {
+                return drop_in_tx(conn, target, job.id, "execution_changed", correlation_id).await;
+            }
+        }
+    }
+    let category = kind.category(&payload);
+    let text = kind.text(&category);
+    let origin_kind = kind.origin_kind();
     let depth = super::access::current_depth(conn, target).await?;
     let origin = json!({
-        "kind": "continuation",
+        "kind": origin_kind,
         "chain_depth": depth,
         "event": {
-            "kind": "continuation",
+            "kind": origin_kind,
             "session_id": target,
             "detail": category,
         },
@@ -730,7 +908,7 @@ pub async fn run_job_in_tx(
         &SubmitInput {
             owner_id: facts.owner_id,
             conversation_id: target,
-            idempotency_key: format!("continuation:{run_id}"),
+            idempotency_key: format!("{}:{run_id}", kind.idempotency_prefix()),
             content: vec![ContentBlock::Text { text }],
             received_at: now,
             correlation_id,
@@ -744,7 +922,7 @@ pub async fn run_job_in_tx(
             session_id: target,
             state: "idle".into(),
             attempts: payload.attempt,
-            category: Some(category.into()),
+            category: Some(category),
             due_at: None,
             detail: Some("sent".into()),
         },

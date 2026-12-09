@@ -130,6 +130,14 @@ impl Background {
                 )),
             ),
             (
+                "opencode_login_task_error",
+                tokio::spawn(crate::opencode_login::run(
+                    pool.clone(),
+                    registry.clone(),
+                    stopped.clone(),
+                )),
+            ),
+            (
                 "machine_outage_task_error",
                 tokio::spawn(crate::session_tools::outage::run(
                     pool.clone(),

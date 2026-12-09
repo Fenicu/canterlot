@@ -378,6 +378,11 @@ fn exempt(method: &str, path: &str) -> bool {
         // Правки MCP несут секреты в теле: ключ идемпотентности хранил бы тело в базе.
         || (method == "POST" && path.ends_with("/mcp-servers"))
         || (matches!(method, "PUT" | "DELETE") && path.contains("/mcp-servers/"))
+        // Вход OpenCode: повторный старт возвращает идущую попытку, переключатель
+        // идемпотентен сам, отмена идемпотентна, а ссылка и код не должны попадать в
+        // сохранённый ответ ключа.
+        || (matches!(method, "POST" | "PATCH" | "DELETE")
+            && path.ends_with("/harnesses/opencode/login"))
 }
 
 #[tokio::test]

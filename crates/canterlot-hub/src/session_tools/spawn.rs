@@ -450,6 +450,9 @@ pub(crate) struct Catalog {
     modes: Vec<Value>,
     /// `sandbox_unavailable` харнесса: пусто — песочница работает.
     sandbox_unavailable: String,
+    /// Провайдеры с потерянным входом по пометке воркера.
+    auth_required: std::collections::BTreeSet<String>,
+    machine_name: String,
 }
 
 impl Catalog {
@@ -458,21 +461,33 @@ impl Catalog {
         machine: Uuid,
         harness: &str,
     ) -> Result<Self, ToolError> {
-        let row: Option<(Value, Value, String)> = sqlx::query_as(
-            "select models,permission_modes,sandbox_unavailable from machine_harnesses
-             where machine_id=$1 and harness=$2",
+        let row: Option<(Value, Value, String, Value, String)> = sqlx::query_as(
+            "select h.models,h.permission_modes,h.sandbox_unavailable,h.auth_required,m.name
+               from machine_harnesses h join machines m on m.id=h.machine_id
+              where h.machine_id=$1 and h.harness=$2",
         )
         .bind(machine)
         .bind(harness)
         .fetch_optional(conn)
         .await?;
-        let (models, modes, sandbox_unavailable) =
+        let (models, modes, sandbox_unavailable, auth, machine_name) =
             row.ok_or_else(|| ToolError::new(ToolErrorCode::HarnessUnknown))?;
+        let auth_required = auth
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item["provider"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
             machine,
             models: models.as_array().cloned().unwrap_or_default(),
             modes: modes.as_array().cloned().unwrap_or_default(),
             sandbox_unavailable,
+            auth_required,
+            machine_name,
         })
     }
 
@@ -831,6 +846,19 @@ pub(crate) async fn validate(
     let remote = machine != caller.machine_id;
     let catalog = Catalog::load(conn, machine, &harness).await?;
     let model = catalog.resolve_model(&harness, args.model.as_deref())?;
+    let model_id = model["id"].as_str().unwrap_or_default();
+    let provider = model_id
+        .split_once('/')
+        .map(|(provider, _)| provider)
+        .unwrap_or_else(|| canterlot_proto::harness::provider_of(&harness).unwrap_or_default());
+    if catalog.auth_required.contains(provider) {
+        // Модель ещё в каталоге (воркер держит прошлый список), но вход потерян: вход
+        // начинается только из приложения, поэтому подсказка ведёт владельца туда.
+        return Err(ToolError::with_message(
+            ToolErrorCode::HarnessAuthRequired,
+            format!("OpenCode на машине {} потерял вход", catalog.machine_name),
+        ));
+    }
     let effort = resolve_effort(model, args.effort.as_deref())?;
     let model = model["id"].as_str().unwrap_or_default().to_owned();
     let ChildMode {

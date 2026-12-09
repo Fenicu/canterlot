@@ -352,7 +352,8 @@ pub async fn on_settled_in_tx(
     {
         match (state, evidence) {
             (Settled::Failed, Evidence::Failed { reason }) if reason == "auth_required" => {
-                credential_auth_required_in_tx(conn, machine_id).await?;
+                credential_auth_required_in_tx(conn, machine_id, "claude_code", "claude", None)
+                    .await?;
             }
             (
                 Settled::Idle,
@@ -1228,50 +1229,66 @@ pub async fn credential_expiry_sweep(pool: &PgPool) -> Result<usize, sqlx::Error
     Ok(queued)
 }
 
-/// Claude Code отказал по входу: пуш один на эпизод. Новый эпизод открывает только
-/// успешный ход на этой машине; дребезг того же отказа второго пуша не даёт.
-async fn credential_auth_required_in_tx(
+/// Отказ входа провайдера: пуш один на эпизод. У Claude Code новый эпизод открывает
+/// только успешный ход на этой машине; у OpenCode эпизод ведёт пометка воркера, и его
+/// номер входит в ключ дедупликации.
+pub(crate) async fn credential_auth_required_in_tx(
     conn: &mut PgConnection,
     machine_id: Uuid,
+    harness: &str,
+    provider: &str,
+    episode: Option<Uuid>,
 ) -> Result<bool, sqlx::Error> {
-    // Строка входа сериализует два оседания одного отказа в двух разговорах: вставка
-    // новой строки ждёт соседа, затем `for update` держит её до commit.
-    sqlx::query(
-        "insert into provider_credentials(machine_id,provider) values($1,'claude')
-         on conflict(machine_id,provider) do nothing",
-    )
-    .bind(machine_id)
-    .execute(&mut *conn)
-    .await?;
-    let (warned, ok): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
-        "select auth_warned_at,auth_ok_at from provider_credentials
-          where machine_id=$1 and provider='claude' for update",
-    )
-    .bind(machine_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    if warned.is_some_and(|warned| ok.is_none_or(|ok| ok <= warned)) {
-        return Ok(false);
-    }
-    let now = Utc::now();
-    let key = format!(
-        "{KIND_CREDENTIAL_AUTH}:{machine_id}:{}",
-        now.to_rfc3339_opts(SecondsFormat::Micros, true)
-    );
-    let inserted = enqueue_auth_in_tx(
-        conn,
-        KIND_CREDENTIAL_AUTH,
-        &key,
-        &json!({"machine_id": machine_id}),
-    )
-    .await?;
-    if inserted {
+    let (dedupe, payload) = match episode {
+        None => {
+            // Строка входа сериализует два оседания одного отказа в двух разговорах: вставка
+            // новой строки ждёт соседа, затем `for update` держит её до commit.
+            sqlx::query(
+                "insert into provider_credentials(machine_id,provider) values($1,$2)
+                 on conflict(machine_id,provider) do nothing",
+            )
+            .bind(machine_id)
+            .bind(provider)
+            .execute(&mut *conn)
+            .await?;
+            let (warned, ok): (Option<DateTime<Utc>>, Option<DateTime<Utc>>) = sqlx::query_as(
+                "select auth_warned_at,auth_ok_at from provider_credentials
+                  where machine_id=$1 and provider=$2 for update",
+            )
+            .bind(machine_id)
+            .bind(provider)
+            .fetch_one(&mut *conn)
+            .await?;
+            if warned.is_some_and(|warned| ok.is_none_or(|ok| ok <= warned)) {
+                return Ok(false);
+            }
+            let now = Utc::now();
+            (
+                format!(
+                    "{KIND_CREDENTIAL_AUTH}:{machine_id}:{}",
+                    now.to_rfc3339_opts(SecondsFormat::Micros, true)
+                ),
+                json!({"machine_id": machine_id, "harness": harness, "provider": provider}),
+            )
+        }
+        Some(episode) => (
+            format!("{KIND_CREDENTIAL_AUTH}:{machine_id}:{harness}:{provider}:{episode}"),
+            json!({
+                "machine_id": machine_id,
+                "harness": harness,
+                "provider": provider,
+                "episode_id": episode,
+            }),
+        ),
+    };
+    let inserted = enqueue_auth_in_tx(conn, KIND_CREDENTIAL_AUTH, &dedupe, &payload).await?;
+    if inserted && episode.is_none() {
         sqlx::query(
-            "update provider_credentials set auth_warned_at=$2
-              where machine_id=$1 and provider='claude'",
+            "update provider_credentials set auth_warned_at=clock_timestamp()
+              where machine_id=$1 and provider=$2",
         )
         .bind(machine_id)
-        .bind(now)
+        .bind(provider)
         .execute(&mut *conn)
         .await?;
     }
@@ -1393,11 +1410,20 @@ async fn compose_auth(
             };
             let name = clip(&name, TITLE_CHARS);
             if row.kind == KIND_CREDENTIAL_AUTH {
-                (
-                    "Claude Code просит войти заново".to_owned(),
-                    format!("Машина {name}: запустите claude и выполните /login."),
-                    PRIORITY_CREDENTIAL_AUTH,
-                )
+                let provider = row.payload["provider"].as_str().unwrap_or("claude");
+                if provider == "claude" {
+                    (
+                        "Claude Code просит войти заново".to_owned(),
+                        format!("Машина {name}: запустите claude и выполните /login."),
+                        PRIORITY_CREDENTIAL_AUTH,
+                    )
+                } else {
+                    (
+                        format!("OpenCode на {name} потерял вход"),
+                        format!("Машина {name}: откройте canterlot и войдите в OpenCode."),
+                        PRIORITY_CREDENTIAL_AUTH,
+                    )
+                }
             } else {
                 let Some(expires_at) = row.payload["expires_at"]
                     .as_str()

@@ -1553,6 +1553,71 @@ fn start_execution_capabilities_machine_report_os_and_limits_snapshot_roundtrip(
 }
 
 #[test]
+fn opencode_login_messages_roundtrip_and_hide_the_url() {
+    use canterlot_proto::worker::v1::*;
+    let state = OpenCodeLoginState {
+        request_id: "request".into(),
+        state: "pending".into(),
+        url: "https://opencode.ai/auth/device?user_code=AB12-CD34".into(),
+        user_code: "AB12-CD34".into(),
+        expires_at_ms: 1_797_000_000_000,
+        account_label: String::new(),
+        reason: String::new(),
+    };
+    let debug = format!("{state:?}");
+    assert!(!debug.contains("opencode.ai"), "{debug}");
+    assert!(!debug.contains("AB12-CD34"), "{debug}");
+    assert!(debug.contains("url_bytes"), "{debug}");
+    assert_roundtrip(state.clone());
+    let message = ControlUp {
+        msg: Some(control_up::Msg::OpencodeLogin(state)),
+    };
+    assert_eq!(&message.encode_to_vec()[..2], &[0xD2, 0x01]);
+    assert_roundtrip(message);
+
+    let start = ControlDown {
+        msg: Some(control_down::Msg::RequestOpencodeLogin(
+            RequestOpenCodeLogin {
+                request_id: "request".into(),
+            },
+        )),
+    };
+    assert_eq!(&start.encode_to_vec()[..2], &[0xC2, 0x01]);
+    assert_roundtrip(start);
+    let cancel = ControlDown {
+        msg: Some(control_down::Msg::CancelOpencodeLogin(
+            CancelOpenCodeLogin {
+                request_id: "request".into(),
+            },
+        )),
+    };
+    assert_eq!(&cancel.encode_to_vec()[..2], &[0xCA, 0x01]);
+    assert_roundtrip(cancel);
+
+    let harness = HarnessInfo {
+        harness: "opencode".into(),
+        auth_required: vec![ProviderAuthRequirement {
+            provider: "opencode-go".into(),
+            reason: "sso_required".into(),
+        }],
+        ..Default::default()
+    };
+    assert_roundtrip(harness.clone());
+    let message = ControlUp {
+        msg: Some(control_up::Msg::MachineReport(MachineReport {
+            harnesses: vec![harness],
+            ..Default::default()
+        })),
+    };
+    assert!(message.encoded_len() > 0);
+    let empty = HarnessInfo {
+        harness: "opencode".into(),
+        ..Default::default()
+    };
+    assert_eq!(empty.auth_required.len(), 0);
+}
+
+#[test]
 fn hello_and_heartbeat_carry_machine_time_and_old_decoders_skip_it() {
     use canterlot_proto::worker::v1::Heartbeat;
     #[derive(Clone, PartialEq, Message)]

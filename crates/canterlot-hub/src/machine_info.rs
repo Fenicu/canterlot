@@ -61,6 +61,36 @@ fn missing_harnesses(report: &MachineReport, capabilities: &[String]) -> Vec<Mis
         .collect()
 }
 
+/// Пометка воркера о потерянном входе провайдера: хранится в строке харнесса.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthMark {
+    pub provider: String,
+    pub reason: String,
+}
+
+/// Пометки харнесса без пустых и негодных провайдеров: наружу они идут как `auth`.
+fn auth_marks(harness: &canterlot_proto::worker::v1::HarnessInfo) -> Vec<AuthMark> {
+    let mut marks: Vec<AuthMark> = Vec::new();
+    for mark in &harness.auth_required {
+        if !crate::opencode_catalog::provider_id(&mark.provider) {
+            continue;
+        }
+        let reason = if mark.reason == "sso_required" {
+            "sso_required"
+        } else {
+            ""
+        };
+        if marks.iter().any(|known| known.provider == mark.provider) {
+            continue;
+        }
+        marks.push(AuthMark {
+            provider: mark.provider.clone(),
+            reason: reason.to_owned(),
+        });
+    }
+    marks
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricsOutcome {
     Stored,
@@ -111,6 +141,9 @@ fn replace_nul(report: &mut MachineReport) {
         for model in &mut harness.models {
             texts.extend([&mut model.id, &mut model.title]);
             texts.extend(&mut model.efforts);
+        }
+        for mark in &mut harness.auth_required {
+            texts.extend([&mut mark.provider, &mut mark.reason]);
         }
     }
     texts.into_iter().for_each(crate::blocks::replace_nul);
@@ -169,11 +202,28 @@ pub async fn apply_report_with_capabilities(
     .bind(machine_id)
     .fetch_all(&mut *conn)
     .await?;
+    // Пометки потерянного входа до отчёта: по их смене открывается и закрывается эпизод.
+    let previous_auth: Vec<(String, sqlx::types::Json<Vec<AuthMark>>)> = sqlx::query_as(
+        "select harness, auth_required from machine_harnesses where machine_id=$1",
+    )
+    .bind(machine_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    // Вход Console общий для провайдеров OpenCode: эпизод — на харнесс и интеграцию,
+    // а не на каждую пометку провайдера.
+    let previous_auth: Vec<String> = previous_auth
+        .into_iter()
+        .filter(|(_, marks)| !marks.0.is_empty())
+        .map(|(harness, _)| harness)
+        .collect();
     sqlx::query("delete from machine_harnesses where machine_id=$1")
         .bind(machine_id)
         .execute(&mut *conn)
         .await?;
 
+    let now = Utc::now();
+    // Харнесс, интеграция, первый провайдер и причина пометки: один эпизод на интеграцию.
+    let mut current_auth: Vec<(String, String, String, String)> = Vec::new();
     for h in &report.harnesses {
         let models: Vec<_> = h
             .models
@@ -186,9 +236,55 @@ pub async fn apply_report_with_capabilities(
             .map(|e| json!({"name":e.name,"description":e.description,"kind":e.kind,"argument_hint":e.argument_hint}))
             .collect();
         let account = reported_account(&previous_accounts, h);
-        sqlx::query("insert into machine_harnesses(machine_id,harness,provider,title,images,settings_midsession,permission_modes,models,settings_midsession_effort,installed_version,latest_version,min_version,update_command,catalog,goals,account,sandbox_unavailable) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)")
-  .bind(machine_id).bind(&h.harness).bind(&h.provider).bind(&h.title).bind(h.images).bind(h.settings_midsession).bind(json!(h.permission_modes)).bind(json!(models)).bind(h.settings_midsession_effort.unwrap_or(true)).bind(&h.installed_version).bind(&h.latest_version).bind(&h.min_version).bind(&h.update_command).bind(json!(catalog)).bind(h.goals).bind(account).bind(&h.sandbox_unavailable).execute(&mut *conn).await?;
+        let marks = auth_marks(h);
+        if let Some(mark) = marks.first()
+            && !current_auth.iter().any(|(harness, _, _, _)| harness == &h.harness)
+        {
+            current_auth.push((
+                h.harness.clone(),
+                crate::opencode_login::HARNESS.to_owned(),
+                mark.provider.clone(),
+                mark.reason.clone(),
+            ));
+        }
+        sqlx::query("insert into machine_harnesses(machine_id,harness,provider,title,images,settings_midsession,permission_modes,models,settings_midsession_effort,installed_version,latest_version,min_version,update_command,catalog,goals,account,sandbox_unavailable,auth_required) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)")
+  .bind(machine_id).bind(&h.harness).bind(&h.provider).bind(&h.title).bind(h.images).bind(h.settings_midsession).bind(json!(h.permission_modes)).bind(json!(models)).bind(h.settings_midsession_effort.unwrap_or(true)).bind(&h.installed_version).bind(&h.latest_version).bind(&h.min_version).bind(&h.update_command).bind(json!(catalog)).bind(h.goals).bind(account).bind(&h.sandbox_unavailable).bind(sqlx::types::Json(&marks)).execute(&mut *conn).await?;
     }
+    // Пометка появилась — новый эпизод и один пуш; снята — эпизод закрыт, и только
+    // новая пометка откроет следующий.
+    for (harness, integration, provider, reason) in &current_auth {
+        if previous_auth.iter().any(|old| old == harness) {
+            continue;
+        }
+        crate::opencode_login::open_episode_in_tx(
+            &mut *conn,
+            machine_id,
+            harness,
+            integration,
+            provider,
+            reason,
+            now,
+        )
+        .await?;
+    }
+    for harness in &previous_auth {
+        if current_auth
+            .iter()
+            .any(|(new_harness, _, _, _)| new_harness == harness)
+        {
+            continue;
+        }
+        crate::opencode_login::close_episode_in_tx(
+            &mut *conn,
+            machine_id,
+            harness,
+            crate::opencode_login::HARNESS,
+            now,
+        )
+        .await?;
+    }
+    // Пуши могли быть выключены при открытии эпизода: при следующем отчёте попробуем снова.
+    crate::opencode_login::push_pending_episodes_in_tx(&mut *conn, machine_id).await?;
     let mut released = Vec::new();
     for (harness, provider, old_account) in &previous_accounts {
         let Some(current) = report.harnesses.iter().find(|h| &h.harness == harness) else {

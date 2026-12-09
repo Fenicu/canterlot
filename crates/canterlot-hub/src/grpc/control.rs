@@ -293,6 +293,12 @@ impl WorkerControl for HubGrpc {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OPENCODE_CATALOG_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_opencode_catalog(machine_id, reply);
                             }
+                            Some(control_up::Msg::OpencodeLogin(reply)) => {
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OPENCODE_LOGIN_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if let Err(error) = crate::opencode_login::apply_state(&state.pool, machine_id, &reply, chrono::Utc::now()).await {
+                                    tracing::warn!(kind = "opencode_login_database", error = %crate::dberr::describe(&error), machine_id = %machine_id, "login state store failed");
+                                }
+                            }
                             Some(control_up::Msg::McpConfigResult(reply)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_MCP_CONFIG_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_mcp_config(machine_id, reply);

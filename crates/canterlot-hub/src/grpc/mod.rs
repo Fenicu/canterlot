@@ -96,6 +96,7 @@ pub const KNOWN_OPTIONAL_CAPABILITIES: &[&str] = &[
     crate::session::CAPABILITY_MCP_SERVERS_V1,
     crate::session::CAPABILITY_MCP_CONFIG_V1,
     crate::session::CAPABILITY_OPENCODE_CATALOG_V1,
+    crate::session::CAPABILITY_OPENCODE_LOGIN_V1,
 ];
 
 #[tonic::async_trait]

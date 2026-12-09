@@ -125,6 +125,7 @@ fn machine_report_names_the_account_per_harness() {
         models: Vec::new(),
         goals: false,
         sandbox_unavailable: "",
+        auth_required: Vec::new(),
     };
     let report = canterlot_worker::machine::build_report(
         &config,

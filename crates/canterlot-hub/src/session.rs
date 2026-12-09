@@ -11,10 +11,11 @@ use std::{
 use canterlot_proto::{
     limits::{MAX_CLAUDE_HISTORIES, MAX_WORKDIR_SUGGESTIONS},
     worker::v1::{
-        ClaudeHistories, ClaudeHistory, ControlDown, ListClaudeHistories, McpConfigRequest,
-        McpConfigResult, McpServersOverview, OpenCodeCatalogOverview, OpenCodeModelFilter,
-        ProbePath, ReadOwnerInstructions, RequestMcpServers, RequestOpenCodeCatalog,
-        SuggestWorkdirs, WorkdirSuggestions, control_down,
+        CancelOpenCodeLogin, ClaudeHistories, ClaudeHistory, ControlDown, ListClaudeHistories,
+        McpConfigRequest, McpConfigResult, McpServersOverview, OpenCodeCatalogOverview,
+        OpenCodeModelFilter, ProbePath, ReadOwnerInstructions, RequestMcpServers,
+        RequestOpenCodeCatalog, RequestOpenCodeLogin, SuggestWorkdirs, WorkdirSuggestions,
+        control_down,
     },
 };
 use chrono::{DateTime, Utc};
@@ -65,6 +66,8 @@ pub const CAPABILITY_MCP_SERVERS_V1: &str = "mcp_servers_v1";
 pub const CAPABILITY_MCP_CONFIG_V1: &str = "mcp_config_v1";
 /// Воркер принимает настройку каталога моделей OpenCode и отвечает о провайдерах.
 pub const CAPABILITY_OPENCODE_CATALOG_V1: &str = "opencode_catalog_v1";
+/// Воркер умеет вход в OpenCode из приложения и держит прошлый список моделей.
+pub const CAPABILITY_OPENCODE_LOGIN_V1: &str = "opencode_login_v1";
 pub const CAPABILITY_CLAUDE_HISTORIES_V1: &str = "claude_histories_v1";
 pub const CAPABILITY_PATH_PROBE_V1: &str = "path_probe_v1";
 pub const CAPABILITY_WATCHDOG_V1: &str = "watchdog_v1";
@@ -1155,6 +1158,59 @@ impl Registry {
         if let Some(waiter) = waiter {
             let _ = waiter.send(reply);
         }
+    }
+
+    /// Начать вход OpenCode или вернуть идущую попытку. Ответ приходит отдельным
+    /// сообщением потока управления, поэтому ожидания здесь нет.
+    pub fn request_opencode_login(
+        &self,
+        machine_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<(), OwnerReadError> {
+        let sender = self.opencode_login_sender(machine_id)?;
+        let message = ControlDown {
+            msg: Some(control_down::Msg::RequestOpencodeLogin(
+                RequestOpenCodeLogin {
+                    request_id: request_id.to_string(),
+                },
+            )),
+        };
+        sender
+            .try_send(message)
+            .map_err(|_| OwnerReadError::Unavailable)
+    }
+
+    /// Отменить идущую попытку входа; исход воркер сообщит сам.
+    pub fn cancel_opencode_login(
+        &self,
+        machine_id: Uuid,
+        request_id: Uuid,
+    ) -> Result<(), OwnerReadError> {
+        let sender = self.opencode_login_sender(machine_id)?;
+        let message = ControlDown {
+            msg: Some(control_down::Msg::CancelOpencodeLogin(
+                CancelOpenCodeLogin {
+                    request_id: request_id.to_string(),
+                },
+            )),
+        };
+        sender
+            .try_send(message)
+            .map_err(|_| OwnerReadError::Unavailable)
+    }
+
+    fn opencode_login_sender(
+        &self,
+        machine_id: Uuid,
+    ) -> Result<mpsc::Sender<ControlDown>, OwnerReadError> {
+        if self.session_info(machine_id).is_none() {
+            return Err(OwnerReadError::Unavailable);
+        }
+        if !self.has_capability(machine_id, CAPABILITY_OPENCODE_LOGIN_V1) {
+            return Err(OwnerReadError::CapabilityMissing);
+        }
+        self.command_sender(machine_id)
+            .ok_or(OwnerReadError::Unavailable)
     }
 
     fn owner_sender(&self, machine_id: Uuid) -> Result<mpsc::Sender<ControlDown>, OwnerReadError> {

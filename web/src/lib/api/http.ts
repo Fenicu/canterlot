@@ -267,6 +267,8 @@ const MCP_ENABLED = /^\/api\/v1\/machines\/[^/]+\/mcp-servers\/[^/]+\/enabled$/;
 // Настройка моделей OpenCode: замена и сброс идемпотентны сами, предпросмотр ничего не меняет.
 const OPENCODE_CATALOG = /^\/api\/v1\/machines\/[^/]+\/opencode-catalog$/;
 const OPENCODE_PREVIEW = /^\/api\/v1\/machines\/[^/]+\/opencode-catalog\/preview$/;
+// Вход OpenCode: повторный старт возвращает ту же попытку, отмена идемпотентна.
+const OPENCODE_LOGIN = /^\/api\/v1\/machines\/[^/]+\/harnesses\/opencode\/login$/;
 
 export function requestPathname(path: string): string {
   const bare = path.split("#")[0]?.split("?")[0] ?? path;
@@ -299,6 +301,8 @@ function isMutationExempt(method: HttpMethod, path: string): boolean {
   if (method === "PUT" && MCP_ENABLED.test(pathname)) return true;
   if ((method === "PUT" || method === "DELETE") && OPENCODE_CATALOG.test(pathname)) return true;
   if (method === "POST" && OPENCODE_PREVIEW.test(pathname)) return true;
+  if ((method === "POST" || method === "PATCH" || method === "DELETE") && OPENCODE_LOGIN.test(pathname))
+    return true;
   return false;
 }
 

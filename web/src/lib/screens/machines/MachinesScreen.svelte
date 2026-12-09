@@ -31,6 +31,9 @@
   import JobsSection from './JobsSection.svelte';
   import McpSection from './McpSection.svelte';
   import OpenCodeSection from './OpenCodeSection.svelte';
+  import OpenCodeLoginBanner from './OpenCodeLoginBanner.svelte';
+  import OpenCodeLoginSheet from './OpenCodeLoginSheet.svelte';
+  import { opencodeAuthMark } from './login.js';
   import CloudSection from './CloudSection.svelte';
   import { codeHint, sortPending, type PendingMachine } from './pending.js';
   import '../secondary.css';
@@ -51,6 +54,8 @@
   const pendingNow = $derived.by(() => { void ticker.second; return connectionStale.now() + clock.offset; });
   $effect(() => { if (!machines.some(m => m.id === selected)) selected = machines[0]?.id ?? ''; });
   const machine = $derived(machines.find(m => m.id === selected) ?? machines[0]);
+  const authMark = $derived(opencodeAuthMark(machine));
+  let loginOpen = $state(false);
   const metrics = $derived(machine?.metrics);
   const stale = $derived(Boolean(metrics && (now - Date.parse(metrics.observed_at) > config.metrics_stale_after_secs * 1000 || machine?.warnings.includes('metrics_stale'))));
   const limits = $derived(diskLimits(config));
@@ -187,6 +192,9 @@
       <div class="heading"><h2>{machine.name}</h2>{#if machine.containment === 'container'}<Pill>контейнер</Pill>{/if}{#key machine.id}
         {#if runnerState}<span class="availability" data-availability={machine.availability} data-tone={runnerState.tone} data-runner-availability use:swapOn={{ text: runnerState.text, key: machine.availability }}></span>
         {:else}<span class="availability" data-availability={machine.availability} use:swapOn={{ text: machineStatus(machine.availability), key: machine.availability }}></span>{/if}{/key}</div>
+      {#if authMark.required}
+        <OpenCodeLoginBanner machineName={machine.name} sso={authMark.sso} onclick={() => (loginOpen = true)} />
+      {/if}
       {#if runner}
         <div class="runner-facts" data-runner>
           <div class="runner-line">
@@ -287,6 +295,9 @@
   {#if openJob && runtime}{#key openJob}<JobSheet {runtime} jobId={openJob} onclose={closeJob} />{/key}{/if}
   {#if addOpen}<AddMachineSheet onclose={closeSheet} onissued={issued} />{/if}
   {#if reissue}<AddMachineSheet machine={reissue} onclose={closeSheet} onissued={issued} />{/if}
+  {#if loginOpen && machine}
+    <OpenCodeLoginSheet {runtime} open={loginOpen} machineId={machine.id} machineName={machine.name} onclose={() => (loginOpen = false)} />
+  {/if}
   <StepUpPrompt password={methods.password} passkey={methods.passkey} />
 </main>
 <style>

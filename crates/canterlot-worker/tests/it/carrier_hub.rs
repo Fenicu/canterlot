@@ -35,7 +35,7 @@ fn runners_v1_is_advertised_only_by_a_worker_that_carries_runners() {
     ))
     .unwrap();
     let has = |config: &WorkerConfig| {
-        canterlot_worker::session::advertised_capabilities(config)
+        canterlot_worker::session::advertised_capabilities(config, true)
             .iter()
             .any(|cap| cap == "runners_v1")
     };

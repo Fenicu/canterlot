@@ -275,6 +275,41 @@ export function getMachineOpenCodeCatalog(
   return http("GET", `/api/v1/machines/${id(machineId)}/opencode-catalog`, undefined, opts);
 }
 
+export function getMachineOpenCodeLogin(
+  machineId: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["get__api_v1_machines__id__harnesses_opencode_login"]>>> {
+  return http("GET", `/api/v1/machines/${id(machineId)}/harnesses/opencode/login`, undefined, opts);
+}
+
+export function startMachineOpenCodeLogin(
+  machineId: string,
+  query?: Query,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["post__api_v1_machines__id__harnesses_opencode_login"]>>> {
+  return http(
+    "POST",
+    withQuery(`/api/v1/machines/${id(machineId)}/harnesses/opencode/login`, query),
+    undefined,
+    opts,
+  );
+}
+
+export function cancelMachineOpenCodeLogin(
+  machineId: string,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["delete__api_v1_machines__id__harnesses_opencode_login"]>>> {
+  return http("DELETE", `/api/v1/machines/${id(machineId)}/harnesses/opencode/login`, undefined, opts);
+}
+
+export function setMachineOpenCodeLoginResume(
+  machineId: string,
+  body: Body<operations["patch__api_v1_machines__id__harnesses_opencode_login"]>,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["patch__api_v1_machines__id__harnesses_opencode_login"]>>> {
+  return http("PATCH", `/api/v1/machines/${id(machineId)}/harnesses/opencode/login`, body, opts);
+}
+
 export function putMachineOpenCodeCatalog(
   machineId: string,
   body: Body<operations["put__api_v1_machines__id__opencode_catalog"]>,

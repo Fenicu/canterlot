@@ -68,6 +68,8 @@ mod nudge;
 mod nudge_http;
 #[path = "it/opencode_catalog.rs"]
 mod opencode_catalog;
+#[path = "it/opencode_login.rs"]
+mod opencode_login;
 #[path = "it/outbox.rs"]
 mod outbox;
 #[path = "it/plan_board.rs"]

@@ -7649,3 +7649,74 @@ async fn side_start_reforks_when_the_side_session_is_gone() {
     assert_eq!(started.native_conversation_id, forked);
     bench.close(CloseMode::Graceful).await;
 }
+
+/// Вход сменился после отказа хода на потере моделей: следующий ввод один раз
+/// перезапускает процесс, чтобы взять свежие учётные данные. Без смены метки перезапуска нет.
+#[tokio::test]
+async fn a_sign_in_change_relaunches_the_process_once_before_the_next_turn() {
+    let no_route = json!({
+        "type": "provider.no-route",
+        "message": "Model unavailable",
+    });
+    for changed in [true, false] {
+        let mut bench = bench_with_turns(vec![
+            (None, TurnEnd::Failed(no_route.clone())),
+            (None, TurnEnd::Succeeded),
+        ]);
+        bench.start_ok().await;
+        let first = bench.input("x");
+        bench.accepted(&first).await;
+        bench.until_finished(first.command_id).await;
+
+        // Проба каталога попрошена сразу: по ней хаб ставит пометку, не дожидаясь периода.
+        let stamp = bench
+            .fake
+            .dir
+            .path()
+            .join("data/opencode/credentials.changed");
+        let reprobe = bench
+            .fake
+            .dir
+            .path()
+            .join("data/opencode/.opencode-reprobe");
+        assert!(reprobe.exists(), "reprobe after a refused turn");
+        if changed {
+            std::fs::write(&stamp, "a new sign-in\n").unwrap();
+        }
+
+        let boots = bench
+            .fake
+            .entries()
+            .iter()
+            .filter(|entry| entry["boot"] == true)
+            .count();
+        let second = bench.input("y");
+        // Исход второго хода зависит от сценария двойника; проверяется факт перезапуска.
+        let _ = tokio::time::timeout(Duration::from_secs(10), bench.transmit(&second)).await;
+        let after = bench
+            .fake
+            .entries()
+            .iter()
+            .filter(|entry| entry["boot"] == true)
+            .count();
+        if changed {
+            assert!(
+                after > boots,
+                "a changed sign-in restarts the process: {boots} -> {after}"
+            );
+            // Один отказ — один перезапуск: повторный ввод не запускает ещё один.
+            let third = bench.input("z");
+            let _ = tokio::time::timeout(Duration::from_secs(5), bench.transmit(&third)).await;
+            let again = bench
+                .fake
+                .entries()
+                .iter()
+                .filter(|entry| entry["boot"] == true)
+                .count();
+            assert_eq!(again, after, "the relaunch happens once");
+        } else {
+            assert_eq!(after, boots, "an unchanged sign-in does not restart");
+        }
+        bench.close(CloseMode::Graceful).await;
+    }
+}

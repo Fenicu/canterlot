@@ -205,6 +205,71 @@ async fn child_of(pool: &PgPool, parent: Uuid, harness: &str, model: &str, state
     id
 }
 
+/// Пометка воркера о потерянном входе провайдера.
+async fn mark_auth_required(pool: &PgPool, machine: Uuid, provider: &str) {
+    sqlx::query(
+        "update machine_harnesses set auth_required=$2::jsonb
+          where machine_id=$1 and harness='opencode'",
+    )
+    .bind(machine)
+    .bind(provider)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn routing_skips_a_candidate_whose_sign_in_is_lost() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    mark_auth_required(
+        &f.pool,
+        f.machine,
+        r#"[{"provider":"opencode-go","reason":""}]"#,
+    )
+    .await;
+    let answer = f
+        .call(
+            "sessions.spawn",
+            json!({"route":{"task_type":"bugfix"},"brief":"Почини падение"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["status"], "started", "{answer}");
+    assert_eq!(answer["routing"]["model"], "opus[1m]", "{answer}");
+    let hint = answer["hint"].as_str().unwrap_or_default();
+    assert!(
+        hint.contains("OpenCode на машине synthetic потерял вход"),
+        "{answer}"
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_spawn_on_a_lost_sign_in_answers_harness_auth_required() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    mark_auth_required(
+        &f.pool,
+        f.machine,
+        r#"[{"provider":"opencode-go","reason":""}]"#,
+    )
+    .await;
+    let error = f
+        .call(
+            "sessions.spawn",
+            json!({"harness":"opencode","model":"opencode-go/beam-free","brief":"b"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, Code::HarnessAuthRequired, "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("OpenCode на машине synthetic потерял вход"),
+        "{error:?}"
+    );
+}
+
 #[tokio::test]
 async fn spawn_with_route_starts_resolved_session() {
     let pool = canterlot_hub::testkit::db().await;

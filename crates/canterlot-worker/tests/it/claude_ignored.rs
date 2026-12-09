@@ -50,14 +50,14 @@ fn claude_home(home: &Path, workdir: &str) {
 
 #[test]
 fn without_the_table_the_histories_capability_is_not_advertised() {
-    let ignored = advertised_capabilities(&config("[opencode]\n"));
+    let ignored = advertised_capabilities(&config("[opencode]\n"), true);
     assert!(
         !ignored.iter().any(|cap| cap == "claude_histories_v1"),
         "{ignored:?}"
     );
     // Остальные возможности остаются как были.
     assert!(ignored.iter().any(|cap| cap == "owner_instructions_v1"));
-    let enabled = advertised_capabilities(&config("[claude_code]\n"));
+    let enabled = advertised_capabilities(&config("[claude_code]\n"), true);
     assert!(enabled.iter().any(|cap| cap == "claude_histories_v1"));
 }
 

@@ -195,10 +195,11 @@ fn auth(config: Option<PathBuf>, argv: Vec<String>) -> Result<u8, AuthError> {
     Ok(code)
 }
 
-/// Содержимое и время меняются оба: проба сравнивает метаданные файла.
-fn write_stamp(path: &Path) -> std::io::Result<()> {
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    std::fs::write(path, format!("{now}\n"))
+/// Содержимое уникально: повторный вход в ту же секунду — тоже смена метки. Проба
+/// сравнивает метаданные файла, а запуск процесса — содержимое.
+pub fn write_stamp(path: &Path) -> std::io::Result<()> {
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    std::fs::write(path, format!("{now} {}\n", uuid::Uuid::now_v7()))
 }
 
 #[cfg(test)]

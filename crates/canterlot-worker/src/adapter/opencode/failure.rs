@@ -18,6 +18,8 @@ pub(crate) const LIMIT_KINDS: [&str; 5] = [
 const FREE_LIMIT: &str = "provider.free-limit";
 const INVALID_REQUEST: &str = "provider.invalid-request";
 pub const AUTH_FAILURE: &str = "provider.auth";
+/// Модели провайдера пропали из-под живой сессии: обычно это потерянный вход.
+pub const NO_ROUTE: &str = "provider.no-route";
 /// 2.4.6 отличает отказ подписки OpenCode Go (приостановлена, истекла, закончилась) от отказа
 /// входа: это не про учётные данные, а про оплату, и вход заново не поможет.
 pub const GO_ACCESS: &str = "provider.go-access";

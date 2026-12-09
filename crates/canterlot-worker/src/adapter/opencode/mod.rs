@@ -1,6 +1,7 @@
 //! Адаптер OpenCode 2: сервер `opencode serve --stdio` на исполнение, HTTP и SSE по loopback.
 //! Харнесс спрятан за таблицей `[opencode]`: без неё не показывается и не запускается.
 
+pub mod auth;
 pub mod auth_cli;
 pub mod catalog;
 pub mod events;
@@ -8,6 +9,7 @@ pub mod failure;
 pub mod http;
 pub mod input;
 pub mod instructions;
+pub mod login;
 pub mod mcp;
 pub mod orphans;
 pub mod permissions;
@@ -147,6 +149,8 @@ pub struct OpenCodeCatalog {
     pub models: Vec<catalog::ModelEntry>,
     /// Всё, что отдал OpenCode: из него каталог пересобирается при смене фильтра.
     pub available: Vec<catalog::ModelEntry>,
+    /// Провайдеры с потерянным входом: их модели держатся прошлым списком.
+    pub auth_required: Vec<auth::AuthMark>,
 }
 
 impl OpenCodeCatalog {
@@ -162,6 +166,14 @@ impl OpenCodeCatalog {
             goals: false,
             sandbox_unavailable: "",
             permission_modes: vec!["owner", "ask", "bypass", "read_only"],
+            auth_required: self
+                .auth_required
+                .iter()
+                .map(|mark| crate::adapter::AuthRequired {
+                    provider: mark.provider.clone(),
+                    reason: mark.reason.clone(),
+                })
+                .collect(),
             models: self
                 .models
                 .iter()
@@ -301,11 +313,13 @@ async fn discover_inner(
     )
     .await
     .map_err(|_| DiscoverError::Catalog)?;
+    let (available, auth_required) = available;
     let models = catalog::select(&available, &catalog::Filter::from_config(cfg));
     Ok(OpenCodeCatalog {
         version,
         models,
         available,
+        auth_required,
     })
 }
 
@@ -370,7 +384,7 @@ async fn probe_models(
     workdir: &Path,
     lazy_models: bool,
     expect_go: bool,
-) -> Result<Vec<catalog::ModelEntry>, ()> {
+) -> Result<(Vec<catalog::ModelEntry>, Vec<auth::AuthMark>), ()> {
     let password = random_password();
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
     let mut proc = ServerProcess::spawn_probe(&cfg.executable, workdir, &env)
@@ -426,7 +440,18 @@ async fn probe_models(
             models
         };
         let default = http.get("/api/model/default", REQUEST_WAIT).await.ok();
-        Ok(catalog::available(&models, default.as_ref()))
+        // Потерянный вход Console виден только здесь (`status.status == "needs_auth"`):
+        // каталог моделей о нём молчит, а список провайдеров уже мог опустеть.
+        let auth_required = if lazy_models {
+            http.get("/api/integration/opencode", REQUEST_WAIT)
+                .await
+                .ok()
+                .map(|reply| auth::marks(&reply))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Ok((catalog::available(&models, default.as_ref()), auth_required))
     }
     .await;
     proc.close_stdin();
@@ -825,10 +850,25 @@ pub struct OpenCodeAdapter {
     /// Поток потерян, сервер получил SIGTERM: срок до SIGKILL.
     kill_at: Option<Instant>,
     exited: bool,
+    /// Метка входа в данных воркера: её содержимое на запуске процесса.
+    login_stamp: Option<PathBuf>,
+    /// Файл просьбы о повторной пробе каталога после отказа хода.
+    login_reprobe: Option<PathBuf>,
+    /// Содержимое метки на запуске процесса: смена значит вход после запуска.
+    login_identity: Option<String>,
+    /// Ход упал на входе: следующий ввод перезапустит процесс, если метка сменилась.
+    login_relaunch: bool,
+    /// Проверить `needs_auth` живого сервера после отказа хода.
+    needs_auth_check: bool,
 }
 
 impl OpenCodeAdapter {
     pub fn new(cfg: OpenCodeConfig, exec_dir: PathBuf, deadline: Duration) -> Self {
+        let layout = DataLayout::for_execution(&cfg, &exec_dir);
+        let login_stamp = layout
+            .root()
+            .join(crate::adapter::opencode::auth_cli::STAMP);
+        let login_reprobe = auth::reprobe_at(layout.root());
         Self {
             cfg,
             exec_dir,
@@ -887,6 +927,11 @@ impl OpenCodeAdapter {
             exit: None,
             kill_at: None,
             exited: false,
+            login_stamp: Some(login_stamp),
+            login_reprobe: Some(login_reprobe),
+            login_identity: None,
+            login_relaunch: false,
+            needs_auth_check: false,
         }
     }
 
@@ -1302,6 +1347,7 @@ impl OpenCodeAdapter {
         self.session = session;
         self.wait_mcp().await?;
         self.wait_agents().await?;
+        self.record_login_identity();
         Ok(fresh_fork)
     }
 
@@ -1381,6 +1427,32 @@ impl OpenCodeAdapter {
                 cli_pid: proc.pid,
                 cli_start_ticks: proc.start_ticks,
             });
+        }
+    }
+
+    /// Содержимое метки входа на запуске процесса. Время изменения не годится: проба
+    /// каталога и вход пишут метку, а сравнивать надо сам вход.
+    fn record_login_identity(&mut self) {
+        self.login_identity = self
+            .login_stamp
+            .as_ref()
+            .and_then(|stamp| std::fs::read_to_string(stamp).ok());
+    }
+
+    /// Ход упал на входе или на пропаже моделей: следующий ввод сверит метку и при
+    /// сменившейся перезапустит процесс один раз. Проба каталога пойдёт сразу же, не
+    /// дожидаясь периода, — по ней хаб ставит пометку.
+    fn request_login_recheck(&mut self) {
+        self.login_relaunch = true;
+        self.needs_auth_check = true;
+        if let Some(path) = self.login_reprobe.as_ref()
+            && let Err(error) = auth::request_reprobe_at(path)
+        {
+            tracing::warn!(
+                kind = "opencode_reprobe_failed",
+                reason = %error,
+                "cannot ask for an OpenCode catalog re-probe"
+            );
         }
     }
 
@@ -1664,6 +1736,11 @@ impl OpenCodeAdapter {
         self.pending_marks.clear();
         self.asked.clear();
         self.requests.drop_session(&self.session);
+        if let RunOutcome::Failed(failure) = &outcome
+            && (failure.kind == failure::AUTH_FAILURE || failure.kind == failure::NO_ROUTE)
+        {
+            self.request_login_recheck();
+        }
         if matches!(outcome, RunOutcome::Succeeded) {
             self.db_resumes = 0;
             self.db_retry = None;
@@ -2679,6 +2756,13 @@ impl OpenCodeAdapter {
         let resync = &mut self.resync;
         let db_retry = &mut self.db_retry;
         let kill_at = self.kill_at;
+        let http = self.http.clone();
+        let auth_check = async {
+            match http {
+                Some(http) => login::check_needs_auth(&http).await,
+                None => false,
+            }
+        };
         let escalate = async {
             match kill_at {
                 Some(at) => tokio::time::sleep_until(at).await,
@@ -2694,6 +2778,15 @@ impl OpenCodeAdapter {
             list = shells_done(shells) => self.on_shells(list),
             done = resync_done(resync) => self.on_resynced(done),
             reply = retry_done(db_retry) => self.on_db_retry(reply),
+            needs = auth_check, if self.needs_auth_check => {
+                self.needs_auth_check = false;
+                if needs {
+                    tracing::warn!(
+                        kind = "opencode_auth_required",
+                        "OpenCode lost its sign-in; the catalog will be probed again"
+                    );
+                }
+            }
             () = escalate => {
                 self.kill_at = None;
                 proc.signal(rustix::process::Signal::KILL);
@@ -2759,6 +2852,24 @@ impl Adapter for OpenCodeAdapter {
         // событием, покажет сверка.
         if self.exited || self.exit.is_some() || (self.stream.is_none() && self.resync.is_none()) {
             return TransmitOutcome::Undetermined;
+        }
+        // Ход упал на входе, а вход с тех пор сменился (из приложения или терминала):
+        // один перезапуск процесса, чтобы новый ввод пошёл на свежие учётные данные.
+        if self.login_relaunch {
+            self.login_relaunch = false;
+            let current = self
+                .login_stamp
+                .as_ref()
+                .and_then(|stamp| std::fs::read_to_string(stamp).ok());
+            if current != self.login_identity {
+                let previous = self.applied.clone();
+                if self.relaunch(&previous, group).await.is_ok() {
+                    tracing::info!(
+                        kind = "opencode_login_relaunch",
+                        "OpenCode restarted after the sign-in changed"
+                    );
+                }
+            }
         }
         self.transmit_inner(input, group).await
     }

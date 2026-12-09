@@ -248,6 +248,10 @@ const ERROR_TABLE: Record<ErrorCode, ErrorDescriptor> = {
     action: "none",
     message: "Этот агент не установлен на машине",
   },
+  harness_auth_required: {
+    action: "none",
+    message: "Вход OpenCode на машине потерян",
+  },
   model_unknown: {
     action: "none",
     message: "Модель отсутствует в каталоге харнесса",

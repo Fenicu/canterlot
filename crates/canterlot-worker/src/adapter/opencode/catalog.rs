@@ -10,7 +10,7 @@ pub const GO_PROVIDER: &str = "opencode-go";
 pub const NO_VARIANT: &str = "default";
 
 /// Запись каталога машины, идентификатор `provider/model`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelEntry {
     pub id: String,
     pub title: String,

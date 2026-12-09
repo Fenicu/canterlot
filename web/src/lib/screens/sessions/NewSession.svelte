@@ -13,6 +13,10 @@
   import ModelPickers from './ModelPickers.svelte';
   import AutoRoute from './AutoRoute.svelte';
   import { routeRefusalText } from './routeRefusal';
+  import OpenCodeLoginSheet from '../machines/OpenCodeLoginSheet.svelte';
+  import StepUpPrompt from '#lib/auth/StepUpPrompt.svelte';
+  import { authApi } from '#lib/auth/api.js';
+  import { ApiError } from '#lib/api/http.js';
   import { catalogTitles } from '#lib/routing/decision.js';
   import { DEFAULT_PERMISSION_MODE, effortLabel, permissionLabel, permissionPickerHint } from '#lib/format/labels.js';
   import Button from '#lib/ui/Button.svelte';
@@ -47,6 +51,9 @@
   let resume = $state('');
   let recent = $state<string[]>([]);
   let error = $state('');
+  let loginRequired = $state(false);
+  let loginOpen = $state(false);
+  let methods = $state({ password: false, passkey: false });
   let resumeOpen = $state(false);
   let resumeLoading = $state(false);
   let resumeError = $state('');
@@ -260,6 +267,7 @@
   let deskHeading = $state<HTMLHeadingElement | null>(null);
   onMount(() => {
     if (!touch) deskHeading?.focus({ preventScroll: true });
+    void authApi.methods().then((value) => (methods = value)).catch(() => {});
     return () => { mounted = false; };
   });
 
@@ -284,6 +292,7 @@
   async function send() {
     if (!model || !gate.ok || creating || pending) return;
     error = '';
+    loginRequired = false;
     creating = true;
     try {
       const created = await model.submit();
@@ -292,6 +301,7 @@
     } catch (err) {
       if (!(err instanceof CreateCancelled)) {
         error = routeRefusalText(err, modelTitles, 'Не удалось создать сессию');
+        loginRequired = err instanceof ApiError && err.code === 'harness_auth_required';
         routeCheck += 1;
       }
     } finally {
@@ -385,6 +395,9 @@
     <Toggle block label="Кранч" hint="Продолжать после восстановления лимитов" bind:checked={crunch} />
     {#if crunch}<Textarea label="Текст продолжения" bind:value={resume} />{/if}
     {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#if loginRequired && machineId}
+      <Button full onclick={() => (loginOpen = true)}>Войти в OpenCode</Button>
+    {/if}
     {#if model?.errors.machine}<p class="error">{model.errors.machine}</p>{/if}
     {#if stalled}<p class="hint" role="status" data-role="create-waiting">Нет связи с хабом. Сессия создастся, когда связь вернётся</p>{/if}
     {#if creating || pending}
@@ -412,6 +425,10 @@
     {@render fields()}
   </dialog>
 {/if}
+{#if loginOpen && machineId}
+  <OpenCodeLoginSheet {runtime} open={loginOpen} {machineId} machineName={machine?.name ?? 'этой машине'} onclose={() => (loginOpen = false)} />
+{/if}
+<StepUpPrompt password={methods.password} passkey={methods.passkey} />
 
 <style>
   dialog {

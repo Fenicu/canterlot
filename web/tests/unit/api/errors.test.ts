@@ -66,6 +66,7 @@ const ALL_ERROR_CODES: ErrorCode[] = [
   "capability_missing",
   "limits_mismatch",
   "harness_unknown",
+  "harness_auth_required",
   "model_unknown",
   "model_not_in_catalog",
   "effort_not_allowed",
@@ -185,7 +186,7 @@ describe("api/errors", () => {
   });
 
   it("error_actions_cover_every_code_in_the_api_error_table", () => {
-    expect(ALL_ERROR_CODES.length).toBe(131);
+    expect(ALL_ERROR_CODES.length).toBe(132);
 
     for (const code of ALL_ERROR_CODES) {
       const err = new ApiError(
