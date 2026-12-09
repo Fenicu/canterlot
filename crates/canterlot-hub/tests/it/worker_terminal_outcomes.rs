@@ -22,6 +22,8 @@ const WORKER_TERMINALS: &[(&[ExecutionState], ExecutionState, &str)] = &[
     (&[Starting, Stopping], Failed, "invalid_instructions"),
     (&[Starting, Stopping], Failed, "auth_required"),
     (&[Starting, Running, Stopping], Failed, "provider_go_access"),
+    // Отказ нативного форка ветки до передачи первого ввода: supervisor/run.rs `finish_stop`.
+    (&[Starting, Stopping], Failed, "fork_failed"),
     (&[Starting, Stopping], Failed, "cli_incompatible"),
     (&[Starting, Stopping], Failed, "context_exhausted"),
     (&[Starting, Stopping], Failed, "protocol_incompatible"),
