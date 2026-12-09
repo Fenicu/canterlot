@@ -3316,12 +3316,26 @@ export interface components {
             message: components["schemas"]["BranchMessage"];
             model: string;
             permission_mode: string;
+            /** @description Путь старта, пересчитанный для запрошенных агента и модели. */
+            start_path: components["schemas"]["BranchStartPath"];
+            start_reason?: components["schemas"]["BranchStartReason"] | null;
             title: string;
             /** @description Начало истории опущено по пределу размера. */
             truncated: boolean;
             /** @description Исходный каталог: его и называет `workdir` запроса создания. */
             workdir: string;
         };
+        /**
+         * @description Зафиксированный путь старта ветки: нативный форк родной сессии источника или передача
+         *     истории текстом.
+         * @enum {string}
+         */
+        BranchStartPath: "native" | "text";
+        /**
+         * @description Почему ветка не может быть нативной. Пусто у нативной записи.
+         * @enum {string}
+         */
+        BranchStartReason: "harness_unsupported" | "harness_differs" | "machine_mismatch" | "no_cut_point" | "execution_rewound" | "prefix_inside_cut" | "capability_missing" | "compaction_boundary" | "model_unknown" | "media_incompatible" | "fork_failed";
         /** @description Строка ленты: эта сессия — ветка другой. */
         BranchView: {
             base_commit?: string | null;
@@ -10463,6 +10477,10 @@ export interface operations {
             query: {
                 /** @description Сообщение владельца, с которого начнётся ветка. */
                 at: string;
+                /** @description Пересчитать путь для этого агента; по умолчанию агент источника. */
+                harness?: string;
+                /** @description Пересчитать путь для этой модели; по умолчанию модель источника. */
+                model?: string;
             };
             header?: never;
             path: {

@@ -4888,6 +4888,24 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "harness",
+            "in": "query",
+            "description": "Пересчитать путь для этого агента; по умолчанию агент источника.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "model",
+            "in": "query",
+            "description": "Пересчитать путь для этой модели; по умолчанию модель источника.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -19317,7 +19335,8 @@
           "message",
           "excerpt",
           "excerpt_bytes",
-          "truncated"
+          "truncated",
+          "start_path"
         ],
         "properties": {
           "base": {
@@ -19358,6 +19377,21 @@
           "permission_mode": {
             "type": "string"
           },
+          "start_path": {
+            "$ref": "#/components/schemas/BranchStartPath",
+            "description": "Путь старта, пересчитанный для запрошенных агента и модели."
+          },
+          "start_reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BranchStartReason",
+                "description": "Причина текстового пути; `null` у нативного."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "title": {
             "type": "string"
           },
@@ -19370,6 +19404,31 @@
             "description": "Исходный каталог: его и называет `workdir` запроса создания."
           }
         }
+      },
+      "BranchStartPath": {
+        "type": "string",
+        "description": "Зафиксированный путь старта ветки: нативный форк родной сессии источника или передача\nистории текстом.",
+        "enum": [
+          "native",
+          "text"
+        ]
+      },
+      "BranchStartReason": {
+        "type": "string",
+        "description": "Почему ветка не может быть нативной. Пусто у нативной записи.",
+        "enum": [
+          "harness_unsupported",
+          "harness_differs",
+          "machine_mismatch",
+          "no_cut_point",
+          "execution_rewound",
+          "prefix_inside_cut",
+          "capability_missing",
+          "compaction_boundary",
+          "model_unknown",
+          "media_incompatible",
+          "fork_failed"
+        ]
       },
       "BranchView": {
         "type": "object",
