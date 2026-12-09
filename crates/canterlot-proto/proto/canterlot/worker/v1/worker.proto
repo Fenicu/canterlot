@@ -48,6 +48,16 @@ message Hello {
   // Хранилище секретов этой загрузки: `<boot_id>:<inode базового каталога>`.
   // Смена эпохи означает, что tmpfs очищен и прежние файлы исчезли.
   string secrets_epoch = 13;
+  // Журналы, у которых потерян хвост и ещё не сверена точка обрезки (возможность
+  // `journal_seal_v1`). Сравнив её с закоммиченным номером, и воркер, и хаб решают,
+  // продолжать нумерацию или запечатать журнал.
+  repeated JournalTruncation truncated = 14;
+}
+
+message JournalTruncation {
+  string journal_id = 1;
+  // Последняя целая запись: всё выше неё потеряно.
+  uint64 last_intact_seq = 2;
 }
 
 message JournalCursor {
