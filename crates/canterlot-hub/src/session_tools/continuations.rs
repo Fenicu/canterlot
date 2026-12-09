@@ -764,12 +764,14 @@ async fn resume_job_in_tx(
     // Переключатель перечитывается при срабатывании: выключенный после постановки
     // задания останавливает и его.
     if reason.is_none() && kind == ResumeKind::Login {
-        let resume: Option<bool> =
-            sqlx::query_scalar("select resume from machine_login_attempts where machine_id=$1")
+        let attempt: Option<(String, bool)> =
+            sqlx::query_as("select state,resume from machine_login_attempts where machine_id=$1")
                 .bind(facts.machine_id)
                 .fetch_optional(&mut *conn)
                 .await?;
-        if !resume.unwrap_or(false) {
+        // Продолжение относится к удачному входу: новая идущая попытка (вторая потеря)
+        // отменяет задания прошлого `complete`.
+        if !attempt.is_some_and(|(state, resume)| state == "complete" && resume) {
             reason = Some("resume_off");
         }
     }

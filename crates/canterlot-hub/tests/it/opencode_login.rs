@@ -1050,6 +1050,37 @@ async fn a_login_resume_job_stops_when_the_toggle_went_off() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_login_resume_job_waits_for_the_new_sign_in() -> TestResult {
+    let (pool, mut run) = login_fixture().await;
+    failed_run(&mut run, &pool).await;
+    let now = Utc::now();
+    let mut tx = pool.begin().await.unwrap();
+    opencode_login::schedule_resume_in_tx(&mut tx, run.seed.machine_id, now).await?;
+    tx.commit().await.unwrap();
+    allow_resume(&pool, run.seed.machine_id, true).await;
+    // Вход потерян снова: старая удача больше не повод продолжать.
+    sqlx::query("update machine_login_attempts set state='pending' where machine_id=$1")
+        .bind(run.seed.machine_id)
+        .execute(&pool)
+        .await?;
+    let job = resume_job(&pool, &run).await;
+    let mut tx = pool.begin().await.unwrap();
+    let outcome =
+        continuations::run_login_job_in_tx(&mut tx, &job, None, Utc::now(), Uuid::now_v7())
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            canterlot_hub::crunch::JobOutcome::Cancelled("resume_off")
+        ),
+        "{outcome:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_login_resume_job_ignores_the_general_continuation_setting() -> TestResult {
     let (pool, mut run) = login_fixture().await;
     failed_run(&mut run, &pool).await;
