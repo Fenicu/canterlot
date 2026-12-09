@@ -28,6 +28,8 @@ test('вход OpenCode: плашка, лист, событие и продол�
   await expect(sheet.locator('[data-login-link]')).toHaveAttribute('href', /opencode\.ai/);
   await expect(sheet.locator('[data-login-code]')).toContainText('ABCD-EFGH');
   await expect(sheet.locator('[data-login-countdown]')).toContainText('Осталось');
+  // Переключатель виден уже во время входа.
+  await expect(sheet.getByRole('switch')).toBeChecked();
 
   booted.api.completeLogin(machine.id);
 
@@ -37,7 +39,10 @@ test('вход OpenCode: плашка, лист, событие и продол�
   await sheet.getByRole('switch').click();
   await expect(sheet.getByRole('switch')).not.toBeChecked();
   await expect
-    .poll(() => booted.api.loginCalls.filter((call) => call.method === 'POST').at(-1)?.resume)
+    .poll(() => booted.api.loginCalls.filter((call) => call.method === 'PATCH').at(-1)?.resume)
     .toBe(false);
+  await expect(
+    booted.api.loginCalls.filter((call) => call.method === 'POST').every((call) => call.resume === null)
+  ).toBe(true);
   await expect(banner).toHaveCount(0);
 });

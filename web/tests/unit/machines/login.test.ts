@@ -56,10 +56,11 @@ describe('machines screen: OpenCode sign-in', () => {
     expect(resumeLabel(5)).toBe('Продолжить 5 упавших сессий');
   });
 
-  it('hides the resume row when there is nothing to continue or the sign-in is unfinished', () => {
+  it('shows the resume row during and after the sign-in when there is what to continue', () => {
     expect(showResumeRow({ state: 'complete', resumable_count: 2 })).toBe(true);
+    expect(showResumeRow({ state: 'pending', resumable_count: 2 })).toBe(true);
     expect(showResumeRow({ state: 'complete', resumable_count: 0 })).toBe(false);
-    expect(showResumeRow({ state: 'pending', resumable_count: 2 })).toBe(false);
+    expect(showResumeRow({ state: 'pending', resumable_count: 0 })).toBe(false);
   });
 
   it('explains each failed and finished state in plain Russian', () => {

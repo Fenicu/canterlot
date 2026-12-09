@@ -301,7 +301,8 @@ function isMutationExempt(method: HttpMethod, path: string): boolean {
   if (method === "PUT" && MCP_ENABLED.test(pathname)) return true;
   if ((method === "PUT" || method === "DELETE") && OPENCODE_CATALOG.test(pathname)) return true;
   if (method === "POST" && OPENCODE_PREVIEW.test(pathname)) return true;
-  if ((method === "POST" || method === "DELETE") && OPENCODE_LOGIN.test(pathname)) return true;
+  if ((method === "POST" || method === "PATCH" || method === "DELETE") && OPENCODE_LOGIN.test(pathname))
+    return true;
   return false;
 }
 

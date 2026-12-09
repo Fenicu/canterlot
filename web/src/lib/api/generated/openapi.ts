@@ -2043,7 +2043,7 @@ export interface paths {
         delete: operations["delete__api_v1_machines__id__harnesses_opencode_login"];
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["patch__api_v1_machines__id__harnesses_opencode_login"];
         trace?: never;
     };
     "/api/v1/machines/{id}/join-code": {
@@ -5007,6 +5007,10 @@ export interface components {
              * @description Размер журнала, когда он известен.
              */
             total_bytes?: number | null;
+        };
+        LoginResumeBody: {
+            /** @description Продолжать ли сессии, упавшие на входе, после удачного входа. */
+            resume: boolean;
         };
         /** @description Состояние попытки для карточки машины и листа входа. */
         LoginView: {
@@ -14665,10 +14669,7 @@ export interface operations {
     };
     post__api_v1_machines__id__harnesses_opencode_login: {
         parameters: {
-            query?: {
-                /** @description Продолжать ли сессии, упавшие на входе, после удачного входа. По умолчанию да. */
-                resume?: boolean;
-            };
+            query?: never;
             header?: never;
             path: {
                 id: string;
@@ -14752,6 +14753,65 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LoginView"];
+                };
+            };
+            /** @description Машины нет у владельца */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    patch__api_v1_machines__id__harnesses_opencode_login: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LoginResumeBody"];
+            };
+        };
+        responses: {
+            /** @description Переключатель продолжения изменён */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoginView"];
+                };
+            };
+            /** @description reauth_required */
+            403: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Машины нет у владельца */

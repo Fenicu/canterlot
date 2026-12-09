@@ -142,6 +142,40 @@ async fn start_requires_a_recent_sign_in() -> TestResult {
 }
 
 #[tokio::test]
+async fn the_resume_switch_is_its_own_call() -> TestResult {
+    let mut fx = Fixture::new().await;
+    let (status, body) = fx.start().await;
+    assert_eq!(status, 200, "{body}");
+    let _ = fx.request_id();
+    // POST не переключает: переключатель — отдельный PATCH.
+    let response = fx
+        .client
+        .send(
+            Method::PATCH,
+            &fx.path(),
+            None,
+            Some(serde_json::json!({"resume": false})),
+        )
+        .await;
+    assert_eq!(
+        response.status.as_u16(),
+        200,
+        "{:?}",
+        response.json::<Value>()
+    );
+    let view: LoginView = response.json();
+    assert_eq!(view.state.as_deref(), Some("pending"));
+    assert!(!view.resume);
+    let (status, body) = fx.start().await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["resume"], false, "POST returns the owner's choice");
+    // Без тела PATCH ничего не меняет и отвечает отказом разбора.
+    let response = fx.client.send(Method::PATCH, &fx.path(), None, None).await;
+    assert_eq!(response.status.as_u16(), 400);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_pending_attempt_shows_the_link_and_complete_erases_it() -> TestResult {
     let mut fx = Fixture::new().await;
     let (status, body) = fx.start().await;
@@ -199,7 +233,7 @@ async fn two_concurrent_starts_make_one_attempt() -> TestResult {
         let machine = fx.machine;
         tokio::spawn(async move {
             barrier.wait().await;
-            opencode_login::start_or_current(&pool, machine, true, Utc::now()).await
+            opencode_login::start_or_current(&pool, machine, Utc::now()).await
         })
     };
     let (first, second) = tokio::join!(start(barrier.clone()), start(barrier));
@@ -565,6 +599,7 @@ async fn only_failed_turns_of_the_lost_providers_are_resumable() -> TestResult {
 async fn a_login_resume_job_refuses_a_turn_that_did_not_fail_on_sign_in() -> TestResult {
     let (pool, mut run) = login_fixture().await;
     let (_, command) = turn(&mut run, &pool, "opencode-go/pro", RunEnd::Completed, "").await;
+    allow_resume(&pool, run.seed.machine_id, true).await;
     // Задание могло встать до того, как ход переписал свой исход: проверка при срабатывании
     // не повторяет отбор вслепую.
     let payload = serde_json::json!({
@@ -617,6 +652,7 @@ async fn a_login_resume_job_sends_the_continuation_input() -> TestResult {
     let mut tx = pool.begin().await.unwrap();
     opencode_login::schedule_resume_in_tx(&mut tx, run.seed.machine_id, now).await?;
     tx.commit().await.unwrap();
+    allow_resume(&pool, run.seed.machine_id, true).await;
     let (job_id, payload): (Uuid, Value) = sqlx::query_as(
         "select id,payload from scheduled_jobs where conversation_id=$1 and payload->>'action'='login_resume'",
     )
@@ -670,6 +706,7 @@ async fn a_login_resume_job_drops_when_a_manual_input_won_the_race() -> TestResu
     let queued = opencode_login::schedule_resume_in_tx(&mut tx, run.seed.machine_id, now).await?;
     tx.commit().await.unwrap();
     assert_eq!(queued, 1);
+    allow_resume(&pool, run.seed.machine_id, true).await;
     let (job_id, payload): (Uuid, Value) = sqlx::query_as(
         "select id,payload from scheduled_jobs where conversation_id=$1 and payload->>'action'='login_resume'",
     )
@@ -714,6 +751,64 @@ async fn a_login_resume_job_drops_when_a_manual_input_won_the_race() -> TestResu
 }
 
 #[tokio::test]
+async fn a_second_loss_starts_a_new_attempt() -> TestResult {
+    let (pool, run) = login_fixture().await;
+    let machine = run.seed.machine_id;
+    let now = Utc::now();
+    let insert_complete = |ended_at: chrono::DateTime<Utc>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "insert into machine_login_attempts(machine_id,request_id,state,account_label,
+                   resume,started_at,ended_at,updated_at)
+                 values($1,$2,'complete','owner@example.test',true,$3,$4,$4)
+                 on conflict(machine_id) do update set
+                   request_id=excluded.request_id,state='complete',
+                   account_label=excluded.account_label,resume=true,
+                   started_at=excluded.started_at,ended_at=excluded.ended_at,
+                   updated_at=excluded.updated_at,resume_scheduled=true",
+            )
+            .bind(machine)
+            .bind(Uuid::now_v7())
+            .bind(ended_at - TimeDelta::minutes(10))
+            .bind(ended_at)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    // Вход завершился раньше открытия текущего эпизода: пометки может уже не быть, но
+    // это потеря после удачного входа, значит нужна новая попытка.
+    insert_complete(now - TimeDelta::minutes(10)).await;
+    let (view, request) = opencode_login::start_or_current(&pool, machine, now).await?;
+    assert!(request.is_some(), "the lost sign-in starts a new attempt");
+    assert_eq!(view.state.as_deref(), Some("pending"));
+
+    // Вход завершился уже внутри эпизода входа нет: возвращается он же.
+    insert_complete(now).await;
+    let (view, request) = opencode_login::start_or_current(&pool, machine, now).await?;
+    assert!(request.is_none(), "a healthy complete attempt is returned");
+    assert_eq!(view.state.as_deref(), Some("complete"));
+
+    // Пометка `auth: required` на харнессе — второй признак потери после входа.
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,permission_modes,
+           models,auth_required)
+         values($1,'opencode','opencode','OpenCode','[]','[]',$2)
+         on conflict(machine_id,harness) do update set auth_required=excluded.auth_required",
+    )
+    .bind(machine)
+    .bind(serde_json::json!([{"provider": "opencode-go", "reason": ""}]))
+    .execute(&pool)
+    .await?;
+    let (view, request) = opencode_login::start_or_current(&pool, machine, now).await?;
+    assert!(request.is_some(), "a marked harness starts a new attempt");
+    assert_eq!(view.state.as_deref(), Some("pending"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_toggle_off_continues_nothing_until_it_is_turned_on() -> TestResult {
     let (pool, mut run) = login_fixture().await;
     let (_, _) = failed_run(&mut run, &pool).await;
@@ -744,37 +839,133 @@ async fn the_toggle_off_continues_nothing_until_it_is_turned_on() -> TestResult 
         Utc::now(),
     )
     .await?;
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "select count(*) from scheduled_jobs where payload->>'action'='login_resume'"
-        )
-        .fetch_one(&pool)
-        .await?,
-        0
-    );
-    // Тот же POST с включённым переключателем ставит продолжение.
-    let (_, request) = opencode_login::start_or_current(&pool, machine, true, Utc::now()).await?;
+    let jobs = |pool: &PgPool| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(
+                "select count(*) from scheduled_jobs where payload->>'action'='login_resume'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(jobs(&pool).await, 0);
+
+    // POST только возвращает завершённую попытку и не трогает переключатель.
+    let (_, request) = opencode_login::start_or_current(&pool, machine, Utc::now()).await?;
     assert!(
         request.is_none(),
         "завершённая попытка не начинается заново"
     );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "select count(*) from scheduled_jobs where payload->>'action'='login_resume'"
-        )
-        .fetch_one(&pool)
-        .await?,
-        1
+    assert_eq!(jobs(&pool).await, 0);
+
+    // Включение — свой вызов и сразу ставит продолжение.
+    let view = opencode_login::set_resume(&pool, machine, true, Utc::now()).await?;
+    assert!(view.resume);
+    assert_eq!(jobs(&pool).await, 1);
+
+    // Выключение снимает ещё не сработавшее задание.
+    let view = opencode_login::set_resume(&pool, machine, false, Utc::now()).await?;
+    assert!(!view.resume);
+    assert_eq!(jobs(&pool).await, 0);
+
+    // Включение после выключения снова ставит продолжение, повтор не дублирует.
+    opencode_login::set_resume(&pool, machine, true, Utc::now()).await?;
+    assert_eq!(jobs(&pool).await, 1);
+    opencode_login::set_resume(&pool, machine, true, Utc::now()).await?;
+    assert_eq!(jobs(&pool).await, 1);
+    Ok(())
+}
+
+/// Задание перечитывает переключатель: выключенный после постановки останавливает и его.
+async fn resume_job(pool: &PgPool, run: &Run) -> ClaimedJob {
+    let (job_id, payload): (Uuid, Value) = sqlx::query_as(
+        "select id,payload from scheduled_jobs where conversation_id=$1
+           and payload->>'action'='login_resume'",
+    )
+    .bind(run.seed.conversation_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    ClaimedJob {
+        id: job_id,
+        kind: JobKind::SessionTask,
+        owner_id: run.seed.owner_id,
+        conversation_id: Some(run.seed.conversation_id),
+        run_at: Utc::now(),
+        payload,
+        attempts: 0,
+    }
+}
+
+async fn allow_resume(pool: &PgPool, machine: Uuid, resume: bool) {
+    sqlx::query(
+        "insert into machine_login_attempts(machine_id,request_id,state,resume,ended_at)
+             values($1,$2,'complete',$3,now())
+             on conflict(machine_id) do update set resume=excluded.resume",
+    )
+    .bind(machine)
+    .bind(Uuid::now_v7())
+    .bind(resume)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_login_resume_job_stops_when_the_toggle_went_off() -> TestResult {
+    let (pool, mut run) = login_fixture().await;
+    failed_run(&mut run, &pool).await;
+    let now = Utc::now();
+    let mut tx = pool.begin().await.unwrap();
+    opencode_login::schedule_resume_in_tx(&mut tx, run.seed.machine_id, now).await?;
+    tx.commit().await.unwrap();
+    allow_resume(&pool, run.seed.machine_id, false).await;
+    let job = resume_job(&pool, &run).await;
+    let mut tx = pool.begin().await.unwrap();
+    let outcome =
+        continuations::run_login_job_in_tx(&mut tx, &job, None, Utc::now(), Uuid::now_v7())
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            canterlot_hub::crunch::JobOutcome::Cancelled("resume_off")
+        ),
+        "{outcome:?}"
     );
-    // Повтор не дублирует задание.
-    opencode_login::start_or_current(&pool, machine, true, Utc::now()).await?;
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "select count(*) from scheduled_jobs where payload->>'action'='login_resume'"
-        )
-        .fetch_one(&pool)
-        .await?,
-        1
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_login_resume_job_ignores_the_general_continuation_setting() -> TestResult {
+    let (pool, mut run) = login_fixture().await;
+    failed_run(&mut run, &pool).await;
+    let now = Utc::now();
+    let mut tx = pool.begin().await.unwrap();
+    opencode_login::schedule_resume_in_tx(&mut tx, run.seed.machine_id, now).await?;
+    tx.commit().await.unwrap();
+    allow_resume(&pool, run.seed.machine_id, true).await;
+    // Общая настройка автоповтора выключена, но явный переключатель входа — про другое.
+    sqlx::query(
+        "insert into continuation_settings(owner_id,enabled) values($1,false)
+         on conflict(owner_id) do update set enabled=false",
+    )
+    .bind(run.seed.owner_id)
+    .execute(&pool)
+    .await?;
+    let job = resume_job(&pool, &run).await;
+    let mut tx = pool.begin().await.unwrap();
+    let outcome =
+        continuations::run_login_job_in_tx(&mut tx, &job, None, Utc::now(), Uuid::now_v7())
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        matches!(outcome, canterlot_hub::crunch::JobOutcome::Done(_)),
+        "{outcome:?}"
     );
     Ok(())
 }

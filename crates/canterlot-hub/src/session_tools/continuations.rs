@@ -734,6 +734,18 @@ async fn resume_job_in_tx(
     } else {
         None
     };
+    // Переключатель перечитывается при срабатывании: выключенный после постановки
+    // задания останавливает и его.
+    if reason.is_none() && kind == ResumeKind::Login {
+        let resume: Option<bool> =
+            sqlx::query_scalar("select resume from machine_login_attempts where machine_id=$1")
+                .bind(facts.machine_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+        if !resume.unwrap_or(false) {
+            reason = Some("resume_off");
+        }
+    }
     // Свой ход CLI без слота и без ввода: продолжение подождёт его конца.
     if reason.is_none() && executions::turn_in_progress(&mut *conn, target).await? {
         reason = Some("turn_in_progress");
@@ -751,26 +763,27 @@ async fn resume_job_in_tx(
     if let Some(reason) = reason {
         return drop_in_tx(conn, target, job.id, reason, correlation_id).await;
     }
-    // Строка настройки `FOR SHARE`: встречное сохранение ждёт эту транзакцию или уже
-    // видно. Изменение после постановки задания — тоже вмешательство. Первое
-    // сохранение вставляет строку сама, и без строки здесь блокировать было бы нечего.
-    sqlx::query(
-        "insert into continuation_settings(owner_id,enabled,updated_at)
-         values($1,true,'epoch'::timestamptz) on conflict do nothing",
-    )
-    .bind(facts.owner_id)
-    .execute(&mut *conn)
-    .await?;
-    let setting: Option<(bool, DateTime<Utc>)> = sqlx::query_as(
-        "select enabled,updated_at from continuation_settings where owner_id=$1 for share",
-    )
-    .bind(facts.owner_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    if let Some((enabled, updated_at)) = setting
-        && (!enabled || updated_at > facts.job_created_at)
-    {
-        return drop_in_tx(conn, target, job.id, "disabled", correlation_id).await;
+    // Явный переключатель владельца важнее общей настройки: общая про автоповтор после
+    // временной ошибки API, а не про продолжение после входа.
+    if kind == ResumeKind::Transient {
+        sqlx::query(
+            "insert into continuation_settings(owner_id,enabled,updated_at)
+             values($1,true,'epoch'::timestamptz) on conflict do nothing",
+        )
+        .bind(facts.owner_id)
+        .execute(&mut *conn)
+        .await?;
+        let setting: Option<(bool, DateTime<Utc>)> = sqlx::query_as(
+            "select enabled,updated_at from continuation_settings where owner_id=$1 for share",
+        )
+        .bind(facts.owner_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((enabled, updated_at)) = setting
+            && (!enabled || updated_at > facts.job_created_at)
+        {
+            return drop_in_tx(conn, target, job.id, "disabled", correlation_id).await;
+        }
     }
     match machine_state(&facts, registry) {
         Machine::Ready => {}

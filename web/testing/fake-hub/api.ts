@@ -1124,10 +1124,10 @@ export class FakeHubApi {
 		return view;
 	}
 
-	/** Начать или вернуть идущую попытку; у завершённой меняется только переключатель. */
-	startLogin(machineId: string, resume: boolean): components['schemas']['LoginView'] {
+	/** Начать или вернуть идущую попытку; переключатель меняется отдельным вызовом. */
+	startLogin(machineId: string): components['schemas']['LoginView'] {
 		const current = this.loginFor(machineId);
-		const base = { ...current, supported: this.loginSupported, resume };
+		const base = { ...current, supported: this.loginSupported };
 		if (current.state === 'pending' || current.state === 'complete') return this.loginChanged(machineId, base);
 		const now = Date.now();
 		return this.loginChanged(machineId, {
@@ -1137,8 +1137,14 @@ export class FakeHubApi {
 			user_code: 'ABCD-EFGH',
 			expires_at: new Date(now + 600_000).toISOString(),
 			account_label: null,
-			reason: null
+			reason: null,
+			resumable_count: 2
 		});
+	}
+
+	/** Переключатель «Продолжить упавшие сессии» — отдельный вызов. */
+	setLoginResume(machineId: string, resume: boolean): components['schemas']['LoginView'] {
+		return this.loginChanged(machineId, { ...this.loginFor(machineId), resume });
 	}
 
 	cancelLogin(machineId: string): components['schemas']['LoginView'] {

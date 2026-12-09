@@ -5,7 +5,7 @@
 
 use axum::{Json, extract::State};
 use serde::Deserialize;
-use utoipa::IntoParams;
+use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
@@ -13,7 +13,7 @@ use super::{
     AppState,
     auth::{CurrentSession, Owner},
     error::{ApiError, ErrorCode, ErrorEnvelope},
-    extract::{ApiPath, ApiQuery},
+    extract::{ApiJson, ApiPath},
 };
 use crate::{
     opencode_login::{self, LoginView},
@@ -21,18 +21,12 @@ use crate::{
 };
 
 pub fn routes() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().routes(routes!(get, start, cancel))
+    OpenApiRouter::new().routes(routes!(get, start, cancel, set_resume))
 }
 
-fn allowed() -> bool {
-    true
-}
-
-#[derive(Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct StartParams {
-    /// Продолжать ли сессии, упавшие на входе, после удачного входа. По умолчанию да.
-    #[serde(default = "allowed")]
+#[derive(Deserialize, ToSchema)]
+pub struct LoginResumeBody {
+    /// Продолжать ли сессии, упавшие на входе, после удачного входа.
     pub resume: bool,
 }
 
@@ -90,13 +84,12 @@ async fn get(
     Ok(Json(with_support(view, support)))
 }
 
-#[utoipa::path(post,path="/api/v1/machines/{id}/harnesses/opencode/login",tag="machines",params(("id"=Uuid,Path),StartParams),responses((status=200,description="Попытка начата или возвращена идущая",body=LoginView),(status=403,description="reauth_required",body=ErrorEnvelope),(status=404,description="Машины нет у владельца"),(status=409,description="machine_unavailable или capability_missing",body=ErrorEnvelope)))]
+#[utoipa::path(post,path="/api/v1/machines/{id}/harnesses/opencode/login",tag="machines",params(("id"=Uuid,Path)),responses((status=200,description="Попытка начата или возвращена идущая",body=LoginView),(status=403,description="reauth_required",body=ErrorEnvelope),(status=404,description="Машины нет у владельца"),(status=409,description="machine_unavailable или capability_missing",body=ErrorEnvelope)))]
 async fn start(
     State(s): State<AppState>,
     o: Owner,
     session: CurrentSession,
     ApiPath(id): ApiPath<Uuid>,
-    ApiQuery(p): ApiQuery<StartParams>,
 ) -> Result<Json<LoginView>, ApiError> {
     require_owned(&s, o.owner_id, id).await?;
     session.require_fresh()?;
@@ -108,8 +101,7 @@ async fn start(
             OwnerReadError::Unavailable
         }));
     }
-    let (_, request) =
-        opencode_login::start_or_current(&s.pool, id, p.resume, chrono::Utc::now()).await?;
+    let (_, request) = opencode_login::start_or_current(&s.pool, id, chrono::Utc::now()).await?;
     if let Some(request_id) = request {
         // Запрос эфемерный: повтор после переподключения не должен открывать вход.
         if let Err(error) = s.registry.request_opencode_login(id, request_id) {
@@ -119,6 +111,20 @@ async fn start(
     }
     let view = opencode_login::view(&s.pool, id, chrono::Utc::now()).await?;
     Ok(Json(with_support(view, support)))
+}
+
+#[utoipa::path(patch,path="/api/v1/machines/{id}/harnesses/opencode/login",tag="machines",params(("id"=Uuid,Path)),request_body=LoginResumeBody,responses((status=200,description="Переключатель продолжения изменён",body=LoginView),(status=403,description="reauth_required",body=ErrorEnvelope),(status=404,description="Машины нет у владельца")))]
+async fn set_resume(
+    State(s): State<AppState>,
+    o: Owner,
+    session: CurrentSession,
+    ApiPath(id): ApiPath<Uuid>,
+    ApiJson(body): ApiJson<LoginResumeBody>,
+) -> Result<Json<LoginView>, ApiError> {
+    require_owned(&s, o.owner_id, id).await?;
+    session.require_fresh()?;
+    let view = opencode_login::set_resume(&s.pool, id, body.resume, chrono::Utc::now()).await?;
+    Ok(Json(with_support(view, support(&s, id))))
 }
 
 #[utoipa::path(delete,path="/api/v1/machines/{id}/harnesses/opencode/login",tag="machines",params(("id"=Uuid,Path)),responses((status=200,description="Попытка отменена или отменять нечего",body=LoginView),(status=404,description="Машины нет у владельца")))]

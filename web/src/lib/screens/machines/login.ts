@@ -88,7 +88,9 @@ export function resumeLabel(count: number): string {
   return `Продолжить ${count} ${fmt.plural(count, ['упавшую сессию', 'упавшие сессии', 'упавших сессий'])}`;
 }
 
-/** Строка продолжения нужна только после удачного входа и только когда есть что продолжать. */
-export function showResumeRow(view: Pick<LoginView, 'state' | 'resumable_count'>): boolean {
-  return view.state === 'complete' && view.resumable_count > 0;
+/** Строка продолжения нужна после удачного входа и уже во время него, когда есть что продолжать. */
+export function showResumeRow(
+  view: Pick<LoginView, 'state' | 'resumable_count'>,
+): boolean {
+  return (view.state === 'pending' || view.state === 'complete') && view.resumable_count > 0;
 }

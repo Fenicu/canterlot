@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import type { Runtime } from '#lib/app/runtime.js';
-  import { cancelMachineOpenCodeLogin, getMachineOpenCodeLogin, startMachineOpenCodeLogin } from '#lib/api/client.js';
+  import { cancelMachineOpenCodeLogin, getMachineOpenCodeLogin, setMachineOpenCodeLoginResume, startMachineOpenCodeLogin } from '#lib/api/client.js';
   import { errorText } from '#lib/api/errors.js';
   import { stepUp, StepUpCancelled } from '#lib/auth/stepup.svelte.js';
   import { clock } from '#lib/clock.js';
@@ -15,6 +15,7 @@
     accountLine,
     loginCountdown,
     loginReasonText,
+    opencodeAuthMark,
     resumeLabel,
     showResumeRow,
     type LoginView,
@@ -47,6 +48,15 @@
     return Date.now() + clock.offset;
   });
   const change = $derived(runtime?.machines.logins.get(machineId) ?? null);
+  // Вход потерян снова: лист предлагает войти заново, а не показывает старую подпись.
+  const marked = $derived(
+    opencodeAuthMark(runtime?.machines.items.get(machineId) ?? null).required,
+  );
+  // Пока срока не вышло, ссылка и код рабочие; после — лист не показывает просроченные.
+  const live = $derived(
+    view?.state === 'pending' &&
+      (!view.expires_at || Date.parse(view.expires_at) > now),
+  );
 
   onMount(() => ticker.retain());
   onDestroy(() => {
@@ -109,9 +119,7 @@
     busy = true;
     error = '';
     try {
-      const { data } = await stepUp.run(() =>
-        startMachineOpenCodeLogin(machineId, { resume: view?.resume ?? true }),
-      );
+      const { data } = await stepUp.run(() => startMachineOpenCodeLogin(machineId));
       view = data as LoginView;
     } catch (cause) {
       fail(cause, 'Не удалось начать вход');
@@ -128,7 +136,7 @@
     error = '';
     try {
       const { data } = await stepUp.run(() =>
-        startMachineOpenCodeLogin(machineId, { resume: on }),
+        setMachineOpenCodeLoginResume(machineId, { resume: on }),
       );
       view = data as LoginView;
     } catch (cause) {
@@ -185,21 +193,36 @@
       <p data-login-unavailable>{loginReasonText(null, null, view.unavailable_reason) || 'Вход сейчас недоступен'}</p>
     {:else if view.state === 'pending'}
       <p>Откройте страницу входа в браузере телефона и подтвердите вход.</p>
-      {#if view.url}
+      {#if live && view.url}
         <!-- eslint-disable-next-line svelte/no-navigation-without-resolve -- внешняя страница OpenCode, не маршрут приложения -->
         <a class="link" href={view.url} target="_blank" rel="noopener noreferrer" data-login-link>Открыть страницу входа</a>
       {/if}
-      {#if view.user_code}
+      {#if live && view.user_code}
         <button type="button" class="code" onclick={() => void copy(view?.user_code ?? '', 'code')} aria-label="Скопировать код" data-login-code>
           <strong>{view.user_code}</strong>
           <span>{copied === 'code' ? 'Скопировано' : 'Нажмите, чтобы скопировать'}</span>
         </button>
       {/if}
       <p class="countdown" aria-live="polite" data-login-countdown>{loginCountdown(view.expires_at, now)}</p>
+      {#if showResumeRow(view)}
+        <label class="resume">
+          <span data-login-resume>{resumeLabel(view.resumable_count)}</span>
+          <span class="switch" class:disabled={busy}>
+            <input type="checkbox" role="switch" checked={view.resume} disabled={busy}
+              aria-label={resumeLabel(view.resumable_count)}
+              onchange={(event) => void toggle(event.currentTarget.checked)} />
+            <span class="track"></span>
+          </span>
+        </label>
+      {/if}
       {#if busy}<Button disabled reason="Отменяю">Отменить</Button>
       {:else}<Button onclick={() => void cancel()}>Отменить</Button>{/if}
     {:else if view.state === 'complete'}
       <p data-login-account>{accountLine(view.account_label)}</p>
+      {#if marked}
+        {#if busy}<Button variant="primary" disabled reason="Начинаю вход">Войти снова</Button>
+        {:else}<Button variant="primary" onclick={() => void start()}>Войти снова</Button>{/if}
+      {/if}
       {#if showResumeRow(view)}
         <label class="resume">
           <span data-login-resume>{resumeLabel(view.resumable_count)}</span>

@@ -290,6 +290,14 @@ export function cancelMachineOpenCodeLogin(
   return http("DELETE", `/api/v1/machines/${id(machineId)}/harnesses/opencode/login`, undefined, opts);
 }
 
+export function setMachineOpenCodeLoginResume(
+  machineId: string,
+  body: Body<operations["patch__api_v1_machines__id__harnesses_opencode_login"]>,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["patch__api_v1_machines__id__harnesses_opencode_login"]>>> {
+  return http("PATCH", `/api/v1/machines/${id(machineId)}/harnesses/opencode/login`, body, opts);
+}
+
 export function putMachineOpenCodeCatalog(
   machineId: string,
   body: Body<operations["put__api_v1_machines__id__opencode_catalog"]>,

@@ -76,6 +76,7 @@ struct AttemptRow {
     reason: Option<String>,
     resume: bool,
     resume_scheduled: bool,
+    ended_at: Option<DateTime<Utc>>,
 }
 
 fn wire(at: DateTime<Utc>) -> String {
@@ -129,7 +130,8 @@ async fn attempt(
     machine: Uuid,
 ) -> Result<Option<AttemptRow>, sqlx::Error> {
     sqlx::query_as::<_, AttemptRow>(
-        "select request_id,state,url,user_code,expires_at,account_label,reason,resume,resume_scheduled
+        "select request_id,state,url,user_code,expires_at,account_label,reason,resume,resume_scheduled,
+           ended_at
            from machine_login_attempts where machine_id=$1",
     )
     .bind(machine)
@@ -445,12 +447,12 @@ pub async fn run(
 }
 
 /// Начать попытку или вернуть текущую. Возвращает `request_id`, если воркеру надо
-/// послать новый запрос. После `complete` переключатель можно поменять: включённый
-/// ставит продолжение, выключенный — нет.
+/// послать новый запрос. После удачного входа попытка остаётся `complete`, пока харнесс
+/// не потеряет вход снова: новая пометка `auth: required` или открытый после этого
+/// эпизод начинают новую попытку.
 pub async fn start_or_current(
     pool: &PgPool,
     machine: Uuid,
-    resume: bool,
     now: DateTime<Utc>,
 ) -> Result<(LoginView, Option<Uuid>), sqlx::Error> {
     crate::db::in_tx(pool, move |conn| {
@@ -458,7 +460,6 @@ pub async fn start_or_current(
             let owner = owner_of(conn, machine)
                 .await?
                 .ok_or(sqlx::Error::RowNotFound)?;
-            let mut request = None;
             let mut row = attempt(conn, machine).await?;
             // Просроченная попытка не возвращается как идущая: сначала её конец.
             if let Some(current) = &row
@@ -468,61 +469,18 @@ pub async fn start_or_current(
                 expire_in_tx(conn, machine, now).await?;
                 row = attempt(conn, machine).await?;
             }
-            match row {
-                Some(current) if current.state == "pending" => {
-                    sqlx::query(
-                        "update machine_login_attempts set resume=$2,updated_at=clock_timestamp()
-                         where machine_id=$1 and state='pending'",
-                    )
-                    .bind(machine)
-                    .bind(resume)
-                    .execute(&mut *conn)
-                    .await?;
-                    row = attempt(conn, machine).await?;
-                }
+            let start = match &row {
+                None => true,
+                Some(current) if current.state == "pending" => false,
                 Some(current) if current.state == "complete" => {
-                    let mut schedule = false;
-                    if resume != current.resume {
-                        sqlx::query(
-                            "update machine_login_attempts set resume=$2,updated_at=clock_timestamp()
-                             where machine_id=$1",
-                        )
-                        .bind(machine)
-                        .bind(resume)
-                        .execute(&mut *conn)
-                        .await?;
-                    }
-                    if resume && !current.resume_scheduled {
-                        schedule = true;
-                    }
-                    if schedule {
-                        let queued = schedule_resume_in_tx(conn, machine, now).await?;
-                        sqlx::query(
-                            "update machine_login_attempts set resume_scheduled=true,
-                               updated_at=clock_timestamp() where machine_id=$1",
-                        )
-                        .bind(machine)
-                        .execute(&mut *conn)
-                        .await?;
-                        tracing::info!(
-                            kind = "opencode_login_resume",
-                            machine_id = %machine,
-                            queued,
-                            "login continuation scheduled"
-                        );
-                    }
-                    row = attempt(conn, machine).await?;
+                    start_after_complete_in_tx(conn, machine, current.ended_at).await?
                 }
-                Some(_) => {}
-                None => {}
-            }
-            if row
-                .as_ref()
-                .is_none_or(|current| current.state != "pending")
-                && row
-                    .as_ref()
-                    .is_none_or(|current| current.state != "complete")
-            {
+                Some(_) => true,
+            };
+            // Выбор владельца переживает новую попытку: он про сессии, а не про вход.
+            let resume = row.as_ref().is_none_or(|current| current.resume);
+            let mut request = None;
+            if start {
                 let request_id = Uuid::now_v7();
                 let expires_at = now + ATTEMPT_LIFETIME;
                 sqlx::query(
@@ -570,6 +528,123 @@ pub async fn start_or_current(
             };
             view.resumable_count = resumable_count_in_tx(conn, machine, now).await?;
             Ok((view, request))
+        })
+    })
+    .await
+}
+
+/// Вход после удачного завершения потерян снова: харнесс помечен `auth: required` или
+/// последний `complete` старше открытого эпизода.
+async fn start_after_complete_in_tx(
+    conn: &mut PgConnection,
+    machine: Uuid,
+    ended_at: Option<DateTime<Utc>>,
+) -> Result<bool, sqlx::Error> {
+    let marked: bool = sqlx::query_scalar(
+        "select exists(select 1 from machine_harnesses
+          where machine_id=$1 and harness=$2
+            and jsonb_typeof(auth_required)='array'
+            and jsonb_array_length(auth_required)>0)",
+    )
+    .bind(machine)
+    .bind(HARNESS)
+    .fetch_one(&mut *conn)
+    .await?;
+    if marked {
+        return Ok(true);
+    }
+    let opened: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "select min(opened_at) from harness_auth_episodes
+          where machine_id=$1 and harness=$2 and closed_at is null",
+    )
+    .bind(machine)
+    .bind(HARNESS)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    Ok(opened.is_some_and(|opened| ended_at.is_none_or(|ended| ended < opened)))
+}
+
+/// Переключатель «Продолжить упавшие сессии» — отдельный вызов: POST только начинает вход.
+/// Включая его после `complete`, хаб сразу ставит продолжение; выключая, снимает ещё
+/// не сработавшие задания.
+pub async fn set_resume(
+    pool: &PgPool,
+    machine: Uuid,
+    resume: bool,
+    now: DateTime<Utc>,
+) -> Result<LoginView, sqlx::Error> {
+    crate::db::in_tx(pool, move |conn| {
+        Box::pin(async move {
+            owner_of(conn, machine)
+                .await?
+                .ok_or(sqlx::Error::RowNotFound)?;
+            expire_in_tx(conn, machine, now).await?;
+            let row = attempt(conn, machine).await?;
+            let Some(current) = row else {
+                return Ok(LoginView {
+                    supported: true,
+                    resume,
+                    ..Default::default()
+                });
+            };
+            sqlx::query(
+                "update machine_login_attempts set resume=$2,updated_at=clock_timestamp()
+                 where machine_id=$1",
+            )
+            .bind(machine)
+            .bind(resume)
+            .execute(&mut *conn)
+            .await?;
+            if resume {
+                if current.state == "complete" && !current.resume_scheduled {
+                    let queued = schedule_resume_in_tx(conn, machine, now).await?;
+                    sqlx::query(
+                        "update machine_login_attempts set resume_scheduled=true,
+                           updated_at=clock_timestamp() where machine_id=$1",
+                    )
+                    .bind(machine)
+                    .execute(&mut *conn)
+                    .await?;
+                    tracing::info!(
+                        kind = "opencode_login_resume",
+                        machine_id = %machine,
+                        queued,
+                        "login continuation scheduled"
+                    );
+                }
+            } else {
+                // Задания ещё не сработали: выключенный переключатель должен остановить и их.
+                sqlx::query(
+                    "delete from scheduled_jobs
+                      where kind='session_task' and state='pending'
+                        and payload->>'action'='login_resume'
+                        and conversation_id in
+                            (select id from conversations where machine_id=$1)",
+                )
+                .bind(machine)
+                .execute(&mut *conn)
+                .await?;
+                // Включение после выключения снова поставит продолжение.
+                sqlx::query(
+                    "update machine_login_attempts set resume_scheduled=false,
+                       updated_at=clock_timestamp() where machine_id=$1",
+                )
+                .bind(machine)
+                .execute(&mut *conn)
+                .await?;
+            }
+            let row = attempt(conn, machine).await?;
+            let mut view = match &row {
+                Some(current) => view_of(current, now),
+                None => LoginView {
+                    supported: true,
+                    resume,
+                    ..Default::default()
+                },
+            };
+            view.resumable_count = resumable_count_in_tx(conn, machine, now).await?;
+            Ok(view)
         })
     })
     .await

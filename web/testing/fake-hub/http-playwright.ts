@@ -1434,7 +1434,7 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     await route.fulfill({ headers: headers(), json: { items: api.pendingMachines } });
   });
 
-  // Вход OpenCode: состояние, старт с переключателем продолжения и отмена.
+  // Вход OpenCode: состояние, старт, отдельный переключатель продолжения и отмена.
   await page.route(/\/api\/v1\/machines\/[^/]+\/harnesses\/opencode\/login(?:\?.*)?$/, async (route) => {
     const machineId = new URL(route.request().url()).pathname.split('/')[4] ?? '';
     const method = route.request().method();
@@ -1443,10 +1443,15 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
       return;
     }
     if (method === 'POST') {
-      const value = new URL(route.request().url()).searchParams.get('resume');
-      const resume = value === null ? true : value === 'true';
+      api.loginCalls.push({ machine: machineId, method, resume: null });
+      await route.fulfill({ headers: headers(), json: api.startLogin(machineId) });
+      return;
+    }
+    if (method === 'PATCH') {
+      const body = route.request().postDataJSON() as { resume?: boolean };
+      const resume = body.resume === true;
       api.loginCalls.push({ machine: machineId, method, resume });
-      await route.fulfill({ headers: headers(), json: api.startLogin(machineId, resume) });
+      await route.fulfill({ headers: headers(), json: api.setLoginResume(machineId, resume) });
       return;
     }
     if (method === 'DELETE') {
