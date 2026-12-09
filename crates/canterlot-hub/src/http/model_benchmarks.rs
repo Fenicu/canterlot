@@ -9,7 +9,7 @@ use super::{
     auth::Owner,
     error::{ApiError, ErrorCode, ErrorDetails},
 };
-use crate::model_benchmarks::{self, RefreshOutcome, RefreshRefusal, BenchmarkStatusView};
+use crate::model_benchmarks::{self, BenchmarkStatusView, RefreshOutcome, RefreshRefusal};
 
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
@@ -56,20 +56,20 @@ async fn refresh(
 ) -> Result<Json<BenchmarkStatusView>, ApiError> {
     match state.model_benchmarks.refresh().await {
         RefreshOutcome::Done(status) => Ok(Json(status)),
-        RefreshOutcome::Refused(RefreshRefusal::TooSoon { allowed_at }) => {
-            Err(ApiError::new(ErrorCode::BenchmarksRefreshTooSoon).with_details(
-                ErrorDetails {
-                    retry_at: Some(allowed_at),
-                    ..Default::default()
-                },
-            ))
-        }
-        RefreshOutcome::Refused(RefreshRefusal::BudgetLow { reset_at }) => {
-            Err(ApiError::new(ErrorCode::BenchmarksBudgetLow).with_details(ErrorDetails {
-                nearest_reset: reset_at,
-                ..Default::default()
-            }))
-        }
+        RefreshOutcome::Refused(RefreshRefusal::TooSoon { allowed_at }) => Err(ApiError::new(
+            ErrorCode::BenchmarksRefreshTooSoon,
+        )
+        .with_details(ErrorDetails {
+            retry_at: Some(allowed_at),
+            ..Default::default()
+        })),
+        RefreshOutcome::Refused(RefreshRefusal::BudgetLow { reset_at }) => Err(ApiError::new(
+            ErrorCode::BenchmarksBudgetLow,
+        )
+        .with_details(ErrorDetails {
+            nearest_reset: reset_at,
+            ..Default::default()
+        })),
         RefreshOutcome::Refused(RefreshRefusal::Disabled) => {
             Err(ApiError::new(ErrorCode::BenchmarksDisabled))
         }

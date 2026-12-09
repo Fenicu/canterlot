@@ -204,9 +204,7 @@ impl Background {
                 )),
             ));
         }
-        if let Some((config, refresh)) =
-            model_benchmarks.filter(|(config, _)| config.enabled())
-        {
+        if let Some((config, refresh)) = model_benchmarks.filter(|(config, _)| config.enabled()) {
             tasks.push((
                 "model_benchmarks_task_error",
                 tokio::spawn(crate::model_benchmarks::run(

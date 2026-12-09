@@ -244,9 +244,11 @@ async fn state(pool: &PgPool) -> model_benchmarks::State {
 async fn budget_headers_are_stored_and_survive_a_restart() {
     let pool = testkit::db().await;
     let reset = 1_800_000_000;
-    let fake = Fake::default()
-        .rate("93", &reset.to_string())
-        .page(&page(&[model("alpha-one", Some(1.0))], false, 1));
+    let fake = Fake::default().rate("93", &reset.to_string()).page(&page(
+        &[model("alpha-one", Some(1.0))],
+        false,
+        1,
+    ));
     let url = serve(fake).await;
     let client = model_benchmarks::client().unwrap();
     model_benchmarks::refresh_once(&pool, &client, &url, &key(), Utc::now())
@@ -276,7 +278,10 @@ async fn a_failed_attempt_keeps_the_snapshot_and_reports_the_budget() {
     assert_eq!(error.code, "model_benchmarks_http_error");
     assert_eq!(snapshot(&pool).await, [("old-model".to_owned(), Some(1.0))]);
     let state = state(&pool).await;
-    assert_eq!(state.last_error.as_deref(), Some("model_benchmarks_http_error"));
+    assert_eq!(
+        state.last_error.as_deref(),
+        Some("model_benchmarks_http_error")
+    );
     // Заголовки отказа тоже несут остаток квоты: он сохранён.
     assert_eq!(state.remaining, Some(7));
     assert!(state.last_attempt_at.is_some());
@@ -325,8 +330,7 @@ async fn a_fresh_snapshot_is_not_fetched_again() {
     let fake = Fake::default();
     let url = serve(fake.clone()).await;
     let (shutdown, receiver) = watch::channel(false);
-    let (handle, refresh) =
-        model_benchmarks::Handle::channel(true, Duration::from_secs(24 * 3600));
+    let (handle, refresh) = model_benchmarks::Handle::channel(true, Duration::from_secs(24 * 3600));
     let task = tokio::spawn(model_benchmarks::run(
         pool.clone(),
         config(url),
@@ -552,7 +556,10 @@ async fn manual_refresh_fetches_once_and_resets_the_schedule() {
         panic!("manual refresh was not done: {outcome:?}");
     };
     assert_eq!(fake.requests(), 1);
-    assert_eq!(snapshot(&pool).await, [("alpha-one".to_owned(), Some(59.0))]);
+    assert_eq!(
+        snapshot(&pool).await,
+        [("alpha-one".to_owned(), Some(59.0))]
+    );
     assert!(status.last_error.is_none());
     let next = status.next_refresh_at.expect("next refresh is known");
     let next = chrono::DateTime::parse_from_rfc3339(&next).unwrap();
@@ -631,7 +638,10 @@ async fn a_failed_manual_refresh_keeps_the_snapshot_and_reports_the_error() {
     let RefreshOutcome::Done(status) = handle.refresh().await else {
         panic!("a failed fetch answers with the status");
     };
-    assert_eq!(status.last_error.as_deref(), Some("model_benchmarks_http_error"));
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("model_benchmarks_http_error")
+    );
     assert_eq!(snapshot(&pool).await, [("fresh".to_owned(), None)]);
     stop(shutdown, task).await;
 }
@@ -666,7 +676,12 @@ async fn the_endpoints_report_status_and_refuse_without_a_key() {
     let client = TestClient::in_process(http::router(AppState::new(deps))).as_owner();
 
     let response = client
-        .send(axum::http::Method::GET, "/api/v1/model-benchmarks", None, None)
+        .send(
+            axum::http::Method::GET,
+            "/api/v1/model-benchmarks",
+            None,
+            None,
+        )
         .await;
     assert_eq!(response.status, 200);
     let status: Value = response.json();

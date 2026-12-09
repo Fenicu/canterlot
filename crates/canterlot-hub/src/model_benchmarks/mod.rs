@@ -304,7 +304,8 @@ async fn fetch_page(
         }
         body.extend_from_slice(&chunk);
     }
-    let page = serde_json::from_slice(&body).map_err(|_| FetchError::new("model_benchmarks_unreadable"))?;
+    let page = serde_json::from_slice(&body)
+        .map_err(|_| FetchError::new("model_benchmarks_unreadable"))?;
     Ok((page, rate))
 }
 
@@ -316,9 +317,8 @@ fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 
 /// Остаток и сброс квоты из заголовков ответа; битое значение считается отсутствующим.
 fn rate_limit(headers: &reqwest::header::HeaderMap) -> RateLimit {
-    let number = |name: &str| -> Option<i64> {
-        headers.get(name)?.to_str().ok()?.trim().parse().ok()
-    };
+    let number =
+        |name: &str| -> Option<i64> { headers.get(name)?.to_str().ok()?.trim().parse().ok() };
     RateLimit {
         remaining: number("x-ratelimit-remaining"),
         reset_at: number("x-ratelimit-reset")
@@ -428,8 +428,12 @@ pub struct BenchmarkStatusView {
 pub enum RefreshRefusal {
     /// Ключа нет или служба не запущена.
     Disabled,
-    TooSoon { allowed_at: DateTime<Utc> },
-    BudgetLow { reset_at: Option<DateTime<Utc>> },
+    TooSoon {
+        allowed_at: DateTime<Utc>,
+    },
+    BudgetLow {
+        reset_at: Option<DateTime<Utc>>,
+    },
     /// Состояние в базе не прочиталось или не записалось.
     Unavailable,
 }
@@ -467,10 +471,7 @@ impl Default for Handle {
 
 impl Handle {
     /// Пара «ручка и приёмник» для `run`. Без ключа ручка ничего не принимает.
-    pub fn channel(
-        enabled: bool,
-        interval: Duration,
-    ) -> (Self, mpsc::Receiver<RefreshRequest>) {
+    pub fn channel(enabled: bool, interval: Duration) -> (Self, mpsc::Receiver<RefreshRequest>) {
         let (tx, rx) = mpsc::channel(4);
         (
             Self {
@@ -521,9 +522,7 @@ async fn next_due(
             .fetch_one(&mut *conn)
             .await?;
     let base = fetched.max(last_attempt);
-    Ok(base.map(|at| {
-        at + chrono::Duration::from_std(interval).unwrap_or(chrono::Duration::MAX)
-    }))
+    Ok(base.map(|at| at + chrono::Duration::from_std(interval).unwrap_or(chrono::Duration::MAX)))
 }
 
 /// Статус для PWA: снимок, расписание, последняя попытка и квота.
