@@ -211,9 +211,11 @@ pub async fn apply_input_receipt_in_tx(
         return Ok(ApplyOutcome::Ignored(ignored));
     }
     let mut slot = queue.slot()?;
+    let mut settings_reconciled = false;
     match &receipt {
         InputReceipt::Accepted => {
-            crate::conversations::promote_settings_in_tx(conn, command_id, correlation_id).await?
+            crate::conversations::promote_settings_in_tx(conn, command_id, correlation_id).await?;
+            settings_reconciled = true;
         }
         InputReceipt::ExplicitRejection { reason }
         | InputReceipt::RejectedBeforeTransmission { reason }
@@ -225,9 +227,20 @@ pub async fn apply_input_receipt_in_tx(
                 reason,
                 correlation_id,
             )
-            .await?
+            .await?;
+            settings_reconciled = true;
         }
         _ => {}
+    }
+    // Подтверждение или отказ смены модели сверяет удержания в своей копии очереди. Наша
+    // копия загружена до неё: перечитываем, иначе сохранение ниже вернуло бы снятые
+    // удержания и паузы, а ожидания сброса остались бы отменёнными.
+    if settings_reconciled {
+        queue = sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
+            .bind(queue.conversation_id)
+            .fetch_one(&mut *conn)
+            .await?;
+        slot = queue.slot()?;
     }
     let mut delivery = target.delivery_state.as_str();
     let reason = receipt.reason().map(sanitize_reason);
