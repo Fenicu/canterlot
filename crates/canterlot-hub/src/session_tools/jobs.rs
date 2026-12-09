@@ -93,6 +93,8 @@ enum Action {
     AlarmProbe,
     Nudge,
     Continuation,
+    /// Продолжение сессии после входа OpenCode; проверка та же, что у `continuation`.
+    LoginResume,
     SpawnDequeue,
     SpawnAttributes,
     SettingsChange,
@@ -104,7 +106,7 @@ enum Action {
 
 impl Action {
     #[cfg(test)]
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Event,
         Self::MachineEvent,
         Self::Note,
@@ -115,6 +117,7 @@ impl Action {
         Self::AlarmProbe,
         Self::Nudge,
         Self::Continuation,
+        Self::LoginResume,
         Self::SpawnDequeue,
         Self::SpawnAttributes,
         Self::SettingsChange,
@@ -136,6 +139,7 @@ impl Action {
             "alarm_probe" => Some(Self::AlarmProbe),
             "nudge" => Some(Self::Nudge),
             "continuation" => Some(Self::Continuation),
+            "login_resume" => Some(Self::LoginResume),
             "spawn_dequeue" => Some(Self::SpawnDequeue),
             "spawn_attributes" => Some(Self::SpawnAttributes),
             "settings_change" => Some(Self::SettingsChange),
@@ -504,6 +508,16 @@ pub async fn run_in_tx_with_cloud(
         }
         Action::Continuation => {
             crate::session_tools::continuations::run_job_in_tx(
+                conn,
+                job,
+                registry,
+                now,
+                correlation_id,
+            )
+            .await
+        }
+        Action::LoginResume => {
+            crate::session_tools::continuations::run_login_job_in_tx(
                 conn,
                 job,
                 registry,
@@ -939,6 +953,15 @@ pub async fn abandon_in_tx(
             .await?;
             Ok(false)
         }
+        Action::LoginResume => {
+            crate::session_tools::continuations::publish_abandoned_in_tx(
+                conn,
+                conversation,
+                correlation_id,
+            )
+            .await?;
+            Ok(false)
+        }
         Action::SpawnDequeue => {
             crate::session_tools::spawn_queue::abandon_in_tx(conn, conversation, payload, now)
                 .await
@@ -1009,6 +1032,9 @@ mod tests {
                 Action::Nudge => json!({"action": "nudge", "fingerprint": "f"}),
                 Action::Continuation => {
                     json!({"action": "continuation", "trigger_run_id": Uuid::now_v7(), "finish": "1"})
+                }
+                Action::LoginResume => {
+                    json!({"action": "login_resume", "trigger_run_id": Uuid::now_v7(), "finish": "1"})
                 }
                 Action::SpawnDequeue => {
                     json!({"action": "spawn_dequeue", "queue_id": Uuid::now_v7()})

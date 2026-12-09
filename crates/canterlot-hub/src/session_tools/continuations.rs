@@ -564,6 +564,82 @@ pub async fn run_job_in_tx(
     now: DateTime<Utc>,
     correlation_id: Uuid,
 ) -> Result<JobOutcome, SubmitError> {
+    resume_job_in_tx(
+        conn,
+        job,
+        registry,
+        now,
+        correlation_id,
+        ResumeKind::Transient,
+    )
+    .await
+}
+
+/// Продолжение после входа OpenCode: та же проверка «ничего не случилось с тех пор»,
+/// другой текст модели и другой ключ идемпотентности.
+pub async fn run_login_job_in_tx(
+    conn: &mut PgConnection,
+    job: &ClaimedJob,
+    registry: Option<&Registry>,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<JobOutcome, SubmitError> {
+    resume_job_in_tx(conn, job, registry, now, correlation_id, ResumeKind::Login).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResumeKind {
+    Transient,
+    Login,
+}
+
+impl ResumeKind {
+    fn category(self, payload: &JobPayload) -> String {
+        match self {
+            Self::Transient => payload
+                .category
+                .clone()
+                .unwrap_or_else(|| "server_error".into()),
+            Self::Login => "login".into(),
+        }
+    }
+
+    fn text(self, category: &str) -> String {
+        match self {
+            Self::Transient => format!(
+                "[canterlot] The previous turn stopped on a transient API error ({category}). \
+                 Continue from where you stopped."
+            ),
+            Self::Login => "[canterlot] The owner has signed in to OpenCode again. \
+                             Continue from where you stopped."
+                .into(),
+        }
+    }
+
+    fn origin_kind(self) -> &'static str {
+        match self {
+            Self::Transient => "continuation",
+            Self::Login => "login_resume",
+        }
+    }
+
+    fn idempotency_prefix(self) -> &'static str {
+        match self {
+            Self::Transient => "continuation",
+            Self::Login => "login_resume",
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resume_job_in_tx(
+    conn: &mut PgConnection,
+    job: &ClaimedJob,
+    registry: Option<&Registry>,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+    kind: ResumeKind,
+) -> Result<JobOutcome, SubmitError> {
     let Some(target) = job.conversation_id else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     };
@@ -710,17 +786,15 @@ pub async fn run_job_in_tx(
             return drop_in_tx(conn, target, job.id, "machine_unavailable", correlation_id).await;
         }
     }
-    let category = payload.category.as_deref().unwrap_or("server_error");
-    let text = format!(
-        "[canterlot] The previous turn stopped on a transient API error ({category}). \
-         Continue from where you stopped."
-    );
+    let category = kind.category(&payload);
+    let text = kind.text(&category);
+    let origin_kind = kind.origin_kind();
     let depth = super::access::current_depth(conn, target).await?;
     let origin = json!({
-        "kind": "continuation",
+        "kind": origin_kind,
         "chain_depth": depth,
         "event": {
-            "kind": "continuation",
+            "kind": origin_kind,
             "session_id": target,
             "detail": category,
         },
@@ -730,7 +804,7 @@ pub async fn run_job_in_tx(
         &SubmitInput {
             owner_id: facts.owner_id,
             conversation_id: target,
-            idempotency_key: format!("continuation:{run_id}"),
+            idempotency_key: format!("{}:{run_id}", kind.idempotency_prefix()),
             content: vec![ContentBlock::Text { text }],
             received_at: now,
             correlation_id,
@@ -744,7 +818,7 @@ pub async fn run_job_in_tx(
             session_id: target,
             state: "idle".into(),
             attempts: payload.attempt,
-            category: Some(category.into()),
+            category: Some(category),
             due_at: None,
             detail: Some("sent".into()),
         },

@@ -1,0 +1,586 @@
+//! Вход OpenCode из приложения: HTTP владельца, срок попытки, стирание ссылки и кода,
+//! эпизоды потери входа и продолжение упавших сессий.
+
+use axum::http::Method;
+use canterlot_hub::scheduler::{ClaimedJob, JobKind};
+use canterlot_hub::{
+    http::{self, AppState},
+    notify::{self, PushSettings},
+    opencode_login::{self, LoginView},
+    session,
+    session_tools::continuations,
+    testkit::{self, TestClient},
+};
+use canterlot_proto::worker::v1::{
+    HarnessInfo, MachineReport, OpenCodeLoginState, ProviderAuthRequirement, RunEnd, control_down,
+    record_body::Body, *,
+};
+use chrono::{TimeDelta, Utc};
+use serde_json::Value;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::support::task3::{Run, accepted};
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+const CAPABILITY: &str = session::CAPABILITY_OPENCODE_LOGIN_V1;
+
+fn code(body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body).expect("json")["error"]["code"]
+        .as_str()
+        .expect("code")
+        .to_owned()
+}
+
+struct Fixture {
+    pool: PgPool,
+    state: AppState,
+    client: TestClient,
+    owner: Uuid,
+    machine: Uuid,
+    lease: Option<session::TestLease>,
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let pool = testkit::db().await;
+        let (deps, dir) =
+            testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+        let owner = deps.installation.owner_id;
+        let machine = Uuid::now_v7();
+        sqlx::query("insert into machines(id,owner_id,name,availability) values($1,$2,'opencode-box','available')")
+            .bind(machine)
+            .bind(owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let registry = deps.registry.clone();
+        let state = AppState::new(deps);
+        let client = TestClient::in_process(http::router(state.clone())).as_owner();
+        let lease = Some(registry.connect_for_tests(machine, &[CAPABILITY.to_owned()]));
+        Self {
+            pool,
+            state,
+            client,
+            owner,
+            machine,
+            lease,
+            _dir: dir,
+        }
+    }
+
+    fn path(&self) -> String {
+        format!("/api/v1/machines/{}/harnesses/opencode/login", self.machine)
+    }
+
+    /// Запрос воркера из потока управления: без него состояние нечем ответить.
+    fn request_id(&mut self) -> Uuid {
+        let message = self
+            .lease
+            .as_mut()
+            .expect("live worker")
+            .commands()
+            .try_recv()
+            .expect("login request reaches the worker");
+        let Some(control_down::Msg::RequestOpencodeLogin(request)) = message.msg else {
+            panic!("not a login request");
+        };
+        Uuid::parse_str(&request.request_id).unwrap()
+    }
+
+    async fn send(&self, method: Method, path: &str) -> (u16, Value) {
+        let response = self.client.send(method, path, None, None).await;
+        let body = if response.body.is_empty() {
+            Value::Null
+        } else {
+            response.json()
+        };
+        (response.status.as_u16(), body)
+    }
+
+    async fn get(&self) -> LoginView {
+        let (status, body) = self.send(Method::GET, &self.path()).await;
+        assert_eq!(status, 200, "{body}");
+        serde_json::from_value(body).unwrap()
+    }
+
+    async fn start(&self) -> (u16, Value) {
+        self.send(Method::POST, &self.path()).await
+    }
+
+    async fn events(&self) -> Vec<Value> {
+        sqlx::query_scalar(
+            "select payload from events where kind='harness_login_changed'
+              and payload->>'machine_id'=$1 order by scope_seq",
+        )
+        .bind(self.machine.to_string())
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn start_requires_a_recent_sign_in() -> TestResult {
+    let mut fx = Fixture::new().await;
+    sqlx::query("update owner_sessions set authenticated_at=now()-interval '11 minutes'")
+        .execute(&fx.pool)
+        .await?;
+    let (status, body) = fx.start().await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        code(serde_json::to_string(&body)?.as_bytes()),
+        "reauth_required"
+    );
+    assert!(
+        fx.lease.as_mut().unwrap().commands().try_recv().is_err(),
+        "nothing reaches the worker"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pending_attempt_shows_the_link_and_complete_erases_it() -> TestResult {
+    let mut fx = Fixture::new().await;
+    let (status, body) = fx.start().await;
+    assert_eq!(status, 200, "{body}");
+    let view: LoginView = serde_json::from_value(body)?;
+    assert_eq!(view.state.as_deref(), Some("pending"));
+    assert!(view.supported);
+    let request_id = fx.request_id();
+    let pending = OpenCodeLoginState {
+        request_id: request_id.to_string(),
+        state: "pending".into(),
+        url: "https://opencode.ai/auth/device?user_code=AB12".into(),
+        user_code: "AB12".into(),
+        expires_at_ms: (Utc::now().timestamp_millis() + 600_000) as u64,
+        ..Default::default()
+    };
+    opencode_login::apply_state(&fx.pool, fx.machine, &pending, Utc::now()).await?;
+    let view = fx.get().await;
+    assert_eq!(view.state.as_deref(), Some("pending"));
+    assert_eq!(
+        view.url.as_deref(),
+        Some("https://opencode.ai/auth/device?user_code=AB12")
+    );
+    assert_eq!(view.user_code.as_deref(), Some("AB12"));
+
+    let complete = OpenCodeLoginState {
+        request_id: request_id.to_string(),
+        state: "complete".into(),
+        account_label: "owner@example.test".into(),
+        ..Default::default()
+    };
+    opencode_login::apply_state(&fx.pool, fx.machine, &complete, Utc::now()).await?;
+    let view = fx.get().await;
+    assert_eq!(view.state.as_deref(), Some("complete"));
+    assert_eq!(view.url, None);
+    assert_eq!(view.user_code, None);
+    assert_eq!(view.account_label.as_deref(), Some("owner@example.test"));
+
+    // Ссылка и код стёрты и из уже записанных событий.
+    let events = fx.events().await;
+    assert!(events.iter().all(|event| event["url"].is_null()));
+    assert!(events.iter().all(|event| event["user_code"].is_null()));
+    assert_eq!(events.last().unwrap()["state"], "complete");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_hub_rechecks_the_login_url() -> TestResult {
+    let mut fx = Fixture::new().await;
+    let (status, _) = fx.start().await;
+    assert_eq!(status, 200);
+    let request_id = fx.request_id();
+    let reply = OpenCodeLoginState {
+        request_id: request_id.to_string(),
+        state: "pending".into(),
+        url: "http://evil.example.test/auth?user_code=AB12".into(),
+        user_code: "AB12".into(),
+        ..Default::default()
+    };
+    opencode_login::apply_state(&fx.pool, fx.machine, &reply, Utc::now()).await?;
+    let view = fx.get().await;
+    assert_eq!(view.state.as_deref(), Some("failed"));
+    assert_eq!(view.reason.as_deref(), Some("unexpected_flow"));
+    assert_eq!(view.url, None);
+    assert!(fx.events().await.iter().all(|event| event["url"].is_null()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_expires_on_the_hub_clock_and_fails_when_the_machine_drops() -> TestResult {
+    let mut fx = Fixture::new().await;
+    let (status, _) = fx.start().await;
+    assert_eq!(status, 200);
+    let request_id = fx.request_id();
+    let reply = OpenCodeLoginState {
+        request_id: request_id.to_string(),
+        state: "pending".into(),
+        url: "https://opencode.ai/auth/device?user_code=ZZ9".into(),
+        user_code: "ZZ9".into(),
+        expires_at_ms: 1,
+        ..Default::default()
+    };
+    opencode_login::apply_state(&fx.pool, fx.machine, &reply, Utc::now()).await?;
+    // Срок по часам хаба: воркер назвал давно прошедшее время.
+    opencode_login::expire_due(&fx.pool, &fx.state.registry, Utc::now()).await;
+    let view = fx.get().await;
+    assert_eq!(view.state.as_deref(), Some("expired"));
+    assert_eq!(view.reason.as_deref(), Some("expired"));
+
+    // Новая попытка и обрыв сеанса машины.
+    let (status, _) = fx.start().await;
+    assert_eq!(status, 200);
+    let _ = fx.request_id();
+    fx.lease = None;
+    opencode_login::expire_due(&fx.pool, &fx.state.registry, Utc::now()).await;
+    let view = fx.get().await;
+    assert_eq!(view.state.as_deref(), Some("failed"));
+    assert_eq!(view.reason.as_deref(), Some("machine_offline"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_card_shows_auth_required_from_the_worker_mark() -> TestResult {
+    let fx = Fixture::new().await;
+    notify::configure(
+        &fx.pool,
+        Some(&PushSettings {
+            waiting: true,
+            turn_finished: true,
+            failures: true,
+            timezone: "UTC".into(),
+        }),
+    )
+    .await?;
+    let report = |marks: Vec<ProviderAuthRequirement>| MachineReport {
+        worker_version: "test".into(),
+        allowed_roots: vec!["/tmp".into()],
+        harnesses: vec![HarnessInfo {
+            harness: "opencode".into(),
+            provider: "opencode".into(),
+            title: "OpenCode".into(),
+            permission_modes: vec!["ask".into()],
+            models: vec![ModelInfo {
+                id: "opencode-go/pro".into(),
+                title: "Pro".into(),
+                ..Default::default()
+            }],
+            auth_required: marks,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mark = || ProviderAuthRequirement {
+        provider: "opencode-go".into(),
+        reason: String::new(),
+    };
+    for (marks, auth) in [
+        (Vec::new(), "ok"),
+        (vec![mark()], "required"),
+        (Vec::new(), "ok"),
+        (vec![mark()], "required"),
+    ] {
+        canterlot_hub::machine_info::apply_report_with_capabilities(
+            &fx.pool,
+            fx.owner,
+            fx.machine,
+            &report(marks),
+            &[CAPABILITY.to_owned()],
+            Uuid::now_v7(),
+        )
+        .await?;
+        let (status, body) = fx
+            .send(Method::GET, &format!("/api/v1/machines/{}", fx.machine))
+            .await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["harnesses"][0]["auth"], auth, "{body}");
+    }
+    // Пометка открывает эпизод один раз, а после снятия новая пометка — новый.
+    let pushes: i64 = sqlx::query_scalar("select count(*) from owner_pushes where kind=$1")
+        .bind(notify::KIND_CREDENTIAL_AUTH)
+        .fetch_one(&fx.pool)
+        .await?;
+    assert_eq!(pushes, 2, "one push per episode");
+    Ok(())
+}
+
+// ---------------------------------------------------------------- продолжение
+
+async fn failed_run(run: &mut Run, pool: &PgPool) -> (Uuid, Uuid) {
+    let input = run.input(pool).await;
+    let command: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
+        .bind(input.input_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let ms = Utc::now().timestamp_millis();
+    run.send(vec![accepted(command, ms)]).await;
+    run.send(vec![Body::RunFinished(RunFinished {
+        adopted: false,
+        execution_id: run.execution.execution_id.to_string(),
+        input_command_id: command.to_string(),
+        duration_ms: 1000,
+        machine_time_ms: ms as u64,
+        context_tokens: 10,
+        context_window_tokens: 1000,
+        usage: Vec::new(),
+        git: None,
+        end: RunEnd::Failed as i32,
+        error_category: "authentication_failed".into(),
+    })])
+    .await;
+    (input.input_id, command)
+}
+
+async fn login_fixture() -> (PgPool, Run) {
+    let pool = testkit::db().await;
+    let run = Run::new(&pool).await;
+    sqlx::query("update conversations set harness='opencode',model='opencode-go/pro' where id=$1")
+        .bind(run.seed.conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update executions set model_requested='opencode-go/pro' where id=$1")
+        .bind(run.execution.execution_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update machines set availability='available',limits_ok=true")
+        .bind(run.seed.machine_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    opencode_login::open_episode_in_tx(
+        &mut tx,
+        run.seed.machine_id,
+        "opencode",
+        "opencode-go",
+        "",
+        Utc::now() - TimeDelta::minutes(5),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    (pool, run)
+}
+
+#[tokio::test]
+async fn only_untouched_sessions_that_failed_on_sign_in_are_resumed() -> TestResult {
+    let (pool, mut run) = login_fixture().await;
+    let (_, command) = failed_run(&mut run, &pool).await;
+    let now = Utc::now();
+    assert_eq!(
+        opencode_login::resumable_count(&pool, run.seed.machine_id, now).await?,
+        1
+    );
+
+    // Владелец успел что-то написать после сбоя: сессия не продолжается.
+    run.input(&pool).await;
+    assert_eq!(
+        opencode_login::resumable_count(&pool, run.seed.machine_id, now).await?,
+        0
+    );
+    sqlx::query("delete from inputs where conversation_id=$1 and command_id<>$2")
+        .bind(run.seed.conversation_id)
+        .bind(command)
+        .execute(&pool)
+        .await?;
+    sqlx::query("update queue_state set run_slot='free',run_slot_input_id=null,run_slot_attempt=null where conversation_id=$1")
+        .bind(run.seed.conversation_id)
+        .execute(&pool)
+        .await?;
+
+    // Остановленная владельцем — тоже нет.
+    sqlx::query("update executions set owner_stop_requested=true where id=$1")
+        .bind(run.execution.execution_id)
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        opencode_login::resumable_count(&pool, run.seed.machine_id, now).await?,
+        0
+    );
+    sqlx::query("update executions set owner_stop_requested=false where id=$1")
+        .bind(run.execution.execution_id)
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        opencode_login::resumable_count(&pool, run.seed.machine_id, now).await?,
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_login_resume_job_sends_the_continuation_input() -> TestResult {
+    let (pool, mut run) = login_fixture().await;
+    let (_, command) = failed_run(&mut run, &pool).await;
+    let now = Utc::now();
+    let mut tx = pool.begin().await.unwrap();
+    opencode_login::schedule_resume_in_tx(&mut tx, run.seed.machine_id, now).await?;
+    tx.commit().await.unwrap();
+    let (job_id, payload): (Uuid, Value) = sqlx::query_as(
+        "select id,payload from scheduled_jobs where conversation_id=$1 and payload->>'action'='login_resume'",
+    )
+    .bind(run.seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    let job = ClaimedJob {
+        id: job_id,
+        kind: JobKind::SessionTask,
+        owner_id: run.seed.owner_id,
+        conversation_id: Some(run.seed.conversation_id),
+        run_at: now,
+        payload,
+        attempts: 0,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let outcome =
+        continuations::run_login_job_in_tx(&mut tx, &job, None, Utc::now(), Uuid::now_v7())
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+    let canterlot_hub::crunch::JobOutcome::Done(value) = outcome else {
+        panic!("login resume did not send: {outcome:?}");
+    };
+    let input_id: Uuid = value["input_id"].as_str().unwrap().parse().unwrap();
+    let origin: Value = sqlx::query_scalar("select origin from inputs where id=$1")
+        .bind(input_id)
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(origin["kind"], "login_resume");
+    assert_eq!(
+        origin["event"]["session_id"],
+        run.seed.conversation_id.to_string()
+    );
+    // Номер и текст продолжения относятся ко входу, а не к временной ошибке API.
+    let text: String = sqlx::query_scalar("select content->0->>'text' from inputs where id=$1")
+        .bind(input_id)
+        .fetch_one(&pool)
+        .await?;
+    assert!(text.contains("signed in to OpenCode"), "{text}");
+    let _ = command;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_login_resume_job_drops_when_a_manual_input_won_the_race() -> TestResult {
+    let (pool, mut run) = login_fixture().await;
+    let (_, command) = failed_run(&mut run, &pool).await;
+    let now = Utc::now();
+    let mut tx = pool.begin().await.unwrap();
+    let queued = opencode_login::schedule_resume_in_tx(&mut tx, run.seed.machine_id, now).await?;
+    tx.commit().await.unwrap();
+    assert_eq!(queued, 1);
+    let (job_id, payload): (Uuid, Value) = sqlx::query_as(
+        "select id,payload from scheduled_jobs where conversation_id=$1 and payload->>'action'='login_resume'",
+    )
+    .bind(run.seed.conversation_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(payload["trigger_run_id"], command.to_string());
+    let job = ClaimedJob {
+        id: job_id,
+        kind: JobKind::SessionTask,
+        owner_id: run.seed.owner_id,
+        conversation_id: Some(run.seed.conversation_id),
+        run_at: now,
+        payload,
+        attempts: 0,
+    };
+    // Ручной ввод после постановки: задание не дублирует его.
+    run.input(&pool).await;
+    let mut tx = pool.begin().await.unwrap();
+    let outcome =
+        continuations::run_login_job_in_tx(&mut tx, &job, None, Utc::now(), Uuid::now_v7())
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        matches!(
+            outcome,
+            canterlot_hub::crunch::JobOutcome::Cancelled("newer_input")
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from inputs where conversation_id=$1 and origin->>'kind'='login_resume'"
+        )
+        .bind(run.seed.conversation_id)
+        .fetch_one(&pool)
+        .await?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_toggle_off_continues_nothing_until_it_is_turned_on() -> TestResult {
+    let (pool, mut run) = login_fixture().await;
+    let (_, _) = failed_run(&mut run, &pool).await;
+    let machine = run.seed.machine_id;
+    // Попытка идёт с выключенным переключателем.
+    sqlx::query(
+        "insert into machine_login_attempts(machine_id,request_id,state,resume)
+         values($1,$2,'pending',false)",
+    )
+    .bind(machine)
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await?;
+    let request_id: Uuid =
+        sqlx::query_scalar("select request_id from machine_login_attempts where machine_id=$1")
+            .bind(machine)
+            .fetch_one(&pool)
+            .await?;
+    opencode_login::apply_state(
+        &pool,
+        machine,
+        &OpenCodeLoginState {
+            request_id: request_id.to_string(),
+            state: "complete".into(),
+            account_label: "owner@example.test".into(),
+            ..Default::default()
+        },
+        Utc::now(),
+    )
+    .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from scheduled_jobs where payload->>'action'='login_resume'"
+        )
+        .fetch_one(&pool)
+        .await?,
+        0
+    );
+    // Тот же POST с включённым переключателем ставит продолжение.
+    let (_, request) = opencode_login::start_or_current(&pool, machine, true, Utc::now()).await?;
+    assert!(
+        request.is_none(),
+        "завершённая попытка не начинается заново"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from scheduled_jobs where payload->>'action'='login_resume'"
+        )
+        .fetch_one(&pool)
+        .await?,
+        1
+    );
+    // Повтор не дублирует задание.
+    opencode_login::start_or_current(&pool, machine, true, Utc::now()).await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from scheduled_jobs where payload->>'action'='login_resume'"
+        )
+        .fetch_one(&pool)
+        .await?,
+        1
+    );
+    Ok(())
+}
