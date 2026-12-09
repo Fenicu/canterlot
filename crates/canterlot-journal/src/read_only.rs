@@ -24,6 +24,9 @@ pub struct ReadOnlyJournal {
     segments: Vec<Segment>,
     last_seq: u64,
     acked_seq: u64,
+    /// Снимок кончился на оборванном или повреждённом хвосте: записи выше `last_seq`
+    /// могли существовать, и судить об их отсутствии нельзя.
+    incomplete: bool,
 }
 
 impl ReadOnlyJournal {
@@ -43,6 +46,12 @@ impl ReadOnlyJournal {
     /// писатель мог успеть записать и подтвердить запись позже снимка сегментов.
     pub fn acked_seq(&self) -> u64 {
         self.acked_seq
+    }
+
+    /// Хвост журнала потерян: снимок — только целый префикс. Всё, что могло лежать
+    /// выше `last_seq`, неизвестно, и по снимку нельзя доказать отсутствие факта.
+    pub fn incomplete(&self) -> bool {
+        self.incomplete
     }
 
     pub fn read_from(&self, from_seq: u64, max_bytes: usize) -> Result<Vec<Record>, JournalError> {
@@ -87,6 +96,7 @@ fn snapshot(
     let last_index = paths.len() - 1;
     let mut last_seq = paths[0].0 - 1;
     let mut segments = Vec::with_capacity(paths.len());
+    let mut incomplete = false;
     for (index, (first_seq, path)) in paths.into_iter().enumerate() {
         if last_seq.checked_add(1) != Some(first_seq) {
             return Err(JournalError::Corrupted {
@@ -100,6 +110,7 @@ fn snapshot(
                 from_seq: next_seq(last_seq)?,
             });
         }
+        incomplete |= stopped_at.is_some();
         segments.push(segment);
     }
     let acked_seq = format::decode_ack(&segment::read_metadata(dir, "ack")?)?;
@@ -110,5 +121,6 @@ fn snapshot(
         segments,
         last_seq,
         acked_seq,
+        incomplete,
     })
 }

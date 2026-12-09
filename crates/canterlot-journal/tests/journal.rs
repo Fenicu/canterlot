@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
-use canterlot_journal::{Journal, JournalError, JournalId, JournalOptions, Record};
+use canterlot_journal::{
+    Journal, JournalError, JournalId, JournalOptions, Record, TruncationDecision,
+};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -138,9 +140,18 @@ fn torn_tail_at_every_offset_keeps_valid_prefix() {
                 original_bytes[end_two as usize..length as usize]
             );
             // Запись, оборванная концом файла, не была дописана: её номер никто
-            // не видел, журнал продолжает с него же.
+            // не видел. Пока это не подтверждено курсором получателя, журнал не
+            // выдаёт номер 3 заново.
             assert_eq!(journal.is_sealed(), None, "length {length}");
             assert!(!copy.path().join("sealed").exists());
+            assert_eq!(report.truncated_from, Some(2), "length {length}");
+            assert!(matches!(
+                journal.append(b"too early"),
+                Err(JournalError::Truncated { last_seq: 2 })
+            ));
+            journal
+                .resolve_truncation(TruncationDecision::Resume)
+                .unwrap();
             assert_eq!(fs::metadata(&path).unwrap().len(), end_two);
             assert_eq!(journal.append(b"replacement").unwrap(), 3);
         }
@@ -1215,6 +1226,7 @@ fn read_only_sees_complete_records_and_ignores_a_torn_tail() {
         let before = dir_state(dir.path());
         let view = Journal::open_read_only(dir.path()).unwrap();
         assert_eq!(view.last_seq(), 2, "length {length}");
+        assert_eq!(view.incomplete(), length > end_two, "length {length}");
         assert_records(
             &view.read_from(1, usize::MAX).unwrap(),
             &[(1, b"one"), (2, b"two-two")],
@@ -1407,4 +1419,129 @@ fn read_only_tolerates_a_concurrent_appender() {
     }
     handle.join().unwrap();
     assert_eq!(seen, TOTAL);
+}
+
+/// Журнал, обрезанный хранилищем до сохранённого ACK: номер 2 мог быть уже у
+/// получателя, поэтому новый номер 2 не выдаётся, пока точка обрезки не сверена.
+fn truncated_journal(dir: &Path) -> PathBuf {
+    let mut journal = create(dir);
+    journal.append(b"one").unwrap();
+    journal.append(b"two").unwrap();
+    journal.append(b"three").unwrap();
+    journal.ack(1).unwrap();
+    drop(journal);
+    let path = segments(dir).remove(0);
+    let mut bytes = fs::read(&path).unwrap();
+    // Записи 2 и 3 стёрты не по границе: остался целый префикс и обрывок записи 2.
+    let end_one = RECORD_HEADER_BYTES as u64 + 3;
+    bytes.truncate((end_one + 5) as usize);
+    fs::write(&path, &bytes).unwrap();
+    path
+}
+
+#[test]
+fn truncation_marker_blocks_new_records_until_it_is_resolved() {
+    let dir = TempDir::new().unwrap();
+    truncated_journal(dir.path());
+    let (mut journal, report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
+    assert_eq!(report.truncated_from, Some(1));
+    assert_eq!(journal.truncated_from(), Some(1));
+    assert_eq!(journal.last_seq(), 1);
+    assert_eq!(
+        journal.append(b"replacement").unwrap_err().to_string(),
+        "journal tail above sequence 1 is lost; reconcile before writing"
+    );
+
+    // Сверка, не открывая журнал: так видит потерю хвоста тот, кто ещё не взял замок.
+    let pending = canterlot_journal::pending_truncation(dir.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.last_intact_seq, 1);
+    assert_eq!(pending.acked_seq, 1);
+
+    journal
+        .resolve_truncation(TruncationDecision::Resume)
+        .unwrap();
+    assert_eq!(journal.append(b"replacement").unwrap(), 2);
+    assert_eq!(journal.last_seq(), 2);
+}
+
+#[test]
+fn truncation_above_the_peer_cursor_seals_and_never_renumbers() {
+    let dir = TempDir::new().unwrap();
+    truncated_journal(dir.path());
+    let (mut journal, report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
+    assert_eq!(report.truncated_from, Some(1));
+    journal
+        .resolve_truncation(TruncationDecision::Seal)
+        .unwrap();
+    assert_eq!(journal.is_sealed(), Some(2));
+    assert_eq!(journal.truncated_from(), None);
+    assert!(matches!(
+        journal.append(b"replacement"),
+        Err(JournalError::Sealed { from_seq: 2 })
+    ));
+    drop(journal);
+
+    // Печать переживает переоткрытие: номер 2 больше не выдаётся.
+    let (journal, report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
+    assert!(report.corrupted_tail.is_none());
+    assert_eq!(report.truncated_from, None);
+    assert_eq!(journal.is_sealed(), Some(2));
+}
+
+#[test]
+fn unresolved_truncation_survives_a_crash_and_is_reported_again() {
+    let dir = TempDir::new().unwrap();
+    truncated_journal(dir.path());
+    {
+        let (journal, report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
+        assert_eq!(report.truncated_from, Some(1));
+        drop(journal);
+    }
+    let (mut journal, report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
+    assert!(report.corrupted_tail.is_none());
+    assert_eq!(report.truncated_from, Some(1));
+    assert!(matches!(
+        journal.append(b"replacement"),
+        Err(JournalError::Truncated { last_seq: 1 })
+    ));
+    journal
+        .resolve_truncation(TruncationDecision::Resume)
+        .unwrap();
+    assert_eq!(journal.append(b"replacement").unwrap(), 2);
+}
+
+#[test]
+fn resolve_truncation_at_writes_the_decision_without_opening_the_journal() {
+    let dir = TempDir::new().unwrap();
+    truncated_journal(dir.path());
+    // Снимок только для чтения называет последнюю целую запись без замка и записи.
+    let view = Journal::open_read_only(dir.path()).unwrap();
+    assert_eq!(view.last_seq(), 1);
+    canterlot_journal::resolve_truncation_at(dir.path(), view.last_seq(), TruncationDecision::Seal)
+        .unwrap();
+    assert!(dir.path().join("sealed").is_file());
+    drop(view);
+    let (journal, report) = Journal::open(dir.path(), JournalOptions::default()).unwrap();
+    assert_eq!(report.truncated_from, None);
+    assert_eq!(journal.is_sealed(), Some(2));
+
+    let other = TempDir::new().unwrap();
+    truncated_journal(other.path());
+    canterlot_journal::resolve_truncation_at(other.path(), 1, TruncationDecision::Resume).unwrap();
+    assert!(!other.path().join("truncated").exists());
+    // Снимок по-прежнему неполон: хвост не вернулся. Сверка лишь разрешает писателю
+    // продолжить нумерацию, если он откроет журнал снова.
+    assert!(Journal::open_read_only(other.path()).unwrap().incomplete());
+}
+
+#[test]
+fn read_only_snapshot_of_a_truncated_journal_is_incomplete() {
+    let dir = TempDir::new().unwrap();
+    truncated_journal(dir.path());
+    let view = Journal::open_read_only(dir.path()).unwrap();
+    assert!(view.incomplete());
+    assert_eq!(view.last_seq(), 1);
+    assert_records(&view.read_from(1, usize::MAX).unwrap(), &[(1, b"one")]);
 }

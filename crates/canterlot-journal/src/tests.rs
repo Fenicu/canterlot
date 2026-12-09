@@ -207,6 +207,15 @@ fn zero_filled_tail_of_the_last_segment_is_torn() {
             "zeros={zeros}"
         );
         assert!(report.corrupted_tail.is_some(), "zeros={zeros}");
+        // Номер мог быть уже у получателя: пока сверки нет, запись не выдаёт его заново.
+        assert_eq!(report.truncated_from, Some(2), "zeros={zeros}");
+        assert!(matches!(
+            journal.append(b"too early"),
+            Err(JournalError::Truncated { last_seq: 2 })
+        ));
+        journal
+            .resolve_truncation(TruncationDecision::Resume)
+            .unwrap();
         assert_eq!(journal.append(b"three").unwrap(), 3, "zeros={zeros}");
     }
 }

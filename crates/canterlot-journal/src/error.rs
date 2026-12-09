@@ -6,11 +6,29 @@ pub enum JournalError {
     NotAJournal,
     Locked,
     UnsupportedVersion(u32),
-    RecordTooLarge { len: usize, max: u32 },
-    SeqCompacted { requested: u64, first: u64 },
-    AckBeyondEnd { ack: u64, last: u64 },
-    Sealed { from_seq: u64 },
-    Corrupted { from_seq: u64 },
+    RecordTooLarge {
+        len: usize,
+        max: u32,
+    },
+    SeqCompacted {
+        requested: u64,
+        first: u64,
+    },
+    AckBeyondEnd {
+        ack: u64,
+        last: u64,
+    },
+    Sealed {
+        from_seq: u64,
+    },
+    /// Хвост потерян, точка обрезки сохранена: писать можно только после сверки
+    /// с курсором получателя.
+    Truncated {
+        last_seq: u64,
+    },
+    Corrupted {
+        from_seq: u64,
+    },
 }
 
 impl fmt::Display for JournalError {
@@ -36,6 +54,12 @@ impl fmt::Display for JournalError {
             }
             Self::Sealed { from_seq } => {
                 write!(f, "journal is sealed from sequence {from_seq}")
+            }
+            Self::Truncated { last_seq } => {
+                write!(
+                    f,
+                    "journal tail above sequence {last_seq} is lost; reconcile before writing"
+                )
             }
             Self::Corrupted { from_seq } => {
                 write!(

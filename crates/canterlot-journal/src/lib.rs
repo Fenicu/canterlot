@@ -49,6 +49,29 @@ pub struct CorruptedTail {
 #[derive(Debug, Default)]
 pub struct OpenReport {
     pub corrupted_tail: Option<CorruptedTail>,
+    /// Последняя целая запись до потерянного хвоста: номера выше неё не выдавались
+    /// этому получателю и не должны выдаваться, пока точка обрезки не сверена с ним.
+    pub truncated_from: Option<u64>,
+}
+
+/// Что делать с точкой обрезки после сверки с курсором получателя.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TruncationDecision {
+    /// Получатель не видел записей выше точки обрезки: журнал продолжает нумерацию.
+    Resume,
+    /// Получатель уже закоммитил записи выше точки обрезки: журнал запечатывается.
+    Seal,
+}
+
+/// Незавершённая сверка точки обрезки, прочитанная без замка каталога. Так вызывающий
+/// узнаёт о потере хвоста до открытия журнала на запись.
+#[derive(Clone, Copy, Debug)]
+pub struct PendingTruncation {
+    pub journal_id: JournalId,
+    pub first_stored_seq: u64,
+    /// Последняя целая запись: всё выше неё потеряно.
+    pub last_intact_seq: u64,
+    pub acked_seq: u64,
 }
 
 #[derive(Debug)]
@@ -61,6 +84,7 @@ pub struct Journal {
     last_seq: u64,
     acked_seq: u64,
     sealed_from: Option<u64>,
+    truncated_from: Option<u64>,
     failed: bool,
     /// Синхронизации файлов и каталогов, сделанные этим объектом: счётчик для проверок
     /// и диагностики стоимости записи.
@@ -140,6 +164,7 @@ impl Journal {
             last_seq: 0,
             acked_seq: 0,
             sealed_from: None,
+            truncated_from: None,
             failed: false,
             sync_count: 0,
             #[cfg(test)]
@@ -165,6 +190,7 @@ impl Journal {
             last_seq: recovered.last_seq,
             acked_seq: recovered.acked_seq,
             sealed_from: recovered.sealed_from,
+            truncated_from: recovered.truncated_from,
             failed: false,
             sync_count: 0,
             #[cfg(test)]
@@ -188,6 +214,7 @@ impl Journal {
         self.last_seq = recovered.last_seq;
         self.acked_seq = recovered.acked_seq;
         self.sealed_from = recovered.sealed_from;
+        self.truncated_from = recovered.truncated_from;
         self.failed = false;
         Ok(report)
     }
@@ -205,6 +232,31 @@ impl Journal {
         self.sealed_from
     }
 
+    /// Последняя целая запись до потерянного хвоста, пока точка обрезки не сверена
+    /// с получателем. Пока она есть, новые записи не пишутся.
+    pub fn truncated_from(&self) -> Option<u64> {
+        self.truncated_from
+    }
+
+    /// Сверка потерянного хвоста с курсором получателя: продолжить нумерацию или
+    /// запечатать журнал. Без потерянного хвоста ничего не делает.
+    pub fn resolve_truncation(&mut self, decision: TruncationDecision) -> Result<(), JournalError> {
+        let Some(last_seq) = self.truncated_from else {
+            return Ok(());
+        };
+        match decision {
+            TruncationDecision::Resume => clear_truncated(&self.dir)?,
+            TruncationDecision::Seal => {
+                let from_seq = next_seq(last_seq)?;
+                segment::atomic_replace(&self.dir, "sealed", &format::encode_ack(from_seq))?;
+                clear_truncated(&self.dir)?;
+                self.sealed_from = Some(from_seq);
+            }
+        }
+        self.truncated_from = None;
+        Ok(())
+    }
+
     pub fn append(&mut self, payload: &[u8]) -> Result<u64, JournalError> {
         Ok(*self.append_batch(&[payload])?.start())
     }
@@ -215,6 +267,9 @@ impl Journal {
     ) -> Result<RangeInclusive<u64>, JournalError> {
         if let Some(from_seq) = self.sealed_from {
             return Err(JournalError::Sealed { from_seq });
+        }
+        if let Some(last_seq) = self.truncated_from {
+            return Err(JournalError::Truncated { last_seq });
         }
         self.ensure_writable()?;
         if payloads.is_empty() {
@@ -418,6 +473,11 @@ impl Journal {
             } else {
                 0
             }
+            + if self.truncated_from.is_some() {
+                format::ACK_BYTES
+            } else {
+                0
+            }
             + self
                 .segments
                 .iter()
@@ -447,6 +507,7 @@ struct Recovered {
     last_seq: u64,
     acked_seq: u64,
     sealed_from: Option<u64>,
+    truncated_from: Option<u64>,
 }
 
 impl Recovered {
@@ -464,6 +525,11 @@ impl Recovered {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
+        if sealed_from.is_some() {
+            // Запечатанный журнал важнее оставшейся точки обрезки: он уже не пишется.
+            clear_truncated(dir)?;
+        }
+        let mut truncated_from = read_truncated(dir)?;
         let paths = segment::list(dir)?;
         let mut last_seq = paths[0].0 - 1;
         let mut segments = Vec::new();
@@ -475,9 +541,10 @@ impl Recovered {
                 let offset = stop.offset;
                 let from_seq = next_seq(last_seq)?;
                 // Оборванный хвост — запись последнего сегмента, обрезанная концом
-                // файла: её append не вернулся, номер никому не выдан. Такой хвост
-                // уходит в карантин без печати. Обрыв ниже сохранённого ACK значит,
-                // что получатель запись уже видел, и это порча.
+                // файла: её append не вернулся, но получатель мог уже видеть этот номер,
+                // если подтверждение хаба не легло в файл ack. Такой хвост уходит
+                // в карантин без печати, а точка обрезки ждёт сверки. Обрыв ниже
+                // сохранённого ACK значит, что получатель запись точно видел: это порча.
                 let torn = stop.cut
                     && index + 1 == paths.len()
                     && sealed_from.is_none()
@@ -486,6 +553,14 @@ impl Recovered {
                     let sealed = sealed_from.map_or(from_seq, |prior| prior.min(from_seq));
                     segment::atomic_replace(dir, "sealed", &format::encode_ack(sealed))?;
                     sealed_from = Some(sealed);
+                    clear_truncated(dir)?;
+                    truncated_from = None;
+                } else {
+                    // Номер мог быть всё же виден получателю: подтверждение хаба могло
+                    // не лечь в файл ack. Продолжать с этого номера можно только после
+                    // сверки с его курсором.
+                    write_truncated(dir, last_seq)?;
+                    truncated_from = Some(last_seq);
                 }
                 report.corrupted_tail =
                     Some(segment::quarantine(dir, &paths[index..], offset, from_seq)?);
@@ -500,6 +575,8 @@ impl Recovered {
             }
             segments.push(segment);
         }
+        let truncated_from = truncated_from.map(|cut| cut.min(last_seq));
+        report.truncated_from = truncated_from;
         for segment in &segments {
             OpenOptions::new()
                 .write(true)
@@ -513,6 +590,7 @@ impl Recovered {
                 last_seq,
                 acked_seq,
                 sealed_from,
+                truncated_from,
             },
             report,
         ))
@@ -545,6 +623,71 @@ fn lock_directory(dir: &Path) -> Result<JournalLock, JournalError> {
 fn next_seq(last: u64) -> io::Result<u64> {
     last.checked_add(1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "sequence space exhausted"))
+}
+
+fn read_truncated(dir: &Path) -> Result<Option<u64>, JournalError> {
+    match fs::read(dir.join("truncated")) {
+        Ok(bytes) => Ok(Some(format::decode_ack(&bytes)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_truncated(dir: &Path, last_seq: u64) -> Result<(), JournalError> {
+    segment::atomic_replace(dir, "truncated", &format::encode_ack(last_seq))?;
+    Ok(())
+}
+
+fn clear_truncated(dir: &Path) -> Result<(), JournalError> {
+    match fs::remove_file(dir.join("truncated")) {
+        Ok(()) => segment::sync_dir(dir)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+/// Точка обрезки, ещё не сверенная с получателем. Читается без замка каталога: так
+/// вызывающий узнаёт о потере хвоста до открытия журнала на запись. Запечатанный
+/// журнал точки обрезки не имеет.
+pub fn pending_truncation(dir: &Path) -> Result<Option<PendingTruncation>, JournalError> {
+    if dir.join("sealed").try_exists()? {
+        return Ok(None);
+    }
+    let Some(last_intact_seq) = read_truncated(dir)? else {
+        return Ok(None);
+    };
+    let (journal_id, _) = format::decode_header(&segment::read_metadata(dir, "header")?)?;
+    let acked_seq = format::decode_ack(&segment::read_metadata(dir, "ack")?)?;
+    let first_stored_seq = segment::list(dir)?
+        .first()
+        .map(|(first, _)| *first)
+        .ok_or(JournalError::NotAJournal)?;
+    Ok(Some(PendingTruncation {
+        journal_id,
+        first_stored_seq,
+        last_intact_seq,
+        acked_seq,
+    }))
+}
+
+/// Разрешает точку обрезки на диске, не открывая журнал на запись. Так запечатывается
+/// журнал умершего сопровождения, который новый писатель не откроет: снимок только для
+/// чтения уже назвал последнюю целую запись.
+pub fn resolve_truncation_at(
+    dir: &Path,
+    last_intact_seq: u64,
+    decision: TruncationDecision,
+) -> Result<(), JournalError> {
+    match decision {
+        TruncationDecision::Resume => clear_truncated(dir)?,
+        TruncationDecision::Seal => {
+            let from_seq = next_seq(last_intact_seq)?;
+            segment::atomic_replace(dir, "sealed", &format::encode_ack(from_seq))?;
+            clear_truncated(dir)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
