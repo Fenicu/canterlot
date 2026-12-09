@@ -263,11 +263,11 @@ describe("timeline/ScrollController", () => {
     view.emit("touchstart");
     view.scroll(500);
     // Владелец вернулся к низу, но палец ещё на ленте.
-    view.scroll(660);
+    view.scroll(665);
     expect(controller.pinned).toBe(false);
-    (view.el as unknown as { scrollHeight: number }).scrollHeight = 1230;
+    (view.el as unknown as { scrollHeight: number }).scrollHeight = 1210;
     controller.onContentChange("resize");
-    expect(view.el.scrollTop).toBe(660);
+    expect(view.el.scrollTop).toBe(665);
     view.emit("touchend");
     expect(controller.pinned).toBe(true);
   });

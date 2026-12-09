@@ -56,6 +56,11 @@ export class ScrollController {
       this.#dragging = false;
       // Инерция после отпускания пальца ещё несёт ленту: это та же прокрутка владельца.
       this.#intent();
+      // Отпустили у низа — лента снова держится хвоста; отпустили выше — остаётся владельцу.
+      if (this.#gap() <= PIN_PX) {
+        this.#pinned.set(true);
+        this.#showJump.set(false);
+      }
     };
     this.#listen(el, "touchend", lift);
     this.#listen(el, "touchcancel", lift);
@@ -187,6 +192,8 @@ export class ScrollController {
     // «прижато» нельзя брать из прошлого кадра, иначе подвал уедет к низу.
     if (!explicit && this.#el.scrollTop !== this.#last) this.#readScroll();
     if (!this.pinned) return;
+    // Жест владельца ведёт ленту сам: рост под пальцем не тянет её к низу.
+    if (!explicit && this.ownerActive) return;
     this.ownScroll(this.#el.scrollHeight);
   }
 
@@ -219,6 +226,9 @@ export class ScrollController {
       return;
     }
     if (this.#gap() <= PIN_PX) {
+      // Палец на ленте: прижатие подождёт его конца, иначе следующая правка высоты
+      // дёрнет ленту к низу из-под пальца.
+      if (this.#touching || this.#dragging) return;
       this.#pinned.set(true);
       this.#showJump.set(false);
     }
