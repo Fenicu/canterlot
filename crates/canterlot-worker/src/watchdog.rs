@@ -241,6 +241,20 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Память для строки задержки: cgroup юнита, а не её `control`-лист. С `DelegateSubgroup`
+/// воркер живёт в `control`, где его собственные страницы малы; о перегрузке говорит
+/// память родителя, в которой лежат и `control`, и агентские деревья из `agents`.
+fn memory_scope(own: PathBuf) -> PathBuf {
+    if own.file_name()
+        == Some(std::ffi::OsStr::new(
+            crate::machine::cgroup_isolation::CONTROL_SUBGROUP,
+        ))
+    {
+        return own.parent().map_or(own.clone(), Path::to_path_buf);
+    }
+    own
+}
+
 /// Наблюдатель за задержкой. Поток ОС, а не задача tokio: под перегрузкой памяти
 /// голодает сам runtime, и задача могла бы не проснуться именно тогда, когда о зависании
 /// нужно сказать. Поток ничего не пингует и не держит цикл: он только спит и читает
@@ -269,7 +283,8 @@ impl SystemdWatchdog {
             .ok()
             .and_then(|text| {
                 crate::machine::cgroup::own_cgroup_path(&text, Path::new("/sys/fs/cgroup"))
-            });
+            })
+            .map(memory_scope);
         let mut watchdog = Self::new(target, period);
         watchdog.lag = watchdog.lag.with_memory_dir(memory_dir);
         watchdog
@@ -611,6 +626,25 @@ mod tests {
                 max: Duration::from_secs(44),
             }),
             "the observer closes the episode once the loop is back"
+        );
+    }
+
+    #[test]
+    fn memory_scope_names_the_unit_cgroup_behind_the_control_leaf() {
+        assert_eq!(
+            memory_scope(PathBuf::from(
+                "/sys/fs/cgroup/x/canterlot-worker.service/control"
+            )),
+            PathBuf::from("/sys/fs/cgroup/x/canterlot-worker.service")
+        );
+        assert_eq!(
+            memory_scope(PathBuf::from("/sys/fs/cgroup/x/canterlot-worker.service")),
+            PathBuf::from("/sys/fs/cgroup/x/canterlot-worker.service"),
+            "without the control leaf the own cgroup is the unit cgroup"
+        );
+        assert_eq!(
+            memory_scope(PathBuf::from("/sys/fs/cgroup")),
+            PathBuf::from("/sys/fs/cgroup")
         );
     }
 
