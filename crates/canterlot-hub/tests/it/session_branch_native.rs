@@ -1499,7 +1499,86 @@ fn cut_fact(
     }
 }
 
-/// Окончательно удаляет источник ветки так же, как корзина и её уборка: строки, копии
+/// Первый ввод принят: рецепт израсходован отдельным признаком, даже если родной сессии
+/// ребёнка хаб ещё не увидел.
+async fn acceptance_persists_the_consumed_recipe(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, _) = n.branched("шаг").await;
+    let (command, attempt, _) = n.dispatch_first_full(branch).await;
+    let outcome = apply_input_receipt(
+        &n.f.pool,
+        command,
+        attempt,
+        InputReceipt::Accepted,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome,
+        ApplyOutcome::Applied {
+            input_state: canterlot_hub::model::InputState::Accepted
+        }
+    );
+    let consumed: bool = sqlx::query_scalar(
+        "select fork_consumed from conversation_branches where conversation_id=$1",
+    )
+    .bind(branch)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert!(consumed);
+}
+
+/// Откат принятой нативной ветки отгораживает родную сессию ребёнка: свежее исполнение
+/// поднимается текстом, хотя первый ввод давно принят.
+async fn a_rewind_of_an_accepted_native_branch_starts_text(pool: PgPool) {
+    let n = Native::new(pool).await;
+    let (branch, execution) = n.branched("шаг").await;
+    let (first, _) = n.first_input(branch).await;
+    n.accept_native_child(branch, execution, "child-session", "child-cut")
+        .await;
+    sqlx::query(
+        "insert into conversation_rewinds
+           (id,conversation_id,input_id,cut_input_id,from_seq,fence_generation,excerpt,
+            restore_text,state,created_seq)
+         values($1,$2,$3,$3,150,1,'','', 'pending',200)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(branch)
+    .bind(first)
+    .execute(&n.f.pool)
+    .await
+    .unwrap();
+    sqlx::query("update executions set state='stopped' where id=$1")
+        .bind(execution)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    executions::start(&n.f.pool, n.f.owner, branch, Uuid::now_v7())
+        .await
+        .unwrap();
+    let (start, recipe, native): (Value, Option<Value>, Option<String>) = sqlx::query_as(
+        "select c.payload, e.fork_recipe, e.native_conversation_id
+           from executions e
+           join commands c on c.execution_id=e.id and c.kind='start_execution'
+          where e.conversation_id=$1
+          order by e.generation desc, c.created_at desc limit 1",
+    )
+    .bind(branch)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert!(
+        start.get("fork_recipe").is_none(),
+        "the rewind start must not fork the source again: {start}"
+    );
+    assert_eq!(recipe, None);
+    assert_eq!(native, None);
+    let path = n.path(branch).await;
+    assert_eq!(path.0, "native", "the branch origin is unchanged: {path:?}");
+}
+
 /// и записи тредов. Ветки при этом переживают источник.
 async fn delete_source(n: &Native) {
     let key = Uuid::now_v7().to_string();
@@ -1972,6 +2051,8 @@ async fn native_branch_table() {
         an_attachment_only_edit_reaches_a_native_branch,
         a_native_branch_of_a_native_branch,
         a_recreated_start_keeps_the_recipe_until_acceptance,
+        acceptance_persists_the_consumed_recipe,
+        a_rewind_of_an_accepted_native_branch_starts_text,
         dispatch_revalidates_only_a_recipe_on_a_fresh_claim,
         an_accepted_child_is_not_revalidated_by_a_later_start,
         an_unconfirmed_first_input_refuses_a_new_start,

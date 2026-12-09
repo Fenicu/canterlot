@@ -208,10 +208,9 @@ enum PendingFork {
     None,
 }
 
-/// Рецепт ветки, которую ещё не принял ни один ввод: пересоздание старта идёт по нему же.
-/// После приёма первого ввода рецепт больше не предлагается — продолжается своя сессия ветки.
-/// Граница та же, что у запасного текстового пути: передача, приём и неподтверждённый приём
-/// первого ввода означают, что форкать источник заново нельзя.
+/// Рецепт ветки, чей первый ввод ещё не принят: пересоздание старта идёт по нему же.
+/// Расход рецепта отмечается отдельно от недоставки: принятый ввод закрывает рецепт, а
+/// передача и неподтверждённый приём закрывают новый старт.
 async fn pending_branch(
     conn: &mut PgConnection,
     conversation_id: Uuid,
@@ -221,15 +220,19 @@ async fn pending_branch(
         fork_harness: Option<String>,
         fork_native_session_id: Option<String>,
         fork_cut: Option<String>,
+        consumed: bool,
         unconfirmed: bool,
     }
     let row: Option<PendingRow> = sqlx::query_as(
         "select b.fork_harness,b.fork_native_session_id,b.fork_cut,
+                b.fork_consumed
+                  or exists(select 1 from inputs i
+                             where i.id=b.input_id and i.state='accepted') consumed,
                 exists(select 1 from inputs i
                          join commands c on c.id=i.command_id
                          join executions e on e.id=c.execution_id
                         where e.conversation_id=$1
-                          and i.state in ('transmitting','accepted','acceptance_unconfirmed')) unconfirmed
+                          and i.state in ('transmitting','acceptance_unconfirmed')) unconfirmed
            from conversation_branches b
           where b.conversation_id=$1 and b.start_path='native'",
     )
@@ -239,6 +242,11 @@ async fn pending_branch(
     let Some(row) = row else {
         return Ok(PendingFork::None);
     };
+    // Рецепт израсходован приёмом: даже если родная сессия ребёнка больше не продолжается
+    // (откат), новый форк источника исполнил бы первый ввод второй раз. Ветка идёт текстом.
+    if row.consumed {
+        return Ok(PendingFork::None);
+    }
     if row.unconfirmed {
         return Ok(PendingFork::Unconfirmed);
     }

@@ -1275,6 +1275,23 @@ pub(crate) async fn fallback_to_text_in_tx(
     Ok(true)
 }
 
+/// Первый ввод нативной ветки принят: рецепт форка израсходован. Признак живёт отдельно от
+/// недоставки: откат убирает родную сессию ребёнка из продолжения, но рецепт не возвращает.
+pub(crate) async fn mark_fork_consumed_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update conversation_branches b set fork_consumed=true
+           from inputs i
+          where i.command_id=$1 and i.id=b.input_id and not b.fork_consumed",
+    )
+    .bind(command_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 /// Первый ввод нативной ветки, которая ещё не пережила приём: только у него бывает
 /// окончательный отказ форка.
 pub(crate) async fn pending_native_first_input_in_tx(
