@@ -1,4 +1,5 @@
 import { expect, test } from 'vitest';
+import { branchStartReasonLabel } from '#lib/format/labels.js';
 import { fmt } from '#lib/format/ru.js';
 import {
   LEGACY_LIMIT,
@@ -192,6 +193,12 @@ test('reminder_lines_are_quiet', () => {
   expect(eventLine({ kind: 'todo_reminder', todo_revision: 4 }, '')).toBe(
     'Напоминание о списке задач'
   );
+});
+
+test('branch_fallback_names_the_reason_in_russian', () => {
+  const line = eventLine({ kind: 'branch_fallback', branch_fallback: true }, '');
+  expect(line).toBe(`Ветка продолжена текстом: ${branchStartReasonLabel('fork_failed')}`);
+  expect(line).not.toContain('branch_fallback');
 });
 
 test('stopped_and_deleted_lines_are_quiet', () => {

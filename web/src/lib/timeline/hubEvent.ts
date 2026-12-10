@@ -1,4 +1,4 @@
-import { failureLabel, providerLabel } from '#lib/format/labels.js';
+import { branchStartReasonLabel, failureLabel, providerLabel } from '#lib/format/labels.js';
 import { fmt } from '#lib/format/ru.js';
 import { alarmEventLine, alarmTextCount } from '#lib/timeline/alarm.js';
 import type { InputOrigin } from '#lib/stores/inputs.js';
@@ -235,6 +235,9 @@ export function eventLine(event: HubEvent, title: string): string | null {
       return 'Напоминание о списке задач';
     case 'continuation_gave_up':
       return 'Автопродолжение сдалось после трёх попыток';
+    case 'branch_fallback':
+      // Хаб уже повторил ветку текстом; владельцу нужна причина словами, а не код события.
+      return `Ветка продолжена текстом: ${branchStartReasonLabel('fork_failed')}`;
     case 'spawn_queue':
       switch (event.state) {
         case 'started':
