@@ -2331,8 +2331,21 @@ export class FakeHubApi {
 	/** Сессии, чей каталог не под git: предпросмотр ветки отвечает источником `no_git`. */
 	readonly noGit = new Set<string>();
 
+	/** Проверочный крючок: заставить предпросмотр ветки отдать любую причину текстового пути. */
+	readonly branchReasons = new Map<string, components['schemas']['BranchStartReason']>();
+
+	forceBranchReason(id: string, reason: components['schemas']['BranchStartReason'] | null): void {
+		if (reason) this.branchReasons.set(id, reason);
+		else this.branchReasons.delete(id);
+	}
+
 	/** Упрощённый предпросмотр ветки: история строго до сообщения владельца. */
-	branchPreview(id: string, at: string): components['schemas']['BranchPreview'] {
+	branchPreview(
+		id: string,
+		at: string,
+		harness?: string | null,
+		model?: string | null
+	): components['schemas']['BranchPreview'] {
 		const history = this.histories.get(id) ?? [];
 		const target = history.find((item): item is HistoryInput => item.kind === 'input' && item.id === at);
 		const refuse = (status: number, code: string, reason?: string) => ({ status, code, reason });
@@ -2353,13 +2366,31 @@ export class FakeHubApi {
 			})
 			.join('\n\n');
 		const attachments = target.content.flatMap((block) => (block.type === 'attachment' ? [block] : []));
+		const sourceHarness = (detail.harness as { id: string }).id;
+		const requestedHarness = harness || sourceHarness;
+		const requestedModel = model || String(detail.model ?? '');
+		// Как хаб: путь зависит от агента источника и запрошенной пары, а причина
+		// объясняет, почему нативный форк не годится.
+		let start_path: components['schemas']['BranchStartPath'] = 'text';
+		let start_reason: components['schemas']['BranchStartReason'] | null = 'no_cut_point';
+		const forced = this.branchReasons.get(id);
+		if (forced) {
+			start_reason = forced;
+		} else if (sourceHarness === 'opencode' || sourceHarness === 'pi') {
+			start_reason = 'harness_unsupported';
+		} else if (requestedHarness !== sourceHarness) {
+			start_reason = 'harness_differs';
+		} else if (sourceHarness === 'claude_code' || sourceHarness === 'codex') {
+			start_path = 'native';
+			start_reason = null;
+		}
 		return {
 			conversation_id: id,
 			input_id: at,
 			title: String(detail.title ?? ''),
 			machine_id: (detail.machine as { id: string }).id,
-			harness: (detail.harness as { id: string }).id,
-			model: String(detail.model ?? ''),
+			harness: requestedHarness,
+			model: requestedModel,
 			effort: String(detail.effort ?? ''),
 			permission_mode: String(detail.permission_mode ?? 'bypass'),
 			workdir: String(detail.workdir ?? '/'),
@@ -2374,8 +2405,8 @@ export class FakeHubApi {
 			excerpt,
 			excerpt_bytes: utf8Length(excerpt),
 			truncated: false,
-			start_path: 'text',
-			start_reason: 'no_cut_point'
+			start_path,
+			start_reason
 		};
 	}
 

@@ -165,7 +165,15 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     }
     if (route.request().method() === 'GET' && kind === 'branch') {
       try {
-        await route.fulfill({ json: api.branchPreview(id, url.searchParams.get('at') ?? ''), headers });
+        await route.fulfill({
+          json: api.branchPreview(
+            id,
+            url.searchParams.get('at') ?? '',
+            url.searchParams.get('harness'),
+            url.searchParams.get('model')
+          ),
+          headers
+        });
       } catch (err) {
         const failure = err as { status?: number; code?: string; reason?: string };
         await route.fulfill({
