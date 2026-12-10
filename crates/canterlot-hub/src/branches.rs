@@ -1138,56 +1138,6 @@ pub(crate) async fn revalidate_start_in_tx(
     Ok(Some(reason))
 }
 
-/// Уже выданный старт перед повторной отправкой: возможность могла пропасть (воркер
-/// понизили), а точка — устареть (откат источника, новая квитанция). `None` — прежний
-/// рецепт ещё верен; `Some(None)` — ветка идёт текстом; `Some(Some(recipe))` — рецепт
-/// заменяется новым. Payload повторной команды нельзя менять в том же номере попытки:
-/// воркер счёл бы её повтором уже применённой, поэтому вызывающий переиздаёт команду.
-pub(crate) async fn reconcile_claimed_start_in_tx(
-    conn: &mut PgConnection,
-    conversation_id: Uuid,
-    capabilities: &[String],
-    current: &ForkRecipe,
-) -> Result<Option<Option<ForkRecipe>>, sqlx::Error> {
-    let Some(row) = native_branch_start(conn, conversation_id).await? else {
-        return Ok(None);
-    };
-    let decision = decide(
-        &mut *conn,
-        row.source,
-        row.input,
-        &row.harness,
-        &row.model,
-        row.machine_id,
-        capabilities,
-    )
-    .await?;
-    match decision.recipe {
-        Some(recipe) if recipe == *current => Ok(None),
-        Some(recipe) => {
-            sqlx::query(
-                "update conversation_branches
-                    set fork_harness=$2, fork_native_session_id=$3, fork_cut=$4
-                  where conversation_id=$1 and start_path='native'",
-            )
-            .bind(conversation_id)
-            .bind(&recipe.harness)
-            .bind(&recipe.native_session_id)
-            .bind(&recipe.cut)
-            .execute(&mut *conn)
-            .await?;
-            Ok(Some(Some(recipe)))
-        }
-        None => {
-            let reason = decision
-                .reason
-                .unwrap_or(BranchStartReason::CapabilityMissing);
-            flip_start_to_text_in_tx(conn, conversation_id, reason).await?;
-            Ok(Some(None))
-        }
-    }
-}
-
 /// Сохранённый старт нативной ветки с источником: без источника перепроверять нечего.
 struct NativeStart {
     source: Uuid,
@@ -1359,8 +1309,11 @@ pub(crate) async fn fallback_to_text_in_tx(
     Ok(true)
 }
 
-/// Первый ввод нативной ветки принят: рецепт форка израсходован. Признак живёт отдельно от
-/// недоставки: откат убирает родную сессию ребёнка из продолжения, но рецепт не возвращает.
+/// Первый обычный ввод нативной ветки принят: рецепт форка израсходован. Это не
+/// обязательно ввод, ради которого ветку создали: отменённый первый ввод пропускает
+/// следующий, и его приём доказывает, что ребёнок уже получил ход. Признак живёт
+/// отдельно от недоставки: откат убирает родную сессию ребёнка из продолжения, но
+/// рецепт не возвращает.
 pub(crate) async fn mark_fork_consumed_in_tx(
     conn: &mut PgConnection,
     command_id: Uuid,
@@ -1368,7 +1321,12 @@ pub(crate) async fn mark_fork_consumed_in_tx(
     sqlx::query(
         "update conversation_branches b set fork_consumed=true
            from inputs i
-          where i.command_id=$1 and i.id=b.input_id and not b.fork_consumed",
+           join commands c on c.id=i.command_id
+           join executions e on e.id=c.execution_id
+          where c.id=$1 and i.state='accepted'
+            and e.conversation_id=b.conversation_id
+            and e.fork_recipe is not null
+            and b.start_path='native' and not b.fork_consumed",
     )
     .bind(command_id)
     .execute(conn)

@@ -2408,8 +2408,14 @@ async fn reject_start(
     }
     // Нативный форк не создался до передачи: ветка повторяется текстом. Решение и рецепт
     // уже не годятся, первый ввод ещё не уходил, поэтому новый старт безопасен. Любой сбой
-    // после возможной передачи сюда не попадает: ввод уже передаётся или принят.
-    if reason == executions::FORK_FAILED_OUTCOME
+    // после возможной передачи сюда не попадает: ввод уже передаётся или принят. Потеря
+    // возможности соединения — тот же окончательный отказ до передачи: старое исполнение
+    // закрывается, а ветка поднимается заново уже текстом.
+    let fork_refused = matches!(
+        reason,
+        executions::FORK_FAILED_OUTCOME | "capability_missing"
+    );
+    if fork_refused
         && let Some(execution_id) = target.execution_id
         && fork_failed_before_transmission(conn, execution_id).await?
     {
@@ -2458,7 +2464,8 @@ async fn reject_start(
 }
 
 /// Нативная ветка, чей старт ещё не мог ничего передать: ни один ввод исполнения не
-/// передаётся и не принят.
+/// передаётся и не принят, а исполнение действительно создавалось с рецептом форка.
+/// Ветка без рецепта (пробуждение уже принятого ребёнка) сюда не попадает.
 async fn fork_failed_before_transmission(
     conn: &mut PgConnection,
     execution_id: Uuid,
@@ -2466,7 +2473,8 @@ async fn fork_failed_before_transmission(
     sqlx::query_scalar(
         "select exists(select 1 from conversation_branches b
                         join executions e on e.conversation_id=b.conversation_id
-                       where e.id=$1 and b.start_path='native')
+                       where e.id=$1 and b.start_path='native'
+                         and e.fork_recipe is not null)
             and not exists(select 1 from inputs i
                              join commands c on c.id=i.command_id
                             where c.execution_id=$1

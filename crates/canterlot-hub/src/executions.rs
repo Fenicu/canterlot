@@ -227,7 +227,11 @@ async fn pending_branch(
         "select b.fork_harness,b.fork_native_session_id,b.fork_cut,
                 b.fork_consumed
                   or exists(select 1 from inputs i
-                             where i.id=b.input_id and i.state='accepted') consumed,
+                              join commands c on c.id=i.command_id
+                              join executions e on e.id=c.execution_id
+                             where i.state='accepted'
+                               and e.conversation_id=b.conversation_id
+                               and e.fork_recipe is not null) consumed,
                 exists(select 1 from inputs i
                          join commands c on c.id=i.command_id
                          join executions e on e.id=c.execution_id
