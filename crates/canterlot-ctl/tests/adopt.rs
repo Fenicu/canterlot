@@ -169,6 +169,10 @@ struct World {
     /// system_identifier, который вернёт соединение по нативному `db.url` без пароля:
     /// так проверяется, что источник — тот же кластер, что читает `native_psql`.
     source_sysid: String,
+    /// oid базы, который вернёт то же соединение.
+    source_oid: u32,
+    /// Хосты (`-h`) всех проверок источника: сокет не должен подменяться TCP.
+    source_hosts: Vec<String>,
     /// Пароль роли, который нёс последний `CREATE ROLE`/`ALTER ROLE` в compose.
     role_password: Option<String>,
     /// Владелец нативных файлов: перенос меняет группу только у файлов службы.
@@ -218,6 +222,8 @@ impl World {
             fail: BTreeSet::new(),
             compose_owner: OWNER.into(),
             source_sysid: SYSID.into(),
+            source_oid: NATIVE_OID,
+            source_hosts: Vec::new(),
             role_password: None,
             stat_owner: "canterlot".into(),
             other_databases: Vec::new(),
@@ -704,7 +710,12 @@ impl World {
         }
         if sql.contains("pg_control_system") && !sql.contains("from installation") {
             self.events.push("native source check".into());
-            return ok(format!("{}|{}\n", self.source_sysid, NATIVE_OID));
+            if let Some(index) = cmd.args.iter().position(|arg| arg == "-h")
+                && let Some(host) = cmd.args.get(index + 1)
+            {
+                self.source_hosts.push(host.clone());
+            }
+            return ok(format!("{}|{}\n", self.source_sysid, self.source_oid));
         }
         if sql.contains("pg_database_size") {
             return ok("1024\n");
@@ -1747,6 +1758,53 @@ async fn a_passwordless_source_that_is_another_cluster_is_refused_before_the_win
     // Проверка идёт до создания файлов установщика и до chown нативных данных.
     assert!(!fx.layout.hub_etc().exists());
     assert!(!fx.events().iter().any(|e| e.starts_with("chown")));
+}
+
+#[tokio::test]
+async fn the_documented_socket_override_probes_that_socket() {
+    let fx = Fixture::new().with_passwordless_url(
+        "postgres://canterlot@localhost:5432/canterlot?host=/var/run/postgresql",
+    );
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    // Проверка источника идёт в каталог сокета, а не по TCP на localhost.
+    assert_eq!(
+        fx.world().source_hosts,
+        vec!["/var/run/postgresql".to_owned()]
+    );
+    let ev = fx.events();
+    assert!(ev.iter().any(|e| e == "native source check"), "{ev:#?}");
+}
+
+#[tokio::test]
+async fn a_documented_socket_override_with_another_identity_is_refused_before_writing() {
+    for (sysid, oid) in [
+        (SYSID.to_owned(), NATIVE_OID + 1),
+        ("7300000000000000099".to_owned(), NATIVE_OID),
+    ] {
+        let fx = Fixture::new().with_passwordless_url(
+            "postgres://canterlot@localhost/canterlot?host=/var/run/postgresql",
+        );
+        {
+            let mut world = fx.world();
+            world.source_sysid = sysid;
+            world.source_oid = oid;
+        }
+
+        let err = fx.run_err(AdoptPhase::Prepare).await;
+        let text = err.to_string();
+        assert!(text.contains("another cluster or database"), "{text}");
+        assert_eq!(
+            fx.world().source_hosts,
+            vec!["/var/run/postgresql".to_owned()]
+        );
+        assert!(fx.world().native_hub, "nothing native was touched");
+        assert!(!web::maintenance_flag(&fx.layout).exists());
+        // Проверка идёт до создания файлов установщика и до chown нативных данных.
+        assert!(!fx.layout.hub_etc().exists());
+        assert!(!fx.events().iter().any(|e| e.starts_with("chown")));
+    }
 }
 
 #[tokio::test]

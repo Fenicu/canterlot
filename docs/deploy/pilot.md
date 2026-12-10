@@ -147,6 +147,9 @@ mkdir -p /etc/canterlot
 )
 ```
 
+> [!NOTE]
+> Для локального подключения без пароля (`peer` через Unix-сокет) `canterlot adopt` принимает и строку `postgres://canterlot@localhost/canterlot?host=/var/run/postgresql` (либо `?host=/run/postgresql`). Authority обязан быть явным loopback TCP (`localhost`, `127.0.0.1` или `::1`), `host` — ровно один и указывать на стандартный каталог сокета; пароль в такой строке не допускается. Проверка источника идёт по этому сокету и сверяет `system_identifier` и oid базы с нативным кластером; если сверка невозможна, перенос отказывает до изменения конфигурации. Повторный `host`, `hostaddr`, удалённый authority, нестандартный или относительный путь не принимаются.
+
 > [!IMPORTANT]
 > База должна быть в кодировке UTF-8: `sudo -u postgres psql -d canterlot -Atc "SHOW server_encoding;"` печатает `UTF8`. Миграции используют ICU-сортировку `und-x-icu` (уникальный индекс имён групп, поиск сессий по названию), а в базе `SQL_ASCII` накат останавливается с ошибкой `collation "und-x-icu" for encoding "SQL_ASCII" does not exist`. Кластер, созданный пакетом PostgreSQL в минимальном контейнере без заданной локали, может получить кодировку `SQL_ASCII`, и `CREATE DATABASE` без `ENCODING` унаследует её из `template1`, поэтому кодировка и `template0` в команде выше заданы явно. Кодировку существующей базы не сменить: удалите пустую базу и создайте её заново с `ENCODING 'UTF8'`.
 

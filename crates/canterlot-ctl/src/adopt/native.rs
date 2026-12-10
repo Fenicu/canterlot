@@ -179,6 +179,27 @@ pub fn local_source_host(host: &str) -> bool {
     host.starts_with('/') || matches!(host, "localhost" | "127.0.0.1" | "::1")
 }
 
+/// Стандартный каталог локального сокета PostgreSQL в Debian. Только он допускает
+/// документированную строку с TCP-authority и `?host=` поверх неё: SQLx выберет сокет,
+/// а `psql` проверки пойдёт туда же.
+fn standard_local_socket_dir(host: &str) -> bool {
+    matches!(host, "/var/run/postgresql" | "/run/postgresql")
+}
+
+/// Явный loopback TCP-authority. Каталог сокета в authority сюда не входит.
+fn loopback_tcp_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn multiple_selectors() -> CtlError {
+    unsupported(
+        "database_url_file has more than one endpoint selector (host or hostaddr); adopt cannot tell which one SQLx would use",
+    )
+}
+
 /// Хост по умолчанию так же, как его выбирает SQLx: первый существующий локальный
 /// сокет из его списка, иначе `localhost`. Без этого `psql` мог бы пойти в другой
 /// сокет, чем сам хаб.
@@ -207,11 +228,15 @@ impl DbUrl {
         if !matches!(url.scheme(), "postgres" | "postgresql") {
             return Err(invalid("database_url_file scheme is not postgres"));
         }
-        let mut host = url.host().map(host_text);
+        let authority = url.host().map(host_text);
+        let mut host = authority.clone();
         // SQLx хранит TCP-хост и каталог сокета отдельно, а `fetch_socket` предпочитает
         // сокет. Свернуть несколько селекторов в одно поле значило бы угадывать, куда
-        // пойдёт хаб, поэтому принимается не больше одного.
-        let mut selector = host.is_some();
+        // пойдёт хаб, поэтому принимается не больше одного — кроме документированной
+        // строки с loopback TCP-authority и `?host=` на стандартный локальный сокет:
+        // там SQLx заведомо выбирает сокет.
+        let mut query_selectors = 0usize;
+        let mut query_socket: Option<String> = None;
         let mut query_endpoint = false;
         let mut port = url.port().unwrap_or(5432);
         let mut database = url.path().trim_start_matches('/').to_owned();
@@ -231,25 +256,25 @@ impl DbUrl {
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
                 "host" => {
-                    if selector {
-                        return Err(unsupported(
-                            "database_url_file has more than one endpoint selector (host or hostaddr); adopt cannot tell which one SQLx would use",
-                        ));
+                    query_selectors += 1;
+                    if query_selectors > 1 {
+                        return Err(multiple_selectors());
                     }
-                    selector = true;
                     query_endpoint = true;
-                    host = Some(value.into_owned());
+                    let value = value.into_owned();
+                    if value.starts_with('/') {
+                        query_socket = Some(value.clone());
+                    }
+                    host = Some(value);
                 }
                 "hostaddr" => {
-                    if selector {
-                        return Err(unsupported(
-                            "database_url_file has more than one endpoint selector (host or hostaddr); adopt cannot tell which one SQLx would use",
-                        ));
+                    query_selectors += 1;
+                    if query_selectors > 1 {
+                        return Err(multiple_selectors());
                     }
                     value
                         .parse::<std::net::IpAddr>()
                         .map_err(|_| invalid("database_url_file hostaddr is not an address"))?;
-                    selector = true;
                     query_endpoint = true;
                     host = Some(value.into_owned());
                 }
@@ -284,6 +309,20 @@ impl DbUrl {
             return Err(unsupported(
                 "database_url_file query host or hostaddr is supported only for a passwordless local source",
             ));
+        }
+        // Документированный локальный источник: явный loopback TCP-authority плюс ровно
+        // один `?host=` на стандартный каталог сокета. SQLx выбирает сокет, поэтому
+        // проверка источника пойдёт туда же. Всё остальное с двумя селекторами —
+        // отказ: hostaddr, повтор host, нестандартный или относительный путь, чужой
+        // authority.
+        let socket_override = authority.as_deref().is_some_and(loopback_tcp_host)
+            && query_selectors == 1
+            && query_socket
+                .as_deref()
+                .is_some_and(standard_local_socket_dir)
+            && password.is_none();
+        if authority.is_some() && query_selectors > 0 && !socket_override {
+            return Err(multiple_selectors());
         }
         if let Some(host) = &host
             && !local_source_host(host)
@@ -1924,6 +1963,43 @@ weekly_reserve_pct = 95
     }
 
     #[test]
+    fn the_documented_passwordless_local_url_with_a_socket_override_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        for url in [
+            "postgres://canterlot@localhost/canterlot?host=/var/run/postgresql\n",
+            "postgres://canterlot@127.0.0.1:5432/canterlot?host=/run/postgresql\n",
+            "postgres://canterlot@[::1]/canterlot?host=/var/run/postgresql\n",
+        ] {
+            fs::write(root.join("etc/canterlot/db.url"), url).unwrap();
+            let got = read(&layout(root)).unwrap();
+            assert_eq!(got.db.source_password(), None, "{url}");
+            let socket = if url.contains("?host=/run/postgresql") {
+                "/run/postgresql"
+            } else {
+                "/var/run/postgresql"
+            };
+            assert_eq!(got.db.host.as_deref(), Some(socket), "{url}");
+            assert_eq!(
+                got.db.source_psql_args(),
+                [
+                    "-U",
+                    "canterlot",
+                    "-d",
+                    "canterlot",
+                    "-p",
+                    "5432",
+                    "-h",
+                    socket
+                ]
+                .map(str::to_owned),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
     fn a_query_password_is_still_a_password_bearing_source() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1945,6 +2021,8 @@ weekly_reserve_pct = 95
         for url in [
             "postgres:///?host=/var/run/postgresql&user=canterlot&dbname=canterlot&password=pw",
             "postgres:///?hostaddr=127.0.0.1&user=canterlot&dbname=canterlot&password=pw",
+            "postgres://canterlot:pw@localhost/canterlot?host=/var/run/postgresql",
+            "postgres://canterlot@localhost/canterlot?host=/var/run/postgresql&password=pw",
         ] {
             fs::write(root.join("etc/canterlot/db.url"), url).unwrap();
             let err = read(&layout(root)).unwrap_err();
@@ -1969,8 +2047,13 @@ weekly_reserve_pct = 95
         for url in [
             "postgres:///?host=/var/run/postgresql&hostaddr=127.0.0.1&user=canterlot&dbname=canterlot",
             "postgres:///?host=/var/run/postgresql&host=/tmp&user=canterlot&dbname=canterlot",
-            "postgres://canterlot@localhost/canterlot?host=/var/run/postgresql",
             "postgres://canterlot@localhost/canterlot?hostaddr=127.0.0.1",
+            "postgres://canterlot@localhost/canterlot?host=/tmp",
+            "postgres://canterlot@localhost/canterlot?host=relative",
+            "postgres://canterlot@localhost/canterlot?host=/var/run/postgresql/",
+            "postgres://canterlot@db.example.internal/canterlot?host=/var/run/postgresql",
+            "postgres://canterlot@localhost/canterlot?host=/var/run/postgresql&hostaddr=127.0.0.1",
+            "postgres://canterlot@localhost/canterlot?host=/var/run/postgresql&host=/var/run/postgresql",
         ] {
             fs::write(root.join("etc/canterlot/db.url"), url).unwrap();
             let err = read(&layout(root)).unwrap_err();
@@ -1984,6 +2067,44 @@ weekly_reserve_pct = 95
                 "value leaked: {text}"
             );
             assert!(!text.contains("127.0.0.1"), "value leaked: {text}");
+        }
+    }
+
+    #[test]
+    fn the_documented_socket_override_does_not_bypass_source_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        for (url, needle) in [
+            (
+                "postgres://another@localhost/canterlot?host=/var/run/postgresql",
+                "user is not canterlot",
+            ),
+            (
+                "postgres://canterlot@localhost/other?host=/var/run/postgresql",
+                "database is not canterlot",
+            ),
+            (
+                "postgres://canterlot@localhost:5433/canterlot?host=/var/run/postgresql",
+                "port is not 5432",
+            ),
+            (
+                "postgres://canterlot@localhost/canterlot?host=/var/run/postgresql&port=5433",
+                "port is not 5432",
+            ),
+            (
+                "postgres://canterlot@localhost/canterlot?host=/var/run/postgresql&dbname=other",
+                "database is not canterlot",
+            ),
+            (
+                "postgres://canterlot@localhost/canterlot?host=/var/run/postgresql&user=another",
+                "user is not canterlot",
+            ),
+        ] {
+            fs::write(root.join("etc/canterlot/db.url"), url).unwrap();
+            let err = read(&layout(root)).unwrap_err().to_string();
+            assert!(err.contains(needle), "{url}: {err}");
+            assert!(!err.contains("/var/run/postgresql"), "value leaked: {err}");
         }
     }
 
