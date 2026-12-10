@@ -8,7 +8,7 @@
   import ToolBlock from '#lib/timeline/ToolBlock.svelte';
   import { cardCall } from './call';
   import { feedCards } from './context';
-  import { resolveCard, cardMedia } from './registry';
+  import { resolveCard, cardMedia, cardResultMedia } from './registry';
   import type { CardEnv } from './types';
   import { str } from './json';
 
@@ -56,8 +56,17 @@
     })
   );
   // Блок с медиа показывает обычный инструмент: картинка не должна тонуть в бледной строке свёртки.
-  // Исключение — карточка, которая показывает медиа сама (`media`), как «Картинка».
-  const card = $derived(block.kind === 'tool_call' && (!block.media.length || cardMedia(block)) ? resolveCard(call, now) : null);
+  // У Pi картинка лежит на блоке результата, у остальных — на вызове; учитываем оба места.
+  // Исключение — карточка, которая показывает медиа сама (`media`/`resultMedia`), как «Картинка» или браузер.
+  const callMedia = $derived(block.media.length > 0);
+  const resultMedia = $derived((result?.media.length ?? 0) > 0);
+  const card = $derived(
+    block.kind === 'tool_call' &&
+      (!callMedia || cardMedia(block)) &&
+      (!resultMedia || cardMedia(block) || cardResultMedia(block))
+      ? resolveCard(call, now)
+      : null
+  );
   // Команду этого вызова показывает открытая карточка разрешения: строка остаётся, команда уходит.
   const requested = $derived(block.kind === 'tool_call' && feed.requestedCommands().has(str(call.input.command).trim()));
   // Растёт только карточка, пришедшая на глазах; прочитанная история стоит сразу.

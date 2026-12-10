@@ -138,6 +138,8 @@ export interface CardDef<D = unknown> {
   yieldsToRequest?: boolean;
   /** Карточка сама показывает медиа блока: лента не отдаёт такой вызов обычному инструменту. */
   media?: boolean;
+  /** Карточка сама показывает медиа результата (снимок браузера): обычный инструмент ей не нужен. */
+  resultMedia?: boolean;
   /** Короткое имя для подсчёта в свёрнутых шагах. */
   label?: string;
   /**
@@ -204,6 +206,8 @@ export interface AnyCard {
   readonly yieldsToRequest: boolean;
   /** Карточка сама показывает медиа блока. */
   readonly media: boolean;
+  /** Карточка сама показывает медиа результата. */
+  readonly resultMedia: boolean;
   readonly label: string | null;
   readonly fold: string | null;
   /** Значок семейства; `null` у инструментов харнесса и у карточек без значка. */

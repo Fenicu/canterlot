@@ -104,7 +104,7 @@
   const report = (block: BlockModel) => block.parentId === laneRoot && block.kind === 'tool_result' && isMainAgent(block.agent);
   // Итог ветки и скрипт со своими вызовами стоят на виду всегда; что свернуть в строку сводки, решает реестр (`cardNoise`).
   const fold = (list: TimelineEntry[]): CardItem[] =>
-    foldSteps(list, { links, working, folds, stays: (block) => report(block) || scriptCalls(block, links).length > 0, noise: cardNoise, label: cardLabel, fold: cardFold });
+    foldSteps(list, { links, working, folds, stays: (block) => report(block) || scriptCalls(block, links).length > 0, noise: (block) => cardNoise(block, links.result(block.id)), label: cardLabel, fold: cardFold });
   const items = $derived(fold(blocks));
   const view = $derived(folds.view(cardKey, items, live));
   const topBlocks = $derived(all.filter((block) => block.parentId === null));

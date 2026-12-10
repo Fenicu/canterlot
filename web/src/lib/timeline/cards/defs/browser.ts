@@ -254,6 +254,8 @@ function readLine(data: BrowserData): string {
 
 export const browser: CardLogic<BrowserData> = {
   label: 'Браузер',
+  // Снимок вкладки приходит медиа результата: карточка показывает его сама.
+  resultMedia: true,
   link(_call, data) {
     const page = data.op === 'open_tab' || (data.op === 'navigate' && !data.action);
     if (!page || !/^https?:\/\//.test(data.url)) return null;

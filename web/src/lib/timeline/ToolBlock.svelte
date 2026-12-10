@@ -2,7 +2,7 @@
   import { blockFold } from '#lib/ui/fold.js';
   import type { Component } from 'svelte';
   import type { BackgroundFact } from '#lib/stores/background.svelte.js';
-  import type { BlockModel, BlockPage } from '#lib/stores/blocks.js';
+  import type { BlockModel, BlockMedia, BlockPage } from '#lib/stores/blocks.js';
   import { stripAnsi } from '#lib/render/ansi.js';
   import { fmt } from '#lib/format/ru.js';
   import { callCaption, firstLine, toolBackground, toolError, toolLabel, toolPillText, toolTiming, toolTitle } from '#lib/timeline/present.js';
@@ -57,7 +57,16 @@
   // Оборванный ход называется так же, как оборванный текст рядом: «Прервано», а не «Ошибка».
   const stopped = $derived(!error && !running && (block.state === 'incomplete' || background?.state === 'stopped'));
   const status = $derived(launched ? 'В фоне' : stopped ? 'Прервано' : toolPillText({ ...timing, error, now }));
-  const shots = $derived(block.media);
+  const shots = $derived.by(() => {
+    // Медиа вызова и его результата — одна лента блока: у Pi картинка приходит на результат,
+    // у остальных адаптеров — на вызов. Один media_id показывается один раз.
+    const list: BlockMedia[] = [];
+    for (const shot of [...block.media, ...(result?.media ?? [])]) {
+      if (list.some((seen) => seen.media_id === shot.media_id)) continue;
+      list.push(shot);
+    }
+    return list;
+  });
   const readyShots = $derived(shots.filter((shot) => shot.ready));
   const files = $derived(block.files);
   // Картинкой файл считается так же, как в плитке: по типу или по расширению файла без типа.

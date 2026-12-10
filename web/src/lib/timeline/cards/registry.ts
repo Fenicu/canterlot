@@ -84,6 +84,7 @@ export function card<D>(logic: CardLogic<D>, component: Component<CardProps<D>> 
     grows: logic.grows === true,
     yieldsToRequest: logic.yieldsToRequest === true,
     media: logic.media === true,
+    resultMedia: logic.resultMedia === true,
     label: logic.label ?? null,
     fold: logic.fold ?? null,
     icon: logic.icon ?? null,
@@ -303,6 +304,7 @@ export function resolveCard(call: CardCall, now: number): ResolvedCard | null {
 }
 
 type FoldBlock = Pick<BlockModel, 'toolName' | 'kind'> & { media?: readonly unknown[] };
+type MediaBlock = { media?: readonly unknown[] };
 
 function defOf(block: FoldBlock): AnyCard | null {
   // Медиа живёт в обычном блоке инструмента: бледная строка свёртки его не показывает.
@@ -310,14 +312,20 @@ function defOf(block: FoldBlock): AnyCard | null {
   return block.kind === 'tool_call' ? cardDef(toolId(block.toolName)) : null;
 }
 
+/** Картинка вызова или его результата: у Pi медиа результата, у остальных — обычно вызова. */
+export function hasMedia(block: MediaBlock, result?: MediaBlock | null): boolean {
+  return (block.media?.length ?? 0) > 0 || (result?.media?.length ?? 0) > 0;
+}
+
 /**
  * Вызов — шум хода: подряд идущие сворачиваются в одну строку сводки. Шум — чтения и поиски,
  * веб, документация, навыки, служебные вызовы и любой инструмент без карточки (чужие MCP).
  * Карточка реестра без флага шума значимая: память, делегаты, план, задачи, команды и правки
- * всегда стоят своей строкой. Вызов с медиа тоже: картинка не тонет в свёртке.
+ * всегда стоят своей строкой. Вызов с медиа тоже: картинка не тонет в свёртке, даже когда
+ * адаптер привязал её к блоку результата.
  */
-export function cardNoise(block: FoldBlock): boolean {
-  if (block.kind !== 'tool_call' || (block.media && block.media.length > 0)) return false;
+export function cardNoise(block: FoldBlock, result?: MediaBlock | null): boolean {
+  if (block.kind !== 'tool_call' || hasMedia(block, result)) return false;
   return cardDef(toolId(block.toolName))?.noise ?? true;
 }
 
@@ -329,6 +337,11 @@ export function cardQuiet(block: Pick<BlockModel, 'toolName' | 'kind'>): boolean
 /** Карточка сама показывает медиа блока: обычный инструмент прячет за ней картинку. */
 export function cardMedia(block: Pick<BlockModel, 'toolName' | 'kind'>): boolean {
   return block.kind === 'tool_call' && cardDef(toolId(block.toolName))?.media === true;
+}
+
+/** Карточка сама показывает медиа результата: картинка не уводит вызов в обычный инструмент. */
+export function cardResultMedia(block: Pick<BlockModel, 'toolName' | 'kind'>): boolean {
+  return block.kind === 'tool_call' && cardDef(toolId(block.toolName))?.resultMedia === true;
 }
 
 /** Семейство свёртки бледной строки: `explore` у чтений и поисков; у остальных `null`. */

@@ -31,6 +31,17 @@ function step(tool = "Bash", opts: { failed?: boolean; agent?: string } = {}): T
   return [call, entry("tool_result", { parent: id, summary: opts.failed ? "error" : undefined, agent: opts.agent })];
 }
 
+/** Вызов чтения, результат которого несёт картинку (так его пишет адаптер Pi). */
+function imageStep(tool = "read"): TimelineEntry[] {
+  const call = entry("tool_call", { tool });
+  const id = call.kind === "block" ? call.block.id : "";
+  const answer = entry("tool_result", { parent: id });
+  if (answer.kind === "block") {
+    answer.block.media = [{ media_id: `media-${seq}`, mime: "image/jpeg", width: 320, height: 200, ready: true }];
+  }
+  return [call, answer];
+}
+
 /** Вызов без результата: пока ход идёт, он работает. */
 function running(tool: string): TimelineEntry {
   return entry("tool_call", { tool });
@@ -45,7 +56,8 @@ function request(id: string): TimelineEntry {
 const top = (list: TimelineEntry[]) => list.filter((item) => item.kind !== "block" || item.block.parentId === null);
 
 function fold(list: TimelineEntry[], over: Partial<FoldContext> = {}, folds = new FeedFolds()): CardItem[] {
-  return foldSteps(top(list), { links: blockLinks(list), working: false, folds, noise: cardNoise, label: cardLabel, fold: cardFold, ...over });
+  const links = blockLinks(list);
+  return foldSteps(top(list), { links, working: false, folds, noise: (block) => cardNoise(block, links.result(block.id)), label: cardLabel, fold: cardFold, ...over });
 }
 
 /** Форма списка: группа — `group:<число вызовов>`, строка — вид блока и инструмент. */
@@ -115,6 +127,11 @@ describe("noise classification", () => {
     expect(cardNoise({ kind: "tool_call", toolName: "Read", media: [{}] })).toBe(false);
   });
 
+  it("a_result_media_makes_a_read_significant", () => {
+    expect(cardNoise(call("Read"), { media: [{}] })).toBe(false);
+    expect(cardNoise(call("Read"), { media: [] })).toBe(true);
+  });
+
   it("only_tool_calls_are_classified", () => {
     expect(cardNoise({ kind: "text", toolName: null })).toBe(false);
   });
@@ -138,6 +155,11 @@ describe("fold by meaning", () => {
     expect(shape(fold([entry("text"), ...step("ToolSearch"), entry("text")]))).toEqual(["text", "tool_call:ToolSearch", "text"]);
     // Рассуждение с одним вызовом — тоже не группа «1 шаг».
     expect(shape(fold([entry("reasoning"), ...step("ToolSearch"), ...step("Bash")]))).toEqual(["reasoning", "tool_call:ToolSearch", "tool_call:Bash"]);
+  });
+
+  it("a_result_only_image_breaks_the_explore_line_and_stays_visible", () => {
+    const list = [entry("text"), ...step("Read"), ...step("Grep"), ...imageStep(), ...step("Read"), ...step("Glob"), entry("text")];
+    expect(shape(fold(list))).toEqual(["text", "group:2", "tool_call:read", "group:2", "text"]);
   });
 
   it("finished_reasoning_joins_the_noise_run_and_streaming_reasoning_stands_alone", () => {
