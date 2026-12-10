@@ -101,12 +101,15 @@ describe("codemode script card", () => {
   const cards = (target: HTMLElement) =>
     [...target.querySelectorAll<HTMLElement>("[data-card]")].map((card) => card.dataset.card);
 
-  it("nested_calls_stand_as_their_normal_cards_after_the_script_line", () => {
+  it("nested_calls_are_collapsed_by_default_into_one_action_summary", () => {
     const target = render(script(memory, bash));
 
-    expect(cards(target)).toEqual(["script.run", "canterlot.memory_update", "shell.exec"]);
+    // Свёрнуто по умолчанию: вложенные строки скрыты, видна одна сводка действий.
+    expect(cards(target)).toEqual(["script.run"]);
     const line = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
-    expect(line.textContent).toContain("Скрипт: 2 вызова");
+    expect(line.textContent).toContain("Обновление памяти");
+    expect(line.textContent).toContain("Команда");
+    expect(line.textContent).not.toContain("Скрипт: 2 вызова");
     expect(target.textContent).not.toContain("tools.mcp__canterlot__memory_update");
     expect(target.textContent).not.toContain("SCRIPT_OUTPUT");
   });
@@ -114,10 +117,14 @@ describe("codemode script card", () => {
   it("the_script_and_its_output_open_on_tap", () => {
     const target = render(script(memory));
 
-    expect(target.querySelector('[data-card="script.run"]')!.textContent).toContain("Скрипт: 1 вызов");
+    // Свёрнуто: только сводка, без вложенных строк.
+    expect(cards(target)).toEqual(["script.run"]);
+    expect(target.textContent).not.toContain("SCRIPT_OUTPUT");
     target.querySelector<HTMLButtonElement>('[data-card="script.run"] button.hit')!.click();
     flushSync();
 
+    // Раскрыто: видны вложенные вызовы и подробности скрипта.
+    expect(cards(target)).toEqual(["script.run", "canterlot.memory_update"]);
     const raw = target.querySelector('[data-card="script.run"] [data-role="card-raw"]')!;
     expect(raw.textContent).toContain("tools.mcp__canterlot__memory_update");
     expect(raw.textContent).toContain("SCRIPT_OUTPUT");
@@ -132,12 +139,62 @@ describe("codemode script card", () => {
     expect(target.querySelector<HTMLElement>('[data-card="script.run"]')!.dataset.state).toBe("done");
   });
 
-  it("nested_reads_fold_into_one_summary_row_like_direct_ones", () => {
+  it("nested_reads_fold_into_one_summary_row_like_direct_ones_when_expanded", () => {
     const read = (path: string) => (parent: string) => step("read", { path }, "ok", { parent });
     const target = render(script(read("/srv/a.rs"), read("/srv/b.rs"), memory));
 
+    // Свёрнуто: обычные вложенные вызовы скрыты.
+    expect(cards(target)).toEqual(["script.run"]);
+    target.querySelector<HTMLButtonElement>('[data-card="script.run"] button.hit')!.click();
+    flushSync();
+
+    // Раскрыто: чтения сворачиваются в одну строку, как обычно.
     expect(target.querySelectorAll(".steps")).toHaveLength(1);
     expect(cards(target)).toEqual(["script.run", "canterlot.memory_update"]);
+  });
+
+  it("a_failed_nested_call_stays_visible_when_collapsed", () => {
+    const target = render(
+      script(
+        memory,
+        (parent) => step("bash", { command: "false" }, "boom", { parent, failed: true }),
+      ),
+    );
+
+    // Свёрнуто: обычный вложенный вызов скрыт, но отказ виден и назван.
+    expect(cards(target)).toEqual(["script.run", "shell.exec"]);
+    const failed = target.querySelector<HTMLElement>('[data-card="shell.exec"]')!;
+    expect(failed.dataset.state).toBe("error");
+    expect(failed.textContent).toContain("Команда");
+    expect(target.querySelector<HTMLElement>('[data-card="script.run"]')!.textContent).toContain("Обновление памяти");
+  });
+
+  it("a_running_nested_call_stays_visible_when_collapsed", () => {
+    const [call, result] = step("codemode", { code: SCRIPT }, "SCRIPT_OUTPUT");
+    const pending = block("tool_call", { tool: "bash", text: JSON.stringify({ command: "npm test" }), summary: "bash, running", parent: idOf(call!) });
+    if (pending.kind !== "block") throw new Error("expected block");
+    pending.block.state = "streaming";
+    pending.block.finishedAt = null;
+    const target = render([call!, pending, result!]);
+
+    // Незаконченный вложенный вызов (ожидает решения/работает) не теряется в свёрнутом виде.
+    expect(cards(target)).toContain("script.run");
+    expect(cards(target)).toContain("shell.exec");
+    expect(target.querySelector<HTMLElement>('[data-card="shell.exec"]')!.dataset.state).toBe("running");
+  });
+
+  it("many_actions_are_bounded_in_the_summary", () => {
+    const reads = ["alfa", "bravo", "charlie", "delta"].map(
+      (name) => (parent: string) => step("read", { path: `/srv/${name}.txt` }, "ok", { parent }),
+    );
+    const other = (parent: string) => step("web_search", { query: "uv docs" }, "ok", { parent });
+    const target = render(script(reads[0]!, reads[1]!, other, reads[2]!, reads[3]!));
+
+    const line = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
+    // В строке только первые два действия и счётчик остатка.
+    expect(line.textContent).toContain("Чтение");
+    expect(line.textContent).toContain("+");
+    expect(cards(target)).toEqual(["script.run"]);
   });
 
   it("a_script_with_calls_is_not_folded_away_with_its_noisy_neighbours", () => {

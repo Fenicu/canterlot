@@ -12,6 +12,7 @@ import GitlabCard from './GitlabCard.svelte';
 import HistoryCard from './HistoryCard.svelte';
 import ImageCard from './ImageCard.svelte';
 import ScriptCard from './ScriptCard.svelte';
+import ScriptRunCard from './ScriptRunCard.svelte';
 import SecretCard from './SecretCard.svelte';
 import FindCard from './FindCard.svelte';
 import JobLogCard from './JobLogCard.svelte';
@@ -247,7 +248,7 @@ const REGISTRY: Record<string, AnyCard> = {
   'file.write': card(outcomed(write), EditCard),
   'file.patch': card(outcomed(patch), EditCard),
   'shell.exec': card(outcomed(shell), ShellCard),
-  'script.run': card(script),
+  'script.run': card(script, ScriptRunCard),
   'script.code': card(execute, ScriptCard),
   'image.generation': card(image, ImageCard),
   'meta.tool_search': card(quiet),
