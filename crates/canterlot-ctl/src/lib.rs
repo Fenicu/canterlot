@@ -6,6 +6,7 @@
 
 pub mod adopt;
 pub mod cli;
+pub mod cloud_key;
 pub mod db;
 pub mod dictation;
 pub mod error;

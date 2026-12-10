@@ -236,6 +236,10 @@ pub struct Tls {
     pub ca_key: Option<PathBuf>,
 }
 
+/// Снимок файла ключа облачных раннеров: общее чтение и проверка живут в
+/// [`crate::cloud_key`], здесь только публичное имя для полей нативной установки.
+pub use crate::cloud_key::CloudKey;
+
 /// Всё, что `adopt` читает у нативной установки.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeInstall {
@@ -250,6 +254,9 @@ pub struct NativeInstall {
     pub attachments: PathBuf,
     pub geoip: PathBuf,
     pub notify_token: Option<PathBuf>,
+    /// Ключ облачных раннеров из `[runners.cloud].key_file`: путь, байты и хеш одного
+    /// безопасно прочитанного снимка. Права и владелец нативного файла не меняются.
+    pub cloud_key: Option<CloudKey>,
     pub speech_socket: Option<PathBuf>,
     pub origin: String,
     pub rp_id: Option<String>,
@@ -306,6 +313,18 @@ impl NativeInstall {
                 .map(|bytes| hex(&Sha256::digest(&bytes)))
                 .unwrap_or_default();
             add(&format!("{key}_sha256"), &digest);
+        }
+        // Ключ облачных раннеров входит в отпечаток снимком, а не повторным чтением:
+        // ошибка чтения не должна подменяться пустым хешем.
+        match &self.cloud_key {
+            Some(key) => {
+                add("cloud_key", &key.path().display().to_string());
+                add("cloud_key_sha256", key.digest());
+            }
+            None => {
+                add("cloud_key", "");
+                add("cloud_key_sha256", "");
+            }
         }
         add("proxy", &self.proxy_secret.display().to_string());
         add("tls_cert", &self.tls.cert.display().to_string());
@@ -592,6 +611,8 @@ pub fn read_at(
         None => return Err(invalid("[auth.geoip].path is missing")),
     };
 
+    let cloud_key = cloud_key_from_doc(layout, config_dir, &doc, &attachments, &geoip)?;
+
     let notify_token = match table(&doc, "notify")?.and_then(|n| n.get("gotify")) {
         Some(toml::Value::Table(t)) => opt_str(t, "token_file", "[notify.gotify].token_file")?
             .map(|v| resolve(config_dir, &v, "[notify.gotify].token_file"))
@@ -705,6 +726,7 @@ pub fn read_at(
         attachments,
         geoip,
         notify_token,
+        cloud_key,
         speech_socket,
         origin,
         rp_id,
@@ -720,26 +742,91 @@ pub fn read_at(
 
 /// Настройки с путями, которые перенос не монтирует. Относительный путь в контейнере
 /// разрешался бы от `/etc/canterlot/hub` и молча указывал бы в никуда, поэтому такая
-/// настройка отвергается по имени, а не переносится как есть.
+/// настройка отвергается по имени, а не переносится как есть. Ключ облачных раннеров
+/// переносится отдельно: [`cloud_key_from_doc`] копирует только сам файл.
 fn refuse_unmounted_settings(doc: &toml::Table) -> Result<(), CtlError> {
-    if let Some(runners) = table(doc, "runners")?
-        && let Some(cloud) = runners.get("cloud")
-    {
-        let Some(cloud) = cloud.as_table() else {
-            return Err(invalid("[runners.cloud] is not a table"));
-        };
-        if let Some(key) = opt_str(cloud, "key_file", "[runners.cloud].key_file")? {
-            return Err(unsupported(format!(
-                "[runners.cloud].key_file = {key} is not mounted into the hub container; adopt cannot carry it"
-            )));
-        }
-    }
     if let Some(deployment) = table(doc, "deployment")?
         && let Some(file) = opt_str(deployment, "started_file", "[deployment].started_file")?
     {
         return Err(unsupported(format!(
             "[deployment].started_file = {file} is not mounted into the hub container; adopt cannot carry it"
         )));
+    }
+    Ok(())
+}
+
+/// Ключ сервисного аккаунта из `[runners.cloud]`. Сначала проверяется, что записанный
+/// путь не указывает в область, которую установщик создаёт, перезаписывает или удаляет,
+/// затем файл читается безопасным открытием. Байты одного снимка дальше идут и в
+/// отпечаток, и в копию; содержимое не печатается.
+fn cloud_key_from_doc(
+    layout: &Layout,
+    config_dir: &Path,
+    doc: &toml::Table,
+    attachments: &Path,
+    geoip: &Path,
+) -> Result<Option<CloudKey>, CtlError> {
+    let Some(runners) = table(doc, "runners")? else {
+        return Ok(None);
+    };
+    let Some(cloud) = runners.get("cloud") else {
+        return Ok(None);
+    };
+    let Some(cloud) = cloud.as_table() else {
+        return Err(invalid("[runners.cloud] is not a table"));
+    };
+    let Some(value) = opt_str(cloud, "key_file", "[runners.cloud].key_file")? else {
+        return Ok(None);
+    };
+    let path = resolve(config_dir, &value, "[runners.cloud].key_file")?;
+    refuse_installer_alias(layout, &path, attachments, geoip, &value)?;
+    crate::cloud_key::read_snapshot(&path, "[runners.cloud].key_file").map(Some)
+}
+
+/// Нативный ключ не должен совпадать с областью, которую `prepare`, окно, возврат или
+/// очистка создают, меняют либо удаляют: копия или смена прав задела бы сам источник.
+/// Проверяются и лексический путь, и канонический, если область уже существует.
+fn refuse_installer_alias(
+    layout: &Layout,
+    path: &Path,
+    attachments: &Path,
+    geoip: &Path,
+    value: &str,
+) -> Result<(), CtlError> {
+    let mut roots = vec![
+        layout.pg_data(),
+        layout.hub_data(),
+        layout.backups(),
+        layout.ops_dir(),
+        layout.staging(),
+        layout.caddy_data(),
+        layout.root.join("opt/canterlot"),
+        layout.hub_etc(),
+        layout.ca_dir(),
+        layout.manifest_dir(),
+        layout.compose_dir(),
+        layout.cloud_key_dir(),
+        layout.install_toml(),
+        layout
+            .root
+            .join("etc/systemd/system/canterlot-hub.service.d"),
+        attachments.to_path_buf(),
+    ];
+    if let Some(dir) = geoip.parent() {
+        roots.push(dir.to_path_buf());
+    }
+    let canonical_path = std::fs::canonicalize(path).ok();
+    for root in roots {
+        let lexical = path.starts_with(&root);
+        let canonical = canonical_path.as_ref().is_some_and(|source| {
+            std::fs::canonicalize(&root).is_ok_and(|root| source.starts_with(root))
+        });
+        if lexical || canonical {
+            return Err(unsupported(format!(
+                "[runners.cloud].key_file = {value} lies in installer-managed {}; adopt does not use a key it will create, rewrite or remove",
+                root.display()
+            )));
+        }
     }
     Ok(())
 }
@@ -846,6 +933,17 @@ pub fn render_hub_toml(native: &NativeInstall, v: &Version) -> String {
         gotify.insert(
             "token_file".into(),
             toml::Value::String(token.display().to_string()),
+        );
+    }
+    // Ключ облачных раннеров лежит в личном каталоге установщика и монтируется только
+    // хабу: нативный путь в контейнере не существует, а публиковать его каталог нельзя.
+    if native.cloud_key.is_some()
+        && let Some(toml::Value::Table(runners)) = doc.get_mut("runners")
+        && let Some(toml::Value::Table(cloud)) = runners.get_mut("cloud")
+    {
+        cloud.insert(
+            "key_file".into(),
+            toml::Value::String(crate::render::HUB_CLOUD_KEY.into()),
         );
     }
     // Диктовка включается, только если каталог сокета есть на хосте: путь на
@@ -1174,25 +1272,260 @@ weekly_reserve_pct = 95
     }
 
     #[test]
-    fn unmounted_settings_are_refused_by_name() {
-        for (extra, needle) in [
-            (
-                "\n[runners.cloud]\nkey_file = \"cloud.key\"\n",
-                "[runners.cloud].key_file",
-            ),
-            (
-                "\n[deployment]\nstarted_file = \"started-at\"\n",
-                "[deployment].started_file",
-            ),
-        ] {
+    fn a_relative_cloud_key_file_is_carried_into_the_installer_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        write(
+            &root.join("etc/canterlot/cloud.key"),
+            "{\"synthetic\":\"cloud-key-bytes\"}",
+        );
+        let text = fs::read_to_string(&config).unwrap()
+            + "\n[runners.cloud]\nprovider = \"yandex\"\nkey_file = \"cloud.key\"\nfolder_id = \"synthetic-folder\"\n";
+        fs::write(&config, text).unwrap();
+
+        let got = read(&layout(root)).unwrap();
+        let doc: toml::Table =
+            toml::from_str(&render_hub_toml(&got, &Version::parse("2.0.0").unwrap())).unwrap();
+        assert_eq!(
+            doc["runners"]["cloud"]["key_file"].as_str(),
+            Some("/etc/canterlot/cloud/key.json")
+        );
+        assert_eq!(
+            doc["runners"]["cloud"]["folder_id"].as_str(),
+            Some("synthetic-folder")
+        );
+    }
+
+    #[test]
+    fn an_absolute_cloud_key_file_keeps_its_source_but_renders_the_installer_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let source = root.join("synthetic-keys/cloud-key.json");
+        write(&source, "{\"synthetic\":\"absolute\"}");
+        let text = fs::read_to_string(&config).unwrap()
+            + &format!(
+                "\n[runners.cloud]\nprovider = \"yandex\"\nkey_file = \"{}\"\n",
+                source.display()
+            );
+        fs::write(&config, text).unwrap();
+
+        let got = read(&layout(root)).unwrap();
+        assert_eq!(
+            got.cloud_key.as_ref().map(|k| k.path()),
+            Some(source.as_path())
+        );
+        let doc: toml::Table =
+            toml::from_str(&render_hub_toml(&got, &Version::parse("2.0.0").unwrap())).unwrap();
+        assert_eq!(
+            doc["runners"]["cloud"]["key_file"].as_str(),
+            Some("/etc/canterlot/cloud/key.json")
+        );
+        // Нативный абсолютный путь в контейнере не существует: он не остаётся в файле.
+        assert!(
+            !doc["runners"]["cloud"]["key_file"]
+                .as_str()
+                .unwrap()
+                .contains(&source.display().to_string())
+        );
+    }
+
+    #[test]
+    fn a_cloud_key_symlink_is_refused_without_reading_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let target = root.join("synthetic-target.json");
+        write(&target, "{\"synthetic\":\"must-not-be-copied\"}");
+        std::os::unix::fs::symlink(&target, root.join("etc/canterlot/cloud.key")).unwrap();
+        let text =
+            fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+        fs::write(&config, text).unwrap();
+
+        let err = read(&layout(root)).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("[runners.cloud].key_file"), "{text}");
+        assert!(text.contains("symbolic link"), "{text}");
+        assert!(!text.contains("must-not-be-copied"), "{text}");
+    }
+
+    #[test]
+    fn a_cloud_key_that_is_not_a_regular_file_is_refused_by_name() {
+        for (name, make) in [("a directory", 0), ("a fifo", 1)] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let config = native(root);
-            let text = fs::read_to_string(&config).unwrap() + extra;
+            let path = root.join("etc/canterlot/cloud.key");
+            if make == 0 {
+                fs::create_dir(&path).unwrap();
+            } else {
+                let fifo = std::process::Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap();
+                assert!(fifo.success());
+            }
+            let text = fs::read_to_string(&config).unwrap()
+                + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
             fs::write(&config, text).unwrap();
             let err = read(&layout(root)).unwrap_err();
-            assert!(err.to_string().contains(needle), "{needle}: {err}");
+            let text = err.to_string();
+            assert!(text.contains("[runners.cloud].key_file"), "{name}: {text}");
+            assert!(text.contains("not a regular file"), "{name}: {text}");
         }
+    }
+
+    #[test]
+    fn a_cloud_key_inside_an_installer_managed_area_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let cases = [
+            root.join("etc/canterlot/cloud-key/key.json"),
+            root.join("etc/canterlot/hub/foreign.key"),
+            root.join("etc/canterlot/attachments/foreign.key"),
+            root.join("var/lib/canterlot/backups/foreign.key"),
+        ];
+        let original = fs::read_to_string(&config).unwrap();
+        for source in cases {
+            write(&source, "{\"synthetic\":\"managed\"}");
+            let text = original.clone()
+                + &format!("\n[runners.cloud]\nkey_file = \"{}\"\n", source.display());
+            fs::write(&config, text).unwrap();
+            let err = read(&layout(root)).unwrap_err();
+            assert!(
+                err.to_string().contains("installer-managed"),
+                "{}: {err}",
+                source.display()
+            );
+            fs::remove_file(&source).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_symlink_in_the_cloud_key_path_is_refused_before_it_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let target = root.join("var/lib/canterlot/cloud/key.json");
+        write(&target, "{\"synthetic\":\"aliased\"}");
+        std::os::unix::fs::symlink(
+            root.join("var/lib/canterlot"),
+            root.join("etc/canterlot/key-alias"),
+        )
+        .unwrap();
+        let text = fs::read_to_string(&config).unwrap()
+            + "\n[runners.cloud]\nkey_file = \"key-alias/cloud/key.json\"\n";
+        fs::write(&config, text).unwrap();
+        let err = read(&layout(root)).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("symbolic link"), "{text}");
+        assert!(!text.contains("aliased"), "{text}");
+    }
+
+    #[test]
+    fn a_hard_linked_cloud_key_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let source = root.join("etc/canterlot/cloud.key");
+        let alias = root.join("etc/canterlot/cloud.alias");
+        write(&source, "{\"synthetic\":\"hardlink\"}");
+        fs::hard_link(&source, &alias).unwrap();
+        let text =
+            fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+        fs::write(&config, text).unwrap();
+        let err = read(&layout(root)).unwrap_err();
+        assert!(err.to_string().contains("multiple hard links"), "{err}");
+    }
+
+    #[test]
+    fn cloud_key_debug_never_prints_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        write(
+            &root.join("etc/canterlot/cloud.key"),
+            "{\"synthetic\":\"debug-secret\"}",
+        );
+        let text =
+            fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+        fs::write(&config, text).unwrap();
+        let got = read(&layout(root)).unwrap();
+        let text = format!("{:?}", got.cloud_key.as_ref().unwrap());
+        assert!(!text.contains("debug-secret"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+        let whole = format!("{got:?}");
+        assert!(!whole.contains("debug-secret"), "{whole}");
+    }
+
+    #[test]
+    fn a_cloud_key_in_the_service_data_parent_is_not_broadly_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let source = root.join("var/lib/canterlot/yandex-key.json");
+        write(&source, "{\"synthetic\":\"service-owned\"}");
+        let text = fs::read_to_string(&config).unwrap()
+            + &format!("\n[runners.cloud]\nkey_file = \"{}\"\n", source.display());
+        fs::write(&config, text).unwrap();
+        let got = read(&layout(root)).unwrap();
+        assert_eq!(
+            got.cloud_key.as_ref().map(|k| k.path()),
+            Some(source.as_path())
+        );
+    }
+
+    #[test]
+    fn a_missing_cloud_key_is_refused_before_any_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let text = fs::read_to_string(&config).unwrap()
+            + "\n[runners.cloud]\nkey_file = \"missing-cloud.key\"\n";
+        fs::write(&config, text).unwrap();
+        let err = read(&layout(root)).unwrap_err();
+        assert!(
+            err.to_string().contains("native_cloud_key_missing"),
+            "{err}"
+        );
+        assert!(
+            err.to_string().contains("missing-cloud.key"),
+            "the setting is named: {err}"
+        );
+    }
+
+    #[test]
+    fn fingerprint_covers_the_cloud_key_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let key = root.join("etc/canterlot/cloud.key");
+        write(&key, "{\"synthetic\":\"one\"}");
+        let text =
+            fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+        fs::write(&config, text).unwrap();
+
+        let first = read(&layout(root)).unwrap().fingerprint();
+        write(&key, "{\"synthetic\":\"two\"}");
+        let second = read(&layout(root)).unwrap().fingerprint();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn a_started_file_is_still_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let text = fs::read_to_string(&config).unwrap()
+            + "\n[deployment]\nstarted_file = \"started-at\"\n";
+        fs::write(&config, text).unwrap();
+        let err = read(&layout(root)).unwrap_err();
+        assert!(
+            err.to_string().contains("[deployment].started_file"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -25,6 +25,9 @@ pub const CADDY_IMAGE: &str = "caddy:2";
 pub const COMPOSE_SUBNET: &str = "172.30.231.0/24";
 pub const HUB_UID: u32 = 980;
 pub const HUB_GID: u32 = 980;
+/// Куда монтируется ключ облачных раннеров, принятый при переносе: только в службу `hub`,
+/// только на чтение. Путь не совпадает с нативным, поэтому исходный файл не публикуется.
+pub const HUB_CLOUD_KEY: &str = "/etc/canterlot/cloud/key.json";
 pub const DEFAULT_GRPC_PORT: u16 = 7443;
 /// Порт, на котором внутренний Caddy в режиме `external` ждёт внешний прокси.
 pub const EXTERNAL_BACKEND_PORT: u16 = 8080;
@@ -137,12 +140,27 @@ fn mount_scalar(host: &Path, container: &Path, read_only: bool) -> String {
     format!("\"{escaped}\"")
 }
 
-fn hub_volumes(out: &mut String, s: &InstallState, release: &str, manifest_rw: bool) {
+fn hub_volumes(
+    out: &mut String,
+    s: &InstallState,
+    release: &str,
+    manifest_rw: bool,
+    cloud_key: bool,
+) {
     let manifest = if manifest_rw { "" } else { ":ro" };
     let _ = write!(
         out,
         "    volumes:\n      - {release}:/opt/canterlot/hub/current:ro\n      - /etc/canterlot/hub:/etc/canterlot/hub:ro\n      - /etc/canterlot/manifest:/etc/canterlot/manifest{manifest}\n      - /var/lib/canterlot/hub:/var/lib/canterlot/hub\n"
     );
+    // Ключ облачных раннеров видит только служба `hub`: `hub-init` его не получает, а
+    // Caddy и postgres не монтируют ни каталог, ни файл.
+    if cloud_key && let Some(key) = &s.cloud_key_file {
+        let _ = writeln!(
+            out,
+            "      - {}",
+            mount_scalar(key, Path::new(HUB_CLOUD_KEY), true)
+        );
+    }
     // Сокет диктовки живёт в каталоге службы, который пересоздаётся при её рестарте:
     // монтируется каталог, а не файл, иначе после рестарта в контейнере остался бы старый.
     if let Some(socket) = &s.speech_socket
@@ -204,7 +222,7 @@ pub fn render_compose(s: &InstallState, v: &Version) -> String {
     if let Some(gid) = s.speech_gid.filter(|gid| *gid != s.hub_gid) {
         let _ = write!(out, "    group_add:\n      - \"{gid}\"\n");
     }
-    hub_volumes(&mut out, s, &release, false);
+    hub_volumes(&mut out, s, &release, false, true);
     let _ = write!(
         out,
         "    ports:\n      - \"{}\"\n    networks:\n      - canterlot\n",
@@ -219,7 +237,7 @@ pub fn render_compose(s: &InstallState, v: &Version) -> String {
     if let Some(gid) = s.speech_gid.filter(|gid| *gid != s.hub_gid) {
         let _ = write!(out, "    group_add:\n      - \"{gid}\"\n");
     }
-    hub_volumes(&mut out, s, &release, true);
+    hub_volumes(&mut out, s, &release, true, false);
     out.push_str("    networks:\n      - canterlot\n");
     // Каталог Caddyfile монтируется целиком: атомарная замена файла меняет inode,
     // и смонтированный по отдельности файл остался бы старым.

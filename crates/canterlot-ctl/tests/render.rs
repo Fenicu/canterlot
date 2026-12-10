@@ -6,7 +6,7 @@ use std::{
 use canterlot_ctl::{
     cli::{TlsMode, Version},
     render::{
-        csp_for_origin, render_caddyfile, render_compose, render_compose_fenced,
+        HUB_CLOUD_KEY, csp_for_origin, render_caddyfile, render_compose, render_compose_fenced,
         render_front_block, render_hub_toml, render_worker_toml, render_worker_unit,
     },
     state::{Components, InstallState},
@@ -50,6 +50,9 @@ fn state(mode: TlsMode) -> InstallState {
         attachments_dir: None,
         geoip_dir: None,
         notify_token_file: None,
+        cloud_key_file: None,
+        cloud_key_receipt: None,
+        cloud_key_dir_created: false,
         manifest_dir: None,
         hub_uid: 980,
         hub_gid: 980,
@@ -202,6 +205,57 @@ fn dictation_renders_only_with_a_native_socket_for_hubs_that_know_it() {
     }
     let newer = render_hub_toml(&s, &Version::parse("1.34.0").unwrap());
     assert!(newer.contains("[dictation]"), "{newer}");
+}
+
+/// Ключ облачных раннеров видит только `hub`; повторная отрисовка (установка, обновление,
+/// файл ограждения) сохраняет это монтирование.
+#[test]
+fn cloud_key_mount_survives_regeneration_and_stays_on_the_hub() {
+    let mut s = state(TlsMode::External);
+    assert!(
+        !render_compose(&s, &Version::parse("2.0.0").unwrap()).contains(HUB_CLOUD_KEY),
+        "an installation without a native cloud key must not gain a mount"
+    );
+    s.cloud_key_file = Some(PathBuf::from("/etc/canterlot/cloud-key/key.json"));
+    let mount = "      - \"/etc/canterlot/cloud-key/key.json:/etc/canterlot/cloud/key.json:ro\"\n";
+    for version in ["2.0.0", "2.1.0"] {
+        let text = render_compose(&s, &Version::parse(version).unwrap());
+        assert_eq!(text.matches(mount).count(), 1, "{version}: {text}");
+        let hub = text.find("  hub:\n").unwrap();
+        let init = text.find("  hub-init:\n").unwrap();
+        assert!(text[hub..init].contains(mount), "{version}: {text}");
+        assert!(!text[init..].contains(mount), "{version}: {text}");
+    }
+    // Ограждение меняет только публикацию портов и перезапуск; базовое монтирование
+    // остаётся, иначе проба нового хаба осталась бы без ключа.
+    let fenced = render_compose_fenced();
+    assert!(!fenced.contains(HUB_CLOUD_KEY), "{fenced}");
+    assert!(render_compose(&s, &Version::parse("2.0.0").unwrap()).contains(mount));
+}
+
+#[test]
+fn cloud_key_mount_is_quoted_and_read_only() {
+    let mut s = state(TlsMode::External);
+    s.cloud_key_file = Some(PathBuf::from("/srv/keys with space/$cloud.json"));
+    let text = render_compose(&s, &Version::parse("2.0.0").unwrap());
+    assert!(
+        text.contains(
+            "      - \"/srv/keys with space/$$cloud.json:/etc/canterlot/cloud/key.json:ro\"\n"
+        ),
+        "{text}"
+    );
+    for line in text.lines().filter(|l| l.trim_start().starts_with("- \"")) {
+        assert!(line.trim_end().ends_with('"'), "{line}");
+    }
+}
+
+#[test]
+fn cloud_key_survives_state_serialization() {
+    let mut s = state(TlsMode::External);
+    s.cloud_key_file = Some(PathBuf::from("/etc/canterlot/cloud-key/key.json"));
+    let text = toml::to_string(&s).unwrap();
+    let back: InstallState = toml::from_str(&text).unwrap();
+    assert_eq!(back.cloud_key_file, s.cloud_key_file);
 }
 
 #[test]

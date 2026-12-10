@@ -28,6 +28,68 @@ pub struct Components {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CloudKeyReceipt {
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub sha256: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    #[serde(default)]
+    pub ctime: i64,
+    #[serde(default)]
+    pub ctime_nsec: i64,
+    #[serde(default)]
+    pub mtime: i64,
+    #[serde(default)]
+    pub mtime_nsec: i64,
+}
+
+impl CloudKeyReceipt {
+    /// Совпадает ли текущий файл с записанным созданием по метаданным, без чтения
+    /// содержимого. Идентичность включает inode и времена изменения: подмена другим
+    /// файлом с теми же правами не считается прежней копией.
+    pub fn matches_metadata(&self, meta: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.file_type().is_file()
+            && meta.dev() == self.device
+            && meta.ino() == self.inode
+            && meta.len() == self.size
+            && meta.uid() == self.uid
+            && meta.gid() == self.gid
+            && (meta.mode() & 0o777) == self.mode
+            && meta.ctime() == self.ctime
+            && meta.ctime_nsec() == self.ctime_nsec
+            && meta.mtime() == self.mtime
+            && meta.mtime_nsec() == self.mtime_nsec
+    }
+
+    /// То же с проверкой содержимого. Метаданные проверяются отдельно до чтения.
+    pub fn matches(&self, meta: &std::fs::Metadata, sha256: &str) -> bool {
+        self.matches_metadata(meta) && sha256 == self.sha256
+    }
+
+    /// Снимок текущего файла после проверки его содержимого.
+    pub fn of(meta: &std::fs::Metadata, sha256: String) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            sha256,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode() & 0o777,
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct InstallState {
     pub format: u32,
     #[serde(default)]
@@ -73,6 +135,19 @@ pub struct InstallState {
     /// Файл ключа уведомлений (Gotify), смонтированный только на чтение.
     #[serde(default)]
     pub notify_token_file: Option<PathBuf>,
+    /// Копия ключа облачных раннеров, принятая из нативной установки. Лежит в личном
+    /// каталоге установщика и монтируется только хабу, на чтение. Сам по себе путь не
+    /// доказывает создание: доказательство — `cloud_key_receipt`.
+    #[serde(default)]
+    pub cloud_key_file: Option<PathBuf>,
+    /// Подтверждение фактически созданной копии ключа: устройство, inode, размер, хеш,
+    /// владелец и права. Без него существующий файл не перезаписывается и не удаляется.
+    #[serde(default)]
+    pub cloud_key_receipt: Option<CloudKeyReceipt>,
+    /// Каталог `cloud-key` создан этой установкой. Только тогда `--purge` может убрать
+    /// его пустым; чужой или неустановленный каталог не удаляется.
+    #[serde(default)]
+    pub cloud_key_dir_created: bool,
     /// Каталог внешнего манифеста, записанный установкой: проверяется против раскладки.
     #[serde(default)]
     pub manifest_dir: Option<PathBuf>,
@@ -210,6 +285,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(classify_hub(&layout).unwrap(), HostClass::NativeInstall);
+    }
+
+    #[test]
+    fn a_state_written_before_the_cloud_key_field_still_loads() {
+        let state: InstallState =
+            toml::from_str("format = 1\nhub_uid = 980\nhub_gid = 980\n").unwrap();
+        assert_eq!(state.cloud_key_file, None);
+        assert_eq!(state.cloud_key_receipt, None);
+        assert!(state.adopted_paths.is_empty());
     }
 
     #[test]

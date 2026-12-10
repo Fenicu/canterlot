@@ -13,7 +13,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
@@ -28,6 +28,7 @@ use canterlot_ctl::{
     layout::Layout,
     ops::{self, OpKind, OpResult, Traffic},
     release::ReleaseSource,
+    render::HUB_CLOUD_KEY,
     runner::{Cmd, FakeRunner, Output, Runner},
     state::InstallState,
     web,
@@ -173,6 +174,9 @@ struct World {
     migrations_manifest: Option<String>,
     /// Сколько таблиц успело залиться, если `pg_restore` убивают посреди работы.
     restore_stop_after: Option<usize>,
+    /// Новые байты ключа, которые подменяют источник при следующем `chmod manifest`
+    /// (конец подготовки): так проверяется поворот между prepare и fence в одной команде.
+    rotate_cloud_key_on_chmod: Option<Vec<u8>>,
 }
 
 impl World {
@@ -206,6 +210,7 @@ impl World {
             other_databases: Vec::new(),
             migrations_manifest: None,
             restore_stop_after: None,
+            rotate_cloud_key_on_chmod: None,
         }
     }
 
@@ -320,6 +325,12 @@ impl World {
     }
 
     fn handle(&mut self, cmd: &Cmd) -> Option<Output> {
+        if self.rotate_cloud_key_on_chmod.is_some() && cmd.program == "chmod" && has(cmd, &["0640"])
+        {
+            let bytes = self.rotate_cloud_key_on_chmod.take().unwrap();
+            fs::write(self.layout.root.join("etc/canterlot/cloud.key"), &bytes).unwrap();
+            self.events.push("cloud key rotated".into());
+        }
         match cmd.program.as_str() {
             "df" => ok("Avail\n999999999999\n"),
             "chown" => {
@@ -1265,6 +1276,11 @@ impl Fixture {
         fs::create_dir_all(&root).unwrap();
         let layout = Layout::new(root.clone(), None);
         assert!(native(&root).is_file());
+        // Раскладка нативной установки: /etc и /etc/canterlot — обычные 0755, как на
+        // хосте; временный корень создаёт их с umask группы.
+        for path in [root.join("etc"), root.join("etc/canterlot")] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let world = Arc::new(Mutex::new(World::new(layout.clone())));
         let runner = world_runner(world.clone());
         Self {
@@ -1438,6 +1454,523 @@ async fn prepare_copies_secrets_and_tls_unchanged() {
         compose.contains("      - \"192.0.2.10:7443:7443\"\n"),
         "{compose}"
     );
+}
+
+#[tokio::test]
+async fn prepare_stages_the_cloud_key_privately_for_the_hub_only() {
+    const KEY: &str = "{\"synthetic\":\"cloud-key-bytes\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text = fs::read_to_string(&config).unwrap()
+        + "\n[runners.cloud]\nprovider = \"yandex\"\nkey_file = \"cloud.key\"\nfolder_id = \"synthetic-folder\"\n";
+    fs::write(&config, text).unwrap();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded());
+
+    // Копия в личном каталоге установщика: байт-в-байт, только чтение группе хаба.
+    let staged = fx.layout.cloud_key();
+    assert_eq!(fs::read(&staged).unwrap(), KEY.as_bytes());
+    let mode = fs::metadata(&staged).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o400, "{:o}", mode);
+    // Права и владелец нативного файла не меняются.
+    assert_eq!(
+        fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert_eq!(state.cloud_key_file.as_deref(), Some(staged.as_path()));
+    assert_eq!(
+        fx.world().owners.get(&staged),
+        Some(&(980, 980)),
+        "only the hub account and its group own the copy"
+    );
+
+    // Нативная конфигурация сохранена, путь заменён на контейнерный.
+    let hub_text = fs::read_to_string(fx.layout.hub_etc().join("hub.toml")).unwrap();
+    let hub_doc: toml::Table = toml::from_str(&hub_text).unwrap();
+    assert_eq!(
+        hub_doc["runners"]["cloud"]["key_file"].as_str(),
+        Some(HUB_CLOUD_KEY)
+    );
+    assert_eq!(
+        hub_doc["runners"]["cloud"]["folder_id"].as_str(),
+        Some("synthetic-folder")
+    );
+    assert!(!hub_text.contains(KEY), "{hub_text}");
+    assert!(
+        !hub_text.contains(&source.display().to_string()),
+        "{hub_text}"
+    );
+
+    // Монтирование ровно одно и только у службы hub: hub-init, Caddy и postgres
+    // ключа не видят.
+    let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    let mount = format!("      - \"{}:{}:ro\"\n", staged.display(), HUB_CLOUD_KEY);
+    assert_eq!(compose.matches(&mount).count(), 1, "{compose}");
+    let hub_start = compose.find("  hub:\n").unwrap();
+    let init_start = compose.find("  hub-init:\n").unwrap();
+    assert!(compose[hub_start..init_start].contains(&mount), "{compose}");
+    assert!(
+        !compose[init_start..].contains(&mount),
+        "hub-init must not receive the key:\n{compose}"
+    );
+    assert!(
+        !compose.contains(&source.display().to_string()),
+        "{compose}"
+    );
+    assert!(!compose.contains(KEY), "{compose}");
+
+    // Содержимое не попадает ни в запись операции, ни в отчёт.
+    let record = serde_json::to_string(&report.record).unwrap();
+    assert!(!record.contains(KEY), "{record}");
+    assert!(!report.to_string().contains(KEY), "{report}");
+
+    // Пропавшая между подготовкой и окном копия перезаписывается из сверенного
+    // источника до остановки нативного хаба.
+    fs::remove_file(&staged).unwrap();
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.phase, "awaiting_admit");
+    assert_eq!(fs::read(&staged).unwrap(), KEY.as_bytes());
+    assert_eq!(
+        fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert_eq!(fx.world().owners.get(&staged), Some(&(980, 980)));
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let receipt = state.cloud_key_receipt.expect("a receipt after fencing");
+    assert_eq!(
+        receipt.inode,
+        fs::metadata(&staged).unwrap().ino(),
+        "the receipt must name the copy that is actually mounted"
+    );
+}
+
+#[tokio::test]
+async fn a_changed_cloud_key_stops_the_window_before_native_downtime() {
+    const KEY: &str = "{\"synthetic\":\"cloud-key-one\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+    fx.run(AdoptPhase::Prepare).await;
+
+    write(&source, "{\"synthetic\":\"cloud-key-two\"}");
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    assert!(
+        matches!(err, CtlError::NativeConfigChanged(_)),
+        "expected a fingerprint refusal, got {err:?}"
+    );
+    // Окно не началось: нативный хаб не остановлен, обслуживание не включено.
+    assert!(!fx.world().maint(), "maintenance must not be set");
+    assert!(
+        !fx.events().iter().any(|e| e.contains("systemctl stop")),
+        "{:?}",
+        fx.events()
+    );
+    // Копия установщика осталась прежней: подменять её исподтишка нельзя.
+    assert_eq!(fs::read(fx.layout.cloud_key()).unwrap(), KEY.as_bytes());
+}
+
+#[tokio::test]
+async fn a_failed_native_readability_check_changes_no_installer_files() {
+    const KEY: &str = "{\"synthetic\":\"unreadable-by-native\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    // Владелец не записан: `runuser test -r` от нативной учётной записи должен отказать.
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string().contains("runuser test -r cloud key"),
+        "expected the native-readability refusal, got {err:?}"
+    );
+    assert!(!fx.layout.cloud_key().exists());
+    assert!(!fx.layout.hub_etc().join("hub.toml").exists());
+    assert!(!fx.world().maint());
+}
+
+#[tokio::test]
+async fn an_unsafe_cloud_key_destination_is_refused_without_touching_it() {
+    const KEY: &str = "{\"synthetic\":\"destination-guard\"}";
+    for (with_file, want) in [
+        (false, "cloud_key_dir_unsafe"),
+        (true, "cloud_key_destination_unsafe"),
+    ] {
+        let fx = Fixture::new();
+        let native = fx.layout.root.join("etc/canterlot");
+        let source = native.join("cloud.key");
+        write(&source, KEY);
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        fx.world()
+            .owners
+            .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+        let config = native.join("hub.toml");
+        let text =
+            fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+        fs::write(&config, text).unwrap();
+
+        let dir = fx.layout.cloud_key_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(
+            &dir,
+            fs::Permissions::from_mode(if with_file { 0o700 } else { 0o755 }),
+        )
+        .unwrap();
+        if with_file {
+            let foreign = dir.join("key.json");
+            write(&foreign, "{\"synthetic\":\"foreign-file\"}");
+            fs::set_permissions(&foreign, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let before_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+
+        let err = fx.run_err(AdoptPhase::Prepare).await;
+        assert!(err.to_string().contains(want), "want {want}, got {err:?}");
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            before_mode,
+            "preexisting directory permissions must not change"
+        );
+        if with_file {
+            let foreign = dir.join("key.json");
+            assert_eq!(
+                fs::read_to_string(&foreign).unwrap(),
+                "{\"synthetic\":\"foreign-file\"}"
+            );
+            assert_eq!(
+                fs::metadata(&foreign).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        } else {
+            assert!(!dir.join("key.json").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn key_rotation_during_a_combined_run_refuses_before_maintenance() {
+    const KEY: &str = "{\"synthetic\":\"combined-old\"}";
+    const ROTATED: &str = "{\"synthetic\":\"combined-new\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+    // Подмена в конце подготовки: одна команда `adopt` уже прошла prepare и идёт к fence.
+    fx.world().rotate_cloud_key_on_chmod = Some(ROTATED.as_bytes().to_vec());
+
+    let err = fx.run_err(AdoptPhase::Run).await;
+    assert!(
+        matches!(err, CtlError::NativeConfigChanged(_)),
+        "expected a fence-time refusal, got {err:?}"
+    );
+    assert!(fx.events().iter().any(|e| e == "cloud key rotated"));
+    assert!(!fx.world().maint(), "maintenance must not be set");
+    assert!(
+        !fx.events().iter().any(|e| e.contains("systemctl stop")),
+        "{:?}",
+        fx.events()
+    );
+    // В контейнер пошла бы ровно проверенная копия, но окно не началось: старая.
+    assert_eq!(fs::read(fx.layout.cloud_key()).unwrap(), KEY.as_bytes());
+}
+
+#[tokio::test]
+async fn abort_removes_only_a_copy_that_still_matches_its_receipt() {
+    const KEY: &str = "{\"synthetic\":\"abort-copy\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.layout.cloud_key();
+    assert!(staged.is_file());
+
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded());
+    assert!(!staged.exists(), "abort must remove the recorded copy");
+
+    // Подменённая после записи копия уже не совпадает с подтверждением: возврат её не
+    // удаляет, а называет ручной шаг.
+    let replacement = b"{\"synthetic\":\"replacement\"}";
+    fx.run(AdoptPhase::Prepare).await;
+    assert!(staged.is_file());
+    let replacement_path = staged.with_extension("replacement");
+    write(&replacement_path, replacement);
+    fs::set_permissions(&replacement_path, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::rename(&replacement_path, &staged).unwrap();
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded());
+    assert_eq!(fs::read(&staged).unwrap(), replacement);
+    assert!(
+        report.record.details.warnings.iter().any(|w| {
+            w.contains("differs from the recorded creation")
+                && w.contains(&staged.display().to_string())
+        }),
+        "{:?}",
+        report.record.details.warnings
+    );
+}
+
+#[tokio::test]
+async fn an_unrecorded_destination_survives_prepare_failure_byte_for_byte() {
+    const PREEXISTING: &[u8] = b"{\"synthetic\":\"unrecorded-but-looks-own\"}";
+    const KEY: &str = "{\"synthetic\":\"native-key\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+
+    // Файл с «правильными» правами, владельцем и каталогом, но без записи о создании.
+    let dir = fx.layout.cloud_key_dir();
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let staged = fx.layout.cloud_key();
+    write(&staged, PREEXISTING);
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o400)).unwrap();
+    let inode = fs::metadata(&staged).unwrap().ino();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string().contains("no record of creating it"),
+        "expected provenance refusal, got {err:?}"
+    );
+    assert_eq!(fs::read(&staged).unwrap(), PREEXISTING);
+    assert_eq!(
+        fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert_eq!(fs::metadata(&staged).unwrap().ino(), inode);
+}
+
+#[tokio::test]
+async fn a_recorded_no_key_copy_is_removed_by_the_next_prepare() {
+    const KEY: &str = "{\"synthetic\":\"recorded-no-key\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.layout.cloud_key();
+    assert!(staged.is_file());
+
+    // Завершаем операцию без abort: файл и подтверждение в install.toml остаются.
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    ops::finish(
+        &fx.layout.ops_dir(),
+        &mut rec,
+        OpResult::FailedBeforeChange {
+            reason: "synthetic stop before the window".into(),
+        },
+    )
+    .unwrap();
+    let config_text = fs::read_to_string(&config)
+        .unwrap()
+        .replace("\n[runners.cloud]\nkey_file = \"cloud.key\"\n", "");
+    fs::write(&config, config_text).unwrap();
+    fs::remove_file(&source).unwrap();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded());
+    assert!(
+        !staged.exists(),
+        "a still-matching recorded copy is removed"
+    );
+}
+
+#[tokio::test]
+async fn key_storage_does_not_depend_on_the_native_data_tree() {
+    const KEY: &str = "{\"synthetic\":\"outside-data-tree\"}";
+    let fx = Fixture::new();
+    // Нативный каталог данных принадлежит службе и закрыт 0700; в синтетике он хотя бы
+    // недоверенный по правам. Новая копия не должна ни читать его, ни чинить.
+    let data = fx.layout.root.join("var/lib/canterlot");
+    fs::create_dir_all(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o777)).unwrap();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    let staged = fx.layout.cloud_key();
+    assert!(staged.starts_with(fx.layout.root.join("etc/canterlot")));
+    assert_eq!(fs::read(&staged).unwrap(), KEY.as_bytes());
+    assert_eq!(
+        fs::metadata(&data).unwrap().permissions().mode() & 0o777,
+        0o777,
+        "the native data parent must not be changed"
+    );
+}
+
+#[tokio::test]
+async fn a_no_key_prepare_neither_creates_the_key_directory_nor_inspects_the_data_parent() {
+    let fx = Fixture::new();
+    let data = fx.layout.root.join("var/lib/canterlot");
+    fs::create_dir_all(&data).unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(
+        !fx.layout.cloud_key_dir().exists(),
+        "no-key adoption must not create private key storage"
+    );
+    assert_eq!(
+        fs::metadata(&data).unwrap().permissions().mode() & 0o777,
+        0o777
+    );
+}
+
+#[tokio::test]
+async fn a_root_owned_config_parent_at_0750_is_accepted() {
+    const KEY: &str = "{\"synthetic\":\"trusted-parent\"}";
+    let fx = Fixture::new();
+    let config_parent = fx.layout.root.join("etc/canterlot");
+    fs::set_permissions(&config_parent, fs::Permissions::from_mode(0o750)).unwrap();
+    let source = config_parent.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = config_parent.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(
+        fs::metadata(&config_parent).unwrap().permissions().mode() & 0o777,
+        0o750,
+        "the config parent must not be changed"
+    );
+    assert!(fx.layout.cloud_key().is_file());
+}
+
+#[tokio::test]
+async fn a_preexisting_empty_key_directory_is_left_by_purge() {
+    let fx = Fixture::new();
+    let dir = fx.layout.cloud_key_dir();
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Подготовка без ключа не должна присвоить существующий каталог.
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(!fx.layout.cloud_key().exists());
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert!(!state.cloud_key_dir_created);
+    let (_, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(dir.is_dir(), "an unrecorded preexisting directory stays");
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == dir && item.reason.contains("not created by this installer")),
+        "{manual:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_same_file_retry_carries_the_persisted_receipt() {
+    const KEY: &str = "{\"synthetic\":\"same-file-retry\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+    fx.run(AdoptPhase::Prepare).await;
+    let inode = fs::metadata(fx.layout.cloud_key()).unwrap().ino();
+
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    ops::finish(
+        &fx.layout.ops_dir(),
+        &mut rec,
+        OpResult::FailedBeforeChange {
+            reason: "synthetic stop before the window".into(),
+        },
+    )
+    .unwrap();
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert_eq!(
+        state
+            .cloud_key_receipt
+            .as_ref()
+            .map(|receipt| receipt.inode),
+        Some(inode),
+        "the unchanged copy keeps its persisted receipt"
+    );
+    assert_eq!(fs::metadata(fx.layout.cloud_key()).unwrap().ino(), inode);
 }
 
 #[tokio::test]
@@ -2389,6 +2922,128 @@ async fn purge_never_removes_paths_adopted_from_the_native_install() {
             .join("etc/canterlot/attachments/file.bin")
             .is_file()
     );
+}
+
+#[tokio::test]
+async fn purge_removes_only_the_installers_cloud_key_copy() {
+    const KEY: &str = "{\"synthetic\":\"purge-copy\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.layout.cloud_key();
+    assert!(staged.is_file());
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (_, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!staged.exists(), "purge must remove the installer copy");
+    assert!(source.is_file(), "the native key is not removed");
+    assert!(!manual.iter().any(|item| item.path == staged), "{manual:?}");
+}
+
+#[tokio::test]
+async fn purge_keeps_foreign_files_next_to_the_cloud_key() {
+    const KEY: &str = "{\"synthetic\":\"purge-foreign\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+    fx.run(AdoptPhase::Prepare).await;
+    let dir = fx.layout.cloud_key_dir();
+    let foreign = dir.join("foreign.txt");
+    write(&foreign, "not the installer's");
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (_, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(foreign.is_file(), "a foreign file must not be removed");
+    assert!(
+        dir.is_dir(),
+        "the directory is retained with foreign content"
+    );
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == dir && item.reason.contains("not proven to belong")),
+        "{manual:?}"
+    );
+    assert!(!fx.layout.cloud_key().exists());
+}
+
+#[tokio::test]
+async fn purge_never_recurses_into_the_cloud_key_directory_or_its_descendants() {
+    const KEY: &str = "{\"synthetic\":\"purge-descendant\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+    fx.run(AdoptPhase::Prepare).await;
+    let dir = fx.layout.cloud_key_dir();
+    let descendant = dir.join("unrecorded");
+    fs::create_dir(&descendant).unwrap();
+    write(&descendant.join("keep.txt"), "keep");
+
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.created_paths.push(descendant.clone());
+    state.save(&fx.layout).unwrap();
+    let (_, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(descendant.join("keep.txt").is_file());
+    assert!(manual.iter().any(|item| item.path == dir), "{manual:?}");
+}
+
+#[tokio::test]
+async fn purge_blocks_parents_when_removing_the_empty_key_directory_fails() {
+    const KEY: &str = "{\"synthetic\":\"purge-rmdir-error\"}";
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("cloud.key");
+    write(&source, KEY);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(source.clone(), (NATIVE_UID, NATIVE_GID));
+    let config = native.join("hub.toml");
+    let text =
+        fs::read_to_string(&config).unwrap() + "\n[runners.cloud]\nkey_file = \"cloud.key\"\n";
+    fs::write(&config, text).unwrap();
+    fx.run(AdoptPhase::Prepare).await;
+    let dir = fx.layout.cloud_key_dir();
+    let parent = native.clone();
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.created_paths.push(parent.clone());
+    state.save(&fx.layout).unwrap();
+    // Удаление пустого каталога требует записи в родителя; без неё rmdir падает, а
+    // очистка обязана оставить родителя и назвать ручной шаг.
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+    let (_, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(dir.is_dir());
+    assert!(parent.is_dir(), "a parent with uncertain residue stays");
+    assert!(manual.iter().any(|item| item.path == dir), "{manual:?}");
 }
 
 #[tokio::test]

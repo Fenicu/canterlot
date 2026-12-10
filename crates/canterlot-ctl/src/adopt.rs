@@ -38,7 +38,7 @@ use crate::{
     render::{self, EXTERNAL_BACKEND_PORT},
     runner::{Cmd, Runner},
     stack::{cmd, compose, psql, run_ok, stdout},
-    state::{self, Components, InstallState},
+    state::{self, CloudKeyReceipt, Components, InstallState},
     web,
 };
 
@@ -372,6 +372,9 @@ fn state_from_native(layout: &Layout, native: &NativeInstall) -> InstallState {
         attachments_dir: Some(native.attachments.clone()),
         geoip_dir: native.geoip.parent().map(Path::to_path_buf),
         notify_token_file: native.notify_token.clone(),
+        cloud_key_file: native.cloud_key.as_ref().map(|_| layout.cloud_key()),
+        cloud_key_receipt: None,
+        cloud_key_dir_created: false,
         manifest_dir: Some(layout.manifest_dir()),
         hub_uid: render::HUB_UID,
         hub_gid: render::HUB_GID,
@@ -394,6 +397,7 @@ fn refreshed_state(
     state.hub_uid = existing.hub_uid;
     state.hub_gid = existing.hub_gid;
     state.created_paths = existing.created_paths.clone();
+    state.cloud_key_dir_created = existing.cloud_key_dir_created;
     state
 }
 
@@ -968,6 +972,11 @@ impl Job<'_> {
     async fn to_native(&self, rec: &mut OpRecord, reason: String) -> Result<(), CtlError> {
         let leftovers = self.return_to_native(rec).await?;
         rec.traffic = Traffic::Admitted;
+        if let Err(err) = self.retire_cloud_key(rec) {
+            rec.details.warnings.push(format!(
+                "cloud key cleanup after returning to native: {err}"
+            ));
+        }
         if leftovers.is_empty() {
             return self.finish(rec, OpResult::FailedBeforeChange { reason });
         }
@@ -1078,6 +1087,28 @@ impl Job<'_> {
 
     async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let source = self.source_identity(rec)?;
+        // Источник ключа перечитывается прямо перед окном. Изменение или пропажа —
+        // прямой отказ до обслуживания и остановки нативного хаба, без возврата через
+        // `to_native`: окно ещё не началось.
+        let native = self.require_native(rec)?;
+        if let Some(expected) = &native.cloud_key {
+            let fresh = expected.reload("[runners.cloud].key_file").map_err(|err| {
+                CtlError::NativeConfigChanged(format!(
+                    "[runners.cloud].key_file {} could not be re-read before the window ({err}); nothing native was touched",
+                    expected.path().display()
+                ))
+            })?;
+            if fresh.digest() != expected.digest() {
+                return Err(CtlError::NativeConfigChanged(format!(
+                    "[runners.cloud].key_file {} changed after prepare; nothing native was touched",
+                    expected.path().display()
+                )));
+            }
+            self.stage_cloud_key(rec, &fresh).await?;
+            self.persist_cloud_key_storage(rec)?;
+        } else {
+            self.retire_cloud_key(rec)?;
+        }
         rec.traffic = Traffic::Fenced;
         self.checkpoint(rec)?;
         let result = async {
@@ -1735,6 +1766,9 @@ impl Job<'_> {
             if let Some(token) = &native.notify_token {
                 readable.push(token.clone());
             }
+            if let Some(key) = &native.cloud_key {
+                readable.push(key.path().to_path_buf());
+            }
             for path in readable {
                 run_ok(
                     self.runner,
@@ -1770,6 +1804,11 @@ impl Job<'_> {
         match self.prepare_inner(rec).await {
             Ok(()) => self.advance(rec, "fence"),
             Err(err) => {
+                if let Err(cleanup) = self.retire_cloud_key(rec) {
+                    rec.details.warnings.push(format!(
+                        "cloud key cleanup after a failed prepare: {cleanup}"
+                    ));
+                }
                 self.finish(
                     rec,
                     OpResult::FailedBeforeChange {
@@ -1800,6 +1839,32 @@ impl Job<'_> {
             Some(_) => {}
         }
 
+        // Нативный хаб читает ключ под своей учётной записью. Root-доступа мало: после
+        // abort юнит должен подняться с тем же доступом, поэтому проверка идёт до записи.
+        if let Some(key) = &native.cloud_key {
+            let user = self.native_unit_user().await?;
+            run_ok(
+                self.runner,
+                "runuser test -r cloud key",
+                cmd(
+                    "runuser",
+                    &[
+                        "-u",
+                        &user,
+                        "--",
+                        "test",
+                        "-r",
+                        &key.path().display().to_string(),
+                    ],
+                ),
+            )
+            .await?;
+            // Родители и существующий каталог проверяются до первой записи установщика:
+            // чужой /etc/canterlot или негодный каталог не должны привести к частичной
+            // подготовке. Создание каталога делает stage уже после этой проверки.
+            crate::cloud_key::verify_storage(self.layout)?;
+        }
+
         // 2. Каталоги установщика; созданное запоминается для --purge, принятое — нет.
         // Всё, что выводится из нативной установки (монтирования, GeoIP, вложения,
         // ключ уведомлений, адреса, сокет диктовки), берётся с хоста заново: прежняя
@@ -1826,6 +1891,11 @@ impl Job<'_> {
             let created = fsx::ensure_dir(&self.layout.root, &dir, mode)?;
             install::remember(self.layout, &mut state, rec, created)?;
         }
+        // Без ключа в нативной конфигурации прежняя копия не должна остаться: удаляется
+        // только файл, записанный этой установкой, иначе остаётся с ручным шагом.
+        if native.cloud_key.is_none() {
+            self.retire_cloud_key(rec)?;
+        }
 
         // 3. Секреты и TLS переносятся без изменений; меняется только адрес базы.
         let hub = self.layout.hub_etc();
@@ -1837,6 +1907,13 @@ impl Job<'_> {
             0o600,
         )?;
         copy_identical(&native.proxy_secret, &hub.join("proxy.secret"), 0o640)?;
+        // Ключ облачных раннеров копируется байт-в-байт из одного проверенного снимка в
+        // личный каталог установщика: только владелец-хаб, нативный файл не меняется.
+        if let Some(key) = &native.cloud_key {
+            self.stage_cloud_key(rec, key).await?;
+            state.cloud_key_receipt = rec.details.adopt.cloud_key_receipt.clone();
+            state.cloud_key_dir_created = rec.details.adopt.cloud_key_dir_created;
+        }
         fsx::write_atomic_mode(
             &hub.join("db.url"),
             native.db.compose_url()?.as_bytes(),
@@ -2655,6 +2732,11 @@ impl Job<'_> {
         // фазе abort с ручными шагами: повтор доводит возврат.
         let leftovers = self.return_to_native(rec).await?;
         rec.traffic = Traffic::Admitted;
+        if let Err(err) = self.retire_cloud_key(rec) {
+            rec.details
+                .warnings
+                .push(format!("cloud key cleanup after abort: {err}"));
+        }
         // Тождество нативной базы здесь не записывается: `canterlot update` живёт в
         // compose, а сюда установка вернулась, и запись не должна вводить его в заблуждение.
         self.advance(rec, "aborted")?;
@@ -2678,6 +2760,180 @@ impl Job<'_> {
 fn copy_identical(src: &Path, dst: &Path, mode: u32) -> Result<(), CtlError> {
     let bytes = fs::read(src)?;
     fsx::write_atomic_mode(dst, &bytes, mode)
+}
+
+impl Job<'_> {
+    fn cloud_key_receipt<'a>(&'a self, rec: &'a OpRecord) -> Option<&'a CloudKeyReceipt> {
+        rec.details
+            .adopt
+            .cloud_key_receipt
+            .as_ref()
+            .or(self.state.cloud_key_receipt.as_ref())
+    }
+
+    /// Переносит подтверждение и факт создания каталога, записанные при перезаписи перед
+    /// окном, в install.toml: иначе следующая очистка сравнивала бы файл со старым inode.
+    fn persist_cloud_key_storage(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        let Some(mut state) = InstallState::load(self.layout)? else {
+            return Ok(());
+        };
+        let receipt = rec.details.adopt.cloud_key_receipt.clone();
+        let dir_created = rec.details.adopt.cloud_key_dir_created;
+        if state.cloud_key_receipt == receipt && state.cloud_key_dir_created == dir_created {
+            return Ok(());
+        }
+        state.cloud_key_receipt = receipt;
+        state.cloud_key_dir_created = dir_created;
+        state.save(self.layout)
+    }
+
+    /// Подтверждённое отсутствие или успешное удаление: очищает оба persisted-подтверждения
+    /// и сообщает ошибку записи, а не выдаёт её за успех.
+    fn clear_cloud_key_receipts(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        rec.details.adopt.cloud_key_receipt = None;
+        self.checkpoint(rec)?;
+        let Some(mut state) = InstallState::load(self.layout)? else {
+            return Ok(());
+        };
+        if state.cloud_key_receipt.is_some() {
+            state.cloud_key_receipt = None;
+            state.save(self.layout)?;
+        }
+        Ok(())
+    }
+
+    /// Копия ключа облачных раннеров: точные байты проверенного снимка, только
+    /// владельцу-хабу (`0400`) и в закрытом каталоге установщика. Существующий файл
+    /// перезаписывается только при совпадении с записанным подтверждением создания.
+    async fn stage_cloud_key(
+        &self,
+        rec: &mut OpRecord,
+        key: &native::CloudKey,
+    ) -> Result<(), CtlError> {
+        let created = crate::cloud_key::ensure_storage(self.layout)?;
+        if created || self.state.cloud_key_dir_created {
+            rec.details.adopt.cloud_key_dir_created = true;
+        }
+        let dst = self.layout.cloud_key();
+        let exists = match std::fs::symlink_metadata(&dst) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(CtlError::Other(format!(
+                    "cloud_key_destination_unsafe: {} is not a plain file; adopt does not replace it",
+                    dst.display()
+                )));
+            }
+            Ok(_) => true,
+        };
+        if exists {
+            let Some(receipt) = self.cloud_key_receipt(rec).cloned() else {
+                return Err(CtlError::Other(format!(
+                    "cloud_key_destination_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
+                    dst.display()
+                )));
+            };
+            match crate::cloud_key::read_verified(&dst, &receipt, "cloud key copy")? {
+                Some((_, actual)) if actual.digest() == key.digest() => {
+                    // Новый запрос мог не иметь подтверждения в своей записи: переносим
+                    // совпавшее persisted-подтверждение до сохранения install.toml.
+                    rec.details.adopt.cloud_key_receipt = Some(receipt);
+                    self.checkpoint(rec)?;
+                    return Ok(());
+                }
+                Some(_) => {}
+                None => {}
+            }
+        }
+        fsx::write_atomic_mode(&dst, key.bytes(), 0o400)?;
+        // Числовые uid/gid из состояния установки: имена не используются. Сбой chown
+        // оставляет файл без подтверждения; повтор потребует ручной проверки.
+        install::chown(
+            self.runner,
+            &format!("{}:{}", self.state.hub_uid, self.state.hub_gid),
+            std::slice::from_ref(&dst),
+        )
+        .await?;
+        let (meta, installed) = crate::cloud_key::read_installed(&dst, "cloud key copy", None)?;
+        if installed.digest() != key.digest() {
+            return Err(CtlError::Other(format!(
+                "cloud_key_destination_unsafe: {} contains unexpected bytes after the write",
+                dst.display()
+            )));
+        }
+        rec.details.adopt.cloud_key_receipt =
+            Some(CloudKeyReceipt::of(&meta, installed.digest().to_owned()));
+        self.checkpoint(rec)
+    }
+
+    /// Убирает покинутую копию только при совпадении с записанным подтверждением
+    /// создания. Путь, похожие права или свежесобранное состояние доказательством не
+    /// считаются; при любом сомнении файл остаётся с ручным шагом.
+    fn retire_cloud_key(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let dst = self.layout.cloud_key();
+        let leaf = match crate::cloud_key::verify_storage(self.layout) {
+            Ok(leaf) => leaf,
+            Err(err) => {
+                rec.details.warnings.push(format!(
+                    "the cloud key copy {} was left in place: {err}; inspect it by hand",
+                    dst.display()
+                ));
+                return Ok(());
+            }
+        };
+        if !leaf {
+            return self.clear_cloud_key_receipts(rec);
+        }
+        let meta = match std::fs::symlink_metadata(&dst) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return self.clear_cloud_key_receipts(rec);
+            }
+            Err(err) => return Err(err.into()),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                rec.details.warnings.push(format!(
+                    "the cloud key copy {} was left in place: it is not a plain file; remove it by hand after checking it is not in use",
+                    dst.display()
+                ));
+                return Ok(());
+            }
+            Ok(meta) => meta,
+        };
+        let Some(receipt) = self.cloud_key_receipt(rec).cloned() else {
+            rec.details.warnings.push(format!(
+                "the cloud key copy {} was left in place: there is no recorded creation for it; remove it by hand after checking it is not in use",
+                dst.display()
+            ));
+            return Ok(());
+        };
+        match crate::cloud_key::read_verified(&dst, &receipt, "cloud key copy") {
+            Ok(Some((_, actual))) if receipt.matches(&meta, actual.digest()) => {}
+            Ok(Some(_)) => {
+                rec.details.warnings.push(format!(
+                    "the cloud key copy {} was left in place: it changed while being checked; inspect it by hand",
+                    dst.display()
+                ));
+                return Ok(());
+            }
+            Ok(None) => return self.clear_cloud_key_receipts(rec),
+            Err(err) => {
+                rec.details.warnings.push(format!(
+                    "the cloud key copy {} was left in place: {err}; inspect it by hand",
+                    dst.display()
+                ));
+                return Ok(());
+            }
+        }
+        match std::fs::remove_file(&dst) {
+            Ok(()) => self.clear_cloud_key_receipts(rec),
+            Err(err) => {
+                rec.details.warnings.push(format!(
+                    "the cloud key copy {} was left in place: it could not be removed ({err}); remove it by hand",
+                    dst.display()
+                ));
+                self.checkpoint(rec)
+            }
+        }
+    }
 }
 
 /// Пути, принятые от нативной установки: `--purge` их никогда не удаляет.
@@ -2704,6 +2960,9 @@ pub fn adopted_paths(layout: &Layout, native: &NativeInstall) -> Vec<PathBuf> {
     .flatten()
     {
         paths.push(optional.clone());
+    }
+    if let Some(key) = &native.cloud_key {
+        paths.push(key.path().to_path_buf());
     }
     if let Some(socket) = &native.speech_socket {
         paths.push(socket.clone());
@@ -2799,6 +3058,7 @@ mod tests {
             attachments: dir.join("attachments"),
             geoip: dir.join("geoip/db.mmdb"),
             notify_token: None,
+            cloud_key: None,
             speech_socket: None,
             origin: "https://chat.example.com".into(),
             rp_id: None,

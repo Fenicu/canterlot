@@ -559,6 +559,116 @@ pub fn install_roots(layout: &Layout) -> Vec<PathBuf> {
     ]
 }
 
+/// Удаляет каталог ключа облачных раннеров без рекурсии: только файл, совпадающий с
+/// подтверждением создания, и пустой каталог. Если рядом есть чужое содержимое или
+/// подтверждения нет, всё остаётся, а вызывающий не трогает и родителей.
+fn purge_cloud_key(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRemoved>, bool) {
+    let dir = layout.cloud_key_dir();
+    let file = layout.cloud_key();
+    let manual = |path: &Path, reason: &str| NotRemoved {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    };
+    // Нет каталога — нет и хранилища: чужие родители не должны мешать обычной очистке.
+    // Если каталог есть, сначала проверяются его родители, и только потом он сам.
+    let dir_meta = match std::fs::symlink_metadata(&dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), Vec::new(), false);
+        }
+        Err(err) => return (Vec::new(), vec![manual(&dir, &err.to_string())], true),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return (
+                Vec::new(),
+                vec![manual(
+                    &dir,
+                    "the cloud key directory is not a plain directory",
+                )],
+                true,
+            );
+        }
+        Ok(meta) => meta,
+    };
+    match crate::cloud_key::verify_ancestors(layout) {
+        Ok(false) => return (Vec::new(), Vec::new(), false),
+        Ok(true) => {}
+        Err(err) => {
+            return (Vec::new(), vec![manual(&dir, &err.to_string())], true);
+        }
+    }
+    if dir_meta.uid() != rustix::process::geteuid().as_raw() || (dir_meta.mode() & 0o777) != 0o700 {
+        return (
+            Vec::new(),
+            vec![manual(
+                &dir,
+                "the cloud key directory is not an installer-owned 0700 directory",
+            )],
+            true,
+        );
+    }
+    let mut removed = Vec::new();
+    let file_exists = match std::fs::symlink_metadata(&file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return (removed, vec![manual(&file, &err.to_string())], true),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return (
+                removed,
+                vec![manual(&file, "the cloud key copy is not a plain file")],
+                true,
+            );
+        }
+        Ok(_) => true,
+    };
+    if file_exists {
+        let Some(receipt) = &state.cloud_key_receipt else {
+            return (
+                removed,
+                vec![manual(
+                    &file,
+                    "there is no recorded creation for the cloud key copy",
+                )],
+                true,
+            );
+        };
+        match crate::cloud_key::read_verified(&file, receipt, "cloud key copy") {
+            Ok(Some(_)) => match std::fs::remove_file(&file) {
+                Ok(()) => removed.push(file.clone()),
+                Err(err) => return (removed, vec![manual(&file, &err.to_string())], true),
+            },
+            Ok(None) => {}
+            Err(err) => return (removed, vec![manual(&file, &err.to_string())], true),
+        }
+    }
+    if !state.cloud_key_dir_created {
+        return (
+            removed,
+            vec![manual(
+                &dir,
+                "the directory was not created by this installer; it is left in place",
+            )],
+            true,
+        );
+    }
+    let nonempty = std::fs::read_dir(&dir)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(true);
+    if nonempty {
+        return (
+            removed,
+            vec![manual(
+                &dir,
+                "it still contains files that are not proven to belong to the installer",
+            )],
+            true,
+        );
+    }
+    match std::fs::remove_dir(&dir) {
+        Ok(()) => removed.push(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return (removed, vec![manual(&dir, &err.to_string())], true),
+    }
+    (removed, Vec::new(), false)
+}
+
 /// Удаляет записанные как созданные пути. Сначала проверяются все, затем удаляются
 /// прошедшие: удаление одного пути не меняет решения о другом. Каждый отказ объяснён.
 pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRemoved>) {
@@ -569,9 +679,23 @@ pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRem
         POSTGRES_UID,
         rustix::process::geteuid().as_raw(),
     ];
+    let cloud_dir = layout.cloud_key_dir();
+    let (mut removed, mut manual, cloud_blocked) = purge_cloud_key(layout, state);
     let mut accepted = Vec::new();
-    let mut manual = Vec::new();
     for path in &state.created_paths {
+        // Сам каталог ключа и его потомки никогда не попадают в рекурсивное удаление:
+        // ими занимается только purge_cloud_key.
+        if path.starts_with(&cloud_dir) {
+            continue;
+        }
+        // Родителя с оставленным или неопределённым хранилищем не удаляем рекурсивно.
+        if cloud_blocked && cloud_dir.starts_with(path) {
+            manual.push(NotRemoved {
+                path: path.clone(),
+                reason: "contains the retained cloud key storage".into(),
+            });
+            continue;
+        }
         let under_root = roots.iter().any(|r| path.starts_with(r));
         let adopted = state.adopted_paths.iter().any(|a| related(a, path));
         let reason = if !normal(path) {
@@ -605,7 +729,6 @@ pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRem
             }),
         }
     }
-    let mut removed = Vec::new();
     for path in accepted {
         match crate::remove::remove_tree(&layout.root, &path) {
             Ok(true) => removed.push(path),

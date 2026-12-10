@@ -93,6 +93,14 @@ pub struct AdoptDetails {
     /// изменившуюся установку по старой записи.
     #[serde(default)]
     pub fingerprint: Option<String>,
+    /// Подтверждение фактически созданной копии ключа облачных раннеров. Путь или
+    /// намерение доказательством не считаются; без совпадения с файлом он не трогается.
+    #[serde(default)]
+    pub cloud_key_receipt: Option<crate::state::CloudKeyReceipt>,
+    /// Каталог ключа создан этой операцией: только такая пустая директория может быть
+    /// удалена очисткой. Намерение не считается созданием.
+    #[serde(default)]
+    pub cloud_key_dir_created: bool,
     /// Тождество нативной базы до переноса (кластер и база — источника).
     #[serde(default)]
     pub source_identity: Option<DbIdentity>,

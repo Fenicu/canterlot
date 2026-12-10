@@ -71,6 +71,17 @@ impl Layout {
         self.root.join("var/lib/canterlot/backups")
     }
 
+    /// Личный каталог установщика для ключа облачных раннеров, принятого при переносе.
+    /// Лежит под доверенным `/etc/canterlot`, а не под каталогом данных службы; в него
+    /// не смотрит ни нативная установка, ни другие службы compose.
+    pub fn cloud_key_dir(&self) -> PathBuf {
+        self.root.join("etc/canterlot/cloud-key")
+    }
+
+    pub fn cloud_key(&self) -> PathBuf {
+        self.cloud_key_dir().join("key.json")
+    }
+
     pub fn ops_dir(&self) -> PathBuf {
         self.root.join("var/lib/canterlot/ops")
     }
@@ -184,6 +195,8 @@ mod tests {
             (layout.pg_data(), "/var/lib/canterlot/postgres"),
             (layout.hub_data(), "/var/lib/canterlot/hub"),
             (layout.backups(), "/var/lib/canterlot/backups"),
+            (layout.cloud_key_dir(), "/etc/canterlot/cloud-key"),
+            (layout.cloud_key(), "/etc/canterlot/cloud-key/key.json"),
             (layout.ops_dir(), "/var/lib/canterlot/ops"),
             (layout.agent_dir(), "/run/canterlot-host"),
             (
@@ -230,6 +243,8 @@ mod tests {
             layout.pg_data(),
             layout.hub_data(),
             layout.backups(),
+            layout.cloud_key_dir(),
+            layout.cloud_key(),
             layout.ops_dir(),
             layout.agent_dir(),
             layout.worker_release(&v),
