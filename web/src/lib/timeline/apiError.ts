@@ -3,10 +3,19 @@ export type ProviderId = 'claude' | 'codex' | 'opencode';
 
 /**
  * `account` — вход или проверка аккаунта, `region` — модель недоступна в регионе аккаунта,
- * `rate_limit` — 429 и упор в квоту, `overloaded` — 529 и явная перегрузка, `server` — прочие 5xx,
- * `api_other` — остальное.
+ * `account_disabled` — провайдер отключил организацию или аккаунт, `billing` — подписка или
+ * оплата приостановлены, `rate_limit` — 429 и упор в квоту, `overloaded` — 529 и явная
+ * перегрузка, `server` — прочие 5xx, `api_other` — остальное.
  */
-export type ApiErrorKind = 'account' | 'region' | 'rate_limit' | 'overloaded' | 'server' | 'api_other';
+export type ApiErrorKind =
+  | 'account'
+  | 'region'
+  | 'account_disabled'
+  | 'billing'
+  | 'rate_limit'
+  | 'overloaded'
+  | 'server'
+  | 'api_other';
 
 /** Разобранная ошибка API провайдера: вид, статус, ссылка действия и исходный текст. */
 export type ProviderApiError = {
@@ -76,6 +85,24 @@ const REGION_TEXT = [
 
 function isRegionText(text: string): boolean {
   return REGION_TEXT.some((pattern) => pattern.test(text));
+}
+
+/**
+ * Отказ по аккаунту или оплате: вход тут не поможет, поэтому это не `account`.
+ * CLI называет отключённую организацию `unknown` со статусом 400, а подписку — `oauth_org_not_allowed`.
+ */
+const ACCOUNT_DISABLED_TEXT = [/organization has been disabled/iu, /account has been disabled/iu];
+const BILLING_TEXT = [
+  /oauth_org_not_allowed/iu,
+  /billing_error/iu,
+  /payment is past due/iu,
+  /credit balance is too low/iu
+];
+
+function refusalKind(text: string): ApiErrorKind | null {
+  if (ACCOUNT_DISABLED_TEXT.some((pattern) => pattern.test(text))) return 'account_disabled';
+  if (BILLING_TEXT.some((pattern) => pattern.test(text))) return 'billing';
+  return null;
 }
 
 const STATUS_LABEL = /\b(?:HTTP|status|code|API error)\s*[:/]?\s*(\d{3})\b/iu;
@@ -208,6 +235,9 @@ export function providerApiError(text: string, provider: ProviderId | null = nul
   // Регион важнее типа отказа: `provider.auth` у OpenCode и 403 у остальных значат не про вход.
   if (isRegionText(trimmed)) {
     found = { provider: owner, kind: 'region', status: statusOf(trimmed) };
+  } else if (refusalKind(trimmed)) {
+    // Аккаунт и оплата тоже не вход: тип отказа бывает `unknown`, а статус 400.
+    found = { provider: owner, kind: refusalKind(trimmed)!, status: statusOf(trimmed) };
   } else {
     switch (owner) {
       case 'claude':

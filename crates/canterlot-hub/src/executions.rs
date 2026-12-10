@@ -1187,6 +1187,8 @@ fn legal_transition(from: ExecutionState, to: ExecutionState, outcome: Option<&s
                         | "auth_required"
                         | "provider_go_access"
                         | "provider_region"
+                        | "provider_account_disabled"
+                        | "provider_billing"
                         | "crashed"
                         | "protocol_incompatible"
                         | "storage_failure"
@@ -1258,5 +1260,19 @@ mod tests {
             ExecutionState::Failed,
             Some("provider_region"),
         ));
+    }
+
+    #[test]
+    fn provider_account_refusals_stop_the_execution_with_their_own_outcome() {
+        for outcome in ["provider_account_disabled", "provider_billing"] {
+            assert!(
+                legal_transition(
+                    ExecutionState::Stopping,
+                    ExecutionState::Failed,
+                    Some(outcome),
+                ),
+                "{outcome}"
+            );
+        }
     }
 }

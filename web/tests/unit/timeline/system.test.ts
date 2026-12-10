@@ -492,6 +492,31 @@ describe('timeline/system api error', () => {
     });
   });
 
+  it('account and billing refusals say that signing in again will not help', () => {
+    const disabled =
+      'unknown: API Error: 400 This organization has been disabled. An organization admin can appeal at https://console.anthropic.com/appeal';
+    expect(apiErrorView({ kind: 'error', text: disabled }, HARNESS)).toMatchObject({
+      title: 'Claude: организация отключена',
+      tone: 'danger',
+      reason:
+        'Провайдер отключил организацию или аккаунт. Вход заново не поможет: нужна апелляция у провайдера.',
+      action: {
+        kind: 'link',
+        href: 'https://console.anthropic.com/appeal',
+        external: true
+      }
+    });
+    const billing =
+      "oauth_org_not_allowed: Claude Code can't use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing (if you just paid, try again shortly), or use an Anthropic API key instead";
+    expect(apiErrorView({ kind: 'error', text: billing }, HARNESS)).toMatchObject({
+      title: 'Claude: подписка не оплачена',
+      tone: 'danger',
+      reason:
+        'Подписка или оплата приостановлены. Вход заново не поможет: продлите подписку у провайдера.',
+      action: { kind: 'link', href: 'https://claude.ai/settings/billing', external: true }
+    });
+  });
+
   it('a non provider error stays a notice inside the card', () => {
     for (const text of [
       'Ошибка Codex',

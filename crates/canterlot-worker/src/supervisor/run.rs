@@ -188,6 +188,10 @@ enum StopCause {
     ProviderGoAccess,
     /// Модель недоступна в регионе аккаунта: вход в порядке, поможет другая модель или регион.
     ProviderRegion,
+    /// Провайдер отключил организацию или аккаунт: вход заново не поможет, нужна апелляция.
+    ProviderAccountDisabled,
+    /// Подписка или оплата блокируют ход: вход заново не поможет, подписку надо продлить.
+    ProviderBilling,
     CliIncompatible,
     ContextExhausted,
     /// Журнал исполнения не пишется: вывод CLI сохранять некуда.
@@ -4018,6 +4022,12 @@ impl Supervisor {
             StopCause::AuthRequired => ("failed", "auth_required", "auth_required"),
             StopCause::ProviderGoAccess => ("failed", "provider_go_access", "provider_go_access"),
             StopCause::ProviderRegion => ("failed", "provider_region", "provider_region"),
+            StopCause::ProviderAccountDisabled => (
+                "failed",
+                "provider_account_disabled",
+                "provider_account_disabled",
+            ),
+            StopCause::ProviderBilling => ("failed", "provider_billing", "provider_billing"),
             StopCause::CliIncompatible => ("failed", "cli_incompatible", "cli_incompatible"),
             StopCause::ContextExhausted => ("failed", "context_exhausted", "context_exhausted"),
             StopCause::StorageFailure => ("failed", "storage_failure", "storage_failure"),
@@ -4098,6 +4108,8 @@ fn required_diagnostic_cause(kind: &str) -> StopCause {
         "auth_required" => StopCause::AuthRequired,
         "provider_go_access" => StopCause::ProviderGoAccess,
         "provider_region" => StopCause::ProviderRegion,
+        "provider_account_disabled" => StopCause::ProviderAccountDisabled,
+        "provider_billing" => StopCause::ProviderBilling,
         "cli_too_old" | "session_id_mismatch" => StopCause::CliIncompatible,
         // CLI не прислал init в срок запуска: протокол не нарушен, процесс не поднялся.
         "mcp_unavailable"
@@ -4519,6 +4531,18 @@ mod tests {
         assert!(matches!(
             required_diagnostic_cause("mcp_not_ready"),
             StopCause::StartFailed
+        ));
+    }
+
+    #[test]
+    fn provider_refusals_stop_with_their_own_reason() {
+        assert!(matches!(
+            required_diagnostic_cause("provider_account_disabled"),
+            StopCause::ProviderAccountDisabled
+        ));
+        assert!(matches!(
+            required_diagnostic_cause("provider_billing"),
+            StopCause::ProviderBilling
         ));
     }
 

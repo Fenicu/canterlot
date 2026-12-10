@@ -247,6 +247,37 @@ async fn auth_required_pushes_once_per_episode_and_rearms_after_a_successful_tur
     Ok(())
 }
 
+/// Отключённый аккаунт и неоплаченная подписка тоже не потерянный вход: пуш о нём врал бы.
+#[tokio::test]
+async fn provider_account_refusals_are_not_a_lost_sign_in() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let s = testkit::seed(&pool).await;
+    enable_pushes(&pool).await;
+    for (reason, fingerprint) in [
+        ("provider_account_disabled", "account-disabled-1"),
+        ("provider_billing", "billing-1"),
+    ] {
+        settle(
+            &pool,
+            s.conversation_id,
+            Settled::Failed,
+            &Evidence::Failed {
+                reason: reason.into(),
+            },
+            Utc::now(),
+            fingerprint,
+        )
+        .await;
+        assert!(
+            push_rows(&pool, notify::KIND_CREDENTIAL_AUTH)
+                .await
+                .is_empty(),
+            "{reason}: вход в порядке, пуша о конце входа быть не должно"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_region_refusal_is_not_a_lost_sign_in() -> TestResult {
     let pool = canterlot_hub::testkit::db().await;
