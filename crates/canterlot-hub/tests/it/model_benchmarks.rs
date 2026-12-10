@@ -22,7 +22,7 @@ use axum::{
 use canterlot_hub::{
     config::ModelBenchmarksConfig,
     http::{self, AppState},
-    model_benchmarks::{self, BenchmarkKey, RefreshOutcome, RefreshRefusal},
+    model_benchmarks::{self, BenchmarkKey, RefreshOutcome, RefreshRefusal, Snapshot},
     testkit::{self, TestClient},
 };
 use chrono::Utc;
@@ -154,6 +154,7 @@ fn config(url: String) -> ModelBenchmarksConfig {
 }
 
 /// Выдуманная модель в форме ответа: значения проверяют разбор, а не данные.
+/// `performance` с 10.12.2026 приходит `null`, `pricing` нам больше не нужен.
 fn model(slug: &str, index: Option<f64>) -> String {
     json!({
         "id": "00000000-0000-0000-0000-000000000000",
@@ -161,7 +162,7 @@ fn model(slug: &str, index: Option<f64>) -> String {
         "name": format!("Model {slug}"),
         "evaluations": {"artificial_analysis_intelligence_index": index},
         "pricing": {"price_1m_input_tokens": 1.5, "price_1m_output_tokens": 4.0},
-        "performance": {"median_output_tokens_per_second": 50, "median_time_to_first_token_seconds": 2.0},
+        "performance": null,
         "performance_v3": {"mean_output_tokens_per_second": 100, "mean_time_to_first_token_seconds": 1.0}
     })
     .to_string()
@@ -176,7 +177,7 @@ fn page(models: &[String], has_more: bool, total_pages: u32) -> String {
 }
 
 #[tokio::test]
-async fn collects_all_pages_and_prefers_performance_v3() {
+async fn collects_all_pages_and_keeps_only_the_index() {
     let pool = testkit::db().await;
     let fake = Fake::default()
         .page(&page(
@@ -202,11 +203,6 @@ async fn collects_all_pages_and_prefers_performance_v3() {
     );
     let alpha = &models[0];
     assert_eq!(alpha.intelligence_index, Some(59.0));
-    // `performance` устарел: берётся `performance_v3`.
-    assert_eq!(alpha.output_tokens_per_second, Some(100.0));
-    assert_eq!(alpha.time_to_first_token_seconds, Some(1.0));
-    assert_eq!(alpha.price_input_per_1m, Some(1.5));
-    assert_eq!(alpha.price_output_per_1m, Some(4.0));
     assert_eq!(alpha.fetched_at, fetched_at);
     assert_eq!(models[1].intelligence_index, None);
     // Две страницы и ровно два запроса.
@@ -231,6 +227,45 @@ async fn snapshot(pool: &PgPool) -> Vec<(String, Option<f64>)> {
         .fetch_all(pool)
         .await
         .unwrap()
+}
+
+/// Место считается по всему снимку: среди моделей с индексом, равные делят место.
+#[tokio::test]
+async fn rank_is_the_place_among_models_with_an_index() {
+    let pool = testkit::db().await;
+    for (slug, index) in [
+        ("top", Some(60.0)),
+        ("tie-a", Some(50.0)),
+        ("tie-b", Some(50.0)),
+        ("low", Some(40.0)),
+        ("no-index", None),
+    ] {
+        sqlx::query(
+            "insert into model_benchmarks(slug,name,intelligence_index,fetched_at) \
+             values($1,$1,$2,now())",
+        )
+        .bind(slug)
+        .bind(index)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let mut conn = pool.acquire().await.unwrap();
+    let snapshot = Snapshot::load(&mut conn).await.unwrap();
+
+    let view = |slug: &str| snapshot.view(slug).unwrap();
+    assert_eq!(view("top").intelligence_rank, Some(1));
+    // Равные индексы делят место, следующее за ними пропускается: 1, 2, 2, 4.
+    assert_eq!(view("tie-a").intelligence_rank, Some(2));
+    assert_eq!(view("tie-b").intelligence_rank, Some(2));
+    assert_eq!(view("low").intelligence_rank, Some(4));
+    for slug in ["top", "tie-a", "tie-b", "low"] {
+        assert_eq!(view(slug).ranked_total, Some(4), "{slug}");
+    }
+    // Без индекса нет ни места, ни общего числа.
+    assert_eq!(view("no-index").intelligence_rank, None);
+    assert_eq!(view("no-index").ranked_total, None);
+    assert!(snapshot.view("missing").is_none());
 }
 
 async fn state(pool: &PgPool) -> model_benchmarks::State {
@@ -467,9 +502,10 @@ async fn the_api_shows_benchmarks_only_for_a_mapped_model() {
         .unwrap();
     testkit::seed_catalog(&pool, machine).await;
     sqlx::query(
-        "insert into model_benchmarks(slug,name,intelligence_index,output_tokens_per_second,\
-         time_to_first_token_seconds,price_input_per_1m,price_output_per_1m,fetched_at) \
-         values('synthetic-small','Synthetic Small',59,85,0.9,5,25,now())",
+        "insert into model_benchmarks(slug,name,intelligence_index,fetched_at) values \
+         ('synthetic-small','Synthetic Small',59,now()), \
+         ('other-model','Other Model',70,now()), \
+         ('no-index','No Index',null,now())",
     )
     .execute(&pool)
     .await
@@ -492,8 +528,9 @@ async fn the_api_shows_benchmarks_only_for_a_mapped_model() {
         .find(|model| model["id"] == "synthetic-small")
         .unwrap();
     assert_eq!(small["benchmarks"]["intelligence_index"], 59.0);
-    assert_eq!(small["benchmarks"]["output_tokens_per_second"], 85.0);
-    assert_eq!(small["benchmarks"]["price_input_per_1m"], 5.0);
+    // Место считается по всему снимку, а не только по моделям каталога.
+    assert_eq!(small["benchmarks"]["intelligence_rank"], 2);
+    assert_eq!(small["benchmarks"]["ranked_total"], 2);
     assert_eq!(small["benchmarks"]["source_slug"], "synthetic-small");
     assert_eq!(small["benchmarks"]["source_name"], "Synthetic Small");
     assert!(small["benchmarks"]["fetched_at"].is_string());

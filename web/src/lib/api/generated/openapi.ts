@@ -3221,16 +3221,18 @@ export interface components {
             fetched_at: string;
             /** Format: double */
             intelligence_index?: number | null;
-            /** Format: double */
-            output_tokens_per_second?: number | null;
-            /** Format: double */
-            price_input_per_1m?: number | null;
-            /** Format: double */
-            price_output_per_1m?: number | null;
+            /**
+             * Format: int32
+             * @description Место среди моделей снимка с индексом; равные индексы делят место.
+             */
+            intelligence_rank?: number | null;
+            /**
+             * Format: int32
+             * @description Сколько моделей снимка имеют индекс: знаменатель места.
+             */
+            ranked_total?: number | null;
             source_name: string;
             source_slug: string;
-            /** Format: double */
-            time_to_first_token_seconds?: number | null;
         };
         /**
          * Format: binary
