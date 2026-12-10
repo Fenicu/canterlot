@@ -97,6 +97,14 @@ pub struct AdoptDetails {
     /// намерение доказательством не считаются; без совпадения с файлом он не трогается.
     #[serde(default)]
     pub cloud_key_receipt: Option<crate::state::CloudKeyReceipt>,
+    /// Подтверждение созданной установщиком копии ключа Gotify: без него существующий
+    /// файл не перезаписывается и не удаляется.
+    #[serde(default)]
+    pub notify_token_receipt: Option<crate::state::CloudKeyReceipt>,
+    /// `hub.toml` и compose уже перерисованы на копию ключа Gotify, а не на нативный
+    /// путь. У старой записи флаг снят: перенос один раз перерисовывает файлы в `fence`.
+    #[serde(default)]
+    pub notify_token_layout_migrated: bool,
     /// Каталог ключа создан этой операцией: только такая пустая директория может быть
     /// удалена очисткой. Намерение не считается созданием.
     #[serde(default)]

@@ -28,6 +28,9 @@ pub const HUB_GID: u32 = 980;
 /// Куда монтируется ключ облачных раннеров, принятый при переносе: только в службу `hub`,
 /// только на чтение. Путь не совпадает с нативным, поэтому исходный файл не публикуется.
 pub const HUB_CLOUD_KEY: &str = "/etc/canterlot/cloud/key.json";
+/// Куда монтируется копия ключа Gotify: каталог конфигурации хаба уже доступен только
+/// службе `hub` и только на чтение. Исходный файл остаётся нативным и не публикуется.
+pub const HUB_NOTIFY_TOKEN: &str = "/etc/canterlot/hub/gotify.token";
 pub const DEFAULT_GRPC_PORT: u16 = 7443;
 /// Порт, на котором внутренний Caddy в режиме `external` ждёт внешний прокси.
 pub const EXTERNAL_BACKEND_PORT: u16 = 8080;

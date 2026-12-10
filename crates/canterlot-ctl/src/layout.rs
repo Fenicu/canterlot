@@ -82,6 +82,12 @@ impl Layout {
         self.cloud_key_dir().join("key.json")
     }
 
+    /// Копия ключа Gotify в каталоге конфигурации хаба: этот каталог смонтирован только
+    /// службе `hub` и только на чтение.
+    pub fn notify_token(&self) -> PathBuf {
+        self.hub_etc().join("gotify.token")
+    }
+
     pub fn ops_dir(&self) -> PathBuf {
         self.root.join("var/lib/canterlot/ops")
     }
@@ -197,6 +203,7 @@ mod tests {
             (layout.backups(), "/var/lib/canterlot/backups"),
             (layout.cloud_key_dir(), "/etc/canterlot/cloud-key"),
             (layout.cloud_key(), "/etc/canterlot/cloud-key/key.json"),
+            (layout.notify_token(), "/etc/canterlot/hub/gotify.token"),
             (layout.ops_dir(), "/var/lib/canterlot/ops"),
             (layout.agent_dir(), "/run/canterlot-host"),
             (
@@ -245,6 +252,7 @@ mod tests {
             layout.backups(),
             layout.cloud_key_dir(),
             layout.cloud_key(),
+            layout.notify_token(),
             layout.ops_dir(),
             layout.agent_dir(),
             layout.worker_release(&v),

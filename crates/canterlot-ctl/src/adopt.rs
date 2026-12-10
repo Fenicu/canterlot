@@ -15,10 +15,14 @@
 
 use std::{
     fmt, fs,
+    io::Write as _,
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
 };
 
 use canterlot_dbtools::DumpTools;
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use uuid::Uuid;
 
 pub mod credential;
 pub mod native;
@@ -206,7 +210,7 @@ pub async fn adopt(
             None => return Err(CtlError::AdoptNoNative),
         },
     };
-    let job = Job {
+    let mut job = Job {
         layout,
         runner,
         host,
@@ -216,9 +220,12 @@ pub async fn adopt(
         state,
         ops_dir: ops_dir.clone(),
     };
-
     match unfinished {
         Some(mut rec) => {
+            // Для продолжения отпечаток сверяется уже по проверенному снимку ключа.
+            if needs_native {
+                job.load_notify_token().await?;
+            }
             match args.phase {
                 AdoptPhase::Abort => job.abort(&mut rec).await?,
                 AdoptPhase::Admit => job.admit_phase(&mut rec).await?,
@@ -234,6 +241,18 @@ pub async fn adopt(
             let target = job.target_version().await?;
             let rec = OpRecord::new(OpKind::Adopt, Some(target));
             let mut rec = ops::begin(&job.ops_dir, rec)?;
+            // Ключ Gotify читается после проверки доступа нативной учётной записи и до
+            // отпечатка. Отказ до первой записи установщика закрывает запись как
+            // «сбой до изменений», как и любая другая неудача подготовки.
+            if needs_native && let Err(err) = job.load_notify_token().await {
+                job.finish(
+                    &mut rec,
+                    OpResult::FailedBeforeChange {
+                        reason: err.to_string(),
+                    },
+                )?;
+                return Err(err);
+            }
             job.drive(&mut rec, args.phase).await?;
             Ok(job.report(rec))
         }
@@ -372,7 +391,10 @@ fn state_from_native(layout: &Layout, native: &NativeInstall) -> InstallState {
         speech_gid,
         attachments_dir: Some(native.attachments.clone()),
         geoip_dir: native.geoip.parent().map(Path::to_path_buf),
-        notify_token_file: native.notify_token.clone(),
+        // Копия ключа Gotify лежит в каталоге конфигурации хаба, который уже смонтирован
+        // только службе `hub` и только на чтение: отдельное монтирование не нужно.
+        notify_token_file: None,
+        notify_token_receipt: None,
         cloud_key_file: native.cloud_key.as_ref().map(|_| layout.cloud_key()),
         cloud_key_receipt: None,
         cloud_key_dir_created: false,
@@ -400,6 +422,9 @@ fn refreshed_state(
     state.hub_gid = existing.hub_gid;
     state.created_paths = existing.created_paths.clone();
     state.cloud_key_dir_created = existing.cloud_key_dir_created;
+    // Подтверждение копии ключа Gotify переживает неудачную подготовку и проверяется
+    // на повторе: иначе существующий файл считался бы чужим.
+    state.notify_token_receipt = existing.notify_token_receipt.clone();
     state.db_role_credential = existing.db_role_credential.clone();
     state
 }
@@ -811,6 +836,20 @@ impl Job<'_> {
         if phase == AdoptPhase::Prepare && !matches!(rec.phase.as_str(), "begin" | "prepare") {
             return Ok(());
         }
+        // Окно уже началось по записи прежней версии с нативным монтированием ключа:
+        // перерисовывать конфигурацию после простоя нельзя, поэтому только `abort`.
+        if !rec.details.adopt.notify_token_layout_migrated
+            && self
+                .native
+                .as_ref()
+                .is_some_and(|native| native.notify_token.is_some())
+            && !matches!(rec.phase.as_str(), "begin" | "prepare" | "fence")
+        {
+            return Err(CtlError::Other(format!(
+                "notify_token_layout_legacy: operation {} began before the notify token copy layout and is already past `fence`; run `sudo canterlot adopt abort` and start a new adopt",
+                rec.id
+            )));
+        }
         loop {
             // С фазы postgres окно опирается на снятый дамп: поднявшийся снова нативный
             // хаб мог записать в базу после него, и тогда копия в compose устарела.
@@ -1014,6 +1053,58 @@ impl Job<'_> {
         Ok(())
     }
 
+    /// Снимок нативного ключа Gotify. Доступ проверяется от имени учётной записи
+    /// нативного юнита, а чтение связывается с теми же метаданными: подмена файла между
+    /// проверкой и открытием отвергается. `Group=`/`SupplementaryGroups=` юнита не
+    /// воспроизводятся — проверка идёт с обычными группами учётной записи; этого
+    /// достаточно для отказа, но не для расширения доступа.
+    async fn read_native_notify_token(&self, path: &Path) -> Result<native::CloudKey, CtlError> {
+        let before = match std::fs::symlink_metadata(path) {
+            Err(err) => {
+                return Err(CtlError::Other(format!(
+                    "native_notify_token_unreadable: {}: {err}",
+                    path.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(CtlError::NativeConfigUnsupported(format!(
+                    "[notify.gotify].token_file = {} is not a regular file; adopt copies only a regular file",
+                    path.display()
+                )));
+            }
+            Ok(meta) => meta,
+        };
+        let expected = CloudKeyReceipt::of(&before, String::new());
+        let user = self.native_unit_user().await?;
+        run_ok(
+            self.runner,
+            "runuser test -r notify token",
+            cmd(
+                "runuser",
+                &["-u", &user, "--", "test", "-r", &path.display().to_string()],
+            ),
+        )
+        .await?;
+        native::read_notify_token_expected(path, &expected)
+    }
+
+    /// Кладёт проверенный снимок в нативную установку: отпечаток и копия дальше говорят
+    /// об одних и тех же байтах.
+    async fn load_notify_token(&mut self) -> Result<(), CtlError> {
+        let Some(path) = self
+            .native
+            .as_ref()
+            .and_then(|native| native.notify_token.clone())
+        else {
+            return Ok(());
+        };
+        let snapshot = self.read_native_notify_token(&path).await?;
+        if let Some(native) = self.native.as_mut() {
+            native.notify_token_snapshot = Some(snapshot);
+        }
+        Ok(())
+    }
+
     /// Учётная запись нативного юнита: под ней он работает и после abort.
     async fn native_unit_user(&self) -> Result<String, CtlError> {
         let out = run_ok(
@@ -1037,6 +1128,33 @@ impl Job<'_> {
         )
         .await?;
         Ok(stdout(&out))
+    }
+
+    /// Владелец, группа и права файла: по ним проверяется, что после перерисовки
+    /// конфигурацию прочитает контейнер с числовыми uid/gid.
+    async fn stat_owner_gid_mode(&self, path: &Path) -> Result<(String, u32, u32), CtlError> {
+        let out = run_ok(
+            self.runner,
+            "stat owner gid mode",
+            cmd(
+                "stat",
+                &["-c", "%U:%g:%a", "--", &path.display().to_string()],
+            ),
+        )
+        .await?;
+        let text = stdout(&out);
+        let mut parts = text.split(':');
+        let (Some(owner), Some(gid), Some(mode), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(CtlError::BadOutput("stat owner gid mode".into()));
+        };
+        let gid = gid
+            .parse()
+            .map_err(|_| CtlError::BadOutput("stat gid".into()))?;
+        let mode =
+            u32::from_str_radix(mode, 8).map_err(|_| CtlError::BadOutput("stat mode".into()))?;
+        Ok((owner.to_owned(), gid, mode))
     }
 
     /// Проверка перед фазами, где остаток окна уже опирается на снятый дамп.
@@ -1218,6 +1336,11 @@ impl Job<'_> {
                 "cloud key cleanup after returning to native: {err}"
             ));
         }
+        if let Err(err) = self.retire_notify_token(rec) {
+            rec.details.warnings.push(format!(
+                "notify token cleanup after returning to native: {err}"
+            ));
+        }
         if leftovers.is_empty() {
             return self.finish(rec, OpResult::FailedBeforeChange { reason });
         }
@@ -1326,6 +1449,73 @@ impl Job<'_> {
         self.drop_owned_databases(rec).await
     }
 
+    /// Один раз перерисовывает `hub.toml` и compose для записи, оставленной прежней
+    /// версией: там ключ Gotify ещё монтировался с нативного пути. Флаг записи ставится
+    /// только после записи, проверки владельца и `docker compose config`; сбой посреди
+    /// конверсии повторяется целиком, а новая подготовка сюда не попадает.
+    async fn migrate_notify_token_layout(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        if rec.details.adopt.notify_token_layout_migrated {
+            return Ok(());
+        }
+        let target = self.target(rec)?;
+        let native = self.require_native(rec)?;
+        let mut state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
+        // Без ключа и без старого поля перерисовывать нечего: запись прежней версии
+        // просто помечается новой. С ключом или старым полем нужен доверенный каталог.
+        if native.notify_token.is_none() && state.notify_token_file.is_none() {
+            state.notify_token_file = None;
+            state.save(self.layout)?;
+            rec.details.adopt.notify_token_layout_migrated = true;
+            return self.checkpoint(rec);
+        }
+        if !self.verify_notify_token_parent()? {
+            return Err(CtlError::Other(format!(
+                "notify_token_destination_unsafe: parents of {} are missing; run `sudo canterlot adopt abort` and start a new adopt",
+                self.layout.notify_token().display()
+            )));
+        }
+        state.notify_token_file = None;
+        let hub = self.layout.hub_etc().join("hub.toml");
+        fsx::write_atomic_mode(
+            &hub,
+            native::render_hub_toml(native, &target).as_bytes(),
+            0o640,
+        )?;
+        install::chown(
+            self.runner,
+            &format!("0:{}", state.hub_gid),
+            std::slice::from_ref(&hub),
+        )
+        .await?;
+        let (owner, gid, mode) = self.stat_owner_gid_mode(&hub).await?;
+        if owner != "root" || gid != state.hub_gid || mode & 0o777 != 0o640 {
+            return Err(CtlError::Other(format!(
+                "notify_token_layout_unsafe: {} is {owner}:{gid} {mode:o}, not root:{} 0640; the hub container could not read its config",
+                hub.display(),
+                state.hub_gid
+            )));
+        }
+        fsx::write_atomic_mode(
+            &self.layout.compose_dir().join("compose.yaml"),
+            render::render_compose(&state, &target).as_bytes(),
+            0o600,
+        )?;
+        for (label, command) in [
+            ("base", compose(self.layout, &["config", "--quiet"])),
+            ("fenced", self.compose_fenced(&["config", "--quiet"])),
+        ] {
+            if let Err(err) = run_ok(self.runner, "docker compose config", command).await {
+                return Err(CtlError::Other(format!(
+                    "compose_config_invalid: the migrated {label} compose configuration does not validate ({err}); nothing native was stopped"
+                )));
+            }
+        }
+        state.save(self.layout)?;
+        // Маркер ставится последним: любой сбой выше оставляет старую запись на повторе.
+        rec.details.adopt.notify_token_layout_migrated = true;
+        self.checkpoint(rec)
+    }
+
     async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let source = self.source_identity(rec)?;
         // Источник ключа перечитывается прямо перед окном. Изменение или пропажа —
@@ -1350,6 +1540,32 @@ impl Job<'_> {
         } else {
             self.retire_cloud_key(rec)?;
         }
+        // Ключ Gotify перечитывается тем же безопасным способом прямо перед окном:
+        // поворот или пропажа — отказ до обслуживания и остановки нативного хаба.
+        if let Some(expected) = native.notify_token_snapshot.as_ref() {
+            let fresh = self
+                .read_native_notify_token(expected.path())
+                .await
+                .map_err(|err| {
+                    CtlError::NativeConfigChanged(format!(
+                        "[notify.gotify].token_file {} could not be re-read before the window ({err}); nothing native was touched",
+                        expected.path().display()
+                    ))
+                })?;
+            if fresh.digest() != expected.digest() {
+                return Err(CtlError::NativeConfigChanged(format!(
+                    "[notify.gotify].token_file {} changed after prepare; nothing native was touched",
+                    expected.path().display()
+                )));
+            }
+            self.stage_notify_token(rec, &fresh).await?;
+            self.persist_notify_token_receipt(rec)?;
+        } else {
+            self.retire_notify_token(rec)?;
+        }
+        // Только старая запись с нативным монтированием ключа Gotify перерисовывает
+        // файлы; новая подготовка уже написала их и здесь не трогает.
+        self.migrate_notify_token_layout(rec).await?;
         rec.traffic = Traffic::Fenced;
         self.checkpoint(rec)?;
         let result = async {
@@ -2048,6 +2264,11 @@ impl Job<'_> {
                         "cloud key cleanup after a failed prepare: {cleanup}"
                     ));
                 }
+                if let Err(cleanup) = self.retire_notify_token(rec) {
+                    rec.details.warnings.push(format!(
+                        "notify token cleanup after a failed prepare: {cleanup}"
+                    ));
+                }
                 self.finish(
                     rec,
                     OpResult::FailedBeforeChange {
@@ -2106,6 +2327,27 @@ impl Job<'_> {
             self.check_source_location(&source).await?;
         }
 
+        // Ключ уведомлений не лежит в областях, которые перенос меняет рекурсивно или
+        // перезаписывает: иначе смена группы вложений или каталога данных задела бы его.
+        if let Some(path) = &native.notify_token {
+            native::refuse_installer_alias(
+                self.layout,
+                path,
+                &native.attachments,
+                &native.geoip,
+                "[notify.gotify].token_file",
+                &path.display().to_string(),
+            )?;
+        }
+        // Доверенные родители и чужой файл на месте копии называются до первой записи.
+        // Без ключа и без остатка прежней копии проверять нечего: обычное отсутствие
+        // Gotify не требует доверенного каталога и работает на service-owned pilot.
+        let notify_residue = native.notify_token.is_some()
+            || path_exists_no_follow(&self.layout.notify_token())
+            || self.notify_token_receipt(rec).is_some();
+        if notify_residue {
+            self.check_notify_token_destination(rec)?;
+        }
         // Нативный хаб читает ключ под своей учётной записью. Root-доступа мало: после
         // abort юнит должен подняться с тем же доступом, поэтому проверка идёт до записи.
         if let Some(key) = &native.cloud_key {
@@ -2181,6 +2423,25 @@ impl Job<'_> {
             state.cloud_key_receipt = rec.details.adopt.cloud_key_receipt.clone();
             state.cloud_key_dir_created = rec.details.adopt.cloud_key_dir_created;
         }
+        // Копия ключа Gotify: байты проверенного снимка, только чтение группе хаба.
+        // Нативный файл, его права и владелец не меняются.
+        if let Some(token) = native.notify_token_snapshot.as_ref() {
+            self.stage_notify_token(rec, token).await?;
+            state.notify_token_receipt = rec.details.adopt.notify_token_receipt.clone();
+        } else {
+            if path_exists_no_follow(&self.layout.notify_token())
+                || self.notify_token_receipt(rec).is_some()
+            {
+                self.retire_notify_token(rec)?;
+            }
+            if path_exists_no_follow(&self.layout.notify_token()) {
+                return Err(CtlError::Other(format!(
+                    "notify_token_destination_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
+                    self.layout.notify_token().display()
+                )));
+            }
+            state.notify_token_receipt = None;
+        }
         // Строка подключения роли. Источник с паролем, как и раньше, задаёт её сам;
         // источник без пароля получает сгенерированный пароль и подтверждение создания,
         // записанное в состоянии установки до появления файла.
@@ -2251,6 +2512,10 @@ impl Job<'_> {
             let _ = fs::remove_dir_all(&staged.dir);
         }
         staged_result?;
+        // `hub.toml` и compose уже написаны на копию ключа Gotify. Флаг ставится только
+        // после успешной записи: `fence` у старой записи один раз перерисует файлы.
+        rec.details.adopt.notify_token_layout_migrated = true;
+        self.checkpoint(rec)?;
 
         // 6. Собственная утилита на стабильном пути: по ней пойдёт `canterlot update`.
         let link = install::install_self(self.layout, self.host)?;
@@ -2611,9 +2876,8 @@ impl Job<'_> {
         if let Some(dir) = native.geoip.parent() {
             native_paths.push(dir.to_path_buf());
         }
-        if let Some(token) = &native.notify_token {
-            native_paths.push(token.clone());
-        }
+        // Ключ Gotify остаётся нативным файлом службы: перенос не меняет ни его группу,
+        // ни права, иначе после `abort` доступ нативного хаба зависел бы от изменений.
         let mut owned = native_paths.clone();
         if manifest_same {
             owned.push(manifest.clone());
@@ -2646,6 +2910,8 @@ impl Job<'_> {
         if native.tls.ca_cert.is_some() {
             hub_group.push(hub.join("tls/ca.crt"));
         }
+        // Копия ключа Gotify уже получила владельца и группу в stage: повторный `chown`
+        // менял бы ctime и делал записанное подтверждение недействительным.
         install::chown(self.runner, &format!("0:{}", state.hub_gid), &hub_group).await?;
         // Каталог манифеста службы остаётся её: хаб при необходимости создаст в нём файл.
         let manifest_dir_owner = if manifest_same {
@@ -2699,27 +2965,6 @@ impl Job<'_> {
         let group_paths = native_paths.clone();
         install::chown(self.runner, &format!(":{}", state.hub_gid), &group_paths).await?;
         self.share_native_trees(native, state.hub_gid).await?;
-        if let Some(token) = &native.notify_token {
-            run_ok(
-                self.runner,
-                "chgrp notify token",
-                cmd(
-                    "chgrp",
-                    &[
-                        "--",
-                        &state.hub_gid.to_string(),
-                        &token.display().to_string(),
-                    ],
-                ),
-            )
-            .await?;
-            run_ok(
-                self.runner,
-                "chmod notify token",
-                cmd("chmod", &["g+r", "--", &token.display().to_string()]),
-            )
-            .await?;
-        }
         Ok(())
     }
 
@@ -2847,6 +3092,17 @@ impl Job<'_> {
         if rec.phase == "admitted" {
             // Сбой после записи `admitted`, до закрытия операции: публиковать нечего.
             return self.complete_admit(rec);
+        }
+        if !rec.details.adopt.notify_token_layout_migrated
+            && self
+                .native
+                .as_ref()
+                .is_some_and(|native| native.notify_token.is_some())
+        {
+            return Err(CtlError::Other(format!(
+                "notify_token_layout_legacy: operation {} uses the old direct notify token mount; run `sudo canterlot adopt abort` and start a new adopt before admitting traffic",
+                rec.id
+            )));
         }
         // До публикации и точки фиксации строка подключения роли должна быть той же,
         // что подтвердила установка: заменённый или удалённый пароль не допускается к
@@ -3006,6 +3262,11 @@ impl Job<'_> {
                 .warnings
                 .push(format!("cloud key cleanup after abort: {err}"));
         }
+        if let Err(err) = self.retire_notify_token(rec) {
+            rec.details
+                .warnings
+                .push(format!("notify token cleanup after abort: {err}"));
+        }
         // Тождество нативной базы здесь не записывается: `canterlot update` живёт в
         // compose, а сюда установка вернулась, и запись не должна вводить его в заблуждение.
         self.advance(rec, "aborted")?;
@@ -3031,7 +3292,298 @@ fn copy_identical(src: &Path, dst: &Path, mode: u32) -> Result<(), CtlError> {
     fsx::write_atomic_mode(dst, &bytes, mode)
 }
 
+/// Есть ли путь, не переходя по символической ссылке: вызывающий сам решит, отказать
+/// или назвать ручной шаг.
+fn path_exists_no_follow(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 impl Job<'_> {
+    /// Существующий файл на месте копии ключа Gotify принимается только с записью о
+    /// его создании. Проверка идёт до первой записи установщика.
+    fn check_notify_token_destination(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        if !self.verify_notify_token_parent()? {
+            return Ok(());
+        }
+        let dst = self.layout.notify_token();
+        match std::fs::symlink_metadata(&dst) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(CtlError::Other(format!(
+                    "notify_token_destination_unsafe: {} is not a plain file; adopt does not replace it",
+                    dst.display()
+                )));
+            }
+            Ok(_) => {}
+        }
+        let Some(receipt) = self.notify_token_receipt(rec).cloned() else {
+            return Err(CtlError::Other(format!(
+                "notify_token_destination_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
+                dst.display()
+            )));
+        };
+        crate::cloud_key::read_verified(&dst, &receipt, "notify token copy")?;
+        Ok(())
+    }
+
+    /// Родитель копии ключа Gotify — обычный каталог установщика без записи группе и
+    /// миру. Нативной службе не нужно менять эти права: недоверенный родитель (в том
+    /// числе service-owned `/etc/canterlot` старого pilot) отвергается до записи.
+    fn verify_notify_token_parent(&self) -> Result<bool, CtlError> {
+        crate::cloud_key::verify_component_chain(
+            self.layout,
+            &self.layout.hub_etc(),
+            "notify_token_destination",
+        )
+    }
+
+    fn notify_token_receipt<'a>(&'a self, rec: &'a OpRecord) -> Option<&'a CloudKeyReceipt> {
+        rec.details
+            .adopt
+            .notify_token_receipt
+            .as_ref()
+            .or(self.state.notify_token_receipt.as_ref())
+    }
+
+    /// Переносит подтверждение копии ключа Gotify в install.toml: следующая очистка и
+    /// повтор подготовки должны видеть тот же файл, а не свежесобранное состояние.
+    fn persist_notify_token_receipt(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        let Some(mut state) = InstallState::load(self.layout)? else {
+            return Ok(());
+        };
+        let receipt = rec.details.adopt.notify_token_receipt.clone();
+        if state.notify_token_receipt == receipt {
+            return Ok(());
+        }
+        state.notify_token_receipt = receipt;
+        state.save(self.layout)
+    }
+
+    fn clear_notify_token_receipts(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        rec.details.adopt.notify_token_receipt = None;
+        self.checkpoint(rec)?;
+        let Some(mut state) = InstallState::load(self.layout)? else {
+            return Ok(());
+        };
+        if state.notify_token_receipt.is_some() || state.notify_token_file.is_some() {
+            state.notify_token_receipt = None;
+            state.notify_token_file = None;
+            state.save(self.layout)?;
+        }
+        Ok(())
+    }
+
+    /// Копия ключа Gotify: точные байты проверенного снимка, только чтение группе хаба
+    /// (`0640`, владелец root) в каталоге, который смонтирован только службе `hub` и
+    /// только на чтение. Существующий файл заменяется только при совпадении с записью
+    /// о его создании; иначе он остаётся и перенос отказывает.
+    async fn stage_notify_token(
+        &self,
+        rec: &mut OpRecord,
+        token: &native::CloudKey,
+    ) -> Result<(), CtlError> {
+        if !self.verify_notify_token_parent()? {
+            return Err(CtlError::Other(format!(
+                "notify_token_destination_unsafe: parents of {} are missing",
+                self.layout.notify_token().display()
+            )));
+        }
+        let dst = self.layout.notify_token();
+        let exists = match std::fs::symlink_metadata(&dst) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(CtlError::Other(format!(
+                    "notify_token_destination_unsafe: {} is not a plain file; adopt does not replace it",
+                    dst.display()
+                )));
+            }
+            Ok(_) => true,
+        };
+        if exists {
+            let Some(receipt) = self.notify_token_receipt(rec).cloned() else {
+                return Err(CtlError::Other(format!(
+                    "notify_token_destination_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
+                    dst.display()
+                )));
+            };
+            match crate::cloud_key::read_verified(&dst, &receipt, "notify token copy")? {
+                Some((_, actual)) if actual.digest() == token.digest() => {
+                    rec.details.adopt.notify_token_receipt = Some(receipt);
+                    self.checkpoint(rec)?;
+                    return Ok(());
+                }
+                // Записанная нами старая копия: заменяется только после проверки
+                // подтверждения. Родитель доверенный, поэтому подменить имя между
+                // проверкой и удалением некому.
+                Some(_) | None => std::fs::remove_file(&dst)?,
+            }
+        }
+        self.create_notify_token(&dst, token.bytes())?;
+        // Числовые uid/gid из состояния установки: имена не используются. В тестах
+        // смена владельца виртуальная, в работе — настоящая; владелец проверяется ниже.
+        install::chown(
+            self.runner,
+            &format!("0:{}", self.state.hub_gid),
+            std::slice::from_ref(&dst),
+        )
+        .await?;
+        let (owner, gid, mode) = self.stat_owner_gid_mode(&dst).await?;
+        if owner != "root" || gid != self.state.hub_gid || mode & 0o777 != 0o640 {
+            return Err(CtlError::Other(format!(
+                "notify_token_destination_unsafe: {} is {owner}:{gid} {mode:o}, not root:{} 0640; the hub could not read it",
+                dst.display(),
+                self.state.hub_gid
+            )));
+        }
+        let (meta, installed) = crate::cloud_key::read_installed(&dst, "notify token copy", None)?;
+        if installed.digest() != token.digest() {
+            return Err(CtlError::Other(format!(
+                "notify_token_destination_unsafe: {} contains unexpected bytes after the write",
+                dst.display()
+            )));
+        }
+        rec.details.adopt.notify_token_receipt =
+            Some(CloudKeyReceipt::of(&meta, installed.digest().to_owned()));
+        self.checkpoint(rec)
+    }
+
+    /// Создаёт копию впервые без замены существующего имени: временный файл получает
+    /// права и, под root, владельца до переименования, а `RENAME_NOREPLACE` не даёт
+    /// подменить появившийся между проверкой и записью файл.
+    fn create_notify_token(&self, dst: &Path, bytes: &[u8]) -> Result<(), CtlError> {
+        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+        let name = dst
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("gotify.token");
+        let temp = parent.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
+        let write = || -> Result<(), CtlError> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o640)
+                .open(&temp)?;
+            file.set_permissions(fs::Permissions::from_mode(0o640))?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            // Под root владелец и группа ставятся на уже открытый дескриптор: имя ещё
+            // не видно, а после переименования файл сразу читается группой хаба.
+            if rustix::process::geteuid().as_raw() == 0 {
+                rustix::fs::fchown(
+                    &file,
+                    Some(rustix::process::Uid::from_raw(0)),
+                    Some(rustix::process::Gid::from_raw(self.state.hub_gid)),
+                )
+                .map_err(|err| {
+                    CtlError::Other(format!(
+                        "notify_token_destination_unsafe: cannot set owner of {}: {err}",
+                        temp.display()
+                    ))
+                })?;
+            }
+            Ok(())
+        };
+        if let Err(err) = write() {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        match renameat_with(CWD, &temp, CWD, dst, RenameFlags::NOREPLACE) {
+            Ok(()) => {
+                let _ = fs::File::open(parent)?.sync_all();
+                Ok(())
+            }
+            Err(rustix::io::Errno::EXIST) => {
+                let _ = fs::remove_file(&temp);
+                Err(CtlError::Other(format!(
+                    "notify_token_destination_unsafe: {} appeared while adopt was writing it; adopt does not replace it",
+                    dst.display()
+                )))
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&temp);
+                Err(CtlError::Other(format!(
+                    "notify_token_destination_unsafe: {}: {err}",
+                    dst.display()
+                )))
+            }
+        }
+    }
+
+    /// Убирает покинутую копию ключа Gotify только при совпадении с подтверждением
+    /// создания. Каталог не удаляется рекурсивно; при любом сомнении файл остаётся с
+    /// ручным шагом.
+    fn retire_notify_token(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        match crate::cloud_key::verify_component_chain(
+            self.layout,
+            &self.layout.hub_etc(),
+            "notify_token_destination",
+        ) {
+            Ok(false) => return self.clear_notify_token_receipts(rec),
+            Ok(true) => {}
+            Err(err) => {
+                rec.details.warnings.push(format!(
+                    "the notify token copy was left in place: {err}; inspect it by hand"
+                ));
+                return Ok(());
+            }
+        }
+        let dst = self.layout.notify_token();
+        let meta = match std::fs::symlink_metadata(&dst) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return self.clear_notify_token_receipts(rec);
+            }
+            Err(err) => return Err(err.into()),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                rec.details.warnings.push(format!(
+                    "the notify token copy {} was left in place: it is not a plain file; remove it by hand after checking it is not in use",
+                    dst.display()
+                ));
+                return Ok(());
+            }
+            Ok(meta) => meta,
+        };
+        let Some(receipt) = self.notify_token_receipt(rec).cloned() else {
+            rec.details.warnings.push(format!(
+                "the notify token copy {} was left in place: there is no recorded creation for it; remove it by hand after checking it is not in use",
+                dst.display()
+            ));
+            return Ok(());
+        };
+        match crate::cloud_key::read_verified(&dst, &receipt, "notify token copy") {
+            Ok(Some((_, actual))) if receipt.matches(&meta, actual.digest()) => {}
+            Ok(Some(_)) => {
+                rec.details.warnings.push(format!(
+                    "the notify token copy {} was left in place: it changed while being checked; inspect it by hand",
+                    dst.display()
+                ));
+                return Ok(());
+            }
+            Ok(None) => return self.clear_notify_token_receipts(rec),
+            Err(err) => {
+                rec.details.warnings.push(format!(
+                    "the notify token copy {} was left in place: {err}; inspect it by hand",
+                    dst.display()
+                ));
+                return Ok(());
+            }
+        }
+        match std::fs::remove_file(&dst) {
+            Ok(()) => self.clear_notify_token_receipts(rec),
+            Err(err) => {
+                rec.details.warnings.push(format!(
+                    "the notify token copy {} was left in place: it could not be removed ({err}); remove it by hand",
+                    dst.display()
+                ));
+                self.checkpoint(rec)
+            }
+        }
+    }
+
     fn cloud_key_receipt<'a>(&'a self, rec: &'a OpRecord) -> Option<&'a CloudKeyReceipt> {
         rec.details
             .adopt
@@ -3354,6 +3906,7 @@ mod tests {
             attachments: dir.join("attachments"),
             geoip: dir.join("geoip/db.mmdb"),
             notify_token: None,
+            notify_token_snapshot: None,
             cloud_key: None,
             speech_socket: None,
             origin: "https://chat.example.com".into(),

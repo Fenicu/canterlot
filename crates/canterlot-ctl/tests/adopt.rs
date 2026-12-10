@@ -28,7 +28,7 @@ use canterlot_ctl::{
     layout::Layout,
     ops::{self, OpKind, OpResult, Traffic},
     release::ReleaseSource,
-    render::HUB_CLOUD_KEY,
+    render::{HUB_CLOUD_KEY, HUB_NOTIFY_TOKEN},
     runner::{Cmd, FakeRunner, Output, Runner},
     state::{DbRoleCredential, InstallState},
     web,
@@ -186,6 +186,8 @@ struct World {
     /// Новые байты ключа, которые подменяют источник при следующем `chmod manifest`
     /// (конец подготовки): так проверяется поворот между prepare и fence в одной команде.
     rotate_cloud_key_on_chmod: Option<Vec<u8>>,
+    /// То же для ключа Gotify: подмена между подготовкой и ограждением.
+    rotate_notify_token_on_chmod: Option<Vec<u8>>,
     /// Другая каноническая строка, подменяющая `hub/db.url` при `chown` — между ранней
     /// проверкой и подтверждением после смены группы.
     replace_db_url_on_chown: Option<String>,
@@ -230,6 +232,7 @@ impl World {
             migrations_manifest: None,
             restore_stop_after: None,
             rotate_cloud_key_on_chmod: None,
+            rotate_notify_token_on_chmod: None,
             replace_db_url_on_chown: None,
             physical_db_url_gid: None,
         }
@@ -352,6 +355,17 @@ impl World {
             fs::write(self.layout.root.join("etc/canterlot/cloud.key"), &bytes).unwrap();
             self.events.push("cloud key rotated".into());
         }
+        if self.rotate_notify_token_on_chmod.is_some()
+            && cmd.program == "chmod"
+            && cmd
+                .args
+                .iter()
+                .any(|arg| arg.ends_with("manifest/installation.toml"))
+        {
+            let bytes = self.rotate_notify_token_on_chmod.take().unwrap();
+            fs::write(self.layout.root.join("etc/canterlot/gotify.token"), &bytes).unwrap();
+            self.events.push("notify token rotated".into());
+        }
         if let Some(text) = self.replace_db_url_on_chown.clone()
             && cmd.program == "chown"
             && cmd
@@ -456,7 +470,10 @@ impl World {
             }
             for entry in all {
                 if let Some(gid) = gid {
-                    self.owners.entry(entry.clone()).or_insert((0, 0)).1 = gid;
+                    self.owners
+                        .entry(entry.clone())
+                        .or_insert((NATIVE_UID, 0))
+                        .1 = gid;
                 }
                 if cmd.program == "chmod" && recursive && has(cmd, &["g+rwX"]) {
                     let Ok(meta) = fs::symlink_metadata(&entry) else {
@@ -489,7 +506,10 @@ impl World {
         };
         let (user, group) = spec.split_once(':').unwrap_or((spec, ""));
         for path in &cmd.args[start + 1..] {
-            let entry = self.owners.entry(PathBuf::from(path)).or_insert((0, 0));
+            let entry = self
+                .owners
+                .entry(PathBuf::from(path))
+                .or_insert((NATIVE_UID, 0));
             if user == self.stat_owner {
                 entry.0 = NATIVE_UID;
             } else if let Ok(uid) = user.parse() {
@@ -576,8 +596,30 @@ impl World {
 
     fn stat(&mut self, cmd: &Cmd) -> Option<Output> {
         let format = cmd.args.get(1)?;
+        let owner_of = |world: &World, path: &Path| {
+            world
+                .owners
+                .get(path)
+                .copied()
+                .map(|(uid, _)| match uid {
+                    0 => "root".to_owned(),
+                    uid if uid == NATIVE_UID => world.stat_owner.clone(),
+                    uid => format!("uid{uid}"),
+                })
+                .unwrap_or_else(|| world.stat_owner.clone())
+        };
         if format == "%U" {
-            return ok(format!("{}\n", self.stat_owner));
+            // Владелец пути, записанный `chown` или заранее заданный синтетикой; без
+            // записи — учётная запись службы, как у обычных нативных файлов.
+            let path = PathBuf::from(cmd.args.last()?);
+            return ok(format!("{}\n", owner_of(self, &path)));
+        }
+        if format == "%U:%g:%a" {
+            let path = PathBuf::from(cmd.args.last()?);
+            let owner = owner_of(self, &path);
+            let gid = self.owners.get(&path).map(|(_, gid)| *gid).unwrap_or(0);
+            let mode = fs::metadata(&path).ok()?.permissions().mode() & 0o777;
+            return ok(format!("{owner}:{gid}:{mode:o}\n"));
         }
         ok("socket|660|980|0\n")
     }
@@ -1442,6 +1484,16 @@ impl Fixture {
         self
     }
 
+    /// Ключ Gotify как на настоящей установке: обычный файл `root:<служба>` `0640`,
+    /// который нативная учётная запись читает по группе, а группа хаба другая.
+    fn root_owned_notify_token(&self, bytes: &[u8]) -> PathBuf {
+        let path = self.layout.root.join("etc/canterlot/gotify.token");
+        write(&path, bytes);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        self.world().owners.insert(path.clone(), (0, NATIVE_GID));
+        path
+    }
+
     fn writable_group(&self) -> u32 {
         let egid = rustix::process::getegid().as_raw();
         for group in rustix::process::getgroups().unwrap_or_default() {
@@ -1627,6 +1679,575 @@ async fn prepare_copies_secrets_and_tls_unchanged() {
 }
 
 #[tokio::test]
+async fn prepare_carries_a_root_owned_notify_token_into_the_hub_only() {
+    const TOKEN: &str = "synthetic-gotify-token-bytes";
+    let fx = Fixture::new();
+    let source = fx.root_owned_notify_token(TOKEN.as_bytes());
+    let owner = fx.world().owners.get(&source).copied();
+    let mode = fs::metadata(&source).unwrap().permissions().mode() & 0o777;
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+
+    // Нативный файл остаётся ровно тем же: его читает и нативный хаб после abort.
+    assert_eq!(fs::read(&source).unwrap(), TOKEN.as_bytes());
+    assert_eq!(
+        fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+        mode
+    );
+    assert_eq!(fx.world().owners.get(&source).copied(), owner);
+
+    // Копия — только в каталоге конфигурации хаба, с правами root:группа хаба.
+    let staged = fx.layout.notify_token();
+    assert_eq!(fs::read(&staged).unwrap(), TOKEN.as_bytes());
+    assert_eq!(
+        fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        fx.world().owners.get(&staged),
+        Some(&(0, 980)),
+        "the copy belongs to root and the hub group"
+    );
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert!(state.notify_token_receipt.is_some());
+    assert_eq!(state.notify_token_file, None);
+
+    // Контейнер читает копию по пути внутри уже смонтированного `/etc/canterlot/hub`.
+    let hub_text = fs::read_to_string(fx.layout.hub_etc().join("hub.toml")).unwrap();
+    let hub_doc: toml::Table = toml::from_str(&hub_text).unwrap();
+    assert_eq!(
+        hub_doc["notify"]["gotify"]["token_file"].as_str(),
+        Some(HUB_NOTIFY_TOKEN)
+    );
+    assert_eq!(
+        hub_doc["notify"]["gotify"]["url"].as_str(),
+        Some("https://gotify.example.com")
+    );
+    assert!(!hub_text.contains(TOKEN));
+
+    // Ни Caddy, ни postgres, ни веб не видят ни нативный путь, ни копию.
+    let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    assert!(
+        !compose.contains(&source.display().to_string()),
+        "{compose}"
+    );
+    assert!(
+        !compose.contains(&staged.display().to_string()),
+        "{compose}"
+    );
+    assert!(!compose.contains(TOKEN), "{compose}");
+
+    // Содержимое не попадает ни в запись, ни в отчёт, ни в команды смены владельца.
+    let record = serde_json::to_string(&report.record).unwrap();
+    assert!(!record.contains(TOKEN), "{record}");
+    assert!(!report.to_string().contains(TOKEN), "{report}");
+    for cmd in fx.runner.calls() {
+        assert!(
+            !cmd.args.iter().any(|arg| arg.contains(TOKEN)),
+            "token bytes in argv: {cmd:?}"
+        );
+        assert!(
+            !(cmd.program == "chgrp" || cmd.program == "chmod")
+                || !cmd
+                    .args
+                    .iter()
+                    .any(|arg| arg == &source.display().to_string()),
+            "the native token must not be chgrp/chmod: {cmd:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn abort_removes_only_the_recorded_notify_token_copy() {
+    const TOKEN: &str = "synthetic-abort-gotify-token";
+    let fx = Fixture::new();
+    let source = fx.root_owned_notify_token(TOKEN.as_bytes());
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.layout.notify_token();
+    assert!(staged.is_file());
+
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(!staged.exists(), "abort removes the recorded copy");
+    assert_eq!(fs::read(&source).unwrap(), TOKEN.as_bytes());
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert!(state.notify_token_receipt.is_none());
+}
+
+#[tokio::test]
+async fn a_rotated_notify_token_stops_the_window_before_downtime() {
+    const OLD: &[u8] = b"synthetic-gotify-old";
+    const NEW: &[u8] = b"synthetic-gotify-new";
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(OLD);
+    // Подмена в конце подготовки: одна команда `adopt` уже прошла prepare и идёт к fence.
+    fx.world().rotate_notify_token_on_chmod = Some(NEW.to_vec());
+
+    let err = fx.run_err(AdoptPhase::Run).await;
+    assert!(
+        matches!(err, CtlError::NativeConfigChanged(_)),
+        "expected a fence-time refusal, got {err:?}"
+    );
+    assert!(fx.events().iter().any(|e| e == "notify token rotated"));
+    assert!(!fx.world().maint(), "maintenance must not be set");
+    assert!(
+        !fx.events().iter().any(|e| e.contains("systemctl stop")),
+        "{:?}",
+        fx.events()
+    );
+    // В контейнер пошла бы ровно проверенная копия, но окно не началось: старая.
+    assert_eq!(fs::read(fx.layout.notify_token()).unwrap(), OLD);
+}
+
+#[tokio::test]
+async fn a_notify_token_symlink_is_refused_without_reading_its_target() {
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let target = fx.layout.root.join("synthetic-notify-target");
+    write(&target, b"synthetic-target-token");
+    fs::remove_file(native.join("gotify.token")).unwrap();
+    symlink(&target, native.join("gotify.token")).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("symbolic link"), "{text}");
+    assert!(!text.contains("synthetic-target-token"), "{text}");
+    assert!(!fx.layout.notify_token().exists());
+}
+
+#[tokio::test]
+async fn a_notify_token_inside_a_recursively_shared_tree_is_refused() {
+    let fx = Fixture::new();
+    let native = fx.layout.root.join("etc/canterlot");
+    let source = native.join("attachments/gotify.token");
+    write(&source, b"synthetic-token-in-data");
+    let config = native.join("hub.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "token_file = \"gotify.token\"",
+        "token_file = \"attachments/gotify.token\"",
+    );
+    fs::write(&config, text).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("installer-managed"), "{text}");
+    assert_eq!(fs::read(&source).unwrap(), b"synthetic-token-in-data");
+    assert!(!fx.layout.notify_token().exists());
+}
+
+#[tokio::test]
+async fn an_unrecorded_notify_token_copy_is_refused_and_left_alone() {
+    const FOREIGN: &[u8] = b"synthetic-foreign-token-copy";
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(b"synthetic-native-token");
+    let dst = fx.layout.notify_token();
+    write(&dst, FOREIGN);
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string().contains("notify_token_destination_unsafe"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&dst).unwrap(), FOREIGN);
+    assert!(fx.world().native_hub, "nothing native was touched");
+}
+
+#[tokio::test]
+async fn an_untrusted_notify_token_parent_is_refused_before_writes() {
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(b"synthetic-token-untrusted-parent");
+    let parent = fx.layout.hub_etc();
+    fs::create_dir_all(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string().contains("notify_token_destination_unsafe"),
+        "{err}"
+    );
+    assert!(!fx.layout.notify_token().exists());
+    assert!(!parent.join("hub.toml").exists());
+    assert!(!fx.layout.compose_dir().join("compose.yaml").exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_service_owned_config_parent_is_refused_before_writes() {
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(b"synthetic-token-service-parent");
+    let config_parent = fx.layout.root.join("etc/canterlot");
+    fs::set_permissions(&config_parent, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string().contains("notify_token_destination_unsafe"),
+        "{err}"
+    );
+    assert!(!fx.layout.hub_etc().exists(), "no hub dir was created");
+    assert!(!fx.layout.compose_dir().exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn normal_absence_does_not_require_a_trusted_config_parent() {
+    let fx = Fixture::new();
+    let config_parent = fx.layout.root.join("etc/canterlot");
+    fs::set_permissions(&config_parent, fs::Permissions::from_mode(0o777)).unwrap();
+    let config = config_parent.join("hub.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "\n[notify.gotify]\nurl = \"https://gotify.example.com\"\ntoken_file = \"gotify.token\"\n",
+        "",
+    );
+    fs::write(&config, text).unwrap();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(!fx.layout.notify_token().exists());
+}
+
+#[tokio::test]
+async fn a_native_token_under_a_foreign_parent_is_read_without_changing_it() {
+    const TOKEN: &[u8] = b"synthetic-token-foreign-parent";
+    let fx = Fixture::new();
+    let dir = fx.layout.root.join("srv/native");
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("gotify.token");
+    write(&source, TOKEN);
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    fx.world().owners.insert(source.clone(), (0, NATIVE_GID));
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "token_file = \"gotify.token\"",
+        &format!("token_file = \"{}\"", source.display()),
+    );
+    fs::write(&config, text).unwrap();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(fs::read(&source).unwrap(), TOKEN);
+    assert_eq!(
+        fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+        0o777
+    );
+    assert_eq!(fx.world().owners.get(&source), Some(&(0, NATIVE_GID)));
+    assert_eq!(fs::read(fx.layout.notify_token()).unwrap(), TOKEN);
+}
+
+#[tokio::test]
+async fn a_same_notify_token_retry_keeps_the_persisted_receipt() {
+    const TOKEN: &str = "synthetic-token-retry";
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(TOKEN.as_bytes());
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.layout.notify_token();
+    let inode = fs::metadata(&staged).unwrap().ino();
+
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    ops::finish(
+        &fx.layout.ops_dir(),
+        &mut rec,
+        OpResult::FailedBeforeChange {
+            reason: "synthetic stop before the window".into(),
+        },
+    )
+    .unwrap();
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert_eq!(
+        state
+            .notify_token_receipt
+            .as_ref()
+            .map(|receipt| receipt.inode),
+        Some(inode),
+        "the unchanged copy keeps its persisted receipt"
+    );
+    assert_eq!(fs::metadata(&staged).unwrap().ino(), inode);
+    assert_eq!(fs::read(&staged).unwrap(), TOKEN.as_bytes());
+}
+
+#[tokio::test]
+async fn a_missing_notify_token_copy_is_restaged_before_the_window() {
+    const TOKEN: &[u8] = b"synthetic-token-restage";
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(TOKEN);
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.layout.notify_token();
+    fs::remove_file(&staged).unwrap();
+
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert_eq!(fs::read(&staged).unwrap(), TOKEN);
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert_eq!(
+        state
+            .notify_token_receipt
+            .as_ref()
+            .map(|receipt| receipt.inode),
+        Some(fs::metadata(&staged).unwrap().ino())
+    );
+}
+
+#[tokio::test]
+async fn an_old_failed_prepare_without_a_copy_is_completed_by_the_next_prepare() {
+    const TOKEN: &[u8] = b"synthetic-token-from-old-attempt";
+    let fx = Fixture::new();
+    let source = fx.root_owned_notify_token(TOKEN);
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.layout.notify_token();
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    ops::finish(
+        &fx.layout.ops_dir(),
+        &mut rec,
+        OpResult::FailedBeforeChange {
+            reason: "synthetic old stop before the window".into(),
+        },
+    )
+    .unwrap();
+    // Так выглядела запись прежней версии: копии нет, поле указывало на нативный путь.
+    fs::remove_file(&staged).unwrap();
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.notify_token_file = Some(source.clone());
+    state.notify_token_receipt = None;
+    state.save(&fx.layout).unwrap();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(fs::read(&staged).unwrap(), TOKEN);
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert!(state.notify_token_receipt.is_some());
+    assert_eq!(state.notify_token_file, None);
+}
+
+/// Превращает уже подготовленную, но незавершённую операцию в запись прежней версии:
+/// прямой нативный путь в состоянии и файлах, флаг конверсии снят. Идентификатор
+/// операции не меняется.
+fn make_legacy_fence(fx: &Fixture, source: &Path) {
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(rec.result.is_none(), "{rec:#?}");
+    rec.details.adopt.notify_token_layout_migrated = false;
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.notify_token_file = Some(source.to_path_buf());
+    state.save(&fx.layout).unwrap();
+    let hub_toml = fx.layout.hub_etc().join("hub.toml");
+    let text = fs::read_to_string(&hub_toml)
+        .unwrap()
+        .replace(HUB_NOTIFY_TOKEN, &source.display().to_string());
+    fs::write(&hub_toml, text).unwrap();
+    let compose_path = fx.layout.compose_dir().join("compose.yaml");
+    let compose = fs::read_to_string(&compose_path).unwrap();
+    fs::write(
+        &compose_path,
+        format!("{compose}# legacy mount {}\n", source.display()),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn an_old_fence_record_is_upgraded_in_the_same_operation_before_the_window() {
+    const TOKEN: &[u8] = b"synthetic-token-old-fence";
+    let fx = Fixture::new();
+    let source = fx.root_owned_notify_token(TOKEN);
+    fx.run(AdoptPhase::Prepare).await;
+    let id = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap().id;
+    make_legacy_fence(&fx, &source);
+
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(
+        report.record.id, id,
+        "the unfinished operation is continued"
+    );
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert!(report.record.details.adopt.notify_token_layout_migrated);
+    let hub_toml = fx.layout.hub_etc().join("hub.toml");
+    let hub_text = fs::read_to_string(&hub_toml).unwrap();
+    assert!(hub_text.contains(HUB_NOTIFY_TOKEN), "{hub_text}");
+    assert!(
+        !hub_text.contains(&source.display().to_string()),
+        "{hub_text}"
+    );
+    let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    assert!(
+        !compose.contains(&source.display().to_string()),
+        "{compose}"
+    );
+    // После атомарной замены конфиг принадлежит root и читается группой хаба.
+    assert_eq!(fx.world().owners.get(&hub_toml), Some(&(0, 980)));
+    assert!(fx.world().readable_by(&hub_toml, 980, 980));
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert_eq!(state.notify_token_file, None);
+    assert!(state.notify_token_receipt.is_some());
+    assert_eq!(fs::read(fx.layout.notify_token()).unwrap(), TOKEN);
+}
+
+#[tokio::test]
+async fn a_new_prepare_does_not_rewrite_the_hub_config_on_switch() {
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(b"synthetic-token-new-layout");
+    fx.run(AdoptPhase::Prepare).await;
+    let hub_toml = fx.layout.hub_etc().join("hub.toml");
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let hub_inode = fs::metadata(&hub_toml).unwrap().ino();
+    let compose_inode = fs::metadata(&compose).unwrap().ino();
+    assert_eq!(fx.world().owners.get(&hub_toml), Some(&(0, 980)));
+
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert_eq!(fs::metadata(&hub_toml).unwrap().ino(), hub_inode);
+    assert_eq!(fs::metadata(&compose).unwrap().ino(), compose_inode);
+    assert_eq!(fx.world().owners.get(&hub_toml), Some(&(0, 980)));
+    assert!(fx.world().readable_by(&hub_toml, 980, 980));
+}
+
+#[tokio::test]
+async fn a_legacy_fence_validation_failure_keeps_the_marker_and_retries() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_notify_token(b"synthetic-token-legacy-validation");
+    fx.run(AdoptPhase::Prepare).await;
+    let id = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap().id;
+    make_legacy_fence(&fx, &source);
+    fx.world().fail.insert("config");
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    assert!(err.to_string().contains("compose_config_invalid"), "{err}");
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.id, id);
+    assert!(!rec.details.adopt.notify_token_layout_migrated);
+    assert!(fx.world().native_hub, "nothing native was stopped");
+    assert!(!fx.world().maint());
+    assert!(!fx.events().iter().any(|e| e.starts_with("stop native hub")));
+
+    fx.world().fail.remove("config");
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.id, id);
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert!(report.record.details.adopt.notify_token_layout_migrated);
+}
+
+#[tokio::test]
+async fn an_interrupted_legacy_conversion_retries_the_same_operation() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_notify_token(b"synthetic-token-interrupted");
+    fx.run(AdoptPhase::Prepare).await;
+    let id = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap().id;
+    make_legacy_fence(&fx, &source);
+    let crashed = fx
+        .crash(
+            AdoptPhase::Switch,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker" && has(cmd, &["config", "--quiet"])
+            }),
+        )
+        .await;
+    assert!(crashed, "the crash must happen during the conversion");
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.id, id);
+    assert!(!rec.details.adopt.notify_token_layout_migrated);
+
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.id, id);
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert!(report.record.details.adopt.notify_token_layout_migrated);
+    let hub_toml = fx.layout.hub_etc().join("hub.toml");
+    assert_eq!(fx.world().owners.get(&hub_toml), Some(&(0, 980)));
+    assert!(fx.world().readable_by(&hub_toml, 980, 980));
+}
+
+#[tokio::test]
+async fn prepare_without_notify_settings_removes_a_recorded_copy() {
+    const TOKEN: &[u8] = b"synthetic-token-without-setting";
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(TOKEN);
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.layout.notify_token();
+    assert!(staged.is_file());
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    ops::finish(
+        &fx.layout.ops_dir(),
+        &mut rec,
+        OpResult::FailedBeforeChange {
+            reason: "synthetic stop before the window".into(),
+        },
+    )
+    .unwrap();
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "\n[notify.gotify]\nurl = \"https://gotify.example.com\"\ntoken_file = \"gotify.token\"\n",
+        "",
+    );
+    fs::write(&config, text).unwrap();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(!staged.exists(), "a recorded copy is removed");
+    assert_eq!(
+        InstallState::load(&fx.layout)
+            .unwrap()
+            .unwrap()
+            .notify_token_receipt,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_notify_table_without_a_token_file_is_not_an_error() {
+    let fx = Fixture::new();
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "url = \"https://gotify.example.com\"\ntoken_file = \"gotify.token\"\n",
+        "url = \"https://gotify.example.com\"\n",
+    );
+    fs::write(&config, text).unwrap();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(!fx.layout.notify_token().exists());
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert!(state.notify_token_receipt.is_none());
+    let hub_text = fs::read_to_string(fx.layout.hub_etc().join("hub.toml")).unwrap();
+    assert!(!hub_text.contains("token_file"), "{hub_text}");
+}
+
+#[tokio::test]
+async fn a_configured_missing_notify_token_is_refused() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.layout.root.join("etc/canterlot/gotify.token")).unwrap();
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string().contains("native_notify_token_missing"),
+        "{err}"
+    );
+    assert!(!fx.layout.notify_token().exists());
+}
+
+#[tokio::test]
+async fn purge_keeps_a_notify_token_copy_that_does_not_match_its_receipt() {
+    const TOKEN: &[u8] = b"synthetic-purge-token";
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(TOKEN);
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.layout.notify_token();
+    let replacement = staged.with_extension("replacement");
+    write(&replacement, b"synthetic-replacement-token");
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::rename(&replacement, &staged).unwrap();
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&staged), "{removed:?}");
+    assert_eq!(fs::read(&staged).unwrap(), b"synthetic-replacement-token");
+    assert!(manual.iter().any(|item| item.path == staged), "{manual:?}");
+}
+
+#[tokio::test]
 async fn passwordless_native_source_gets_one_generated_destination_role_password() {
     let fx = Fixture::passwordless();
     let source = fx.layout.root.join("etc/canterlot/db.url");
@@ -1746,6 +2367,52 @@ async fn a_pending_role_credential_recovers_only_from_the_recorded_bytes() {
 }
 
 #[tokio::test]
+async fn a_retry_after_a_crash_keeps_staged_password_cloud_key_and_notify_token() {
+    const KEY: &str = "{\"synthetic\":\"combined-staged-key\"}";
+    const TOKEN: &[u8] = b"synthetic-combined-token";
+    let fx = Fixture::passwordless();
+    let native = fx.layout.root.join("etc/canterlot");
+    let key = native.join("cloud.key");
+    write(&key, KEY);
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+    fx.world()
+        .owners
+        .insert(key.clone(), (NATIVE_UID, NATIVE_GID));
+    let source_token = fx.root_owned_notify_token(TOKEN);
+    let config = native.join("hub.toml");
+    let text = fs::read_to_string(&config).unwrap()
+        + "\n[runners.cloud]\nprovider = \"yandex\"\nkey_file = \"cloud.key\"\nfolder_id = \"synthetic-folder\"\n";
+    fs::write(&config, text).unwrap();
+
+    let crashed = fx
+        .crash(
+            AdoptPhase::Prepare,
+            Arc::new(|_: &mut World, cmd: &Cmd| cmd.program == "docker" && has(cmd, &["pull"])),
+        )
+        .await;
+    assert!(crashed, "the crash must happen after staging, before pull");
+    let password = staged_role_password(&fx);
+    let staged_key = fx.layout.cloud_key();
+    let staged_token = fx.layout.notify_token();
+    let key_inode = fs::metadata(&staged_key).unwrap().ino();
+    let token_inode = fs::metadata(&staged_token).unwrap().ino();
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(rec.details.adopt.notify_token_layout_migrated);
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(staged_role_password(&fx), password);
+    assert_eq!(fs::read(&staged_key).unwrap(), KEY.as_bytes());
+    assert_eq!(fs::metadata(&staged_key).unwrap().ino(), key_inode);
+    assert_eq!(fs::read(&staged_token).unwrap(), TOKEN);
+    assert_eq!(fs::metadata(&staged_token).unwrap().ino(), token_inode);
+    assert_eq!(fs::read(&source_token).unwrap(), TOKEN);
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert!(state.cloud_key_receipt.is_some());
+    assert!(state.notify_token_receipt.is_some());
+}
+
+#[tokio::test]
 async fn a_passwordless_source_that_is_another_cluster_is_refused_before_the_window() {
     let fx = Fixture::passwordless();
     fx.world().source_sysid = "7300000000000000099".into();
@@ -1816,6 +2483,7 @@ async fn an_unsafe_staged_hub_url_is_refused_for_a_passwordless_source() {
         "postgres://canterlot:planted@postgres:5432/canterlot\n",
     );
     fs::create_dir_all(fx.layout.hub_etc()).unwrap();
+    fs::set_permissions(fx.layout.hub_etc(), fs::Permissions::from_mode(0o750)).unwrap();
     symlink(&target, fx.layout.hub_etc().join("db.url")).unwrap();
 
     let err = fx.run_err(AdoptPhase::Prepare).await;
@@ -1875,6 +2543,7 @@ async fn a_foreign_or_old_hub_url_is_refused_without_being_replaced() {
         let path = fx.layout.hub_etc().join("db.url");
         write(&path, &planted);
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(fx.layout.hub_etc(), fs::Permissions::from_mode(0o750)).unwrap();
 
         let err = fx.run_err(AdoptPhase::Prepare).await;
         assert!(
@@ -2597,11 +3266,13 @@ async fn prepare_never_touches_native_links_units_or_database() {
 #[tokio::test]
 async fn prepare_validates_both_compose_files_before_anything_native_is_touched() {
     let fx = Fixture::new();
-    // Речь и Gotify дают монтирования `:ro`: их запись проверяет и подделка.
+    // Речь даёт монтирование `:ro`; ключ Gotify лежит в уже смонтированном каталоге
+    // конфигурации хаба. Оба пути проверяет и подделка compose.
     let report = fx.run(AdoptPhase::Prepare).await;
     assert_eq!(report.record.phase, "fence", "{report}");
     let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
-    assert!(compose.contains("canterlot-speech") && compose.contains("gotify.token"));
+    assert!(compose.contains("canterlot-speech"), "{compose}");
+    assert!(fx.layout.notify_token().is_file());
     let configs: Vec<Cmd> = fx
         .runner
         .calls()
@@ -4051,17 +4722,19 @@ async fn a_failed_window_that_cannot_return_asks_for_manual_steps() {
 async fn a_native_account_that_cannot_read_its_files_stops_before_admit() {
     let fx = Fixture::new();
     fx.world().fail.insert("unreadable");
-    let report = fx.run(AdoptPhase::Run).await;
+    let err = fx.run_err(AdoptPhase::Run).await;
     assert!(
-        matches!(
-            report.record.result,
-            Some(OpResult::FailedBeforeChange { .. })
-        ),
-        "{report}"
+        err.to_string().contains("runuser test -r notify token"),
+        "{err}"
+    );
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(
+        matches!(rec.result, Some(OpResult::FailedBeforeChange { .. })),
+        "{rec:#?}"
     );
     assert!(fx.world().native_hub);
     assert!(!web::maintenance_flag(&fx.layout).exists());
-    assert_eq!(report.record.phase, "done");
+    assert_eq!(rec.phase, "done");
 }
 
 #[tokio::test]
@@ -4538,8 +5211,8 @@ async fn a_fresh_attempt_rebuilds_everything_derived_from_the_native_install() {
         aborted.record.result,
         Some(OpResult::Aborted { .. })
     ));
-    let before = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
-    assert!(before.contains("gotify.token"), "{before}");
+    let before = fs::read_to_string(fx.layout.hub_etc().join("hub.toml")).unwrap();
+    assert!(before.contains(HUB_NOTIFY_TOKEN), "{before}");
     // Владелец переехал на другие вложения и убрал Gotify между попытками.
     let config = fx.layout.root.join("etc/canterlot/hub.toml");
     let text = fs::read_to_string(&config).unwrap();
@@ -4564,5 +5237,7 @@ async fn a_fresh_attempt_rebuilds_everything_derived_from_the_native_install() {
     assert!(!compose.contains("etc/canterlot/attachments:"), "{compose}");
     let state = InstallState::load(&fx.layout).unwrap().unwrap();
     assert!(state.notify_token_file.is_none());
+    assert!(state.notify_token_receipt.is_none());
+    assert!(!fx.layout.notify_token().exists());
     assert_eq!(state.attachments_dir.as_deref(), Some(blobs.as_path()));
 }

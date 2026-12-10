@@ -71,12 +71,17 @@ pub(crate) fn verify_ancestors(layout: &Layout) -> Result<bool, CtlError> {
             leaf.display()
         ))
     })?;
-    verify_component_chain(layout, parent)
+    verify_component_chain(layout, parent, "cloud_key_dir")
 }
 
-/// `true` — все родители существуют и доверены; `false` — цепочка обрывается на
-/// отсутствующем каталоге, то есть каталога ключа быть не может.
-fn verify_component_chain(layout: &Layout, path: &Path) -> Result<bool, CtlError> {
+/// Цепочка каталогов ниже корня установки: обычные каталоги, владелец — установщик,
+/// без записи группе и миру. Нужна и копии ключа, и копии ключа Gotify: доверенный
+/// родитель не даёт подменить запись между проверкой и переименованием.
+pub(crate) fn verify_component_chain(
+    layout: &Layout,
+    path: &Path,
+    code: &str,
+) -> Result<bool, CtlError> {
     let euid = rustix::process::geteuid().as_raw();
     let rel = path
         .strip_prefix(&layout.root)
@@ -88,7 +93,7 @@ fn verify_component_chain(layout: &Layout, path: &Path) -> Result<bool, CtlError
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(err) => {
                 return Err(CtlError::Other(format!(
-                    "cloud_key_dir_unsafe: {}: {err}",
+                    "{code}_unsafe: {}: {err}",
                     current.display()
                 )));
             }
@@ -96,13 +101,13 @@ fn verify_component_chain(layout: &Layout, path: &Path) -> Result<bool, CtlError
         };
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(CtlError::Other(format!(
-                "cloud_key_dir_unsafe: {} is not a plain directory",
+                "{code}_unsafe: {} is not a plain directory",
                 current.display()
             )));
         }
         if meta.uid() != euid {
             return Err(CtlError::Other(format!(
-                "cloud_key_dir_unsafe: {} is owned by uid {}, not by the installer",
+                "{code}_unsafe: {} is owned by uid {}, not by the installer",
                 current.display(),
                 meta.uid()
             )));
@@ -110,7 +115,7 @@ fn verify_component_chain(layout: &Layout, path: &Path) -> Result<bool, CtlError
         let mode = meta.mode() & 0o777;
         if mode & 0o022 != 0 {
             return Err(CtlError::Other(format!(
-                "cloud_key_dir_unsafe: {} has mode {mode:o} and is writable by group or world",
+                "{code}_unsafe: {} has mode {mode:o} and is writable by group or world",
                 current.display()
             )));
         }
@@ -210,11 +215,22 @@ pub(crate) fn read_installed(
     label: &str,
     expected: Option<&CloudKeyReceipt>,
 ) -> Result<(std::fs::Metadata, CloudKey), CtlError> {
-    refuse_symlink_components(path, label)?;
+    read_installed_named(path, label, expected, "native_cloud_key")
+}
+
+/// То же с собственным именем ошибки: один и тот же безопасный снимок читают и ключ
+/// облачных раннеров, и ключ уведомлений, но отказ должен называть свою настройку.
+pub(crate) fn read_installed_named(
+    path: &Path,
+    label: &str,
+    expected: Option<&CloudKeyReceipt>,
+    code: &str,
+) -> Result<(std::fs::Metadata, CloudKey), CtlError> {
+    refuse_symlink_components(path, label, code)?;
     match std::fs::symlink_metadata(path) {
         Err(err) => {
             return Err(CtlError::Other(format!(
-                "native_cloud_key_missing: {}: {err}",
+                "{code}_missing: {}: {err}",
                 path.display()
             )));
         }
@@ -234,19 +250,11 @@ pub(crate) fn read_installed(
         Mode::empty(),
         ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
     )
-    .map_err(|err| {
-        CtlError::Other(format!(
-            "native_cloud_key_unreadable: {}: {err}",
-            path.display()
-        ))
-    })?;
+    .map_err(|err| CtlError::Other(format!("{code}_unreadable: {}: {err}", path.display())))?;
     let mut file = std::fs::File::from(fd);
-    let meta = file.metadata().map_err(|err| {
-        CtlError::Other(format!(
-            "native_cloud_key_unreadable: {}: {err}",
-            path.display()
-        ))
-    })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| CtlError::Other(format!("{code}_unreadable: {}: {err}", path.display())))?;
     if !meta.file_type().is_file() {
         return Err(CtlError::Other(format!(
             "{label} = {} is not a regular file; adopt copies only a regular file",
@@ -278,12 +286,7 @@ pub(crate) fn read_installed(
     file.by_ref()
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|err| {
-            CtlError::Other(format!(
-                "native_cloud_key_unreadable: {}: {err}",
-                path.display()
-            ))
-        })?;
+        .map_err(|err| CtlError::Other(format!("{code}_unreadable: {}: {err}", path.display())))?;
     if bytes.len() as u64 > MAX_BYTES {
         return Err(CtlError::Other(format!(
             "{label} = {} is larger than {MAX_BYTES} bytes; adopt does not copy it",
@@ -305,6 +308,16 @@ pub(crate) fn read_snapshot(path: &Path, label: &str) -> Result<CloudKey, CtlErr
     read_installed(path, label, None).map(|(_, key)| key)
 }
 
+/// Безопасный снимок чужого (нативного) файла с собственным именем отказа.
+#[cfg(test)]
+pub(crate) fn read_snapshot_named(
+    path: &Path,
+    label: &str,
+    code: &str,
+) -> Result<CloudKey, CtlError> {
+    read_installed_named(path, label, None, code).map(|(_, key)| key)
+}
+
 /// Проверяет подтверждение создания, не читая содержимое, пока не совпали метаданные
 /// файла. Метаданные берутся и с пути, и с уже открытого дескриптора; `None` — файла нет.
 pub(crate) fn read_verified(
@@ -322,6 +335,7 @@ pub(crate) fn read_verified(
         }
         Ok(meta) => meta,
     };
+    refuse_symlink_components(path, label, "native_cloud_key")?;
     if before.file_type().is_symlink() || !before.is_file() {
         return Err(CtlError::Other(format!(
             "{label} = {} is not a plain file",
@@ -346,7 +360,7 @@ pub(crate) fn read_verified(
 
 /// Символическая ссылка в любом компоненте — отказ. Проверка нужна только для ясной
 /// ошибки; открытие делает `openat2` с `RESOLVE_NO_SYMLINKS`.
-fn refuse_symlink_components(path: &Path, label: &str) -> Result<(), CtlError> {
+fn refuse_symlink_components(path: &Path, label: &str, code: &str) -> Result<(), CtlError> {
     let mut current = PathBuf::new();
     for part in path.components() {
         current.push(part.as_os_str());
@@ -362,7 +376,7 @@ fn refuse_symlink_components(path: &Path, label: &str) -> Result<(), CtlError> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
             Err(err) => {
                 return Err(CtlError::Other(format!(
-                    "native_cloud_key_unreadable: {}: {err}",
+                    "{code}_unreadable: {}: {err}",
                     path.display()
                 )));
             }

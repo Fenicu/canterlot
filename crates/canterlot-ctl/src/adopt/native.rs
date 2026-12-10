@@ -417,6 +417,9 @@ pub struct NativeInstall {
     pub attachments: PathBuf,
     pub geoip: PathBuf,
     pub notify_token: Option<PathBuf>,
+    /// Безопасный снимок ключа Gotify: путь, байты и хеш одного чтения. Заполняется
+    /// после проверки доступа учётной записи нативного юнита, до отпечатка и копии.
+    pub notify_token_snapshot: Option<CloudKey>,
     /// Ключ облачных раннеров из `[runners.cloud].key_file`: путь, байты и хеш одного
     /// безопасно прочитанного снимка. Права и владелец нативного файла не меняются.
     pub cloud_key: Option<CloudKey>,
@@ -478,7 +481,6 @@ impl NativeInstall {
             // сделала бы копию чужой.
             ("tls_ca_key", self.tls.ca_key.as_ref()),
             ("manifest", Some(&self.manifest)),
-            ("notify", self.notify_token.as_ref()),
         ] {
             let digest = path
                 .and_then(|path| std::fs::read(path).ok())
@@ -486,6 +488,15 @@ impl NativeInstall {
                 .unwrap_or_default();
             add(&format!("{key}_sha256"), &digest);
         }
+        // Ключ уведомлений входит в отпечаток только сверенным снимком: файл читается
+        // безопасным открытием после проверки доступа нативной учётной записи.
+        add(
+            "notify_sha256",
+            self.notify_token_snapshot
+                .as_ref()
+                .map(CloudKey::digest)
+                .unwrap_or_default(),
+        );
         // Ключ облачных раннеров входит в отпечаток снимком, а не повторным чтением:
         // ошибка чтения не должна подменяться пустым хешем.
         match &self.cloud_key {
@@ -791,13 +802,36 @@ pub fn read_at(
             .transpose()?,
         _ => None,
     };
-    if let Some(file) = &notify_token
-        && !file.is_file()
-    {
-        return Err(CtlError::Other(format!(
-            "native_notify_token_missing: {}",
-            file.display()
-        )));
+    if let Some(file) = &notify_token {
+        // Байты не читаются при разборе конфигурации: сначала проверяются метаданные,
+        // безопасное открытие и доступ нативной учётной записи, уже в prepare.
+        match std::fs::symlink_metadata(file) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CtlError::Other(format!(
+                    "native_notify_token_missing: {}",
+                    file.display()
+                )));
+            }
+            Err(err) => {
+                return Err(CtlError::Other(format!(
+                    "native_notify_token_unreadable: {}: {err}",
+                    file.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(CtlError::NativeConfigUnsupported(format!(
+                    "[notify.gotify].token_file = {} is a symbolic link; adopt does not follow it",
+                    file.display()
+                )));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(CtlError::NativeConfigUnsupported(format!(
+                    "[notify.gotify].token_file = {} is not a regular file; adopt copies only a regular file",
+                    file.display()
+                )));
+            }
+            Ok(_) => {}
+        }
     }
 
     let dictation = table(&doc, "dictation")?;
@@ -898,6 +932,7 @@ pub fn read_at(
         attachments,
         geoip,
         notify_token,
+        notify_token_snapshot: None,
         cloud_key,
         speech_socket,
         origin,
@@ -951,18 +986,48 @@ fn cloud_key_from_doc(
         return Ok(None);
     };
     let path = resolve(config_dir, &value, "[runners.cloud].key_file")?;
-    refuse_installer_alias(layout, &path, attachments, geoip, &value)?;
+    refuse_installer_alias(
+        layout,
+        &path,
+        attachments,
+        geoip,
+        "[runners.cloud].key_file",
+        &value,
+    )?;
     crate::cloud_key::read_snapshot(&path, "[runners.cloud].key_file").map(Some)
 }
 
-/// Нативный ключ не должен совпадать с областью, которую `prepare`, окно, возврат или
-/// очистка создают, меняют либо удаляют: копия или смена прав задела бы сам источник.
+/// Безопасный снимок `[notify.gotify].token_file`: `openat2` без символических и
+/// магических ссылок, обычный файл с одной жёсткой ссылкой и разумным размером.
+#[cfg(test)]
+pub(crate) fn read_notify_token(path: &Path) -> Result<CloudKey, CtlError> {
+    crate::cloud_key::read_snapshot_named(path, "[notify.gotify].token_file", "native_notify_token")
+}
+
+/// Снимок, который обязан совпасть с метаданными, на которых проверялся доступ
+/// нативной учётной записи: иначе между проверкой и чтением файл могли подменить.
+pub(crate) fn read_notify_token_expected(
+    path: &Path,
+    expected: &crate::state::CloudKeyReceipt,
+) -> Result<CloudKey, CtlError> {
+    crate::cloud_key::read_installed_named(
+        path,
+        "[notify.gotify].token_file",
+        Some(expected),
+        "native_notify_token",
+    )
+    .map(|(_, token)| token)
+}
+
+/// Нативная настройка не должна совпадать с областью, которую `prepare`, окно, возврат
+/// или очистка создают, меняют либо удаляют: копия или смена прав задела бы сам источник.
 /// Проверяются и лексический путь, и канонический, если область уже существует.
-fn refuse_installer_alias(
+pub(crate) fn refuse_installer_alias(
     layout: &Layout,
     path: &Path,
     attachments: &Path,
     geoip: &Path,
+    setting: &str,
     value: &str,
 ) -> Result<(), CtlError> {
     let mut roots = vec![
@@ -995,7 +1060,7 @@ fn refuse_installer_alias(
         });
         if lexical || canonical {
             return Err(unsupported(format!(
-                "[runners.cloud].key_file = {value} lies in installer-managed {}; adopt does not use a key it will create, rewrite or remove",
+                "{setting} = {value} lies in installer-managed {}; adopt does not use a file it will create, rewrite or remove",
                 root.display()
             )));
         }
@@ -1100,11 +1165,13 @@ pub fn render_hub_toml(native: &NativeInstall, v: &Version) -> String {
     }
     if let Some(toml::Value::Table(notify)) = doc.get_mut("notify")
         && let Some(toml::Value::Table(gotify)) = notify.get_mut("gotify")
-        && let Some(token) = &native.notify_token
+        && native.notify_token.is_some()
     {
+        // Копия лежит в каталоге конфигурации хаба, который смонтирован только ему и
+        // только на чтение; нативный путь в контейнере мог бы не существовать.
         gotify.insert(
             "token_file".into(),
-            toml::Value::String(token.display().to_string()),
+            toml::Value::String(crate::render::HUB_NOTIFY_TOKEN.into()),
         );
     }
     // Ключ облачных раннеров лежит в личном каталоге установщика и монтируется только
@@ -1631,6 +1698,103 @@ weekly_reserve_pct = 95
         assert!(text.contains("<redacted>"), "{text}");
         let whole = format!("{got:?}");
         assert!(!whole.contains("debug-secret"), "{whole}");
+    }
+
+    #[test]
+    fn a_notify_token_that_is_not_a_regular_file_is_refused_by_name() {
+        for (name, make) in [("a directory", 0), ("a fifo", 1)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            native(root);
+            let path = root.join("etc/canterlot/gotify.token");
+            fs::remove_file(&path).unwrap();
+            if make == 0 {
+                fs::create_dir(&path).unwrap();
+            } else {
+                let fifo = std::process::Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap();
+                assert!(fifo.success());
+            }
+            let err = read(&layout(root)).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("[notify.gotify].token_file"),
+                "{name}: {text}"
+            );
+            assert!(text.contains("not a regular file"), "{name}: {text}");
+        }
+    }
+
+    #[test]
+    fn a_notify_token_symlink_is_refused_without_reading_its_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        let target = root.join("synthetic-notify-target");
+        write(&target, "synthetic-target-token");
+        let path = root.join("etc/canterlot/gotify.token");
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let err = read(&layout(root)).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("symbolic link"), "{text}");
+        assert!(!text.contains("synthetic-target-token"), "{text}");
+    }
+
+    #[test]
+    fn a_notify_token_changed_after_the_readability_check_is_refused_before_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("etc/canterlot/gotify.token");
+        write(&path, "synthetic-checked-token");
+        let expected = crate::state::CloudKeyReceipt::of(
+            &std::fs::symlink_metadata(&path).unwrap(),
+            String::new(),
+        );
+        std::fs::write(&path, "synthetic-replaced-token").unwrap();
+        let err = read_notify_token_expected(&path, &expected).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("changed while it was being opened"),
+            "{err}"
+        );
+        assert!(
+            !err.to_string().contains("synthetic-replaced-token"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_hard_linked_notify_token_is_refused_without_exposing_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let source = root.join("etc/canterlot/gotify.token");
+        write(&source, "synthetic-hardlink-token");
+        fs::hard_link(&source, root.join("etc/canterlot/gotify.alias")).unwrap();
+        let err = read_notify_token(&source).unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("multiple hard links"), "{text}");
+        assert!(!text.contains("synthetic-hardlink-token"), "{text}");
+    }
+
+    #[test]
+    fn notify_token_debug_and_fingerprint_never_print_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        let got = read(&layout(root)).unwrap();
+        let path = got.notify_token.clone().unwrap();
+        write(&path, "synthetic-debug-secret");
+        let snapshot = read_notify_token(&path).unwrap();
+        let text = format!("{snapshot:?}");
+        assert!(!text.contains("synthetic-debug-secret"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+        let mut with = got.clone();
+        with.notify_token_snapshot = Some(snapshot);
+        assert_ne!(got.fingerprint(), with.fingerprint());
+        assert_eq!(with.fingerprint(), with.clone().fingerprint());
     }
 
     #[test]

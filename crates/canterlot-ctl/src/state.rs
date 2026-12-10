@@ -199,9 +199,14 @@ pub struct InstallState {
     pub attachments_dir: Option<PathBuf>,
     #[serde(default)]
     pub geoip_dir: Option<PathBuf>,
-    /// Файл ключа уведомлений (Gotify), смонтированный только на чтение.
+    /// Старый путь ключа уведомлений (Gotify), смонтированный только на чтение. Новый
+    /// перенос кладёт копию в каталог конфигурации хаба и это поле не заполняет.
     #[serde(default)]
     pub notify_token_file: Option<PathBuf>,
+    /// Подтверждение созданной установщиком копии ключа Gotify: без него существующий
+    /// файл не перезаписывается и не удаляется.
+    #[serde(default)]
+    pub notify_token_receipt: Option<CloudKeyReceipt>,
     /// Копия ключа облачных раннеров, принятая из нативной установки. Лежит в личном
     /// каталоге установщика и монтируется только хабу, на чтение. Сам по себе путь не
     /// доказывает создание: доказательство — `cloud_key_receipt`.
@@ -365,6 +370,8 @@ mod tests {
             toml::from_str("format = 1\nhub_uid = 980\nhub_gid = 980\n").unwrap();
         assert_eq!(state.cloud_key_file, None);
         assert_eq!(state.cloud_key_receipt, None);
+        assert_eq!(state.notify_token_file, None);
+        assert_eq!(state.notify_token_receipt, None);
         assert!(state.adopted_paths.is_empty());
     }
 
