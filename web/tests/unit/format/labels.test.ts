@@ -229,6 +229,7 @@ describe("branchStart", () => {
   });
 
   it("names_the_examples_of_the_brief", () => {
+    expect(branchStartReasonLabel("harness_unsupported")).toContain("Выбранный агент");
     expect(branchStartReasonLabel("harness_differs")).toContain("Другой агент");
     expect(branchStartReasonLabel("capability_missing")).toContain("обновите воркер");
     expect(branchStartReasonLabel("compaction_boundary")).toContain("сжатия");

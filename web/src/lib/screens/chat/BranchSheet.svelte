@@ -60,6 +60,9 @@
   let creating = $state(false);
   let startPath = $state<components['schemas']['BranchStartPath']>('text');
   let startReason = $state<string | null>(null);
+  // Путь относится только к показанной паре: во время пересчёта и после сбоя
+  // прежнюю оценку нельзя выдавать за ответ для нового агента или модели.
+  let pathState = $state<'ready' | 'pending' | 'unavailable'>('ready');
   let mounted = true;
 
   // Пересчёт пути при смене агента или модели. Кнопка создания при этом остаётся
@@ -68,12 +71,18 @@
   const reloadPath = branchPreviewLoader<Preview>({
     fetch: async (request) =>
       (await branchPreview(conversationId, inputId, request)).data as Preview,
+    begin: () => {
+      pathState = 'pending';
+    },
     apply: (next) => {
       startPath = next.start_path;
       startReason = next.start_reason ?? null;
+      pathState = 'ready';
     },
-    // Сбой пересчёта не отменяет ветку: остаётся прежняя оценка, решает хаб.
-    fail: () => {}
+    // Сбой пересчёта не отменяет ветку: путь выберет хаб при создании.
+    fail: () => {
+      pathState = 'unavailable';
+    }
   });
 
   // Машина и репозиторий заданы источником: коммит лежит только там.
@@ -125,6 +134,7 @@
     profile = sourceProfile;
     startPath = next.start_path;
     startReason = next.start_reason ?? null;
+    pathState = 'ready';
     preview = next;
     // Пара только что показана: эффект пересчёта не должен запрашивать её снова.
     reloadPath.settle({ harness, model: modelId });
@@ -211,10 +221,16 @@
           <p class="hint">Незакоммиченные правки исходной сессии не переносятся</p>
         {/if}
       </div>
-      <div class="start-path" data-role="branch-start-path" data-path={startPath}>
-        <p>{branchStartPathLabel(startPath)}</p>
-        {#if startPath !== 'native'}
-          <p class="hint" data-role="branch-start-reason">{branchStartReasonLabel(startReason)}</p>
+      <div class="start-path" data-role="branch-start-path" data-state={pathState} data-path={pathState === 'ready' ? startPath : undefined}>
+        {#if pathState === 'pending'}
+          <p class="hint" data-role="branch-start-hint">Пересчитываю путь старта…</p>
+        {:else if pathState === 'unavailable'}
+          <p class="hint" data-role="branch-start-hint">Не удалось проверить путь старта: хаб решит при создании</p>
+        {:else}
+          <p>{branchStartPathLabel(startPath)}</p>
+          {#if startPath !== 'native'}
+            <p class="hint" data-role="branch-start-reason">{branchStartReasonLabel(startReason)}</p>
+          {/if}
         {/if}
       </div>
       <Disclosure flat title={excerptTitle(preview)}>

@@ -10,7 +10,10 @@ test.use({ reducedMotion: 'reduce' });
 
 const OWNER = '00000000-0000-4000-8000-0000000000d1';
 
-async function bootChat(page: Page) {
+async function bootChat(
+	page: Page,
+	source: { harness: 'claude_code' | 'opencode'; model: string } = { harness: 'claude_code', model: 'opus' }
+) {
 	const hub = new FakeHub();
 	const api = new FakeHubApi(hub);
 	const machine = seedMachine(api, {
@@ -41,17 +44,20 @@ async function bootChat(page: Page) {
 		]
 	});
 	machine.capabilities = ['pilot_v1'];
-	const source = seedConversation(api, {
+	const conversation = seedConversation(api, {
 		title: 'Разбор очереди',
 		machine: { id: machine.id, name: machine.name },
-		harness: { id: 'claude_code', title: 'Claude Code', provider: 'claude' },
-		model: 'opus',
-		effort: 'high',
+		harness:
+			source.harness === 'opencode'
+				? { id: 'opencode', title: 'OpenCode', provider: 'opencode' }
+				: { id: 'claude_code', title: 'Claude Code', provider: 'claude' },
+		model: source.model,
+		effort: source.harness === 'opencode' ? 'default' : 'high',
 		permission_mode: 'bypass'
 	});
-	seedHistory(api, source, 2);
+	seedHistory(api, conversation, 2);
 	const inputId = api.id();
-	seedInput(api, source, {
+	seedInput(api, conversation, {
 		kind: 'input',
 		id: inputId,
 		idempotency_key: 'branch-e2e',
@@ -67,9 +73,9 @@ async function bootChat(page: Page) {
 	});
 	await installChatRoutes(page, hub, api, OWNER);
 	await page.addInitScript(() => localStorage.setItem('canterlot.theme', 'light'));
-	await page.goto(`/c/${source}`);
+	await page.goto(`/c/${conversation}`);
 	await expect(page.locator('[data-ready]').first()).toBeVisible({ timeout: 15_000 });
-	return { hub, api, source, inputId };
+	return { hub, api, conversation, inputId };
 }
 
 test('лист ветки показывает путь и пересчитывает его при смене агента', async ({ page }) => {
@@ -87,13 +93,51 @@ test('лист ветки показывает путь и пересчитыв�
 
 	await page.getByRole('radiogroup', { name: 'Агент' }).getByText('OpenCode', { exact: true }).click();
 	await expect(path).toContainText('История передаётся текстом');
-	await expect(reason).toHaveText('Другой агент получает историю текстом');
+	// Неподдерживаемый целевой агент важнее отличия от источника.
+	await expect(reason).toHaveText('Выбранный агент не умеет начинать ветку нативно');
 	await page.screenshot({ path: 'e2e/tmp/branch-text.png' });
+
+	await page.getByRole('radiogroup', { name: 'Агент' }).getByText('Codex', { exact: true }).click();
+	await expect(path).toContainText('История передаётся текстом');
+	await expect(reason).toHaveText('Другой агент получает историю текстом');
 
 	await page.getByRole('radiogroup', { name: 'Агент' }).getByText('Claude Code', { exact: true }).click();
 	await expect(path).toContainText('Контекст агента переносится целиком');
+	await expect(reason).toHaveCount(0);
 
 	await page.getByRole('button', { name: 'Создать ветку' }).click();
 	await expect(page.getByText(/Ветка из сессии/)).toBeVisible({ timeout: 15_000 });
 	expect(api.branches.size).toBe(1);
+});
+
+test('ветка из OpenCode называет отличие целевого агента', async ({ page }) => {
+	test.skip(test.info().project.name !== 'phone', 'лист проверяется на телефоне');
+	await bootChat(page, { harness: 'opencode', model: 'muse' });
+
+	await page.getByRole('button', { name: 'Ветка отсюда' }).click();
+	const path = page.locator('[data-role="branch-start-path"]');
+	const reason = page.locator('[data-role="branch-start-reason"]');
+	// Сам OpenCode нативно ветку не начинает, даже когда выбран он же.
+	await expect(path).toContainText('История передаётся текстом');
+	await expect(reason).toHaveText('Выбранный агент не умеет начинать ветку нативно');
+
+	await page.getByRole('radiogroup', { name: 'Агент' }).getByText('Claude Code', { exact: true }).click();
+	await expect(path).toContainText('История передаётся текстом');
+	await expect(reason).toHaveText('Другой агент получает историю текстом');
+});
+
+test('смена неизвестной модели на известную пересчитывает путь', async ({ page }) => {
+	test.skip(test.info().project.name !== 'phone', 'лист проверяется на телефоне');
+	await bootChat(page, { harness: 'claude_code', model: 'retired-model' });
+
+	await page.getByRole('button', { name: 'Ветка отсюда' }).click();
+	const sheet = page.getByRole('dialog', { name: 'Ветка отсюда' });
+	const path = page.locator('[data-role="branch-start-path"]');
+	const reason = page.locator('[data-role="branch-start-reason"]');
+	await expect(path).toContainText('История передаётся текстом');
+	await expect(reason).toHaveText('Выбранная модель неизвестна на этой машине');
+
+	await sheet.getByLabel('Модель').selectOption('opus');
+	await expect(path).toContainText('Контекст агента переносится целиком');
+	await expect(reason).toHaveCount(0);
 });

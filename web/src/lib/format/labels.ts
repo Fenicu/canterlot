@@ -357,7 +357,7 @@ export function rejectionLabel(value: Value): string {
 }
 
 const BRANCH_START_REASONS: Record<string, string> = {
-  harness_unsupported: "Агент источника не умеет начинать ветку нативно",
+  harness_unsupported: "Выбранный агент не умеет начинать ветку нативно",
   harness_differs: "Другой агент получает историю текстом",
   machine_mismatch: "Родная сессия источника осталась на другой машине",
   no_cut_point: "У сообщения нет точки разреза в родной сессии",

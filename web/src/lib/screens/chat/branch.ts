@@ -43,6 +43,8 @@ export type BranchPreviewRequest = { harness: string; model: string };
 export type BranchPreviewLoaderOptions<P> = {
   fetch: (request: BranchPreviewRequest) => Promise<P>;
   apply: (preview: P) => void;
+  /** Новая пара принята в пересчёт: прежний ответ к ней уже не относится. */
+  begin?: (request: BranchPreviewRequest) => void;
   fail?: (error: unknown, request: BranchPreviewRequest) => void;
   delayMs?: number;
 };
@@ -55,6 +57,7 @@ export type BranchPreviewLoaderOptions<P> = {
 export function branchPreviewLoader<P>({
   fetch,
   apply,
+  begin,
   fail,
   delayMs = 250
 }: BranchPreviewLoaderOptions<P>) {
@@ -73,6 +76,7 @@ export function branchPreviewLoader<P>({
       const nextKey = key(next);
       if (nextKey === current) return;
       current = nextKey;
+      begin?.(next);
       const token = ++latest;
       if (timer !== undefined) clearTimeout(timer);
       timer = setTimeout(() => {

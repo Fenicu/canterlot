@@ -27,6 +27,8 @@ const preview = {
   excerpt: "**Владелец:**\nпервый вопрос",
   excerpt_bytes: 40,
   truncated: true,
+  start_path: "native",
+  start_reason: null,
 };
 
 const mocks = vi.hoisted(() => ({
@@ -81,6 +83,16 @@ vi.mock("#lib/app/browser.js", () => ({
 let instance: ReturnType<typeof mount> | undefined;
 const onclose = vi.fn();
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
 async function settle(): Promise<void> {
   for (let i = 0; i < 6; i++) {
     await Promise.resolve();
@@ -119,6 +131,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   if (instance) void unmount(instance);
   instance = undefined;
@@ -183,6 +196,43 @@ describe("лист «Ветка отсюда»", () => {
     });
     expect(onclose).toHaveBeenCalled();
     expect(mocks.goto).toHaveBeenCalledWith("/c/new-branch");
+  });
+
+  it("на время пересчёта и после сбоя не выдаёт прежний путь за текущий", async () => {
+    const target = await open();
+    type(target, "не потеряй меня");
+    expect(target.textContent).toContain("Контекст агента переносится целиком");
+
+    const failed = deferred<{ data: typeof preview }>();
+    mocks.branchPreview.mockReturnValueOnce(failed.promise);
+    vi.useFakeTimers();
+    target.querySelector<HTMLInputElement>('input[value="codex"]')!.click();
+    flushSync();
+    // Пара другая, а ответа ещё нет: прежняя причина не относится к выбранному агенту.
+    expect(target.textContent).toContain("Пересчитываю путь старта");
+    expect(target.textContent).not.toContain("Контекст агента переносится целиком");
+    expect(target.textContent).not.toContain("Другой агент получает историю текстом");
+    expect(target.querySelector("textarea")!.value).toBe("не потеряй меня");
+    // Путь пересчитывает хаб при создании: ожидание и сбой не блокируют отправку.
+    expect(button(target, "Создать ветку").disabled).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(250);
+    failed.reject(new ApiError(503, "internal", "x", "browser", "never", "c"));
+    await settle();
+    expect(target.textContent).toContain("Не удалось проверить путь старта");
+    expect(target.textContent).not.toContain("Другой агент получает историю текстом");
+    expect(target.querySelector("textarea")!.value).toBe("не потеряй меня");
+    expect(button(target, "Создать ветку").disabled).toBe(false);
+
+    // Следующая удачная смена пары возвращает путь, а не оставляет отказ навсегда.
+    mocks.branchPreview.mockResolvedValueOnce({ data: preview });
+    target.querySelector<HTMLInputElement>('input[value="claude_code"]')!.click();
+    flushSync();
+    expect(target.textContent).toContain("Пересчитываю путь старта");
+    await vi.advanceTimersByTimeAsync(250);
+    await settle();
+    expect(target.textContent).toContain("Контекст агента переносится целиком");
+    expect(target.textContent).not.toContain("Не удалось проверить путь старта");
   });
 
   it("пустое сообщение без вложений не отправляется", async () => {

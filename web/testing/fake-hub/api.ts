@@ -2367,20 +2367,25 @@ export class FakeHubApi {
 			.join('\n\n');
 		const attachments = target.content.flatMap((block) => (block.type === 'attachment' ? [block] : []));
 		const sourceHarness = (detail.harness as { id: string }).id;
+		const sourceModel = String(detail.model ?? '');
 		const requestedHarness = harness || sourceHarness;
-		const requestedModel = model || String(detail.model ?? '');
-		// Как хаб: путь зависит от агента источника и запрошенной пары, а причина
-		// объясняет, почему нативный форк не годится.
+		const requestedModel = model || sourceModel;
+		// Как хаб: неподдерживаемый целевой агент проверяется раньше отличия от источника,
+		// а причина объясняет, почему нативный форк не годится.
 		let start_path: components['schemas']['BranchStartPath'] = 'text';
 		let start_reason: components['schemas']['BranchStartReason'] | null = 'no_cut_point';
+		const machine = this.machines.get(String((detail.machine as { id: string }).id));
+		const targetHarness = machine?.harnesses.find((item) => item.id === requestedHarness);
 		const forced = this.branchReasons.get(id);
 		if (forced) {
 			start_reason = forced;
-		} else if (sourceHarness === 'opencode' || sourceHarness === 'pi') {
+		} else if (requestedHarness !== 'claude_code' && requestedHarness !== 'codex') {
 			start_reason = 'harness_unsupported';
 		} else if (requestedHarness !== sourceHarness) {
 			start_reason = 'harness_differs';
-		} else if (sourceHarness === 'claude_code' || sourceHarness === 'codex') {
+		} else if (!targetHarness?.models.some((item) => item.id === requestedModel)) {
+			start_reason = 'model_unknown';
+		} else {
 			start_path = 'native';
 			start_reason = null;
 		}
@@ -2389,8 +2394,8 @@ export class FakeHubApi {
 			input_id: at,
 			title: String(detail.title ?? ''),
 			machine_id: (detail.machine as { id: string }).id,
-			harness: requestedHarness,
-			model: requestedModel,
+			harness: sourceHarness,
+			model: sourceModel,
 			effort: String(detail.effort ?? ''),
 			permission_mode: String(detail.permission_mode ?? 'bypass'),
 			workdir: String(detail.workdir ?? '/'),
