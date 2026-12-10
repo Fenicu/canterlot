@@ -986,17 +986,25 @@ export function conversationInputs(
   );
 }
 
-/** Что получит новая сессия, если начать ветку с этого сообщения. */
+/**
+ * Что получит новая сессия, если начать ветку с этого сообщения.
+ * `harness` и `model` пересчитывают путь старта; без них хаб берёт значения источника.
+ */
 export function branchPreview(
   conversationId: string,
   inputId: string,
+  query: { harness?: string; model?: string } = {},
   opts?: RequestOptions,
 ): Promise<
   HttpResponse<Ok<operations["get__api_v1_conversations__id__branch"]>>
 > {
   return http(
     "GET",
-    withQuery(`/api/v1/conversations/${id(conversationId)}/branch`, { at: inputId }),
+    withQuery(`/api/v1/conversations/${id(conversationId)}/branch`, {
+      at: inputId,
+      harness: query.harness || undefined,
+      model: query.model || undefined,
+    }),
     undefined,
     opts,
   );

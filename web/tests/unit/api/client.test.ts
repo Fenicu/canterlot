@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   getAttachmentContent,
+  branchPreview,
   addMachineMcpServer,
   editMachineMcpServer,
   getClaudeAutoMemorySettings,
@@ -50,6 +51,26 @@ describe("api/client", () => {
     ]);
     expect(new Headers(calls[1]?.[1].headers).get("Idempotency-Key")).toBe("k-mem");
     expect(JSON.parse(String(calls[1]?.[1].body))).toEqual({ claude_auto_memory: "off" });
+  });
+
+  it("branch_preview_carries_the_requested_harness_and_model", async () => {
+    const urls: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        urls.push(url);
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }),
+    );
+    await branchPreview("c1", "i1");
+    await branchPreview("c1", "i1", { harness: "codex", model: "gpt-demo" });
+    // Пустые значения не попадают в запрос: хаб сам подставит значения источника.
+    await branchPreview("c1", "i1", { harness: "", model: undefined });
+    expect(urls).toEqual([
+      "/api/v1/conversations/c1/branch?at=i1",
+      "/api/v1/conversations/c1/branch?at=i1&harness=codex&model=gpt-demo",
+      "/api/v1/conversations/c1/branch?at=i1",
+    ]);
   });
 
   it("instruction writes are sent without an idempotency key", async () => {
