@@ -30,7 +30,7 @@ use canterlot_ctl::{
     release::ReleaseSource,
     render::HUB_CLOUD_KEY,
     runner::{Cmd, FakeRunner, Output, Runner},
-    state::InstallState,
+    state::{DbRoleCredential, InstallState},
     web,
 };
 use flate2::{Compression, write::GzEncoder};
@@ -166,6 +166,11 @@ struct World {
     fail: BTreeSet<&'static str>,
     /// Тождество, которое вернёт перенесённая база (для проверки отказа).
     compose_owner: String,
+    /// system_identifier, который вернёт соединение по нативному `db.url` без пароля:
+    /// так проверяется, что источник — тот же кластер, что читает `native_psql`.
+    source_sysid: String,
+    /// Пароль роли, который нёс последний `CREATE ROLE`/`ALTER ROLE` в compose.
+    role_password: Option<String>,
     /// Владелец нативных файлов: перенос меняет группу только у файлов службы.
     stat_owner: String,
     /// Чужие базы нативного кластера: `postgresql` нельзя выключать, если они есть.
@@ -177,6 +182,12 @@ struct World {
     /// Новые байты ключа, которые подменяют источник при следующем `chmod manifest`
     /// (конец подготовки): так проверяется поворот между prepare и fence в одной команде.
     rotate_cloud_key_on_chmod: Option<Vec<u8>>,
+    /// Другая каноническая строка, подменяющая `hub/db.url` при `chown` — между ранней
+    /// проверкой и подтверждением после смены группы.
+    replace_db_url_on_chown: Option<String>,
+    /// Группа, которую тестовый runner действительно назначает staged `hub/db.url`.
+    /// `None` — все файлы остаются виртуальными (парольный путь и прочие сценарии).
+    physical_db_url_gid: Option<u32>,
 }
 
 impl World {
@@ -206,11 +217,15 @@ impl World {
             events: Vec::new(),
             fail: BTreeSet::new(),
             compose_owner: OWNER.into(),
+            source_sysid: SYSID.into(),
+            role_password: None,
             stat_owner: "canterlot".into(),
             other_databases: Vec::new(),
             migrations_manifest: None,
             restore_stop_after: None,
             rotate_cloud_key_on_chmod: None,
+            replace_db_url_on_chown: None,
+            physical_db_url_gid: None,
         }
     }
 
@@ -331,12 +346,28 @@ impl World {
             fs::write(self.layout.root.join("etc/canterlot/cloud.key"), &bytes).unwrap();
             self.events.push("cloud key rotated".into());
         }
+        if let Some(text) = self.replace_db_url_on_chown.clone()
+            && cmd.program == "chown"
+            && cmd
+                .args
+                .iter()
+                .any(|arg| arg.ends_with("etc/canterlot/hub/db.url"))
+        {
+            self.replace_db_url_on_chown = None;
+            let path = self.layout.hub_etc().join("db.url");
+            fs::write(&path, &text).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+            self.events.push("db.url replaced".into());
+        }
         match cmd.program.as_str() {
             "df" => ok("Avail\n999999999999\n"),
             "chown" => {
                 let out = self.must_exist(cmd);
-                if out.as_ref().is_some_and(|o| o.status == 0) {
-                    self.record_owner(cmd);
+                if out.as_ref().is_some_and(|o| o.status == 0)
+                    && let Err(err) = self.record_owner(cmd)
+                {
+                    self.events.push(format!("physical chown failed: {err}"));
+                    return failed();
                 }
                 out
             }
@@ -440,12 +471,15 @@ impl World {
     }
 
     /// `chown -h <uid>:<gid> -- <path>…`; пустая часть оставляет прежнее значение.
-    fn record_owner(&mut self, cmd: &Cmd) {
+    /// Группа почти всех путей только записывается в учёт владельцев. Настоящая смена
+    /// группы — только для staged `hub/db.url` и только если fixture сам выбрал группу,
+    /// которую тестовый процесс вправе назначить.
+    fn record_owner(&mut self, cmd: &Cmd) -> Result<(), String> {
         let Some(start) = cmd.args.iter().position(|a| a == "--") else {
-            return;
+            return Ok(());
         };
         let Some(spec) = cmd.args.get(start.saturating_sub(1)) else {
-            return;
+            return Ok(());
         };
         let (user, group) = spec.split_once(':').unwrap_or((spec, ""));
         for path in &cmd.args[start + 1..] {
@@ -457,8 +491,58 @@ impl World {
             }
             if let Ok(gid) = group.parse() {
                 entry.1 = gid;
+                if self.physical_db_url_gid == Some(gid) {
+                    self.chown_staged_db_url(path, gid)?;
+                }
             }
         }
+        Ok(())
+    }
+
+    /// Настоящая смена группы ровно у `<root>/etc/canterlot/hub/db.url`: путь сверяется
+    /// с раскладкой, родители не символические, файл открыт без ссылок, обычный и с
+    /// одной жёсткой ссылкой; `fchown` идёт по дескриптору. Остальные пути не трогаются.
+    fn chown_staged_db_url(&self, path: &str, gid: u32) -> Result<(), String> {
+        let expected = self.layout.hub_etc().join("db.url");
+        if Path::new(path) != expected {
+            return Ok(());
+        }
+        let parent = expected
+            .parent()
+            .ok_or_else(|| "db.url has no parent".to_string())?;
+        let rel = parent
+            .strip_prefix(&self.layout.root)
+            .map_err(|_| "db.url parent is outside the fixture root".to_string())?;
+        let mut current = self.layout.root.clone();
+        for part in rel.components() {
+            current.push(part);
+            let meta = fs::symlink_metadata(&current)
+                .map_err(|err| format!("db.url parent {}: {err}", current.display()))?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "db.url parent {} is not a plain directory",
+                    current.display()
+                ));
+            }
+        }
+        let fd = rustix::fs::openat2(
+            rustix::fs::CWD,
+            &expected,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::NO_SYMLINKS | rustix::fs::ResolveFlags::NO_MAGICLINKS,
+        )
+        .map_err(|err| format!("cannot open db.url without symlinks: {err}"))?;
+        let file = std::fs::File::from(fd);
+        let meta = file
+            .metadata()
+            .map_err(|err| format!("cannot stat opened db.url: {err}"))?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw()
+        {
+            return Err("db.url is not a private one-link fixture file".into());
+        }
+        rustix::fs::fchown(&file, None, Some(rustix::process::Gid::from_raw(gid)))
+            .map_err(|err| format!("cannot assign the fixture group to db.url: {err}"))
     }
 
     /// Доступ на чтение для процесса с данным uid и gid по правам файла на диске и
@@ -617,6 +701,10 @@ impl World {
         if !self.pg_running {
             self.events.push("native psql while stopped".into());
             return failed();
+        }
+        if sql.contains("pg_control_system") && !sql.contains("from installation") {
+            self.events.push("native source check".into());
+            return ok(format!("{}|{}\n", self.source_sysid, NATIVE_OID));
         }
         if sql.contains("pg_database_size") {
             return ok("1024\n");
@@ -930,6 +1018,24 @@ impl World {
 
     fn compose_sql(&mut self, db: &str, sql: &str) -> Option<Output> {
         let lower = sql.to_lowercase();
+        // role_sql передаёт пароль только hex-ом в stdin: подделанный мир сохраняет его,
+        // чтобы тест сравнил роль с staged `hub/db.url`, но никуда не печатает.
+        if lower.contains("create role canterlot")
+            && let Some(hex) = sql
+                .split("decode('")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+        {
+            let mut bytes = Vec::with_capacity(hex.len() / 2);
+            for i in (0..hex.len()).step_by(2) {
+                let Ok(byte) = u8::from_str_radix(hex.get(i..i + 2)?, 16) else {
+                    return failed();
+                };
+                bytes.push(byte);
+            }
+            self.role_password = String::from_utf8(bytes).ok();
+            self.events.push("compose role".into());
+        }
         if lower.contains("pg_database_size") {
             return ok("1024\n");
         }
@@ -1148,6 +1254,14 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Пароль роли из staged `hub/db.url` установщика.
+fn staged_role_password(fx: &Fixture) -> String {
+    canterlot_ctl::adopt::credential::parse(
+        &fs::read_to_string(fx.layout.hub_etc().join("db.url")).unwrap(),
+    )
+    .unwrap()
+}
+
 fn release_dir(root: &Path) -> PathBuf {
     let dir = root.join("dist");
     fs::create_dir_all(&dir).unwrap();
@@ -1289,6 +1403,51 @@ impl Fixture {
             runner,
             world,
         }
+    }
+
+    /// Нативная база без пароля: состояние установки получает владельца и группу,
+    /// которые тестовый процесс действительно может назначить файлу. Так проверка
+    /// конечной группы после `chown` не подменяется ослаблением настоящих правил.
+    fn passwordless() -> Self {
+        Self::new().with_passwordless_url("postgresql:///canterlot?user=canterlot")
+    }
+
+    fn with_passwordless_url(self, url: &str) -> Self {
+        fs::write(
+            self.layout.root.join("etc/canterlot/db.url"),
+            format!("{url}\n"),
+        )
+        .unwrap();
+        let euid = rustix::process::geteuid().as_raw();
+        let gid = self.writable_group();
+        self.world.lock().unwrap().physical_db_url_gid = Some(gid);
+        write(
+            &self.layout.install_toml(),
+            format!(
+                "format = {}\nhub_uid = {euid}\nhub_gid = {gid}\n\n[components]\npostgres = true\nhub = true\nweb = true\ncaddy = true\n",
+                canterlot_ctl::state::FORMAT
+            ),
+        );
+        self
+    }
+
+    fn writable_group(&self) -> u32 {
+        let egid = rustix::process::getegid().as_raw();
+        for group in rustix::process::getgroups().unwrap_or_default() {
+            let gid = group.as_raw();
+            if gid == egid {
+                continue;
+            }
+            let probe = self.layout.root.join(".adopt-group-probe");
+            if fs::write(&probe, b"probe").is_ok()
+                && std::os::unix::fs::chown(&probe, None, Some(gid)).is_ok()
+            {
+                let _ = fs::remove_file(&probe);
+                return gid;
+            }
+            let _ = fs::remove_file(&probe);
+        }
+        egid
     }
 
     fn world(&self) -> MutexGuard<'_, World> {
@@ -1454,6 +1613,353 @@ async fn prepare_copies_secrets_and_tls_unchanged() {
         compose.contains("      - \"192.0.2.10:7443:7443\"\n"),
         "{compose}"
     );
+}
+
+#[tokio::test]
+async fn passwordless_native_source_gets_one_generated_destination_role_password() {
+    let fx = Fixture::passwordless();
+    let source = fx.layout.root.join("etc/canterlot/db.url");
+
+    let report = fx.run(AdoptPhase::Run).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(report.record.phase, "awaiting_admit");
+
+    let role = staged_role_password(&fx);
+    assert_eq!(role.len(), 64, "a strong random destination password");
+    assert!(
+        role.chars().all(|c| c.is_ascii_hexdigit()),
+        "the destination role password is not hex"
+    );
+    // Пароль роли назначения — не секрет суперпользователя compose.
+    let superuser = fs::read_to_string(fx.layout.compose_dir().join("postgres.secret")).unwrap();
+    assert_ne!(role, superuser);
+    // Роль в новом кластере создана с тем же паролем, что записан в staged URL.
+    assert_eq!(fx.world().role_password.as_deref(), Some(role.as_str()));
+    // Подтверждение записано после настоящей смены группы тестового файла.
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert_eq!(
+        fs::metadata(fx.layout.hub_etc().join("db.url"))
+            .unwrap()
+            .gid(),
+        state.hub_gid
+    );
+    // Нативный источник не менялся: байты db.url те же.
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "postgresql:///canterlot?user=canterlot\n"
+    );
+
+    let ev = fx.events();
+    assert!(ev.iter().any(|e| e == "native source check"), "{ev:#?}");
+    let role_created = pos(&ev, "compose role");
+    let restore = pos(&ev, "restore");
+    assert!(role_created < restore, "{ev:#?}");
+
+    // Возврат до admit поднимает нативную установку и не трогает её базу.
+    let back = fx.run(AdoptPhase::Abort).await;
+    assert!(back.succeeded(), "{back}");
+    assert!(fx.world().native_hub);
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "postgresql:///canterlot?user=canterlot\n"
+    );
+}
+
+#[tokio::test]
+async fn a_passwordless_prepare_reuses_its_generated_role_password_on_retry() {
+    let fx = Fixture::new().with_passwordless_url("postgres://canterlot@localhost:5432/canterlot");
+    // Подготовка доходит до записи hub/db.url и падает на вытягивании образов.
+    fx.world().fail.insert("pull");
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("image_pull_failed"), "{err}");
+    let first = staged_role_password(&fx);
+
+    fx.world().fail.remove("pull");
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(
+        staged_role_password(&fx),
+        first,
+        "a new process continues with the same persisted role password"
+    );
+}
+
+#[tokio::test]
+async fn an_aborted_attempt_keeps_its_confirmed_role_password_for_the_next_adopt() {
+    let fx = Fixture::passwordless();
+    fx.run(AdoptPhase::Prepare).await;
+    let first = staged_role_password(&fx);
+    let back = fx.run(AdoptPhase::Abort).await;
+    assert!(back.succeeded(), "{back}");
+    assert!(fx.world().native_hub);
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(
+        staged_role_password(&fx),
+        first,
+        "the confirmed credential survives an aborted attempt"
+    );
+}
+
+#[tokio::test]
+async fn a_pending_role_credential_recovers_only_from_the_recorded_bytes() {
+    let fx = Fixture::passwordless();
+    fx.run(AdoptPhase::Prepare).await;
+    let first = staged_role_password(&fx);
+    fx.run(AdoptPhase::Abort).await;
+    let path = fx.layout.hub_etc().join("db.url");
+
+    // Сбой между записью намерения и файлом: байтов нет, пароль создаётся заново.
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.db_role_credential = Some(DbRoleCredential::Pending {
+        sha256: "00".repeat(32),
+    });
+    state.save(&fx.layout).unwrap();
+    fs::remove_file(&path).unwrap();
+    fx.run(AdoptPhase::Prepare).await;
+    let fresh = staged_role_password(&fx);
+    assert_ne!(fresh, first);
+
+    // Сбой после файла, до подтверждения: тот же хеш принимается и не перезаписывается.
+    fx.run(AdoptPhase::Abort).await;
+    let bytes = fs::read(&path).unwrap();
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.db_role_credential = Some(DbRoleCredential::Pending {
+        sha256: hex(&Sha256::digest(&bytes)),
+    });
+    state.save(&fx.layout).unwrap();
+    fx.run(AdoptPhase::Prepare).await;
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(staged_role_password(&fx), fresh);
+}
+
+#[tokio::test]
+async fn a_passwordless_source_that_is_another_cluster_is_refused_before_the_window() {
+    let fx = Fixture::passwordless();
+    fx.world().source_sysid = "7300000000000000099".into();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("another cluster or database"), "{text}");
+    assert!(fx.world().native_hub, "nothing native was touched");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    // Проверка идёт до создания файлов установщика и до chown нативных данных.
+    assert!(!fx.layout.hub_etc().exists());
+    assert!(!fx.events().iter().any(|e| e.starts_with("chown")));
+}
+
+#[tokio::test]
+async fn an_unsafe_staged_hub_url_is_refused_for_a_passwordless_source() {
+    let fx = Fixture::passwordless();
+    let target = fx.layout.root.join("synthetic-outside/db.url");
+    write(
+        &target,
+        "postgres://canterlot:planted@postgres:5432/canterlot\n",
+    );
+    fs::create_dir_all(fx.layout.hub_etc()).unwrap();
+    symlink(&target, fx.layout.hub_etc().join("db.url")).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("db_role_credential_unsafe"), "{text}");
+    assert!(
+        !text.contains("planted"),
+        "no contents in the error: {text}"
+    );
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        "postgres://canterlot:planted@postgres:5432/canterlot\n"
+    );
+    assert!(fx.world().native_hub, "nothing native was touched");
+}
+
+#[tokio::test]
+async fn a_different_file_between_stage_and_confirmation_is_refused() {
+    for retry in [false, true] {
+        let fx = Fixture::passwordless();
+        if retry {
+            // Второй проход идёт по уже подтверждённой записи, а не по Pending.
+            fx.run(AdoptPhase::Prepare).await;
+            fx.run(AdoptPhase::Abort).await;
+        }
+        let replacement = format!(
+            "postgres://canterlot:{}@postgres:5432/canterlot",
+            "aa".repeat(32)
+        );
+        fx.world().replace_db_url_on_chown = Some(replacement.clone());
+
+        let err = fx.run_err(AdoptPhase::Prepare).await;
+        assert!(
+            err.to_string().contains("db_role_credential_changed"),
+            "retry={retry}: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.layout.hub_etc().join("db.url")).unwrap(),
+            replacement,
+            "the replacement is reported, not silently adopted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_foreign_or_old_hub_url_is_refused_without_being_replaced() {
+    for planted in [
+        // Каноническая сильная строка: форма верная, происхождения нет.
+        format!(
+            "postgres://canterlot:{}@postgres:5432/canterlot",
+            "ab".repeat(32)
+        ),
+        // Остаток прежнего переноса с паролем источника: не наша сильная форма.
+        "postgres://canterlot:s3cr%40t@postgres:5432/canterlot".into(),
+    ] {
+        let fx = Fixture::passwordless();
+        let path = fx.layout.hub_etc().join("db.url");
+        write(&path, &planted);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        let err = fx.run_err(AdoptPhase::Prepare).await;
+        assert!(
+            err.to_string().contains("db_role_credential_"),
+            "{planted}: {err}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), planted);
+        assert!(fx.world().native_hub, "nothing native was touched");
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_or_missing_hub_url_stops_the_window_before_downtime() {
+    for remove in [false, true] {
+        let fx = Fixture::passwordless();
+        fx.run(AdoptPhase::Prepare).await;
+        let path = fx.layout.hub_etc().join("db.url");
+        if remove {
+            fs::remove_file(&path).unwrap();
+        } else {
+            write(
+                &path,
+                format!(
+                    "postgres://canterlot:{}@postgres:5432/canterlot",
+                    "cd".repeat(32)
+                ),
+            );
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let err = fx.run_err(AdoptPhase::Switch).await;
+        let text = err.to_string();
+        assert!(
+            text.contains(if remove {
+                "db_role_credential_missing"
+            } else {
+                "db_role_credential_changed"
+            }),
+            "{text}"
+        );
+        assert!(fx.world().native_hub, "the native hub was not stopped");
+        assert!(!web::maintenance_flag(&fx.layout).exists());
+        assert_eq!(fx.world().dump_count, 0);
+        assert!(!fx.events().iter().any(|e| e.starts_with("stop native hub")));
+    }
+}
+
+#[tokio::test]
+async fn an_unsafe_hub_url_mode_stops_the_window_before_downtime() {
+    let fx = Fixture::passwordless();
+    fx.run(AdoptPhase::Prepare).await;
+    let path = fx.layout.hub_etc().join("db.url");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    assert!(
+        err.to_string().contains("db_role_credential_changed"),
+        "{err}"
+    );
+    assert!(fx.world().native_hub);
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+}
+
+#[tokio::test]
+async fn a_replaced_or_missing_hub_url_after_the_shell_refuses_and_abort_returns() {
+    for remove in [false, true] {
+        let fx = Fixture::passwordless();
+        let crashed = fx
+            .crash(
+                AdoptPhase::Run,
+                Arc::new(|_: &mut World, cmd: &Cmd| {
+                    cmd.program == "sh" && cmd.args.iter().any(|a| a == "--exit-on-error")
+                }),
+            )
+            .await;
+        assert!(crashed, "the crash must happen after the shell is created");
+        let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+        assert_eq!(rec.phase, "restore");
+        assert!(rec.details.adopt.shell_oid.is_some());
+        let path = fx.layout.hub_etc().join("db.url");
+        if remove {
+            fs::remove_file(&path).unwrap();
+        } else {
+            write(
+                &path,
+                format!(
+                    "postgres://canterlot:{}@postgres:5432/canterlot",
+                    "ef".repeat(32)
+                ),
+            );
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        }
+
+        let err = fx.run_err(AdoptPhase::Run).await;
+        let text = err.to_string();
+        assert!(
+            text.contains(if remove {
+                "db_role_credential_missing"
+            } else {
+                "db_role_credential_changed"
+            }),
+            "{text}"
+        );
+        assert_eq!(fx.world().restore_count, 0, "no mutation after the refusal");
+        assert!(!fx.events().iter().any(|e| e.starts_with("probe")));
+
+        let back = fx.run(AdoptPhase::Abort).await;
+        assert!(back.succeeded(), "{back}");
+        assert!(fx.world().native_hub);
+        assert!(!web::maintenance_flag(&fx.layout).exists());
+    }
+}
+
+#[tokio::test]
+async fn a_replaced_hub_url_cannot_reach_admit() {
+    let fx = Fixture::passwordless();
+    fx.run(AdoptPhase::Run).await;
+    let path = fx.layout.hub_etc().join("db.url");
+    write(
+        &path,
+        format!(
+            "postgres://canterlot:{}@postgres:5432/canterlot",
+            "9a".repeat(32)
+        ),
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert!(
+        err.to_string().contains("db_role_credential_changed"),
+        "{err}"
+    );
+    let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(
+        !rec.details.adopt.committed,
+        "the commit point was not passed"
+    );
+    assert!(!rec.details.adopt.admit_published);
+    assert!(fx.events().iter().all(|e| !e.contains("public")));
+
+    let back = fx.run(AdoptPhase::Abort).await;
+    assert!(back.succeeded(), "{back}");
+    assert!(fx.world().native_hub);
 }
 
 #[tokio::test]
@@ -2295,6 +2801,33 @@ async fn resume_after_a_crash_at_the_dump_dumps_once() {
     let report = fx.run(AdoptPhase::Run).await;
     assert_eq!(report.record.phase, "awaiting_admit");
     assert_eq!(fx.world().dump_count, 1, "the dump must not repeat");
+    assert_eq!(fx.world().restore_count, 1);
+}
+
+#[tokio::test]
+async fn a_passwordless_resume_creates_the_role_with_the_persisted_password() {
+    let fx = Fixture::passwordless();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["exec", "-T", "postgres", "psql"])
+                    && stdin(cmd).contains("CREATE ROLE canterlot")
+            }),
+        )
+        .await;
+    assert!(crashed, "the crash must happen before the role is created");
+    let staged = staged_role_password(&fx);
+    let rec = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.phase, "restore");
+    assert!(rec.details.adopt.shell_intent);
+    assert!(rec.details.adopt.shell_oid.is_none());
+
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert_eq!(staged_role_password(&fx), staged);
+    assert_eq!(fx.world().role_password.as_deref(), Some(staged.as_str()));
     assert_eq!(fx.world().restore_count, 1);
 }
 

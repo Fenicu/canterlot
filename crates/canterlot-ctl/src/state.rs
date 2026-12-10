@@ -46,6 +46,73 @@ pub struct CloudKeyReceipt {
     pub mtime_nsec: i64,
 }
 
+/// Подтверждение созданной установщиком строки подключения роли compose. Времена
+/// изменения не хранятся: `chown` на шаге подготовки меняет ctime, не меняя ни inode,
+/// ни содержимого. Идентичность дают устройство, inode, размер, владелец и хеш.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DbRoleReceipt {
+    pub device: u64,
+    pub inode: u64,
+    pub size: u64,
+    pub sha256: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+}
+
+impl DbRoleReceipt {
+    pub fn matches_metadata(&self, meta: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.file_type().is_file()
+            && meta.dev() == self.device
+            && meta.ino() == self.inode
+            && meta.len() == self.size
+            && meta.uid() == self.uid
+            && meta.gid() == self.gid
+            && (meta.mode() & 0o777) == self.mode
+    }
+
+    pub fn matches(&self, meta: &std::fs::Metadata, sha256: &str) -> bool {
+        self.matches_metadata(meta) && self.sha256 == sha256
+    }
+
+    /// Та же запись после законной смены группы: устройство, inode, размер, хеш,
+    /// владелец и права те же, меняется только gid.
+    pub fn matches_identity_after_chown(&self, meta: &std::fs::Metadata, sha256: &str) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        meta.file_type().is_file()
+            && meta.dev() == self.device
+            && meta.ino() == self.inode
+            && meta.len() == self.size
+            && meta.uid() == self.uid
+            && (meta.mode() & 0o777) == self.mode
+            && self.sha256 == sha256
+    }
+
+    pub fn of(meta: &std::fs::Metadata, sha256: String) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            sha256,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: meta.mode() & 0o777,
+        }
+    }
+}
+
+/// Ход создания пароля роли compose. `Pending` хранит только хеш канонической строки
+/// и позволяет пережить сбой между записью файла и подтверждением: принять файл можно,
+/// лишь если его байты дают тот же хеш. Пароль и строка подключения в записи не хранятся.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DbRoleCredential {
+    Pending { sha256: String },
+    Ready { receipt: DbRoleReceipt },
+}
+
 impl CloudKeyReceipt {
     /// Совпадает ли текущий файл с записанным созданием по метаданным, без чтения
     /// содержимого. Идентичность включает inode и времена изменения: подмена другим
@@ -148,6 +215,11 @@ pub struct InstallState {
     /// его пустым; чужой или неустановленный каталог не удаляется.
     #[serde(default)]
     pub cloud_key_dir_created: bool,
+    /// Подтверждение созданной установщиком строки подключения роли compose. Пустой
+    /// пароль нативного источника не даёт доказательства: без этой записи готовый
+    /// `hub/db.url` считается чужим и не перезаписывается.
+    #[serde(default)]
+    pub db_role_credential: Option<DbRoleCredential>,
     /// Каталог внешнего манифеста, записанный установкой: проверяется против раскладки.
     #[serde(default)]
     pub manifest_dir: Option<PathBuf>,

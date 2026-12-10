@@ -104,6 +104,10 @@ pub struct AdoptDetails {
     /// Тождество нативной базы до переноса (кластер и база — источника).
     #[serde(default)]
     pub source_identity: Option<DbIdentity>,
+    /// Нативный `db.url` не содержал пароля: пароль роли compose создан установщиком
+    /// и подтверждается записью установки. Без этого флага проверять нечего.
+    #[serde(default)]
+    pub passwordless_source: bool,
     /// Тождество базы в compose после восстановления (кластер compose).
     #[serde(default)]
     pub moved_identity: Option<DbIdentity>,

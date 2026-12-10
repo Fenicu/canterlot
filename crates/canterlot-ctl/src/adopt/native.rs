@@ -145,10 +145,17 @@ fn parse_endpoint(text: &str, key: &str) -> Result<Endpoint, CtlError> {
 }
 
 /// `postgres://canterlot:<password>@127.0.0.1:5432/canterlot` нативной установки.
+/// Пароля может не быть: локальный источник проверяет службу по Unix-сокету, и перенос
+/// не должен требовать пароль, которым он не пользуется.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DbUrl {
     pub database: String,
-    pub password: String,
+    /// Имя локального хоста из URL: нужно, чтобы проверка источника шла тем же путём,
+    /// которым ходит сам нативный хаб. `None` — сокет по умолчанию.
+    pub host: Option<String>,
+    /// Пароль источника, если он записан в URL. Пароля нет у локального источника:
+    /// это не аргумент compose, а свойство нативного подключения.
+    pub password: Option<String>,
     /// Порт нативного кластера: compose слушает только 5432, поэтому другой порт
     /// означает, что перенос читал бы не тот кластер.
     pub port: u16,
@@ -159,9 +166,37 @@ impl std::fmt::Debug for DbUrl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DbUrl")
             .field("database", &self.database)
+            .field("host", &self.host)
             .field("port", &self.port)
-            .field("password", &"<redacted>")
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .finish()
+    }
+}
+
+/// Локальный хост или каталог Unix-сокета. SQLx считает каталогом любое значение
+/// `host`, начинающееся с `/`; остальные локальные имена идут по TCP.
+pub fn local_source_host(host: &str) -> bool {
+    host.starts_with('/') || matches!(host, "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Хост по умолчанию так же, как его выбирает SQLx: первый существующий локальный
+/// сокет из его списка, иначе `localhost`. Без этого `psql` мог бы пойти в другой
+/// сокет, чем сам хаб.
+fn default_source_host(port: u16) -> String {
+    let socket = format!(".s.PGSQL.{port}");
+    for candidate in ["/var/run/postgresql", "/private/tmp", "/tmp"] {
+        if Path::new(candidate).join(&socket).exists() {
+            return candidate.to_owned();
+        }
+    }
+    "localhost".to_owned()
+}
+
+fn host_text(host: url::Host<&str>) -> String {
+    match host {
+        url::Host::Ipv6(ip) => ip.to_string(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Domain(domain) => domain.to_owned(),
     }
 }
 
@@ -170,60 +205,149 @@ impl DbUrl {
         let text = text.trim();
         let url = Url::parse(text).map_err(|_| invalid("database_url_file is not a URL"))?;
         if !matches!(url.scheme(), "postgres" | "postgresql") {
-            return Err(invalid(format!(
-                "database_url_file scheme {} is not postgres",
-                url.scheme()
-            )));
+            return Err(invalid("database_url_file scheme is not postgres"));
         }
-        let local = matches!(
-            url.host_str(),
-            None | Some("localhost") | Some("127.0.0.1") | Some("::1")
-        );
-        if !local {
-            return Err(unsupported(format!(
-                "database_url_file host {} is not the local cluster",
-                url.host_str().unwrap_or("")
-            )));
+        let mut host = url.host().map(host_text);
+        // SQLx хранит TCP-хост и каталог сокета отдельно, а `fetch_socket` предпочитает
+        // сокет. Свернуть несколько селекторов в одно поле значило бы угадывать, куда
+        // пойдёт хаб, поэтому принимается не больше одного.
+        let mut selector = host.is_some();
+        let mut query_endpoint = false;
+        let mut port = url.port().unwrap_or(5432);
+        let mut database = url.path().trim_start_matches('/').to_owned();
+        let mut user = url.username().to_owned();
+        let mut password = url
+            .password()
+            .filter(|password| !password.is_empty())
+            .map(|password| {
+                percent_encoding::percent_decode_str(password)
+                    .decode_utf8()
+                    .map(|password| password.into_owned())
+                    .map_err(|_| invalid("database_url_file password is not UTF-8"))
+            })
+            .transpose()?;
+        // Те же параметры, что понимает SQLx. Порядок важен: последнее значение
+        // выигрывает, как и при разборе строки подключения хабом.
+        for (key, value) in url.query_pairs() {
+            match key.as_ref() {
+                "host" => {
+                    if selector {
+                        return Err(unsupported(
+                            "database_url_file has more than one endpoint selector (host or hostaddr); adopt cannot tell which one SQLx would use",
+                        ));
+                    }
+                    selector = true;
+                    query_endpoint = true;
+                    host = Some(value.into_owned());
+                }
+                "hostaddr" => {
+                    if selector {
+                        return Err(unsupported(
+                            "database_url_file has more than one endpoint selector (host or hostaddr); adopt cannot tell which one SQLx would use",
+                        ));
+                    }
+                    value
+                        .parse::<std::net::IpAddr>()
+                        .map_err(|_| invalid("database_url_file hostaddr is not an address"))?;
+                    selector = true;
+                    query_endpoint = true;
+                    host = Some(value.into_owned());
+                }
+                "port" => {
+                    port = value
+                        .parse()
+                        .map_err(|_| invalid("database_url_file query port is not a number"))?;
+                }
+                "dbname" => database = value.into_owned(),
+                // SQLx этого параметра не знает: принимать его значило бы разойтись
+                // с тем, какую базу выберет сам хаб.
+                "database" => {
+                    return Err(unsupported(
+                        "database_url_file query parameter database is not supported",
+                    ));
+                }
+                "user" => user = value.into_owned(),
+                "password" => password = (!value.is_empty()).then(|| value.into_owned()),
+                // SQLx их не понимает, а libpq понял бы как перенаправление источника.
+                "service" | "servicefile" | "passfile" => {
+                    return Err(unsupported(
+                        "database_url_file query service, servicefile or passfile is not supported",
+                    ));
+                }
+                _ => {}
+            }
         }
-        let database = url.path().trim_start_matches('/').to_owned();
-        if database != "canterlot" {
-            return Err(unsupported(format!(
-                "database_url_file database {database} is not canterlot"
-            )));
+        // Query-host для источника с паролем — новая маршрутизация. Старый путь
+        // берёт хост только из authority; иначе пришлось бы передавать пароль в argv
+        // или молча доверять сокету, который дамп не проверял.
+        if query_endpoint && password.is_some() {
+            return Err(unsupported(
+                "database_url_file query host or hostaddr is supported only for a passwordless local source",
+            ));
         }
-        if url.username() != "canterlot" {
-            return Err(unsupported(format!(
-                "database_url_file user {} is not canterlot",
-                url.username()
-            )));
+        if let Some(host) = &host
+            && !local_source_host(host)
+        {
+            return Err(unsupported(
+                "database_url_file host is not the local cluster",
+            ));
         }
-        let port = url.port().unwrap_or(5432);
         if port != 5432 {
-            return Err(unsupported(format!(
-                "database_url_file port {port} is not 5432; the compose database listens on 5432"
-            )));
+            return Err(unsupported(
+                "database_url_file port is not 5432; the compose database listens on 5432",
+            ));
         }
-        let Some(password) = url.password().filter(|p| !p.is_empty()) else {
-            return Err(invalid("database_url_file has no password"));
-        };
-        let password = percent_encoding::percent_decode_str(password)
-            .decode_utf8()
-            .map_err(|_| invalid("database_url_file password is not UTF-8"))?
-            .into_owned();
+        if database != "canterlot" {
+            return Err(unsupported("database_url_file database is not canterlot"));
+        }
+        if user != "canterlot" {
+            return Err(unsupported("database_url_file user is not canterlot"));
+        }
         Ok(Self {
             database,
+            host,
             password,
             port,
         })
     }
 
-    /// Строка для compose: тот же пароль, служба `postgres` и база `canterlot`.
-    pub fn compose_url(&self) -> Result<String, CtlError> {
+    /// Пароль источника, если он записан; у локального подключения без пароля его нет.
+    pub fn source_password(&self) -> Option<&str> {
+        self.password.as_deref()
+    }
+
+    /// Строка для compose: служба `postgres`, база `canterlot` и пароль роли в новом
+    /// кластере. Пароль источника передаётся сюда явно: у локального источника без
+    /// пароля он сгенерирован для назначения.
+    pub fn compose_url(&self, role_password: &str) -> Result<String, CtlError> {
+        if role_password.is_empty() {
+            return Err(invalid("compose database password is empty"));
+        }
         let mut url = Url::parse("postgres://canterlot@postgres:5432/canterlot")
             .map_err(|_| invalid("compose database URL"))?;
-        url.set_password(Some(&self.password))
+        url.set_password(Some(role_password))
             .map_err(|_| invalid("compose database password"))?;
         Ok(url.to_string())
+    }
+
+    /// Аргументы `psql`, называющие тот же локальный источник, что выберет SQLx: роль,
+    /// база, порт и хост или каталог сокета. Пароль сюда не входит: метод вызывается
+    /// только для источника без пароля.
+    pub fn source_psql_args(&self) -> Vec<String> {
+        let host = self
+            .host
+            .clone()
+            .unwrap_or_else(|| default_source_host(self.port));
+        vec![
+            "-U".to_owned(),
+            "canterlot".to_owned(),
+            "-d".to_owned(),
+            self.database.clone(),
+            "-p".to_owned(),
+            self.port.to_string(),
+            "-h".to_owned(),
+            host,
+        ]
     }
 }
 
@@ -289,10 +413,19 @@ impl NativeInstall {
         add("config", &self.config.display().to_string());
         add("db_url", &self.db_url_file.display().to_string());
         add("db_name", &self.db.database);
-        add(
-            "db_password_sha256",
-            &hex(&Sha256::digest(self.db.password.as_bytes())),
-        );
+        // Для источника с паролем строка та же, что и раньше: продолжение старой записи
+        // не должно упираться в отпечаток после обновления утилиты. Локальный источник
+        // без пароля отличается и самим отсутствием пароля, и записанным хостом.
+        match &self.db.password {
+            Some(password) => add(
+                "db_password_sha256",
+                &hex(&Sha256::digest(password.as_bytes())),
+            ),
+            None => {
+                add("db_password_sha256", "local-no-password");
+                add("db_host", self.db.host.as_deref().unwrap_or(""));
+            }
+        }
         // Пути мало: содержимое копируется в prepare и иначе не обновилось бы, если
         // между подготовкой и окном перевыпустили сертификат или сменили секрет.
         for (key, path) in [
@@ -1085,9 +1218,10 @@ weekly_reserve_pct = 95
         native(root);
         let got = read(&layout(root)).unwrap();
         assert_eq!(got.db.database, "canterlot");
-        assert_eq!(got.db.password, "s3cr@t");
+        assert_eq!(got.db.source_password(), Some("s3cr@t"));
+        assert_eq!(got.db.host.as_deref(), Some("127.0.0.1"));
         assert_eq!(
-            got.db.compose_url().unwrap(),
+            got.db.compose_url("s3cr@t").unwrap(),
             "postgres://canterlot:s3cr%40t@postgres:5432/canterlot"
         );
         assert_eq!(got.origin, "https://chat.example.com");
@@ -1257,7 +1391,7 @@ weekly_reserve_pct = 95
         )
         .unwrap();
         let err = read(&layout(root)).unwrap_err();
-        assert!(err.to_string().contains("port 5433"), "{err}");
+        assert!(err.to_string().contains("port is not 5432"), "{err}");
     }
 
     #[test]
@@ -1633,20 +1767,239 @@ weekly_reserve_pct = 95
         for (url, needle) in [
             (
                 "postgres://canterlot:pw@db.example.internal:5432/canterlot",
-                "not the local cluster",
+                "host is not the local cluster",
             ),
             (
                 "postgres://canterlot:pw@127.0.0.1:5432/other",
-                "is not canterlot",
+                "database is not canterlot",
             ),
             (
                 "postgres://another:pw@127.0.0.1:5432/canterlot",
-                "user another",
+                "user is not canterlot",
+            ),
+            (
+                "postgres://canterlot:pw@127.0.0.1:5432/canterlot?port=5433",
+                "port is not 5432",
+            ),
+            (
+                "postgres://canterlot:pw@127.0.0.1:5432/canterlot?dbname=other",
+                "database is not canterlot",
+            ),
+            (
+                "postgres://canterlot:pw@127.0.0.1:5432/canterlot?database=other",
+                "query parameter database",
+            ),
+            (
+                "postgres:///?host=db.example.internal&user=canterlot&dbname=canterlot&password=pw",
+                "only for a passwordless local source",
             ),
         ] {
             fs::write(root.join("etc/canterlot/db.url"), url).unwrap();
             let err = read(&layout(root)).unwrap_err();
             assert!(err.to_string().contains(needle), "{url}: {err}");
         }
+    }
+
+    #[test]
+    fn database_url_diagnostics_do_not_echo_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        for (url, secret) in [
+            (
+                "postgres://canterlot:pw@secret-host.example.invalid/canterlot",
+                "secret-host",
+            ),
+            (
+                "postgres://canterlot:pw@127.0.0.1:5432/secret-db",
+                "secret-db",
+            ),
+            (
+                "postgres://secret-user:pw@127.0.0.1:5432/canterlot",
+                "secret-user",
+            ),
+            (
+                "postgres://canterlot:pw@127.0.0.1:5432/canterlot?port=5999",
+                "5999",
+            ),
+            (
+                "postgres://canterlot:pw@127.0.0.1:5432/canterlot?dbname=secret-db",
+                "secret-db",
+            ),
+            (
+                "postgres://canterlot:pw@127.0.0.1:5432/canterlot?user=secret-user",
+                "secret-user",
+            ),
+            (
+                "postgres:///?host=secret-host&user=canterlot&dbname=canterlot&password=pw",
+                "secret-host",
+            ),
+            (
+                "secretscheme://canterlot:pw@127.0.0.1/canterlot",
+                "secretscheme",
+            ),
+            ("postgres://canterlot:supersecret@/canterlot", "supersecret"),
+        ] {
+            fs::write(root.join("etc/canterlot/db.url"), url).unwrap();
+            let err = read(&layout(root)).unwrap_err().to_string();
+            assert!(!err.contains(secret), "{url}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_local_database_url_without_a_password_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        for url in [
+            "postgresql:///canterlot?user=canterlot\n",
+            "postgres:///?host=/var/run/postgresql&user=canterlot&dbname=canterlot\n",
+            "postgres://canterlot@localhost:5432/canterlot\n",
+            "postgres://canterlot@127.0.0.1/canterlot\n",
+            "postgres://canterlot:@localhost/canterlot\n",
+        ] {
+            fs::write(root.join("etc/canterlot/db.url"), url).unwrap();
+            let got = read(&layout(root)).unwrap();
+            assert_eq!(got.db.source_password(), None, "{url}");
+            assert_eq!(got.db.database, "canterlot", "{url}");
+            assert_eq!(
+                got.db
+                    .compose_url("generated-destination-password")
+                    .unwrap(),
+                "postgres://canterlot:generated-destination-password@postgres:5432/canterlot",
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_passwordless_source_keeps_its_host_for_the_source_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        fs::write(
+            root.join("etc/canterlot/db.url"),
+            "postgres://canterlot@[::1]:5432/canterlot",
+        )
+        .unwrap();
+        let got = read(&layout(root)).unwrap();
+        assert_eq!(got.db.host.as_deref(), Some("::1"));
+        assert_eq!(
+            got.db.source_psql_args(),
+            [
+                "-U",
+                "canterlot",
+                "-d",
+                "canterlot",
+                "-p",
+                "5432",
+                "-h",
+                "::1"
+            ]
+            .map(str::to_owned)
+        );
+
+        // SQLx понимает каталог сокета в query, а не только TCP-хост.
+        fs::write(
+            root.join("etc/canterlot/db.url"),
+            "postgres:///?host=/var/run/postgresql&user=canterlot&dbname=canterlot",
+        )
+        .unwrap();
+        let got = read(&layout(root)).unwrap();
+        assert_eq!(got.db.host.as_deref(), Some("/var/run/postgresql"));
+        assert_eq!(
+            got.db.source_psql_args(),
+            [
+                "-U",
+                "canterlot",
+                "-d",
+                "canterlot",
+                "-p",
+                "5432",
+                "-h",
+                "/var/run/postgresql"
+            ]
+            .map(str::to_owned)
+        );
+    }
+
+    #[test]
+    fn a_query_password_is_still_a_password_bearing_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        fs::write(
+            root.join("etc/canterlot/db.url"),
+            "postgres://canterlot@localhost/canterlot?password=s3cr%40t",
+        )
+        .unwrap();
+        let got = read(&layout(root)).unwrap();
+        assert_eq!(got.db.source_password(), Some("s3cr@t"));
+    }
+
+    #[test]
+    fn a_password_bearing_source_cannot_select_a_query_socket_or_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        for url in [
+            "postgres:///?host=/var/run/postgresql&user=canterlot&dbname=canterlot&password=pw",
+            "postgres:///?hostaddr=127.0.0.1&user=canterlot&dbname=canterlot&password=pw",
+        ] {
+            fs::write(root.join("etc/canterlot/db.url"), url).unwrap();
+            let err = read(&layout(root)).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("only for a passwordless local source"),
+                "{url}: {text}"
+            );
+            assert!(
+                !text.contains("/var/run/postgresql"),
+                "value leaked: {text}"
+            );
+            assert!(!text.contains("127.0.0.1"), "value leaked: {text}");
+        }
+    }
+
+    #[test]
+    fn mixed_or_repeated_endpoint_selectors_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        for url in [
+            "postgres:///?host=/var/run/postgresql&hostaddr=127.0.0.1&user=canterlot&dbname=canterlot",
+            "postgres:///?host=/var/run/postgresql&host=/tmp&user=canterlot&dbname=canterlot",
+            "postgres://canterlot@localhost/canterlot?host=/var/run/postgresql",
+            "postgres://canterlot@localhost/canterlot?hostaddr=127.0.0.1",
+        ] {
+            fs::write(root.join("etc/canterlot/db.url"), url).unwrap();
+            let err = read(&layout(root)).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("more than one endpoint selector"),
+                "{url}: {text}"
+            );
+            assert!(
+                !text.contains("/var/run/postgresql"),
+                "value leaked: {text}"
+            );
+            assert!(!text.contains("127.0.0.1"), "value leaked: {text}");
+        }
+    }
+
+    #[test]
+    fn fingerprint_distinguishes_a_passwordless_source_from_a_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        native(root);
+        let with_password = read(&layout(root)).unwrap().fingerprint();
+        fs::write(
+            root.join("etc/canterlot/db.url"),
+            "postgresql:///canterlot?user=canterlot\n",
+        )
+        .unwrap();
+        let without = read(&layout(root)).unwrap();
+        assert_ne!(with_password, without.fingerprint());
+        assert_eq!(without.fingerprint(), without.clone().fingerprint());
     }
 }

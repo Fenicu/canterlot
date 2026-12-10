@@ -53,6 +53,7 @@ fn state(mode: TlsMode) -> InstallState {
         cloud_key_file: None,
         cloud_key_receipt: None,
         cloud_key_dir_created: false,
+        db_role_credential: None,
         manifest_dir: None,
         hub_uid: 980,
         hub_gid: 980,

@@ -367,6 +367,7 @@ fn answers(args: &InstallArgs, host: &Host) -> Result<InstallState, CtlError> {
         cloud_key_file: None,
         cloud_key_receipt: None,
         cloud_key_dir_created: false,
+        db_role_credential: None,
         manifest_dir: None,
         hub_uid: HUB_UID,
         hub_gid: HUB_GID,

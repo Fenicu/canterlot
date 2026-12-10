@@ -20,6 +20,7 @@ use std::{
 
 use canterlot_dbtools::DumpTools;
 
+pub mod credential;
 pub mod native;
 
 use crate::{
@@ -38,7 +39,7 @@ use crate::{
     render::{self, EXTERNAL_BACKEND_PORT},
     runner::{Cmd, Runner},
     stack::{cmd, compose, psql, run_ok, stdout},
-    state::{self, CloudKeyReceipt, Components, InstallState},
+    state::{self, CloudKeyReceipt, Components, DbRoleCredential, InstallState},
     web,
 };
 
@@ -375,6 +376,7 @@ fn state_from_native(layout: &Layout, native: &NativeInstall) -> InstallState {
         cloud_key_file: native.cloud_key.as_ref().map(|_| layout.cloud_key()),
         cloud_key_receipt: None,
         cloud_key_dir_created: false,
+        db_role_credential: None,
         manifest_dir: Some(layout.manifest_dir()),
         hub_uid: render::HUB_UID,
         hub_gid: render::HUB_GID,
@@ -398,6 +400,7 @@ fn refreshed_state(
     state.hub_gid = existing.hub_gid;
     state.created_paths = existing.created_paths.clone();
     state.cloud_key_dir_created = existing.cloud_key_dir_created;
+    state.db_role_credential = existing.db_role_credential.clone();
     state
 }
 
@@ -431,6 +434,49 @@ fn native_tool(program: &str, args: &[&str]) -> Cmd {
     let mut all = vec!["-u", "postgres", "--", program];
     all.extend_from_slice(args);
     cmd("runuser", &all)
+}
+
+/// SQL, доказывающий, что подключение по нативному `db.url` идёт в тот же кластер и ту
+/// же базу, которые читает и снимает `native_psql` (`postgres` через сокет по умолчанию).
+const SOURCE_LOCATION_SQL: &str = "select (select system_identifier from pg_control_system()), \
+     (select oid from pg_database where datname = current_database());\n";
+
+/// Соединение от учётной записи нативного хаба по тем же роли, базе, хосту и порту,
+/// которые выберет SQLx по `db.url`, без пароля. Окружение очищено: `PG*`, сервис и
+/// файл паролей не могут увести проверку в другой кластер. Соединение и запрос
+/// ограничены по времени, `-w` запрещает вопрос пароля, `-X` не читает `.psqlrc`.
+fn native_source_psql(user: &str, db: &native::DbUrl, sql: &str) -> Cmd {
+    let mut args = vec![
+        "-u".to_owned(),
+        user.to_owned(),
+        "--".to_owned(),
+        "env".to_owned(),
+        "-i".to_owned(),
+        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_owned(),
+        "PGPASSFILE=/dev/null".to_owned(),
+        "PGCONNECT_TIMEOUT=10".to_owned(),
+        "PGCLIENTENCODING=UTF8".to_owned(),
+        "PGOPTIONS=-c statement_timeout=15000 -c lock_timeout=5000".to_owned(),
+        "psql".to_owned(),
+        "-w".to_owned(),
+        "-X".to_owned(),
+    ];
+    args.extend(db.source_psql_args());
+    args.extend(["-v", "ON_ERROR_STOP=1", "-q", "-t", "-A", "-F", "|"].map(str::to_owned));
+    let mut c = cmd("runuser", &[]);
+    c.args = args;
+    c.stdin = Some(sql.as_bytes().to_vec());
+    c
+}
+
+fn parse_source_location(text: &str) -> Result<(String, u32), CtlError> {
+    let bad = || CtlError::BadOutput("native source location".into());
+    let (system, oid) = text.trim().split_once('|').ok_or_else(bad)?;
+    let oid = oid.parse().map_err(|_| bad())?;
+    if system.is_empty() {
+        return Err(bad());
+    }
+    Ok((system.to_owned(), oid))
 }
 
 /// Инструменты дампа нативного кластера: `pg_dump` и `pg_restore` от имени postgres.
@@ -508,6 +554,185 @@ impl Job<'_> {
         self.native
             .as_ref()
             .ok_or_else(|| CtlError::Other("native_config_unreadable: no native hub.toml".into()))
+    }
+
+    /// Пароль роли compose из проверенного `hub/db.url`. Для источника с паролем
+    /// возвращается `None`: его пароль берётся из нативного URL, как и раньше.
+    /// Для источника без пароля файл принимается только с подтверждением установки:
+    /// чужой, пропавший или подменённый файл — отказ, а не повод сгенерировать новый.
+    fn verified_staged_password(&self, rec: &OpRecord) -> Result<Option<String>, CtlError> {
+        if !rec.details.adopt.passwordless_source {
+            return Ok(None);
+        }
+        let path = self.layout.hub_etc().join("db.url");
+        let Some(state) = InstallState::load(self.layout)? else {
+            return Err(CtlError::Other(
+                "db_role_credential_missing: the installation has no record of the compose database role; the operation stops, and `abort` returns to the native hub if the window has begun".into(),
+            ));
+        };
+        match state.db_role_credential {
+            Some(DbRoleCredential::Ready { receipt }) => {
+                let snapshot =
+                    credential::read(self.layout, &path, Some(&receipt))?.ok_or_else(|| {
+                        CtlError::Other(format!(
+                            "db_role_credential_missing: {} disappeared after the role was prepared; the operation stops, and `abort` returns to the native hub if the window has begun",
+                            path.display()
+                        ))
+                    })?;
+                Ok(Some(snapshot.password().to_owned()))
+            }
+            Some(DbRoleCredential::Pending { .. }) => Err(CtlError::Other(format!(
+                "db_role_credential_unconfirmed: the creation of {} was never confirmed; inspect it, or run `abort` to return to the native hub if the window has begun",
+                path.display()
+            ))),
+            None => Err(CtlError::Other(format!(
+                "db_role_credential_missing: {} exists without a recorded creation by this installation; move it aside after checking it, then run `abort` if the window has begun",
+                path.display()
+            ))),
+        }
+    }
+
+    fn verify_staged_credential(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        self.verified_staged_password(rec).map(|_| ())
+    }
+
+    /// Пароль, с которым создаётся роль в compose: проверенный пароль установщика для
+    /// источника без пароля или пароль самого источника, как раньше.
+    fn shell_role_password(&self, rec: &OpRecord) -> Result<String, CtlError> {
+        if let Some(password) = self.verified_staged_password(rec)? {
+            return Ok(password);
+        }
+        self.require_native(rec)?
+            .db
+            .source_password()
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                CtlError::Other(
+                    "native database URL has neither a password nor a confirmed compose credential"
+                        .into(),
+                )
+            })
+    }
+
+    /// Готовит `hub/db.url` для источника без пароля. Подтверждение `Ready` сверяется
+    /// с файлом; `Pending` принимает файл только по записанному хешу; без записи
+    /// существующий файл — чужой. Новый пароль пишется лишь тогда, когда файла нет.
+    fn stage_role_credential(&self, state: &mut InstallState, path: &Path) -> Result<(), CtlError> {
+        match state.db_role_credential.clone() {
+            Some(DbRoleCredential::Ready { receipt }) => {
+                credential::read(self.layout, path, Some(&receipt))?.ok_or_else(|| {
+                    CtlError::Other(format!(
+                        "db_role_credential_missing: {} disappeared after it was prepared; nothing native was touched",
+                        path.display()
+                    ))
+                })?;
+            }
+            Some(DbRoleCredential::Pending { sha256 }) => {
+                match credential::read(self.layout, path, None)? {
+                    Some(snapshot) if snapshot.sha256() == sha256 => {}
+                    Some(_) => {
+                        return Err(CtlError::Other(format!(
+                            "db_role_credential_changed: {} does not match the pending creation; inspect it and start a new adopt",
+                            path.display()
+                        )));
+                    }
+                    None => self.create_role_credential(state, path)?,
+                }
+            }
+            None => {
+                if credential::read(self.layout, path, None)?.is_some() {
+                    return Err(CtlError::Other(format!(
+                        "db_role_credential_foreign: {} already exists without a recorded creation by this installation; move it aside after checking it",
+                        path.display()
+                    )));
+                }
+                self.create_role_credential(state, path)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn create_role_credential(
+        &self,
+        state: &mut InstallState,
+        path: &Path,
+    ) -> Result<(), CtlError> {
+        let (_, url) = credential::generate()?;
+        state.db_role_credential = Some(DbRoleCredential::Pending {
+            sha256: credential::digest(&url),
+        });
+        // Намерение с хешем записывается до файла: сбой между шагами не оставляет
+        // необъяснимый файл и не требует угадывать пароль.
+        state.save(self.layout)?;
+        credential::create(self.layout, path, &url)
+    }
+
+    /// Подтверждение после `chown`: файл должен быть тем же, что проверен до смены
+    /// группы (хеш `Pending` или прежнее подтверждение без gid), и уже иметь конечные
+    /// владельца, группу и права. Иначе запись не обновляется и подготовка отказывает.
+    fn confirm_role_credential(
+        &self,
+        state: &mut InstallState,
+        path: &Path,
+    ) -> Result<(), CtlError> {
+        let expected = state.db_role_credential.clone().ok_or_else(|| {
+            CtlError::Other(format!(
+                "db_role_credential_missing: {} has no recorded creation to confirm",
+                path.display()
+            ))
+        })?;
+        let snapshot = credential::read(self.layout, path, None)?.ok_or_else(|| {
+            CtlError::Other(format!(
+                "db_role_credential_missing: {} disappeared before it was confirmed",
+                path.display()
+            ))
+        })?;
+        let unchanged = match &expected {
+            DbRoleCredential::Pending { sha256 } => snapshot.sha256() == sha256,
+            DbRoleCredential::Ready { receipt } => {
+                receipt.matches_identity_after_chown(snapshot.meta(), snapshot.sha256())
+            }
+        };
+        if !unchanged || snapshot.gid() != state.hub_gid {
+            return Err(CtlError::Other(format!(
+                "db_role_credential_changed: {} is not the file whose creation this operation recorded; inspect it and start a new adopt",
+                path.display()
+            )));
+        }
+        state.db_role_credential = Some(DbRoleCredential::Ready {
+            receipt: snapshot.receipt(),
+        });
+        state.save(self.layout)
+    }
+
+    /// Локальный источник без пароля обязан указывать на тот же кластер и ту же базу,
+    /// которые читает `native_psql` по сокету по умолчанию: иначе дамп и проверки
+    /// описывали бы одну базу, а перенос — другую. Сверяются system_identifier и oid
+    /// базы; сам SQL идёт через stdin, ключей в аргументах нет.
+    async fn check_source_location(&self, source: &DbIdentity) -> Result<(), CtlError> {
+        let native = self.require_native_state_native()?;
+        if native.db.source_password().is_some() {
+            return Ok(());
+        }
+        let user = self.native_unit_user().await?;
+        let out = run_ok(
+            self.runner,
+            "native psql source check",
+            native_source_psql(&user, &native.db, SOURCE_LOCATION_SQL),
+        )
+        .await
+        .map_err(|err| {
+            CtlError::Other(format!(
+                "native_source_unreachable: the configured database_url_file cannot be read as the native service account without a password ({err}); nothing native was touched"
+            ))
+        })?;
+        let (system, oid) = parse_source_location(&stdout(&out))?;
+        if system != source.system_identifier || oid != source.database_oid {
+            return Err(CtlError::NativeConfigUnsupported(
+                "database_url_file names another cluster or database than the native installation: adopt dumps the native cluster, so the source must be that same local database; nothing native was touched".into(),
+            ));
+        }
+        Ok(())
     }
 
     fn advance(&self, rec: &mut OpRecord, phase: &str) -> Result<(), CtlError> {
@@ -594,6 +819,22 @@ impl Job<'_> {
                 "postgres" | "restore" | "identity" | "recreate" | "probe" | "switchback"
             ) {
                 self.refuse_if_native_restarted(rec).await?;
+            }
+            // Строка подключения роли проверяется перед каждой чувствительной фазой:
+            // после подготовки файл мог быть заменён или удалён. Отказ до `fence`
+            // ничего не меняет, позже оставляет безопасный `abort`.
+            if matches!(
+                rec.phase.as_str(),
+                "fence"
+                    | "dump"
+                    | "postgres"
+                    | "restore"
+                    | "identity"
+                    | "recreate"
+                    | "probe"
+                    | "switchback"
+            ) {
+                self.verify_staged_credential(rec)?;
             }
             match rec.phase.as_str() {
                 "begin" | "prepare" => {
@@ -1416,11 +1657,9 @@ impl Job<'_> {
     /// Пустая оболочка `canterlot` в кластере compose, созданная этой операцией. Чужая
     /// база с тем же именем не принимается: она не меняется и не удаляется.
     async fn ensure_shell(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
-        let password = self
-            .native
-            .as_ref()
-            .map(|native| native.db.password.clone())
-            .ok_or(CtlError::AdoptNoNative)?;
+        // Проверка идёт и при уже существующей оболочке: подмена или удаление staged
+        // строки после создания роли не должна пропускать восстановление и обмен.
+        let password = self.shell_role_password(rec)?;
         let live = db::oids(self.runner, self.layout, &[LIVE_DB])
             .await?
             .get(LIVE_DB)
@@ -1839,6 +2078,34 @@ impl Job<'_> {
             Some(_) => {}
         }
 
+        // 2. Тождество источника и (для локального URL без пароля) его сверка с
+        // кластером дампа — до первой записи установщика и до смены группы нативных
+        // файлов: отказ здесь действительно ничего нативного не меняет.
+        rec.details.adopt.passwordless_source = native.db.source_password().is_none();
+        self.checkpoint(rec)?;
+        if rec.details.adopt.source_identity.is_none() {
+            let ids = identity::manifest_ids(&native.manifest)?;
+            let got = identity::db_identity_cmd(
+                self.runner,
+                "native psql identity",
+                native_psql(LIVE_DB, identity::IDENTITY_SQL),
+            )
+            .await?;
+            if got.installation_id != ids.installation_id
+                || got.restore_generation != ids.restore_generation
+            {
+                return Err(CtlError::IdentityMismatch(
+                    "the native manifest and database disagree on installation_id or restore_generation; see docs/deploy/pilot.md §8.2".into(),
+                ));
+            }
+            rec.details.adopt.source_identity = Some(got);
+            self.checkpoint(rec)?;
+        }
+        if native.db.source_password().is_none() {
+            let source = self.source_identity(rec)?;
+            self.check_source_location(&source).await?;
+        }
+
         // Нативный хаб читает ключ под своей учётной записью. Root-доступа мало: после
         // abort юнит должен подняться с тем же доступом, поэтому проверка идёт до записи.
         if let Some(key) = &native.cloud_key {
@@ -1865,7 +2132,7 @@ impl Job<'_> {
             crate::cloud_key::verify_storage(self.layout)?;
         }
 
-        // 2. Каталоги установщика; созданное запоминается для --purge, принятое — нет.
+        // 3. Каталоги установщика; созданное запоминается для --purge, принятое — нет.
         // Всё, что выводится из нативной установки (монтирования, GeoIP, вложения,
         // ключ уведомлений, адреса, сокет диктовки), берётся с хоста заново: прежняя
         // попытка могла видеть другую установку, а `hub.toml` рендерится с нынешней.
@@ -1897,7 +2164,7 @@ impl Job<'_> {
             self.retire_cloud_key(rec)?;
         }
 
-        // 3. Секреты и TLS переносятся без изменений; меняется только адрес базы.
+        // 4. Секреты и TLS переносятся без изменений; меняется только адрес базы.
         let hub = self.layout.hub_etc();
         // Пароль суперпользователя compose postgres: compose монтирует файл как
         // `POSTGRES_PASSWORD_FILE`, без него контейнер не стартует.
@@ -1914,11 +2181,22 @@ impl Job<'_> {
             state.cloud_key_receipt = rec.details.adopt.cloud_key_receipt.clone();
             state.cloud_key_dir_created = rec.details.adopt.cloud_key_dir_created;
         }
-        fsx::write_atomic_mode(
-            &hub.join("db.url"),
-            native.db.compose_url()?.as_bytes(),
-            0o640,
-        )?;
+        // Строка подключения роли. Источник с паролем, как и раньше, задаёт её сам;
+        // источник без пароля получает сгенерированный пароль и подтверждение создания,
+        // записанное в состоянии установки до появления файла.
+        let credential_path = hub.join("db.url");
+        if let Some(source_password) = native.db.source_password() {
+            fsx::write_atomic_mode(
+                &credential_path,
+                native.db.compose_url(source_password)?.as_bytes(),
+                0o640,
+            )?;
+            if state.db_role_credential.take().is_some() {
+                state.save(self.layout)?;
+            }
+        } else {
+            self.stage_role_credential(&mut state, &credential_path)?;
+        }
         copy_identical(&native.tls.cert, &hub.join("tls/hub.crt"), 0o640)?;
         copy_identical(&native.tls.key, &hub.join("tls/hub.key"), 0o640)?;
         if let Some(ca) = &native.tls.ca_cert {
@@ -1950,7 +2228,7 @@ impl Job<'_> {
         )?;
         state.save(self.layout)?;
 
-        // 4. Выпуск: бинари хаба, дерево PWA и CSP.
+        // 5. Выпуск: бинари хаба, дерево PWA и CSP.
         let assets = release::asset_names(&target);
         let names = [
             assets.hub.as_str(),
@@ -1974,7 +2252,7 @@ impl Job<'_> {
         }
         staged_result?;
 
-        // 5. Собственная утилита на стабильном пути: по ней пойдёт `canterlot update`.
+        // 6. Собственная утилита на стабильном пути: по ней пойдёт `canterlot update`.
         let link = install::install_self(self.layout, self.host)?;
         if let Some(link) = &link {
             let ctl_version = Version::parse(env!("CARGO_PKG_VERSION"))?;
@@ -1987,26 +2265,13 @@ impl Job<'_> {
         }
         state.save(self.layout)?;
         self.chown_files(&state).await?;
-
-        // 6. Тождество нативной базы читается до окна: оно нужно дампу и проверкам.
-        if rec.details.adopt.source_identity.is_none() {
-            let ids = identity::manifest_ids(&native.manifest)?;
-            let got = identity::db_identity_cmd(
-                self.runner,
-                "native psql identity",
-                native_psql(LIVE_DB, identity::IDENTITY_SQL),
-            )
-            .await?;
-            if got.installation_id != ids.installation_id
-                || got.restore_generation != ids.restore_generation
-            {
-                return Err(CtlError::IdentityMismatch(
-                    "the native manifest and database disagree on installation_id or restore_generation; see docs/deploy/pilot.md §8.2".into(),
-                ));
-            }
-            rec.details.adopt.source_identity = Some(got);
-            self.checkpoint(rec)?;
+        if native.db.source_password().is_none() {
+            self.confirm_role_credential(&mut state, &credential_path)?;
+            self.verify_staged_credential(rec)?;
         }
+
+        // 7. Тождество нативной базы уже прочитано до первой записи; здесь только
+        // счётчики и версия, которые продолжают жить в записи операции.
         if rec.details.migrations.is_empty() {
             rec.details.migrations = self.native_migrations().await?;
             rec.details.tables = Some(self.native_table_count().await?);
@@ -2016,7 +2281,7 @@ impl Job<'_> {
         rec.details.adopt.previous_web = self.args.previous_web.clone();
         self.checkpoint(rec)?;
 
-        // 7. Кластер нативной установки должен держать только базу хаба: после admit
+        // 8. Кластер нативной установки должен держать только базу хаба: после admit
         // служба postgresql выключается, и чужие базы остались бы без обслуживания.
         let extra = self.native_other_databases().await?;
         if !extra.is_empty() {
@@ -2026,7 +2291,7 @@ impl Job<'_> {
             )));
         }
 
-        // 8. Целевой хаб обязан уметь применить миграции нативной базы: проверка та же,
+        // 9. Целевой хаб обязан уметь применить миграции нативной базы: проверка та же,
         // что у обновления, и до окна — иначе окно начнётся впустую.
         let manifest =
             crate::hub_update::migrations_manifest(self.runner, self.layout, &state, &target)
@@ -2034,7 +2299,7 @@ impl Job<'_> {
         db::compare_migrations(&manifest, &rec.details.migrations)
             .map_err(CtlError::MigrationsIncompatible)?;
 
-        // 9. Предпроверки: Docker, место, юниты, мягкий сокет диктовки.
+        // 10. Предпроверки: Docker, место, юниты, мягкий сокет диктовки.
         self.preflight(rec, &state).await?;
         Ok(())
     }
@@ -2583,6 +2848,10 @@ impl Job<'_> {
             // Сбой после записи `admitted`, до закрытия операции: публиковать нечего.
             return self.complete_admit(rec);
         }
+        // До публикации и точки фиксации строка подключения роли должна быть той же,
+        // что подтвердила установка: заменённый или удалённый пароль не допускается к
+        // admit. Возврат (`abort`) этой проверкой не блокируется.
+        self.verify_staged_credential(rec)?;
         if rec.details.adopt.committed {
             self.recheck_native_fence(rec).await?;
         } else {
@@ -2992,6 +3261,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn source_check_is_noninteractive_and_clears_libpq_environment() {
+        let db = native::DbUrl {
+            database: "canterlot".into(),
+            host: Some("/var/run/postgresql".into()),
+            password: None,
+            port: 5432,
+        };
+        let c = native_source_psql("canterlot", &db, SOURCE_LOCATION_SQL);
+        let has = |needle: &[&str]| {
+            c.args
+                .windows(needle.len())
+                .any(|w| w.iter().map(String::as_str).eq(needle.iter().copied()))
+        };
+        assert!(has(&["-w"]), "{:?}", c.args);
+        assert!(has(&["-X"]), "{:?}", c.args);
+        assert!(has(&["env", "-i"]), "{:?}", c.args);
+        assert!(c.args.iter().any(|a| a == "PGPASSFILE=/dev/null"));
+        assert!(c.args.iter().any(|a| a.starts_with("PGCONNECT_TIMEOUT=")));
+        assert!(c.args.iter().any(|a| a.starts_with("PGOPTIONS=")));
+        assert!(has(&["-h", "/var/run/postgresql"]), "{:?}", c.args);
+        // Окружение не может подменить ни пароль, ни сервис, ни файл паролей.
+        assert!(!c.args.iter().any(|a| a.starts_with("PGPASSWORD=")));
+        assert!(!c.args.iter().any(|a| a.starts_with("PGSERVICE")));
+    }
+
+    #[test]
     fn native_version_is_read_from_clap_output() {
         assert_eq!(
             parse_native_version("canterlot-hub 1.71.0\n").map(|v| v.to_string()),
@@ -3044,7 +3339,8 @@ mod tests {
             db_url_file: dir.join("db.url"),
             db: native::DbUrl {
                 database: "canterlot".into(),
-                password: "pw".into(),
+                host: None,
+                password: Some("pw".into()),
                 port: 5432,
             },
             proxy_secret: dir.join("proxy.secret"),
@@ -3073,5 +3369,137 @@ mod tests {
             owner_login: "owner".into(),
             hub_names: vec!["hub.example.internal".into()],
         }
+    }
+    fn psql_at(
+        host: &str,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+        sql: &str,
+    ) -> Result<String, String> {
+        use std::{
+            io::Write as _,
+            process::{Command, Stdio},
+        };
+        let mut command = Command::new("psql");
+        command
+            .args([
+                "-h",
+                host,
+                "-p",
+                &port.to_string(),
+                "-U",
+                user,
+                "-d",
+                database,
+                "-w",
+                "-X",
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-q",
+                "-t",
+                "-A",
+                "-F",
+                "|",
+            ])
+            .env("PGPASSFILE", "/dev/null");
+        if let Some(password) = password {
+            command.env("PGPASSWORD", password);
+        }
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| err.to_string())?;
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| "psql stdin".to_string())?
+            .write_all(sql.as_bytes())
+            .map_err(|err| err.to_string())?;
+        let out = child.wait_with_output().map_err(|err| err.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// На выделенной тестовой PostgreSQL 18 роль `pg_database_owner` (не
+    /// суперпользователь) читает физическое тождество так же, как привилегированное
+    /// соединение. Только чтение: транзакция `READ ONLY` и `SET LOCAL ROLE`, без DDL.
+    /// Запуск включается лишь выделенным тестовым портом, а не произвольным DATABASE_URL.
+    #[test]
+    fn source_location_query_works_for_the_database_owner_role() {
+        let Ok(port) = std::env::var("CANTERLOT_TEST_PG_PORT") else {
+            return;
+        };
+        let port = port
+            .parse::<u16>()
+            .expect("CANTERLOT_TEST_PG_PORT must be a port number");
+        let database_url = std::env::var("DATABASE_URL")
+            .expect("the dedicated test PostgreSQL needs DATABASE_URL");
+        let url = url::Url::parse(&database_url).expect("DATABASE_URL must be a URL");
+        let host = url
+            .host_str()
+            .expect("the dedicated test PostgreSQL URL must name a host");
+        let base = url.path().trim_start_matches('/');
+        assert!(
+            url.port() == Some(port)
+                && matches!(host, "127.0.0.1" | "localhost" | "::1")
+                && base == "canterlot"
+                && url.username() == "canterlot",
+            "DATABASE_URL must name the dedicated local canterlot fixture"
+        );
+        assert!(
+            std::process::Command::new("psql")
+                .arg("--version")
+                .output()
+                .is_ok(),
+            "psql is required by the dedicated PostgreSQL fixture test"
+        );
+        let password = url.password().map(|password| {
+            percent_encoding::percent_decode_str(password)
+                .decode_utf8_lossy()
+                .into_owned()
+        });
+        let ordinary = psql_at(
+            host,
+            port,
+            "canterlot",
+            base,
+            password.as_deref(),
+            &format!(
+                "begin read only;\nset local role pg_database_owner;\n{SOURCE_LOCATION_SQL}rollback;\n"
+            ),
+        )
+        .expect("the database owner role must read the physical identity");
+        let privileged = psql_at(
+            host,
+            port,
+            "canterlot",
+            base,
+            password.as_deref(),
+            SOURCE_LOCATION_SQL,
+        )
+        .expect("the privileged identity query must work");
+        assert_eq!(
+            ordinary, privileged,
+            "the same physical database is reported"
+        );
+        let role = psql_at(
+            host,
+            port,
+            "canterlot",
+            base,
+            password.as_deref(),
+            "begin read only;\nset local role pg_database_owner;\nselect current_user, (select rolsuper from pg_roles where rolname = current_user);\nrollback;\n",
+        )
+        .expect("the database owner role must be readable");
+        assert_eq!(role, "pg_database_owner|f");
+        let (system, oid) = parse_source_location(&ordinary).unwrap();
+        assert!(!system.is_empty());
+        assert!(oid > 0);
     }
 }
