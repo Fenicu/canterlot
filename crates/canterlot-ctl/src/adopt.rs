@@ -230,7 +230,12 @@ pub async fn adopt(
                 AdoptPhase::Abort => job.abort(&mut rec).await?,
                 AdoptPhase::Admit => job.admit_phase(&mut rec).await?,
                 AdoptPhase::Prepare | AdoptPhase::Run | AdoptPhase::Switch => {
-                    job.check_fingerprint(&rec)?;
+                    // На `awaiting_admit` окно уже закрыто, повтор ничего не меняет и не
+                    // читает нативную конфигурацию: сравнивать отпечаток с пустым
+                    // снимком необязательного ключа нельзя.
+                    if rec.phase != "awaiting_admit" {
+                        job.check_fingerprint(&rec)?;
+                    }
                     job.drive(&mut rec, args.phase).await?
                 }
                 AdoptPhase::Status => unreachable!(),
@@ -831,6 +836,68 @@ impl Job<'_> {
             .ok_or_else(|| CtlError::Other("adopt record without a target version".into()))
     }
 
+    /// Есть ли у незавершённой записи прежнее прямое монтирование ключа Gotify. Флаг
+    /// раскладки — основной признак; если нативный `hub.toml` уже недоступен или больше
+    /// не содержит Gotify, остаются записанное состояние установки и отрендеренные
+    /// файлы. Неопределённость до точки фиксации лучше отказа, чем публикация чужой
+    /// раскладки; после точки фиксации helper не вызывается.
+    fn legacy_notify_token_layout(&self, rec: &OpRecord) -> Result<bool, CtlError> {
+        if rec.details.adopt.notify_token_layout_migrated {
+            return Ok(false);
+        }
+        let mut state_seen = false;
+        if let Some(state) = InstallState::load(self.layout)? {
+            state_seen = true;
+            if state.notify_token_file.is_some() {
+                return Ok(true);
+            }
+        }
+        let hub = self.layout.hub_etc().join("hub.toml");
+        match std::fs::read_to_string(&hub) {
+            Ok(text) => {
+                let doc: toml::Table = toml::from_str(&text).map_err(|err| {
+                    CtlError::Other(format!(
+                        "notify_token_layout_indeterminate: {} is not valid TOML: {err}",
+                        hub.display()
+                    ))
+                })?;
+                let token = doc
+                    .get("notify")
+                    .and_then(|notify| notify.get("gotify"))
+                    .and_then(|gotify| gotify.get("token_file"))
+                    .and_then(toml::Value::as_str);
+                if token.is_some_and(|token| token != render::HUB_NOTIFY_TOKEN) {
+                    return Ok(true);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(CtlError::Other(format!(
+                    "notify_token_layout_indeterminate: {}: {err}",
+                    hub.display()
+                )));
+            }
+        }
+        let compose_path = self.layout.compose_dir().join("compose.yaml");
+        match std::fs::read_to_string(&compose_path) {
+            Ok(text) if text.contains("gotify.token") => return Ok(true),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(CtlError::Other(format!(
+                    "notify_token_layout_indeterminate: {}: {err}",
+                    compose_path.display()
+                )));
+            }
+        }
+        if !state_seen {
+            return Err(CtlError::Other(
+                "notify_token_layout_indeterminate: install.toml is missing, so the old notify token mount cannot be ruled out".into(),
+            ));
+        }
+        Ok(false)
+    }
+
     async fn drive(&self, rec: &mut OpRecord, phase: AdoptPhase) -> Result<(), CtlError> {
         // Подготовка уже записана: команда только подтверждает это, окно — отдельным шагом.
         if phase == AdoptPhase::Prepare && !matches!(rec.phase.as_str(), "begin" | "prepare") {
@@ -838,12 +905,9 @@ impl Job<'_> {
         }
         // Окно уже началось по записи прежней версии с нативным монтированием ключа:
         // перерисовывать конфигурацию после простоя нельзя, поэтому только `abort`.
-        if !rec.details.adopt.notify_token_layout_migrated
-            && self
-                .native
-                .as_ref()
-                .is_some_and(|native| native.notify_token.is_some())
+        if !rec.details.adopt.committed
             && !matches!(rec.phase.as_str(), "begin" | "prepare" | "fence")
+            && self.legacy_notify_token_layout(rec)?
         {
             return Err(CtlError::Other(format!(
                 "notify_token_layout_legacy: operation {} began before the notify token copy layout and is already past `fence`; run `sudo canterlot adopt abort` and start a new adopt",
@@ -3093,12 +3157,9 @@ impl Job<'_> {
             // Сбой после записи `admitted`, до закрытия операции: публиковать нечего.
             return self.complete_admit(rec);
         }
-        if !rec.details.adopt.notify_token_layout_migrated
-            && self
-                .native
-                .as_ref()
-                .is_some_and(|native| native.notify_token.is_some())
-        {
+        // После записанной точки фиксации раскладку не трогаем и не отправляем в abort:
+        // остаётся только довести публикацию и уборку уже подготовленного стека.
+        if !rec.details.adopt.committed && self.legacy_notify_token_layout(rec)? {
             return Err(CtlError::Other(format!(
                 "notify_token_layout_legacy: operation {} uses the old direct notify token mount; run `sudo canterlot adopt abort` and start a new adopt before admitting traffic",
                 rec.id

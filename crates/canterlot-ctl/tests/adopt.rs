@@ -2089,6 +2089,105 @@ async fn an_old_fence_record_is_upgraded_in_the_same_operation_before_the_window
 }
 
 #[tokio::test]
+async fn an_old_uncommitted_layout_cannot_publish_even_without_native_config() {
+    for unavailable in [false, true] {
+        let fx = Fixture::new();
+        let source = fx.root_owned_notify_token(b"synthetic-token-old-admit");
+        fx.run(AdoptPhase::Run).await;
+        let id = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap().id;
+        make_legacy_fence(&fx, &source);
+        if unavailable {
+            // Нативный конфиг исчез: `admit` не должен полагаться на его разбор.
+            fs::remove_file(fx.layout.root.join("etc/canterlot/hub.toml")).unwrap();
+        }
+        let hub_before = fx.world().compose_hub.clone();
+
+        let err = fx.run_err(AdoptPhase::Admit).await;
+        let text = err.to_string();
+        assert!(text.contains("notify_token_layout_legacy"), "{text}");
+        let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+        assert_eq!(rec.id, id);
+        assert!(!rec.details.adopt.committed);
+        assert_eq!(fx.world().compose_hub, hub_before);
+        assert!(!fx.events().iter().any(|e| e.contains("public")));
+    }
+}
+
+#[tokio::test]
+async fn an_old_uncommitted_layout_is_detected_when_native_gotify_is_gone() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_notify_token(b"synthetic-token-old-admit-no-gotify");
+    fx.run(AdoptPhase::Run).await;
+    make_legacy_fence(&fx, &source);
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "\n[notify.gotify]\nurl = \"https://gotify.example.com\"\ntoken_file = \"gotify.token\"\n",
+        "",
+    );
+    fs::write(&config, text).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert!(
+        err.to_string().contains("notify_token_layout_legacy"),
+        "{err}"
+    );
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(!rec.details.adopt.committed);
+    assert!(!fx.events().iter().any(|e| e.contains("public")));
+}
+
+#[tokio::test]
+async fn an_old_committed_admit_completes_without_legacy_abort_or_rerender() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_notify_token(b"synthetic-token-old-committed");
+    fx.run(AdoptPhase::Run).await;
+    make_legacy_fence(&fx, &source);
+    let hub_toml = fx.layout.hub_etc().join("hub.toml");
+    let compose = fx.layout.compose_dir().join("compose.yaml");
+    let hub_inode = fs::metadata(&hub_toml).unwrap().ino();
+    let compose_inode = fs::metadata(&compose).unwrap().ino();
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    rec.phase = "admit".into();
+    rec.details.adopt.committed = true;
+    rec.details.adopt.admit_published = true;
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    // После точки фиксации нативный конфиг уже не нужен и может быть недоступен.
+    fs::remove_file(fx.layout.root.join("etc/canterlot/hub.toml")).unwrap();
+
+    let report = fx.run(AdoptPhase::Admit).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(report.record.result, Some(OpResult::Done));
+    assert_eq!(fs::metadata(&hub_toml).unwrap().ino(), hub_inode);
+    assert_eq!(fs::metadata(&compose).unwrap().ino(), compose_inode);
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert_eq!(state.notify_token_file, Some(source));
+}
+
+#[tokio::test]
+async fn repeats_at_awaiting_admit_do_not_compare_an_unpopulated_fingerprint() {
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(b"synthetic-token-awaiting-repeat");
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    let id = report.record.id;
+    let events = fx.events().len();
+    let dumps = fx.world().dump_count;
+    let restores = fx.world().restore_count;
+
+    // Отдельные вызовы CLI после окна: native config не читается, но отпечаток уже
+    // не должен сравниваться с пустым снимком ключа.
+    for phase in [AdoptPhase::Switch, AdoptPhase::Prepare, AdoptPhase::Run] {
+        let repeat = fx.run(phase).await;
+        assert_eq!(repeat.record.id, id);
+        assert_eq!(repeat.record.phase, "awaiting_admit", "{repeat}");
+    }
+    assert_eq!(fx.events().len(), events, "no extra mutations");
+    assert_eq!(fx.world().dump_count, dumps);
+    assert_eq!(fx.world().restore_count, restores);
+    assert!(fx.world().compose_hub.is_some());
+}
+
+#[tokio::test]
 async fn a_new_prepare_does_not_rewrite_the_hub_config_on_switch() {
     let fx = Fixture::new();
     fx.root_owned_notify_token(b"synthetic-token-new-layout");
