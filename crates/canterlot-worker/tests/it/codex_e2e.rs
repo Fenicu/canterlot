@@ -4312,6 +4312,27 @@ async fn a_branch_fork_with_an_old_cli_is_a_fork_failure() {
     }
 }
 
+/// Без форка нижний порог CLI остаётся обычным отказом старта: текстовую ветку
+/// `cli_too_old` не поднимает, и подменять его отказом форка нельзя.
+#[tokio::test]
+async fn a_text_start_below_the_cli_floor_is_not_a_fork_failure() {
+    let mut fake = Fake::new(fork_handshake("thread-branch"));
+    std::fs::write(fake.dir.path().join("version"), "codex-cli 0.160.0").unwrap();
+    fake.spec.permission_mode = "bypass".into();
+    let result = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish");
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::StartFailed(
+                "cli_too_old"
+            ))
+        ),
+        "{result:?}"
+    );
+}
+
 /// Отказ до передачи, если сервер вернул не того ребёнка: чужой id, каталог, модель
 /// или политика означают, что ветка продолжила бы не то, что просили.
 #[tokio::test]

@@ -4124,6 +4124,26 @@ async fn a_branch_fork_with_an_old_cli_is_a_fork_failure() {
     }
 }
 
+/// Без форка нижний порог CLI остаётся обычным отказом старта: текстовую ветку
+/// `cli_too_old` не поднимает, и подменять его отказом форка нельзя.
+#[tokio::test]
+async fn a_text_start_below_the_cli_floor_is_not_a_fork_failure() {
+    let mut fake = branch_fake(vec![]);
+    std::fs::write(fake.dir.path().join("version"), "2.1.300").unwrap();
+    let result = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish");
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::StartFailed(
+                "cli_too_old"
+            ))
+        ),
+        "{result:?}"
+    );
+}
+
 /// Нет записи источника — отказ до первой доставки, а не сбой на первом вводе.
 #[tokio::test]
 async fn a_branch_fork_without_the_source_transcript_is_a_fork_failure() {
