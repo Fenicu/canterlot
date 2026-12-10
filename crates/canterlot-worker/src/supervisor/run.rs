@@ -21,7 +21,7 @@ use canterlot_proto::{
             BackgroundTaskState, BackgroundWorkChanged, BlockDelta, BlockFinal, BlockIncomplete,
             BlockMedia, BlockStarted, CompactionEvent, CompactionState, CompactionStatus,
             ContextProgress, DecisionApplied, DecisionNotApplied, DecisionTransmissionStarted,
-            DecisionUnconfirmed, DeliverDecision, GoalChanged, InputAcceptanceUnconfirmed,
+            DecisionUnconfirmed, DeliverDecision, ForkCut, GoalChanged, InputAcceptanceUnconfirmed,
             InputAccepted, InputCancelLost, InputCancelWon, InputDispatchDeferred, InputRejected,
             InputTransmissionStarted, InputWithdrawn, InterruptState, InterruptStatus,
             JournalClosed, JournalOpened, PhaseChanged, PromptSuggested, RequestClosed,
@@ -174,6 +174,9 @@ enum StopCause {
     },
     StartCancelled,
     StartFailed,
+    /// Нативный форк ветки не создался до передачи первого ввода: хаб повторит ветку
+    /// текстом, а исполнение закроется причиной `fork_failed`.
+    ForkFailed,
     /// Codex оставил в своей базе незавершённый перенос sqlite: запуск без
     /// вмешательства владельца больше не пройдёт.
     CodexStateBackfillStuck,
@@ -283,6 +286,17 @@ struct Supervisor {
     /// Потерю списка задач без возможности хаба показываем один раз, а не на каждое обновление.
     todo_drop_reported: bool,
     provider: String,
+    /// Харнесс запуска: имя в точке разреза и в решении о форке.
+    harness: String,
+    /// Соединение объявило нативный форк для этого харнесса: только тогда считаются
+    /// точки разреза и существует исход `fork_failed`.
+    fork_at_v1: bool,
+    /// Старт ветки по рецепту, первый ввод ещё не принят: до приёма форк одноразовый.
+    fork_pending: bool,
+    /// Первый ввод нативной ветки принят: дальше продолжается своя родная сессия.
+    fork_accepted: bool,
+    /// Первой доставке ветки ещё нужно сказать агенту новый рабочий каталог.
+    fork_workdir_note: bool,
     open_blocks: BTreeMap<Uuid, OpenBlock>,
     /// Срок сброса накопленного текста дельт: ближайшее время, к которому его надо записать.
     delta_deadline: Option<Instant>,
@@ -516,6 +530,11 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         background_drop_reported: false,
         todo_drop_reported: false,
         provider: String::new(),
+        harness: String::new(),
+        fork_at_v1: false,
+        fork_pending: false,
+        fork_accepted: false,
+        fork_workdir_note: false,
         open_blocks: BTreeMap::new(),
         delta_deadline: None,
         last_phase: None,
@@ -714,6 +733,44 @@ impl Supervisor {
             self.last_progress_record = Some(Instant::now());
         }
         self.sj.append(bounded_record(self.spec.execution_id, body))
+    }
+
+    /// Точка разреза для квитанции принятия: точка адаптера, привязанная к исполнению,
+    /// родной сессии и харнессу. Нет точки (влитый ввод, первое сообщение сессии,
+    /// харнесс без нативного форка) — поля нет.
+    fn fork_cut(&self, command_id: Uuid) -> Option<ForkCut> {
+        let cut = self.adapter.as_ref()?.fork_cut(command_id)?;
+        let native_session_id = self
+            .started
+            .as_ref()
+            .map(|started| started.native_conversation_id.clone())
+            .filter(|native| !native.is_empty())?;
+        Some(ForkCut {
+            harness: self.harness.clone(),
+            execution_id: self.spec.execution_id.to_string(),
+            native_session_id,
+            cut,
+        })
+    }
+
+    /// Квитанция принятия с точкой разреза, если она известна. Принятие первого ввода
+    /// ветки расходует рецепт: дальше запуск продолжает свою родную сессию.
+    fn input_accepted(&mut self, command_id: String, attempt: u32) -> InputAccepted {
+        let cut = self
+            .fork_at_v1
+            .then(|| Uuid::parse_str(&command_id).ok())
+            .flatten()
+            .and_then(|id| self.fork_cut(id));
+        if cut.is_some() || self.fork_pending {
+            self.fork_pending = false;
+            self.fork_accepted = true;
+        }
+        InputAccepted {
+            command_id,
+            dispatch_attempt: attempt,
+            machine_time_ms: now_ms(),
+            fork_cut: cut,
+        }
     }
 
     /// Отказ запуска до адаптера: строка журнала процесса и диагностика хабу, чтобы
@@ -2112,6 +2169,10 @@ impl Supervisor {
                 .parent()
                 .map(|dir| dir.join(".cli-versions.json"))
         }));
+        adapter.set_fork_at(start.fork_at_v1);
+        adapter.set_source_workdir(
+            (!start.source_workdir.is_empty()).then(|| PathBuf::from(&start.source_workdir)),
+        );
         if start.isolate_mcp && !adapter.isolates_mcp() {
             self.fail_start("mcp_isolation_unsupported")?;
             return self.begin_stop(StopCause::StartFailed, false);
@@ -2125,6 +2186,10 @@ impl Supervisor {
         self.mcp_servers_v1 = start.mcp_servers_v1;
         self.session_tools_v1 = start.session_tools_v1;
         self.prompt_suggestions = start.prompt_suggestions && !start.isolate_mcp;
+        self.harness = start.profile.clone();
+        self.fork_at_v1 = start.fork_at_v1;
+        self.fork_pending = start.fork_at_v1 && start.fork_recipe.is_some();
+        self.fork_workdir_note = self.fork_pending;
         self.workdir = Some(PathBuf::from(&start.workdir));
         self.source_workdir =
             (!start.source_workdir.is_empty()).then(|| PathBuf::from(&start.source_workdir));
@@ -2161,11 +2226,23 @@ impl Supervisor {
             isolate_mcp: start.isolate_mcp,
             prompt_suggestions: self.prompt_suggestions,
             disable_claude_auto_memory: start.disable_claude_auto_memory,
-            fork: (!start.fork_from_native.is_empty()).then(|| crate::adapter::ForkSpec {
-                parent_native_id: start.fork_from_native.clone(),
-                side_mcp: start.canterlot_mcp == "side",
-            }),
+            fork: start
+                .fork_recipe
+                .as_ref()
+                .map(|recipe| crate::adapter::ForkSpec {
+                    parent_native_id: recipe.native_session_id.clone(),
+                    side_mcp: start.canterlot_mcp == "side",
+                    cut: Some(recipe.cut.clone()),
+                })
+                .or_else(|| {
+                    (!start.fork_from_native.is_empty()).then(|| crate::adapter::ForkSpec {
+                        parent_native_id: start.fork_from_native.clone(),
+                        side_mcp: start.canterlot_mcp == "side",
+                        cut: None,
+                    })
+                }),
         };
+        self.faults.abort_at("before_adapter_start");
         let outcome = timeout(
             timers.ready_deadline,
             adapter.start(&spec, &*self.containment),
@@ -2190,6 +2267,7 @@ impl Supervisor {
                     Ok(Err(crate::adapter::AdapterError::StartFailed(reason))) => {
                         safe_event_type(reason)
                     }
+                    Ok(Err(crate::adapter::AdapterError::ForkFailed)) => "fork_failed".into(),
                     Ok(Err(_)) => "adapter_error".into(),
                     _ => "adapter_start_timeout".into(),
                 };
@@ -2200,9 +2278,7 @@ impl Supervisor {
                     ..Default::default()
                 }))?;
                 let cause = match &other {
-                    Ok(Err(crate::adapter::AdapterError::StartFailed(reason))) => {
-                        start_failure_cause(Some(*reason))
-                    }
+                    Ok(Err(error)) => start_cause(error, self.fork_pending),
                     _ => StopCause::StartFailed,
                 };
                 return self.begin_stop(cause, false);
@@ -2680,7 +2756,20 @@ impl Supervisor {
                 }))?;
                 continue;
             }
-            let text = std::mem::take(&mut input.text);
+            let mut text = std::mem::take(&mut input.text);
+            // Ветка работает в новой рабочей копии, а унаследованная история называет
+            // пути источника: первую доставку начинаем с настоящего каталога.
+            if self.fork_workdir_note {
+                self.fork_workdir_note = false;
+                let workdir = self
+                    .workdir
+                    .as_deref()
+                    .map(|path| path.to_string_lossy())
+                    .unwrap_or_default();
+                text = format!(
+                    "[canterlot] This branch runs in a new working copy at {workdir}. Paths in the inherited history refer to the original copy.\n\n{text}"
+                );
+            }
             let transmission = Transmission {
                 command_id: key.0,
                 attempt: key.1,
@@ -2700,6 +2789,22 @@ impl Supervisor {
                 }))?;
                 continue;
             }
+            // Смена инструкций, требующая нового процесса, готовится до намерения:
+            // рецепт форка ещё цел, и перезапуск снова форкает источник. После намерения
+            // рецепт израсходован, и `--resume` ребёнка без записи уже не поднялся бы.
+            if let Some(adapter) = self.adapter.as_mut()
+                && let Err(reason) = adapter
+                    .prepare_transmission(&transmission, &*self.containment)
+                    .await
+            {
+                input.state = InputState::Done;
+                self.record(Body::InputRejected(InputRejected {
+                    command_id: key.0.to_string(),
+                    dispatch_attempt: key.1,
+                    reason: reason.into(),
+                }))?;
+                continue;
+            }
             input.state = InputState::Transmitting;
             self.transmitted.insert(key.0);
             self.suggestion_turn = None;
@@ -2710,6 +2815,12 @@ impl Supervisor {
                     dispatch_attempt: key.1,
                     machine_time_ms: now_ms(),
                 }))?;
+            // Рецепт форка ветки расходуется первым же намерением передачи: даже если
+            // байты не ушли, доказать это нельзя, а повторный форк источника исполнил бы
+            // ввод дважды. Перезапуск CLI продолжит родную сессию ребёнка.
+            if let Some(adapter) = self.adapter.as_mut() {
+                adapter.retire_fork_recipe();
+            }
             // Передача может ждать доказательства от CLI секундами: хаб узнаёт о ней сразу.
             // Отказ журнала здесь выходит наружу до передачи: начавшаяся остановка не должна
             // открывать новый ход.
@@ -2731,19 +2842,14 @@ impl Supervisor {
                     if let Some(input) = self.inputs.get_mut(&key) {
                         input.accepted = true;
                     }
-                    self.record(Body::InputAccepted(InputAccepted {
-                        command_id: key.0.to_string(),
-                        dispatch_attempt: key.1,
-                        machine_time_ms: now_ms(),
-                        fork_cut: None,
-                    }))?;
+                    let accepted = self.input_accepted(key.0.to_string(), key.1);
+                    self.record(Body::InputAccepted(accepted))?;
                 }
                 TransmitOutcome::Rejected(reason) => {
-                    let reason: String = reason.chars().take(128).collect();
                     self.record(Body::InputRejected(InputRejected {
                         command_id: key.0.to_string(),
                         dispatch_attempt: key.1,
-                        reason,
+                        reason: journal_rejection(&reason),
                     }))?;
                     if let Some(input) = self.inputs.get_mut(&key) {
                         input.state = InputState::Done;
@@ -3183,12 +3289,8 @@ impl Supervisor {
                     if let Some(input) = self.inputs.get_mut(&key) {
                         input.accepted = true;
                     }
-                    self.record(Body::InputAccepted(InputAccepted {
-                        command_id: key.0.to_string(),
-                        dispatch_attempt: key.1,
-                        machine_time_ms: now_ms(),
-                        fork_cut: None,
-                    }))?;
+                    let accepted = self.input_accepted(key.0.to_string(), key.1);
+                    self.record(Body::InputAccepted(accepted))?;
                 }
             }
             AdapterEvent::InputRejected { command_id, reason } => {
@@ -3210,7 +3312,7 @@ impl Supervisor {
                     self.record(Body::InputRejected(InputRejected {
                         command_id: key.0.to_string(),
                         dispatch_attempt: key.1,
-                        reason: reason.chars().take(128).collect(),
+                        reason: journal_rejection(&reason),
                     }))?;
                 }
             }
@@ -4011,6 +4113,7 @@ impl Supervisor {
                 ("stopped", "start_cancelled", "stopped")
             }
             StopCause::StartFailed => ("failed", "start_failed", "start_failed"),
+            StopCause::ForkFailed => ("failed", "fork_failed", "fork_failed"),
             StopCause::CodexStateBackfillStuck => (
                 "failed",
                 "codex_state_backfill_stuck",
@@ -4046,11 +4149,35 @@ impl Supervisor {
             self.compaction_record(&id, attempt, CompactionState::Superseded)?;
         }
         self.pending_steers.clear();
+        // Форк не удался до передачи: первый ещё не переданный ввод отклоняется
+        // причиной `fork_failed`, чтобы хаб повторил ветку текстом. Пока ни один ввод
+        // исполнения не передан — иначе возможная передача уже была, и повторный текст
+        // исполнил бы ввод дважды.
+        let mut fork_failure = self.fork_pending
+            && !self.fork_accepted
+            && self.transmitted.is_empty()
+            && self.started.is_some()
+            && matches!(
+                cause,
+                StopCause::Exited { .. }
+                    | StopCause::StartFailed
+                    | StopCause::ForkFailed
+                    | StopCause::ProtocolIncompatible
+            );
         let mut keys: Vec<_> = self.inputs.keys().copied().collect();
         keys.sort();
         for key in keys {
             let state = self.inputs[&key].state;
             match state {
+                InputState::Queued if fork_failure && !self.transmitted.contains(&key.0) => {
+                    fork_failure = false;
+                    self.finish_queued(key, InputState::Done);
+                    self.record(Body::InputRejected(InputRejected {
+                        command_id: key.0.to_string(),
+                        dispatch_attempt: key.1,
+                        reason: "fork_failed".into(),
+                    }))?;
+                }
                 InputState::Queued => {
                     self.finish_queued(key, InputState::Done);
                     self.record(Body::DispatchDeferred(InputDispatchDeferred {
@@ -4090,6 +4217,29 @@ impl Supervisor {
         };
         tracing::info!(kind = "execution_closed", outcome, "execution closed");
         Ok(())
+    }
+}
+
+/// Причина отказа ввода для журнала. `fork_failed` зарезервирована за типизированным
+/// отказом шага форка: свободный текст CLI с тем же значением остаётся обычной причиной
+/// и не запускает текстовый запасной путь хаба после передачи.
+fn journal_rejection(reason: &str) -> String {
+    let reason: String = reason.chars().take(128).collect();
+    if reason == "fork_failed" {
+        "rejected".into()
+    } else {
+        reason
+    }
+}
+
+/// Причина остановки по ошибке запуска адаптера: `ForkFailed` — типизированный отказ
+/// шага форка ветки, остальные коды — общий отказ запуска. Без рецепта ветки и
+/// согласованной возможности это обычный отказ: так жил боковой чат OpenCode до T2.
+fn start_cause(error: &crate::adapter::AdapterError, fork_pending: bool) -> StopCause {
+    match error {
+        crate::adapter::AdapterError::StartFailed(reason) => start_failure_cause(Some(*reason)),
+        crate::adapter::AdapterError::ForkFailed if fork_pending => StopCause::ForkFailed,
+        _ => StopCause::StartFailed,
     }
 }
 
@@ -4637,6 +4787,14 @@ mod tests {
         goal_calls: u32,
         /// Что адаптер ответит на команду цели; без значения — `Applied`.
         goal_outcome: Option<crate::adapter::GoalCommandOutcome>,
+        /// Точка разреза, которую адаптер назовёт для принятого ввода.
+        fork_cut: Option<String>,
+        /// Тексты, ушедшие в адаптер.
+        transmit_texts: Vec<String>,
+        /// Текст отказа, который адаптер вернёт вместо приёма ввода.
+        reject_reason: Option<String>,
+        /// Порядок «рецепт израсходован» и «ввод ушёл в адаптер».
+        calls: Vec<&'static str>,
     }
 
     struct StubAdapter {
@@ -4662,6 +4820,23 @@ mod tests {
             }
         }
 
+        fn fork_cut(&self, _command_id: Uuid) -> Option<String> {
+            self.state.lock().unwrap().fork_cut.clone()
+        }
+
+        fn retire_fork_recipe(&mut self) {
+            self.state.lock().unwrap().calls.push("retire");
+        }
+
+        async fn prepare_transmission(
+            &mut self,
+            _input: &Transmission,
+            _group: &dyn Containment,
+        ) -> Result<(), &'static str> {
+            self.state.lock().unwrap().calls.push("prepare");
+            Ok(())
+        }
+
         async fn start(
             &mut self,
             _spec: &StartSpec,
@@ -4680,13 +4855,16 @@ mod tests {
             input: &Transmission,
             _group: &dyn Containment,
         ) -> TransmitOutcome {
-            self.state
-                .lock()
-                .unwrap()
-                .transmit_calls
-                .push(input.command_id);
+            let mut state = self.state.lock().unwrap();
+            state.calls.push("transmit");
+            state.transmit_calls.push(input.command_id);
+            state.transmit_texts.push(input.text.clone());
+            drop(state);
             if self.state.lock().unwrap().transmit_queued {
                 return TransmitOutcome::Transmitting;
+            }
+            if let Some(reason) = self.state.lock().unwrap().reject_reason.clone() {
+                return TransmitOutcome::Rejected(reason);
             }
             TransmitOutcome::Accepted(crate::adapter::Proof {
                 command_id: input.command_id,
@@ -4866,6 +5044,11 @@ mod tests {
             background_drop_reported: false,
             todo_drop_reported: false,
             provider: "claude_code".into(),
+            harness: "claude_code".into(),
+            fork_at_v1: false,
+            fork_pending: false,
+            fork_accepted: false,
+            fork_workdir_note: false,
             open_blocks: BTreeMap::new(),
             delta_deadline: None,
             last_phase: None,
@@ -5117,7 +5300,9 @@ mod tests {
         let first = queue_owner(&mut supervisor);
         supervisor.try_transmit().await.unwrap();
         assert_eq!(supervisor.active_turn, Some(first.0));
-        // Вливание второго ввода в тот же ход.
+        // Вливание второго ввода в тот же ход. Даже если адаптер назвал бы точку
+        // разреза, у влитого ввода её нет: он делит ход с предыдущим.
+        state.lock().unwrap().fork_cut = Some("shared-turn".into());
         let deliver = steer_deliver(&supervisor, first.0, "send now");
         let key = steer_key(&deliver);
         supervisor.on_steer(deliver).await.unwrap();
@@ -5131,8 +5316,9 @@ mod tests {
             bodies.iter().any(|body| matches!(
                 body,
                 Body::InputAccepted(accepted) if accepted.command_id == key.0.to_string()
+                    && accepted.fork_cut.is_none()
             )),
-            "steer proof shipped: {bodies:?}"
+            "steer proof shipped without a cut: {bodies:?}"
         );
         assert!(
             !bodies.iter().any(|body| matches!(
@@ -6305,6 +6491,300 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn the_first_branch_delivery_names_the_new_working_directory_once() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.fork_workdir_note = true;
+        supervisor.workdir = Some("/srv/branch".into());
+        queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        let first = state.lock().unwrap().transmit_texts[0].clone();
+        assert!(
+            first.starts_with("[canterlot] This branch runs in a new working copy at /srv/branch."),
+            "{first}"
+        );
+        assert!(
+            first.contains("held input"),
+            "the owner words are kept: {first}"
+        );
+        // Второй доставке пометка не нужна.
+        supervisor
+            .on_adapter_event(AdapterEvent::RunFinished {
+                input_command_id: supervisor.active_turn.unwrap(),
+                usage: Vec::new(),
+                context_tokens: 0,
+                context_window_tokens: 0,
+                end: crate::adapter::RunEnd::Completed,
+                error_category: None,
+            })
+            .await
+            .unwrap();
+        supervisor
+            .on_adapter_event(AdapterEvent::Phase {
+                phase: crate::adapter::Phase::AwaitingInput,
+                tool_name: None,
+                summary: None,
+            })
+            .await
+            .unwrap();
+        queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        assert_eq!(state.lock().unwrap().transmit_texts[1], "held input");
+    }
+
+    #[tokio::test]
+    async fn a_late_acceptance_also_carries_the_cut() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.fork_at_v1 = true;
+        state.lock().unwrap().fork_cut = Some("parent-uuid".into());
+        state.lock().unwrap().transmit_queued = true;
+        supervisor.harness = "codex".into();
+        supervisor.fork_pending = true;
+        supervisor.started = Some(CliStarted {
+            pid: 0,
+            start_ticks: 0,
+            native_conversation_id: "native".into(),
+        });
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        // Доказательство пришло позже срока: квитанция всё равно несёт точку.
+        supervisor
+            .on_adapter_event(AdapterEvent::InputAccepted {
+                command_id: first.0,
+            })
+            .await
+            .unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let cut = bodies
+            .iter()
+            .find_map(|body| match body {
+                Body::InputAccepted(accepted) if accepted.command_id == first.0.to_string() => {
+                    accepted.fork_cut.clone()
+                }
+                _ => None,
+            })
+            .expect("late receipt with a cut");
+        assert_eq!(cut.harness, "codex");
+        assert_eq!(cut.cut, "parent-uuid");
+        assert!(!supervisor.fork_pending);
+    }
+
+    #[tokio::test]
+    async fn the_first_delivery_retires_the_branch_recipe_before_the_first_byte() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.fork_pending = true;
+        supervisor.harness = "claude_code".into();
+        supervisor.started = Some(CliStarted {
+            pid: 0,
+            start_ticks: 0,
+            native_conversation_id: "native".into(),
+        });
+        queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        // Намерение передачи уже в журнале: даже если байты не ушли, доказать это нельзя,
+        // и перезапуск не вправе форкнуть источник второй раз. Смена инструкций при этом
+        // готовится раньше намерения, пока рецепт ещё цел.
+        assert_eq!(
+            state.lock().unwrap().calls,
+            ["prepare", "retire", "transmit"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_queued_input_behind_a_transmitted_branch_input_is_not_a_fork_failure() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        // Первый ввод передан, но приём ещё не доказан: рецепт не израсходован приёмом.
+        state.lock().unwrap().transmit_queued = true;
+        supervisor.fork_pending = true;
+        supervisor.harness = "claude_code".into();
+        supervisor.started = Some(CliStarted {
+            pid: 0,
+            start_ticks: 0,
+            native_conversation_id: "native".into(),
+        });
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        assert!(
+            matches!(supervisor.inputs[&first].state, InputState::Transmitting),
+            "the first input is transmitted"
+        );
+        let second = queue_owner(&mut supervisor);
+        supervisor
+            .begin_stop(
+                StopCause::Exited {
+                    code: Some(1),
+                    signal: None,
+                },
+                false,
+            )
+            .unwrap();
+        supervisor.finish_stop().unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            !bodies.iter().any(|body| matches!(
+                body,
+                Body::InputRejected(rejected) if rejected.command_id == second.0.to_string()
+            )),
+            "a different input was already transmitted: {bodies:?}"
+        );
+        assert!(
+            bodies.iter().any(|body| matches!(
+                body,
+                Body::DispatchDeferred(deferred) if deferred.command_id == second.0.to_string()
+            )),
+            "the queued input stays for the next start: {bodies:?}"
+        );
+    }
+
+    #[test]
+    fn a_typed_fork_failure_is_a_fork_failure_not_a_free_code() {
+        assert!(matches!(
+            start_cause(&crate::adapter::AdapterError::ForkFailed, true),
+            StopCause::ForkFailed
+        ));
+        // Без рецепта ветки и согласованной возможности — обычный отказ запуска:
+        // так заканчивается отказ форка бокового чата OpenCode.
+        assert!(matches!(
+            start_cause(&crate::adapter::AdapterError::ForkFailed, false),
+            StopCause::StartFailed
+        ));
+        assert!(matches!(
+            start_cause(
+                &crate::adapter::AdapterError::StartFailed("resume_failed"),
+                true
+            ),
+            StopCause::StartFailed
+        ));
+        // Свободный код причины не становится отказом форка, даже если совпал строкой.
+        assert!(matches!(
+            start_cause(
+                &crate::adapter::AdapterError::StartFailed("fork_failed"),
+                true
+            ),
+            StopCause::StartFailed
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_rejection_text_equal_to_fork_failed_stays_an_ordinary_reason() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        // Свободный текст CLI не должен выдавать себя за зарезервированную причину
+        // отказа форка: хаб по ней повторил бы ветку текстом уже после передачи.
+        state.lock().unwrap().reject_reason = Some("fork_failed".into());
+        queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let reasons: Vec<String> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::InputRejected(rejected) => Some(rejected.reason.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasons, ["rejected"], "{bodies:?}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_branch_fork_rejects_the_first_input_before_transmission() {
+        let (_dir, mut supervisor, _state) = test_supervisor();
+        supervisor.fork_pending = true;
+        supervisor.harness = "claude_code".into();
+        supervisor.started = Some(CliStarted {
+            pid: 0,
+            start_ticks: 0,
+            native_conversation_id: "native".into(),
+        });
+        let first = queue_owner(&mut supervisor);
+        supervisor
+            .begin_stop(
+                StopCause::Exited {
+                    code: Some(1),
+                    signal: None,
+                },
+                false,
+            )
+            .unwrap();
+        supervisor.finish_stop().unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        assert!(
+            bodies.iter().any(|body| matches!(
+                body,
+                Body::InputRejected(rejected)
+                    if rejected.command_id == first.0.to_string()
+                        && rejected.reason == "fork_failed"
+            )),
+            "the first input is rejected as fork_failed: {bodies:?}"
+        );
+        assert!(
+            !bodies
+                .iter()
+                .any(|body| matches!(body, Body::DispatchDeferred(_))),
+            "not a generic deferral: {bodies:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_accepted_input_carries_the_cut_of_its_native_turn() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        supervisor.fork_at_v1 = true;
+        state.lock().unwrap().fork_cut = Some("parent-uuid".into());
+        supervisor.harness = "claude_code".into();
+        supervisor.fork_pending = true;
+        supervisor.started = Some(CliStarted {
+            pid: 0,
+            start_ticks: 0,
+            native_conversation_id: "native".into(),
+        });
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        let execution_id = supervisor.spec.execution_id.to_string();
+        let bodies = shipped_bodies(&mut supervisor);
+        let cut = bodies
+            .iter()
+            .find_map(|body| match body {
+                Body::InputAccepted(accepted) if accepted.command_id == first.0.to_string() => {
+                    accepted.fork_cut.clone()
+                }
+                _ => None,
+            })
+            .expect("accepted receipt with a cut");
+        assert_eq!(cut.harness, "claude_code");
+        assert_eq!(cut.native_session_id, "native");
+        assert_eq!(cut.cut, "parent-uuid");
+        assert_eq!(cut.execution_id, execution_id);
+        // Принятие первого ввода расходует рецепт.
+        assert!(!supervisor.fork_pending);
+        assert!(supervisor.fork_accepted);
+    }
+
+    /// Старый хаб не согласовал нативный форк: квитанция без точки, как до T2.
+    #[tokio::test]
+    async fn an_accepted_input_without_the_negotiated_bit_carries_no_cut() {
+        let (_dir, mut supervisor, state) = test_supervisor();
+        state.lock().unwrap().fork_cut = Some("parent-uuid".into());
+        supervisor.harness = "claude_code".into();
+        supervisor.started = Some(CliStarted {
+            pid: 0,
+            start_ticks: 0,
+            native_conversation_id: "native".into(),
+        });
+        let first = queue_owner(&mut supervisor);
+        supervisor.try_transmit().await.unwrap();
+        let bodies = shipped_bodies(&mut supervisor);
+        let accepted = bodies
+            .iter()
+            .find_map(|body| match body {
+                Body::InputAccepted(accepted) if accepted.command_id == first.0.to_string() => {
+                    Some(accepted)
+                }
+                _ => None,
+            })
+            .expect("accepted receipt");
+        assert!(
+            accepted.fork_cut.is_none(),
+            "no cut without the negotiated bit: {accepted:?}"
+        );
+    }
     #[tokio::test]
     async fn retry_event_becomes_a_generating_phase_with_the_typed_payload() {
         let (_dir, mut supervisor, _state) = test_supervisor();

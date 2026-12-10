@@ -236,6 +236,34 @@ pub fn advertised_capabilities(config: &WorkerConfig, opencode_login: bool) -> V
         .collect()
 }
 
+/// Нативный форк родной сессии для «Ветки отсюда». Как и в контракте хаба, возможность
+/// объявляется отдельной записью на харнесс: `fork_at_v1:claude_code`, `fork_at_v1:codex`.
+pub const CAPABILITY_FORK_AT_V1: &str = "fork_at_v1";
+
+/// Возможность нативного форка для одного харнесса.
+pub fn fork_at_capability(harness: &str) -> String {
+    format!("{CAPABILITY_FORK_AT_V1}:{harness}")
+}
+
+/// Возможности нативного форка по установленным версиям CLI: харнесс без таблицы или
+/// без поддержки флагов форка не объявляется. OpenCode и Pi нативный форк не объявляют.
+pub fn fork_at_capabilities(
+    config: &WorkerConfig,
+    claude: Option<&crate::adapter::claude_code::version::CliVersion>,
+    codex: Option<&crate::adapter::codex::version::CliVersion>,
+) -> Vec<String> {
+    let mut capabilities = Vec::new();
+    if config.claude_code.is_some()
+        && claude.is_some_and(crate::adapter::claude_code::version::supports_fork)
+    {
+        capabilities.push(fork_at_capability("claude_code"));
+    }
+    if config.codex.is_some() && codex.is_some_and(crate::adapter::codex::version::supports_fork) {
+        capabilities.push(fork_at_capability("codex"));
+    }
+    capabilities
+}
+
 /// Провайдеры, чьи лимиты воркер опрашивает вне сессий: по одному на включённый харнесс.
 pub fn polled_providers(config: &WorkerConfig) -> Vec<&'static str> {
     let mut providers = Vec::new();
@@ -2191,6 +2219,39 @@ impl Worker {
             .unwrap()
             .permitted_cursors(false)
             .await?;
+        // Нативный форк объявляется только на проверенной версии CLI: проба та же, что
+        // у запуска, и делит с ним кэш по бинарнику.
+        let version_cache = self.config.data_dir.join(".cli-versions.json");
+        let version_probe = self.config.execution.supervisor.cli_version_probe;
+        let claude_version = match &self.config.claude_code {
+            Some(cfg) => crate::adapter::claude_code::version::check_with_cache(
+                &cfg.executable,
+                version_probe,
+                Some(&version_cache),
+            )
+            .await
+            .ok(),
+            None => None,
+        };
+        let codex_version = match &self.config.codex {
+            Some(cfg) => crate::adapter::codex::version::check_with_cache(
+                &cfg.executable,
+                version_probe,
+                Some(&version_cache),
+            )
+            .await
+            .ok(),
+            None => None,
+        };
+        let mut optional_capabilities = advertised_capabilities(
+            &self.config,
+            self.catalogs.opencode_login_capable(&self.config),
+        );
+        optional_capabilities.extend(fork_at_capabilities(
+            &self.config,
+            claude_version.as_ref(),
+            codex_version.as_ref(),
+        ));
         let mut hello = Hello {
             machine_time_ms: crate::machine::now_ms(),
             installation_id: self.config.installation_id.to_string(),
@@ -2209,10 +2270,7 @@ impl Worker {
             secrets_epoch: crate::secret::epoch(&self.config.secrets, boot_id),
             stream_kind: StreamKind::Control as i32,
             required_capabilities: vec![],
-            optional_capabilities: advertised_capabilities(
-                &self.config,
-                self.catalogs.opencode_login_capable(&self.config),
-            ),
+            optional_capabilities,
             // Чистый конец `CJ` тоже мог провалиться ниже курсора хаба (потерян
             // последний сегмент или откатился снимок): хаб сверяет его и, если он
             // выше, запечатывает журнал, а воркер проверяет ответ до первой записи.

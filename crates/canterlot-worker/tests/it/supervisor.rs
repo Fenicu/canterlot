@@ -3497,3 +3497,415 @@ async fn an_unknown_profile_start_is_a_diagnostic_in_the_journal() {
     );
     assert!(harness.wait_exit().await.success());
 }
+
+/// Двойник Codex в своём каталоге: сценарий рукопожатия с форком и один ход.
+fn codex_branch_fake(child: &str, turn: &str) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let exe = dir.path().join("fake-codex");
+    crate::fake_exec::write_executable(&exe, crate::codex_e2e::REPLAY, 0o700);
+    let mut evidence = crate::codex_e2e::branch_supervisor_evidence(child, turn);
+    for line in &mut evidence {
+        *line = format!("{line}\n");
+    }
+    fs::write(dir.path().join("evidence.jsonl"), evidence.concat()).unwrap();
+    fs::write(dir.path().join("version"), "codex-cli 0.172.0").unwrap();
+    std::os::unix::fs::symlink(
+        crate::codex_e2e::repo_fixtures(),
+        dir.path().join("fixtures"),
+    )
+    .unwrap();
+    dir
+}
+
+async fn codex_branch_harness(fake: &TempDir, env: &[(&str, &str)]) -> Harness {
+    let spec = format!(
+        "[codex]\nexecutable = \"{}\"\n",
+        fake.path().join("fake-codex").display()
+    );
+    Harness::start_with(env, "60s", &spec).await
+}
+
+async fn start_codex_branch(harness: &mut Harness) {
+    harness
+        .send(down::Msg::StartCli(StartCli {
+            profile: "codex".into(),
+            workdir: harness._root.path().to_string_lossy().into_owned(),
+            model: "gpt-6-luna".into(),
+            effort: "low".into(),
+            permission_mode: "bypass".into(),
+            instructions: Some(Instructions {
+                mode: "owner".into(),
+                ..Default::default()
+            }),
+            fork_recipe: Some(canterlot_proto::worker::v1::ForkRecipe {
+                harness: "codex".into(),
+                native_session_id: BRANCH_SOURCE.into(),
+                cut: BRANCH_CUT.into(),
+            }),
+            fork_at_v1: true,
+            ..Default::default()
+        }))
+        .await;
+}
+
+fn codex_stdin_entries(dir: &Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(dir.join("stdin.log"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+/// Убийство (а) Codex: форк ещё не записан, ни одного `thread/fork` не ушло.
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn a_codex_branch_killed_before_the_fork_is_written_sends_nothing() {
+    let fake = codex_branch_fake("thread-child", "turn-of-N");
+    let mut harness = codex_branch_harness(
+        &fake,
+        &[("CANTERLOT_FAULT_ABORT_AT", "before_adapter_start")],
+    )
+    .await;
+    harness.attach_and_ship(0).await;
+    start_codex_branch(&mut harness).await;
+    assert!(!harness.wait_exit().await.success());
+    let entries = codex_stdin_entries(fake.path());
+    assert!(
+        entries.iter().all(|entry| entry["method"] != "thread/fork"),
+        "{entries:?}"
+    );
+    let bodies = journal_bodies(&harness.exec_dir);
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| matches!(body, Body::TransmissionStarted(_))),
+        "{bodies:?}"
+    );
+}
+
+/// Убийство (б) Codex: форк записан, но `turn/start` первого ввода не ушёл.
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn a_codex_branch_killed_after_the_fork_before_delivery_sends_no_prompt() {
+    let fake = codex_branch_fake("thread-child", "turn-of-N");
+    let mut harness =
+        codex_branch_harness(&fake, &[("CANTERLOT_FAULT_ABORT_AT", "before_first_byte")]).await;
+    harness.attach_and_ship(0).await;
+    start_codex_branch(&mut harness).await;
+    harness
+        .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
+        .await;
+    let id = Uuid::now_v7();
+    let command = harness.command(id, 1, "the prompt", 1);
+    harness
+        .send(down::Msg::Deliver(canterlot_proto::worker::ipc::Deliver {
+            command: Some(command),
+            ..Default::default()
+        }))
+        .await;
+    assert!(!harness.wait_exit().await.success());
+    let entries = codex_stdin_entries(fake.path());
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["method"] == "thread/fork")
+            .count(),
+        1
+    );
+    assert!(
+        entries.iter().all(|entry| entry["method"] != "turn/start"),
+        "no prompt may reach the child: {entries:?}"
+    );
+    let bodies = journal_bodies(&harness.exec_dir);
+    assert_eq!(transmissions(&bodies, id), 1, "the intent is durable");
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| matches!(body, Body::InputAccepted(_))),
+        "{bodies:?}"
+    );
+}
+
+/// Убийство (в) Codex, решающее: ребёнок принял ввод, а квитанция не дошла.
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn a_codex_branch_killed_after_acceptance_delivers_the_prompt_once() {
+    let fake = codex_branch_fake("thread-child", "turn-of-N");
+    let mut harness = codex_branch_harness(
+        &fake,
+        &[("CANTERLOT_FAULT_ABORT_AT", "after_accepted_before_record")],
+    )
+    .await;
+    harness.attach_and_ship(0).await;
+    start_codex_branch(&mut harness).await;
+    harness
+        .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
+        .await;
+    let id = Uuid::now_v7();
+    let command = harness.command(id, 1, "the prompt", 1);
+    harness
+        .send(down::Msg::Deliver(canterlot_proto::worker::ipc::Deliver {
+            command: Some(command),
+            ..Default::default()
+        }))
+        .await;
+    assert!(!harness.wait_exit().await.success());
+    let entries = codex_stdin_entries(fake.path());
+    let prompts = entries
+        .iter()
+        .filter(|entry| entry["method"] == "turn/start")
+        .count();
+    assert_eq!(prompts, 1, "the prompt reaches the child once: {entries:?}");
+    let bodies = journal_bodies(&harness.exec_dir);
+    assert_eq!(transmissions(&bodies, id), 1, "the intent is durable");
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| matches!(body, Body::InputAccepted(_))),
+        "the receipt was not written before the kill: {bodies:?}"
+    );
+}
+
+// --- «Ветка отсюда»: граница одноразовости на убийствах ---------------------------
+
+const BRANCH_SOURCE: &str = "018f0a10-0000-7000-8000-0000000000aa";
+const BRANCH_CUT: &str = "018f0a10-0000-7000-8000-0000000000bb";
+
+/// Двойник Claude Code в своём каталоге: каталог держит кадры хода и `args.json`.
+fn branch_fake(turns: &[&str]) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let exe = dir.path().join("fake-claude");
+    crate::fake_exec::write_executable(&exe, include_str!("support/fake_claude.py"), 0o700);
+    for (index, turn) in turns.iter().enumerate() {
+        fs::write(dir.path().join(format!("turn{}.json", index + 1)), turn).unwrap();
+    }
+    fs::write(dir.path().join("version"), "2.1.332").unwrap();
+    dir
+}
+
+/// Каталог истории Claude Code с записью источника и точкой разреза.
+fn branch_claude_config(fake: &Path) -> PathBuf {
+    let project = fake.join("claude-config").join("projects").join(
+        canterlot_worker::machine::claude_history::project_slug("/srv/source"),
+    );
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join(format!("{BRANCH_SOURCE}.jsonl")),
+        format!("{{\"type\":\"user\",\"uuid\":\"{BRANCH_CUT}\"}}\n"),
+    )
+    .unwrap();
+    fake.join("claude-config")
+}
+
+async fn branch_harness(fake: &TempDir, env: &[(&str, &str)]) -> Harness {
+    let spec = format!(
+        "[claude_code]\nexecutable = \"{}\"\nallow_paid_model_poll = false\n",
+        fake.path().join("fake-claude").display()
+    );
+    let config = branch_claude_config(fake.path());
+    let config = config.to_str().unwrap().to_owned();
+    let mut all = env.to_vec();
+    all.push(("CLAUDE_CONFIG_DIR", config.as_str()));
+    Harness::start_with(&all, "60s", &spec).await
+}
+
+async fn start_branch(harness: &mut Harness) {
+    harness
+        .send(down::Msg::StartCli(StartCli {
+            profile: "claude_code".into(),
+            workdir: harness._root.path().to_string_lossy().into_owned(),
+            model: "haiku".into(),
+            effort: "low".into(),
+            permission_mode: "bypass".into(),
+            instructions: Some(Instructions {
+                mode: "owner".into(),
+                ..Default::default()
+            }),
+            fork_recipe: Some(canterlot_proto::worker::v1::ForkRecipe {
+                harness: "claude_code".into(),
+                native_session_id: BRANCH_SOURCE.into(),
+                cut: BRANCH_CUT.into(),
+            }),
+            fork_at_v1: true,
+            ..Default::default()
+        }))
+        .await;
+}
+
+/// Приёмник журнала сопровождения после убийства ветки.
+fn journal_bodies(exec_dir: &Path) -> Vec<Body> {
+    read_sj(exec_dir)
+        .into_iter()
+        .map(|(_, body)| body)
+        .collect()
+}
+
+/// Убийство (а): форк ещё не записан. Источник не тронут, ввода нет, журнал без передачи.
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn a_branch_killed_before_the_fork_is_written_sends_nothing() {
+    let fake = branch_fake(&[]);
+    let mut harness = branch_harness(
+        &fake,
+        &[("CANTERLOT_FAULT_ABORT_AT", "before_adapter_start")],
+    )
+    .await;
+    harness.attach_and_ship(0).await;
+    start_branch(&mut harness).await;
+    let status = harness.wait_exit().await;
+    assert!(!status.success(), "the supervisor must have been killed");
+    assert!(
+        !fake.path().join("args.json").exists(),
+        "no CLI may be launched before the fork"
+    );
+    let bodies = journal_bodies(&harness.exec_dir);
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| matches!(body, Body::TransmissionStarted(_))),
+        "{bodies:?}"
+    );
+}
+
+/// Убийство (б): форк записан (CLI запущен копией), но первый ввод ещё не ушёл в CLI.
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn a_branch_killed_after_the_fork_before_delivery_sends_no_prompt() {
+    let fake = branch_fake(&[]);
+    let mut harness =
+        branch_harness(&fake, &[("CANTERLOT_FAULT_ABORT_AT", "before_first_byte")]).await;
+    harness.attach_and_ship(0).await;
+    start_branch(&mut harness).await;
+    harness
+        .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
+        .await;
+    let id = Uuid::now_v7();
+    let command = harness.command(id, 1, "the prompt", 1);
+    harness
+        .send(down::Msg::Deliver(canterlot_proto::worker::ipc::Deliver {
+            command: Some(command),
+            ..Default::default()
+        }))
+        .await;
+    let status = harness.wait_exit().await;
+    assert!(!status.success(), "the supervisor must have been killed");
+    let stdin = fs::read_to_string(fake.path().join("stdin.log")).unwrap_or_default();
+    assert!(stdin.is_empty(), "no prompt may reach the child: {stdin}");
+    let bodies = journal_bodies(&harness.exec_dir);
+    assert_eq!(transmissions(&bodies, id), 1, "the intent is durable");
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| matches!(body, Body::InputAccepted(_))),
+        "{bodies:?}"
+    );
+}
+
+/// Убийство (в), решающее: ребёнок принял ввод, а квитанция не дошла ни до журнала, ни до
+/// хаба. Промпт уходит один раз, намерение остаётся без приёма — хаб назовёт доставку
+/// неопределённой и не повторит ввод.
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn a_branch_killed_after_acceptance_delivers_the_prompt_once() {
+    let fake = branch_fake(&[
+        r#"[{"type":"command_lifecycle","command_uuid":"@input","state":"started"}]"#,
+    ]);
+    let mut harness = branch_harness(
+        &fake,
+        &[("CANTERLOT_FAULT_ABORT_AT", "after_accepted_before_record")],
+    )
+    .await;
+    harness.attach_and_ship(0).await;
+    start_branch(&mut harness).await;
+    harness
+        .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
+        .await;
+    let id = Uuid::now_v7();
+    let command = harness.command(id, 1, "the prompt", 1);
+    harness
+        .send(down::Msg::Deliver(canterlot_proto::worker::ipc::Deliver {
+            command: Some(command),
+            ..Default::default()
+        }))
+        .await;
+    let status = harness.wait_exit().await;
+    assert!(!status.success(), "the supervisor must have been killed");
+    let stdin = fs::read_to_string(fake.path().join("stdin.log")).unwrap_or_default();
+    assert_eq!(
+        stdin.lines().count(),
+        1,
+        "the prompt reaches the child exactly once: {stdin}"
+    );
+    let bodies = journal_bodies(&harness.exec_dir);
+    assert_eq!(transmissions(&bodies, id), 1, "the intent is durable");
+    assert!(
+        !bodies
+            .iter()
+            .any(|body| matches!(body, Body::InputAccepted(_))),
+        "the receipt was not written before the kill: {bodies:?}"
+    );
+}
+
+/// Смена инструкций в первом вводе ветки: перезапуск готовится до намерения передачи,
+/// пока рецепт цел, и снова форкает источник. `--resume` ребёнка до первого хода CLI
+/// отверг бы: записи у него ещё нет (проба q4b).
+#[tokio::test]
+async fn the_first_branch_instruction_change_restarts_as_the_same_fork() {
+    let fake = branch_fake(&[
+        r#"[{"type":"command_lifecycle","command_uuid":"@input","state":"started"},{"type":"result","subtype":"success","is_error":false,"user_message_uuids":["@input"]}]"#,
+    ]);
+    std::fs::write(fake.path().join("resume-guard"), "1").unwrap();
+    let mut harness = branch_harness(&fake, &[]).await;
+    harness.attach_and_ship(0).await;
+    start_branch(&mut harness).await;
+    let up::Msg::CliStarted(started) = harness
+        .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
+        .await
+    else {
+        unreachable!()
+    };
+    let id = Uuid::now_v7();
+    let mut command = harness.command(id, 1, "the prompt", 1);
+    if let Some(Kind::DeliverInput(input)) = command.kind.as_mut() {
+        input.settings = Some(SettingsOverride {
+            instructions: Some(Instructions {
+                mode: "preset".into(),
+                text: "BRANCH-PRESET".into(),
+                preset_id: Uuid::nil().to_string(),
+                revision: 1,
+                title: "Пресет".into(),
+            }),
+            ..Default::default()
+        });
+    }
+    harness.deliver_command(command).await;
+    harness
+        .wait_records("first branch input accepted", |bodies| {
+            bodies.iter().any(
+                |body| matches!(body, Body::InputAccepted(fact) if fact.command_id == id.to_string()),
+            )
+        })
+        .await;
+    assert!(
+        !fake.path().join("resume-guard-refused").exists(),
+        "the restart resumed a child without a transcript"
+    );
+    let args: Vec<String> =
+        serde_json::from_str(&fs::read_to_string(fake.path().join("args.json")).unwrap()).unwrap();
+    let resume = args
+        .iter()
+        .position(|arg| arg == "--resume")
+        .expect("--resume");
+    assert!(
+        args[resume + 1].ends_with(&format!("{BRANCH_SOURCE}.jsonl")),
+        "the parent is forked again: {}",
+        args[resume + 1]
+    );
+    assert!(args.iter().any(|arg| arg == "--fork-session"));
+    let session = args
+        .iter()
+        .position(|arg| arg == "--session-id")
+        .expect("--session-id");
+    assert_eq!(args[session + 1], started.native_conversation_id);
+    harness.shutdown().await;
+}

@@ -6,7 +6,7 @@ use super::thread::{OwnerDefaults, PermissionMode, turn_policy};
 use crate::adapter::{AdapterEvent, LocalFile, SettingsChange, Transmission, limit_note};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 use uuid::Uuid;
@@ -456,6 +456,12 @@ pub struct Outbox {
     // Ходы из turn/started: порядок с ответом схема не задаёт, слиянием не считаются.
     announced_turns: HashSet<String>,
     adopted: Option<String>,
+    // Ход, начатый каждым вводом: точка разреза нативной ветки. Переживает конец хода,
+    // потому что поздняя квитанция приходит уже после него.
+    turns: HashMap<Uuid, String>,
+    // Доказанный ход ввода. Автономное продолжение приписывается той же команде через
+    // `attach`, но точку разреза не сдвигает.
+    proven: HashMap<Uuid, String>,
 }
 
 impl fmt::Debug for Outbox {
@@ -464,6 +470,7 @@ impl fmt::Debug for Outbox {
             .field("has_active", &self.active.is_some())
             .field("known_turns", &self.known_turns.len())
             .field("announced_turns", &self.announced_turns.len())
+            .field("proven", &self.proven.len())
             .finish_non_exhaustive()
     }
 }
@@ -475,7 +482,25 @@ impl Outbox {
             known_turns: HashSet::new(),
             announced_turns: HashSet::new(),
             adopted: None,
+            turns: HashMap::new(),
+            proven: HashMap::new(),
         }
+    }
+
+    /// Ход, начатый вводом: точка разреза для «Ветки отсюда». Доказанный ход главнее
+    /// текущей привязки: автономное продолжение не переписывает разрез.
+    pub fn turn_of(&self, command_id: Uuid) -> Option<String> {
+        self.proven
+            .get(&command_id)
+            .or_else(|| self.turns.get(&command_id))
+            .cloned()
+    }
+
+    /// Запомнить доказанный ход ввода один раз: первое доказательство главнее.
+    pub fn prove(&mut self, command_id: Uuid, turn_id: &str) {
+        self.proven
+            .entry(command_id)
+            .or_insert_with(|| turn_id.to_owned());
     }
 
     pub fn active(&self) -> Option<&ActiveTurn> {
@@ -493,6 +518,8 @@ impl Outbox {
                 field_names: Vec::new(),
             });
         }
+        self.turns.insert(command_id, turn_id.to_owned());
+        self.prove(command_id, turn_id);
         self.active = Some(ActiveTurn {
             turn_id: turn_id.to_owned(),
             command_id,
@@ -512,6 +539,8 @@ impl Outbox {
     // turn/started раньше ответа turn/start: ход активен, ответ только подтвердит его.
     pub fn adopt(&mut self, turn_id: &str, command_id: Uuid) {
         self.adopted = Some(turn_id.to_owned());
+        self.turns.insert(command_id, turn_id.to_owned());
+        self.prove(command_id, turn_id);
         self.active = Some(ActiveTurn {
             turn_id: turn_id.to_owned(),
             command_id,
@@ -535,6 +564,7 @@ impl Outbox {
     // Привязка к живому ходу после проверки истории: без диагностики слияния.
     pub fn attach(&mut self, turn_id: &str, command_id: Uuid) {
         self.known_turns.insert(turn_id.to_owned());
+        self.turns.insert(command_id, turn_id.to_owned());
         self.active = Some(ActiveTurn {
             turn_id: turn_id.to_owned(),
             command_id,

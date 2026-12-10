@@ -542,6 +542,11 @@ pub async fn apply_input_receipt_in_tx(
         )
         .await?;
     }
+    if !steer && matches!(input_state, InputState::Accepted) {
+        // Первый ввод нативной ветки принят: рецепт форка израсходован, даже если точка
+        // не записалась или сопровождение не успело назвать родную сессию ребёнка.
+        crate::branches::mark_fork_consumed_in_tx(conn, command_id).await?;
+    }
     Ok(ApplyOutcome::Applied { input_state })
 }
 

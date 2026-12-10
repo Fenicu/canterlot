@@ -3,7 +3,7 @@ use canterlot_worker::adapter::claude_code::process::{
     exit_cause, write_exec_files,
 };
 use canterlot_worker::adapter::claude_code::version::{
-    CliVersion, check, parse_version, supports_prompt_suggestions,
+    CliVersion, check, parse_version, supports_fork, supports_prompt_suggestions,
 };
 use canterlot_worker::adapter::{InstructionMode, InstructionSpec};
 use canterlot_worker::config::ClaudeCodeConfig;
@@ -704,6 +704,7 @@ fn fork_passes_resume_parent_fork_session_and_the_allocated_id() {
         session: SessionArg::Fork {
             parent: "parent-native".into(),
             new_id: Some(fork_id),
+            cut: None,
         },
         model: "haiku",
         effort: "low",
@@ -726,4 +727,58 @@ fn fork_passes_resume_parent_fork_session_and_the_allocated_id() {
     // `read_only` по-прежнему отображается в план: режим только для чтения держит CLI.
     let mode = s.iter().position(|x| x == "--permission-mode").unwrap();
     assert_eq!(s[mode + 1], "plan");
+}
+
+#[test]
+fn fork_at_passes_the_cut_to_resume_session_at() {
+    let td = TempDir::new().unwrap();
+    let exec_dir = td.path().join("exec");
+    fs::create_dir_all(&exec_dir).unwrap();
+    let workdir = td.path().join("work");
+    fs::create_dir_all(&workdir).unwrap();
+    let owner = owner_instructions();
+    let spec = LaunchSpec {
+        executable: Path::new("/usr/bin/claude"),
+        exec_dir: &exec_dir,
+        workdir: &workdir,
+        session: SessionArg::Fork {
+            parent: "source-native".into(),
+            new_id: Some(Uuid::now_v7()),
+            cut: Some("parent-of-N".into()),
+        },
+        model: "haiku",
+        effort: "low",
+        permission_mode: "bypass",
+        instructions: &owner,
+        isolate_mcp: false,
+        prompt_suggestions: false,
+        disable_auto_memory: false,
+    };
+    let args = build_args(&spec, &cfg()).unwrap();
+    let s: Vec<String> = args
+        .iter()
+        .map(|o| o.to_string_lossy().to_string())
+        .collect();
+    let at = s.iter().position(|x| x == "--resume-session-at").unwrap();
+    assert_eq!(s[at + 1], "parent-of-N");
+    // Каталог и права ветки заданы явно, а не унаследованы.
+    let mode = s.iter().position(|x| x == "--permission-mode").unwrap();
+    assert_eq!(s[mode + 1], "bypassPermissions");
+    assert!(s.iter().any(|x| x == "--settings"));
+}
+
+#[test]
+fn fork_support_needs_the_version_the_flags_were_probed_on() {
+    for (label, supported) in [
+        ("2.1.311", false),
+        ("2.1.331", false),
+        ("2.1.332", true),
+        ("2.2.0", true),
+    ] {
+        assert_eq!(
+            supports_fork(&CliVersion::UntestedNewer(label.into())),
+            supported,
+            "{label}"
+        );
+    }
 }

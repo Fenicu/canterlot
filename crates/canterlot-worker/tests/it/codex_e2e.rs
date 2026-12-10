@@ -31,11 +31,15 @@ const WAIT: Duration = Duration::from_secs(15);
 // Перезаписи: id ответов, clientId userMessage за ходом, omitted → фикстура,
 // err → stderr, неизвестный метод → `{}` (или фикстура), `@exit` → выход,
 // `__raw__` → сырая строка, `dir: sleep` → пауза на `data` мс.
-const REPLAY: &str = r#"#!/usr/bin/env python3
-import json, sys, pathlib, time
+// Ответ может взять правку из запроса (`__echo__: "thread"`) и поверх неё
+// `__override__`; форк с `beforeTurnId` разыгрывает историю источника из
+// `source-history.json` и кладёт в рабочий каталог ветки ходы до разреза.
+pub(crate) const REPLAY: &str = r#"#!/usr/bin/env python3
+import json, sys, pathlib, time, hashlib, os
 d = pathlib.Path(__file__).parent
 if '--version' in sys.argv:
-    print('codex-cli 0.164.0'); sys.exit(0)
+    v = (d/'version').read_text().strip() if (d/'version').exists() else 'codex-cli 0.164.0'
+    print(v); sys.exit(0)
 log = (d/'stdin.log').open('a')
 def fx(method):
     p = d/'fixtures'/(method.replace('/','_')+'.json')
@@ -50,6 +54,58 @@ def is_in_method(w):
 def omitted(dd):
     return isinstance(dd,dict) and isinstance(dd.get('result'),str) and dd['result'].startswith('<omitted')
 idmap = {}; clients = {}; cur = ''; pos = 0
+request_params = {}
+def sandbox_obj(mode):
+    return {'read-only': {'type':'readOnly','networkAccess':False},
+            'danger-full-access': {'type':'dangerFullAccess'},
+            'workspace-write': {'type':'workspaceWrite'}}.get(mode, {'type':'readOnly','networkAccess':False})
+def merge(dst, src):
+    for k, v in src.items():
+        if isinstance(v,dict) and isinstance(dst.get(k),dict): merge(dst[k],v)
+        else: dst[k] = v
+def echo_response(dd):
+    res = dd.get('result') if isinstance(dd,dict) else None
+    if not isinstance(res,dict): return
+    if res.pop('__echo__',None) == 'thread':
+        p = request_params if isinstance(request_params,dict) else {}
+        if p.get('cwd'):
+            res['cwd'] = p['cwd']
+            res.setdefault('thread',{})['cwd'] = p['cwd']
+        if p.get('model'):
+            res['model'] = p['model']
+            res.setdefault('thread',{})['model'] = p['model']
+        if p.get('approvalPolicy'): res['approvalPolicy'] = p['approvalPolicy']
+        if isinstance(p.get('sandbox'),str): res['sandbox'] = sandbox_obj(p['sandbox'])
+    ov = res.pop('__override__',None)
+    if isinstance(ov,dict): merge(res,ov)
+def branch_replay(params):
+    cut = params.get('beforeTurnId')
+    if not cut: return
+    src = d/'source-history.json'
+    if not src.exists(): return
+    def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+    before = sha(src)
+    hist = json.loads(src.read_text())
+    # Опущенное поле CLI унаследовал бы от источника: двойник подставляет его значения,
+    # чтобы запуск без явной политики или каталога не прошёл проверку ответа.
+    for key, fallback in (('cwd', hist.get('cwd')),
+                          ('approvalPolicy', hist.get('approvalPolicy')),
+                          ('sandbox', hist.get('sandbox'))):
+        if not params.get(key) and fallback is not None:
+            params[key] = fallback
+    kept = []; found = False
+    for turn in hist.get('turns',[]):
+        if turn.get('id') == cut:
+            found = True; break
+        kept.append(turn)
+    cwd = params.get('cwd') or ''
+    (d/'fork-source-hash-before').write_text(before)
+    (d/'fork-source-hash-after').write_text(sha(src))
+    (d/'fork-cwd').write_text(cwd)
+    (d/'fork-cut-found').write_text('1' if found else '0')
+    (d/'fork-policy.json').write_text(json.dumps({'approvalPolicy': params.get('approvalPolicy'), 'sandbox': params.get('sandbox')}))
+    if cwd and pathlib.Path(cwd).is_dir():
+        (pathlib.Path(cwd)/'branch-history.json').write_text(json.dumps({'forkedFrom': params.get('threadId'), 'cwd': cwd, 'turns': kept}))
 def out(w):
     dd = data(w)
     if w.get('dir')=='sleep':
@@ -70,6 +126,7 @@ def out(w):
     if 'id' in dd and 'method' not in dd:
         k = json.dumps(dd['id'],sort_keys=True)
         if k in idmap: dd['id'] = idmap[k]
+    if 'method' not in dd: echo_response(dd)
     p = dd.get('params')
     if isinstance(p,dict):
         it = p.get('item')
@@ -90,8 +147,11 @@ for raw in sys.stdin:
     m = msg.get('method') if isinstance(msg,dict) else None
     if not isinstance(m,str):
         flush(); continue
+    request_params = msg.get('params') if isinstance(msg.get('params'),dict) else {}
     if m in ('turn/start', 'turn/steer'):
         p = msg.get('params') or {}
+        if m == 'turn/start' and not (d/'first-turn-cwd').exists():
+            (d/'first-turn-cwd').write_text(os.getcwd())
         if p.get('threadId') and p.get('clientUserMessageId'):
             clients[p['threadId']] = p['clientUserMessageId']
     flush()
@@ -104,13 +164,14 @@ for raw in sys.stdin:
         rec = data(lines[j])
         if 'id' in msg and isinstance(rec,dict) and 'id' in rec:
             idmap[json.dumps(rec['id'],sort_keys=True)] = msg['id']
+        if m == 'thread/fork': branch_replay(request_params)
         cur = m; pos = j+1; flush()
     elif m != 'initialized' and 'id' in msg:
         f = fx(m)
         print(json.dumps({'id':msg['id'],'result':f if f is not None else {}}),flush=True)
 "#;
 
-fn repo_fixtures() -> PathBuf {
+pub(crate) fn repo_fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/it/fixtures/codex")
 }
 
@@ -154,6 +215,20 @@ fn thread_result(thread: &str, model: &str) -> Value {
         "sandbox": {"networkAccess": false, "type": "readOnly"},
         "instructionSources": [],
         "thread": {"id": thread, "model": model, "cliVersion": "0.164.0"},
+    })
+}
+
+/// Ответ форка, который берёт каталог, модель и политику из запроса, как настоящий
+/// сервер; `overrides` меняет отдельные поля (для проверки отказа от чужого ребёнка).
+fn fork_result(thread: &str, overrides: Value) -> Value {
+    json!({
+        "__echo__": "thread",
+        "__override__": overrides,
+        "approvalPolicy": "on-request",
+        "model": "gpt-6-luna",
+        "sandbox": {"networkAccess": false, "type": "readOnly"},
+        "instructionSources": [],
+        "thread": {"id": thread, "model": "gpt-6-luna", "cliVersion": "0.172.0"},
     })
 }
 
@@ -205,7 +280,12 @@ impl Fake {
     }
 
     fn with_deadline(evidence: Vec<String>, transmit_deadline: Duration) -> Self {
-        Self::build(evidence, transmit_deadline, None)
+        Self::build(evidence, transmit_deadline, None, false)
+    }
+
+    /// Дом canterlot и дом владельца: нужны пресетам инструкций.
+    fn with_home(evidence: Vec<String>) -> Self {
+        Self::build(evidence, WAIT, None, true)
     }
 
     /// Короткая шкала рукопожатия: иначе проверка переноса sqlite ждала бы 30 секунд.
@@ -214,13 +294,19 @@ impl Fake {
         handshake_step: Duration,
         backfill_timeout: Duration,
     ) -> Self {
-        Self::build(evidence, WAIT, Some((handshake_step, backfill_timeout)))
+        Self::build(
+            evidence,
+            WAIT,
+            Some((handshake_step, backfill_timeout)),
+            false,
+        )
     }
 
     fn build(
         evidence: Vec<String>,
         transmit_deadline: Duration,
         timing: Option<(Duration, Duration)>,
+        home: bool,
     ) -> Self {
         let dir = TempDir::new().unwrap();
         let exe = dir.path().join("fake-codex");
@@ -228,10 +314,18 @@ impl Fake {
         write_lines(&dir, "evidence.jsonl", &evidence);
         std::os::unix::fs::symlink(repo_fixtures(), dir.path().join("fixtures")).unwrap();
         let exec_dir = dir.path().join("exec");
-        let codex = CodexConfig {
+        let mut codex = CodexConfig {
             executable: exe,
             ..Default::default()
         };
+        if home {
+            let owner = dir.path().join("owner-home");
+            std::fs::create_dir_all(&owner).unwrap();
+            std::fs::write(owner.join("config.toml"), "model = \"x\"\n").unwrap();
+            codex.home_dir = Some(dir.path().join("codex-home"));
+            codex.owner_home = Some(owner);
+            codex.home_policy = TempDirPolicy::Allow;
+        }
         let adapter: Box<dyn Adapter> = match timing {
             Some((handshake_step, backfill_timeout)) => Box::new(
                 canterlot_worker::adapter::codex::CodexAdapter::new(
@@ -1162,6 +1256,7 @@ async fn retried_input_found_in_a_finished_turn_finishes_at_once_and_queue_moves
                 "turn": {"id": "turn-next", "status": "completed", "items": []}},
         })));
         let mut fake = Fake::new(lines);
+        fake.adapter.set_fork_at(true);
         fake.start().await;
         let retry = Transmission {
             command_id: command,
@@ -1179,6 +1274,12 @@ async fn retried_input_found_in_a_finished_turn_finishes_at_once_and_queue_moves
             }
             other => panic!("{status}: {other:?}"),
         }
+        // Ход найден в истории и после процесса, который его вёл: он и есть точка разреза.
+        assert_eq!(
+            fake.adapter.fork_cut(command).as_deref(),
+            Some("turn-old"),
+            "{status}"
+        );
         let finished = tokio::time::timeout(Duration::from_secs(3), fake.finish(command))
             .await
             .unwrap_or_else(|_| panic!("{status}: no RunFinished for the retried input"));
@@ -3926,7 +4027,18 @@ async fn compaction_turn_without_its_item_is_a_failure() {
     );
 }
 
+/// Сценарий двойника для убийств ветки в сопровождении: рукопожатие с форком и один ход.
+pub(crate) fn branch_supervisor_evidence(child: &str, turn: &str) -> Vec<String> {
+    let mut lines = fork_handshake(child);
+    lines.extend(turn_exchange(10, child, turn));
+    lines
+}
+
 fn fork_handshake(new_thread: &str) -> Vec<String> {
+    fork_handshake_with(new_thread, json!({}))
+}
+
+fn fork_handshake_with(new_thread: &str, overrides: Value) -> Vec<String> {
     vec![
         w_in(0, "initialize", json!({"clientInfo": {"name": "t"}})),
         w_out(json!({"id": 0, "result": {"codexHome": "/h"}})),
@@ -3938,8 +4050,30 @@ fn fork_handshake(new_thread: &str) -> Vec<String> {
         w_in(2, "config/read", json!({})),
         w_out(json!({"id": 2, "result": "<omitted: test>"})),
         w_in(3, "thread/fork", json!({})),
-        w_out(json!({"id": 3, "result": thread_result(new_thread, "gpt-6-luna")})),
+        w_out(json!({"id": 3, "result": fork_result(new_thread, overrides)})),
     ]
+}
+
+fn fork_version(dir: &TempDir) {
+    std::fs::write(dir.path().join("version"), "codex-cli 0.172.0").unwrap();
+}
+
+/// История источника для двойника: разрез перед `turn-of-N` оставляет первые два хода.
+fn source_history(dir: &TempDir) {
+    std::fs::write(
+        dir.path().join("source-history.json"),
+        json!({
+            "threadId": "thread-source",
+            "turns": [
+                {"id": "turn-1", "text": "ALPHA"},
+                {"id": "turn-2", "text": "BRAVO"},
+                {"id": "turn-of-N", "text": "N"},
+                {"id": "turn-4", "text": "LATER"},
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
 }
 
 fn stdin_entries(dir: &TempDir) -> Vec<Value> {
@@ -3957,6 +4091,7 @@ async fn fork_uses_ephemeral_read_only_params_and_reports_the_new_thread() {
     fake.spec.permission_mode = "read_only".into();
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "thread-parent".into(),
+        cut: None,
         side_mcp: true,
     });
     let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
@@ -3992,6 +4127,495 @@ async fn fork_uses_ephemeral_read_only_params_and_reports_the_new_thread() {
     }
 }
 
+/// Нативная ветка: постоянный форк с разрезом перед ходом N и своей политикой.
+#[tokio::test]
+async fn a_refused_branch_fork_is_a_fork_failure() {
+    let mut handshake = fork_handshake("thread-branch");
+    // Последний ответ рукопожатия: отказ сервера на thread/fork.
+    *handshake.last_mut().unwrap() =
+        w_out(json!({"id": 3, "error": {"code": -32602, "message": "invalid beforeTurnId"}}));
+    let mut fake = Fake::new(handshake);
+    fork_version(&fake.dir);
+    fake.spec.native_conversation_id = None;
+    fake.spec.permission_mode = "bypass".into();
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("missing-turn".into()),
+        side_mcp: false,
+    });
+    let result = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish");
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+        ),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn branch_fork_is_persistent_with_before_turn_and_the_branch_policy() {
+    let mut fake = Fake::new(fork_handshake("thread-branch"));
+    fork_version(&fake.dir);
+    fake.spec.native_conversation_id = None;
+    fake.spec.permission_mode = "bypass".into();
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("turn-of-N".into()),
+        side_mcp: false,
+    });
+    let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    assert!(started.fresh_fork);
+    assert_eq!(started.native_conversation_id, "thread-branch");
+    let entries = stdin_entries(&fake.dir);
+    let fork = entries
+        .iter()
+        .find(|entry| entry["method"] == "thread/fork")
+        .expect("thread/fork");
+    let params = &fork["params"];
+    assert_eq!(params["threadId"], "thread-source");
+    assert_eq!(params["beforeTurnId"], "turn-of-N");
+    assert_eq!(params["excludeTurns"], true);
+    // Не помощник бокового чата: тред постоянный, права ветки явные.
+    assert_eq!(params["ephemeral"], false);
+    assert_eq!(params["sandbox"], "danger-full-access");
+    assert_eq!(params["approvalPolicy"], "never");
+    assert_eq!(params["model"], "gpt-6-luna");
+    assert!(params["cwd"].as_str().is_some_and(|cwd| !cwd.is_empty()));
+    assert!(params["developerInstructions"].as_str().is_some());
+}
+
+/// 0.172 игнорирует `developerInstructions` на форке: инструкции ветки доезжают
+/// служебным блоком первой доставки, а запись «видел» появляется только с её приёмом.
+#[tokio::test]
+async fn a_branch_fork_carries_the_instructions_in_the_first_delivery() {
+    let mut evidence = fork_handshake("thread-branch");
+    evidence.extend(turn_exchange(10, "thread-branch", "turn-branch"));
+    let mut fake = Fake::with_home(evidence);
+    fork_version(&fake.dir);
+    let preset_id = Uuid::now_v7();
+    // Источник увидел тот же пресет уже после разреза: запись источника не должна
+    // подавить блок ветки, ведь отброшенный ход до ребёнка не дошёл.
+    std::fs::create_dir_all(fake.dir.path().join("codex-home-threads")).unwrap();
+    std::fs::write(
+        fake.dir
+            .path()
+            .join("codex-home-threads/thread-source.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "mode": "preset",
+            "preset_id": preset_id,
+            "revision": 4,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fake.spec.native_conversation_id = None;
+    fake.spec.permission_mode = "bypass".into();
+    fake.spec.instructions = canterlot_worker::adapter::InstructionSpec {
+        mode: canterlot_worker::adapter::InstructionMode::Preset,
+        text: "BRANCH-INSTRUCTIONS".into(),
+        preset_id: Some(preset_id),
+        revision: 4,
+        title: "branch".into(),
+    };
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("turn-of-N".into()),
+        side_mcp: false,
+    });
+    tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    let seen = fake
+        .dir
+        .path()
+        .join("codex-home-threads/thread-branch.json");
+    assert!(
+        !seen.exists(),
+        "the fork must not record the instructions as seen"
+    );
+    fake.start_turn("owner-words").await;
+    let entries = stdin_entries(&fake.dir);
+    let turn = entries
+        .iter()
+        .find(|entry| entry["method"] == "turn/start")
+        .expect("turn/start");
+    let text = turn["params"]["input"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("<canterlot-instructions>") && text.contains("BRANCH-INSTRUCTIONS"),
+        "the branch instructions ride the first turn: {text}"
+    );
+    assert!(
+        seen.exists(),
+        "acceptance of the first turn records the instructions as seen"
+    );
+}
+
+/// Владелец: политика источника не наследуется, песочница и одобрения заданы явно.
+#[tokio::test]
+async fn a_branch_fork_in_owner_mode_passes_the_owner_policy_explicitly() {
+    let mut fake = Fake::new(fork_handshake("thread-branch"));
+    fork_version(&fake.dir);
+    fake.spec.native_conversation_id = None;
+    fake.spec.permission_mode = "owner".into();
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("turn-of-N".into()),
+        side_mcp: false,
+    });
+    tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    let entries = stdin_entries(&fake.dir);
+    let fork = entries
+        .iter()
+        .find(|entry| entry["method"] == "thread/fork")
+        .expect("thread/fork");
+    // config/read владельца: on-request и read-only; поля не опущены и не взяты у источника.
+    assert_eq!(fork["params"]["approvalPolicy"], "on-request");
+    assert_eq!(fork["params"]["sandbox"], "read-only");
+    assert_eq!(fork["params"]["ephemeral"], false);
+}
+
+/// Версия CLI могла смениться после `Hello`: слишком старый форк — отказ до передачи.
+/// Ниже общего порога CLI обычный старт дал бы `cli_too_old`, но ветка ещё может уйти
+/// текстом, поэтому отказ всё равно типизированный форк.
+#[tokio::test]
+async fn a_branch_fork_with_an_old_cli_is_a_fork_failure() {
+    for version in ["codex-cli 0.171.0", "codex-cli 0.160.0"] {
+        let mut fake = Fake::new(fork_handshake("thread-branch"));
+        std::fs::write(fake.dir.path().join("version"), version).unwrap();
+        fake.spec.native_conversation_id = None;
+        fake.spec.permission_mode = "bypass".into();
+        fake.spec.fork = Some(ForkSpec {
+            parent_native_id: "thread-source".into(),
+            cut: Some("turn-of-N".into()),
+            side_mcp: false,
+        });
+        let result = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+            .await
+            .expect("start must finish");
+        assert!(
+            matches!(
+                result,
+                Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+            ),
+            "{version}: {result:?}"
+        );
+    }
+}
+
+/// Без форка нижний порог CLI остаётся обычным отказом старта: текстовую ветку
+/// `cli_too_old` не поднимает, и подменять его отказом форка нельзя.
+#[tokio::test]
+async fn a_text_start_below_the_cli_floor_is_not_a_fork_failure() {
+    let mut fake = Fake::new(fork_handshake("thread-branch"));
+    std::fs::write(fake.dir.path().join("version"), "codex-cli 0.160.0").unwrap();
+    fake.spec.permission_mode = "bypass".into();
+    let result = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish");
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::StartFailed(
+                "cli_too_old"
+            ))
+        ),
+        "{result:?}"
+    );
+}
+
+/// Отказ до передачи, если сервер вернул не того ребёнка: чужой id, каталог, модель
+/// или политика означают, что ветка продолжила бы не то, что просили.
+#[tokio::test]
+async fn a_branch_fork_with_a_foreign_child_is_a_fork_failure() {
+    let cases = [
+        json!({"thread": {"id": "thread-source"}}),
+        json!({"cwd": "/srv/elsewhere"}),
+        json!({"model": "gpt-6-mini"}),
+        json!({"approvalPolicy": "on-request", "sandbox": {"type": "readOnly", "networkAccess": false}}),
+    ];
+    for overrides in cases {
+        let mut fake = Fake::new(fork_handshake_with("thread-branch", overrides.clone()));
+        fork_version(&fake.dir);
+        fake.spec.native_conversation_id = None;
+        fake.spec.permission_mode = "bypass".into();
+        fake.spec.fork = Some(ForkSpec {
+            parent_native_id: "thread-source".into(),
+            cut: Some("turn-of-N".into()),
+            side_mcp: false,
+        });
+        let result = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+            .await
+            .expect("start must finish");
+        assert!(
+            matches!(
+                result,
+                Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+            ),
+            "{overrides}: {result:?}"
+        );
+    }
+}
+
+/// Ветка в другом рабочем каталоге: двойник разыгрывает историю источника до разреза.
+/// До N сохраняется, N и позже нет, источник не меняется, первый ход идёт в каталоге
+/// ветки, а политика строже и мягче источника применяется как заказана.
+#[tokio::test]
+async fn a_branch_in_another_worktree_keeps_history_before_the_cut() {
+    for (source_mode, branch_mode, approval, sandbox) in [
+        ("bypass", "read_only", "on-request", "read-only"),
+        ("read_only", "bypass", "never", "danger-full-access"),
+    ] {
+        let mut evidence = fork_handshake("thread-branch");
+        evidence.extend(turn_exchange(10, "thread-branch", "turn-branch"));
+        let mut fake = Fake::new(evidence);
+        fork_version(&fake.dir);
+        source_history(&fake.dir);
+        let source = fake.dir.path().join("source-copy");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("policy"), source_mode).unwrap();
+        // Политика источника не должна унаследоваться: двойник подставит её, если ветка
+        // не назовёт свои значения, а проверка ответа это увидит.
+        let (source_approval, source_sandbox) = if source_mode == "bypass" {
+            ("never", "danger-full-access")
+        } else {
+            ("on-request", "read-only")
+        };
+        std::fs::write(
+            fake.dir.path().join("source-history.json"),
+            json!({
+                "threadId": "thread-source",
+                "cwd": source.to_string_lossy(),
+                "approvalPolicy": source_approval,
+                "sandbox": source_sandbox,
+                "turns": [
+                    {"id": "turn-1", "text": "ALPHA"},
+                    {"id": "turn-2", "text": "BRAVO"},
+                    {"id": "turn-of-N", "text": "N"},
+                    {"id": "turn-4", "text": "LATER"},
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let source_file = fake.dir.path().join("source-history.json");
+        let original = std::fs::read(&source_file).unwrap();
+        fake.spec.native_conversation_id = None;
+        fake.spec.permission_mode = branch_mode.into();
+        fake.spec.fork = Some(ForkSpec {
+            parent_native_id: "thread-source".into(),
+            cut: Some("turn-of-N".into()),
+            side_mcp: false,
+        });
+        let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+            .await
+            .expect("start must finish")
+            .expect("start");
+        assert!(started.fresh_fork);
+        let entries = stdin_entries(&fake.dir);
+        let fork = entries
+            .iter()
+            .find(|entry| entry["method"] == "thread/fork")
+            .expect("thread/fork");
+        assert_eq!(fork["params"]["threadId"], "thread-source");
+        assert_eq!(fork["params"]["beforeTurnId"], "turn-of-N");
+        assert_eq!(
+            fork["params"]["cwd"].as_str().unwrap(),
+            fake.dir.path().to_string_lossy()
+        );
+        assert_eq!(fork["params"]["approvalPolicy"], approval);
+        assert_eq!(fork["params"]["sandbox"], sandbox);
+
+        fake.start_turn("the prompt").await;
+        let history: Value = serde_json::from_str(
+            &std::fs::read_to_string(fake.dir.path().join("branch-history.json")).unwrap(),
+        )
+        .unwrap();
+        let texts: Vec<&str> = history["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|turn| turn["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["ALPHA", "BRAVO"], "only the turns before N");
+        assert_eq!(
+            std::fs::read(&source_file).unwrap(),
+            original,
+            "the source history is unchanged"
+        );
+        let policy: Value = serde_json::from_str(
+            &std::fs::read_to_string(fake.dir.path().join("fork-policy.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(policy["approvalPolicy"], approval);
+        assert_eq!(policy["sandbox"], sandbox);
+        let cwd = std::fs::read_to_string(fake.dir.path().join("first-turn-cwd")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&cwd).unwrap(),
+            std::fs::canonicalize(fake.dir.path()).unwrap()
+        );
+        fake.adapter
+            .close(CloseMode::Force, &fake.group)
+            .await
+            .unwrap();
+    }
+}
+
+/// До передачи рецепт цел: второй старт по тому же рецепту снова форкает источник с тем же
+/// `beforeTurnId` (копия пересоздаётся), и промпт уходит ровно один раз.
+#[tokio::test]
+async fn branch_recopied_before_the_first_delivery_forks_the_recipe_once() {
+    let mut first = Fake::new(fork_handshake("thread-first"));
+    fork_version(&first.dir);
+    first.spec.native_conversation_id = None;
+    first.spec.permission_mode = "bypass".into();
+    first.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("turn-of-N".into()),
+        side_mcp: false,
+    });
+    let started = tokio::time::timeout(WAIT, first.adapter.start(&first.spec, &first.group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    assert_eq!(started.native_conversation_id, "thread-first");
+    let entries = stdin_entries(&first.dir);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["method"] == "thread/fork")
+            .count(),
+        1
+    );
+    assert!(
+        entries.iter().all(|entry| entry["method"] != "turn/start"),
+        "no prompt before the kill"
+    );
+    first.close().await;
+
+    let mut lines = fork_handshake("thread-second");
+    lines.extend(turn_exchange(10, "thread-second", "turn-second"));
+    let mut second = Fake::new(lines);
+    fork_version(&second.dir);
+    second.spec.native_conversation_id = None;
+    second.spec.permission_mode = "bypass".into();
+    second.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("turn-of-N".into()),
+        side_mcp: false,
+    });
+    second.start().await;
+    let id = second.start_turn("the prompt").await;
+    let entries = stdin_entries(&second.dir);
+    let forks: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry["method"] == "thread/fork")
+        .collect();
+    assert_eq!(forks.len(), 1);
+    assert_eq!(forks[0]["params"]["threadId"], "thread-source");
+    assert_eq!(forks[0]["params"]["beforeTurnId"], "turn-of-N");
+    let prompts = entries
+        .iter()
+        .filter(|entry| {
+            entry["method"] == "turn/start"
+                && entry["params"]["clientUserMessageId"] == id.to_string()
+        })
+        .count();
+    assert_eq!(prompts, 1, "the prompt is delivered once");
+    second.close().await;
+}
+
+/// Решающее убийство: ребёнок принял первый ввод, квитанция не дошла, а перезапуск со
+/// сменой инструкций продолжает тред ребёнка. Источник не форкается второй раз, и первый
+/// промпт не повторяется.
+#[tokio::test]
+async fn branch_restarted_after_acceptance_resumes_the_child_and_never_forks_again() {
+    let mut lines = fork_handshake("thread-branch");
+    lines.extend(turn_exchange(10, "thread-branch", "turn-of-N"));
+    lines.push(w_out(json!({
+        "method": "turn/completed",
+        "params": {"threadId": "thread-branch",
+            "turn": {"id": "turn-of-N", "status": "completed", "items": []}},
+    })));
+    // Второй процесс двойника: рукопожатие повторяется с начала, затем resume треда.
+    lines.push(w_in(11, "thread/resume", json!({})));
+    lines.push(w_out(json!({
+        "id": 11,
+        "result": thread_result("thread-branch", "gpt-6-luna"),
+    })));
+    lines.extend(turn_exchange(12, "thread-branch", "turn-of-Next"));
+    let mut fake = Fake::new(lines);
+    fork_version(&fake.dir);
+    fake.adapter.set_fork_at(true);
+    fake.spec.permission_mode = "bypass".into();
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: "thread-source".into(),
+        cut: Some("turn-of-N".into()),
+        side_mcp: false,
+    });
+    let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish")
+        .expect("start");
+    assert_eq!(started.native_conversation_id, "thread-branch");
+    let first = fake.start_turn("first").await;
+    fake.finish(first).await;
+    assert_eq!(fake.adapter.fork_cut(first).as_deref(), Some("turn-of-N"));
+
+    let mut change = fake.tx("second");
+    change.settings = Some(adapter::SettingsChange {
+        instructions: Some(canterlot_worker::adapter::InstructionSpec {
+            mode: canterlot_worker::adapter::InstructionMode::Owner,
+            text: "changed instructions".into(),
+            preset_id: None,
+            revision: 1,
+            title: String::new(),
+        }),
+        ..Default::default()
+    });
+    let second = change.command_id;
+    match tokio::time::timeout(WAIT, fake.adapter.transmit(&change, &fake.group))
+        .await
+        .unwrap()
+    {
+        TransmitOutcome::Accepted(proof) => assert_eq!(proof.command_id, second),
+        other => panic!("delivery after the restart: {other:?}"),
+    }
+    let entries = stdin_entries(&fake.dir);
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["method"] == "thread/fork")
+            .count(),
+        1,
+        "the source is forked exactly once: {entries:?}"
+    );
+    assert!(
+        entries.iter().any(|entry| {
+            entry["method"] == "thread/resume" && entry["params"]["threadId"] == "thread-branch"
+        }),
+        "the restart resumes the child: {entries:?}"
+    );
+    let prompts = entries
+        .iter()
+        .filter(|entry| {
+            entry["method"] == "turn/start"
+                && entry["params"]["clientUserMessageId"] == first.to_string()
+        })
+        .count();
+    assert_eq!(prompts, 1, "the first prompt is not repeated");
+    fake.close().await;
+}
+
 #[tokio::test]
 async fn later_side_start_forks_again_instead_of_resuming_the_dead_ephemeral_id() {
     let mut fake = Fake::new(fork_handshake("thread-second"));
@@ -3999,6 +4623,7 @@ async fn later_side_start_forks_again_instead_of_resuming_the_dead_ephemeral_id(
     fake.spec.permission_mode = "read_only".into();
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "thread-parent".into(),
+        cut: None,
         side_mcp: true,
     });
     let started = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))

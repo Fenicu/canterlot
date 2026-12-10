@@ -11,7 +11,12 @@ use canterlot_worker::{
     containment::TreeContainment,
 };
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeMap,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use tempfile::TempDir;
 use tokio::process::Command;
 use uuid::Uuid;
@@ -576,6 +581,103 @@ async fn recorded(f: &Fake, name: &str) -> Value {
     })
     .await
     .unwrap()
+}
+
+// --- нативная ветка: источник в другом рабочем каталоге ----------------------
+
+const BRANCH_SOURCE: &str = "018f0a10-0000-7000-8000-0000000000c1";
+/// `parentUuid` записи сообщения N: последняя запись перед N.
+const BRANCH_CUT: &str = "018f0a10-0000-7000-8000-0000000000c4";
+const BRANCH_N: &str = "018f0a10-0000-7000-8000-0000000000c3";
+
+/// Двойник ветки с каталогом истории CLI внутри своего каталога и версией, где форк
+/// проверен: запись источника кладёт тест.
+fn branch_fake(turns: Vec<Vec<Value>>) -> Fake {
+    let fake = Fake::with_context(turns, WAIT, WAIT, |dir, ctx| {
+        ctx.claude_code.as_mut().unwrap().config_dir = Some(dir.join("claude-config"));
+    });
+    std::fs::write(fake.dir.path().join("version"), "2.1.332").unwrap();
+    fake
+}
+
+fn branch_config(fake: &Fake) -> PathBuf {
+    fake.dir.path().join("claude-config")
+}
+
+fn transcript_lines() -> Vec<Value> {
+    vec![
+        json!({"type":"user","uuid":"018f0a10-0000-7000-8000-0000000000c2","parentUuid":null,
+            "message":{"role":"user","content":"ALPHA"}}),
+        json!({"type":"assistant","uuid":BRANCH_CUT,"parentUuid":"018f0a10-0000-7000-8000-0000000000c2",
+            "message":{"role":"assistant","content":[{"type":"text","text":"reply ALPHA"}]}}),
+        json!({"type":"user","uuid":BRANCH_N,"parentUuid":BRANCH_CUT,
+            "message":{"role":"user","content":"BRAVO"}}),
+        json!({"type":"assistant","uuid":"018f0a10-0000-7000-8000-0000000000c5","parentUuid":BRANCH_N,
+            "message":{"role":"assistant","content":[{"type":"text","text":"reply BRAVO"}]}}),
+        json!({"type":"user","uuid":"018f0a10-0000-7000-8000-0000000000c6",
+            "parentUuid":"018f0a10-0000-7000-8000-0000000000c5",
+            "message":{"role":"user","content":"CHARLIE"}}),
+    ]
+}
+
+fn write_transcript(config: &Path, project: &str, id: &str, lines: &[Value]) -> PathBuf {
+    let dir =
+        config
+            .join("projects")
+            .join(canterlot_worker::machine::claude_history::project_slug(
+                project,
+            ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{id}.jsonl"));
+    let body = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&path, body + "\n").unwrap();
+    path
+}
+
+fn source_transcript(fake: &Fake) -> PathBuf {
+    write_transcript(
+        &branch_config(fake),
+        "/srv/source-copy",
+        BRANCH_SOURCE,
+        &transcript_lines(),
+    )
+}
+
+fn record_text(value: &Value) -> String {
+    match value.pointer("/message/content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join(" "),
+        _ => String::new(),
+    }
+}
+
+fn branch_spec(fake: &mut Fake, parent: &str) {
+    fake.spec.native_conversation_id = None;
+    fake.spec.permission_mode = "bypass".into();
+    fake.spec.fork = Some(ForkSpec {
+        parent_native_id: parent.into(),
+        cut: Some(BRANCH_CUT.into()),
+        side_mcp: false,
+    });
+}
+
+async fn branch_start(
+    fake: &mut Fake,
+) -> Result<canterlot_worker::adapter::Started, canterlot_worker::adapter::AdapterError> {
+    fake.permit = Some(CLI_GATE.lock().await);
+    let outcome = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish");
+    fake.permit.take();
+    outcome
 }
 
 #[tokio::test]
@@ -3927,6 +4029,7 @@ async fn fork_starts_a_fresh_copy_and_reports_its_own_id() {
     fake.spec.permission_mode = "read_only".into();
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "parent-native".into(),
+        cut: None,
         side_mcp: true,
     });
     fake.permit = Some(CLI_GATE.lock().await);
@@ -3954,6 +4057,33 @@ async fn fork_starts_a_fresh_copy_and_reports_its_own_id() {
     fake.permit.take();
 }
 
+/// Нативная ветка: форк источника с разрезом перед ходом N и собственными правами.
+#[tokio::test]
+async fn branch_fork_passes_the_cut_and_the_branch_permission_mode() {
+    let mut fake = branch_fake(vec![]);
+    let source = source_transcript(&fake);
+    branch_spec(&mut fake, BRANCH_SOURCE);
+    let started = branch_start(&mut fake).await.expect("start");
+    assert!(started.fresh_fork);
+    let args: Vec<String> = serde_json::from_value(recorded(&fake, "args.json").await).unwrap();
+    let resume = args.iter().position(|x| x == "--resume").unwrap();
+    // Поиск по машине нашёл запись в чужом каталоге проекта: CLI получает точный путь.
+    assert_eq!(args[resume + 1], source.to_string_lossy());
+    assert!(args.contains(&"--fork-session".to_string()));
+    let cut = args
+        .iter()
+        .position(|x| x == "--resume-session-at")
+        .unwrap();
+    assert_eq!(args[cut + 1], BRANCH_CUT);
+    let mode = args.iter().position(|x| x == "--permission-mode").unwrap();
+    assert_eq!(args[mode + 1], "bypassPermissions");
+    fake.adapter
+        .close(CloseMode::Force, &fake.group)
+        .await
+        .unwrap();
+    fake.permit.take();
+}
+
 #[tokio::test]
 async fn fork_reforks_when_the_side_record_is_gone() {
     let mut fake = Fake::new(vec![]);
@@ -3961,6 +4091,7 @@ async fn fork_reforks_when_the_side_record_is_gone() {
     fake.spec.permission_mode = "read_only".into();
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "parent-native".into(),
+        cut: None,
         side_mcp: true,
     });
     fake.permit = Some(CLI_GATE.lock().await);
@@ -3994,6 +4125,7 @@ async fn fork_restarted_before_its_first_turn_stays_a_copy_of_the_parent() {
     fake.spec.native_conversation_id = None;
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "parent-native".into(),
+        cut: None,
         side_mcp: true,
     });
     fake.permit = Some(CLI_GATE.lock().await);
@@ -4046,6 +4178,360 @@ async fn fork_restarted_before_its_first_turn_stays_a_copy_of_the_parent() {
     assert_eq!(second[resume + 2], "--fork-session");
     let id = second.iter().position(|x| *x == "--session-id").unwrap();
     assert_eq!(second[id + 1], started.native_conversation_id);
+}
+
+/// Приём доказан кадром `started` раньше `system/init` (двойник его не шлёт). Перезапуск
+/// со сменой инструкций после приёма обязан продолжить родную сессию ребёнка: первый ввод
+/// уже мог уйти, и повторный форк источника исполнил бы его дважды.
+#[tokio::test]
+async fn branch_restarted_after_acceptance_before_init_resumes_the_child() {
+    let mut fake = branch_fake(vec![vec![
+        json!({"type":"command_lifecycle","command_uuid":"@input","state":"started"}),
+        json!({"type":"result","subtype":"success","is_error":false,"user_message_uuids":["@input"]}),
+    ]]);
+    source_transcript(&fake);
+    std::fs::write(fake.dir.path().join("init-mode"), "none").unwrap();
+    branch_spec(&mut fake, BRANCH_SOURCE);
+    let started = branch_start(&mut fake).await.expect("start");
+    assert!(started.fresh_fork);
+    // Первый ввод принят до init: рецепт израсходован приёмом.
+    fake.send(&tx(Uuid::now_v7())).await;
+    std::fs::remove_file(fake.dir.path().join("args.json")).unwrap();
+    let mut change = tx(Uuid::now_v7());
+    change.settings = Some(adapter::SettingsChange {
+        instructions: Some(InstructionSpec {
+            mode: InstructionMode::Clean,
+            text: String::new(),
+            preset_id: None,
+            revision: 0,
+            title: String::new(),
+        }),
+        ..Default::default()
+    });
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(40),
+        fake.adapter.transmit(&change, &fake.group),
+    )
+    .await
+    .expect("transmit in time");
+    assert!(
+        matches!(outcome, TransmitOutcome::Accepted(_)),
+        "{outcome:?}"
+    );
+    let args: Vec<String> = serde_json::from_value(recorded(&fake, "args.json").await).unwrap();
+    fake.adapter
+        .close(CloseMode::Force, &fake.group)
+        .await
+        .unwrap();
+    fake.permit.take();
+    assert!(
+        !args.contains(&"--fork-session".to_string()),
+        "the source must not be forked again: {args:?}"
+    );
+    let resume = args
+        .iter()
+        .position(|argument| argument == "--resume")
+        .unwrap_or_else(|| panic!("the relaunch must resume the child: {args:?}"));
+    assert_eq!(args[resume + 1], started.native_conversation_id);
+}
+
+/// Версия CLI могла смениться после `Hello`: слишком старый форк — отказ до передачи.
+/// Ниже общего порога CLI обычный старт дал бы `cli_too_old`, но ветка ещё может уйти
+/// текстом, поэтому отказ всё равно типизированный форк.
+#[tokio::test]
+async fn a_branch_fork_with_an_old_cli_is_a_fork_failure() {
+    for version in ["2.1.311", "2.1.300"] {
+        let mut fake = branch_fake(vec![]);
+        source_transcript(&fake);
+        std::fs::write(fake.dir.path().join("version"), version).unwrap();
+        branch_spec(&mut fake, BRANCH_SOURCE);
+        let result = branch_start(&mut fake).await;
+        assert!(
+            matches!(
+                result,
+                Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+            ),
+            "{version}: {result:?}"
+        );
+    }
+}
+
+/// Без форка нижний порог CLI остаётся обычным отказом старта: текстовую ветку
+/// `cli_too_old` не поднимает, и подменять его отказом форка нельзя.
+#[tokio::test]
+async fn a_text_start_below_the_cli_floor_is_not_a_fork_failure() {
+    let mut fake = branch_fake(vec![]);
+    std::fs::write(fake.dir.path().join("version"), "2.1.300").unwrap();
+    let result = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+        .await
+        .expect("start must finish");
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::StartFailed(
+                "cli_too_old"
+            ))
+        ),
+        "{result:?}"
+    );
+}
+
+/// Нет записи источника — отказ до первой доставки, а не сбой на первом вводе.
+#[tokio::test]
+async fn a_branch_fork_without_the_source_transcript_is_a_fork_failure() {
+    let mut fake = branch_fake(vec![]);
+    branch_spec(&mut fake, BRANCH_SOURCE);
+    let result = branch_start(&mut fake).await;
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+        ),
+        "{result:?}"
+    );
+}
+
+/// Запись есть, а точки разреза в ней нет: `--resume-session-at` отказал бы уже после
+/// возможной передачи, поэтому отказ приходит до неё.
+#[tokio::test]
+async fn a_branch_fork_without_the_cut_in_the_transcript_is_a_fork_failure() {
+    let mut fake = branch_fake(vec![]);
+    let lines = transcript_lines();
+    write_transcript(
+        &branch_config(&fake),
+        "/srv/source-copy",
+        BRANCH_SOURCE,
+        &lines[2..],
+    );
+    branch_spec(&mut fake, BRANCH_SOURCE);
+    let result = branch_start(&mut fake).await;
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+        ),
+        "{result:?}"
+    );
+}
+
+/// Точка до границы сжатия осталась в файле, но уже не в активной цепочке: без факта
+/// сжатия в хабе предпроверка всё равно отказывает до передачи.
+#[tokio::test]
+async fn a_branch_fork_before_a_compaction_boundary_is_a_fork_failure() {
+    let mut fake = branch_fake(vec![]);
+    let mut lines = transcript_lines();
+    lines.push(json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "uuid": Uuid::now_v7().to_string()
+    }));
+    write_transcript(
+        &branch_config(&fake),
+        "/srv/source-copy",
+        BRANCH_SOURCE,
+        &lines,
+    );
+    branch_spec(&mut fake, BRANCH_SOURCE);
+    let result = branch_start(&mut fake).await;
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+        ),
+        "{result:?}"
+    );
+}
+
+/// Один и тот же id в двух чужих проектах: CLI не выбрал бы однозначно, поэтому ветка
+/// идёт текстом.
+#[tokio::test]
+async fn a_branch_fork_with_an_ambiguous_source_transcript_is_a_fork_failure() {
+    let mut fake = branch_fake(vec![]);
+    write_transcript(
+        &branch_config(&fake),
+        "/srv/one",
+        BRANCH_SOURCE,
+        &transcript_lines(),
+    );
+    write_transcript(
+        &branch_config(&fake),
+        "/srv/two",
+        BRANCH_SOURCE,
+        &transcript_lines(),
+    );
+    branch_spec(&mut fake, BRANCH_SOURCE);
+    let result = branch_start(&mut fake).await;
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+        ),
+        "{result:?}"
+    );
+}
+
+/// Соседняя рабочая копия источника и чужая копия с тем же id: записанный каталог
+/// источника решает, CLI не выбирал бы между чужими проектами.
+#[tokio::test]
+async fn a_branch_prefers_the_recorded_source_workdir_over_a_foreign_duplicate() {
+    let mut fake = branch_fake(vec![]);
+    let config = branch_config(&fake);
+    let source = write_transcript(&config, "/srv/source", BRANCH_SOURCE, &transcript_lines());
+    write_transcript(&config, "/srv/two", BRANCH_SOURCE, &transcript_lines());
+    branch_spec(&mut fake, BRANCH_SOURCE);
+    fake.adapter
+        .set_source_workdir(Some(PathBuf::from("/srv/source")));
+    let started = branch_start(&mut fake).await.expect("start");
+    assert!(started.fresh_fork);
+    let args: Vec<String> = serde_json::from_value(recorded(&fake, "args.json").await).unwrap();
+    let resume = args.iter().position(|x| x == "--resume").unwrap();
+    assert_eq!(args[resume + 1], source.to_string_lossy());
+    fake.adapter
+        .close(CloseMode::Force, &fake.group)
+        .await
+        .unwrap();
+}
+
+/// Абсолютный путь к записи принимается вместо id и не переводится в поиск по машине.
+#[tokio::test]
+async fn a_branch_fork_accepts_the_transcript_path_in_place_of_the_id() {
+    let mut fake = branch_fake(vec![]);
+    let source = source_transcript(&fake);
+    branch_spec(&mut fake, source.to_str().unwrap());
+    let started = branch_start(&mut fake).await.expect("start");
+    assert!(started.fresh_fork);
+    let args: Vec<String> = serde_json::from_value(recorded(&fake, "args.json").await).unwrap();
+    let resume = args.iter().position(|x| x == "--resume").unwrap();
+    assert_eq!(args[resume + 1], source.to_string_lossy());
+    fake.adapter
+        .close(CloseMode::Force, &fake.group)
+        .await
+        .unwrap();
+}
+
+/// До передачи рецепт цел: второй старт по тому же рецепту с уже названным id ребёнка
+/// создаёт ту же копию заново, а промпт уходит ровно один раз.
+#[tokio::test]
+async fn a_branch_in_another_worktree_keeps_history_before_the_cut() {
+    // Ветка строже и мягче источника: режим задаётся явно, а не наследуется.
+    for (source_mode, branch_mode, expected) in [
+        ("bypass", "read_only", "plan"),
+        ("read_only", "bypass", "bypassPermissions"),
+    ] {
+        let mut fake = branch_fake(vec![answer_turn()]);
+        let source = fake.dir.path().join("source-copy");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("policy"), source_mode).unwrap();
+        let transcript = write_transcript(
+            &branch_config(&fake),
+            source.to_str().unwrap(),
+            BRANCH_SOURCE,
+            &transcript_lines(),
+        );
+        let original = std::fs::read(&transcript).unwrap();
+        branch_spec(&mut fake, BRANCH_SOURCE);
+        fake.spec.permission_mode = branch_mode.into();
+        let started = branch_start(&mut fake).await.expect("start");
+        assert!(started.fresh_fork);
+        let args: Vec<String> = serde_json::from_value(recorded(&fake, "args.json").await).unwrap();
+        let resume = args.iter().position(|a| a == "--resume").unwrap();
+        assert_eq!(args[resume + 1], transcript.to_string_lossy());
+        let cut = args
+            .iter()
+            .position(|a| a == "--resume-session-at")
+            .unwrap();
+        assert_eq!(args[cut + 1], BRANCH_CUT);
+        let mode = args.iter().position(|a| a == "--permission-mode").unwrap();
+        assert_eq!(args[mode + 1], expected);
+
+        fake.send(&tx(Uuid::now_v7())).await;
+        let history =
+            std::fs::read_to_string(fake.dir.path().join("branch-history.jsonl")).unwrap();
+        let texts: Vec<String> = history
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .map(|value| record_text(&value))
+            .collect();
+        assert!(
+            texts.iter().any(|text| text == "ALPHA"),
+            "history before N is kept: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .all(|text| !text.contains("BRAVO") && !text.contains("CHARLIE")),
+            "N and later turns are cut: {texts:?}"
+        );
+        // Источник не тронут, а первый ход шёл в каталоге ветки.
+        assert_eq!(std::fs::read(&transcript).unwrap(), original);
+        let cwd = std::fs::read_to_string(fake.dir.path().join("first-turn-cwd")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&cwd).unwrap(),
+            std::fs::canonicalize(fake.dir.path()).unwrap()
+        );
+        fake.adapter
+            .close(CloseMode::Force, &fake.group)
+            .await
+            .unwrap();
+    }
+}
+
+/// До передачи рецепт цел: второй старт по тому же рецепту с уже названным id ребёнка
+/// создаёт ту же копию заново, а промпт уходит ровно один раз.
+#[tokio::test]
+async fn branch_recopied_before_the_first_delivery_forks_the_same_child_once() {
+    let mut first = branch_fake(vec![]);
+    source_transcript(&first);
+    branch_spec(&mut first, BRANCH_SOURCE);
+    let child = branch_start(&mut first)
+        .await
+        .expect("start")
+        .native_conversation_id;
+    let args: Vec<String> = serde_json::from_value(recorded(&first, "args.json").await).unwrap();
+    assert!(args.contains(&"--fork-session".to_string()));
+    // Убийство до первой доставки: CLI оставлен без ввода.
+    first
+        .adapter
+        .close(CloseMode::Force, &first.group)
+        .await
+        .unwrap();
+    first.permit.take();
+    let stdin = std::fs::read_to_string(first.dir.path().join("stdin.log")).unwrap_or_default();
+    assert!(stdin.is_empty(), "the killed child saw no prompt: {stdin}");
+
+    let mut second = branch_fake(vec![vec![
+        json!({"type":"command_lifecycle","command_uuid":"@input","state":"started"}),
+    ]]);
+    let second_source = source_transcript(&second);
+    branch_spec(&mut second, BRANCH_SOURCE);
+    second.spec.native_conversation_id = Some(child.clone());
+    let again = branch_start(&mut second).await.expect("start");
+    assert_eq!(again.native_conversation_id, child);
+    let args: Vec<String> = serde_json::from_value(recorded(&second, "args.json").await).unwrap();
+    second.send(&tx(Uuid::now_v7())).await;
+    let stdin = std::fs::read_to_string(second.dir.path().join("stdin.log")).unwrap_or_default();
+    second
+        .adapter
+        .close(CloseMode::Force, &second.group)
+        .await
+        .unwrap();
+    second.permit.take();
+    assert_eq!(
+        stdin.lines().count(),
+        1,
+        "the prompt is delivered once: {stdin}"
+    );
+    let resume = args
+        .iter()
+        .position(|argument| argument == "--resume")
+        .unwrap();
+    assert_eq!(args[resume + 1], second_source.to_string_lossy());
+    assert!(args.contains(&"--fork-session".to_string()));
+    let id = args
+        .iter()
+        .position(|argument| argument == "--session-id")
+        .unwrap();
+    assert_eq!(args[id + 1], child);
 }
 
 #[tokio::test]

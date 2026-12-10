@@ -105,6 +105,17 @@ pub struct ClaudeCodeAdapter {
     resumed: bool,
     /// Родитель свежего форка: до первого `system/init` перезапуск повторяет форк.
     fork_parent: Option<String>,
+    /// Точка разреза нативной ветки: та же на всех перезапусках до первого ввода.
+    fork_cut: Option<String>,
+    /// Рецепт форка израсходован: ввод исполнения мог уйти ребёнку, перезапуск
+    /// продолжает его родную сессию. Ставится по журналу сопровождения и приёмом.
+    recipe_spent: bool,
+    /// Хаб согласовал нативный форк: только тогда собираем точки разреза.
+    fork_at: bool,
+    /// Рабочий каталог источника ветки: там лежит запись для форка.
+    source_workdir: Option<PathBuf>,
+    /// Точки разреза принятых вводов: `parentUuid` записи сообщения в родной сессии.
+    cuts: HashMap<Uuid, String>,
     /// Строки stdout, дочитанные во время остановки CLI: разбор ждёт конца дочитывания.
     drained: Vec<String>,
     eof: bool,
@@ -172,6 +183,11 @@ impl ClaudeCodeAdapter {
             cli_ready: false,
             resumed: false,
             fork_parent: None,
+            fork_cut: None,
+            recipe_spent: false,
+            fork_at: false,
+            source_workdir: None,
+            cuts: HashMap::new(),
             drained: Vec::new(),
             eof: false,
             exited: false,
@@ -396,13 +412,20 @@ impl ClaudeCodeAdapter {
     }
 
     fn on_parsed(&mut self, parsed: Parsed) {
+        let mut accepted = None;
         if let Some(queue) = &mut self.queue
             && let Some(proof) = queue.on_parsed(&parsed)
-            && self.unconfirmed.remove(&proof.command_id)
         {
-            self.events.push_back(AdapterEvent::InputAccepted {
-                command_id: proof.command_id,
-            });
+            accepted = Some((proof.command_id, queue.is_steered(proof.command_id)));
+        }
+        if let Some((command_id, steered)) = accepted {
+            if !steered {
+                self.record_cut(command_id);
+            }
+            if self.unconfirmed.remove(&command_id) {
+                self.events
+                    .push_back(AdapterEvent::InputAccepted { command_id });
+            }
         }
         // CLI снял влитое сообщение с очереди, не начав исполнять: точный отказ вместо
         // «приём не подтверждён» по сроку простоя, дубля тут быть не может.
@@ -755,32 +778,127 @@ impl ClaudeCodeAdapter {
 
     /// Аргумент беседы для нового процесса: `--resume` отказывает без записанной
     /// беседы («No conversation found»), повторный `--session-id` — при записанной
-    /// («already in use»). Запись появляется только с первым ходом. Свежий форк до
-    /// первого хода повторяется форком с тем же id: один `--session-id` поднял бы
-    /// пустую сессию без истории родителя.
+    /// («already in use»). Запись появляется только с первым ходом. Нативная ветка до
+    /// передачи первого ввода повторяет форк с тем же id: один `--session-id` поднял бы
+    /// пустую сессию без истории родителя. После возможной передачи (`recipe_spent`)
+    /// источник не форкается снова: даже без `system/init` это уже своя сессия.
     fn relaunch_session(&self) -> SessionArg {
         match Uuid::parse_str(&self.native_id) {
-            Ok(id) if !self.initialized && !self.resumed => match &self.fork_parent {
-                Some(parent) => SessionArg::Fork {
-                    parent: parent.clone(),
-                    new_id: Some(id),
-                },
-                None => SessionArg::New(id),
-            },
+            Ok(id) if !self.recipe_spent && !self.initialized && !self.resumed => {
+                match &self.fork_parent {
+                    Some(parent) => SessionArg::Fork {
+                        parent: parent.clone(),
+                        new_id: Some(id),
+                        cut: self.fork_cut.clone(),
+                    },
+                    None => SessionArg::New(id),
+                }
+            }
             _ => SessionArg::Resume(self.native_id.clone()),
         }
     }
 
+    /// Запомнить точку разреза принятого ввода: `parentUuid` его записи в родной сессии.
+    /// Запись уже лежит в файле к моменту доказательства доставки.
+    fn record_cut(&mut self, command_id: Uuid) {
+        if !self.fork_at || self.cuts.contains_key(&command_id) {
+            return;
+        }
+        if let Some(cut) = self.transcript_parent(&command_id.to_string()) {
+            self.cuts.insert(command_id, cut);
+        }
+    }
+
+    /// `parentUuid` записи сообщения N. Пустой или отсутствующий родитель значит, что N —
+    /// первое сообщение родной сессии: точки разреза нет.
+    fn transcript_parent(&self, command_id: &str) -> Option<String> {
+        let path = crate::machine::claude_history::transcript(
+            &self.workdir.to_string_lossy(),
+            &self.config_dir(),
+            &self.native_id,
+        )?;
+        parent_of_command(&path, command_id)
+    }
+
+    /// Каталог истории CLI: явный из конфигурации (тесты), иначе `CLAUDE_CONFIG_DIR`
+    /// или `~/.claude`.
+    fn config_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.cfg.config_dir {
+            return dir.clone();
+        }
+        let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        crate::config::claude_config_dir(&home, std::env::var_os("CLAUDE_CONFIG_DIR").as_deref())
+    }
+
     /// Есть ли записанная беседа для resume: тот же поиск, что у проверки
     /// `resume_transcript_missing` в exec manager, чтобы решения совпадали.
-    fn transcript_exists(workdir: &std::path::Path, native: &str) -> bool {
-        let home = std::env::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
-        let config_dir = crate::config::claude_config_dir(
-            &home,
-            std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(),
-        );
-        crate::machine::claude_history::transcript(&workdir.to_string_lossy(), &config_dir, native)
-            .is_some()
+    fn transcript_exists(&self, workdir: &std::path::Path, native: &str) -> bool {
+        crate::machine::claude_history::transcript(
+            &workdir.to_string_lossy(),
+            &self.config_dir(),
+            native,
+        )
+        .is_some()
+    }
+
+    /// Запись источника нативной ветки до первой доставки: ищем её по машине, как CLI
+    /// для `--resume <id>`, и проверяем точку разреза. Ошибка — типизированный отказ
+    /// форка, пока хаб ещё может повторить ветку текстом. Путь отдаём абсолютным: так
+    /// CLI не выбирает между одинаковыми id в разных проектах, а берёт проверенную запись.
+    fn branch_source(
+        &self,
+        workdir: &std::path::Path,
+        fork: &ForkSpec,
+    ) -> Result<String, AdapterError> {
+        let cut = fork.cut.as_deref().unwrap_or_default();
+        let config = self.config_dir();
+        // Сначала точные каталоги: рабочий каталог ветки, затем записанный каталог
+        // источника (соседняя рабочая копия живёт под своим слагом). Чужой проект с тем
+        // же id CLI не предпочёл бы, а неоднозначность среди чужих — отказ.
+        let exact = crate::machine::claude_history::transcript(
+            &workdir.to_string_lossy(),
+            &config,
+            &fork.parent_native_id,
+        )
+        .or_else(|| {
+            self.source_workdir.as_deref().and_then(|source| {
+                crate::machine::claude_history::transcript(
+                    &source.to_string_lossy(),
+                    &config,
+                    &fork.parent_native_id,
+                )
+            })
+        });
+        let path = match exact {
+            Some(path) => path,
+            None => match crate::machine::claude_history::find_transcript(
+                &workdir.to_string_lossy(),
+                &config,
+                &fork.parent_native_id,
+            ) {
+                crate::machine::claude_history::TranscriptLookup::Found(path) => path,
+                crate::machine::claude_history::TranscriptLookup::Missing
+                | crate::machine::claude_history::TranscriptLookup::Ambiguous => {
+                    tracing::warn!(
+                        kind = "claude_branch_source_missing",
+                        reason = "not_found",
+                        "the branch source transcript is not available"
+                    );
+                    return Err(AdapterError::ForkFailed);
+                }
+            },
+        };
+        if !crate::machine::claude_history::contains_uuid(&path, cut) {
+            tracing::warn!(
+                kind = "claude_branch_source_missing",
+                reason = "cut_not_found",
+                "the branch cut is not in the source transcript"
+            );
+            return Err(AdapterError::ForkFailed);
+        }
+        path.into_os_string()
+            .into_string()
+            .map_err(|_| AdapterError::ForkFailed)
     }
 
     /// Остановить старый CLI для перезапуска между ходами: stdin EOF, до 5 с
@@ -1536,6 +1654,47 @@ impl Adapter for ClaudeCodeAdapter {
         }
     }
 
+    fn fork_cut(&self, command_id: Uuid) -> Option<String> {
+        self.fork_at
+            .then(|| self.cuts.get(&command_id).cloned())
+            .flatten()
+    }
+
+    fn set_fork_at(&mut self, enabled: bool) {
+        self.fork_at = enabled;
+    }
+
+    fn set_source_workdir(&mut self, workdir: Option<PathBuf>) {
+        self.source_workdir = workdir;
+    }
+
+    fn retire_fork_recipe(&mut self) {
+        self.recipe_spent = true;
+    }
+
+    /// Смена инструкций на первом вводе ветки: перезапуск нужен до намерения передачи,
+    /// пока рецепт цел. Иначе процесс поднялся бы `--resume` ребёнка, у которого ещё нет
+    /// записи, и записанный `q4b` отказ потерял бы первый ввод.
+    async fn prepare_transmission(
+        &mut self,
+        input: &Transmission,
+        group: &dyn Containment,
+    ) -> Result<(), &'static str> {
+        let Some(change) = input
+            .settings
+            .as_ref()
+            .filter(|change| process::needs_restart(&self.instructions, change))
+        else {
+            return Ok(());
+        };
+        // Фоновая работа держит перезапуск до своего конца; к первой передаче ветки
+        // её ещё нет, а отложенная смена безопасна: ход уже оставит запись.
+        if self.background_busy() {
+            return Ok(());
+        }
+        self.restart_for_instructions(change, group).await
+    }
+
     fn supports_goals(&self) -> bool {
         true
     }
@@ -1614,6 +1773,13 @@ impl Adapter for ClaudeCodeAdapter {
         .await
         {
             Ok(found) => {
+                if spec.fork.as_ref().is_some_and(|fork| fork.is_branch())
+                    && !version::supports_fork(&found)
+                {
+                    // Исполняемый файл мог смениться после рукопожатия: форк проверен
+                    // только с этой версии, а отказ до передачи ещё даёт текстовую ветку.
+                    return Err(AdapterError::ForkFailed);
+                }
                 if matches!(found, version::CliVersion::UntestedNewer(_)) {
                     self.diagnostic("untested_cli_version", false);
                 }
@@ -1622,6 +1788,14 @@ impl Adapter for ClaudeCodeAdapter {
                     && version::supports_prompt_suggestions(&found);
             }
             Err(e) => {
+                // Форк проверяется раньше общего порога CLI: ниже него ветка ещё может
+                // уйти текстом, и хаб должен увидеть окончательный отказ форка, а не
+                // обычный `cli_too_old`, который текстовый повтор тоже не поднимет.
+                if spec.fork.as_ref().is_some_and(|fork| fork.is_branch())
+                    && matches!(e, version::VersionError::BelowMinimum(_))
+                {
+                    return Err(AdapterError::ForkFailed);
+                }
                 return Err(AdapterError::StartFailed(match e {
                     version::VersionError::NotFound => "cli_not_found",
                     version::VersionError::BelowMinimum(_) => "cli_too_old",
@@ -1634,16 +1808,35 @@ impl Adapter for ClaudeCodeAdapter {
         // Запись могла пропасть между перезапусками; resume тогда невозможен, и хаб
         // покажет «Начато заново от свежей копии сессии».
         let (session, fresh_fork) = match (&spec.native_conversation_id, &spec.fork) {
-            (Some(native), Some(fork)) if Self::transcript_exists(&spec.workdir, native) => {
+            (Some(native), Some(fork)) if self.transcript_exists(&spec.workdir, native) => {
                 (SessionArg::Resume(native.clone()), false)
             }
-            (_, Some(fork)) => (
-                SessionArg::Fork {
-                    parent: fork.parent_native_id.clone(),
-                    new_id: Some(Uuid::now_v7()),
-                },
-                true,
-            ),
+            (_, Some(fork)) => {
+                // Нативная ветка: до запуска CLI проверяем сам источник и точку разреза.
+                // Claude сообщает готовность сразу после spawn, и пропажа нашлась бы уже
+                // на первом вводе — за границей безопасного текстового запасного пути.
+                let parent = if fork.is_branch() {
+                    self.branch_source(&spec.workdir, fork)?
+                } else {
+                    fork.parent_native_id.clone()
+                };
+                (
+                    SessionArg::Fork {
+                        parent,
+                        // Пересоздание ветки до первого ввода сохраняет уже названный хабу
+                        // родной id: иначе на каждый перезапуск появлялась бы новая сессия.
+                        new_id: Some(
+                            fork.cut
+                                .as_ref()
+                                .and(spec.native_conversation_id.as_deref())
+                                .and_then(|native| Uuid::parse_str(native).ok())
+                                .unwrap_or_else(Uuid::now_v7),
+                        ),
+                        cut: fork.cut.clone(),
+                    },
+                    true,
+                )
+            }
             (Some(native), None) => (SessionArg::Resume(native.clone()), false),
             (None, None) => (SessionArg::New(Uuid::now_v7()), false),
         };
@@ -1652,6 +1845,7 @@ impl Adapter for ClaudeCodeAdapter {
             SessionArg::Fork { parent, .. } => Some(parent.clone()),
             _ => None,
         };
+        self.fork_cut = spec.fork.as_ref().and_then(|fork| fork.cut.clone());
         self.native_id = match &session {
             SessionArg::New(id) => id.to_string(),
             SessionArg::Resume(id) => id.clone(),
@@ -1747,6 +1941,13 @@ impl Adapter for ClaudeCodeAdapter {
     }
     async fn transmit(&mut self, input: &Transmission, group: &dyn Containment) -> TransmitOutcome {
         let outcome = self.transmit_once(input, group).await;
+        if let TransmitOutcome::Accepted(proof) = &outcome {
+            let command_id = proof.command_id;
+            self.record_cut(command_id);
+            // Приём доказан: рецепт израсходован, даже если сопровождение не успело
+            // назвать его до байта.
+            self.recipe_spent = true;
+        }
         if matches!(
             outcome,
             TransmitOutcome::Undetermined | TransmitOutcome::Transmitting
@@ -2038,5 +2239,109 @@ impl Adapter for ClaudeCodeAdapter {
             self.exited = true;
         }
         Ok(())
+    }
+}
+
+/// `parentUuid` записи сообщения N в файле родной сессии. Пустой или отсутствующий
+/// родитель значит, что N — первое сообщение сессии: точки разреза нет.
+fn parent_of_command(path: &std::path::Path, command_id: &str) -> Option<String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if value.get("type").and_then(Value::as_str) != Some("user")
+            || value.get("uuid").and_then(Value::as_str) != Some(command_id)
+        {
+            continue;
+        }
+        return value
+            .get("parentUuid")
+            .and_then(Value::as_str)
+            .filter(|parent| !parent.is_empty())
+            .map(str::to_owned);
+    }
+    None
+}
+
+#[cfg(test)]
+mod fork_cut_tests {
+    use super::*;
+
+    fn transcript(lines: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, lines.join("\n")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_cut_is_the_parent_of_the_command_record() {
+        let dir = transcript(&[
+            r#"{"type":"user","uuid":"first","parentUuid":null}"#,
+            r#"{"type":"attachment","uuid":"attach","parentUuid":"first"}"#,
+            r#"{"type":"user","uuid":"second","parentUuid":"attach"}"#,
+        ]);
+        let path = dir.path().join("session.jsonl");
+        assert_eq!(parent_of_command(&path, "second"), Some("attach".into()));
+        // Первое сообщение сессии точки не даёт.
+        assert_eq!(parent_of_command(&path, "first"), None);
+        // Чужой команды в записи нет.
+        assert_eq!(parent_of_command(&path, "third"), None);
+    }
+
+    #[test]
+    fn cuts_are_reported_only_with_the_negotiated_bit() {
+        let mut adapter = ClaudeCodeAdapter::new(
+            ClaudeCodeConfig::default(),
+            PathBuf::from("/tmp/exec"),
+            Duration::from_secs(1),
+        );
+        let command = Uuid::now_v7();
+        adapter.cuts.insert(command, "cut".into());
+        // Старый хаб бита не прислал: точку не собираем и не отдаём.
+        assert_eq!(adapter.fork_cut(command), None);
+        adapter.set_fork_at(true);
+        assert_eq!(adapter.fork_cut(command), Some("cut".into()));
+    }
+
+    #[test]
+    fn a_relaunch_before_the_first_turn_repeats_the_fork_and_after_it_resumes() {
+        let mut adapter = ClaudeCodeAdapter::new(
+            ClaudeCodeConfig::default(),
+            PathBuf::from("/tmp/exec"),
+            Duration::from_secs(1),
+        );
+        let child = Uuid::now_v7();
+        adapter.native_id = child.to_string();
+        adapter.fork_parent = Some("source".into());
+        adapter.fork_cut = Some("cut".into());
+        // До init беседа ещё не записана: повторяем тот же форк с тем же id.
+        match adapter.relaunch_session() {
+            SessionArg::Fork {
+                parent,
+                new_id,
+                cut,
+            } => {
+                assert_eq!(parent, "source");
+                assert_eq!(new_id, Some(child));
+                assert_eq!(cut.as_deref(), Some("cut"));
+            }
+            _ => panic!("before the first turn the fork is repeated"),
+        }
+        // После init рецепт израсходован: продолжается своя сессия.
+        adapter.initialized = true;
+        assert!(matches!(
+            adapter.relaunch_session(),
+            SessionArg::Resume(id) if id == child.to_string()
+        ));
+        // Приём или намерение передачи до init тоже расходуют рецепт.
+        adapter.initialized = false;
+        adapter.retire_fork_recipe();
+        assert!(matches!(
+            adapter.relaunch_session(),
+            SessionArg::Resume(id) if id == child.to_string()
+        ));
     }
 }

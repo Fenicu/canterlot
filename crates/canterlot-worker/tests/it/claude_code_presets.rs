@@ -1671,6 +1671,7 @@ fn env_var_present_on_restart_and_resume_paths() {
         SessionArg::Fork {
             parent: "native".to_string(),
             new_id: Some(Uuid::nil()),
+            cut: None,
         },
     ] {
         let spec = auto_memory_launch(&owner, session, dir, true);

@@ -35,6 +35,14 @@ pub fn parse_version(output: &str) -> Result<(u32, u32, u32), VersionError> {
     POLICY.parse(output)
 }
 
+/// Первая версия, на которой проверены `thread/fork` с `beforeTurnId` и
+/// `excludeTurns`: проба #437 шла на 0.172.
+pub const FORK_MIN_VERSION: (u32, u32, u32) = (0, 172, 0);
+
+pub fn supports_fork(version: &CliVersion) -> bool {
+    parse_version(version.label()).is_ok_and(|v| v >= FORK_MIN_VERSION)
+}
+
 pub async fn check(executable: &Path) -> Result<CliVersion, VersionError> {
     check_with_deadline(executable, DEFAULT_PROBE_DEADLINE).await
 }

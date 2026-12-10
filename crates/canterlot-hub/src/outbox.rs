@@ -354,6 +354,9 @@ fn to_proto_with_capability(
         start.prompt_suggestions &= has(crate::session::CAPABILITY_PROMPT_SUGGESTIONS_V1);
         // Старый воркер поле не знает и пропустил бы его: флаг уходит только вместе с возможностью.
         start.disable_claude_auto_memory &= has(crate::memory::CAPABILITY_MEMORY_SCOPE_V1);
+        // Точки разреза и исход `fork_failed` — только на соединении, объявившем
+        // нативный форк для харнесса этого запуска.
+        start.fork_at = crate::session::supports_fork_at(capabilities, &start.harness);
     }
     if command.encoded_len() > MAX_MESSAGE_BYTES {
         return Err(OutboxError::ResourceLimit);
@@ -539,6 +542,9 @@ pub(crate) fn to_proto_unbounded(row: &CommandRow) -> Result<Command, OutboxErro
                     native_session_id: recipe.native_session_id,
                     cut: recipe.cut,
                 }),
+            // Флаг ставит только сборка команды для соединения: здесь способности нет,
+            // поэтому поле выключено и не попадает в байты.
+            fork_at: false,
         }),
         "cancel_input" => {
             let (target_command_id, target_dispatch_attempt) = target(&row.payload)?;
@@ -963,14 +969,18 @@ async fn claim_for_send_inner(
                 .execute(&mut *conn)
                 .await?;
             }
-            // Перепроверка нужна только старту, который несёт рецепт форка, и только на
-            // свежем захвате: повторный захват мог уже уйти в транспорт, и менять его payload
-            // нельзя. Дальше такую команду решает защита при сборке (`to_proto_with_capability`).
+            // Перепроверка старта с рецептом форка. Свежий захват ещё не уходил воркеру:
+            // его payload можно поправить на месте. Повторный захват мог уже дойти до
+            // воркера, и живое исполнение применило именно то, что было в старом payload:
+            // переписанный путь или точка разошлись бы с настоящим стартом. Поэтому
+            // повторный захват не меняет ни рецепт, ни путь ветки: воркер применит
+            // выданное или откажет, а сверка закроет исполнение; новый путь требует
+            // нового исполнения.
             if kind == "start_execution"
                 && let Some(conversation_id) = conversation_id
             {
-                let pending: Option<(bool, Value)> = sqlx::query_as(
-                    "select dispatch_claimed_at is null, payload from commands
+                let pending: Option<(bool, bool)> = sqlx::query_as(
+                    "select dispatch_claimed_at is null, payload ? 'fork_recipe' from commands
                       where id=$1 and dispatch_attempt=$2 and delivery_state='pending'
                       for update",
                 )
@@ -978,10 +988,7 @@ async fn claim_for_send_inner(
                 .bind(attempt)
                 .fetch_optional(&mut *conn)
                 .await?;
-                if let Some((fresh, payload)) = pending
-                    && fresh
-                    && payload.pointer("/fork_recipe").is_some()
-                {
+                if pending == Some((true, true)) {
                     let Some(capabilities) = capabilities.as_deref() else {
                         // Возможности соединения неизвестны: пусть команда достанется
                         // следующему обходу, а не перепроверке против пустого набора.
@@ -1668,4 +1675,54 @@ async fn reject(pool: &PgPool, row: &CommandRow, reason: &str) -> Result<(), sql
         })
     })
     .await
+}
+
+#[cfg(test)]
+mod fork_at_tests {
+    use super::*;
+
+    fn start_row(harness: &str) -> CommandRow {
+        CommandRow {
+            id: Uuid::now_v7(),
+            machine_id: Uuid::now_v7(),
+            conversation_id: Some(Uuid::now_v7()),
+            execution_id: Some(Uuid::now_v7()),
+            execution_generation: Some(1),
+            kind: "start_execution".into(),
+            payload: json!({
+                "conversation_id": Uuid::now_v7().to_string(),
+                "harness": harness,
+                "workdir": "/srv/work",
+            }),
+            dispatch_attempt: 1,
+        }
+    }
+
+    fn fork_at(command: &Command) -> bool {
+        match command.kind.as_ref() {
+            Some(command::Kind::StartExecution(start)) => start.fork_at,
+            _ => panic!("not a start"),
+        }
+    }
+
+    /// Флаг приходит из согласованной возможности именно этого харнесса.
+    #[test]
+    fn the_fork_flag_follows_the_negotiated_capability_of_the_start_harness() {
+        let claude = [crate::session::CAPABILITY_FORK_AT_V1_CLAUDE_CODE.to_owned()];
+        let codex = [crate::session::CAPABILITY_FORK_AT_V1_CODEX.to_owned()];
+        let claude_row = start_row("claude_code");
+        let codex_row = start_row("codex");
+        assert!(fork_at(
+            &to_proto_with_capability(&claude_row, &claude).unwrap()
+        ));
+        assert!(!fork_at(
+            &to_proto_with_capability(&claude_row, &codex).unwrap()
+        ));
+        assert!(!fork_at(
+            &to_proto_with_capability(&codex_row, &claude).unwrap()
+        ));
+        assert!(!fork_at(
+            &to_proto_with_capability(&codex_row, &[]).unwrap()
+        ));
+    }
 }

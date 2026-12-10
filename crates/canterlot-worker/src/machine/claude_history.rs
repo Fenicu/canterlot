@@ -92,6 +92,97 @@ pub fn transcript(workdir: &str, config_dir: &Path, id: &str) -> Option<PathBuf>
     meta.file_type().is_file().then_some(path)
 }
 
+/// Итог поиска записи по машине, как его делает CLI для `--resume <id>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranscriptLookup {
+    Found(PathBuf),
+    Missing,
+    /// Запись нашлась в нескольких чужих проектах: CLI такую не выбирает.
+    Ambiguous,
+}
+
+/// Найти запись беседы по id или по абсолютному пути. Сначала каталог этого рабочего
+/// каталога (и его рабочие копии CLI видит там же по слагу), затем остальные проекты
+/// по одному файлу на id; неоднозначность — отказ. Путь к `.jsonl` CLI принимает
+/// вместо id, поэтому он возвращается как есть.
+pub fn find_transcript(workdir: &str, config_dir: &Path, id: &str) -> TranscriptLookup {
+    if id.starts_with('/') {
+        let path = Path::new(id);
+        return match fs::symlink_metadata(path) {
+            Ok(meta)
+                if meta.file_type().is_file()
+                    && path.extension().is_some_and(|ext| ext == "jsonl") =>
+            {
+                TranscriptLookup::Found(path.to_path_buf())
+            }
+            _ => TranscriptLookup::Missing,
+        };
+    }
+    let Ok(uuid) = Uuid::parse_str(id) else {
+        return TranscriptLookup::Missing;
+    };
+    if let Some(path) = transcript(workdir, config_dir, id) {
+        return TranscriptLookup::Found(path);
+    }
+    let name = format!("{uuid}.jsonl");
+    let Ok(entries) = fs::read_dir(config_dir.join("projects")) else {
+        return TranscriptLookup::Missing;
+    };
+    let mut found = None;
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let path = entry.path().join(&name);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
+            if found.is_some() {
+                return TranscriptLookup::Ambiguous;
+            }
+            found = Some(path);
+        }
+    }
+    found.map_or(TranscriptLookup::Missing, TranscriptLookup::Found)
+}
+
+/// Есть ли в активной записи сообщение с этим uuid: `--resume-session-at` режет по uuid
+/// записи, поэтому одной ссылки `parentUuid` на пропавшую запись мало. Сжатие оставляет
+/// прежние строки в файле, но за точкой `compact_boundary` они уже не в активной цепочке:
+/// такая точка не годится. Битые строки пропускаются, как и при чтении превью.
+pub fn contains_uuid(path: &Path, uuid: &str) -> bool {
+    let Ok(uuid) = Uuid::parse_str(uuid) else {
+        return false;
+    };
+    let needle = uuid.to_string();
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut seen = false;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return seen,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        let Ok(value) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        // Граница сжатия начинает активную часть записи: всё, что выше, осталось в файле,
+        // но вне цепочки, которую продолжит CLI.
+        if value.get("type").and_then(Value::as_str) == Some("system")
+            && value.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+        {
+            seen = false;
+            continue;
+        }
+        if value.get("uuid").and_then(Value::as_str) == Some(needle.as_str()) {
+            seen = true;
+        }
+    }
+}
+
 /// Беседы рабочего каталога, свежие первыми. Записи живых исполнений не предлагаются.
 pub fn list_histories(
     workdir: &str,
@@ -322,5 +413,109 @@ mod tests {
             dir.join(format!("{}.jsonl", Uuid::now_v7())),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn lookup_finds_one_foreign_project_and_refuses_ambiguity() {
+        let root = tempfile::tempdir().unwrap();
+        let id = Uuid::now_v7().to_string();
+        // Свой каталог пуст: запись лежит в чужом проекте.
+        let first = root.path().join("projects").join(project_slug("/srv/one"));
+        history_file(&first, &id, &["{}"]);
+        assert_eq!(
+            find_transcript("/srv/branch", root.path(), &id),
+            TranscriptLookup::Found(first.join(format!("{id}.jsonl")))
+        );
+        // Второй чужой проект с тем же id: CLI не выбрал бы.
+        let second = root.path().join("projects").join(project_slug("/srv/two"));
+        history_file(&second, &id, &["{}"]);
+        assert_eq!(
+            find_transcript("/srv/branch", root.path(), &id),
+            TranscriptLookup::Ambiguous
+        );
+        // Абсолютный путь CLI принимает вместо id; пропавший путь — отказ.
+        let path = first.join(format!("{id}.jsonl"));
+        assert_eq!(
+            find_transcript("/srv/branch", root.path(), path.to_str().unwrap()),
+            TranscriptLookup::Found(path.clone())
+        );
+        assert_eq!(
+            find_transcript("/srv/branch", root.path(), "/srv/none.jsonl"),
+            TranscriptLookup::Missing
+        );
+        // Свой проект находится и при неоднозначности в чужих.
+        let own = root
+            .path()
+            .join("projects")
+            .join(project_slug("/srv/branch"));
+        history_file(&own, &id, &["{}"]);
+        assert_eq!(
+            find_transcript("/srv/branch", root.path(), &id),
+            TranscriptLookup::Found(own.join(format!("{id}.jsonl")))
+        );
+    }
+
+    #[test]
+    fn a_cut_is_found_as_a_record_or_as_a_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root
+            .path()
+            .join("projects")
+            .join(project_slug("/srv/project"));
+        let id = Uuid::now_v7().to_string();
+        let cut = Uuid::now_v7().to_string();
+        let next = Uuid::now_v7().to_string();
+        history_file(
+            &dir,
+            &id,
+            &[
+                r#"not json"#,
+                &format!(r#"{{"type":"user","uuid":"{cut}"}}"#),
+                &format!(r#"{{"type":"user","uuid":"{next}","parentUuid":"{cut}"}}"#),
+            ],
+        );
+        let path = dir.join(format!("{id}.jsonl"));
+        assert!(contains_uuid(&path, &cut));
+        assert!(contains_uuid(&path, &next));
+        assert!(!contains_uuid(&path, &Uuid::now_v7().to_string()));
+        assert!(!contains_uuid(&path, "not-a-uuid"));
+        // Ссылка parentUuid на пропавшую запись точкой разреза не становится.
+        let ghost = Uuid::now_v7().to_string();
+        let other = Uuid::now_v7().to_string();
+        history_file(
+            &dir,
+            &other,
+            &[&format!(
+                r#"{{"type":"user","uuid":"{other}","parentUuid":"{ghost}"}}"#
+            )],
+        );
+        let broken = dir.join(format!("{other}.jsonl"));
+        assert!(!contains_uuid(&broken, &ghost));
+    }
+
+    #[test]
+    fn a_cut_before_a_compaction_boundary_is_not_active() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root
+            .path()
+            .join("projects")
+            .join(project_slug("/srv/project"));
+        let id = Uuid::now_v7().to_string();
+        let before = Uuid::now_v7().to_string();
+        let boundary = Uuid::now_v7().to_string();
+        let after = Uuid::now_v7().to_string();
+        history_file(
+            &dir,
+            &id,
+            &[
+                &format!(r#"{{"type":"user","uuid":"{before}"}}"#),
+                &format!(r#"{{"type":"system","subtype":"compact_boundary","uuid":"{boundary}"}}"#),
+                &format!(r#"{{"type":"user","uuid":"{after}"}}"#),
+            ],
+        );
+        let path = dir.join(format!("{id}.jsonl"));
+        // Строка до границы осталась в файле, но активная цепочка начинается после неё.
+        assert!(!contains_uuid(&path, &before));
+        assert!(contains_uuid(&path, &after));
     }
 }

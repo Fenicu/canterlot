@@ -821,6 +821,9 @@ pub struct ClaudeCodeConfig {
     /// Явный `~/.claude.json` владельца (тесты); иначе путь из окружения.
     #[serde(skip, default)]
     pub owner_user_config: Option<PathBuf>,
+    /// Явный каталог истории CLI (тесты); иначе `CLAUDE_CONFIG_DIR` или `~/.claude`.
+    #[serde(skip, default)]
+    pub config_dir: Option<PathBuf>,
     /// Учётная запись, которой принадлежат лимиты харнесса.
     #[serde(default = "default_account", skip_serializing_if = "is_owner_account")]
     pub account: String,
@@ -859,6 +862,7 @@ impl Default for ClaudeCodeConfig {
             executable: PathBuf::from("claude"),
             allow_paid_model_poll: false,
             owner_user_config: None,
+            config_dir: None,
             account: default_account(),
             timers: ClaudeCodeTimers::default(),
         }

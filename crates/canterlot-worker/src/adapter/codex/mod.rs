@@ -200,6 +200,8 @@ pub struct CodexAdapter {
     pending_instructions: Option<PendingInstructions>,
     /// Записи «что видел тред»: нет — дом canterlot не определить, адаптер без записей.
     seen: Option<SeenStore>,
+    /// Хаб согласовал нативный форк: только тогда отдаём точки разреза.
+    fork_at: bool,
     /// Эфемерный форк бокового чата: свой id на каждый запуск, записей не оставляет.
     ephemeral_thread: bool,
     codex_home: Option<CodexHome>,
@@ -327,6 +329,7 @@ impl CodexAdapter {
             codex_home: None,
             pending_instructions: None,
             seen: None,
+            fork_at: false,
             ephemeral_thread: false,
             isolate_mcp: false,
             delegate_mcp: Vec::new(),
@@ -1194,7 +1197,9 @@ impl CodexAdapter {
         self.seen = CodexHome::resolve(&self.cfg, &self.exec_dir, &owner_env(&self.cfg))
             .ok()
             .and_then(|home| SeenStore::beside_home(&home.path));
-        self.ephemeral_thread = spec.fork.is_some();
+        // Эфемерный только боковой чат: нативная ветка живёт своим тредом и переживает
+        // перезапуск.
+        self.ephemeral_thread = spec.fork.as_ref().is_some_and(|fork| !fork.is_branch());
         let instructions = thread::compose_developer_instructions(
             &spec.instructions,
             &self.owner,
@@ -1207,25 +1212,73 @@ impl CodexAdapter {
         // мёртвый эфемерный id никогда не resume'ится. Родительский тред этим
         // вызовом не трогается: вопросы и ответы бокового чата его не видят.
         let (effective, fresh_fork) = if let Some(fork) = spec.fork.as_ref() {
-            // Форк наследует историю родителя: сверяется запись родителя.
-            self.queue_unseen_instructions(&fork.parent_native_id);
-            let result = self
-                .rpc_round(
-                    "thread/fork",
-                    thread::thread_fork_params(
-                        &fork.parent_native_id,
-                        model.as_deref(),
-                        &spec.workdir,
-                        &instructions,
-                    ),
-                    self.handshake_step,
-                )
-                .await
-                .ok_or(AdapterError::StartFailed("app_server_failed"))?
-                .map_err(|_| AdapterError::StartFailed("fork_failed"))?;
-            let effective = thread::parse_thread_result(&result)
-                .map_err(|_| AdapterError::StartFailed("fork_failed"))?;
-            (effective, true)
+            if fork.is_branch() {
+                // Нативная ветка: постоянный форк с разрезом перед ходом N. Права,
+                // песочница, модель и каталог ветки задаются явно — режим владельца
+                // тоже называется значениями, иначе форк унаследовал бы политику источника.
+                let (approval, sandbox) = thread::fork_policy(self.mode, &self.owner);
+                let result = self
+                    .rpc_round(
+                        "thread/fork",
+                        thread::thread_fork_at_params(
+                            &approval,
+                            &sandbox,
+                            &fork.parent_native_id,
+                            fork.cut.as_deref().unwrap_or_default(),
+                            model.as_deref(),
+                            &spec.workdir,
+                            &instructions,
+                        ),
+                        self.handshake_step,
+                    )
+                    .await
+                    .ok_or(AdapterError::StartFailed("app_server_failed"))?
+                    .map_err(|_| AdapterError::ForkFailed)?;
+                let effective =
+                    thread::parse_thread_result(&result).map_err(|_| AdapterError::ForkFailed)?;
+                if !thread::verify_branch_fork(
+                    &result,
+                    &effective,
+                    &fork.parent_native_id,
+                    &spec.workdir,
+                    model.as_deref(),
+                    &approval,
+                    &sandbox,
+                ) || !thread::configured_sandbox_matches(&effective.sandbox, &self.owner)
+                {
+                    tracing::warn!(
+                        kind = "codex_branch_fork_mismatch",
+                        "the forked thread is not the requested branch"
+                    );
+                    return Err(AdapterError::ForkFailed);
+                }
+                // 0.172 не применяет developerInstructions на форке: инструкции ветки
+                // доедут служебным блоком первого хода, а «видел» запишет его приём.
+                // Сверяем запись самого ребёнка: запись источника могла обновиться после
+                // разреза, и тогда пресет ветки потерялся бы вместе с отброшенным ходом.
+                self.queue_unseen_instructions(&effective.thread_id);
+                (effective, true)
+            } else {
+                // Форк наследует историю родителя: сверяется запись родителя.
+                self.queue_unseen_instructions(&fork.parent_native_id);
+                let result = self
+                    .rpc_round(
+                        "thread/fork",
+                        thread::thread_fork_params(
+                            &fork.parent_native_id,
+                            model.as_deref(),
+                            &spec.workdir,
+                            &instructions,
+                        ),
+                        self.handshake_step,
+                    )
+                    .await
+                    .ok_or(AdapterError::StartFailed("app_server_failed"))?
+                    .map_err(|_| AdapterError::ForkFailed)?;
+                let effective =
+                    thread::parse_thread_result(&result).map_err(|_| AdapterError::ForkFailed)?;
+                (effective, true)
+            }
         } else if let Some(native) = spec.native_conversation_id.as_deref() {
             self.queue_unseen_instructions(native);
             let launch = ResumeLaunch {
@@ -1973,6 +2026,9 @@ impl CodexAdapter {
                 return TransmitOutcome::Undetermined;
             };
             if let Some((turn, status)) = found {
+                // Ход, начатый этим вводом, — точка разреза ветки: история знает его и
+                // тогда, когда его вёл уже убитый процесс.
+                self.outbox.prove(input.command_id, &turn);
                 // Ввод уже принят: второй раз не шлём. Цепляемся, только если ход
                 // идёт в этом процессе; иначе (ход завершён или остался от убитого
                 // процесса) turn/completed не придёт, и ход закрывается сразу.
@@ -2244,6 +2300,16 @@ impl Adapter for CodexAdapter {
         }
     }
 
+    fn fork_cut(&self, command_id: Uuid) -> Option<String> {
+        self.fork_at
+            .then(|| self.outbox.turn_of(command_id))
+            .flatten()
+    }
+
+    fn set_fork_at(&mut self, enabled: bool) {
+        self.fork_at = enabled;
+    }
+
     fn supports_goals(&self) -> bool {
         true
     }
@@ -2314,27 +2380,39 @@ impl Adapter for CodexAdapter {
             return Err(AdapterError::AlreadyStarted);
         }
         self.start_attempted = true;
-        match version::check_with_cache(
+        let found = match version::check_with_cache(
             &self.cfg.executable,
             self.cli_version_probe,
             self.cli_version_cache.as_deref(),
         )
         .await
         {
-            Ok(version::CliVersion::UntestedNewer(_)) => {
-                self.diagnostic("untested_cli_version", false)
-            }
-            Ok(_) => {}
+            Ok(found) => found,
             Err(version::VersionError::NotFound) => {
                 return Err(AdapterError::StartFailed("cli_not_found"));
             }
             Err(version::VersionError::BelowMinimum(_)) => {
+                // Ниже общего порога CLI форк всё равно невозможен, но ветка ещё может
+                // уйти текстом: отказ форка даёт ей запасной путь, `cli_too_old` — нет.
+                if spec.fork.as_ref().is_some_and(|fork| fork.is_branch()) {
+                    return Err(AdapterError::ForkFailed);
+                }
                 return Err(AdapterError::StartFailed("cli_too_old"));
             }
             Err(version::VersionError::Timeout) => {
                 return Err(AdapterError::StartFailed("cli_version_timeout"));
             }
             Err(_) => return Err(AdapterError::StartFailed("cli_version_failed")),
+        };
+        if spec.fork.as_ref().is_some_and(|fork| fork.is_branch())
+            && !version::supports_fork(&found)
+        {
+            // Исполняемый файл мог смениться после рукопожатия: форк проверен только
+            // с этой версии, а отказ до передачи ещё даёт текстовую ветку.
+            return Err(AdapterError::ForkFailed);
+        }
+        if matches!(found, version::CliVersion::UntestedNewer(_)) {
+            self.diagnostic("untested_cli_version", false);
         }
         self.mode = PermissionMode::parse(&spec.permission_mode)
             .map_err(|_| AdapterError::StartFailed("unknown_permission_mode"))?;

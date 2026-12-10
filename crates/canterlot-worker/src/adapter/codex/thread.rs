@@ -279,6 +279,38 @@ pub fn thread_start_params(
     Value::Object(params)
 }
 
+/// Явная политика ветки для `thread/fork`: режим владельца тоже называется значениями,
+/// потому что форк иначе унаследовал бы политику источника.
+pub fn fork_policy(mode: PermissionMode, owner: &OwnerDefaults) -> (String, String) {
+    let (approval, sandbox) = turn_policy(mode, owner);
+    let approval = approval
+        .as_ref()
+        .and_then(Value::as_str)
+        .unwrap_or("on-request")
+        .to_owned();
+    let sandbox = sandbox
+        .as_ref()
+        .and_then(sandbox_mode_name)
+        .unwrap_or("read-only")
+        .to_owned();
+    (approval, sandbox)
+}
+
+/// Имя режима песочницы `thread/start|fork` по объекту `SandboxPolicy` ответа.
+fn sandbox_mode_name(policy: &Value) -> Option<&'static str> {
+    match policy.get("type").and_then(Value::as_str) {
+        Some("readOnly") => Some("read-only"),
+        Some("workspaceWrite") => Some("workspace-write"),
+        Some("dangerFullAccess") => Some("danger-full-access"),
+        _ => None,
+    }
+}
+
+/// Совпадает ли действующая песочница ответа с заказанным режимом.
+fn sandbox_matches(sandbox: &Value, mode: &str) -> bool {
+    sandbox.as_str() == Some(mode) || sandbox_mode_name(sandbox) == Some(mode)
+}
+
 /// Параметры `thread/fork` бокового чата. Форма проверена вживую на 0.167.0:
 /// `ephemeral: true` с постраничным источником требует `excludeTurns: true`;
 /// песочница всегда `read-only`, родительский тред в его ходу не трогается,
@@ -303,6 +335,98 @@ pub fn thread_fork_params(
     );
     params.insert("excludeTurns".to_owned(), true.into());
     Value::Object(params)
+}
+
+/// Параметры `thread/fork` нативной ветки: постоянный форк (не эфемерный помощник
+/// бокового чата) с разрезом перед ходом `cut`. Права, песочница, модель и каталог ветки
+/// задаются явно, а не наследуются от источника.
+pub fn thread_fork_at_params(
+    approval: &str,
+    sandbox: &str,
+    parent_thread_id: &str,
+    cut: &str,
+    model: Option<&str>,
+    workdir: &Path,
+    developer_instructions: &str,
+) -> Value {
+    let mut params = serde_json::Map::new();
+    params.insert("approvalPolicy".to_owned(), approval.into());
+    params.insert("approvalsReviewer".to_owned(), "user".into());
+    params.insert("cwd".to_owned(), workdir.to_string_lossy().into());
+    params.insert("sandbox".to_owned(), sandbox.into());
+    if let Some(model) = model {
+        params.insert("model".to_owned(), model.into());
+    }
+    params.insert(
+        "developerInstructions".to_owned(),
+        developer_instructions.into(),
+    );
+    params.insert("threadId".to_owned(), parent_thread_id.into());
+    params.insert("beforeTurnId".to_owned(), cut.into());
+    params.insert("excludeTurns".to_owned(), true.into());
+    params.insert("ephemeral".to_owned(), false.into());
+    Value::Object(params)
+}
+
+/// Поля `workspace-write`, заданные конфигурацией владельца, должны совпасть с ответом:
+/// одного имени режима мало, иначе форк с другими `writableRoots` или `networkAccess`
+/// выглядел бы тем же, что просили.
+pub fn configured_sandbox_matches(sandbox: &Value, owner: &OwnerDefaults) -> bool {
+    if sandbox_mode_name(sandbox) != Some("workspace-write") {
+        return true;
+    }
+    let Some(configured) = owner.sandbox_workspace_write.as_ref() else {
+        return true;
+    };
+    [
+        ("writable_roots", "writableRoots"),
+        ("network_access", "networkAccess"),
+        ("exclude_tmpdir_env_var", "excludeTmpdirEnvVar"),
+        ("exclude_slash_tmp", "excludeSlashTmp"),
+    ]
+    .into_iter()
+    .all(|(toml, schema)| {
+        configured
+            .get(toml)
+            .is_none_or(|expected| sandbox.get(schema) == Some(expected))
+    })
+}
+
+/// Ответ форка ветки должен быть тем ребёнком, которого просили. Иначе хаб уже считает
+/// ветку нативной, а продолжится чужая сессия или другая политика: отказ до передачи
+/// отдаёт ветку тексту.
+pub fn verify_branch_fork(
+    result: &Value,
+    effective: &Effective,
+    source: &str,
+    workdir: &Path,
+    model: Option<&str>,
+    approval: &str,
+    sandbox: &str,
+) -> bool {
+    if effective.thread_id == source {
+        return false;
+    }
+    let cwd = result.get("cwd").and_then(Value::as_str);
+    if !cwd.is_some_and(|cwd| same_dir(cwd, workdir)) {
+        return false;
+    }
+    if model.is_some_and(|model| effective.model != model) {
+        return false;
+    }
+    effective.approval_policy.as_str() == Some(approval)
+        && sandbox_matches(&effective.sandbox, sandbox)
+}
+
+fn same_dir(left: &str, right: &Path) -> bool {
+    let left = Path::new(left);
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    }
 }
 
 pub fn thread_resume_params(
@@ -408,4 +532,159 @@ pub fn parse_thread_result(result: &Value) -> Result<Effective, StartError> {
             .ok_or(StartError::Protocol)?
             .to_owned(),
     })
+}
+
+#[cfg(test)]
+mod fork_at_params_tests {
+    use super::*;
+
+    #[test]
+    fn a_branch_fork_is_persistent_and_carries_the_branch_own_policy() {
+        let params = thread_fork_at_params(
+            "never",
+            "danger-full-access",
+            "source-thread",
+            "turn-of-N",
+            Some("gpt-5.5"),
+            Path::new("/srv/branch"),
+            "branch instructions",
+        );
+        assert_eq!(params["threadId"], "source-thread");
+        assert_eq!(params["beforeTurnId"], "turn-of-N");
+        assert_eq!(params["excludeTurns"], true);
+        // Не помощник бокового чата: постоянный тред, а не эфемерный.
+        assert_eq!(params["ephemeral"], false);
+        assert_eq!(params["cwd"], "/srv/branch");
+        assert_eq!(params["model"], "gpt-5.5");
+        assert_eq!(params["developerInstructions"], "branch instructions");
+        assert_eq!(params["approvalPolicy"], "never");
+        assert_eq!(params["sandbox"], "danger-full-access");
+        let read_only = thread_fork_at_params(
+            "on-request",
+            "read-only",
+            "source-thread",
+            "turn-of-N",
+            None,
+            Path::new("/srv/branch"),
+            "",
+        );
+        assert_eq!(read_only["sandbox"], "read-only");
+        assert_eq!(read_only["approvalPolicy"], "on-request");
+        assert!(read_only.get("model").is_none());
+    }
+
+    fn effective(thread: &str, model: &str, cwd: &str, approval: &str, sandbox: &str) -> Value {
+        serde_json::json!({
+            "thread": {"id": thread, "cliVersion": "0.172.0"},
+            "model": model,
+            "cwd": cwd,
+            "approvalPolicy": approval,
+            "sandbox": {"type": sandbox, "networkAccess": false},
+        })
+    }
+
+    #[test]
+    fn a_branch_fork_is_the_requested_child() {
+        let result = effective(
+            "thread-child",
+            "gpt-5.5",
+            "/srv/branch",
+            "never",
+            "dangerFullAccess",
+        );
+        let parsed = parse_thread_result(&result).unwrap();
+        assert!(verify_branch_fork(
+            &result,
+            &parsed,
+            "thread-source",
+            Path::new("/srv/branch"),
+            Some("gpt-5.5"),
+            "never",
+            "danger-full-access",
+        ));
+        // Тот же id, чужой каталог, чужая модель и чужая политика — не ветка.
+        assert!(!verify_branch_fork(
+            &result,
+            &parsed,
+            "thread-child",
+            Path::new("/srv/branch"),
+            Some("gpt-5.5"),
+            "never",
+            "danger-full-access",
+        ));
+        assert!(!verify_branch_fork(
+            &result,
+            &parsed,
+            "thread-source",
+            Path::new("/srv/other"),
+            Some("gpt-5.5"),
+            "never",
+            "danger-full-access",
+        ));
+        assert!(!verify_branch_fork(
+            &result,
+            &parsed,
+            "thread-source",
+            Path::new("/srv/branch"),
+            Some("gpt-5.4-mini"),
+            "never",
+            "danger-full-access",
+        ));
+        assert!(!verify_branch_fork(
+            &result,
+            &parsed,
+            "thread-source",
+            Path::new("/srv/branch"),
+            Some("gpt-5.5"),
+            "on-request",
+            "read-only",
+        ));
+    }
+
+    #[test]
+    fn owner_policy_is_named_for_the_fork() {
+        let owner = owner_defaults_from(&serde_json::json!({
+            "config": {"approval_policy": "never", "sandbox_mode": "workspace-write"}
+        }));
+        assert_eq!(
+            fork_policy(PermissionMode::Owner, &owner),
+            ("never".into(), "workspace-write".into())
+        );
+        assert_eq!(
+            fork_policy(PermissionMode::ReadOnly, &owner),
+            ("on-request".into(), "read-only".into())
+        );
+    }
+
+    #[test]
+    fn configured_workspace_details_must_survive_the_fork() {
+        let owner = owner_defaults_from(&serde_json::json!({
+            "config": {
+                "sandbox_mode": "workspace-write",
+                "sandbox_workspace_write": {
+                    "writable_roots": ["/srv/keep"],
+                    "network_access": true
+                }
+            }
+        }));
+        let same = serde_json::json!({
+            "type": "workspaceWrite",
+            "writableRoots": ["/srv/keep"],
+            "networkAccess": true
+        });
+        assert!(configured_sandbox_matches(&same, &owner));
+        // Другой корень или сеть — уже не та политика, что задал владелец.
+        let other_root = serde_json::json!({
+            "type": "workspaceWrite",
+            "writableRoots": ["/srv/whole"],
+            "networkAccess": true
+        });
+        assert!(!configured_sandbox_matches(&other_root, &owner));
+        let other_network = serde_json::json!({
+            "type": "workspaceWrite",
+            "writableRoots": ["/srv/keep"],
+            "networkAccess": false
+        });
+        assert!(!configured_sandbox_matches(&other_network, &owner));
+    }
 }

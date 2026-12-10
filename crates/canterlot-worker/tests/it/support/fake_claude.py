@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-import json, os, sys, pathlib, signal, select, time, subprocess
+import json, os, sys, pathlib, signal, select, time, subprocess, hashlib
 d=pathlib.Path(__file__).parent
 if '--version' in sys.argv:
     count=d/'version-count'
@@ -15,6 +15,50 @@ if '--version' in sys.argv:
     print(v); sys.exit(1 if v=='failed' else 0)
 (d/'args.json').write_text(json.dumps(sys.argv[1:]))
 (d/'connectors.json').write_text(json.dumps(os.environ.get('ENABLE_CLAUDEAI_MCP_SERVERS')))
+# Двойник может требовать записанную беседу для `--resume`: так ведёт себя CLI, пока
+# ребёнок нативной ветки не получил первый ввод (проба q4b). Запрос без форка к
+# несохранённому id — отказ, а не тихий запуск.
+if (d/'resume-guard').exists() and '--resume' in sys.argv and '--fork-session' not in sys.argv:
+    rid=sys.argv[sys.argv.index('--resume')+1]
+    if rid.startswith('/'):
+        saved=pathlib.Path(rid).is_file()
+    else:
+        cfg=pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR') or (pathlib.Path.home()/'.claude'))
+        saved=bool([p for p in (cfg/'projects').glob('*/'+rid+'.jsonl') if p.is_file()])
+    if not saved:
+        (d/'resume-guard-refused').write_text('1')
+        sys.exit(2)
+# Нативная ветка: разыграть историю источника до разреза. CLI ищет запись по машине,
+# но воркер передаёт абсолютный путь; id оставлен запасным путём для проб.
+def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+def replay_branch():
+    if not ('--fork-session' in sys.argv and '--resume-session-at' in sys.argv and '--resume' in sys.argv): return
+    parent=sys.argv[sys.argv.index('--resume')+1]
+    cut=sys.argv[sys.argv.index('--resume-session-at')+1]
+    path=pathlib.Path(parent)
+    if not path.is_absolute():
+        config=pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR') or (pathlib.Path.home()/'.claude'))
+        found=[p for p in (config/'projects').glob('*/'+parent+'.jsonl') if p.is_file()]
+        if len(found)!=1:
+            (d/'branch-source-missing').write_text('1'); return
+        path=found[0]
+    if not path.is_file():
+        (d/'branch-source-missing').write_text('1'); return
+    before=sha(path)
+    kept=[]; found=False
+    for line in path.read_text().splitlines():
+        kept.append(line)
+        try: rec=json.loads(line)
+        except Exception: continue
+        if rec.get('uuid')==cut:
+            found=True; break
+    (d/'branch-history.jsonl').write_text('\n'.join(kept)+'\n')
+    (d/'branch-cut-found').write_text('1' if found else '0')
+    (d/'source-hash-before').write_text(before)
+    (d/'source-hash-after').write_text(sha(path))
+    (d/'branch-cwd').write_text(os.getcwd())
+replay_branch()
+
 # Форк 2.1.325 отдаёт заказанный --session-id, а не id родителя из --resume.
 if '--fork-session' in sys.argv and '--session-id' in sys.argv:
     sid=sys.argv[sys.argv.index('--session-id')+1]
@@ -33,6 +77,8 @@ signal.signal(signal.SIGINT,interrupted)
 relay=None
 for n,line in enumerate(sys.stdin,1):
     with (d/'stdin.log').open('a') as f: f.write(line)
+    if n==1:
+        (d/'first-turn-cwd').write_text(os.getcwd())
     v=json.loads(line)
     if v.get('type')=='control_request':
         emit({'type':'control_response','response':{'subtype':'success','request_id':v['request_id'],'response':{}}}); continue

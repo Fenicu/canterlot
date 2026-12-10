@@ -1361,6 +1361,7 @@ async fn side_chat_fork_compares_with_the_parent_record_and_writes_none() {
     write_record(dir.path(), THREAD, &clean_spec());
     let fork = ForkSpec {
         parent_native_id: THREAD.into(),
+        cut: None,
         side_mcp: true,
     };
     let mut h = PresetHarness::start_in(dir, spec.clone(), None, "ask", Some(fork)).await;
@@ -1380,6 +1381,7 @@ async fn side_chat_fork_compares_with_the_parent_record_and_writes_none() {
     write_record(dir.path(), THREAD, &spec);
     let fork = ForkSpec {
         parent_native_id: THREAD.into(),
+        cut: None,
         side_mcp: true,
     };
     let mut h = PresetHarness::start_in(dir, spec, None, "ask", Some(fork)).await;

@@ -2435,6 +2435,7 @@ mod side_tests {
     fn side() -> Option<ForkSpec> {
         Some(ForkSpec {
             parent_native_id: "parent".into(),
+            cut: None,
             side_mcp: true,
         })
     }
@@ -2526,6 +2527,7 @@ mod side_tests {
         );
         let not_side = ForkSpec {
             parent_native_id: "parent".into(),
+            cut: None,
             side_mcp: false,
         };
         assert_eq!(

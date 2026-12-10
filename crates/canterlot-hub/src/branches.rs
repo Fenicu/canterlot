@@ -1118,8 +1118,41 @@ pub(crate) async fn revalidate_start_in_tx(
     conversation_id: Uuid,
     capabilities: &[String],
 ) -> Result<Option<BranchStartReason>, sqlx::Error> {
+    let Some(row) = native_branch_start(conn, conversation_id).await? else {
+        return Ok(None);
+    };
+    let decision = decide(
+        &mut *conn,
+        row.source,
+        row.input,
+        &row.harness,
+        &row.model,
+        row.machine_id,
+        capabilities,
+    )
+    .await?;
+    let Some(reason) = decision.reason else {
+        return Ok(None);
+    };
+    flip_start_to_text_in_tx(conn, conversation_id, reason).await?;
+    Ok(Some(reason))
+}
+
+/// Сохранённый старт нативной ветки с источником: без источника перепроверять нечего.
+struct NativeStart {
+    source: Uuid,
+    input: Uuid,
+    harness: String,
+    model: String,
+    machine_id: Uuid,
+}
+
+async fn native_branch_start(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+) -> Result<Option<NativeStart>, sqlx::Error> {
     #[derive(sqlx::FromRow)]
-    struct BranchStart {
+    struct Row {
         source_conversation_id: Option<Uuid>,
         source_input_id: Option<Uuid>,
         start_path: String,
@@ -1127,7 +1160,7 @@ pub(crate) async fn revalidate_start_in_tx(
         model: String,
         machine_id: Uuid,
     }
-    let row: Option<BranchStart> = sqlx::query_as(
+    let row: Option<Row> = sqlx::query_as(
         "select b.source_conversation_id,b.source_input_id,b.start_path,
                 c.harness,c.model,c.machine_id
            from conversation_branches b join conversations c on c.id=b.conversation_id
@@ -1142,23 +1175,24 @@ pub(crate) async fn revalidate_start_in_tx(
     if BranchStartPath::parse(&row.start_path) != BranchStartPath::Native {
         return Ok(None);
     }
-    let (Some(source), Some(input_id)) = (row.source_conversation_id, row.source_input_id) else {
+    let (Some(source), Some(input)) = (row.source_conversation_id, row.source_input_id) else {
         return Ok(None);
     };
-    let (harness, model, machine_id) = (row.harness, row.model, row.machine_id);
-    let decision = decide(
-        &mut *conn,
+    Ok(Some(NativeStart {
         source,
-        input_id,
-        &harness,
-        &model,
-        machine_id,
-        capabilities,
-    )
-    .await?;
-    let Some(reason) = decision.reason else {
-        return Ok(None);
-    };
+        input,
+        harness: row.harness,
+        model: row.model,
+        machine_id: row.machine_id,
+    }))
+}
+
+/// Путь ветки становится текстовым: рецепт больше не предлагается ни одной выдачей.
+async fn flip_start_to_text_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    reason: BranchStartReason,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "update conversation_branches
             set start_path='text', start_reason=$2, fork_harness=null,
@@ -1173,7 +1207,7 @@ pub(crate) async fn revalidate_start_in_tx(
         .bind(conversation_id)
         .execute(&mut *conn)
         .await?;
-    Ok(Some(reason))
+    Ok(())
 }
 
 /// Первый блок первого ввода: предисловие, история и подводка к словам владельца.
@@ -1273,6 +1307,31 @@ pub(crate) async fn fallback_to_text_in_tx(
     .await
     .map_err(|_| sqlx::Error::Protocol("branch fallback note".into()))?;
     Ok(true)
+}
+
+/// Первый обычный ввод нативной ветки принят: рецепт форка израсходован. Это не
+/// обязательно ввод, ради которого ветку создали: отменённый первый ввод пропускает
+/// следующий, и его приём доказывает, что ребёнок уже получил ход. Признак живёт
+/// отдельно от недоставки: откат убирает родную сессию ребёнка из продолжения, но
+/// рецепт не возвращает.
+pub(crate) async fn mark_fork_consumed_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update conversation_branches b set fork_consumed=true
+           from inputs i
+           join commands c on c.id=i.command_id
+           join executions e on e.id=c.execution_id
+          where c.id=$1 and i.state='accepted'
+            and e.conversation_id=b.conversation_id
+            and e.fork_recipe is not null
+            and b.start_path='native' and not b.fork_consumed",
+    )
+    .bind(command_id)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// Первый ввод нативной ветки, которая ещё не пережила приём: только у него бывает
@@ -1560,19 +1619,47 @@ pub(crate) async fn views(
 }
 
 /// Исходная сессия удаляется окончательно: ветки остаются, ссылка и название — нет. Ветку,
-/// которая ещё не израсходовала рецепт форка, удалённый источник оставляет без родной сессии:
-/// её старт повторяется текстом, как при окончательном отказе форка.
+/// чей старт доказуемо ещё не уходил с хаба, удалённый источник оставляет без родной сессии:
+/// её старт повторяется текстом, как при окончательном отказе форка. Захваченный или
+/// переданный старт сохраняет выбранный путь: его разбирает сверка и защита при сборке
+/// команды, а отказ форка — обычный текстовый запасной путь.
 pub(crate) async fn forget_source_in_tx(
     conn: &mut PgConnection,
     source: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // Очередь ребёнка — тот же замок, что у захвата его старта: между проверкой «старт не
+    // уходил» и стиранием рецепта воркер не получит этот старт.
+    let children: Vec<Uuid> = sqlx::query_scalar(
+        "select conversation_id from conversation_branches
+          where source_conversation_id=$1 and start_path='native'
+          order by conversation_id",
+    )
+    .bind(source)
+    .fetch_all(&mut *conn)
+    .await?;
+    if !children.is_empty() {
+        sqlx::query(
+            "select conversation_id from queue_state
+              where conversation_id=any($1) order by conversation_id for update",
+        )
+        .bind(&children)
+        .fetch_all(&mut *conn)
+        .await?;
+    }
     let pending: Vec<Uuid> = sqlx::query_scalar(
         "select b.conversation_id from conversation_branches b
           where b.source_conversation_id=$1 and b.start_path='native'
             and not exists(select 1 from inputs i
                              join commands c on c.id=i.command_id
                              join executions e on e.id=c.execution_id
-                            where e.conversation_id=b.conversation_id and i.state='accepted')",
+                            where e.conversation_id=b.conversation_id
+                              and i.state in ('transmitting','accepted','acceptance_unconfirmed'))
+            and not exists(select 1 from commands c
+                            where c.conversation_id=b.conversation_id
+                              and c.kind='start_execution'
+                              and (c.dispatch_claimed_at is not null
+                                   or c.delivery_state <> 'pending'))
+          order by b.conversation_id",
     )
     .bind(source)
     .fetch_all(&mut *conn)
@@ -1625,6 +1712,19 @@ pub(crate) async fn forget_source_in_tx(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_negotiated_fork_capabilities_are_the_worker_names() {
+        for (harness, known) in [
+            (
+                "claude_code",
+                crate::session::CAPABILITY_FORK_AT_V1_CLAUDE_CODE,
+            ),
+            ("codex", crate::session::CAPABILITY_FORK_AT_V1_CODEX),
+        ] {
+            assert_eq!(crate::session::fork_at_capability(harness), known);
+        }
+    }
 
     #[test]
     fn a_cut_inside_a_code_block_reopens_it() {

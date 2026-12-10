@@ -1061,6 +1061,7 @@ async fn side_chat_is_isolated_even_without_the_flag() {
     bench.spec.instructions.mode = InstructionMode::Owner;
     bench.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
         parent_native_id: "/srv/pi-test/parent.jsonl".into(),
+        cut: None,
         side_mcp: true,
     });
     let owner = bench.cfg.agent_dir.clone().unwrap();
@@ -2514,6 +2515,7 @@ async fn side_restart_resumes_the_side_file_and_a_missing_one_is_reforked() {
     let mut bench = Bench::fixture("turn");
     bench.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
         parent_native_id: parent.clone(),
+        cut: None,
         side_mcp: true,
     });
     let first = bench.start_ok().await;
@@ -2536,6 +2538,7 @@ async fn side_restart_resumes_the_side_file_and_a_missing_one_is_reforked() {
     .with_data_dir(bench.data.clone());
     resume.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
         parent_native_id: parent.clone(),
+        cut: None,
         side_mcp: true,
     });
     resume.spec.native_conversation_id = Some(side.clone());
@@ -2563,6 +2566,7 @@ async fn side_restart_resumes_the_side_file_and_a_missing_one_is_reforked() {
     .with_data_dir(bench.data.clone());
     refork.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
         parent_native_id: parent.clone(),
+        cut: None,
         side_mcp: true,
     });
     refork.spec.native_conversation_id = Some("/srv/pi-test/missing-side.jsonl".into());
@@ -2585,6 +2589,7 @@ async fn side_chat_start_is_read_only_isolated_and_no_approve() {
     bench.spec.instructions = preset("SIDE_CANARY");
     bench.spec.fork = Some(canterlot_worker::adapter::ForkSpec {
         parent_native_id: "/srv/pi-test/parent.jsonl".into(),
+        cut: None,
         side_mcp: true,
     });
     bench.start_ok().await;

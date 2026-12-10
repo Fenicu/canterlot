@@ -60,12 +60,22 @@ pub struct StartSpec {
     pub fork: Option<ForkSpec>,
 }
 
-/// Боковой чат: нативный id родителя для форка и профиль MCP этого запуска.
+/// Форк родной сессии: боковой чат или нативная ветка.
 #[derive(Clone)]
 pub struct ForkSpec {
     pub parent_native_id: String,
     /// Профиль MCP canterlot `"side"`: только мост разрешений и вопросов.
     pub side_mcp: bool,
+    /// Точка разреза нативной ветки: `parentUuid` у Claude Code, `turnId` у Codex.
+    /// `None` у бокового чата и обычного форка без разреза.
+    pub cut: Option<String>,
+}
+
+impl ForkSpec {
+    /// Нативная ветка «Ветка отсюда»: форк с точкой разреза, не боковой чат.
+    pub fn is_branch(&self) -> bool {
+        self.cut.is_some()
+    }
 }
 #[derive(Debug)]
 pub struct Started {
@@ -1076,6 +1086,10 @@ pub enum CloseMode {
 pub enum AdapterError {
     #[error("{0}")]
     StartFailed(&'static str),
+    /// Форк нативной ветки не создался до передачи первого ввода: хаб повторит ветку
+    /// текстом. Отдельный вариант — чтобы свободный текст отказа не выдал себя за него.
+    #[error("native branch fork failed")]
+    ForkFailed,
     #[error("adapter I/O failed")]
     Io(#[from] std::io::Error),
     #[error("containment failed")]
@@ -1093,6 +1107,32 @@ pub const DEFAULT_TRANSMIT_DEADLINE: Duration = Duration::from_secs(10);
 #[async_trait::async_trait]
 pub trait Adapter: Send {
     fn capabilities(&self) -> Capabilities;
+    /// Точка разреза родной сессии для принятого ввода: `parentUuid` у Claude Code,
+    /// `turnId` у Codex. `None` у харнесса без нативного форка, у влитого ввода и
+    /// когда ввод не открыл свой ход.
+    fn fork_cut(&self, _command_id: Uuid) -> Option<String> {
+        None
+    }
+    /// Согласованный хабом нативный форк ветки. Без бита адаптер не ищет точку
+    /// разреза и не сканирует историю: старый хаб её не ждёт.
+    fn set_fork_at(&mut self, _enabled: bool) {}
+    /// Рабочий каталог источника нативной ветки: там CLI хранит запись, которую
+    /// ветка форкает. Путь не нужен остальным запускам.
+    fn set_source_workdir(&mut self, _workdir: Option<std::path::PathBuf>) {}
+    /// Рецепт нативного форка израсходован: ввод этого исполнения мог уйти ребёнку.
+    /// Перезапуск CLI продолжает родную сессию ребёнка, а источник больше не форкается.
+    /// Сопровождение зовёт это до первого байта передачи и при доказанном приёме.
+    fn retire_fork_recipe(&mut self) {}
+    /// Подготовить перезапуск CLI к первой передаче, пока рецепт форка ещё цел.
+    /// Смена инструкций на первом вводе ветки должна поднять новый процесс с тем же
+    /// форком, а не `--resume` ребёнка, у которого ещё нет записи.
+    async fn prepare_transmission(
+        &mut self,
+        _input: &Transmission,
+        _group: &dyn Containment,
+    ) -> Result<(), &'static str> {
+        Ok(())
+    }
     /// Умеет ли адаптер запуститься без MCP-серверов владельца. Без этого делегированная
     /// сессия не стартует: молчаливый запуск с серверами владельца запрещён.
     fn isolates_mcp(&self) -> bool {
