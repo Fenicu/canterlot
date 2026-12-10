@@ -21046,6 +21046,7 @@
           "open_requests",
           "todos",
           "background",
+          "jobs",
           "alarms",
           "spawn_queue",
           "nudge_events",
@@ -21114,6 +21115,10 @@
           },
           "history": {
             "$ref": "#/components/schemas/HistoryPage"
+          },
+          "jobs": {
+            "$ref": "#/components/schemas/SessionJobsView",
+            "description": "Незавершённые задачи на месте этого разговора: короткая сводка для шапки чата."
           },
           "nudge": {
             "oneOf": [
@@ -25308,6 +25313,7 @@
               "effort",
               "permission_mode",
               "activity",
+              "jobs",
               "unread_count",
               "queue",
               "crunch",
@@ -25322,6 +25328,10 @@
               },
               "effort": {
                 "type": "string"
+              },
+              "jobs": {
+                "$ref": "#/components/schemas/SessionJobsView",
+                "description": "Незавершённые задачи на месте этого разговора: шапка и строка списка показывают\nих короткой сводкой, не трогая активность харнесса."
               },
               "last_activity_at": {
                 "type": [
@@ -31979,6 +31989,49 @@
           }
         ]
       },
+      "SessionJobsView": {
+        "type": "object",
+        "description": "Короткая сводка незавершённых задач разговора для шапки чата и строки списка.\nСчитаются только задачи, видимые этому владельцу; завершённые в сводку не входят.",
+        "required": [
+          "waiting",
+          "preparing",
+          "running",
+          "collecting"
+        ],
+        "properties": {
+          "collecting": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Процесс закончил, несущая собирает результаты.",
+            "minimum": 0
+          },
+          "preparing": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Несущая готовит исходники: команда ещё не выполнялась.",
+            "minimum": 0
+          },
+          "running": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Команда выполняется прямо сейчас.",
+            "minimum": 0
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Название единственной идущей задачи; пусто без названия и когда задач несколько."
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Ждут запуска: раннера, места в очереди, отправки, аренды или повтора после прерывания.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionLocationView": {
         "type": "object",
         "description": "Место по IP из локальной базы DB-IP: русские названия, где они есть, иначе английские.\n`local`: частная, петлевая, link-local или CGNAT сеть («локальная сеть»), остальные поля пусты.",
@@ -32317,6 +32370,7 @@
               "open_requests",
               "todos",
               "background",
+              "jobs",
               "alarms",
               "spawn_queue",
               "nudge_events",
@@ -32385,6 +32439,10 @@
               },
               "history": {
                 "$ref": "#/components/schemas/HistoryPage"
+              },
+              "jobs": {
+                "$ref": "#/components/schemas/SessionJobsView",
+                "description": "Незавершённые задачи на месте этого разговора: короткая сводка для шапки чата."
               },
               "nudge": {
                 "oneOf": [

@@ -3770,6 +3770,8 @@ export interface components {
             draft?: components["schemas"]["DraftView"] | null;
             goal?: components["schemas"]["GoalView"] | null;
             history: components["schemas"]["HistoryPage"];
+            /** @description Незавершённые задачи на месте этого разговора: короткая сводка для шапки чата. */
+            jobs: components["schemas"]["SessionJobsView"];
             nudge?: components["schemas"]["NudgeRuleView"] | null;
             nudge_events: components["schemas"]["NudgeEventView"][];
             /** @description Незавершённые запросы по времени создания: открытые, с сохранённым и с передаваемым агенту решением. */
@@ -4988,6 +4990,11 @@ export interface components {
             activity: components["schemas"]["ActivityView"];
             crunch: components["schemas"]["CrunchView"];
             effort: string;
+            /**
+             * @description Незавершённые задачи на месте этого разговора: шапка и строка списка показывают
+             *     их короткой сводкой, не трогая активность харнесса.
+             */
+            jobs: components["schemas"]["SessionJobsView"];
             last_activity_at?: string | null;
             model: string;
             /**
@@ -7084,6 +7091,34 @@ export interface components {
             };
         };
         /**
+         * @description Короткая сводка незавершённых задач разговора для шапки чата и строки списка.
+         *     Считаются только задачи, видимые этому владельцу; завершённые в сводку не входят.
+         */
+        SessionJobsView: {
+            /**
+             * Format: int32
+             * @description Процесс закончил, несущая собирает результаты.
+             */
+            collecting: number;
+            /**
+             * Format: int32
+             * @description Несущая готовит исходники: команда ещё не выполнялась.
+             */
+            preparing: number;
+            /**
+             * Format: int32
+             * @description Команда выполняется прямо сейчас.
+             */
+            running: number;
+            /** @description Название единственной идущей задачи; пусто без названия и когда задач несколько. */
+            title?: string | null;
+            /**
+             * Format: int32
+             * @description Ждут запуска: раннера, места в очереди, отправки, аренды или повтора после прерывания.
+             */
+            waiting: number;
+        };
+        /**
          * @description Место по IP из локальной базы DB-IP: русские названия, где они есть, иначе английские.
          *     `local`: частная, петлевая, link-local или CGNAT сеть («локальная сеть»), остальные поля пусты.
          */
@@ -7213,6 +7248,8 @@ export interface components {
                 draft?: components["schemas"]["DraftView"] | null;
                 goal?: components["schemas"]["GoalView"] | null;
                 history: components["schemas"]["HistoryPage"];
+                /** @description Незавершённые задачи на месте этого разговора: короткая сводка для шапки чата. */
+                jobs: components["schemas"]["SessionJobsView"];
                 nudge?: components["schemas"]["NudgeRuleView"] | null;
                 nudge_events: components["schemas"]["NudgeEventView"][];
                 /** @description Незавершённые запросы по времени создания: открытые, с сохранённым и с передаваемым агенту решением. */

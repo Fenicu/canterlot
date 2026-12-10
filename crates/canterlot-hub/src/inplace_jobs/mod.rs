@@ -22,7 +22,7 @@ pub mod sweep;
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{PgConnection, Row};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -280,6 +280,33 @@ pub struct JobView {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
+/// Короткая сводка незавершённых задач разговора для шапки чата и строки списка.
+/// Считаются только задачи, видимые этому владельцу; завершённые в сводку не входят.
+#[derive(Serialize, serde::Deserialize, ToSchema, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionJobsView {
+    /// Ждут запуска: раннера, места в очереди, отправки, аренды или повтора после прерывания.
+    pub waiting: u32,
+    /// Несущая готовит исходники: команда ещё не выполнялась.
+    pub preparing: u32,
+    /// Команда выполняется прямо сейчас.
+    pub running: u32,
+    /// Процесс закончил, несущая собирает результаты.
+    pub collecting: u32,
+    /// Название единственной идущей задачи; пусто без названия и когда задач несколько.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+impl SessionJobsView {
+    pub fn total(&self) -> u32 {
+        self.waiting + self.preparing + self.running + self.collecting
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+}
+
 /// Причина, по которой задача не допущена: код инструмента и слово для причины конца.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Refusal {
@@ -479,6 +506,84 @@ pub fn view_with(job: &Job, machine_name: String, conversation_title: Option<Str
     }
 }
 
+/// Сводка незавершённых задач разговора. Запрос идёт по индексу `jobs_conversation`;
+/// терминальные состояния не попадают ни в один счётчик.
+pub async fn session_jobs(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+) -> Result<SessionJobsView, sqlx::Error> {
+    let row = sqlx::query(
+        "select
+            count(*) filter (where state in
+                ('waiting_runner','queued','dispatched','waiting_lease','retry_pending'))::int as waiting,
+            count(*) filter (where state = 'staging')::int as preparing,
+            count(*) filter (where state = 'running')::int as running,
+            count(*) filter (where state = 'collecting')::int as collecting,
+            case when count(*) = 1 and bool_or(state = 'running')
+                 then nullif(btrim(max(title) filter (where state = 'running')), '')
+            end as title
+         from jobs
+         where conversation_id = $1 and owner_id = $2
+           and state not in ('succeeded','failed','timed_out','canceled','lost')",
+    )
+    .bind(conversation_id)
+    .bind(owner_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(SessionJobsView {
+        waiting: row.try_get::<i32, _>("waiting")?.max(0) as u32,
+        preparing: row.try_get::<i32, _>("preparing")?.max(0) as u32,
+        running: row.try_get::<i32, _>("running")?.max(0) as u32,
+        collecting: row.try_get::<i32, _>("collecting")?.max(0) as u32,
+        title: row.try_get("title")?,
+    })
+}
+
+/// Событие сводки задач уходит и в разговор (шапка чата), и в список (строка сессии):
+/// `job_changed` живёт в области машин и без визита на экран машин чат не обновляет.
+async fn emit_session_jobs(
+    conn: &mut PgConnection,
+    job: &Job,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let Some(conversation_id) = job.conversation_id else {
+        return Ok(());
+    };
+    let jobs = session_jobs(conn, job.owner_id, conversation_id).await?;
+    let side: bool = sqlx::query_scalar(
+        "select exists(select 1 from conversations where id=$1 and side_of is not null)",
+    )
+    .bind(conversation_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let payload = json!({"conversation_id": conversation_id, "jobs": jobs});
+    let mut scopes = vec![Scope::Conversation {
+        id: conversation_id,
+    }];
+    // Боковой чат живёт только в своей панели: в списке владельца его нет.
+    if !side {
+        scopes.push(Scope::Conversations {
+            owner_id: job.owner_id,
+        });
+    }
+    for scope in scopes {
+        events::append(
+            conn,
+            NewEvent {
+                scope,
+                kind: "session_jobs_changed",
+                conversation_id: Some(conversation_id),
+                execution_id: None,
+                payload: payload.clone(),
+                correlation_id,
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Событие клиентам: вся задача целиком (без вывода), не разность.
 pub async fn emit_changed(
     conn: &mut PgConnection,
@@ -500,6 +605,7 @@ pub async fn emit_changed(
         },
     )
     .await?;
+    emit_session_jobs(conn, job, correlation_id).await?;
     Ok(())
 }
 

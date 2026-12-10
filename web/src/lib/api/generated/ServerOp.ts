@@ -70,6 +70,7 @@ export type ServerOp =
         | MachineWatchChanged
         | MachineLeaseChanged
         | JobChanged
+        | SessionJobsChanged
         | MachineUpdate
         | HarnessLoginChanged
         | Hidden
@@ -713,6 +714,7 @@ export interface ConversationCreated {
     effort: string;
     permission_mode: string;
     activity: Activity;
+    jobs: SessionJobsView;
     unread_count: number;
     queue: Queue;
     crunch: {
@@ -742,6 +744,16 @@ export interface Activity {
   state: "idle" | "working" | "waiting_for_user" | "stalled" | "quota_paused" | "failed" | "stopped";
   evidence: {};
   since: Time;
+}
+/**
+ * Незавершённые задачи на месте одного разговора: короткая сводка для шапки чата и строки списка
+ */
+export interface SessionJobsView {
+  waiting: number;
+  preparing: number;
+  running: number;
+  collecting: number;
+  title?: string | null;
 }
 export interface Queue {
   queued: number;
@@ -1938,6 +1950,23 @@ export interface JobView {
   created_at: Time;
   started_at: Time | null;
   finished_at: Time | null;
+}
+export interface SessionJobsChanged {
+  v: 1;
+  id: Uuid;
+  scope: Scope;
+  scope_seq: Seq;
+  scope_seq_from: Seq;
+  committed_at: Time;
+  committed_at_from: Time;
+  conversation_id: Uuid | null;
+  execution_id: Uuid | null;
+  correlation_id: Uuid;
+  kind: "session_jobs_changed";
+  payload: {
+    conversation_id: Uuid;
+    jobs: SessionJobsView;
+  };
 }
 export interface MachineUpdate {
   v: 1;

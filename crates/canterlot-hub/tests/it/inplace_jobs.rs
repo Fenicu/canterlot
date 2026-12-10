@@ -10,11 +10,12 @@ use axum::http::Method;
 use canterlot_hub::{
     config::{LimitsConfig, SessionToolsConfig},
     executions, http,
-    inplace_jobs::{self, State, facts, logs, sweep},
+    inplace_jobs::{self, SessionJobsView, State, facts, logs, sweep},
     session::Registry,
     session_tools::{
         self, Caller, ToolContext, ToolError, ToolErrorCode as Code, settle::SettleConfig,
     },
+    snapshot,
     testkit::{self, FakeSession, TestClient},
 };
 use canterlot_proto::worker::v1::{
@@ -2635,4 +2636,168 @@ async fn the_owner_cancels_queued_running_and_lost_jobs_idempotently() {
         )
         .await;
     assert!(matches!(anonymous.status.as_u16(), 401 | 403));
+}
+
+#[tokio::test]
+async fn session_jobs_summary_follows_cold_load_live_change_and_last_terminal_transition() {
+    let pool = canterlot_hub::testkit::db().await;
+    let api = Api::new(pool.clone()).await;
+    let single = testkit::seed_conversation(&pool, api.owner, api.machine).await;
+    let mixed = testkit::seed_conversation(&pool, api.owner, api.machine).await;
+    let unrelated = testkit::seed_conversation(&pool, api.owner, api.machine).await;
+
+    let running = api
+        .insert_for(
+            api.owner,
+            api.machine,
+            Some(single),
+            "running",
+            "npm run build",
+        )
+        .await;
+    sqlx::query("update jobs set title='Сборка' where id=$1")
+        .bind(running)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let mixed_running = api
+        .insert_for(api.owner, api.machine, Some(mixed), "running", "npm test")
+        .await;
+    sqlx::query("update jobs set title='Тесты' where id=$1")
+        .bind(mixed_running)
+        .execute(&pool)
+        .await
+        .unwrap();
+    for (state, shell) in [
+        ("queued", "sleep 2"),
+        ("staging", "true"),
+        ("collecting", "true"),
+        ("succeeded", "true"),
+        ("failed", "false"),
+    ] {
+        api.insert_for(api.owner, api.machine, Some(mixed), state, shell)
+            .await;
+    }
+
+    // Холодная загрузка: и список, и снимок разговора несут одну и ту же сводку.
+    let list = snapshot::conversations(&pool, api.owner).await.unwrap();
+    let row = |id: Uuid| {
+        list.data
+            .items
+            .iter()
+            .find(|item| item.attributes.id == id)
+            .unwrap()
+            .jobs
+            .clone()
+    };
+    assert_eq!(
+        row(single),
+        SessionJobsView {
+            running: 1,
+            title: Some("Сборка".into()),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        row(mixed),
+        SessionJobsView {
+            waiting: 1,
+            preparing: 1,
+            running: 1,
+            collecting: 1,
+            title: None,
+        },
+        "terminal jobs and the shell command do not become a running label"
+    );
+    assert!(
+        row(unrelated).is_empty(),
+        "an unrelated session has no label"
+    );
+
+    let chat = snapshot::conversation(&pool, api.owner, single, 50)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chat.data.jobs.running, 1);
+    assert_eq!(chat.data.jobs.title.as_deref(), Some("Сборка"));
+
+    // Живой переход в терминальное состояние: сводка гаснет в обеих областях, событие
+    // читается после курсора (переподключение не требует визита на экран машин).
+    let before = sqlx::query_scalar::<_, i64>(
+        "select coalesce(max(scope_seq),0) from events where scope=$1",
+    )
+    .bind(format!("conversation:{single}"))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("update jobs set state='succeeded' where id=$1")
+        .bind(running)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let done = inplace_jobs::load(&mut tx, running).await.unwrap().unwrap();
+    inplace_jobs::emit_changed(&mut tx, &done, Uuid::now_v7())
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let silent = snapshot::conversation(&pool, api.owner, single, 50)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(silent.data.jobs.is_empty());
+    assert!(
+        snapshot::conversations(&pool, api.owner)
+            .await
+            .unwrap()
+            .data
+            .items
+            .iter()
+            .find(|item| item.attributes.id == single)
+            .unwrap()
+            .jobs
+            .is_empty()
+    );
+
+    let conversation_events: Vec<(String, Value)> = sqlx::query_as(
+        "select kind,payload from events where scope=$1 and scope_seq>$2 order by scope_seq",
+    )
+    .bind(format!("conversation:{single}"))
+    .bind(before)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let (_, payload) = conversation_events
+        .iter()
+        .find(|(kind, _)| kind == "session_jobs_changed")
+        .expect("the conversation receives the summary update");
+    assert_eq!(payload["conversation_id"], single.to_string());
+    assert_eq!(payload["jobs"]["running"], 0);
+    assert_eq!(payload["jobs"]["waiting"], 0);
+
+    let list_events: Vec<(String, Value)> = sqlx::query_as(
+        "select kind,payload from events where scope=$1 and kind='session_jobs_changed'
+         order by scope_seq",
+    )
+    .bind(format!("owner:{}:conversations", api.owner))
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        list_events.iter().any(
+            |(_, payload)| payload["conversation_id"] == single.to_string()
+                && payload["jobs"]["running"] == 0
+        ),
+        "the session list also learns that the last job ended"
+    );
+    // Сводка идёт рядом с задачей машин, а не вместо неё: карточка ленты не меняется.
+    let job_events: i64 =
+        sqlx::query_scalar("select count(*) from events where scope=$1 and kind='job_changed'")
+            .bind(format!("owner:{}:machines", api.owner))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(job_events >= 1);
 }

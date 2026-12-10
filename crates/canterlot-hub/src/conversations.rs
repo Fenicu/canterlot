@@ -324,6 +324,9 @@ pub struct ListItem {
     pub effort: String,
     pub permission_mode: String,
     pub activity: ActivityView,
+    /// Незавершённые задачи на месте этого разговора: шапка и строка списка показывают
+    /// их короткой сводкой, не трогая активность харнесса.
+    pub jobs: crate::inplace_jobs::SessionJobsView,
     pub unread_count: i32,
     pub queue: QueueView,
     pub crunch: CrunchView,
@@ -484,10 +487,27 @@ const SELECT:&str="select c.*,m.name machine_name,m.capabilities,m.availability,
  d.last_activity_at derived_last_activity,d.preview derived_preview,
  coalesce((select sum(w.working_ms)::bigint from run_working w where w.conversation_id=c.id),0) working_ms,
  array(select gm.group_id from conversation_group_members gm where gm.conversation_id=c.id order by gm.group_id) groups,
- coalesce((select jsonb_agg(jsonb_build_object('group_id',gp.group_id,'pinned_at',to_char(gp.pinned_at at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')) order by gp.group_id) from conversation_group_pins gp where gp.conversation_id=c.id),'[]'::jsonb) group_pins
+ coalesce((select jsonb_agg(jsonb_build_object('group_id',gp.group_id,'pinned_at',to_char(gp.pinned_at at time zone 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')) order by gp.group_id) from conversation_group_pins gp where gp.conversation_id=c.id),'[]'::jsonb) group_pins,
+ coalesce(jb.jobs_waiting,0) jobs_waiting,coalesce(jb.jobs_preparing,0) jobs_preparing,
+ coalesce(jb.jobs_running,0) jobs_running,coalesce(jb.jobs_collecting,0) jobs_collecting,
+ jb.jobs_title
  from conversations c join machines m on m.id=c.machine_id
  left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness
- left join conversation_derived d on d.conversation_id=c.id";
+ left join conversation_derived d on d.conversation_id=c.id
+ left join lateral (
+   select
+     count(*) filter (where j.state in
+       ('waiting_runner','queued','dispatched','waiting_lease','retry_pending'))::int as jobs_waiting,
+     count(*) filter (where j.state = 'staging')::int as jobs_preparing,
+     count(*) filter (where j.state = 'running')::int as jobs_running,
+     count(*) filter (where j.state = 'collecting')::int as jobs_collecting,
+     case when count(*) = 1 and bool_or(j.state = 'running')
+          then nullif(btrim(max(j.title) filter (where j.state = 'running')), '')
+     end as jobs_title
+   from jobs j
+   where j.conversation_id = c.id and j.owner_id = c.owner_id
+     and j.state not in ('succeeded','failed','timed_out','canceled','lost')
+ ) jb on true";
 fn item(row: &PgRow) -> Result<ListItem, sqlx::Error> {
     Ok(ListItem {
         attributes: AttributeView {
@@ -545,6 +565,13 @@ fn item(row: &PgRow) -> Result<ListItem, sqlx::Error> {
             state: row.try_get("activity_state")?,
             evidence: row.try_get("activity_evidence")?,
             since: time(row.try_get("activity_since")?),
+        },
+        jobs: crate::inplace_jobs::SessionJobsView {
+            waiting: row.try_get::<i32, _>("jobs_waiting")?.max(0) as u32,
+            preparing: row.try_get::<i32, _>("jobs_preparing")?.max(0) as u32,
+            running: row.try_get::<i32, _>("jobs_running")?.max(0) as u32,
+            collecting: row.try_get::<i32, _>("jobs_collecting")?.max(0) as u32,
+            title: row.try_get("jobs_title")?,
         },
         unread_count: row.try_get("unread_count")?,
         queue: QueueView {

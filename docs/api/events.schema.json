@@ -172,6 +172,9 @@
       "$ref": "#/$defs/job_changed"
     },
     {
+      "$ref": "#/$defs/session_jobs_changed"
+    },
+    {
       "$ref": "#/$defs/machine_update"
     },
     {
@@ -2844,6 +2847,9 @@
             "activity": {
               "$ref": "#/$defs/Activity"
             },
+            "jobs": {
+              "$ref": "#/$defs/SessionJobsView"
+            },
             "unread_count": {
               "type": "integer",
               "minimum": 0
@@ -2979,6 +2985,7 @@
             "effort",
             "permission_mode",
             "activity",
+            "jobs",
             "unread_count",
             "queue",
             "crunch",
@@ -8764,6 +8771,9 @@
                   "$ref": "#/$defs/job_changed"
                 },
                 {
+                  "$ref": "#/$defs/session_jobs_changed"
+                },
+                {
                   "$ref": "#/$defs/machine_update"
                 },
                 {
@@ -10856,6 +10866,128 @@
           },
           "required": [
             "job"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "v",
+        "id",
+        "scope",
+        "scope_seq",
+        "scope_seq_from",
+        "committed_at",
+        "committed_at_from",
+        "conversation_id",
+        "execution_id",
+        "correlation_id",
+        "kind",
+        "payload"
+      ],
+      "additionalProperties": false
+    },
+    "SessionJobsView": {
+      "type": "object",
+      "description": "Незавершённые задачи на месте одного разговора: короткая сводка для шапки чата и строки списка",
+      "properties": {
+        "waiting": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "preparing": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "running": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "collecting": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "title": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "waiting",
+        "preparing",
+        "running",
+        "collecting"
+      ],
+      "additionalProperties": false
+    },
+    "session_jobs_changed": {
+      "type": "object",
+      "properties": {
+        "v": {
+          "const": 1
+        },
+        "id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "scope_seq": {
+          "$ref": "#/$defs/Seq"
+        },
+        "scope_seq_from": {
+          "$ref": "#/$defs/Seq"
+        },
+        "committed_at": {
+          "$ref": "#/$defs/Time"
+        },
+        "committed_at_from": {
+          "$ref": "#/$defs/Time"
+        },
+        "conversation_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "execution_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "correlation_id": {
+          "$ref": "#/$defs/Uuid"
+        },
+        "kind": {
+          "const": "session_jobs_changed"
+        },
+        "payload": {
+          "type": "object",
+          "properties": {
+            "conversation_id": {
+              "$ref": "#/$defs/Uuid"
+            },
+            "jobs": {
+              "$ref": "#/$defs/SessionJobsView"
+            }
+          },
+          "required": [
+            "conversation_id",
+            "jobs"
           ],
           "additionalProperties": false
         }

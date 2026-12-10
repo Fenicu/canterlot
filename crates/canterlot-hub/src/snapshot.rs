@@ -53,6 +53,8 @@ pub struct ConversationSnapshot {
     /// Списки задач агента по дорожкам, основной агент первым.
     pub todos: Vec<crate::todos::TodoListView>,
     pub background: Vec<crate::background_tasks::BackgroundTaskView>,
+    /// Незавершённые задачи на месте этого разговора: короткая сводка для шапки чата.
+    pub jobs: crate::inplace_jobs::SessionJobsView,
     /// Последний известный расход контекста; `None` — данных нет, индикатор скрыт.
     pub context: Option<crate::compactions::ContextSnapshot>,
     /// Взведённые и недавние завершившиеся будильники разговора.
@@ -261,6 +263,7 @@ pub async fn conversation_with_registry(
         .collect();
     let todos = crate::todos::list(&mut *conn, id).await?;
     let background = crate::background_tasks::list(&mut *conn, id).await?;
+    let jobs = crate::inplace_jobs::session_jobs(&mut *conn, owner_id, id).await?;
     let context = crate::compactions::latest_context(&mut *conn, id).await?;
     let alarm_rows = crate::session_tools::alarms::snapshot_rows(&mut *conn, id).await?;
     let nudge = crate::session_tools::nudge::snapshot_rule(&mut *conn, id).await?;
@@ -284,6 +287,7 @@ pub async fn conversation_with_registry(
         open_requests,
         todos,
         background,
+        jobs,
         context,
         alarms: crate::session_tools::alarms::snapshot_views(&alarm_rows),
         spawn_queue,

@@ -51,7 +51,7 @@ export function seedConversation(api: FakeHubApi, patch: Partial<ListRow> = {}):
 	api.hub.append('conversations', {
 		kind: 'conversation_created',
 		conversation_id: id,
-		payload: { ...row, counts: api.counts }
+		payload: { ...row, jobs: { waiting: 0, preparing: 0, running: 0, collecting: 0 }, counts: api.counts }
 	});
 	return id;
 }

@@ -503,6 +503,7 @@ pub const CLIENT_KINDS: &[&str] = &[
     "machine_lease_changed",
     "harness_login_changed",
     "job_changed",
+    "session_jobs_changed",
     "machine_update",
     "plan_task_changed",
     "schedule_changed",
