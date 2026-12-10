@@ -51,9 +51,9 @@
     };
     if (action[id]) return action[id];
     if (family === 'context7') return 'Поиск документации';
-    if (family === 'taiga') return 'Чтение Taiga';
-    if (family === 'gitlab') return 'Чтение GitLab';
-    if (family === 'forgejo') return 'Чтение Forgejo';
+    if (family === 'taiga') return 'Taiga';
+    if (family === 'gitlab') return 'GitLab';
+    if (family === 'forgejo') return 'Forgejo';
     if (family === 'browser') return id.includes('open') || id.includes('read') ? 'Чтение страницы' : 'Действие в браузере';
     const label = cardDef(id)?.label;
     if (label) return label;

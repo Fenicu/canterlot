@@ -197,6 +197,17 @@ describe("codemode script card", () => {
     expect(cards(target)).toEqual(["script.run"]);
   });
 
+  it("unknown_family_write_action_is_not_labelled_as_read", () => {
+    const target = render(
+      script((parent) => step("mcp__taiga__create_issue", { subject: "x" }, "ok", { parent })),
+    );
+
+    const line = target.querySelector<HTMLElement>('[data-card="script.run"]')!;
+    expect(line.textContent).toContain("Taiga");
+    expect(line.textContent).not.toContain("Чтение Taiga");
+    expect(cards(target)).toEqual(["script.run"]);
+  });
+
   it("a_script_with_calls_is_not_folded_away_with_its_noisy_neighbours", () => {
     const target = render([...step("mcp__other__ping", {}, "pong"), ...script(memory)]);
 

@@ -65,12 +65,12 @@ test('collapsed pi codemode shows action summary and keeps permission approval a
   // Скрипт так и остался свёрнутым.
   await expect(page.locator('[data-card]:not([data-card="script.run"])')).toHaveCount(0);
 
-  await page.screenshot({ path: '/tmp/opencode/script-summary-collapsed-phone.png', fullPage: true });
+  await page.screenshot({ path: test.info().outputPath('script-summary-collapsed-phone.png'), fullPage: true });
 
   // После проверки действия можно раскрыть и увидеть вложенные вызовы.
   await script.locator('button.hit').click();
   await expect(page.locator('[data-card]:not([data-card="script.run"])')).toHaveCount(2);
-  await page.screenshot({ path: '/tmp/opencode/script-summary-expanded-phone.png', fullPage: true });
+  await page.screenshot({ path: test.info().outputPath('script-summary-expanded-phone.png'), fullPage: true });
 });
 
 test('collapsed pi codemode keeps failed nested call visible among noisy children', async ({ page }) => {
@@ -112,5 +112,5 @@ test('collapsed pi codemode keeps failed nested call visible among noisy childre
   await expect(page.getByText('Изучила код')).toBeVisible();
   await expect(failed).toBeVisible();
 
-  await page.screenshot({ path: '/tmp/opencode/script-summary-error-phone.png', fullPage: true });
+  await page.screenshot({ path: test.info().outputPath('script-summary-error-phone.png'), fullPage: true });
 });
