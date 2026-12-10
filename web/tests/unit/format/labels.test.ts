@@ -4,6 +4,8 @@ import {
   PERMISSION_MODES,
   availabilityLabel,
   blockEndLabel,
+  branchStartPathLabel,
+  branchStartReasonLabel,
   diagnosticKindLabel,
   effortLabel,
   executionOutcomeLabel,
@@ -196,6 +198,55 @@ describe("presetChangeNote", () => {
     expect(presetChangeNote("opencode")).toContain("«Как у владельца»");
     expect(presetChangeNote("pi")).toContain("перезапускает агента между ходами");
     expect(presetChangeNote("pi")).toContain("не ждёт");
+  });
+});
+
+describe("branchStart", () => {
+  // Все значения BranchStartReason из контракта: новый код обязан получить свою фразу.
+  const REASONS = [
+    "harness_unsupported",
+    "harness_differs",
+    "machine_mismatch",
+    "no_cut_point",
+    "execution_rewound",
+    "prefix_inside_cut",
+    "capability_missing",
+    "compaction_boundary",
+    "model_unknown",
+    "media_incompatible",
+    "fork_failed",
+  ];
+
+  it("every_reason_has_its_own_russian_sentence", () => {
+    const seen = new Set<string>();
+    for (const reason of REASONS) {
+      const text = branchStartReasonLabel(reason);
+      expect(text, reason).not.toMatch(RAW);
+      expect(text, reason).toMatch(/[А-Яа-яЁё]/);
+      expect(seen.has(text), `${reason}: ${text}`).toBe(false);
+      seen.add(text);
+    }
+  });
+
+  it("names_the_examples_of_the_brief", () => {
+    expect(branchStartReasonLabel("harness_differs")).toContain("Другой агент");
+    expect(branchStartReasonLabel("capability_missing")).toContain("обновите воркер");
+    expect(branchStartReasonLabel("compaction_boundary")).toContain("сжатия");
+    expect(branchStartReasonLabel("media_incompatible")).toContain("картинки");
+    expect(branchStartReasonLabel("fork_failed")).toContain("нативного старта");
+  });
+
+  it("an_unknown_code_gets_a_neutral_sentence_without_the_code", () => {
+    const text = branchStartReasonLabel("some_future_reason");
+    expect(text).not.toContain("some_future_reason");
+    expect(text).toMatch(/[А-Яа-яЁё]/);
+    expect(text).toBe(branchStartReasonLabel(null));
+  });
+
+  it("the_path_is_named_shortly_for_a_phone", () => {
+    expect(branchStartPathLabel("native")).toBe("Контекст агента переносится целиком");
+    expect(branchStartPathLabel("text")).toBe("История передаётся текстом");
+    expect(branchStartPathLabel(null)).toBe("История передаётся текстом");
   });
 });
 

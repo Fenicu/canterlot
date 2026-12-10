@@ -356,6 +356,30 @@ export function rejectionLabel(value: Value): string {
   return lookup(REJECTIONS, value) ?? "Сообщение не принято";
 }
 
+const BRANCH_START_REASONS: Record<string, string> = {
+  harness_unsupported: "Агент источника не умеет начинать ветку нативно",
+  harness_differs: "Другой агент получает историю текстом",
+  machine_mismatch: "Родная сессия источника осталась на другой машине",
+  no_cut_point: "У сообщения нет точки разреза в родной сессии",
+  execution_rewound: "Исполнение сообщения отменено откатом",
+  prefix_inside_cut: "Нужная часть истории входит в само сообщение",
+  capability_missing: "Воркер машины ещё не умеет нативную ветку, обновите воркер",
+  compaction_boundary: "Сообщение раньше сжатия контекста Claude Code",
+  model_unknown: "Выбранная модель неизвестна на этой машине",
+  media_incompatible: "В истории есть картинки, а модель их не принимает",
+  fork_failed: "Прошлая попытка нативного старта не удалась",
+};
+
+/** Почему ветка начнётся текстом; будущий код не показывается владельцу как есть. */
+export function branchStartReasonLabel(value: Value): string {
+  return lookup(BRANCH_START_REASONS, value) ?? "История будет передана текстом";
+}
+
+/** Путь старта ветки одной строкой: владелец читает её на телефоне. */
+export function branchStartPathLabel(value: Value): string {
+  return value === "native" ? "Контекст агента переносится целиком" : "История передаётся текстом";
+}
+
 const SETTING_KEYS: Record<string, string> = {
   model: "модель",
   effort: "усилие",

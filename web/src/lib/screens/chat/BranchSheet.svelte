@@ -8,7 +8,13 @@
   import type { components } from '#lib/api/generated/openapi.js';
   import { browserRuntime } from '#lib/app/browser.js';
   import type { Runtime } from '#lib/app/runtime.js';
-  import { DEFAULT_PERMISSION_MODE, permissionLabel, permissionPickerHint } from '#lib/format/labels.js';
+  import {
+    DEFAULT_PERMISSION_MODE,
+    branchStartPathLabel,
+    branchStartReasonLabel,
+    permissionLabel,
+    permissionPickerHint
+  } from '#lib/format/labels.js';
   import { unconfirmed } from '#lib/ops/journal.js';
   import { limitThresholds } from '#lib/stores/limitThresholds.svelte.js';
   import AttachmentTile from '#lib/timeline/AttachmentTile.svelte';
@@ -22,7 +28,7 @@
   import { BUILTIN_PRESETS, sortPresets } from '../presets/presetsModel.js';
   import ModelPickers from '../sessions/ModelPickers.svelte';
   import { CreateCancelled, keptHarness, NewSessionModel, pendingCreate, soleEffort } from '../sessions/newSessionModel.js';
-  import { BRANCH_LABEL, baseLine, excerptTitle } from './branch.js';
+  import { BRANCH_LABEL, baseLine, branchPreviewLoader, excerptTitle } from './branch.js';
   import PreviewSheet from './PreviewSheet.svelte';
 
   type Preview = components['schemas']['BranchPreview'];
@@ -52,7 +58,23 @@
   let profile = $state('clean');
   let error = $state('');
   let creating = $state(false);
+  let startPath = $state<components['schemas']['BranchStartPath']>('text');
+  let startReason = $state<string | null>(null);
   let mounted = true;
+
+  // Пересчёт пути при смене агента или модели. Кнопка создания при этом остаётся
+  // доступной: путь выбирает хаб при создании и перепроверяет перед стартом,
+  // а лист шлёт только агента, модель и сообщение.
+  const reloadPath = branchPreviewLoader<Preview>({
+    fetch: async (request) =>
+      (await branchPreview(conversationId, inputId, request)).data as Preview,
+    apply: (next) => {
+      startPath = next.start_path;
+      startReason = next.start_reason ?? null;
+    },
+    // Сбой пересчёта не отменяет ветку: остаётся прежняя оценка, решает хаб.
+    fail: () => {}
+  });
 
   // Машина и репозиторий заданы источником: коммит лежит только там.
   const machine = $derived(preview ? runtime?.machines.items.get(preview.machine_id) : undefined);
@@ -101,11 +123,16 @@
     effort = next.effort;
     permission = next.permission_mode;
     profile = sourceProfile;
+    startPath = next.start_path;
+    startReason = next.start_reason ?? null;
     preview = next;
+    // Пара только что показана: эффект пересчёта не должен запрашивать её снова.
+    reloadPath.settle({ harness, model: modelId });
   }
 
   onMount(() => () => {
     mounted = false;
+    reloadPath.dispose();
   });
 
   // Каталог машины приходит позже предпросмотра: значения источника держатся, пока он их знает.
@@ -145,6 +172,12 @@
     if (!preview || list.some((item) => item.id === profile)) return;
     profile = 'clean';
   });
+  // Смена агента или модели пересчитывает путь старта; ответ на устаревшую пару отбрасывается.
+  $effect(() => {
+    const request = { harness, model: modelId };
+    if (!preview) return;
+    untrack(() => reloadPath.request(request));
+  });
 
   async function create(): Promise<void> {
     if (!model || !gate.ok || creating || pending) return;
@@ -176,6 +209,12 @@
         <p data-role="branch-base">{baseLine(preview.base)}</p>
         {#if preview.base.source !== 'no_git'}
           <p class="hint">Незакоммиченные правки исходной сессии не переносятся</p>
+        {/if}
+      </div>
+      <div class="start-path" data-role="branch-start-path" data-path={startPath}>
+        <p>{branchStartPathLabel(startPath)}</p>
+        {#if startPath !== 'native'}
+          <p class="hint" data-role="branch-start-reason">{branchStartReasonLabel(startReason)}</p>
         {/if}
       </div>
       <Disclosure flat title={excerptTitle(preview)}>
@@ -216,6 +255,7 @@
   .source { display: flex; flex-direction: column; gap: var(--s1); }
   p { margin: 0; overflow-wrap: anywhere; }
   .hint { color: var(--muted); font-size: var(--fs-sm); }
+  .start-path { display: flex; flex-direction: column; gap: var(--s1); color: var(--muted); font-size: var(--fs-sm); }
   .error { color: var(--danger); }
   .files { display: flex; flex-direction: column; gap: var(--s2); margin: 0; padding: 0; list-style: none; }
   li { display: flex; align-items: center; gap: var(--s2); min-width: 0; }

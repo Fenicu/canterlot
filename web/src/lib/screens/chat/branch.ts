@@ -37,3 +37,60 @@ export function excerptTitle(preview: { excerpt_bytes: number; truncated: boolea
   if (preview.truncated) parts.push('начало опущено');
   return parts.join(' · ');
 }
+
+export type BranchPreviewRequest = { harness: string; model: string };
+
+export type BranchPreviewLoaderOptions<P> = {
+  fetch: (request: BranchPreviewRequest) => Promise<P>;
+  apply: (preview: P) => void;
+  fail?: (error: unknown, request: BranchPreviewRequest) => void;
+  delayMs?: number;
+};
+
+/**
+ * Пересчёт предпросмотра при смене агента или модели.
+ * Пауза склеивает быстрые нажатия, а номер запроса не даёт старому ответу
+ * переписать более новый: ответ применяется, только пока его запрос последний.
+ */
+export function branchPreviewLoader<P>({
+  fetch,
+  apply,
+  fail,
+  delayMs = 250
+}: BranchPreviewLoaderOptions<P>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let latest = 0;
+  let current = '';
+
+  const key = (request: BranchPreviewRequest): string => `${request.harness}\u0000${request.model}`;
+
+  return {
+    /** Пара уже показана: начальная загрузка листа не вызывает новый запрос. */
+    settle(request: BranchPreviewRequest): void {
+      current = key(request);
+    },
+    request(next: BranchPreviewRequest): void {
+      const nextKey = key(next);
+      if (nextKey === current) return;
+      current = nextKey;
+      const token = ++latest;
+      if (timer !== undefined) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = undefined;
+        void fetch(next).then(
+          (value) => {
+            if (token === latest) apply(value);
+          },
+          (error) => {
+            if (token === latest) fail?.(error, next);
+          }
+        );
+      }, delayMs);
+    },
+    dispose(): void {
+      if (timer !== undefined) clearTimeout(timer);
+      timer = undefined;
+      latest += 1;
+    }
+  };
+}
