@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-import json, os, sys, pathlib, signal, select, time, subprocess, hashlib
+import json, os, sys, pathlib, signal, select, time, subprocess, hashlib, fcntl
 d=pathlib.Path(__file__).parent
 if '--version' in sys.argv:
     count=d/'version-count'
@@ -13,6 +13,9 @@ if '--version' in sys.argv:
         time.sleep(wait)
     v=(d/'version').read_text() if (d/'version').exists() else '2.1.311'
     print(v); sys.exit(1 if v=='failed' else 0)
+# Тест узкого pipe: двойник сам сужает свой stdout, чтобы поток кадров не влезал
+# в буфер и читатель был обязан их забирать. Это свойство одного pipe, не системы.
+if (d/'pipe-bytes').exists(): fcntl.fcntl(1, fcntl.F_SETPIPE_SZ, int((d/'pipe-bytes').read_text()))
 (d/'args.json').write_text(json.dumps(sys.argv[1:]))
 (d/'connectors.json').write_text(json.dumps(os.environ.get('ENABLE_CLAUDEAI_MCP_SERVERS')))
 # Двойник может требовать записанную беседу для `--resume`: так ведёт себя CLI, пока

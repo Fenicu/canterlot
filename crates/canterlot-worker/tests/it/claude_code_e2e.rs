@@ -186,16 +186,60 @@ impl Fake {
             }
         }
     }
+    /// Ждать метку `waiting`, не забирая события адаптера.
+    async fn wait_marker(dir: &Path) {
+        while !dir.join("waiting").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
     /// Двойник дошёл до `@wait`: SIGINT посреди его print дал бы reentrant-ошибку
     /// Python вместо кадров прерывания.
     async fn wait_point(&self) {
+        tokio::time::timeout(WAIT, Self::wait_marker(self.dir.path()))
+            .await
+            .expect("fake reached @wait");
+    }
+    /// Точка `@wait` вместе с настоящим потоком до неё. Пока двойник пишет ход,
+    /// события вычитываются: иначе поток кадров упирается в буфер pipe, двойник
+    /// встаёт на записи, и метка не появляется (при суженном буфере — детерминированно).
+    /// Ждём и метку, и текст с непустой дельтой; если метка пришла раньше, дочитываем
+    /// оставшиеся события. Срок один — `WAIT`. Отмена `next_event` безопасна:
+    /// недочитанная строка остаётся в процессе CLI.
+    async fn wait_streaming(&mut self) -> Vec<AdapterEvent> {
+        let mut seen = Vec::new();
+        let dir = self.dir.path().to_path_buf();
+        let marker = Self::wait_marker(&dir);
+        tokio::pin!(marker);
+        let mut marked = false;
         tokio::time::timeout(WAIT, async {
-            while !self.dir.path().join("waiting").exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+            loop {
+                let streamed = seen.iter().any(|e| {
+                    matches!(
+                        e,
+                        AdapterEvent::BlockStarted {
+                            kind: BlockKind::Text,
+                            ..
+                        }
+                    )
+                }) && seen.iter().any(
+                    |e| matches!(e, AdapterEvent::BlockDelta { append, .. } if !append.is_empty()),
+                );
+                if marked && streamed {
+                    break;
+                }
+                if marked {
+                    seen.push(self.adapter.next_event().await);
+                } else {
+                    tokio::select! {
+                        _ = &mut marker => marked = true,
+                        event = self.adapter.next_event() => seen.push(event),
+                    }
+                }
             }
         })
         .await
-        .expect("fake reached @wait");
+        .expect("fake reached @wait after streaming");
+        seen
     }
     async fn close(&mut self) {
         tokio::time::timeout(WAIT, self.adapter.close(CloseMode::Force, &self.group))
@@ -1441,6 +1485,10 @@ async fn interrupt_while_streaming_is_acknowledged() {
     let mut turn = out_frames(&rows[..split]);
     turn.push(json!("@wait"));
     let mut f = Fake::new(vec![turn]);
+    // Записанный поток больше буфера узкого pipe: без вычитывания событий двойник
+    // встал бы на записи кадров и не дошёл до `@wait`. Две страницы — тот буфер,
+    // который ядро оставляет новым pipe при исчерпании мягкого лимита страниц.
+    std::fs::write(f.dir.path().join("pipe-bytes"), "8192").unwrap();
     std::fs::write(
         f.dir.path().join("interrupt.json"),
         serde_json::to_vec(&after).unwrap(),
@@ -1448,14 +1496,42 @@ async fn interrupt_while_streaming_is_acknowledged() {
     .unwrap();
     f.start().await;
     f.send(&tx(id)).await;
-    f.wait_point().await;
+    let mut events = f.wait_streaming().await;
+    // Прерывание идёт после настоящего потока, а не вместо него.
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::Text,
+                ..
+            }
+        )),
+        "streaming must be observed before the interrupt: {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AdapterEvent::BlockDelta { append, .. } if !append.is_empty())),
+        "streaming text must be observed before the interrupt: {events:?}"
+    );
     assert!(matches!(
         tokio::time::timeout(WAIT, f.adapter.interrupt())
             .await
             .unwrap(),
         adapter::InterruptOutcome::Acknowledged
     ));
-    let events = f.finish().await;
+    events.extend(f.finish().await);
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AdapterEvent::RunFinished {
+                input_command_id,
+                end: adapter::RunEnd::Interrupted,
+                ..
+            } if *input_command_id == id
+        )),
+        "the aborted result ends the interrupted run: {events:?}"
+    );
     assert!(!events.iter().any(|e| matches!(
         e,
         AdapterEvent::BlockStarted {
