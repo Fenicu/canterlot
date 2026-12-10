@@ -200,6 +200,8 @@ pub struct CodexAdapter {
     pending_instructions: Option<PendingInstructions>,
     /// Записи «что видел тред»: нет — дом canterlot не определить, адаптер без записей.
     seen: Option<SeenStore>,
+    /// Хаб согласовал нативный форк: только тогда отдаём точки разреза.
+    fork_at: bool,
     /// Эфемерный форк бокового чата: свой id на каждый запуск, записей не оставляет.
     ephemeral_thread: bool,
     codex_home: Option<CodexHome>,
@@ -327,6 +329,7 @@ impl CodexAdapter {
             codex_home: None,
             pending_instructions: None,
             seen: None,
+            fork_at: false,
             ephemeral_thread: false,
             isolate_mcp: false,
             delegate_mcp: Vec::new(),
@@ -1241,7 +1244,8 @@ impl CodexAdapter {
                     model.as_deref(),
                     &approval,
                     &sandbox,
-                ) {
+                ) || !thread::configured_sandbox_matches(&effective.sandbox, &self.owner)
+                {
                     tracing::warn!(
                         kind = "codex_branch_fork_mismatch",
                         "the forked thread is not the requested branch"
@@ -1250,7 +1254,9 @@ impl CodexAdapter {
                 }
                 // 0.172 не применяет developerInstructions на форке: инструкции ветки
                 // доедут служебным блоком первого хода, а «видел» запишет его приём.
-                self.queue_unseen_instructions(&fork.parent_native_id);
+                // Сверяем запись самого ребёнка: запись источника могла обновиться после
+                // разреза, и тогда пресет ветки потерялся бы вместе с отброшенным ходом.
+                self.queue_unseen_instructions(&effective.thread_id);
                 (effective, true)
             } else {
                 // Форк наследует историю родителя: сверяется запись родителя.
@@ -2295,7 +2301,13 @@ impl Adapter for CodexAdapter {
     }
 
     fn fork_cut(&self, command_id: Uuid) -> Option<String> {
-        self.outbox.turn_of(command_id)
+        self.fork_at
+            .then(|| self.outbox.turn_of(command_id))
+            .flatten()
+    }
+
+    fn set_fork_at(&mut self, enabled: bool) {
+        self.fork_at = enabled;
     }
 
     fn supports_goals(&self) -> bool {
@@ -2380,6 +2392,11 @@ impl Adapter for CodexAdapter {
                 return Err(AdapterError::StartFailed("cli_not_found"));
             }
             Err(version::VersionError::BelowMinimum(_)) => {
+                // Ниже общего порога CLI форк всё равно невозможен, но ветка ещё может
+                // уйти текстом: отказ форка даёт ей запасной путь, `cli_too_old` — нет.
+                if spec.fork.as_ref().is_some_and(|fork| fork.is_branch()) {
+                    return Err(AdapterError::ForkFailed);
+                }
                 return Err(AdapterError::StartFailed("cli_too_old"));
             }
             Err(version::VersionError::Timeout) => {

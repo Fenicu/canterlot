@@ -368,6 +368,30 @@ pub fn thread_fork_at_params(
     Value::Object(params)
 }
 
+/// Поля `workspace-write`, заданные конфигурацией владельца, должны совпасть с ответом:
+/// одного имени режима мало, иначе форк с другими `writableRoots` или `networkAccess`
+/// выглядел бы тем же, что просили.
+pub fn configured_sandbox_matches(sandbox: &Value, owner: &OwnerDefaults) -> bool {
+    if sandbox_mode_name(sandbox) != Some("workspace-write") {
+        return true;
+    }
+    let Some(configured) = owner.sandbox_workspace_write.as_ref() else {
+        return true;
+    };
+    [
+        ("writable_roots", "writableRoots"),
+        ("network_access", "networkAccess"),
+        ("exclude_tmpdir_env_var", "excludeTmpdirEnvVar"),
+        ("exclude_slash_tmp", "excludeSlashTmp"),
+    ]
+    .into_iter()
+    .all(|(toml, schema)| {
+        configured
+            .get(toml)
+            .is_none_or(|expected| sandbox.get(schema) == Some(expected))
+    })
+}
+
 /// Ответ форка ветки должен быть тем ребёнком, которого просили. Иначе хаб уже считает
 /// ветку нативной, а продолжится чужая сессия или другая политика: отказ до передачи
 /// отдаёт ветку тексту.
@@ -630,5 +654,37 @@ mod fork_at_params_tests {
             fork_policy(PermissionMode::ReadOnly, &owner),
             ("on-request".into(), "read-only".into())
         );
+    }
+
+    #[test]
+    fn configured_workspace_details_must_survive_the_fork() {
+        let owner = owner_defaults_from(&serde_json::json!({
+            "config": {
+                "sandbox_mode": "workspace-write",
+                "sandbox_workspace_write": {
+                    "writable_roots": ["/srv/keep"],
+                    "network_access": true
+                }
+            }
+        }));
+        let same = serde_json::json!({
+            "type": "workspaceWrite",
+            "writableRoots": ["/srv/keep"],
+            "networkAccess": true
+        });
+        assert!(configured_sandbox_matches(&same, &owner));
+        // Другой корень или сеть — уже не та политика, что задал владелец.
+        let other_root = serde_json::json!({
+            "type": "workspaceWrite",
+            "writableRoots": ["/srv/whole"],
+            "networkAccess": true
+        });
+        assert!(!configured_sandbox_matches(&other_root, &owner));
+        let other_network = serde_json::json!({
+            "type": "workspaceWrite",
+            "writableRoots": ["/srv/keep"],
+            "networkAccess": false
+        });
+        assert!(!configured_sandbox_matches(&other_network, &owner));
     }
 }

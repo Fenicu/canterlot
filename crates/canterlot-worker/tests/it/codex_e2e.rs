@@ -86,6 +86,13 @@ def branch_replay(params):
     def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
     before = sha(src)
     hist = json.loads(src.read_text())
+    # Опущенное поле CLI унаследовал бы от источника: двойник подставляет его значения,
+    # чтобы запуск без явной политики или каталога не прошёл проверку ответа.
+    for key, fallback in (('cwd', hist.get('cwd')),
+                          ('approvalPolicy', hist.get('approvalPolicy')),
+                          ('sandbox', hist.get('sandbox'))):
+        if not params.get(key) and fallback is not None:
+            params[key] = fallback
     kept = []; found = False
     for turn in hist.get('turns',[]):
         if turn.get('id') == cut:
@@ -1249,6 +1256,7 @@ async fn retried_input_found_in_a_finished_turn_finishes_at_once_and_queue_moves
                 "turn": {"id": "turn-next", "status": "completed", "items": []}},
         })));
         let mut fake = Fake::new(lines);
+        fake.adapter.set_fork_at(true);
         fake.start().await;
         let retry = Transmission {
             command_id: command,
@@ -4190,12 +4198,28 @@ async fn a_branch_fork_carries_the_instructions_in_the_first_delivery() {
     evidence.extend(turn_exchange(10, "thread-branch", "turn-branch"));
     let mut fake = Fake::with_home(evidence);
     fork_version(&fake.dir);
+    let preset_id = Uuid::now_v7();
+    // Источник увидел тот же пресет уже после разреза: запись источника не должна
+    // подавить блок ветки, ведь отброшенный ход до ребёнка не дошёл.
+    std::fs::create_dir_all(fake.dir.path().join("codex-home-threads")).unwrap();
+    std::fs::write(
+        fake.dir
+            .path()
+            .join("codex-home-threads/thread-source.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "mode": "preset",
+            "preset_id": preset_id,
+            "revision": 4,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
     fake.spec.native_conversation_id = None;
     fake.spec.permission_mode = "bypass".into();
     fake.spec.instructions = canterlot_worker::adapter::InstructionSpec {
         mode: canterlot_worker::adapter::InstructionMode::Preset,
         text: "BRANCH-INSTRUCTIONS".into(),
-        preset_id: Some(Uuid::now_v7()),
+        preset_id: Some(preset_id),
         revision: 4,
         title: "branch".into(),
     };
@@ -4261,27 +4285,31 @@ async fn a_branch_fork_in_owner_mode_passes_the_owner_policy_explicitly() {
 }
 
 /// Версия CLI могла смениться после `Hello`: слишком старый форк — отказ до передачи.
+/// Ниже общего порога CLI обычный старт дал бы `cli_too_old`, но ветка ещё может уйти
+/// текстом, поэтому отказ всё равно типизированный форк.
 #[tokio::test]
 async fn a_branch_fork_with_an_old_cli_is_a_fork_failure() {
-    let mut fake = Fake::new(fork_handshake("thread-branch"));
-    std::fs::write(fake.dir.path().join("version"), "codex-cli 0.171.0").unwrap();
-    fake.spec.native_conversation_id = None;
-    fake.spec.permission_mode = "bypass".into();
-    fake.spec.fork = Some(ForkSpec {
-        parent_native_id: "thread-source".into(),
-        cut: Some("turn-of-N".into()),
-        side_mcp: false,
-    });
-    let result = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
-        .await
-        .expect("start must finish");
-    assert!(
-        matches!(
-            result,
-            Err(canterlot_worker::adapter::AdapterError::ForkFailed)
-        ),
-        "{result:?}"
-    );
+    for version in ["codex-cli 0.171.0", "codex-cli 0.160.0"] {
+        let mut fake = Fake::new(fork_handshake("thread-branch"));
+        std::fs::write(fake.dir.path().join("version"), version).unwrap();
+        fake.spec.native_conversation_id = None;
+        fake.spec.permission_mode = "bypass".into();
+        fake.spec.fork = Some(ForkSpec {
+            parent_native_id: "thread-source".into(),
+            cut: Some("turn-of-N".into()),
+            side_mcp: false,
+        });
+        let result = tokio::time::timeout(WAIT, fake.adapter.start(&fake.spec, &fake.group))
+            .await
+            .expect("start must finish");
+        assert!(
+            matches!(
+                result,
+                Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+            ),
+            "{version}: {result:?}"
+        );
+    }
 }
 
 /// Отказ до передачи, если сервер вернул не того ребёнка: чужой id, каталог, модель
@@ -4334,6 +4362,30 @@ async fn a_branch_in_another_worktree_keeps_history_before_the_cut() {
         let source = fake.dir.path().join("source-copy");
         std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("policy"), source_mode).unwrap();
+        // Политика источника не должна унаследоваться: двойник подставит её, если ветка
+        // не назовёт свои значения, а проверка ответа это увидит.
+        let (source_approval, source_sandbox) = if source_mode == "bypass" {
+            ("never", "danger-full-access")
+        } else {
+            ("on-request", "read-only")
+        };
+        std::fs::write(
+            fake.dir.path().join("source-history.json"),
+            json!({
+                "threadId": "thread-source",
+                "cwd": source.to_string_lossy(),
+                "approvalPolicy": source_approval,
+                "sandbox": source_sandbox,
+                "turns": [
+                    {"id": "turn-1", "text": "ALPHA"},
+                    {"id": "turn-2", "text": "BRAVO"},
+                    {"id": "turn-of-N", "text": "N"},
+                    {"id": "turn-4", "text": "LATER"},
+                ],
+            })
+            .to_string(),
+        )
+        .unwrap();
         let source_file = fake.dir.path().join("source-history.json");
         let original = std::fs::read(&source_file).unwrap();
         fake.spec.native_conversation_id = None;
@@ -4482,6 +4534,7 @@ async fn branch_restarted_after_acceptance_resumes_the_child_and_never_forks_aga
     lines.extend(turn_exchange(12, "thread-branch", "turn-of-Next"));
     let mut fake = Fake::new(lines);
     fork_version(&fake.dir);
+    fake.adapter.set_fork_at(true);
     fake.spec.permission_mode = "bypass".into();
     fake.spec.fork = Some(ForkSpec {
         parent_native_id: "thread-source".into(),
