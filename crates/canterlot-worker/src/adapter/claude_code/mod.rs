@@ -91,6 +91,10 @@ pub struct ClaudeCodeAdapter {
     /// Рецепт форка израсходован: ввод исполнения мог уйти ребёнку, перезапуск
     /// продолжает его родную сессию. Ставится по журналу сопровождения и приёмом.
     recipe_spent: bool,
+    /// Хаб согласовал нативный форк: только тогда собираем точки разреза.
+    fork_at: bool,
+    /// Рабочий каталог источника ветки: там лежит запись для форка.
+    source_workdir: Option<PathBuf>,
     /// Точки разреза принятых вводов: `parentUuid` записи сообщения в родной сессии.
     cuts: HashMap<Uuid, String>,
     /// Строки stdout, дочитанные во время остановки CLI: разбор ждёт конца дочитывания.
@@ -162,6 +166,8 @@ impl ClaudeCodeAdapter {
             fork_parent: None,
             fork_cut: None,
             recipe_spent: false,
+            fork_at: false,
+            source_workdir: None,
             cuts: HashMap::new(),
             drained: Vec::new(),
             eof: false,
@@ -770,7 +776,7 @@ impl ClaudeCodeAdapter {
     /// Запомнить точку разреза принятого ввода: `parentUuid` его записи в родной сессии.
     /// Запись уже лежит в файле к моменту доказательства доставки.
     fn record_cut(&mut self, command_id: Uuid) {
-        if self.cuts.contains_key(&command_id) {
+        if !self.fork_at || self.cuts.contains_key(&command_id) {
             return;
         }
         if let Some(cut) = self.transcript_parent(&command_id.to_string()) {
@@ -820,21 +826,42 @@ impl ClaudeCodeAdapter {
         fork: &ForkSpec,
     ) -> Result<String, AdapterError> {
         let cut = fork.cut.as_deref().unwrap_or_default();
-        let path = match crate::machine::claude_history::find_transcript(
+        let config = self.config_dir();
+        // Сначала точные каталоги: рабочий каталог ветки, затем записанный каталог
+        // источника (соседняя рабочая копия живёт под своим слагом). Чужой проект с тем
+        // же id CLI не предпочёл бы, а неоднозначность среди чужих — отказ.
+        let exact = crate::machine::claude_history::transcript(
             &workdir.to_string_lossy(),
-            &self.config_dir(),
+            &config,
             &fork.parent_native_id,
-        ) {
-            crate::machine::claude_history::TranscriptLookup::Found(path) => path,
-            crate::machine::claude_history::TranscriptLookup::Missing
-            | crate::machine::claude_history::TranscriptLookup::Ambiguous => {
-                tracing::warn!(
-                    kind = "claude_branch_source_missing",
-                    reason = "not_found",
-                    "the branch source transcript is not available"
-                );
-                return Err(AdapterError::ForkFailed);
-            }
+        )
+        .or_else(|| {
+            self.source_workdir.as_deref().and_then(|source| {
+                crate::machine::claude_history::transcript(
+                    &source.to_string_lossy(),
+                    &config,
+                    &fork.parent_native_id,
+                )
+            })
+        });
+        let path = match exact {
+            Some(path) => path,
+            None => match crate::machine::claude_history::find_transcript(
+                &workdir.to_string_lossy(),
+                &config,
+                &fork.parent_native_id,
+            ) {
+                crate::machine::claude_history::TranscriptLookup::Found(path) => path,
+                crate::machine::claude_history::TranscriptLookup::Missing
+                | crate::machine::claude_history::TranscriptLookup::Ambiguous => {
+                    tracing::warn!(
+                        kind = "claude_branch_source_missing",
+                        reason = "not_found",
+                        "the branch source transcript is not available"
+                    );
+                    return Err(AdapterError::ForkFailed);
+                }
+            },
         };
         if !crate::machine::claude_history::contains_uuid(&path, cut) {
             tracing::warn!(
@@ -1603,11 +1630,44 @@ impl Adapter for ClaudeCodeAdapter {
     }
 
     fn fork_cut(&self, command_id: Uuid) -> Option<String> {
-        self.cuts.get(&command_id).cloned()
+        self.fork_at
+            .then(|| self.cuts.get(&command_id).cloned())
+            .flatten()
+    }
+
+    fn set_fork_at(&mut self, enabled: bool) {
+        self.fork_at = enabled;
+    }
+
+    fn set_source_workdir(&mut self, workdir: Option<PathBuf>) {
+        self.source_workdir = workdir;
     }
 
     fn retire_fork_recipe(&mut self) {
         self.recipe_spent = true;
+    }
+
+    /// Смена инструкций на первом вводе ветки: перезапуск нужен до намерения передачи,
+    /// пока рецепт цел. Иначе процесс поднялся бы `--resume` ребёнка, у которого ещё нет
+    /// записи, и записанный `q4b` отказ потерял бы первый ввод.
+    async fn prepare_transmission(
+        &mut self,
+        input: &Transmission,
+        group: &dyn Containment,
+    ) -> Result<(), &'static str> {
+        let Some(change) = input
+            .settings
+            .as_ref()
+            .filter(|change| process::needs_restart(&self.instructions, change))
+        else {
+            return Ok(());
+        };
+        // Фоновая работа держит перезапуск до своего конца; к первой передаче ветки
+        // её ещё нет, а отложенная смена безопасна: ход уже оставит запись.
+        if self.background_busy() {
+            return Ok(());
+        }
+        self.restart_for_instructions(change, group).await
     }
 
     fn supports_goals(&self) -> bool {
@@ -1703,6 +1763,14 @@ impl Adapter for ClaudeCodeAdapter {
                     && version::supports_prompt_suggestions(&found);
             }
             Err(e) => {
+                // Форк проверяется раньше общего порога CLI: ниже него ветка ещё может
+                // уйти текстом, и хаб должен увидеть окончательный отказ форка, а не
+                // обычный `cli_too_old`, который текстовый повтор тоже не поднимет.
+                if spec.fork.as_ref().is_some_and(|fork| fork.is_branch())
+                    && matches!(e, version::VersionError::BelowMinimum(_))
+                {
+                    return Err(AdapterError::ForkFailed);
+                }
                 return Err(AdapterError::StartFailed(match e {
                     version::VersionError::NotFound => "cli_not_found",
                     version::VersionError::BelowMinimum(_) => "cli_too_old",
@@ -2196,6 +2264,21 @@ mod fork_cut_tests {
         assert_eq!(parent_of_command(&path, "first"), None);
         // Чужой команды в записи нет.
         assert_eq!(parent_of_command(&path, "third"), None);
+    }
+
+    #[test]
+    fn cuts_are_reported_only_with_the_negotiated_bit() {
+        let mut adapter = ClaudeCodeAdapter::new(
+            ClaudeCodeConfig::default(),
+            PathBuf::from("/tmp/exec"),
+            Duration::from_secs(1),
+        );
+        let command = Uuid::now_v7();
+        adapter.cuts.insert(command, "cut".into());
+        // Старый хаб бита не прислал: точку не собираем и не отдаём.
+        assert_eq!(adapter.fork_cut(command), None);
+        adapter.set_fork_at(true);
+        assert_eq!(adapter.fork_cut(command), Some("cut".into()));
     }
 
     #[test]

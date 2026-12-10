@@ -2163,6 +2163,10 @@ impl Supervisor {
                 .parent()
                 .map(|dir| dir.join(".cli-versions.json"))
         }));
+        adapter.set_fork_at(start.fork_at_v1);
+        adapter.set_source_workdir(
+            (!start.source_workdir.is_empty()).then(|| PathBuf::from(&start.source_workdir)),
+        );
         if start.isolate_mcp && !adapter.isolates_mcp() {
             self.fail_start("mcp_isolation_unsupported")?;
             return self.begin_stop(StopCause::StartFailed, false);
@@ -2770,6 +2774,22 @@ impl Supervisor {
             let merge_branches = std::mem::take(&mut input.merge_branches);
             if let Some(adapter) = self.adapter.as_ref()
                 && let Err(reason) = adapter.validate_transmission(&transmission)
+            {
+                input.state = InputState::Done;
+                self.record(Body::InputRejected(InputRejected {
+                    command_id: key.0.to_string(),
+                    dispatch_attempt: key.1,
+                    reason: reason.into(),
+                }))?;
+                continue;
+            }
+            // Смена инструкций, требующая нового процесса, готовится до намерения:
+            // рецепт форка ещё цел, и перезапуск снова форкает источник. После намерения
+            // рецепт израсходован, и `--resume` ребёнка без записи уже не поднялся бы.
+            if let Some(adapter) = self.adapter.as_mut()
+                && let Err(reason) = adapter
+                    .prepare_transmission(&transmission, &*self.containment)
+                    .await
             {
                 input.state = InputState::Done;
                 self.record(Body::InputRejected(InputRejected {
@@ -4780,6 +4800,15 @@ mod tests {
             self.state.lock().unwrap().calls.push("retire");
         }
 
+        async fn prepare_transmission(
+            &mut self,
+            _input: &Transmission,
+            _group: &dyn Containment,
+        ) -> Result<(), &'static str> {
+            self.state.lock().unwrap().calls.push("prepare");
+            Ok(())
+        }
+
         async fn start(
             &mut self,
             _spec: &StartSpec,
@@ -6525,8 +6554,12 @@ mod tests {
         queue_owner(&mut supervisor);
         supervisor.try_transmit().await.unwrap();
         // Намерение передачи уже в журнале: даже если байты не ушли, доказать это нельзя,
-        // и перезапуск не вправе форкнуть источник второй раз.
-        assert_eq!(state.lock().unwrap().calls, ["retire", "transmit"]);
+        // и перезапуск не вправе форкнуть источник второй раз. Смена инструкций при этом
+        // готовится раньше намерения, пока рецепт ещё цел.
+        assert_eq!(
+            state.lock().unwrap().calls,
+            ["prepare", "retire", "transmit"]
+        );
     }
 
     #[tokio::test]

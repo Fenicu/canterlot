@@ -3845,3 +3845,67 @@ async fn a_branch_killed_after_acceptance_delivers_the_prompt_once() {
         "the receipt was not written before the kill: {bodies:?}"
     );
 }
+
+/// Смена инструкций в первом вводе ветки: перезапуск готовится до намерения передачи,
+/// пока рецепт цел, и снова форкает источник. `--resume` ребёнка до первого хода CLI
+/// отверг бы: записи у него ещё нет (проба q4b).
+#[tokio::test]
+async fn the_first_branch_instruction_change_restarts_as_the_same_fork() {
+    let fake = branch_fake(&[
+        r#"[{"type":"command_lifecycle","command_uuid":"@input","state":"started"},{"type":"result","subtype":"success","is_error":false,"user_message_uuids":["@input"]}]"#,
+    ]);
+    std::fs::write(fake.path().join("resume-guard"), "1").unwrap();
+    let mut harness = branch_harness(&fake, &[]).await;
+    harness.attach_and_ship(0).await;
+    start_branch(&mut harness).await;
+    let up::Msg::CliStarted(started) = harness
+        .next_message(|message| matches!(message, up::Msg::CliStarted(_)))
+        .await
+    else {
+        unreachable!()
+    };
+    let id = Uuid::now_v7();
+    let mut command = harness.command(id, 1, "the prompt", 1);
+    if let Some(Kind::DeliverInput(input)) = command.kind.as_mut() {
+        input.settings = Some(SettingsOverride {
+            instructions: Some(Instructions {
+                mode: "preset".into(),
+                text: "BRANCH-PRESET".into(),
+                preset_id: Uuid::nil().to_string(),
+                revision: 1,
+                title: "Пресет".into(),
+            }),
+            ..Default::default()
+        });
+    }
+    harness.deliver_command(command).await;
+    harness
+        .wait_records("first branch input accepted", |bodies| {
+            bodies.iter().any(
+                |body| matches!(body, Body::InputAccepted(fact) if fact.command_id == id.to_string()),
+            )
+        })
+        .await;
+    assert!(
+        !fake.path().join("resume-guard-refused").exists(),
+        "the restart resumed a child without a transcript"
+    );
+    let args: Vec<String> =
+        serde_json::from_str(&fs::read_to_string(fake.path().join("args.json")).unwrap()).unwrap();
+    let resume = args
+        .iter()
+        .position(|arg| arg == "--resume")
+        .expect("--resume");
+    assert!(
+        args[resume + 1].ends_with(&format!("{BRANCH_SOURCE}.jsonl")),
+        "the parent is forked again: {}",
+        args[resume + 1]
+    );
+    assert!(args.iter().any(|arg| arg == "--fork-session"));
+    let session = args
+        .iter()
+        .position(|arg| arg == "--session-id")
+        .expect("--session-id");
+    assert_eq!(args[session + 1], started.native_conversation_id);
+    harness.shutdown().await;
+}

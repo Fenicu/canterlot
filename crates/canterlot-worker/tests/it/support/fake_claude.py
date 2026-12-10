@@ -15,6 +15,19 @@ if '--version' in sys.argv:
     print(v); sys.exit(1 if v=='failed' else 0)
 (d/'args.json').write_text(json.dumps(sys.argv[1:]))
 (d/'connectors.json').write_text(json.dumps(os.environ.get('ENABLE_CLAUDEAI_MCP_SERVERS')))
+# Двойник может требовать записанную беседу для `--resume`: так ведёт себя CLI, пока
+# ребёнок нативной ветки не получил первый ввод (проба q4b). Запрос без форка к
+# несохранённому id — отказ, а не тихий запуск.
+if (d/'resume-guard').exists() and '--resume' in sys.argv and '--fork-session' not in sys.argv:
+    rid=sys.argv[sys.argv.index('--resume')+1]
+    if rid.startswith('/'):
+        saved=pathlib.Path(rid).is_file()
+    else:
+        cfg=pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR') or (pathlib.Path.home()/'.claude'))
+        saved=bool([p for p in (cfg/'projects').glob('*/'+rid+'.jsonl') if p.is_file()])
+    if not saved:
+        (d/'resume-guard-refused').write_text('1')
+        sys.exit(2)
 # Нативная ветка: разыграть историю источника до разреза. CLI ищет запись по машине,
 # но воркер передаёт абсолютный путь; id оставлен запасным путём для проб.
 def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()

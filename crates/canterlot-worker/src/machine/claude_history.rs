@@ -144,9 +144,10 @@ pub fn find_transcript(workdir: &str, config_dir: &Path, id: &str) -> Transcript
     found.map_or(TranscriptLookup::Missing, TranscriptLookup::Found)
 }
 
-/// Есть ли в записи сообщение с этим uuid: `--resume-session-at` режет по uuid записи,
-/// поэтому одной ссылки `parentUuid` на пропавшую запись мало. Битые строки
-/// пропускаются, как и при чтении превью.
+/// Есть ли в активной записи сообщение с этим uuid: `--resume-session-at` режет по uuid
+/// записи, поэтому одной ссылки `parentUuid` на пропавшую запись мало. Сжатие оставляет
+/// прежние строки в файле, но за точкой `compact_boundary` они уже не в активной цепочке:
+/// такая точка не годится. Битые строки пропускаются, как и при чтении превью.
 pub fn contains_uuid(path: &Path, uuid: &str) -> bool {
     let Ok(uuid) = Uuid::parse_str(uuid) else {
         return false;
@@ -157,18 +158,27 @@ pub fn contains_uuid(path: &Path, uuid: &str) -> bool {
     };
     let mut reader = BufReader::new(file);
     let mut line = String::new();
+    let mut seen = false;
     loop {
         line.clear();
         match reader.read_line(&mut line) {
-            Ok(0) => return false,
+            Ok(0) => return seen,
             Ok(_) => {}
             Err(_) => return false,
         }
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        // Граница сжатия начинает активную часть записи: всё, что выше, осталось в файле,
+        // но вне цепочки, которую продолжит CLI.
+        if value.get("type").and_then(Value::as_str) == Some("system")
+            && value.get("subtype").and_then(Value::as_str) == Some("compact_boundary")
+        {
+            seen = false;
+            continue;
+        }
         if value.get("uuid").and_then(Value::as_str) == Some(needle.as_str()) {
-            return true;
+            seen = true;
         }
     }
 }
@@ -481,5 +491,31 @@ mod tests {
         );
         let broken = dir.join(format!("{other}.jsonl"));
         assert!(!contains_uuid(&broken, &ghost));
+    }
+
+    #[test]
+    fn a_cut_before_a_compaction_boundary_is_not_active() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root
+            .path()
+            .join("projects")
+            .join(project_slug("/srv/project"));
+        let id = Uuid::now_v7().to_string();
+        let before = Uuid::now_v7().to_string();
+        let boundary = Uuid::now_v7().to_string();
+        let after = Uuid::now_v7().to_string();
+        history_file(
+            &dir,
+            &id,
+            &[
+                &format!(r#"{{"type":"user","uuid":"{before}"}}"#),
+                &format!(r#"{{"type":"system","subtype":"compact_boundary","uuid":"{boundary}"}}"#),
+                &format!(r#"{{"type":"user","uuid":"{after}"}}"#),
+            ],
+        );
+        let path = dir.join(format!("{id}.jsonl"));
+        // Строка до границы осталась в файле, но активная цепочка начинается после неё.
+        assert!(!contains_uuid(&path, &before));
+        assert!(contains_uuid(&path, &after));
     }
 }

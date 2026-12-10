@@ -4104,20 +4104,24 @@ async fn branch_restarted_after_acceptance_before_init_resumes_the_child() {
 }
 
 /// Версия CLI могла смениться после `Hello`: слишком старый форк — отказ до передачи.
+/// Ниже общего порога CLI обычный старт дал бы `cli_too_old`, но ветка ещё может уйти
+/// текстом, поэтому отказ всё равно типизированный форк.
 #[tokio::test]
 async fn a_branch_fork_with_an_old_cli_is_a_fork_failure() {
-    let mut fake = branch_fake(vec![]);
-    source_transcript(&fake);
-    std::fs::write(fake.dir.path().join("version"), "2.1.311").unwrap();
-    branch_spec(&mut fake, BRANCH_SOURCE);
-    let result = branch_start(&mut fake).await;
-    assert!(
-        matches!(
-            result,
-            Err(canterlot_worker::adapter::AdapterError::ForkFailed)
-        ),
-        "{result:?}"
-    );
+    for version in ["2.1.311", "2.1.300"] {
+        let mut fake = branch_fake(vec![]);
+        source_transcript(&fake);
+        std::fs::write(fake.dir.path().join("version"), version).unwrap();
+        branch_spec(&mut fake, BRANCH_SOURCE);
+        let result = branch_start(&mut fake).await;
+        assert!(
+            matches!(
+                result,
+                Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+            ),
+            "{version}: {result:?}"
+        );
+    }
 }
 
 /// Нет записи источника — отказ до первой доставки, а не сбой на первом вводе.
@@ -4158,6 +4162,34 @@ async fn a_branch_fork_without_the_cut_in_the_transcript_is_a_fork_failure() {
     );
 }
 
+/// Точка до границы сжатия осталась в файле, но уже не в активной цепочке: без факта
+/// сжатия в хабе предпроверка всё равно отказывает до передачи.
+#[tokio::test]
+async fn a_branch_fork_before_a_compaction_boundary_is_a_fork_failure() {
+    let mut fake = branch_fake(vec![]);
+    let mut lines = transcript_lines();
+    lines.push(json!({
+        "type": "system",
+        "subtype": "compact_boundary",
+        "uuid": Uuid::now_v7().to_string()
+    }));
+    write_transcript(
+        &branch_config(&fake),
+        "/srv/source-copy",
+        BRANCH_SOURCE,
+        &lines,
+    );
+    branch_spec(&mut fake, BRANCH_SOURCE);
+    let result = branch_start(&mut fake).await;
+    assert!(
+        matches!(
+            result,
+            Err(canterlot_worker::adapter::AdapterError::ForkFailed)
+        ),
+        "{result:?}"
+    );
+}
+
 /// Один и тот же id в двух чужих проектах: CLI не выбрал бы однозначно, поэтому ветка
 /// идёт текстом.
 #[tokio::test]
@@ -4184,6 +4216,28 @@ async fn a_branch_fork_with_an_ambiguous_source_transcript_is_a_fork_failure() {
         ),
         "{result:?}"
     );
+}
+
+/// Соседняя рабочая копия источника и чужая копия с тем же id: записанный каталог
+/// источника решает, CLI не выбирал бы между чужими проектами.
+#[tokio::test]
+async fn a_branch_prefers_the_recorded_source_workdir_over_a_foreign_duplicate() {
+    let mut fake = branch_fake(vec![]);
+    let config = branch_config(&fake);
+    let source = write_transcript(&config, "/srv/source", BRANCH_SOURCE, &transcript_lines());
+    write_transcript(&config, "/srv/two", BRANCH_SOURCE, &transcript_lines());
+    branch_spec(&mut fake, BRANCH_SOURCE);
+    fake.adapter
+        .set_source_workdir(Some(PathBuf::from("/srv/source")));
+    let started = branch_start(&mut fake).await.expect("start");
+    assert!(started.fresh_fork);
+    let args: Vec<String> = serde_json::from_value(recorded(&fake, "args.json").await).unwrap();
+    let resume = args.iter().position(|x| x == "--resume").unwrap();
+    assert_eq!(args[resume + 1], source.to_string_lossy());
+    fake.adapter
+        .close(CloseMode::Force, &fake.group)
+        .await
+        .unwrap();
 }
 
 /// Абсолютный путь к записи принимается вместо id и не переводится в поиск по машине.
