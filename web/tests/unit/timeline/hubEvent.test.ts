@@ -196,7 +196,7 @@ test('reminder_lines_are_quiet', () => {
 });
 
 test('branch_fallback_names_the_reason_in_russian', () => {
-  const line = eventLine({ kind: 'branch_fallback', branch_fallback: true }, '');
+  const line = eventLine({ kind: 'branch_fallback' } as never, '');
   expect(line).toBe(`Ветка продолжена текстом: ${branchStartReasonLabel('fork_failed')}`);
   expect(line).not.toContain('branch_fallback');
 });
