@@ -125,6 +125,50 @@ describe("chat/ChatHeader", () => {
     expect(subtitle.textContent).toBe("Codex · GPT-6.1 Sol · workstation");
   });
 
+  it("an idle session names its live background job without starting a turn", () => {
+    const target = show(
+      chatWith({
+        activity: { state: "idle", evidence: { last_turn_at: at(-5) } },
+        execution: null,
+        jobs: { waiting: 0, preparing: 0, running: 1, collecting: 0, title: "сборка" },
+      }),
+    );
+    const line = target.querySelector<HTMLElement>('[data-role="header-jobs"]')!;
+    expect(plain(line.textContent)).toBe("В фоне: сборка");
+    // Вторичная строка не подменяет состояние сессии и не делает её работающей.
+    const meta = target.querySelector<HTMLElement>('[data-role="header-meta"]')!;
+    expect(plain(meta.textContent)).toContain("Codex · GPT-6.1 Sol · workstation");
+    expect(target.querySelector('[data-role="header-meta"] .state-chip')?.classList.contains("live")).toBe(false);
+  });
+
+  it("a question keeps its primary status when a job also runs", () => {
+    const target = show(
+      chatWith({
+        activity: { state: "waiting_for_user", evidence: { question: "Выбрать ветку" } },
+        execution: { state: "running", live: true },
+        jobs: { waiting: 1, preparing: 0, running: 0, collecting: 0 },
+      }),
+    );
+    const meta = target.querySelector<HTMLElement>('[data-role="header-meta"]')!;
+    expect(plain(meta.textContent)).toContain("Ждёт ответа");
+    expect(plain(target.querySelector('[data-role="header-jobs"]')?.textContent)).toBe("В очереди: 1");
+  });
+
+  it("a long job title stays one truncated line and does not push the header actions", () => {
+    const title = "Полная пересборка и проверка всех пакетов рабочего пространства вместе с интеграционными тестами второй машины";
+    const target = show(
+      chatWith({
+        activity: { state: "idle", evidence: { last_turn_at: at(-5) } },
+        execution: null,
+        jobs: { waiting: 0, preparing: 0, running: 1, collecting: 0, title },
+      }),
+    );
+    const line = target.querySelector<HTMLElement>('[data-role="header-jobs"]')!;
+    expect(line.textContent).toBe(`В фоне: ${title}`);
+    expect(line.className).toContain("job-line");
+    expect(target.querySelector<HTMLElement>('[aria-label="Меню сессии"]')).not.toBeNull();
+  });
+
   it("parent_route_nudge_and_limits_are_not_rows_of_the_header", () => {
     const target = show(delegated(), { parentTitle: "Кантерлот", providers: [limits("codex", 400)] });
     const header = target.querySelector<HTMLElement>(".chat-header")!;

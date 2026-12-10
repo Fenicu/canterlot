@@ -86,6 +86,19 @@ describe("снимок тёплого чата", () => {
     expect(chat.interrupt).toBeNull();
   });
 
+  it("сводка задач приходит снимком и событием, не добавляя строку ленты", () => {
+    const chat = chatOf();
+    snapshot(chat, { jobs: { waiting: 2, preparing: 1, running: 1, collecting: 0 } });
+    expect(chat.jobs).toEqual({ waiting: 2, preparing: 1, running: 1, collecting: 0 });
+    const before = chat.timeline.entries.length;
+    apply(chat, ev("session_jobs_changed", { conversation_id: CONV, jobs: { waiting: 0, preparing: 1, running: 0, collecting: 1 } }, "2"));
+    expect(chat.jobs).toEqual({ waiting: 0, preparing: 1, running: 0, collecting: 1 });
+    expect(chat.timeline.entries.length).toBe(before);
+    expect(chat.activity).toBeNull();
+    apply(chat, ev("session_jobs_changed", { conversation_id: CONV, jobs: { waiting: 0, preparing: 0, running: 0, collecting: 0 } }, "3"));
+    expect(chat.jobs).toEqual({ waiting: 0, preparing: 0, running: 0, collecting: 0 });
+  });
+
   it("запрос, закрытый вдали от чата, уходит из открытых", () => {
     const chat = chatOf();
     snapshot(chat, { open_requests: [permission("r1"), permission("r2")] });

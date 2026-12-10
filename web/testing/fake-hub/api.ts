@@ -16,6 +16,7 @@ import type { SecretRequestAnswer, SecretRequestView } from '../../src/lib/reque
 import type { FakeHub } from './hub';
 import type { BlobRequest } from './range';
 import type { components } from '../../src/lib/api/generated/openapi.js';
+import { sessionJobs } from './jobs';
 import { parseCron } from '../../src/lib/screens/settings/schedules.js';
 
 type PresetSummary = components['schemas']['PresetSummary'];
@@ -1582,6 +1583,7 @@ export class FakeHubApi {
 			open_requests,
 			todos: [...todos.values()].sort((a, b) => Number(a.lane_block_id !== null) - Number(b.lane_block_id !== null)),
 			background: [...background.values()],
+			jobs: sessionJobs(this, id),
 			routine_reports: [...(this.routineReports.get(id)?.values() ?? [])],
 			context
 		};
@@ -1799,7 +1801,7 @@ export class FakeHubApi {
 		return {
 			counts: this.counts,
 			groups: this.groups,
-			items: [...this.list.values()],
+			items: [...this.list.values()].map((item) => ({ ...item, jobs: sessionJobs(this, item.id) })),
 			limits: this.limits,
 			truncated: this.truncated,
 			presets: this.presetList(),

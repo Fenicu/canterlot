@@ -41,6 +41,7 @@
 	import MuteMenu from '#lib/screens/sessions/MuteMenu.svelte';
 	import { limitResetAt } from '#lib/screens/sessions/snooze.js';
 	import { heldQueueAction, heldQueueLine } from '#lib/screens/sessions/heldQueue.js';
+	import { sessionJobsText } from '#lib/screens/sessions/sessionJobs.js';
 
 	interface DetailLike {
 		title?: string;
@@ -211,6 +212,7 @@
 		now,
 		pending
 	));
+	const jobLine = $derived(sessionJobsText(chat.jobs));
 	const harnessTitle = $derived(detail?.harness?.title || 'Claude Code');
 	const machineName = $derived(detail?.machine?.name || 'workstation');
 	const provider = $derived(detail?.harness?.provider || 'claude');
@@ -393,6 +395,9 @@
 					<span class="skeleton" style:width="var(--bar-74)"></span>
 				{/if}
 			</div>
+			{#if jobLine}
+				<p class="header-status job-line" role="status" data-role="header-jobs" title={jobLine}>{jobLine}</p>
+			{/if}
 			{#if goal && goalStateView}
 				<button type="button" class="goal-row" data-role="goal-state-line" data-tone={goalStateView.tone}
 					aria-label={`Цель: ${goal.objective}. ${goalStateView.text}`} onclick={onOpenGoal}>
@@ -838,6 +843,13 @@
 	}
 	.header-error {
 		color: var(--danger);
+	}
+	/* Задача в фоне — вторичная строка: полное название обрезается, контролы не двигаются. */
+	.job-line {
+		color: var(--accent-link);
+		overflow: hidden;
+		text-overflow: ellipsis;
+		white-space: nowrap;
 	}
 	.login-action {
 		margin: 0 var(--gutter) var(--s2);

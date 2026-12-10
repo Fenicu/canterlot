@@ -74,3 +74,52 @@ describe('rowLine', () => {
     expect(rowLine(item, NOW, { title: catalogTitle(item, machine) }).who).toBe('DeepSeek V4.1');
   });
 });
+
+
+describe('rowLine with session jobs', () => {
+  const jobs = (patch: Partial<NonNullable<ListRow['jobs']>> = {}) => ({
+    waiting: 0,
+    preparing: 0,
+    running: 0,
+    collecting: 0,
+    ...patch
+  });
+
+  it('shows one running job by its display title instead of the idle preview', () => {
+    const line = rowLine(row({ jobs: jobs({ running: 1, title: 'сборка' }) }), NOW);
+    expect(line).toEqual({ who: 'Opus', text: 'В фоне: сборка', tone: 'accent', live: false, preview: false });
+    // Задача переживает конец процесса: «процесс не запущен» её не прячет.
+    const gone = rowLine(
+      row({ jobs: jobs({ running: 1 }), activity: { state: 'idle', evidence: { last_turn_at: '2026-11-12T11:00:00.000Z', process_alive: false } } }),
+      NOW
+    );
+    expect(gone.text).toBe('Выполняется задание');
+  });
+
+  it('summarizes mixed jobs by state and does not call waiting work running', () => {
+    expect(rowLine(row({ jobs: jobs({ running: 1, waiting: 2 }) }), NOW).text).toBe('Выполняется: 1 · В очереди: 2');
+    expect(rowLine(row({ jobs: jobs({ waiting: 1, preparing: 1, collecting: 1 }) }), NOW).text).toBe('В очереди: 1 · Готовится: 1 · Завершается: 1');
+    expect(rowLine(row({ jobs: jobs({ title: 'сборка' }) }), NOW).text).toBe('Готово: тесты зелёные');
+  });
+
+  it('keeps a higher-priority state first and appends the job summary', () => {
+    const waiting = rowLine(
+      row({ jobs: jobs({ running: 1, title: 'сборка' }), activity: { state: 'waiting_for_user', evidence: { question: '2 варианта' } } }),
+      NOW
+    );
+    expect(waiting).toMatchObject({ text: 'Ждёт ответа · 2 варианта · В фоне: сборка', tone: 'warning', preview: false });
+    const failed = rowLine(row({ jobs: jobs({ waiting: 1 }), activity: { state: 'failed', evidence: { reason: 'process_exited' } } }), NOW);
+    expect(failed.text).toMatch(/^Сбой: .* · В очереди: 1$/);
+    expect(failed.tone).toBe('danger');
+  });
+
+  it('keeps the harness background count next to the job line', () => {
+    const line = rowLine(
+      row({ jobs: jobs({ running: 1, title: 'сборка' }), activity: { state: 'idle', evidence: { last_turn_at: '2026-11-12T11:00:00.000Z', background_work: 2 } } }),
+      NOW
+    );
+    expect(line.text).toBe('В фоне: сборка · 2 фоновые');
+    // Без задач на месте прежняя строка фоновой работы харнесса не меняется.
+    expect(rowLine(row({ activity: { state: 'idle', evidence: { last_turn_at: '2026-11-12T11:00:00.000Z', background_work: 2 } } }), NOW).text).toBe('Ожидает сообщения · 2 фоновые');
+  });
+});

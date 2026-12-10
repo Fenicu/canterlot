@@ -69,6 +69,8 @@ export interface ListRow {
   effort: string;
   permission_mode: string;
   activity: ListActivity;
+  /** Незавершённые задачи на месте этого разговора; `undefined` у старого хаба. */
+  jobs?: components["schemas"]["SessionJobsView"];
   unread_count: number;
   queue: { queued: number; pause_reasons: unknown[]; hold_reasons: unknown[] };
   crunch: { enabled: boolean };
@@ -313,6 +315,13 @@ export class ListStore {
     }
     if (kind === "bookmark_changed" && event.kind === "bookmark_changed") {
       for (const fn of this.#onBookmark) fn(event.payload);
+      return;
+    }
+    if (kind === "session_jobs_changed" && event.kind === "session_jobs_changed") {
+      const row = this.items.get(event.payload.conversation_id);
+      if (!row) return;
+      row.jobs = event.payload.jobs;
+      this.items.set(row.id, { ...row });
       return;
     }
     if (kind === "derived_changed" && event.kind === "derived_changed") {

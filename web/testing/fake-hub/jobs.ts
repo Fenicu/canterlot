@@ -5,8 +5,37 @@ import type { FakeHubApi } from './api';
 import type { FakeHub } from './hub';
 
 export type FakeJob = components['schemas']['JobView'];
+export type FakeSessionJobs = components['schemas']['SessionJobsView'];
 
 const TERMINAL = new Set(['succeeded', 'failed', 'timed_out', 'canceled', 'lost']);
+const WAITING = new Set(['waiting_runner', 'queued', 'dispatched', 'waiting_lease', 'retry_pending']);
+
+/** Сводка незавершённых задач разговора, как её считает хаб: терминальные не входят. */
+export function sessionJobs(api: FakeHubApi, conversationId: string): FakeSessionJobs {
+  const summary: FakeSessionJobs = { waiting: 0, preparing: 0, running: 0, collecting: 0 };
+  const titles: string[] = [];
+  for (const job of api.jobs.values()) {
+    if (job.conversation_id !== conversationId || TERMINAL.has(job.state)) continue;
+    if (WAITING.has(job.state)) summary.waiting += 1;
+    else if (job.state === 'staging') summary.preparing += 1;
+    else if (job.state === 'running') {
+      summary.running += 1;
+      titles.push(job.title?.trim() ?? '');
+    } else if (job.state === 'collecting') summary.collecting += 1;
+  }
+  const total = summary.waiting + summary.preparing + summary.running + summary.collecting;
+  const title = total === 1 && summary.running === 1 ? titles[0] : '';
+  if (title) summary.title = title;
+  return summary;
+}
+
+/** Как хаб: сводка уходит и в разговор, и в список владельца. */
+function emitSessionJobs(hub: FakeHub, api: FakeHubApi, job: FakeJob): void {
+  if (!job.conversation_id) return;
+  const payload = { conversation_id: job.conversation_id, jobs: sessionJobs(api, job.conversation_id) };
+  hub.append(`conversation:${job.conversation_id}`, { kind: 'session_jobs_changed', conversation_id: job.conversation_id, payload });
+  hub.append('conversations', { kind: 'session_jobs_changed', conversation_id: job.conversation_id, payload });
+}
 
 /** Задача на машине `machine` (`null` — раннер ещё не выбран); без правок — поставленная в очередь команда. Лежит в `api.jobs`. */
 export function seedJob(api: FakeHubApi, machine: { id: string; name: string } | null, patch: Partial<FakeJob> = {}, log = ''): FakeJob {
@@ -55,6 +84,7 @@ export function changeJob(hub: FakeHub, api: FakeHubApi, id: string, patch: Part
   if (TERMINAL.has(next.state) && !next.finished_at) next.finished_at = new Date().toISOString();
   api.jobs.set(id, next);
   hub.append('machines', { kind: 'job_changed', payload: { job: next } });
+  emitSessionJobs(hub, api, next);
   hub.flush();
   return next;
 }

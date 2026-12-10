@@ -52,6 +52,7 @@ import { TodosModel, type TodoList } from "./todos.svelte";
 import type { components } from "#lib/api/generated/openapi.js";
 import { RoutineReportsModel, type RoutineReport } from "#lib/routines/reports.js";
 import { turnIsLive } from "#lib/composer/sendRules.js";
+import type { SessionJobs } from "#lib/screens/sessions/sessionJobs.js";
 
 export interface HistoryBlock {
   kind: "block";
@@ -289,6 +290,7 @@ export interface SnapshotData {
   open_requests?: unknown[];
   todos?: TodoList[];
   background?: BackgroundTask[];
+  jobs?: SessionJobs | null;
   routine_reports?: RoutineReport[];
 }
 
@@ -429,6 +431,8 @@ export class ChatStore {
     this.background.facts(this.execution === null || executionLive(this.execution)),
   );
   activity = $state<Record<string, unknown> | null>(null);
+  /** Незавершённые задачи на месте этого разговора: своя сводка, не активность харнесса. */
+  jobs = $state<SessionJobs | null>(null);
   /** Последний известный расход контекста; `null` — данных нет, индикатор скрыт. */
   context = $state<{ tokens: number; window: number | null } | null>(null);
   settings = $state<{
@@ -1174,6 +1178,11 @@ export class ChatStore {
     }
     if (event.kind === "background_work_changed") {
       this.background.apply(event.payload.tasks);
+      return;
+    }
+    // Сводка задач — вторичное состояние: она не входит в ленту и не начинает ход.
+    if (event.kind === "session_jobs_changed") {
+      if (event.payload.conversation_id === this.id) this.jobs = event.payload.jobs;
       return;
     }
     // Пока страница хвоста в пути, события ленты ждут её; остальное состояние живёт сразу.
@@ -2071,6 +2080,7 @@ export class ChatStore {
     void this.loadSecretRequests().catch(() => undefined);
     if (data.todos) this.todos.ingestSnapshot(data.todos);
     if (data.background) this.background.ingestSnapshot(data.background);
+    if (data.jobs !== undefined) this.jobs = data.jobs ?? null;
     if (data.routine_reports) this.routineReports.ingestSnapshot(data.routine_reports);
     if (data.context !== undefined)
       this.context = data.context
