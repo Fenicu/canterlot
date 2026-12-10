@@ -1,6 +1,7 @@
 pub mod control;
 pub mod dispatch;
 pub mod receipts;
+pub mod repeated_failure;
 pub mod submit;
 
 pub use submit::{
@@ -39,6 +40,13 @@ pub(crate) struct LockedQueue {
     pub(crate) closed: bool,
     pub(crate) pause_reasons: Json<Vec<PauseReason>>,
     pub(crate) hold_reasons: Json<Vec<HoldReason>>,
+    /// Серия одинаковых отказов: подпись, сколько подряд и какой конец хода её
+    /// выставил. Живёт здесь, потому что приём конца хода уже держит очередь.
+    pub(crate) failure_signature: Option<String>,
+    pub(crate) failure_count: i32,
+    pub(crate) failure_run_command: Option<Uuid>,
+    pub(crate) failure_finish_count: i32,
+    pub(crate) failure_finish_ms: i64,
     run_slot: String,
     run_slot_input_id: Option<Uuid>,
     run_slot_attempt: Option<i32>,

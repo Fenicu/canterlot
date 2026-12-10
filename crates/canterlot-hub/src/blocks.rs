@@ -562,3 +562,29 @@ pub async fn read_text(conn: &mut PgConnection, block_id: Uuid) -> Result<String
     sqlx::query_scalar("select case when state = 'streaming' then coalesce((select string_agg(text, '' order by seq) from block_chunks where block_id = $1), '') else content end from blocks where block_id = $1")
         .bind(block_id).fetch_one(conn).await
 }
+
+/// Текст последнего блока ошибки хода. По нему хаб отличает повтор одного отказа от
+/// нового: категория у разных ошибок бывает общей. Пусто — блока не было (старый
+/// воркер или адаптер без блока ошибки).
+pub async fn last_error_text(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    input_command_id: Uuid,
+) -> Result<String, sqlx::Error> {
+    sqlx::query_scalar(
+        "select coalesce(
+           (select case when b.state = 'streaming'
+                        then coalesce((select string_agg(ch.text, '' order by ch.seq)
+                                       from block_chunks ch where ch.block_id = b.block_id), '')
+                        else b.content end
+              from blocks b
+             where b.conversation_id = $1 and b.input_command_id = $2 and b.kind = 'error'
+             order by b.created_seq desc nulls last, b.block_id desc
+             limit 1),
+           '')",
+    )
+    .bind(conversation_id)
+    .bind(input_command_id)
+    .fetch_one(conn)
+    .await
+}

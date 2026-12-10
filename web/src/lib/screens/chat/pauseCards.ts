@@ -1,4 +1,4 @@
-import { compactionLabel, failureLabel, freeLimitText, providerLabel } from "#lib/format/labels.js";
+import { compactionLabel, failureLabel, freeLimitText, pauseReasonLabel, providerLabel } from "#lib/format/labels.js";
 import { untilText } from "#lib/format/countdown.js";
 import { fmt } from "#lib/format/ru.js";
 import { originLabel } from "#lib/timeline/origin.js";
@@ -149,7 +149,12 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
   const effectiveLive = ctx.liveExecution && !hasNoLiveExecutionHold;
   const hasPauses = q.pause_reasons.length > 0;
   const run: CardAction = { id: "run", label: runLabel(ctx.turnRecorded, ctx.rewinding) };
-  const forward: CardAction[] = ctx.executionOwnerLost
+  const blockedForward =
+    ctx.executionOwnerLost ||
+    q.pause_reasons.some(
+      (reason) => reason.reason === "restore_pending" || reason.reason === "context_exhausted",
+    );
+  const forward: CardAction[] = blockedForward
     ? []
     : [
         effectiveLive
@@ -319,6 +324,18 @@ export function pauseHoldCards(q: QueueView, ctx: PauseCardsContext): Card[] {
               : effectiveLive
                 ? live
                 : resume,
+        });
+        break;
+      }
+      case "repeated_failure": {
+        cards.push({
+          key: "pause:repeated_failure",
+          tone: "danger",
+          title: `Очередь остановлена: ${pauseReasonLabel("repeated_failure")}`,
+          body: [
+            "Сообщения ждут в очереди. Проверьте причину и продолжите: следующее сообщение владельца тоже снимает остановку.",
+          ],
+          actions: forward,
         });
         break;
       }

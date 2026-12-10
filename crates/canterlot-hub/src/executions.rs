@@ -33,6 +33,9 @@ pub enum ExecutionError {
     /// Служебный разговор облачных карточек не принимает сообщений и ходов.
     #[error("system conversation")]
     SystemConversation,
+    /// Вход провайдера модели потерян: старт и продолжение отказывают, пока воркер не снимет пометку.
+    #[error("harness auth required")]
+    HarnessAuthRequired,
     #[error("worktree already removed")]
     WorktreeRemoved,
     /// Запуску Codex нужна песочница (`read_only` или боковая копия), а на машине она не
@@ -375,6 +378,48 @@ pub async fn start_in_tx_with_native(
     native_override: Option<&str>,
     fork: Option<&ForkRecipe>,
 ) -> Result<StartedExecution, ExecutionError> {
+    start_in_tx_with_native_impl(
+        conn,
+        owner_id,
+        conversation_id,
+        correlation_id,
+        native_override,
+        fork,
+        false,
+    )
+    .await
+}
+
+/// Продолжение после входа OpenCode: пометка потерянного входа могла ещё не сойти с
+/// отчёта воркера, но вход уже завершён, и это право даёт именно он.
+pub(crate) async fn start_held_for_login_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<StartedExecution, ExecutionError> {
+    start_in_tx_with_native_impl(
+        conn,
+        owner_id,
+        conversation_id,
+        correlation_id,
+        None,
+        None,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_in_tx_with_native_impl(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    correlation_id: Uuid,
+    native_override: Option<&str>,
+    fork: Option<&ForkRecipe>,
+    allow_lost_login: bool,
+) -> Result<StartedExecution, ExecutionError> {
     let found: Option<(String, Uuid, String)> = sqlx::query_as(
         "select c.harness, c.machine_id, m.role from conversations c join machines m on m.id = c.machine_id
          where c.id=$1 and c.owner_id=$2 and c.trashed_at is null",
@@ -435,6 +480,20 @@ pub async fn start_in_tx_with_native(
     .ok_or(ExecutionError::ConversationNotFound)?;
     use sqlx::Row;
     let machine_id: Uuid = row.try_get("machine_id")?;
+    // Пометка потерянного входа проверяется под очередью: HTTP мог прочитать её до
+    // ожидания, а сообщение владельца запускает исполнение вообще без HTTP-проверки.
+    // Продолжение после завершённого входа — исключение: право даёт сам вход.
+    if !allow_lost_login
+        && crate::opencode_login::model_auth_required_in_tx(
+            &mut *conn,
+            machine_id,
+            &row.try_get::<String, _>("harness")?,
+            &row.try_get::<String, _>("model")?,
+        )
+        .await?
+    {
+        return Err(ExecutionError::HarnessAuthRequired);
+    }
     let preset_ref: String = row.try_get("instruction_profile")?;
     let preset_revision: Option<i64> = row.try_get("instruction_preset_revision")?;
     // Сессия, созданная без старта, закрепляет версию первым запуском, а не созданием.
@@ -553,6 +612,11 @@ pub async fn start_in_tx_with_native(
         generation,
         command_id: Uuid::now_v7(),
     };
+    // Только теперь отказов больше не будет: серия отказов прежнего процесса к новому
+    // не относится. До этой точки отказ оставляет её как была.
+    crate::delivery::repeated_failure::reset_streak_in_tx(conn, &mut queue)
+        .await
+        .map_err(ExecutionError::Db)?;
     // Любой запуск заменяет отложенный. Раз тот ждал, паузы, объяснённые остановкой машины,
     // снимаются вместе с ним: иначе вопрос, ради которого будили, остался бы в очереди.
     let deferred = sqlx::query(

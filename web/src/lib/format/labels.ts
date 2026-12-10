@@ -174,6 +174,25 @@ export function failureLabel(value: Value): string {
   return lookup(FAILURES, value) ?? "причина неизвестна";
 }
 
+/** Короткая причина остановки очереди: одна строка для шапки, списка и карточки. */
+const PAUSES: Record<string, string> = {
+  user_stop: "вы остановили работу",
+  fatal_error: "ошибка агента",
+  repeated_failure: "одна и та же ошибка повторилась три раза подряд",
+  process_exited: "процесс агента завершился",
+  limit_reached: "достигнут лимит провайдера",
+  unconfirmed_delivery: "приём сообщения не подтверждён",
+  owner_lost: "потерян владелец исполнения",
+  restore_pending: "ждёт сверки после восстановления",
+  hibernated: "сессия усыплена",
+  session_stuck: "один и тот же отказ провайдера подряд",
+  context_exhausted: "исчерпан контекст",
+};
+
+export function pauseReasonLabel(value: Value): string {
+  return lookup(PAUSES, value) ?? "очередь остановлена";
+}
+
 const COMPACTION: Record<string, string> = {
   requested: "Контекст сжимается",
   failed: "Сжатие не удалось",

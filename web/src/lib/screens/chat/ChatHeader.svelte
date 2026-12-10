@@ -40,6 +40,7 @@
 	import SnoozeMenu from '#lib/screens/sessions/SnoozeMenu.svelte';
 	import MuteMenu from '#lib/screens/sessions/MuteMenu.svelte';
 	import { limitResetAt } from '#lib/screens/sessions/snooze.js';
+	import { heldQueueAction, heldQueueLine } from '#lib/screens/sessions/heldQueue.js';
 
 	interface DetailLike {
 		title?: string;
@@ -275,6 +276,13 @@
 	const isLive = $derived(chat.execution
 		? (chat.execution as { live?: boolean; state?: string }).live ?? ['created', 'starting', 'running', 'stopping'].includes((chat.execution as { state?: string }).state ?? '')
 		: false);
+	// Остановленная очередь называется одной строкой вместе с причиной: «Ждут N сообщений · …».
+	const failure = $derived(chat.activity as { state?: string; evidence?: { reason?: string } } | null);
+	const failureOutcome = $derived(
+		failure?.state === 'failed' ? (failure.evidence?.reason ?? null) : null,
+	);
+	const heldLine = $derived(heldQueueLine(chat.queue, failureOutcome));
+	const heldAction = $derived(heldQueueAction(chat.queue, isLive));
 
 	const stopping = $derived(controlBusy(`stop:${chat.id}:false`));
 	const hasUserStop = $derived(chat.queue.pause_reasons.some((p) => (p as { reason?: string })?.reason === 'user_stop'));
@@ -328,6 +336,12 @@
 		} catch (err: unknown) {
 			actionFailed(err, 'Не удалось продолжить очередь');
 		}
+	}
+
+	/** «Продолжить» у строки остановленной очереди: живое исполнение продолжает очередь, мёртвое запускается заново. */
+	async function handleHeldResume() {
+		if (heldAction === 'continue') await handleContinueQueue();
+		else if (heldAction === 'resume') await handleRun();
 	}
 
 	let menuButton = $state<HTMLButtonElement | null>(null);
@@ -455,6 +469,15 @@
 		<p class="header-status muted-line" role="status" data-notifications-muted>
 			<Icon name="bellOff" />
 			<span>Без уведомлений</span>
+		</p>
+	{/if}
+
+	{#if heldLine}
+		<p class="header-status held-line" role="status" data-held-queue>
+			<span>{heldLine}</span>
+			{#if heldAction}
+				<button type="button" class="continue-held" onclick={() => void handleHeldResume()}>Продолжить</button>
+			{/if}
 		</p>
 	{/if}
 
@@ -829,6 +852,16 @@
 	.muted-line { display: flex; align-items: center; gap: var(--s3); }
 	.muted-line :global(svg) { width: var(--icon-small); height: var(--icon-small); color: var(--muted); }
 	.unsnooze {
+		min-height: var(--target);
+		padding-inline: var(--s3);
+		border-radius: var(--radius-sm);
+		background: var(--transparent);
+		color: var(--accent-link);
+		font-size: var(--fs-meta);
+	}
+	/* Остановленная очередь: строка и «Продолжить» в одну линию, на узком экране переносятся. */
+	.held-line { display: flex; align-items: center; gap: var(--s3); flex-wrap: wrap; color: var(--warning); }
+	.continue-held {
 		min-height: var(--target);
 		padding-inline: var(--s3);
 		border-radius: var(--radius-sm);

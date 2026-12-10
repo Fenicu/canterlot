@@ -16,6 +16,7 @@
   import VendorAvatar from '#lib/vendors/VendorAvatar.svelte';
   import { VENDOR_TITLES, vendorOf } from '#lib/vendors/vendor.js';
   import { catalogTitle, onlineMachines, rowLine } from './rowText';
+  import { heldQueueLine } from './heldQueue';
   import { snoozedUntil } from './snooze';
 
   let {
@@ -61,6 +62,8 @@
   });
   const stamp = $derived(stampTs !== null ? fmt.messageTime(stampTs, today) : '');
   const queued = $derived(item.queue?.queued ?? 0);
+  // Остановленная очередь уже названа второй строкой: счётчик +N её бы повторил.
+  const heldQueue = $derived(heldQueueLine(item.queue) !== null);
   const snoozedAt = $derived(snoozedUntil(item, now));
   const modelNote = $derived([item.harness.title, resolvedModelLabel(item.model, item.model_resolved), item.machine.name, modelAliasNote(item.model, item.model_resolved)].filter(Boolean).join(' · '));
   // Пробел в конце собирается в скрипте: Svelte срезает его у края элемента.
@@ -122,7 +125,7 @@
         {#if item.notifications_muted}
           <span class="muted" data-notifications-muted><span class="sr-only">Без уведомлений</span><Icon name="bellOff" /></span>
         {/if}
-        {#if queued > 0}
+        {#if queued > 0 && !heldQueue}
           <span class="queued" data-queued><span class="sr-only">В очереди сообщений: {queued}</span><span aria-hidden="true">+{queued}</span></span>
         {/if}
         {#if item.pinned}

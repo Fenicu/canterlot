@@ -1003,6 +1003,7 @@ pub async fn continue_queue_in_tx(
         });
     let outcome = ContinueOutcome { removed, remaining };
     queue.pause_reasons.0 = outcome.remaining.clone();
+    crate::delivery::repeated_failure::reset_streak_in_tx(conn, &mut queue).await?;
     queue
         .save(conn, &queue.slot()?, None, correlation_id)
         .await?;

@@ -1422,6 +1422,19 @@ impl Ingest {
                             )
                             .await
                             .map_err(pilot_error)?;
+                            // Третий одинаковый отказ подряд останавливает выдачу:
+                            // следующий ввод получил бы тот же отказ.
+                            crate::delivery::repeated_failure::on_turn_end_in_tx(
+                                conn,
+                                &run,
+                                parse_id(&f.input_command_id)?,
+                                f.end,
+                                &f.error_category,
+                                i64::try_from(f.machine_time_ms).unwrap_or(i64::MAX),
+                                correlation,
+                            )
+                            .await
+                            .map_err(pilot_error)?;
                         }
                         // Сжатие не переживает свой ход: граница пришла бы раньше итога,
                         // значит открытый эпизод оборван (прерывание без ошибки в итоге).

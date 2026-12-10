@@ -1061,10 +1061,12 @@ async fn create_in_tx(
                 | PauseReason::ProcessExited
                 | PauseReason::FatalError
                 | PauseReason::SessionStuck { .. }
+                | PauseReason::RepeatedFailure
                 | PauseReason::ContextExhausted { .. }
         )
     });
     let resumed = paused != queue.pause_reasons.0.len();
+    crate::delivery::repeated_failure::reset_streak_in_tx(conn, &mut queue).await?;
     let live = executions::live(&mut *conn, conversation_id).await?;
     if let Some((execution_id, generation, state)) = live {
         retire(conn, &mut queue, (execution_id, generation, state), REWOUND).await?;

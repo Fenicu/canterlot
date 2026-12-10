@@ -51,8 +51,12 @@ mod file_probe;
 mod git_facts;
 #[path = "it/held_delivery.rs"]
 mod held_delivery;
+#[path = "it/held_queue_resume.rs"]
+mod held_queue_resume;
 #[path = "it/instructions.rs"]
 mod instructions;
+#[path = "it/repeated_failure.rs"]
+mod repeated_failure;
 
 #[path = "it/free_tier.rs"]
 mod free_tier;

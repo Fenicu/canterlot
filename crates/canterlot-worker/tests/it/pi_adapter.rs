@@ -1681,8 +1681,25 @@ async fn failed_turn_finishes_then_awaits_input() {
         bench.transmit(&bench.input("Fail")).await,
         TransmitOutcome::Accepted(_)
     ));
-    let (end, _) = bench.until_finished().await;
+    let (end, events) = bench.until_finished().await;
     assert_eq!(end, RunEnd::Failed);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockStarted {
+                kind: BlockKind::Error,
+                ..
+            }
+        )),
+        "the terminal Pi failure is an error block: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            AdapterEvent::BlockFinal { text, .. } if text.contains("Ошибка Pi: boom")
+        )),
+        "{events:?}"
+    );
     bench.expect_awaiting_input().await;
     bench.close().await;
 }

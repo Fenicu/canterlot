@@ -780,6 +780,7 @@ impl From<ExecutionError> for ApiError {
             ExecutionError::ConversationClosed => ApiError::new(ErrorCode::ConversationClosed),
             ExecutionError::MachineIsRunner => ApiError::new(ErrorCode::MachineIsRunner),
             ExecutionError::SystemConversation => ApiError::new(ErrorCode::SystemConversation),
+            ExecutionError::HarnessAuthRequired => ApiError::new(ErrorCode::HarnessAuthRequired),
             ExecutionError::WorktreeRemoved => ApiError::new(ErrorCode::WorktreeRemoved),
             ExecutionError::CodexSandboxUnavailable => {
                 ApiError::new(ErrorCode::CodexSandboxUnavailable)

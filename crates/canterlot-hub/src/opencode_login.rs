@@ -935,12 +935,24 @@ pub async fn model_auth_required(
     harness: &str,
     model: &str,
 ) -> Result<bool, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    model_auth_required_in_tx(&mut conn, machine, harness, model).await
+}
+
+/// То же под уже взятой транзакцией: старт проверяет пометку входа на сериализованной
+/// границе, а не только в HTTP перед ней.
+pub async fn model_auth_required_in_tx(
+    conn: &mut sqlx::PgConnection,
+    machine: Uuid,
+    harness: &str,
+    model: &str,
+) -> Result<bool, sqlx::Error> {
     let marks: Option<Value> = sqlx::query_scalar(
         "select auth_required from machine_harnesses where machine_id=$1 and harness=$2",
     )
     .bind(machine)
     .bind(harness)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some(marks) = marks else {
         return Ok(false);

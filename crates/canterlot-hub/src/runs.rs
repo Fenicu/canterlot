@@ -272,8 +272,18 @@ pub async fn finish_in_tx(
     if let Some(provider) = provider {
         lock_provider_runs(conn, provider, &account, started).await?;
     }
-    let changed=sqlx::query("update runs set finished_at=started_at+($2::bigint * interval '1 millisecond'),duration_ms=$2,outcome=$7,error_category=nullif($8,''),last_block_seq=(select max(created_seq) from blocks where conversation_id=(select conversation_id from runs where input_command_id=$1)),context_tokens=$3,context_window_tokens=$4,weekly_after_permille=(select weekly_used_permille from provider_limits where provider=runs.provider and account=runs.account),exact=exact and $5,git=coalesce($6,git),forced_close=false,working_ms=null,finish_count=finish_count+1 where input_command_id=$1 and (finished_at is null or forced_close)")
-        .bind(command).bind(duration).bind(number(fact.context_tokens)?).bind(number(fact.context_window_tokens)?).bind(now - at <= EXACT_WINDOW).bind(git_json(fact)?).bind(outcome_of(fact.end)).bind(&fact.error_category).execute(&mut *conn).await?.rows_affected();
+    // Подпись отказа — из категории и текста блока ошибки этого хода. Блок закрыт
+    // раньше конца хода, поэтому читается здесь; без блока остаётся категория.
+    let error_signature = if outcome_of(fact.end) == Some("failed") {
+        let text = crate::blocks::last_error_text(conn, run.conversation_id, command).await?;
+        // Ни категории, ни текста — сравнивать нечего: старый воркер без обоих полей.
+        (!fact.error_category.is_empty() || !text.trim().is_empty())
+            .then(|| crate::delivery::repeated_failure::signature(&fact.error_category, &text))
+    } else {
+        None
+    };
+    let changed=sqlx::query("update runs set finished_at=started_at+($2::bigint * interval '1 millisecond'),duration_ms=$2,outcome=$7,error_category=nullif($8,''),error_signature=$9,last_block_seq=(select max(created_seq) from blocks where conversation_id=(select conversation_id from runs where input_command_id=$1)),context_tokens=$3,context_window_tokens=$4,weekly_after_permille=(select weekly_used_permille from provider_limits where provider=runs.provider and account=runs.account),exact=exact and $5,git=coalesce($6,git),forced_close=false,working_ms=null,finish_count=finish_count+1 where input_command_id=$1 and (finished_at is null or forced_close)")
+        .bind(command).bind(duration).bind(number(fact.context_tokens)?).bind(number(fact.context_window_tokens)?).bind(now - at <= EXACT_WINDOW).bind(git_json(fact)?).bind(outcome_of(fact.end)).bind(&fact.error_category).bind(error_signature).execute(&mut *conn).await?.rows_affected();
     if changed == 0 {
         if fact.adopted {
             // Номер конца хода: задание продолжения, поставленное после прежнего конца,

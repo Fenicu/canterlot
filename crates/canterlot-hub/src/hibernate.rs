@@ -204,6 +204,7 @@ async fn candidates(pool: &PgPool) -> Result<Vec<Candidate>, sqlx::Error> {
                                or jsonb_array_length(q.hold_reasons)>0
                                or q.pause_reasons @> '[{"reason":"limit_reached"}]'::jsonb
                                or q.pause_reasons @> '[{"reason":"session_stuck"}]'::jsonb
+                               or q.pause_reasons @> '[{"reason":"repeated_failure"}]'::jsonb
                                or q.pause_reasons @> '[{"reason":"unconfirmed_delivery"}]'::jsonb))"#,
     )
     .bind(DEFAULT_IDLE_MINUTES)

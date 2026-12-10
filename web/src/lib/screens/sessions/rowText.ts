@@ -4,6 +4,7 @@ import { catalogModelTitle } from '#lib/format/modelResolution.js';
 import { modelShortName } from '#lib/vendors/vendor.js';
 import { waitFactsFromActivity } from '#lib/requests/waitCopy.js';
 import { activityLine, type Activity, type Tone } from './activityText';
+import { heldQueueLine } from './heldQueue';
 
 export interface RowLine {
   /** Короткое имя модели, с машиной, когда владельцу доступны несколько машин. */
@@ -41,6 +42,12 @@ export function rowLine(
   const line = activityLine(item.activity as Activity, { now, pending: waitFactsFromActivity(item.activity) });
   const model = modelShortName(item.model, item.model_resolved, context.title);
   const who = (context.machines ?? 1) > 1 ? `${model} · ${item.machine.name}` : model;
+  // Остановленная очередь важнее любого состояния процесса: сообщения ждут решения.
+  // Для терминального отказа исход (billing, вход) точнее общего «ошибка агента».
+  const failure = item.activity as Activity;
+  const outcome = failure.state === 'failed' ? failure.evidence?.reason : null;
+  const held = heldQueueLine(item.queue, outcome);
+  if (held) return { who, text: held, tone: 'warning', live: false, preview: false };
   const calm = item.activity.state === 'idle' && line.tone === 'default';
   // Простой без процесса гаснет как остановленная сессия и говорит об этом словами, а не превью.
   if (calm && (item.activity as Activity).evidence?.process_alive === false) {

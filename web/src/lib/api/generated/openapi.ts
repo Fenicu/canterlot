@@ -5916,6 +5916,9 @@ export interface components {
             /** @enum {string} */
             reason: "session_stuck";
         } | {
+            /** @enum {string} */
+            reason: "repeated_failure";
+        } | {
             compaction?: components["schemas"]["CompactionProgress"] | null;
             /** @enum {string} */
             reason: "context_exhausted";

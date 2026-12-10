@@ -46,6 +46,11 @@ pub const MAX_ATTEMPTS: usize = 3;
 const PAUSES_MINUTES: [i64; MAX_ATTEMPTS] = [1, 3, 10];
 /// Категории, после которых сессию имеет смысл продолжить самим.
 const RETRYABLE: [&str; 2] = ["overloaded", "server_error"];
+
+/// Временный отказ: его продолжает `continuations`, а не правило повторов.
+pub(crate) fn is_retryable(category: &str) -> bool {
+    RETRYABLE.contains(&category)
+}
 /// Машина без авторитетного ответа (хаб только что запущен, воркер ещё не сверился):
 /// задание ждёт столько раз по столько секунд, потом сдаётся.
 const MAX_WAITS: i64 = 10;
@@ -860,8 +865,13 @@ async fn resume_job_in_tx(
             .execute(&mut *conn)
             .await?;
         }
-        match crate::executions::start_held_in_tx(conn, facts.owner_id, target, correlation_id)
-            .await
+        match crate::executions::start_held_for_login_in_tx(
+            conn,
+            facts.owner_id,
+            target,
+            correlation_id,
+        )
+        .await
         {
             Ok(_) => {
                 // Старт оставил паузы как были: отказ входа снят, остальные причины — нет.

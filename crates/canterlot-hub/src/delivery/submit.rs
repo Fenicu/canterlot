@@ -757,6 +757,12 @@ async fn submit_attempt(
     if let Some(submitted) = lookup_submission(conn, req, hash).await? {
         return Ok(Attempt::Submitted(submitted));
     }
+    // Строку пары берём до очереди: запуск по сообщению владельца ждёт её без
+    // ожидания. Делаем это для любого сообщения владельца: решение о запуске
+    // принимается только под очередью, а порядок блокировок уже соблюдён.
+    if author == Author::Owner && req.origin.is_none() {
+        crate::executions::share_provider_in_tx(conn, req.owner_id, req.conversation_id).await?;
+    }
     let (input_seq, closed, machine_id): (i64, bool, Uuid) = sqlx::query_as(
         "select q.next_input_seq, q.closed, c.machine_id from queue_state q join conversations c on c.id = q.conversation_id where q.conversation_id = $1 and c.owner_id = $2 and c.trashed_at is null for update of q")
         .bind(req.conversation_id).bind(req.owner_id).fetch_optional(&mut *conn).await?.ok_or(SubmitError::ConversationNotFound)?;
@@ -864,6 +870,98 @@ async fn submit_attempt(
     .await?.rows_affected();
     if inserted == 0 {
         return Ok(Attempt::LostRace);
+    }
+    // Сообщение владельца — уже решение продолжить. Для отказов входа и подписки
+    // оно ещё и поднимает исполнение. Решение принимается только под очередью:
+    // раннее чтение могло устареть в обе стороны.
+    if author == Author::Owner && req.origin.is_none() {
+        let queue: super::LockedQueue =
+            sqlx::query_as("select * from queue_state where conversation_id = $1 for update")
+                .bind(req.conversation_id)
+                .fetch_one(&mut *conn)
+                .await?;
+        let only_account_stop = queue.pause_reasons.0.iter().all(|reason| {
+            matches!(
+                reason,
+                PauseReason::FatalError | PauseReason::RepeatedFailure
+            )
+        });
+        // Перепроверка под очередью: и терминальное состояние, и пометку входа
+        // проверяет сам запуск на этой же границе.
+        let account_stop =
+            crate::delivery::repeated_failure::account_stop_in_tx(conn, req.conversation_id)
+                .await?;
+        if account_stop && only_account_stop {
+            sqlx::query("savepoint owner_restart")
+                .execute(&mut *conn)
+                .await?;
+            let launched = crate::executions::start_held_in_tx(
+                conn,
+                req.owner_id,
+                req.conversation_id,
+                req.correlation_id,
+            )
+            .await;
+            match launched {
+                Ok(started) => {
+                    let mut queue: super::LockedQueue = sqlx::query_as(
+                        "select * from queue_state where conversation_id = $1 for update",
+                    )
+                    .bind(req.conversation_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    queue.pause_reasons.0.retain(|reason| {
+                        !matches!(
+                            reason,
+                            PauseReason::FatalError | PauseReason::RepeatedFailure
+                        )
+                    });
+                    crate::delivery::repeated_failure::reset_streak_in_tx(conn, &mut queue).await?;
+                    let slot = queue.slot()?;
+                    queue
+                        .save(conn, &slot, Some(started.execution_id), req.correlation_id)
+                        .await?;
+                    sqlx::query("release savepoint owner_restart")
+                        .execute(&mut *conn)
+                        .await?;
+                }
+                Err(crate::executions::ExecutionError::Db(error)) => {
+                    // Ошибка базы внутри необязательного запуска: откатываем только
+                    // его и отдаём ошибку наверх, не продолжая в отравленной транзакции.
+                    sqlx::query("rollback to savepoint owner_restart")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("release savepoint owner_restart")
+                        .execute(&mut *conn)
+                        .await?;
+                    return Err(error.into());
+                }
+                Err(error) => {
+                    // Доменный отказ (нет входа, убрана копия, занята пара): ввод
+                    // остаётся в очереди, паузы и серия — как были.
+                    sqlx::query("rollback to savepoint owner_restart")
+                        .execute(&mut *conn)
+                        .await?;
+                    sqlx::query("release savepoint owner_restart")
+                        .execute(&mut *conn)
+                        .await?;
+                    tracing::debug!(
+                        kind = "owner_input_resume_refused",
+                        conversation_id = %req.conversation_id,
+                        error = ?error,
+                        "owner message did not start the account-stopped session"
+                    );
+                }
+            }
+        } else {
+            // Запуска нет: снимаем только паузу одинаковых отказов, если она есть.
+            crate::delivery::repeated_failure::clear_in_tx(
+                conn,
+                req.conversation_id,
+                req.correlation_id,
+            )
+            .await?;
+        }
     }
     // Ввод владельца взводит отметку «ждёт ответа»: итог придёт один раз, когда
     // сессия осядет и ни один делегат уже не работает. Служебные вводы её не трогают.

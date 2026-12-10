@@ -44,8 +44,25 @@ describe('rowLine', () => {
     expect(rowLine(live, NOW)).toMatchObject({ text: 'Готово: тесты зелёные', preview: true });
   });
 
-  it('names the machine only when several are online', () => {
-    expect(rowLine(row(), NOW, { machines: 2 }).who).toBe('Opus · mini');
+  it('puts the stopped queue and its reason into the row line', () => {
+    const held = row({ queue: { queued: 2, pause_reasons: [{ reason: 'repeated_failure' }], hold_reasons: [] } });
+    expect(rowLine(held, NOW)).toMatchObject({
+      text: 'Ждут 2 сообщения · одна и та же ошибка повторилась три раза подряд',
+      tone: 'warning',
+      preview: false
+    });
+    const billing = row({
+      activity: { state: 'failed', evidence: { reason: 'provider_billing' } },
+      queue: { queued: 1, pause_reasons: [{ reason: 'limit_reached' }, { reason: 'fatal_error' }], hold_reasons: [] }
+    });
+    expect(rowLine(billing, NOW)).toMatchObject({
+      text: 'Ждёт 1 сообщение · подписка провайдера не оплачена или приостановлена: продлите её',
+      tone: 'warning',
+      preview: false
+    });
+  });
+
+  it('names the machine only when several are online', () => {    expect(rowLine(row(), NOW, { machines: 2 }).who).toBe('Opus · mini');
     const machines = [{ availability: 'ready' }, { availability: 'unavailable' }, { availability: 'degraded' }] as MachineRecord[];
     expect(onlineMachines(machines)).toBe(2);
   });

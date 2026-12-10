@@ -1247,8 +1247,12 @@ impl Translator {
     }
 
     fn warning(&mut self, text: String, out: &mut VecDeque<AdapterEvent>) {
+        self.notice(BlockKind::Warning, text, out);
+    }
+
+    fn notice(&mut self, kind: BlockKind, text: String, out: &mut VecDeque<AdapterEvent>) {
         let id = Uuid::now_v7();
-        out.push_back(self.started_event(id, BlockKind::Warning, None, None));
+        out.push_back(self.started_event(id, kind, None, None));
         out.push_back(AdapterEvent::BlockFinal {
             block_id: id,
             text,
@@ -1302,7 +1306,9 @@ impl Translator {
             }
             let mut text = format!("Ошибка Pi: {message}");
             text.truncate(text.floor_char_boundary(ERROR_TEXT_BYTES));
-            self.warning(text, out);
+            // Терминальный отказ — блок ошибки, а не уведомление: хаб берёт из него
+            // подпись отказа. Уведомления Pi остаются предупреждениями.
+            self.notice(BlockKind::Error, text, out);
         }
         self.finish_run(out, end);
     }
