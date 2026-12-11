@@ -34,6 +34,8 @@ TOOL_IMAGE = re.search(r"image: (python:\S+)", (d.HERE / "compose.test.yaml").re
 POSTGRES_IMAGE = re.search(r'postgres_image="(postgres:[^"]+)"',
                            (d.REPO / "scripts/compose/render.sh").read_text()).group(1)
 RELEASE_FILES = ("compose.yaml", "compose.grpc.yaml", "compose.sandbox.yaml", "compose.updater.yaml")
+# Всё, что сервер выпусков показывает и отдаёт; прочие файлы в каталог не попадают.
+RELEASE_PUBLIC = (*RELEASE_FILES, "env.example", "SHA256SUMS")
 # Случаи обновления по кнопке: общий стенд, локальный сервер выпусков и локальный реестр.
 UPDATER_CASES = (
     "updater_between_releases",
@@ -75,23 +77,68 @@ def header_version(path):
     return match.group(1) if match else None
 
 
+def write_public(path, text):
+    """Записать известный публичный файл, не трогая права и ссылки на его месте.
+
+    Временный файл создаётся рядом и заменяет путь целиком: символическая ссылка не
+    разыменовывается, а режим 0644 получает только новая копия проверки.
+    """
+    path = Path(path)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(temporary, 0o644)
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def publish_release(source, destination):
+    """Собрать публичную проекцию только известных файлов выпуска."""
+    source, destination = Path(source), Path(destination)
+    if source == destination:
+        raise Failure(f"public release source and destination are the same: {source}")
+    if destination.exists():
+        if destination.is_symlink() or not destination.is_dir() or any(destination.iterdir()):
+            raise Failure(f"public release directory is not empty: {destination}")
+    else:
+        destination.mkdir(parents=True)
+    os.chmod(destination, 0o755)
+    for name in RELEASE_PUBLIC:
+        path = source / name
+        if path.is_symlink() or not path.is_file():
+            raise Failure(f"release file is missing or a symlink: {path}")
+        write_public(destination / name, path.read_text())
+
+
 def write_sums(directory):
     """SHA256SUMS ровно по четырём файлам выпуска, как их проверяет обновлялка."""
     lines = []
     for name in RELEASE_FILES:
         digest = hashlib.sha256((Path(directory) / name).read_bytes()).hexdigest()
         lines.append(f"{digest}  {name}\n")
-    (Path(directory) / "SHA256SUMS").write_text("".join(lines))
+    write_public(Path(directory) / "SHA256SUMS", "".join(lines))
 
 
 def render_release(ctx, images, out, version, *, release):
     """Файлы выпуска из того же render.sh, что и настоящий: id или digest образов."""
-    args = [str(d.REPO / "scripts/compose/render.sh"), "--images", str(images), "--out", str(out),
+    out = Path(out)
+    private = out.with_name(f"{out.name}.private")
+    if private.exists():
+        shutil.rmtree(private)
+    args = [str(d.REPO / "scripts/compose/render.sh"), "--images", str(images), "--out", str(private),
             "--version", version, "--speech-model-repo", SPEECH_REPO]
     if release:
         args += ["--release", "--registry", ctx.registry_address()]
     d.run(args)
-    write_sums(out)
+    write_sums(private)
+    publish_release(private, out)
+    shutil.rmtree(private)
 
 
 def break_before_migrations(directory):
@@ -101,7 +148,7 @@ def break_before_migrations(directory):
     pattern = r"(?m)^(\s*)CANTERLOT_RELEASE_CHECK: \$\{CANTERLOT_RELEASE_CHECK:-on\}$"
     edited, count = re.subn(pattern, r"\1CANTERLOT_RELEASE_CHECK: maybe", text, count=1)
     check(count == 1, "the release compose.yaml no longer sets CANTERLOT_RELEASE_CHECK for init")
-    path.write_text(edited)
+    write_public(path, edited)
     write_sums(directory)
 
 
@@ -113,7 +160,7 @@ def break_after_migrations(directory):
     new = ('    command: ["sh", "-c", "canterlot-hub bootstrap run; rc=$$?; '
            '[ $$rc -eq 0 ] && exit 1; exit $$rc"]')
     check(old in text, "the release compose.yaml no longer starts init with bootstrap run")
-    path.write_text(text.replace(old, new, 1))
+    write_public(path, text.replace(old, new, 1))
     write_sums(directory)
 
 
@@ -141,6 +188,7 @@ class Releases:
               f"the candidate {self.v2} is not newer than the previous release {self.v1}")
         self.root = stack.releases
         self.root.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.root, 0o755)
         self.dir1 = self.root / f"v{self.v1}"
         self.dir2 = self.root / f"v{self.v2}"
         published = ctx.publish_images(json.loads(Path(candidate).read_text()), self.v2)
@@ -153,7 +201,7 @@ class Releases:
 
     def latest(self, version):
         """Последний выпуск, о котором сервер расскажет хабу."""
-        (self.root / "latest").write_text(f"v{version}\n")
+        write_public(self.root / "latest", f"v{version}\n")
 
     def normal(self):
         """Починенная цель: те же файлы выпуска без подстроенного отказа."""
@@ -179,6 +227,7 @@ class Context:
         self.uid = os.getuid() or 1000
         self.gid = os.getgid() or 1000
         self.npm_cache = NPM_CACHE
+        self.npm_registry = self.work / "npm-registry"
         self.tool_image = TOOL_IMAGE
         self.stacks = {}
         self.broken = {}
@@ -186,6 +235,9 @@ class Context:
         self.speech_ref = None
         self.speech_reason = None
         self._prepared = False
+        # Скрипты для контейнеров от 65534 лежат отдельно: файлы рабочей копии могли
+        # достаться от git под umask 077 и были бы нечитаемы в только-читаемом mount.
+        self.scripts = None
         # Локальный реестр: та же роль, что у настоящего при публикации выпуска.
         self.registry = None
         self.registry_port = None
@@ -197,6 +249,7 @@ class Context:
         """Реестр npm, образы модели и заглушки — один раз перед первым стендом."""
         if self._prepared:
             return
+        self.scripts_dir()
         if not d.image_present(self.tool_image):
             d.run(["docker", "pull", self.tool_image], timeout=1800)
         # Образ базы общий для всех стендов; случаи обновления не тянут его через пул.
@@ -204,13 +257,27 @@ class Context:
             done = d.run(["docker", "pull", POSTGRES_IMAGE], check_status=False, timeout=1800)
             check(done.returncode == 0,
                   f"cannot pull {POSTGRES_IMAGE}: {(done.stderr or done.stdout)[-500:]}")
-        subprocess.run([str(d.HERE / "npm-cache.sh"), "--cache", str(self.npm_cache)], check=True)
+        subprocess.run([str(d.HERE / "npm-cache.sh"), "--cache", str(self.npm_cache),
+                        "--public", str(self.npm_registry)], check=True)
         ref = f"{SPEECH_REPO}:{d.DEFAULT_MODEL}"
         if d.image_present(ref) or d.run(["docker", "pull", ref], check_status=False, timeout=1800).returncode == 0:
             self.speech_ref = ref
         else:
             self.speech_reason = f"speech model image {ref} is not available"
         self._prepared = True
+
+    def scripts_dir(self):
+        """Публичная копия серверных скриптов для mount в контейнеры от 65534."""
+        if self.scripts is None:
+            directory = self.work / "e2e-scripts"
+            directory.mkdir(mode=0o755, exist_ok=True)
+            directory.chmod(0o755)
+            for name in ("stub.py", "release-server.py"):
+                target = directory / name
+                shutil.copyfile(d.HERE / name, target)
+                target.chmod(0o644)
+            self.scripts = directory
+        return self.scripts
 
     def registry_address(self):
         self.start_registry()

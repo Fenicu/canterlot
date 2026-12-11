@@ -4,21 +4,25 @@
 # служит статический сервер (compose.test.yaml): `npm ci` по lock-файлу берёт только
 # архивы по `resolved`, а адрес registry.npmjs.org заменяет настроенным реестром.
 #
-#   scripts/compose-e2e/npm-cache.sh [--cache DIR] [--locks DIR]
+#   scripts/compose-e2e/npm-cache.sh [--cache DIR] [--locks DIR] [--public DIR]
 #
 # Кэш лежит вне всякого контекста сборки образов (по умолчанию /tmp/aio-test-npm-cache) и
 # переживает прогоны: файл, чей sha512 совпал с lock-файлом, не качается заново.
+# --public — новый пустой каталог для публичной проекции: только архивы из lock-файлов,
+# проверенные по integrity. Исходный кэш не меняется.
 set -euo pipefail
 export LC_ALL=C
 
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cache=/tmp/aio-test-npm-cache
 locks="$repo/cli/locks"
+public=""
 while (($#)); do
     case "$1" in
         --cache) cache=${2:?}; shift ;;
         --locks) locks=${2:?}; shift ;;
-        -h | --help) sed -n '2,10p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --public) public=${2:?}; shift ;;
+        -h | --help) sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "npm-cache: unknown argument $1" >&2; exit 2 ;;
     esac
     shift
@@ -26,11 +30,12 @@ done
 [[ -d "$locks" ]] || { echo "npm-cache: no lock directory $locks" >&2; exit 1; }
 mkdir -p "$cache"
 
-exec python3 -B - "$cache" "$locks" <<'PYEOF'
+exec python3 -B - "$cache" "$locks" "$public" <<'PYEOF'
 import base64
 import hashlib
 import json
 import os
+import shutil
 import sys
 import time
 import urllib.parse
@@ -39,6 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 cache, locks = Path(sys.argv[1]), Path(sys.argv[2])
+public = Path(sys.argv[3]) if sys.argv[3] else None
 REGISTRY = "https://registry.npmjs.org/"
 
 
@@ -60,7 +66,7 @@ for lock in sorted(locks.glob("*/package-lock.json")):
         if not url or not integrity:
             sys.exit(f"npm-cache: {lock}: {path} has no resolved or integrity")
         if not url.startswith(REGISTRY):
-            sys.exit(f"npm-cache: {lock}: {path} resolves outside registry.npmjs.org: {url}")
+            sys.exit(f"npm-cache: {lock}: {path} resolves outside the configured registry: {url}")
         packages[url] = integrity
 if not packages:
     sys.exit("npm-cache: lock files list no packages")
@@ -75,6 +81,34 @@ def matches(file, integrity):
     return base64.b64encode(digest.digest()).decode() == value
 
 
+def public_parents(path, root):
+    current = root
+    for part in path.relative_to(root).parts:
+        current = current / part
+        current.chmod(0o755)
+
+
+def stage(root):
+    """Публичная проекция только архивов из lock-файлов, без изменения исходного кэша."""
+    root = Path(root)
+    if root.exists():
+        if root.is_symlink() or not root.is_dir() or any(root.iterdir()):
+            raise SystemExit(f"npm-cache: public directory {root} is not empty")
+    else:
+        root.mkdir(parents=True)
+    root.chmod(0o755)
+    for url, integrity in sorted(packages.items()):
+        relative = urllib.parse.unquote(url[len(REGISTRY):])
+        source = cache / relative
+        if source.is_symlink() or not source.is_file() or not matches(source, integrity):
+            raise SystemExit(f"npm-cache: {source} is missing, a symlink, or does not match {integrity}")
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        public_parents(target.parent, root)
+        shutil.copyfile(source, target)
+        target.chmod(0o644)
+
+
 def fetch(item):
     url, integrity = item
     relative = urllib.parse.unquote(url[len(REGISTRY):])
@@ -85,6 +119,8 @@ def fetch(item):
         return 0
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(target.name + ".part")
+    if partial.is_symlink():
+        raise SystemExit(f"npm-cache: refusing to write through symlink {partial}")
     for attempt in range(1, 4):
         try:
             with urllib.request.urlopen(url, timeout=120) as reply, partial.open("wb") as out:
@@ -103,9 +139,12 @@ def fetch(item):
 started = time.monotonic()
 with ThreadPoolExecutor(max_workers=8) as pool:
     downloaded = list(pool.map(fetch, sorted(packages.items())))
+if public is not None:
+    stage(public)
 total = sum(f.stat().st_size for f in cache.rglob("*.tgz"))
 print(
     f"npm-cache: {len(packages)} packages ({sum(1 for size in downloaded if size)} downloaded) "
-    f"in {cache}, {total / 1e6:.0f} MB, {time.monotonic() - started:.0f}s"
+    f"in {cache}{f', public {public}' if public is not None else ''}, "
+    f"{total / 1e6:.0f} MB, {time.monotonic() - started:.0f}s"
 )
 PYEOF

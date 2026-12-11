@@ -274,8 +274,8 @@ class Stack:
             "CANTERLOT_UID": str(self.uid),
             "CANTERLOT_GID": str(self.gid),
             "CANTERLOT_DICTATION": "on" if self.dictation else "off",
-            "E2E_SCRIPTS": str(HERE),
-            "E2E_NPM_CACHE": str(self.ctx.npm_cache),
+            "E2E_SCRIPTS": str(self.ctx.scripts_dir()),
+            "E2E_NPM_PUBLIC": str(self.ctx.npm_registry),
             "E2E_NPM_REGISTRY": "http://npm:4873/",
             **self.extra_env,
         }

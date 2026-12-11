@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Дешёвая проверка сквозного стенда без docker: имена случаев (их называет выпуск в --case и
-# --allow-skip), отказ на неизвестном имени и разбор всех файлов Python.
+# Дешёвая проверка сквозного стенда: имена случаев (их называет выпуск в --case и
+# --allow-skip), отказ на неизвестном имени и разбор всех файлов Python. Публичную
+# проекцию артефактов для серверов от 65534 проверяет test-public-assets.py: его
+# HTTP-часть идёт только при доступном docker и образе проверки.
 set -euo pipefail
 export LC_ALL=C
 
@@ -134,6 +136,10 @@ with tempfile.TemporaryDirectory() as tmp:
     server.shutdown()
     server.server_close()
 ' "$here" || fail "the local release server answers wrong"
+
+# umask 077 у вызывающей оболочки не должен делать архивы npm, latest и файлы выпуска
+# приватными для серверов от 65534. Здесь же проверяются свежий и прогретый каталоги.
+python3 -B "$here/test-public-assets.py" -q || fail "the e2e servers cannot read public assets"
 
 # build-dist.sh: справка и отказ от непустого каталога наступают до аренды и сборки.
 help=$("$here/build-dist.sh" --help) || fail "build-dist.sh --help failed"
