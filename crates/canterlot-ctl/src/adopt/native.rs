@@ -1064,6 +1064,25 @@ fn model_benchmarks_key_from_doc(
     Ok(Some(path))
 }
 
+/// Канонический путь даже для ещё не созданного файла: ближайший существующий предок
+/// разрешается, остаток приписывается лексически. Нужен, чтобы поймать символические
+/// псевдонимы каталогов копии до их создания.
+fn effective_canonical(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        if current.exists() {
+            let mut out = std::fs::canonicalize(current).ok()?;
+            for part in missing.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        missing.push(current.file_name()?.to_os_string());
+        current = current.parent()?;
+    }
+}
+
 /// Ключ справочных данных не должен лежать в каталоге, который уже монтируется в
 /// контейнеры, и не должен совпадать с другим переносимым секретом: иначе копия
 /// окажется в службе, которой ключ не положен, или один секрет попадёт в две точки.
@@ -1086,10 +1105,41 @@ pub(crate) fn refuse_model_benchmarks_overlap(
     {
         mounted.push(dir.to_path_buf());
     }
-    for dir in mounted {
-        if key.starts_with(&dir) {
+    for dir in &mounted {
+        if key.starts_with(dir) {
             return Err(unsupported(format!(
                 "[model_benchmarks].key_file = {} lies inside {}, which is mounted into the hub container; adopt cannot keep the key private",
+                key.display(),
+                dir.display()
+            )));
+        }
+    }
+    let key_canonical = effective_canonical(key).ok_or_else(|| {
+        unsupported(format!(
+            "[model_benchmarks].key_file = {} cannot be resolved to a canonical path; adopt cannot prove mount isolation",
+            key.display()
+        ))
+    })?;
+    let staged = layout.model_benchmarks_key();
+    let staged_canonical = effective_canonical(&staged).ok_or_else(|| {
+        unsupported(format!(
+            "the model benchmarks key destination {} cannot be resolved to a canonical path; adopt cannot prove mount isolation",
+            staged.display()
+        ))
+    })?;
+    for dir in &mounted {
+        if !dir.exists() {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(dir).map_err(|err| {
+            unsupported(format!(
+                "the mounted directory {} cannot be resolved ({err}); adopt cannot prove model benchmarks key isolation",
+                dir.display()
+            ))
+        })?;
+        if key_canonical.starts_with(&canonical) || staged_canonical.starts_with(&canonical) {
+            return Err(unsupported(format!(
+                "[model_benchmarks].key_file = {} or its staged copy is effectively inside {}, which is mounted into the hub container; adopt cannot keep the key private",
                 key.display(),
                 dir.display()
             )));
