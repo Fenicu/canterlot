@@ -652,7 +652,7 @@ pub fn read_at(
         ))
     })?;
     let doc: toml::Table = toml::from_str(&text)
-        .map_err(|err| invalid(format!("{} is not valid TOML: {err}", config.display())))?;
+        .map_err(|_| invalid(format!("{} is not valid TOML", config.display())))?;
     for key in doc.keys() {
         if !KNOWN_TOP_LEVEL.contains(&key.as_str()) {
             return Err(unsupported(format!(
@@ -773,14 +773,25 @@ pub fn read_at(
             manifest.display()
         )));
     }
+    // Ключ AA не должен совпадать с манифестом: иначе разбор TOML читал бы секрет и
+    // мог бы показать строку источника в диагностике. Отказ — до чтения содержимого.
+    if let Some(key) = model_benchmarks_key_path(config_dir, &doc).ok().flatten() {
+        use std::os::unix::fs::MetadataExt as _;
+        let same_path = key == manifest;
+        let same_inode = std::fs::metadata(&key)
+            .ok()
+            .zip(std::fs::metadata(&manifest).ok())
+            .is_some_and(|(left, right)| left.dev() == right.dev() && left.ino() == right.ino());
+        if same_path || same_inode {
+            return Err(unsupported(
+                "manifest and [model_benchmarks].key_file point to the same file; adopt does not parse one secret as the other",
+            ));
+        }
+    }
     manifest_outside_restores(layout, &manifest)?;
     let manifest_text = std::fs::read_to_string(&manifest)?;
-    let manifest_doc: toml::Table = toml::from_str(&manifest_text).map_err(|err| {
-        invalid(format!(
-            "manifest {} is not valid TOML: {err}",
-            manifest.display()
-        ))
-    })?;
+    let manifest_doc: toml::Table = toml::from_str(&manifest_text)
+        .map_err(|_| invalid(format!("manifest {} is not valid TOML", manifest.display())))?;
     if opt_bool(
         &manifest_doc,
         "restore_in_progress",
@@ -1039,12 +1050,58 @@ fn cloud_key_from_doc(
 /// Путь `[model_benchmarks].key_file`, если таблица его задаёт. Таблица без `key_file`
 /// оставляет функцию выключенной; относительный путь считается от нативного `hub.toml`.
 /// Сам файл читается позже, после проверки доступа учётной записи службы.
-fn model_benchmarks_key_from_doc(
+/// `hub-init.toml` — новая точка, которую перенос создаёт только при включённом AA.
+/// Она не должна совпадать ни с одним нативным файлом: иначе запись конфигурации
+/// затрёт манифест, ключ или другой источник, нужный для возврата.
+pub(crate) fn refuse_hub_init_alias(
     layout: &Layout,
+    native: &NativeInstall,
+) -> Result<(), CtlError> {
+    use std::os::unix::fs::MetadataExt as _;
+    if native.model_benchmarks_key.is_none() {
+        return Ok(());
+    }
+    let dest = layout.hub_etc().join("hub-init.toml");
+    let dest_meta = std::fs::metadata(&dest).ok();
+    let mut inputs: Vec<(&str, &Path)> = vec![
+        ("hub.toml", &native.config),
+        ("database_url_file", &native.db_url_file),
+        ("[http].proxy_secret_file", &native.proxy_secret),
+        ("tls_cert", &native.tls.cert),
+        ("tls_key", &native.tls.key),
+        ("manifest", &native.manifest),
+    ];
+    if let Some(path) = &native.tls.ca_cert {
+        inputs.push(("tls_ca", path));
+    }
+    if let Some(path) = &native.notify_token {
+        inputs.push(("[notify.gotify].token_file", path));
+    }
+    if let Some(key) = &native.cloud_key {
+        inputs.push(("[runners.cloud].key_file", key.path()));
+    }
+    if let Some(path) = &native.model_benchmarks_key {
+        inputs.push(("[model_benchmarks].key_file", path));
+    }
+    for (setting, path) in inputs {
+        let same_path = path == dest.as_path();
+        let same_inode = dest_meta
+            .as_ref()
+            .zip(std::fs::metadata(path).ok())
+            .is_some_and(|(left, right)| left.dev() == right.dev() && left.ino() == right.ino());
+        if same_path || same_inode {
+            return Err(unsupported(format!(
+                "{} is also the native {setting}; adopt does not overwrite a file needed for native recovery",
+                dest.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn model_benchmarks_key_path(
     config_dir: &Path,
     doc: &toml::Table,
-    attachments: &Path,
-    geoip: &Path,
 ) -> Result<Option<PathBuf>, CtlError> {
     let Some(benchmarks) = table(doc, "model_benchmarks")? else {
         return Ok(None);
@@ -1052,7 +1109,20 @@ fn model_benchmarks_key_from_doc(
     let Some(value) = opt_str(benchmarks, "key_file", "[model_benchmarks].key_file")? else {
         return Ok(None);
     };
-    let path = resolve(config_dir, &value, "[model_benchmarks].key_file")?;
+    resolve(config_dir, &value, "[model_benchmarks].key_file").map(Some)
+}
+
+fn model_benchmarks_key_from_doc(
+    layout: &Layout,
+    config_dir: &Path,
+    doc: &toml::Table,
+    attachments: &Path,
+    geoip: &Path,
+) -> Result<Option<PathBuf>, CtlError> {
+    let Some(path) = model_benchmarks_key_path(config_dir, doc)? else {
+        return Ok(None);
+    };
+    let value = path.display().to_string();
     refuse_installer_alias(
         layout,
         &path,
@@ -1186,6 +1256,7 @@ pub(crate) fn refuse_model_benchmarks_overlap(
         layout.model_benchmarks_key(),
         layout.hub_etc().join("proxy.secret"),
         layout.hub_etc().join("db.url"),
+        layout.hub_etc().join("hub-init.toml"),
     ] {
         if key == &generated {
             return Err(unsupported(format!(
