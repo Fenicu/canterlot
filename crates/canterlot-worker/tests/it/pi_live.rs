@@ -138,6 +138,26 @@ fn offered(request: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Текст результата `codemode` из запроса к модели: исходник скрипта туда не входит.
+fn codemode_output(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| matches!(message["role"].as_str(), Some("tool" | "toolResult")))
+        .map(|message| match &message["content"] {
+            Value::String(text) => text.clone(),
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 struct Bench {
     lab: Lab,
     group: TreeContainment,
@@ -1267,12 +1287,15 @@ async fn codemode_api_lookup_reaches_a_synthetic_tool() {
     );
     lab.stub.push(Reply::tool(
         "codemode",
-        json!({"code": r#"const found = await api("scripted");
-text(found);
+        json!({"code": r#"const found = await api("mcp__scripted__ping");
+const namespace = await api("scripted");
 const searched = await api({ query: "ping", namespace: "scripted" });
-text(searched);
+text("FOUND:" + String(found).includes("mcp__scripted__ping"));
+text("NAMESPACE:" + String(namespace).includes("ping"));
+text("SEARCHED:" + String(searched).includes("ping"));
+if (!String(found).includes("mcp__scripted__ping")) throw new Error("api() did not find the tool");
 const result = await tools.mcp__scripted__ping({});
-text(result);"#}),
+text("CALLED:" + JSON.stringify(result));"#}),
     ));
     lab.stub.push(Reply::text("done"));
     let mut bench = Bench::new(lab, Uuid::now_v7());
@@ -1280,9 +1303,14 @@ text(result);"#}),
     bench.transmit("look up and call ping").await;
     let events = bench.until_finished().await;
     assert_eq!(Bench::run_end(&events), RunEnd::Completed);
-    let seen = bench.lab.stub.requests().last().unwrap().to_string();
+    let requests = bench.lab.stub.requests();
+    let seen = codemode_output(requests.last().unwrap());
+    assert!(!seen.is_empty(), "no codemode output");
+    assert!(seen.contains("FOUND:true"), "{seen}");
+    assert!(seen.contains("NAMESPACE:true"), "{seen}");
+    assert!(seen.contains("SEARCHED:true"), "{seen}");
+    assert!(seen.contains("CALLED:"), "{seen}");
     assert!(seen.contains("scripted pong"), "{seen}");
-    assert!(seen.contains("ping"), "{seen}");
     bench.close().await;
 }
 
@@ -1306,14 +1334,17 @@ async fn codemode_api_lookup_is_gated_in_ask_mode() {
     );
     lab.stub.push(Reply::tool(
         "codemode",
-        json!({"code": r#"const found = await api("scripted");
-text(found);
+        json!({"code": r#"const found = await api("mcp__scripted__ping");
+if (!String(found).includes("mcp__scripted__ping")) throw new Error("api() did not find the tool");
+text("FOUND:true");
+let outcome;
 try {
-  await tools.mcp__scripted__ping({});
-  text("called");
+  const result = await tools.mcp__scripted__ping({});
+  outcome = "CALLED:" + JSON.stringify(result);
 } catch (error) {
-  text("blocked");
-}"#}),
+  outcome = "BLOCKED:" + String(error);
+}
+text(outcome);"#}),
     ));
     lab.stub.push(Reply::text("done"));
     let mut bench = Bench::new(lab, Uuid::now_v7());
@@ -1328,9 +1359,11 @@ try {
     bench.decide(&request_id, false).await;
     let events = bench.until_finished().await;
     assert_eq!(Bench::run_end(&events), RunEnd::Completed);
-    let seen = bench.lab.stub.requests().last().unwrap().to_string();
-    assert!(seen.contains("blocked"), "{seen}");
-    assert!(seen.contains("ping"), "{seen}");
+    let seen = codemode_output(bench.lab.stub.requests().last().unwrap());
+    assert!(seen.contains("FOUND:true"), "{seen}");
+    assert!(seen.contains("BLOCKED:"), "{seen}");
+    assert!(!seen.contains("CALLED:"), "{seen}");
+    assert!(!seen.contains("scripted pong"), "{seen}");
     bench.close().await;
 }
 
