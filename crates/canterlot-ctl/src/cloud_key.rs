@@ -124,13 +124,12 @@ pub(crate) fn verify_component_chain(
 }
 
 /// `true` — каталог ключа уже есть и доверен; `false` — его нет.
-pub(crate) fn verify_leaf(layout: &Layout) -> Result<bool, CtlError> {
-    let dir = layout.cloud_key_dir();
-    let meta = match std::fs::symlink_metadata(&dir) {
+pub(crate) fn verify_leaf_at(_layout: &Layout, dir: &Path, code: &str) -> Result<bool, CtlError> {
+    let meta = match std::fs::symlink_metadata(dir) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => {
             return Err(CtlError::Other(format!(
-                "cloud_key_dir_unsafe: {}: {err}",
+                "{code}_unsafe: {}: {err}",
                 dir.display()
             )));
         }
@@ -138,14 +137,14 @@ pub(crate) fn verify_leaf(layout: &Layout) -> Result<bool, CtlError> {
     };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(CtlError::Other(format!(
-            "cloud_key_dir_unsafe: {} is not a plain directory",
+            "{code}_unsafe: {} is not a plain directory",
             dir.display()
         )));
     }
     let euid = rustix::process::geteuid().as_raw();
     if meta.uid() != euid {
         return Err(CtlError::Other(format!(
-            "cloud_key_dir_unsafe: {} is owned by uid {}, not by the installer",
+            "{code}_unsafe: {} is owned by uid {}, not by the installer",
             dir.display(),
             meta.uid()
         )));
@@ -153,7 +152,7 @@ pub(crate) fn verify_leaf(layout: &Layout) -> Result<bool, CtlError> {
     let mode = meta.mode() & 0o777;
     if mode != 0o700 {
         return Err(CtlError::Other(format!(
-            "cloud_key_dir_unsafe: {} has mode {mode:o}, not 0700",
+            "{code}_unsafe: {} has mode {mode:o}, not 0700",
             dir.display()
         )));
     }
@@ -162,31 +161,44 @@ pub(crate) fn verify_leaf(layout: &Layout) -> Result<bool, CtlError> {
 
 /// Проверяет родителей и существующий каталог ключа, ничего не создавая и не меняя.
 pub(crate) fn verify_storage(layout: &Layout) -> Result<bool, CtlError> {
-    if !verify_ancestors(layout)? {
+    verify_storage_at(layout, &layout.cloud_key_dir(), "cloud_key_dir")
+}
+
+pub(crate) fn verify_storage_at(layout: &Layout, dir: &Path, code: &str) -> Result<bool, CtlError> {
+    let parent = dir.parent().ok_or_else(|| {
+        CtlError::Other(format!("{code}_unsafe: {} has no parent", dir.display()))
+    })?;
+    if !verify_component_chain(layout, parent, code)? {
         return Ok(false);
     }
-    verify_leaf(layout)
+    verify_leaf_at(layout, dir, code)
 }
 
 /// Проверяет родителей, затем создаёт каталог ключа с `0700`, если его нет. Возвращает
 /// `true`, если каталог создан этим вызовом; существующий каталог не перелечивается.
 pub(crate) fn ensure_storage(layout: &Layout) -> Result<bool, CtlError> {
-    if !verify_ancestors(layout)? {
+    ensure_storage_at(layout, &layout.cloud_key_dir(), "cloud_key_dir")
+}
+
+pub(crate) fn ensure_storage_at(layout: &Layout, dir: &Path, code: &str) -> Result<bool, CtlError> {
+    let parent = dir.parent().ok_or_else(|| {
+        CtlError::Other(format!("{code}_unsafe: {} has no parent", dir.display()))
+    })?;
+    if !verify_component_chain(layout, parent, code)? {
         return Err(CtlError::Other(format!(
-            "cloud_key_dir_unsafe: parents of {} are missing",
-            layout.cloud_key_dir().display()
+            "{code}_unsafe: parents of {} are missing",
+            dir.display()
         )));
     }
-    let dir = layout.cloud_key_dir();
-    let created = match std::fs::symlink_metadata(&dir) {
+    let created = match std::fs::symlink_metadata(dir) {
         Ok(_) => false,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
                 Ok(()) => true,
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
                 Err(err) => {
                     return Err(CtlError::Other(format!(
-                        "cloud_key_dir_unsafe: {}: {err}",
+                        "{code}_unsafe: {}: {err}",
                         dir.display()
                     )));
                 }
@@ -194,14 +206,14 @@ pub(crate) fn ensure_storage(layout: &Layout) -> Result<bool, CtlError> {
         }
         Err(err) => {
             return Err(CtlError::Other(format!(
-                "cloud_key_dir_unsafe: {}: {err}",
+                "{code}_unsafe: {}: {err}",
                 dir.display()
             )));
         }
     };
-    if !verify_leaf(layout)? {
+    if !verify_leaf_at(layout, dir, code)? {
         return Err(CtlError::Other(format!(
-            "cloud_key_dir_unsafe: {} disappeared",
+            "{code}_unsafe: {} disappeared",
             dir.display()
         )));
     }
@@ -306,6 +318,16 @@ pub(crate) fn read_installed_named(
 
 pub(crate) fn read_snapshot(path: &Path, label: &str) -> Result<CloudKey, CtlError> {
     read_installed(path, label, None).map(|(_, key)| key)
+}
+
+/// Снимок нативного файла с метаданными того же открытия: по ним проверяется доступ
+/// учётной записи службы, а не по отдельному поиску имени.
+pub(crate) fn read_native_snapshot(
+    path: &Path,
+    label: &str,
+    code: &str,
+) -> Result<(std::fs::Metadata, CloudKey), CtlError> {
+    read_installed_named(path, label, None, code)
 }
 
 /// Безопасный снимок чужого (нативного) файла с собственным именем отказа.

@@ -28,9 +28,9 @@ use canterlot_ctl::{
     layout::Layout,
     ops::{self, OpKind, OpRecord, OpResult, Traffic},
     release::ReleaseSource,
-    render::{HUB_CLOUD_KEY, HUB_NOTIFY_TOKEN},
+    render::{HUB_CLOUD_KEY, HUB_INIT_CONFIG, HUB_MODEL_BENCHMARKS_KEY, HUB_NOTIFY_TOKEN},
     runner::{Cmd, FakeRunner, Output, Runner},
-    state::{DbRoleCredential, InstallState},
+    state::{DbRoleCredential, InstallState, StagedSecretIntent},
     web,
 };
 use flate2::{Compression, write::GzEncoder};
@@ -91,6 +91,35 @@ fn has(cmd: &Cmd, needle: &[&str]) -> bool {
     cmd.args
         .windows(needle.len())
         .any(|w| w.iter().map(String::as_str).eq(needle.iter().copied()))
+}
+
+/// Текст одной службы compose: до следующей строки верхнего уровня. Подстроки всего
+/// файла не годятся: ключ может быть в чужой службе.
+fn compose_service<'a>(compose: &'a str, name: &str) -> &'a str {
+    let marker = format!("  {name}:\n");
+    let start = compose
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no {name} service"))
+        + marker.len();
+    let rest = &compose[start..];
+    let end = rest
+        .match_indices("\n  ")
+        .find(|(offset, _)| {
+            rest.as_bytes()
+                .get(offset + 3)
+                .is_some_and(|byte| !byte.is_ascii_whitespace())
+        })
+        .map_or(compose.len(), |(offset, _)| start + offset);
+    &compose[start..end]
+}
+
+/// Имя, под которым временный файл `.<name>.<uuid>.tmp` окажется после публикации.
+/// Фикстура записывает владельца и на него: настоящий `rename` сохраняет inode.
+fn staged_final_path(temp: &Path) -> Option<PathBuf> {
+    let name = temp.file_name()?.to_str()?;
+    let rest = name.strip_prefix('.')?.strip_suffix(".tmp")?;
+    let (final_name, _) = rest.rsplit_once('.')?;
+    Some(temp.with_file_name(final_name))
 }
 
 fn ok(text: impl Into<String>) -> Option<Output> {
@@ -188,6 +217,12 @@ struct World {
     rotate_cloud_key_on_chmod: Option<Vec<u8>>,
     /// То же для ключа Gotify: подмена между подготовкой и ограждением.
     rotate_notify_token_on_chmod: Option<Vec<u8>>,
+    /// То же для ключа справочных данных: путь источника и новые байты.
+    rotate_model_benchmarks_on_chmod: Option<(PathBuf, Vec<u8>)>,
+    /// Группа из `SupplementaryGroups=` нативного юнита, если тест её моделирует.
+    unit_supplementary_groups: String,
+    /// Явная `Group=` нативного юнита, если тест её моделирует.
+    unit_group: String,
     /// Другая каноническая строка, подменяющая `hub/db.url` при `chown` — между ранней
     /// проверкой и подтверждением после смены группы.
     replace_db_url_on_chown: Option<String>,
@@ -233,6 +268,9 @@ impl World {
             restore_stop_after: None,
             rotate_cloud_key_on_chmod: None,
             rotate_notify_token_on_chmod: None,
+            rotate_model_benchmarks_on_chmod: None,
+            unit_supplementary_groups: String::new(),
+            unit_group: String::new(),
             replace_db_url_on_chown: None,
             physical_db_url_gid: None,
         }
@@ -366,6 +404,16 @@ impl World {
             fs::write(self.layout.root.join("etc/canterlot/gotify.token"), &bytes).unwrap();
             self.events.push("notify token rotated".into());
         }
+        if cmd.program == "chmod"
+            && cmd
+                .args
+                .iter()
+                .any(|arg| arg.ends_with("manifest/installation.toml"))
+            && let Some((path, bytes)) = self.rotate_model_benchmarks_on_chmod.take()
+        {
+            fs::write(&path, &bytes).unwrap();
+            self.events.push("model benchmarks key rotated".into());
+        }
         if let Some(text) = self.replace_db_url_on_chown.clone()
             && cmd.program == "chown"
             && cmd
@@ -413,6 +461,8 @@ impl World {
                     .unwrap_or_default())
             }
             "systemctl" => self.systemctl(cmd),
+            "id" => self.id(cmd),
+            "getent" => self.getent(cmd),
             "runuser" => self.runuser(cmd),
             "sh" => self.redirect(cmd),
             "docker" => self.docker(cmd),
@@ -506,10 +556,8 @@ impl World {
         };
         let (user, group) = spec.split_once(':').unwrap_or((spec, ""));
         for path in &cmd.args[start + 1..] {
-            let entry = self
-                .owners
-                .entry(PathBuf::from(path))
-                .or_insert((NATIVE_UID, 0));
+            let key = PathBuf::from(path);
+            let entry = self.owners.entry(key.clone()).or_insert((NATIVE_UID, 0));
             if user == self.stat_owner {
                 entry.0 = NATIVE_UID;
             } else if let Ok(uid) = user.parse() {
@@ -517,9 +565,15 @@ impl World {
             }
             if let Ok(gid) = group.parse() {
                 entry.1 = gid;
-                if self.physical_db_url_gid == Some(gid) {
-                    self.chown_staged_db_url(path, gid)?;
-                }
+            }
+            let owner = *self.owners.get(&key).unwrap();
+            if let Ok(gid) = group.parse()
+                && self.physical_db_url_gid == Some(gid)
+            {
+                self.chown_staged_db_url(path, gid)?;
+            }
+            if let Some(final_path) = staged_final_path(Path::new(path)) {
+                self.owners.insert(final_path, owner);
             }
         }
         Ok(())
@@ -594,6 +648,32 @@ impl World {
         (mode >> shift) & need == need
     }
 
+    /// Может ли служба с uid/gid нативной учётной записи обойти родителей и прочитать
+    /// файл. Владелец файла берётся из виртуальной карты фикстуры, родители — из
+    /// настоящих прав временного каталога.
+    fn service_can(&self, path: &Path) -> bool {
+        for parent in path.ancestors().skip(1) {
+            if parent == Path::new("/") {
+                break;
+            }
+            let Ok(meta) = fs::metadata(parent) else {
+                return false;
+            };
+            let mode = meta.permissions().mode();
+            let shift = if NATIVE_UID == meta.uid() {
+                6
+            } else if NATIVE_GID == meta.gid() {
+                3
+            } else {
+                0
+            };
+            if (mode >> shift) & 1 == 0 {
+                return false;
+            }
+        }
+        self.can(path, NATIVE_UID, NATIVE_GID, 0o4)
+    }
+
     fn stat(&mut self, cmd: &Cmd) -> Option<Output> {
         let format = cmd.args.get(1)?;
         let owner_of = |world: &World, path: &Path| {
@@ -621,12 +701,29 @@ impl World {
             let mode = fs::metadata(&path).ok()?.permissions().mode() & 0o777;
             return ok(format!("{owner}:{gid}:{mode:o}\n"));
         }
+        if format == "%u:%g:%a" {
+            let path = PathBuf::from(cmd.args.last()?);
+            let meta = fs::metadata(&path).ok()?;
+            let (uid, gid) = self
+                .owners
+                .get(&path)
+                .copied()
+                .unwrap_or((NATIVE_UID, NATIVE_GID));
+            let mode = meta.permissions().mode() & 0o777;
+            return ok(format!("{uid}:{gid}:{mode:o}\n"));
+        }
         ok("socket|660|980|0\n")
     }
 
     fn systemctl(&mut self, cmd: &Cmd) -> Option<Output> {
         if has(cmd, &["show", "-p", "User"]) {
             return ok("canterlot\n");
+        }
+        if has(cmd, &["show", "-p", "Group"]) {
+            return ok(format!("{}\n", self.unit_group));
+        }
+        if has(cmd, &["show", "-p", "SupplementaryGroups"]) {
+            return ok(format!("{}\n", self.unit_supplementary_groups));
         }
         if has(cmd, &["show", "-p", "ActiveEnterTimestamp"]) {
             return ok(format!("{}\n", self.active_since));
@@ -727,6 +824,25 @@ impl World {
         failed()
     }
 
+    fn id(&mut self, cmd: &Cmd) -> Option<Output> {
+        match cmd.args.first().map(String::as_str) {
+            Some("-u") => ok(format!("{NATIVE_UID}\n")),
+            Some("-g") => ok(format!("{NATIVE_GID}\n")),
+            Some("-G") => ok(format!("{NATIVE_GID}\n")),
+            _ => failed(),
+        }
+    }
+
+    fn getent(&mut self, cmd: &Cmd) -> Option<Output> {
+        match (
+            cmd.args.first().map(String::as_str),
+            cmd.args.get(1).map(String::as_str),
+        ) {
+            (Some("group"), Some("canterlot")) => ok(format!("canterlot:x:{NATIVE_GID}:\n")),
+            _ => failed(),
+        }
+    }
+
     fn runuser(&mut self, cmd: &Cmd) -> Option<Output> {
         if has(cmd, &["test"]) {
             let path = cmd.args.last()?;
@@ -740,6 +856,27 @@ impl World {
                 self.events.push(format!("native cannot read {path}"));
                 failed()
             };
+        }
+        if has(cmd, &["timeout", "10", "sh", "-c"]) {
+            let path = Path::new(cmd.args.last()?);
+            if self.fail.contains("service_unreadable") || !self.service_can(path) {
+                self.events
+                    .push(format!("native cannot read {}", path.display()));
+                return failed();
+            }
+            let meta = fs::metadata(path).ok()?;
+            let bytes = fs::read(path).ok()?;
+            return ok(format!(
+                "{}:{}:{}:{}:{}:{}:{:o}\n{}  -\n",
+                meta.dev(),
+                meta.ino(),
+                meta.len(),
+                meta.nlink(),
+                meta.uid(),
+                meta.gid(),
+                meta.permissions().mode() & 0o777,
+                hex(&Sha256::digest(&bytes))
+            ));
         }
         self.native_psql(cmd)
     }
@@ -1547,6 +1684,33 @@ impl Fixture {
         path
     }
 
+    /// Ключ справочных данных Artificial Analysis как в нативной установке: обычный
+    /// файл `root:<служба>` `0640`, вне уже смонтированных каталогов.
+    fn root_owned_model_benchmarks_key(&self, bytes: &[u8]) -> PathBuf {
+        let path = self.layout.root.join("srv/native/model-benchmarks.key");
+        write(&path, bytes);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        self.world().owners.insert(path.clone(), (0, NATIVE_GID));
+        path
+    }
+
+    /// Добавляет необязательную таблицу в нативный `hub.toml`; остальные настройки
+    /// остаются прежними, как у установки, которая уже включила справочные данные.
+    fn configure_model_benchmarks(&self, source: &Path, refresh_hours: u64, url: &str) {
+        let config = self.layout.root.join("etc/canterlot/hub.toml");
+        let text = fs::read_to_string(&config).unwrap()
+            + &format!(
+                "\n[model_benchmarks]\nkey_file = {:?}\nrefresh_hours = {refresh_hours}\nurl = {url:?}\n",
+                source.display().to_string()
+            );
+        fs::write(config, text).unwrap();
+    }
+
+    /// Путь копии ключа справочных данных внутри каталога конфигурации хаба.
+    fn model_benchmarks_copy(&self) -> PathBuf {
+        self.layout.model_benchmarks_key()
+    }
+
     fn writable_group(&self) -> u32 {
         let egid = rustix::process::getegid().as_raw();
         for group in rustix::process::getgroups().unwrap_or_default() {
@@ -1813,6 +1977,1111 @@ async fn prepare_carries_a_root_owned_notify_token_into_the_hub_only() {
             "the native token must not be chgrp/chmod: {cmd:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_model_key_beside_the_dictation_socket_is_refused_before_writes() {
+    let fx = Fixture::new();
+    let socket_dir = fx.layout.root.join("run/canterlot-speech");
+    let source = socket_dir.join("model-benchmarks.key");
+    write(&source, b"synthetic-key-beside-socket");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("mounted"), "{text}");
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_model_key_beside_a_symlinked_speech_mount_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-alias-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    let alias = fx.layout.root.join("run/canterlot-speech-alias");
+    symlink(source.parent().unwrap(), &alias).unwrap();
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let original = fx
+        .layout
+        .root
+        .join("run/canterlot-speech/speech.sock")
+        .display()
+        .to_string();
+    let text = fs::read_to_string(&config).unwrap().replace(
+        &format!("\"{original}\""),
+        &format!("\"{}\"", alias.join("speech.sock").display()),
+    );
+    fs::write(&config, text).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("mounted"), "{text}");
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_model_key_that_is_also_the_proxy_secret_is_refused_before_writes() {
+    let fx = Fixture::new();
+    let source = fx.layout.root.join("etc/canterlot/proxy.secret");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("also"), "{text}");
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert_eq!(
+        fs::read(&source).unwrap(),
+        b"proxy-secret-bytes",
+        "the source secret was not changed"
+    );
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn an_explicit_primary_group_is_accepted() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-primary-group-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().unit_group = "1000".into();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(fx.model_benchmarks_copy().is_file());
+}
+
+#[tokio::test]
+async fn a_named_explicit_primary_group_is_accepted() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-named-group-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().unit_group = "canterlot".into();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(fx.model_benchmarks_copy().is_file());
+}
+
+#[tokio::test]
+async fn a_different_explicit_group_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-other-group-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().unit_group = "2000".into();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("Group=2000"), "{text}");
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_model_key_only_in_a_unit_group_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-unit-group-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().unit_supplementary_groups = "docker".into();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("SupplementaryGroups"), "{text}");
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn an_acl_denied_model_key_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-acl-denied-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    let status = std::process::Command::new("setfacl")
+        .args(["-m", "u::---", "--"])
+        .arg(&source)
+        .status();
+    if !status.is_ok_and(|status| status.success()) {
+        return; // Платформа без setfacl: проверка ACL не может быть честно выполнена.
+    }
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string().contains("native_model_benchmarks_key"),
+        "{err}"
+    );
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_model_key_unreadable_as_the_service_identity_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-service-denied-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().fail.insert("service_unreadable");
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string()
+            .contains("native_model_benchmarks_key_unreadable"),
+        "{err}"
+    );
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_truncated_rendered_hub_config_is_refused_before_commit() {
+    let fx = Fixture::new();
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    fs::write(fx.layout.hub_etc().join("hub.toml"), "").unwrap();
+    let before = fx.world().compose_hub.clone();
+
+    let err = fx.run_err(AdoptPhase::Admit).await;
+    assert!(
+        err.to_string().contains("rendered_config_unverified"),
+        "{err}"
+    );
+    assert_eq!(fx.world().compose_hub, before);
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(!rec.details.adopt.committed);
+    assert!(!fx.events().iter().any(|event| event.contains("public")));
+    assert_abort_still_works(&fx).await;
+}
+
+#[tokio::test]
+async fn an_altered_rendered_compose_mount_is_refused_before_fence() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let compose_path = fx.layout.compose_dir().join("compose.yaml");
+    let compose = fs::read_to_string(&compose_path).unwrap();
+    let anchor = "      - /etc/canterlot/hub:/etc/canterlot/hub:ro\n";
+    assert!(compose.contains(anchor), "{compose}");
+    fs::write(
+        &compose_path,
+        compose.replace(
+            anchor,
+            &format!("{anchor}      - \"/srv/arbitrary-suffix:/run/arbitrary:ro\"\n"),
+        ),
+    )
+    .unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    assert!(
+        err.to_string().contains("rendered_config_unverified"),
+        "{err}"
+    );
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn an_intermediate_model_key_residue_is_refused_before_fence() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    write(
+        &fx.layout.hub_etc().join("model-benchmarks.key"),
+        b"old intermediate secret",
+    );
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    assert!(
+        err.to_string()
+            .contains("intermediate_model_benchmarks_layout"),
+        "{err}"
+    );
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_missing_required_staged_file_is_refused_before_fence() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    fs::remove_file(fx.layout.hub_etc().join("proxy.secret")).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    let text = err.to_string();
+    assert!(text.contains("prepared_config_unreadable"), "{text}");
+    assert!(text.contains("proxy.secret"), "{text}");
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn an_interrupted_probe_revalidates_fenced_compose_before_resume() {
+    let fx = Fixture::new();
+    let crashed = fx
+        .crash(
+            AdoptPhase::Run,
+            Arc::new(|_: &mut World, cmd: &Cmd| {
+                cmd.program == "docker"
+                    && has(cmd, &["up"])
+                    && cmd.args.iter().any(|a| a == "hub")
+                    && cmd.args.iter().any(|a| a.ends_with("compose.fenced.yaml"))
+            }),
+        )
+        .await;
+    assert!(crashed, "the run must stop before the fenced hub starts");
+    let fenced = fx.layout.compose_dir().join("compose.fenced.yaml");
+    let text = fs::read_to_string(&fenced).unwrap();
+    assert!(text.contains("ports: !reset []"), "{text}");
+    fs::write(&fenced, text.replace("    ports: !reset []\n", "")).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    assert!(
+        err.to_string().contains("rendered_config_unverified"),
+        "{err}"
+    );
+    assert!(fx.world().compose_hub.is_none(), "compose must not start");
+    assert_abort_still_works(&fx).await;
+}
+
+#[tokio::test]
+async fn a_speech_directory_retargeted_after_prepare_is_refused_before_downtime() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-retargeted-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let speech = fx.layout.root.join("run/canterlot-speech");
+    fs::remove_dir(&speech).unwrap();
+    symlink(source.parent().unwrap(), &speech).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    let text = err.to_string();
+    assert!(text.contains("mounted"), "{text}");
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_persisted_speech_mount_differing_from_native_state_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-persisted-mount-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.speech_socket = Some(source.parent().unwrap().join("speech.sock"));
+    state.save(&fx.layout).unwrap();
+    fs::write(
+        fx.layout.compose_dir().join("compose.yaml"),
+        canterlot_ctl::render::render_compose(&state, &version()),
+    )
+    .unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    let text = err.to_string();
+    assert!(text.contains("persisted_mount"), "{text}");
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_hard_linked_hub_init_toml_is_refused_without_chown() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-hardlink-init-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    fx.run(AdoptPhase::Abort).await;
+    let dest = fx.layout.hub_etc().join("hub-init.toml");
+    let backup = fx.layout.hub_etc().join("owner-backup.toml");
+    fs::hard_link(&dest, &backup).unwrap();
+    let before = fx.runner.calls().len();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("hub_init"), "{text}");
+    assert_eq!(
+        fs::metadata(&dest).unwrap().ino(),
+        fs::metadata(&backup).unwrap().ino()
+    );
+    assert_eq!(fs::read(&dest).unwrap(), fs::read(&backup).unwrap());
+    let touched = fx.runner.calls()[before..].iter().any(|cmd| {
+        cmd.program == "chown"
+            && cmd.args.iter().any(|arg| {
+                arg == &dest.display().to_string() || arg == &backup.display().to_string()
+            })
+    });
+    assert!(!touched, "an existing hard-linked file must not be chowned");
+}
+
+#[tokio::test]
+async fn an_unsafe_mode_hub_init_toml_is_refused_without_chmod() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-unsafe-mode-init-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    fx.run(AdoptPhase::Abort).await;
+    let dest = fx.layout.hub_etc().join("hub-init.toml");
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("hub_init"), "{err}");
+    assert_eq!(
+        fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_prepare_after_abort_reuses_its_hub_init_toml() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-abort-retry-init-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let dest = fx.layout.hub_etc().join("hub-init.toml");
+    let expected = fs::read(&dest).unwrap();
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(fs::read(&dest).unwrap(), expected);
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(fs::read(&dest).unwrap(), expected);
+}
+
+#[tokio::test]
+async fn an_existing_unrelated_hub_init_toml_is_not_replaced() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-existing-init-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    let dest = fx.layout.hub_etc().join("hub-init.toml");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::set_permissions(dest.parent().unwrap(), fs::Permissions::from_mode(0o750)).unwrap();
+    write(&dest, b"owner data");
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("hub_init"), "{err}");
+    assert_eq!(fs::read(&dest).unwrap(), b"owner data");
+}
+
+#[tokio::test]
+async fn a_native_manifest_at_the_hub_init_destination_is_not_overwritten() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-manifest-alias-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    let dest = fx.layout.hub_etc().join("hub-init.toml");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    fs::set_permissions(dest.parent().unwrap(), fs::Permissions::from_mode(0o750)).unwrap();
+    let manifest = format!(
+        "installation_id = \"{INSTALLATION}\"\nrestore_generation = \"{GENERATION}\"\nrestore_in_progress = false\n"
+    );
+    write(&dest, manifest.as_bytes());
+    let config = fx.layout.root.join("etc/canterlot/hub.toml");
+    let text = fs::read_to_string(&config).unwrap().replace(
+        "manifest = \"manifest/installation.toml\"",
+        &format!("manifest = \"{}\"", dest.display()),
+    );
+    fs::write(&config, text).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(
+        text.contains("manifest") || text.contains("hub_init"),
+        "{text}"
+    );
+    assert_eq!(fs::read(&dest).unwrap(), manifest.as_bytes());
+}
+
+#[tokio::test]
+async fn a_manifest_aliased_to_the_model_key_does_not_leak_the_key() {
+    const KEY: &str = "synthetic-aa-secret-value";
+    let fx = Fixture::new();
+    let manifest = fx.layout.manifest_dir().join("installation.toml");
+    fs::write(&manifest, format!("{KEY} = \n")).unwrap();
+    fx.configure_model_benchmarks(&manifest, 3, "https://bench.example.com/api");
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let display = err.to_string();
+    let debug = format!("{err:?}");
+    assert!(!display.contains(KEY), "{display}");
+    assert!(!debug.contains(KEY), "{debug}");
+}
+
+#[tokio::test]
+async fn a_restrictive_hub_config_directory_is_refused_before_the_window() {
+    let fx = Fixture::new();
+    let hub = fx.layout.hub_etc();
+    fs::create_dir_all(&hub).unwrap();
+    fs::set_permissions(&hub, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("prepared_config_unreadable"), "{text}");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+    assert!(
+        !fx.events()
+            .iter()
+            .any(|event| event.contains("systemctl stop"))
+    );
+}
+
+#[tokio::test]
+async fn a_restrictive_tls_directory_is_refused_before_the_window() {
+    let fx = Fixture::new();
+    let hub = fx.layout.hub_etc();
+    fs::create_dir_all(hub.join("tls")).unwrap();
+    fs::set_permissions(&hub, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(hub.join("tls"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("prepared_config_unreadable"), "{text}");
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn prepare_carries_a_root_owned_model_benchmarks_key_into_the_hub_only() {
+    const KEY: &str = "synthetic-model-benchmarks-key";
+    const URL: &str = "https://bench.example.com/api";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY.as_bytes());
+    fx.configure_model_benchmarks(&source, 7, URL);
+    let owner = fx.world().owners.get(&source).copied();
+    let mode = fs::metadata(&source).unwrap().permissions().mode() & 0o777;
+    let inode = fs::metadata(&source).unwrap().ino();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+
+    // Нативный файл остаётся тем же: содержимое, права, владелец и inode.
+    assert_eq!(fs::read(&source).unwrap(), KEY.as_bytes());
+    assert_eq!(
+        fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+        mode
+    );
+    assert_eq!(fx.world().owners.get(&source).copied(), owner);
+    assert_eq!(fs::metadata(&source).unwrap().ino(), inode);
+
+    // Копия — в отдельном каталоге установщика, 0400 владельца-хаба, ровно те байты.
+    let staged = fx.model_benchmarks_copy();
+    assert_eq!(fs::read(&staged).unwrap(), KEY.as_bytes());
+    assert_eq!(
+        fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert_eq!(fx.world().owners.get(&staged), Some(&(980, 980)));
+    assert!(fx.world().readable_by(&staged, 980, 980));
+    assert_eq!(
+        fs::metadata(staged.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(
+        fs::read_to_string(fx.layout.install_toml())
+            .unwrap()
+            .contains("model_benchmarks_key_receipt"),
+        "the created copy is recorded in install.toml"
+    );
+
+    // Таблица переносится, но путь указывает на копию, а не на нативный файл.
+    let hub_text = fs::read_to_string(fx.layout.hub_etc().join("hub.toml")).unwrap();
+    let hub_doc: toml::Table = toml::from_str(&hub_text).unwrap();
+    assert_eq!(
+        hub_doc["model_benchmarks"]["key_file"].as_str(),
+        Some(HUB_MODEL_BENCHMARKS_KEY)
+    );
+    assert_eq!(
+        hub_doc["model_benchmarks"]["refresh_hours"].as_integer(),
+        Some(7)
+    );
+    assert_eq!(hub_doc["model_benchmarks"]["url"].as_str(), Some(URL));
+    assert!(!hub_text.contains(KEY), "{hub_text}");
+    assert!(
+        !hub_text.contains(&source.display().to_string()),
+        "{hub_text}"
+    );
+
+    // Монтируется только сам файл и только службе hub; hub-init получает конфигурацию
+    // без ключа, иначе init не нашёл бы файл и утёк бы секрет в ту же службу.
+    let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    let hub = compose_service(&compose, "hub");
+    let init = compose_service(&compose, "hub-init");
+    let mount = format!("- \"{}:{}:ro\"", staged.display(), HUB_MODEL_BENCHMARKS_KEY);
+    assert!(hub.contains(&mount), "{hub}");
+    assert!(!init.contains(&mount), "{init}");
+    assert!(
+        !compose.contains(&format!(
+            "\"{}:{}",
+            staged.parent().unwrap().display(),
+            staged.parent().unwrap().display()
+        )),
+        "the key directory is mounted as a directory: {compose}"
+    );
+    assert!(init.contains(HUB_INIT_CONFIG), "{init}");
+    let init_text = fs::read_to_string(fx.layout.hub_etc().join("hub-init.toml")).unwrap();
+    assert!(!init_text.contains("key_file"), "{init_text}");
+    assert!(!init_text.contains(KEY), "{init_text}");
+    assert!(
+        !compose.contains(&source.display().to_string()),
+        "{compose}"
+    );
+    assert!(!compose.contains(KEY), "{compose}");
+
+    // Значение не попадает ни в запись, ни в отчёт, ни в аргументы команд.
+    let record = serde_json::to_string(&report.record).unwrap();
+    assert!(!record.contains(KEY), "{record}");
+    assert!(!report.to_string().contains(KEY), "{report}");
+    for cmd in fx.runner.calls() {
+        assert!(
+            !cmd.args.iter().any(|arg| arg.contains(KEY)),
+            "key bytes in argv: {cmd:?}"
+        );
+        assert!(
+            !(cmd.program == "chgrp" || cmd.program == "chmod")
+                || !cmd
+                    .args
+                    .iter()
+                    .any(|arg| arg == &source.display().to_string()),
+            "the native key must not be chgrp/chmod: {cmd:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn abort_removes_only_the_recorded_model_benchmarks_key_copy() {
+    const KEY: &[u8] = b"synthetic-model-benchmarks-abort";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.model_benchmarks_copy();
+    assert!(staged.is_file());
+
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(!staged.exists(), "abort removes the recorded copy");
+    assert_eq!(fs::read(&source).unwrap(), KEY);
+}
+
+#[tokio::test]
+async fn a_rotated_model_benchmarks_key_stops_the_window_before_downtime() {
+    const OLD: &[u8] = b"synthetic-model-benchmarks-old";
+    const NEW: &[u8] = b"synthetic-model-benchmarks-new";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(OLD);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().rotate_model_benchmarks_on_chmod = Some((source.clone(), NEW.to_vec()));
+
+    let err = fx.run_err(AdoptPhase::Run).await;
+    assert!(
+        matches!(err, CtlError::NativeConfigChanged(_)),
+        "expected a fence-time refusal, got {err:?}"
+    );
+    assert!(
+        fx.events()
+            .iter()
+            .any(|e| e == "model benchmarks key rotated")
+    );
+    assert!(!fx.world().maint(), "maintenance must not be set");
+    assert!(
+        !fx.events().iter().any(|e| e.contains("systemctl stop")),
+        "{:?}",
+        fx.events()
+    );
+    assert_eq!(fs::read(fx.model_benchmarks_copy()).unwrap(), OLD);
+}
+
+#[tokio::test]
+async fn an_unrecorded_model_benchmarks_key_copy_is_refused_and_left_alone() {
+    const FOREIGN: &[u8] = b"synthetic-foreign-model-benchmarks-copy";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-model-benchmarks-native");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    let dst = fx.model_benchmarks_copy();
+    fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    fs::set_permissions(dst.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    write(&dst, FOREIGN);
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string()
+            .contains("model_benchmarks_key_destination_unsafe"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&dst).unwrap(), FOREIGN);
+    assert!(fx.world().native_hub, "nothing native was touched");
+}
+
+#[tokio::test]
+async fn purge_preserves_unrecorded_files_in_the_hub_config_directory_after_removing_the_key() {
+    const KEY: &[u8] = b"synthetic-purge-hub-sibling-model";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.model_benchmarks_copy();
+    let foreign = fx.layout.hub_etc().join("owner-note.txt");
+    write(&foreign, b"not created by the installer");
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (_, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!staged.exists(), "the recorded key copy is removed");
+    assert!(foreign.is_file(), "an unrecorded sibling must be preserved");
+    assert_eq!(fs::read(&foreign).unwrap(), b"not created by the installer");
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == foreign || item.path == fx.layout.hub_etc()),
+        "{manual:?}"
+    );
+}
+
+#[tokio::test]
+async fn purge_cleans_only_a_recorded_child_of_a_shared_directory() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let unrelated = fx.layout.ca_dir().join("owner.key");
+    write(&unrelated, b"owner CA key");
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.created_paths = vec![fx.layout.compose_dir()];
+    state.save(&fx.layout).unwrap();
+
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&unrelated), "{removed:?}");
+    assert_eq!(fs::read(&unrelated).unwrap(), b"owner CA key");
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == unrelated || item.path == fx.layout.compose_dir()),
+        "{manual:?}"
+    );
+}
+
+#[tokio::test]
+async fn purge_does_not_follow_a_symlinked_tls_directory() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let tls = fx.layout.hub_etc().join("tls");
+    let real = fx.layout.hub_etc().join("tls-real");
+    fs::rename(&tls, &real).unwrap();
+    let target = fx.layout.root.join("outside-tls");
+    write(&target.join("hub.key"), b"owner target key");
+    symlink(&target, &tls).unwrap();
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&target.join("hub.key")), "{removed:?}");
+    assert_eq!(
+        fs::read(target.join("hub.key")).unwrap(),
+        b"owner target key"
+    );
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == tls || item.path == target.join("hub.key")),
+        "{manual:?}"
+    );
+}
+
+#[tokio::test]
+async fn purge_keeps_a_root_owned_directory_that_replaced_db_url() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let db = fx.layout.hub_etc().join("db.url");
+    fs::remove_file(&db).unwrap();
+    fs::create_dir(&db).unwrap();
+    write(&db.join("owner-backup"), b"owner data");
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&db), "{removed:?}");
+    assert!(db.join("owner-backup").is_file(), "owner data was deleted");
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == db || item.path == db.join("owner-backup")),
+        "{manual:?}"
+    );
+}
+
+#[tokio::test]
+async fn purge_keeps_an_uncreated_hub_init_toml() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let file = fx.layout.hub_etc().join("hub-init.toml");
+    write(&file, b"owner file");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&file), "{removed:?}");
+    assert_eq!(fs::read(&file).unwrap(), b"owner file");
+    assert!(manual.iter().any(|item| item.path == file), "{manual:?}");
+}
+
+#[tokio::test]
+async fn purge_keeps_a_nested_unrecorded_file_under_compose() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let nested = fx.layout.compose_dir().join("owner/data.txt");
+    write(&nested, b"owner nested data");
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&nested), "{removed:?}");
+    assert_eq!(fs::read(&nested).unwrap(), b"owner nested data");
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == nested || item.path == fx.layout.compose_dir()),
+        "{manual:?}"
+    );
+}
+
+#[tokio::test]
+async fn purge_keeps_a_receipted_model_key_marked_adopted() {
+    const KEY: &[u8] = b"synthetic-adopted-model-key";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.model_benchmarks_copy();
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.adopted_paths.push(staged.clone());
+    state.save(&fx.layout).unwrap();
+
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&staged), "{removed:?}");
+    assert_eq!(fs::read(&staged).unwrap(), KEY);
+    assert!(manual.iter().any(|item| item.path == staged), "{manual:?}");
+}
+
+#[tokio::test]
+async fn purge_preserves_unrecorded_files_next_to_the_model_key() {
+    const KEY: &[u8] = b"synthetic-purge-model-dir-sibling";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.model_benchmarks_copy();
+    let foreign = staged.parent().unwrap().join("owner-note.txt");
+    write(&foreign, b"not created by the installer");
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (_, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!staged.exists(), "the recorded key copy is removed");
+    assert!(foreign.is_file(), "an unrecorded sibling must be preserved");
+    assert!(
+        manual
+            .iter()
+            .any(|item| item.path == foreign || item.path == staged.parent().unwrap()),
+        "{manual:?}"
+    );
+}
+
+/// Оставляет операцию такой, какой её застал бы сбой после публикации имени, но до
+/// записи подтверждения: файл и намерение есть, receipt ещё нет.
+fn simulate_crash_before_receipt(fx: &Fixture) {
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    for (code, path) in [
+        ("notify_token_destination", fx.layout.notify_token()),
+        (
+            "model_benchmarks_key_destination",
+            fx.model_benchmarks_copy(),
+        ),
+    ] {
+        let meta = fs::metadata(&path).unwrap();
+        let (uid, gid, mode) = if code == "notify_token_destination" {
+            (0, 980, 0o640)
+        } else {
+            (980, 980, 0o400)
+        };
+        let intent = StagedSecretIntent {
+            path: path.clone(),
+            temp: path.with_extension("pending-temp"),
+            device: meta.dev(),
+            inode: meta.ino(),
+            size: meta.len(),
+            sha256: hex(&Sha256::digest(fs::read(&path).unwrap())),
+            uid,
+            gid,
+            mode,
+        };
+        rec.details
+            .adopt
+            .pending_hub_copies
+            .insert(code.into(), intent);
+        if code == "notify_token_destination" {
+            rec.details.adopt.notify_token_receipt = None;
+        } else {
+            rec.details.adopt.model_benchmarks_key_receipt = None;
+        }
+    }
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.notify_token_receipt = None;
+    state.model_benchmarks_key_receipt = None;
+    state.save(&fx.layout).unwrap();
+}
+
+#[tokio::test]
+async fn a_new_pending_copy_wins_over_a_stale_receipt_on_retry() {
+    const KEY: &[u8] = b"synthetic-model-new-pending-over-old-receipt";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let final_path = fx.model_benchmarks_copy();
+    let replacement = final_path.with_extension("replacement");
+    write(&replacement, KEY);
+    fs::rename(&replacement, &final_path).unwrap();
+    fs::set_permissions(&final_path, fs::Permissions::from_mode(0o400)).unwrap();
+    fx.world().owners.insert(final_path.clone(), (980, 980));
+    let meta = fs::metadata(&final_path).unwrap();
+    let intent = StagedSecretIntent {
+        path: final_path.clone(),
+        temp: final_path.with_file_name(".key.replaced.tmp"),
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        sha256: hex(&Sha256::digest(KEY)),
+        uid: 980,
+        gid: 980,
+        mode: 0o400,
+    };
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert!(rec.details.adopt.model_benchmarks_key_receipt.is_some());
+    rec.details
+        .adopt
+        .pending_hub_copies
+        .insert("model_benchmarks_key_destination".into(), intent);
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let old_receipt_inode = rec
+        .details
+        .adopt
+        .model_benchmarks_key_receipt
+        .as_ref()
+        .unwrap()
+        .inode;
+
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    let receipt = report
+        .record
+        .details
+        .adopt
+        .model_benchmarks_key_receipt
+        .as_ref()
+        .unwrap();
+    assert_ne!(receipt.inode, old_receipt_inode);
+    assert_eq!(receipt.inode, meta.ino());
+    assert!(
+        !report
+            .record
+            .details
+            .adopt
+            .pending_hub_copies
+            .contains_key("model_benchmarks_key_destination")
+    );
+    assert_eq!(fs::read(&final_path).unwrap(), KEY);
+}
+
+#[tokio::test]
+async fn a_new_pending_notify_token_wins_over_a_stale_receipt_on_retry() {
+    const TOKEN: &[u8] = b"synthetic-notify-new-pending-over-old-receipt";
+    let fx = Fixture::new();
+    fx.root_owned_notify_token(TOKEN);
+    fx.run(AdoptPhase::Prepare).await;
+    let final_path = fx.layout.notify_token();
+    let replacement = final_path.with_extension("replacement");
+    write(&replacement, TOKEN);
+    fs::rename(&replacement, &final_path).unwrap();
+    fs::set_permissions(&final_path, fs::Permissions::from_mode(0o640)).unwrap();
+    fx.world().owners.insert(final_path.clone(), (0, 980));
+    let meta = fs::metadata(&final_path).unwrap();
+    let intent = StagedSecretIntent {
+        path: final_path.clone(),
+        temp: final_path.with_file_name(".gotify.replaced.tmp"),
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        sha256: hex(&Sha256::digest(TOKEN)),
+        uid: 0,
+        gid: 980,
+        mode: 0o640,
+    };
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    let old_inode = rec
+        .details
+        .adopt
+        .notify_token_receipt
+        .as_ref()
+        .unwrap()
+        .inode;
+    rec.details
+        .adopt
+        .pending_hub_copies
+        .insert("notify_token_destination".into(), intent);
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    let receipt = report
+        .record
+        .details
+        .adopt
+        .notify_token_receipt
+        .as_ref()
+        .unwrap();
+    assert_ne!(receipt.inode, old_inode);
+    assert_eq!(receipt.inode, meta.ino());
+    assert_eq!(fs::read(&final_path).unwrap(), TOKEN);
+}
+
+#[tokio::test]
+async fn a_same_content_foreign_inode_survives_abort_with_a_stale_receipt() {
+    const KEY: &[u8] = b"synthetic-model-same-content-foreign";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let final_path = fx.model_benchmarks_copy();
+    let old_meta = fs::metadata(&final_path).unwrap();
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    rec.details.adopt.pending_hub_copies.insert(
+        "model_benchmarks_key_destination".into(),
+        StagedSecretIntent {
+            path: final_path.clone(),
+            temp: final_path.with_file_name(".key.old.tmp"),
+            device: old_meta.dev(),
+            inode: old_meta.ino(),
+            size: old_meta.len(),
+            sha256: hex(&Sha256::digest(KEY)),
+            uid: 980,
+            gid: 980,
+            mode: 0o400,
+        },
+    );
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let old_inode = old_meta.ino();
+    let replacement = final_path.with_extension("replacement");
+    write(&replacement, KEY);
+    fs::rename(&replacement, &final_path).unwrap();
+    let new_inode = fs::metadata(&final_path).unwrap().ino();
+    assert_ne!(old_inode, new_inode);
+
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded(), "{report}");
+    assert_eq!(fs::read(&final_path).unwrap(), KEY);
+    assert_eq!(fs::metadata(&final_path).unwrap().ino(), new_inode);
+}
+
+#[tokio::test]
+async fn a_staged_key_survives_a_crash_before_its_receipt() {
+    const KEY: &[u8] = b"synthetic-model-pending-retry";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    simulate_crash_before_receipt(&fx);
+
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert!(
+        !report
+            .record
+            .details
+            .adopt
+            .pending_hub_copies
+            .contains_key("model_benchmarks_key_destination")
+    );
+    assert!(
+        !report
+            .record
+            .details
+            .adopt
+            .pending_hub_copies
+            .contains_key("notify_token_destination")
+    );
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert!(state.model_benchmarks_key_receipt.is_some());
+    assert!(state.notify_token_receipt.is_some());
+    assert_eq!(fs::read(fx.model_benchmarks_copy()).unwrap(), KEY);
+}
+
+#[tokio::test]
+async fn a_staged_key_survives_a_crash_before_publication() {
+    const KEY: &[u8] = b"synthetic-model-pending-before-rename";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let final_path = fx.model_benchmarks_copy();
+    let temp = final_path.with_file_name(".key.pending.tmp");
+    fs::rename(&final_path, &temp).unwrap();
+    let meta = fs::metadata(&temp).unwrap();
+    let intent = StagedSecretIntent {
+        path: final_path.clone(),
+        temp: temp.clone(),
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        sha256: hex(&Sha256::digest(fs::read(&temp).unwrap())),
+        uid: 980,
+        gid: 980,
+        mode: 0o400,
+    };
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    rec.details.adopt.model_benchmarks_key_receipt = None;
+    rec.details
+        .adopt
+        .pending_hub_copies
+        .insert("model_benchmarks_key_destination".into(), intent);
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.model_benchmarks_key_receipt = None;
+    state.save(&fx.layout).unwrap();
+
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert!(!temp.exists(), "the stale temporary file is removed");
+    assert_eq!(fs::read(&final_path).unwrap(), KEY);
+}
+
+#[tokio::test]
+async fn abort_removes_a_staged_key_recorded_only_by_pending_intent() {
+    const KEY: &[u8] = b"synthetic-model-pending-abort";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    simulate_crash_before_receipt(&fx);
+    let model = fx.model_benchmarks_copy();
+    let notify = fx.layout.notify_token();
+    assert!(model.is_file() && notify.is_file());
+
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(!model.exists(), "abort removes the recorded key copy");
+    assert!(!notify.exists(), "abort removes the recorded Gotify copy");
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    assert!(state.model_benchmarks_key_receipt.is_none());
+    assert!(state.notify_token_receipt.is_none());
+}
+
+#[tokio::test]
+async fn an_unreadable_model_benchmarks_key_stops_before_writes() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-unreadable-model-key");
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o000)).unwrap();
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("native_model_benchmarks_key"), "{text}");
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert!(fx.world().native_hub);
 }
 
 #[tokio::test]
@@ -2557,6 +3826,47 @@ async fn purge_keeps_a_notify_token_copy_that_does_not_match_its_receipt() {
     assert!(!removed.contains(&staged), "{removed:?}");
     assert_eq!(fs::read(&staged).unwrap(), b"synthetic-replacement-token");
     assert!(manual.iter().any(|item| item.path == staged), "{manual:?}");
+}
+
+#[tokio::test]
+async fn purge_keeps_a_model_benchmarks_key_copy_that_does_not_match_its_receipt() {
+    const KEY: &[u8] = b"synthetic-purge-model-benchmarks";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.model_benchmarks_copy();
+    let replacement = staged.with_extension("replacement");
+    write(&replacement, b"synthetic-replacement-model-benchmarks");
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::rename(&replacement, &staged).unwrap();
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&staged), "{removed:?}");
+    assert_eq!(
+        fs::read(&staged).unwrap(),
+        b"synthetic-replacement-model-benchmarks"
+    );
+    assert!(manual.iter().any(|item| item.path == staged), "{manual:?}");
+    assert_eq!(fs::read(&source).unwrap(), KEY);
+}
+
+#[tokio::test]
+async fn purge_removes_the_recorded_model_benchmarks_key_copy_and_keeps_the_source() {
+    const KEY: &[u8] = b"synthetic-purge-model-benchmarks-owned";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.model_benchmarks_copy();
+    assert!(staged.is_file());
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (_, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!staged.exists(), "purge must remove the installer copy");
+    assert!(source.is_file(), "the native key is not removed");
+    assert!(!manual.iter().any(|item| item.path == staged), "{manual:?}");
 }
 
 #[tokio::test]

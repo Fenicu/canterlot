@@ -101,6 +101,19 @@ pub struct AdoptDetails {
     /// файл не перезаписывается и не удаляется.
     #[serde(default)]
     pub notify_token_receipt: Option<crate::state::CloudKeyReceipt>,
+    /// Подтверждение созданной установщиком копии ключа справочных данных Artificial
+    /// Analysis: без него существующий файл не перезаписывается и не удаляется.
+    #[serde(default)]
+    pub model_benchmarks_key_receipt: Option<crate::state::CloudKeyReceipt>,
+    /// Каталог копии ключа справочных данных создан этой операцией: только такая
+    /// пустая директория может быть удалена очисткой.
+    #[serde(default)]
+    pub model_benchmarks_key_dir_created: bool,
+    /// Опубликованное имя копии, чьё подтверждение ещё не записано: доказательство для
+    /// повтора и возврата после сбоя между переименованием и receipt. Ключ — имя
+    /// настройки (например, `notify_token_destination`).
+    #[serde(default)]
+    pub pending_hub_copies: std::collections::BTreeMap<String, crate::state::StagedSecretIntent>,
     /// `hub.toml` и compose уже перерисованы на копию ключа Gotify, а не на нативный
     /// путь. У старой записи флаг снят: перенос один раз перерисовывает файлы в `fence`.
     #[serde(default)]
@@ -432,6 +445,19 @@ mod tests {
             Err(CtlError::Unfinished(existing)) => assert_eq!(existing.id, first.id),
             other => panic!("expected unfinished, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn adopt_details_from_before_the_model_benchmarks_key_still_load() {
+        let details: AdoptDetails = serde_json::from_str(
+            r#"{"fingerprint":"00","notify_token_layout_migrated":true,"committed":false}"#,
+        )
+        .unwrap();
+        assert_eq!(details.fingerprint.as_deref(), Some("00"));
+        assert!(details.notify_token_layout_migrated);
+        assert!(details.model_benchmarks_key_receipt.is_none());
+        assert!(!details.model_benchmarks_key_dir_created);
+        assert!(details.pending_hub_copies.is_empty());
     }
 
     #[test]

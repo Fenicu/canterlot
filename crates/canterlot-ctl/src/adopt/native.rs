@@ -44,6 +44,7 @@ const KNOWN_TOP_LEVEL: &[&str] = &[
     "deployment",
     "updates",
     "pricing",
+    "model_benchmarks",
 ];
 
 /// Сокет службы речи по умолчанию, как у `DictationConfig`.
@@ -423,6 +424,12 @@ pub struct NativeInstall {
     /// Ключ облачных раннеров из `[runners.cloud].key_file`: путь, байты и хеш одного
     /// безопасно прочитанного снимка. Права и владелец нативного файла не меняются.
     pub cloud_key: Option<CloudKey>,
+    /// Ключ справочных данных Artificial Analysis из `[model_benchmarks].key_file`.
+    /// Таблица необязательна: без `key_file` функция выключена.
+    pub model_benchmarks_key: Option<PathBuf>,
+    /// Безопасный снимок ключа справочных данных: путь, байты и хеш одного чтения.
+    /// Заполняется после проверки доступа учётной записи нативного юнита.
+    pub model_benchmarks_key_snapshot: Option<CloudKey>,
     pub speech_socket: Option<PathBuf>,
     pub origin: String,
     pub rp_id: Option<String>,
@@ -508,6 +515,19 @@ impl NativeInstall {
                 add("cloud_key", "");
                 add("cloud_key_sha256", "");
             }
+        }
+        // Ключ справочных данных входит в отпечаток только когда таблица его задаёт.
+        // Установка без неё даёт прежний хеш, поэтому незавершённая запись прежней
+        // версии продолжается без ложного «настройки изменились».
+        if let Some(path) = &self.model_benchmarks_key {
+            add("model_benchmarks_key", &path.display().to_string());
+            add(
+                "model_benchmarks_key_sha256",
+                self.model_benchmarks_key_snapshot
+                    .as_ref()
+                    .map(CloudKey::digest)
+                    .unwrap_or_default(),
+            );
         }
         add("proxy", &self.proxy_secret.display().to_string());
         add("tls_cert", &self.tls.cert.display().to_string());
@@ -632,7 +652,7 @@ pub fn read_at(
         ))
     })?;
     let doc: toml::Table = toml::from_str(&text)
-        .map_err(|err| invalid(format!("{} is not valid TOML: {err}", config.display())))?;
+        .map_err(|_| invalid(format!("{} is not valid TOML", config.display())))?;
     for key in doc.keys() {
         if !KNOWN_TOP_LEVEL.contains(&key.as_str()) {
             return Err(unsupported(format!(
@@ -753,14 +773,25 @@ pub fn read_at(
             manifest.display()
         )));
     }
+    // Ключ AA не должен совпадать с манифестом: иначе разбор TOML читал бы секрет и
+    // мог бы показать строку источника в диагностике. Отказ — до чтения содержимого.
+    if let Some(key) = model_benchmarks_key_path(config_dir, &doc).ok().flatten() {
+        use std::os::unix::fs::MetadataExt as _;
+        let same_path = key == manifest;
+        let same_inode = std::fs::metadata(&key)
+            .ok()
+            .zip(std::fs::metadata(&manifest).ok())
+            .is_some_and(|(left, right)| left.dev() == right.dev() && left.ino() == right.ino());
+        if same_path || same_inode {
+            return Err(unsupported(
+                "manifest and [model_benchmarks].key_file point to the same file; adopt does not parse one secret as the other",
+            ));
+        }
+    }
     manifest_outside_restores(layout, &manifest)?;
     let manifest_text = std::fs::read_to_string(&manifest)?;
-    let manifest_doc: toml::Table = toml::from_str(&manifest_text).map_err(|err| {
-        invalid(format!(
-            "manifest {} is not valid TOML: {err}",
-            manifest.display()
-        ))
-    })?;
+    let manifest_doc: toml::Table = toml::from_str(&manifest_text)
+        .map_err(|_| invalid(format!("manifest {} is not valid TOML", manifest.display())))?;
     if opt_bool(
         &manifest_doc,
         "restore_in_progress",
@@ -795,6 +826,23 @@ pub fn read_at(
     };
 
     let cloud_key = cloud_key_from_doc(layout, config_dir, &doc, &attachments, &geoip)?;
+    let model_benchmarks_key =
+        model_benchmarks_key_from_doc(layout, config_dir, &doc, &attachments, &geoip)?;
+    // Ранний снимок даёт отпечатку содержимое и заранее отвергает негодный файл. Доступ
+    // учётной записи службы проверяется позже по метаданным отдельного безопасного
+    // открытия в prepare; этот снимок для решения о доступе не используется.
+    let model_benchmarks_key_snapshot = match &model_benchmarks_key {
+        Some(path) => {
+            let (_, key) = crate::cloud_key::read_native_snapshot(
+                path,
+                "[model_benchmarks].key_file",
+                "native_model_benchmarks_key",
+            )?;
+            validate_model_benchmarks_key(&key)?;
+            Some(key)
+        }
+        None => None,
+    };
 
     let notify_token = match table(&doc, "notify")?.and_then(|n| n.get("gotify")) {
         Some(toml::Value::Table(t)) => opt_str(t, "token_file", "[notify.gotify].token_file")?
@@ -934,6 +982,8 @@ pub fn read_at(
         notify_token,
         notify_token_snapshot: None,
         cloud_key,
+        model_benchmarks_key,
+        model_benchmarks_key_snapshot,
         speech_socket,
         origin,
         rp_id,
@@ -997,6 +1047,227 @@ fn cloud_key_from_doc(
     crate::cloud_key::read_snapshot(&path, "[runners.cloud].key_file").map(Some)
 }
 
+/// `hub-init.toml` — новая точка, которую перенос создаёт только при включённом AA.
+/// Она не должна совпадать ни с одним нативным файлом: иначе запись конфигурации
+/// затрёт манифест, ключ или другой источник, нужный для возврата.
+pub(crate) fn refuse_hub_init_alias(
+    layout: &Layout,
+    native: &NativeInstall,
+) -> Result<(), CtlError> {
+    use std::os::unix::fs::MetadataExt as _;
+    if native.model_benchmarks_key.is_none() {
+        return Ok(());
+    }
+    let dest = layout.hub_etc().join("hub-init.toml");
+    let dest_meta = std::fs::metadata(&dest).ok();
+    let mut inputs: Vec<(&str, &Path)> = vec![
+        ("hub.toml", &native.config),
+        ("database_url_file", &native.db_url_file),
+        ("[http].proxy_secret_file", &native.proxy_secret),
+        ("tls_cert", &native.tls.cert),
+        ("tls_key", &native.tls.key),
+        ("manifest", &native.manifest),
+    ];
+    if let Some(path) = &native.tls.ca_cert {
+        inputs.push(("tls_ca", path));
+    }
+    if let Some(path) = &native.notify_token {
+        inputs.push(("[notify.gotify].token_file", path));
+    }
+    if let Some(key) = &native.cloud_key {
+        inputs.push(("[runners.cloud].key_file", key.path()));
+    }
+    if let Some(path) = &native.model_benchmarks_key {
+        inputs.push(("[model_benchmarks].key_file", path));
+    }
+    for (setting, path) in inputs {
+        let same_path = path == dest.as_path();
+        let same_inode = dest_meta
+            .as_ref()
+            .zip(std::fs::metadata(path).ok())
+            .is_some_and(|(left, right)| left.dev() == right.dev() && left.ino() == right.ino());
+        if same_path || same_inode {
+            return Err(unsupported(format!(
+                "{} is also the native {setting}; adopt does not overwrite a file needed for native recovery",
+                dest.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Путь `[model_benchmarks].key_file`, если таблица его задаёт. Таблица без `key_file`
+/// оставляет функцию выключенной; относительный путь считается от нативного `hub.toml`.
+/// Сам файл читается позже, после проверки доступа учётной записи службы.
+fn model_benchmarks_key_path(
+    config_dir: &Path,
+    doc: &toml::Table,
+) -> Result<Option<PathBuf>, CtlError> {
+    let Some(benchmarks) = table(doc, "model_benchmarks")? else {
+        return Ok(None);
+    };
+    let Some(value) = opt_str(benchmarks, "key_file", "[model_benchmarks].key_file")? else {
+        return Ok(None);
+    };
+    resolve(config_dir, &value, "[model_benchmarks].key_file").map(Some)
+}
+
+fn model_benchmarks_key_from_doc(
+    layout: &Layout,
+    config_dir: &Path,
+    doc: &toml::Table,
+    attachments: &Path,
+    geoip: &Path,
+) -> Result<Option<PathBuf>, CtlError> {
+    let Some(path) = model_benchmarks_key_path(config_dir, doc)? else {
+        return Ok(None);
+    };
+    let value = path.display().to_string();
+    refuse_installer_alias(
+        layout,
+        &path,
+        attachments,
+        geoip,
+        "[model_benchmarks].key_file",
+        &value,
+    )?;
+    Ok(Some(path))
+}
+
+/// Канонический путь даже для ещё не созданного файла: ближайший существующий предок
+/// разрешается, остаток приписывается лексически. Нужен, чтобы поймать символические
+/// псевдонимы каталогов копии до их создания.
+fn effective_canonical(path: &Path) -> Option<PathBuf> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        if current.exists() {
+            let mut out = std::fs::canonicalize(current).ok()?;
+            for part in missing.iter().rev() {
+                out.push(part);
+            }
+            return Some(out);
+        }
+        missing.push(current.file_name()?.to_os_string());
+        current = current.parent()?;
+    }
+}
+
+/// Ключ справочных данных не должен лежать в каталоге, который уже монтируется в
+/// контейнеры, и не должен совпадать с другим переносимым секретом: иначе копия
+/// окажется в службе, которой ключ не положен, или один секрет попадёт в две точки.
+pub(crate) fn refuse_model_benchmarks_overlap(
+    layout: &Layout,
+    native: &NativeInstall,
+) -> Result<(), CtlError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(key) = &native.model_benchmarks_key else {
+        return Ok(());
+    };
+    let mut mounted = vec![native.attachments.clone()];
+    if let Some(dir) = native.geoip.parent() {
+        mounted.push(dir.to_path_buf());
+    }
+    if let Some(dir) = native
+        .speech_socket
+        .as_ref()
+        .and_then(|socket| socket.parent())
+    {
+        mounted.push(dir.to_path_buf());
+    }
+    for dir in &mounted {
+        if key.starts_with(dir) {
+            return Err(unsupported(format!(
+                "[model_benchmarks].key_file = {} lies inside {}, which is mounted into the hub container; adopt cannot keep the key private",
+                key.display(),
+                dir.display()
+            )));
+        }
+    }
+    let key_canonical = effective_canonical(key).ok_or_else(|| {
+        unsupported(format!(
+            "[model_benchmarks].key_file = {} cannot be resolved to a canonical path; adopt cannot prove mount isolation",
+            key.display()
+        ))
+    })?;
+    let staged = layout.model_benchmarks_key();
+    let staged_canonical = effective_canonical(&staged).ok_or_else(|| {
+        unsupported(format!(
+            "the model benchmarks key destination {} cannot be resolved to a canonical path; adopt cannot prove mount isolation",
+            staged.display()
+        ))
+    })?;
+    for dir in &mounted {
+        if !dir.exists() {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(dir).map_err(|err| {
+            unsupported(format!(
+                "the mounted directory {} cannot be resolved ({err}); adopt cannot prove model benchmarks key isolation",
+                dir.display()
+            ))
+        })?;
+        if key_canonical.starts_with(&canonical) || staged_canonical.starts_with(&canonical) {
+            return Err(unsupported(format!(
+                "[model_benchmarks].key_file = {} or its staged copy is effectively inside {}, which is mounted into the hub container; adopt cannot keep the key private",
+                key.display(),
+                dir.display()
+            )));
+        }
+    }
+    let key_meta = std::fs::metadata(key).ok();
+    let mut sensitive: Vec<(&str, &Path)> = vec![
+        ("[http].proxy_secret_file", &native.proxy_secret),
+        ("database_url_file", &native.db_url_file),
+        ("tls_cert", &native.tls.cert),
+        ("tls_key", &native.tls.key),
+        ("manifest", &native.manifest),
+        ("hub.toml", &native.config),
+    ];
+    if let Some(path) = &native.tls.ca_cert {
+        sensitive.push(("tls_ca", path));
+    }
+    if let Some(path) = &native.tls.ca_key {
+        sensitive.push(("tls_ca_key", path));
+    }
+    if let Some(path) = &native.notify_token {
+        sensitive.push(("[notify.gotify].token_file", path));
+    }
+    if let Some(key) = &native.cloud_key {
+        sensitive.push(("[runners.cloud].key_file", key.path()));
+    }
+    for (setting, path) in sensitive {
+        let same_path = key == path;
+        let same_inode = key_meta
+            .as_ref()
+            .zip(std::fs::metadata(path).ok())
+            .is_some_and(|(left, right)| left.dev() == right.dev() && left.ino() == right.ino());
+        if same_path || same_inode {
+            return Err(unsupported(format!(
+                "[model_benchmarks].key_file = {} is also {setting}; adopt would copy the same secret to another mounted destination",
+                key.display()
+            )));
+        }
+    }
+    for generated in [
+        layout.install_toml(),
+        layout.notify_token(),
+        layout.cloud_key(),
+        layout.model_benchmarks_key(),
+        layout.hub_etc().join("proxy.secret"),
+        layout.hub_etc().join("db.url"),
+        layout.hub_etc().join("hub-init.toml"),
+    ] {
+        if key == &generated {
+            return Err(unsupported(format!(
+                "[model_benchmarks].key_file = {} is an installer destination; adopt does not read a file it will rewrite",
+                key.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Безопасный снимок `[notify.gotify].token_file`: `openat2` без символических и
 /// магических ссылок, обычный файл с одной жёсткой ссылкой и разумным размером.
 #[cfg(test)]
@@ -1017,6 +1288,26 @@ pub(crate) fn read_notify_token_expected(
         "native_notify_token",
     )
     .map(|(_, token)| token)
+}
+
+/// Проверяет ключ справочных данных теми же правилами, что и сам хаб при старте:
+/// непустая строка не длиннее 512 байт из печатных ASCII-символов. Значение не
+/// попадает в ошибку.
+pub(crate) fn validate_model_benchmarks_key(key: &CloudKey) -> Result<(), CtlError> {
+    let valid = std::str::from_utf8(key.bytes())
+        .ok()
+        .map(str::trim)
+        .is_some_and(|value| {
+            !value.is_empty()
+                && value.len() <= 512
+                && value.bytes().all(|byte| byte.is_ascii_graphic())
+        });
+    if !valid {
+        return Err(invalid(
+            "[model_benchmarks].key_file does not hold a valid API key",
+        ));
+    }
+    Ok(())
 }
 
 /// Нативная настройка не должна совпадать с областью, которую `prepare`, окно, возврат
@@ -1043,6 +1334,7 @@ pub(crate) fn refuse_installer_alias(
         layout.manifest_dir(),
         layout.compose_dir(),
         layout.cloud_key_dir(),
+        layout.model_benchmarks_key_dir(),
         layout.install_toml(),
         layout
             .root
@@ -1108,7 +1400,24 @@ fn endpoint_from_listen(
 /// Итог записи нового `hub.toml` для контейнера: нативная конфигурация с путями раскладки.
 /// Всё, что перенос не меняет, сохраняется как есть.
 pub fn render_hub_toml(native: &NativeInstall, v: &Version) -> String {
+    render_hub_toml_with(native, v, true)
+}
+
+/// Конфигурация одноразового `hub-init`: без ключа справочных данных. Сам ключ
+/// смонтирован только службе `hub`, а `init` не должен искать отсутствующий файл.
+pub fn render_hub_init_toml(native: &NativeInstall, v: &Version) -> String {
+    render_hub_toml_with(native, v, false)
+}
+
+fn render_hub_toml_with(
+    native: &NativeInstall,
+    v: &Version,
+    include_model_benchmarks: bool,
+) -> String {
     let mut doc = native.doc.clone();
+    if !include_model_benchmarks {
+        doc.remove("model_benchmarks");
+    }
     fn set_str(doc: &mut toml::Table, key: &str, value: &str) {
         doc.insert(key.into(), toml::Value::String(value.into()));
     }
@@ -1184,6 +1493,20 @@ pub fn render_hub_toml(native: &NativeInstall, v: &Version) -> String {
             "key_file".into(),
             toml::Value::String(crate::render::HUB_CLOUD_KEY.into()),
         );
+    }
+    // Копия ключа справочных данных лежит в отдельном каталоге установщика и
+    // монтируется файлом только службе `hub`. Остальные настройки таблицы
+    // (`refresh_hours`, `url`) сохраняются как есть.
+    if include_model_benchmarks && native.model_benchmarks_key.is_some() {
+        let benchmarks = doc
+            .entry("model_benchmarks")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(benchmarks) = benchmarks {
+            benchmarks.insert(
+                "key_file".into(),
+                toml::Value::String(crate::render::HUB_MODEL_BENCHMARKS_KEY.into()),
+            );
+        }
     }
     // Диктовка включается, только если каталог сокета есть на хосте: путь на
     // отсутствующий каталог дал бы хабу недоступный сокет без всякого предупреждения.
@@ -2270,6 +2593,129 @@ weekly_reserve_pct = 95
             assert!(err.contains(needle), "{url}: {err}");
             assert!(!err.contains("/var/run/postgresql"), "value leaked: {err}");
         }
+    }
+
+    #[test]
+    fn carries_model_benchmarks_key_and_keeps_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        write(
+            &root.join("etc/canterlot/bench.key"),
+            "synthetic-benchmark-key\n",
+        );
+        let text = fs::read_to_string(&config).unwrap()
+            + r#"
+[model_benchmarks]
+key_file = "bench.key"
+refresh_hours = 7
+url = "https://bench.example.com/api"
+"#;
+        fs::write(&config, text).unwrap();
+
+        let got = read(&layout(root)).unwrap();
+        assert_eq!(
+            got.model_benchmarks_key.as_deref(),
+            Some(root.join("etc/canterlot/bench.key").as_path())
+        );
+        let rendered = render_hub_toml(&got, &Version::parse("2.0.0").unwrap());
+        let doc: toml::Table = toml::from_str(&rendered).unwrap();
+        assert_eq!(
+            doc["model_benchmarks"]["key_file"].as_str(),
+            Some("/etc/canterlot/model-benchmarks/key")
+        );
+        assert_eq!(
+            doc["model_benchmarks"]["refresh_hours"].as_integer(),
+            Some(7)
+        );
+        assert_eq!(
+            doc["model_benchmarks"]["url"].as_str(),
+            Some("https://bench.example.com/api")
+        );
+        assert!(
+            !rendered.contains("synthetic-benchmark-key"),
+            "the key value leaked into hub.toml"
+        );
+        assert!(
+            !rendered.contains(&root.join("etc/canterlot/bench.key").display().to_string()),
+            "the native key path leaked into hub.toml"
+        );
+        let init: toml::Table = toml::from_str(&render_hub_init_toml(
+            &got,
+            &Version::parse("2.0.0").unwrap(),
+        ))
+        .unwrap();
+        assert!(init.get("model_benchmarks").is_none());
+        assert_eq!(init["limits"]["weekly_reserve_pct"].as_integer(), Some(95));
+    }
+
+    #[test]
+    fn fingerprint_covers_the_model_benchmarks_key_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let key = root.join("etc/canterlot/bench.key");
+        write(&key, "synthetic-benchmark-one\n");
+        let text = fs::read_to_string(&config).unwrap()
+            + "\n[model_benchmarks]\nkey_file = \"bench.key\"\n";
+        fs::write(&config, text).unwrap();
+
+        let first = read(&layout(root)).unwrap().fingerprint();
+        write(&key, "synthetic-benchmark-two\n");
+        let second = read(&layout(root)).unwrap().fingerprint();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn model_benchmarks_without_a_key_file_stay_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        let text = fs::read_to_string(&config).unwrap()
+            + r#"
+[model_benchmarks]
+refresh_hours = 9
+url = "https://bench.example.com/api"
+"#;
+        fs::write(&config, text).unwrap();
+
+        let got = read(&layout(root)).unwrap();
+        assert_eq!(got.model_benchmarks_key, None);
+        let doc: toml::Table =
+            toml::from_str(&render_hub_toml(&got, &Version::parse("2.0.0").unwrap())).unwrap();
+        assert!(doc["model_benchmarks"].get("key_file").is_none());
+        assert_eq!(
+            doc["model_benchmarks"]["refresh_hours"].as_integer(),
+            Some(9)
+        );
+        assert_eq!(
+            doc["model_benchmarks"]["url"].as_str(),
+            Some("https://bench.example.com/api")
+        );
+    }
+
+    #[test]
+    fn refuses_a_model_benchmarks_key_inside_an_installer_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let config = native(root);
+        write(
+            &root.join("etc/canterlot/attachments/bench.key"),
+            "synthetic-inside-key\n",
+        );
+        let text = fs::read_to_string(&config).unwrap()
+            + r#"
+[model_benchmarks]
+key_file = "attachments/bench.key"
+"#;
+        fs::write(&config, text).unwrap();
+
+        let err = read(&layout(root)).unwrap_err();
+        assert!(err.to_string().contains("installer-managed"), "{err}");
+        assert_eq!(
+            fs::read(root.join("etc/canterlot/attachments/bench.key")).unwrap(),
+            b"synthetic-inside-key\n"
+        );
     }
 
     #[test]

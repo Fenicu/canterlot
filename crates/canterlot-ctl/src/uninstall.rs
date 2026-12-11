@@ -725,6 +725,423 @@ fn purge_notify_token(
     }
 }
 
+/// Удаляет копию ключа справочных данных только при совпадении с подтверждением
+/// создания. Каталог конфигурации хаба не удаляется здесь.
+fn purge_model_benchmarks_key(
+    layout: &Layout,
+    state: &InstallState,
+) -> (Vec<PathBuf>, Vec<NotRemoved>, bool) {
+    let dir = layout.model_benchmarks_key_dir();
+    let file = layout.model_benchmarks_key();
+    let manual = |path: &Path, reason: &str| NotRemoved {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    };
+    if is_adopted(state, &file) || is_adopted(state, &dir) {
+        let path = if file.exists() { &file } else { &dir };
+        return (
+            Vec::new(),
+            vec![manual(path, "adopted from a native install")],
+            true,
+        );
+    }
+    let dir_exists = match std::fs::symlink_metadata(&dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), Vec::new(), false);
+        }
+        Err(err) => return (Vec::new(), vec![manual(&dir, &err.to_string())], true),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return (
+                Vec::new(),
+                vec![manual(
+                    &dir,
+                    "the model benchmarks key directory is not a plain directory",
+                )],
+                true,
+            );
+        }
+        Ok(_) => true,
+    };
+    match crate::cloud_key::verify_storage_at(layout, &dir, "model_benchmarks_key_dir") {
+        Ok(true) => {}
+        Ok(false) if dir_exists => {
+            return (
+                Vec::new(),
+                vec![manual(
+                    &dir,
+                    "the model benchmarks key directory is not installer-owned 0700",
+                )],
+                true,
+            );
+        }
+        Ok(false) => return (Vec::new(), Vec::new(), false),
+        Err(err) => return (Vec::new(), vec![manual(&dir, &err.to_string())], true),
+    }
+    let mut removed = Vec::new();
+    let file_exists = match std::fs::symlink_metadata(&file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return (removed, vec![manual(&file, &err.to_string())], true),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return (
+                removed,
+                vec![manual(
+                    &file,
+                    "the model benchmarks key copy is not a plain file",
+                )],
+                true,
+            );
+        }
+        Ok(_) => true,
+    };
+    if file_exists {
+        let Some(receipt) = &state.model_benchmarks_key_receipt else {
+            return (
+                removed,
+                vec![manual(
+                    &file,
+                    "there is no recorded creation for the model benchmarks key copy",
+                )],
+                true,
+            );
+        };
+        match crate::cloud_key::read_verified(&file, receipt, "model benchmarks key copy") {
+            Ok(Some(_)) => match std::fs::remove_file(&file) {
+                Ok(()) => removed.push(file.clone()),
+                Err(err) => return (removed, vec![manual(&file, &err.to_string())], true),
+            },
+            Ok(None) => {}
+            Err(err) => return (removed, vec![manual(&file, &err.to_string())], true),
+        }
+    }
+    if !state.model_benchmarks_key_dir_created {
+        return (
+            removed,
+            vec![manual(
+                &dir,
+                "the directory was not created by this installer; it is left in place",
+            )],
+            true,
+        );
+    }
+    let nonempty = std::fs::read_dir(&dir)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(true);
+    if nonempty {
+        let mut manual = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                report_preserved(&entry.path(), &mut manual);
+            }
+        }
+        manual.push(NotRemoved {
+            path: dir,
+            reason: "it still contains files that are not proven to belong to the installer".into(),
+        });
+        return (removed, manual, true);
+    }
+    match std::fs::remove_dir(&dir) {
+        Ok(()) => removed.push(dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return (removed, vec![manual(&dir, &err.to_string())], true),
+    }
+    (removed, Vec::new(), false)
+}
+
+fn is_adopted(state: &InstallState, path: &Path) -> bool {
+    state
+        .adopted_paths
+        .iter()
+        .any(|adopted| related(adopted, path))
+}
+
+/// Удаляет только обычный файл с доказанным владельцем. Ссылки, каталоги и чужие
+/// владельцы не трогаются: знакомое имя само по себе доказательством не считается.
+fn remove_proven_file(
+    layout: &Layout,
+    state: &InstallState,
+    owners: &[u32],
+    path: &Path,
+    removed: &mut Vec<PathBuf>,
+    manual: &mut Vec<NotRemoved>,
+) -> bool {
+    if !parents_are_dirs(&layout.root, path) {
+        manual.push(NotRemoved {
+            path: path.to_path_buf(),
+            reason: "a parent is a link or missing".into(),
+        });
+        return false;
+    }
+    if is_adopted(state, path) {
+        manual.push(NotRemoved {
+            path: path.to_path_buf(),
+            reason: "adopted from a native install".into(),
+        });
+        return false;
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            manual.push(NotRemoved {
+                path: path.to_path_buf(),
+                reason: err.to_string(),
+            });
+            false
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            manual.push(NotRemoved {
+                path: path.to_path_buf(),
+                reason: "not a plain regular file; not removed".into(),
+            });
+            false
+        }
+        Ok(meta) if !owners.contains(&meta.uid()) => {
+            manual.push(NotRemoved {
+                path: path.to_path_buf(),
+                reason: format!("owned by uid {}, not by this installer", meta.uid()),
+            });
+            false
+        }
+        Ok(_) => match std::fs::remove_file(path) {
+            Ok(()) => {
+                removed.push(path.to_path_buf());
+                true
+            }
+            Err(err) => {
+                manual.push(NotRemoved {
+                    path: path.to_path_buf(),
+                    reason: err.to_string(),
+                });
+                false
+            }
+        },
+    }
+}
+
+fn report_preserved(path: &Path, manual: &mut Vec<NotRemoved>) {
+    let meta = std::fs::symlink_metadata(path).ok();
+    manual.push(NotRemoved {
+        path: path.to_path_buf(),
+        reason: "an unrecorded entry in a shared directory is preserved".into(),
+    });
+    if meta.is_some_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            report_preserved(&entry.path(), manual);
+        }
+    }
+}
+
+/// Удаляет каталог только пустым и только с доказанным владельцем. Незнакомые записи
+/// перечисляются в отчёте и остаются на месте.
+fn remove_known_dir(
+    layout: &Layout,
+    state: &InstallState,
+    owners: &[u32],
+    path: &Path,
+    removed: &mut Vec<PathBuf>,
+    manual: &mut Vec<NotRemoved>,
+) -> bool {
+    if !parents_are_dirs(&layout.root, path) {
+        manual.push(NotRemoved {
+            path: path.to_path_buf(),
+            reason: "a parent is a link or missing".into(),
+        });
+        return false;
+    }
+    if is_adopted(state, path) {
+        manual.push(NotRemoved {
+            path: path.to_path_buf(),
+            reason: "adopted from a native install".into(),
+        });
+        return false;
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(err) => {
+            manual.push(NotRemoved {
+                path: path.to_path_buf(),
+                reason: err.to_string(),
+            });
+            return false;
+        }
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            manual.push(NotRemoved {
+                path: path.to_path_buf(),
+                reason: "not a plain directory; not removed".into(),
+            });
+            return false;
+        }
+        Ok(meta) if !owners.contains(&meta.uid()) => {
+            manual.push(NotRemoved {
+                path: path.to_path_buf(),
+                reason: format!("owned by uid {}, not by this installer", meta.uid()),
+            });
+            return false;
+        }
+        Ok(_) => {}
+    }
+    let mut entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(err) => {
+            manual.push(NotRemoved {
+                path: path.to_path_buf(),
+                reason: err.to_string(),
+            });
+            return false;
+        }
+    };
+    if let Some(entry) = entries.next() {
+        if let Ok(entry) = entry {
+            report_preserved(&entry.path(), manual);
+        } else {
+            manual.push(NotRemoved {
+                path: path.to_path_buf(),
+                reason: "an unreadable entry in a shared directory is preserved".into(),
+            });
+        }
+        for entry in entries.flatten() {
+            report_preserved(&entry.path(), manual);
+        }
+        return false;
+    }
+    match std::fs::remove_dir(path) {
+        Ok(()) => {
+            removed.push(path.to_path_buf());
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => {
+            manual.push(NotRemoved {
+                path: path.to_path_buf(),
+                reason: err.to_string(),
+            });
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn purge_known_files(
+    layout: &Layout,
+    state: &InstallState,
+    owners: &[u32],
+    dir: &Path,
+    names: &[&str],
+    blocked: &dyn Fn(&str) -> bool,
+    removed: &mut Vec<PathBuf>,
+    manual: &mut Vec<NotRemoved>,
+) {
+    for name in names {
+        if blocked(name) {
+            continue;
+        }
+        remove_proven_file(layout, state, owners, &dir.join(name), removed, manual);
+    }
+}
+
+fn purge_hub_config_dir(
+    state: &InstallState,
+    owners: &[u32],
+    blocked: &dyn Fn(&str) -> bool,
+    removed: &mut Vec<PathBuf>,
+    manual: &mut Vec<NotRemoved>,
+    layout: &Layout,
+) {
+    let hub = layout.hub_etc();
+    let tls = hub.join("tls");
+    purge_known_files(
+        layout,
+        state,
+        owners,
+        &tls,
+        &["hub.crt", "hub.key", "ca.crt"],
+        blocked,
+        removed,
+        manual,
+    );
+    remove_known_dir(layout, state, owners, &tls, removed, manual);
+    // `hub-init.toml` не удаляется по одному признаку включённого AA: без точного
+    // подтверждения созданной копии он остаётся и удерживает каталог от удаления.
+    let hub_files = vec!["hub.toml", "db.url", "proxy.secret", "gotify.token"];
+    purge_known_files(
+        layout, state, owners, &hub, &hub_files, blocked, removed, manual,
+    );
+    remove_known_dir(layout, state, owners, &hub, removed, manual);
+}
+
+fn purge_etc_canterlot(
+    state: &InstallState,
+    owners: &[u32],
+    blocked: &dyn Fn(&str) -> bool,
+    removed: &mut Vec<PathBuf>,
+    manual: &mut Vec<NotRemoved>,
+    layout: &Layout,
+) {
+    let etc = layout.root.join("etc/canterlot");
+    remove_proven_file(
+        layout,
+        state,
+        owners,
+        &layout.install_toml(),
+        removed,
+        manual,
+    );
+    purge_hub_config_dir(state, owners, blocked, removed, manual, layout);
+
+    let ca = layout.ca_dir();
+    purge_known_files(
+        layout,
+        state,
+        owners,
+        &ca,
+        &["ca.crt", "ca.key"],
+        blocked,
+        removed,
+        manual,
+    );
+    remove_known_dir(layout, state, owners, &ca, removed, manual);
+
+    let manifest = layout.manifest_dir();
+    purge_known_files(
+        layout,
+        state,
+        owners,
+        &manifest,
+        &["installation.toml"],
+        blocked,
+        removed,
+        manual,
+    );
+    remove_known_dir(layout, state, owners, &manifest, removed, manual);
+
+    let compose = layout.compose_dir();
+    let caddy = layout.caddy_dir();
+    purge_known_files(
+        layout,
+        state,
+        owners,
+        &caddy,
+        &["Caddyfile"],
+        blocked,
+        removed,
+        manual,
+    );
+    remove_known_dir(layout, state, owners, &caddy, removed, manual);
+    purge_known_files(
+        layout,
+        state,
+        owners,
+        &compose,
+        &["compose.yaml", "compose.fenced.yaml", "postgres.secret"],
+        blocked,
+        removed,
+        manual,
+    );
+    remove_known_dir(layout, state, owners, &compose, removed, manual);
+    remove_known_dir(layout, state, owners, &etc, removed, manual);
+}
+
 /// Удаляет записанные как созданные пути. Сначала проверяются все, затем удаляются
 /// прошедшие: удаление одного пути не меняет решения о другом. Каждый отказ объяснён.
 pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRemoved>) {
@@ -739,13 +1156,47 @@ pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRem
     let (mut removed, mut manual, cloud_blocked) = purge_cloud_key(layout, state);
     let token = layout.notify_token();
     let (token_removed, token_manual, token_blocked) = purge_notify_token(layout, state);
+    let benchmarks_key = layout.model_benchmarks_key();
+    let (benchmarks_removed, benchmarks_manual, benchmarks_blocked) =
+        purge_model_benchmarks_key(layout, state);
     removed.extend(token_removed);
+    removed.extend(benchmarks_removed);
     manual.extend(token_manual);
+    manual.extend(benchmarks_manual);
+    // Общие каталоги и их предки не удаляются рекурсивно: в них могли появиться файлы,
+    // которых установщик не создавал. Пустой каталог убирается ниже, непустой остаётся
+    // с ручным шагом.
+    let protected = [layout.hub_etc(), layout.root.join("etc/canterlot")];
+    let recorded_root = |shared: &Path| state.created_paths.iter().any(|path| path == shared);
+    let mut deferred: Vec<PathBuf> = protected
+        .iter()
+        .filter(|shared| shared.exists() && recorded_root(shared))
+        .cloned()
+        .collect();
     let mut accepted = Vec::new();
     for path in &state.created_paths {
         // Сам каталог ключа и его потомки никогда не попадают в рекурсивное удаление:
         // ими занимается только purge_cloud_key.
         if path.starts_with(&cloud_dir) {
+            continue;
+        }
+        // Общий каталог и его предки не удаляются рекурсивно даже при успешной очистке
+        // ключа: рядом мог появиться чужой файл. Его потомки обрабатывает дерево корня.
+        if protected
+            .iter()
+            .any(|shared| path == shared || shared.starts_with(path))
+        {
+            deferred.push(path.clone());
+            continue;
+        }
+        if protected.iter().any(|shared| path.starts_with(shared)) {
+            // Запись только о ребёнке общего каталога не доказывает владение его
+            // братьями и сёстрами: дерево не чистится, остаток называется вручную.
+            manual.push(NotRemoved {
+                path: path.clone(),
+                reason: "a recorded child of a shared directory is not cleaned without its recorded root"
+                    .into(),
+            });
             continue;
         }
         // Родителя с оставленным или неопределённым хранилищем не удаляем рекурсивно.
@@ -761,6 +1212,15 @@ pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRem
             manual.push(NotRemoved {
                 path: path.clone(),
                 reason: "contains the retained notify token copy".into(),
+            });
+            continue;
+        }
+        // Копия ключа справочных данных удерживает родителя, если её происхождение
+        // не доказано или удалить её не удалось.
+        if benchmarks_blocked && benchmarks_key.starts_with(path) {
+            manual.push(NotRemoved {
+                path: path.clone(),
+                reason: "contains the retained model benchmarks key copy".into(),
             });
             continue;
         }
@@ -801,6 +1261,47 @@ pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRem
         match crate::remove::remove_tree(&layout.root, &path) {
             Ok(true) => removed.push(path),
             Ok(false) => {}
+            Err(err) => manual.push(NotRemoved {
+                path,
+                reason: err.to_string(),
+            }),
+        }
+    }
+    // Сначала дочерние общие каталоги, затем их предки. Известные файлы установки
+    // убираются по одному; чужое имя остаётся и не даёт удалить каталог.
+    deferred.sort();
+    deferred.dedup();
+    deferred.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    let blocked = |name: &str| name == "gotify.token" && token_blocked;
+    for path in deferred {
+        match std::fs::symlink_metadata(&path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                if path == layout.hub_etc() {
+                    purge_hub_config_dir(
+                        state,
+                        &owners,
+                        &blocked,
+                        &mut removed,
+                        &mut manual,
+                        layout,
+                    );
+                } else if path == layout.root.join("etc/canterlot") {
+                    purge_etc_canterlot(
+                        state,
+                        &owners,
+                        &blocked,
+                        &mut removed,
+                        &mut manual,
+                        layout,
+                    );
+                }
+                remove_known_dir(layout, state, &owners, &path, &mut removed, &mut manual);
+            }
+            Ok(_) => manual.push(NotRemoved {
+                path,
+                reason: "the shared path is not a plain directory".into(),
+            }),
             Err(err) => manual.push(NotRemoved {
                 path,
                 reason: err.to_string(),

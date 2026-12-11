@@ -44,7 +44,9 @@ use crate::{
     render::{self, EXTERNAL_BACKEND_PORT},
     runner::{Cmd, Runner},
     stack::{cmd, compose, psql, run_ok, stdout},
-    state::{self, CloudKeyReceipt, Components, DbRoleCredential, InstallState},
+    state::{
+        self, CloudKeyReceipt, Components, DbRoleCredential, InstallState, StagedSecretIntent,
+    },
     web,
 };
 
@@ -223,9 +225,11 @@ pub async fn adopt(
     };
     match unfinished {
         Some(mut rec) => {
-            // Для продолжения отпечаток сверяется уже по проверенному снимку ключа.
-            if needs_native {
-                job.load_notify_token().await?;
+            // Для продолжения отпечаток сверяется уже по проверенным снимкам ключей.
+            // Перед фиксацией они нужны и для проверки самих копий, даже если окно уже
+            // начато: откат после точки фиксации недоступен.
+            if needs_native || (args.phase == AdoptPhase::Admit && !rec.details.adopt.committed) {
+                job.load_secrets().await?;
             }
             match args.phase {
                 AdoptPhase::Abort => job.abort(&mut rec).await?,
@@ -247,10 +251,10 @@ pub async fn adopt(
             let target = job.target_version().await?;
             let rec = OpRecord::new(OpKind::Adopt, Some(target));
             let mut rec = ops::begin(&job.ops_dir, rec)?;
-            // Ключ Gotify читается после проверки доступа нативной учётной записи и до
-            // отпечатка. Отказ до первой записи установщика закрывает запись как
-            // «сбой до изменений», как и любая другая неудача подготовки.
-            if needs_native && let Err(err) = job.load_notify_token().await {
+            // Ключи Gotify и справочных данных читаются после проверки доступа нативной
+            // учётной записи и до отпечатка. Отказ до первой записи установщика закрывает
+            // запись как «сбой до изменений», как и любая другая неудача подготовки.
+            if needs_native && let Err(err) = job.load_secrets().await {
                 job.finish(
                     &mut rec,
                     OpResult::FailedBeforeChange {
@@ -419,6 +423,12 @@ fn state_from_native(layout: &Layout, native: &NativeInstall) -> InstallState {
         // только службе `hub` и только на чтение: отдельное монтирование не нужно.
         notify_token_file: None,
         notify_token_receipt: None,
+        model_benchmarks_key_receipt: None,
+        model_benchmarks_key_file: native
+            .model_benchmarks_key
+            .as_ref()
+            .map(|_| layout.model_benchmarks_key()),
+        model_benchmarks_key_dir_created: false,
         cloud_key_file: native.cloud_key.as_ref().map(|_| layout.cloud_key()),
         cloud_key_receipt: None,
         cloud_key_dir_created: false,
@@ -449,6 +459,8 @@ fn refreshed_state(
     // Подтверждение копии ключа Gotify переживает неудачную подготовку и проверяется
     // на повторе: иначе существующий файл считался бы чужим.
     state.notify_token_receipt = existing.notify_token_receipt.clone();
+    state.model_benchmarks_key_receipt = existing.model_benchmarks_key_receipt.clone();
+    state.model_benchmarks_key_dir_created = existing.model_benchmarks_key_dir_created;
     state.db_role_credential = existing.db_role_credential.clone();
     state
 }
@@ -1697,6 +1709,7 @@ impl Job<'_> {
             )));
         }
         let mut release_checked = false;
+        let mut precommit_checked = false;
         loop {
             // Доказательство выпуска проверяется один раз за команду, перед первым
             // движением вперёд. Без него продолжение не начинается; у записи прежней
@@ -1742,6 +1755,24 @@ impl Job<'_> {
             ) {
                 self.verify_staged_credential(rec)?;
             }
+            // Продолжение уже начатого окна не проходит через `fence`: проверяем
+            // смонтированные файлы один раз за команду до первого `compose`.
+            if !precommit_checked
+                && !rec.details.adopt.committed
+                && matches!(
+                    rec.phase.as_str(),
+                    "dump"
+                        | "postgres"
+                        | "restore"
+                        | "identity"
+                        | "recreate"
+                        | "probe"
+                        | "switchback"
+                )
+            {
+                self.verify_precommit_state(rec).await?;
+                precommit_checked = true;
+            }
             match rec.phase.as_str() {
                 "begin" | "prepare" => {
                     self.prepare(rec).await?;
@@ -1749,7 +1780,10 @@ impl Job<'_> {
                         return Ok(());
                     }
                 }
-                "fence" => self.fence(rec).await?,
+                "fence" => {
+                    self.fence(rec).await?;
+                    precommit_checked = true;
+                }
                 "dump" => self.dump(rec).await?,
                 "postgres" => self.compose_postgres(rec).await?,
                 "restore" => self.restore(rec).await?,
@@ -1972,6 +2006,209 @@ impl Job<'_> {
         Ok(())
     }
 
+    /// Снимок ключа справочных данных: байты и метаданные одного безопасного открытия,
+    /// затем та же точка читается под учётной записью службы. Совпадение inode, размера
+    /// и хеша доказывает, что служба прочитала именно проверенный файл.
+    async fn read_native_model_benchmarks_key(
+        &self,
+        path: &Path,
+    ) -> Result<native::CloudKey, CtlError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let (meta, key) = crate::cloud_key::read_native_snapshot(
+            path,
+            "[model_benchmarks].key_file",
+            "native_model_benchmarks_key",
+        )?;
+        native::validate_model_benchmarks_key(&key)?;
+        let user = self.native_unit_user().await?;
+        if user == "root" {
+            return Ok(key);
+        }
+        // Явный Group= допустим, только если это основная группа той же учётной
+        // записи: тогда runuser воспроизводит её. Имя резолвится в число до запуска.
+        let group = run_ok(
+            self.runner,
+            "systemctl show unit group",
+            cmd(
+                "systemctl",
+                &["show", "-p", "Group", "--value", NATIVE_HUB_UNIT],
+            ),
+        )
+        .await?;
+        let group = stdout(&group);
+        let group = group.trim();
+        if !group.is_empty() {
+            let explicit_gid = if let Ok(gid) = group.parse::<u32>() {
+                gid
+            } else {
+                let out = run_ok(
+                    self.runner,
+                    "getent group",
+                    cmd("getent", &["group", group]),
+                )
+                .await?;
+                let line = stdout(&out);
+                line.split(':')
+                    .nth(2)
+                    .and_then(|gid| gid.parse::<u32>().ok())
+                    .ok_or_else(|| {
+                        CtlError::NativeConfigUnsupported(format!(
+                            "the native hub unit Group={group} cannot be resolved to a numeric gid; adopt cannot prove [model_benchmarks].key_file access"
+                        ))
+                    })?
+            };
+            let primary =
+                run_ok(self.runner, "id primary group", cmd("id", &["-g", &user])).await?;
+            let primary: u32 = stdout(&primary)
+                .trim()
+                .parse()
+                .map_err(|_| CtlError::BadOutput("id -g native hub user".into()))?;
+            if explicit_gid != primary {
+                return Err(CtlError::NativeConfigUnsupported(format!(
+                    "the native hub unit Group={group} resolves to gid {explicit_gid}, but {user} has primary gid {primary}; adopt does not widen or replace the unit's group"
+                )));
+            }
+        }
+        let supplementary = run_ok(
+            self.runner,
+            "systemctl show supplementary groups",
+            cmd(
+                "systemctl",
+                &[
+                    "show",
+                    "-p",
+                    "SupplementaryGroups",
+                    "--value",
+                    NATIVE_HUB_UNIT,
+                ],
+            ),
+        )
+        .await?;
+        if !stdout(&supplementary).trim().is_empty() {
+            return Err(CtlError::NativeConfigUnsupported(
+                "the native hub unit sets SupplementaryGroups=; adopt cannot reproduce its file access for [model_benchmarks].key_file"
+                    .into(),
+            ));
+        }
+        // Одно открытие под службой: идентичность и хеш берутся с одного fd, а не с
+        // двух независимых поисков имени. Секрет в вывод не попадает.
+        let script = "exec 3<\"$1\" || exit 1; stat -Lc '%d:%i:%s:%h:%u:%g:%a' /proc/self/fd/3 || exit 1; sha256sum <&3";
+        let out = run_ok(
+            self.runner,
+            "runuser read model benchmarks key",
+            cmd(
+                "runuser",
+                &[
+                    "-u",
+                    &user,
+                    "--",
+                    "timeout",
+                    "10",
+                    "sh",
+                    "-c",
+                    script,
+                    "sh",
+                    &path.display().to_string(),
+                ],
+            ),
+        )
+        .await
+        .map_err(|err| {
+            CtlError::Other(format!(
+                "native_model_benchmarks_key_unreadable: [model_benchmarks].key_file {} is not readable by the native hub account: {err}",
+                path.display()
+            ))
+        })?;
+        let text = stdout(&out);
+        let mut lines = text.lines();
+        let stat = lines
+            .next()
+            .ok_or_else(|| CtlError::BadOutput("runuser stat model benchmarks key".into()))?;
+        let digest = lines
+            .next()
+            .and_then(|line| line.split_whitespace().next())
+            .ok_or_else(|| CtlError::BadOutput("runuser sha256 model benchmarks key".into()))?;
+        if lines.next().is_some() {
+            return Err(CtlError::BadOutput(
+                "runuser model benchmarks key output".into(),
+            ));
+        }
+        let mut parts = stat.trim().split(':');
+        let (
+            Some(device),
+            Some(inode),
+            Some(size),
+            Some(links),
+            Some(uid),
+            Some(gid),
+            Some(mode),
+            None,
+        ) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        )
+        else {
+            return Err(CtlError::BadOutput(
+                "runuser stat model benchmarks key".into(),
+            ));
+        };
+        let parse = |value: &str, what: &str| {
+            value
+                .parse::<u64>()
+                .map_err(|_| CtlError::BadOutput(what.into()))
+        };
+        let device = parse(device, "runuser stat device")?;
+        let inode = parse(inode, "runuser stat inode")?;
+        let size = parse(size, "runuser stat size")?;
+        let links = parse(links, "runuser stat links")?;
+        let uid = parse(uid, "runuser stat uid")? as u32;
+        let gid = parse(gid, "runuser stat gid")? as u32;
+        let mode = u32::from_str_radix(mode, 8)
+            .map_err(|_| CtlError::BadOutput("runuser stat mode".into()))?;
+        if digest != key.digest()
+            || device != meta.dev()
+            || inode != meta.ino()
+            || size != meta.len()
+            || links != 1
+            || uid != meta.uid()
+            || gid != meta.gid()
+            || mode != meta.mode() & 0o777
+        {
+            return Err(CtlError::Other(format!(
+                "native_model_benchmarks_key_unreadable: [model_benchmarks].key_file {} changed or differs when read as the native hub account",
+                path.display()
+            )));
+        }
+        Ok(key)
+    }
+
+    async fn load_model_benchmarks_key(&mut self) -> Result<(), CtlError> {
+        let Some(path) = self
+            .native
+            .as_ref()
+            .and_then(|native| native.model_benchmarks_key.clone())
+        else {
+            return Ok(());
+        };
+        let snapshot = self.read_native_model_benchmarks_key(&path).await?;
+        if let Some(native) = self.native.as_mut() {
+            native.model_benchmarks_key_snapshot = Some(snapshot);
+        }
+        Ok(())
+    }
+
+    /// Оба необязательных ключа читаются до отпечатка одним безопасным снимком.
+    async fn load_secrets(&mut self) -> Result<(), CtlError> {
+        self.load_notify_token().await?;
+        self.load_model_benchmarks_key().await
+    }
+
     /// Учётная запись нативного юнита: под ней он работает и после abort.
     async fn native_unit_user(&self) -> Result<String, CtlError> {
         let out = run_ok(
@@ -2022,6 +2259,35 @@ impl Job<'_> {
         let mode =
             u32::from_str_radix(mode, 8).map_err(|_| CtlError::BadOutput("stat mode".into()))?;
         Ok((owner.to_owned(), gid, mode))
+    }
+
+    /// Числовые uid, gid и права: по ним проверяется, что контейнер прочитает файл.
+    async fn stat_uid_gid_mode(&self, path: &Path) -> Result<(u32, u32, u32), CtlError> {
+        let out = run_ok(
+            self.runner,
+            "stat uid gid mode",
+            cmd(
+                "stat",
+                &["-c", "%u:%g:%a", "--", &path.display().to_string()],
+            ),
+        )
+        .await?;
+        let text = stdout(&out);
+        let mut parts = text.split(':');
+        let (Some(uid), Some(gid), Some(mode), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(CtlError::BadOutput("stat uid gid mode".into()));
+        };
+        let uid = uid
+            .parse()
+            .map_err(|_| CtlError::BadOutput("stat uid".into()))?;
+        let gid = gid
+            .parse()
+            .map_err(|_| CtlError::BadOutput("stat gid".into()))?;
+        let mode =
+            u32::from_str_radix(mode, 8).map_err(|_| CtlError::BadOutput("stat mode".into()))?;
+        Ok((uid, gid, mode))
     }
 
     /// Проверка перед фазами, где остаток окна уже опирается на снятый дамп.
@@ -2206,6 +2472,11 @@ impl Job<'_> {
         if let Err(err) = self.retire_notify_token(rec) {
             rec.details.warnings.push(format!(
                 "notify token cleanup after returning to native: {err}"
+            ));
+        }
+        if let Err(err) = self.retire_model_benchmarks_key(rec) {
+            rec.details.warnings.push(format!(
+                "model benchmarks key cleanup after returning to native: {err}"
             ));
         }
         if leftovers.is_empty() {
@@ -2430,9 +2701,34 @@ impl Job<'_> {
         } else {
             self.retire_notify_token(rec)?;
         }
+        // Ключ справочных данных перечитывается тем же безопасным способом прямо перед
+        // окном: поворот или пропажа — отказ до обслуживания и остановки нативного хаба.
+        if let Some(path) = native.model_benchmarks_key.clone() {
+            let fresh = self
+                .read_native_model_benchmarks_key(&path)
+                .await
+                .map_err(|err| {
+                    CtlError::NativeConfigChanged(format!(
+                        "[model_benchmarks].key_file {} could not be re-read before the window ({err}); nothing native was touched",
+                        path.display()
+                    ))
+                })?;
+            let expected = native.model_benchmarks_key_snapshot.as_ref();
+            if !expected.is_some_and(|expected| fresh.digest() == expected.digest()) {
+                return Err(CtlError::NativeConfigChanged(format!(
+                    "[model_benchmarks].key_file {} changed after prepare; nothing native was touched",
+                    path.display()
+                )));
+            }
+            self.stage_model_benchmarks_key(rec, &fresh).await?;
+            self.persist_model_benchmarks_key_receipt(rec)?;
+        } else {
+            self.retire_model_benchmarks_key(rec)?;
+        }
         // Только старая запись с нативным монтированием ключа Gotify перерисовывает
         // файлы; новая подготовка уже написала их и здесь не трогает.
         self.migrate_notify_token_layout(rec).await?;
+        self.verify_precommit_state(rec).await?;
         rec.traffic = Traffic::Fenced;
         self.checkpoint(rec)?;
         let result = async {
@@ -3091,6 +3387,9 @@ impl Job<'_> {
             if let Some(key) = &native.cloud_key {
                 readable.push(key.path().to_path_buf());
             }
+            if let Some(path) = &native.model_benchmarks_key {
+                readable.push(path.clone());
+            }
             for path in readable {
                 run_ok(
                     self.runner,
@@ -3134,6 +3433,11 @@ impl Job<'_> {
                 if let Err(cleanup) = self.retire_notify_token(rec) {
                     rec.details.warnings.push(format!(
                         "notify token cleanup after a failed prepare: {cleanup}"
+                    ));
+                }
+                if let Err(cleanup) = self.retire_model_benchmarks_key(rec) {
+                    rec.details.warnings.push(format!(
+                        "model benchmarks key cleanup after a failed prepare: {cleanup}"
                     ));
                 }
                 self.finish(
@@ -3195,6 +3499,11 @@ impl Job<'_> {
             self.check_source_location(&source).await?;
         }
 
+        // Ключ справочных данных не должен попадать в уже смонтированный каталог или
+        // совпадать с другим секретом: проверка идёт до первой записи установщика.
+        native::refuse_model_benchmarks_overlap(self.layout, native)?;
+        native::refuse_hub_init_alias(self.layout, native)?;
+
         // Ключ уведомлений не лежит в областях, которые перенос меняет рекурсивно или
         // перезаписывает: иначе смена группы вложений или каталога данных задела бы его.
         if let Some(path) = &native.notify_token {
@@ -3212,9 +3521,27 @@ impl Job<'_> {
         // Gotify не требует доверенного каталога и работает на service-owned pilot.
         let notify_residue = native.notify_token.is_some()
             || path_exists_no_follow(&self.layout.notify_token())
-            || self.notify_token_receipt(rec).is_some();
+            || self.notify_token_receipt(rec).is_some()
+            || rec
+                .details
+                .adopt
+                .pending_hub_copies
+                .contains_key("notify_token_destination");
         if notify_residue {
-            self.check_notify_token_destination(rec)?;
+            self.check_notify_token_destination(rec).await?;
+        }
+        // Тот же порядок для ключа справочных данных: чужой файл на месте копии и
+        // недоверенные родители называются до первой записи установщика.
+        let benchmarks_residue = native.model_benchmarks_key.is_some()
+            || path_exists_no_follow(&self.layout.model_benchmarks_key())
+            || self.model_benchmarks_key_receipt(rec).is_some()
+            || rec
+                .details
+                .adopt
+                .pending_hub_copies
+                .contains_key("model_benchmarks_key_destination");
+        if benchmarks_residue {
+            self.check_model_benchmarks_key_destination(rec).await?;
         }
         // Нативный хаб читает ключ под своей учётной записью. Root-доступа мало: после
         // abort юнит должен подняться с тем же доступом, поэтому проверка идёт до записи.
@@ -3240,6 +3567,15 @@ impl Job<'_> {
             // чужой /etc/canterlot или негодный каталог не должны привести к частичной
             // подготовке. Создание каталога делает stage уже после этой проверки.
             crate::cloud_key::verify_storage(self.layout)?;
+        }
+        // Каталог копии ключа справочных данных проверяется до первой записи; создаёт
+        // его stage. Чужой или негодный каталог не перелечивается.
+        if native.model_benchmarks_key.is_some() {
+            crate::cloud_key::verify_storage_at(
+                self.layout,
+                &self.layout.model_benchmarks_key_dir(),
+                "model_benchmarks_key_dir",
+            )?;
         }
 
         // 3. Каталоги установщика; созданное запоминается для --purge, принятое — нет.
@@ -3310,6 +3646,46 @@ impl Job<'_> {
             }
             state.notify_token_receipt = None;
         }
+        // Копия ключа справочных данных: байты проверенного снимка, только владельцу-
+        // хабу (`0400`) в отдельном каталоге. Без таблицы или без `key_file` функция
+        // выключается, а прежняя копия удаляется только по подтверждению создания.
+        match (
+            &native.model_benchmarks_key,
+            &native.model_benchmarks_key_snapshot,
+        ) {
+            (Some(_), Some(key)) => {
+                self.stage_model_benchmarks_key(rec, key).await?;
+                state.model_benchmarks_key_receipt =
+                    rec.details.adopt.model_benchmarks_key_receipt.clone();
+                state.model_benchmarks_key_dir_created =
+                    rec.details.adopt.model_benchmarks_key_dir_created;
+            }
+            (Some(path), None) => {
+                return Err(CtlError::Other(format!(
+                    "[model_benchmarks].key_file {} has no verified snapshot; nothing native was touched",
+                    path.display()
+                )));
+            }
+            (None, _) => {
+                if path_exists_no_follow(&self.layout.model_benchmarks_key())
+                    || self.model_benchmarks_key_receipt(rec).is_some()
+                    || rec
+                        .details
+                        .adopt
+                        .pending_hub_copies
+                        .contains_key("model_benchmarks_key_destination")
+                {
+                    self.retire_model_benchmarks_key(rec)?;
+                }
+                if path_exists_no_follow(&self.layout.model_benchmarks_key()) {
+                    return Err(CtlError::Other(format!(
+                        "model_benchmarks_key_destination_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
+                        self.layout.model_benchmarks_key().display()
+                    )));
+                }
+                state.model_benchmarks_key_receipt = None;
+            }
+        }
         // Строка подключения роли. Источник с паролем, как и раньше, задаёт её сам;
         // источник без пароля получает сгенерированный пароль и подтверждение создания,
         // записанное в состоянии установки до появления файла.
@@ -3355,6 +3731,9 @@ impl Job<'_> {
             native::render_hub_toml(native, &target).as_bytes(),
             0o640,
         )?;
+        if native.model_benchmarks_key.is_some() {
+            self.stage_hub_init_toml(native, &target, &hub).await?;
+        }
         state.save(self.layout)?;
 
         // 5. Выпуск: бинари хаба, дерево PWA и CSP.
@@ -3409,6 +3788,7 @@ impl Job<'_> {
         }
         state.save(self.layout)?;
         self.chown_files(&state).await?;
+        self.verify_staged_hub_access(&state).await?;
         if native.db.source_password().is_none() {
             self.confirm_role_credential(&mut state, &credential_path)?;
             self.verify_staged_credential(rec)?;
@@ -3806,6 +4186,500 @@ impl Job<'_> {
             .map_err(|_| CtlError::BadOutput("native database size".into()))
     }
 
+    /// Проверяет, что смонтированный каталог конфигурации и файлы обойдёт и прочитает
+    /// служба хаба с её числовыми uid/gid. Владелец проверяется по фактическому stat,
+    /// а не по ожидаемому состоянию.
+    fn read_render(path: &Path, label: &str) -> Result<String, CtlError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                Err(CtlError::Other(format!(
+                    "rendered_config_unverified: {label} {} is not a plain file",
+                    path.display()
+                )))
+            }
+            Ok(_) => std::fs::read_to_string(path).map_err(|err| {
+                CtlError::Other(format!(
+                    "rendered_config_unverified: {label} {} could not be read: {err}",
+                    path.display()
+                ))
+            }),
+            Err(err) => Err(CtlError::Other(format!(
+                "rendered_config_unverified: {label} {} could not be read: {err}",
+                path.display()
+            ))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn verify_hub_copy_ready(
+        &self,
+        rec: &OpRecord,
+        path: &Path,
+        expected_digest: &str,
+        owner_uid: u32,
+        owner_gid: u32,
+        mode: u32,
+        label: &str,
+    ) -> Result<(), CtlError> {
+        let receipt = if label == "notify token copy" {
+            self.notify_token_receipt(rec)
+        } else {
+            self.model_benchmarks_key_receipt(rec)
+        };
+        let Some(receipt) = receipt else {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: there is no receipt for the {label} at {}",
+                path.display()
+            )));
+        };
+        let Some((_, actual)) = crate::cloud_key::read_verified(path, receipt, label)? else {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: the {label} {} is missing",
+                path.display()
+            )));
+        };
+        let (uid, gid, mode_now) = self.stat_uid_gid_mode(path).await?;
+        if actual.digest() != expected_digest
+            || uid != owner_uid
+            || gid != owner_gid
+            || mode_now & 0o777 != mode
+        {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: the {label} {} differs from the prepared state",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Публикует `hub-init.toml` без замены. Существующий файл принимается только как
+    /// обычный односвязный файл ровно с ожидаемым содержимым, владельцем root и группой
+    /// хаба; он не перелечивается. Новый файл получает владельца и права до публикации.
+    async fn stage_hub_init_toml(
+        &self,
+        native: &NativeInstall,
+        target: &Version,
+        hub: &Path,
+    ) -> Result<(), CtlError> {
+        let dest = hub.join("hub-init.toml");
+        let expected = native::render_hub_init_toml(native, target);
+        match std::fs::symlink_metadata(&dest) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(CtlError::Other(format!(
+                    "hub_init_destination_unsafe: {}: {err}",
+                    dest.display()
+                )));
+            }
+            Ok(_) => {
+                self.validate_hub_init_file(&dest).await?;
+                let actual = std::fs::read(&dest).map_err(|err| {
+                    CtlError::Other(format!(
+                        "hub_init_destination_unsafe: {}: {err}",
+                        dest.display()
+                    ))
+                })?;
+                if actual != expected.as_bytes() {
+                    return Err(CtlError::Other(format!(
+                        "hub_init_destination_unsafe: {} already exists and differs from the prepared configuration; move it aside by hand after checking it",
+                        dest.display()
+                    )));
+                }
+                return Ok(());
+            }
+        }
+        let temp = hub.join(format!(".hub-init.toml.{}.tmp", Uuid::now_v7()));
+        let write = || -> Result<(), CtlError> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            file.write_all(expected.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        };
+        if let Err(err) = write() {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        if let Err(err) = fs::set_permissions(&temp, fs::Permissions::from_mode(0o640)) {
+            let _ = fs::remove_file(&temp);
+            return Err(err.into());
+        }
+        if let Err(err) = install::chown(
+            self.runner,
+            &format!("0:{}", self.state.hub_gid),
+            std::slice::from_ref(&temp),
+        )
+        .await
+        {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        if let Err(err) = self.validate_hub_init_file(&temp).await {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        match renameat_with(CWD, &temp, CWD, &dest, RenameFlags::NOREPLACE) {
+            Ok(()) => {
+                fs::File::open(hub)?.sync_all()?;
+            }
+            Err(rustix::io::Errno::EXIST) => {
+                let _ = fs::remove_file(&temp);
+                return Err(CtlError::Other(format!(
+                    "hub_init_destination_unsafe: {} appeared while adopt was preparing it; it is not replaced",
+                    dest.display()
+                )));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&temp);
+                return Err(CtlError::Other(format!(
+                    "hub_init_destination_unsafe: {}: {err}",
+                    dest.display()
+                )));
+            }
+        }
+        self.validate_hub_init_file(&dest).await?;
+        let actual = std::fs::read(&dest)?;
+        if actual != expected.as_bytes() {
+            return Err(CtlError::Other(format!(
+                "hub_init_destination_unsafe: {} contains unexpected bytes after publication",
+                dest.display()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn validate_hub_init_file(&self, path: &Path) -> Result<(), CtlError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path).map_err(|err| {
+            CtlError::Other(format!(
+                "hub_init_destination_unsafe: {}: {err}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() != 1 {
+            return Err(CtlError::Other(format!(
+                "hub_init_destination_unsafe: {} is not a plain single-link file; adopt does not touch it",
+                path.display()
+            )));
+        }
+        let (uid, gid, mode) = self.stat_uid_gid_mode(path).await?;
+        if uid != 0 || gid != self.state.hub_gid || mode & 0o777 != 0o640 {
+            return Err(CtlError::Other(format!(
+                "hub_init_destination_unsafe: {} is uid {uid} gid {gid} mode {mode:o}, not root:{} 0640; adopt does not change it",
+                path.display(),
+                self.state.hub_gid
+            )));
+        }
+        Ok(())
+    }
+
+    /// Единая проверка перед окном и на входе в незавершённое окно: эффективные
+    /// пересечения монтирований, доступ службы к bind-корням, обе конфигурации, оба
+    /// compose-файла и копии секретов. Не вызывается для abort и после commit.
+    async fn verify_precommit_state(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        if rec.details.adopt.committed {
+            return Ok(());
+        }
+        let Some(native) = self.native.as_ref() else {
+            return Err(CtlError::Other(
+                "rendered_config_unverified: the native configuration is unavailable; run `sudo canterlot adopt abort` and start a new adopt"
+                    .into(),
+            ));
+        };
+        native::refuse_model_benchmarks_overlap(self.layout, native)?;
+        native::refuse_hub_init_alias(self.layout, native)?;
+        let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
+        if native.model_benchmarks_key.is_some() {
+            let expected_speech = native
+                .speech_socket
+                .as_ref()
+                .filter(|socket| socket.parent().is_some_and(Path::is_dir))
+                .and_then(|socket| socket.parent());
+            let persisted_speech = state
+                .speech_socket
+                .as_ref()
+                .and_then(|socket| socket.parent());
+            let expected_geoip = native.geoip.parent();
+            if persisted_speech != expected_speech
+                || state.attachments_dir.as_deref() != Some(native.attachments.as_path())
+                || state.geoip_dir.as_deref() != expected_geoip
+            {
+                return Err(CtlError::Other(
+                    "persisted_mount_unverified: persisted speech, attachments or GeoIP mount roots differ from the native-derived state; run `sudo canterlot adopt abort` and start a new adopt"
+                        .into(),
+                ));
+            }
+        }
+        self.verify_staged_hub_access(&state).await?;
+        self.verify_rendered_config(rec).await
+    }
+
+    /// До окна и непосредственно перед фиксацией: обе конфигурации, оба compose-файла и
+    /// копии секретов должны быть ровно теми, что подготовлены. Запись без AA и старая
+    /// раскладка проверяются только на доказанном состоянии; промежуточный каталог
+    /// `hub/model-benchmarks.key` не мигрируется, а требует `abort`.
+    async fn verify_rendered_config(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        if rec.details.adopt.committed {
+            return Ok(());
+        }
+        let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
+        let intermediate = self.layout.hub_etc().join("model-benchmarks.key");
+        if intermediate.exists()
+            || (state.model_benchmarks_key_receipt.is_some()
+                && state.model_benchmarks_key_file.is_none())
+        {
+            return Err(CtlError::Other(format!(
+                "intermediate_model_benchmarks_layout: {} or its receipt belongs to an unreleased layout; run `sudo canterlot adopt abort` and start a new adopt",
+                intermediate.display()
+            )));
+        }
+        let Some(native) = self.native.as_ref() else {
+            return Err(CtlError::Other(
+                "rendered_config_unverified: the native configuration is unavailable; run `sudo canterlot adopt abort` and start a new adopt"
+                    .into(),
+            ));
+        };
+        let expected_key = self.layout.model_benchmarks_key();
+        match (
+            native.model_benchmarks_key.is_some(),
+            native.model_benchmarks_key_snapshot.is_some(),
+            state.model_benchmarks_key_file.as_deref(),
+            state.model_benchmarks_key_receipt.is_some(),
+        ) {
+            (true, true, Some(path), true) if path == expected_key => {}
+            (false, false, None, false) => {
+                if expected_key.exists() {
+                    return Err(CtlError::Other(format!(
+                        "rendered_config_unverified: {} exists although the native setting is absent",
+                        expected_key.display()
+                    )));
+                }
+            }
+            _ => {
+                return Err(CtlError::Other(
+                    "rendered_config_unverified: the native model benchmarks setting, the staged path and the receipt do not agree"
+                        .into(),
+                ));
+            }
+        }
+        match (
+            native.notify_token_snapshot.is_some(),
+            state.notify_token_receipt.is_some(),
+        ) {
+            (true, true) | (false, false) => {}
+            _ => {
+                return Err(CtlError::Other(
+                    "rendered_config_unverified: the native Gotify token and the staged receipt do not agree"
+                        .into(),
+                ));
+            }
+        }
+        let target = self.target(rec)?;
+        let hub = self.layout.hub_etc().join("hub.toml");
+        let expected_hub = native::render_hub_toml(native, &target);
+        if Self::read_render(&hub, "hub.toml")? != expected_hub {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: {} does not match the prepared configuration",
+                hub.display()
+            )));
+        }
+        if state.model_benchmarks_key_file.is_some() {
+            let init = self.layout.hub_etc().join("hub-init.toml");
+            if Self::read_render(&init, "hub-init.toml")?
+                != native::render_hub_init_toml(native, &target)
+            {
+                return Err(CtlError::Other(format!(
+                    "rendered_config_unverified: {} does not match the prepared configuration",
+                    init.display()
+                )));
+            }
+            self.validate_hub_init_file(&init).await?;
+        }
+        let compose = self.layout.compose_dir().join("compose.yaml");
+        if Self::read_render(&compose, "compose.yaml")? != render::render_compose(&state, &target) {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: {} does not match the prepared configuration",
+                compose.display()
+            )));
+        }
+        let fenced = self.layout.compose_dir().join("compose.fenced.yaml");
+        if Self::read_render(&fenced, "compose.fenced.yaml")? != render::render_compose_fenced() {
+            return Err(CtlError::Other(format!(
+                "rendered_config_unverified: {} does not match the prepared configuration",
+                fenced.display()
+            )));
+        }
+        if let Some(token) = native.notify_token_snapshot.as_ref() {
+            self.verify_hub_copy_ready(
+                rec,
+                &self.layout.notify_token(),
+                token.digest(),
+                0,
+                state.hub_gid,
+                0o640,
+                "notify token copy",
+            )
+            .await?;
+        }
+        if let Some(key) = native.model_benchmarks_key_snapshot.as_ref()
+            && state.model_benchmarks_key_file.is_some()
+        {
+            self.verify_hub_copy_ready(
+                rec,
+                &self.layout.model_benchmarks_key(),
+                key.digest(),
+                state.hub_uid,
+                state.hub_gid,
+                0o400,
+                "model benchmarks key copy",
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Может ли служба хаба обойти каталог или прочитать файл. Под root проверка идёт
+    /// реальным `setpriv` с uid/gid контейнера; в непривилегированной тестовой среде
+    /// остаётся фактический stat сгенерированного файла.
+    /// Проверяет доступ службы к пути внутри уже смонтированного корня: под root сначала
+    /// делается `cd` доверенным установщиком в корень bind-монтирования, затем
+    /// сбрасываются uid/gid. Хост-предки выше точки монтирования не проверяются — их
+    /// контейнер не обходит. Для одиночного файлового bind остаётся точная проверка
+    /// receipt/uid/gid/mode по stat.
+    async fn staged_access_ok(
+        &self,
+        root: &Path,
+        relative: &Path,
+        state: &InstallState,
+        directory: bool,
+        single_file_bind: bool,
+    ) -> Result<bool, CtlError> {
+        if rustix::process::geteuid().as_raw() == 0 && !single_file_bind {
+            let uid = state.hub_uid;
+            let gid = state.hub_gid;
+            let test = if directory { "-x" } else { "-r" };
+            let script = format!(
+                "cd \"$1\" || exit 1; exec setpriv --reuid {uid} --regid {gid} --clear-groups -- test {test} \"$2\""
+            );
+            let out = self
+                .runner
+                .run(cmd(
+                    "sh",
+                    &[
+                        "-c",
+                        &script,
+                        "sh",
+                        &root.display().to_string(),
+                        &relative.display().to_string(),
+                    ],
+                ))
+                .await
+                .map_err(|err| {
+                    CtlError::Other(format!(
+                        "prepared_config_unreadable: cannot check {} as the hub service: {err}",
+                        root.join(relative).display()
+                    ))
+                })?;
+            return Ok(out.status == 0);
+        }
+        let path = root.join(relative);
+        let (uid, gid, mode) = self.stat_uid_gid_mode(&path).await?;
+        let shift = if state.hub_uid == uid {
+            6
+        } else if state.hub_gid == gid {
+            3
+        } else {
+            0
+        };
+        let need = if directory { 1 } else { 0o4 };
+        Ok((mode >> shift) & need == need)
+    }
+
+    async fn verify_staged_hub_access(&self, state: &InstallState) -> Result<(), CtlError> {
+        let hub = self.layout.hub_etc();
+        let manifest = state
+            .manifest_dir
+            .clone()
+            .unwrap_or_else(|| self.layout.manifest_dir());
+        for (root, relative, label) in [
+            (hub.clone(), PathBuf::from("."), "hub config directory"),
+            (hub.clone(), PathBuf::from("tls"), "hub tls directory"),
+            (manifest.clone(), PathBuf::from("."), "manifest directory"),
+        ] {
+            let path = root.join(&relative);
+            if !path.exists() {
+                return Err(CtlError::Other(format!(
+                    "prepared_config_unreadable: required {label} {} is missing",
+                    path.display()
+                )));
+            }
+            if !self
+                .staged_access_ok(&root, &relative, state, true, false)
+                .await?
+            {
+                return Err(CtlError::Other(format!(
+                    "prepared_config_unreadable: {label} {} is not traversable by the hub service {}:{}",
+                    path.display(),
+                    state.hub_uid,
+                    state.hub_gid
+                )));
+            }
+        }
+        let native_ca = self
+            .native
+            .as_ref()
+            .is_some_and(|native| native.tls.ca_cert.is_some());
+        let mut files = vec![
+            (hub.clone(), PathBuf::from("hub.toml"), true, false),
+            (hub.clone(), PathBuf::from("db.url"), true, false),
+            (hub.clone(), PathBuf::from("proxy.secret"), true, false),
+            (hub.clone(), PathBuf::from("tls/hub.crt"), true, false),
+            (hub.clone(), PathBuf::from("tls/hub.key"), true, false),
+            (hub.clone(), PathBuf::from("tls/ca.crt"), native_ca, false),
+            (manifest, PathBuf::from("installation.toml"), true, false),
+        ];
+        if state.model_benchmarks_key_file.is_some() {
+            files.push((hub.clone(), PathBuf::from("hub-init.toml"), true, false));
+        }
+        if state.notify_token_receipt.is_some() {
+            files.push((hub.clone(), PathBuf::from("gotify.token"), true, false));
+        }
+        if let Some(key) = &state.model_benchmarks_key_file {
+            let parent = key.parent().unwrap_or_else(|| Path::new("/"));
+            let name = key
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new("key"));
+            files.push((parent.to_path_buf(), PathBuf::from(name), true, true));
+        }
+        for (root, relative, required, single) in files {
+            let path = root.join(&relative);
+            if !path.exists() {
+                if required {
+                    return Err(CtlError::Other(format!(
+                        "prepared_config_unreadable: required file {} is missing",
+                        path.display()
+                    )));
+                }
+                continue;
+            }
+            if !self
+                .staged_access_ok(&root, &relative, state, false, single)
+                .await?
+            {
+                return Err(CtlError::Other(format!(
+                    "prepared_config_unreadable: file {} is not readable by the hub service {}:{}",
+                    path.display(),
+                    state.hub_uid,
+                    state.hub_gid
+                )));
+            }
+        }
+        Ok(())
+    }
+
     async fn chown_files(&self, state: &InstallState) -> Result<(), CtlError> {
         let native = self.require_native_state_native()?;
         let unit_user = self.native_unit_user().await?;
@@ -3851,6 +4725,8 @@ impl Job<'_> {
         if native.tls.ca_cert.is_some() {
             hub_group.push(hub.join("tls/ca.crt"));
         }
+        // `hub-init.toml` получает владельца только при создании и не входит в общий
+        // chown: чужой или связанный файл нельзя перелечивать.
         // Копия ключа Gotify уже получила владельца и группу в stage: повторный `chown`
         // менял бы ctime и делал записанное подтверждение недействительным.
         install::chown(self.runner, &format!("0:{}", state.hub_gid), &hub_group).await?;
@@ -4058,6 +4934,9 @@ impl Job<'_> {
             // публиковать устаревшую копию нельзя.
             self.refuse_if_native_restarted(rec).await?;
         }
+        if !rec.details.adopt.committed {
+            self.verify_precommit_state(rec).await?;
+        }
         if rec.phase != "admit" {
             self.advance(rec, "admit")?;
         }
@@ -4209,6 +5088,11 @@ impl Job<'_> {
             rec.details
                 .warnings
                 .push(format!("notify token cleanup after abort: {err}"));
+        }
+        if let Err(err) = self.retire_model_benchmarks_key(rec) {
+            rec.details
+                .warnings
+                .push(format!("model benchmarks key cleanup after abort: {err}"));
         }
         // Тождество нативной базы здесь не записывается: `canterlot update` живёт в
         // compose, а сюда установка вернулась, и запись не должна вводить его в заблуждение.
@@ -4435,32 +5319,78 @@ fn extract_new_noclobber(archive: &Path, dest: &Path) -> Result<(), CtlError> {
 }
 
 impl Job<'_> {
-    /// Существующий файл на месте копии ключа Gotify принимается только с записью о
-    /// его создании. Проверка идёт до первой записи установщика.
-    fn check_notify_token_destination(&self, rec: &OpRecord) -> Result<(), CtlError> {
-        if !self.verify_notify_token_parent()? {
+    /// Существующий файл на месте копии секрета принимается только с записью о его
+    /// создании или с записанным намерением. Проверка идёт до первой записи установщика.
+    async fn check_hub_copy_destination(
+        &self,
+        dst: &Path,
+        parent: &Path,
+        code: &str,
+        label: &str,
+        receipt: Option<&CloudKeyReceipt>,
+        pending: Option<&StagedSecretIntent>,
+    ) -> Result<(), CtlError> {
+        if !crate::cloud_key::verify_component_chain(self.layout, parent, code)? {
             return Ok(());
         }
-        let dst = self.layout.notify_token();
-        match std::fs::symlink_metadata(&dst) {
+        match std::fs::symlink_metadata(dst) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(err) => return Err(err.into()),
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
                 return Err(CtlError::Other(format!(
-                    "notify_token_destination_unsafe: {} is not a plain file; adopt does not replace it",
+                    "{}_unsafe: {} is not a plain file; adopt does not replace it",
+                    code,
                     dst.display()
                 )));
             }
             Ok(_) => {}
         }
-        let Some(receipt) = self.notify_token_receipt(rec).cloned() else {
-            return Err(CtlError::Other(format!(
-                "notify_token_destination_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
-                dst.display()
-            )));
-        };
-        crate::cloud_key::read_verified(&dst, &receipt, "notify token copy")?;
-        Ok(())
+        if let Some(receipt) = receipt
+            && crate::cloud_key::read_verified(dst, receipt, label).is_ok()
+        {
+            return Ok(());
+        }
+        if let Some(intent) = pending
+            && intent.path == dst
+            && self.owned_staged_file(dst, intent, label, code).await?
+        {
+            return Ok(());
+        }
+        Err(CtlError::Other(format!(
+            "{}_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
+            code,
+            dst.display()
+        )))
+    }
+
+    async fn check_notify_token_destination(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        self.check_hub_copy_destination(
+            &self.layout.notify_token(),
+            &self.layout.hub_etc(),
+            "notify_token_destination",
+            "notify token copy",
+            self.notify_token_receipt(rec),
+            rec.details
+                .adopt
+                .pending_hub_copies
+                .get("notify_token_destination"),
+        )
+        .await
+    }
+
+    async fn check_model_benchmarks_key_destination(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        self.check_hub_copy_destination(
+            &self.layout.model_benchmarks_key(),
+            &self.layout.model_benchmarks_key_dir(),
+            "model_benchmarks_key_destination",
+            "model benchmarks key copy",
+            self.model_benchmarks_key_receipt(rec),
+            rec.details
+                .adopt
+                .pending_hub_copies
+                .get("model_benchmarks_key_destination"),
+        )
+        .await
     }
 
     /// Родитель копии ключа Gotify — обычный каталог установщика без записи группе и
@@ -4482,6 +5412,17 @@ impl Job<'_> {
             .or(self.state.notify_token_receipt.as_ref())
     }
 
+    fn model_benchmarks_key_receipt<'a>(
+        &'a self,
+        rec: &'a OpRecord,
+    ) -> Option<&'a CloudKeyReceipt> {
+        rec.details
+            .adopt
+            .model_benchmarks_key_receipt
+            .as_ref()
+            .or(self.state.model_benchmarks_key_receipt.as_ref())
+    }
+
     /// Переносит подтверждение копии ключа Gotify в install.toml: следующая очистка и
     /// повтор подготовки должны видеть тот же файл, а не свежесобранное состояние.
     fn persist_notify_token_receipt(&self, rec: &OpRecord) -> Result<(), CtlError> {
@@ -4498,6 +5439,10 @@ impl Job<'_> {
 
     fn clear_notify_token_receipts(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         rec.details.adopt.notify_token_receipt = None;
+        rec.details
+            .adopt
+            .pending_hub_copies
+            .remove("notify_token_destination");
         self.checkpoint(rec)?;
         let Some(mut state) = InstallState::load(self.layout)? else {
             return Ok(());
@@ -4510,139 +5455,488 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// Копия ключа Gotify: точные байты проверенного снимка, только чтение группе хаба
-    /// (`0640`, владелец root) в каталоге, который смонтирован только службе `hub` и
-    /// только на чтение. Существующий файл заменяется только при совпадении с записью
-    /// о его создании; иначе он остаётся и перенос отказывает.
-    async fn stage_notify_token(
+    /// Переносит подтверждение копии ключа справочных данных в install.toml: следующая
+    /// очистка и повтор подготовки должны видеть тот же файл.
+    fn persist_model_benchmarks_key_receipt(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        let Some(mut state) = InstallState::load(self.layout)? else {
+            return Ok(());
+        };
+        let receipt = rec.details.adopt.model_benchmarks_key_receipt.clone();
+        let dir_created = rec.details.adopt.model_benchmarks_key_dir_created;
+        if state.model_benchmarks_key_receipt == receipt
+            && state.model_benchmarks_key_dir_created == dir_created
+        {
+            return Ok(());
+        }
+        state.model_benchmarks_key_receipt = receipt;
+        state.model_benchmarks_key_dir_created = dir_created;
+        state.save(self.layout)
+    }
+
+    fn clear_model_benchmarks_key_receipts(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        rec.details.adopt.model_benchmarks_key_receipt = None;
+        rec.details
+            .adopt
+            .pending_hub_copies
+            .remove("model_benchmarks_key_destination");
+        self.checkpoint(rec)?;
+        let Some(mut state) = InstallState::load(self.layout)? else {
+            return Ok(());
+        };
+        if state.model_benchmarks_key_receipt.is_some() || state.model_benchmarks_key_file.is_some()
+        {
+            state.model_benchmarks_key_receipt = None;
+            state.model_benchmarks_key_file = None;
+            state.save(self.layout)?;
+        }
+        Ok(())
+    }
+
+    /// Копия секрета: точные байты проверенного снимка. Временный файл получает права,
+    /// владельца и проверенные байты до публикации имени; намерение пишется в запись
+    /// операции, поэтому сбой между переименованием и receipt не оставляет секрет без
+    /// доказательства. Существующий файл заменяется только при совпадении подтверждения
+    /// или записанного намерения; иначе он остаётся и перенос отказывает.
+    #[allow(clippy::too_many_arguments)]
+    async fn stage_hub_copy(
         &self,
         rec: &mut OpRecord,
-        token: &native::CloudKey,
-    ) -> Result<(), CtlError> {
-        if !self.verify_notify_token_parent()? {
+        key: &str,
+        dst: &Path,
+        parent: &Path,
+        bytes: &[u8],
+        digest: &str,
+        receipt: Option<CloudKeyReceipt>,
+        label: &str,
+        code: &str,
+        owner_uid: u32,
+        owner_gid: u32,
+        mode: u32,
+    ) -> Result<CloudKeyReceipt, CtlError> {
+        if !crate::cloud_key::verify_component_chain(self.layout, parent, code)? {
             return Err(CtlError::Other(format!(
-                "notify_token_destination_unsafe: parents of {} are missing",
-                self.layout.notify_token().display()
+                "{}_unsafe: parents of {} are missing",
+                code,
+                dst.display()
             )));
         }
-        let dst = self.layout.notify_token();
-        let exists = match std::fs::symlink_metadata(&dst) {
+        let pending = rec.details.adopt.pending_hub_copies.get(key).cloned();
+        let exists = match std::fs::symlink_metadata(dst) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => return Err(err.into()),
             Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
                 return Err(CtlError::Other(format!(
-                    "notify_token_destination_unsafe: {} is not a plain file; adopt does not replace it",
+                    "{}_unsafe: {} is not a plain file; adopt does not replace it",
+                    code,
                     dst.display()
                 )));
             }
             Ok(_) => true,
         };
         if exists {
-            let Some(receipt) = self.notify_token_receipt(rec).cloned() else {
-                return Err(CtlError::Other(format!(
-                    "notify_token_destination_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
-                    dst.display()
-                )));
-            };
-            match crate::cloud_key::read_verified(&dst, &receipt, "notify token copy")? {
-                Some((_, actual)) if actual.digest() == token.digest() => {
-                    rec.details.adopt.notify_token_receipt = Some(receipt);
-                    self.checkpoint(rec)?;
-                    return Ok(());
+            let mut receipt_owned = false;
+            if let Some(receipt) = &receipt {
+                match crate::cloud_key::read_verified(dst, receipt, label) {
+                    Ok(Some((_, actual))) if actual.digest() == digest => {
+                        rec.details.adopt.pending_hub_copies.remove(key);
+                        return Ok(receipt.clone());
+                    }
+                    Ok(Some(_)) => receipt_owned = true,
+                    Ok(None) => {}
+                    // Старое подтверждение могло описывать прежний inode, который
+                    // заменила публикация из записанного намерения.
+                    Err(_) => {}
                 }
+            }
+            if let Some(intent) = pending.as_ref()
+                && intent.path == dst
+                && self.owned_staged_file(dst, intent, label, code).await?
+            {
+                let (meta, installed) =
+                    crate::cloud_key::read_installed_named(dst, label, None, code)?;
+                let receipt = CloudKeyReceipt::of(&meta, installed.digest().to_owned());
+                rec.details.adopt.pending_hub_copies.remove(key);
+                return Ok(receipt);
+            }
+            if receipt_owned {
                 // Записанная нами старая копия: заменяется только после проверки
                 // подтверждения. Родитель доверенный, поэтому подменить имя между
                 // проверкой и удалением некому.
-                Some(_) | None => std::fs::remove_file(&dst)?,
+                std::fs::remove_file(dst)?;
+            } else {
+                return Err(CtlError::Other(format!(
+                    "{}_unsafe: {} already exists but this installation has no record of creating it; move it aside by hand after checking it",
+                    code,
+                    dst.display()
+                )));
             }
         }
-        self.create_notify_token(&dst, token.bytes())?;
-        // Числовые uid/gid из состояния установки: имена не используются. В тестах
-        // смена владельца виртуальная, в работе — настоящая; владелец проверяется ниже.
-        install::chown(
-            self.runner,
-            &format!("0:{}", self.state.hub_gid),
-            std::slice::from_ref(&dst),
-        )
-        .await?;
-        let (owner, gid, mode) = self.stat_owner_gid_mode(&dst).await?;
-        if owner != "root" || gid != self.state.hub_gid || mode & 0o777 != 0o640 {
-            return Err(CtlError::Other(format!(
-                "notify_token_destination_unsafe: {} is {owner}:{gid} {mode:o}, not root:{} 0640; the hub could not read it",
-                dst.display(),
-                self.state.hub_gid
-            )));
+        // Недописанный временный файл прошлой попытки убирается только при совпадении
+        // с записанным inode; чужое имя с тем же шаблоном остаётся.
+        if let Some(intent) = pending.as_ref()
+            && intent.path == dst
+        {
+            match std::fs::symlink_metadata(&intent.temp) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+                Ok(_) => {
+                    let (meta, _) =
+                        crate::cloud_key::read_installed_named(&intent.temp, label, None, code)?;
+                    if intent.matches_temp(&meta) {
+                        std::fs::remove_file(&intent.temp)?;
+                    } else {
+                        return Err(CtlError::Other(format!(
+                            "{}_unsafe: {} is occupied by a different file; adopt does not replace it",
+                            code,
+                            intent.temp.display()
+                        )));
+                    }
+                }
+            }
         }
-        let (meta, installed) = crate::cloud_key::read_installed(&dst, "notify token copy", None)?;
-        if installed.digest() != token.digest() {
-            return Err(CtlError::Other(format!(
-                "notify_token_destination_unsafe: {} contains unexpected bytes after the write",
-                dst.display()
-            )));
-        }
-        rec.details.adopt.notify_token_receipt =
-            Some(CloudKeyReceipt::of(&meta, installed.digest().to_owned()));
-        self.checkpoint(rec)
-    }
 
-    /// Создаёт копию впервые без замены существующего имени: временный файл получает
-    /// права и, под root, владельца до переименования, а `RENAME_NOREPLACE` не даёт
-    /// подменить появившийся между проверкой и записью файл.
-    fn create_notify_token(&self, dst: &Path, bytes: &[u8]) -> Result<(), CtlError> {
-        let parent = dst.parent().unwrap_or_else(|| Path::new("."));
         let name = dst
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("gotify.token");
+            .unwrap_or("secret");
         let temp = parent.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
-        let write = || -> Result<(), CtlError> {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o640)
-                .open(&temp)?;
-            file.set_permissions(fs::Permissions::from_mode(0o640))?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        // Намерение записывается до первых байт секрета: пустой или недописанный
+        // временный файл уже можно опознать по inode после потери процесса.
+        let meta = file.metadata()?;
+        let intent = StagedSecretIntent {
+            path: dst.to_path_buf(),
+            temp: temp.clone(),
+            device: {
+                use std::os::unix::fs::MetadataExt as _;
+                meta.dev()
+            },
+            inode: {
+                use std::os::unix::fs::MetadataExt as _;
+                meta.ino()
+            },
+            size: bytes.len() as u64,
+            sha256: digest.to_owned(),
+            uid: owner_uid,
+            gid: owner_gid,
+            mode,
+        };
+        rec.details
+            .adopt
+            .pending_hub_copies
+            .insert(key.to_owned(), intent.clone());
+        self.checkpoint(rec)?;
+        let mut write = || -> Result<(), CtlError> {
             file.write_all(bytes)?;
             file.sync_all()?;
-            // Под root владелец и группа ставятся на уже открытый дескриптор: имя ещё
-            // не видно, а после переименования файл сразу читается группой хаба.
-            if rustix::process::geteuid().as_raw() == 0 {
-                rustix::fs::fchown(
-                    &file,
-                    Some(rustix::process::Uid::from_raw(0)),
-                    Some(rustix::process::Gid::from_raw(self.state.hub_gid)),
-                )
-                .map_err(|err| {
-                    CtlError::Other(format!(
-                        "notify_token_destination_unsafe: cannot set owner of {}: {err}",
-                        temp.display()
-                    ))
-                })?;
-            }
             Ok(())
         };
         if let Err(err) = write() {
             let _ = fs::remove_file(&temp);
             return Err(err);
         }
+        drop(file);
+        // Владелец, права и содержимое проверяются до публикации имени.
+        if let Err(err) = install::chown(
+            self.runner,
+            &format!("{owner_uid}:{owner_gid}"),
+            std::slice::from_ref(&temp),
+        )
+        .await
+        {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        if let Err(err) = fs::set_permissions(&temp, fs::Permissions::from_mode(mode)) {
+            let _ = fs::remove_file(&temp);
+            return Err(err.into());
+        }
+        let (uid, gid, actual_mode) = match self.stat_uid_gid_mode(&temp).await {
+            Ok(stat) => stat,
+            Err(err) => {
+                let _ = fs::remove_file(&temp);
+                return Err(err);
+            }
+        };
+        if uid != owner_uid || gid != owner_gid || actual_mode & 0o777 != mode {
+            let _ = fs::remove_file(&temp);
+            return Err(CtlError::Other(format!(
+                "{}_unsafe: {} is uid {uid} gid {gid} mode {actual_mode:o}, not uid {owner_uid} gid {owner_gid} mode {mode:o}; the hub could not read it",
+                code,
+                temp.display()
+            )));
+        }
+        let (meta, installed) =
+            match crate::cloud_key::read_installed_named(&temp, label, None, code) {
+                Ok(snapshot) => snapshot,
+                Err(err) => {
+                    let _ = fs::remove_file(&temp);
+                    return Err(err);
+                }
+            };
+        if !intent.matches(&meta, installed.digest()) {
+            let _ = fs::remove_file(&temp);
+            return Err(CtlError::Other(format!(
+                "{}_unsafe: {} changed while it was being prepared; adopt does not publish it",
+                code,
+                temp.display()
+            )));
+        }
         match renameat_with(CWD, &temp, CWD, dst, RenameFlags::NOREPLACE) {
             Ok(()) => {
-                let _ = fs::File::open(parent)?.sync_all();
-                Ok(())
+                fs::File::open(parent)?.sync_all()?;
             }
             Err(rustix::io::Errno::EXIST) => {
                 let _ = fs::remove_file(&temp);
-                Err(CtlError::Other(format!(
-                    "notify_token_destination_unsafe: {} appeared while adopt was writing it; adopt does not replace it",
+                rec.details.adopt.pending_hub_copies.remove(key);
+                self.checkpoint(rec)?;
+                return Err(CtlError::Other(format!(
+                    "{}_unsafe: {} appeared while adopt was writing it; adopt does not replace it",
+                    code,
                     dst.display()
-                )))
+                )));
             }
             Err(err) => {
                 let _ = fs::remove_file(&temp);
-                Err(CtlError::Other(format!(
-                    "notify_token_destination_unsafe: {}: {err}",
+                return Err(CtlError::Other(format!(
+                    "{}_unsafe: {}: {err}",
+                    code,
                     dst.display()
-                )))
+                )));
+            }
+        }
+        let (meta, installed) = crate::cloud_key::read_installed_named(dst, label, None, code)?;
+        let (uid, gid, actual_mode) = self.stat_uid_gid_mode(dst).await?;
+        if !intent.matches(&meta, installed.digest())
+            || uid != owner_uid
+            || gid != owner_gid
+            || actual_mode & 0o777 != mode
+        {
+            return Err(CtlError::Other(format!(
+                "{}_unsafe: {} has unexpected identity or bytes after publication; it is left for inspection",
+                code,
+                dst.display()
+            )));
+        }
+        let receipt = CloudKeyReceipt::of(&meta, installed.digest().to_owned());
+        rec.details.adopt.pending_hub_copies.remove(key);
+        Ok(receipt)
+    }
+
+    async fn stage_notify_token(
+        &self,
+        rec: &mut OpRecord,
+        token: &native::CloudKey,
+    ) -> Result<(), CtlError> {
+        let receipt = self.notify_token_receipt(rec).cloned();
+        let receipt = self
+            .stage_hub_copy(
+                rec,
+                "notify_token_destination",
+                &self.layout.notify_token(),
+                &self.layout.hub_etc(),
+                token.bytes(),
+                token.digest(),
+                receipt,
+                "notify token copy",
+                "notify_token_destination",
+                0,
+                self.state.hub_gid,
+                0o640,
+            )
+            .await?;
+        rec.details.adopt.notify_token_receipt = Some(receipt);
+        self.checkpoint(rec)
+    }
+
+    async fn stage_model_benchmarks_key(
+        &self,
+        rec: &mut OpRecord,
+        key: &native::CloudKey,
+    ) -> Result<(), CtlError> {
+        let created = crate::cloud_key::ensure_storage_at(
+            self.layout,
+            &self.layout.model_benchmarks_key_dir(),
+            "model_benchmarks_key_dir",
+        )?;
+        if created || self.state.model_benchmarks_key_dir_created {
+            rec.details.adopt.model_benchmarks_key_dir_created = true;
+        }
+        let receipt = self.model_benchmarks_key_receipt(rec).cloned();
+        let receipt = self
+            .stage_hub_copy(
+                rec,
+                "model_benchmarks_key_destination",
+                &self.layout.model_benchmarks_key(),
+                &self.layout.model_benchmarks_key_dir(),
+                key.bytes(),
+                key.digest(),
+                receipt,
+                "model benchmarks key copy",
+                "model_benchmarks_key_destination",
+                self.state.hub_uid,
+                self.state.hub_gid,
+                0o400,
+            )
+            .await?;
+        rec.details.adopt.model_benchmarks_key_receipt = Some(receipt);
+        self.checkpoint(rec)
+    }
+
+    /// Проверяет, что на месте уже опубликованного имени лежит именно файл из
+    /// записанного намерения и что служба хаба прочитает его под своим uid/gid.
+    async fn owned_staged_file(
+        &self,
+        dst: &Path,
+        intent: &StagedSecretIntent,
+        label: &str,
+        code: &str,
+    ) -> Result<bool, CtlError> {
+        let (meta, key) = crate::cloud_key::read_installed_named(dst, label, None, code)?;
+        if !intent.matches(&meta, key.digest()) {
+            return Ok(false);
+        }
+        let (uid, gid, mode) = self.stat_uid_gid_mode(dst).await?;
+        Ok((uid, gid, mode & 0o777) == (intent.uid, intent.gid, intent.mode))
+    }
+
+    /// Убирает покинутую копию только при совпадении с подтверждением создания.
+    /// Каталог не удаляется рекурсивно; при любом сомнении файл остаётся с ручным
+    /// шагом. `true` — подтверждения можно очистить.
+    #[allow(clippy::too_many_arguments)]
+    /// Убирает недописанный временный файл только при совпадении с намерением.
+    fn retire_staged_temp(
+        &self,
+        intent: &StagedSecretIntent,
+        label: &str,
+        code: &str,
+        warnings: &mut Vec<String>,
+    ) -> Result<bool, CtlError> {
+        match std::fs::symlink_metadata(&intent.temp) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(err) => {
+                warnings.push(format!(
+                    "the {label} temporary file {} was left in place: {err}; inspect it by hand",
+                    intent.temp.display()
+                ));
+                return Ok(false);
+            }
+            Ok(_) => {}
+        }
+        match crate::cloud_key::read_installed_named(&intent.temp, label, None, code) {
+            Ok((meta, _)) if intent.matches_temp(&meta) => {
+                match std::fs::remove_file(&intent.temp) {
+                    Ok(()) => Ok(true),
+                    Err(err) => {
+                        warnings.push(format!(
+                            "the {label} temporary file {} was left in place: {err}; inspect it by hand",
+                            intent.temp.display()
+                        ));
+                        Ok(false)
+                    }
+                }
+            }
+            Ok(_) => {
+                warnings.push(format!(
+                    "the {label} temporary file {} was left in place: it does not match the recorded intent; inspect it by hand",
+                    intent.temp.display()
+                ));
+                Ok(false)
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "the {label} temporary file {} was left in place: {err}; inspect it by hand",
+                    intent.temp.display()
+                ));
+                Ok(false)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retire_hub_copy(
+        &self,
+        dst: &Path,
+        parent: &Path,
+        code: &str,
+        label: &str,
+        receipt: Option<&CloudKeyReceipt>,
+        pending: Option<&StagedSecretIntent>,
+        warnings: &mut Vec<String>,
+    ) -> Result<bool, CtlError> {
+        match crate::cloud_key::verify_component_chain(self.layout, parent, code) {
+            Ok(false) => return Ok(true),
+            Ok(true) => {}
+            Err(err) => {
+                warnings.push(format!(
+                    "the {label} was left in place: {err}; inspect it by hand"
+                ));
+                return Ok(false);
+            }
+        }
+        let mut temp_clean = true;
+        if let Some(intent) = pending {
+            temp_clean = self.retire_staged_temp(intent, label, code, warnings)?;
+        }
+        let meta = match std::fs::symlink_metadata(dst) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(temp_clean),
+            Err(err) => return Err(err.into()),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                warnings.push(format!(
+                    "the {label} {} was left in place: it is not a plain file; remove it by hand after checking it is not in use",
+                    dst.display()
+                ));
+                return Ok(false);
+            }
+            Ok(meta) => meta,
+        };
+        let mut owned = false;
+        let mut receipt_error = None;
+        if let Some(receipt) = receipt {
+            match crate::cloud_key::read_verified(dst, receipt, label) {
+                Ok(Some((_, actual))) if receipt.matches(&meta, actual.digest()) => owned = true,
+                Ok(Some(_)) => owned = true,
+                Ok(None) => {}
+                Err(err) => receipt_error = Some(err.to_string()),
+            }
+        }
+        if !owned
+            && let Some(intent) = pending
+            && intent.path == dst
+        {
+            match crate::cloud_key::read_installed_named(dst, label, None, code) {
+                Ok((actual_meta, actual)) if intent.matches(&actual_meta, actual.digest()) => {
+                    owned = true;
+                }
+                Ok(_) => {}
+                Err(err) => receipt_error = Some(err.to_string()),
+            }
+        }
+        if !owned {
+            warnings.push(match receipt_error {
+                Some(err) => format!(
+                    "the {label} {} was left in place: neither the receipt nor the recorded intent matches it ({err}); inspect it by hand",
+                    dst.display()
+                ),
+                None => format!(
+                    "the {label} {} was left in place: there is no matching recorded creation for it; remove it by hand after checking it is not in use",
+                    dst.display()
+                ),
+            });
+            return Ok(false);
+        }
+        match std::fs::remove_file(dst) {
+            Ok(()) => Ok(temp_clean),
+            Err(err) => {
+                warnings.push(format!(
+                    "the {label} {} was left in place: it could not be removed ({err}); remove it by hand",
+                    dst.display()
+                ));
+                Ok(false)
             }
         }
     }
@@ -4651,70 +5945,49 @@ impl Job<'_> {
     /// создания. Каталог не удаляется рекурсивно; при любом сомнении файл остаётся с
     /// ручным шагом.
     fn retire_notify_token(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
-        match crate::cloud_key::verify_component_chain(
-            self.layout,
+        let receipt = self.notify_token_receipt(rec).cloned();
+        let pending = rec
+            .details
+            .adopt
+            .pending_hub_copies
+            .get("notify_token_destination")
+            .cloned();
+        let clear = self.retire_hub_copy(
+            &self.layout.notify_token(),
             &self.layout.hub_etc(),
             "notify_token_destination",
-        ) {
-            Ok(false) => return self.clear_notify_token_receipts(rec),
-            Ok(true) => {}
-            Err(err) => {
-                rec.details.warnings.push(format!(
-                    "the notify token copy was left in place: {err}; inspect it by hand"
-                ));
-                return Ok(());
-            }
+            "notify token copy",
+            receipt.as_ref(),
+            pending.as_ref(),
+            &mut rec.details.warnings,
+        )?;
+        if clear {
+            self.clear_notify_token_receipts(rec)?;
         }
-        let dst = self.layout.notify_token();
-        let meta = match std::fs::symlink_metadata(&dst) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return self.clear_notify_token_receipts(rec);
-            }
-            Err(err) => return Err(err.into()),
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-                rec.details.warnings.push(format!(
-                    "the notify token copy {} was left in place: it is not a plain file; remove it by hand after checking it is not in use",
-                    dst.display()
-                ));
-                return Ok(());
-            }
-            Ok(meta) => meta,
-        };
-        let Some(receipt) = self.notify_token_receipt(rec).cloned() else {
-            rec.details.warnings.push(format!(
-                "the notify token copy {} was left in place: there is no recorded creation for it; remove it by hand after checking it is not in use",
-                dst.display()
-            ));
-            return Ok(());
-        };
-        match crate::cloud_key::read_verified(&dst, &receipt, "notify token copy") {
-            Ok(Some((_, actual))) if receipt.matches(&meta, actual.digest()) => {}
-            Ok(Some(_)) => {
-                rec.details.warnings.push(format!(
-                    "the notify token copy {} was left in place: it changed while being checked; inspect it by hand",
-                    dst.display()
-                ));
-                return Ok(());
-            }
-            Ok(None) => return self.clear_notify_token_receipts(rec),
-            Err(err) => {
-                rec.details.warnings.push(format!(
-                    "the notify token copy {} was left in place: {err}; inspect it by hand",
-                    dst.display()
-                ));
-                return Ok(());
-            }
+        Ok(())
+    }
+
+    fn retire_model_benchmarks_key(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        let receipt = self.model_benchmarks_key_receipt(rec).cloned();
+        let pending = rec
+            .details
+            .adopt
+            .pending_hub_copies
+            .get("model_benchmarks_key_destination")
+            .cloned();
+        let clear = self.retire_hub_copy(
+            &self.layout.model_benchmarks_key(),
+            &self.layout.model_benchmarks_key_dir(),
+            "model_benchmarks_key_destination",
+            "model benchmarks key copy",
+            receipt.as_ref(),
+            pending.as_ref(),
+            &mut rec.details.warnings,
+        )?;
+        if clear {
+            self.clear_model_benchmarks_key_receipts(rec)?;
         }
-        match std::fs::remove_file(&dst) {
-            Ok(()) => self.clear_notify_token_receipts(rec),
-            Err(err) => {
-                rec.details.warnings.push(format!(
-                    "the notify token copy {} was left in place: it could not be removed ({err}); remove it by hand",
-                    dst.display()
-                ));
-                self.checkpoint(rec)
-            }
-        }
+        Ok(())
     }
 
     fn cloud_key_receipt<'a>(&'a self, rec: &'a OpRecord) -> Option<&'a CloudKeyReceipt> {
@@ -4918,6 +6191,9 @@ pub fn adopted_paths(layout: &Layout, native: &NativeInstall) -> Vec<PathBuf> {
     if let Some(key) = &native.cloud_key {
         paths.push(key.path().to_path_buf());
     }
+    if let Some(path) = &native.model_benchmarks_key {
+        paths.push(path.clone());
+    }
     if let Some(socket) = &native.speech_socket {
         paths.push(socket.clone());
     }
@@ -5041,6 +6317,8 @@ mod tests {
             notify_token: None,
             notify_token_snapshot: None,
             cloud_key: None,
+            model_benchmarks_key: None,
+            model_benchmarks_key_snapshot: None,
             speech_socket: None,
             origin: "https://chat.example.com".into(),
             rp_id: None,
