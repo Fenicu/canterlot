@@ -27,9 +27,10 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
 # Временный каталог создаёт mktemp; уборка трогает только его точный путь и
-# только если путь не пуст и лежит в том же временном корне.
-tmp_base="${TMPDIR:-/tmp}"
-tmp_base="${tmp_base%/}"
+# только если путь не пуст и лежит в том же временном корне. Корень всегда
+# короткий: длинный TMPDIR ломает сокет стенда (SUN_LEN), а каталог внутри
+# домашнего каталога владельца даёт Pi прочитать его CLAUDE.md при поиске вверх.
+tmp_base=/tmp
 tmp_root=""
 cleanup() {
     local dir=${tmp_root:-}
@@ -45,6 +46,10 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 tmp_root="$(mktemp -d "$tmp_base/pi-upgrade.XXXXXX")"
+mkdir -p "$tmp_root/tmp"
+# Стенд создаёт временные каталоги через TempDir: короткий TMPDIR держит путь
+# сокета в пределе SUN_LEN и не уводит поиск контекстных файлов Pi в HOME.
+export TMPDIR="$tmp_root/tmp"
 
 case "${1:-latest}" in
     latest | "") version="$(npm view "$package" version)" ;;
@@ -103,6 +108,7 @@ uuid_re = re.compile(
 iso_re = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}[-:]\d{2}[-:]\d{2}[-.:]\d{3}Z")
 port_re = re.compile(r"\b(127\.0\.0\.1|localhost):\d+\b")
 bash_log_re = re.compile(r"pi-bash-[0-9a-f]+\.log\b")
+wall_time_re = re.compile(r"Wall time \d+\.\d+ seconds")
 request_id_re = re.compile(r"^c\d+$")
 entry_id_re = re.compile(r"^[0-9a-f]{8}$")
 
@@ -128,6 +134,7 @@ def normalise_text(text):
     text = iso_re.sub("<timestamp>", text)
     text = port_re.sub(lambda match: match.group(1) + ":<port>", text)
     text = bash_log_re.sub("pi-bash-<id>.log", text)
+    text = wall_time_re.sub("Wall time <duration> seconds", text)
     return text
 
 
@@ -139,6 +146,9 @@ def normalise(value, key=None, entry=False):
         return {
             name: normalise(item, name, entry or (appended and name == "entry"))
             for name, item in value.items()
+            # 1.9 добавил в системную подсказку раздел `model` с выбранной моделью.
+            # Это не часть RPC-контракта и меняется вместе с моделью стенда.
+            if not (key == "sections" and name == "model")
         }
     if isinstance(value, list):
         return [normalise(item, key, entry) for item in value]
@@ -221,10 +231,12 @@ else
 fi
 
 echo "running pi-live with pi $installed"
+# Проба лимитов Kimi читает настоящий вход владельца и ходит в сеть. Проверка
+# обновления не должна касаться ни того, ни другого: её стенд — временный HOME.
 live=0
 if ! CANTERLOT_PI_EXECUTABLE="$executable" \
     cargo test -p canterlot-worker --features pi-live --test it pi_live -- \
-    --ignored --test-threads=1; then
+    --ignored --test-threads=1 --skip kimi_usage_probe_reads_two_windows_from_the_real_pi; then
     live=1
 fi
 

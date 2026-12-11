@@ -1247,6 +1247,93 @@ async fn a_canterlot_tool_call_reaches_the_relay_and_returns() {
     bench.close().await;
 }
 
+/// Скрипт ищет синтетический инструмент через `api()` и вызывает его. Владелец
+/// разрешает всё: ответ сервера доходит до следующего запроса модели.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn codemode_api_lookup_reaches_a_synthetic_tool() {
+    let lab = Lab::start(vec![]).await;
+    // `api()` появился в 1.9.0; набор должен проходить и на прежних выпусках.
+    if lab.install.version < (1, 9, 0) {
+        return;
+    }
+    let server = mcp_server(lab.root.path(), "scripted", None);
+    lab.write_agent_file(
+        "mcp.json",
+        &json!({"mcpServers": {
+            "scripted": {"command": "python3", "args": [server], "exposure": "codemode"},
+        }})
+        .to_string(),
+    );
+    lab.stub.push(Reply::tool(
+        "codemode",
+        json!({"code": r#"const found = await api("scripted");
+text(found);
+const searched = await api({ query: "ping", namespace: "scripted" });
+text(searched);
+const result = await tools.mcp__scripted__ping({});
+text(result);"#}),
+    ));
+    lab.stub.push(Reply::text("done"));
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.start().await;
+    bench.transmit("look up and call ping").await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    let seen = bench.lab.stub.requests().last().unwrap().to_string();
+    assert!(seen.contains("scripted pong"), "{seen}");
+    assert!(seen.contains("ping"), "{seen}");
+    bench.close().await;
+}
+
+/// В `ask` тот же скрипт спрашивает владельца о вложенном вызове: разрешение
+/// `codemode` не открывает инструменты, которые скрипт зовёт через `api()`.
+#[tokio::test]
+#[ignore = "L2: настоящий pi, см. заголовок файла"]
+async fn codemode_api_lookup_is_gated_in_ask_mode() {
+    let lab = Lab::start(vec![]).await;
+    // `api()` появился в 1.9.0; набор должен проходить и на прежних выпусках.
+    if lab.install.version < (1, 9, 0) {
+        return;
+    }
+    let server = mcp_server(lab.root.path(), "scripted", None);
+    lab.write_agent_file(
+        "mcp.json",
+        &json!({"mcpServers": {
+            "scripted": {"command": "python3", "args": [server], "exposure": "codemode"},
+        }})
+        .to_string(),
+    );
+    lab.stub.push(Reply::tool(
+        "codemode",
+        json!({"code": r#"const found = await api("scripted");
+text(found);
+try {
+  await tools.mcp__scripted__ping({});
+  text("called");
+} catch (error) {
+  text("blocked");
+}"#}),
+    ));
+    lab.stub.push(Reply::text("done"));
+    let mut bench = Bench::new(lab, Uuid::now_v7());
+    bench.spec.permission_mode = "ask".into();
+    bench.start().await;
+    bench.transmit("look up and call ping").await;
+    let (request_id, payload) = bench.until_request().await;
+    assert_eq!(payload["tool_name"], "codemode");
+    bench.decide(&request_id, true).await;
+    let (request_id, payload) = bench.until_request().await;
+    assert_eq!(payload["tool_name"], "mcp__scripted__ping");
+    bench.decide(&request_id, false).await;
+    let events = bench.until_finished().await;
+    assert_eq!(Bench::run_end(&events), RunEnd::Completed);
+    let seen = bench.lab.stub.requests().last().unwrap().to_string();
+    assert!(seen.contains("blocked"), "{seen}");
+    assert!(seen.contains("ping"), "{seen}");
+    bench.close().await;
+}
+
 // Проектный `.pi/mcp.json` в рабочем каталоге изолированной сессии не читается.
 #[tokio::test]
 #[ignore = "L2: настоящий pi, см. заголовок файла"]
