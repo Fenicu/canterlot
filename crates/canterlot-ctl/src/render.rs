@@ -31,6 +31,9 @@ pub const HUB_CLOUD_KEY: &str = "/etc/canterlot/cloud/key.json";
 /// Куда монтируется копия ключа Gotify: каталог конфигурации хаба уже доступен только
 /// службе `hub` и только на чтение. Исходный файл остаётся нативным и не публикуется.
 pub const HUB_NOTIFY_TOKEN: &str = "/etc/canterlot/hub/gotify.token";
+/// Куда монтируется копия ключа справочных данных Artificial Analysis: тот же каталог
+/// конфигурации хаба, который уже доступен только службе `hub` и только на чтение.
+pub const HUB_MODEL_BENCHMARKS_KEY: &str = "/etc/canterlot/hub/model-benchmarks.key";
 pub const DEFAULT_GRPC_PORT: u16 = 7443;
 /// Порт, на котором внутренний Caddy в режиме `external` ждёт внешний прокси.
 pub const EXTERNAL_BACKEND_PORT: u16 = 8080;

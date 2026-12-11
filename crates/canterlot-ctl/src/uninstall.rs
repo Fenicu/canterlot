@@ -725,6 +725,65 @@ fn purge_notify_token(
     }
 }
 
+/// Удаляет копию ключа справочных данных только при совпадении с подтверждением
+/// создания. Каталог конфигурации хаба не удаляется здесь.
+fn purge_model_benchmarks_key(
+    layout: &Layout,
+    state: &InstallState,
+) -> (Vec<PathBuf>, Vec<NotRemoved>, bool) {
+    let file = layout.model_benchmarks_key();
+    let manual = |path: &Path, reason: &str| NotRemoved {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    };
+    match std::fs::symlink_metadata(&file) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (Vec::new(), Vec::new(), false);
+        }
+        Err(err) => return (Vec::new(), vec![manual(&file, &err.to_string())], true),
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return (
+                Vec::new(),
+                vec![manual(
+                    &file,
+                    "the model benchmarks key copy is not a plain file",
+                )],
+                true,
+            );
+        }
+        Ok(_) => {}
+    }
+    match crate::cloud_key::verify_component_chain(
+        layout,
+        &layout.hub_etc(),
+        "model_benchmarks_key_destination",
+    ) {
+        Ok(true) => {}
+        Ok(false) => return (Vec::new(), Vec::new(), false),
+        Err(err) => {
+            return (Vec::new(), vec![manual(&file, &err.to_string())], true);
+        }
+    }
+    let Some(receipt) = &state.model_benchmarks_key_receipt else {
+        return (
+            Vec::new(),
+            vec![manual(
+                &file,
+                "there is no recorded creation for the model benchmarks key copy",
+            )],
+            true,
+        );
+    };
+    match crate::cloud_key::read_verified(&file, receipt, "model benchmarks key copy") {
+        Ok(Some(_)) => match std::fs::remove_file(&file) {
+            Ok(()) => (vec![file], Vec::new(), false),
+            Err(err) => (Vec::new(), vec![manual(&file, &err.to_string())], true),
+        },
+        Ok(None) => (Vec::new(), Vec::new(), false),
+        Err(err) => (Vec::new(), vec![manual(&file, &err.to_string())], true),
+    }
+}
+
 /// Удаляет записанные как созданные пути. Сначала проверяются все, затем удаляются
 /// прошедшие: удаление одного пути не меняет решения о другом. Каждый отказ объяснён.
 pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRemoved>) {
@@ -739,8 +798,13 @@ pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRem
     let (mut removed, mut manual, cloud_blocked) = purge_cloud_key(layout, state);
     let token = layout.notify_token();
     let (token_removed, token_manual, token_blocked) = purge_notify_token(layout, state);
+    let benchmarks_key = layout.model_benchmarks_key();
+    let (benchmarks_removed, benchmarks_manual, benchmarks_blocked) =
+        purge_model_benchmarks_key(layout, state);
     removed.extend(token_removed);
+    removed.extend(benchmarks_removed);
     manual.extend(token_manual);
+    manual.extend(benchmarks_manual);
     let mut accepted = Vec::new();
     for path in &state.created_paths {
         // Сам каталог ключа и его потомки никогда не попадают в рекурсивное удаление:
@@ -761,6 +825,15 @@ pub fn purge(layout: &Layout, state: &InstallState) -> (Vec<PathBuf>, Vec<NotRem
             manual.push(NotRemoved {
                 path: path.clone(),
                 reason: "contains the retained notify token copy".into(),
+            });
+            continue;
+        }
+        // Копия ключа справочных данных удерживает родителя, если её происхождение
+        // не доказано или удалить её не удалось.
+        if benchmarks_blocked && benchmarks_key.starts_with(path) {
+            manual.push(NotRemoved {
+                path: path.clone(),
+                reason: "contains the retained model benchmarks key copy".into(),
             });
             continue;
         }

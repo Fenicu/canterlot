@@ -188,6 +188,8 @@ struct World {
     rotate_cloud_key_on_chmod: Option<Vec<u8>>,
     /// То же для ключа Gotify: подмена между подготовкой и ограждением.
     rotate_notify_token_on_chmod: Option<Vec<u8>>,
+    /// То же для ключа справочных данных: путь источника и новые байты.
+    rotate_model_benchmarks_on_chmod: Option<(PathBuf, Vec<u8>)>,
     /// Другая каноническая строка, подменяющая `hub/db.url` при `chown` — между ранней
     /// проверкой и подтверждением после смены группы.
     replace_db_url_on_chown: Option<String>,
@@ -233,6 +235,7 @@ impl World {
             restore_stop_after: None,
             rotate_cloud_key_on_chmod: None,
             rotate_notify_token_on_chmod: None,
+            rotate_model_benchmarks_on_chmod: None,
             replace_db_url_on_chown: None,
             physical_db_url_gid: None,
         }
@@ -365,6 +368,16 @@ impl World {
             let bytes = self.rotate_notify_token_on_chmod.take().unwrap();
             fs::write(self.layout.root.join("etc/canterlot/gotify.token"), &bytes).unwrap();
             self.events.push("notify token rotated".into());
+        }
+        if cmd.program == "chmod"
+            && cmd
+                .args
+                .iter()
+                .any(|arg| arg.ends_with("manifest/installation.toml"))
+            && let Some((path, bytes)) = self.rotate_model_benchmarks_on_chmod.take()
+        {
+            fs::write(&path, &bytes).unwrap();
+            self.events.push("model benchmarks key rotated".into());
         }
         if let Some(text) = self.replace_db_url_on_chown.clone()
             && cmd.program == "chown"
@@ -1547,6 +1560,33 @@ impl Fixture {
         path
     }
 
+    /// Ключ справочных данных Artificial Analysis как в нативной установке: обычный
+    /// файл `root:<служба>` `0640`, вне уже смонтированных каталогов.
+    fn root_owned_model_benchmarks_key(&self, bytes: &[u8]) -> PathBuf {
+        let path = self.layout.root.join("srv/native/model-benchmarks.key");
+        write(&path, bytes);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        self.world().owners.insert(path.clone(), (0, NATIVE_GID));
+        path
+    }
+
+    /// Добавляет необязательную таблицу в нативный `hub.toml`; остальные настройки
+    /// остаются прежними, как у установки, которая уже включила справочные данные.
+    fn configure_model_benchmarks(&self, source: &Path, refresh_hours: u64, url: &str) {
+        let config = self.layout.root.join("etc/canterlot/hub.toml");
+        let text = fs::read_to_string(&config).unwrap()
+            + &format!(
+                "\n[model_benchmarks]\nkey_file = {:?}\nrefresh_hours = {refresh_hours}\nurl = {url:?}\n",
+                source.display().to_string()
+            );
+        fs::write(config, text).unwrap();
+    }
+
+    /// Путь копии ключа справочных данных внутри каталога конфигурации хаба.
+    fn model_benchmarks_copy(&self) -> PathBuf {
+        self.layout.hub_etc().join("model-benchmarks.key")
+    }
+
     fn writable_group(&self) -> u32 {
         let egid = rustix::process::getegid().as_raw();
         for group in rustix::process::getgroups().unwrap_or_default() {
@@ -1813,6 +1853,211 @@ async fn prepare_carries_a_root_owned_notify_token_into_the_hub_only() {
             "the native token must not be chgrp/chmod: {cmd:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn prepare_carries_a_root_owned_model_benchmarks_key_into_the_hub_only() {
+    const KEY: &str = "synthetic-model-benchmarks-key";
+    const URL: &str = "https://bench.example.com/api";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY.as_bytes());
+    fx.configure_model_benchmarks(&source, 7, URL);
+    let owner = fx.world().owners.get(&source).copied();
+    let mode = fs::metadata(&source).unwrap().permissions().mode() & 0o777;
+    let inode = fs::metadata(&source).unwrap().ino();
+
+    let report = fx.run(AdoptPhase::Prepare).await;
+    assert!(report.succeeded(), "{report}");
+
+    // Нативный файл остаётся тем же: содержимое, права, владелец и inode.
+    assert_eq!(fs::read(&source).unwrap(), KEY.as_bytes());
+    assert_eq!(
+        fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+        mode
+    );
+    assert_eq!(fx.world().owners.get(&source).copied(), owner);
+    assert_eq!(fs::metadata(&source).unwrap().ino(), inode);
+
+    // Копия — только в каталоге конфигурации хаба, root:группа хаба, ровно те байты.
+    let staged = fx.model_benchmarks_copy();
+    assert_eq!(fs::read(&staged).unwrap(), KEY.as_bytes());
+    assert_eq!(
+        fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(fx.world().owners.get(&staged), Some(&(0, 980)));
+    assert!(fx.world().readable_by(&staged, 980, 980));
+    assert!(
+        fs::read_to_string(fx.layout.install_toml())
+            .unwrap()
+            .contains("model_benchmarks_key_receipt"),
+        "the created copy is recorded in install.toml"
+    );
+
+    // Таблица переносится, но путь указывает на копию, а не на нативный файл.
+    let hub_text = fs::read_to_string(fx.layout.hub_etc().join("hub.toml")).unwrap();
+    let hub_doc: toml::Table = toml::from_str(&hub_text).unwrap();
+    assert_eq!(
+        hub_doc["model_benchmarks"]["key_file"].as_str(),
+        Some("/etc/canterlot/hub/model-benchmarks.key")
+    );
+    assert_eq!(
+        hub_doc["model_benchmarks"]["refresh_hours"].as_integer(),
+        Some(7)
+    );
+    assert_eq!(hub_doc["model_benchmarks"]["url"].as_str(), Some(URL));
+    assert!(!hub_text.contains(KEY), "{hub_text}");
+    assert!(
+        !hub_text.contains(&source.display().to_string()),
+        "{hub_text}"
+    );
+
+    // Ни compose, ни службы кроме хаба не видят ни нативный путь, ни копию, ни ключ.
+    let compose = fs::read_to_string(fx.layout.compose_dir().join("compose.yaml")).unwrap();
+    assert!(
+        !compose.contains(&source.display().to_string()),
+        "{compose}"
+    );
+    assert!(
+        !compose.contains(&staged.display().to_string()),
+        "{compose}"
+    );
+    assert!(!compose.contains(KEY), "{compose}");
+
+    // Значение не попадает ни в запись, ни в отчёт, ни в аргументы команд.
+    let record = serde_json::to_string(&report.record).unwrap();
+    assert!(!record.contains(KEY), "{record}");
+    assert!(!report.to_string().contains(KEY), "{report}");
+    for cmd in fx.runner.calls() {
+        assert!(
+            !cmd.args.iter().any(|arg| arg.contains(KEY)),
+            "key bytes in argv: {cmd:?}"
+        );
+        assert!(
+            !(cmd.program == "chgrp" || cmd.program == "chmod")
+                || !cmd
+                    .args
+                    .iter()
+                    .any(|arg| arg == &source.display().to_string()),
+            "the native key must not be chgrp/chmod: {cmd:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn abort_removes_only_the_recorded_model_benchmarks_key_copy() {
+    const KEY: &[u8] = b"synthetic-model-benchmarks-abort";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.model_benchmarks_copy();
+    assert!(staged.is_file());
+
+    let report = fx.run(AdoptPhase::Abort).await;
+    assert!(report.succeeded(), "{report}");
+    assert!(!staged.exists(), "abort removes the recorded copy");
+    assert_eq!(fs::read(&source).unwrap(), KEY);
+}
+
+#[tokio::test]
+async fn a_rotated_model_benchmarks_key_stops_the_window_before_downtime() {
+    const OLD: &[u8] = b"synthetic-model-benchmarks-old";
+    const NEW: &[u8] = b"synthetic-model-benchmarks-new";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(OLD);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.world().rotate_model_benchmarks_on_chmod = Some((source.clone(), NEW.to_vec()));
+
+    let err = fx.run_err(AdoptPhase::Run).await;
+    assert!(
+        matches!(err, CtlError::NativeConfigChanged(_)),
+        "expected a fence-time refusal, got {err:?}"
+    );
+    assert!(
+        fx.events()
+            .iter()
+            .any(|e| e == "model benchmarks key rotated")
+    );
+    assert!(!fx.world().maint(), "maintenance must not be set");
+    assert!(
+        !fx.events().iter().any(|e| e.contains("systemctl stop")),
+        "{:?}",
+        fx.events()
+    );
+    assert_eq!(fs::read(fx.model_benchmarks_copy()).unwrap(), OLD);
+}
+
+#[tokio::test]
+async fn an_unrecorded_model_benchmarks_key_copy_is_refused_and_left_alone() {
+    const FOREIGN: &[u8] = b"synthetic-foreign-model-benchmarks-copy";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-model-benchmarks-native");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    let dst = fx.model_benchmarks_copy();
+    fs::create_dir_all(dst.parent().unwrap()).unwrap();
+    fs::set_permissions(dst.parent().unwrap(), fs::Permissions::from_mode(0o750)).unwrap();
+    write(&dst, FOREIGN);
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o640)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(
+        err.to_string()
+            .contains("model_benchmarks_key_destination_unsafe"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&dst).unwrap(), FOREIGN);
+    assert!(fx.world().native_hub, "nothing native was touched");
+}
+
+/// Превращает подготовленную операцию в запись прежней версии: `hub.toml` указывает
+/// на нативный ключ, копии и подтверждения нет, флаг конверсии снят.
+fn make_legacy_model_benchmarks_fence(fx: &Fixture, source: &Path) {
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    rec.details.adopt.model_benchmarks_layout_migrated = false;
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.model_benchmarks_key_receipt = None;
+    state.save(&fx.layout).unwrap();
+    let hub_toml = fx.layout.hub_etc().join("hub.toml");
+    let text = fs::read_to_string(&hub_toml).unwrap().replace(
+        "/etc/canterlot/hub/model-benchmarks.key",
+        &source.display().to_string(),
+    );
+    fs::write(&hub_toml, text).unwrap();
+    fs::remove_file(fx.model_benchmarks_copy()).unwrap();
+}
+
+#[tokio::test]
+async fn an_old_model_benchmarks_fence_record_is_upgraded_before_the_window() {
+    const KEY: &[u8] = b"synthetic-model-benchmarks-old-fence";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let id = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap().id;
+    make_legacy_model_benchmarks_fence(&fx, &source);
+
+    let report = fx.run(AdoptPhase::Switch).await;
+    assert_eq!(report.record.id, id);
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert!(report.record.details.adopt.model_benchmarks_layout_migrated);
+    let hub_text = fs::read_to_string(fx.layout.hub_etc().join("hub.toml")).unwrap();
+    assert!(
+        hub_text.contains("/etc/canterlot/hub/model-benchmarks.key"),
+        "{hub_text}"
+    );
+    assert!(
+        !hub_text.contains(&source.display().to_string()),
+        "{hub_text}"
+    );
+    assert_eq!(fs::read(fx.model_benchmarks_copy()).unwrap(), KEY);
+    assert!(
+        serde_json::to_string(&report.record)
+            .unwrap()
+            .contains("model_benchmarks_key_receipt")
+    );
+    assert_eq!(fs::read(&source).unwrap(), KEY);
 }
 
 #[tokio::test]
@@ -2557,6 +2802,47 @@ async fn purge_keeps_a_notify_token_copy_that_does_not_match_its_receipt() {
     assert!(!removed.contains(&staged), "{removed:?}");
     assert_eq!(fs::read(&staged).unwrap(), b"synthetic-replacement-token");
     assert!(manual.iter().any(|item| item.path == staged), "{manual:?}");
+}
+
+#[tokio::test]
+async fn purge_keeps_a_model_benchmarks_key_copy_that_does_not_match_its_receipt() {
+    const KEY: &[u8] = b"synthetic-purge-model-benchmarks";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.model_benchmarks_copy();
+    let replacement = staged.with_extension("replacement");
+    write(&replacement, b"synthetic-replacement-model-benchmarks");
+    fs::set_permissions(&replacement, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::rename(&replacement, &staged).unwrap();
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (removed, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!removed.contains(&staged), "{removed:?}");
+    assert_eq!(
+        fs::read(&staged).unwrap(),
+        b"synthetic-replacement-model-benchmarks"
+    );
+    assert!(manual.iter().any(|item| item.path == staged), "{manual:?}");
+    assert_eq!(fs::read(&source).unwrap(), KEY);
+}
+
+#[tokio::test]
+async fn purge_removes_the_recorded_model_benchmarks_key_copy_and_keeps_the_source() {
+    const KEY: &[u8] = b"synthetic-purge-model-benchmarks-owned";
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(KEY);
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let staged = fx.model_benchmarks_copy();
+    assert!(staged.is_file());
+
+    let state = InstallState::load(&fx.layout).unwrap().unwrap();
+    let (_, manual) = canterlot_ctl::uninstall::purge(&fx.layout, &state);
+    assert!(!staged.exists(), "purge must remove the installer copy");
+    assert!(source.is_file(), "the native key is not removed");
+    assert!(!manual.iter().any(|item| item.path == staged), "{manual:?}");
 }
 
 #[tokio::test]

@@ -51,6 +51,7 @@ fn state(mode: TlsMode) -> InstallState {
         geoip_dir: None,
         notify_token_file: None,
         notify_token_receipt: None,
+        model_benchmarks_key_receipt: None,
         cloud_key_file: None,
         cloud_key_receipt: None,
         cloud_key_dir_created: false,

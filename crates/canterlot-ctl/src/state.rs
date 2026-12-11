@@ -207,6 +207,10 @@ pub struct InstallState {
     /// файл не перезаписывается и не удаляется.
     #[serde(default)]
     pub notify_token_receipt: Option<CloudKeyReceipt>,
+    /// Подтверждение созданной установщиком копии ключа справочных данных Artificial
+    /// Analysis: без него существующий файл не перезаписывается и не удаляется.
+    #[serde(default)]
+    pub model_benchmarks_key_receipt: Option<CloudKeyReceipt>,
     /// Копия ключа облачных раннеров, принятая из нативной установки. Лежит в личном
     /// каталоге установщика и монтируется только хабу, на чтение. Сам по себе путь не
     /// доказывает создание: доказательство — `cloud_key_receipt`.
@@ -372,6 +376,7 @@ mod tests {
         assert_eq!(state.cloud_key_receipt, None);
         assert_eq!(state.notify_token_file, None);
         assert_eq!(state.notify_token_receipt, None);
+        assert_eq!(state.model_benchmarks_key_receipt, None);
         assert!(state.adopted_paths.is_empty());
     }
 

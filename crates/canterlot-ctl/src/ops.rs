@@ -101,10 +101,18 @@ pub struct AdoptDetails {
     /// файл не перезаписывается и не удаляется.
     #[serde(default)]
     pub notify_token_receipt: Option<crate::state::CloudKeyReceipt>,
+    /// Подтверждение созданной установщиком копии ключа справочных данных Artificial
+    /// Analysis: без него существующий файл не перезаписывается и не удаляется.
+    #[serde(default)]
+    pub model_benchmarks_key_receipt: Option<crate::state::CloudKeyReceipt>,
     /// `hub.toml` и compose уже перерисованы на копию ключа Gotify, а не на нативный
     /// путь. У старой записи флаг снят: перенос один раз перерисовывает файлы в `fence`.
     #[serde(default)]
     pub notify_token_layout_migrated: bool,
+    /// `hub.toml` уже указывает на копию ключа справочных данных, а не на нативный путь.
+    /// У старой записи флаг снят; после простоя такая запись только возвращается.
+    #[serde(default)]
+    pub model_benchmarks_layout_migrated: bool,
     /// Каталог ключа создан этой операцией: только такая пустая директория может быть
     /// удалена очисткой. Намерение не считается созданием.
     #[serde(default)]

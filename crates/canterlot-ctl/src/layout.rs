@@ -88,6 +88,12 @@ impl Layout {
         self.hub_etc().join("gotify.token")
     }
 
+    /// Копия ключа справочных данных Artificial Analysis: тот же каталог конфигурации
+    /// хаба, смонтированный только службе `hub` и только на чтение.
+    pub fn model_benchmarks_key(&self) -> PathBuf {
+        self.hub_etc().join("model-benchmarks.key")
+    }
+
     pub fn ops_dir(&self) -> PathBuf {
         self.root.join("var/lib/canterlot/ops")
     }
@@ -204,6 +210,10 @@ mod tests {
             (layout.cloud_key_dir(), "/etc/canterlot/cloud-key"),
             (layout.cloud_key(), "/etc/canterlot/cloud-key/key.json"),
             (layout.notify_token(), "/etc/canterlot/hub/gotify.token"),
+            (
+                layout.model_benchmarks_key(),
+                "/etc/canterlot/hub/model-benchmarks.key",
+            ),
             (layout.ops_dir(), "/var/lib/canterlot/ops"),
             (layout.agent_dir(), "/run/canterlot-host"),
             (
@@ -253,6 +263,7 @@ mod tests {
             layout.cloud_key_dir(),
             layout.cloud_key(),
             layout.notify_token(),
+            layout.model_benchmarks_key(),
             layout.ops_dir(),
             layout.agent_dir(),
             layout.worker_release(&v),
