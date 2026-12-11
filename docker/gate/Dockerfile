@@ -130,6 +130,10 @@ RUN export PATH="/usr/local/cargo/bin:${PATH}" \
     && test "$(cargo nextest --version | head -n1 | awk '{print $2}')" = "${NEXTEST_VERSION}" \
     && chmod -R a+rX /usr/local/cargo
 
+# Проверки доступа обновлялки к файлам установки используют setfacl и getfacl даже без Docker.
+RUN apt-get update && apt-get install -y --no-install-recommends acl \
+    && rm -rf /var/lib/apt/lists/*
+
 # HOME произвольного uid: npm, git и тесты пишут сюда. ~/.cargo/env нужен
 # scripts/check.sh (`source ~/.cargo/env`), ~/.gitconfig — тестам, которые
 # коммитят (identity и доверие к рабочей копии на смонтированном каталоге).
