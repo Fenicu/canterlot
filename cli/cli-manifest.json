@@ -24,7 +24,7 @@
     {
       "name": "pi",
       "package": "@earendil-works/pi-coding-agent",
-      "version": "1.8.0",
+      "version": "1.9.1",
       "bin": "pi",
       "lock": "locks/pi/package-lock.json"
     }

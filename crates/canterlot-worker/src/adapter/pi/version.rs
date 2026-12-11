@@ -3,7 +3,7 @@
 use crate::adapter::cli_version::{Triple, VersionError, VersionPolicy};
 
 pub const MIN_SUPPORTED_VERSION: Triple = (1, 7, 0);
-pub const VERIFIED_VERSIONS: &[Triple] = &[(1, 7, 0), (1, 8, 0)];
+pub const VERIFIED_VERSIONS: &[Triple] = &[(1, 7, 0), (1, 8, 0), (1, 9, 1)];
 
 // Версия берётся из `package.json`, а не из вывода `--version`.
 const POLICY: VersionPolicy = VersionPolicy {
@@ -33,6 +33,10 @@ mod tests {
         assert_eq!(
             parse_package_version("1.8.0"),
             Ok(((1, 8, 0), "1.8.0".into()))
+        );
+        assert_eq!(
+            parse_package_version("1.9.1"),
+            Ok(((1, 9, 1), "1.9.1".into()))
         );
         assert_eq!(
             parse_package_version("1.6.9"),
