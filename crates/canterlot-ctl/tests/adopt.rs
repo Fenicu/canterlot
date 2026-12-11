@@ -1326,14 +1326,33 @@ fn bundle_dir_version(
     hub: &[u8],
     web: &[(&str, &[u8])],
 ) -> PathBuf {
+    bundle_dir_archives(
+        root,
+        name,
+        version,
+        &tar_gz(&[("canterlot-hub", hub)]),
+        &tar_gz(web),
+    )
+}
+
+fn bundle_dir_archives(
+    root: &Path,
+    name: &str,
+    version: &str,
+    hub_archive: &[u8],
+    web_archive: &[u8],
+) -> PathBuf {
     let dir = root.join(name);
     fs::create_dir_all(&dir).unwrap();
     let files: Vec<(String, Vec<u8>)> = vec![
         (
             format!("canterlot-hub-{version}-x86_64-linux-gnu.tar.gz"),
-            tar_gz(&[("canterlot-hub", hub)]),
+            hub_archive.to_vec(),
         ),
-        (format!("canterlot-web-{version}.tar.gz"), tar_gz(web)),
+        (
+            format!("canterlot-web-{version}.tar.gz"),
+            web_archive.to_vec(),
+        ),
         (
             format!("canterlot-csp-{version}.txt"),
             b"default-src 'self'; connect-src 'self' wss://chat.example.com\n".to_vec(),
@@ -1347,6 +1366,20 @@ fn bundle_dir_version(
     fs::write(dir.join("SHA256SUMS"), sums).unwrap();
     fs::write(dir.join("RELEASE"), format!("version={version}\n")).unwrap();
     dir
+}
+
+fn tar_gz_symlink(name: &str, target: &str) -> Vec<u8> {
+    let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Symlink);
+    header.set_size(0);
+    header.set_mode(0o777);
+    header.set_link_name(target).unwrap();
+    header.set_cksum();
+    builder
+        .append_data(&mut header, name, std::io::empty())
+        .unwrap();
+    builder.into_inner().unwrap().finish().unwrap()
 }
 
 fn web_files() -> Vec<(&'static str, &'static [u8])> {
@@ -1548,7 +1581,7 @@ impl Fixture {
     fn args_from(&self, phase: AdoptPhase, from_dir: PathBuf) -> AdoptArgs {
         AdoptArgs {
             phase,
-            version: Some(VERSION.parse().unwrap()),
+            version: None,
             from_dir: Some(from_dir),
             previous_web: Some(previous_web(self.dir.path())),
             grpc_endpoint: None,
@@ -3815,6 +3848,394 @@ async fn prepare_refuses_a_release_directory_missing_a_file_instead_of_repairing
 }
 
 #[tokio::test]
+async fn prepare_refuses_an_existing_csp_before_creating_a_release_target() {
+    let fx = Fixture::new();
+    let root = fx.layout.hub_release(&version());
+    write(&root.join("csp.txt"), b"synthetic-other-csp\n");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("CSP"), "{text}");
+    assert_eq!(
+        fs::read(root.join("csp.txt")).unwrap(),
+        b"synthetic-other-csp\n",
+        "an existing CSP is never replaced"
+    );
+    assert!(!root.join("bin").exists(), "no hub target was created");
+    assert!(
+        !fx.layout.web_release(&version()).exists(),
+        "no web target was created"
+    );
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_csp_with_the_wrong_mode_before_creating_a_target() {
+    let fx = Fixture::new();
+    let root = fx.layout.hub_release(&version());
+    let bundle = release_dir(fx.dir.path());
+    let csp = fs::read(bundle.join(format!("canterlot-csp-{VERSION}.txt"))).unwrap();
+    write(&root.join("csp.txt"), &csp);
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(root.join("csp.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("mode 0600"), "{text}");
+    assert_eq!(fs::read(root.join("csp.txt")).unwrap(), csp);
+    assert!(!root.join("bin").exists());
+    assert!(!fx.layout.web_release(&version()).exists());
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_stale_hub_before_creating_or_checking_the_web_target() {
+    let fx = Fixture::new();
+    let root = fx.layout.hub_release(&version());
+    write(&root.join("bin/canterlot-hub"), b"synthetic-stale-hub");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("hub bin"), "{text}");
+    assert_eq!(
+        fs::read(root.join("bin/canterlot-hub")).unwrap(),
+        b"synthetic-stale-hub",
+        "the stale hub is preserved"
+    );
+    assert!(!root.join("csp.txt").exists());
+    assert!(!fx.layout.web_release(&version()).exists());
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_symlinked_previous_web_before_touching_a_release_target() {
+    let fx = Fixture::new();
+    let previous = fx.dir.path().join("previous-web-symlink");
+    let outside = fx.dir.path().join("outside-immutable");
+    fs::create_dir_all(previous.join("_app")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, previous.join("_app/immutable")).unwrap();
+
+    let mut args = fx.args(AdoptPhase::Prepare);
+    args.previous_web = Some(previous);
+    let err = fx.run_args(args).await.unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("plain directory") || text.contains("previous_web"),
+        "{text}"
+    );
+    assert!(!fx.layout.hub_release(&version()).exists());
+    assert!(!fx.layout.web_release(&version()).exists());
+}
+
+#[tokio::test]
+async fn prepare_refuses_unproven_extra_web_files_without_repairing_them() {
+    let fx = Fixture::new();
+    partial_prepare(&fx).await;
+    let web = fx.layout.web_release(&version());
+    let extra = web.join("_app/immutable/unproven.js");
+    write(&extra, b"synthetic-unproven-chunk");
+
+    let mut args = fx.args(AdoptPhase::Prepare);
+    args.previous_web = None;
+    let err = fx.run_args(args).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("no provenance"), "{text}");
+    assert_eq!(fs::read(&extra).unwrap(), b"synthetic-unproven-chunk");
+    assert_eq!(fs::read_to_string(web.join("200.html")).unwrap(), "new");
+}
+
+#[tokio::test]
+async fn prepare_refuses_an_encoded_variant_of_a_current_asset_before_merging_it() {
+    let fx = Fixture::new();
+    let web = tar_gz(&[
+        ("200.html", b"new" as &[u8]),
+        ("_app/version.json", b"{\"version\":\"a\"}\n"),
+        ("_app/immutable/new.js", b"new js"),
+    ]);
+    let bundle = bundle_dir_archives(
+        fx.dir.path(),
+        "dist-no-br",
+        VERSION,
+        &tar_gz(&[("canterlot-hub", b"hub")]),
+        &web,
+    );
+    let previous = fx.dir.path().join("previous-web-encoded");
+    write(
+        &previous.join("_app/immutable/new.js.br"),
+        b"synthetic-stale-encoding",
+    );
+
+    let mut args = fx.args_from(AdoptPhase::Prepare, bundle);
+    args.previous_web = Some(previous);
+    let err = fx.run_args(args).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("derived from the current asset"), "{text}");
+    assert!(!fx.layout.web_release(&version()).exists());
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_link_entry_in_an_adopt_archive_before_extracting() {
+    let fx = Fixture::new();
+    let bundle = bundle_dir_archives(
+        fx.dir.path(),
+        "dist-link",
+        VERSION,
+        &tar_gz_symlink("link", "../../outside"),
+        &tar_gz(&[("200.html", b"new")]),
+    );
+
+    let err = fx.run_from_err(AdoptPhase::Prepare, bundle).await;
+    let text = err.to_string();
+    assert!(text.contains("not a regular file or directory"), "{text}");
+    assert!(!fx.layout.hub_release(&version()).exists());
+    assert!(!fx.layout.web_release(&version()).exists());
+}
+
+#[tokio::test]
+async fn prepare_refuses_an_empty_file_in_an_adopt_archive_before_extracting() {
+    let fx = Fixture::new();
+    let bundle = bundle_dir_archives(
+        fx.dir.path(),
+        "dist-empty",
+        VERSION,
+        &tar_gz(&[("canterlot-hub", b"")]),
+        &tar_gz(&[("200.html", b"new")]),
+    );
+
+    let err = fx.run_from_err(AdoptPhase::Prepare, bundle).await;
+    let text = err.to_string();
+    assert!(text.contains("is empty"), "{text}");
+    assert!(!fx.layout.hub_release(&version()).exists());
+}
+
+#[tokio::test]
+async fn run_refuses_payload_drift_before_the_window_without_archives() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let web = fx.layout.web_release(&version());
+    fs::write(web.join("200.html"), b"synthetic-drift").unwrap();
+
+    let mut args = fx.args(AdoptPhase::Run);
+    args.from_dir = None;
+    args.previous_web = None;
+    let err = fx.run_args(args).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("drifted"), "{text}");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(fx.world().native_hub);
+    assert!(
+        !fx.events()
+            .iter()
+            .any(|event| event == "disable canterlot-hub"),
+        "{:?}",
+        fx.events()
+    );
+    assert_eq!(fs::read(web.join("200.html")).unwrap(), b"synthetic-drift");
+
+    let back = fx.run(AdoptPhase::Abort).await;
+    assert!(back.succeeded(), "{back}");
+}
+
+#[tokio::test]
+async fn repeated_prepare_refuses_a_conflicting_version_or_bundle() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+
+    let mut args = fx.args(AdoptPhase::Prepare);
+    args.from_dir = None;
+    args.version = Some("1.80.1".parse().unwrap());
+    let err = fx.run_args(args).await.unwrap_err();
+    assert!(err.to_string().contains("adopt_argument_conflict"), "{err}");
+
+    let other = bundle_dir(fx.dir.path(), "dist-other-hub", b"other hub", &web_files());
+    let err = fx.run_from_err(AdoptPhase::Prepare, other).await;
+    let text = err.to_string();
+    assert!(text.contains("adopt_argument_conflict"), "{text}");
+    assert!(text.contains("different verified bundle"), "{text}");
+}
+
+#[tokio::test]
+async fn switch_without_archives_accepts_valid_evidence_and_rejects_a_conflicting_bundle() {
+    let fx = Fixture::new();
+    let prepared = fx.run(AdoptPhase::Prepare).await;
+    let id = prepared.record.id;
+
+    let other = bundle_dir(
+        fx.dir.path(),
+        "dist-other-switch",
+        b"other hub",
+        &web_files(),
+    );
+    let err = fx.run_from_err(AdoptPhase::Switch, other).await;
+    assert!(err.to_string().contains("adopt_argument_conflict"), "{err}");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+
+    let mut args = fx.args(AdoptPhase::Switch);
+    args.from_dir = None;
+    args.previous_web = None;
+    let report = fx.run_args(args).await.unwrap();
+    assert_eq!(report.record.id, id);
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert!(report.record.details.adopt.release_evidence.is_some());
+}
+
+#[tokio::test]
+async fn an_unmarked_fence_verifies_existing_payload_when_a_bundle_is_supplied() {
+    let fx = Fixture::new();
+    partial_prepare(&fx).await;
+    let prior = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    let mut rec = ops::begin(
+        &fx.layout.ops_dir(),
+        OpRecord::new(OpKind::Adopt, Some(version())),
+    )
+    .unwrap();
+    rec.details.adopt.source_identity = prior.details.adopt.source_identity.clone();
+    rec.details.adopt.fingerprint = prior.details.adopt.fingerprint.clone();
+    rec.details.adopt.passwordless_source = prior.details.adopt.passwordless_source;
+    rec.details.adopt.notify_token_layout_migrated = true;
+    rec.details.migrations = prior.details.migrations.clone();
+    rec.details.tables = prior.details.tables;
+    ops::advance(&fx.layout.ops_dir(), &mut rec, "fence").unwrap();
+
+    let bundle = bundle_dir(fx.dir.path(), "dist-verify-legacy", b"hub", &web_files());
+    let report = fx.run_from(AdoptPhase::Run, bundle).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    assert!(report.record.details.adopt.release_evidence.is_some());
+}
+
+#[tokio::test]
+async fn an_interrupted_legacy_fence_fails_closed_without_claiming_nothing_stopped() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.layout.web_parent()).unwrap();
+    web::set_maintenance(&fx.layout).unwrap();
+    let mut rec = ops::begin(
+        &fx.layout.ops_dir(),
+        OpRecord::new(OpKind::Adopt, Some(version())),
+    )
+    .unwrap();
+    rec.details.adopt.fence_dropin = true;
+    rec.traffic = Traffic::Fenced;
+    rec.details.adopt.notify_token_layout_migrated = true;
+    ops::advance(&fx.layout.ops_dir(), &mut rec, "fence").unwrap();
+
+    let mut args = fx.args(AdoptPhase::Run);
+    args.from_dir = None;
+    args.previous_web = None;
+    let err = fx.run_args(args).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("release_payload_unverified"), "{text}");
+    assert!(text.contains("window state"), "{text}");
+    assert!(!text.contains("nothing native was stopped"), "{text}");
+    assert!(web::maintenance_flag(&fx.layout).exists());
+    assert_eq!(
+        ops::latest(&fx.layout.ops_dir()).unwrap().unwrap().phase,
+        "fence"
+    );
+
+    let back = fx.run(AdoptPhase::Abort).await;
+    assert!(
+        matches!(
+            back.record.result,
+            Some(OpResult::Aborted { .. } | OpResult::NeedsOwner { .. })
+        ),
+        "{back}"
+    );
+}
+
+#[tokio::test]
+async fn a_legacy_record_past_fence_fails_closed_and_keeps_maintenance() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.layout.web_parent()).unwrap();
+    web::set_maintenance(&fx.layout).unwrap();
+    let mut rec = ops::begin(
+        &fx.layout.ops_dir(),
+        OpRecord::new(OpKind::Adopt, Some(version())),
+    )
+    .unwrap();
+    rec.details.adopt.notify_token_layout_migrated = true;
+    ops::advance(&fx.layout.ops_dir(), &mut rec, "dump").unwrap();
+
+    let mut args = fx.args(AdoptPhase::Run);
+    args.from_dir = None;
+    args.previous_web = None;
+    let err = fx.run_args(args).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("release_payload_unverified"), "{text}");
+    assert!(text.contains("window state"), "{text}");
+    assert!(web::maintenance_flag(&fx.layout).exists());
+    let rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(rec.phase, "dump");
+
+    let back = fx.run(AdoptPhase::Abort).await;
+    assert!(
+        matches!(
+            back.record.result,
+            Some(OpResult::Aborted { .. } | OpResult::NeedsOwner { .. })
+        ),
+        "{back}"
+    );
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+}
+
+#[tokio::test]
+async fn a_legacy_awaiting_admit_cannot_publish_without_evidence() {
+    let fx = Fixture::new();
+    let report = fx.run(AdoptPhase::Run).await;
+    assert_eq!(report.record.phase, "awaiting_admit", "{report}");
+    let mut rec = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    rec.details.adopt.release_evidence = None;
+    ops::checkpoint(&fx.layout.ops_dir(), &rec).unwrap();
+    let hub_before = fx.world().compose_hub.clone();
+
+    let mut args = fx.args(AdoptPhase::Admit);
+    args.from_dir = None;
+    args.previous_web = None;
+    let err = fx.run_args(args).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("release_payload_unverified"), "{text}");
+    assert!(text.contains("window state"), "{text}");
+    assert!(fx.world().maint());
+    assert_eq!(fx.world().compose_hub, hub_before);
+    assert!(!fx.events().iter().any(|event| event.contains("public")));
+
+    let back = fx.run(AdoptPhase::Abort).await;
+    assert!(
+        matches!(
+            back.record.result,
+            Some(OpResult::Aborted { .. } | OpResult::NeedsOwner { .. })
+        ),
+        "{back}"
+    );
+    assert!(fx.world().native_hub);
+    assert!(!fx.world().maint());
+}
+
+#[tokio::test]
+async fn prepare_refuses_a_release_file_with_the_wrong_mode() {
+    let fx = Fixture::new();
+    partial_prepare(&fx).await;
+    let hub = fx.layout.hub_release(&version()).join("bin/canterlot-hub");
+    fs::set_permissions(&hub, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let same = bundle_dir(fx.dir.path(), "dist-same-mode", b"hub", &web_files());
+    let err = fx.run_from_err(AdoptPhase::Prepare, same).await;
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("mode"), "{text}");
+    assert_eq!(
+        fs::metadata(&hub).unwrap().permissions().mode() & 0o777,
+        0o600,
+        "the wrong mode is not repaired in place"
+    );
+}
+
+#[tokio::test]
 async fn a_matching_prepare_repeat_keeps_old_immutable_chunks() {
     let fx = Fixture::new();
     partial_prepare(&fx).await;
@@ -3823,19 +4244,26 @@ async fn a_matching_prepare_repeat_keeps_old_immutable_chunks() {
         fs::read_to_string(web.join("_app/immutable/old.js")).unwrap(),
         "old js"
     );
+    let csp = fx.layout.hub_release(&version()).join("csp.txt");
+    let csp_inode = fs::metadata(&csp).unwrap().ino();
 
     let same = bundle_dir(fx.dir.path(), "dist-same", b"hub", &web_files());
     let report = fx.run_from(AdoptPhase::Prepare, same).await;
     assert_eq!(report.record.phase, "fence");
     let recorded = serde_json::to_value(&report.record).unwrap();
     assert_eq!(
-        recorded["details"]["adopt"]["release_verified"], true,
+        recorded["details"]["adopt"]["release_evidence"]["version"], VERSION,
         "prepare records durable evidence that the release was verified"
     );
     assert_eq!(
         fs::read_to_string(web.join("_app/immutable/old.js")).unwrap(),
         "old js",
         "an extra chunk from the previous web tree is normal"
+    );
+    assert_eq!(
+        fs::metadata(&csp).unwrap().ino(),
+        csp_inode,
+        "a matching CSP is not replaced"
     );
     assert_eq!(fs::read_to_string(web.join("200.html")).unwrap(), "new");
 }
@@ -3876,6 +4304,22 @@ async fn an_unmarked_prepared_record_is_refused_before_maintenance_and_can_abort
         fs::read(web.join("200.html")).unwrap(),
         b"old web",
         "the release directory is left as it is"
+    );
+
+    let status = fx.run(AdoptPhase::Status).await;
+    assert!(
+        status
+            .next
+            .iter()
+            .any(|line| line.contains("no durable release evidence")),
+        "{status}"
+    );
+    assert!(
+        !status
+            .next
+            .iter()
+            .any(|line| line.contains("To continue the window")),
+        "{status}"
     );
 
     let report = fx.run(AdoptPhase::Abort).await;

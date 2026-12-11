@@ -3,13 +3,13 @@ use std::{
     fmt::Write as FmtWrite,
     fs,
     io::{ErrorKind, Read},
-    os::unix::fs::OpenOptionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
 use flate2::read::GzDecoder;
 use rustix::fs::OFlags;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
@@ -91,6 +91,36 @@ pub struct Staged {
     pub version: Version,
     pub dir: PathBuf,
     pub files: BTreeMap<String, PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PayloadKind {
+    File,
+    Directory,
+}
+
+/// Один элемент выпуска: путь относительно корня дерева, тип, права, размер и хеш.
+/// Запись в операции хранит этот манифест как доказательство установленного выпуска.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub struct PayloadEntry {
+    pub path: String,
+    pub kind: PayloadKind,
+    pub mode: u32,
+    pub size: u64,
+    pub sha256: Option<String>,
+}
+
+/// Доказательство подготовки выпуска: выбранная версия, архивы и установленное дерево.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ReleaseEvidence {
+    pub version: String,
+    pub hub_archive_sha256: String,
+    pub web_archive_sha256: String,
+    pub csp_source_sha256: String,
+    pub csp: PayloadEntry,
+    pub hub: Vec<PayloadEntry>,
+    pub web: Vec<PayloadEntry>,
 }
 
 #[derive(Deserialize)]
@@ -386,140 +416,259 @@ pub fn extract_tar_gz(archive: &Path, dest: &Path) -> Result<(), CtlError> {
     Ok(())
 }
 
-/// Сверяет уже распакованное дерево с выбранным архивом, не переходя по символическим
-/// ссылкам. Каждый обычный файл архива обязан лежать в `dest` обычным файлом с теми же
-/// байтами; лишние файлы (неизменяемые чанки прежних сборок PWA, чужие данные рядом)
-/// остаются нетронутыми. Возвращает число проверенных файлов.
+/// Сверяет уже распакованное дерево с выбранным архивом без перехода по ссылкам.
+/// Оставлено для проверок, которым нужен точный манифест; adopt использует
+/// `inspect_archive` и `scan_tree` отдельно, чтобы проверить всё до первой записи.
 pub fn verify_tree(archive: &Path, dest: &Path) -> Result<u64, CtlError> {
-    let dest_meta = match fs::symlink_metadata(dest) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Err(payload_conflict(
-                archive,
-                dest,
-                Path::new("."),
-                "the release directory is missing",
-            ));
-        }
-        Err(err) => return Err(err.into()),
-    };
-    if dest_meta.file_type().is_symlink() || !dest_meta.is_dir() {
-        return Err(payload_conflict(
-            archive,
-            dest,
-            Path::new("."),
-            "the release directory is not a plain directory",
-        ));
+    let expected = inspect_archive(archive)?;
+    let actual = scan_tree(dest)
+        .map_err(|err| payload_conflict(archive, dest, Path::new("."), &err.to_string()))?;
+    if let Some(diff) = manifest_difference(&expected, &actual) {
+        return Err(payload_conflict(archive, dest, Path::new("."), &diff));
     }
-    refuse_symlink_components(dest, archive, dest, Path::new("."))?;
+    Ok(expected
+        .iter()
+        .filter(|entry| entry.kind == PayloadKind::File)
+        .count() as u64)
+}
 
+/// Манифест архива выпуска. В payload допускаются только обычные файлы и каталоги:
+/// ссылки, специальные файлы, пустые файлы, дубли путей и выход за корень — отказ.
+pub fn inspect_archive(archive: &Path) -> Result<Vec<PayloadEntry>, CtlError> {
     let file = fs::File::open(archive)?;
     let mut tar = tar::Archive::new(GzDecoder::new(file));
-    let mut checked = 0;
+    let mut found: BTreeMap<String, PayloadEntry> = BTreeMap::new();
     for entry in tar.entries()? {
         let mut entry = entry?;
-        let path = entry.path()?.into_owned();
-        if unsafe_path(&path) {
-            return Err(CtlError::UnsafeArchive(path.display().to_string()));
+        let raw = entry.path()?.into_owned();
+        if unsafe_path(&raw) {
+            return Err(CtlError::UnsafeArchive(format!(
+                "release payload path {} leaves its root",
+                raw.display()
+            )));
         }
-        let target = dest.join(&path);
+        let path = normalize(&raw);
+        let Some(text) = path.to_str() else {
+            return Err(CtlError::ReleasePayloadInvalid(format!(
+                "release payload path {} is not UTF-8",
+                path.display()
+            )));
+        };
+        if text.is_empty() {
+            continue;
+        }
         let kind = entry.header().entry_type();
-        if kind.is_dir() {
-            refuse_symlink_components(&target, archive, dest, &path)?;
-            match fs::symlink_metadata(&target) {
-                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-                Ok(_) => {
-                    return Err(payload_conflict(
-                        archive,
-                        dest,
-                        &path,
-                        "the directory is not a plain directory",
-                    ));
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return Err(payload_conflict(
-                        archive,
-                        dest,
-                        &path,
-                        "the directory is missing",
-                    ));
-                }
-                Err(err) => return Err(err.into()),
+        if !kind.is_dir() && !kind.is_file() {
+            return Err(CtlError::UnsafeArchive(format!(
+                "release payload entry {text} is not a regular file or directory"
+            )));
+        }
+        let mode = entry.header().mode()? & 0o777;
+        if !safe_mode(mode) {
+            return Err(CtlError::ReleasePayloadInvalid(format!(
+                "release payload entry {text} has unsafe mode {mode:04o}"
+            )));
+        }
+        let item = if kind.is_dir() {
+            PayloadEntry {
+                path: text.into(),
+                kind: PayloadKind::Directory,
+                mode,
+                size: 0,
+                sha256: None,
             }
         } else if kind.is_file() {
-            let want = hash_reader(&mut entry)?;
-            let got = hash_regular(&target, archive, dest, &path)?;
-            if want != got {
-                return Err(payload_conflict(archive, dest, &path, "its bytes differ"));
-            }
-            checked += 1;
-        } else if kind.is_symlink() {
-            let link = entry.link_name()?.ok_or_else(|| {
-                CtlError::UnsafeArchive(format!("link without target: {}", path.display()))
-            })?;
-            if unsafe_path(&link) {
-                return Err(CtlError::UnsafeArchive(format!(
-                    "link {} -> {}",
-                    path.display(),
-                    link.display()
+            let declared = entry.header().size()?;
+            if declared == 0 {
+                return Err(CtlError::ReleasePayloadInvalid(format!(
+                    "release payload file {text} is empty"
                 )));
             }
-            let parent = target.parent().unwrap_or(dest);
-            refuse_symlink_components(parent, archive, dest, &path)?;
-            match fs::symlink_metadata(&target) {
-                Ok(meta) if meta.file_type().is_symlink() => {}
-                Ok(_) => {
-                    return Err(payload_conflict(
-                        archive,
-                        dest,
-                        &path,
-                        "it is not a symbolic link",
-                    ));
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    return Err(payload_conflict(
-                        archive,
-                        dest,
-                        &path,
-                        "the symbolic link is missing",
-                    ));
-                }
-                Err(err) => return Err(err.into()),
+            let (size, sha256) = hash_reader(&mut entry)?;
+            if size != declared {
+                return Err(CtlError::ReleasePayloadInvalid(format!(
+                    "release payload file {text} is truncated: {size} of {declared} bytes"
+                )));
             }
-            let actual = fs::read_link(&target)?;
-            if actual != link {
-                return Err(payload_conflict(
-                    archive,
-                    dest,
-                    &path,
-                    "the symbolic link points elsewhere",
-                ));
+            PayloadEntry {
+                path: text.into(),
+                kind: PayloadKind::File,
+                mode,
+                size,
+                sha256: Some(sha256),
             }
-            checked += 1;
-        } else if kind.is_hard_link() {
-            let link = entry.link_name()?.ok_or_else(|| {
-                CtlError::UnsafeArchive(format!("link without target: {}", path.display()))
-            })?;
-            let source = dest.join(&link);
-            let want = hash_regular(&source, archive, dest, &link)?;
-            let got = hash_regular(&target, archive, dest, &path)?;
-            if want != got {
-                return Err(payload_conflict(
-                    archive,
-                    dest,
-                    &path,
-                    "its bytes differ from the linked archive entry",
-                ));
-            }
-            checked += 1;
         } else {
             return Err(CtlError::UnsafeArchive(format!(
-                "unsupported archive entry {}",
-                path.display()
+                "release payload entry {text} is not a regular file or directory"
+            )));
+        };
+        if found.insert(item.path.clone(), item).is_some() {
+            return Err(CtlError::ReleasePayloadInvalid(format!(
+                "release payload repeats {text}"
             )));
         }
     }
-    Ok(checked)
+    Ok(found.into_values().collect())
+}
+
+/// Манифест уже установленного дерева. Ссылки, специальные файлы, жёсткие ссылки и
+/// пустые файлы здесь тоже не принимаются: сверять и хранить их как выпуск нельзя.
+pub fn scan_tree(root: &Path) -> Result<Vec<PayloadEntry>, CtlError> {
+    refuse_symlink_components(root, "release directory")?;
+    let meta = fs::symlink_metadata(root)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} is not a plain directory",
+            root.display()
+        )));
+    }
+    let mut found = Vec::new();
+    scan_dir(root, root, &mut found)?;
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
+fn scan_dir(root: &Path, dir: &Path, found: &mut Vec<PayloadEntry>) -> Result<(), CtlError> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| CtlError::ReleasePayloadInvalid(path.display().to_string()))?;
+        let Some(text) = rel.to_str() else {
+            return Err(CtlError::ReleasePayloadInvalid(format!(
+                "release path {} is not UTF-8",
+                rel.display()
+            )));
+        };
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Err(CtlError::ReleasePayloadInvalid(format!(
+                "release path {text} is a symbolic link"
+            )));
+        }
+        let meta = fs::symlink_metadata(&path)?;
+        let mode = meta.permissions().mode() & 0o777;
+        if !safe_mode(mode) {
+            return Err(CtlError::ReleasePayloadInvalid(format!(
+                "release path {text} has unsafe mode {mode:04o}"
+            )));
+        }
+        if kind.is_dir() {
+            found.push(PayloadEntry {
+                path: text.into(),
+                kind: PayloadKind::Directory,
+                mode,
+                size: 0,
+                sha256: None,
+            });
+            scan_dir(root, &path, found)?;
+        } else if kind.is_file() {
+            let (size, sha256) = hash_file_nofollow(&path)?;
+            if size == 0 {
+                return Err(CtlError::ReleasePayloadInvalid(format!(
+                    "release file {text} is empty"
+                )));
+            }
+            found.push(PayloadEntry {
+                path: text.into(),
+                kind: PayloadKind::File,
+                mode,
+                size,
+                sha256: Some(sha256),
+            });
+        } else {
+            return Err(CtlError::ReleasePayloadInvalid(format!(
+                "release path {text} is not a regular file or directory"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Один установленный файл как элемент манифеста: без ссылок, жёстких ссылок и пустых
+/// файлов. Используется для CSP, который лежит рядом с деревом выпуска.
+pub fn inspect_file(path: &Path) -> Result<PayloadEntry, CtlError> {
+    refuse_symlink_components(path, "release file")?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if meta.nlink() != 1 {
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} has multiple hard links",
+            path.display()
+        )));
+    }
+    let (size, sha256) = hash_file_nofollow(path)?;
+    if size == 0 {
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} is empty",
+            path.display()
+        )));
+    }
+    Ok(PayloadEntry {
+        path: path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("csp.txt")
+            .into(),
+        kind: PayloadKind::File,
+        mode: meta.permissions().mode() & 0o777,
+        size,
+        sha256: Some(sha256),
+    })
+}
+
+pub fn sha256_bytes(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// SHA-256 выбранного файла выпуска; читается потоком, без загрузки целиком.
+pub fn sha256_file(path: &Path) -> Result<String, CtlError> {
+    let mut file = fs::File::open(path)?;
+    let (size, sha256) = hash_reader(&mut file)?;
+    if size == 0 {
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "release file {} is empty",
+            path.display()
+        )));
+    }
+    Ok(sha256)
+}
+
+/// Первое расхождение двух манифестов словами. Для точных проверок (hub bin и
+/// записанное доказательство) лишний файл — тоже расхождение.
+pub fn manifest_difference(expected: &[PayloadEntry], actual: &[PayloadEntry]) -> Option<String> {
+    let actual: BTreeMap<&str, &PayloadEntry> = actual
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let expected_paths: BTreeMap<&str, &PayloadEntry> = expected
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    for entry in expected {
+        match actual.get(entry.path.as_str()) {
+            None => return Some(format!("{} is missing", entry.path)),
+            Some(got) if *got != entry => {
+                return Some(format!(
+                    "{} differs (kind, mode, size or content)",
+                    entry.path
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for entry in actual.values() {
+        if !expected_paths.contains_key(entry.path.as_str()) {
+            return Some(format!("{} is not part of the release", entry.path));
+        }
+    }
+    None
 }
 
 fn payload_conflict(archive: &Path, dest: &Path, rel: &Path, detail: &str) -> CtlError {
@@ -528,31 +677,23 @@ fn payload_conflict(archive: &Path, dest: &Path, rel: &Path, detail: &str) -> Ct
         .and_then(|name| name.to_str())
         .unwrap_or("release archive");
     CtlError::ReleasePayloadConflict(format!(
-        "{} in {} is not the file from {name}: {detail}. Nothing was changed; run `sudo canterlot adopt abort` if an operation is in progress, then retry with a genuinely distinct target version and a verified bundle",
+        "{} in {} is not the file from {name}: {detail}. The release payload was left unchanged; run `sudo canterlot adopt abort` if an operation is in progress, then retry with a genuinely distinct target version and a verified bundle",
         rel.display(),
         dest.display()
     ))
 }
 
-/// Родители проверяемого пути не могут быть символическими ссылками: иначе чтение
-/// ушло бы за пределы каталога выпуска, даже если сам файл открыт с `O_NOFOLLOW`.
-fn refuse_symlink_components(
-    path: &Path,
-    archive: &Path,
-    dest: &Path,
-    rel: &Path,
-) -> Result<(), CtlError> {
+fn refuse_symlink_components(path: &Path, label: &str) -> Result<(), CtlError> {
     let mut current = PathBuf::new();
     for part in path.components() {
         current.push(part.as_os_str());
         match fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(payload_conflict(
-                    archive,
-                    dest,
-                    rel,
-                    &format!("{} is a symbolic link", current.display()),
-                ));
+                return Err(CtlError::ReleasePayloadInvalid(format!(
+                    "{label} {} has a symbolic link at {}",
+                    path.display(),
+                    current.display()
+                )));
             }
             Ok(_) => {}
             Err(err) if err.kind() == ErrorKind::NotFound => break,
@@ -560,6 +701,10 @@ fn refuse_symlink_components(
         }
     }
     Ok(())
+}
+
+fn safe_mode(mode: u32) -> bool {
+    mode & 0o7000 == 0 && mode & 0o002 == 0
 }
 
 fn hash_reader(reader: &mut impl Read) -> Result<(u64, String), CtlError> {
@@ -577,34 +722,32 @@ fn hash_reader(reader: &mut impl Read) -> Result<(u64, String), CtlError> {
     Ok((total, hex(&hasher.finalize())))
 }
 
-fn hash_regular(
-    path: &Path,
-    archive: &Path,
-    dest: &Path,
-    rel: &Path,
-) -> Result<(u64, String), CtlError> {
-    refuse_symlink_components(path, archive, dest, rel)?;
+fn hash_file_nofollow(path: &Path) -> Result<(u64, String), CtlError> {
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(path)
-        .map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                payload_conflict(archive, dest, rel, "the file is missing")
-            } else {
-                err.into()
-            }
-        })?;
+        .open(path)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
-        return Err(payload_conflict(
-            archive,
-            dest,
-            rel,
-            "it is not a regular file",
-        ));
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
     }
-    hash_reader(&mut file)
+    if meta.nlink() != 1 {
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} has multiple hard links",
+            path.display()
+        )));
+    }
+    let (size, sha256) = hash_reader(&mut file)?;
+    if size != meta.len() {
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} changed while it was read",
+            path.display()
+        )));
+    }
+    Ok((size, sha256))
 }
 
 #[cfg(test)]

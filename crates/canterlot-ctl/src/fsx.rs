@@ -9,6 +9,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::io::Errno;
 use uuid::Uuid;
 
 use crate::error::CtlError;
@@ -72,6 +74,40 @@ pub fn write_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Ctl
     Ok(())
 }
 
+/// Атомарно создаёт файл, не заменяя существующий даже гонкой: временный файл
+/// переименовывается с `RENAME_NOREPLACE`. `false` означает, что путь уже занят.
+pub fn write_new_atomic_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<bool, CtlError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let tmp = parent.join(format!(".{name}.{}.tmp", Uuid::now_v7()));
+    let mut file = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(&tmp)?;
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    match renameat_with(CWD, &tmp, CWD, path, RenameFlags::NOREPLACE) {
+        Ok(()) => {
+            fs::File::open(parent)?.sync_all()?;
+            Ok(true)
+        }
+        Err(err) if err == Errno::EXIST => {
+            let _ = fs::remove_file(&tmp);
+            Ok(false)
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(std::io::Error::from(err).into())
+        }
+    }
+}
+
 /// Записывает файл, только если его ещё нет; существующий не трогает и возвращает false.
 pub fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<bool, CtlError> {
     match fs::symlink_metadata(path) {
@@ -133,5 +169,16 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"one");
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn write_new_atomic_mode_never_replaces_an_existing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("csp.txt");
+        assert!(write_new_atomic_mode(&path, b"one", 0o644).unwrap());
+        assert!(!write_new_atomic_mode(&path, b"two", 0o600).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"one");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
     }
 }

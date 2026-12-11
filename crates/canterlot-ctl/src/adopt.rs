@@ -14,9 +14,10 @@
 //! восстанавливает дважды.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fmt, fs,
-    io::Write as _,
-    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    io::{Read as _, Write as _},
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
 };
 
@@ -39,7 +40,7 @@ use crate::{
     install::{self, Host, POSTGRES_UID},
     layout::Layout,
     ops::{self, DbIdentity, OpKind, OpRecord, OpResult, Traffic},
-    release::{self, ReleaseSource, Staged},
+    release::{self, PayloadEntry, PayloadKind, ReleaseEvidence, ReleaseSource, Staged},
     render::{self, EXTERNAL_BACKEND_PORT},
     runner::{Cmd, Runner},
     stack::{cmd, compose, psql, run_ok, stdout},
@@ -306,6 +307,24 @@ fn next_steps(layout: &Layout, rec: &OpRecord) -> Vec<String> {
     if rec.result.is_some() {
         return Vec::new();
     }
+    if !rec.details.adopt.committed
+        && rec.details.adopt.release_evidence.is_none()
+        && !matches!(
+            rec.phase.as_str(),
+            "begin" | "prepare" | "abort" | "aborted"
+        )
+    {
+        let command = if matches!(rec.phase.as_str(), "awaiting_admit" | "admit") {
+            "admit"
+        } else {
+            "run"
+        };
+        return vec![
+            "This operation has no durable release evidence; the window and payload are left as they are.".into(),
+            format!("To verify with the prepared release: sudo canterlot adopt {command} --from-dir <release directory>"),
+            "To go back instead: sudo canterlot adopt abort".into(),
+        ];
+    }
     match rec.phase.as_str() {
         "begin" | "prepare" => {
             return vec![
@@ -559,6 +578,29 @@ impl DumpTools for NativeDump<'_> {
     fn without_migrations(&self) -> CtlError {
         CtlError::BadOutput("dump table of contents has no _sqlx_migrations".into())
     }
+}
+
+/// Проверенный выбранный выпуск до первой записи в его каталоги.
+struct SelectedRelease {
+    hub_archive: PathBuf,
+    web_archive: PathBuf,
+    hub_sha256: String,
+    web_sha256: String,
+    csp_source_sha256: String,
+    rendered_csp: String,
+    hub: Vec<PayloadEntry>,
+    web: Vec<PayloadEntry>,
+}
+
+/// План подготовки выпуска: всё проверено, но каталоги ещё не менялись.
+struct ReleasePlan {
+    selected: SelectedRelease,
+    previous_web_root: Option<PathBuf>,
+    previous_web: Vec<PathBuf>,
+    provenance: BTreeMap<String, BTreeSet<(u64, String)>>,
+    hub_ready: bool,
+    web_ready: bool,
+    csp_exists: bool,
 }
 
 struct Job<'a> {
@@ -836,17 +878,656 @@ impl Job<'_> {
             .ok_or_else(|| CtlError::Other("adopt record without a target version".into()))
     }
 
-    /// Запись без отметки сверки выпуска не переходит окно: у прежней версии утилиты
-    /// каталоги выпуска могли остаться от другой подготовки того же номера, а архивов
-    /// для повторной сверки у продолжения нет. Отказ ничего не меняет; `abort` доступен.
-    fn require_release_verified(&self, rec: &OpRecord) -> Result<(), CtlError> {
-        if rec.details.adopt.release_verified {
+    fn window_started(&self, rec: &OpRecord) -> bool {
+        rec.details.adopt.fence_dropin
+            || rec.traffic == Traffic::Fenced
+            || web::maintenance_flag(self.layout).exists()
+            || !matches!(
+                rec.phase.as_str(),
+                "begin" | "prepare" | "fence" | "abort" | "aborted"
+            )
+    }
+
+    fn evidence_missing_error(&self, rec: &OpRecord) -> CtlError {
+        let consequence = if self.window_started(rec) {
+            "the window state (maintenance and fencing) is left as it is; nothing further was changed; run `sudo canterlot adopt abort` to return to the native installation, or pass `--from-dir` with the verified release that prepared this operation"
+        } else {
+            "nothing native was stopped and the window has not started; run `sudo canterlot adopt abort`, then start a new adopt with a genuinely distinct target version and a verified bundle, or pass `--from-dir` with the verified release that prepared this operation"
+        };
+        CtlError::ReleasePayloadUnverified(format!(
+            "operation {} has no durable release evidence; {consequence}",
+            rec.id
+        ))
+    }
+
+    fn payload_drift_error(&self, rec: &OpRecord, detail: &str) -> CtlError {
+        let consequence = if self.window_started(rec) {
+            "the window state is left as it is and nothing further was changed; run `sudo canterlot adopt abort` to return to the native installation"
+        } else {
+            "nothing native was stopped; run `sudo canterlot adopt abort` if an operation is in progress and retry with a genuinely distinct target version and a verified bundle"
+        };
+        CtlError::ReleasePayloadConflict(format!("{detail}; {consequence}"))
+    }
+
+    fn argument_conflict(&self, rec: &OpRecord, detail: String) -> CtlError {
+        let state = if self.window_started(rec) {
+            "the window is already in progress and its state was left as it is"
+        } else {
+            "the window has not started"
+        };
+        CtlError::Other(format!(
+            "adopt_argument_conflict: {detail}; {state}, and nothing further was changed"
+        ))
+    }
+
+    /// Сверяет явные аргументы продолжения с записанной целью и доказательством выпуска.
+    /// Молча игнорировать другой номер версии, другой проверенный каталог или другой
+    /// `--previous-web` нельзя: это могло бы подменить уже подготовленные файлы.
+    fn check_explicit_release_args(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        let target = self.target(rec)?;
+        if let Some(version) = &self.args.version
+            && version != &target
+        {
+            return Err(self.argument_conflict(
+                rec,
+                format!("--version {version} conflicts with the recorded target {target}"),
+            ));
+        }
+        let evidence = rec.details.adopt.release_evidence.as_ref();
+        if let Some(dir) = &self.args.from_dir {
+            let assets = release::asset_names(&target);
+            let names = [
+                assets.hub.as_str(),
+                assets.web.as_str(),
+                assets.csp.as_str(),
+                assets.sums.as_str(),
+            ];
+            let staged = release::from_dir(dir, &names)?;
+            if staged.version != target {
+                return Err(self.argument_conflict(
+                    rec,
+                    format!(
+                        "--from-dir holds {}, the operation targets {target}",
+                        staged.version
+                    ),
+                ));
+            }
+            if let Some(evidence) = evidence {
+                let hub = release::sha256_file(staged_file(&staged, &assets.hub)?)?;
+                let web = release::sha256_file(staged_file(&staged, &assets.web)?)?;
+                let csp = release::sha256_file(staged_file(&staged, &assets.csp)?)?;
+                if hub != evidence.hub_archive_sha256
+                    || web != evidence.web_archive_sha256
+                    || csp != evidence.csp_source_sha256
+                {
+                    return Err(self.argument_conflict(
+                        rec,
+                        format!(
+                            "--from-dir {} is a different verified bundle of {target} than the one this operation prepared",
+                            dir.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Some(previous) = &self.args.previous_web {
+            let recorded = rec.details.adopt.previous_web.as_ref();
+            let conflict = if evidence.is_some() {
+                recorded != Some(previous)
+            } else {
+                recorded.is_some_and(|recorded| recorded != previous)
+            };
+            if conflict {
+                return Err(self.argument_conflict(
+                    rec,
+                    format!(
+                        "--previous-web {} conflicts with the recorded {}",
+                        previous.display(),
+                        recorded
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "none".into())
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn selected_release(
+        &self,
+        staged: &Staged,
+        target: &Version,
+    ) -> Result<SelectedRelease, CtlError> {
+        if &staged.version != target {
+            return Err(CtlError::Other(format!(
+                "version_mismatch: the release holds {}, the operation targets {target}",
+                staged.version
+            )));
+        }
+        let assets = release::asset_names(target);
+        let hub_archive = staged_file(staged, &assets.hub)?.to_path_buf();
+        let web_archive = staged_file(staged, &assets.web)?.to_path_buf();
+        let csp_archive = staged_file(staged, &assets.csp)?.to_path_buf();
+        let hub = release::inspect_archive(&hub_archive)?;
+        let web = release::inspect_archive(&web_archive)?;
+        if !hub.iter().any(|entry| entry.kind == PayloadKind::File) {
+            return Err(CtlError::ReleasePayloadInvalid(format!(
+                "hub archive {} holds no regular files",
+                hub_archive.display()
+            )));
+        }
+        if !web.iter().any(|entry| entry.kind == PayloadKind::File) {
+            return Err(CtlError::ReleasePayloadInvalid(format!(
+                "web archive {} holds no regular files",
+                web_archive.display()
+            )));
+        }
+        let csp_text = fs::read_to_string(&csp_archive)?;
+        let origin = self
+            .native
+            .as_ref()
+            .map(|native| native.origin.as_str())
+            .or(self.state.origin.as_deref())
+            .unwrap_or_default();
+        let rendered_csp = render::csp_for_origin(&csp_text, origin)?;
+        let hub_sha256 = release::sha256_file(&hub_archive)?;
+        let web_sha256 = release::sha256_file(&web_archive)?;
+        let csp_source_sha256 = release::sha256_file(&csp_archive)?;
+        Ok(SelectedRelease {
+            hub_archive,
+            web_archive,
+            hub_sha256,
+            web_sha256,
+            csp_source_sha256,
+            rendered_csp,
+            hub,
+            web,
+        })
+    }
+
+    fn previous_web_sources(&self, rec: &OpRecord) -> Result<Vec<PathBuf>, CtlError> {
+        let dir = self
+            .args
+            .previous_web
+            .as_ref()
+            .or(rec.details.adopt.previous_web.as_ref());
+        let Some(dir) = dir else {
+            return Ok(Vec::new());
+        };
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(CtlError::ReleasePayloadInvalid(format!(
+                    "previous_web_not_directory: {} is not a plain directory",
+                    dir.display()
+                )));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CtlError::Other(format!(
+                    "previous_web_missing: {}",
+                    dir.display()
+                )));
+            }
+            Err(err) => return Err(err.into()),
+        }
+        let mut sources = Vec::new();
+        let mut children = Vec::new();
+        if plain_dir(&dir.join("_app/immutable"))? {
+            sources.push(dir.clone());
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_symlink() {
+                // Ссылку в каталоге версий не разыменовываем: источником служит
+                // только обычный каталог с собственным `_app/immutable`.
+                continue;
+            }
+            if kind.is_dir() {
+                let path = entry.path();
+                if plain_dir(&path.join("_app/immutable"))? {
+                    children.push(path);
+                }
+            }
+        }
+        children.sort();
+        sources.extend(children);
+        Ok(sources)
+    }
+
+    fn provenance(
+        sources: &[PathBuf],
+    ) -> Result<BTreeMap<String, BTreeSet<(u64, String)>>, CtlError> {
+        let mut provenance = BTreeMap::new();
+        for source in sources {
+            let root = source.join("_app/immutable");
+            for entry in release::scan_tree(&root)? {
+                if entry.kind == PayloadKind::File {
+                    let sha256 = entry.sha256.ok_or_else(|| {
+                        CtlError::ReleasePayloadInvalid(format!(
+                            "previous-web chunk {} has no digest",
+                            entry.path
+                        ))
+                    })?;
+                    provenance
+                        .entry(format!("_app/immutable/{}", entry.path))
+                        .or_insert_with(BTreeSet::new)
+                        .insert((entry.size, sha256));
+                }
+            }
+        }
+        Ok(provenance)
+    }
+
+    fn check_provenance_current_paths(
+        &self,
+        rec: &OpRecord,
+        web: &[PayloadEntry],
+        provenance: &BTreeMap<String, BTreeSet<(u64, String)>>,
+    ) -> Result<(), CtlError> {
+        let current: BTreeSet<&str> = web.iter().map(|entry| entry.path.as_str()).collect();
+        for path in provenance.keys() {
+            if let Some(base) = derived_current_asset(path, &current) {
+                return Err(self.payload_drift_error(
+                    rec,
+                    &format!("previous-web provides {path}, derived from the current asset {base}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_release_links(&self, rec: &OpRecord) -> Result<(), CtlError> {
+        for (path, label) in [
+            (self.layout.hub_current(), "hub current"),
+            (self.layout.web_parent().join("build"), "web build"),
+        ] {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(self.payload_drift_error(
+                        rec,
+                        &format!(
+                            "{label} {} exists and is not a symbolic link",
+                            path.display()
+                        ),
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    fn check_existing_hub(
+        &self,
+        rec: &OpRecord,
+        target: &Version,
+        expected: &[PayloadEntry],
+        require_existing: bool,
+    ) -> Result<bool, CtlError> {
+        let root = self.layout.hub_release(target);
+        match fs::symlink_metadata(&root) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(self.payload_drift_error(
+                    rec,
+                    &format!(
+                        "hub release root {} is not a plain directory",
+                        root.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if require_existing {
+                    return Err(self.payload_drift_error(
+                        rec,
+                        &format!("hub release root {} is missing", root.display()),
+                    ));
+                }
+                return Ok(false);
+            }
+            Err(err) => return Err(err.into()),
+        }
+        if fs::metadata(&root)?.permissions().mode() & 0o777 != 0o755 {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!("hub release root {} has the wrong mode", root.display()),
+            ));
+        }
+        let bin = root.join("bin");
+        match fs::symlink_metadata(&bin) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                if meta.permissions().mode() & 0o777 != 0o755 {
+                    return Err(self.payload_drift_error(
+                        rec,
+                        &format!("hub bin {} has the wrong mode", bin.display()),
+                    ));
+                }
+            }
+            Ok(_) => {
+                return Err(self.payload_drift_error(
+                    rec,
+                    &format!("hub bin {} is not a plain directory", bin.display()),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if require_existing {
+                    return Err(self.payload_drift_error(
+                        rec,
+                        &format!("hub bin {} is missing", bin.display()),
+                    ));
+                }
+                return Ok(false);
+            }
+            Err(err) => return Err(err.into()),
+        }
+        let actual = release::scan_tree(&bin).map_err(|err| {
+            self.payload_drift_error(
+                rec,
+                &format!("hub bin {} cannot be read: {err}", bin.display()),
+            )
+        })?;
+        if actual.is_empty() {
+            if require_existing {
+                return Err(
+                    self.payload_drift_error(rec, &format!("hub bin {} is empty", bin.display()))
+                );
+            }
+            return Ok(false);
+        }
+        if let Some(diff) = release::manifest_difference(expected, &actual) {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!(
+                    "hub bin {} does not match the selected archive: {diff}",
+                    bin.display()
+                ),
+            ));
+        }
+        Ok(true)
+    }
+
+    fn check_existing_csp(
+        &self,
+        rec: &OpRecord,
+        target: &Version,
+        rendered: &str,
+        require_existing: bool,
+    ) -> Result<bool, CtlError> {
+        let path = self.layout.hub_release(target).join("csp.txt");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => Err(self
+                .payload_drift_error(
+                    rec,
+                    &format!("CSP {} is not a regular file", path.display()),
+                )),
+            Ok(meta) if meta.nlink() != 1 => Err(self.payload_drift_error(
+                rec,
+                &format!("CSP {} has multiple hard links", path.display()),
+            )),
+            Ok(meta) if meta.permissions().mode() & 0o777 != 0o644 => Err(self
+                .payload_drift_error(
+                    rec,
+                    &format!(
+                        "CSP {} has mode {:04o}, expected 0644",
+                        path.display(),
+                        meta.permissions().mode() & 0o777
+                    ),
+                )),
+            Ok(_) => {
+                let bytes = read_regular_no_follow(&path)?;
+                if bytes != rendered.as_bytes() {
+                    return Err(self.payload_drift_error(
+                        rec,
+                        &format!(
+                            "CSP {} differs from the rendered selected release; it is never replaced",
+                            path.display()
+                        ),
+                    ));
+                }
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if require_existing {
+                    return Err(self
+                        .payload_drift_error(rec, &format!("CSP {} is missing", path.display())));
+                }
+                Ok(false)
+            }
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn check_existing_web(
+        &self,
+        rec: &OpRecord,
+        target: &Version,
+        expected: &[PayloadEntry],
+        provenance: &BTreeMap<String, BTreeSet<(u64, String)>>,
+        require_existing: bool,
+    ) -> Result<bool, CtlError> {
+        let dir = self.layout.web_release(target);
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(self.payload_drift_error(
+                    rec,
+                    &format!(
+                        "web release root {} is not a plain directory",
+                        dir.display()
+                    ),
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if require_existing {
+                    return Err(self.payload_drift_error(
+                        rec,
+                        &format!("web release root {} is missing", dir.display()),
+                    ));
+                }
+                return Ok(false);
+            }
+            Err(err) => return Err(err.into()),
+        }
+        if fs::metadata(&dir)?.permissions().mode() & 0o777 != 0o755 {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!("web release root {} has the wrong mode", dir.display()),
+            ));
+        }
+        let actual = release::scan_tree(&dir).map_err(|err| {
+            self.payload_drift_error(
+                rec,
+                &format!("web release {} cannot be read: {err}", dir.display()),
+            )
+        })?;
+        if actual.is_empty() {
+            if require_existing {
+                return Err(self
+                    .payload_drift_error(rec, &format!("web release {} is empty", dir.display())));
+            }
+            return Ok(false);
+        }
+        if let Some(diff) = web_payload_difference(expected, &actual, provenance) {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!(
+                    "web release {} does not match the selected archive: {diff}",
+                    dir.display()
+                ),
+            ));
+        }
+        Ok(true)
+    }
+
+    fn preflight_release(
+        &self,
+        rec: &OpRecord,
+        staged: &Staged,
+        target: &Version,
+        require_existing: bool,
+    ) -> Result<ReleasePlan, CtlError> {
+        let selected = self.selected_release(staged, target)?;
+        let previous_web_root = self
+            .args
+            .previous_web
+            .clone()
+            .or_else(|| rec.details.adopt.previous_web.clone());
+        let previous_web = self.previous_web_sources(rec)?;
+        let provenance = Self::provenance(&previous_web)?;
+        self.check_provenance_current_paths(rec, &selected.web, &provenance)?;
+        self.check_release_links(rec)?;
+        let hub_ready = self.check_existing_hub(rec, target, &selected.hub, require_existing)?;
+        let csp_exists =
+            self.check_existing_csp(rec, target, &selected.rendered_csp, require_existing)?;
+        let web_ready =
+            self.check_existing_web(rec, target, &selected.web, &provenance, require_existing)?;
+        Ok(ReleasePlan {
+            selected,
+            previous_web_root,
+            previous_web,
+            provenance,
+            hub_ready,
+            web_ready,
+            csp_exists,
+        })
+    }
+
+    fn evidence_from_actual(
+        &self,
+        rec: &OpRecord,
+        plan: &ReleasePlan,
+    ) -> Result<ReleaseEvidence, CtlError> {
+        let target = self.target(rec)?;
+        let hub_dir = self.layout.hub_release(&target).join("bin");
+        let web_dir = self.layout.web_release(&target);
+        let csp_path = self.layout.hub_release(&target).join("csp.txt");
+        let hub = release::scan_tree(&hub_dir)?;
+        let web = release::scan_tree(&web_dir)?;
+        if let Some(diff) = release::manifest_difference(&plan.selected.hub, &hub) {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!("hub payload does not match the selected archive: {diff}"),
+            ));
+        }
+        if let Some(diff) = web_payload_difference(&plan.selected.web, &web, &plan.provenance) {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!("web payload does not match the selected archive: {diff}"),
+            ));
+        }
+        let csp = release::inspect_file(&csp_path)?;
+        if csp.mode != 0o644
+            || csp.sha256.as_deref()
+                != Some(&release::sha256_bytes(
+                    plan.selected.rendered_csp.as_bytes(),
+                ))
+        {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!(
+                    "CSP {} does not match the rendered selected release",
+                    csp_path.display()
+                ),
+            ));
+        }
+        Ok(ReleaseEvidence {
+            version: target.to_string(),
+            hub_archive_sha256: plan.selected.hub_sha256.clone(),
+            web_archive_sha256: plan.selected.web_sha256.clone(),
+            csp_source_sha256: plan.selected.csp_source_sha256.clone(),
+            csp,
+            hub,
+            web,
+        })
+    }
+
+    fn recheck_release_payload(
+        &self,
+        rec: &OpRecord,
+        evidence: &ReleaseEvidence,
+    ) -> Result<(), CtlError> {
+        let target = self.target(rec)?;
+        if evidence.version != target.to_string() {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!(
+                    "release evidence names {}, the operation targets {target}",
+                    evidence.version
+                ),
+            ));
+        }
+        let hub_dir = self.layout.hub_release(&target).join("bin");
+        let hub = release::scan_tree(&hub_dir).map_err(|err| {
+            self.payload_drift_error(
+                rec,
+                &format!("hub payload {} cannot be read: {err}", hub_dir.display()),
+            )
+        })?;
+        if let Some(diff) = release::manifest_difference(&evidence.hub, &hub) {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!("hub payload has drifted since prepare: {diff}"),
+            ));
+        }
+        let web_dir = self.layout.web_release(&target);
+        let web = release::scan_tree(&web_dir).map_err(|err| {
+            self.payload_drift_error(
+                rec,
+                &format!("web payload {} cannot be read: {err}", web_dir.display()),
+            )
+        })?;
+        if let Some(diff) = release::manifest_difference(&evidence.web, &web) {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!("web payload has drifted since prepare: {diff}"),
+            ));
+        }
+        let csp_path = self.layout.hub_release(&target).join("csp.txt");
+        let csp = release::inspect_file(&csp_path).map_err(|err| {
+            self.payload_drift_error(
+                rec,
+                &format!("CSP {} cannot be read: {err}", csp_path.display()),
+            )
+        })?;
+        if csp != evidence.csp {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!("CSP {} has drifted since prepare", csp_path.display()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Проверяет доказательство выпуска перед дальнейшим движением. У записи прежней
+    /// версии его нет: явный `--from-dir` позволяет сверить установленное и записать
+    /// доказательство, иначе продолжение закрыто. `abort` сюда не заходит.
+    fn ensure_release_evidence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        if rec.details.adopt.committed {
             return Ok(());
         }
-        Err(CtlError::ReleasePayloadUnverified(format!(
-            "operation {} has no proof that the release directories match the selected archives; nothing was stopped. Run `sudo canterlot adopt abort`, then start a new adopt with a genuinely distinct target version and a verified bundle; the existing release directories are left as they are",
-            rec.id
-        )))
+        self.check_explicit_release_args(rec)?;
+        if let Some(evidence) = rec.details.adopt.release_evidence.clone() {
+            return self.recheck_release_payload(rec, &evidence);
+        }
+        let Some(dir) = &self.args.from_dir else {
+            return Err(self.evidence_missing_error(rec));
+        };
+        let target = self.target(rec)?;
+        let assets = release::asset_names(&target);
+        let names = [
+            assets.hub.as_str(),
+            assets.web.as_str(),
+            assets.csp.as_str(),
+            assets.sums.as_str(),
+        ];
+        let staged = release::from_dir(dir, &names)?;
+        let plan = self.preflight_release(rec, &staged, &target, true)?;
+        let evidence = self.evidence_from_actual(rec, &plan)?;
+        rec.details.adopt.release_evidence = Some(evidence);
+        self.checkpoint(rec)
     }
 
     /// Отказ старой незавершённой раскладке до точки фиксации. Сообщение намеренно
@@ -901,12 +1582,10 @@ impl Job<'_> {
 
     async fn drive(&self, rec: &mut OpRecord, phase: AdoptPhase) -> Result<(), CtlError> {
         // Подготовка уже записана: команда только подтверждает это, окно — отдельным
-        // шагом. У записи прежней версии отметки сверки выпуска нет, поэтому до окна
+        // шагом. У записи прежней версии доказательства выпуска нет, поэтому до окна
         // такая команда отказывает, а после него повтор не ломается.
         if phase == AdoptPhase::Prepare && !matches!(rec.phase.as_str(), "begin" | "prepare") {
-            if rec.phase == "fence" {
-                self.require_release_verified(rec)?;
-            }
+            self.ensure_release_evidence(rec)?;
             return Ok(());
         }
         // Окно уже началось по записи прежней версии с нативным монтированием ключа:
@@ -920,7 +1599,28 @@ impl Job<'_> {
                 rec.id
             )));
         }
+        let mut release_checked = false;
         loop {
+            // Доказательство выпуска проверяется один раз за команду, перед первым
+            // движением вперёд. Без него продолжение не начинается; у записи прежней
+            // версии явный --from-dir позволяет сверить установленное и записать его.
+            if !release_checked
+                && matches!(
+                    rec.phase.as_str(),
+                    "fence"
+                        | "dump"
+                        | "postgres"
+                        | "restore"
+                        | "identity"
+                        | "recreate"
+                        | "probe"
+                        | "switchback"
+                        | "awaiting_admit"
+                )
+            {
+                self.ensure_release_evidence(rec)?;
+                release_checked = true;
+            }
             // С фазы postgres окно опирается на снятый дамп: поднявшийся снова нативный
             // хаб мог записать в базу после него, и тогда копия в compose устарела.
             if matches!(
@@ -1587,7 +2287,6 @@ impl Job<'_> {
     }
 
     async fn fence(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
-        self.require_release_verified(rec)?;
         let source = self.source_identity(rec)?;
         // Источник ключа перечитывается прямо перед окном. Изменение или пропажа —
         // прямой отказ до обслуживания и остановки нативного хаба, без возврата через
@@ -2352,6 +3051,7 @@ impl Job<'_> {
     }
 
     async fn prepare_inner(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
+        self.check_explicit_release_args(rec)?;
         let native = self.require_native(rec)?;
         // 1. Отпечаток нативных настроек фиксируется до первой записи.
         let fingerprint = native.fingerprint();
@@ -2578,15 +3278,22 @@ impl Job<'_> {
                 )
             }
         };
-        let staged_result = self.stage(rec, &state, &staged, &target);
+        let plan = match self.preflight_release(rec, &staged, &target, false) {
+            Ok(plan) => plan,
+            Err(err) => {
+                if downloaded {
+                    let _ = fs::remove_dir_all(&staged.dir);
+                }
+                return Err(err);
+            }
+        };
+        let staged_result = self.stage(rec, &state, &target, &plan);
         if downloaded {
             let _ = fs::remove_dir_all(&staged.dir);
         }
-        staged_result?;
-        // Отметка записывается сразу после сверки выпуска: продолжение без архивов
-        // (повторный `prepare` или `run` без `--from-dir`) не начнёт окно по записи,
-        // которая не доказывает, что каталоги выпуска принадлежат этим архивам.
-        rec.details.adopt.release_verified = true;
+        let evidence = staged_result?;
+        rec.details.adopt.release_evidence = Some(evidence);
+        rec.details.adopt.previous_web = plan.previous_web_root;
         // `hub.toml` и compose уже написаны на копию ключа Gotify. Флаг ставится только
         // после успешной записи: `fence` у старой записи один раз перерисует файлы.
         rec.details.adopt.notify_token_layout_migrated = true;
@@ -2648,40 +3355,93 @@ impl Job<'_> {
         &self,
         rec: &OpRecord,
         state: &InstallState,
-        staged: &Staged,
         target: &Version,
-    ) -> Result<(), CtlError> {
-        if &staged.version != target {
-            return Err(CtlError::Other(format!(
-                "version_mismatch: the release holds {}, the operation targets {target}",
-                staged.version
-            )));
+        plan: &ReleasePlan,
+    ) -> Result<ReleaseEvidence, CtlError> {
+        let hub_root = self.layout.hub_release(target);
+        fsx::ensure_dir(&self.layout.root, &hub_root, 0o755)?;
+        let hub_bin = hub_root.join("bin");
+        if !plan.hub_ready {
+            Self::remove_empty_target(&hub_bin)?;
+            extract_new_noclobber(&plan.selected.hub_archive, &hub_bin)?;
         }
-        let assets = release::asset_names(target);
-        let hub = self.layout.hub_release(target);
-        let hub_archive = staged_file(staged, &assets.hub)?;
-        web::extract_once(hub_archive, &hub.join("bin"))?;
-        // Повтор после сбоя и подготовка поверх каталога прежней попытки не должны
-        // принимать чужие файлы: сверяются все файлы выбранного архива, а лишние
-        // (например, старые чанки PWA) остаются на месте.
-        release::verify_tree(hub_archive, &hub.join("bin"))?;
-        let csp = fs::read_to_string(staged_file(staged, &assets.csp)?)?;
-        let csp = render::csp_for_origin(
-            &csp,
-            self.native
-                .as_ref()
-                .map(|n| n.origin.as_str())
-                .unwrap_or_default(),
-        )?;
-        fsx::write_atomic_mode(&hub.join("csp.txt"), csp.as_bytes(), 0o644)?;
-        let web_dir = self.layout.web_release(target);
-        let web_archive = staged_file(staged, &assets.web)?;
-        web::extract_once(web_archive, &web_dir)?;
-        release::verify_tree(web_archive, &web_dir)?;
+        let hub_actual = release::scan_tree(&hub_bin)?;
+        for (path, label) in [(&hub_root, "hub release root"), (&hub_bin, "hub bin")] {
+            if fs::metadata(path)?.permissions().mode() & 0o777 != 0o755 {
+                return Err(self.payload_drift_error(
+                    rec,
+                    &format!("{label} {} has the wrong mode", path.display()),
+                ));
+            }
+        }
+        if let Some(diff) = release::manifest_difference(&plan.selected.hub, &hub_actual) {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!("hub payload does not match the selected archive: {diff}"),
+            ));
+        }
 
-        // Прежние сборки PWA: их неизменяемые чанки открытые вкладки ещё грузят.
-        let sources = self.previous_web()?;
-        web::merge_chunks(&web_dir, &sources)?;
+        let csp_path = hub_root.join("csp.txt");
+        if !plan.csp_exists
+            && !fsx::write_new_atomic_mode(&csp_path, plan.selected.rendered_csp.as_bytes(), 0o644)?
+        {
+            let bytes = read_regular_no_follow(&csp_path)?;
+            if bytes != plan.selected.rendered_csp.as_bytes() {
+                return Err(self.payload_drift_error(
+                    rec,
+                    &format!(
+                        "CSP {} appeared after the preflight with different bytes; it is never replaced",
+                        csp_path.display()
+                    ),
+                ));
+            }
+        }
+        let csp = release::inspect_file(&csp_path)?;
+        if csp.mode != 0o644
+            || csp.sha256.as_deref()
+                != Some(&release::sha256_bytes(
+                    plan.selected.rendered_csp.as_bytes(),
+                ))
+        {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!(
+                    "CSP {} does not match the rendered selected release",
+                    csp_path.display()
+                ),
+            ));
+        }
+
+        let web_dir = self.layout.web_release(target);
+        if !plan.web_ready {
+            Self::remove_empty_target(&web_dir)?;
+            extract_new_noclobber(&plan.selected.web_archive, &web_dir)?;
+        }
+        if fs::metadata(&web_dir)?.permissions().mode() & 0o777 != 0o755 {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!("web release root {} has the wrong mode", web_dir.display()),
+            ));
+        }
+        let web_before_merge = release::scan_tree(&web_dir)?;
+        if let Some(diff) =
+            web_payload_difference(&plan.selected.web, &web_before_merge, &plan.provenance)
+        {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!("web payload does not match the selected archive: {diff}"),
+            ));
+        }
+        web::merge_chunks(&web_dir, &plan.previous_web)?;
+        let web_actual = release::scan_tree(&web_dir)?;
+        if let Some(diff) =
+            web_payload_difference(&plan.selected.web, &web_actual, &plan.provenance)
+        {
+            return Err(self.payload_drift_error(
+                rec,
+                &format!("web payload does not match the selected archive: {diff}"),
+            ));
+        }
 
         fsx::replace_symlink(
             &Path::new("releases").join(target.as_str()),
@@ -2689,7 +3449,7 @@ impl Job<'_> {
         )?;
         fsx::write_atomic_mode(
             &self.layout.caddy_dir().join("Caddyfile"),
-            render::render_caddyfile(state, &csp).as_bytes(),
+            render::render_caddyfile(state, &plan.selected.rendered_csp).as_bytes(),
             0o644,
         )?;
         fsx::write_atomic_mode(
@@ -2706,34 +3466,36 @@ impl Job<'_> {
             &Path::new("releases").join(target.as_str()),
             &self.layout.web_parent().join("build"),
         )?;
-        let _ = rec;
-        Ok(())
+        Ok(ReleaseEvidence {
+            version: target.to_string(),
+            hub_archive_sha256: plan.selected.hub_sha256.clone(),
+            web_archive_sha256: plan.selected.web_sha256.clone(),
+            csp_source_sha256: plan.selected.csp_source_sha256.clone(),
+            csp,
+            hub: hub_actual,
+            web: web_actual,
+        })
     }
 
-    /// Каталоги старых сборок PWA. Принимается и сам каталог сборки, и каталог версий.
-    fn previous_web(&self) -> Result<Vec<PathBuf>, CtlError> {
-        let Some(dir) = &self.args.previous_web else {
-            return Ok(Vec::new());
-        };
-        if !dir.is_dir() {
-            return Err(CtlError::Other(format!(
-                "previous_web_missing: {}",
-                dir.display()
-            )));
+    fn remove_empty_target(path: &Path) -> Result<(), CtlError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                if fs::read_dir(path)?.next().is_some() {
+                    return Err(CtlError::ReleasePayloadConflict(format!(
+                        "release target {} changed after the preflight and is not empty",
+                        path.display()
+                    )));
+                }
+                fs::remove_dir(path)?;
+                Ok(())
+            }
+            Ok(_) => Err(CtlError::ReleasePayloadConflict(format!(
+                "release target {} changed after the preflight",
+                path.display()
+            ))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
         }
-        let mut sources = Vec::new();
-        if dir.join("_app/immutable").is_dir() {
-            sources.push(dir.clone());
-        }
-        let mut children: Vec<PathBuf> = fs::read_dir(dir)?
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
-            .map(|entry| entry.path())
-            .filter(|path| path.join("_app/immutable").is_dir())
-            .collect();
-        children.sort();
-        sources.extend(children);
-        Ok(sources)
     }
 
     async fn preflight(&self, rec: &mut OpRecord, state: &InstallState) -> Result<(), CtlError> {
@@ -3175,6 +3937,11 @@ impl Job<'_> {
             // Сбой после записи `admitted`, до закрытия операции: публиковать нечего.
             return self.complete_admit(rec);
         }
+        // Прямой `admit` не проходит через `drive`: доказательство выпуска проверяется
+        // и здесь, иначе запись прежней версии могла бы опубликовать непроверенное.
+        if !rec.details.adopt.committed {
+            self.ensure_release_evidence(rec)?;
+        }
         // После записанной точки фиксации раскладку не трогаем и не отправляем в abort:
         // остаётся только довести публикацию и уборку уже подготовленного стека.
         if !rec.details.adopt.committed && self.legacy_notify_token_layout(rec)? {
@@ -3377,6 +4144,188 @@ fn path_exists_no_follow(path: &Path) -> bool {
     match std::fs::symlink_metadata(path) {
         Ok(_) => true,
         Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn plain_dir(path: &Path) -> Result<bool, CtlError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} is not a plain directory",
+            path.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn read_regular_no_follow(path: &Path) -> Result<Vec<u8>, CtlError> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.nlink() != 1 {
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} is not a regular file with one link",
+            path.display()
+        )));
+    }
+    const MAX: u64 = 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX {
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} is larger than {MAX} bytes",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn derived_current_asset<'a>(path: &str, current: &'a BTreeSet<&str>) -> Option<&'a str> {
+    current.iter().copied().find(|base| {
+        path.len() > base.len() + 1
+            && path.as_bytes().get(base.len()) == Some(&b'.')
+            && path.starts_with(base)
+    })
+}
+
+/// Отличие установленного дерева PWA от выбранного архива. Лишние файлы допустимы
+/// только в `_app/immutable` и только с доказанным происхождением из previous-web;
+/// закодированный вариант текущего файла не принимается даже оттуда.
+fn web_payload_difference(
+    expected: &[PayloadEntry],
+    actual: &[PayloadEntry],
+    provenance: &BTreeMap<String, BTreeSet<(u64, String)>>,
+) -> Option<String> {
+    let expected: BTreeMap<&str, &PayloadEntry> = expected
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    let actual_map: BTreeMap<&str, &PayloadEntry> = actual
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry))
+        .collect();
+    for entry in expected.values().copied() {
+        match actual_map.get(entry.path.as_str()) {
+            None => return Some(format!("{} is missing", entry.path)),
+            Some(got) if *got != entry => {
+                return Some(format!(
+                    "{} differs (kind, mode, size or content)",
+                    entry.path
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    let mut proven_extras = BTreeSet::new();
+    for entry in actual {
+        if expected.contains_key(entry.path.as_str()) {
+            continue;
+        }
+        if entry.kind == PayloadKind::File {
+            if !entry.path.starts_with("_app/immutable/") {
+                return Some(format!(
+                    "{} is outside the immutable chunk tree",
+                    entry.path
+                ));
+            }
+            let current: BTreeSet<&str> = expected.keys().copied().collect();
+            if let Some(base) = derived_current_asset(&entry.path, &current) {
+                return Some(format!(
+                    "{} is derived from the current asset {base}",
+                    entry.path
+                ));
+            }
+            let proven = provenance.get(&entry.path).is_some_and(|variants| {
+                variants.contains(&(entry.size, entry.sha256.clone().unwrap_or_default()))
+            });
+            if !proven {
+                return Some(format!(
+                    "{} has no provenance in the declared previous-web tree",
+                    entry.path
+                ));
+            }
+            proven_extras.insert(entry.path.as_str());
+        }
+    }
+    for entry in actual {
+        if expected.contains_key(entry.path.as_str()) || entry.kind != PayloadKind::Directory {
+            continue;
+        }
+        if entry.mode != 0o755 {
+            return Some(format!(
+                "{} has mode {:04o}, expected 0755",
+                entry.path, entry.mode
+            ));
+        }
+        let prefix = format!("{}/", entry.path);
+        let used = expected.keys().any(|path| path.starts_with(&prefix))
+            || proven_extras.iter().any(|path| path.starts_with(&prefix));
+        if !used {
+            return Some(format!("{} is an unexpected directory", entry.path));
+        }
+    }
+    None
+}
+
+fn set_directory_modes_0755(root: &Path) -> Result<(), CtlError> {
+    let meta = fs::symlink_metadata(root)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} is not a plain directory",
+            root.display()
+        )));
+    }
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            set_directory_modes_0755(&entry.path())?;
+        } else if kind.is_symlink() {
+            return Err(CtlError::ReleasePayloadInvalid(format!(
+                "{} is a symbolic link",
+                entry.path().display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn extract_new_noclobber(archive: &Path, dest: &Path) -> Result<(), CtlError> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".extract-{}", Uuid::now_v7()));
+    fs::create_dir(&tmp)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    if let Err(err) = release::extract_tar_gz(archive, &tmp) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = set_directory_modes_0755(&tmp) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(err);
+    }
+    match renameat_with(CWD, &tmp, CWD, dest, RenameFlags::NOREPLACE) {
+        Ok(()) => {
+            fs::File::open(parent)?.sync_all()?;
+            Ok(())
+        }
+        Err(err) if err == rustix::io::Errno::EXIST => {
+            let _ = fs::remove_dir_all(&tmp);
+            Err(CtlError::ReleasePayloadConflict(format!(
+                "release target {} appeared after the preflight; it is not replaced",
+                dest.display()
+            )))
+        }
+        Err(err) => {
+            let _ = fs::remove_dir_all(&tmp);
+            Err(std::io::Error::from(err).into())
+        }
     }
 }
 

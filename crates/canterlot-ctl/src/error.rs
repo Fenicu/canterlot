@@ -37,6 +37,8 @@ pub enum CtlError {
     AssetNotFound(String),
     #[error("release_payload_conflict: {0}")]
     ReleasePayloadConflict(String),
+    #[error("release_payload_invalid: {0}")]
+    ReleasePayloadInvalid(String),
     #[error("release_payload_unverified: {0}")]
     ReleasePayloadUnverified(String),
     #[error("not_implemented: {0}")]
