@@ -1061,11 +1061,9 @@ fn purge_hub_config_dir(
         manual,
     );
     remove_known_dir(layout, state, owners, &tls, removed, manual);
-    let mut hub_files = vec!["hub.toml", "db.url", "proxy.secret", "gotify.token"];
-    // `hub-init.toml` появляется только вместе с ключом AA; иначе это чужой файл.
-    if state.model_benchmarks_key_file.is_some() {
-        hub_files.push("hub-init.toml");
-    }
+    // `hub-init.toml` не удаляется по одному признаку включённого AA: без точного
+    // подтверждения созданной копии он остаётся и удерживает каталог от удаления.
+    let hub_files = vec!["hub.toml", "db.url", "proxy.secret", "gotify.token"];
     purge_known_files(
         layout, state, owners, &hub, &hub_files, blocked, removed, manual,
     );
