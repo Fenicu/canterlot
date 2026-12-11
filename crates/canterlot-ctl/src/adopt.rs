@@ -3732,7 +3732,7 @@ impl Job<'_> {
             0o640,
         )?;
         if native.model_benchmarks_key.is_some() {
-            self.stage_hub_init_toml(native, &target, &hub)?;
+            self.stage_hub_init_toml(native, &target, &hub).await?;
         }
         state.save(self.layout)?;
 
@@ -4252,14 +4252,10 @@ impl Job<'_> {
         Ok(())
     }
 
-    /// До окна и непосредственно перед фиксацией: обе конфигурации, оба compose-файла и
-    /// копии секретов должны быть ровно теми, что подготовлены. Запись без AA и старая
-    /// раскладка проверяются только на доказанном состоянии; промежуточный каталог
-    /// `hub/model-benchmarks.key` не мигрируется, а требует `abort`.
-    /// Публикует `hub-init.toml` без замены: существующий файл принимается только при
-    /// точном совпадении ожидаемого содержимого. Чужое или изменённое имя остаётся и
-    /// перенос отказывает; чужой файл не перезаписывается даже при повторе.
-    fn stage_hub_init_toml(
+    /// Публикует `hub-init.toml` без замены. Существующий файл принимается только как
+    /// обычный односвязный файл ровно с ожидаемым содержимым, владельцем root и группой
+    /// хаба; он не перелечивается. Новый файл получает владельца и права до публикации.
+    async fn stage_hub_init_toml(
         &self,
         native: &NativeInstall,
         target: &Version,
@@ -4268,27 +4264,15 @@ impl Job<'_> {
         let dest = hub.join("hub-init.toml");
         let expected = native::render_hub_init_toml(native, target);
         match std::fs::symlink_metadata(&dest) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                if !fsx::write_new_atomic_mode(&dest, expected.as_bytes(), 0o640)? {
-                    return Err(CtlError::Other(format!(
-                        "hub_init_destination_unsafe: {} appeared while adopt was preparing it; it is not replaced",
-                        dest.display()
-                    )));
-                }
-            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 return Err(CtlError::Other(format!(
                     "hub_init_destination_unsafe: {}: {err}",
                     dest.display()
                 )));
             }
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
-                return Err(CtlError::Other(format!(
-                    "hub_init_destination_unsafe: {} is not a plain file; adopt does not replace it",
-                    dest.display()
-                )));
-            }
             Ok(_) => {
+                self.validate_hub_init_file(&dest).await?;
                 let actual = std::fs::read(&dest).map_err(|err| {
                     CtlError::Other(format!(
                         "hub_init_destination_unsafe: {}: {err}",
@@ -4301,7 +4285,93 @@ impl Job<'_> {
                         dest.display()
                     )));
                 }
+                return Ok(());
             }
+        }
+        let temp = hub.join(format!(".hub-init.toml.{}.tmp", Uuid::now_v7()));
+        let write = || -> Result<(), CtlError> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp)?;
+            file.write_all(expected.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        };
+        if let Err(err) = write() {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        if let Err(err) = fs::set_permissions(&temp, fs::Permissions::from_mode(0o640)) {
+            let _ = fs::remove_file(&temp);
+            return Err(err.into());
+        }
+        if let Err(err) = install::chown(
+            self.runner,
+            &format!("0:{}", self.state.hub_gid),
+            std::slice::from_ref(&temp),
+        )
+        .await
+        {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        if let Err(err) = self.validate_hub_init_file(&temp).await {
+            let _ = fs::remove_file(&temp);
+            return Err(err);
+        }
+        match renameat_with(CWD, &temp, CWD, &dest, RenameFlags::NOREPLACE) {
+            Ok(()) => {
+                fs::File::open(hub)?.sync_all()?;
+            }
+            Err(rustix::io::Errno::EXIST) => {
+                let _ = fs::remove_file(&temp);
+                return Err(CtlError::Other(format!(
+                    "hub_init_destination_unsafe: {} appeared while adopt was preparing it; it is not replaced",
+                    dest.display()
+                )));
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&temp);
+                return Err(CtlError::Other(format!(
+                    "hub_init_destination_unsafe: {}: {err}",
+                    dest.display()
+                )));
+            }
+        }
+        self.validate_hub_init_file(&dest).await?;
+        let actual = std::fs::read(&dest)?;
+        if actual != expected.as_bytes() {
+            return Err(CtlError::Other(format!(
+                "hub_init_destination_unsafe: {} contains unexpected bytes after publication",
+                dest.display()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn validate_hub_init_file(&self, path: &Path) -> Result<(), CtlError> {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(path).map_err(|err| {
+            CtlError::Other(format!(
+                "hub_init_destination_unsafe: {}: {err}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.nlink() != 1 {
+            return Err(CtlError::Other(format!(
+                "hub_init_destination_unsafe: {} is not a plain single-link file; adopt does not touch it",
+                path.display()
+            )));
+        }
+        let (uid, gid, mode) = self.stat_uid_gid_mode(path).await?;
+        if uid != 0 || gid != self.state.hub_gid || mode & 0o777 != 0o640 {
+            return Err(CtlError::Other(format!(
+                "hub_init_destination_unsafe: {} is uid {uid} gid {gid} mode {mode:o}, not root:{} 0640; adopt does not change it",
+                path.display(),
+                self.state.hub_gid
+            )));
         }
         Ok(())
     }
@@ -4322,10 +4392,35 @@ impl Job<'_> {
         native::refuse_model_benchmarks_overlap(self.layout, native)?;
         native::refuse_hub_init_alias(self.layout, native)?;
         let state = InstallState::load(self.layout)?.unwrap_or_else(|| self.state.clone());
+        if native.model_benchmarks_key.is_some() {
+            let expected_speech = native
+                .speech_socket
+                .as_ref()
+                .filter(|socket| socket.parent().is_some_and(Path::is_dir))
+                .and_then(|socket| socket.parent());
+            let persisted_speech = state
+                .speech_socket
+                .as_ref()
+                .and_then(|socket| socket.parent());
+            let expected_geoip = native.geoip.parent();
+            if persisted_speech != expected_speech
+                || state.attachments_dir.as_deref() != Some(native.attachments.as_path())
+                || state.geoip_dir.as_deref() != expected_geoip
+            {
+                return Err(CtlError::Other(
+                    "persisted_mount_unverified: persisted speech, attachments or GeoIP mount roots differ from the native-derived state; run `sudo canterlot adopt abort` and start a new adopt"
+                        .into(),
+                ));
+            }
+        }
         self.verify_staged_hub_access(&state).await?;
         self.verify_rendered_config(rec).await
     }
 
+    /// До окна и непосредственно перед фиксацией: обе конфигурации, оба compose-файла и
+    /// копии секретов должны быть ровно теми, что подготовлены. Запись без AA и старая
+    /// раскладка проверяются только на доказанном состоянии; промежуточный каталог
+    /// `hub/model-benchmarks.key` не мигрируется, а требует `abort`.
     async fn verify_rendered_config(&self, rec: &OpRecord) -> Result<(), CtlError> {
         if rec.details.adopt.committed {
             return Ok(());
@@ -4401,6 +4496,7 @@ impl Job<'_> {
                     init.display()
                 )));
             }
+            self.validate_hub_init_file(&init).await?;
         }
         let compose = self.layout.compose_dir().join("compose.yaml");
         if Self::read_render(&compose, "compose.yaml")? != render::render_compose(&state, &target) {
@@ -4629,9 +4725,8 @@ impl Job<'_> {
         if native.tls.ca_cert.is_some() {
             hub_group.push(hub.join("tls/ca.crt"));
         }
-        if native.model_benchmarks_key.is_some() {
-            hub_group.push(hub.join("hub-init.toml"));
-        }
+        // `hub-init.toml` получает владельца только при создании и не входит в общий
+        // chown: чужой или связанный файл нельзя перелечивать.
         // Копия ключа Gotify уже получила владельца и группу в stage: повторный `chown`
         // менял бы ctime и делал записанное подтверждение недействительным.
         install::chown(self.runner, &format!("0:{}", state.hub_gid), &hub_group).await?;

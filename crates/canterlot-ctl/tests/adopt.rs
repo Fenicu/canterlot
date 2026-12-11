@@ -2257,6 +2257,75 @@ async fn a_speech_directory_retargeted_after_prepare_is_refused_before_downtime(
 }
 
 #[tokio::test]
+async fn a_persisted_speech_mount_differing_from_native_state_is_refused() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-persisted-mount-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    let mut state = InstallState::load(&fx.layout).unwrap().unwrap();
+    state.speech_socket = Some(source.parent().unwrap().join("speech.sock"));
+    state.save(&fx.layout).unwrap();
+    fs::write(
+        fx.layout.compose_dir().join("compose.yaml"),
+        canterlot_ctl::render::render_compose(&state, &version()),
+    )
+    .unwrap();
+
+    let err = fx.run_err(AdoptPhase::Switch).await;
+    let text = err.to_string();
+    assert!(text.contains("persisted_mount"), "{text}");
+    assert!(!fx.world().maint());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_hard_linked_hub_init_toml_is_refused_without_chown() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-hardlink-init-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    fx.run(AdoptPhase::Abort).await;
+    let dest = fx.layout.hub_etc().join("hub-init.toml");
+    let backup = fx.layout.hub_etc().join("owner-backup.toml");
+    fs::hard_link(&dest, &backup).unwrap();
+    let before = fx.runner.calls().len();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("hub_init"), "{text}");
+    assert_eq!(
+        fs::metadata(&dest).unwrap().ino(),
+        fs::metadata(&backup).unwrap().ino()
+    );
+    assert_eq!(fs::read(&dest).unwrap(), fs::read(&backup).unwrap());
+    let touched = fx.runner.calls()[before..].iter().any(|cmd| {
+        cmd.program == "chown"
+            && cmd.args.iter().any(|arg| {
+                arg == &dest.display().to_string() || arg == &backup.display().to_string()
+            })
+    });
+    assert!(!touched, "an existing hard-linked file must not be chowned");
+}
+
+#[tokio::test]
+async fn an_unsafe_mode_hub_init_toml_is_refused_without_chmod() {
+    let fx = Fixture::new();
+    let source = fx.root_owned_model_benchmarks_key(b"synthetic-unsafe-mode-init-key");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+    fx.run(AdoptPhase::Prepare).await;
+    fx.run(AdoptPhase::Abort).await;
+    let dest = fx.layout.hub_etc().join("hub-init.toml");
+    fs::set_permissions(&dest, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    assert!(err.to_string().contains("hub_init"), "{err}");
+    assert_eq!(
+        fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+}
+
+#[tokio::test]
 async fn a_fresh_prepare_after_abort_reuses_its_hub_init_toml() {
     let fx = Fixture::new();
     let source = fx.root_owned_model_benchmarks_key(b"synthetic-abort-retry-init-key");
