@@ -4043,6 +4043,67 @@ async fn run_refuses_payload_drift_before_the_window_without_archives() {
 }
 
 #[tokio::test]
+async fn run_refuses_when_the_web_build_selector_points_elsewhere() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let build = fx.layout.web_parent().join("build");
+    fs::remove_file(&build).unwrap();
+    symlink("releases/other", &build).unwrap();
+
+    let mut args = fx.args(AdoptPhase::Run);
+    args.from_dir = None;
+    args.previous_web = None;
+    let err = fx.run_args(args).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("web build"), "{text}");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn run_refuses_when_the_hub_current_selector_points_elsewhere() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let current = fx.layout.hub_current();
+    fs::remove_file(&current).unwrap();
+    symlink("releases/other", &current).unwrap();
+
+    let mut args = fx.args(AdoptPhase::Run);
+    args.from_dir = None;
+    args.previous_web = None;
+    let err = fx.run_args(args).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("hub current"), "{text}");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn run_refuses_when_the_enclosing_release_root_mode_drifts() {
+    let fx = Fixture::new();
+    fx.run(AdoptPhase::Prepare).await;
+    let releases = fx
+        .layout
+        .hub_release(&version())
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    fs::set_permissions(&releases, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut args = fx.args(AdoptPhase::Run);
+    args.from_dir = None;
+    args.previous_web = None;
+    let err = fx.run_args(args).await.unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("hub releases root"), "{text}");
+    assert!(text.contains("mode"), "{text}");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+}
+
+#[tokio::test]
 async fn repeated_prepare_refuses_a_conflicting_version_or_bundle() {
     let fx = Fixture::new();
     fx.run(AdoptPhase::Prepare).await;
@@ -4107,6 +4168,36 @@ async fn an_unmarked_fence_verifies_existing_payload_when_a_bundle_is_supplied()
     let report = fx.run_from(AdoptPhase::Run, bundle).await;
     assert_eq!(report.record.phase, "awaiting_admit", "{report}");
     assert!(report.record.details.adopt.release_evidence.is_some());
+}
+
+#[tokio::test]
+async fn legacy_promotion_checks_the_served_release_selectors() {
+    let fx = Fixture::new();
+    partial_prepare(&fx).await;
+    let prior = ops::latest(&fx.layout.ops_dir()).unwrap().unwrap();
+    let mut rec = ops::begin(
+        &fx.layout.ops_dir(),
+        OpRecord::new(OpKind::Adopt, Some(version())),
+    )
+    .unwrap();
+    rec.details.adopt.source_identity = prior.details.adopt.source_identity.clone();
+    rec.details.adopt.fingerprint = prior.details.adopt.fingerprint.clone();
+    rec.details.adopt.passwordless_source = prior.details.adopt.passwordless_source;
+    rec.details.adopt.notify_token_layout_migrated = true;
+    rec.details.migrations = prior.details.migrations.clone();
+    rec.details.tables = prior.details.tables;
+    ops::advance(&fx.layout.ops_dir(), &mut rec, "fence").unwrap();
+    let build = fx.layout.web_parent().join("build");
+    fs::remove_file(&build).unwrap();
+    symlink("releases/other", &build).unwrap();
+
+    let bundle = bundle_dir(fx.dir.path(), "dist-legacy-selector", b"hub", &web_files());
+    let err = fx.run_from_err(AdoptPhase::Run, bundle).await;
+    let text = err.to_string();
+    assert!(text.contains("release_payload_conflict"), "{text}");
+    assert!(text.contains("web build"), "{text}");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(fx.world().native_hub);
 }
 
 #[tokio::test]
@@ -4232,6 +4323,33 @@ async fn prepare_refuses_a_release_file_with_the_wrong_mode() {
         fs::metadata(&hub).unwrap().permissions().mode() & 0o777,
         0o600,
         "the wrong mode is not repaired in place"
+    );
+}
+
+#[tokio::test]
+async fn prepare_keeps_archive_sidecars_over_previous_web_copies() {
+    let fx = Fixture::new();
+    let previous = fx.dir.path().join("previous-web-shared-sidecar");
+    write(&previous.join("_app/immutable/new.js"), b"old base");
+    write(
+        &previous.join("_app/immutable/new.js.br"),
+        b"old compressed sidecar",
+    );
+
+    let mut args = fx.args(AdoptPhase::Prepare);
+    args.previous_web = Some(previous);
+    let report = fx.run_args(args).await.unwrap();
+    assert_eq!(report.record.phase, "fence", "{report}");
+    let web = fx.layout.web_release(&version());
+    assert_eq!(
+        fs::read_to_string(web.join("_app/immutable/new.js")).unwrap(),
+        "new js",
+        "the selected archive wins over the previous base"
+    );
+    assert_eq!(
+        fs::read_to_string(web.join("_app/immutable/new.js.br")).unwrap(),
+        "new js br",
+        "the selected archive wins over the previous sidecar"
     );
 }
 

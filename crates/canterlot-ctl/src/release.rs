@@ -463,12 +463,14 @@ pub fn inspect_archive(archive: &Path) -> Result<Vec<PayloadEntry>, CtlError> {
                 "release payload entry {text} is not a regular file or directory"
             )));
         }
-        let mode = entry.header().mode()? & 0o777;
-        if !safe_mode(mode) {
+        let raw_mode = entry.header().mode()?;
+        if !safe_mode(raw_mode) {
             return Err(CtlError::ReleasePayloadInvalid(format!(
-                "release payload entry {text} has unsafe mode {mode:04o}"
+                "release payload entry {text} has unsafe mode {:04o}",
+                raw_mode & 0o7777
             )));
         }
+        let mode = raw_mode & 0o777;
         let item = if kind.is_dir() {
             PayloadEntry {
                 path: text.into(),
@@ -548,12 +550,14 @@ fn scan_dir(root: &Path, dir: &Path, found: &mut Vec<PayloadEntry>) -> Result<()
             )));
         }
         let meta = fs::symlink_metadata(&path)?;
-        let mode = meta.permissions().mode() & 0o777;
-        if !safe_mode(mode) {
+        let raw_mode = meta.permissions().mode();
+        if !safe_mode(raw_mode) {
             return Err(CtlError::ReleasePayloadInvalid(format!(
-                "release path {text} has unsafe mode {mode:04o}"
+                "release path {text} has unsafe mode {:04o}",
+                raw_mode & 0o7777
             )));
         }
+        let mode = raw_mode & 0o777;
         if kind.is_dir() {
             found.push(PayloadEntry {
                 path: text.into(),
@@ -603,6 +607,14 @@ pub fn inspect_file(path: &Path) -> Result<PayloadEntry, CtlError> {
             path.display()
         )));
     }
+    let raw_mode = meta.permissions().mode();
+    if !safe_mode(raw_mode) {
+        return Err(CtlError::ReleasePayloadInvalid(format!(
+            "{} has unsafe mode {:04o}",
+            path.display(),
+            raw_mode & 0o7777
+        )));
+    }
     let (size, sha256) = hash_file_nofollow(path)?;
     if size == 0 {
         return Err(CtlError::ReleasePayloadInvalid(format!(
@@ -617,7 +629,7 @@ pub fn inspect_file(path: &Path) -> Result<PayloadEntry, CtlError> {
             .unwrap_or("csp.txt")
             .into(),
         kind: PayloadKind::File,
-        mode: meta.permissions().mode() & 0o777,
+        mode: raw_mode & 0o777,
         size,
         sha256: Some(sha256),
     })
@@ -801,16 +813,41 @@ mod tests {
     }
 
     fn tar_gz(files: &[(&str, &[u8])]) -> Vec<u8> {
+        tar_gz_mode(files, 0o644)
+    }
+
+    fn tar_gz_mode(files: &[(&str, &[u8])], mode: u32) -> Vec<u8> {
         use flate2::{Compression, write::GzEncoder};
         let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
         for (name, data) in files {
             let mut header = tar::Header::new_gnu();
             header.set_size(data.len() as u64);
-            header.set_mode(0o644);
+            header.set_mode(mode);
             header.set_cksum();
             builder.append_data(&mut header, name, *data).unwrap();
         }
         builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn inspect_archive_rejects_setuid_payload_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir
+            .path()
+            .join("canterlot-hub-1.2.3-x86_64-linux-gnu.tar.gz");
+        fs::write(&archive, tar_gz_mode(&[("canterlot-hub", b"hub")], 0o4755)).unwrap();
+        let err = inspect_archive(&archive).unwrap_err();
+        assert!(err.to_string().contains("unsafe mode"), "{err}");
+    }
+
+    #[test]
+    fn scan_tree_rejects_setuid_installed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("canterlot-hub");
+        fs::write(&file, b"hub").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o4755)).unwrap();
+        let err = scan_tree(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("unsafe mode"), "{err}");
     }
 
     #[test]

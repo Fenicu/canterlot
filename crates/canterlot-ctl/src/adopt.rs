@@ -1127,6 +1127,12 @@ impl Job<'_> {
     ) -> Result<(), CtlError> {
         let current: BTreeSet<&str> = web.iter().map(|entry| entry.path.as_str()).collect();
         for path in provenance.keys() {
+            // Если выбранный архив сам содержит этот путь, побеждает он: merge_chunks
+            // не копирует поверх существующего файла. Отказ остаётся только для
+            // производного файла, которого в текущем выпуске нет.
+            if current.contains(path.as_str()) {
+                continue;
+            }
             if let Some(base) = derived_current_asset(path, &current) {
                 return Err(self.payload_drift_error(
                     rec,
@@ -1154,6 +1160,95 @@ impl Job<'_> {
                     ));
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Проверяет то, что реально видят контейнеры: ссылки `hub/current` и `web/build`
+    /// должны указывать на записанный выпуск, а охватывающие каталоги релиза, `bin` и
+    /// веба — быть обычными `0755`. На первой подготовке ссылок ещё нет, поэтому эта
+    /// проверка выполняется только при продолжении и продвижении старой записи.
+    fn check_release_layout(&self, rec: &OpRecord, target: &Version) -> Result<(), CtlError> {
+        let hub_root = self.layout.hub_release(target);
+        let hub_releases = hub_root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| hub_root.clone());
+        let web_root = self.layout.web_release(target);
+        let web_releases = web_root
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| web_root.clone());
+        for (path, label) in [
+            (&hub_releases, "hub releases root"),
+            (&hub_root, "hub release root"),
+            (&hub_root.join("bin"), "hub bin"),
+            (&web_releases, "web releases root"),
+            (&web_root, "web release root"),
+        ] {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+                    let mode = meta.permissions().mode();
+                    if !safe_dir_mode(mode) {
+                        return Err(self.payload_drift_error(
+                            rec,
+                            &format!(
+                                "{label} {} has mode {:04o}, expected 0755",
+                                path.display(),
+                                mode & 0o7777
+                            ),
+                        ));
+                    }
+                }
+                Ok(_) => {
+                    return Err(self.payload_drift_error(
+                        rec,
+                        &format!("{label} {} is not a plain directory", path.display()),
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(self.payload_drift_error(
+                        rec,
+                        &format!("{label} {} is missing", path.display()),
+                    ));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let expected = Path::new("releases").join(target.as_str());
+        for (path, label) in [
+            (self.layout.hub_current(), "hub current"),
+            (self.layout.web_parent().join("build"), "web build"),
+        ] {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    let actual = fs::read_link(&path)?;
+                    if actual != expected {
+                        return Err(self.payload_drift_error(
+                            rec,
+                            &format!(
+                                "{label} {} points to {}, expected {}",
+                                path.display(),
+                                actual.display(),
+                                expected.display()
+                            ),
+                        ));
+                    }
+                }
+                Ok(_) => {
+                    return Err(self.payload_drift_error(
+                        rec,
+                        &format!("{label} {} is not a symbolic link", path.display()),
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(self.payload_drift_error(
+                        rec,
+                        &format!("{label} {} is missing", path.display()),
+                    ));
+                }
                 Err(err) => return Err(err.into()),
             }
         }
@@ -1190,7 +1285,7 @@ impl Job<'_> {
             }
             Err(err) => return Err(err.into()),
         }
-        if fs::metadata(&root)?.permissions().mode() & 0o777 != 0o755 {
+        if !safe_dir_mode(fs::metadata(&root)?.permissions().mode()) {
             return Err(self.payload_drift_error(
                 rec,
                 &format!("hub release root {} has the wrong mode", root.display()),
@@ -1199,7 +1294,7 @@ impl Job<'_> {
         let bin = root.join("bin");
         match fs::symlink_metadata(&bin) {
             Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
-                if meta.permissions().mode() & 0o777 != 0o755 {
+                if !safe_dir_mode(meta.permissions().mode()) {
                     return Err(self.payload_drift_error(
                         rec,
                         &format!("hub bin {} has the wrong mode", bin.display()),
@@ -1267,13 +1362,13 @@ impl Job<'_> {
                 rec,
                 &format!("CSP {} has multiple hard links", path.display()),
             )),
-            Ok(meta) if meta.permissions().mode() & 0o777 != 0o644 => Err(self
+            Ok(meta) if !safe_file_mode(meta.permissions().mode()) => Err(self
                 .payload_drift_error(
                     rec,
                     &format!(
                         "CSP {} has mode {:04o}, expected 0644",
                         path.display(),
-                        meta.permissions().mode() & 0o777
+                        meta.permissions().mode() & 0o7777
                     ),
                 )),
             Ok(_) => {
@@ -1331,7 +1426,7 @@ impl Job<'_> {
             }
             Err(err) => return Err(err.into()),
         }
-        if fs::metadata(&dir)?.permissions().mode() & 0o777 != 0o755 {
+        if !safe_dir_mode(fs::metadata(&dir)?.permissions().mode()) {
             return Err(self.payload_drift_error(
                 rec,
                 &format!("web release root {} has the wrong mode", dir.display()),
@@ -1459,6 +1554,7 @@ impl Job<'_> {
                 ),
             ));
         }
+        self.check_release_layout(rec, &target)?;
         let hub_dir = self.layout.hub_release(&target).join("bin");
         let hub = release::scan_tree(&hub_dir).map_err(|err| {
             self.payload_drift_error(
@@ -1525,6 +1621,7 @@ impl Job<'_> {
         ];
         let staged = release::from_dir(dir, &names)?;
         let plan = self.preflight_release(rec, &staged, &target, true)?;
+        self.check_release_layout(rec, &target)?;
         let evidence = self.evidence_from_actual(rec, &plan)?;
         rec.details.adopt.release_evidence = Some(evidence);
         self.checkpoint(rec)
@@ -3367,7 +3464,7 @@ impl Job<'_> {
         }
         let hub_actual = release::scan_tree(&hub_bin)?;
         for (path, label) in [(&hub_root, "hub release root"), (&hub_bin, "hub bin")] {
-            if fs::metadata(path)?.permissions().mode() & 0o777 != 0o755 {
+            if !safe_dir_mode(fs::metadata(path)?.permissions().mode()) {
                 return Err(self.payload_drift_error(
                     rec,
                     &format!("{label} {} has the wrong mode", path.display()),
@@ -3417,7 +3514,7 @@ impl Job<'_> {
             Self::remove_empty_target(&web_dir)?;
             extract_new_noclobber(&plan.selected.web_archive, &web_dir)?;
         }
-        if fs::metadata(&web_dir)?.permissions().mode() & 0o777 != 0o755 {
+        if !safe_dir_mode(fs::metadata(&web_dir)?.permissions().mode()) {
             return Err(self.payload_drift_error(
                 rec,
                 &format!("web release root {} has the wrong mode", web_dir.display()),
@@ -4183,6 +4280,14 @@ fn read_regular_no_follow(path: &Path) -> Result<Vec<u8>, CtlError> {
         )));
     }
     Ok(bytes)
+}
+
+fn safe_dir_mode(mode: u32) -> bool {
+    mode & 0o7000 == 0 && mode & 0o777 == 0o755
+}
+
+fn safe_file_mode(mode: u32) -> bool {
+    mode & 0o7000 == 0 && mode & 0o777 == 0o644
 }
 
 fn derived_current_asset<'a>(path: &str, current: &'a BTreeSet<&str>) -> Option<&'a str> {
