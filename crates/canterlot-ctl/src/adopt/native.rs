@@ -1064,6 +1064,89 @@ fn model_benchmarks_key_from_doc(
     Ok(Some(path))
 }
 
+/// Ключ справочных данных не должен лежать в каталоге, который уже монтируется в
+/// контейнеры, и не должен совпадать с другим переносимым секретом: иначе копия
+/// окажется в службе, которой ключ не положен, или один секрет попадёт в две точки.
+pub(crate) fn refuse_model_benchmarks_overlap(
+    layout: &Layout,
+    native: &NativeInstall,
+) -> Result<(), CtlError> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Some(key) = &native.model_benchmarks_key else {
+        return Ok(());
+    };
+    let mut mounted = vec![native.attachments.clone()];
+    if let Some(dir) = native.geoip.parent() {
+        mounted.push(dir.to_path_buf());
+    }
+    if let Some(dir) = native
+        .speech_socket
+        .as_ref()
+        .and_then(|socket| socket.parent())
+    {
+        mounted.push(dir.to_path_buf());
+    }
+    for dir in mounted {
+        if key.starts_with(&dir) {
+            return Err(unsupported(format!(
+                "[model_benchmarks].key_file = {} lies inside {}, which is mounted into the hub container; adopt cannot keep the key private",
+                key.display(),
+                dir.display()
+            )));
+        }
+    }
+    let key_meta = std::fs::metadata(key).ok();
+    let mut sensitive: Vec<(&str, &Path)> = vec![
+        ("[http].proxy_secret_file", &native.proxy_secret),
+        ("database_url_file", &native.db_url_file),
+        ("tls_cert", &native.tls.cert),
+        ("tls_key", &native.tls.key),
+        ("manifest", &native.manifest),
+        ("hub.toml", &native.config),
+    ];
+    if let Some(path) = &native.tls.ca_cert {
+        sensitive.push(("tls_ca", path));
+    }
+    if let Some(path) = &native.tls.ca_key {
+        sensitive.push(("tls_ca_key", path));
+    }
+    if let Some(path) = &native.notify_token {
+        sensitive.push(("[notify.gotify].token_file", path));
+    }
+    if let Some(key) = &native.cloud_key {
+        sensitive.push(("[runners.cloud].key_file", key.path()));
+    }
+    for (setting, path) in sensitive {
+        let same_path = key == path;
+        let same_inode = key_meta
+            .as_ref()
+            .zip(std::fs::metadata(path).ok())
+            .is_some_and(|(left, right)| left.dev() == right.dev() && left.ino() == right.ino());
+        if same_path || same_inode {
+            return Err(unsupported(format!(
+                "[model_benchmarks].key_file = {} is also {setting}; adopt would copy the same secret to another mounted destination",
+                key.display()
+            )));
+        }
+    }
+    for generated in [
+        layout.install_toml(),
+        layout.notify_token(),
+        layout.cloud_key(),
+        layout.model_benchmarks_key(),
+        layout.hub_etc().join("proxy.secret"),
+        layout.hub_etc().join("db.url"),
+    ] {
+        if key == &generated {
+            return Err(unsupported(format!(
+                "[model_benchmarks].key_file = {} is an installer destination; adopt does not read a file it will rewrite",
+                key.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Безопасный снимок `[notify.gotify].token_file`: `openat2` без символических и
 /// магических ссылок, обычный файл с одной жёсткой ссылкой и разумным размером.
 #[cfg(test)]
@@ -1130,6 +1213,7 @@ pub(crate) fn refuse_installer_alias(
         layout.manifest_dir(),
         layout.compose_dir(),
         layout.cloud_key_dir(),
+        layout.model_benchmarks_key_dir(),
         layout.install_toml(),
         layout
             .root

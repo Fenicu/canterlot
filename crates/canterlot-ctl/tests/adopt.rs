@@ -1910,6 +1910,40 @@ async fn prepare_carries_a_root_owned_notify_token_into_the_hub_only() {
 }
 
 #[tokio::test]
+async fn a_model_key_beside_the_dictation_socket_is_refused_before_writes() {
+    let fx = Fixture::new();
+    let socket_dir = fx.layout.root.join("run/canterlot-speech");
+    let source = socket_dir.join("model-benchmarks.key");
+    write(&source, b"synthetic-key-beside-socket");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("mounted"), "{text}");
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
+async fn a_model_key_that_is_also_the_proxy_secret_is_refused_before_writes() {
+    let fx = Fixture::new();
+    let source = fx.layout.root.join("etc/canterlot/proxy.secret");
+    fx.configure_model_benchmarks(&source, 3, "https://bench.example.com/api");
+
+    let err = fx.run_err(AdoptPhase::Prepare).await;
+    let text = err.to_string();
+    assert!(text.contains("also"), "{text}");
+    assert!(!fx.model_benchmarks_copy().exists());
+    assert_eq!(
+        fs::read(&source).unwrap(),
+        b"proxy-secret-bytes",
+        "the source secret was not changed"
+    );
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+    assert!(fx.world().native_hub);
+}
+
+#[tokio::test]
 async fn prepare_carries_a_root_owned_model_benchmarks_key_into_the_hub_only() {
     const KEY: &str = "synthetic-model-benchmarks-key";
     const URL: &str = "https://bench.example.com/api";
